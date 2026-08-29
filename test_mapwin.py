@@ -1497,26 +1497,26 @@ def test_the_stitch_reads_its_level_off_the_parameter(win):
 
 
 def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
-    """CAPE and MSLP name no level. The stitch draws a wind field, so it must
+    """CAPE and MSLP name no level. The globe draws a wind field, so it must
     say so instead of quietly serving 300 mb under a CAPE button."""
     for label in ("SB CAPE", "Surface Analysis (MSLP)"):
         click(win, label)
         assert win._globe_level_pa() is None, label
         win._active = None
         win._globe_busy = False
-        win._build_globe()
+        win._build_global()
         assert not win._globe_busy, f"{label} started a build"
         assert "level" in win.status.text().lower()
 
 
-def test_the_stitch_will_not_start_while_a_chart_is_rendering(win):
+def test_the_globe_will_not_start_while_a_chart_is_rendering(win):
     """Rule 3. The adapters re-point weather_maps by mutating its module
     globals, so a blend running beside a chart render would stomp EXTENT and
     the fetchers and both would come out wrong, silently."""
     click(win, "500 mb Vorticity")
     assert win._active is not None, "test is vacuous"
-    win._build_globe()
-    assert not getattr(win, "_globe_busy", False), "the stitch jumped the engine"
+    win._build_global()
+    assert not getattr(win, "_globe_busy", False), "the build jumped the engine"
     assert "rendering" in win.status.text().lower()
 
 
@@ -1540,11 +1540,11 @@ def test_the_queue_is_HELD_while_the_globe_runs_not_dropped(win):
     assert len(win._queue) == queued - 1
 
 
-def test_two_stitch_builds_cannot_overlap(win):
+def test_two_globe_builds_cannot_overlap(win):
     click(win, "300 mb Jet")
     win._active = None
     win._globe_busy = True
-    win._build_globe()
+    win._build_global()
     assert "already" in win.status.text().lower()
 
 
@@ -1601,29 +1601,104 @@ def test_the_stitch_regions_are_unique():
     assert len(set(mods)) == len(mods), mods
 
 
-def test_last_reopens_the_newest_stitch_without_building(win, monkeypatch):
-    """A stitch is half an hour of serial fetching and the window it opens is
-    ordinary enough to close by habit. 🧵 Last is the way back: a file open,
-    not a rebuild — so it must not touch the engine guards a build needs."""
-    opened = []
-    monkeypatch.setattr(owner(), "_mapwin_globe_reopen",
-                        lambda: opened.append(True) or "/x/stitched_300mb.html",
+def test_last_reopens_the_newest_build_without_building(win, tmp_path,
+                                                        monkeypatch):
+    """A build takes minutes and the view is ordinary enough to click away
+    from. 🧵 Last is the way back: a file open into the embedded pane, not
+    a rebuild — so it must not touch the engine guards a build needs."""
+    f = tmp_path / "stitched_300mb.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest", lambda: str(f),
                         raising=False)
     win._reopen_globe()
-    assert opened, "🧵 Last did not ask the owner for the newest stitch"
+    assert win.stack.currentWidget() is win._globe_pane, \
+        "🧵 Last did not bring the globe up in the panel"
     assert not getattr(win, "_globe_busy", False), "a file open went busy"
     assert not win.calls, "a file open started a render"
     assert "stitched_300mb" in win.status.text()
 
 
 def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
-    """No modal, no build: the status line names 🧵 Stitch as the way to get
-    one, the same register every other soft miss in this panel uses."""
-    monkeypatch.setattr(owner(), "_mapwin_globe_reopen", lambda: None,
+    """No modal, no build: the status line names 🌐 Global as the way to
+    get one, the same register every other soft miss in this panel uses."""
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest", lambda: None,
                         raising=False)
     win._reopen_globe()
-    assert "Stitch" in win.status.text()
+    assert "Global" in win.status.text()
     assert not win.calls
+
+
+def test_the_stitch_option_is_gone_but_its_machinery_is_not():
+    """🌐 Global replaced the 🧵 Stitch OPTION (2026-08-29): one button
+    builds the globe. The stitch machinery deliberately survives
+    un-buttoned — stitch_jobs, the launcher's _mapwin_globe, and 🧵 Last
+    opening old stitched builds — so a future deep-analysis entry point
+    re-exposes it without a rewrite, and months of regional-capture work
+    stay tested rather than deleted."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    assert not hasattr(w, "globe_btn"), "the stitch button came back"
+    assert not hasattr(w, "_build_globe"), "a second builder reappeared"
+    assert hasattr(w, "globe_world_btn") and hasattr(w, "globe_last_btn")
+    assert callable(getattr(fb_mapwin, "stitch_jobs"))
+    assert callable(getattr(owner(), "_mapwin_globe", None)), \
+        "the stitch builder was deleted, not retired"
+
+
+class _StubWeb(QWidget):
+    """Stands in for the QWebEngineView the owner would supply: same two
+    calls show_globe makes, none of the web-process cost."""
+
+    def __init__(self):
+        super().__init__()
+        self.urls, self.reloads = [], 0
+
+    def setUrl(self, url):
+        self.urls.append(url.toLocalFile())
+
+    def reload(self):
+        self.reloads += 1
+
+
+def test_the_globe_is_the_panels_main_view(win, tmp_path, monkeypatch):
+    """The panel lands on the newest globe off disk — the main view — and
+    the same file shown again reloads rather than being ignored, because a
+    rebuild overwrites its own path."""
+    f = tmp_path / "global_300mb.html"
+    f.write_text("<html></html>")
+    web = _StubWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest",
+                        lambda: str(f), raising=False)
+    win.land_on_globe()
+    assert win.stack.currentWidget() is win._globe_pane
+    assert web.urls == [str(f)]
+    win.land_on_globe()                      # idempotent
+    assert web.urls == [str(f)] and web.reloads == 0
+    assert win.show_globe(str(f))            # same path again -> fresh field
+    assert web.reloads == 1
+
+
+def test_the_warm_chart_does_not_yank_the_globe(win, tmp_path, monkeypatch):
+    """The opening chart arriving behind the landing must paint UNDER it:
+    only a person's own click outranks the main view."""
+    f = tmp_path / "global_300mb.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest",
+                        lambda: str(f), raising=False)
+    win.land_on_globe()
+    real_paint = fb_mapwin.MesoPanel._paint
+    real_paint(win, Page(plt.figure(), title="warm"))
+    assert win.stack.currentWidget() is win._globe_pane, \
+        "the warm chart stole the main view"
+    win._user_clicked = True
+    real_paint(win, Page(plt.figure(), title="clicked"))
+    assert win.stack.currentWidget() is win._page_widget, \
+        "a person's click no longer swaps the chart in"
 
 
 def test_every_tropical_section_reaches_the_equator():

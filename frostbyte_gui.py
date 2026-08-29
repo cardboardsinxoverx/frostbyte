@@ -8492,9 +8492,35 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=worker.run, daemon=True,
                          name="fb-global").start()
 
+    def _mapwin_web_view(self):
+        """A ready QWebEngineView for the meso panel's embedded globe, on the
+        shared persistent profile — or None without WebEngine, and the panel
+        falls back to the separate globe window."""
+        if not HAVE_WEBENGINE:
+            return None
+        view = QWebEngineView()
+        prof = _fb_web_profile()
+        if prof is not None and QWebEnginePage is not None:
+            page = QWebEnginePage(prof, view)
+            view.setPage(page)
+            view._fb_page = page       # held: a page only C++ references
+        return view                    # is collected under the view
+
     def _open_globe_window(self, path):
-        """Show a built globe. One window, reused — a second copy would be a
-        second megabyte of field in a second web process for the same view."""
+        """Show a built globe — IN the Mesoanalysis panel, which is where the
+        main view lives now. The separate window survives as the fallback for
+        a missing panel or a Qt without WebEngine; a second copy of the field
+        in a second web process is otherwise a megabyte spent twice."""
+        panel = getattr(self, "_meso", None)
+        if panel is not None and getattr(panel, "show_globe", None) \
+                and panel.show_globe(path):
+            if panel.popped_out:
+                panel.show()
+                panel.raise_()
+                panel.activateWindow()
+            else:
+                self._goto_meso_browse()
+            return
         if not HAVE_WEBENGINE:
             import webbrowser
             webbrowser.open("file://" + os.path.abspath(path))
@@ -8519,15 +8545,13 @@ class WeatherLauncherApp(QMainWindow):
         win.raise_()
         win.activateWindow()
 
-    def _mapwin_globe_reopen(self):
-        """The newest stitched or global map already on disk, reopened
-        without a rebuild — for the window closed before its minutes-to-half-
-        an-hour of fetching was done being useful. Previews (dated, and the
-        older undated layout builds before the scheme change left behind) and
-        kept copies all count; newest mtime wins, because "the one I just
-        built" and "the one I kept yesterday" arrive on the same click and
-        recency is the only tiebreak that matches what was meant. Returns the
-        opened path, or None when nothing has ever been built."""
+    def _mapwin_globe_newest(self):
+        """The newest global or stitched map on disk, or None. Previews
+        (dated, and the older undated layout builds before the scheme change
+        left behind) and kept copies all count; newest mtime wins, because
+        "the one I just built" and "the one I kept yesterday" arrive on the
+        same ask and recency is the only tiebreak that matches what was
+        meant."""
         import glob
         pats = [os.path.join(root, *mid, f"{stem}_*.html")
                 for stem in ("stitched", "global")
@@ -8535,9 +8559,15 @@ class WeatherLauncherApp(QMainWindow):
                                   (PREVIEW_ROOT, ("globe", "*")),
                                   (fb_paths.OUTPUT_DIR, ("globe", "*")))]
         cands = [p for pat in pats for p in glob.glob(pat)]
-        if not cands:
+        return max(cands, key=os.path.getmtime) if cands else None
+
+    def _mapwin_globe_reopen(self):
+        """The newest built map, reopened without a rebuild — the panel's
+        embedded pane by way of _open_globe_window's routing. Returns the
+        opened path, or None when nothing has ever been built."""
+        path = self._mapwin_globe_newest()
+        if not path:
             return None
-        path = max(cands, key=os.path.getmtime)
         self._open_globe_window(path)
         return path
 
@@ -10390,6 +10420,16 @@ class WeatherLauncherApp(QMainWindow):
                 meso.warm_start()
             except Exception as e:
                 logging.warning(f"Mesoanalysis warm start skipped: {e}")
+            # The globe MAIN VIEW loads during boot, behind this window: the
+            # newest build comes off disk into the embedded pane in about a
+            # second, so the tab opens already showing the planet while the
+            # warm chart is still fetching underneath. The warm chart stays
+            # started — a parameter click wants it ready — it just no longer
+            # gets to yank the landing off screen when it arrives (_paint).
+            try:
+                meso.land_on_globe()
+            except Exception as e:
+                logging.warning(f"Globe landing skipped: {e}")
 
     def _sat_boot_detail(self):
         """The satellite fetch, named: who is being asked, for which bird,

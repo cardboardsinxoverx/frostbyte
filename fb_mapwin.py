@@ -66,7 +66,7 @@ from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("QT_API", "pyqt6")
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QComboBox, QLineEdit,
                              QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
@@ -524,6 +524,14 @@ class MesoPanel(QWidget):
         # The opening chart the boot window waits on. See warm_start.
         self._warm_key = None
         self._warm_done = False
+        # The embedded globe — this panel's MAIN VIEW since 2026-08-29 (see
+        # show_globe). Built lazily on first need: tests construct panels by
+        # the dozen and must not pay for a web engine each.
+        self._globe_pane = None
+        self._globe_web = None
+        self._globe_keep_btn = None
+        self._globe_path = ""
+        self._globe_landed = False
         # Newest engine narration line, for the log subrow's collapsed tail.
         # Set before _build_log runs, which reads it to paint the empty tail.
         self._log_last = ""
@@ -958,30 +966,16 @@ class MesoPanel(QWidget):
         self.save_btn.clicked.connect(self._save_current)
         row.addWidget(self.save_btn)
 
-        # 🧵 Stitch: THIS SUITE'S products, as DATA rather than as
-        # pictures, on one canvas -- which is what "zoom out and see the other
-        # sections" actually wants. As rasterized charts a mosaic would cost
-        # fifteen minutes a parameter to composite and again on every
-        # parameter change; as data each region is a tile, and adding one is
-        # a tile rather than a re-render of the others.
-        self.globe_btn = QPushButton("🧵 Stitch")
-        self.globe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.globe_btn.setToolTip(
-            "Stitch THIS SUITE'S products at this level into one map you can "
-            "pan and zoom — CONUS on RAP with the NAM 3 km nest, Europe on "
-            "ICON-EU, each basin on its own adapter, all on one canvas. "
-            "Where products overlap, the smaller feathers into the one "
-            "beneath across ~1.5°, the same handoff the engine's own model "
-            "blends draw.\n\n"
-            "Not a global model standing in for them: the readout names which "
-            "product answered, because 44 kt from RAP and 44 kt from GFS are "
-            "not the same claim.\n\n"
-            "Each region is a live fetch and they run one at a time, so this "
-            "takes a few minutes. Regions that are unavailable are left bare "
-            "rather than filled in from somewhere else — whatever built is "
-            "the map. The chart pane keeps working while it runs.")
-        self.globe_btn.clicked.connect(self._build_globe)
-        row.addWidget(self.globe_btn)
+        # The 🧵 Stitch button lived here until 2026-08-29: 29 serial engine
+        # runs captured as picture tiles, half an hour a build. 🌐 Global
+        # (end of this row) replaced the OPTION — one blend of the whole
+        # planet as data, minutes, wearing the same jet analysis — and the
+        # globe became this panel's main view (see show_globe). The stitch
+        # MACHINERY survives un-buttoned: stitch_jobs/STITCH_REGIONS here
+        # and _mapwin_globe in the launcher still build the full
+        # regional-products map, 🧵 Last still opens old builds, and a
+        # future deep-analysis entry point can re-expose it without
+        # rewriting anything.
 
         self.prefetch = QCheckBox("Prefetch")
         self.prefetch.setChecked(True)
@@ -1065,10 +1059,10 @@ class MesoPanel(QWidget):
         self.globe_last_btn = QPushButton("\U0001f9f5 Last")
         self.globe_last_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.globe_last_btn.setToolTip(
-            "Reopen the newest stitched or global map already on disk — the "
-            "one you just built, or one kept in your output folder. No "
-            "refetch, no wait. \U0001f9f5 Stitch and \U0001f310 Global are "
-            "the buttons that build fresh ones.")
+            "Bring the newest globe back up — the one you just built, one "
+            "kept in your output folder, or an old stitched map. No refetch, "
+            "no wait. \U0001f310 Global is the button that builds a fresh "
+            "one.")
         self.globe_last_btn.clicked.connect(self._reopen_globe)
         row.addWidget(self.globe_last_btn)
 
@@ -2053,73 +2047,15 @@ class MesoPanel(QWidget):
         mb = int(m.group(1))
         return mb * 100 if 100 <= mb <= 1000 else None
 
-    def _build_globe(self):
-        """Build the global field for this level and open it as data.
-
-        SERIALIZED against the chart queue, and that is not caution: the
-        adapters re-point weather_maps by mutating its module globals, so a
-        blend running beside a chart render would stomp EXTENT and the
-        fetchers and both would come out wrong, silently (see the class
-        docstring). This refuses to start while anything is rendering, and
-        the queue refuses to start while this is running.
-        """
-        if getattr(self, "_globe_busy", False):
-            self.status.setText("\u26a0 The globe is already building.")
-            return
-        if self._active is not None:
-            self.status.setText(
-                "\u26a0 A chart is rendering — the globe shares one engine "
-                "with it, so it waits. Try again when the bar clears.")
-            return
-        btn = self._checked()
-        level = self._globe_level_pa()
-        if level is None or btn is None:
-            self.status.setText(
-                "\u26a0 The globe draws a wind field, so it needs a parameter "
-                "that names a level — pick one of the Upper Air products.")
-            return
-
-        owner = self._owner
-        build = getattr(owner, "_mapwin_globe", None)
-        if build is None:
-            self.status.setText("\u26a0 The globe needs the launcher's "
-                                "renderer, which is not available here.")
-            return
-
-        self._globe_busy = True
-        self.globe_btn.setEnabled(False)
-        self._bar_start(f"Stitching the {level // 100} mb products", None)
-
-        def step(label, i, n):
-            # Name the region being fetched, not just a fraction: these are
-            # minutes apart and "which one is it on" is the question you
-            # actually have while waiting.
-            self.status.setText(f"\U0001f9f5 Stitching {level // 100} mb — "
-                                f"{label} ({i}/{n})…")
-            self._bar_progress(float(i - 1) / max(1, n))
-
-        def done(path, err):
-            self._globe_busy = False
-            self.globe_btn.setEnabled(True)
-            self._bar_stop()
-            if err:
-                self.status.setText(f"\u26a0 Stitch: {err}")
-                self._log_write(f"stitch failed: {err}")
-            else:
-                self.status.setText(f"\U0001f9f5 Stitched {level // 100} mb "
-                                    f"— pan and zoom it.")
-            self._pump()          # the queue was held while this ran
-
-        build(level, btn.subcommand, done, progress=step)
-
     def _build_global(self):
         """Build the one-blend global view for this level and open it as data.
 
-        Same guards as _build_globe, because it is the same hazard: the build
-        re-points weather_maps' module globals, and the engine is one. The
-        shared _globe_busy flag is deliberate — a stitch and a global blend
-        cannot run together any more than two stitches can, and _pump already
-        holds the chart queue on that one flag.
+        SERIALIZED against the chart queue on _globe_busy, and that is not
+        caution: the build re-points weather_maps' module globals, and the
+        engine is one — a blend beside a chart render would stomp EXTENT
+        and the fetchers and both would come out wrong, silently. This
+        refuses to start while anything renders, and _pump holds the queue
+        while it runs.
         """
         if getattr(self, "_globe_busy", False):
             self.status.setText("⚠ A globe is already building.")
@@ -2166,27 +2102,119 @@ class MesoPanel(QWidget):
 
         build(level, done, progress=step)
 
-    def _reopen_globe(self):
-        """Open the newest stitched or global map from disk, no rebuild.
-        Holds no engine and touches no queue — it is a file open, so it needs
-        none of _build_globe's serialization guards."""
-        reopen = getattr(self._owner, "_mapwin_globe_reopen", None)
-        path = reopen() if reopen is not None else None
-        if path:
-            self.status.setText(
-                f"\U0001f9f5 Reopened {os.path.basename(path)}.")
+    def show_globe(self, path):
+        """Show a built globe INSIDE the panel — the browser pane is this
+        panel's MAIN VIEW now: it opens instantly off disk, wears the theme,
+        and a parameter click still swaps the chart pane over it (🧵 Last
+        brings it back). Returns False when the owner cannot supply a web
+        view (no WebEngine), so callers fall back to the separate window.
+
+        The pane is built ON FIRST NEED, not at construction: the test suite
+        makes panels by the dozen, and each web engine is a real process."""
+        owner = self._owner
+        if not path or owner is None:
+            return False
+        if self._globe_pane is None:
+            make = getattr(owner, "_mapwin_web_view", None)
+            web = make() if make is not None else None
+            if web is None:
+                return False
+            pane = QWidget()
+            v = QVBoxLayout(pane)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(0)
+            # One button of chrome, the same keep the globe window carried:
+            # a preview is three days from the sweep until it is saved.
+            bar = QHBoxLayout()
+            bar.setContentsMargins(8, 4, 8, 4)
+            self._globe_keep_btn = QPushButton(
+                "\U0001f4be Save to output folder")
+            self._globe_keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._globe_keep_btn.clicked.connect(self._keep_globe)
+            bar.addStretch(1)
+            bar.addWidget(self._globe_keep_btn)
+            v.addLayout(bar)
+            v.addWidget(web, 1)
+            self._globe_pane, self._globe_web = pane, web
+            self.stack.addWidget(pane)
+        if os.path.abspath(path) != os.path.abspath(self._globe_path or "-"):
+            self._globe_path = path
+            self._globe_web.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         else:
+            # Same file rebuilt in place (same level, same day): the URL is
+            # unchanged, so only a reload shows the fresh field.
+            self._globe_web.reload()
+        is_prev = getattr(owner, "_is_preview_path", None)
+        self._set_globe_saved(not is_prev(path) if is_prev else False)
+        self.stack.setCurrentWidget(self._globe_pane)
+        return True
+
+    def land_on_globe(self):
+        """The main view, at the door: the newest globe on disk, shown when
+        the panel has nothing else up yet. Called during boot (behind the
+        splash, so it is already loaded when the window opens) and again on
+        first show; idempotent, and it never steals from a chart."""
+        if self._globe_landed:
+            return
+        if self.stack.currentIndex() != 0:      # a chart is already up
+            return
+        newest = getattr(self._owner, "_mapwin_globe_newest", lambda: None)()
+        if newest and self.show_globe(newest):
+            self._globe_landed = True
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.land_on_globe()
+
+    def _keep_globe(self):
+        """The embedded pane's save: same _keep_preview every kept file
+        rides, same ✓ Saved state the globe window showed."""
+        owner = self._owner
+        if not self._globe_path or owner is None:
+            return
+        try:
+            kept = owner._keep_preview(self._globe_path)
+        except OSError as e:
+            self.status.setText(f"⚠ Could not save the globe: {e}")
+            return
+        if kept:
+            self._set_globe_saved(True)
             self.status.setText(
-                "⚠ No stitched or global map on disk yet — \U0001f9f5 "
-                "Stitch or \U0001f310 Global builds one.")
+                f"\U0001f310 Saved to {os.path.basename(os.path.dirname(kept))}/"
+                f"{os.path.basename(kept)}.")
+
+    def _set_globe_saved(self, saved):
+        if self._globe_keep_btn is None:
+            return
+        self._globe_keep_btn.setText(
+            "✓ Saved" if saved else "\U0001f4be Save to output folder")
+        self._globe_keep_btn.setEnabled(not saved)
+
+    def _reopen_globe(self):
+        """Bring the newest globe or stitch on disk back up, no rebuild.
+        Holds no engine and touches no queue — it is a file open, so it
+        needs none of the build's serialization guards. Embeds in the panel;
+        the separate window is the no-WebEngine fallback."""
+        newest = getattr(self._owner, "_mapwin_globe_newest", lambda: None)()
+        if not newest:
+            self.status.setText(
+                "⚠ No global or stitched map on disk yet — \U0001f310 "
+                "Global builds one.")
+            return
+        if not self.show_globe(newest):
+            opener = getattr(self._owner, "_open_globe_window", None)
+            if opener is not None:
+                opener(newest)
+        self.status.setText(
+            f"\U0001f310 Reopened {os.path.basename(newest)}.")
 
     def _pump(self):
         """Start the next job if nothing is running."""
         self._update_queue_label()
-        # The globe holds the same engine (see _build_globe): one blend and
+        # The globe holds the same engine (see _build_global): one blend and
         # one chart render in flight would mutate weather_maps' globals under
-        # each other. The queue is not dropped, only held -- _build_globe
-        # pumps it again when it finishes.
+        # each other. The queue is not dropped, only held -- the build's
+        # done() pumps it again when it finishes.
         if getattr(self, "_globe_busy", False):
             return
         if self._active is not None or not self._queue:
@@ -2487,7 +2515,11 @@ class MesoPanel(QWidget):
                                      on_readout=self._on_map_readout)
         self._page_widget._fb_page = page      # so _store knows what is visible
         self.stack.addWidget(self._page_widget)
-        self.stack.setCurrentWidget(self._page_widget)
+        # The globe landing must not be yanked by the WARM chart arriving
+        # behind it — only a person's own click outranks the main view.
+        if (self._user_clicked or self._globe_pane is None
+                or self.stack.currentWidget() is not self._globe_pane):
+            self.stack.setCurrentWidget(self._page_widget)
         self._sync_fit_btn()
         if old is not None:
             self.stack.removeWidget(old)
