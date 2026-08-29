@@ -299,6 +299,38 @@ def test_a_tiles_edges_feather_into_the_tile_beneath():
         "paint) skips the feathering")
 
 
+def test_the_theme_is_the_suites_own_look():
+    """frostbyte_theme.json says every color the GUI uses lives there, and
+    the viewer is not an exception: the chrome tokens come off that file
+    (or the same fallbacks frostbyte_gui bakes in), and the fill ramp is
+    the CHARTS' isotach colormap sampled at emit time — 'cool' runs cyan
+    to magenta, and a hand-copied ramp in the template is how the web map
+    stopped looking like the charts in the first place."""
+    th = fb_meso_web.theme()
+    lo, hi = th["ramp"][0], th["ramp"][-1]
+    assert lo[1] > 200 and lo[2] > 200 and lo[0] < 60, lo    # cyan end
+    assert hi[0] > 200 and hi[2] > 200 and hi[1] < 60, hi    # magenta end
+    assert th["floor_kt"] == fb_meso_web.WIND_FILL_FLOOR_KT == 20.0
+    for tok in ("bg", "surface", "text", "muted", "accent", "accent_bright"):
+        assert th[tok].startswith("#"), tok
+
+
+def test_the_theme_rides_every_payload():
+    p = fb_meso_web.payload([_tile([-125, -66, 24, 50], name="CONUS")])
+    assert p["theme"]["ramp"], "a FrostByte emit must look like FrostByte"
+
+
+def test_the_viewer_honors_the_baked_theme():
+    """Ramp, chrome and ink all switch on D.theme — and a payload from
+    before the theme rode along still gets the original look rather than
+    a half-themed page."""
+    js = _template()
+    assert "D.theme" in js, "the viewer never reads the theme"
+    assert "TH.ramp" in js and "TH.floor_kt" in js
+    assert "TH ? TH.bg" in js, "the ground is not themed"
+    assert js.count("TH ?") >= 6, "some layer ignores the theme"
+
+
 def test_the_viewer_draws_the_chart_not_a_heatmap():
     """The data view has to read like a FrostByte map: height contours in
     the chart's own dam with labels on zoom, and WMO barbs answered from

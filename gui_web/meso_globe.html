@@ -43,6 +43,33 @@
   var D = FB.payload("fb-data");
   if (!D) return;
 
+  /* ---- theme: the SUITE'S look, baked in with the data ----------------
+     frostbyte_theme.json says every color the GUI uses lives there, and
+     fb_meso_web.theme() holds the viewer to it: chrome tokens for the
+     page, the charts' own isotach colormap for the fill, dark chart ink
+     for the line-work over it. A payload emitted without a theme (older
+     files) keeps the original baked-in look. */
+  var TH = (D.theme && D.theme.ramp && D.theme.ramp.length) ? D.theme : null;
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," +
+           (n & 255) + "," + a + ")";
+  }
+  /* line-work over the fill: the charts draw dark ink on the bright
+     'cool' colors, so the themed viewer does too */
+  var INK = TH ? "rgba(8,11,16,.78)" : null;
+  if (TH) {
+    document.body.style.background = TH.bg;
+    document.body.style.color = TH.muted;
+    var hudEl = document.getElementById("hud");
+    hudEl.style.background = hexA(TH.surface, 0.92);
+    hudEl.style.borderTop = "1px solid " + hexA(TH.accent, 0.25);
+    hudEl.style.color = TH.text;
+    document.getElementById("title").style.color = TH.accent_bright;
+    document.getElementById("sub").style.color = TH.muted;
+    document.getElementById("keys").style.color = TH.muted;
+  }
+
   var cv = document.getElementById("cv"), ctx = cv.getContext("2d");
   var hud = document.getElementById("hud");
 
@@ -83,13 +110,26 @@
     EX[2] = Math.min(EX[2], T[e].ex[2]); EX[3] = Math.max(EX[3], T[e].ex[3]);
   }
 
-  /* ---- colormap: FrostByte's isotach ramp ----------------------------- */
+  /* ---- colormap ------------------------------------------------------- */
+  /* Themed: the CHARTS' isotach fill, sampled from the engine's colormap
+     at emit time and stretched from jet_fill_levels' floor to this tile's
+     own max — the same shape the chart's design ramp takes per frame. The
+     hand-copied STOPS below only serve payloads baked before the theme
+     rode along. */
   var STOPS = [[0,10,26,48],[30,14,64,110],[50,0,140,190],[70,0,200,190],
                [90,120,225,120],[110,250,220,80],[130,250,150,50],
                [160,240,70,70],[200,225,90,220],[250,255,255,255]];
-  function ramp(kt) {
+  function ramp(kt, hi) {
     if (!(kt === kt)) return [10, 26, 40, 0];
     var i, a, b, t;
+    if (TH) {
+      t = (kt - TH.floor_kt) / Math.max(1e-6, hi - TH.floor_kt);
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      var x = t * (TH.ramp.length - 1), i0 = Math.floor(x), f = x - i0;
+      a = TH.ramp[i0]; b = TH.ramp[Math.min(i0 + 1, TH.ramp.length - 1)];
+      return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f,
+              a[2] + (b[2] - a[2]) * f, 255];
+    }
     for (i = 0; i < STOPS.length - 1; i++) {
       a = STOPS[i]; b = STOPS[i + 1];
       if (kt <= b[0]) {
@@ -206,6 +246,9 @@
     c2.width = tt.nx; c2.height = tt.ny;
     var g = c2.getContext("2d"), img = g.createImageData(tt.nx, tt.ny);
     var d = img.data, r, j, s, dst, c;
+    /* the tile's own ceiling, like the chart ramps to its frame's max */
+    var hi = tt.spd ? Math.max(tt.spd.hi,
+                               (TH ? TH.floor_kt + 10 : 60)) : 60;
     /* Row 0 of the GRID is the SOUTHERN edge (the engine builds it with an
        ascending latitude axis), while row 0 of an ImageData is the TOP of the
        picture. Reading bottom-up is what puts north at the top -- without it
@@ -217,7 +260,7 @@
       for (j = 0; j < tt.nx; j++) {
         s = (tt.ny - 1 - r) * tt.nx + j;
         dst = (r * tt.nx + j) * 4;
-        c = ramp(tt.spd ? tt.spd.at(s) : NaN);
+        c = ramp(tt.spd ? tt.spd.at(s) : NaN, hi);
         d[dst] = c[0]; d[dst + 1] = c[1]; d[dst + 2] = c[2]; d[dst + 3] = c[3];
       }
     }
@@ -282,7 +325,7 @@
   function draw() {
     W = cv.width; H = cv.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = "#08131f"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = TH ? TH.bg : "#08131f"; ctx.fillRect(0, 0, W, H);
 
     /* the stitched field: one scaled blit per tile, biggest first, so a
        tight regional product covers the broad one underneath it — its edges
@@ -300,7 +343,8 @@
     }
 
     /* graticule */
-    ctx.strokeStyle = "rgba(0,191,255,.10)"; ctx.lineWidth = 1;
+    ctx.strokeStyle = TH ? hexA(TH.accent, 0.10) : "rgba(0,191,255,.10)";
+    ctx.lineWidth = 1;
     var step = (view.lon1 - view.lon0) > 180 ? 30 : (view.lon1 - view.lon0) > 60 ? 15 : 5, k;
     ctx.beginPath();
     for (k = Math.ceil(view.lon0 / step) * step; k <= view.lon1; k += step) {
@@ -311,19 +355,26 @@
     }
     ctx.stroke();
 
-    /* coastlines — the same geometry the Qt pickers draw */
+    /* coastlines — the same geometry the Qt pickers draw. Themed, they
+       take the adapters' own treatment: the brand cyan over a dark halo,
+       so the line reads on both the bright fill and bare ground. */
     if (typeof COAST !== "undefined") {
-      ctx.strokeStyle = "rgba(140,180,215,.55)"; ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (var s = 0; s < COAST.length; s++) {
-        var lons = COAST[s][0], lats = COAST[s][1];
-        ctx.moveTo(lon2p(lons[0]), lat2p(lats[0]));
-        for (var j = 1; j < lons.length; j++) {
-          if (Math.abs(lons[j] - lons[j - 1]) > 180) ctx.moveTo(lon2p(lons[j]), lat2p(lats[j]));
-          else ctx.lineTo(lon2p(lons[j]), lat2p(lats[j]));
+      var coastPass = TH ? [["rgba(5,8,12,.8)", 2.4], [hexA(TH.accent, 0.85), 1.1]]
+                         : [["rgba(140,180,215,.55)", 1]];
+      for (var cp = 0; cp < coastPass.length; cp++) {
+        ctx.strokeStyle = coastPass[cp][0]; ctx.lineWidth = coastPass[cp][1];
+        ctx.beginPath();
+        for (var s = 0; s < COAST.length; s++) {
+          var lons = COAST[s][0], lats = COAST[s][1];
+          ctx.moveTo(lon2p(lons[0]), lat2p(lats[0]));
+          for (var j = 1; j < lons.length; j++) {
+            if (Math.abs(lons[j] - lons[j - 1]) > 180) ctx.moveTo(lon2p(lons[j]), lat2p(lats[j]));
+            else ctx.lineTo(lon2p(lons[j]), lat2p(lats[j]));
+          }
         }
+        ctx.stroke();
       }
-      ctx.stroke();
+      ctx.lineWidth = 1;
     }
 
     /* height contours — the chart's own dam ladder, as geometry. Same
@@ -331,11 +382,26 @@
        upper_air_height_levels), so the synoptic skeleton reads the same
        here as on any FrostByte map of the same air. */
     ctx.lineWidth = 1;
-    ctx.strokeStyle = "rgba(232,241,252,.60)";
+    ctx.strokeStyle = TH ? "rgba(8,11,16,.6)" : "rgba(232,241,252,.60)";
     var vspan = view.lon1 - view.lon0, hlbl = [];
+    /* Rung thinning by zoom: a 150-kt jet packs the 4-dam rungs nearly
+       solid at world scale, and solid ink erases the fill it annotates.
+       A world frame draws every third rung (12 dam), a basin every
+       second, and zooming in restores the charts' full ladder. */
+    var rstride = vspan > 200 ? 3 : vspan > 90 ? 2 : 1;
     for (var hti = 0; hti < T.length; hti++) {
       var HL = T[hti].hgt || [];
+      var rank = {};                     /* dam -> ladder index, per tile */
+      (function () {
+        var seen = {}, vals = [];
+        for (var q = 0; q < HL.length; q++) {
+          if (!seen[HL[q].dam]) { seen[HL[q].dam] = 1; vals.push(HL[q].dam); }
+        }
+        vals.sort(function (a, b) { return a - b; });
+        for (var q2 = 0; q2 < vals.length; q2++) rank[vals[q2]] = q2;
+      })();
       for (var hi = 0; hi < HL.length; hi++) {
+        if (rank[HL[hi].dam] % rstride) continue;
         var hp = HL[hi].pts;
         if (hp.length < 2) continue;
         ctx.beginPath();
@@ -361,8 +427,10 @@
     }
     if (hlbl.length) {
       ctx.font = "10px 'DejaVu Sans Mono',monospace";
-      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(5,12,20,.9)";
-      ctx.fillStyle = "#dfe9f5";
+      ctx.lineWidth = 3;
+      /* themed: chart ink on a light halo, like clabel over the fill */
+      ctx.strokeStyle = TH ? hexA(TH.text, 0.7) : "rgba(5,12,20,.9)";
+      ctx.fillStyle = TH ? "rgba(8,11,16,.92)" : "#dfe9f5";
       for (var hl = 0; hl < hlbl.length; hl++) {
         var htxt = hlbl[hl][2] + " dam";
         ctx.strokeText(htxt, hlbl[hl][0] + 3, hlbl[hl][1] - 3);
@@ -405,7 +473,14 @@
       ctx.fillStyle = co.sup ? JETC.SUP : (JETC[co.cls] || "#fff");
       ctx.beginPath(); ctx.arc(px, py, 3.5, 0, 6.2832); ctx.fill();
       if ((view.lon1 - view.lon0) < 220) {
-        ctx.fillStyle = "#e8f4ff"; ctx.font = "10px 'DejaVu Sans Mono',monospace";
+        ctx.font = "10px 'DejaVu Sans Mono',monospace";
+        if (TH) {   /* chart ink over the bright fill, haloed to read */
+          ctx.lineWidth = 3; ctx.strokeStyle = hexA(TH.text, 0.7);
+          ctx.strokeText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
+          ctx.fillStyle = "rgba(8,11,16,.92)";
+        } else {
+          ctx.fillStyle = "#e8f4ff";
+        }
         ctx.fillText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
       }
     }
@@ -415,8 +490,8 @@
   function drawBarbs() {
     var GAP = 56;                       /* px between stations */
     ctx.lineWidth = 1;
-    ctx.strokeStyle = "rgba(223,233,245,.78)";
-    ctx.fillStyle = "rgba(223,233,245,.78)";
+    ctx.strokeStyle = TH ? INK : "rgba(223,233,245,.78)";
+    ctx.fillStyle = TH ? INK : "rgba(223,233,245,.78)";
     for (var bi = 0; bi < T.length; bi++) {
       var tt = T[bi];
       if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;

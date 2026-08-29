@@ -50,6 +50,7 @@ carries its own linear scale back to physical units.
 """
 
 import base64
+import json
 import os
 
 import numpy as np
@@ -58,6 +59,59 @@ import fb_web_assets
 
 TEMPLATE = os.path.join(fb_web_assets.WEB_DIR, "meso_globe.html")
 PLACEHOLDER = "__FB_MESO_DATA__"
+
+# The engine's isotach fill for the wind charts (weather_maps passes 'cool'
+# to run_upper_air_pipeline) and the floor jet_fill_levels starts its ladder
+# at. Named here because the viewer's ramp is built FROM them at emit time —
+# a hand-copied ramp in the template is how the web map stopped looking like
+# the charts in the first place.
+WIND_CMAP = "cool"
+WIND_FILL_FLOOR_KT = 20.0
+
+# Chrome fallbacks, mirroring frostbyte_gui's _BRAND_FALLBACK so a missing
+# theme file styles the viewer exactly as it styles the app.
+_THEME_FALLBACK = {
+    "terminal_bg": "#0B0D12", "surface": "#1C1F28", "text": "#E6E9F0",
+    "text_muted": "#9AA3B4", "cyan": "#1FC4E8", "cyan_bright": "#41E4FF",
+    "border": "#2C3242",
+}
+
+
+def theme():
+    """The viewer's colors, from the SAME two places the rest of the suite
+    gets its look: frostbyte_theme.json (the chrome — background, text,
+    accents; its own header says every color the GUI uses lives there) and
+    the charts' isotach colormap. Baked per emit, so editing the theme JSON
+    restyles the next map the way it restyles the app."""
+    tokens = {}
+    try:
+        p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "frostbyte_theme.json")
+        with open(p, encoding="utf-8") as fh:
+            tokens = dict(json.load(fh).get("FrostByte", {}))
+    except Exception:                                          # noqa: BLE001
+        pass                       # fallback below styles it like the app
+
+    def tok(name):
+        return tokens.get(name) or _THEME_FALLBACK[name]
+
+    # The charts' own fill, sampled densely enough that the viewer's linear
+    # interpolation between stops cannot drift visibly from the real map.
+    from matplotlib import colormaps
+    cm = colormaps[WIND_CMAP]
+    ramp = [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, 24)]
+    return {
+        "bg": tok("terminal_bg"),
+        "surface": tok("surface"),
+        "text": tok("text"),
+        "muted": tok("text_muted"),
+        "accent": tok("cyan"),
+        "accent_bright": tok("cyan_bright"),
+        "border": tok("border"),
+        "ramp": ramp,
+        "floor_kt": WIND_FILL_FLOOR_KT,
+    }
 
 # Detail density for a rendered map tile, in pixels per degree of
 # longitude. The whole file is base64 inside one self-contained page (see
@@ -269,9 +323,12 @@ def payload(tiles, meta=None):
 
     Sorted HERE rather than in the viewer so the paint order is a property of
     the data — a tile added later cannot land under one it should cover.
+    The theme rides every payload: the viewer built without one falls back
+    to its baked-in look, but a FrostByte emit always looks like FrostByte.
     """
     return fb_web_assets.clean({
         "meta": dict(meta or {}),
+        "theme": theme(),
         "tiles": sorted(tiles, key=lambda t: -t["area"]),
     })
 
