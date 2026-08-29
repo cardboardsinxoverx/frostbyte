@@ -9,20 +9,28 @@
   #hud  { position:absolute; left:0; right:0; bottom:0; padding:5px 12px;
           font-size:12px; background:rgba(8,19,31,.86);
           border-top:1px solid rgba(0,191,255,.25); white-space:pre; }
-  #title{ position:absolute; left:12px; top:9px; font-size:13px;
-          font-weight:bold; color:#aee6ff; text-shadow:0 0 6px #000; }
-  #sub  { position:absolute; left:12px; top:27px; font-size:11px;
-          color:#7f97ad; text-shadow:0 0 6px #000; }
+  /* the top chrome sits ON the map: a text-shadow alone dies against a
+     bright fill, so the title block and the key hints ride the same
+     surface plate the hud wears */
+  #tl   { position:absolute; left:12px; top:9px; padding:5px 10px;
+          background:rgba(8,19,31,.86);
+          border:1px solid rgba(0,191,255,.25); border-radius:4px; }
+  #title{ font-size:13px; font-weight:bold; color:#aee6ff; }
+  #sub  { font-size:11px; color:#7f97ad; margin-top:2px; }
   #keys { position:absolute; right:12px; top:9px; font-size:11px;
-          text-align:right; color:#7f97ad; text-shadow:0 0 6px #000; }
+          text-align:right; color:#7f97ad; padding:5px 10px;
+          background:rgba(8,19,31,.86);
+          border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   .sw   { display:inline-block; width:22px; height:3px; vertical-align:middle;
           margin:0 4px 2px 0; }
 </style>
 
 <div id="wrap">
   <canvas id="cv"></canvas>
-  <div id="title"></div>
-  <div id="sub"></div>
+  <div id="tl">
+    <div id="title"></div>
+    <div id="sub"></div>
+  </div>
   <div id="keys"></div>
   <div id="hud">move the pointer over the map</div>
 </div>
@@ -81,7 +89,14 @@
       hudEl.style.color = TH.text;
       document.getElementById("title").style.color = TH.accent_bright;
       document.getElementById("sub").style.color = TH.muted;
-      document.getElementById("keys").style.color = TH.muted;
+      /* the top plates take the theme's surface, same as the hud */
+      var tlEl = document.getElementById("tl");
+      var keysEl = document.getElementById("keys");
+      tlEl.style.background = hexA(TH.surface, 0.88);
+      tlEl.style.border = "1px solid " + hexA(TH.accent, 0.25);
+      keysEl.style.background = hexA(TH.surface, 0.88);
+      keysEl.style.border = "1px solid " + hexA(TH.accent, 0.25);
+      keysEl.style.color = TH.muted;
     }
     document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
     document.getElementById("sub").textContent =
