@@ -15,12 +15,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Real pytest modules that must keep being collected.
 COLLECTED = ["test_city_diagnostics.py", "test_fb_cities.py", "test_fb_llm.py",
-             "test_severe_verify.py", "test_version.py", "test_recipes.py"]
+             "test_severe_verify.py", "test_version.py", "test_recipes.py",
+             "test_jets.py"]
 
 # Standalone check scripts: they do their work at import and exit at module
 # scope. Collecting one aborts the whole session with INTERNALERROR.
 IGNORED = ["test_surge.py", "test_tc_impacts.py", "test_cape.py",
-           "test_shear.py", "test_jets.py"]
+           "test_shear.py"]
 
 
 @pytest.mark.parametrize("name", COLLECTED)
