@@ -112,7 +112,6 @@ def _streak_lines(grid_x, grid_y, jca, level_pa):
     sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
     gx = np.asarray(grid_x)[::sy, ::sx]
     gy = np.asarray(grid_y)[::sy, ::sx]
-    ladder = [float(v) for v in wm.jet_fill_levels(jca["wind_kts"], 200)]
     out = []
     for cid in (wm.JET_AJ, wm.JET_PFJ, wm.JET_STJ):
         name = wm.JET_CLASS_NAMES.get(cid, "")
@@ -120,7 +119,14 @@ def _streak_lines(grid_x, grid_y, jca, level_pa):
         if not np.isfinite(fld).any():
             continue
         lo, hi = float(np.nanmin(fld)), float(np.nanmax(fld))
-        lv = [v for v in ladder if lo < v <= hi]
+        # jet_streak_levels, NOT the fill ladder: a few rungs off the CORE
+        # floor per class. The chart contours every colorbar rung and that
+        # is right for a sector with one or two jets in it; a world frame
+        # holds every jet on Earth, and every-rung there is thousands of
+        # rings over the field they annotate (measured: 2,479). The sparse
+        # ladder is the original streak logic, kept per Evan (2026-08-29).
+        lv = [float(v) for v in wm.jet_streak_levels(level_pa, cid, hi)
+              if lo < float(v) <= hi]
         if not lv:
             continue
         grays = wm.streak_line_grays(lv)
@@ -189,7 +195,10 @@ def build_tile(level_pa):
                                            temp_500, level_pa)
                 cores = [{"lon": c["lon"], "lat": c["lat"], "kt": c["kt"],
                           "cls": wm.JET_CLASS_NAMES.get(c["cls"], ""),
-                          "superposed": bool(c.get("superposed", False))}
+                          "superposed": bool(c.get("superposed", False)),
+                          # seeded maxima are the map; the demoted
+                          # secondary stars wait for zoom in the viewer
+                          "seed": bool(c.get("seed", True))}
                          for c in jca["cores"]]
                 axes = _trace_axes(grid_x, grid_y, jca)
                 streaks = _streak_lines(grid_x, grid_y, jca, level_pa)

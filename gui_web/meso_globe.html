@@ -324,82 +324,216 @@
 
   var JETC = {AJ: "#66e0ff", PFJ: "#ffd166", STJ: "#ff7b7b", SUP: "#ff5ce1"};
 
+  /* ---- projection ------------------------------------------------------
+     Two ways to stand: ORTHO — the planet as a sphere, Google-Earth style,
+     drag to spin (spin to a pole and you ARE the polar chart) — and FLAT,
+     the PlateCarree pan/zoom this viewer has always had. A global payload
+     opens on the sphere; zooming into a specific area glides into flat,
+     zooming back out returns to orbit. Regional payloads (old stitches)
+     stay flat throughout. */
+  var DEG = Math.PI / 180;
+  var GLOBAL_DATA = (EX[1] - EX[0]) >= 300;
+  var mode = GLOBAL_DATA ? "ortho" : "flat";
+  var O = {clon: -95, clat: 38, R: 1};   /* the globe opens facing home */
+  function fitOrtho() { O.R = 0.46 * Math.min(cv.width || 1, cv.height || 1); }
+  function PT(lon, lat) {
+    if (mode === "flat") return [lon2p(lon), lat2p(lat), true];
+    var la = lat * DEG, lo = (lon - O.clon) * DEG, f0 = O.clat * DEG;
+    var cl = Math.cos(la);
+    var x = cl * Math.sin(lo);
+    var y = Math.cos(f0) * Math.sin(la) - Math.sin(f0) * cl * Math.cos(lo);
+    var z = Math.sin(f0) * Math.sin(la) + Math.cos(f0) * cl * Math.cos(lo);
+    return [W / 2 + O.R * x, H / 2 - O.R * y, z > 0];
+  }
+  function invPT(X, Y) {
+    if (mode === "flat") return [p2lon(X), p2lat(Y)];
+    var x = (X - W / 2) / O.R, y = -(Y - H / 2) / O.R;
+    var r2 = x * x + y * y;
+    if (r2 > 1) return null;
+    var z = Math.sqrt(1 - r2), f0 = O.clat * DEG;
+    var la = Math.asin(z * Math.sin(f0) + y * Math.cos(f0)) / DEG;
+    var lo = O.clon + Math.atan2(x, z * Math.cos(f0) - y * Math.sin(f0)) / DEG;
+    if (lo > 180) lo -= 360; if (lo < -180) lo += 360;
+    return [lo, la];
+  }
+  /* what the zoom gates (labels, states, contour rungs, stars) key on */
+  function spanNow() {
+    if (mode === "flat") return view.lon1 - view.lon0;
+    return 360 * Math.min(1, Math.min(W, H) / (2 * O.R));
+  }
+  /* one polyline through the projection: breaks at the limb (hidden
+     vertices) and, in flat mode only, at the antimeridian — on the sphere
+     the date line is not a seam */
+  function strokePts(pts) {
+    var started = false;
+    for (var j = 0; j < pts.length; j++) {
+      var p = PT(pts[j][0], pts[j][1]);
+      var brk = !p[2] || (mode === "flat" && j &&
+                          Math.abs(pts[j][0] - pts[j - 1][0]) > 180);
+      if (!started || brk) {
+        if (p[2]) { ctx.moveTo(p[0], p[1]); started = true; }
+        else started = false;
+      } else ctx.lineTo(p[0], p[1]);
+    }
+  }
+  function strokePair(lons, lats) {
+    var started = false;
+    for (var j = 0; j < lons.length; j++) {
+      var p = PT(lons[j], lats[j]);
+      var brk = !p[2] || (mode === "flat" && j &&
+                          Math.abs(lons[j] - lons[j - 1]) > 180);
+      if (!started || brk) {
+        if (p[2]) { ctx.moveTo(p[0], p[1]); started = true; }
+        else started = false;
+      } else ctx.lineTo(p[0], p[1]);
+    }
+  }
+
+  /* ---- the world as one equirectangular composite ---------------------
+     Built once per tile-readiness change: every feathered tile blitted
+     biggest-first onto a 1440x720 world sheet. Flat mode blits tiles
+     straight to the screen as always; the sphere samples THIS, one
+     inverse projection per pixel. */
+  var COMP = null, COMPn = -1;
+  function composite() {
+    var n = 0;
+    for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
+    if (COMP && n === COMPn) return COMP;
+    var c = document.createElement("canvas");
+    c.width = 1440; c.height = 720;
+    var g = c.getContext("2d");
+    g.imageSmoothingEnabled = true;
+    for (var i2 = 0; i2 < T.length; i2++) {
+      var t = T[i2];
+      if (!t.ready || !t.cv) continue;
+      var e = t.ex;
+      g.drawImage(t.cv,
+                  (e[0] + 180) / 360 * c.width, (90 - e[3]) / 180 * c.height,
+                  (e[1] - e[0]) / 360 * c.width, (e[3] - e[2]) / 180 * c.height);
+    }
+    COMP = {px: g.getImageData(0, 0, c.width, c.height)};
+    COMPn = n;
+    return COMP;
+  }
+  var _discCv = document.createElement("canvas");
+  function drawOrthoField(step) {
+    var comp = composite();
+    var cd = comp.px.data, cw = comp.px.width, chh = comp.px.height;
+    var R = O.R;
+    var dw = Math.max(2, Math.ceil(2 * R / step));
+    if (dw > 4096) { dw = 4096; }
+    _discCv.width = dw; _discCv.height = dw;
+    var og = _discCv.getContext("2d");
+    var img = og.createImageData(dw, dw);
+    var d = img.data;
+    var f0 = O.clat * DEG, sf = Math.sin(f0), cf = Math.cos(f0);
+    var lon0 = O.clon * DEG;
+    for (var j = 0; j < dw; j++) {
+      var y = -((j + 0.5) / dw * 2 - 1);
+      for (var i = 0; i < dw; i++) {
+        var x = (i + 0.5) / dw * 2 - 1;
+        var r2 = x * x + y * y;
+        if (r2 > 1) continue;
+        var z = Math.sqrt(1 - r2);
+        var la = Math.asin(z * sf + y * cf);
+        var lo = lon0 + Math.atan2(x, z * cf - y * sf);
+        var px2 = (((lo / DEG + 180) % 360 + 360) % 360) / 360 * cw | 0;
+        var py2 = (90 - la / DEG) / 180 * chh | 0;
+        if (px2 >= cw) px2 = cw - 1;
+        if (py2 < 0) py2 = 0; else if (py2 >= chh) py2 = chh - 1;
+        var s = (py2 * cw + px2) * 4, o = (j * dw + i) * 4;
+        d[o] = cd[s]; d[o + 1] = cd[s + 1];
+        d[o + 2] = cd[s + 2]; d[o + 3] = cd[s + 3];
+      }
+    }
+    og.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(_discCv, W / 2 - R, H / 2 - R, 2 * R, 2 * R);
+    ctx.beginPath();
+    ctx.arc(W / 2, H / 2, R, 0, 6.2832);
+    ctx.strokeStyle = TH ? hexA(TH.accent, 0.45) : "rgba(140,180,215,.45)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+
+  var dragQuality = 1;      /* 2 while the pointer is down: quarter work */
+
   function draw() {
     W = cv.width; H = cv.height;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = TH ? TH.bg : "#08131f"; ctx.fillRect(0, 0, W, H);
 
-    /* the stitched field: one scaled blit per tile, biggest first, so a
-       tight regional product covers the broad one underneath it — its edges
-       already feathered into that tile (see featherTile above), so the
-       handoff blends the way the engine's own model blends do instead of
-       reading as a paste-up. Ground with no tile stays background — an
+    /* the field. Flat: one scaled blit per tile, biggest first, edges
+       already feathered (see featherTile) so the handoffs blend like the
+       engine's own model blends. Ortho: the composite sheet sampled
+       through the sphere. Ground with no tile stays background — an
        un-built region reads as absent rather than as calm air. */
-    ctx.imageSmoothingEnabled = true;
-    for (var ti2 = 0; ti2 < T.length; ti2++) {
-      var tt2 = T[ti2], te = tt2.ex;
-      if (!tt2.ready || !tt2.cv) continue;   /* still decoding */
-      ctx.drawImage(tt2.cv, lon2p(te[0]), lat2p(te[3]),
-                    lon2p(te[1]) - lon2p(te[0]),
-                    lat2p(te[2]) - lat2p(te[3]));
+    if (mode === "ortho") {
+      drawOrthoField(dragQuality);
+    } else {
+      ctx.imageSmoothingEnabled = true;
+      for (var ti2 = 0; ti2 < T.length; ti2++) {
+        var tt2 = T[ti2], te = tt2.ex;
+        if (!tt2.ready || !tt2.cv) continue;   /* still decoding */
+        ctx.drawImage(tt2.cv, lon2p(te[0]), lat2p(te[3]),
+                      lon2p(te[1]) - lon2p(te[0]),
+                      lat2p(te[2]) - lat2p(te[3]));
+      }
     }
+
+    var vspan = spanNow();
 
     /* graticule */
     ctx.strokeStyle = TH ? hexA(TH.accent, 0.10) : "rgba(0,191,255,.10)";
     ctx.lineWidth = 1;
-    var step = (view.lon1 - view.lon0) > 180 ? 30 : (view.lon1 - view.lon0) > 60 ? 15 : 5, k;
+    var step = vspan > 180 ? 30 : vspan > 60 ? 15 : 5, k;
     ctx.beginPath();
-    for (k = Math.ceil(view.lon0 / step) * step; k <= view.lon1; k += step) {
-      ctx.moveTo(lon2p(k), 0); ctx.lineTo(lon2p(k), H);
-    }
-    for (k = Math.ceil(view.lat0 / step) * step; k <= view.lat1; k += step) {
-      ctx.moveTo(0, lat2p(k)); ctx.lineTo(W, lat2p(k));
+    if (mode === "ortho") {
+      for (k = -180; k < 180; k += step) {
+        var mer = [];
+        for (var gm = -85; gm <= 85; gm += 5) mer.push([k, gm]);
+        strokePts(mer);
+      }
+      for (k = -75; k <= 75; k += step) {
+        var par = [];
+        for (var gp = -180; gp <= 180; gp += 5) par.push([gp, k]);
+        strokePts(par);
+      }
+    } else {
+      for (k = Math.ceil(view.lon0 / step) * step; k <= view.lon1; k += step) {
+        ctx.moveTo(lon2p(k), 0); ctx.lineTo(lon2p(k), H);
+      }
+      for (k = Math.ceil(view.lat0 / step) * step; k <= view.lat1; k += step) {
+        ctx.moveTo(0, lat2p(k)); ctx.lineTo(W, lat2p(k));
+      }
     }
     ctx.stroke();
 
     /* coastlines — the same geometry the Qt pickers draw. Themed, they
-       take the adapters' own treatment: the brand cyan over a dark halo,
-       so the line reads on both the bright fill and bare ground. */
+       take the adapters' own treatment: brand cyan over a dark halo. */
     if (typeof COAST !== "undefined") {
-      var coastPass = TH ? [["rgba(5,8,12,.8)", 2.4], [hexA(TH.accent, 0.85), 1.1]]
+      var coastPass = TH ? [["rgba(5,8,12,.8)", 2.4],
+                           [hexA(TH.accent, 0.85), 1.1]]
                          : [["rgba(140,180,215,.55)", 1]];
       for (var cp = 0; cp < coastPass.length; cp++) {
         ctx.strokeStyle = coastPass[cp][0]; ctx.lineWidth = coastPass[cp][1];
         ctx.beginPath();
-        for (var s = 0; s < COAST.length; s++) {
-          var lons = COAST[s][0], lats = COAST[s][1];
-          ctx.moveTo(lon2p(lons[0]), lat2p(lats[0]));
-          for (var j = 1; j < lons.length; j++) {
-            if (Math.abs(lons[j] - lons[j - 1]) > 180) ctx.moveTo(lon2p(lons[j]), lat2p(lats[j]));
-            else ctx.lineTo(lon2p(lons[j]), lat2p(lats[j]));
-          }
-        }
+        for (var s = 0; s < COAST.length; s++) strokePair(COAST[s][0], COAST[s][1]);
         ctx.stroke();
       }
       ctx.lineWidth = 1;
     }
 
     /* political borders — countries always, states/provinces once the
-       zoom makes them geography instead of noise. Same brand treatment as
-       the coastlines, thinner and quieter, drawn UNDER the country lines
-       so land ownership never outshouts the airflow. The geometry comes
-       from the same Natural Earth cache the charts draw borders from. */
+       zoom makes them geography instead of noise, drawn UNDER the country
+       lines. Same Natural Earth cache the charts draw borders from. */
     function strokeLines(L, style, lw) {
       ctx.strokeStyle = style; ctx.lineWidth = lw;
       ctx.beginPath();
-      for (var s2 = 0; s2 < L.length; s2++) {
-        var blo = L[s2][0], bla = L[s2][1];
-        ctx.moveTo(lon2p(blo[0]), lat2p(bla[0]));
-        for (var j2 = 1; j2 < blo.length; j2++) {
-          if (Math.abs(blo[j2] - blo[j2 - 1]) > 180)
-            ctx.moveTo(lon2p(blo[j2]), lat2p(bla[j2]));
-          else ctx.lineTo(lon2p(blo[j2]), lat2p(bla[j2]));
-        }
-      }
+      for (var s2 = 0; s2 < L.length; s2++) strokePair(L[s2][0], L[s2][1]);
       ctx.stroke();
     }
-    var bspan = view.lon1 - view.lon0;
-    if (typeof BORDERS1 !== "undefined" && BORDERS1.length && bspan < 70)
+    if (typeof BORDERS1 !== "undefined" && BORDERS1.length && vspan < 70)
       strokeLines(BORDERS1,
                   TH ? hexA(TH.accent, 0.30) : "rgba(140,180,215,.28)", 0.7);
     if (typeof BORDERS0 !== "undefined" && BORDERS0.length)
@@ -407,21 +541,16 @@
                   TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.45)", 0.9);
     ctx.lineWidth = 1;
 
-    /* height contours — the chart's own dam ladder, as geometry. Same
-       levels draw_isobars contours on the drawn chart (weather_maps.
-       upper_air_height_levels), so the synoptic skeleton reads the same
-       here as on any FrostByte map of the same air. */
+    /* height contours — the chart's own dam ladder as geometry, rungs
+       thinned by zoom (a 150-kt jet packs the 4-dam rungs nearly solid at
+       world scale, and solid ink erases the fill it annotates). */
     ctx.lineWidth = 1;
     ctx.strokeStyle = TH ? "rgba(8,11,16,.6)" : "rgba(232,241,252,.60)";
-    var vspan = view.lon1 - view.lon0, hlbl = [];
-    /* Rung thinning by zoom: a 150-kt jet packs the 4-dam rungs nearly
-       solid at world scale, and solid ink erases the fill it annotates.
-       A world frame draws every third rung (12 dam), a basin every
-       second, and zooming in restores the charts' full ladder. */
+    var hlbl = [];
     var rstride = vspan > 200 ? 3 : vspan > 90 ? 2 : 1;
     for (var hti = 0; hti < T.length; hti++) {
       var HL = T[hti].hgt || [];
-      var rank = {};                     /* dam -> ladder index, per tile */
+      var rank = {};
       (function () {
         var seen = {}, vals = [];
         for (var q = 0; q < HL.length; q++) {
@@ -435,30 +564,25 @@
         var hp = HL[hi].pts;
         if (hp.length < 2) continue;
         ctx.beginPath();
-        ctx.moveTo(lon2p(hp[0][0]), lat2p(hp[0][1]));
-        var acc = 0, lx = lon2p(hp[0][0]), ly = lat2p(hp[0][1]);
-        for (var hj = 1; hj < hp.length; hj++) {
-          var hx = lon2p(hp[hj][0]), hy = lat2p(hp[hj][1]);
-          if (Math.abs(hp[hj][0] - hp[hj - 1][0]) > 180) {
-            ctx.moveTo(hx, hy);
-          } else {
-            ctx.lineTo(hx, hy);
-            /* a label roughly every 460 px of drawn line, zoomed in far
-               enough that the numbers are information, not texture */
-            if (vspan < 220) {
-              acc += Math.hypot(hx - lx, hy - ly);
-              if (acc > 460) { hlbl.push([hx, hy, HL[hi].dam]); acc = 0; }
-            }
-          }
-          lx = hx; ly = hy;
-        }
+        strokePts(hp);
         ctx.stroke();
+        if (vspan < 220) {
+          var acc = 0, lp = null;
+          for (var hj = 0; hj < hp.length; hj++) {
+            var pp = PT(hp[hj][0], hp[hj][1]);
+            if (!pp[2]) { lp = null; continue; }
+            if (lp) {
+              acc += Math.hypot(pp[0] - lp[0], pp[1] - lp[1]);
+              if (acc > 460) { hlbl.push([pp[0], pp[1], HL[hi].dam]); acc = 0; }
+            }
+            lp = pp;
+          }
+        }
       }
     }
     if (hlbl.length) {
       ctx.font = "10px 'DejaVu Sans Mono',monospace";
       ctx.lineWidth = 3;
-      /* themed: chart ink on a light halo, like clabel over the fill */
       ctx.strokeStyle = TH ? hexA(TH.text, 0.7) : "rgba(5,12,20,.9)";
       ctx.fillStyle = TH ? "rgba(8,11,16,.92)" : "#dfe9f5";
       for (var hl = 0; hl < hlbl.length; hl++) {
@@ -468,9 +592,9 @@
       }
     }
 
-    /* jet streak ladders — the charts' grayscale isotach rings, dashed,
-       darker as the speed climbs (streak_line_grays rides each line as
-       `g`). Gray by the charts' own design: isotachs are speed, the
+    /* jet streak rings — the charts' grayscale isotachs on the SPARSE
+       per-class ladder (jet_streak_levels: a few rungs off the core
+       floor). Gray by the charts' own design: isotachs are speed, the
        class-colored axis is the jet. */
     ctx.setLineDash([6, 4]);
     var stlbl = [];
@@ -483,17 +607,13 @@
         ctx.strokeStyle = "rgba(" + g8 + "," + g8 + "," + g8 + ",.95)";
         ctx.lineWidth = 1.1;
         ctx.beginPath();
-        ctx.moveTo(lon2p(sp2[0][0]), lat2p(sp2[0][1]));
-        for (var sj = 1; sj < sp2.length; sj++) {
-          if (Math.abs(sp2[sj][0] - sp2[sj - 1][0]) > 180)
-            ctx.moveTo(lon2p(sp2[sj][0]), lat2p(sp2[sj][1]));
-          else ctx.lineTo(lon2p(sp2[sj][0]), lat2p(sp2[sj][1]));
-        }
+        strokePts(sp2);
         ctx.stroke();
         if (vspan < 160) {
-          var mid = sp2[Math.floor(sp2.length / 2)];
-          stlbl.push([lon2p(mid[0]), lat2p(mid[1]),
-                      SL[si].cls + " " + SL[si].kt + " kt", g8]);
+          var mid = PT(sp2[Math.floor(sp2.length / 2)][0],
+                       sp2[Math.floor(sp2.length / 2)][1]);
+          if (mid[2]) stlbl.push([mid[0], mid[1],
+                                  SL[si].cls + " " + SL[si].kt + " kt", g8]);
         }
       }
     }
@@ -510,26 +630,18 @@
       }
     }
 
-    /* wind barbs — drawn from the SAME arrays the hover readout answers
-       from, so a barb can never disagree with the number under it. Spacing
-       follows the screen, so zooming in refines them the way a chart's
-       skip would; feathers flip south of the equator exactly as the
-       charts' flip_barb=(lat<0) does. */
-    drawBarbs();
+    /* wind barbs — from the SAME arrays the hover answers from; feathers
+       flip south of the equator (the charts' flip_barb=(lat<0)), and on
+       the sphere each station gets its own local compass. */
+    drawBarbs(vspan);
 
-    /* jet axes — the 17-minute rasterization, as polylines. Per tile: a
-       region's analysis belongs to the region that ran it. */
+    /* jet axes — the chart's own traced trajectories, cased dark under
+       the class color, arrowhead on the seed's downstream run. */
     ctx.lineCap = "round"; ctx.lineJoin = "round";
     var AX = [], CO = [], tk;
     for (tk = 0; tk < T.length; tk++) {
       AX = AX.concat(T[tk].axes); CO = CO.concat(T[tk].cores);
     }
-    /* Cased like the chart's arrows: a dark under-stroke pass first, then
-       the class color, so an axis reads over the bright fill and the
-       streak rings alike. The arrowhead sits at the downstream end of the
-       run flagged `arrow` — the seed's last run — on that run's class,
-       which is the chart's own rule for where the arrow's color comes
-       from. */
     for (var apass = 0; apass < 2; apass++) {
       for (var a = 0; a < AX.length; a++) {
         var pts = AX[a].pts;
@@ -538,12 +650,7 @@
                                 : "rgba(0,0,0,.85)";
         ctx.lineWidth = apass ? 2.8 : 4.4;
         ctx.beginPath();
-        ctx.moveTo(lon2p(pts[0][0]), lat2p(pts[0][1]));
-        for (var q = 1; q < pts.length; q++) {
-          if (Math.abs(pts[q][0] - pts[q - 1][0]) > 180)
-            ctx.moveTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
-          else ctx.lineTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
-        }
+        strokePts(pts);
         ctx.stroke();
       }
     }
@@ -551,24 +658,28 @@
       if (!AX[a2].arrow) continue;
       var ap = AX[a2].pts;
       if (ap.length < 2) continue;
-      var e1 = ap[ap.length - 1], e0 = ap[ap.length - 2];
-      var hx2 = lon2p(e1[0]), hy2 = lat2p(e1[1]);
-      var dx2 = hx2 - lon2p(e0[0]), dy2 = hy2 - lat2p(e0[1]);
+      var pe1 = PT(ap[ap.length - 1][0], ap[ap.length - 1][1]);
+      var pe0 = PT(ap[ap.length - 2][0], ap[ap.length - 2][1]);
+      if (!pe1[2] || !pe0[2]) continue;
+      var dx2 = pe1[0] - pe0[0], dy2 = pe1[1] - pe0[1];
       var dn = Math.hypot(dx2, dy2);
       if (dn < 1e-6) continue;
       dx2 /= dn; dy2 /= dn;
       var AL = 11, AW = 5.5;
       ctx.beginPath();
-      ctx.moveTo(hx2 + dx2 * AL, hy2 + dy2 * AL);
-      ctx.lineTo(hx2 - dy2 * AW, hy2 + dx2 * AW);
-      ctx.lineTo(hx2 + dy2 * AW, hy2 - dx2 * AW);
+      ctx.moveTo(pe1[0] + dx2 * AL, pe1[1] + dy2 * AL);
+      ctx.lineTo(pe1[0] - dy2 * AW, pe1[1] + dx2 * AW);
+      ctx.lineTo(pe1[0] + dy2 * AW, pe1[1] - dx2 * AW);
       ctx.closePath();
       ctx.fillStyle = JETC[AX[a2].cls] || "#ffffff";
       ctx.lineWidth = 2; ctx.strokeStyle = "rgba(0,0,0,.85)";
       ctx.stroke(); ctx.fill();
     }
 
-    /* jet cores — STARS, like the charts' jet-max markers */
+    /* jet cores — STARS, like the charts' jet-max markers. Seeded maxima
+       are the map at any zoom; the DEMOTED secondary stars (seed=false,
+       the chart's axis-budget leftovers) wait for a real zoom, or a world
+       frame opens wearing ~95 of them. */
     function starPath(px, py, R) {
       ctx.beginPath();
       for (var q5 = 0; q5 < 10; q5++) {
@@ -580,14 +691,18 @@
       ctx.closePath();
     }
     for (var c = 0; c < CO.length; c++) {
-      var co = CO[c], px = lon2p(co.lon), py = lat2p(co.lat);
+      var co = CO[c];
+      if (co.seed === false && vspan >= 120) continue;
+      var cpt = PT(co.lon, co.lat);
+      if (!cpt[2]) continue;
+      var px = cpt[0], py = cpt[1];
       ctx.fillStyle = co.sup ? JETC.SUP : (JETC[co.cls] || "#fff");
       starPath(px, py, 5.5);
       ctx.lineWidth = 1.4; ctx.strokeStyle = "rgba(0,0,0,.85)";
       ctx.stroke(); ctx.fill();
-      if ((view.lon1 - view.lon0) < 220) {
+      if (vspan < 220) {
         ctx.font = "10px 'DejaVu Sans Mono',monospace";
-        if (TH) {   /* chart ink over the bright fill, haloed to read */
+        if (TH) {
           ctx.lineWidth = 3; ctx.strokeStyle = hexA(TH.text, 0.7);
           ctx.strokeText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
           ctx.fillStyle = "rgba(8,11,16,.92)";
@@ -600,57 +715,67 @@
   }
 
   /* ---- wind barbs ----------------------------------------------------- */
-  function drawBarbs() {
-    var GAP = 56;                       /* px between stations */
+  function drawBarbs(vspan) {
+    var GAP = 56;
     ctx.lineWidth = 1;
     ctx.strokeStyle = TH ? INK : "rgba(223,233,245,.78)";
     ctx.fillStyle = TH ? INK : "rgba(223,233,245,.78)";
+    var pxDeg = (mode === "ortho") ? O.R * DEG
+                                   : W / Math.max(1e-6, view.lon1 - view.lon0);
     for (var bi = 0; bi < T.length; bi++) {
       var tt = T[bi];
       if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
       var e = tt.fex;
       var cw = (e[1] - e[0]) / (tt.nx - 1);
       var ch = (e[3] - e[2]) / (tt.ny - 1);
-      var pxc = Math.abs(lon2p(e[0] + cw) - lon2p(e[0]));
-      var pyc = Math.abs(lat2p(e[2] + ch) - lat2p(e[2]));
-      var sx2 = Math.max(1, Math.ceil(GAP / Math.max(pxc, 1e-6)));
-      var sy2 = Math.max(1, Math.ceil(GAP / Math.max(pyc, 1e-6)));
+      var sx2 = Math.max(1, Math.ceil(GAP / Math.max(cw * pxDeg, 1e-6)));
+      var sy2 = Math.max(1, Math.ceil(GAP / Math.max(ch * pxDeg, 1e-6)));
       for (var iy = 0; iy < tt.ny; iy += sy2) {
         for (var ix = 0; ix < tt.nx; ix += sx2) {
           var lon = e[0] + ix * cw, lat = e[2] + iy * ch;
-          if (lon < view.lon0 || lon > view.lon1 ||
-              lat < view.lat0 || lat > view.lat1) continue;
+          var p = PT(lon, lat);
+          if (!p[2] || p[0] < 0 || p[0] > W || p[1] < 0 || p[1] > H) continue;
           /* answered by the same precedence the hover uses, and drawn only
              by the tile that answered — overlapping tiles must not stack
              two barbs on one station */
           var s = sample(lon, lat);
           if (!s || s.name !== tt.name) continue;
-          barb(lon2p(lon), lat2p(lat),
-               s.u * 1.943844, s.v * 1.943844, lat < 0);
+          /* local compass: which way is north ON SCREEN at this station */
+          var pn = PT(lon, Math.min(89.5, lat + 0.8));
+          var nX = pn[0] - p[0], nY = pn[1] - p[1];
+          var nn = Math.hypot(nX, nY);
+          if (nn < 1e-6) continue;
+          nX /= nn; nY /= nn;
+          barb(p[0], p[1], s.u * 1.943844, s.v * 1.943844, lat < 0,
+               -nY, nX, nX, nY);
         }
       }
     }
   }
 
-  /* One WMO barb at screen (px,py). Map-space arithmetic (x east, y north),
-     converted to the canvas at the last step: the staff points INTO the
-     wind, feathers hang poleward off it — rotate -90° from the staff in the
-     NH, +90° in the SH (`flip`), which is weather_maps' flip_barb rule. */
-  function barb(px, py, ukt, vkt, flip) {
+  /* One WMO barb at screen (px,py), built on the station's own compass:
+     (ex,ey) is screen-east, (nx,ny) screen-north — identity on the flat
+     map, the local tangent on the sphere. The staff points INTO the wind;
+     feathers hang poleward off it, flipped in the SH (the charts'
+     flip_barb rule). */
+  function barb(px, py, ukt, vkt, flip, ex, ey, nx, ny) {
     var kt = Math.hypot(ukt, vkt);
-    if (kt < 2.5) return;                 /* calm: station stays clean */
-    var mx = -ukt / kt, my = -vkt / kt;   /* wind-FROM unit, map coords */
-    var sx3 = mx, sy3 = -my;              /* staff dir, screen coords */
-    var fx = (flip ? -my : my), fy = (flip ? -mx : mx);   /* feather dir */
-    /* the classic rake: feathers lean toward the staff tip */
-    fx += sx3 * 0.45; fy += sy3 * 0.45;
+    if (kt < 2.5) return;
+    var sx3 = -(ukt * ex + vkt * nx) / kt;
+    var sy3 = -(ukt * ey + vkt * ny) / kt;
+    var sn = Math.hypot(sx3, sy3);
+    if (sn < 1e-6) return;
+    sx3 /= sn; sy3 /= sn;
+    /* feather = staff rotated +90 deg on screen in the NH, -90 in the SH */
+    var fx = flip ? sy3 : -sy3, fy = flip ? -sx3 : sx3;
+    fx += sx3 * 0.45; fy += sy3 * 0.45;        /* the classic rake */
     var L = 26, FL = 11, seg = 5.5;
     function at(d) { return [px + sx3 * (L - d), py + sy3 * (L - d)]; }
     var r = Math.round(kt / 5) * 5, pos = 0;
     ctx.beginPath();
     ctx.moveTo(px, py);
     ctx.lineTo(px + sx3 * L, py + sy3 * L);
-    while (r >= 50) {                     /* pennants, filled below */
+    while (r >= 50) {
       var a = at(pos), b = at(pos + seg);
       ctx.moveTo(a[0], a[1]);
       ctx.lineTo(a[0] + fx * FL, a[1] + fy * FL);
@@ -664,13 +789,12 @@
       pos += seg; r -= 10;
     }
     if (r >= 5) {
-      if (pos === 0) pos = seg * 0.8;     /* a lone half sits inboard */
+      if (pos === 0) pos = seg * 0.8;
       var h = at(pos);
       ctx.moveTo(h[0], h[1]);
       ctx.lineTo(h[0] + fx * FL * 0.5, h[1] + fy * FL * 0.5);
     }
     ctx.stroke();
-    /* pennant fill: re-walk the 50s as closed triangles */
     var r2 = Math.round(kt / 5) * 5, p2 = 0;
     while (r2 >= 50) {
       var a2 = at(p2), b2 = at(p2 + seg);
@@ -713,13 +837,25 @@
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
     if (drag) {
-      var dlon = (px - drag.px) / W * (view.lon1 - view.lon0);
-      var dlat = (py - drag.py) / H * (view.lat1 - view.lat0);
-      view.lon0 -= dlon; view.lon1 -= dlon;
-      view.lat0 += dlat; view.lat1 += dlat;
+      if (mode === "ortho") {
+        var dpp = 1 / (O.R * DEG);            /* degrees per pixel */
+        O.clon -= (px - drag.px) * dpp;
+        O.clat += (py - drag.py) * dpp;
+        if (O.clat > 89.5) O.clat = 89.5;
+        if (O.clat < -89.5) O.clat = -89.5;
+        if (O.clon > 180) O.clon -= 360;
+        if (O.clon < -180) O.clon += 360;
+      } else {
+        var dlon = (px - drag.px) / W * (view.lon1 - view.lon0);
+        var dlat = (py - drag.py) / H * (view.lat1 - view.lat0);
+        view.lon0 -= dlon; view.lon1 -= dlon;
+        view.lat0 += dlat; view.lat1 += dlat;
+      }
       drag.px = px; drag.py = py; draw(); return;
     }
-    var lon = p2lon(px), lat = p2lat(py), s = sample(lon, lat);
+    var ll = invPT(px, py);
+    if (!ll) { hud.textContent = "off the disc — drag to spin"; return; }
+    var lon = ll[0], lat = ll[1], s = sample(lon, lat);
     if (!s || !(s.kt === s.kt)) { hud.textContent = fmtLat(lat) + "  " + fmtLon(lon); return; }
     var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
     if (dir < 0) dir += 360;
@@ -727,10 +863,8 @@
       "     " + s.kt.toFixed(0) + " kt" +
       "     " + dir.toFixed(0) + "°" +
       "     u " + (s.u * 1.943844).toFixed(0) + " / v " + (s.v * 1.943844).toFixed(0) + " kt" +
-      /* WHICH product answered. On a stitched map the number is only
-         meaningful with the model that produced it: 44 kt from RAP/NAM 3 km
-         over Kansas and 44 kt from GFS over the mid-Atlantic are not the
-         same claim, and the map must not hide which one you are reading. */
+      /* WHICH product answered — 44 kt from RAP and 44 kt from GFS are
+         not the same claim, and the map must not hide which one it is. */
       (s.name ? "        " + s.name : "") +
       (s.source ? "  ·  " + s.source : "");
   });
@@ -740,20 +874,57 @@
     var r = cv.getBoundingClientRect();
     drag = {px: (e.clientX - r.left) * (cv.width / r.width),
             py: (e.clientY - r.top) * (cv.height / r.height)};
+    dragQuality = 2;
     cv.style.cursor = "grabbing";
   });
-  window.addEventListener("mouseup", function () { drag = null; cv.style.cursor = "crosshair"; });
+  window.addEventListener("mouseup", function () {
+    if (drag) { drag = null; dragQuality = 1; draw(); }
+    cv.style.cursor = "crosshair";
+  });
   cv.addEventListener("dblclick", function () {
-    view = fitted(EX); draw();
+    if (GLOBAL_DATA) { mode = "ortho"; fitOrtho(); }
+    else view = fitted(EX);
+    draw();
+  });
+  /* N / S snap the sphere onto the poles — the polar charts, for free */
+  window.addEventListener("keydown", function (e) {
+    if (e.key !== "n" && e.key !== "N" && e.key !== "s" && e.key !== "S") return;
+    if (!GLOBAL_DATA) return;
+    if (mode !== "ortho") { mode = "ortho"; fitOrtho(); }
+    O.clat = (e.key === "n" || e.key === "N") ? 89.5 : -89.5;
+    draw();
   });
   cv.addEventListener("wheel", function (e) {
     e.preventDefault();
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
-    var lon = p2lon(px), lat = p2lat(py), f = e.deltaY < 0 ? 1 / 1.2 : 1.2;
-    view.lon0 = lon - (lon - view.lon0) * f; view.lon1 = lon + (view.lon1 - lon) * f;
-    view.lat0 = lat - (lat - view.lat0) * f; view.lat1 = lat + (view.lat1 - lat) * f;
+    var f = e.deltaY < 0 ? 1 / 1.2 : 1.2;
+    if (mode === "ortho") {
+      var under = invPT(px, py);
+      O.R = Math.max(40, O.R / f);
+      /* zoomed in far enough that a sector is what you are looking at:
+         glide into the flat map, centred where the cursor stood */
+      if (spanNow() < 65 && GLOBAL_DATA) {
+        var cn = under || [O.clon, O.clat];
+        var half = spanNow() / 2;
+        mode = "flat";
+        view = fitted([cn[0] - half, cn[0] + half,
+                       Math.max(-89, cn[1] - half / 2),
+                       Math.min(89, cn[1] + half / 2)]);
+      }
+    } else {
+      var lon = p2lon(px), lat = p2lat(py);
+      view.lon0 = lon - (lon - view.lon0) * f; view.lon1 = lon + (view.lon1 - lon) * f;
+      view.lat0 = lat - (lat - view.lat0) * f; view.lat1 = lat + (view.lat1 - lat) * f;
+      /* zoomed back out to the planet: return to orbit */
+      if (GLOBAL_DATA && (view.lon1 - view.lon0) > 200) {
+        mode = "ortho";
+        O.clon = (view.lon0 + view.lon1) / 2;
+        O.clat = Math.max(-89.5, Math.min(89.5, (view.lat0 + view.lat1) / 2));
+        fitOrtho();
+      }
+    }
     draw();
   }, {passive: false});
 
@@ -762,12 +933,16 @@
      '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
      '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
      '<span class="sw" style="background:' + JETC.SUP + '"></span>superposed'
-    ].join("&nbsp; ") + "<br>drag to pan · scroll to zoom · double-click to reset";
+    ].join("&nbsp; ") + "<br>" +
+    (GLOBAL_DATA
+     ? "drag to spin · scroll in for the flat sector view · " +
+       "N / S for the poles · double-click for the globe"
+     : "drag to pan · scroll to zoom · double-click to reset");
 
-  /* A resize changes the canvas aspect, so a view that matched the old one
-     no longer matches. Re-fit around the SAME centre at the same longitude
-     span, so the picture keeps its place instead of jumping home. */
+  /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
+     view around the same centre at the same span. */
   FB.onResize(function () {
+    if (mode === "ortho") { FB.fit(cv); fitOrtho(); draw(); return; }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
     var dlon = view.lon1 - view.lon0;
     FB.fit(cv);
@@ -776,6 +951,6 @@
             lat0: cy - dlat / 2, lat1: cy + dlat / 2};
     draw();
   });
-  FB.fit(cv); view = fitted(EX); draw();
+  FB.fit(cv); view = fitted(EX); if (mode === "ortho") fitOrtho(); draw();
 })();
 </script>

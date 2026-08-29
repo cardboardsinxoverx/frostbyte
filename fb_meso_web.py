@@ -214,7 +214,11 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                    "lat": round(float(c["lat"]), 3),
                    "kt": round(float(c["kt"]), 1),
                    "cls": c.get("cls", ""),
-                   "sup": bool(c.get("superposed", False))}
+                   "sup": bool(c.get("superposed", False)),
+                   # seed=False is a demoted secondary max: starred on the
+                   # chart, zoom-gated in the viewer so a world frame's ~95
+                   # maxima do not open as ~95 stars
+                   "seed": bool(c.get("seed", True))}
                   for c in (cores or [])],
         # Height contours as GEOMETRY: [{dam, pts}, ...] in the same dam the
         # charts label (see weather_maps.upper_air_height_levels). Two
