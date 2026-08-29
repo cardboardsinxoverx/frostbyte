@@ -962,6 +962,8 @@ TAB_HINTS = {
                          "what that view looks like right now.",
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
+                    "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
+                    "bar style, and 🎞 Save loop sends it to the Preview deck. "
                     "The view is always the minimal look; 💾 Save (and the Products "
                     "view's Generate buttons) file a copy styled per the Saved-look "
                     "dropdown — Broadcast (TV) or Minimal.",
@@ -1616,6 +1618,51 @@ _NEWEST_OUTPUT_TRIES = 8
 # where the same line arrives. A tropical run in Interactive mode still writes
 # its track viewer — it just used to have no way to offer it.
 _INTERACTIVE_RE = re.compile(r'🌐\s*Interactive:\s*(\S+\.html)')
+
+
+def _anim_pad_filter(first_frame):
+    """ffmpeg -vf for a frame set: even dimensions (libx264 refuses odd), and
+    every frame scaled/padded onto the first one's canvas so a stray odd-sized
+    frame cannot kill the encode. The same filter weather_maps'
+    _finish_animation builds, computed with QImage instead of pyplot because
+    this is the GUI and the frame is already a PNG on disk."""
+    img = QImage(first_frame)
+    if not img.isNull():
+        w = img.width() - (img.width() % 2)
+        h = img.height() - (img.height() % 2)
+        if w > 0 and h > 0:
+            return (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+    return "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+
+
+def _encode_anim_mp4(frames_dir, frames, fps, vf):
+    """Encode frame_%03d.png into anim.mp4, returning (mp4_path, note) --
+    the encode half of weather_maps._finish_animation, minus the manifest
+    print (the caller IS the GUI; there is no stdout pipe to announce on).
+    No Qt in here, so it can run on a worker thread. A missing ffmpeg or a
+    failed encode is a NOTE, not an error: the deck's flip-player runs off
+    the frames alone, exactly as it does for an engine run whose encode
+    failed."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        try:
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            return "", ("ffmpeg not found. Install ffmpeg, or: "
+                        "pip install imageio-ffmpeg")
+    mp4 = os.path.join(frames_dir, "anim.mp4")
+    cmd = [exe, "-y", "-framerate", str(fps),
+           "-i", os.path.join(frames_dir, "frame_%03d.png"),
+           "-vf", vf, "-c:v", "libx264", "-crf", "18",
+           "-pix_fmt", "yuv420p", mp4]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except Exception as e:
+        err = (getattr(e, "stderr", "") or str(e)).strip()[-300:]
+        return "", f"ffmpeg failed: {err}"
+    return mp4, ""
 
 
 def _resolve_interactive_pages(log_text):
@@ -2913,10 +2960,13 @@ class HtmlWindow(QDialog):
     Only constructed when HAVE_WEBENGINE is True — callers must check and fall
     back to webbrowser.open otherwise."""
 
-    def __init__(self, title, path, parent=None, size=(1280, 860)):
+    def __init__(self, title, path, parent=None, size=(1280, 860),
+                 on_keep=None):
         super().__init__(parent)
         self._path = path
         self._mtime = None
+        self._on_keep = on_keep
+        self._keep_btn = None
         self.setWindowTitle(title)
         # Same reasoning as ServedPageWindow: a parented QDialog is a TRANSIENT
         # window, so most window managers give it no minimize button and pin it
@@ -2931,6 +2981,24 @@ class HtmlWindow(QDialog):
         self.resize(*size)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        # A document that can be KEPT (the stitched globe: a preview the
+        # 3-day sweep will otherwise take) gets one button of chrome. Pages
+        # that are already files someone owns (Weather School, kept products)
+        # pass no hook and keep the bare pane this window has always been.
+        if on_keep is not None:
+            bar = QHBoxLayout()
+            bar.setContentsMargins(8, 4, 8, 4)
+            self._keep_btn = QPushButton("\U0001f4be Save to output folder")
+            self._keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._keep_btn.setToolTip(
+                "Copy this page into your output folder. Until then it lives "
+                "in the preview scratch, which is swept after "
+                f"{PREVIEW_KEEP_DAYS} days — closing this window does not "
+                "delete it, but the sweep eventually will.")
+            self._keep_btn.clicked.connect(self._keep_clicked)
+            bar.addStretch(1)
+            bar.addWidget(self._keep_btn)
+            lay.addLayout(bar)
         self._view = QWebEngineView()
         # Persistent profile, so the Weather School's progress survives a
         # restart. self._page is held deliberately — a page whose only
@@ -3007,6 +3075,29 @@ class HtmlWindow(QDialog):
         QTimer.singleShot(600 if want_all == 1 else 250,
                           lambda: page.printToPdf(path))
 
+    def _keep_clicked(self):
+        """Hand the current document to the keep hook. The hook returns the
+        kept path (or raises), and the button reads ✓ Saved for THIS document
+        — set_path re-arms it when a different one swaps in."""
+        try:
+            kept = self._on_keep(self._path)
+        except OSError as e:
+            QMessageBox.warning(self, "Could not save",
+                                f"Nothing was copied:\n{e}")
+            return
+        if kept:
+            self.set_keep_saved(True)
+
+    def set_keep_saved(self, saved):
+        """Reflect whether the current document already lives in the output
+        tree — a page opened FROM the tree has nothing left to save, and a
+        button offering to save it would imply it is at risk."""
+        if self._keep_btn is None:
+            return
+        self._keep_btn.setText("✓ Saved" if saved
+                               else "\U0001f4be Save to output folder")
+        self._keep_btn.setEnabled(not saved)
+
     def set_path(self, path):
         """Point the pane at a DIFFERENT document. Callers that keep one window
         per kind rather than one per file (the interactive Skew-T, which
@@ -3015,6 +3106,10 @@ class HtmlWindow(QDialog):
         if os.path.abspath(path) != os.path.abspath(self._path):
             self._path = path
             self._mtime = None          # force the load; it is a new document
+            # A new document has not been kept, whatever the last one was.
+            # Callers that know better (the globe opener, on a path already
+            # in the output tree) correct this right after.
+            self.set_keep_saved(False)
         self.reload_page()
 
     def reload_page(self):
@@ -7328,6 +7423,93 @@ class WeatherLauncherApp(QMainWindow):
         self._on_image_result(path, title=f"{label} — {where}")
         return path
 
+    def _keep_mesoanalysis_loop(self, figs, label, where, fps, progress=None):
+        """Write a live mesoanalysis hour fan into the preview scratch as an
+        animation and push it onto the result deck, as if an --animate
+        launcher run had just finished.
+
+        _keep_mesoanalysis_preview's loop-shaped twin, with the same division
+        of labor: the panel knows the figures, this knows the scratch and the
+        deck. The whole frames folder lives under one dated dir, so the
+        deck's 💾 Save carries it (MP4 included) into the output tree as one
+        tree — the anim path _keep_preview already walks.
+
+        Frames are written ONE PER EVENT-LOOP TURN rather than in a blocking
+        for-loop: two dozen savefig calls are ten-plus seconds, and the pane
+        must keep painting (and the render queue keep pumping) while they
+        happen. The MP4 encode then runs on a worker thread; ffmpeg is a
+        subprocess and the GUI thread has no business waiting on it.
+
+        Returns True when the save STARTED (the deck slide arrives when the
+        encode finishes), False when it could not. `progress` is called as
+        progress(frames_done, frames_total) after each frame, and once more
+        at (total, total) when the slide has been pushed or the save died —
+        the panel re-arms its button off that final call, so every exit path
+        below must reach it."""
+        figs = list(figs)
+        n = len(figs)
+        notify = progress if callable(progress) else (lambda done, total: None)
+        if n < 2:
+            return False
+        if getattr(self, "_meso_loop_busy", False):
+            self._flash_status("A loop save is already running — one at a time.")
+            return False
+        stamp = datetime.now().strftime("%Y%m%d")
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "loop"
+        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp,
+                               f"{slug}_{ts}")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            self._flash_status(f"⚠ Could not save the loop: {e}")
+            return False
+        self._meso_loop_busy = True
+        title = f"{label} — {where}"
+        frames = []
+
+        def _finish(mp4, note):
+            self._meso_loop_busy = False
+            if len(frames) >= 2:
+                self._on_anim_result(out_dir, len(frames), fps, mp4, note,
+                                     title=title)
+            else:
+                self._flash_status("⚠ The loop save failed — its frames "
+                                   "could not be written.")
+            notify(n, n)
+
+        def _encode():
+            if len(frames) < 2:
+                _finish("", "")
+                return
+            # Frame geometry is read HERE, on the GUI thread; the worker only
+            # needs the finished filter string.
+            vf = _anim_pad_filter(frames[0])
+
+            def _worker():
+                mp4, note = _encode_anim_mp4(out_dir, frames, fps, vf)
+                self.sig_invoke.emit(lambda: _finish(mp4, note))
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _step(i):
+            if i >= n:
+                _encode()
+                return
+            # Named by frames WRITTEN, not by index: ffmpeg reads frame_%03d
+            # and stops at the first hole, so a figure that fails to save is
+            # skipped rather than truncating the loop behind it.
+            path = os.path.join(out_dir, f"frame_{len(frames):03d}.png")
+            try:
+                figs[i].savefig(path, facecolor=figs[i].get_facecolor())
+                frames.append(path)
+            except Exception as e:
+                print(f"[GUI] loop frame {i} failed: {e}")
+            notify(i + 1, n)
+            QTimer.singleShot(0, lambda: _step(i + 1))
+
+        QTimer.singleShot(0, lambda: _step(0))
+        return True
+
     @staticmethod
     def _run_companions(src):
         """The other files THIS run wrote beside `src` in the scratch, as
@@ -8033,7 +8215,9 @@ class WeatherLauncherApp(QMainWindow):
         self.meso_subtabs.setTabToolTip(
             0, "Look at the fields SPC-style — every parameter one click "
                "away, always the minimal look. 💾 Save files a copy styled "
-               "per the Saved-look dropdown.")
+               "per the Saved-look dropdown; the Forecast tab's ▶ plays the "
+               "hour fan as a loop and 🎞 Save loop sends it to the Preview "
+               "deck.")
         try:
             import fb_mapwin
         except Exception as e:
@@ -8179,7 +8363,15 @@ class WeatherLauncherApp(QMainWindow):
                             "no region produced a field (upstream models "
                             "unavailable)")
                     mb = level_pa // 100
-                    out_dir = os.path.join(PREVIEW_ROOT, "globe")
+                    # Dated like every other preview, because _keep_preview
+                    # carries the RELATIVE path across: globe/<YYYYMMDD>/ in
+                    # the scratch becomes output/globe/<YYYYMMDD>/ when the
+                    # Save button keeps it. The old undated globe/ layout had
+                    # no legal place in the output tree, which is why a stitch
+                    # could only ever expire with the 3-day sweep.
+                    out_dir = os.path.join(
+                        PREVIEW_ROOT, "globe",
+                        datetime.now(timezone.utc).strftime("%Y%m%d"))
                     os.makedirs(out_dir, exist_ok=True)
                     note = f"{len(tiles)} FrostByte product" \
                            f"{'s' if len(tiles) != 1 else ''}"
@@ -8234,16 +8426,44 @@ class WeatherLauncherApp(QMainWindow):
             return
         win = getattr(self, "_globe_win", None)
         if win is None:
-            win = HtmlWindow("FrostByte — Globe", path, self)
+            # _keep_preview and not a globe-shaped wrapper: the stitch emits
+            # into globe/<YYYYMMDD>/ precisely so the ordinary keep — relative
+            # path carried into the output tree — files it like any product.
+            win = HtmlWindow("FrostByte — Globe", path, self,
+                             on_keep=self._keep_preview)
             self._globe_win = win
         else:
             # set_path, not a poke at _path: it forces the load when the
             # document changed and keeps the reader's place when it did not,
             # which is exactly the 300-mb-then-500-mb case here.
             win.set_path(path)
+        # A stitch reopened out of the output tree is already kept; one still
+        # in the preview scratch is three days from the sweep until saved.
+        win.set_keep_saved(not self._is_preview_path(path))
         win.show()
         win.raise_()
         win.activateWindow()
+
+    def _mapwin_globe_reopen(self):
+        """The newest stitched map already on disk, reopened without a
+        rebuild — for the window closed before its half hour of serial
+        fetching was done being useful. Previews (dated, and the older
+        undated layout builds before the scheme change left behind) and kept
+        copies all count; newest mtime wins, because "the one I just built"
+        and "the one I kept yesterday" arrive on the same click and recency
+        is the only tiebreak that matches what was meant. Returns the opened
+        path, or None when nothing has ever been stitched."""
+        import glob
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "stitched_*.html"),
+                os.path.join(PREVIEW_ROOT, "globe", "*", "stitched_*.html"),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
+                             "stitched_*.html")]
+        cands = [p for pat in pats for p in glob.glob(pat)]
+        if not cands:
+            return None
+        path = max(cands, key=os.path.getmtime)
+        self._open_globe_window(path)
+        return path
 
     @staticmethod
     def _mapwin_script(key):

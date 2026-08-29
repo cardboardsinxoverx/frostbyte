@@ -257,3 +257,34 @@ def test_the_viewer_frames_the_union_of_the_tiles():
     added rather than sitting inside a fixed world box."""
     js = _template()
     assert "Math.min(EX[0]" in js and "Math.max(EX[1]" in js
+
+
+def test_a_tiles_edges_feather_into_the_tile_beneath():
+    """A regional tile blitted opaque over the basin under it puts a hard
+    rectangle exactly where the meteorology has a handoff -- the map reads
+    as a picture taped over another picture. Where a bigger tile holds the
+    ground under a smaller one's edge, the viewer ramps the smaller tile's
+    alpha across the engine's own ~1.5-degree feather instead. (Pixel
+    behavior verified in the browser: solid red over solid blue ramps
+    across the seam; the interior stays pure.)"""
+    js = _template()
+    assert "FEATHER_DEG = 1.5" in js, "the feather width drifted from the " \
+        "engine's own blend handoff (weather_maps' ~1.5 deg)"
+    assert "destination-out" in js, "no alpha ramp at the seams"
+    assert js.count("featherTile(") >= 4, (
+        "a tile path (image load, its error fallback, or the field-only "
+        "paint) skips the feathering")
+
+
+def test_an_edge_with_nothing_beneath_stays_hard():
+    """Feathering an outer border would fade real data into bare background,
+    which reads as the field dying at the frame rather than as a model
+    handoff. Only an edge whose full span rests on bigger tiles blends --
+    and that backing is a UNION (CONUS's Gulf edge rests on East Pacific
+    west of -75 and the Atlantic east of -100; neither alone crosses it),
+    so the check must sweep intervals, not ask for a single covering tile."""
+    js = _template()
+    assert "function spans(" in js, "no union sweep over the backing tiles"
+    assert "function featherEdges(" in js
+    for probe in ("iv.w", "iv.e", "iv.s", "iv.n"):
+        assert probe in js, f"edge {probe} is not separately decided"

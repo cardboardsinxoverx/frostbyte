@@ -66,7 +66,7 @@ from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("QT_API", "pyqt6")
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QComboBox, QLineEdit,
                              QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
@@ -395,6 +395,23 @@ FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
 # next day, which is the thing you do by feel, not for typing F+120.
 SCRUB_HOURS = 24
 
+# The forecast bar's player -- the Satellite & Radar tab's COD-style control
+# set (sector_map.MapPlayerControls), re-expressed over the hour fan. Same
+# glyphs, same speeds, same stride ladder, so a hand that knows the satellite
+# bar already knows this one. Not the class itself: that bar owns a second
+# scrubber and a frame-depth combo, and here the time bar IS the scrubber and
+# the bar's 25 hours ARE the depth -- importing it would mean hiding half of
+# it, and fb_mapwin taking a sector_map import for two tuples.
+#
+# Speeds are (timer interval ms, label); the label is what cycles on the
+# button. The saved loop's MP4 encodes at the same rate (see _loop_fps): the
+# loop you watched is the loop you filed.
+LOOP_SPEEDS = ((1000, "1x"), (500, "2x"), (250, "4x"), (125, "8x"))
+# Stride is HOURS PER STEP over the bar: "all" plays every hour, "6n" plays
+# the synoptic ladder (F000, F006, F012, F018, F024). Same labels as the
+# satellite bar's frame-interval combo, because it is the same idea.
+LOOP_STRIDES = (("all", 1), ("2n", 2), ("4n", 4), ("6n", 6), ("12n", 12))
+
 FCST_BLEND_NEAR = "hrrr"
 FCST_BLEND_FAR = "gfs"
 HRRR_HOURLY_MAX = 18      # every HRRR cycle posts at least this far
@@ -510,6 +527,16 @@ class MesoPanel(QWidget):
         # Newest engine narration line, for the log subrow's collapsed tail.
         # Set before _build_log runs, which reads it to paint the empty tail.
         self._log_last = ""
+        # Forecast loop player state (see _build_timebar). The timer is the
+        # only clock: playing is true exactly while it runs, and every pause
+        # path goes through _loop_pause so the ▶ glyph can never disagree
+        # with it.
+        self._loop_playing = False
+        self._loop_rocker = False        # 🔁 wrap vs 🔀 bounce at the ends
+        self._loop_dir = 1               # which way a rocker is headed
+        self._loop_speed_idx = 2         # 4x, the satellite bar's default
+        self._loop_timer = QTimer(self)
+        self._loop_timer.timeout.connect(self._loop_tick)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -672,11 +699,49 @@ class MesoPanel(QWidget):
         The readout names the BASE MODEL each position resolves to, which is
         the whole point of putting the blend on the picker: scroll past F018
         off a synoptic cycle and you can watch it hand over from HRRR to GFS
-        instead of wondering what drew the chart."""
+        instead of wondering what drew the chart.
+
+        THE PLAYER lives on this row too -- the Satellite & Radar tab's
+        control set (first/step/play/step/last, stride, speed, loop/rocker)
+        over the hour fan the tab already prefetches. It is a CONSUMER of the
+        cache, never a producer: ▶ queues the fan once and then flips through
+        whatever is drawn, holding at gaps while the queue fills them, so
+        playing can never stampede the strictly-serial engine. 🎞 Save loop
+        is the fan's 💾 Save -- frames to the Preview deck in Minimal, one
+        --animate launcher job in Broadcast (TV)."""
         bar = QFrame()
         row = QHBoxLayout(bar)
         row.setContentsMargins(4, 0, 4, 0)
         row.setSpacing(8)
+
+        def _pbtn(glyph, tip, slot, width=30):
+            b = QPushButton(glyph)
+            b.setToolTip(tip)
+            b.setFixedWidth(width)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+            return b
+
+        self.loop_first = _pbtn(
+            "│◄", "First drawn hour.",
+            lambda: self._loop_ends(last=False))
+        self.loop_prev = _pbtn(
+            "◄", "Step back one stride along the drawn hours.",
+            lambda: self._loop_step(-1))
+        self.loop_play = _pbtn(
+            "▶",
+            "Play / pause the hour fan as a loop. Pressing play queues every "
+            "hour of the bar for the current parameter (whatever the Prefetch "
+            "switch says — this is you asking for them), then flips through "
+            "the drawn ones, growing as the fan fills.",
+            self._loop_toggle, width=34)
+        self.loop_next = _pbtn(
+            "►", "Step forward one stride along the drawn hours.",
+            lambda: self._loop_step(+1))
+        self.loop_last = _pbtn(
+            "►│", "Last drawn hour.",
+            lambda: self._loop_ends(last=True))
 
         lab = QLabel("F000")
         lab.setObjectName("Muted")
@@ -698,6 +763,49 @@ class MesoPanel(QWidget):
         end = QLabel(f"F{SCRUB_HOURS:03d}")
         end.setObjectName("Muted")
         row.addWidget(end)
+
+        self.loop_stride = QComboBox()
+        for _label, _val in LOOP_STRIDES:
+            self.loop_stride.addItem(_label, _val)
+        self.loop_stride.setToolTip(
+            "Hours per step when playing, stepping or saving the loop: all "
+            "plays every hour, 6n plays the synoptic ladder (F000, F006, "
+            "F012 …). Same control as the satellite bar's frame interval.")
+        row.addWidget(self.loop_stride)
+
+        self.loop_speed = QPushButton(LOOP_SPEEDS[self._loop_speed_idx][1])
+        self.loop_speed.setFixedWidth(34)
+        self.loop_speed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.loop_speed.setToolTip(
+            "Playback speed (cycles 1x, 2x, 4x, 8x). A saved loop's MP4 "
+            "encodes at this same rate.")
+        self.loop_speed.clicked.connect(self._loop_cycle_speed)
+        row.addWidget(self.loop_speed)
+
+        self.loop_mode = QPushButton("🔁")
+        self.loop_mode.setFixedWidth(30)
+        self.loop_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.loop_mode.setToolTip(
+            "Loop mode (click to switch to Rocker / Bounce mode)")
+        self.loop_mode.clicked.connect(self._loop_toggle_mode)
+        row.addWidget(self.loop_mode)
+
+        # 🎞 Save loop sits with the player it saves, not beside 💾 Save in
+        # the strip: the strip is mode-agnostic and this button has no
+        # meaning on the Analysis tab, where hiding rides free with the row.
+        self.loop_save = QPushButton("🎞 Save loop")
+        self.loop_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.loop_save.setToolTip(
+            "Keep the hour fan as an animation, styled per the Saved-look "
+            "dropdown.\n"
+            "Minimal sends the drawn hours (at the stride) to the Preview "
+            "tab as frames plus an MP4, the same way an animation run does — "
+            "press 💾 Save there to keep it in your output folder.\n"
+            "Broadcast (TV) re-renders the whole range as one launcher job "
+            "in the engine's own --animate mode, which files the full "
+            "broadcast product and takes a fresh render per hour.")
+        self.loop_save.clicked.connect(self._save_loop)
+        row.addWidget(self.loop_save)
 
         self.when = QLabel("")
         self.when.setMinimumWidth(150)
@@ -861,7 +969,10 @@ class MesoPanel(QWidget):
         self.globe_btn.setToolTip(
             "Stitch THIS SUITE'S products at this level into one map you can "
             "pan and zoom — CONUS on RAP with the NAM 3 km nest, Europe on "
-            "ICON-EU, each basin on its own adapter, all on one canvas.\n\n"
+            "ICON-EU, each basin on its own adapter, all on one canvas. "
+            "Where products overlap, the smaller feathers into the one "
+            "beneath across ~1.5°, the same handoff the engine's own model "
+            "blends draw.\n\n"
             "Not a global model standing in for them: the readout names which "
             "product answered, because 44 kt from RAP and 44 kt from GFS are "
             "not the same claim.\n\n"
@@ -942,6 +1053,23 @@ class MesoPanel(QWidget):
             "it, and their cached charts are untouched either way.")
         self.temp_stamps.toggled.connect(self._on_when)
         row.addWidget(self.temp_stamps)
+
+        # APPENDED after Temps, same convention as the checkboxes above even
+        # though a button is never persisted — its presence still shifts the
+        # layout indices everything after it is keyed by. 🧵 Last exists
+        # because a stitch is half an hour of serial fetching and the window
+        # it opens is ordinary enough to close by habit; this reopens the
+        # newest one already on disk instead of paying for a rebuild. It sits
+        # apart from 🧵 Stitch for that reason too: adjacent twins invite the
+        # misclick that costs thirty minutes.
+        self.globe_last_btn = QPushButton("\U0001f9f5 Last")
+        self.globe_last_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.globe_last_btn.setToolTip(
+            "Reopen the newest stitched map already on disk — the one you "
+            "just built, or one kept in your output folder. No refetch, no "
+            "wait. \U0001f9f5 Stitch is the button that builds a fresh one.")
+        self.globe_last_btn.clicked.connect(self._reopen_globe)
+        row.addWidget(self.globe_last_btn)
         return row
 
     def _build_categories(self):
@@ -1244,6 +1372,7 @@ class MesoPanel(QWidget):
         """Analysis <-> Forecast. Same parameter, same sector, different
         question about time -- so it is the same chart request with a different
         hour, and it goes through _show_checked like every other change."""
+        self._loop_pause()
         fcst = self._is_forecast()
         self.fcst_box.setVisible(fcst)
         self.time_row.setVisible(fcst)
@@ -1257,6 +1386,7 @@ class MesoPanel(QWidget):
         self._show_checked()
 
     def _scrub_start(self):
+        self._loop_pause()          # grabbing the handle is taking the wheel
         self._scrubbing = True
 
     def _scrub_end(self):
@@ -1269,7 +1399,12 @@ class MesoPanel(QWidget):
     def _on_scrub(self, hours):
         """Bar moved. It writes the F-hr box, because the box is the value --
         the bar is a way of setting it, not a second copy of it. A keyboard
-        step or a click on the groove is not a drag, so those draw at once."""
+        step or a click on the groove is not a drag, so those draw at once.
+
+        Only a PERSON lands here: the player moves the handle with signals
+        blocked (see _loop_show_hour), so an unblocked change is someone
+        taking over, and playback yields to them."""
+        self._loop_pause()
         self.fhr.blockSignals(True)
         self.fhr.setText(str(int(hours)))
         self.fhr.blockSignals(False)
@@ -1311,6 +1446,275 @@ class MesoPanel(QWidget):
         self.scrub.blockSignals(False)
         self._sync_when()
 
+    # -- the loop player ---------------------------------------------------
+    # The satellite bar's controls over the hour fan. One rule holds all of
+    # it together: the player CONSUMES the cache and never renders. Pressing
+    # ▶ queues the fan once (through the same strictly-serial queue as
+    # everything else); after that every tick, step and jump only ever shows
+    # a chart that is already drawn. That is what lets a play button coexist
+    # with a one-worker engine -- the worst a runaway loop can do is repaint.
+    def _loop_stride_h(self):
+        return self.loop_stride.currentData() or 1
+
+    def _loop_fps(self):
+        """The MP4 rate the current speed amounts to. 1x is one frame a
+        second, so the mapping is exact: fps = 1000 / interval."""
+        return max(1, round(1000 / LOOP_SPEEDS[self._loop_speed_idx][0]))
+
+    def _loop_cached_hours(self):
+        """The bar's hours at the stride, filtered to charts that exist right
+        now, ascending. Recomputed every time it is wanted rather than kept:
+        the fan fills behind the player, and a kept list would be stale the
+        moment a prefetch landed."""
+        btn = self._checked()
+        if btn is None:
+            return []
+        return [h for h in range(0, SCRUB_HOURS + 1, self._loop_stride_h())
+                if self.key_for(btn.subcommand, fhr=h) in self._cache]
+
+    def _loop_show_hour(self, h):
+        """Flip the pane to a CACHED hour: box, handle, readout and chart move
+        together. Signals stay blocked -- the bar and the box are being told,
+        not asked, and letting _on_scrub fire here would make every frame
+        drop the prefetch queue that is still filling the fan."""
+        btn = self._checked()
+        if btn is None:
+            return
+        self.fhr.setText(str(int(h)))
+        self.scrub.blockSignals(True)
+        self.scrub.setValue(max(0, min(SCRUB_HOURS, int(h))))
+        self.scrub.blockSignals(False)
+        self._sync_when()
+        key = self.key_for(btn.subcommand, fhr=int(h))
+        page = self._cache.get(key)
+        if page is None:
+            return
+        self._cache.move_to_end(key)         # playing keeps the fan resident
+        self._paint(page)
+        self.status.setText(page.title or f"{btn.text()} — {self._where()}")
+
+    def _loop_toggle(self):
+        if self._loop_playing:
+            self._loop_pause()
+            return
+        if not self._is_forecast():
+            return
+        if self._checked() is None:
+            self.status.setText("⚠ Pick a parameter first — the loop plays "
+                                "its hour fan.")
+            return
+        # ▶ is a person asking for these charts, which is exactly the gate
+        # _user_clicked exists to hold shut until now.
+        self._user_clicked = True
+        self._queue_hour_fan()
+        self._loop_playing = True
+        self._loop_dir = 1
+        self.loop_play.setText("❚❚")
+        self._loop_timer.start(LOOP_SPEEDS[self._loop_speed_idx][0])
+
+    def _loop_pause(self):
+        if not self._loop_playing:
+            return
+        self._loop_playing = False
+        self._loop_timer.stop()
+        self.loop_play.setText("▶")
+
+    def _loop_tick(self):
+        """One frame forward. A gap in the fan HOLDS the current frame rather
+        than rendering or stopping: the queue ▶ armed is still filling it, a
+        hold that says so is honest, and the loop simply grows as frames
+        land -- 'I know they aren't all made yet' is the normal case."""
+        if not self._loop_playing:
+            return
+        hours = self._loop_cached_hours()
+        if len(hours) < 2:
+            if self._queue or self._active:
+                total = len(range(0, SCRUB_HOURS + 1, self._loop_stride_h()))
+                self.status.setText(f"▶ Waiting for the hour fan — "
+                                    f"{len(hours)} of {total} drawn …")
+            else:
+                # Nothing is coming (every render failed, or the engine
+                # refused). Holding forever would be the hang the hold
+                # exists to not be.
+                self._loop_pause()
+                self.status.setText("⚠ The loop needs at least two drawn "
+                                    "hours — see the queue label for what "
+                                    "failed.")
+            return
+        h = self._read_fhr() or 0
+        if self._loop_rocker:
+            ahead = [x for x in hours if (x - h) * self._loop_dir > 0]
+            if not ahead:
+                self._loop_dir = -self._loop_dir
+                ahead = [x for x in hours if (x - h) * self._loop_dir > 0]
+            if not ahead:
+                return
+            nxt = min(ahead) if self._loop_dir > 0 else max(ahead)
+        else:
+            later = [x for x in hours if x > h]
+            nxt = later[0] if later else hours[0]
+        self._loop_show_hour(nxt)
+
+    def _loop_step(self, d):
+        """◄ / ► -- one stride along the drawn ladder, clamped at the ends
+        exactly like the satellite bar's step buttons. Stepping is reading,
+        so it pauses playback first."""
+        self._loop_pause()
+        hours = self._loop_cached_hours()
+        if not hours:
+            return
+        h = self._read_fhr() or 0
+        ahead = [x for x in hours if (x - h) * d > 0]
+        if ahead:
+            self._loop_show_hour(min(ahead) if d > 0 else max(ahead))
+
+    def _loop_ends(self, last):
+        """│◄ / ►│ -- the oldest / newest DRAWN hour, not the bar's ends: a
+        jump to F024 while F024 is still rendering would be a jump to
+        nothing."""
+        self._loop_pause()
+        hours = self._loop_cached_hours()
+        if hours:
+            self._loop_show_hour(hours[-1] if last else hours[0])
+
+    def _loop_cycle_speed(self):
+        self._loop_speed_idx = (self._loop_speed_idx + 1) % len(LOOP_SPEEDS)
+        interval, label = LOOP_SPEEDS[self._loop_speed_idx]
+        self.loop_speed.setText(label)
+        if self._loop_playing:
+            self._loop_timer.start(interval)
+
+    def _loop_toggle_mode(self):
+        self._loop_rocker = not self._loop_rocker
+        self.loop_mode.setText("🔀" if self._loop_rocker else "🔁")
+        self.loop_mode.setToolTip("Rocker mode (bounce)" if self._loop_rocker
+                                  else "Loop mode (click to switch to Rocker "
+                                       "/ Bounce mode)")
+
+    def _queue_hour_fan(self):
+        """Queue EVERY hour of the bar for the checked parameter. Unlike
+        _queue_prefetch this runs with the Prefetch switch OFF too: that
+        switch exists to stop SPECULATIVE fetching on a metered line, and a
+        pressed ▶ is not speculation, it is an order for these exact charts.
+
+        Ladder hours (the ones the current stride will actually play) go
+        first, nearest the current hour outward; the off-ladder rest queue
+        behind them, so widening the stride later finds its frames without a
+        second ▶."""
+        btn = self._checked()
+        if btn is None:
+            return
+        here = self._read_fhr() or 0
+        step = self._loop_stride_h()
+        for h in sorted(range(0, SCRUB_HOURS + 1),
+                        key=lambda x: (x % step != 0, abs(x - here))):
+            key = self.key_for(btn.subcommand, fhr=h)
+            if key[3] is None or key in self._cache or key in self._queue \
+                    or key == self._active:
+                continue
+            self._queue.append(key)
+        self._pump()
+
+    def build_loop_command(self, subcommand, start=0, end=SCRUB_HOURS,
+                           step=None, fps=None):
+        """(argv, why-not) for the hour fan as ONE launcher job: the engine's
+        own --animate mode over --fhr start-end/step, which every regional
+        adapter carries.
+
+        Built on build_command at the FAR end of the range, and that choice
+        is load-bearing twice: for CONUS it selects the forecast engine
+        (hour 0 alone would route to the RAP analysis, which has no range to
+        animate), and for the blend it resolves --model at the range's far
+        end -- the run takes one model, so it has to be one that posts EVERY
+        hour of the loop, and the far lead is the binding one."""
+        step = self._loop_stride_h() if step is None else int(step)
+        fps = self._loop_fps() if fps is None else int(fps)
+        cmd, why = self.build_command(subcommand, fhr=max(int(end), 1))
+        if cmd is None:
+            return None, why
+        spec = f"{int(start)}-{int(end)}/{max(1, step)}"
+        if "--fhr" in cmd:
+            cmd[cmd.index("--fhr") + 1] = spec
+        else:
+            cmd += ["--fhr", spec]
+        cmd += ["--animate", "--fps", str(fps)]
+        return cmd, None
+
+    def _save_loop(self):
+        """🎞 Save loop: the hour fan as an animation, styled per the
+        Saved-look dropdown -- 💾 Save's loop-shaped twin, with the same
+        split (see _save_current).
+
+        MINIMAL hands the DRAWN frames to the Preview deck's scratch through
+        the owner: frames plus MP4 land beside the launcher's animation runs,
+        the deck's flip-player shows the loop, and the deck's own 💾 Save is
+        what files it in the output tree. Only cached hours go -- the loop
+        you watched is the loop you save, and a save button that started
+        twenty renders would be a render queue wearing a disguise. Gaps are
+        skipped and the status line says so.
+
+        BROADCAST (TV) queues one launcher job in the engine's own --animate
+        mode instead: every hour re-rendered with the plate and watermark,
+        filed exactly as a Products-page animation run would be."""
+        btn = self._checked()
+        if btn is None or not self._is_forecast():
+            self.status.setText("⚠ The loop lives on the Forecast tab — pick "
+                                "a parameter there first.")
+            return
+        if self.saved_look.currentData() == "tv":
+            spawn = getattr(self._owner, "_spawn_job", None)
+            if callable(spawn):
+                cmd, why = self.build_loop_command(btn.subcommand)
+                if cmd is None:
+                    self.status.setText(f"⚠ {why}")
+                    return
+                spawn([sys.executable] + cmd,
+                      output_image_name="DYNAMIC_CONUS", want_anim=True,
+                      interactive=False)
+                self.status.setText(f"📺 Rendering a broadcast loop of "
+                                    f"{btn.text()} — watch the Jobs dock.")
+                return
+            # No launcher to hand it to (standalone panel): fall through and
+            # save the minimal frames rather than silently doing nothing.
+        keep = getattr(self._owner, "_keep_mesoanalysis_loop", None)
+        if not callable(keep):
+            return
+        hours = self._loop_cached_hours()
+        if len(hours) < 2:
+            self.status.setText("⚠ Fewer than two hours are drawn — press ▶ "
+                                "and let the fan fill first.")
+            return
+        figs = [self._cache[self.key_for(btn.subcommand, fhr=h)].fig
+                for h in hours]
+        bits = [self._region()]
+        if self.sector.isEnabled():
+            bits.append(self.sector.currentText())
+        bits.append(f"F{hours[0]:03d}–F{hours[-1]:03d}")
+        started = keep(figs, f"{btn.text()} loop", " · ".join(bits),
+                       self._loop_fps(), progress=self._loop_save_progress)
+        if not started:
+            return
+        self.loop_save.setEnabled(False)
+        total = len(range(0, SCRUB_HOURS + 1, self._loop_stride_h()))
+        gap = ("" if len(hours) == total else
+               f" ({len(hours)} of {total} hours drawn — gaps are skipped)")
+        self.status.setText(f"🎞 Sending {len(hours)} frames to Preview — "
+                            f"{btn.text()}{gap}")
+
+    def _loop_save_progress(self, done, total):
+        """The owner's frame-writing narration, on this panel's own bar --
+        the save started here and this is where the eyes are. The bar is
+        borrowed, not owned: a render in flight keeps it, because the render
+        is the longer wait and the one the status line is narrating."""
+        if done >= total:
+            self.loop_save.setEnabled(True)
+            if self._active is None:
+                self._bar_stop()
+            return
+        if self._active is None:
+            self._bar_progress(done / max(1, total))
+            self.detail.setText(f"writing loop frame {done + 1} of {total}")
+
     def _apply_region_pick(self, key):
         """Route a fb_pickmap_data world-picker key to the Region combo.
 
@@ -1323,17 +1727,20 @@ class MesoPanel(QWidget):
             self.region.setCurrentText(label)
 
     def _on_region(self):
+        self._loop_pause()
         self._sync_region()
         self._drop_prefetch()
         self._show_checked()
 
     def _on_sector(self):
+        self._loop_pause()
         self._sync_buttons()
         self._drop_prefetch()
         self._show_checked()
 
     def _on_when(self):
         """F-hr or model changed -- same parameter, different chart."""
+        self._loop_pause()
         self._sync_scrub()
         self._drop_prefetch()
         self._show_checked()
@@ -1378,6 +1785,11 @@ class MesoPanel(QWidget):
         if not btn.isEnabled():
             btn.setChecked(False)
             return
+        # A new parameter is a new fan. Keeping the loop running would flip
+        # through frames the new fan mostly does not have yet -- a hold that
+        # reads as a hang -- so playback stops and ▶ restarts it on the new
+        # parameter's own frames.
+        self._loop_pause()
         self._user_clicked = True
         self._check_only(btn)
         self._show(btn)
@@ -1676,6 +2088,20 @@ class MesoPanel(QWidget):
             self._pump()          # the queue was held while this ran
 
         build(level, btn.subcommand, done, progress=step)
+
+    def _reopen_globe(self):
+        """Open the newest stitched map from disk, no rebuild. Holds no
+        engine and touches no queue — it is a file open, so it needs none of
+        _build_globe's serialization guards."""
+        reopen = getattr(self._owner, "_mapwin_globe_reopen", None)
+        path = reopen() if reopen is not None else None
+        if path:
+            self.status.setText(
+                f"\U0001f9f5 Reopened {os.path.basename(path)}.")
+        else:
+            self.status.setText(
+                "⚠ No stitched map on disk yet — \U0001f9f5 Stitch "
+                "builds one.")
 
     def _pump(self):
         """Start the next job if nothing is running."""

@@ -35,6 +35,7 @@ THE RULES THESE PIN.
 """
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
 # Qt first, at module scope: the platform plugin is chosen before frostbyte_gui
@@ -1600,6 +1601,60 @@ def test_the_stitch_regions_are_unique():
     assert len(set(mods)) == len(mods), mods
 
 
+def test_last_reopens_the_newest_stitch_without_building(win, monkeypatch):
+    """A stitch is half an hour of serial fetching and the window it opens is
+    ordinary enough to close by habit. 🧵 Last is the way back: a file open,
+    not a rebuild — so it must not touch the engine guards a build needs."""
+    opened = []
+    monkeypatch.setattr(owner(), "_mapwin_globe_reopen",
+                        lambda: opened.append(True) or "/x/stitched_300mb.html",
+                        raising=False)
+    win._reopen_globe()
+    assert opened, "🧵 Last did not ask the owner for the newest stitch"
+    assert not getattr(win, "_globe_busy", False), "a file open went busy"
+    assert not win.calls, "a file open started a render"
+    assert "stitched_300mb" in win.status.text()
+
+
+def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
+    """No modal, no build: the status line names 🧵 Stitch as the way to get
+    one, the same register every other soft miss in this panel uses."""
+    monkeypatch.setattr(owner(), "_mapwin_globe_reopen", lambda: None,
+                        raising=False)
+    win._reopen_globe()
+    assert "Stitch" in win.status.text()
+    assert not win.calls
+
+
+def test_the_reopen_finds_previews_and_kept_copies(tmp_path, monkeypatch):
+    """Newest mtime wins across BOTH trees and both preview layouts (dated,
+    and the undated one builds before the scheme change left behind) — 'the
+    one I just built' and 'the one I kept yesterday' arrive on the same
+    click, and recency is the only tiebreak that matches what was meant."""
+    import fb_paths
+    prev = tmp_path / "preview"
+    out = tmp_path / "output"
+    old = prev / "globe" / "stitched_500mb.html"          # undated layout
+    dated = prev / "globe" / "20260829" / "stitched_300mb.html"
+    kept = out / "globe" / "20260828" / "stitched_300mb.html"
+    for i, p in enumerate([old, kept, dated]):            # dated is newest
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("<html></html>")
+        os.utime(p, (1000 + i, 1000 + i))
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(prev))
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out))
+    shown = []
+    monkeypatch.setattr(owner(), "_open_globe_window", shown.append)
+    assert owner()._mapwin_globe_reopen() == str(dated)
+    assert shown == [str(dated)]
+    # and with nothing anywhere, None — the panel's status line handles it
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT",
+                        str(tmp_path / "nowhere"))
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "nowhere2"))
+    assert owner()._mapwin_globe_reopen() is None
+    assert shown == [str(dated)], "an empty scan still opened a window"
+
+
 # ---------------------------------------------------------------------------
 # The Saved-look choice -- how 💾 Save (and the launcher) file a chart
 # ---------------------------------------------------------------------------
@@ -1616,6 +1671,7 @@ class _SaveHost(QWidget):
         super().__init__()
         self.spawned = []
         self.kept = []
+        self.loops = []
         self.look = look
 
     def saved_look(self):
@@ -1626,11 +1682,16 @@ class _SaveHost(QWidget):
 
     def _spawn_job(self, command, output_image_name=None, want_anim=False,
                    interactive=None):
-        self.spawned.append((list(command), output_image_name, interactive))
+        self.spawned.append((list(command), output_image_name, interactive,
+                             want_anim))
 
     def _keep_mesoanalysis_preview(self, fig, label, where):
         self.kept.append((fig, label, where))
         return "/dev/null"
+
+    def _keep_mesoanalysis_loop(self, figs, label, where, fps, progress=None):
+        self.loops.append((list(figs), label, where, fps))
+        return True
 
 
 @pytest.fixture
@@ -1668,7 +1729,7 @@ def test_save_broadcast_queues_a_launcher_job(save_win):
     _pick_look(w, "tv")
     w._save_current()
     assert not host.kept
-    (command, out_name, interactive), = host.spawned
+    (command, out_name, interactive, _anim), = host.spawned
     argv, why = w.build_command(w._checked().subcommand)
     assert why is None
     assert command == [sys.executable] + argv
@@ -1727,3 +1788,236 @@ def test_the_saved_look_tokens_agree_across_modules():
     import). They sync BY VALUE, so the values must match exactly; labels are
     display-only but drifting them apart would show two names for one thing."""
     assert fb_mapwin.SAVED_LOOKS == frostbyte_gui.SAVED_LOOKS
+
+
+# ---------------------------------------------------------------------------
+# The forecast loop player -- the satellite bar's controls over the hour fan
+# ---------------------------------------------------------------------------
+# THE RULE THAT HOLDS IT TOGETHER: the player CONSUMES the cache and never
+# renders. ▶ queues the fan once through the same strictly-serial queue as
+# everything else; every tick, step and jump after that only ever shows a
+# chart that is already drawn, holding at gaps while the queue fills them.
+# That is what lets a play button coexist with a one-worker engine.
+
+def fill_fan(w, hours):
+    """Drawn hour-fan frames for the CHECKED parameter, straight into the
+    cache -- the state the player consumes. Returns {hour: fig}."""
+    sub = w._checked().subcommand
+    figs = {}
+    for h in hours:
+        page = Page(plt.figure(), title=f"F{h:03d}")
+        w._cache[w.key_for(sub, fhr=h)] = page
+        figs[h] = page.fig
+    return figs
+
+
+def test_the_player_rides_the_forecast_bar(win):
+    """The controls live on the time row, so the Analysis tab -- whose whole
+    point is asking no question about time -- never shows a play button."""
+    for w in (win.loop_first, win.loop_prev, win.loop_play, win.loop_next,
+              win.loop_last, win.loop_stride, win.loop_speed, win.loop_mode,
+              win.loop_save):
+        assert win.time_row.isAncestorOf(w)
+    assert not win.time_row.isVisibleTo(win)
+    forecast(win)
+    assert win.time_row.isVisibleTo(win)
+
+
+def test_play_queues_the_whole_fan_even_with_prefetch_off(win):
+    """The Prefetch switch stops SPECULATION; ▶ is an order. Every hour of
+    the bar queues, and the press counts as the user's first click."""
+    forecast(win, 0)
+    win.prefetch.setChecked(False)
+    win._loop_toggle()
+    assert win._loop_playing and win._user_clicked
+    keys = list(win._queue) + ([win._active] if win._active else [])
+    assert sorted(k[3] for k in keys) == list(range(fb_mapwin.SCRUB_HOURS + 1))
+
+
+def test_play_flips_through_cached_hours_only(win):
+    """Ticks walk the drawn hours in order, skip the gap the fan has not
+    filled, and 🔁 wraps at the end. Nothing renders: the queue is untouched
+    and the render stub never fires."""
+    forecast(win, 0)
+    fill_fan(win, [0, 1, 2, 5])
+    paints = []
+    win._paint = lambda page: paints.append(page)
+    win._loop_playing = True
+    for expect in ("1", "2", "5", "0"):
+        win._loop_tick()
+        assert win.fhr.text() == expect
+    assert len(paints) == 4 and not win.calls and not win._queue
+
+
+def test_a_gap_holds_while_the_fan_is_filling(win):
+    """One drawn frame and work still queued: the player HOLDS and says so.
+    The same state with an empty queue means nothing is coming, and holding
+    forever would be the hang the hold exists to not be -- so it stops."""
+    forecast(win, 0)
+    fill_fan(win, [0])
+    win._queue.append(win.key_for(win._checked().subcommand, fhr=1))
+    win._loop_playing = True
+    win._loop_tick()
+    assert win._loop_playing and win.fhr.text() == "0"
+    assert "Waiting" in win.status.text()
+    win._queue.clear()
+    win._loop_tick()
+    assert not win._loop_playing
+
+
+def test_the_stride_thins_the_ladder(win):
+    """6n plays the synoptic ladder off a fully drawn fan."""
+    forecast(win, 0)
+    fill_fan(win, range(fb_mapwin.SCRUB_HOURS + 1))
+    win.loop_stride.setCurrentIndex(
+        next(i for i, (_l, v) in enumerate(fb_mapwin.LOOP_STRIDES) if v == 6))
+    win._loop_playing = True
+    seen = []
+    for _ in range(5):
+        win._loop_tick()
+        seen.append(int(win.fhr.text()))
+    assert seen == [6, 12, 18, 24, 0]
+
+
+def test_rocker_mode_bounces_at_the_ends(win):
+    forecast(win, 2)
+    fill_fan(win, [0, 1, 2])
+    win._loop_toggle_mode()
+    assert win.loop_mode.text() == "🔀"
+    win._loop_playing = True
+    seen = []
+    for _ in range(5):
+        win._loop_tick()
+        seen.append(int(win.fhr.text()))
+    assert seen == [1, 0, 1, 2, 1]
+
+
+def test_the_step_buttons_walk_the_drawn_ladder_clamped(win):
+    """◄/► move along DRAWN hours and clamp at the ends like the satellite
+    bar; │◄/►│ jump to the oldest/newest drawn hour, not the bar's ends --
+    F024 may not exist yet. Stepping is reading, so it pauses playback."""
+    forecast(win, 0)
+    fill_fan(win, [0, 1, 5])
+    win._loop_playing = True
+    win._loop_step(+1)
+    assert not win._loop_playing and win.fhr.text() == "1"
+    win._loop_step(+1)
+    assert win.fhr.text() == "5"
+    win._loop_step(+1)
+    assert win.fhr.text() == "5", "the last drawn hour must clamp, not wrap"
+    win._loop_ends(last=False)
+    assert win.fhr.text() == "0"
+    win._loop_ends(last=True)
+    assert win.fhr.text() == "5"
+
+
+def test_the_speed_button_cycles_and_names_the_mp4_rate(win):
+    """Same ladder as the satellite bar (1x/2x/4x/8x, 4x the default), and
+    _loop_fps is its exact MP4 translation -- the loop you watched is the
+    loop you file."""
+    assert win.loop_speed.text() == "4x" and win._loop_fps() == 4
+    win._loop_cycle_speed()
+    assert win.loop_speed.text() == "8x" and win._loop_fps() == 8
+    win._loop_cycle_speed()
+    assert win.loop_speed.text() == "1x" and win._loop_fps() == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda w: w.sector.setCurrentIndex(1),
+    lambda w: w.region.setCurrentText("Europe"),
+    lambda w: w.modes.setCurrentIndex(fb_mapwin.MODE_ANALYSIS),
+    lambda w: click(w, "500 mb Vorticity"),
+    lambda w: w.scrub.sliderPressed.emit(),
+])
+def test_taking_the_wheel_pauses_playback(change, win):
+    """Any manual move -- a new sector, region, mode or parameter, or a hand
+    on the scrubber -- is the user taking over, and playback yields."""
+    forecast(win, 0)
+    fill_fan(win, [0, 1])
+    win._loop_toggle()
+    assert win._loop_playing
+    change(win)
+    assert not win._loop_playing
+    assert win.loop_play.text() == "▶"
+
+
+def test_save_loop_minimal_hands_the_drawn_fan_to_preview(save_win):
+    """Minimal is the drawn frames, kept: ascending hour order, gaps skipped,
+    at the player's own fps -- handed to the owner's scratch-and-deck hook
+    the same way 💾 Save hands one figure."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    forecast(w, 0)
+    figs = fill_fan(w, [7, 0, 3])          # cache order is not hour order
+    w._save_loop()
+    (got, label, where, fps), = host.loops
+    assert got == [figs[0], figs[3], figs[7]]
+    assert w._checked().text() in label and "loop" in label
+    assert "F000" in where and "F007" in where
+    assert fps == w._loop_fps()
+    assert not host.spawned and not host.kept
+
+
+def test_save_loop_broadcast_queues_one_animate_job(save_win):
+    """Broadcast (TV) is ONE launcher job in the engine's own --animate mode:
+    the whole bar as --fhr 0-24/stride at the player's fps, want_anim so the
+    manifest lands on the deck's flip-player, pinned static like every
+    explicit save."""
+    host, w = save_win
+    _pick_look(w, "tv")
+    forecast(w, 12)
+    w._save_loop()
+    (command, out_name, interactive, want_anim), = host.spawned
+    assert want_anim is True and interactive is False
+    assert out_name == "DYNAMIC_CONUS"
+    assert os.path.basename(command[1]) == "forecast_maps.py"
+    assert "--animate" in command
+    assert command[command.index("--fhr") + 1] == \
+        f"0-{fb_mapwin.SCRUB_HOURS}/1"
+    assert command[command.index("--fps") + 1] == str(w._loop_fps())
+    assert not host.loops
+
+
+def test_save_loop_with_a_thin_fan_refuses(save_win):
+    """A loop needs two frames. One drawn hour warns instead of handing the
+    deck a one-frame animation it would refuse to load."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    forecast(w, 0)
+    fill_fan(w, [0])
+    w._save_loop()
+    assert not host.loops
+    assert "two hours" in w.status.text()
+
+
+def test_keep_mesoanalysis_loop_writes_frames_and_lands_on_the_deck(
+        tmp_path, monkeypatch):
+    """The owner's half of a Minimal loop save: frames written into the
+    preview scratch under mesoanalysis/<date>/<slug>/, named consecutively
+    for ffmpeg's frame_%03d, and the finished loop pushed onto the result
+    deck as an anim slide -- indistinguishable from an --animate run's, so
+    the deck's own 💾 Save files it in the output tree. The final progress
+    call (total, total) is the panel's re-arm signal, so it must arrive."""
+    w = owner()
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(tmp_path))
+    monkeypatch.setattr(frostbyte_gui, "_encode_anim_mp4",
+                        lambda d, f, fps, vf: ("", "no ffmpeg in tests"))
+    seen = []
+    figs = [plt.figure() for _ in range(3)]
+    assert w._keep_mesoanalysis_loop(
+        figs, "300 mb Jet loop", "United States · CONUS · F000–F024", 4,
+        progress=lambda done, total: seen.append((done, total))) is True
+    deadline = time.time() + 15
+    while (getattr(w, "_meso_loop_busy", False)
+           or not seen or seen[-1] != (3, 3)) and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert seen[-1] == (3, 3)
+    d = w._results[-1]
+    assert d["kind"] == "anim" and d["count"] == 3 and d["fps"] == 4
+    assert d["title"].startswith("300 mb Jet loop — ")
+    rel = os.path.relpath(d["dir"], str(tmp_path))
+    assert rel.split(os.sep)[0] == "mesoanalysis"
+    assert sorted(os.listdir(d["dir"])) == \
+        ["frame_000.png", "frame_001.png", "frame_002.png"]
+    w._anim_reset()                      # stop the deck player it started

@@ -102,6 +102,95 @@
     return [a[1], a[2], a[3], 255];
   }
 
+  /* ---- seam feathering: the engine's own blend rule, drawn ------------
+     A regional tile blitted opaque over the basin beneath it puts a hard
+     rectangle on the map exactly where the METEOROLOGY has a handoff. The
+     engine never draws that seam: its blends carry a higher-res model at
+     full weight on its own coverage and feather it into the base across
+     ~1.5 degrees (weather_maps' coverage_weight and the tier feather in
+     blend_upper_air_models). A stitched view that pastes instead of
+     feathering reads as a picture taped over another picture -- which is
+     what it was.
+
+     So: where a BIGGER tile holds the ground under a smaller tile's edge,
+     the smaller tile's alpha ramps from 0 at that edge to 1 by FEATHER_DEG
+     inward, and the tile beneath shows through the ramp. An edge with
+     nothing beneath it stays hard, deliberately -- feathering there would
+     fade real data into bare background, which reads as the field dying
+     at the frame rather than as a model handoff. */
+  var FEATHER_DEG = 1.5;
+  /* Do the [a,b] intervals in `list` jointly cover [lo,hi]? A sorted sweep,
+     because backing is a UNION: CONUS's southern edge rests on East Pacific
+     west of -75 and on the Atlantic east of -100, and neither alone reaches
+     across it. Requiring a single tile would leave the Gulf seam hard --
+     the most visible paste line on the whole map. */
+  function spans(list, lo, hi) {
+    var EPS = 1e-6, at = lo, k;
+    list.sort(function (a, b) { return a[0] - b[0]; });
+    for (k = 0; k < list.length; k++) {
+      if (list[k][0] > at + EPS) return false;
+      if (list[k][1] > at) at = list[k][1];
+    }
+    return at >= hi - EPS;
+  }
+  function featherEdges(i) {
+    var e = T[i].ex;
+    /* never eat more than a quarter of the tile from each side */
+    var f = Math.min(FEATHER_DEG, (e[1] - e[0]) / 4, (e[3] - e[2]) / 4);
+    var iv = {w: [], e: [], s: [], n: []}, j, b, lo, hi;
+    /* only tiles PAINTED BEFORE this one (bigger area) are beneath it. A
+       tile backs an edge over the part of the edge's span it reaches,
+       provided it holds the full FEATHER_DEG strip inward of the edge. */
+    for (j = 0; j < i; j++) {
+      b = T[j].ex;
+      lo = Math.max(e[2], b[2]); hi = Math.min(e[3], b[3]);
+      if (lo < hi) {
+        if (b[0] <= e[0] && b[1] >= e[0] + f) iv.w.push([lo, hi]);
+        if (b[0] <= e[1] - f && b[1] >= e[1]) iv.e.push([lo, hi]);
+      }
+      lo = Math.max(e[0], b[0]); hi = Math.min(e[1], b[1]);
+      if (lo < hi) {
+        if (b[2] <= e[2] && b[3] >= e[2] + f) iv.s.push([lo, hi]);
+        if (b[2] <= e[3] - f && b[3] >= e[3]) iv.n.push([lo, hi]);
+      }
+    }
+    /* an edge only PARTLY backed stays hard: one gradient across it would
+       blend half the edge into data and fade the other half into bare
+       background, and the second half is the lie */
+    return {f: f,
+            w: spans(iv.w, e[2], e[3]), e: spans(iv.e, e[2], e[3]),
+            s: spans(iv.s, e[0], e[1]), n: spans(iv.n, e[0], e[1])};
+  }
+  function featherTile(tt, i) {
+    var ed = featherEdges(i);
+    if (!(ed.w || ed.e || ed.s || ed.n) || !tt.cv) return;
+    var w = tt.cv.width, h = tt.cv.height;
+    if (!(w > 2 && h > 2)) return;
+    var c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    var g = c.getContext("2d");
+    g.drawImage(tt.cv, 0, 0);
+    /* destination-out with a gradient EATS alpha: all of it at the edge,
+       none FEATHER_DEG inward. Two adjacent edges multiply where their
+       rects overlap, which rounds the corner instead of notching it. */
+    g.globalCompositeOperation = "destination-out";
+    var fx = Math.max(1, ed.f / (tt.ex[1] - tt.ex[0]) * w);
+    var fy = Math.max(1, ed.f / (tt.ex[3] - tt.ex[2]) * h);
+    function wipe(gx0, gy0, gx1, gy1, rx, ry, rw, rh) {
+      var gr = g.createLinearGradient(gx0, gy0, gx1, gy1);
+      gr.addColorStop(0, "rgba(0,0,0,1)");
+      gr.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = gr;
+      g.fillRect(rx, ry, rw, rh);
+    }
+    /* canvas y runs north -> south: row 0 is the tile's NORTH edge */
+    if (ed.w) wipe(0, 0, fx, 0,     0, 0, fx, h);
+    if (ed.e) wipe(w, 0, w - fx, 0, w - fx, 0, fx, h);
+    if (ed.n) wipe(0, 0, 0, fy,     0, 0, w, fy);
+    if (ed.s) wipe(0, h, 0, h - fy, 0, h - fy, w, fy);
+    tt.cv = c;
+  }
+
   /* Each tile becomes one pre-painted canvas.
 
      A tile with `img` IS the engine's own rendered chart -- your isotach
@@ -136,23 +225,24 @@
     tt.cv = c2; tt.ready = true;
   }
   for (var pi = 0; pi < T.length; pi++) {
-    (function (tt) {
+    (function (tt, ti) {
       if (tt.img) {
         pending++;
         var im = new Image();
         im.onload = function () {
           tt.cv = im; tt.ready = true;
+          featherTile(tt, ti);
           if (--pending === 0) draw();      /* one redraw when all are in */
         };
         im.onerror = function () {
-          if (tt.nx && tt.ny) paintField(tt);
+          if (tt.nx && tt.ny) { paintField(tt); featherTile(tt, ti); }
           if (--pending === 0) draw();
         };
         im.src = "data:image/png;base64," + tt.img;
       } else if (tt.nx && tt.ny) {
-        paintField(tt);
+        paintField(tt); featherTile(tt, ti);
       }
-    })(T[pi]);
+    })(T[pi], pi);
   }
 
   /* ---- view ----------------------------------------------------------- */
@@ -195,9 +285,11 @@
     ctx.fillStyle = "#08131f"; ctx.fillRect(0, 0, W, H);
 
     /* the stitched field: one scaled blit per tile, biggest first, so a
-       tight regional product covers the broad one underneath it. Ground with
-       no tile stays background — an un-built region reads as absent rather
-       than as calm air. */
+       tight regional product covers the broad one underneath it — its edges
+       already feathered into that tile (see featherTile above), so the
+       handoff blends the way the engine's own model blends do instead of
+       reading as a paste-up. Ground with no tile stays background — an
+       un-built region reads as absent rather than as calm air. */
     ctx.imageSmoothingEnabled = true;
     for (var ti2 = 0; ti2 < T.length; ti2++) {
       var tt2 = T[ti2], te = tt2.ex;
