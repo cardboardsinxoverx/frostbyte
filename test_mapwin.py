@@ -94,6 +94,16 @@ def win():
     w.calls = []
     w._render = lambda cmd, ok, log, err: w.calls.append((cmd, ok, log, err))
     w._paint = lambda page: None            # no real canvas in a test
+    # The legacy suite exercises the CHART path. The panel now opens on
+    # Global and routes analysis clicks onto the globe, so pin the region
+    # back and disable the routing here; the globe-first behavior has its
+    # own tests below (test_the_panel_opens_on_the_globe and friends).
+    w.region.setCurrentText("United States")
+    # Construction on Global force-unchecked Prefetch (the world-render
+    # rule); the regional legacy suite expects it on, as it was when the
+    # panel opened regional.
+    w.prefetch.setChecked(True)
+    w._globe_click = lambda btn: False
     return w
 
 
@@ -350,13 +360,21 @@ def test_the_us_tab_carries_both_engines():
 
 @pytest.mark.parametrize("sector", GFS_SECTORS)
 def test_rap_only_parameters_grey_out_offshore(sector, win):
-    """Rule 6. RAP has no grid over any of these, so the shear ladder and the
-    925 mb suite cannot be computed — but the buttons stay put."""
+    """Rule 6. RAP has no grid over any of these, so the RAP-only CHARTS
+    cannot be computed — but a product the GLOBE can build (the 925 suite)
+    stays clickable with the dual tooltip, and only chart-and-globe
+    incapable products grey out. Greyed, never hidden."""
     win.sector.setCurrentText("CONUS")
     assert all(b.isEnabled() for b in all_buttons(win) if b.engine == "rap")
     win.sector.setCurrentText(sector)
     rap = [b for b in all_buttons(win) if b.engine == "rap"]
-    assert rap and not any(b.isEnabled() for b in rap)
+    assert rap, "test is vacuous"
+    import fb_meso_global
+    for b in rap:
+        if fb_meso_global.supports(b.subcommand):
+            assert b.isEnabled() and "GLOBE" in b.toolTip(), b.text()
+        else:
+            assert not b.isEnabled(), b.text()
     assert not any(b.isHidden() for b in rap), "greyed out, not hidden"
     assert "RAP only" in rap[0].toolTip()
 
@@ -673,6 +691,12 @@ def _drawn(panel):
     calls = []
     panel._render = lambda cmd, ok, log, err: calls.append((cmd, ok))
     panel._paint = lambda page: None
+    # chart-path exercise: the shared panel opens on Global, which routes
+    # clicks onto the globe AND forces Prefetch off (the world-render
+    # rule) — pin the regional chart context, like the win fixture does
+    panel._globe_click = lambda b: False
+    panel.region.setCurrentText("United States")
+    panel.prefetch.setChecked(True)
     for btns in panel.buttons.values():
         for b in btns:
             if b.text() == "500 mb Vorticity":
@@ -762,11 +786,10 @@ def test_pop_out_goes_straight_to_the_chart():
 
 
 def test_the_map_button_arms_on_the_current_region():
-    """CONUS by construction the first time; whatever the strip already
-    carried every other time. Both are just "the region combo's current
-    value", which the landing map reads when shown."""
+    """Whatever the strip carries is what the landing map arms — the region
+    combo's current value, nothing else (Global by construction now)."""
     p = owner()._meso
-    assert p.region.currentText() == "United States"   # untouched default
+    p.region.setCurrentText("United States")
     try:
         p._show_landing()
         assert p._landing_panel.map.armed() == "conus"
@@ -779,7 +802,7 @@ def test_the_map_button_arms_on_the_current_region():
         assert p._landing_panel.map.armed() == "eu"
     finally:
         p._hide_landing()
-        p.region.setCurrentText("United States")       # leave as found
+        p.region.setCurrentText("Global")              # leave as found
 
 
 def test_picking_on_the_landing_map_reveals_the_panel_and_sets_the_region():
@@ -793,7 +816,7 @@ def test_picking_on_the_landing_map_reveals_the_panel_and_sets_the_region():
         assert p._landing.isHidden()
     finally:
         p._hide_landing()
-        p.region.setCurrentText("United States")
+        p.region.setCurrentText("Global")              # leave as found
 
 
 def test_keep_the_current_view_skips_the_landing_map():
@@ -801,12 +824,13 @@ def test_keep_the_current_view_skips_the_landing_map():
     the same one click as changing their mind would — it is not a second,
     lesser path."""
     p = owner()._meso
+    before = p.region.currentText()
     try:
         p._show_landing()
         p._skip_landing()
         assert not p._content.isHidden()
         assert p._landing.isHidden()
-        assert p.region.currentText() == "United States"   # untouched
+        assert p.region.currentText() == before     # untouched
     finally:
         p._hide_landing()
 
@@ -983,17 +1007,22 @@ def test_the_mesoanalysis_tab_is_never_persisted():
 
 
 def test_it_opens_in_a_known_state_every_time():
-    """CONUS, 300 mb winds, roads off -- every launch, no exceptions.
+    """GLOBAL, 300 mb winds, roads off -- every launch, no exceptions.
+    (Globe-first since 2026-08-29: the planet is what a launch means.)
 
     Built FRESH rather than read off owner()._meso: that panel is shared across
     this module and earlier tests have clicked around in it, so asserting on it
     would be asserting on their leftovers instead of on what a launch gives you.
     """
     p = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
-    assert p.region.currentText() == "United States"
-    assert p.sector.currentText() == "CONUS"
+    assert p.region.currentText() == "Global"
+    assert p.sector.currentText() == "(whole region)"
     assert p._checked().text() == fb_mapwin.DEFAULT_PARAM == "300 mb Jet"
     assert p.roads.isChecked() is False
+    assert p.prefetch.isChecked() is False   # the world-render rule
+    # ...and one region pick away, the regional chart contract is intact
+    p.region.setCurrentText("United States")
+    assert p.sector.currentText() == "CONUS"
     cmd, _why = p.build_command(p._checked().subcommand)
     assert os.path.basename(cmd[0]) == "weather_maps.py"
     assert cmd[1] == "wind300"
@@ -1436,12 +1465,21 @@ def test_global_forecasts_are_the_same_adapter_at_an_fhr(win):
 
 
 def test_the_rap_only_parameters_grey_out_on_global(win):
-    """Global is GFS, so the shear ladder and the 925 mb suite cannot be
-    computed -- greyed out, never hidden (Rule 6)."""
+    """Global is GFS, so the RAP-only CHARTS cannot be computed there — but
+    a RAP-tagged product whose GLOBE form exists stays clickable (the 925
+    suite), with the tooltip naming which half is gated. Only a product
+    neither engine nor globe can serve greys out (the shear ladder) — and
+    it greys, never hides (Rule 6)."""
     win.region.setCurrentText("Global")
     rap = [b for b in all_buttons(win) if b.engine == "rap"]
     assert rap, "test is vacuous"
-    assert not any(b.isEnabled() for b in rap)
+    import fb_meso_global
+    for b in rap:
+        if fb_meso_global.supports(b.subcommand):
+            assert b.isEnabled(), f"{b.text()} is globe-capable but greyed"
+            assert "GLOBE" in b.toolTip()
+        else:
+            assert not b.isEnabled(), f"{b.text()} has no path but is live"
     assert not any(b.isHidden() for b in rap), "greyed out, not hidden"
 
 
@@ -1714,6 +1752,69 @@ def test_background_paints_never_steal_the_globe(win, tmp_path, monkeypatch):
         "...and the still-draining queue stole it again"
 
 
+def test_the_panel_opens_on_the_globe(tmp_path, monkeypatch):
+    """Globe-first: the region defaults to Global, an ANALYSIS click on a
+    supported product shows its newest built page instantly (no render),
+    and 🗺 Chart is what CREATES the PlateCarree chart now."""
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
+                        raising=False)
+    f = tmp_path / "global_vort500.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda s: str(f) if s == "vort500" else None,
+                        raising=False)
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    assert w._region() == "Global", "the region no longer defaults to Global"
+
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "500 mb Vorticity":
+                w._on_param(b)
+    assert not w.calls, "an analysis click still rendered a chart"
+    assert w.stack.currentWidget() is w._globe_pane, \
+        "the click did not land on the globe"
+
+    w._make_chart()                       # the explicit chart ask
+    assert w.calls, "🗺 Chart no longer creates the chart"
+
+
+def test_a_globe_capable_product_stays_clickable_on_gfs_sectors():
+    """The RAP-only gate is a CHART fact; with the globe able to build the
+    product, the button stays enabled and the tooltip says which half is
+    gated (a 925 wind on the Global region, for instance)."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    assert w._region() == "Global"
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "925 mb Wind":
+                assert b.isEnabled(), \
+                    "925 wind is globe-capable but greyed out"
+                assert "GLOBE" in b.toolTip()
+            if b.text() == "Sfc-6 km Shear":
+                assert not b.isEnabled(), \
+                    "a product with no globe form came ungated"
+
+
+def test_the_globe_first_boot_skips_the_warm_world_chart(tmp_path,
+                                                         monkeypatch):
+    """With Global as the region and a built globe on disk, warm_start must
+    NOT queue a full global PlateCarree render behind the landing — that
+    held the engine for minutes against the first real ask."""
+    f = tmp_path / "global_300mb.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest", lambda: str(f),
+                        raising=False)
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w.warm_start()
+    assert not w.calls, "the warm chart rendered behind the globe landing"
+    assert w.warm_landed()
+
+
 def test_every_tropical_section_reaches_the_equator():
     """A tropical basin whose frame stops short of latitude 0 hides the ITCZ
     and the genesis belt it exists to watch. NH basins put their SOUTH edge
@@ -1920,6 +2021,9 @@ def save_win():
         host, frostbyte_gui.WeatherLauncherApp._mapwin_script,
         lambda *a: None)
     w._render = lambda cmd, ok, log, err: None
+    # Same pin as the win fixture: these test the CHART/save flows, which
+    # are region-relative, and the panel opens on Global now.
+    w.region.setCurrentText("United States")
     pw = QWidget()
     pw._fb_page = Page(plt.figure(), title="a chart on screen")
     w._page_widget = pw

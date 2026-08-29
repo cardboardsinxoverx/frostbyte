@@ -532,6 +532,9 @@ class MesoPanel(QWidget):
         self._globe_keep_btn = None
         self._globe_path = ""
         self._globe_landed = False
+        # The forecast model the user actually chose, parked while a
+        # GFS-only domain forces the combo to GFS (see _sync_buttons).
+        self._model_parked = None
         # True while the globe holds the stack AGAINST background paints.
         # Set every time the globe comes up, cleared by a fresh deliberate
         # chart ask (a parameter click, ▶). The first cut keyed this on
@@ -840,6 +843,14 @@ class MesoPanel(QWidget):
         self.region = QComboBox()
         self.region.addItems(list(REGIONS))
         self.region.setMinimumWidth(150)
+        # The panel opens GLOBAL: the globe is the main view and every
+        # product builds on it, so the region a click means by default is
+        # the planet. The regional PlateCarree charts are still one region
+        # pick away — they just stop being what a bare click lands on.
+        # (Evan, 2026-08-29: "all products should be a globe, and the
+        # dropdown should default to global.")
+        if "Global" in REGIONS:
+            self.region.setCurrentText("Global")
         row.addWidget(self.region)
 
         if fb_pickmap is not None:
@@ -1097,6 +1108,19 @@ class MesoPanel(QWidget):
             "they stay charts.")
         self.globe_world_btn.clicked.connect(self._build_global)
         row.addWidget(self.globe_world_btn)
+
+        # APPENDED last, same convention. The PlateCarree charts became a
+        # CREATED thing when the globe became the click destination — this
+        # is where they are created from.
+        self.chart_btn = QPushButton("\U0001f5fa Chart")
+        self.chart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chart_btn.setToolTip(
+            "Create the flat PlateCarree chart for the checked parameter — "
+            "the full engine render, in the chart pane. Clicking a "
+            "parameter shows its globe; this is the button that draws the "
+            "chart. \U0001f9f5 Last brings the globe back.")
+        self.chart_btn.clicked.connect(self._make_chart)
+        row.addWidget(self.chart_btn)
         return row
 
     def _build_categories(self):
@@ -1334,15 +1358,28 @@ class MesoPanel(QWidget):
     def _sync_buttons(self):
         """Grey out what this engine cannot draw, and show Mideast's extra."""
         gfs = (self._sector_engine() == "gfs")
+        try:
+            import fb_meso_global
+            _globe_ok = fb_meso_global.supports
+        except Exception:                                     # noqa: BLE001
+            _globe_ok = lambda s: False                       # noqa: E731
         for btns in self.buttons.values():
             for b in btns:
                 if b is self._mideast_btn:
                     continue
-                ok = not (gfs and b.engine == "rap")
+                chart_ok = not (gfs and b.engine == "rap")
+                # A RAP-only CHART no longer disables the button when the
+                # GLOBE can build the product — the click lands on the
+                # globe now, and the tooltip says which half is gated.
+                ok = chart_ok or _globe_ok(getattr(b, "subcommand", None))
                 b.setEnabled(ok)
-                b.setToolTip("" if ok else
-                             "RAP only — this is computed from RAP's native "
-                             "levels, and this sector is drawn from GFS.")
+                b.setToolTip(
+                    "" if chart_ok else
+                    ("RAP only as a chart on this sector — the GLOBE "
+                     "still builds this product, and clicking shows it."
+                     if ok else
+                     "RAP only — this is computed from RAP's native "
+                     "levels, and this sector is drawn from GFS."))
         me = (self._region() == "Middle East")
         self._mideast_btn.setVisible(me)
         # A disabled button can still be the CHECKED one after a sector change.
@@ -1388,9 +1425,21 @@ class MesoPanel(QWidget):
         can_choose = self._is_us() and self._sector_engine() == "rap"
         self.model.setEnabled(can_choose and self._is_forecast())
         if not can_choose:
+            # FORCED, not chosen: park what the user had and restore it the
+            # moment a domain that can honor it returns. Without the park,
+            # opening on Global (the default now) trampled the Blend down
+            # to GFS for the whole session — the exact quiet reset the
+            # comment above promises never happens.
+            if self._model_parked is None:
+                self._model_parked = self.model.currentText()
             self.model.blockSignals(True)
             self.model.setCurrentText("GFS")
             self.model.blockSignals(False)
+        elif self._model_parked is not None:
+            self.model.blockSignals(True)
+            self.model.setCurrentText(self._model_parked)
+            self.model.blockSignals(False)
+            self._model_parked = None
 
     def _is_forecast(self):
         return self.modes.currentIndex() == MODE_FORECAST
@@ -1818,9 +1867,16 @@ class MesoPanel(QWidget):
         # reads as a hang -- so playback stops and ▶ restarts it on the new
         # parameter's own frames.
         self._loop_pause()
+        self._check_only(btn)
+        # ANALYSIS clicks land on the GLOBE now (all products are a globe;
+        # the PlateCarree charts are CREATED, via 🗺 Chart, not browsed
+        # into). A product with no globe form yet, and every FORECAST
+        # click, keeps the chart path unchanged.
+        if (self.modes.currentIndex() == MODE_ANALYSIS
+                and self._globe_click(btn)):
+            return
         self._user_clicked = True
         self._globe_hold = False       # a deliberate chart ask outranks it
-        self._check_only(btn)
         self._show(btn)
         self._queue_prefetch()
 
@@ -2058,6 +2114,42 @@ class MesoPanel(QWidget):
             return None
         mb = int(m.group(1))
         return mb * 100 if 100 <= mb <= 1000 else None
+
+    def _globe_click(self, btn):
+        """Route one ANALYSIS parameter click onto the globe. Returns False
+        when the product has no globe form (the caller falls through to the
+        chart path). The newest built page for the product shows instantly;
+        with nothing on disk the build starts, under all the usual engine
+        guards."""
+        sub = getattr(btn, "subcommand", None)
+        try:
+            import fb_meso_global
+            if not (sub and fb_meso_global.supports(sub)):
+                return False
+        except Exception:                                     # noqa: BLE001
+            return False
+        newest = getattr(self._owner, "_mapwin_globe_product_path",
+                         lambda s: None)(sub)
+        if newest and self.show_globe(newest):
+            self.status.setText(
+                f"\U0001f310 {btn.text()} — the newest build, off disk. "
+                f"\U0001f310 Global refreshes it.")
+            return True
+        self._build_global()
+        return True
+
+    def _make_chart(self):
+        """CREATE the PlateCarree chart for the checked parameter — the old
+        click behavior, now an explicit ask. Renders in the chart pane over
+        the globe; 🧵 Last brings the globe back."""
+        btn = self._checked()
+        if btn is None:
+            self.status.setText("⚠ Pick a parameter first.")
+            return
+        self._user_clicked = True
+        self._globe_hold = False
+        self._show(btn)
+        self._queue_prefetch()
 
     def _build_global(self):
         """Build the one-blend global view for the CHECKED product.
@@ -2568,6 +2660,16 @@ class MesoPanel(QWidget):
         """
         btn = self._checked()
         if btn is None or self._active is not None:
+            return
+        # Globe-first boot: with the region on Global and a built globe on
+        # disk, the OPENING VIEW is the landing pane, and pre-rendering a
+        # full GLOBAL PlateCarree chart behind it would hold the render
+        # queue for minutes against the user's first real ask. Regional
+        # defaults keep the warm chart exactly as before.
+        if self._region() == "Global" and \
+                getattr(self._owner, "_mapwin_globe_newest",
+                        lambda: None)():
+            self._warm_done = True
             return
         self._warm_key = self.key_for(btn.subcommand)
         self._warm_done = False

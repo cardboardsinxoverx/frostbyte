@@ -47,9 +47,13 @@ def test_build_tile_runs_the_engines_own_global_sector(monkeypatch):
 
     monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
     tile = fb_meso_global.build_tile(30000)
-    # the level asked for, then the 500-hPa temperature the classification
-    # wants — the same second fetch the drawn chart makes
-    assert seen["levels"] == [30000, 50000]
+    # the level asked for, the 500-hPa temperature the classification
+    # wants (the chart's own second fetch), then the two regional INSET
+    # blends at the same level — CONUS and Europe, where the local models
+    # have finer detail to land
+    assert seen["levels"] == [30000, 50000, 30000, 30000]
+    assert seen["extents"][2] == [-125.0, -66.5, 20.0, 50.0]
+    assert seen["extents"][3] == [-25.0, 45.0, 35.0, 71.0]
     # the extent came through apply_sector(GLOBAL_SECTOR) and then widened
     # to the pole — the chart's ±85 is a PlateCarree frame choice, and the
     # polar discs need the pole the way npolar/spolar draw it
@@ -388,5 +392,6 @@ def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):
     data = json.loads(re.search(r'id="fb-data">(.*?)</script>',
                                 open(out, encoding="utf-8").read(),
                                 re.S).group(1).replace("<\\/", "</"))
-    assert len(data["tiles"]) == 1
+    # base plus the CONUS and Europe insets, one payload
+    assert len(data["tiles"]) == 3
     assert data["meta"]["title"] == "Global 300 mb Wind"

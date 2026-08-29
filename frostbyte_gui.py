@@ -8562,6 +8562,26 @@ class WeatherLauncherApp(QMainWindow):
         cands = [p for pat in pats for p in glob.glob(pat)]
         return max(cands, key=os.path.getmtime) if cands else None
 
+    def _mapwin_globe_product_path(self, subcommand):
+        """The newest built globe page for ONE product, or None. What a
+        parameter click shows instantly; 🌐 Global is the rebuild."""
+        import glob
+        try:
+            import fb_meso_global as g
+        except Exception:                                     # noqa: BLE001
+            return None
+        if subcommand in g.JET_PRODUCTS:
+            stem = f"global_{g.JET_PRODUCTS[subcommand] // 100}mb"
+        elif g.supports(subcommand):
+            stem = f"global_{subcommand}"
+        else:
+            return None
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", stem + ".html"),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
+                             stem + ".html")]
+        cands = [p for pat in pats for p in glob.glob(pat)]
+        return max(cands, key=os.path.getmtime) if cands else None
+
     def _mapwin_globe_reopen(self):
         """The newest built map, reopened without a rebuild — the panel's
         embedded pane by way of _open_globe_window's routing. Returns the

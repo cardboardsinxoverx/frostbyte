@@ -184,6 +184,56 @@ def _vort_marks(grid_x, grid_y, vort):
              "v": float(vort[y, x])} for y, x in zip(ys, xs)]
 
 
+# Where the planet genuinely gets sharper: the regions whose local models
+# ride the global tier ladder. An inset re-runs the SAME blend on the
+# region's own extent, where blend_grid_res drops to 0.1° and the NAM 3 km
+# nest / ICON-EU land on a grid fine enough to show what they know. The
+# inset ships as its own tile at a 0.1° wire; the viewer feathers its edges
+# into the world tile and answers the hover from it (smallest tile first),
+# so zooming into CONUS or Europe reads the regional model, seam blended.
+INSETS = [
+    ("CONUS", [-125.0, -66.5, 20.0, 50.0]),
+    ("Europe", [-25.0, 45.0, 35.0, 71.0]),
+]
+
+
+def _inset_tiles(level_pa, variable=None, fmeta=None, wv=False):
+    """High-res inset tiles for the current build. Runs INSIDE the caller's
+    engine borrow (after _point_global, before the final reset): each inset
+    re-points EXTENT at its region, blends at the region's own resolution,
+    derives the same field, and restores nothing — the caller's finally
+    resets the engine for everyone. Field-sharpening only: contour ladders,
+    jets, streaks and obs all stay on the world tile, or every line would
+    draw twice a half-pixel apart."""
+    import weather_maps as wm
+    out = []
+    for label, ext in INSETS:
+        try:
+            wm.EXTENT[:] = list(ext)
+            grid_x, grid_y, _h, u, v, temp, rh = wm.blend_upper_air_models(
+                level_pa, list(ext))
+            if grid_x is None or u is None:
+                continue
+            fld = None
+            fm = None
+            if wv:
+                fld = np.interp(np.clip(rh, 0, 100),
+                                WV_RH_POINTS, WV_TEMP_POINTS)
+                fm = dict(fmeta or {})
+            elif variable is not None:
+                fld = _derive(variable, level_pa, grid_x, grid_y,
+                              u, v, temp, rh)
+                fm = dict(fmeta or {})
+            src = getattr(wm, "_UA_SOURCE_TAG", "") or "GFS"
+            out.append(fb_meso_web.tile(
+                grid_x, grid_y, u, v, name=label, source=src,
+                field=fld, fmeta=fm, step_deg=0.1))
+            logging.info("global inset %s: %s ready", label, src)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global inset %s skipped (%s)", label, e)
+    return out
+
+
 def _point_global(wm, us):
     """Re-target the engine at the global sector, poles included."""
     us.apply_sector(us.GLOBAL_SECTOR)
@@ -360,11 +410,14 @@ def build_tile(level_pa):
         logging.info("global field: %s at %d mb ready, %d jet core(s) "
                      "(last tier tag: %s)", src, level_pa // 100,
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
-        return fb_meso_web.tile(grid_x, grid_y, u, v,
-                                name=GLOBAL_TILE_NAME, source=src,
-                                axes=axes, cores=cores, streaks=streaks,
-                                hgt_lines=_height_lines(grid_x, grid_y,
-                                                        hgt, level_pa))
+        t = fb_meso_web.tile(grid_x, grid_y, u, v,
+                             name=GLOBAL_TILE_NAME, source=src,
+                             axes=axes, cores=cores, streaks=streaks,
+                             hgt_lines=_height_lines(grid_x, grid_y,
+                                                     hgt, level_pa),
+                             step_deg=0.25)
+        t["_insets"] = _inset_tiles(level_pa)
+        return t
     finally:
         wm.reset_engine()
 
@@ -380,8 +433,9 @@ def emit(out_dir, level_pa, tile=None):
         tile = build_tile(level_pa)
     from datetime import datetime, timezone
     mb = level_pa // 100
+    tiles = [tile] + (tile.pop("_insets", None) or [])
     return fb_meso_web.emit(
-        out_dir, f"global_{mb}mb", [tile],
+        out_dir, f"global_{mb}mb", tiles,
         meta={"title": f"Global {mb} mb Wind",
               "source": f"{tile.get('source', '')} · jet streaks & axes",
               "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})
@@ -408,11 +462,14 @@ def build_product_tile(subcommand):
         src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
         logging.info("global %s: %s at %d mb ready",
                      subcommand, variable, level_pa // 100)
-        return fb_meso_web.tile(
+        fm = {"label": label, "lo": float(lo), "hi": float(hi),
+              "ramp": _sample_cmap(cmap)}
+        t = fb_meso_web.tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
-            field=fld, fmeta={"label": label, "lo": float(lo),
-                              "hi": float(hi), "ramp": _sample_cmap(cmap)})
+            field=fld, fmeta=fm, step_deg=0.25)
+        t["_insets"] = _inset_tiles(level_pa, variable=variable, fmeta=fm)
+        return t
     finally:
         wm.reset_engine()
 
@@ -442,12 +499,14 @@ def build_wv_tile():
         src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
         logging.info("global 500wv: simulated WV ready, %d vort maxima",
                      len(marks))
-        return fb_meso_web.tile(
+        fm = {"label": "WV Temp (°C)", "lo": -109.0, "hi": 0.0,
+              "ramp": _wv_ramp()}
+        t = fb_meso_web.tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
-            field=sim, fmeta={"label": "WV Temp (°C)", "lo": -109.0,
-                              "hi": 0.0, "ramp": _wv_ramp()},
-            marks=marks)
+            field=sim, fmeta=fm, marks=marks, step_deg=0.25)
+        t["_insets"] = _inset_tiles(50000, fmeta=fm, wv=True)
+        return t
     finally:
         wm.reset_engine()
 
@@ -593,13 +652,37 @@ def build_sfc_tile():
                "assimilated")
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
-        return fb_meso_web.tile(
+        fm = {"label": "2 m Temperature (°F)",
+              "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
+              "ramp": _ga_temp_ramp()}
+        t = fb_meso_web.tile(
             grid_x, grid_y, u_ms, v_ms, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
-            field=g_temp, fmeta={"label": "2 m Temperature (°F)",
-                                 "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
-                                 "ramp": _ga_temp_ramp()},
-            centers=centers, obs=obs)
+            field=g_temp, fmeta=fm,
+            centers=centers, obs=obs, step_deg=0.25)
+        # One surface inset: CONUS at the CONUS blend's own 0.1°, where
+        # RTMA 2.5 km and HRRR have real detail to show. No Europe inset —
+        # the surface source there IS GFS 0.25, and a finer grid over it
+        # invents nothing.
+        try:
+            cext = list(INSETS[0][1])
+            wm.EXTENT[:] = cext
+            rap2 = wm.fetch_rap_full(cext)
+            hrrr2 = wm.fetch_hrrr_sfc(cext)
+            rtma2 = wm.fetch_rtma_sfc(cext)
+            gfs2 = wm.fetch_gfs_sfc(cext)
+            gy2, gx2, t2, d2, u2, v2, p2 = wm.blend_surface_models(
+                rap2, hrrr2, rtma2, cext, gfs_data=gfs2)
+            del rap2, hrrr2, rtma2, gfs2
+            if gx2 is not None:
+                t["_insets"] = [fb_meso_web.tile(
+                    gx2, gy2, np.asarray(u2, dtype="float64") / KT,
+                    np.asarray(v2, dtype="float64") / KT,
+                    name="CONUS", source="RAP · HRRR · RTMA",
+                    field=t2, fmeta=fm, step_deg=0.1)]
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("surface CONUS inset skipped (%s)", e)
+        return t
     finally:
         wm.reset_engine()
 
@@ -613,8 +696,9 @@ def emit_for(out_dir, subcommand):
         return emit(out_dir, JET_PRODUCTS[subcommand])
     if subcommand == SFC_PRODUCT:
         from datetime import datetime, timezone
+        _t = build_sfc_tile()
         return fb_meso_web.emit(
-            out_dir, "global_mslp", [build_sfc_tile()],
+            out_dir, "global_mslp", [_t] + (_t.pop("_insets", None) or []),
             meta={"title": "Global Surface Analysis & MSLP",
                   "source": "RAP · HRRR · RTMA blended, GFS beyond · "
                             "NDBC + METAR assimilated",
@@ -622,8 +706,9 @@ def emit_for(out_dir, subcommand):
                            .strftime("%d %b %Y %HZ")})
     if subcommand == WV_PRODUCT:
         from datetime import datetime, timezone
+        _t = build_wv_tile()
         return fb_meso_web.emit(
-            out_dir, "global_500wv", [build_wv_tile()],
+            out_dir, "global_500wv", [_t] + (_t.pop("_insets", None) or []),
             meta={"title": "Global 500 mb Vort / WV (simulated)",
                   "source": "GFS 0.25° · ICON-EU + NAM 3 km where they "
                             "reach · RH-simulated water vapor",
@@ -635,8 +720,9 @@ def emit_for(out_dir, subcommand):
     from datetime import datetime, timezone
     level_pa, _variable, _cmap, label, _lo, _hi = UA_PRODUCTS[subcommand]
     tile = build_product_tile(subcommand)
+    tiles = [tile] + (tile.pop("_insets", None) or [])
     return fb_meso_web.emit(
-        out_dir, f"global_{subcommand}", [tile],
+        out_dir, f"global_{subcommand}", tiles,
         meta={"title": f"Global {level_pa // 100} mb "
                        f"{label.split(' (')[0]}",
               "source": tile.get("source", ""),

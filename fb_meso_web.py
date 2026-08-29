@@ -162,7 +162,7 @@ def _thin(grid_x, grid_y, step_deg):
 
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
-         hgt_unit="dam", centers=None, obs=None):
+         hgt_unit="dam", centers=None, obs=None, step_deg=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -175,7 +175,12 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
     `axes` and `cores` ride ALONG with the tile that produced them, so a
     region's jet analysis cannot end up drawn over a region that did not run.
     """
-    sx, sy = _thin(grid_x, grid_y, WIRE_STEP_DEG)
+    # A REGIONAL INSET ships finer than the world: the base tile keeps the
+    # 0.5° wire (a planet the eye reads at synoptic scale), an inset passes
+    # the step its own blend earned — 0.1° where the NAM nest / ICON-EU
+    # actually landed — and zooming in reads the finer tile because the
+    # viewer samples smallest-tile-first.
+    sx, sy = _thin(grid_x, grid_y, step_deg or WIRE_STEP_DEG)
     gx = np.asarray(grid_x)[::sy, ::sx]
     gy = np.asarray(grid_y)[::sy, ::sx]
     us = np.asarray(u, dtype="float64")[::sy, ::sx]
