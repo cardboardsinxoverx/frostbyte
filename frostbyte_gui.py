@@ -8587,20 +8587,29 @@ class WeatherLauncherApp(QMainWindow):
         win.activateWindow()
 
     def _mapwin_globe_newest(self):
-        """The newest global or stitched map on disk, or None. Previews
-        (dated, and the older undated layout builds before the scheme change
-        left behind) and kept copies all count; newest mtime wins, because
-        "the one I just built" and "the one I kept yesterday" arrive on the
-        same ask and recency is the only tiebreak that matches what was
-        meant."""
+        """The newest GLOBAL data build on disk — falling back to the newest
+        stitched picture page only when no global build exists — or None.
+        Previews (dated, and the older undated layout builds before the
+        scheme change left behind) and kept copies all count; newest mtime
+        wins WITHIN a family, because "the one I just built" and "the one I
+        kept yesterday" arrive on the same ask.
+
+        The stitched pages lost the head of the line when the globe became
+        the panel's main view: a picture stitch cannot cover the poles or
+        answer the hover, and one template rebake that touched every file
+        in the same second left the stitch LOOKING newest — the pane landed
+        on the paste-up showing a donut hole where the polar data belongs
+        (Evan: "polar charts are not being used")."""
         import glob
-        pats = [os.path.join(root, *mid, f"{stem}_*.html")
-                for stem in ("stitched", "global")
-                for root, mid in ((PREVIEW_ROOT, ("globe",)),
-                                  (PREVIEW_ROOT, ("globe", "*")),
-                                  (fb_paths.OUTPUT_DIR, ("globe", "*")))]
-        cands = [p for pat in pats for p in glob.glob(pat)]
-        return max(cands, key=os.path.getmtime) if cands else None
+
+        def newest(stem):
+            pats = [os.path.join(root, *mid, f"{stem}_*.html")
+                    for root, mid in ((PREVIEW_ROOT, ("globe",)),
+                                      (PREVIEW_ROOT, ("globe", "*")),
+                                      (fb_paths.OUTPUT_DIR, ("globe", "*")))]
+            cands = [p for pat in pats for p in glob.glob(pat)]
+            return max(cands, key=os.path.getmtime) if cands else None
+        return newest("global") or newest("stitched")
 
     def _globe_auto_tick(self):
         """One step of the CONSTANT globe refresh: find the stalest product

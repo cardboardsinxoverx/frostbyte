@@ -1968,6 +1968,14 @@ def test_the_reopen_finds_previews_and_kept_copies(tmp_path, monkeypatch):
     monkeypatch.setattr(owner(), "_open_globe_window", shown.append)
     assert owner()._mapwin_globe_reopen() == str(dated)
     assert shown == [str(dated)]
+    # a GLOBAL data build outranks every stitched picture page, however
+    # stale its mtime: the stitch cannot cover the poles or answer the
+    # hover, and a template rebake once made one LOOK newest and landed
+    # the pane on a paste-up with a hole where the polar data belongs
+    glb = prev / "globe" / "20260829" / "global_300mb.html"
+    glb.write_text("<html></html>")
+    os.utime(glb, (500, 500))                             # oldest of all
+    assert owner()._mapwin_globe_newest() == str(glb)
     # and with nothing anywhere, None — the panel's status line handles it
     monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT",
                         str(tmp_path / "nowhere"))
