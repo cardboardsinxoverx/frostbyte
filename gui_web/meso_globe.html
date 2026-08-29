@@ -72,7 +72,7 @@
             fex: t.field_extent || t.extent,
             ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
             spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
-            axes: t.axes || [], cores: t.cores || [],
+            axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
             img: t.img || null, cv: null, ready: false});
   }
   /* Union of every tile, for the initial view and the double-click reset:
@@ -326,6 +326,57 @@
       ctx.stroke();
     }
 
+    /* height contours — the chart's own dam ladder, as geometry. Same
+       levels draw_isobars contours on the drawn chart (weather_maps.
+       upper_air_height_levels), so the synoptic skeleton reads the same
+       here as on any FrostByte map of the same air. */
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(232,241,252,.60)";
+    var vspan = view.lon1 - view.lon0, hlbl = [];
+    for (var hti = 0; hti < T.length; hti++) {
+      var HL = T[hti].hgt || [];
+      for (var hi = 0; hi < HL.length; hi++) {
+        var hp = HL[hi].pts;
+        if (hp.length < 2) continue;
+        ctx.beginPath();
+        ctx.moveTo(lon2p(hp[0][0]), lat2p(hp[0][1]));
+        var acc = 0, lx = lon2p(hp[0][0]), ly = lat2p(hp[0][1]);
+        for (var hj = 1; hj < hp.length; hj++) {
+          var hx = lon2p(hp[hj][0]), hy = lat2p(hp[hj][1]);
+          if (Math.abs(hp[hj][0] - hp[hj - 1][0]) > 180) {
+            ctx.moveTo(hx, hy);
+          } else {
+            ctx.lineTo(hx, hy);
+            /* a label roughly every 460 px of drawn line, zoomed in far
+               enough that the numbers are information, not texture */
+            if (vspan < 220) {
+              acc += Math.hypot(hx - lx, hy - ly);
+              if (acc > 460) { hlbl.push([hx, hy, HL[hi].dam]); acc = 0; }
+            }
+          }
+          lx = hx; ly = hy;
+        }
+        ctx.stroke();
+      }
+    }
+    if (hlbl.length) {
+      ctx.font = "10px 'DejaVu Sans Mono',monospace";
+      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(5,12,20,.9)";
+      ctx.fillStyle = "#dfe9f5";
+      for (var hl = 0; hl < hlbl.length; hl++) {
+        var htxt = hlbl[hl][2] + " dam";
+        ctx.strokeText(htxt, hlbl[hl][0] + 3, hlbl[hl][1] - 3);
+        ctx.fillText(htxt, hlbl[hl][0] + 3, hlbl[hl][1] - 3);
+      }
+    }
+
+    /* wind barbs — drawn from the SAME arrays the hover readout answers
+       from, so a barb can never disagree with the number under it. Spacing
+       follows the screen, so zooming in refines them the way a chart's
+       skip would; feathers flip south of the equator exactly as the
+       charts' flip_barb=(lat<0) does. */
+    drawBarbs();
+
     /* jet axes — the 17-minute rasterization, as polylines. Per tile: a
        region's analysis belongs to the region that ran it. */
     ctx.lineCap = "round"; ctx.lineJoin = "round";
@@ -357,6 +408,90 @@
         ctx.fillStyle = "#e8f4ff"; ctx.font = "10px 'DejaVu Sans Mono',monospace";
         ctx.fillText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
       }
+    }
+  }
+
+  /* ---- wind barbs ----------------------------------------------------- */
+  function drawBarbs() {
+    var GAP = 56;                       /* px between stations */
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(223,233,245,.78)";
+    ctx.fillStyle = "rgba(223,233,245,.78)";
+    for (var bi = 0; bi < T.length; bi++) {
+      var tt = T[bi];
+      if (!tt.nx || !tt.ny || !tt.u || !tt.v) continue;
+      var e = tt.fex;
+      var cw = (e[1] - e[0]) / (tt.nx - 1);
+      var ch = (e[3] - e[2]) / (tt.ny - 1);
+      var pxc = Math.abs(lon2p(e[0] + cw) - lon2p(e[0]));
+      var pyc = Math.abs(lat2p(e[2] + ch) - lat2p(e[2]));
+      var sx2 = Math.max(1, Math.ceil(GAP / Math.max(pxc, 1e-6)));
+      var sy2 = Math.max(1, Math.ceil(GAP / Math.max(pyc, 1e-6)));
+      for (var iy = 0; iy < tt.ny; iy += sy2) {
+        for (var ix = 0; ix < tt.nx; ix += sx2) {
+          var lon = e[0] + ix * cw, lat = e[2] + iy * ch;
+          if (lon < view.lon0 || lon > view.lon1 ||
+              lat < view.lat0 || lat > view.lat1) continue;
+          /* answered by the same precedence the hover uses, and drawn only
+             by the tile that answered — overlapping tiles must not stack
+             two barbs on one station */
+          var s = sample(lon, lat);
+          if (!s || s.name !== tt.name) continue;
+          barb(lon2p(lon), lat2p(lat),
+               s.u * 1.943844, s.v * 1.943844, lat < 0);
+        }
+      }
+    }
+  }
+
+  /* One WMO barb at screen (px,py). Map-space arithmetic (x east, y north),
+     converted to the canvas at the last step: the staff points INTO the
+     wind, feathers hang poleward off it — rotate -90° from the staff in the
+     NH, +90° in the SH (`flip`), which is weather_maps' flip_barb rule. */
+  function barb(px, py, ukt, vkt, flip) {
+    var kt = Math.hypot(ukt, vkt);
+    if (kt < 2.5) return;                 /* calm: station stays clean */
+    var mx = -ukt / kt, my = -vkt / kt;   /* wind-FROM unit, map coords */
+    var sx3 = mx, sy3 = -my;              /* staff dir, screen coords */
+    var fx = (flip ? -my : my), fy = (flip ? -mx : mx);   /* feather dir */
+    /* the classic rake: feathers lean toward the staff tip */
+    fx += sx3 * 0.45; fy += sy3 * 0.45;
+    var L = 26, FL = 11, seg = 5.5;
+    function at(d) { return [px + sx3 * (L - d), py + sy3 * (L - d)]; }
+    var r = Math.round(kt / 5) * 5, pos = 0;
+    ctx.beginPath();
+    ctx.moveTo(px, py);
+    ctx.lineTo(px + sx3 * L, py + sy3 * L);
+    while (r >= 50) {                     /* pennants, filled below */
+      var a = at(pos), b = at(pos + seg);
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(a[0] + fx * FL, a[1] + fy * FL);
+      ctx.lineTo(b[0], b[1]);
+      pos += seg + 2.5; r -= 50;
+    }
+    while (r >= 10) {
+      var c = at(pos);
+      ctx.moveTo(c[0], c[1]);
+      ctx.lineTo(c[0] + fx * FL, c[1] + fy * FL);
+      pos += seg; r -= 10;
+    }
+    if (r >= 5) {
+      if (pos === 0) pos = seg * 0.8;     /* a lone half sits inboard */
+      var h = at(pos);
+      ctx.moveTo(h[0], h[1]);
+      ctx.lineTo(h[0] + fx * FL * 0.5, h[1] + fy * FL * 0.5);
+    }
+    ctx.stroke();
+    /* pennant fill: re-walk the 50s as closed triangles */
+    var r2 = Math.round(kt / 5) * 5, p2 = 0;
+    while (r2 >= 50) {
+      var a2 = at(p2), b2 = at(p2 + seg);
+      ctx.beginPath();
+      ctx.moveTo(a2[0], a2[1]);
+      ctx.lineTo(a2[0] + fx * FL, a2[1] + fy * FL);
+      ctx.lineTo(b2[0], b2[1]);
+      ctx.closePath(); ctx.fill();
+      p2 += seg + 2.5; r2 -= 50;
     }
   }
 

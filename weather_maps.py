@@ -3546,6 +3546,21 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     return cores
 
 
+def upper_air_height_levels(level):
+    """The height-contour ladder (in dam) each chart level draws, or None
+    for a level with no height contours. One body, two callers — the drawn
+    chart and fb_meso_global's world view — same reason jet_core_analysis
+    below is a seam: the ladder is part of what a FrostByte map IS, and a
+    browser view of the same air must not contour it differently."""
+    if level == 50000: return np.arange(480, 620, 6)                # noqa: E701
+    elif level == 30000: return np.arange(800, 1040, 4)             # noqa: E701
+    elif level == 20000: return np.arange(1080, 1300, 6)            # noqa: E701  STJ-level chart (Mideast adapter)
+    elif level == 70000: return np.arange(210, 350, 4)              # noqa: E701
+    elif level == 85000: return np.arange(90, 230, 4)               # noqa: E701
+    elif level == 92500: return np.arange(30, 122, 3)               # noqa: E701
+    return None
+
+
 def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     """The jet block's COMPUTE half: everything generate_upper_air_map knows
     about the jets before it draws a single artist.
@@ -15778,13 +15793,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             main_cf = cf
             add_clean_colorbar(fig, ax, main_cf, cb_label)
 
-        if level == 50000: h_levels = np.arange(480, 620, 6)
-        elif level == 30000: h_levels = np.arange(800, 1040, 4)
-        elif level == 20000: h_levels = np.arange(1080, 1300, 6)   # STJ-level chart (Mideast adapter)
-        elif level == 70000: h_levels = np.arange(210, 350, 4)
-        elif level == 85000: h_levels = np.arange(90, 230, 4)
-        elif level == 92500: h_levels = np.arange(30, 122, 3)
-        else: h_levels = None
+        h_levels = upper_air_height_levels(level)
 
         if h_levels is not None:
             draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam')

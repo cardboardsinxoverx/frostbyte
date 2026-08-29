@@ -121,6 +121,29 @@ def test_the_engine_is_reset_on_success_and_on_failure(monkeypatch):
     assert tuple(wm.UA_EXTRA_TIERS or ()) == ()
 
 
+def test_the_height_ladder_is_the_charts_own(monkeypatch):
+    """The contours on the world view come off weather_maps.
+    upper_air_height_levels — the same ladder draw_isobars uses — traced on
+    a sloped synthetic field: every line lands on a 4-dam rung inside the
+    300-mb ladder, in the dam the charts label."""
+    import inspect
+    assert "upper_air_height_levels(" in \
+        inspect.getsource(wm.generate_upper_air_map), \
+        "the chart stopped using the shared ladder"
+    lv = wm.upper_air_height_levels(30000)
+    assert lv[0] == 800 and lv[1] - lv[0] == 4
+    assert wm.upper_air_height_levels(12345) is None
+
+    gx, gy, *_ = _world()
+    # 8700 m at the south edge to 9900 m at the north: crosses many rungs
+    hgt = 8700.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 1200.0
+    lines = fb_meso_global._height_lines(gx, gy, hgt, 30000)
+    assert lines, "a sloped field traced no contours"
+    dams = {ln["dam"] for ln in lines}
+    assert all(870 <= d <= 990 and d % 4 == 0 for d in dams), sorted(dams)
+    assert all(len(ln["pts"]) >= 2 for ln in lines)
+
+
 def test_the_chart_and_the_world_view_share_one_jet_body():
     """The compute half must have exactly one body. The chart drawing what
     jet_core_analysis handed back — rather than keeping its own inline

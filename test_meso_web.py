@@ -259,6 +259,29 @@ def test_the_viewer_frames_the_union_of_the_tiles():
     assert "Math.min(EX[0]" in js and "Math.max(EX[1]" in js
 
 
+def test_height_lines_ride_the_tile_in_the_charts_dam():
+    """Contours travel as geometry with the field: dam values integer, the
+    points rounded for the wire, and a degenerate one-point 'line' dropped
+    rather than shipped."""
+    t = _tile([-125, -66, 24, 50], name="CONUS",
+              hgt_lines=[{"dam": 912.0,
+                          "pts": [[-100.123456, 40.98765], [-99.0, 41.0]]},
+                         {"dam": 916, "pts": [[-90.0, 42.0]]}])
+    assert t["hgt"] == [{"dam": 912,
+                         "pts": [[-100.12, 40.99], [-99.0, 41.0]]}]
+
+
+def test_a_picture_tile_still_carries_the_geometry():
+    """map_tile copies every data channel the field tile computes — a new
+    channel forgotten there would ship on the global view and silently
+    vanish from the stitch."""
+    keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt"}
+    import inspect
+    src = inspect.getsource(fb_meso_web.map_tile)
+    for k in keys:
+        assert f'"{k}"' in src, f"map_tile does not carry {k}"
+
+
 def test_a_tiles_edges_feather_into_the_tile_beneath():
     """A regional tile blitted opaque over the basin under it puts a hard
     rectangle exactly where the meteorology has a handoff -- the map reads
@@ -274,6 +297,19 @@ def test_a_tiles_edges_feather_into_the_tile_beneath():
     assert js.count("featherTile(") >= 4, (
         "a tile path (image load, its error fallback, or the field-only "
         "paint) skips the feathering")
+
+
+def test_the_viewer_draws_the_chart_not_a_heatmap():
+    """The data view has to read like a FrostByte map: height contours in
+    the chart's own dam with labels on zoom, and WMO barbs answered from
+    the same arrays as the hover — feathers flipped south of the equator,
+    exactly weather_maps' flip_barb=(lat<0) rule."""
+    js = _template()
+    assert "drawBarbs" in js, "no wind barbs in the viewer"
+    assert "lat < 0" in js, "the barbs do not flip in the southern hemisphere"
+    assert '" dam"' in js, "height contours are unlabeled"
+    assert "s.name !== tt.name" in js, (
+        "overlapping tiles can stack two barbs on one station")
 
 
 def test_an_edge_with_nothing_beneath_stays_hard():

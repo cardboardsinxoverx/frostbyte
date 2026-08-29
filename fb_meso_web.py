@@ -106,7 +106,8 @@ def _thin(grid_x, grid_y, step_deg):
             max(1, int(round(step_deg / max(dy, 1e-9)))))
 
 
-def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None):
+def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
+         hgt_lines=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -148,6 +149,14 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None):
                    "cls": c.get("cls", ""),
                    "sup": bool(c.get("superposed", False))}
                   for c in (cores or [])],
+        # Height contours as GEOMETRY: [{dam, pts}, ...] in the same dam the
+        # charts label (see weather_maps.upper_air_height_levels). Two
+        # decimals ~ a kilometer on the ground, well under the wire grid's
+        # half degree, and the difference is a third of the payload.
+        "hgt": [{"dam": int(round(float(ln["dam"]))),
+                 "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                         for p in ln.get("pts", [])]}
+                for ln in (hgt_lines or []) if len(ln.get("pts", [])) >= 2],
     }
 
 
@@ -244,12 +253,12 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
-         "axes": [], "cores": []}
+         "axes": [], "cores": [], "hgt": []}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
         # is only ever asked "what is the value here".
-        for k in ("shape", "speed", "u", "v", "axes", "cores"):
+        for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t

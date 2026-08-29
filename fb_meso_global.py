@@ -32,9 +32,45 @@ view with axes on it and this is the view that exists minutes after you ask.
 
 import logging
 
+import numpy as np
+
 import fb_meso_web
 
 GLOBAL_TILE_NAME = "Global"
+
+
+def _height_lines(grid_x, grid_y, hgt, level_pa):
+    """The chart's own dam ladder, traced as polylines for the viewer.
+
+    The levels come from weather_maps.upper_air_height_levels — the SAME
+    ladder draw_isobars contours on the drawn chart — and the tracing runs on
+    the wire-thinned grid, so the lines carry exactly the detail the shipped
+    field can answer for. contourpy is matplotlib's own contour engine
+    called directly: geometry out, nothing rasterized."""
+    import contourpy
+    import weather_maps as wm
+    levels = wm.upper_air_height_levels(level_pa)
+    if levels is None or hgt is None:
+        return []
+    sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
+    gx = np.asarray(grid_x)[::sy, ::sx]
+    gy = np.asarray(grid_y)[::sy, ::sx]
+    dam = np.asarray(hgt, dtype="float64")[::sy, ::sx] / 10.0
+    cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(dam))
+    out = []
+    for lvl in levels:
+        for seg in cg.lines(float(lvl)):
+            seg = np.asarray(seg)
+            if seg.shape[0] < 4:
+                continue                    # grid-cell specks, not contours
+            # Every 2nd vertex, keeping the true endpoint: the line follows
+            # a half-degree grid, so this halves the payload for a bend the
+            # eye cannot see at any zoom the viewer offers.
+            pts = seg[::2]
+            if not np.array_equal(pts[-1], seg[-1]):
+                pts = np.vstack([pts, seg[-1]])
+            out.append({"dam": float(lvl), "pts": pts.tolist()})
+    return out
 
 
 def build_tile(level_pa):
@@ -99,7 +135,9 @@ def build_tile(level_pa):
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
         return fb_meso_web.tile(grid_x, grid_y, u, v,
                                 name=GLOBAL_TILE_NAME, source=src,
-                                cores=cores)
+                                cores=cores,
+                                hgt_lines=_height_lines(grid_x, grid_y,
+                                                        hgt, level_pa))
     finally:
         wm.reset_engine()
 
