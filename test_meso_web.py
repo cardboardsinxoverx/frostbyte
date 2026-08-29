@@ -470,3 +470,19 @@ def test_the_colorbar_sits_clear_of_the_hud():
     (the first cut drew at H-46 and the ramp clipped mid-bar on screen)."""
     js = _template()
     assert "by = H - 84" in js, "the colorbar is back under the HUD overlay"
+
+
+def test_contours_wear_the_charts_one_treatment():
+    """draw_isobars' NCEP black-on-white — a 1.4 px core inside a 2.6 px
+    white casing, labels set INTO the line (inline, rotated with it, black
+    behind a white halo, the line breaking around them) — is the suite-wide
+    rule for every pressure/height family on the charts. The viewer draws
+    the same lines and numbers the same way, instead of a thin translucent
+    line with gray mono text floating beside it."""
+    js = _template()
+    assert "ctx.lineWidth = 2.6" in js and "ctx.lineWidth = 1.4" in js, (
+        "the isobar/height family lost its cased chart weights")
+    assert "strokePtsGapped" in js, (
+        "the contour no longer breaks around its own inline labels")
+    assert "measureText" in js and "rotate(hlbl" in js, (
+        "labels are no longer set into and along the line")
