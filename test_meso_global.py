@@ -235,12 +235,150 @@ def test_every_product_triple_matches_the_engines_own_chart():
 
 
 def test_supports_knows_its_families():
-    assert fb_meso_global.supports("wind300")      # jets
-    assert fb_meso_global.supports("vort500")      # the table
-    assert fb_meso_global.supports("rh700")
-    assert fb_meso_global.supports("500wv")        # simulated WV
-    assert not fb_meso_global.supports("sbcape")   # no data path yet
+    for sub in ("wind300", "vort500", "rh700", "500wv", "mslp",
+                "sbcape", "mucape", "cape3", "muli", "tropo",
+                "scp", "sigtorf", "sbshear",
+                "surfdew", "surfrh", "pwat", "thickness"):
+        assert fb_meso_global.supports(sub), sub
+    assert not fb_meso_global.supports("eshear")   # RAP-native shear ladder
     assert not fb_meso_global.supports("")
+
+
+
+def _no_pointing(monkeypatch):
+    """Neutralize the engine re-target for builder tests: _point_global
+    applies the adapter patches and reset_engine RESTORES the native
+    fetchers — either one silently undoes a monkeypatched fetcher and
+    turns a unit test into a live global fetch (found the hard way, twice:
+    the composites test was a real full-planet profile-stack download)."""
+    monkeypatch.setattr(
+        fb_meso_global, "_point_global",
+        lambda wm_, us_: wm_.EXTENT.__setitem__(
+            slice(None), [-180.0, 180.0, -89.5, 89.5]))
+    monkeypatch.setattr(wm, "reset_engine", lambda: None)
+
+def test_thermo_fields_come_off_the_engines_own_specs(monkeypatch):
+    """The CAPE family reads wm.CAPE_KINDS at RUNTIME (one body: a retuned
+    ladder appears here without a code change), the field arrives masked
+    below the chart's own threshold, and a thermo tile is FILL-ONLY —
+    no wind rides, so no fake calm in the readout."""
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(
+        wm, "fetch_cape_layers",
+        lambda ext, catalog=None, valid_dt=None: {
+            "lon": gx, "lat": gy,
+            "sbcape": np.full(gx.shape, 1500.0),
+            "sbcin": np.full(gx.shape, -25.0),
+            "layers": {}})
+    t = fb_meso_global.build_thermo_tile("sbcape")
+    spec = wm.CAPE_KINDS["sbcape"]
+    assert t["fmeta"]["label"] == spec["label"]
+    assert t["fmeta"]["ticks"] == [float(v) for v in spec["levels"]]
+    assert t["u"] is None and t["speed"] is None
+    assert t["fld"] is not None
+
+    # sub-threshold masking: a 50 J/kg world fills NOTHING
+    monkeypatch.setattr(
+        wm, "fetch_cape_layers",
+        lambda ext, catalog=None, valid_dt=None: {
+            "lon": gx, "lat": gy,
+            "sbcape": np.full(gx.shape, 50.0),
+            "sbcin": np.zeros(gx.shape), "layers": {}})
+    t2 = fb_meso_global.build_thermo_tile("sbcape")
+    assert t2["fld"] is None, "a field entirely under the mask still shipped"
+
+
+def test_composites_ride_compute_composites(monkeypatch):
+    _no_pointing(monkeypatch)
+    gx, gy, *_ = _world()
+    flat = gx.size
+    monkeypatch.setattr(
+        wm, "fetch_profile_stack",
+        lambda ext, catalog=None, valid_dt=None, stride=1,
+        want_thermo=False, want_winds=False: {
+            "p": np.array([100000.0, 50000.0]),
+            "T": np.zeros((2, flat)), "RH": np.zeros((2, flat)),
+            "Z": np.zeros((2, flat)), "U": np.zeros((2, flat)),
+            "V": np.zeros((2, flat)),
+            "psfc": np.full(flat, 101300.0),
+            "lon": gx, "lat": gy})
+    monkeypatch.setattr(
+        wm, "compute_composites",
+        lambda *a, **k: {"scp": np.full(gx.size, 4.0)})
+    t = fb_meso_global.build_composite_tile("scp")
+    assert t["fmeta"]["label"] == wm.CAPE_KINDS["scp"]["label"]
+    assert t["fld"] is not None and t["u"] is None
+
+    monkeypatch.setattr(
+        wm, "compute_parcel_fields",
+        lambda *a, **k: {"sbcape": np.full(gx.size, 900.0)})
+    t2 = fb_meso_global.build_composite_tile("sbshear")
+    assert "Chart" in t2["source"], \
+        "the missing shear barbs are not named honestly"
+
+
+def test_pwat_is_the_tiered_blend_in_inches(monkeypatch):
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_pwat", lambda e: {})
+    monkeypatch.setattr(wm, "blend_pwat_tiered",
+                        lambda h, r, g, e: (gy, gx,
+                                            np.full(gx.shape, 25.4)))
+    monkeypatch.setattr(wm, "fetch_goes_tpw",
+                        lambda e: (_ for _ in ()).throw(RuntimeError("no")))
+    t = fb_meso_global.build_pwat_tile()
+    q = np.frombuffer(__import__("base64").b64decode(t["fld"]["b64"]),
+                      dtype="uint8").astype("float64")
+    v = t["fld"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["fld"]["hi"]
+                                                   - t["fld"]["lo"])
+    assert abs(float(np.median(v)) - 1.0) < 0.02, "25.4 mm is one inch"
+    assert t["fmeta"]["ticks"][1] == 0.25
+
+
+def test_thickness_is_the_charts_dual_blend(monkeypatch):
+    gx, gy, *_ = _world()
+    calls = []
+
+    def fake_blend(level, extent):
+        calls.append(level)
+        h = np.full(gx.shape, 5640.0 if level == 50000 else 120.0)
+        return gx, gy, h, None, None, None, None
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    t = fb_meso_global.build_thickness_tile()
+    assert calls[:2] == [50000, 100000]
+    q = np.frombuffer(__import__("base64").b64decode(t["fld"]["b64"]),
+                      dtype="uint8").astype("float64")
+    v = t["fld"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["fld"]["hi"]
+                                                   - t["fld"]["lo"])
+    assert abs(float(np.median(v)) - 552.0) < 1.5   # (5640-120)/10 dam
+    assert t["hgt_unit"] == "dam" and t["fmeta"]["ticks"][0] == 474.0
+
+
+def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: {})
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+            (gy, gx, np.full(gx.shape, 70.0), np.full(gx.shape, 70.0),
+             np.zeros(gx.shape), np.zeros(gx.shape),
+             np.full(gx.shape, 1013.0)))
+    monkeypatch.setattr(wm, "ingest_surface_obs",
+                        lambda *a, **k: ([], []))
+    t = fb_meso_global.build_sfc_extra_tile("surfrh")
+    q = np.frombuffer(__import__("base64").b64decode(t["fld"]["b64"]),
+                      dtype="uint8").astype("float64")
+    v = t["fld"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["fld"]["hi"]
+                                                   - t["fld"]["lo"])
+    # T == Td -> saturation: the engine's own rh_from_temp_dewpoint says 100
+    assert abs(float(np.median(v)) - 100.0) < 1.0
+    assert t["hgt_unit"] == "mb"
 
 
 def test_the_simulated_wv_is_the_charts_own_fallback(monkeypatch, tmp_path):
@@ -313,7 +451,8 @@ def test_emit_for_routes_the_jets_to_their_own_path(monkeypatch, tmp_path):
     out = fb_meso_global.emit_for(str(tmp_path), "wind300")
     assert out.endswith("global_300mb.html")
     with pytest.raises(ValueError, match="no globe form"):
-        fb_meso_global.emit_for(str(tmp_path), "sbcape")
+        # eshear: the one family with no path at all (RAP-native levels)
+        fb_meso_global.emit_for(str(tmp_path), "eshear")
 
 
 def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,

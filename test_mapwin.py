@@ -1535,10 +1535,11 @@ def test_the_stitch_reads_its_level_off_the_parameter(win):
 
 
 def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
-    """CAPE and the composites have no globe form yet, and the panel must
-    say so instead of spawning a worker to fail minutes later. (MSLP left
-    this list when the surface analysis grew its globe build.)"""
-    for label in ("SB CAPE", "Supercell Composite (RM)"):
+    """The RAP-native shear ladder is the one family with no globe form,
+    and the panel must say so instead of spawning a worker to fail minutes
+    later. (CAPE, the composites and MSLP all left this list as their
+    globe builds landed.)"""
+    for label in ("Effective Bulk Shear", "Sfc-6 km Shear"):
         click(win, label)
         assert win._globe_level_pa() is None, label
         win._active = None
@@ -1859,10 +1860,10 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         assert not calls, "a global build jumped the engine"
         win._active = None
 
-        click(win, "SB CAPE")
+        click(win, "Sfc-6 km Shear")
         win._active = None
         win._build_global()
-        assert not calls, "CAPE names no level but a global build started"
+        assert not calls, "the shear ladder has no globe form but built"
 
         click(win, "300 mb Jet")
         win._active = None

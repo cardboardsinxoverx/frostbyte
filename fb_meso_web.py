@@ -183,9 +183,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
     sx, sy = _thin(grid_x, grid_y, step_deg or WIRE_STEP_DEG)
     gx = np.asarray(grid_x)[::sy, ::sx]
     gy = np.asarray(grid_y)[::sy, ::sx]
-    us = np.asarray(u, dtype="float64")[::sy, ::sx]
-    vs = np.asarray(v, dtype="float64")[::sy, ::sx]
-    spd_kt = np.hypot(us, vs) * 1.943844
+    # u/v are OPTIONAL: a thermodynamic product (CAPE, PWAT, ducting) has no
+    # wind on its chart, and shipping zeros would put a fake calm in the
+    # readout. Without them the tile is fill-only — the hover answers from
+    # the product field and the barbs simply do not draw.
+    us = vs = spd_kt = None
+    if u is not None and v is not None:
+        us = np.asarray(u, dtype="float64")[::sy, ::sx]
+        vs = np.asarray(v, dtype="float64")[::sy, ::sx]
+        spd_kt = np.hypot(us, vs) * 1.943844
     # A PRODUCT field rides beside the wind: the viewer paints it through
     # its own chart-sampled ramp (fmeta: label, lo/hi, ramp) instead of the
     # wind ramp, and the hover reads it in physical units. Quantized over
@@ -206,9 +212,11 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         # the same smallest-area-wins rule fb_pickmap uses for its boxes.
         "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
         "shape": [int(gx.shape[0]), int(gx.shape[1])],
-        "speed": _quantize(spd_kt, 0.0, max(60.0, float(np.nanmax(spd_kt)))),
-        "u": _quantize(us, -120.0, 120.0),
-        "v": _quantize(vs, -120.0, 120.0),
+        "speed": (_quantize(spd_kt, 0.0,
+                            max(60.0, float(np.nanmax(spd_kt))))
+                  if spd_kt is not None else None),
+        "u": _quantize(us, -120.0, 120.0) if us is not None else None,
+        "v": _quantize(vs, -120.0, 120.0) if vs is not None else None,
         # Point annotations (the 500wv chart's yellow-X vorticity maxima):
         # a marker and its value, drawn chart-style by the viewer.
         "marks": [{"lon": round(float(m["lon"]), 2),
@@ -220,7 +228,11 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                    "lo": float(fm.get("lo", 0.0)),
                    "hi": float(fm.get("hi", 1.0)),
                    "ramp": [[int(c) for c in row]
-                            for row in fm.get("ramp", [])]}
+                            for row in fm.get("ramp", [])],
+                   # the chart's own contourf ladder, for the colorbar's
+                   # bands and tick labels
+                   "ticks": [round(float(t), 4)
+                             for t in fm.get("ticks", [])]}
                   if fq is not None else None),
         # An axis run carries `arrow` on the seed's LAST run — the viewer
         # draws the downstream arrowhead there, on that run's class, the

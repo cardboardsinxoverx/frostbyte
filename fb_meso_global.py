@@ -95,6 +95,17 @@ UA_PRODUCTS = {
                   "Divergence (10⁻⁵/s)", -15, 15),
 }
 
+# The chart ladders' steps, for the colorbar ticks (arange(lo, hi, step)
+# at each wrapper call site; same tripwire family as the triples).
+UA_TICK_STEPS = {
+    "wind500": 10, "wind850": 10, "wind925": 10, "vort500": 1,
+    "temp500": 3, "temp700": 3, "temp850": 3,
+    "rh925": 5, "rh850": 5, "rh700": 5, "rh500": 5, "rh300": 5,
+    "fronto700": 0.3, "dew850": 2, "dew925": 2,
+    "mAdv850": 0.2, "mAdv925": 0.25, "tAdv850": 0.25, "tAdv925": 0.25,
+    "divcon300": 1,
+}
+
 # The jet charts keep their bespoke path (dual blend, cores, axes, streaks),
 # and 500wv keeps its own: the RH-SIMULATED water vapor as the fill — the
 # same fallback the chart takes when no bird covers the frame, which on a
@@ -113,7 +124,11 @@ def supports(subcommand):
     500wv, and the surface analysis can; the remaining surface fields and
     the thermodynamic/composite families have no data path yet."""
     return (subcommand in JET_PRODUCTS or subcommand in UA_PRODUCTS
-            or subcommand in (WV_PRODUCT, SFC_PRODUCT))
+            or subcommand in (WV_PRODUCT, SFC_PRODUCT)
+            or subcommand in THERMO_PRODUCTS
+            or subcommand in COMPOSITE_PRODUCTS
+            or subcommand in SFC_EXTRA_PRODUCTS
+            or subcommand in MISC_PRODUCTS)
 
 
 def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
@@ -462,8 +477,12 @@ def build_product_tile(subcommand):
         src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
         logging.info("global %s: %s at %d mb ready",
                      subcommand, variable, level_pa // 100)
+        step = UA_TICK_STEPS.get(subcommand, 0)
         fm = {"label": label, "lo": float(lo), "hi": float(hi),
-              "ramp": _sample_cmap(cmap)}
+              "ramp": _sample_cmap(cmap),
+              "ticks": ([float(t) for t in
+                         np.arange(lo, hi + step / 2.0, step)]
+                        if step else [])}
         t = fb_meso_web.tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
@@ -500,7 +519,8 @@ def build_wv_tile():
         logging.info("global 500wv: simulated WV ready, %d vort maxima",
                      len(marks))
         fm = {"label": "WV Temp (°C)", "lo": -109.0, "hi": 0.0,
-              "ramp": _wv_ramp()}
+              "ramp": _wv_ramp(),
+              "ticks": sorted(float(t) for t in WV_TEMP_POINTS)}
         t = fb_meso_web.tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
@@ -654,7 +674,8 @@ def build_sfc_tile():
                      len(obs), len(centers))
         fm = {"label": "2 m Temperature (°F)",
               "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
-              "ramp": _ga_temp_ramp()}
+              "ramp": _ga_temp_ramp(),
+              "ticks": [float(t) for t in range(-40, 121, 10)]}
         t = fb_meso_web.tile(
             grid_x, grid_y, u_ms, v_ms, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
@@ -714,6 +735,26 @@ def emit_for(out_dir, subcommand):
                             "reach · RH-simulated water vapor",
                   "valid": datetime.now(timezone.utc)
                            .strftime("%d %b %Y %HZ")})
+    if subcommand in (THERMO_PRODUCTS + COMPOSITE_PRODUCTS
+                      + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS):
+        from datetime import datetime, timezone
+        build = (build_thermo_tile if subcommand in THERMO_PRODUCTS else
+                 build_composite_tile if subcommand in COMPOSITE_PRODUCTS
+                 else build_sfc_extra_tile if subcommand in
+                 SFC_EXTRA_PRODUCTS else
+                 (lambda _s: build_pwat_tile()) if subcommand == "pwat"
+                 else (lambda _s: build_thickness_tile()))
+        _t = build(subcommand)
+        title = _t.get("fmeta", {}) or {}
+        return fb_meso_web.emit(
+            out_dir, f"global_{subcommand}",
+            [_t] + (_t.pop("_insets", None) or []),
+            meta={"title": "Global " +
+                           str(title.get("label", subcommand))
+                           .split(" (")[0],
+                  "source": _t.get("source", ""),
+                  "valid": datetime.now(timezone.utc)
+                           .strftime("%d %b %Y %HZ")})
     if subcommand not in UA_PRODUCTS:
         raise ValueError(f"{subcommand} has no globe form yet — the "
                          f"upper-air products do")
@@ -727,3 +768,319 @@ def emit_for(out_dir, subcommand):
                        f"{label.split(' (')[0]}",
               "source": tile.get("source", ""),
               "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})
+
+
+# ---------------------------------------------------------------------------
+# The rest of the panel: PWAT, the thermodynamics family, the composites,
+# and the remaining surface fields. Same architecture as everything above —
+# the ENGINE'S own fetch/compute functions produce the field (specs read at
+# runtime from wm.CAPE_KINDS / wm.TROPO_SPEC, so those never fork), the
+# chart's cmap sampled as the ramp, tripwires on the few literals that had
+# to travel. Thermo/composite tiles are FILL-ONLY (their charts carry no
+# level wind), so u/v stay home and the readout answers from the field.
+THERMO_PRODUCTS = ("sbcape", "mlcape", "mucape", "ncape", "dcape", "cape3",
+                   "muli", "tropo")
+COMPOSITE_PRODUCTS = ("scp", "scplm", "sigtor", "sigtorf",
+                      "mueshear", "mleshear", "sbshear")
+SFC_EXTRA_PRODUCTS = ("surfdew", "surfrh")
+MISC_PRODUCTS = ("pwat", "thickness")
+
+
+def _spec_fmeta(kind, cmap_fn_name="get_cape_cmap"):
+    """fmeta straight off the engine's own spec tables — levels, label and
+    mask are wm.CAPE_KINDS / wm.TROPO_SPEC at RUNTIME, one body."""
+    import weather_maps as wm
+    spec = wm.TROPO_SPEC if kind == "tropo" else wm.CAPE_KINDS[kind]
+    lv = [float(v) for v in spec["levels"]]
+    cm = getattr(wm, cmap_fn_name)()
+    ramp = [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, 48)]
+    return spec, {"label": str(spec["label"]), "lo": lv[0], "hi": lv[-1],
+                  "ramp": ramp, "ticks": lv}
+
+
+def _masked(field, spec):
+    """The chart's own sub-threshold mask: below `mask` nothing fills."""
+    f = np.asarray(field, dtype="float64")
+    return np.where(f >= float(spec["mask"]), f, np.nan)
+
+
+def build_thermo_tile(sub):
+    """CAPE family / MU LI / tropo ducting, mirroring generate_cape_map,
+    generate_muli_map and generate_tropo_map's compute halves on the global
+    extent with the GFS catalog (the same swap the offshore adapters make).
+    Layer fields preferred where the feed carries them, computed parcels
+    otherwise — the chart's own preference order."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    wm.reset_engine()
+    try:
+        _point_global(wm, us)
+        ext = list(wm.EXTENT)
+        cat = us.GFS_CATALOG
+        fld = None
+        if sub in ("sbcape", "mucape", "mlcape"):
+            data = wm.fetch_cape_layers(ext, catalog=cat)
+            layers = (data or {}).get("layers") or {}
+            if sub == "sbcape" and data:
+                fld, gx, gy = data["sbcape"], data["lon"], data["lat"]
+            elif sub == "mucape" and data:
+                _d, pair = wm._closest_layer(layers, 25500.0)
+                if pair is not None:
+                    fld, gx, gy = pair[0], data["lon"], data["lat"]
+            elif sub == "mlcape" and data:
+                d, pair = wm._closest_layer(layers, 9000.0)
+                if pair is not None and d <= 12000:
+                    fld, gx, gy = pair[0], data["lon"], data["lat"]
+        if fld is None:
+            prof = wm.fetch_profile_stack(
+                ext, catalog=cat,
+                stride=2 if (ext[1] - ext[0]) > 40 else 1,
+                want_thermo=True, want_winds=(sub == "muli"))
+            if not prof:
+                raise RuntimeError("the profile stack came back empty "
+                                   "(upstream models unavailable)")
+            gx, gy = prof["lon"], prof["lat"]
+            ny_nx = np.asarray(gx).shape
+            if sub == "muli":
+                fld = wm.compute_mu_li(prof["p"], prof["T"], prof["RH"],
+                                       prof["psfc"]).reshape(ny_nx)
+            elif sub == "tropo":
+                fld = wm.compute_ducting_index(
+                    prof["p"], prof["T"], prof["RH"], prof["Z"],
+                    prof["psfc"]).reshape(ny_nx)
+            else:
+                out = wm.compute_parcel_fields(prof["p"], prof["T"],
+                                               prof["RH"], prof["Z"],
+                                               prof["psfc"])
+                key = {"sbcape": "sbcape", "mucape": "mucape_calc",
+                       "mlcape": "mlcape", "ncape": "ncape",
+                       "dcape": "dcape", "cape3": "cape3"}[sub]
+                if key not in out and sub == "mucape":
+                    key = "mucape"
+                fld = np.asarray(out[key]).reshape(ny_nx)
+        spec_kind = "muli" if sub == "muli" else sub
+        if sub == "muli":
+            # LI has no CAPE_KINDS row: negative = unstable, its own ladder
+            spec = {"levels": [-12, -10, -8, -6, -5, -4, -3, -2, -1, 0],
+                    "label": "MU Lifted Index (°C)", "mask": -900.0}
+            cm = wm.get_cape_cmap()
+            fm = {"label": spec["label"], "lo": -12.0, "hi": 0.0,
+                  "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                           for t in np.linspace(1.0, 0.0, 48)],
+                  "ticks": [float(v) for v in spec["levels"]]}
+            fld = np.where(np.asarray(fld, dtype="float64") <= 0.0,
+                           fld, np.nan)
+        else:
+            spec, fm = _spec_fmeta(spec_kind)
+            fld = _masked(fld, spec)
+        gx = np.asarray(gx, dtype="float64")
+        gy = np.asarray(gy, dtype="float64")
+        if gx.ndim == 1:
+            gx, gy = np.meshgrid(gx, gy)
+        logging.info("global %s: field ready", sub)
+        return fb_meso_web.tile(gx, gy, None, None,
+                                name=GLOBAL_TILE_NAME,
+                                source="GFS 0.25° isobaric stack",
+                                field=fld, fmeta=fm, step_deg=0.25)
+    finally:
+        wm.reset_engine()
+
+
+def build_composite_tile(sub):
+    """SCP / STP straight from compute_composites, and the CAPE+shear pairs
+    as their CAPE fill (the shear barbs are the chart's own inline layer
+    and stay there — the source line says so)."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    wm.reset_engine()
+    try:
+        _point_global(wm, us)
+        ext = list(wm.EXTENT)
+        prof = wm.fetch_profile_stack(
+            ext, catalog=us.GFS_CATALOG,
+            stride=2 if (ext[1] - ext[0]) > 40 else 1,
+            want_thermo=True, want_winds=True)
+        if not prof:
+            raise RuntimeError("the profile stack came back empty "
+                               "(upstream models unavailable)")
+        gx = np.asarray(prof["lon"], dtype="float64")
+        gy = np.asarray(prof["lat"], dtype="float64")
+        ny_nx = gx.shape
+        src2 = "GFS 0.25° isobaric stack"
+        if sub in ("scp", "scplm", "sigtor", "sigtorf"):
+            out = wm.compute_composites(prof["p"], prof["T"], prof["RH"],
+                                        prof["Z"], prof["psfc"],
+                                        prof["U"], prof["V"],
+                                        lat=prof["lat"])
+            fld = np.asarray(out[sub]).reshape(ny_nx)
+        else:
+            out = wm.compute_parcel_fields(prof["p"], prof["T"], prof["RH"],
+                                           prof["Z"], prof["psfc"])
+            key = {"mueshear": "mucape_calc", "mleshear": "mlcape",
+                   "sbshear": "sbcape"}[sub]
+            if key not in out and sub == "mueshear":
+                key = "mucape"
+            fld = np.asarray(out[key]).reshape(ny_nx)
+            src2 += " · shear barbs ride the chart (🗺 Chart)"
+        spec, fm = _spec_fmeta(sub)
+        fld = _masked(fld, spec)
+        logging.info("global %s: field ready", sub)
+        return fb_meso_web.tile(gx, gy, None, None,
+                                name=GLOBAL_TILE_NAME, source=src2,
+                                field=fld, fmeta=fm, step_deg=0.25)
+    finally:
+        wm.reset_engine()
+
+
+def build_sfc_extra_tile(sub):
+    """2 m dewpoint / RH: the SAME surface blend build_sfc_tile runs (CONUS
+    trio + GFS fringe + obs folded in), a different field on top — g_dp
+    through the chart's dewpoint cmap, or rh_from_temp_dewpoint through
+    BuGn, both on the charts' own ladders."""
+    import weather_maps as wm
+    wm.reset_engine()
+    try:
+        wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
+        ext = list(wm.EXTENT)
+        rap = wm.fetch_rap_full(ext)
+        hrrr = wm.fetch_hrrr_sfc(ext)
+        rtma = wm.fetch_rtma_sfc(ext)
+        gfs = wm.fetch_gfs_sfc(ext, buffer=0.0)
+        grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
+        del rap, hrrr, rtma, gfs
+        if grid_x is None or g_dp is None:
+            raise RuntimeError(
+                "the surface blend produced no field (upstream models "
+                "unavailable)")
+        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+        if sub == "surfdew":
+            fld = g_dp
+            cm = wm.get_dewpoint_cmap()
+            fm = {"label": "2 m Dewpoint (°F)", "lo": -20.0, "hi": 84.0,
+                  "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                           for t in np.linspace(0.0, 1.0, 48)],
+                  "ticks": [float(t) for t in range(-20, 86, 10)]}
+        else:
+            fld = wm.rh_from_temp_dewpoint(g_temp, g_dp)
+            fm = {"label": "2 m Relative Humidity (%)", "lo": 0.0,
+                  "hi": 100.0, "ramp": _sample_cmap("BuGn"),
+                  "ticks": [float(t) for t in range(0, 101, 10)]}
+        KT = 1.943844
+        logging.info("global %s: field ready", sub)
+        return fb_meso_web.tile(
+            grid_x, grid_y,
+            np.asarray(g_u, dtype="float64") / KT,
+            np.asarray(g_v, dtype="float64") / KT,
+            name=GLOBAL_TILE_NAME,
+            source="RAP · HRRR · RTMA blended, GFS beyond · obs assimilated",
+            hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
+            field=fld, fmeta=fm, step_deg=0.25)
+    finally:
+        wm.reset_engine()
+
+
+def build_pwat_tile():
+    """Tiered PWAT the chart's way: HRRR authoritative, RAP beyond, GFS at
+    the fringe (blend_pwat_tiered on the global extent), GOES TPW
+    correction where the birds reach, inches on the house ramp."""
+    import weather_maps as wm
+    wm.reset_engine()
+    try:
+        wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
+        ext = list(wm.EXTENT)
+        hrrr = wm.fetch_hrrr_sfc(ext)
+        rap = wm.fetch_rap_full(ext)
+        gfs = wm.fetch_gfs_pwat(ext)
+        grid_y, grid_x, pwat_mm = wm.blend_pwat_tiered(hrrr, rap, gfs, ext)
+        del hrrr, rap, gfs
+        if pwat_mm is None:
+            raise RuntimeError("the PWAT blend produced no field "
+                               "(upstream models unavailable)")
+        try:
+            goes = wm.fetch_goes_tpw(ext)
+            pwat_mm, _scan = wm.apply_goes_tpw_correction(
+                grid_x, grid_y, pwat_mm, goes)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("GOES TPW correction skipped (%s)", e)
+        pwat_in = np.asarray(pwat_mm, dtype="float64") / 25.4
+        cm = wm.get_pwat_cmap()
+        fm = {"label": "Precipitable Water (in)", "lo": 0.0, "hi": 3.0,
+              "ramp": [[int(round(c * 255)) for c in cm(t)[:3]]
+                       for t in np.linspace(0.0, 1.0, 48)],
+              "ticks": [round(0.25 * k, 2) for k in range(0, 13)]}
+        logging.info("global pwat: field ready")
+        return fb_meso_web.tile(grid_x, grid_y, None, None,
+                                name=GLOBAL_TILE_NAME,
+                                source="HRRR > RAP > GFS tiered · GOES TPW "
+                                       "corrected where seen",
+                                field=pwat_in, fmeta=fm, step_deg=0.25)
+    finally:
+        wm.reset_engine()
+
+
+def build_thickness_tile():
+    """1000-500 mb thickness, the chart's dual blend: heights at 500 and
+    1000 through blend_upper_air_models, (Z500−Z1000)/10 smoothed 1.5σ, on
+    RdYlBu_r about the 540 line. The thickness contours ride the height
+    channel in dam."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    from scipy.ndimage import gaussian_filter
+    wm.reset_engine()
+    try:
+        _point_global(wm, us)
+        ext = list(wm.EXTENT)
+        grid_x, grid_y, hgt500, _u, _v, _t, _r =             wm.blend_upper_air_models(50000, ext)
+        _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 =             wm.blend_upper_air_models(100000, ext)
+        if grid_x is None or hgt500 is None or hgt1000 is None:
+            raise RuntimeError("the thickness blends produced no field "
+                               "(upstream models unavailable)")
+        thk = gaussian_filter(
+            (np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)
+        from matplotlib import colormaps
+        import matplotlib.colors as mcolors
+        cm = colormaps["RdYlBu_r"]
+        norm = mcolors.TwoSlopeNorm(vmin=474, vcenter=540, vmax=600)
+        # the TwoSlopeNorm is baked INTO the ramp samples, so the viewer's
+        # linear interpolation reproduces the chart's asymmetric mapping
+        ramp = [[int(round(c * 255)) for c in cm(norm(v))[:3]]
+                for v in np.linspace(474.0, 600.0, 48)]
+        fm = {"label": "1000-500 mb Thickness (dam)", "lo": 474.0,
+              "hi": 600.0, "ramp": ramp,
+              "ticks": [float(t) for t in range(474, 601, 6)]}
+        lines = [{"dam": float(lvl), "pts": seg}
+                 for lvl, seg in []]  # contours below
+        import contourpy
+        sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
+        cg = contourpy.contour_generator(
+            np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
+            np.ma.masked_invalid(np.asarray(thk)[::sy, ::sx]))
+        for lvl in range(474, 601, 6):
+            for seg in cg.lines(float(lvl)):
+                seg = np.asarray(seg)
+                if seg.shape[0] < 4:
+                    continue
+                pts = seg[::2]
+                if not np.array_equal(pts[-1], seg[-1]):
+                    pts = np.vstack([pts, seg[-1]])
+                lines.append({"dam": float(lvl), "pts": pts.tolist()})
+        logging.info("global thickness: field ready")
+        return fb_meso_web.tile(grid_x, grid_y, None, None,
+                                name=GLOBAL_TILE_NAME,
+                                source="GFS 0.25° · ICON-EU + NAM 3 km "
+                                       "where they reach",
+                                hgt_lines=lines, hgt_unit="dam",
+                                field=thk, fmeta=fm, step_deg=0.25)
+    finally:
+        wm.reset_engine()
+
+
+if __name__ == "__main__":
+    # The auto-refresher's entry point: a SUBPROCESS build, so the GUI's
+    # engine never contends with a background rebuild.
+    #   python fb_meso_global.py <subcommand> <out_dir>
+    import sys as _sys
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    _sub, _out = _sys.argv[1], _sys.argv[2]
+    print(emit_for(_out, _sub))

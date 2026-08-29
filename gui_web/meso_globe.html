@@ -900,6 +900,66 @@
       }
     }
     if (clipped) ctx.restore();
+    drawColorbar();
+  }
+
+  /* ---- the normal colorbar -------------------------------------------- */
+  /* The charts' own legend, from the base tile's ladder: one band per
+     contourf interval (equal width, like a discrete colorbar), ticks at
+     the ladder values thinned to stay readable, the label beneath. Wind
+     tiles get the theme ramp from the fill floor to the tile's max. */
+  function drawColorbar() {
+    var base = T[0];
+    if (!base) return;
+    var fm2 = base.fmeta, ramp2, lo2, hi2, ticks2, label2;
+    if (fm2 && fm2.ramp && fm2.ramp.length) {
+      ramp2 = fm2.ramp; lo2 = fm2.lo; hi2 = fm2.hi;
+      ticks2 = (fm2.ticks && fm2.ticks.length) ? fm2.ticks : null;
+      label2 = fm2.label || "";
+    } else if (TH && base.spd) {
+      ramp2 = TH.ramp; lo2 = TH.floor_kt;
+      hi2 = Math.max(base.spd.hi, lo2 + 10);
+      ticks2 = null; label2 = "Wind Speed (kt)";
+    } else return;
+    if (!ticks2) {
+      ticks2 = [];
+      for (var tt5 = 0; tt5 < 9; tt5++)
+        ticks2.push(lo2 + (hi2 - lo2) * tt5 / 8);
+    }
+    var bw = Math.min(0.5 * W, 560), bh = 12;
+    var bx = 14, by = H - 46;
+    ctx.save();
+    ctx.fillStyle = TH ? hexA(TH.surface, 0.85) : "rgba(8,19,31,.85)";
+    ctx.fillRect(bx - 8, by - 8, bw + 16, 44);
+    var n2 = ticks2.length - 1;
+    for (var b2 = 0; b2 < n2; b2++) {
+      var mid = ((ticks2[b2] + ticks2[b2 + 1]) / 2 - lo2)
+                / Math.max(1e-9, hi2 - lo2);
+      mid = mid < 0 ? 0 : mid > 1 ? 1 : mid;
+      var ci = Math.min(ramp2.length - 1,
+                        Math.round(mid * (ramp2.length - 1)));
+      ctx.fillStyle = "rgb(" + ramp2[ci][0] + "," + ramp2[ci][1] + ","
+                      + ramp2[ci][2] + ")";
+      ctx.fillRect(bx + b2 * bw / n2, by, bw / n2 + 0.5, bh);
+    }
+    ctx.strokeStyle = TH ? hexA(TH.accent, 0.5) : "rgba(140,180,215,.5)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.font = "9px 'DejaVu Sans Mono',monospace";
+    ctx.fillStyle = TH ? TH.text : "#e6e9f0";
+    var lstep = Math.max(1, Math.ceil(ticks2.length / 9));
+    for (var t3 = 0; t3 < ticks2.length; t3 += lstep) {
+      var v3 = ticks2[t3];
+      var txt = Math.abs(v3) >= 10 || v3 === Math.round(v3)
+                ? String(Math.round(v3)) : v3.toFixed(2).replace(/0$/, "");
+      ctx.fillText(txt, bx + t3 * bw / n2 - 3 * txt.length, by + bh + 11);
+    }
+    if (label2) {
+      ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+      ctx.fillStyle = TH ? (TH.accent_bright || TH.accent) : "#aee6ff";
+      ctx.fillText(label2, bx, by + bh + 23);
+    }
+    ctx.restore();
   }
 
   /* ---- wind barbs ----------------------------------------------------- */
@@ -1010,7 +1070,10 @@
       if (ix < 0 || ix >= tt3.nx || iy < 0 || iy >= tt3.ny) continue;
       var k = iy * tt3.nx + ix;
       var kt = tt3.spd ? tt3.spd.at(k) : NaN;
-      if (!(kt === kt)) continue;      /* no data here; try the tile beneath */
+      var fvv = tt3.fld ? tt3.fld.at(k) : NaN;
+      /* a FILL-ONLY tile (CAPE, PWAT...) answers from its field; a wind
+         tile answers from the wind; nothing here — try the tile beneath */
+      if (!(kt === kt) && !(fvv === fvv)) continue;
       return {kt: kt, u: tt3.u ? tt3.u.at(k) : NaN,
               v: tt3.v ? tt3.v.at(k) : NaN,
               /* the PRODUCT value, in its own units, when one rides */
@@ -1057,18 +1120,23 @@
     var ll = invPT(px, py);
     if (!ll) { hud.textContent = "off the disc — drag to spin"; return; }
     var lon = ll[0], lat = ll[1], s = sample(lon, lat);
-    if (!s || !(s.kt === s.kt)) { hud.textContent = fmtLat(lat) + "  " + fmtLon(lon); return; }
-    var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
-    if (dir < 0) dir += 360;
+    if (!s) { hud.textContent = fmtLat(lat) + "  " + fmtLon(lon); return; }
+    var wind = "";
+    if (s.kt === s.kt) {
+      var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
+      if (dir < 0) dir += 360;
+      wind = "     " + s.kt.toFixed(0) + " kt" +
+             "     " + dir.toFixed(0) + "°" +
+             "     u " + (s.u * 1.943844).toFixed(0) +
+             " / v " + (s.v * 1.943844).toFixed(0) + " kt";
+    }
     hud.textContent = fmtLat(lat) + "  " + fmtLon(lon) +
       /* the product's own number first, when this map IS a product */
       (s.flabel && (s.fv === s.fv)
         ? "     " + s.flabel.replace(/\s*\(.*\)$/, "") + " " +
           (Math.abs(s.fv) < 10 ? s.fv.toFixed(1) : s.fv.toFixed(0))
         : "") +
-      "     " + s.kt.toFixed(0) + " kt" +
-      "     " + dir.toFixed(0) + "°" +
-      "     u " + (s.u * 1.943844).toFixed(0) + " / v " + (s.v * 1.943844).toFixed(0) + " kt" +
+      wind +
       /* WHICH product answered — 44 kt from RAP and 44 kt from GFS are
          not the same claim, and the map must not hide which one it is. */
       (s.name ? "        " + s.name : "") +

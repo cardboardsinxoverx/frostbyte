@@ -1121,6 +1121,22 @@ class MesoPanel(QWidget):
             "chart. \U0001f9f5 Last brings the globe back.")
         self.chart_btn.clicked.connect(self._make_chart)
         row.addWidget(self.chart_btn)
+
+        # APPENDED last. ON by default per the design: the globes are
+        # CONSTANTLY built and drawn, not drawn on demand — a background
+        # subprocess rebuilds the stalest product about once a build,
+        # forever, and the pane redraws in place when the one you are
+        # looking at lands fresh. Its own interpreter and engine, so chart
+        # renders never wait on it.
+        self.globe_auto = QCheckBox("🔁 Auto")
+        self.globe_auto.setChecked(True)
+        self.globe_auto.setToolTip(
+            "Keep every globe product fresh: rebuild anything older than "
+            "~45 minutes in the background, one at a time, in a separate "
+            "process — the chart engine is never touched. The view you are "
+            "on redraws itself when its fresh build lands. Turn it off on "
+            "a slow or metered connection.")
+        row.addWidget(self.globe_auto)
         return row
 
     def _build_categories(self):

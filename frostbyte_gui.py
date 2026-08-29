@@ -1591,6 +1591,11 @@ PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
 # a second output tree.
 PREVIEW_KEEP_DAYS = 3
 
+# How old a globe product may grow before the background refresher rebuilds
+# it. 45 minutes rides the RAP/HRRR hourly cadence with headroom; GFS-driven
+# products simply re-blend the same run until the next one lands.
+GLOBE_REFRESH_S = 45 * 60
+
 # The run stamp a product puts in a filename: the `_2026-08-19_061545` that
 # save_frostbyte_figure appends to its dated copy, or the `_20260819_101935`
 # city_discussion stamps a whole run's files with. Anchored on both sides so a
@@ -7073,6 +7078,14 @@ class WeatherLauncherApp(QMainWindow):
         win = getattr(self, "_bathy_map_win", None)
         if win is not None:
             win.stop_server()
+        # The globe auto-refresh subprocess dies with the app: a build left
+        # running would finish into the preview scratch nobody is watching.
+        gproc = getattr(self, "_globe_auto_proc", None)
+        if gproc is not None:
+            try:
+                gproc.kill()
+            except Exception:                             # noqa: BLE001
+                pass
         proc = getattr(self, "_bathy_map_proc", None)   # browser-fallback path
         if proc is not None and proc.poll() is None:
             try:
@@ -8561,6 +8574,82 @@ class WeatherLauncherApp(QMainWindow):
                                   (fb_paths.OUTPUT_DIR, ("globe", "*")))]
         cands = [p for pat in pats for p in glob.glob(pat)]
         return max(cands, key=os.path.getmtime) if cands else None
+
+    def _globe_auto_tick(self):
+        """One step of the CONSTANT globe refresh: find the stalest product
+        (the checked one jumps the rota when stale), rebuild it in a
+        SUBPROCESS — its own interpreter, its own engine, so the GUI's chart
+        renders never contend — and, when it lands, redraw the pane in place
+        if that product is what the user is looking at."""
+        import time
+        panel = getattr(self, "_meso", None)
+        auto = getattr(panel, "globe_auto", None) if panel else None
+        if auto is None or not auto.isChecked():
+            return
+        if getattr(self, "_globe_auto_proc", None) is not None:
+            return                                   # one build at a time
+        try:
+            import fb_meso_global as g
+        except Exception:                            # noqa: BLE001
+            return
+        rota = (list(g.JET_PRODUCTS) + [g.SFC_PRODUCT, g.WV_PRODUCT]
+                + list(g.UA_PRODUCTS) + list(g.THERMO_PRODUCTS)
+                + list(g.COMPOSITE_PRODUCTS) + list(g.SFC_EXTRA_PRODUCTS)
+                + list(g.MISC_PRODUCTS))
+        now = time.time()
+
+        def age(sub):
+            pth = self._mapwin_globe_product_path(sub)
+            try:
+                return now - os.path.getmtime(pth) if pth else 1e12
+            except OSError:
+                return 1e12
+
+        order = sorted(rota, key=lambda s: -age(s))
+        btn = panel._checked() if hasattr(panel, "_checked") else None
+        cur = getattr(btn, "subcommand", None)
+        if cur in rota and age(cur) > GLOBE_REFRESH_S:
+            order.insert(0, cur)                     # what you watch, first
+        sub = next((s for s in order if age(s) > GLOBE_REFRESH_S), None)
+        if sub is None:
+            return                                   # everything is fresh
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(out_dir, exist_ok=True)
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(
+            __import__("fb_meso_global").__file__)
+        proc = QProcess(self)
+        proc.finished.connect(
+            lambda code, _st, s=sub: self._globe_auto_done(s, code))
+        self._globe_auto_proc = proc
+        proc.start(sys.executable, [script, sub, out_dir])
+        logging.info("globe auto-refresh: building %s "
+                     "(stalest, %.0f min old)", sub,
+                     min(age(sub), 1e12) / 60)
+
+    def _globe_auto_done(self, sub, code):
+        proc = getattr(self, "_globe_auto_proc", None)
+        self._globe_auto_proc = None
+        if proc is not None:
+            proc.deleteLater()
+        if code != 0:
+            logging.warning("globe auto-refresh: %s failed (exit %s)",
+                            sub, code)
+            return
+        logging.info("globe auto-refresh: %s ready", sub)
+        panel = getattr(self, "_meso", None)
+        path = self._mapwin_globe_product_path(sub)
+        if panel is None or not path:
+            return
+        # Constantly DRAWN, not just built: if the pane is showing this
+        # product, the fresh build replaces it in place.
+        cur = os.path.basename(getattr(panel, "_globe_path", "") or "")
+        if cur and cur == os.path.basename(path):
+            try:
+                panel.show_globe(path)
+            except Exception:                        # noqa: BLE001
+                pass
 
     def _mapwin_globe_product_path(self, subcommand):
         """The newest built globe page for ONE product, or None. What a
@@ -10451,6 +10540,14 @@ class WeatherLauncherApp(QMainWindow):
                 meso.land_on_globe()
             except Exception as e:
                 logging.warning(f"Globe landing skipped: {e}")
+            # The constant refresh: one stale product rebuilt at a time in
+            # its own process, forever. First look shortly after boot, then
+            # once a minute (the tick itself decides whether anything is
+            # stale enough to rebuild).
+            self._globe_auto_timer = QTimer(self)
+            self._globe_auto_timer.timeout.connect(self._globe_auto_tick)
+            self._globe_auto_timer.start(60_000)
+            QTimer.singleShot(20_000, self._globe_auto_tick)
 
     def _sat_boot_detail(self):
         """The satellite fetch, named: who is being asked, for which bird,
