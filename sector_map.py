@@ -55,7 +55,7 @@ from io import BytesIO
 from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
                           pyqtSignal)
 from PyQt6.QtGui import (QBrush, QColor, QPainter, QPen, QPixmap, QFont,
-                        QFontMetricsF, QCursor, QPainterPath, QPolygonF)
+                        QCursor, QPainterPath, QPolygonF)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
@@ -999,35 +999,6 @@ def fmt_extent(e):
     return f"{lon(e[0])}–{lon(e[1])}, {lat(e[2])}–{lat(e[3])}"
 
 
-# The data bar's one line, in the products' own words. Deliberately a COPY of
-# fb_databar.bar_text rather than an import: fb_databar pulls matplotlib in at
-# module scope, and the GUI must not pay a matplotlib import to open a window.
-# test_sat_preview pins the two to the same answer so the copy cannot drift.
-_DATABAR_SEP = "  |  "
-# str.upper() maps the MICRO SIGN to a Greek capital Mu, which sets as a plain
-# M -- so "(10.3µm)" came out of the caps pass reading "(10.3 MM)", relabelling
-# micrometres as millimetres under every IR and WV channel on the menu. The
-# whole unit is held, not just the sign: "µM" keeps the prefix but is
-# micromolar, and a wavelength is not a concentration.
-_DATABAR_KEEP = ("µm", "μm")
-
-
-def _databar_line(ident, valid):
-    """'GOES-EAST · CLEAN IR WINDOW (10.3 µm)  |  2026-08-06 22:30 UTC'."""
-    parts = [p for p in ((ident or "").strip(), (valid or "").strip()) if p]
-    s, out, i = _DATABAR_SEP.join(parts), [], 0
-    while i < len(s):
-        for tok in _DATABAR_KEEP:
-            if s.startswith(tok, i):
-                out.append(tok)
-                i += len(tok)
-                break
-        else:
-            out.append(s[i].upper())
-            i += 1
-    return "".join(out)
-
-
 class MapPanel:
     """One basemap pixmap + its sector boxes placed in the shared scene.
     Owns the linear lon/lat -> scene-pixel transform for its extent."""
@@ -1046,8 +1017,6 @@ class MapPanel:
         self._img_item = None
         self._lines_item = None
         self._lines_loader = None
-        # data bar (set_databar): the strip along the map's foot
-        self._bar_items = None
         # Set True when a rebuild supersedes this panel: an in-flight async
         # basemap render then no-ops instead of painting a stale-extent pixmap
         # or touching scene items that scene.clear() has already deleted.
@@ -1092,6 +1061,12 @@ class MapPanel:
         for key, (label, box) in boxes.items():
             scene.addItem(SectorBoxItem(key, label, box,
                                         self.rect_for(box), owner))
+        # A scene rebuild always builds panels, so this one hook catches every
+        # one of them: the fresh boxes default to visible, and the dialog
+        # re-decides from where the cursor actually is.
+        inval = getattr(owner, "_hover_boxes_invalidate", None)
+        if inval is not None:
+            inval()
 
         path = _basemap_path(extent, ppd)
         if os.path.exists(path):
@@ -1230,106 +1205,6 @@ class MapPanel:
         self._img_item.setPos(self.x0, self.y0)
         self._ensure_lines()
 
-    # -- data bar ----------------------------------------------------------
-    # The same strip the rendered products carry (fb_databar): black band along
-    # the map's foot, identity left, valid time right, house cyan. The preview
-    # is the product's understudy, and a screenshot of it should say the same
-    # things the product would.
-    #
-    # Scene items, not pixels burned into the imagery: the type stays vector
-    # crisp at any zoom, the bar is not baked into the frames the animation
-    # scrubs, and switching product or stepping a frame rewrites the text
-    # without touching the drape.
-    #
-    # ONE CENTRED LINE OF MONOSPACE CAPITALS, the same as the products' bar and
-    # the same as COD's (see fb_databar). Qt's StyleHint.Monospace is what makes
-    # the family request a real fixed-pitch face rather than whatever the
-    # desktop happens to alias "monospace" to.
-    _BAR_H = 24.0          # scene px; the map is drawn at a fixed ppd
-    _BAR_PAD = 10.0
-    _BAR_RULE = 1.6
-
-    def set_databar(self, ident, valid):
-        """Put (or update) the data bar along this panel's bottom edge. Either
-        string may be empty; both empty clears it."""
-        line = _databar_line(ident, valid)
-        if not line:
-            self.clear_databar()
-            return
-        if self._cancelled:
-            return
-        try:
-            if self._bar_items is None:
-                self._build_databar()
-            # Kept unabridged: _place_databar may elide what it SETS, and
-            # re-fitting an already-elided string would eat it a word at a time
-            # every time the panel is re-laid out.
-            self._bar_line = line
-            self._place_databar()
-        except RuntimeError:                    # scene.clear() got there first
-            self._bar_items = None
-
-    def clear_databar(self):
-        items, self._bar_items = self._bar_items, None
-        for it in (items or ()):
-            try:
-                self.scene.removeItem(it)
-            except RuntimeError:
-                pass
-
-    def _build_databar(self):
-        f = QFont("DejaVu Sans Mono")
-        f.setStyleHint(QFont.StyleHint.Monospace)
-        f.setPointSizeF(8.5)
-        rect = self.scene.addRect(
-            QRectF(0, 0, self.width, self._BAR_H),
-            QPen(Qt.PenStyle.NoPen), QBrush(QColor("#000000")))
-        rule = self.scene.addRect(
-            QRectF(0, 0, self.width, self._BAR_RULE),
-            QPen(Qt.PenStyle.NoPen), QBrush(QColor(PAL["cyan"])))
-        text = self.scene.addSimpleText("", f)
-        text.setBrush(QBrush(QColor(PAL["cyan"])))
-        # Above the imagery and the geography, below the sector boxes -- the
-        # boxes are what the user is aiming with and nothing may cover them.
-        for it, z in ((rect, -9.0e7), (rule, -8.9e7), (text, -8.8e7)):
-            it.setZValue(z)
-        self._bar_items = (rect, rule, text)
-
-    _BAR_PT = 8.5           # the size the strip wants to be
-    _BAR_PT_MIN = 6.0       # ...and the smallest it may be set to fit
-
-    def _place_databar(self):
-        rect, rule, text = self._bar_items
-        top = self.y0 + self.height - self._BAR_H
-        rect.setRect(QRectF(self.x0, top, self.width, self._BAR_H))
-        rule.setRect(QRectF(self.x0, top, self.width, self._BAR_RULE))
-
-        # Fit in two moves, not a search. A centred line has nowhere to overflow
-        # to, so it is SET SMALLER first -- and because the face is monospace,
-        # width scales with point size, so one measurement gives the size that
-        # fits instead of a loop creeping down to it. Below _BAR_PT_MIN the
-        # answer stops being "smaller" and starts being unreadable, so what is
-        # left is ELIDED: the region tiles and the smallest sub-panels are only
-        # a couple of hundred pixels wide, and the caption line under the map
-        # still carries the whole string either way.
-        avail = max(1.0, self.width - 2 * self._BAR_PAD)
-        f = text.font()
-        f.setPointSizeF(self._BAR_PT)
-        text.setFont(f)
-        full = self._bar_line
-        text.setText(full)
-        w = text.boundingRect().width()
-        if w > avail:
-            f.setPointSizeF(max(self._BAR_PT_MIN, self._BAR_PT * avail / w))
-            text.setFont(f)
-            metrics = QFontMetricsF(f)
-            if metrics.horizontalAdvance(full) > avail:
-                text.setText(metrics.elidedText(
-                    full, Qt.TextElideMode.ElideRight, int(avail)))
-        br = text.boundingRect()
-        text.setPos(self.x0 + (self.width - br.width()) / 2.0,
-                    top + (self._BAR_H - br.height()) / 2.0)
-
     def _ensure_lines(self):
         """Put the coastlines back ON TOP of the imagery (cached transparent
         overlay, rendered off-thread on a cold cache like the basemap)."""
@@ -1367,6 +1242,12 @@ class MapPanel:
             Qt.TransformationMode.SmoothTransformation))
         self._lines_item.setPos(self.x0, self.y0)
         self._lines_item.setZValue(-9.0e8)        # imagery < lines < boxes
+
+    def scene_rect(self):
+        """This panel's own footprint in scene coordinates -- what counts as
+        'the cursor is over THIS map' for the hover-reveal (see
+        _BaseMapDialog._hover_boxes_update)."""
+        return QRectF(self.x0, self.y0, self.width, self.height)
 
     def rect_for(self, e):
         lon0, lon1, lat0, lat1 = self.extent
@@ -1468,6 +1349,12 @@ class SectorMapView(QGraphicsView):
         if self._fitted or not self._shown_once:
             self.fit_all()
         self._shown_once = True
+        # Same case as enterEvent, from the other side: a map shown under a
+        # stationary cursor has to work out its own hover state, because no
+        # mouse event is coming to tell it.
+        cb = getattr(self.owner, "_hover_boxes_refresh", None)
+        if cb is not None:
+            cb()
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -1503,6 +1390,10 @@ class SectorMapView(QGraphicsView):
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
+        # Before the rubber-band and pan branches below, both of which return
+        # early: the boxes must keep up with the cursor during a shift-drag and
+        # a middle-drag pan too.
+        self._hover_boxes(self.mapToScene(ev.pos()))
         if self._rubber is not None:
             r = QRectF(self._rubber_a, self.mapToScene(ev.pos())).normalized()
             self._rubber.setRect(r)
@@ -1531,6 +1422,27 @@ class SectorMapView(QGraphicsView):
             self.unsetCursor()
             return
         super().mouseReleaseEvent(ev)
+
+    def enterEvent(self, ev):
+        """Cursor arrived on the map widget. mouseMoveEvent would catch this a
+        moment later anyway -- except when the cursor was ALREADY sitting where
+        the map just appeared (a tab switch, the panel popping into a window),
+        which produces an enter and no move at all."""
+        try:
+            self._hover_boxes(self.mapToScene(ev.position().toPoint()))
+        except AttributeError:
+            pass                        # synthetic event with no position
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        """Cursor left the map widget: put the boxes away."""
+        self._hover_boxes(None)
+        super().leaveEvent(ev)
+
+    def _hover_boxes(self, scene_pos):
+        cb = getattr(self.owner, "_hover_boxes_update", None)
+        if cb is not None:
+            cb(scene_pos)
 
     def contextMenuEvent(self, ev):
         pos = self.mapToScene(ev.pos())
@@ -1974,6 +1886,122 @@ class _BaseMapDialog(QDialog):
         self._side_buttons[f"region:{name}"] = b
         return b
 
+    # -- boxes on hover ----------------------------------------------------
+    # The imagery pickers draw their selection boxes ON TOP of live weather.
+    # That is right while you are aiming at one and wrong the rest of the time:
+    # a dozen cyan rectangles and their labels sit over exactly the echoes and
+    # cloud tops the map exists to show, and a resting cursor has no reason to
+    # keep them there. So they come up when the cursor is over the map they
+    # belong to, and go away when it leaves.
+    #
+    # PER PANEL, not per scene. The radar index is a CONUS map with four OCONUS
+    # insets under it; hovering Alaska should not light up the boxes over the
+    # lower 48. Panels are hit-tested by their own scene_rect, and an item
+    # belongs to whichever panel holds its centre.
+    #
+    # Opt-in. The station, route, gauge and state maps have no imagery
+    # underneath and their markers ARE the content -- hiding those would leave
+    # an empty map with nothing to aim at.
+    hover_boxes = False
+    _HOVER_HIDEABLE = (SectorBoxItem, RegionBoxItem, MesoFootprintItem)
+
+    def _hover_boxes_invalidate(self):
+        """The scene gained items; re-decide visibility once it has settled.
+
+        Deferred a tick on purpose. This fires from MapPanel.__init__, i.e.
+        PART WAY through a rebuild -- the region tiles, quadrant cells and
+        frame outline are added after it returns, and a pass run now would miss
+        every one of them.
+        """
+        if not self.hover_boxes or getattr(self, "_hover_pending", False):
+            return
+        self._hover_pending = True
+        QTimer.singleShot(0, self._hover_boxes_refresh)
+
+    def _hover_boxes_refresh(self):
+        """Re-apply from where the cursor is right now, whether or not it has
+        moved. This is what handles a rebuild the cursor did not cause -- a
+        side-list click, a combo change -- after which the new boxes would
+        otherwise stay up until the next mouse move."""
+        self._hover_pending = False
+        if not self.hover_boxes:
+            return
+        try:
+            view = self.view
+            vp = view.viewport()
+            pos = vp.mapFromGlobal(QCursor.pos())
+            inside = vp.rect().contains(pos)
+            self._hover_boxes_update(view.mapToScene(pos) if inside else None)
+        except RuntimeError:
+            pass                        # dialog torn down under the timer
+
+    def _hover_boxes_update(self, scene_pos):
+        """Cursor moved to `scene_pos` (None = off the map entirely)."""
+        if not self.hover_boxes:
+            return
+        panel = None
+        if scene_pos is not None:
+            for p in getattr(self, "_live_map_panels", ()):
+                try:
+                    if not p._cancelled and p.scene_rect().contains(scene_pos):
+                        panel = p
+                        break
+                except RuntimeError:
+                    continue            # panel's items went with a scene.clear()
+        self._apply_hover_boxes(panel)
+
+    def _hover_boxes_hold(self, on):
+        """Force every box up regardless of the cursor, for as long as `on`.
+
+        The side list is the reason. Its rows point AT the map -- hovering one
+        lights that sector's box (on_side_hover) -- and a box that is hidden
+        because the cursor is over the list instead of the map is a highlight
+        nobody can see. Releasing re-decides from the cursor.
+        """
+        if not self.hover_boxes:
+            return
+        self._hover_held = bool(on)
+        if on:
+            self._apply_hover_boxes(None, force_all=True)
+        else:
+            self._hover_boxes_refresh()
+
+    def _apply_hover_boxes(self, panel, force_all=False):
+        """Show the boxes sitting on `panel`, hide the rest.
+
+        Cheap on the common path: the visibility of an item that is already
+        right is not touched, so a cursor wandering inside one panel costs a
+        containment test per box and no scene updates at all.
+        """
+        if not force_all and getattr(self, "_hover_held", False):
+            return                      # the side list has them pinned up
+        rects = []
+        for p in getattr(self, "_live_map_panels", ()):
+            try:
+                if not p._cancelled:
+                    rects.append((p, p.scene_rect()))
+            except RuntimeError:
+                continue
+        try:
+            items = self.scene.items()
+        except RuntimeError:
+            return
+        for it in items:
+            if not isinstance(it, self._HOVER_HIDEABLE):
+                continue
+            if force_all:
+                want = True
+            elif panel is None:
+                want = False
+            else:
+                try:
+                    centre = it.sceneBoundingRect().center()
+                except RuntimeError:
+                    continue
+                want = any(p is panel and r.contains(centre) for p, r in rects)
+            if it.isVisible() != want:
+                it.setVisible(want)
+
     def _box_item(self, key):
         """The map box for `key`, or None (side-list-only sectors have none).
         A 'region:<name>' key resolves to that region's tile on the index."""
@@ -1988,6 +2016,10 @@ class _BaseMapDialog(QDialog):
     def on_side_hover(self, key, on):
         """Cursor entered/left a list row: light its box on the map and put it
         in the readout, exactly as hovering the box itself would."""
+        # ...which means the boxes have to BE there. The cursor is over the
+        # list, not the map, so the hover-reveal would otherwise have just
+        # hidden the box this is about to highlight.
+        self._hover_boxes_hold(on)
         item = self._box_item(key)
         if item is None:
             self.readout.setText(
@@ -3746,7 +3778,7 @@ class _MapImageryMixin:
         self._refresh_imagery(force=True)
 
     # -- already-fetched frames --------------------------------------------
-    def _cache_frame(self, key, qimg, caption, bar=None):
+    def _cache_frame(self, key, qimg, caption):
         """Remember a landed frame. Called ON THE FETCH THREAD (QImage is safe
         to build and hold off the GUI thread; only QPixmap is not) — so it
         never runs _imagery_init, whose QTimers belong to the GUI thread. The
@@ -3759,18 +3791,14 @@ class _MapImageryMixin:
         except Exception:
             return                       # can't budget it, don't hold it
         with self._img_cache_lock:
-            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes,
-                                    bar)
+            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes)
             self._img_cache.move_to_end(key)
             total = sum(e[3] for e in self._img_cache.values())
             while total > self._IMG_CACHE_BYTES and len(self._img_cache) > 1:
                 total -= self._img_cache.popitem(last=False)[1][3]
 
     def _cached_frame(self, key):
-        """(QImage, caption, data bar) for `key` if one landed recently, else
-        None. The bar rides the cache so the bridge frame -- the still put up
-        while the loop refetches -- carries the same strip the loop will, rather
-        than flashing a bare map foot on every product change."""
+        """(QImage, caption) for `key` if one landed recently, else None."""
         if key is None:
             return None
         self._imagery_init()       # the first _refresh_imagery beats the init
@@ -3782,9 +3810,9 @@ class _MapImageryMixin:
                 del self._img_cache[key]
                 return None
             self._img_cache.move_to_end(key)
-            return hit[0], hit[1], hit[4]
+            return hit[0], hit[1]
 
-    def _drape_cached(self, pairs, caption, bar=None):
+    def _drape_cached(self, pairs, caption):
         """Put a cached frame up now, superseding anything still in flight.
         Routed through _gate like a fetch, so a hidden panel still queues it
         (latest wins) rather than painting behind the user's back."""
@@ -3793,7 +3821,7 @@ class _MapImageryMixin:
 
         def _go():
             self._img_token += 1
-            self._on_imagery_ready([(pairs, caption, bar)], "",
+            self._on_imagery_ready([(pairs, caption)], "",
                                    self._img_token)
         self._gate("imagery", _go)
 
@@ -3817,12 +3845,11 @@ class _MapImageryMixin:
         if not isinstance(frame, tuple) or not frame:
             return
         cap = frame[1] if len(frame) > 1 else ""
-        bar = frame[2] if len(frame) > 2 else None
         host = getattr(self, "_geo_panel", None) or getattr(self, "_main", None)
         for panel, qimg in (frame[0] or []):
             if panel is host and qimg is not None:
                 self._bridge = (self._bridge_identity(), list(panel.extent),
-                                qimg, cap, bar)
+                                qimg, cap)
                 return
 
     def _bridge_identity(self):
@@ -3841,7 +3868,7 @@ class _MapImageryMixin:
         # that drape is the real thing at full resolution, not a stand-in.
         if getattr(panel, "_img_qimg", None) is not None:
             return False
-        ident, src, qimg, cap, bar = b
+        ident, src, qimg, cap = b
         if ident != self._bridge_identity():
             return False
         e = list(panel.extent)
@@ -3862,8 +3889,6 @@ class _MapImageryMixin:
         # that is now a third of the pixels the frame wants is soft rather than
         # blocky -- which is the right way for a stand-in to look.
         panel.set_imagery(crop)
-        if bar:
-            panel.set_databar(*bar)
         if cap:
             self._set_caption(base=f"{cap}  ·  refetching at this zoom…")
         return True
@@ -3944,17 +3969,11 @@ class _MapImageryMixin:
         frame = frames[idx]
         if isinstance(frame, tuple) and len(frame) >= 2:
             pairs, caption = frame[0], frame[1]
-            # (ident, valid) for the data bar when the producer supplied one.
-            # A cached still and the radar insets hand back plain 2-tuples and
-            # simply get no strip, rather than one parsed out of a caption.
-            bar = frame[2] if len(frame) > 2 else None
             for panel, qimg in (pairs or []):
                 if panel is None or getattr(panel, "_cancelled", False):
                     continue
                 try:
                     panel.set_imagery(qimg)
-                    if bar:
-                        panel.set_databar(*bar)
                 except RuntimeError:
                     pass
             if caption:
@@ -4142,6 +4161,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     """Pick (bird, sector) on a map. `satellites` is the GUI's SATELLITES dict
     ({bird: {'pos':…, 'sectors': {label: key}}}); picked_bird/picked_label
     match the Bird/Sector combo texts so the GUI can setCurrentText() them."""
+
+    hover_boxes = True    # the sky is the point; the boxes are the instrument
 
     def __init__(self, parent=None, satellites=None, current_bird=None):
         super().__init__(parent, "Select satellite sector on map")
@@ -4521,18 +4542,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         loading = (f"Loading {bird} · "
                    f"{preview_product_label(ids[0], product)}…")
         if hit is not None:
-            self._drape_cached([(panel, hit[0])], hit[1], hit[2])
+            self._drape_cached([(panel, hit[0])], hit[1])
             loading = f"{hit[1]}  ·  loading the loop…"
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
 
         def _frame(arr, ts, source, no_prod):
-            """One fetched frame -> ([(panel, QImage)], caption, data bar).
-
-            The bar is built here rather than parsed back out of the caption:
-            the caption grows notes ("night side", "loading the loop") and a
-            second line for the EUMETSAT credit, and none of that belongs on a
-            strip whose whole job is what and when."""
+            """One fetched frame -> ([(panel, QImage)], caption)."""
             cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
             if no_prod:
                 cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
@@ -4540,8 +4556,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 cap += "  \u00b7  night side \u2014 this channel is dark now"
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
-            return ([(panel, _qimage_from_array(arr))], cap,
-                    (f"{bird} \u00b7 {source}", ts))
+            return ([(panel, _qimage_from_array(arr))], cap)
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
@@ -4558,13 +4573,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             if hit is None:
                 first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product)
                 if first is not None:
-                    pairs, cap, bar = _frame(*first)
+                    pairs, cap = _frame(*first)
                     # Say the animation is still coming. Play works off the
                     # frames that have landed, so pressing it on the still
                     # looks like a dead button unless the caption owns up.
                     self._emit_imagery(
-                        [(pairs, f"{cap}  ·  loading the loop…", bar)],
-                        "", token)
+                        [(pairs, f"{cap}  ·  loading the loop…")], "", token)
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
                                                     product, num_frames=n_frames)
             if not raw_loop:
@@ -4576,7 +4590,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             frames_out = [_frame(*f) for f in raw_loop]
             if frames_out:
                 last = frames_out[-1]
-                self._cache_frame(want, last[0][0][1], last[1], last[2])
+                self._cache_frame(want, last[0][0][1], last[1])
             return frames_out
 
         # Name the channel while it loads, not just the bird: with the product
@@ -4768,6 +4782,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
     picked_key is '__custom__', picked_extent carries the box, and picked_world
     says which renderer can reach it (--extent works on both scripts, but MRMS
     only has grids over its own mosaics)."""
+
+    hover_boxes = True    # the echoes are the point; the boxes are the instrument
 
     # The world index's way into the US. Short on purpose: a region tile's tag
     # is drawn inside its own box, and this one sits over the busiest, brightest
@@ -5128,12 +5144,20 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         return None
 
     def _start_radar_preview(self):
-        """Called at the end of __init__: one RainViewer mosaic, drawn as the
-        CONUS map itself, with the OCONUS insets filled in behind it.
+        """Called at the end of __init__: the newest scan drawn as the CONUS
+        map itself, the loop filled in behind it, and the OCONUS insets behind
+        that.
 
-        RainViewer, not MRMS: the MRMS path renders from GRIB (a multi-second
-        download + decode per region), far too heavy to run on open. RainViewer
-        already backs radar_world.py and serves a pre-rendered tile mosaic."""
+        NOAA MRMS over the US, RainViewer everywhere else (_mrms_loop picks).
+        It used to be RainViewer here too, because rendering MRMS meant a
+        cartopy figure per frame and cfgrib's 5.8 s decode on top -- far too
+        heavy for a panel that refetches every five minutes. radar_mrms grew a
+        no-matplotlib path and a fast reader for exactly this; the mosaic now
+        costs about as much as the tiles did.
+
+        The insets stay on RainViewer. They are 240-px thumbnails of four more
+        MRMS domains, and fetching four more mosaics to fill them would cost
+        more than the map they sit under."""
         self._rv_cache = None
         self._rv_time = 0.0
         self._rv_extra = []
@@ -5182,17 +5206,30 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+            # NOAA MRMS wherever the frame sits inside one of its mosaics --
+            # the real 1 km composite on its own ~2-minute cadence. Everywhere
+            # else (and on any failure) the worldwide RainViewer composite
+            # below, which is the only radar there is outside the US anyway.
+            mrms = self._mrms_loop(main, ext, out_w, out_h, n_frames, tail, token)
+            if mrms:
+                self._fill_insets(token)
+                return mrms
             mosaics = self._fetch_rv_mosaic_loop(ext, zoom, num_frames=n_frames)
             if not mosaics:
                 return ([], "RainViewer returned no recent frames.")
             self._fill_insets(token)
+            # A loop the rate ceiling shortened says so, or a two-frame globe
+            # looks like a broken fetch rather than the published limit.
+            short = ("" if len(mosaics) >= n_frames else
+                     f" ({len(mosaics)} of {n_frames} frames \u2014 RainViewer's "
+                     f"rate ceiling at this width; drill in for the full loop)")
             frames_loop = []
             for lon_c, lat_c, rgba, ts in mosaics:
                 arr = resample_rgba_to_extent(_recolor_rainviewer(rgba),
                                               lon_c, lat_c, ext, out_w, out_h)
                 if arr is not None:
-                    cap = (f"RainViewer composite \u00b7 {ts} \u2014 live echoes under the "
-                           f"sector boxes.{tail}")
+                    cap = (f"RainViewer composite \u00b7 {ts}{short} \u2014 live echoes "
+                           f"under the sector boxes.{tail}")
                     frames_loop.append(([(main, _qimage_from_array(arr))], cap))
             if not frames_loop:
                 return ([], "Live echoes unavailable right now.")
@@ -5204,13 +5241,88 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._fetch_soon(_work, debounce_ms=debounce_ms,
                          loading="Loading current echoes\u2026")
 
+    # The MRMS mosaic the panel previews. Reflectivity, not one of the QPE
+    # accumulations the card also offers: a loop of 24- or 72-hour totals is
+    # twelve near-identical pictures, and the thing an animating map is for is
+    # watching echoes move.
+    _MRMS_PANEL_PRODUCT = "MergedReflectivityQCComposite"
+
+    def _mrms_loop(self, main, ext, out_w, out_h, n_frames, tail, token):
+        """The US frames, drawn from the same NOAA MRMS grids the rendered
+        radar products come off. Returns the player's frame list, or [] to send
+        the caller to the worldwide composite instead.
+
+        This is what the panel always said it was showing -- the crumb has read
+        "NOAA MRMS" over the US since the picker was built -- and until now it
+        was RainViewer tiles recolored to look like it. The blocker was decode
+        cost, and it was cfgrib's, not MRMS's: 5.8 s a scan through xarray
+        against 0.24 s through eccodes for byte-identical numbers (see
+        radar_mrms.read_mrms_field). At the fast rate a whole loop is a few
+        seconds, so the panel shows real 1 km composite reflectivity, on its
+        own ~2-minute cadence, with the scan times to prove it.
+
+        [] on anything at all going wrong. The worldwide composite covers this
+        map too, and a panel with someone else's echoes on it beats a panel
+        with an error where the weather should be.
+        """
+        try:
+            import radar_mrms as _rm
+        except Exception:
+            return []
+        domain = _rm.domain_for_extent(ext)
+        if domain is None:
+            return []                  # outside the mosaics -> RainViewer
+
+        product = self._MRMS_PANEL_PRODUCT
+        label = _rm.PRODUCT_TITLE.get(product, "Reflectivity")
+        dom_name = domain or "CONUS"
+
+        def _alive():
+            return self._alive and token == getattr(self, "_img_token", 0)
+
+        def _frame(lon_c, lat_c, rgba, ts):
+            arr = resample_rgba_to_extent(rgba, lon_c, lat_c, ext, out_w, out_h)
+            if arr is None:
+                return None
+            cap = (f"NOAA MRMS {dom_name} · {label} · {ts} — live echoes "
+                   f"under the sector boxes.{tail}")
+            return ([(main, _qimage_from_array(arr))], cap)
+
+        def _still(lon_c, lat_c, rgba, ts):
+            """The newest scan, painted the moment it decodes -- the loop
+            behind it takes several more seconds, and this is what the boot
+            window is waiting on (see _on_imagery_ready)."""
+            got = _frame(lon_c, lat_c, rgba, ts)
+            if got is not None and _alive():
+                self._emit_imagery(got[0], got[1], token)
+
+        try:
+            grids = _rm.panel_frames(ext, n_frames=n_frames, product=product,
+                                     domain=domain, on_frame=_still,
+                                     keep_going=_alive)
+        except Exception as e:
+            print(f"[sector_map] MRMS panel loop unavailable "
+                  f"({type(e).__name__}: {e}); using RainViewer.", file=sys.stderr)
+            return []
+
+        frames_loop = [f for f in (_frame(*g) for g in grids) if f is not None]
+        return frames_loop
+
     @staticmethod
     def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6):
         """Worker-thread helper: fetch recent `num_frames` RainViewer mosaics covering `extent` at `zoom`.
-        Returns list of (lon_centres, lat_centres, rgba, ts_str) or []."""
+        Returns list of (lon_centres, lat_centres, rgba, ts_str) or [].
+
+        The loop is sized to RainViewer's 100/IP/min ceiling before anything is
+        fetched (radar_world.loop_budget). Twelve frames of a globe is 384 tile
+        requests -- nearly four minutes of paced fetching for a map that
+        refetches itself every five -- so a wide frame comes back as a short
+        loop rather than a long wait. Drilling in buys the frames back.
+        """
         import datetime as _dt
         import numpy as _np
         import radar_world as _rw
+        zoom, num_frames = _rw.loop_budget(extent, zoom, num_frames)
         man = _rw.fetch_manifest()
         host = man.get("host", "")
         frames = ((man.get("radar") or {}).get("past") or [])

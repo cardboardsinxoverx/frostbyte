@@ -174,21 +174,13 @@ def test_imagery_cache():
     qimg.fill(QColor(255, 0, 0))
 
     key = ("goes-19", (-100, -50, 20, 50), "13")
-    panel._cache_frame(key, qimg, "GOES-East · IR 13",
-                       ("GOES-East · Clean IR", "2026-08-06 22:30 UTC"))
+    panel._cache_frame(key, qimg, "GOES-East · IR 13")
 
     cached = panel._cached_frame(key)
     assert cached is not None
-    img, cap, bar = cached
+    img, cap = cached
     assert cap == "GOES-East · IR 13"
     assert img.width() == 100
-    # The data bar rides the cache, so the bridge still put up while the loop
-    # refetches carries the same strip the loop will.
-    assert bar == ("GOES-East · Clean IR", "2026-08-06 22:30 UTC")
-
-    # A frame cached without one is still a hit; it just has no strip.
-    panel._cache_frame("bare", qimg, "cap")
-    assert panel._cached_frame("bare")[2] is None
 
     # Non-existent key
     assert panel._cached_frame("invalid_key") is None
@@ -676,232 +668,6 @@ def test_composite_declines_a_raster_it_cannot_line_up():
     assert (base[:, 2:, :3] == 0).all()             # the rest kept the base
 
 
-def test_databar_line_matches_the_products_bar():
-    """The preview's strip and the rendered product's strip say the SAME thing.
-    sector_map keeps its own copy of the wording rule so the GUI doesn't import
-    matplotlib to open a window; this is what stops the copy drifting."""
-    import fb_databar
-    for ident, valid in (
-            ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC"),
-            ("GOES East + West (Composite) · GeoColor", ""),
-            ("", "2026-08-06 22:30 UTC"),
-            ("", "")):
-        assert sector_map._databar_line(ident, valid) \
-            == fb_databar.bar_text(ident, valid), (ident, valid)
-
-
-def test_databar_keeps_microns_out_of_millimetres():
-    """str.upper() maps the micro sign to a Greek capital Mu, which sets as a
-    plain M — so a caps pass turns '10.3µm' into '10.3 MM' and relabels
-    micrometres as millimetres on the face of the product. Every IR and WV
-    channel on the menu carries one."""
-    import fb_databar
-    for fn in (sector_map._databar_line, fb_databar.bar_text):
-        line = fn("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
-        assert "µm" in line, line
-        assert "MM" not in line, line
-        assert "CLEAN IR WINDOW" in line            # the rest still capitalises
-        assert "  |  " in line                      # COD's separator
-
-
-def test_databar_is_one_centred_line_on_the_panel():
-    """COD's strip is ONE centred line, not a left/right split: a centred line
-    has nowhere to overflow to, so a long one just sets smaller instead of the
-    identity and the stamp colliding in the middle."""
-    from PyQt6.QtWidgets import QGraphicsScene
-
-    class _Owner:                       # MapPanel pins itself to its owner
-        _live_map_panels = []
-
-    scene = QGraphicsScene()
-    # 960 x 720 — a real embedded-panel size, wide enough that a normal line
-    # fits at full size and only a silly one has to be cut down.
-    panel = sector_map.MapPanel(scene, _Owner(), [-100, -60, 20, 50], {}, 24.0)
-
-    panel.set_databar("GOES-East · Clean IR Window (10.3 µm)",
-                      "2026-08-06 22:30 UTC")
-    assert panel._bar_items is not None
-    rect, rule, text = panel._bar_items
-    # The band spans the panel's full width and sits on its foot.
-    assert abs(rect.rect().width() - panel.width) < 0.5
-    assert abs(rect.rect().bottom() - (panel.y0 + panel.height)) < 0.5
-    assert rule.rect().top() == rect.rect().top()          # a lid, not a box
-
-    # Centred, and inside the bar's own padding.
-    br = text.boundingRect()
-    centre = text.pos().x() + br.width() / 2.0
-    assert abs(centre - (panel.x0 + panel.width / 2.0)) < 1.0
-    assert br.width() <= panel.width - 2 * panel._BAR_PAD
-
-    # A very long line sets smaller, then elides — but never runs off the ends,
-    # and never past the floor where it would stop being readable at all.
-    before = text.font().pointSizeF()
-    panel.set_databar("GOES East + West (Composite) · " + "X" * 200,
-                      "2026-08-06 22:30 UTC")
-    assert text.font().pointSizeF() < before
-    assert text.font().pointSizeF() >= panel._BAR_PT_MIN
-    assert text.boundingRect().width() <= panel.width - 2 * panel._BAR_PAD
-
-    # Eliding is applied to what is DRAWN, never folded back into the source —
-    # re-laying the panel out must not eat the string a word at a time.
-    long_line = panel._bar_line
-    for _ in range(5):
-        panel._place_databar()
-    assert panel._bar_line == long_line
-
-    # Nothing to say -> no strip at all, not an empty black band.
-    panel.set_databar("", "")
-    assert panel._bar_items is None
-
-
-def test_databar_sits_inside_the_map_not_under_the_plate():
-    """The strip goes ON the imagery, at the foot of the map axes — not below
-    the finished product. The picture is the part that travels: cropped out of
-    the plate and pasted somewhere, it has to take the caption with it."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import fb_databar
-
-    fig = plt.figure(figsize=(12, 8))
-    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])     # a map with a colorbar band
-    h = fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
-    assert 0.0 < h < 0.5
-
-    # Both rectangles are on the AXES, in axes fractions.
-    assert len(ax.patches) == 2                     # the band and its cyan lid
-    band, rule = sorted(ax.patches, key=lambda r: r.get_height(), reverse=True)
-    # Flush with the axes' own bottom edge, spanning its full width...
-    assert band.get_xy() == (0.0, 0.0)
-    assert band.get_width() == 1.0
-    assert abs(band.get_height() - h) < 1e-9
-    # ...the lid on top of it, not a box around it.
-    assert rule.get_height() < band.get_height()
-    assert abs((rule.get_xy()[1] + rule.get_height()) - h) < 1e-9
-
-    # One centred line, and NOTHING at figure level — a figure-level band is
-    # exactly what a caption under the colorbar would have been.
-    assert len(ax.texts) == 1
-    assert ax.texts[0].get_ha() == "center"
-    assert abs(ax.texts[0].get_position()[0] - 0.5) < 1e-9
-    assert not fig.patches and not fig.texts
-    plt.close(fig)
-
-
-def test_databar_takes_its_band_out_of_the_view_not_the_picture():
-    """The strip is opaque, so on a full disk it was cutting the southern limb
-    off mid-arc. It makes its own room instead: the map's bottom edge goes down
-    by the strip's height, and the band that opens up is outside the boundary
-    cartopy clips the imagery to — empty canvas, not picture."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import cartopy.crs as ccrs
-    import fb_databar
-
-    fig = plt.figure(figsize=(15, 10))          # the sat family's canvas
-    ax = fig.add_subplot(1, 1, 1, projection=ccrs.Geostationary(
-        central_longitude=140.7, satellite_height=35785863.0))
-    fig.canvas.draw()
-    box_before = ax.get_position()
-    lo_before, hi_before = ax.get_ylim()
-
-    h = fb_databar.draw_on_axes(ax, "Himawari-9 - IR 11.2 µm", "2026-08-11 00:10 UTC")
-    fig.canvas.draw()
-    box_after = ax.get_position()
-    lo_after, hi_after = ax.get_ylim()
-
-    assert 0.0 < h < 0.5
-    # The view grew DOWNWARD by exactly the strip's band: what used to be the
-    # bottom of the picture now sits on the bar's top edge, so the whole disk
-    # is above the strip instead of behind it.
-    assert hi_after == hi_before
-    assert abs((lo_before - lo_after) / (hi_after - lo_after) - h) < 1e-3
-    # Paid for out of the settled box's WIDTH -- its height, which every
-    # colorbar and save bbox in the family is measured against, is untouched.
-    assert abs(box_after.height - box_before.height) < 1e-9
-    assert box_after.width < box_before.width
-
-    # Once per axes: an animation reusing its figure must not walk the bottom
-    # edge down a band per frame.
-    fb_databar.draw_on_axes(ax, "Himawari-9 - IR 11.2 µm", "2026-08-11 00:20 UTC")
-    assert ax.get_ylim() == (lo_after, hi_after)
-    plt.close(fig)
-
-
-def test_databar_leaves_a_plain_axes_alone():
-    """On a map the extra band is margin outside the boundary; on an ordinary
-    axes it would just be a longer AXIS -- the meso cross-sections' pressure
-    scale hung below the surface to make room for a caption. Those keep the
-    strip over the plot."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import fb_databar
-
-    fig = plt.figure(figsize=(12, 8))
-    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])
-    ax.set_ylim(1000, 150)                      # a cross-section's pressure axis
-    h = fb_databar.draw_on_axes(ax, "HAFS-A W-E cross section", "F012")
-    assert 0.0 < h < 0.5
-    assert ax.get_ylim() == (1000, 150)
-    plt.close(fig)
-
-
-def test_databar_lifts_a_legend_it_would_cover():
-    """The radar frames anchor their hazard key at the map's LOWER LEFT, which
-    is the band the bar takes — and because the line is centred, a tall key eats
-    the start of it. The bar makes room for itself."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import fb_databar
-
-    fig = plt.figure(figsize=(12, 8))
-    ax = fig.add_axes([0.05, 0.1, 0.9, 0.8])
-    ax.plot([0, 1], [0, 1], label="Tornado Warning")
-    ax.plot([0, 1], [1, 0], label="Flood Warning")
-    leg = ax.legend(loc="lower left", fontsize=8)
-
-    fig.canvas.draw()
-    before = leg.get_window_extent(fig.canvas.get_renderer()).transformed(
-        ax.transAxes.inverted()).y0
-    h = fb_databar.draw_on_axes(ax, "MRMS Base Reflectivity", "2026-08-06 22:30 UTC")
-    fig.canvas.draw()
-    after = leg.get_window_extent(fig.canvas.get_renderer()).transformed(
-        ax.transAxes.inverted()).y0
-
-    assert before < h                                # it was in the way
-    assert after >= h - 1e-6                         # and now it is clear
-    plt.close(fig)
-
-
-def test_databar_switches_off():
-    """FB_DATABAR=0 draws nothing at all, rather than an empty black band."""
-    import os
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import fb_databar
-
-    fig = plt.figure(figsize=(8, 6))
-    ax = fig.add_axes([0.1, 0.1, 0.8, 0.8])
-    old = os.environ.get("FB_DATABAR")
-    os.environ["FB_DATABAR"] = "0"
-    try:
-        assert fb_databar.draw_on_axes(ax, "GOES-East", "2026-08-06 22:30 UTC") == 0.0
-        assert not ax.patches and not ax.texts
-    finally:
-        if old is None:
-            del os.environ["FB_DATABAR"]
-        else:
-            os.environ["FB_DATABAR"] = old
-    # Nothing to say is also nothing to draw.
-    assert fb_databar.draw_on_axes(ax, "", "") == 0.0
-    assert not ax.patches and not ax.texts
-    plt.close(fig)
-
-
 def test_seviri_slot_time_steps_one_repeat_cycle_per_frame():
     """Every frame of a loop gets its OWN SEVIRI slot, aged past EUMETSAT's
     near-real-time license gate.
@@ -912,7 +678,7 @@ def test_seviri_slot_time_steps_one_repeat_cycle_per_frame():
     dropped all of them onto one shared scene. The end of a 48-frame Atlantic
     loop rendered bit-identical on both panes (the GOES side is time-matched to
     whatever slot Meteosat lands on), so the loop simply stopped moving while
-    the databar clock kept counting."""
+    the caption's clock kept counting."""
     import sat
 
     anchor = dt.datetime(2026, 8, 11, 4, 46, 17, tzinfo=dt.timezone.utc)

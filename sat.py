@@ -18,20 +18,11 @@ import fb_paths
 # --- end FrostByte paths ---
 import sys
 import logging
-import socket
-# tropycal calls urllib.request.urlopen() with no timeout, so a stalled mirror
-# blocks forever and the jtwc -> ucar fallback below never gets its turn (seen
-# 2026-07-29: yankton.rap.ucar.edu accepted the connection and sent nothing, an
-# 8-minute hang on 3s of CPU). This is a per-read deadline, not a whole-transfer
-# one — frame downloads are unaffected, since any healthy transfer sends data far
-# more often than this.
-socket.setdefaulttimeout(45)
 from datetime import datetime as dt, timedelta, timezone
 import shutil
 import subprocess
 import io
 import multiprocessing
-import threading
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from glob import glob
 import token
@@ -98,10 +89,6 @@ GLASS_ACCENT = '#00BFFF'
 GLASS_FILL = '#222A35'
 COAST_HALO = '#0A141D'   # near-black under-stroke that crisps up the cyan coastline
 CITY_DOT_COLOR = '#FFD966'   # gold city dots (matches tropical_wpac's gazetteer)
-CITY_LABEL_COLOR = '#EFE3BE'  # city NAMES: a dull warm off-white, the quiet
-                              # relative of the gold dot above. Mirrors
-                              # weather_maps.CITY_LABEL_COLOR -- the analysis
-                              # maps and the imagery carry ONE city style.
 TEXT_OUTLINE = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
 
 # Force Matplotlib global parameters for the dark theme
@@ -360,8 +347,7 @@ def _dedupe_gridliner_labels(gl):
 
 
 import fb_banner                       # broadcast banner (shared with the maps)
-import fb_databar                      # COD-style data bar under the product
-from fb_attribution import eumetsat_credit   # EUMETSAT license para. 6 attribution
+from fb_attribution import eumetsat_credit   # EUMETSAT licence para. 6 attribution
 
 # Margins, in inches, between the map axes and the edges of the SAVED image.
 # The banner and every save site read the same numbers, so the banner always
@@ -379,39 +365,6 @@ def frost_header_top_in(fig):
     if not fb_banner.banner_enabled():
         return 1.15                 # the legacy glass header's hand-tuned band
     return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
-
-
-def frost_databar(ax, title_top, title_bottom, enabled=True):
-    """COD-style data bar along the bottom edge of the map itself: what this is
-    on the left of a pipe, when it is good for on the right, centred, monospace
-    caps, cyan on black (see fb_databar).
-
-    INSIDE THE MAP FRAME -- not under the finished plate. The picture is the
-    part that travels: cropped out of the plate, screenshotted, pasted into a
-    chat, it takes the strip with it, which a caption sitting below the colorbar
-    would not. It does not sit ON the picture, though: the strip pushes the
-    map's bottom edge down by its own height and takes the band that opens up,
-    so a full disk keeps its southern limb.
-
-    Drawn from the header rather than at the save because it needs nothing the
-    save knows -- it is placed in AXES fractions, so the colorbars that go on
-    afterwards, and whatever shape cartopy finally settles the map into, move it
-    with them.
-
-    `enabled=False` skips the strip entirely (no band reserved) -- for products
-    that borrow this header but don't want the bar, e.g. the rendered-satellite
-    imagery call sites below.
-
-    Returns its height as a fraction of the axes (0.0 when it drew nothing), so
-    what else lives in that corner -- the provider attribution -- can sit clear
-    of it. Never raises: a caption strip must not be what loses a render."""
-    if not enabled:
-        return 0.0
-    try:
-        return fb_databar.draw_on_axes(ax, title_top, title_bottom)
-    except Exception as e:
-        logging.warning(f"Data bar skipped: {e}")
-        return 0.0
 
 
 def _frost_banner_header(ax, title_top, title_bottom, stamp=None, box=None):
@@ -464,7 +417,7 @@ def frost_image_box(ax):
 
 
 def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
-                        stamp=None, box=None, attribution=None, databar=True):
+                        stamp=None, box=None, attribution=None):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
@@ -472,68 +425,33 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     coordinates derived from the settled map position, so it lines up regardless
     of cartopy's aspect adjustment.
 
-    `attribution`: provider credit required by license (see fb_attribution) --
+    `attribution`: provider credit required by licence (see fb_attribution) --
     drawn in the map's bottom-left corner. Pass it ONLY when that provider's
-    pixels are actually in the frame; it rides both header styles.
-
-    `databar`: set False to skip the bottom data-bar strip (see frost_databar).
-    Defaults on since radar_mrms, radar_world, sat_tcweb and meso_wpac all
-    borrow this header and still want it; the rendered-satellite call sites in
-    this file opt out explicitly."""
+    pixels are actually in the frame; it rides both header styles."""
     fig = ax.figure
     try:
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
     except Exception:
         pass
-    # The data bar reads the SAME two strings this header does -- what it is
-    # and when it is good for. Drawn here because this is the chokepoint that
-    # has them AND the map axes: every sat-family product passes through (the
-    # sat.py engines plus radar_mrms, radar_world, sat_tcweb and meso_wpac, all
-    # of which borrow this header), so the strip rides them all without a call
-    # site each. AFTER the settle: the strip is sized in inches off the map's
-    # own box, and cartopy has not finished deciding what that box is until the
-    # draw above has run.
-    _bar_h = frost_databar(ax, title_top, title_bottom, enabled=databar)
-    # The strip reserves its band by pushing the map's bottom edge DOWN rather
-    # than covering the picture, and cartopy pays for the taller view out of the
-    # settled box's width. So the map is a few percent narrower than it was one
-    # line ago: re-measure before anything is framed to it. The save bboxes read
-    # their position after this call and need no help; the caller's `box` was
-    # measured before it, and a banner drawn to the old width would hang past
-    # the edges of the image the save crops.
     pos = ax.get_position()
-    if box is not None:
-        box = frost_image_box(ax)
     # FrostByte in-map watermark. This header is the chokepoint every sat-family
     # product passes through with the image axes in hand (sat.py engines +
     # radar_mrms + sat_tcweb + meso_wpac, which all borrow it), so stamping here
     # covers the whole family; animation figures call it once, so the mark rides
     # every frame without stacking.
-    #
-    # Lifted clear of the strip, which lands in the same corner: the emblem
-    # stands 10% of the axes tall on 2.5% of padding, and the bar is deeper than
-    # that padding -- so the mark was being cut off at the ankles. pad_frac is
-    # in units of the emblem's own height, hence the divide.
     try:
         from fb_watermark import draw_map_watermark
-        _wm_frac = 0.10
-        draw_map_watermark(ax, frac=_wm_frac,
-                           pad_frac=0.25 + _bar_h / _wm_frac)
+        draw_map_watermark(ax)
     except Exception:
         pass
 
-    # Provider attribution (EUMETSAT license para. 6 and friends): in-map corner,
+    # Provider attribution (EUMETSAT licence para. 6 and friends): in-map corner,
     # ahead of the banner branch so it survives either header style.
-    #
-    # Lifted clear of the data bar, which lands in the same corner. This one is a
-    # LICENSE TERM, not decoration -- burying it under the strip would be a
-    # compliance failure, not a cosmetic one -- so it rides on top of the band
-    # the bar took.
     if attribution:
         try:
-            ax.text(0.005, 0.006 + _bar_h, attribution, transform=ax.transAxes,
-                    fontsize=6.5, color='#D8DCE0', ha='left', va='bottom',
-                    zorder=26, path_effects=TEXT_OUTLINE)
+            ax.text(0.005, 0.006, attribution, transform=ax.transAxes, fontsize=6.5,
+                    color='#D8DCE0', ha='left', va='bottom', zorder=26,
+                    path_effects=TEXT_OUTLINE)
         except Exception:
             pass
 
@@ -1068,17 +986,6 @@ cities = [
     {'name': 'Kathmandu',     'lat': 27.7172, 'lon': 85.3240,  'pop': 1_500_000},
     {'name': 'Hiroshima',     'lat': 34.3853, 'lon': 132.4553, 'pop': 1_400_000},
     {'name': 'Islamabad',     'lat': 33.6844, 'lon': 73.0479,  'pop': 1_200_000},
-    # --- Ryukyus: the only labels a radar_world 'okinawa' frame can put on
-    #     those islands, so the chain isn't unnamed land over black water.
-    #     Pops are the usual priority key -- Naha carries the island's urban
-    #     belt so it wins the main-island label, the rest surface only on the
-    #     tight Ryukyu/Taiwan crops. ---
-    {'name': 'Naha',          'lat': 26.2124, 'lon': 127.6809, 'pop': 800_000},
-    {'name': 'Okinawa City',  'lat': 26.3344, 'lon': 127.8056, 'pop': 140_000},
-    {'name': 'Nago',          'lat': 26.5917, 'lon': 127.9774, 'pop': 60_000},
-    {'name': 'Miyakojima',    'lat': 24.8055, 'lon': 125.2811, 'pop': 55_000},
-    {'name': 'Ishigaki',      'lat': 24.3448, 'lon': 124.1572, 'pop': 50_000},
-    {'name': 'Amami',         'lat': 28.3775, 'lon': 129.4936, 'pop': 40_000},
     # --- China interior (the coastal megacities are in the block above) ---
     {'name': 'Chongqing',     'lat': 29.5630, 'lon': 106.5516, 'pop': 17_000_000},
     {'name': 'Chengdu',       'lat': 30.5728, 'lon': 104.0668, 'pop': 16_000_000},
@@ -1182,8 +1089,7 @@ cities = [
     {'name': 'Mendoza',       'lat': -32.8895, 'lon': -68.8458, 'pop': 1_200_000},
 ]
 
-def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0,
-                     color=CITY_LABEL_COLOR, weight='normal', stroke_lw=1.4):
+def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift=0.0):
     """City name labels that stay INSIDE the map. The old fixed offset
     (lon+0.5, lat-0.5, ha=left/va=top) let names near an edge spill onto the
     figure margin -- e.g. Havana, 0.1 deg above the CONUS composite's south
@@ -1211,16 +1117,10 @@ def draw_city_labels(ax, valid_cities, bounds, text_outline, fontsize=10, z_lift
         # the shields already try to dodge the labels via draw_us_overlays.
         # `z_lift` raises the whole reference layer as one block (see
         # draw_us_overlays) for callers that paint hazard polygons above 12.
-        # `text_outline` (2.5 px, the suite default) is deliberately NOT used
-        # here: at normal weight a halo that heavy floods the counters of the
-        # glyphs and the name reads as its outline. The city style owns its own
-        # thinner stroke -- see weather_maps.place_city_label, which applies the
-        # identical treatment to the regional gazetteers.
         ax.text(c['lon'] + dx, c['lat'] + dy, c['name'],
-                transform=ccrs.PlateCarree(), color=color, fontsize=fontsize,
-                weight=weight, ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
-                path_effects=[pe.withStroke(linewidth=stroke_lw, foreground='black'),
-                              pe.Normal()])
+                transform=ccrs.PlateCarree(), color='white', fontsize=fontsize,
+                weight='bold', ha=ha, va=va, zorder=12 + z_lift, clip_on=True,
+                path_effects=text_outline)
 
 
 # --- Population-aware city selection ----------------------------------------
@@ -2160,65 +2060,9 @@ def _crop_goes_to_extent(ds, extent, pad_deg=1.0):
 # s3fs default cache is 'readahead' (over-reads for scattered HDF5 chunk access);
 # 'blockcache' is a better fit for the S3 fallback's random reads.
 GOES_S3_CACHE_TYPE = 'blockcache'
-
-# Ceiling on SELF-WARMING the on-disk cache (see _goes_open_local_first). A
-# cropped read off a full-disk object streams only the HDF5 chunks the crop
-# touches, so mirroring the whole object to warm the cache can cost several
-# hundred MB the first frame never needed. Anything at or under this streams
-# AND stores; anything over it streams only and is left to goes_prefetch.py,
-# whose cron already carries the full-disk sectors. CONUS CMIPC (~20 MB) and
-# MCMIPC (~70 MB) sit far under; FD band 2 (~500 MB) sits over.
-GOES_CACHE_MAX_STORE_MB = float(os.environ.get("FROSTBYTE_GOES_CACHE_MAX_MB", "192"))
-
 THREDDS_BASE = "https://thredds.ucar.edu/thredds"
 _THREDDS_SECTOR = {"CONUS": "CONUS", "FullDisk": "FullDisk",
                    "Mesoscale-1": "Mesoscale1", "Mesoscale-2": "Mesoscale2"}
-
-
-def _goes_open_local_first(url, fs=None, what="GOES"):
-    """Open a GOES S3 object preferring the on-disk mirror, and WARM that mirror
-    on a miss so the next run reads it off disk. Returns a file object the caller
-    uses exactly as it used the raw s3fs handle before.
-
-    Three outcomes:
-      * hit                       -> plain disk read, no network.
-      * miss, object small enough -> download once into the cache (atomically,
-                                     via fb_goes_cache.store) and read the copy.
-      * miss and too big, or ANY cache failure -> unchanged live S3 stream.
-
-    The store-on-miss is the point. goes_prefetch.py only mirrors the sectors its
-    cron names, so a render of anything else could HIT the cache but never FILL
-    it -- re-running the same loop at a different fps re-downloaded every frame.
-    Storing here makes the second run free for whatever the cron doesn't cover.
-    See GOES_CACHE_MAX_STORE_MB for why full-disk objects are left to the cron.
-    """
-    if _goes_cache is not None:
-        try:
-            p = _goes_cache.lookup(url)
-            if p:
-                logging.info(f"{what} from cache: {p}")
-                return open(p, 'rb')
-        except Exception as e:
-            logging.warning(f"{what}: cache lookup failed ({type(e).__name__}: {e})")
-    if fs is None:
-        fs = s3fs.S3FileSystem(anon=True)
-    if _goes_cache is not None:
-        try:
-            nbytes = int(fs.info(url)['size'])
-            if nbytes <= GOES_CACHE_MAX_STORE_MB * 1048576:
-                # min_bytes against the object's OWN size, so a short read is
-                # rejected outright instead of publishing a truncated mirror.
-                p = _goes_cache.store(url, fs=fs, min_bytes=max(2048, int(nbytes * 0.99)))
-                if p:
-                    logging.info(f"{what}: cached {nbytes / 1048576:.0f} MB -> {p}")
-                    return open(p, 'rb')
-            else:
-                logging.info(f"{what}: {nbytes / 1048576:.0f} MB is over the "
-                             f"{GOES_CACHE_MAX_STORE_MB:.0f} MB self-warm cap; streaming.")
-        except Exception as e:
-            logging.warning(f"{what}: cache warm skipped ({type(e).__name__}: {e})")
-    logging.info(f"{what} S3: {url}")
-    return fs.open(url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
 
 
 def _goes_side(sat_id):
@@ -2386,12 +2230,12 @@ IODC_REGIONS = ['iodc', 'iodc_fd', 'madagascar', 'middle_east',
 
 # --- EUMETSAT download ledger -------------------------------------------------
 # Usage gauge plus 403 history. NOTE (diagnosed 2026-07-15): download 403s are
-# NOT usage throttling -- they're the near-real-time license gate on <1 h-old
+# NOT usage throttling -- they're the near-real-time licence gate on <1 h-old
 # imagery (EUMETSAT's documented rate throttle answers 429 at 30 req/s /
 # 5 TB/day, unreachable here). See _NRT_403_MSG in fetch_seviri. The ledger
 # still earns its keep: every Data Tailor download, cache hit, 403, and NRT
 # fallback appends one JSON line, and any fetch about to SPEND logs a summary
-# first, so both volume and license-gate weather stay visible. Persistent
+# first, so both volume and licence-gate weather stay visible. Persistent
 # (~/.config, not /tmp); shared by every process automatically -- all SEVIRI
 # traffic funnels through fetch_seviri, including the composite subprocesses.
 # Entries flagged "backfill": true were reconstructed after the fact and are
@@ -2479,81 +2323,16 @@ def _ledger_gauge_line():
             f"{s['hits_24h']} cache hits saved in 24 h")
 
 
-# EUMETSAT's near-real-time license gate: imagery younger than about an hour is
-# only served to accounts whose 'Meteosat < 1 hr latency' entitlement checks out
-# (see _NRT_403_MSG in fetch_seviri). Every SEVIRI request FrostByte makes is
-# aged past this, so the gate is never tripped in normal operation.
-_SEVIRI_NRT_LAG_MIN = 65
-SEVIRI_SLOT_MIN = 15                     # full-disk repeat cycle
-
-
-def _seviri_slot_time(offset=0, anchor=None):
-    """The SEVIRI repeat-cycle slot that frame `offset` should ask for: the newest
-    slot EUMETSAT will serve without the NRT license gate, stepped back one whole
-    15-min cycle per frame and snapped to the :00/:15/:30/:45 grid.
-
-    `anchor` is the loop's SHARED time origin (tz-aware UTC). Pass it for every
-    frame of an animation: a 48-frame render can span longer than one repeat
-    cycle, so letting each frame call dt.now() for itself walks the whole loop
-    forward mid-render -- neighbouring frames then land on the same slot (a dead
-    stop in the loop) or skip one (a jump), and the frames drift off the slots
-    the pre-fetch warmed, pushing workers into live Data Tailor jobs that hit the
-    3-customisation ceiling. Defaults to 'now' for single-frame callers."""
-    base = (anchor or dt.now(timezone.utc)) - timedelta(minutes=_SEVIRI_NRT_LAG_MIN)
-    base = base.replace(minute=(base.minute // SEVIRI_SLOT_MIN) * SEVIRI_SLOT_MIN,
-                        second=0, microsecond=0)
-    return base - timedelta(minutes=SEVIRI_SLOT_MIN * offset)
-
-
-# netCDF4's bundled HDF5 is NOT built thread-safe, so two threads inside it at
-# once scribble on HDF5's H5FL free lists. Verified 2026-08-11 against 49 cached
-# SEVIRI slots: opening them one at a time is clean, two threads SIGSEGV in
-# H5FL_reg_malloc immediately, and the same corruption survived a whole 48-frame
-# Atlantic loop only to abort the process at exit ("double free or corruption
-# (fasttop)", SIGABRT in H5FL_garbage_coll under HDF5's atexit teardown) -- after
-# every frame and the MP4 had already been written, so the run looked like a
-# failure the launcher couldn't explain. Every netCDF open in this module that a
-# thread can reach takes this lock. Processes are unaffected (separate heaps);
-# this is threads only.
-_NETCDF_OPEN_LOCK = threading.Lock()
-
-
-def _slot_is_readable(path):
-    """True if `path` is a netCDF that actually opens.
-
-    Size is not proof. A download cut short leaves a valid HDF5 superblock with
-    the payload missing, so it sails past any "bigger than a stub" check and only
-    fails ~50 MB later, inside whichever render reaches for the data. Opening it
-    is the only honest test, and it costs milliseconds next to the Data Tailor
-    job it guards."""
-    try:
-        if os.path.getsize(path) < 1_000_000:
-            return False
-    except OSError:
-        return False
-    try:
-        with _NETCDF_OPEN_LOCK:
-            xr.open_dataset(path, engine='netcdf4').close()
-        return True
-    except Exception:
-        return False
-
-
 def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, manage_workspace=True,
-                 nrt_fallback=True, parse=True):
+                 nrt_fallback=True):
     """
     Fetch SEVIRI Level1.5 data via EUMETSAT Data Store and Data Tailor API.
     Replaces the permanently deprecated THREDDS server.
 
-    nrt_fallback: when EUMETSAT's near-real-time license gate 403s a <1 h-old
+    nrt_fallback: when EUMETSAT's near-real-time licence gate 403s a <1 h-old
     slot (see _NRT_403_MSG below), retry once with the newest unrestricted
     (>=65 min old) slot; the returned valid date is then THAT product's sensing
     time, so map headers and solar-geometry corrections stay honest.
-
-    parse=False stops after the slot is on disk and returns (None, None, valid),
-    for callers that only want the cache warmed (the animation pre-fetch). It
-    keeps the netCDF entirely unopened, which matters because that caller is
-    threaded -- see _NETCDF_OPEN_LOCK above.
     """
     # Credentials come from the environment ONLY -- never hardcode the secret in source
     # (it ends up in git / backups / screenshares). Set them once in your shell profile:
@@ -2593,21 +2372,21 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
     temp_dir = tempfile.gettempdir()
 
     class _NrtRefused(Exception):
-        """The Data Store 403'd a product download (near-real-time license gate)."""
+        """The Data Store 403'd a product download (near-real-time licence gate)."""
 
-    # A download 403 here is EUMETSAT's near-real-time license gate, NOT rate
+    # A download 403 here is EUMETSAT's near-real-time licence gate, NOT rate
     # throttling (the documented throttle answers 429 and allows 30 req/s /
     # 5 TB/day): products under ~1 h old are only served while the account's
-    # 'Meteosat < 1 hr latency' license entitlement checks out, and that check
-    # can fail on EUMETSAT's side even with the license active on the portal.
+    # 'Meteosat < 1 hr latency' licence entitlement checks out, and that check
+    # can fail on EUMETSAT's side even with the licence active on the portal.
     # Diagnosed 2026-07-15: <1 h-old products 403'd while the same collection
     # at >=61 min old downloaded fine on the same token, in the same minute.
     _NRT_403_MSG = (
         "EUMETSAT Data Store refused the download (HTTP 403). This is the "
-        "near-real-time license gate, not rate throttling: imagery under ~1 h old "
-        "is only served while the account's 'Meteosat < 1 hr latency' license "
+        "near-real-time licence gate, not rate throttling: imagery under ~1 h old "
+        "is only served while the account's 'Meteosat < 1 hr latency' licence "
         "entitlement checks out, and that check can fail on EUMETSAT's side even "
-        "while the license shows active under My Data Licenses on "
+        "while the licence shows active under My Data Licenses on "
         "user.eumetsat.int. Log out and back in to the user portal (entitlement "
         "sync can take up to 1 h) or mail ops@eumetsat.int if it persists. "
         "Imagery older than 1 h is unrestricted and unaffected.")
@@ -2634,26 +2413,11 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         _stamp = _re.sub(r'[^A-Za-z0-9]', '', str(prod))[-24:]   # unique per repeat cycle
         local_path = os.path.join(temp_dir, f"fb_seviri_{channel}_{_stamp}.nc")
 
-        if os.path.exists(local_path):
-            if _slot_is_readable(local_path):
-                logging.info(f"SEVIRI slot cache hit: {os.path.basename(local_path)} "
-                             "(skipping Data Tailor job).")
-                _ledger_append("cache_hit", channel=channel)
-                return local_path
-            # A short or otherwise unreadable slot is worse than no slot: it used
-            # to be waved through on size alone and then blow up in whichever
-            # frame drew it (frame 43 of the 2026-08-11 Atlantic loop died on a
-            # 51,249,152-byte file where every good slot was 55,201,923), and it
-            # stayed poisonous for the cache's whole 6 h life. Drop it and
-            # re-convert.
-            logging.warning(f"SEVIRI slot cache entry {os.path.basename(local_path)} "
-                            "is unreadable (short or corrupt download); discarding "
-                            "and re-converting.")
-            _ledger_append("cache_discard", channel=channel)
-            try:
-                os.remove(local_path)
-            except OSError:
-                pass
+        if os.path.exists(local_path) and os.path.getsize(local_path) > 1_000_000:
+            logging.info(f"SEVIRI slot cache hit: {os.path.basename(local_path)} "
+                         "(skipping Data Tailor job).")
+            _ledger_append("cache_hit", channel=channel)
+            return local_path
 
         logging.info(f"Found product: {prod}. Dispatching to Data Tailor for NetCDF conversion...")
         logging.info(_ledger_gauge_line())
@@ -2718,7 +2482,7 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
                 log_text = job.logfile
             except Exception as e:
                 log_text = f"Could not retrieve log: {e}"
-            # A 403 on the WORKER's Data Store download = the NRT license gate
+            # A 403 on the WORKER's Data Store download = the NRT licence gate
             # (catalog search stays authorized while product downloads 403).
             _lt = str(log_text)
             if '403' in _lt and 'download' in _lt.lower():
@@ -2729,36 +2493,14 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
 
         logging.info(f"Conversion complete. Downloading NetCDF payload to {local_path}...")
 
-        # Stream to a private .part file and rename only once it opens. os.replace
-        # is atomic, so no reader ever sees a half-written slot and a download that
-        # dies mid-stream leaves nothing behind to be mistaken for a cache hit. The
-        # pid keeps two processes converting the same slot out of each other's way.
-        part_path = f"{local_path}.{os.getpid()}.part"
         output_file = list(job.outputs)[0]
-        with job.stream_output(output_file) as stream, open(part_path, mode='wb') as fdst:
+        with job.stream_output(output_file) as stream, open(local_path, mode='wb') as fdst:
             shutil.copyfileobj(stream, fdst)
 
         try:
             job.delete()
         except Exception:
             pass
-
-        if not _slot_is_readable(part_path):
-            try:
-                _bad_sz = os.path.getsize(part_path)
-            except OSError:
-                _bad_sz = 0
-            try:
-                os.remove(part_path)
-            except OSError:
-                pass
-            _ledger_append("short_download", channel=channel, bytes=_bad_sz)
-            raise RuntimeError(
-                f"EUMETSAT Data Tailor download for {channel} came back unreadable "
-                f"({_bad_sz} bytes; the netCDF won't open). Nothing was cached. "
-                "Usually a truncated stream -- retry, and check free space on "
-                f"{temp_dir} if it repeats.")
-        os.replace(part_path, local_path)
 
         try:
             _sz = os.path.getsize(local_path)
@@ -2768,12 +2510,9 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         logging.info("Download recorded -- " + _ledger_gauge_line())
 
         # Prune cached slots older than 6 h so /tmp doesn't accumulate disks.
-        # .part files are swept on the same clock: they only outlive their download
-        # if the process died mid-stream, and then they're dead weight.
         try:
             for _fn in os.listdir(temp_dir):
-                if _fn.startswith("fb_seviri_") and (_fn.endswith(".nc")
-                                                     or _fn.endswith(".part")):
+                if _fn.startswith("fb_seviri_") and _fn.endswith(".nc"):
                     _p = os.path.join(temp_dir, _fn)
                     if time.time() - os.path.getmtime(_p) > 6 * 3600:
                         os.remove(_p)
@@ -2787,29 +2526,17 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
         if not nrt_fallback:
             raise RuntimeError(_NRT_403_MSG) from None
         # A slightly stale image beats no image: retry once with the newest
-        # product safely past the 1 h gate, anchored on THIS REQUEST'S OWN target
-        # rather than on 'now'. The old version ignored `date` entirely, so every
-        # frame of a loop that tripped the gate collapsed onto the one same aged
-        # scene -- the newest frames of a composite animation rendered bit-
-        # identical (verified 2026-08-11: the last 4 frames of a 48-frame Atlantic
-        # loop were pixel-for-pixel equal on BOTH panes, since the GOES side is
-        # time-matched to whatever slot Meteosat lands on). Anchoring per request
-        # keeps each frame stepping to its own neighbouring slot.
-        _req = date if date.tzinfo else date.replace(tzinfo=timezone.utc)
-        aged_end = min(_req, dt.now(timezone.utc) - timedelta(minutes=_SEVIRI_NRT_LAG_MIN))
+        # product safely past the 1 h gate. Every frame young enough to land
+        # here resolves to this SAME aged product, so the slot cache caps the
+        # extra spend at one conversion per scene.
+        aged_end = dt.now(timezone.utc) - timedelta(minutes=65)
         aged = collection.search(dtstart=aged_end - timedelta(hours=2),
                                  dtend=aged_end).first()
-        if aged is not None and str(aged) == str(product):
-            # This frame's own slot is the one that was refused; step one whole
-            # repeat cycle further back instead of handing back the same refusal.
-            aged = collection.search(
-                dtstart=aged_end - timedelta(hours=2),
-                dtend=aged_end - timedelta(minutes=SEVIRI_SLOT_MIN)).first()
         if aged is None or str(aged) == str(product):
             raise RuntimeError(_NRT_403_MSG) from None
         logging.warning(f"EUMETSAT won't serve the {date:%H:%M} image to this "
                         f"account (the newest images need a paid near-real-"
-                        f"time license); using the newest one it will "
+                        f"time licence); using the newest one it will "
                         f"serve instead: {aged}")
         _ledger_append("nrt_fallback", channel=channel, product=str(aged)[-44:])
         try:
@@ -2819,22 +2546,15 @@ def fetch_seviri(date, channel, is_iodc=False, max_attempts=5, step_minutes=15, 
                 "EUMETSAT Data Store refused BOTH the requested slot and an aged "
                 "(>1 h old) fallback slot with HTTP 403. Aged data is normally "
                 "unrestricted, so this looks like an account- or service-level "
-                "problem rather than the NRT license gate -- check My Data Licenses "
+                "problem rather than the NRT licence gate -- check My Data Licenses "
                 "on user.eumetsat.int and the EUMETSAT service status, or mail "
                 "ops@eumetsat.int.") from None
         # Honest valid time downstream (map header + solar-zenith correction).
         date = _sensing_time(aged) or date
 
-    if not parse:
-        # Cache-warming caller: the slot is on disk and validated, which is all it
-        # wanted. Opening it here would put netCDF4's HDF5 on a worker thread for
-        # no gain (see _NETCDF_OPEN_LOCK).
-        return None, None, date
-
     logging.info("Parsing into Xarray.")
-    with _NETCDF_OPEN_LOCK:
-        ds = xr.open_dataset(local_filename, engine='netcdf4')
-
+    ds = xr.open_dataset(local_filename, engine='netcdf4')
+    
     # Dynamically locate spatial variable based on standard or projected dimensions
     var = None
     for v_name in ds.data_vars:
@@ -3250,9 +2970,9 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     title_bottom = timestamp_str if timestamp_str else ""
 
     _style_map_frame(ax)
-    # Every plot_seviri frame IS EUMETSAT imagery -> license para. 6 attribution.
+    # Every plot_seviri frame IS EUMETSAT imagery -> licence para. 6 attribution.
     _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
-                        attribution=eumetsat_credit(), databar=False)
+                        attribution=eumetsat_credit())
     
     fig.canvas.draw()
     pos = ax.get_position()
@@ -3724,145 +3444,7 @@ def get_latest_himawari_isatss_tiles(product_code, max_retries=18, offset=0):
     return urls, t
 
 
-# --- ISatSS tile geometry ------------------------------------------------------
-# The full-disk tile grid is fixed: 1100 km tiles on a 10x10 layout with the 12
-# off-disk corners never published -> 88 tiles, spanning the whole disk limb to
-# limb (~11,000 km, +/-8.8 deg sweep). It is identical GEOGRAPHICALLY for every
-# band; only pixel density differs, so a 0.5 km B03 tile carries 16x the pixels of
-# the 2 km tile covering the same ground. That means a floater spanning a handful
-# of tiles never needs the other ~80: for 48 frames of a 2-channel RGB it is the
-# difference between ~15.5 GB and ~1.6 GB, and the output is pixel-identical
-# because these are the same tiles that used to be mosaicked then cropped away.
-#
-# Extents are LEARNED from tiles as the mosaic opens them (free -- it opens them
-# anyway) and persisted. A tile whose extent isn't known yet is always kept, so an
-# empty or partial map degrades to the old fetch-everything behaviour instead of
-# silently dropping data.
-_ISATSS_PPH = 35785831.0          # perspective_point_height (m); rad*PPH -> metres
-_ISATSS_TILE_MAP_PATH = _os.path.join(fb_paths.CACHE_DIR, "isatss_tile_extents.json")
-_ISATSS_TILE_MAP = None           # {"HFD-020/T001": [xmin, xmax, ymin, ymax], ...}
-_ISATSS_TILE_MAP_DIRTY = False
-
-
-def _isatss_tile_key(url):
-    """'..._HFD-020-B12-M1C13-T001_GH9_s...nc' -> 'HFD-020/T001', else None."""
-    import re as _re
-    m = _re.search(r'(HFD-\d+)-\w+-M1C\d+-T(\d+)_', url)
-    return f"{m.group(1)}/T{m.group(2)}" if m else None
-
-
-def _isatss_tile_map():
-    global _ISATSS_TILE_MAP
-    if _ISATSS_TILE_MAP is None:
-        import json as _json
-        try:
-            with open(_ISATSS_TILE_MAP_PATH) as f:
-                _ISATSS_TILE_MAP = _json.load(f)
-        except Exception:
-            _ISATSS_TILE_MAP = {}
-    return _ISATSS_TILE_MAP
-
-
-def _isatss_tile_map_note(url, xmin, xmax, ymin, ymax):
-    """Record one tile's projection-metre extent (in memory; _flush persists)."""
-    global _ISATSS_TILE_MAP_DIRTY
-    k = _isatss_tile_key(url)
-    if not k:
-        return
-    m = _isatss_tile_map()
-    if k not in m:
-        m[k] = [float(xmin), float(xmax), float(ymin), float(ymax)]
-        _ISATSS_TILE_MAP_DIRTY = True
-
-
-def _isatss_tile_map_flush():
-    """Persist newly learned extents. Best-effort: a failure just means the map is
-    relearned next run. Atomic publish so concurrent workers can't read a partial."""
-    global _ISATSS_TILE_MAP_DIRTY
-    if not _ISATSS_TILE_MAP_DIRTY:
-        return
-    import json as _json
-    tmp = f"{_ISATSS_TILE_MAP_PATH}.part-{os.getpid()}"
-    try:
-        os.makedirs(os.path.dirname(_ISATSS_TILE_MAP_PATH), exist_ok=True)
-        with open(tmp, 'w') as f:
-            _json.dump(_isatss_tile_map(), f)
-        os.replace(tmp, _ISATSS_TILE_MAP_PATH)
-        _ISATSS_TILE_MAP_DIRTY = False
-    except Exception as e:
-        logging.debug(f"ISatSS tile map not persisted: {e}")
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-
-
-def _lonlat_box_to_geos_xy(extent_deg, samples=41):
-    """[lon_min, lon_max, lat_min, lat_max] deg -> (xmin, xmax, ymin, ymax) in AHI
-    geostationary projection metres, or None if the box misses the disk entirely.
-    A lat/lon box maps to a CURVED region in this projection, so sample the whole
-    perimeter instead of transforming four corners (corners alone under-cover)."""
-    try:
-        import pyproj
-    except ImportError:
-        return None
-    lo0, lo1, la0, la1 = [float(v) for v in extent_deg]
-    try:
-        tr = pyproj.Transformer.from_crs(
-            "EPSG:4326",
-            f"+proj=geos +lon_0={HIMAWARI_LON} +h={_ISATSS_PPH} +sweep=y "
-            f"+ellps=GRS80 +units=m +no_defs", always_xy=True)
-        lons = np.linspace(lo0, lo1, samples)
-        lats = np.linspace(la0, la1, samples)
-        px = np.concatenate([lons, lons, np.full(samples, lo0), np.full(samples, lo1)])
-        py = np.concatenate([np.full(samples, la0), np.full(samples, la1), lats, lats])
-        xs, ys = tr.transform(px, py)
-        xs = np.asarray(xs, dtype='float64')
-        ys = np.asarray(ys, dtype='float64')
-        ok = np.isfinite(xs) & np.isfinite(ys)
-        if not ok.any():
-            return None
-        return (float(xs[ok].min()), float(xs[ok].max()),
-                float(ys[ok].min()), float(ys[ok].max()))
-    except Exception as e:
-        logging.debug(f"ISatSS extent transform failed: {e}")
-        return None
-
-
-def _isatss_select_tiles(urls, extent_deg, margin_km=300.0):
-    """Keep only the tiles overlapping `extent_deg`, plus a margin. The perimeter
-    sampling in _lonlat_box_to_geos_xy makes the projected bbox accurate even where
-    a lat/lon box bows toward the limb, so margin 0 already covers the crop; 300 km
-    (150 px at 2 km) is slack for regrid/interpolation at the mosaic edge. Verified
-    against every margin from 0 to 1200 km: the tile union always contains the box.
-    Returns (urls, note). Falls back to ALL urls whenever anything is uncertain, so
-    this can only ever fetch a superset of what the render needs."""
-    if not urls or not extent_deg:
-        return urls, None
-    box = _lonlat_box_to_geos_xy(extent_deg)
-    if box is None:
-        return urls, "extent off disk -- keeping all tiles"
-    pad = float(margin_km) * 1000.0
-    bx0, bx1, by0, by1 = box[0] - pad, box[1] + pad, box[2] - pad, box[3] + pad
-    m = _isatss_tile_map()
-    keep, unknown = [], 0
-    for u in urls:
-        k = _isatss_tile_key(u)
-        e = m.get(k) if k else None
-        if e is None:                      # never seen -> keep (learn it this run)
-            keep.append(u)
-            unknown += 1
-        elif e[0] <= bx1 and e[1] >= bx0 and e[2] <= by1 and e[3] >= by0:
-            keep.append(u)
-    if not keep:                           # nothing matched: trust the old path
-        return urls, "no tile overlap -- keeping all tiles"
-    note = f"{len(keep)}/{len(urls)} tiles overlap the crop"
-    if unknown:
-        note += f" ({unknown} extent unknown, kept)"
-    return keep, note
-
-
-def _isatss_mosaic_from_urls(urls, tile_stride=1, crop_extent=None):
+def _isatss_mosaic_from_urls(urls, tile_stride=1):
     """Download + mosaic ONE ISatSS channel's tiles -> (raw_mosaic, x_m, y_m).
     Values keep the file's native units (TOA reflectance 0-1 for B01-B06, BT
     Kelvin otherwise); fill/space is left untouched -- callers mask. x_m/y_m are
@@ -3872,100 +3454,28 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1, crop_extent=None):
 
     Tiles download CONCURRENTLY (S3 GETs are I/O-bound) but parse on the main
     thread as they arrive -- h5netcdf isn't reliably thread-safe for concurrent
-    opens, and freeing each tile's bytes right away keeps peak RAM low. Tiles also
-    go through fb_goes_cache, so a slot fetched once is read off disk thereafter.
-
-    `crop_extent` [lon_min, lon_max, lat_min, lat_max] restricts the fetch to the
-    tiles that actually overlap it (see _isatss_select_tiles) -- the returned mosaic
-    then covers only those tiles, which is all a cropped render ever reads."""
+    opens, and freeing each tile's bytes right away keeps peak RAM low."""
     fs = s3fs.S3FileSystem(anon=True)
     H = 35785831.0                       # perspective_point_height (m); rad*H -> metres
 
-    # Fetch only the tiles the crop needs. Conservative by construction: anything
-    # uncertain (no extent given, box off-disk, unlearned tile) keeps the tile.
-    urls, _sel_note = _isatss_select_tiles(urls, crop_extent)
-    if _sel_note:
-        logging.info(f"ISatSS tile select: {_sel_note}")
-
-    # Tile-level progress. 88 tiles x 2 channels per frame used to run silent for
-    # minutes, which on a slow link is indistinguishable from a hang. Throttled to
-    # roughly one line per 15s per channel so 12 workers don't flood the terminal,
-    # and cache hits are counted separately -- a warm re-run should look obviously
-    # different from a cold one. Never allowed to raise: progress must not be able
-    # to break a render.
-    import re as _re
-    import threading as _threading
-    _m = _re.search(r'(M1C\d+)', urls[0]) if urls else None
-    _lbl = _m.group(1) if _m else 'ISatSS'
-    _tot = len(urls)
-    _prog = {'hit': 0, 'net': 0, 'mb': 0.0, 't0': time.monotonic(), 'last': 0.0}
-    _plock = _threading.Lock()
-
-    def _note(payload, was_cached):
-        try:
-            with _plock:
-                _prog['hit' if was_cached else 'net'] += 1
-                try:
-                    _prog['mb'] += (os.path.getsize(payload) if isinstance(payload, str)
-                                    else len(payload)) / 1048576.0
-                except OSError:
-                    pass
-                n = _prog['hit'] + _prog['net']
-                now = time.monotonic()
-                if n >= _tot or now - _prog['last'] >= 15.0:
-                    _prog['last'] = now
-                    logging.info(
-                        f"ISatSS {_lbl}: {n}/{_tot} tiles ({_prog['hit']} cached, "
-                        f"{_prog['net']} fetched, {_prog['mb']:.0f} MB, "
-                        f"{now - _prog['t0']:.0f}s)")
-        except Exception:
-            pass
-
     def _fetch(u):
-        """Cached local path when fb_goes_cache can supply one, else raw bytes off
-        S3. That module keys on the S3 object path and is satellite-agnostic, so
-        ISatSS tiles ride the same on-disk mirror GOES frames use -- and an N-frame
-        animation walking back through the same 10-min slots stops re-downloading
-        the same ~88 tiles per channel every run. Degrades to the live read on any
-        miss or failure, so a broken cache costs speed and never a render."""
-        if _goes_cache is not None:
-            try:
-                was_cached = _goes_cache.lookup(u) is not None
-                p = _goes_cache.store(u, fs=fs, min_bytes=1024)
-                if p:
-                    _note(p, was_cached)
-                    return p
-            except Exception:
-                pass
-        b = fs.cat_file(u)
-        _note(b, False)
-        return b
+        return fs.cat_file(u)
 
     s = max(1, int(tile_stride))
     tiles = []
     xs_all, ys_all = [], []              # collect coord vectors per tile
     with ThreadPoolExecutor(max_workers=min(12, len(urls) or 1)) as _ex:
-        # zip against urls so each tile's own extent can be learned for the tile map
-        # (_ex.map yields in URL order, so the pairing holds).
-        for u, b in zip(urls, _ex.map(_fetch, urls)):
-            # str -> cached file (h5netcdf reads it in place, no RAM copy of the
-            # whole tile); bytes -> live S3 read, exactly as before.
-            ds = xr.open_dataset(b if isinstance(b, str) else io.BytesIO(b),
-                                 engine='h5netcdf')
+        for b in _ex.map(_fetch, urls):  # yields in URL order; downloads run ahead
+            ds = xr.open_dataset(io.BytesIO(b), engine='h5netcdf')
             cmi = ds['Sectorized_CMI']
             # x/y are in microradian; NO scale/offset (confirmed). -> radians -> metres.
-            _xf = ds['x'].values.astype('float64') * 1e-6 * H
-            _yf = ds['y'].values.astype('float64') * 1e-6 * H
-            # Learn the FULL (unstrided) extent so the map is stride-independent.
-            _isatss_tile_map_note(u, _xf.min(), _xf.max(), _yf.min(), _yf.max())
-            xr_ = _xf[::s]
-            yr_ = _yf[::s]
+            xr_ = ds['x'].values[::s].astype('float64') * 1e-6 * H
+            yr_ = ds['y'].values[::s].astype('float64') * 1e-6 * H
             data = cmi.values[::s, ::s].astype('float32')
             tiles.append((xr_, yr_, data))
             xs_all.append(xr_); ys_all.append(yr_)
             ds.close()
             del b
-    _isatss_tile_map_flush()
 
     # Build the union grid from the tiles' own coordinate vectors (they're on a common
     # fixed grid, so unique-sorting the coords reconstructs the full mosaic axes).
@@ -3996,15 +3506,13 @@ def _isatss_mosaic_from_urls(urls, tile_stride=1, crop_extent=None):
     return mosaic, x_full, y_full
 
 
-def load_himawari_isatss(product_code, offset=0, crop_extent=None):
+def load_himawari_isatss(product_code, offset=0):
     """Mosaic the tiled ISatSS channel into (arr_degC[y,x], extent_xy_m, timeslot_dt).
     extent_xy_m is the geostationary [xmin,xmax,ymin,ymax] in PROJECTION METRES for a
     ccrs.Geostationary(central_longitude=140.7, sweep_axis='y'). arr is deg C (NaN space)
-    for emissive bands, TOA reflectance for the reflective ones (2/5/6).
-    crop_extent [lon_min, lon_max, lat_min, lat_max] limits the fetch to the tiles
-    overlapping that box; the returned mosaic then spans only those tiles."""
+    for emissive bands, TOA reflectance for the reflective ones (2/5/6)."""
     urls, tslot = get_latest_himawari_isatss_tiles(product_code, offset=offset)
-    mosaic, x_full, y_full = _isatss_mosaic_from_urls(urls, crop_extent=crop_extent)
+    mosaic, x_full, y_full = _isatss_mosaic_from_urls(urls)
 
     if product_code in HIMAWARI_ISATSS_REFLECTIVE:
         # Reflective band: TOA reflectance (0-1), not brightness temp: mask fill, keep as-is.
@@ -4083,8 +3591,7 @@ def _isatss_rgb_slot_tiles(chan_tokens, max_retries=18, offset=0):
     return per, t
 
 
-def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None,
-                             crop_extent=None):
+def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None):
     """Build a multi-band RGB composite from ISatSS tiles: mosaic each recipe
     channel (fine channels tile-strided toward 2 km), nearest-regrid everything
     onto the coarsest channel's grid, then apply the AHI recipe. Returns
@@ -4099,8 +3606,7 @@ def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None,
     for k, ch in enumerate(chans):
         progress(0.25 + 0.35 * k / len(chans), f"Mosaicking {ch} ({k + 1}/{len(chans)})...")
         stride = _ISATSS_TILE_STRIDE.get(ch, 1)
-        mosaic, x_full, y_full = _isatss_mosaic_from_urls(per_chan_urls[ch], tile_stride=stride,
-                                                          crop_extent=crop_extent)
+        mosaic, x_full, y_full = _isatss_mosaic_from_urls(per_chan_urls[ch], tile_stride=stride)
         if ch in _ISATSS_REFL_TOKENS:
             mosaic[mosaic < -0.01] = np.nan          # fill -> NaN, keep reflectance 0-1
         else:
@@ -4781,7 +4287,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         title_bottom = f"{title_bottom} | {_rtag}" if title_bottom else _rtag
 
     _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax), databar=False)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -5429,9 +4935,15 @@ def _fetch_goes_mcmip_rgb(satellite_name, scan_area, region, product_code,
     fs = s3fs.S3FileSystem(anon=True)
     # Local-first: RGB loops read one whole MCMIP object per frame -- exactly
     # what goes_prefetch mirrors (fd_rgb / conus_rgb / meso*_rgb sectors). Hit
-    # -> plain disk read; miss -> stream it AND mirror it, so a re-run of the
-    # same loop is a hit even for a sector the cron doesn't cover.
-    _fh = _goes_open_local_first(url, fs=fs, what="GOES MCMIP")
+    # -> plain disk read; miss -> unchanged S3 stream (same contract as the
+    # single-band and composite fetches).
+    _cached = _goes_cache.lookup(url) if _goes_cache else None
+    if _cached:
+        logging.info(f"Opening GOES MCMIP from cache: {_cached}")
+        _fh = open(_cached, 'rb')
+    else:
+        logging.info(f"Opening GOES MCMIP S3: {url}")
+        _fh = fs.open(url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
 
     progress(0.30, f"Downloading {scan_area} multi-band data...")
     with _fh as f:
@@ -5594,9 +5106,15 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
                            f"(operational + on-orbit standby).")
     # Local-first: composite CONUS reads the same per-side CMIPC objects the
     # single-bird path does, so a prefetched frame is a straight cache hit here
-    # too, and a miss mirrors the object for the next run. (The glob above still
-    # runs to pick the newest url; only the multi-MB download is skipped.)
-    _fh = _goes_open_local_first(url, fs=fs, what=f"Composite G{sat_id} {scan_area}")
+    # too. Miss -> unchanged S3 stream. (The glob above still runs to pick the
+    # newest url; only the multi-MB download is skipped.)
+    _cached = _goes_cache.lookup(url) if _goes_cache else None
+    if _cached:
+        logging.info(f"Composite: G{sat_id} {scan_area} from cache {_cached}")
+        _fh = open(_cached, 'rb')
+    else:
+        logging.info(f"Composite: G{sat_id} {scan_area} file {url}")
+        _fh = fs.open(url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
     with _fh as f:
         ds = xr.open_dataset(f, engine='h5netcdf')
         ds = ds.drop_vars(['x_image', 'y_image'], errors='ignore').metpy.parse_cf()
@@ -5636,7 +5154,7 @@ def _composite_fetch_side(sat_id, bucket, channel_str, scan_area='CONUS',
     return x_m, y_m, proj, values, ts, channel_num
 
 
-def _composite_fetch_seviri(product_code, offset=0, anchor_time=None):
+def _composite_fetch_seviri(product_code, offset=0):
     """Meteosat-0° (SEVIRI) side for the multi-bird composite. Wraps fetch_seviri
     (EUMETSAT Data Store + Data Tailor; needs eumdac + EUMETSAT_KEY/SECRET) and
     returns the SAME tuple shape as _composite_fetch_side:
@@ -5655,13 +5173,8 @@ def _composite_fetch_seviri(product_code, offset=0, anchor_time=None):
         raise ValueError(f"Meteosat composite side supports products 2/5/9/12/14/114, "
                          f"not {product_code} (RGB composites are GOES-GOES only).")
 
-    # SEVIRI full disk repeats every 15 min; steer the catalog search back per
-    # frame. Same slot math the single-bird EUMETSAT maps use -- aged past the
-    # NRT license gate and snapped to the repeat-cycle grid. This branch used to
-    # ask for a raw `now - 15*offset`, which put the newest few frames of every
-    # loop inside the gate: they 403'd, fell through to the aged-slot fallback,
-    # and all landed on one shared scene (a dead stop at the end of the loop).
-    when = _seviri_slot_time(offset, anchor_time)
+    # SEVIRI full disk repeats every 15 min; steer the catalog search back per frame.
+    when = dt.now(timezone.utc) - timedelta(minutes=15 * offset)
     ds, var, valid = fetch_seviri(when, channel, is_iodc=False)
     arr = np.asarray(var.values, dtype='float64').squeeze()
     if arr.ndim != 2:
@@ -5723,8 +5236,7 @@ def _composite_fetch_seviri(product_code, offset=0, anchor_time=None):
 
 
 def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
-                         extent=None, anchor_time=None,
-                         progress=lambda *a, **k: None):
+                         extent=None, progress=lambda *a, **k: None):
     """Fetch GOES-East + GOES-West for one channel over `sector` and return the
     seamless blended grid WITHOUT rendering -- for callers that want the DATA (e.g.
     weather_maps' 500 mb WV background). Returns:
@@ -5762,10 +5274,10 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
                                          scan, ext, offset, skip,
                                          target_time=target_time)
         if b['kind'] == 'seviri':
-            return _composite_fetch_seviri(product_code, offset, anchor_time)
+            return _composite_fetch_seviri(product_code, offset)
         raise ValueError(f"Unknown composite bird kind '{b['kind']}'")
 
-    # Cross-agency pairs: EUMETSAT's NRT license gate 403s anything under an hour
+    # Cross-agency pairs: EUMETSAT's NRT licence gate 403s anything under an hour
     # old, so fetch_seviri's aged-slot fallback routinely hands back a scene ~65 min
     # in the past. Blending that against a live GOES pane walks convection across
     # the seam. Fetch the Meteosat side FIRST and age the GOES side to whatever slot
@@ -5941,8 +5453,7 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
 
 def plot_goes_composite(product_code, output_path_preview, output_path_archive=None,
                         offset=0, radar_overlay=False, glm_overlay=False,
-                        sector='composite_conus', anchor_time=None,
-                        progress=lambda *a, **k: None):
+                        sector='composite_conus', progress=lambda *a, **k: None):
     """Fetch GOES-East + GOES-West for one channel and blend them into a single
     seamless mosaic over the chosen `sector` (West west of the seam, East east of
     it, feathered). CONUS/Mexico ride the CONUS or full-disk feed per
@@ -5974,7 +5485,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         var_name = rgb_recipe['label']
     else:
         tgt_lon, tgt_lat, blended, chn, wts, ets, extent = build_composite_grid(
-            product_code, sector, offset, anchor_time=anchor_time, progress=progress)
+            product_code, sector, offset, progress=progress)
         lon0, lon1, lat0, lat1 = extent
         is_vis = chn <= 6
 
@@ -6136,12 +5647,11 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         title_bottom += f"  |  {_gtag}"
 
     _style_map_frame(ax)
-    # Cross-agency sectors (Atlantic trio) blend a Meteosat pane -> license para. 6.
+    # Cross-agency sectors (Atlantic trio) blend a Meteosat pane -> licence para. 6.
     # GOES-GOES sectors carry no EUMETSAT pixels and must not claim the credit.
     _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax),
                         attribution=(eumetsat_credit() if any(
-                            COMPOSITE_BIRDS[b]['kind'] == 'seviri' for b in birds) else None),
-                        databar=False)
+                            COMPOSITE_BIRDS[b]['kind'] == 'seviri' for b in birds) else None))
 
     fig.canvas.draw()
     pos = ax.get_position()
@@ -6325,283 +5835,16 @@ _BASIN_TROPYCAL = {
 }
 
 
-# --- Direct b-deck read --------------------------------------------------------
-# Tropycal's Realtime drops any system whose newest best-track entry is 12 h old
-# (9 h for invests). JTWC works the 6-hourly synoptic cycle and posts several
-# hours behind it, so every WPac system falls out of Tropycal for a stretch of
-# each cycle: at 18Z on 8 Aug 2026, 12W/DOLPHIN was a warned 75-kt typhoon whose
-# newest best track was 06Z, 12.4 h back, and Tropycal reported the whole globe
-# quiet. So read the same b-decks Tropycal reads, off UCAR's TCGP mirror, on a
-# window wide enough to ride out the gap. Tropycal stays as the fallback.
-_BDECK_DIR = "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/"
-_BDECK_MAX_AGE_H = 24.0     # hold a system this long past its newest best track
-_BDECK_MTIME_H = 72.0       # listing-mtime prefilter (loose: server-local clock)
-_BASIN_ATCF = {
-    'wpac':     ('WP',),
-    'atlantic': ('AL',),
-    'epac':     ('EP', 'CP'),
-    'cpac':     ('EP', 'CP'),
-    'nio':      ('IO',),
-    'shem':     ('SH',),
-    'all':      ('WP', 'AL', 'EP', 'CP', 'IO', 'SH'),
-}
-
-
-def _norm_system(atcf, name, lat, lon, vmax, fix_time=None, course=None, speed=None):
-    """One {id,name,kind,lat,lon,vmax} item, however the track was sourced. Invests
-    (ATCF 90-99) and unnamed cyclones get their JTWC designation as the name.
-    `fix_time` (naive UTC) and the `course`/`speed` motion vector (degrees true /
-    knots) ride along when the source knows them, so dr_advance can run the fix up
-    to the present. Nothing downstream has to care that they're there."""
+def fetch_active_systems(basin='wpac'):
+    """Active invests AND cyclones for a basin via Tropycal, so the GUI can offer a
+    storm selection and a floater can center on one. Each item:
+        {id, name, kind ('invest'|'cyclone'), lat, lon, vmax}   (lon in 0-360)
+    `basin` is a key of _BASIN_TROPYCAL ('wpac','atlantic','epac','cpac','nio',
+    'shem','all'). 'cpac' fetches the east_pacific feed (Tropycal has no separate
+    Central Pacific basin) and keeps only systems inside the CPHC band (140W-180).
+    Invests are ATCF numbers 90-99; everything else is a warned cyclone.
+    """
     import re
-    lat = float(lat); lon = float(lon) % 360.0
-    m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', str(atcf))
-    num = int(m.group(1)) if m else None
-    kind = 'invest' if (num is not None and num >= 90) else 'cyclone'
-    name = str(name or '').strip()
-    if not name or name.upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
-        tag = {'WP': 'W', 'IO': 'B', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}
-        name = f"{m.group(1)}{tag.get(str(atcf)[:2].upper(), 'W')}" if m else str(atcf)
-    return {'id': str(atcf), 'name': name, 'kind': kind,
-            'lat': lat, 'lon': lon, 'vmax': vmax,
-            'fix_time': fix_time, 'course': course, 'speed': speed}
-
-
-# --- Dead reckoning ------------------------------------------------------------
-# A best-track fix is a synoptic-hour analysis and lands hours late, so a floater
-# centered on the raw fix trails the storm by however far it has run since --
-# 6 kt for half a day put DOLPHIN more than a degree west of its 06Z position.
-# Advance the fix along its own motion vector to the time we're actually imaging.
-# Straight-line DR, so cross-track error grows on a recurving storm: hold it to
-# _DR_MAX_LEAD_H and let the crop box absorb the rest.
-_DR_MAX_LEAD_H = 12.0       # advance no further than this past the fix
-_DR_MAX_SPEED_KT = 60.0     # sanity bound; fast extratropical transitions hit 40+
-
-
-def _course_speed(lat0, lon0, lat1, lon1, dt_h):
-    """(course true, speed kt) for the run from fix 0 to fix 1 over `dt_h` hours.
-    Flat-earth over a single 6-h leg — the error against a great circle is far
-    under the fix precision (0.1 deg)."""
-    dlat = lat1 - lat0
-    dlon = (lon1 - lon0 + 180.0) % 360.0 - 180.0        # shortest way, dateline-safe
-    ns = dlat * 60.0                                     # nm north
-    ew = dlon * 60.0 * math.cos(math.radians((lat0 + lat1) / 2.0))
-    dist = math.hypot(ns, ew)
-    if dt_h <= 0 or dist <= 0:
-        return None, None
-    speed = dist / dt_h
-    if not (0 < speed <= _DR_MAX_SPEED_KT):
-        return None, None
-    return math.degrees(math.atan2(ew, ns)) % 360.0, speed
-
-
-def dr_advance(storm, target_time=None, max_lead_h=_DR_MAX_LEAD_H):
-    """`storm` with lat/lon dead reckoned forward to `target_time` (default now).
-    Returns the dict unchanged when there's no motion vector, no fix time, or
-    nothing to advance; the advanced copy gains 'dr_hours' and keeps the analyzed
-    position in 'fix_lat'/'fix_lon' so a caller can still show where JTWC put it."""
-    if not storm or storm.get('fix_time') is None or not storm.get('speed'):
-        return storm
-    if target_time is None:
-        target_time = dt.now(timezone.utc).replace(tzinfo=None)
-    lead = (target_time - storm['fix_time']).total_seconds() / 3600.0
-    if lead <= 0:
-        return storm                            # fix is current (or ahead) — leave it
-    if lead > max_lead_h:
-        logging.info(f"{storm.get('name', 'storm')}: fix is {lead:.1f} h old; "
-                     f"dead reckoning capped at {max_lead_h:.0f} h.")
-        lead = max_lead_h
-
-    dist = storm['speed'] * lead                          # nm run
-    theta = math.radians(storm['course'])
-    dlat = dist * math.cos(theta) / 60.0
-    lat = max(-89.0, min(89.0, storm['lat'] + dlat))
-    # cos correction at the midpoint of the run, not the start
-    cos_mid = math.cos(math.radians((storm['lat'] + lat) / 2.0))
-    dlon = (dist * math.sin(theta) / (60.0 * cos_mid)) if abs(cos_mid) > 1e-6 else 0.0
-
-    out = dict(storm)
-    out['fix_lat'], out['fix_lon'] = storm['lat'], storm['lon']
-    out['lat'] = lat
-    out['lon'] = (storm['lon'] + dlon) % 360.0
-    out['dr_hours'] = lead
-    logging.info(
-        f"{storm.get('name', 'storm')}: {storm['fix_time']:%d/%H%M}Z fix "
-        f"{storm['lat']:.1f}N {_norm_lon180(storm['lon']):.1f}E advanced {lead:.1f} h "
-        f"on {storm['course']:03.0f}/{storm['speed']:.0f} kt -> "
-        f"{out['lat']:.1f}N {_norm_lon180(out['lon']):.1f}E")
-    return out
-
-
-def _bdeck_coord(tok):
-    """26.6 from '266N', -126.5 from '1265W'. None if the token isn't a coordinate."""
-    tok = str(tok or '').strip().upper()
-    if len(tok) < 2 or tok[-1] not in 'NSEW' or not tok[:-1].isdigit():
-        return None
-    val = int(tok[:-1]) * 0.1
-    return -val if tok[-1] in 'SW' else val
-
-
-def _read_bdeck(url):
-    """(system dict, newest best-track time) from one ATCF b-deck, or (None, None).
-    Works off the file's LAST fix time, so a recycled invest number (90-99 come
-    back around inside a season) reports its current occupant, not its first.
-
-    Also carries the motion vector out, for dr_advance. Preference is the b-deck's
-    own DIR/SPEED (fields 25/26 — the analyst's motion at fix time, already
-    smoothed); a finite difference off the previous fix is the backstop for decks
-    that leave those blank."""
-    try:
-        txt = requests.get(url, timeout=25).text
-    except Exception as e:
-        logging.debug(f"b-deck fetch failed ({url}): {e}")
-        return None, None
-
-    # time -> fields. A fix repeats once per wind-radii threshold (34/50/64 kt);
-    # they agree on position and motion, so last-one-wins is fine.
-    fixes = {}
-    for line in txt.splitlines():
-        f = [c.strip() for c in line.split(',')]
-        if len(f) < 10 or f[4].upper() != 'BEST':
-            continue
-        try:
-            fixes[dt.strptime(f[2], '%Y%m%d%H')] = f
-        except ValueError:
-            continue
-    if not fixes:
-        return None, None
-    times = sorted(fixes)
-    when = times[-1]
-    last = fixes[when]
-
-    lat, lon = _bdeck_coord(last[6]), _bdeck_coord(last[7])
-    if lat is None or lon is None:
-        return None, None
-    try:
-        vmax = float(last[8])
-        vmax = vmax if vmax > 0 else None
-    except (ValueError, IndexError):
-        vmax = None
-    name = last[27] if len(last) > 27 else ''
-
-    course = speed = None
-    try:                                        # the deck's own motion vector
-        c, s = float(last[25]), float(last[26])
-        if 0.0 <= c <= 360.0 and 0.0 < s <= _DR_MAX_SPEED_KT:
-            course, speed = c % 360.0, s
-    except (ValueError, IndexError):
-        pass
-    if speed is None and len(times) >= 2:       # backstop: difference the fixes
-        prev = fixes[times[-2]]
-        plat, plon = _bdeck_coord(prev[6]), _bdeck_coord(prev[7])
-        dt_h = (when - times[-2]).total_seconds() / 3600.0
-        if plat is not None and plon is not None and 0 < dt_h <= 24.0:
-            course, speed = _course_speed(plat, plon, lat, lon, dt_h)
-
-    # ID off the FILENAME, not the ob date: a Southern-Hemisphere season is filed
-    # under the year it ends in, so bsh012027.dat carries December-2026 obs that
-    # still belong to SH012027.
-    import re
-    m = re.search(r'b([a-z]{2})(\d{2})(\d{4})\.dat$', url, re.I)
-    atcf = (f"{m.group(1).upper()}{m.group(2)}{m.group(3)}" if m
-            else f"{last[0].upper()}{int(last[1]):02d}{when.year}")
-    return _norm_system(atcf, name, lat, lon, vmax,
-                        fix_time=when, course=course, speed=speed), when
-
-
-def fetch_bdeck_systems(basin='wpac', max_age_h=_BDECK_MAX_AGE_H):
-    """Active systems straight off the UCAR b-deck mirror — same shape as
-    fetch_active_systems, no Tropycal, and ~10x faster than its Realtime read.
-    A system counts as active while its newest BEST entry is under `max_age_h`.
-    Returns [] for a basin that really is quiet, None if the mirror couldn't be
-    read at all — the caller falls back to Tropycal only on the None, so a quiet
-    basin answers in seconds instead of waiting out a whole Realtime read."""
-    import re
-    if not _GEOCOLOR_DEPS:              # same guard: no requests, no b-deck read
-        return None
-    prefixes = _BASIN_ATCF.get(str(basin).lower(), ('WP',))
-    now = dt.now(timezone.utc).replace(tzinfo=None)   # naive UTC, to match b-decks
-    read_ok = False
-    # The directory listing carries each file's mtime; use it to shortlist rather
-    # than pulling all ~80 b-decks. The clock is the server's, so keep the window
-    # loose and let the in-file best-track time (UTC, authoritative) do the real cut.
-    row_re = re.compile(r'(b[a-z]{2}\d{6}\.dat)</a>.{0,300}?'
-                        r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', re.S)
-    urls = []
-    for year in (now.year, now.year + 1):       # SH files roll into the next year
-        base = _BDECK_DIR.format(year=year)
-        try:
-            listing = requests.get(base, timeout=25).text
-        except Exception as e:
-            logging.debug(f"b-deck listing failed ({base}): {e}")
-            continue
-        read_ok = True
-        rows = row_re.findall(listing)
-        if not rows:                            # listing style changed — take all
-            rows = [(f, '') for f in re.findall(r'b[a-z]{2}\d{6}\.dat', listing)]
-        for fname, mtime in rows:
-            if fname[1:3].upper() not in prefixes:
-                continue
-            if mtime:
-                try:
-                    age = abs((now - dt.strptime(mtime, '%Y-%m-%d %H:%M')).total_seconds())
-                    if age / 3600.0 > _BDECK_MTIME_H:
-                        continue
-                except ValueError:
-                    pass
-            u = base + fname
-            if u not in urls:
-                urls.append(u)
-    if not urls:
-        return [] if read_ok else None
-
-    systems, seen = [], set()
-    with ThreadPoolExecutor(max_workers=min(12, len(urls))) as ex:
-        for sysd, when in ex.map(_read_bdeck, urls):
-            if sysd is None:
-                continue
-            hours = (now - when).total_seconds() / 3600.0
-            if hours > max_age_h or hours < -48.0:
-                continue
-            if sysd['id'].upper() in seen:
-                continue
-            seen.add(sysd['id'].upper())
-            systems.append(sysd)
-    return systems
-
-
-def _tropycal_motion(st, lat, lon):
-    """(fix time, course, speed) off a RealtimeStorm's track, so a Tropycal-sourced
-    system dead reckons like a b-deck one. Tropycal exposes no motion vector, so
-    this is always the finite difference off the previous fix. All-None when the
-    track is too short or the times don't parse."""
-    try:
-        times = list(getattr(st, 'time', None) or [])
-        lats = list(getattr(st, 'lat', None) or [])
-        lons = list(getattr(st, 'lon', None) or [])
-    except TypeError:
-        return None, None, None
-    if not times:
-        return None, None, None
-    when = times[-1]
-    if getattr(when, 'tzinfo', None) is not None:
-        when = when.astimezone(timezone.utc).replace(tzinfo=None)
-    if len(times) < 2 or len(lats) < 2 or len(lons) < 2:
-        return when, None, None
-    try:
-        plat, plon = float(lats[-2]), float(lons[-2]) % 360.0
-        dt_h = (times[-1] - times[-2]).total_seconds() / 3600.0
-    except (TypeError, ValueError):
-        return when, None, None
-    if not (np.isfinite(plat) and np.isfinite(plon)) or not (0 < dt_h <= 24.0):
-        return when, None, None
-    course, speed = _course_speed(plat, plon, lat, lon, dt_h)
-    return when, course, speed
-
-
-def _fetch_active_systems_tropycal(basin='wpac'):
-    """Tropycal's take on the active list — the fallback for fetch_bdeck_systems.
-    Same item shape; no cpac narrowing or sorting (the caller does both)."""
     trop_basins = _BASIN_TROPYCAL.get(str(basin).lower(), ['west_pacific'])
     systems, seen = [], set()
     try:
@@ -6642,34 +5885,21 @@ def _fetch_active_systems_tropycal(basin='wpac'):
                 atcf = str(getattr(st, 'id', sid) or sid)
                 if atcf.upper() in seen:            # dedup across sub-basins (shem)
                     continue
+                m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', atcf)
+                num = int(m.group(1)) if m else None
+                kind = 'invest' if (num is not None and num >= 90) else 'cyclone'
+                name = getattr(st, 'name', None) or sid
+                if not name or str(name).upper() in ('INVEST', 'NONE', 'UNNAMED', 'NAMELESS'):
+                    tag = {'WP': 'W', 'IO': 'B', 'SH': 'S', 'EP': 'E', 'CP': 'C', 'AL': 'L'}
+                    name = f"{m.group(1)}{tag.get(atcf[:2].upper(), 'W')}" if m else str(sid)
                 seen.add(atcf.upper())
-                _t, _c, _s = _tropycal_motion(st, lat, lon)
-                systems.append(_norm_system(atcf, getattr(st, 'name', None) or sid,
-                                            lat, lon, vmax,
-                                            fix_time=_t, course=_c, speed=_s))
+                systems.append({'id': atcf, 'name': str(name), 'kind': kind,
+                                'lat': lat, 'lon': lon, 'vmax': vmax})
                 got_any = True
         if got_any:
             break
-    return systems
-
-
-def fetch_active_systems(basin='wpac'):
-    """Active invests AND cyclones for a basin, so the GUI can offer a storm
-    selection and a floater can center on one. Each item:
-        {id, name, kind ('invest'|'cyclone'), lat, lon, vmax}   (lon in 0-360)
-    `basin` is a key of _BASIN_TROPYCAL ('wpac','atlantic','epac','cpac','nio',
-    'shem','all'). 'cpac' rides the east_pacific feed (neither the b-decks nor
-    Tropycal split out a Central Pacific basin) and keeps only systems inside the
-    CPHC band (140W-180). Invests are ATCF numbers 90-99; the rest are warned
-    cyclones. Reads the b-decks direct, falling back to Tropycal.
-    """
-    systems = fetch_bdeck_systems(basin)
-    if systems is None:                 # mirror unreachable — not merely quiet
-        logging.warning("b-deck mirror unreadable; falling back to Tropycal.")
-        systems = _fetch_active_systems_tropycal(basin)
-
-    # 'cpac' rides the east_pacific fetch (no distinct Central Pacific basin);
-    # narrow to the CPHC longitude band so the picker shows only central systems.
+    # 'cpac' rides the east_pacific fetch (no distinct Tropycal basin); narrow to
+    # the CPHC longitude band so the picker shows only central-Pacific systems.
     if str(basin).lower() == 'cpac':
         lo, hi = _CPAC_LON_BAND
         systems = [s for s in systems if lo <= (float(s['lon']) % 360.0) <= hi]
@@ -6749,27 +5979,20 @@ def resolve_wpac_storm(query, systems=None):
     return None
 
 
-def _resolve_floater_storm(storm_id=None, storm_lat=None, storm_lon=None, basin='wpac',
-                           dead_reckon=True):
+def _resolve_floater_storm(storm_id=None, storm_lat=None, storm_lon=None, basin='wpac'):
     """Resolve a floater target to a storm dict {id,name,kind,lat,lon,vmax}.
     Explicit lat/lon wins; otherwise `storm_id` is matched against the basin's
     active systems (widening to all basins once if it looks like another basin's
     designation). Raises RuntimeError with a helpful message if nothing matches.
 
-    The resolved center is dead reckoned from the best-track fix to now, so the
-    crop sits on the storm rather than on where it was at the last synoptic hour;
-    `dead_reckon=False` returns the analyzed fix. Explicit --lat/--lon is taken
-    as given either way.
-
-    This does the b-deck read, so callers that render many frames should call it
-    ONCE and pass the result back in via sat(..., storm_obj=...)."""
+    This does the (slow) Tropycal read, so callers that render many frames should
+    call it ONCE and pass the result back in via sat(..., storm_obj=...)."""
     if storm_lat is not None and storm_lon is not None:
         _sid = str(storm_id or '')
         _is_inv = _sid[:2].isdigit() and _sid[:2] >= '90'
         return {'id': storm_id or 'STORM', 'name': storm_id or 'STORM',
                 'kind': 'invest' if _is_inv else 'cyclone',
-                'lat': float(storm_lat), 'lon': float(storm_lon), 'vmax': None,
-                'fix_time': None, 'course': None, 'speed': None}
+                'lat': float(storm_lat), 'lon': float(storm_lon), 'vmax': None}
     if storm_id:
         systems = fetch_active_systems(basin)
         match = resolve_wpac_storm(storm_id, systems=systems)
@@ -6786,7 +6009,7 @@ def _resolve_floater_storm(storm_id=None, storm_lat=None, storm_lon=None, basin=
             raise RuntimeError(f"Storm '{storm_id}' not found among active {basin} systems. "
                                f"Active now: {active}. "
                                f"Run with --list-storms --basin {basin} to see them.")
-        return dr_advance(match) if dead_reckon else match
+        return match
     raise RuntimeError("himawari_floater needs --storm <id> or --lat/--lon.")
 
 
@@ -6888,15 +6111,15 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         _gtag = _draw_glm_overlay(ax, ds_glm)
         if _gtag:
             title_bottom = f"{title_bottom} | {_gtag}" if title_bottom else _gtag
+    _style_map_frame(ax)
+    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax))
+
     from matplotlib.transforms import Bbox
     fig.canvas.draw()
 
     # Cyan gazetteer (countries/cities/small islands/regions), same layer + style as
     # the meso_wpac charts. Drawn after the canvas settles so its collision fences can
-    # measure the storm label already on the map and dodge it -- and BEFORE the
-    # header, which reserves the data bar's band by pushing the map's bottom edge
-    # down. Placed after it, the gazetteer would read the taller view and hang
-    # names in the strip's band, below the picture they belong to.
+    # measure the storm label already on the map and dodge it.
     _geo = _geo_labels()
     if _geo is not None:
         try:
@@ -6904,10 +6127,6 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
         except Exception as _ge:
             logging.debug(f"geo labels skipped ({_ge})")
         fig.canvas.draw()
-
-    _style_map_frame(ax)
-    _frost_title_header(ax, title_top, title_bottom, box=frost_image_box(ax), databar=False)
-    fig.canvas.draw()
 
     pos = ax.get_position()
     fw, fh = fig.get_size_inches()
@@ -7006,7 +6225,7 @@ def plot_tc_realtime_floater(pil_img, ts_str, storm, product, output_path_previe
     name = (storm.get('name') if storm else None) or 'Storm'
     prod_label = {'4kmirimg': '4 km IR', 'geocolorimg': 'GeoColor'}.get(product, product)
     title_top = f"{name} Floater \u2014 RAMMB {prod_label}"
-    _frost_title_header(ax, title_top, ts_str or "", databar=False)
+    _frost_title_header(ax, title_top, ts_str or "")
     fig.canvas.draw()
 
     logging.info(f"Saving preview image to: {output_path_preview}")
@@ -7026,8 +6245,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         basin: str = 'wpac', sat_override: str = None, storm_obj: dict = None,
         source: str = 'auto', rt_product: str = TC_RT_PRODUCT,
         slider_product: str = None, mw_product: str = None, mw_platform: str = None,
-        radar_overlay: bool = False, announce: bool = True,
-        anchor_time=None):
+        radar_overlay: bool = False, announce: bool = True):
     logging.info("=== SAT.PY START ===")
     logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}")
     region = region.lower()
@@ -7163,8 +6381,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         plot_goes_composite(product_code, output_path_preview,
                             output_path_archive=output_path_archive,
                             offset=frame_offset, radar_overlay=radar_overlay,
-                            glm_overlay=overlay_glm, sector=_sector,
-                            anchor_time=anchor_time, progress=progress)
+                            glm_overlay=overlay_glm, sector=_sector, progress=progress)
         progress(1.0, "Done")
         if announce:
             _pc = product_codes.get(region, {}).get(product_code, f"Product {product_code}")
@@ -7220,10 +6437,12 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         if channel is None and not _sev_rgb:
             raise ValueError(f"No channel defined for product code {product_code} in {region}")
 
-        # Newest slot past the NRT license gate, stepped back one whole SEVIRI
-        # repeat cycle (15 min) per frame. `anchor_time` pins the whole loop to
-        # one time origin so a long render can't walk the slots forward mid-flight.
-        date = _seviri_slot_time(frame_offset, anchor_time)
+        now_utc = dt.now(timezone.utc)
+        safe_time = now_utc - timedelta(minutes=65)
+        # Step the search start back by whole SEVIRI slots (15 min) per frame.
+        safe_time = safe_time - timedelta(minutes=15 * frame_offset)
+        minute = (safe_time.minute // 15) * 15
+        date = safe_time.replace(minute=minute, second=0, microsecond=0)
 
         iodc_regions = IODC_REGIONS
         is_iodc = region in iodc_regions
@@ -7441,9 +6660,6 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             # himawari_floater reaches here only for the raw-band products (GeoColor
             # returned above); it shares the raw-floater crop path.
             _raw_floater_storm = None
-            # None for whole-disk/sector regions -> the loaders fetch all 88 tiles as
-            # before. Only a floater box narrows the fetch.
-            _floater_extent = None
             if region in ("himawari_raw_floater", "himawari_floater"):
                 _raw_floater_storm = storm_obj if storm_obj is not None else _resolve_floater_storm(
                     storm_id, storm_lat, storm_lon, basin)
@@ -7462,8 +6678,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     _recipe = AHI_RGB_RECIPES[int(product_code)]
                     progress(0.15, f"Locating Himawari multi-band slot ({_recipe['label']})...")
                     _rgb_img, _ext_m, _tslot = load_himawari_isatss_rgb(
-                        product_code, offset=frame_offset, progress=progress,
-                        crop_extent=_floater_extent)
+                        product_code, offset=frame_offset, progress=progress)
                     _rgb_caption = _recipe.get('caption')
                     _rgb_recipe = _recipe
                     import warnings as _warnings
@@ -7476,8 +6691,7 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
                     var_name = _recipe['label']
                     units_str = "RGB"
                 else:
-                    _arr_c, _ext_m, _tslot = load_himawari_isatss(product_code, offset=frame_offset,
-                                                                 crop_extent=_floater_extent)
+                    _arr_c, _ext_m, _tslot = load_himawari_isatss(product_code, offset=frame_offset)
                     ds, arr = isatss_to_dataarray(_arr_c, _ext_m, tslot=_tslot)
                     timestamp_str = _tslot.strftime("%Y-%m-%d %H:%M:%S UTC")
                     if product_code == 2:
@@ -7666,12 +6880,18 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
             elif _via_opendap:
                 pass  # arr / ds / var_name already set from the OPeNDAP subset
             elif scan_area in ("FullDisk", "CONUS"):
-                # Local-first: if this exact S3 object is already mirrored on
-                # disk (by goes_prefetch.py's cron, or by an earlier render),
-                # read it straight from disk and skip the per-frame download.
-                # Miss -> stream it and mirror it for next time; a
+                # Local-first: if goes_prefetch.py already mirrored this exact S3
+                # object to the on-disk cache, read it straight from disk and skip
+                # the per-frame download. Cache miss -> unchanged S3 stream; a
                 # missing/partial cache entry simply isn't returned by lookup().
-                _fh = _goes_open_local_first(latest_file_url, what="GOES")
+                _cached = _goes_cache.lookup(latest_file_url) if _goes_cache else None
+                if _cached:
+                    logging.info(f"Opening GOES from cache: {_cached}")
+                    _fh = open(_cached, 'rb')
+                else:
+                    logging.info(f"Opening GOES S3: {latest_file_url}")
+                    _fh = s3fs.S3FileSystem(anon=True).open(
+                        latest_file_url, 'rb', cache_type=GOES_S3_CACHE_TYPE)
                 with _fh as f:
                     ds = xr.open_dataset(f, engine='h5netcdf')
                     
@@ -7950,20 +7170,6 @@ def _anim_pool_init():
         os.nice(5)
     except (AttributeError, OSError):
         pass
-    # Die with the driver. A worker blocked in an S3 read never notices the parent
-    # is gone -- it finishes its ~176 tiles, keeps its ~10 sockets, and starves the
-    # NEXT run of bandwidth. Orphans used to pile up for a whole session and only
-    # cleared on reboot. PR_SET_PDEATHSIG (1) is delivered when the thread that
-    # spawned us exits, which for a ProcessPoolExecutor submit is the driver's own
-    # thread -- so it covers SIGKILL too, which no atexit/finally can.
-    try:
-        if os.getppid() == 1:               # parent died before we got here
-            os._exit(0)
-        import ctypes
-        import signal as _signal
-        ctypes.CDLL("libc.so.6").prctl(1, _signal.SIGTERM)
-    except Exception:
-        pass
 
 
 _WORKER_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
@@ -8019,8 +7225,7 @@ def _render_frame_task(payload):
             source=payload["source"], rt_product=payload["rt_product"],
             slider_product=payload.get("slider_product"),
             mw_product=payload.get("mw_product"), mw_platform=payload.get("mw_platform"),
-            radar_overlay=payload.get("radar_overlay", False),
-            anchor_time=payload.get("anchor_time"))
+            radar_overlay=payload.get("radar_overlay", False))
         ok = os.path.exists(payload["tmp_path"])
         return (k, payload["tmp_path"] if ok else None, None if ok else "no output file")
     except Exception as e:
@@ -8052,18 +7257,17 @@ def _sector_uses_seviri(sector):
     return any(COMPOSITE_BIRDS.get(b, {}).get('kind') == 'seviri' for b in birds)
 
 
-def _seviri_prefetch_plan(region, product_code, n_frames, anchor=None):
+def _seviri_prefetch_plan(region, product_code, n_frames):
     """(date, channel, is_iodc) for every SEVIRI slot this animation's frames will
-    request, so sat_animate can warm the /tmp slot cache BEFORE fanning out.
-
-    Both live fetch paths -- _composite_fetch_seviri (Meteosat-0 composite pane)
-    and sat()'s single EUMETSAT map (IODC where applicable) -- now resolve their
-    slot through _seviri_slot_time, so this plan is built from the same helper
-    with the same `anchor`. That shared origin is what makes the plan match what
-    the frames later ask for: build it from a bare dt.now() and a render long
-    enough to cross a repeat cycle leaves the workers requesting slots nobody
-    warmed. Returns [] when the region has no SEVIRI dependency (pure GOES /
-    Himawari), which makes the pre-fetch a no-op for those animations."""
+    request, so sat_animate can warm the /tmp slot cache BEFORE fanning out. It
+    mirrors the exact date math of the two live fetch paths, so the product each
+    plan entry resolves matches what the frame later looks up (the cache key is
+    the resolved product id):
+      * composite sectors  -> _composite_fetch_seviri: now - 15min*offset, Meteosat-0.
+      * single EUMETSAT map -> sat(): now - 65min - 15min*offset, snapped to the
+                                      15-min grid, IODC where applicable.
+    Returns [] when the region has no SEVIRI dependency (pure GOES / Himawari),
+    which makes the pre-fetch a no-op for those animations."""
     channel = {2: 'VIS006', 9: 'WV_062', 14: 'IR_108', 114: 'IR_108',
                5: 'IR_016', 12: 'IR_097'}.get(int(product_code))
     # RGB composites (201-205) pre-warm EVERY recipe channel per slot.
@@ -8071,15 +7275,23 @@ def _seviri_prefetch_plan(region, product_code, n_frames, anchor=None):
         if int(product_code) in SEVIRI_RGB_RECIPES else ([channel] if channel else [])
     if not chans:
         return []
+    now_utc = dt.now(timezone.utc)
+    plan = []
     if region in COMPOSITE_SECTORS and _sector_uses_seviri(region):
         # (composite sectors only ever request 2/9/14 -> one channel here)
-        is_iodc = False
+        for k in range(n_frames):
+            for ch in chans:
+                plan.append({'date': now_utc - timedelta(minutes=15 * k),
+                             'channel': ch, 'is_iodc': False})
     elif region in EUMETSAT_REGIONS:
         is_iodc = region in IODC_REGIONS
-    else:
-        return []
-    return [{'date': _seviri_slot_time(k, anchor), 'channel': ch, 'is_iodc': is_iodc}
-            for k in range(n_frames) for ch in chans]
+        for k in range(n_frames):
+            safe = now_utc - timedelta(minutes=65) - timedelta(minutes=15 * k)
+            m = (safe.minute // 15) * 15
+            for ch in chans:
+                plan.append({'date': safe.replace(minute=m, second=0, microsecond=0),
+                             'channel': ch, 'is_iodc': is_iodc})
+    return plan
 
 
 def _prefetch_seviri_slots(plan):
@@ -8091,7 +7303,7 @@ def _prefetch_seviri_slots(plan):
     processes, and each frame's SEVIRI fetch tried to spin up its OWN
     customisation -- so 9+ instantly 500'd ("exceeding your maximum number 3"),
     workers deleted each other's in-flight jobs ("invalid parameter" /
-    "impossible to delete"), and download 403s piled on top (the NRT license
+    "impossible to delete"), and download 403s piled on top (the NRT licence
     gate; see fetch_seviri -- misdiagnosed as a fair-use throttle at the time).
     Most frames produced no image. Converting each distinct 15-min slot once, up
     front and rate-limited to the 3-job ceiling, sidesteps all of it; the render
@@ -8110,13 +7322,12 @@ def _prefetch_seviri_slots(plan):
 
     def _one(p, manage):
         try:
-            # parse=False: warming the cache means getting the netCDF onto disk,
-            # nothing more. These calls run on threads, and netCDF4's HDF5 is not
-            # thread-safe -- parsing here used to hand it 3 concurrent threads and
-            # corrupt its free lists (see _NETCDF_OPEN_LOCK), which is what aborted
-            # the 2026-08-11 Atlantic loop at exit with every frame already on disk.
-            fetch_seviri(p['date'], p['channel'],
-                         is_iodc=p['is_iodc'], manage_workspace=manage, parse=False)
+            ds, _v, _t = fetch_seviri(p['date'], p['channel'],
+                                      is_iodc=p['is_iodc'], manage_workspace=manage)
+            try:
+                ds.close()
+            except Exception:
+                pass
             return True
         except Exception as e:
             logging.warning(f"SEVIRI pre-fetch slot {p['date']:%Y-%m-%d %H:%M} "
@@ -8149,7 +7360,7 @@ def _prefetch_seviri_slots(plan):
     if errors:
         logging.warning(f"SEVIRI pre-fetch: {errors}/{total} slot(s) did not convert "
                         "(EUMETSAT refusal or Data Tailor failure -- see the NRT "
-                        "license-gate note in fetch_seviri); those frames will try "
+                        "licence-gate note in fetch_seviri); those frames will try "
                         "a live fetch and may fail individually.")
     else:
         logging.info(f"SEVIRI pre-fetch complete: {total} slot(s) cached locally.")
@@ -8190,7 +7401,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
 
     # Each run gets its own date/time-stamped folder so nothing overwrites prior
     # runs. The GUI is handed this folder via the manifest, so it still finds the
-    # frames. e.g. output/sat/<YYYYMMDD>/anim_conus_14_20260627_065000/
+    # frames. e.g. output_sat/anim_conus_14_20260627_065000/
     run_stamp = dt.now().strftime("%Y%m%d_%H%M%S")
     base_tag = f"{orig_region}_{product_code}_{run_stamp}"
     run_dir = f"{out_dir.rstrip('/').rstrip(os.sep)}_{run_stamp}"
@@ -8218,18 +7429,9 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
 
     rendered = []  # (offset, temp_path)
 
-    # ONE time origin for the whole loop, resolved here and handed to every frame
-    # (same pattern as storm_obj above). Frames used to each call dt.now() when
-    # they computed their own SEVIRI slot, so a render that outlasted a 15-min
-    # repeat cycle -- routine at 48 frames -- walked the slots forward mid-flight:
-    # neighbouring frames collided on one slot or skipped one, and they drifted
-    # off the slots the pre-fetch had just warmed.
-    anchor_time = dt.now(timezone.utc)
-
     # Every frame is an independent render, so fan them out across CPU cores.
     # Each payload is a fully self-contained job for a worker process.
     payloads = [dict(k=k, tmp_path=os.path.join(run_dir, f"_off_{k:03d}.png"),
-                     anchor_time=anchor_time,
                      region=region, product_code=product_code, overlay_glm=overlay_glm,
                      storm_id=storm_id, storm_lat=storm_lat, storm_lon=storm_lon,
                      geo_zoom=geo_zoom, box_deg=box_deg, basin=basin,
@@ -8247,8 +7449,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
     # and keep full GOES-speed parallelism. No-op for pure GOES/Himawari regions,
     # and wrapped so a pre-fetch hiccup can never sink the whole animation.
     try:
-        seviri_plan = _seviri_prefetch_plan(region, product_code, n_frames,
-                                            anchor=anchor_time)
+        seviri_plan = _seviri_prefetch_plan(region, product_code, n_frames)
         if seviri_plan:
             _prefetch_seviri_slots(seviri_plan)
     except Exception as e:
@@ -8311,7 +7512,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                     basin=basin, sat_override=sat_override, storm_obj=storm_obj,
                     source=source, rt_product=rt_product, slider_product=slider_product,
                     mw_product=mw_product, mw_platform=mw_platform,
-                    radar_overlay=radar_overlay, anchor_time=anchor_time)
+                    radar_overlay=radar_overlay)
                 if os.path.exists(tmp_path):
                     rendered.append((k, tmp_path))
                 else:
@@ -8495,9 +7696,6 @@ if __name__ == "__main__":
     # ATMS-only system has no 37 GHz, an ASCAT-less one has no windspeed. The GUI
     # runs this to gray out products it can't render for the selected cyclone.
     # machine-readable: MWPROD <product>|<platform>|<sensor>|<count>|<latest>
-    # plus MWDESC <product>|<label>|<desc> so the GUI can tooltip each product in
-    # plain English without importing sat_tcweb (which forces matplotlib's Agg
-    # backend and would fight the GUI's own Qt canvases).
     if args.mw_availability:
         import sat_tcweb
         if not args.storm:
@@ -8512,9 +7710,6 @@ if __name__ == "__main__":
         for r in rows:
             print(f"MWPROD {r['product']}|{r.get('platform') or ''}|{r.get('sensor') or ''}|"
                   f"{r.get('count') or 0}|{r.get('latest') or ''}", flush=True)
-        for prod, meta in sat_tcweb.PRODUCT_CATALOG.items():
-            desc = str(meta.get("desc") or "").replace("|", "/").replace("\n", " ")
-            print(f"MWDESC {prod}|{meta.get('label') or prod}|{desc}", flush=True)
         print(f"Found {len(rows)} product record(s) for {st['id']}.")
         sys.exit(0)
 
@@ -8553,7 +7748,7 @@ if __name__ == "__main__":
         print(f"IODC IR floater:      python sat.py meteosat_iodc_floater 14 floater.jpg --storm 03S --basin shem")
         print(f"Prime GeoColor:       python sat.py meteosat_0_floater 2 floater.jpg --storm 91L --basin atlantic")
         print(f"List active storms:   python sat.py --list-storms --basin atlantic")
-        print(f"Example animation:    python sat.py conus 14 output/sat/anim_conus_14 --frames 12 --fps 10")
+        print(f"Example animation:    python sat.py conus 14 output_sat/anim_conus_14 --frames 12 --fps 10")
         print(f"Supported Custom Regions: {', '.join(CUSTOM_REGIONS.keys())}")
         sys.exit(1)
 
@@ -8596,6 +7791,7 @@ if __name__ == "__main__":
              logging.critical(f"Couldn't find the latest image on the data "
                               f"server: {e}")
              print(f"Couldn't find the latest image on the data server: {e}")
+
              sys.exit(1)
         elif "Failed to find any Himawari data" in str(e):
              logging.critical(f"HIMAWARI S3 FAILURE: {e}")

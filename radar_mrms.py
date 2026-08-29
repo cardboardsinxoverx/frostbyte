@@ -25,6 +25,7 @@ Usage:
 import os
 import re
 import sys
+import math
 import gzip
 import time
 import shutil
@@ -36,6 +37,7 @@ import subprocess
 import contextlib
 import threading
 import multiprocessing
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -731,12 +733,24 @@ def _silence_stderr():
 
 
 def read_mrms_field(grib_path):
-    """Open the single-field MRMS GRIB2 with cfgrib and return (lon180, lat, data).
+    """Open the single-field MRMS GRIB2 and return (lon180, lat, data, varname).
 
     lon180 is 1-D longitude normalized to -180..180 (MRMS stores 0..360 -> the
     same 'lon 0-360' trap that zonal-ized the GFS surface maps). lat is 1-D
     (descending, north first). data is 2-D (lat, lon).
+
+    Two roads to the same numbers. eccodes first, xarray/cfgrib as the fallback:
+    on the CONUS composite (7000x3500) cfgrib takes 5.8 s and eccodes 0.24 s,
+    and essentially all of the difference is index-building and coordinate
+    machinery we throw away one line later. The values come back BYTE-IDENTICAL
+    (np.array_equal) and the coordinates agree to 1e-6 deg -- a tenth of a
+    metre -- because both are reading the same regular_ll header. That 24x is
+    what makes a live MRMS loop possible in the GUI panel at all (see
+    panel_frames), and every caller of this function got it for free.
     """
+    got = _read_mrms_eccodes(grib_path)
+    if got is not None:
+        return got
     with _silence_stderr():
         ds = xr.open_dataset(
             grib_path, engine='cfgrib',
@@ -755,6 +769,71 @@ def read_mrms_field(grib_path):
     return lon180, lat, data, varname
 
 
+def _read_mrms_eccodes(grib_path):
+    """read_mrms_field's fast path, or None to fall back to cfgrib.
+
+    Deliberately narrow: it handles the plain regular lat/lon grid every MRMS
+    2D mosaic is published on, and bails on anything else rather than growing a
+    second half-implementation of cfgrib. Coordinates are rebuilt from the
+    header (linspace between the first and last grid point, so the endpoints
+    are exact rather than accumulated) instead of asked for as
+    distinctLatitudes/-Longitudes -- eccodes materializes the full per-cell
+    arrays to answer those, which costs more than decoding the field.
+    """
+    try:
+        import eccodes as ec           # cfgrib's own dependency; already present
+    except Exception:
+        return None
+    try:
+        with open(grib_path, 'rb') as f:
+            gid = ec.codes_grib_new_from_file(f)
+            if gid is None:
+                return None
+            try:
+                if ec.codes_get(gid, 'gridType') != 'regular_ll':
+                    return None
+                ni = int(ec.codes_get(gid, 'Ni'))
+                nj = int(ec.codes_get(gid, 'Nj'))
+                la1 = float(ec.codes_get(gid, 'latitudeOfFirstGridPointInDegrees'))
+                la2 = float(ec.codes_get(gid, 'latitudeOfLastGridPointInDegrees'))
+                lo1 = float(ec.codes_get(gid, 'longitudeOfFirstGridPointInDegrees'))
+                lo2 = float(ec.codes_get(gid, 'longitudeOfLastGridPointInDegrees'))
+                j_pos = int(ec.codes_get(gid, 'jScansPositively'))
+                i_neg = int(ec.codes_get(gid, 'iScansNegatively'))
+                try:
+                    varname = ec.codes_get(gid, 'shortName')
+                except Exception:
+                    varname = 'unknown'
+                # A bitmap means eccodes hands back missingValue where cfgrib
+                # hands back NaN. Nobody downstream distinguishes 'missing'
+                # from 'below threshold', but they DO all treat non-finite as
+                # no-data, so match cfgrib rather than leak a 9999 into a
+                # colortable lookup.
+                has_bitmap = bool(ec.codes_get(gid, 'bitmapPresent'))
+                miss = float(ec.codes_get(gid, 'missingValue')) if has_bitmap else None
+                vals = ec.codes_get_array(gid, 'values')
+            finally:
+                ec.codes_release(gid)
+        if vals is None or vals.size != ni * nj:
+            return None
+        data = np.asarray(vals, dtype='float32').reshape(nj, ni)
+        lat = np.linspace(la1, la2, nj)
+        lon = np.linspace(lo1, lo2, ni)
+        if j_pos:                      # south-to-north file -> north-first array
+            lat = lat[::-1]
+            data = data[::-1]
+        if i_neg:                      # east-to-west file -> west-first array
+            lon = lon[::-1]
+            data = data[:, ::-1]
+        if miss is not None:
+            data[data == np.float32(miss)] = np.nan
+        lon180 = np.where(lon > 180.0, lon - 360.0, lon)
+        return lon180, lat, np.ascontiguousarray(data), varname
+    except Exception as e:             # pragma: no cover - fallback is the point
+        log.debug("eccodes fast read failed (%s); falling back to cfgrib.", e)
+        return None
+
+
 def crop_region(lon180, lat, data, extent):
     """Slice the full CONUS grid down to `extent` before plotting (24.5M-point
     full grid is wasteful to pcolormesh when we only draw one region)."""
@@ -765,6 +844,278 @@ def crop_region(lon180, lat, data, extent):
         raise RuntimeError("Region extent falls outside the MRMS grid.")
     sub = data[iy.min():iy.max() + 1, jx.min():jx.max() + 1]
     return lon180[jx.min():jx.max() + 1], lat[iy.min():iy.max() + 1], sub
+
+
+# ==========================================================================
+# Live-panel path -- MRMS as a small RGBA grid, with no matplotlib in it
+#
+# The GUI's Satellite & Radar map used to loop RainViewer tiles even over the
+# US, on the grounds that the MRMS path is "a multi-second download + decode
+# per region, far too heavy to run on open". The download was never the
+# problem (a CONUS composite is 0.9 MB) and neither was the decode: it was
+# cfgrib, at 5.8 s a scan against eccodes' 0.24 s for the same numbers. With
+# read_mrms_field on the fast road, a 12-frame loop decodes in about three
+# seconds, and the panel can show the mosaic the products are actually
+# rendered from instead of a recolored approximation of someone else's tiles.
+#
+# Nothing below draws: it crops, pools and paints straight into a uint8 RGBA
+# array on the caller's own grid. The GUI resamples that onto its map panel
+# exactly as it already does for RainViewer, so the two sources stay
+# interchangeable and the panel keeps one drape path.
+# ==========================================================================
+
+# Grid coverage per MRMS mosaic, as EDGES -- the headers report cell CENTRES,
+# so these are those centres pushed out by half a cell. Verified live against
+# the published grids 2026-08-25:
+#   CONUS  7000x3500 @0.01     ALASKA 5000x2200 @0.01    HAWAII 2600x2200 @0.005
+#   CARIB  3000x1500 @0.01     GUAM   2000x1800 @0.005
+# Order matters. A box over south Florida or the Keys sits inside BOTH the
+# CONUS and the CARIB grid, and CONUS is the one carrying its radars.
+MRMS_DOMAIN_BOUNDS = (
+    ("",       (-130.0,  -60.0, 20.0, 55.0)),
+    ("ALASKA", (-176.0, -126.0, 50.0, 72.0)),
+    ("HAWAII", (-164.0, -151.0, 15.0, 26.0)),
+    ("CARIB",  ( -90.0,  -60.0, 10.0, 25.0)),
+    ("GUAM",   ( 140.0,  150.0,  9.0, 18.0)),
+)
+
+# Cells kept per panel frame after pooling. The panel that asks for these is
+# ~1450 px across at its widest, so ~3 Mpx is a little over 2x its own grid in
+# each axis -- enough that the nearest-neighbour resample on the other side
+# never has to invent detail, and small enough that a 12-frame loop is ~140 MB
+# of RGBA rather than 1.2 GB of full-resolution mosaic.
+PANEL_MAX_PX = 3_000_000
+# Decoded panel frames kept across refreshes, in bytes. The auto-reload tick is
+# 5 minutes and MRMS publishes every ~2, so a refresh finds most of its loop
+# already here and pays for the two or three scans that are actually new.
+_PANEL_CACHE_BYTES = 192 << 20
+_panel_cache = OrderedDict()          # key -> (lon, lat, rgba, ts, nbytes)
+_panel_cache_lock = threading.Lock()
+
+
+def domain_for_extent(extent):
+    """The MRMS mosaic that fully covers `extent`, or None if none does.
+
+    Whole-box containment, not overlap: a half-covered frame draws echoes over
+    part of the map and nothing over the rest, and 'nothing' on a radar display
+    reads as clear air rather than as no data. Callers treat None as 'use the
+    worldwide composite instead'.
+    """
+    try:
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent[:4])
+    except (TypeError, ValueError):
+        return None
+    if lon0 > lon1 or lat0 > lat1:
+        return None
+    for domain, (dlon0, dlon1, dlat0, dlat1) in MRMS_DOMAIN_BOUNDS:
+        if dlon0 <= lon0 and lon1 <= dlon1 and dlat0 <= lat0 and lat1 <= dlat1:
+            return domain
+    return None
+
+
+def _panel_palette(product):
+    """(bounds, rgba_table, unit_scale) -- the product's own colortable as
+    arrays, for a searchsorted lookup instead of a matplotlib norm+cmap.
+
+    Row 0 of the table is the transparent 'below the first bound' row, so the
+    bin index searchsorted returns IS the row index. The tables themselves are
+    _DBZ_* / _QPE_*, i.e. the same ones the rendered products use -- the panel
+    and the PNG it previews must not be two different colortables.
+    """
+    if _is_qpe(product):
+        bounds, colors, scale = _QPE_BOUNDS, _QPE_COLORS, 0.0393701   # mm -> in
+    else:
+        bounds, colors, scale = _DBZ_BOUNDS, _DBZ_COLORS, 1.0
+    table = np.zeros((len(colors) + 1, 4), dtype=np.uint8)
+    for i, hexc in enumerate(colors):
+        h = hexc.lstrip('#')
+        table[i + 1] = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
+    return np.asarray(bounds, dtype='float32'), table, scale
+
+
+def colorize_field(sub, product=DEFAULT_PRODUCT):
+    """A cropped MRMS field -> (H, W, 4) uint8 RGBA in the product's colortable.
+
+    Anything under the first bound -- including the -999 / -99 no-coverage
+    sentinels and any NaN -- comes out fully transparent, which is what lets
+    the panel drape this straight over its basemap. Values above the last bound
+    saturate into the top color, matching the colorbar's extend='max'.
+    """
+    bounds, table, scale = _panel_palette(product)
+    v = np.asarray(sub, dtype='float32')
+    if scale != 1.0:
+        v = v * scale
+    idx = np.searchsorted(bounds, v, side='right')
+    np.clip(idx, 0, len(table) - 1, out=idx)
+    idx[~np.isfinite(v)] = 0           # after the clip: NaN searchsorts to the top
+    return table[idx]
+
+
+def _pool_to_budget(lon_c, lat_c, sub, max_px=PANEL_MAX_PX):
+    """Shrink a cropped field to `max_px` cells by block MAXIMUM.
+
+    Max, not stride or mean. Decimating a 1 km reflectivity grid by picking
+    every n-th cell throws away the core it lands next to, and averaging smears
+    a 60 dBZ core into the 35 dBZ rain around it -- both of which move echoes
+    down the colortable, which is the one thing a radar picture must not do.
+    Taking the block max keeps the strongest return in each output cell, the
+    same way a coarser mosaic product would.
+    """
+    h, w = sub.shape
+    if h * w <= max_px:
+        return lon_c, lat_c, sub
+    # One factor for both axes: the panel resample is nearest-neighbour and an
+    # anisotropic pool would show up as smeared echoes in the finer direction.
+    f = int(math.ceil(math.sqrt((h * w) / float(max_px))))
+    f = max(2, f)
+    nh, nw = h // f, w // f
+    if nh < 1 or nw < 1:
+        return lon_c, lat_c, sub
+    # Sentinels are large negative and NaN would poison a max, so both go to a
+    # floor that is below every colortable's first bound and finite.
+    blk = np.asarray(sub[:nh * f, :nw * f], dtype='float32')
+    blk = np.where(np.isfinite(blk), blk, -9999.0)
+    pooled = blk.reshape(nh, f, nw, f).max(axis=(1, 3))
+    # Coordinates follow the same blocks -- the CENTRE of each, not its corner,
+    # or the whole field shifts half a block north-west.
+    lon_p = lon_c[:nw * f].reshape(nw, f).mean(axis=1)
+    lat_p = lat_c[:nh * f].reshape(nh, f).mean(axis=1)
+    return lon_p, lat_p, pooled
+
+
+def panel_frame_grid(grib_path, extent, max_px=PANEL_MAX_PX,
+                     product=DEFAULT_PRODUCT):
+    """One MRMS scan -> (lon_centres, lat_centres, rgba) over `extent`.
+
+    lat runs north-first, exactly as the file stores it. Raises if the extent
+    misses the grid -- callers route on domain_for_extent first.
+    """
+    lon180, lat, data, _var = read_mrms_field(grib_path)
+    lon_c, lat_c, sub = crop_region(lon180, lat, data, extent)
+    lon_c, lat_c, sub = _pool_to_budget(lon_c, lat_c, sub, max_px=max_px)
+    return lon_c, lat_c, colorize_field(sub, product)
+
+
+def _panel_cache_get(key):
+    with _panel_cache_lock:
+        hit = _panel_cache.get(key)
+        if hit is not None:
+            _panel_cache.move_to_end(key)
+            return hit[:4]
+    return None
+
+
+def _panel_cache_put(key, lon_c, lat_c, rgba, ts):
+    nbytes = int(getattr(rgba, 'nbytes', 0))
+    with _panel_cache_lock:
+        _panel_cache[key] = (lon_c, lat_c, rgba, ts, nbytes)
+        _panel_cache.move_to_end(key)
+        total = sum(e[4] for e in _panel_cache.values())
+        while total > _PANEL_CACHE_BYTES and len(_panel_cache) > 1:
+            _k, ev = _panel_cache.popitem(last=False)
+            total -= ev[4]
+
+
+def panel_frames(extent, n_frames=12, max_px=PANEL_MAX_PX,
+                 product=DEFAULT_PRODUCT, domain=None, workers=4,
+                 on_frame=None, keep_going=None):
+    """Recent MRMS scans over `extent`, oldest -> newest, as a list of
+    (lon_centres, lat_centres, rgba, ts_str).
+
+    Same tuple shape the GUI's RainViewer path returns, so the panel drapes
+    both through one resample and neither source needs its own draw code.
+
+    Downloads run in parallel and decodes run STRICTLY SERIALLY. Each CONUS
+    scan is a 98 MB float array while it is being cropped, so four decodes at
+    once is 400 MB of transient churn inside the GUI process to save about two
+    seconds -- the network is the part worth overlapping, and it is.
+
+    `on_frame(lon, lat, rgba, ts)` is called with the NEWEST scan as soon as it
+    is decoded, before the rest of the loop is built, so a caller can paint a
+    current still immediately and let the animation fill in behind it.
+    `keep_going()` is polled between frames; return False from it to abandon a
+    fetch whose answer nobody is waiting for any more.
+    """
+    product = _resolve_product(product)
+    if domain is None:
+        domain = domain_for_extent(extent)
+        if domain is None:
+            raise RuntimeError("Extent is not covered by an MRMS mosaic.")
+    n_frames = max(1, int(n_frames))
+    ext = tuple(round(float(v), 3) for v in extent[:4])
+
+    files = recent_mrms_files(product, n_frames, domain)      # oldest -> newest
+    if not files:
+        raise RuntimeError(f"No MRMS {product} files listed for '{domain or 'CONUS'}'.")
+
+    def _alive():
+        try:
+            return keep_going is None or bool(keep_going())
+        except Exception:
+            return True
+
+    # Newest first: it is the one the caller paints straight away, and the one
+    # a cancelled fetch should still have managed to produce.
+    order = list(reversed(files))
+    cache_key = lambda url: (url, ext, int(max_px), product)
+
+    out = {}
+
+    def _one(url, name):
+        """Decode (or recall) one scan into the panel grid. None if it failed."""
+        ts = _parse_valid_time(name)
+        ts_str = ts.strftime("%Y-%m-%d %H:%M UTC") if ts else ""
+        key = cache_key(url)
+        got = _panel_cache_get(key)
+        if got is not None:
+            return got
+        try:
+            lon_c, lat_c, rgba = panel_frame_grid(download_and_unzip(url), extent,
+                                                  max_px=max_px, product=product)
+        except Exception as e:
+            log.warning("MRMS panel frame %s skipped (%s)", name, e)
+            return None
+        _panel_cache_put(key, lon_c, lat_c, rgba, ts_str)
+        return lon_c, lat_c, rgba, ts_str
+
+    # The newest scan goes first and ALONE -- fetched, decoded and handed back
+    # before anything else starts. It is the frame the caller paints as a
+    # current still, and putting it behind a parallel warm of the other eleven
+    # downloads is what made the first picture arrive in six seconds instead of
+    # one and a half. The loop is allowed to take its time; the still is not.
+    head_url, head_name = order[0]
+    head = _one(head_url, head_name) if _alive() else None
+    if head is not None:
+        out[head_url] = head
+        if on_frame is not None:
+            try:
+                on_frame(*head)
+            except Exception:
+                pass                   # a caller's paint is never worth the loop
+
+    # Now warm the disk cache for the rest in parallel. download_and_unzip is
+    # atomic and already slot-cached, so anything a previous refresh (or a
+    # rendered loop, or a satellite frame that time-matched this scan) fetched
+    # costs nothing here.
+    rest = order[1:]
+    todo = [u for u, _n in rest if _panel_cache_get(cache_key(u)) is None]
+    if todo and _alive():
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers), len(todo)))) as ex:
+            futs = {ex.submit(download_and_unzip, u): u for u in todo}
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except Exception as e:
+                    log.warning("MRMS panel fetch failed for %s (%s)",
+                                os.path.basename(futs[fut]), e)
+
+    for url, name in rest:
+        if not _alive():
+            break
+        got = _one(url, name)
+        if got is not None:
+            out[url] = got
+    return [out[u] for u, _n in files if u in out]
 
 
 # County boundaries: metpy's US county shapefile, cached per scale so a loop of
