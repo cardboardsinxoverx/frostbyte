@@ -3546,6 +3546,122 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
     return cores
 
 
+def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
+    """The jet block's COMPUTE half: everything generate_upper_air_map knows
+    about the jets before it draws a single artist.
+
+    Extracted as a seam so it has exactly two callers and one body: the
+    300/200-hPa wind chart (which draws streaks and traces axes from these
+    fields) and fb_meso_global (which ships the cores to the browser-side
+    world view as geometry). The classification thresholds, vortex gates and
+    gradient-wind scaling live HERE and nowhere else — a second copy in
+    either caller is the drift the meso-web docstring forbids.
+
+    `u`/`v` in m/s (the blend's units); `temp_500` in Kelvin or None.
+    Returns a dict of every intermediate the chart consumes plus `cores`
+    (select_jet_cores' output). With no 500-hPa temperature there is no
+    classification: `cls_grid` is None, `cores` is empty, and the chart's
+    legacy single-ladder branch takes over exactly as before.
+
+    The prints are load-bearing narration: they are the engine log a person
+    reads to answer "why is this chart empty", and both callers must narrate
+    identically, so they live in the shared body."""
+    jp = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
+    wind_kts = compute_wind_speed(u, v)
+    # Curvature smoothing sigmas are tuned for the 0.1-deg synoptic grid;
+    # rescale so 0.05-deg sector/sub-domain grids smooth the same PHYSICAL
+    # length instead of half of it.
+    _d_deg = 0.5 * (abs(float(np.nanmean(np.diff(grid_y[:, 0])))) +
+                    abs(float(np.nanmean(np.diff(grid_x[0, :])))))
+    _sig = 0.1 / max(_d_deg, 1e-6)
+    tc_zone, tc_centres = detect_closed_low_zone(grid_x, grid_y, hgt, u, v)
+    cyc_curv = compute_cyclonic_curvature(u, v, grid_y, grid_x,
+                                          smooth_sigma=1.0 * _sig,
+                                          kappa_sigma=3.0 * _sig)
+    vortex_cell = tc_zone | ((cyc_curv > 1.0 / TC_CURV_RADIUS_M) &
+                             (wind_kts >= 45))
+    for _clon, _clat in tc_centres:
+        print(f"  🌀 {int(level/100)}-hPa closed low/TC @ ({_clat:.1f}, "
+              f"{_clon:.1f}) — jet streaks & axes suppressed within 6°")
+    # Sub/super-geostrophic gate scaling: trough bases run subgeostrophic
+    # (fixed-kt gates under-detect there), ridge crests run supergeostrophic
+    # (over-detect). Scales the DETECTION gates only; drawn isotach labels
+    # stay raw observed knots.
+    gw_factor = gradient_wind_speed_factor(hgt, grid_x, grid_y,
+                                           cyc_curv, wind_kts)
+    t500_c = cls_grid = None
+    if temp_500 is not None:
+        t500_c = temp_500 - 273.15
+        cls_grid = classify_jet_airmass(t500_c, cyc_curv, grid_y, hgt, level,
+                                        wind_kts=wind_kts)
+    out = {"jp": jp, "wind_kts": wind_kts, "tc_zone": tc_zone,
+           "tc_centres": tc_centres, "cyc_curv": cyc_curv,
+           "vortex_cell": vortex_cell, "gw_factor": gw_factor,
+           "t500_c": t500_c, "cls_grid": cls_grid,
+           "sel": None, "mask_thr": None, "core_thr": None,
+           "mask_eff": None, "core_eff": None,
+           "u_smooth": None, "v_smooth": None, "cores": []}
+    if cls_grid is None:
+        return out
+
+    print("\n" + "=" * 50)
+    print(" ✈️  SWEATY DEBUGGING: JET AXIS ALGORITHM")
+    print("=" * 50)
+
+    u_smooth = gaussian_filter(u * _MS_TO_KT, sigma=1.0)
+    v_smooth = gaussian_filter(v * _MS_TO_KT, sigma=1.0)
+
+    # --- per-class thresholds, gradient-wind scaled ------------------------
+    _sel = [cls_grid == JET_AJ, cls_grid == JET_PFJ, cls_grid == JET_STJ]
+    mask_thr = np.select(_sel, [float(jp['mask'][JET_AJ]),
+                                float(jp['mask'][JET_PFJ]),
+                                float(jp['mask'][JET_STJ])])
+    core_thr = np.select(_sel, [float(jp['core'][JET_AJ]),
+                                float(jp['core'][JET_PFJ]),
+                                float(jp['core'][JET_STJ])])
+    # The gradient-wind factor is clamped at 1.0 wherever it sets a DETECTION
+    # floor — the same call the trace floor makes, for the same reason. The
+    # subgeostrophic half (trough relief, <1) is the half that earns its
+    # keep: it finds trough-base streaks a flat gate misses. The
+    # supergeostrophic half only ever RAISES the bar over ridges, and in a
+    # weak regime that is the difference between "59 kt rejected against a
+    # 92-kt effective floor" and a chart with a jet on it.
+    _gw_gate = np.minimum(gw_factor, 1.0)
+    mask_eff = mask_thr * _gw_gate
+    core_eff = core_thr * _gw_gate
+
+    jet_mask = wind_kts >= mask_eff
+    _n_jet = int(jet_mask.sum())
+    if _n_jet:
+        for _cid in (JET_STJ, JET_PFJ, JET_AJ):
+            _n = int((jet_mask & (cls_grid == _cid)).sum())
+            print(f"  {JET_CLASS_NAMES[_cid]:>3}: {100.0 * _n / _n_jet:3.0f}% "
+                  f"of jet-grade cells (floor {jp['mask'][_cid]} kt · "
+                  f"jet-max core {jp['core'][_cid]} kt)")
+    # Regime line: every "why is this chart empty?" starts here — the class
+    # floors are absolute knots, so the peak tells you at a glance whether
+    # the field can reach them at all.
+    print(f"• Peak wind on the frame: {float(np.nanmax(wind_kts)):.0f} kt "
+          f"(class core floors "
+          f"{'/'.join(str(jp['core'][c]) for c in (JET_AJ, JET_PFJ, JET_STJ))}"
+          f" kt for AJ/PFJ/STJ)")
+    print(f"• Gradient-wind gate scaling: x{float(np.nanmin(gw_factor)):.2f} "
+          f"(subgeostrophic trough relief) to "
+          f"x{float(np.nanmax(gw_factor)):.2f} "
+          f"(supergeostrophic ridge penalty)")
+
+    print("• Scanning for jet maxes (per-class core floors, "
+          "gradient-wind scaled, 2.5° neighborhood)...")
+    cores = select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
+                             cls_grid, core_eff, vortex_cell,
+                             tc_centres, t500_c, level,
+                             gw_factor=gw_factor, mask_thr_eff=mask_eff)
+    out.update(sel=_sel, mask_thr=mask_thr, core_thr=core_thr,
+               mask_eff=mask_eff, core_eff=core_eff,
+               u_smooth=u_smooth, v_smooth=v_smooth, cores=cores)
+    return out
+
+
 def _nan_gaussian(arr, sigma):
     """Gaussian smooth that ignores NaNs (renormalises by the valid weight) so
     edges/missing data don't bleed zeros into the field."""
@@ -15753,39 +15869,29 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         #       pure u > 0 filter.
         tc_zone_300, cyc_curv_300, vortex_cell_300 = None, None, None
         gw_factor_300, cls_grid_300, t500_c, _tc_centres = None, None, None, []
-        TC_CURV_RADIUS = TC_CURV_RADIUS_M   # see the constant for the retune
+        _jca = None
         # 20000 Pa joins the gate for the Mideast adapter's 200-hPa STJ chart,
         # with its own threshold column in JET_CLASS_PARAMS (the STJ cores AT
         # 200 hPa and runs 20-40 kt hotter there; the PFJ/AJ sit above theirs).
         if level in (30000, 20000) and variable == 'wind_speed':
-            jp = JET_CLASS_PARAMS.get(level, JET_CLASS_PARAMS[30000])
-            wind_kts = compute_wind_speed(u, v)
-            # Curvature smoothing sigmas are tuned for the 0.1-deg synoptic
-            # grid; rescale so 0.05-deg sector/sub-domain grids smooth the
-            # same PHYSICAL length instead of half of it.
-            _d_deg = 0.5 * (abs(float(np.nanmean(np.diff(grid_y[:, 0])))) +
-                            abs(float(np.nanmean(np.diff(grid_x[0, :])))))
-            _sig = 0.1 / max(_d_deg, 1e-6)
-            tc_zone_300, _tc_centres = detect_closed_low_zone(grid_x, grid_y, hgt, u, v)
-            cyc_curv_300 = compute_cyclonic_curvature(u, v, grid_y, grid_x,
-                                                      smooth_sigma=1.0 * _sig,
-                                                      kappa_sigma=3.0 * _sig)
-            vortex_cell_300 = tc_zone_300 | ((cyc_curv_300 > 1.0 / TC_CURV_RADIUS) &
-                                             (wind_kts >= 45))
-            for _clon, _clat in _tc_centres:
-                print(f"  🌀 {int(level/100)}-hPa closed low/TC @ ({_clat:.1f}, {_clon:.1f}) — "
-                      f"jet streaks & axes suppressed within 6°")
-            # Sub/super-geostrophic gate scaling: trough bases run subgeo-
-            # strophic (fixed-kt gates under-detect there), ridge crests run
-            # supergeostrophic (over-detect). Scales the DETECTION gates only;
-            # drawn isotach labels stay raw observed knots.
-            gw_factor_300 = gradient_wind_speed_factor(hgt, grid_x, grid_y,
-                                                       cyc_curv_300, wind_kts)
-            if temp_500 is not None:
-                t500_c = temp_500 - 273.15
-                cls_grid_300 = classify_jet_airmass(t500_c, cyc_curv_300,
-                                                    grid_y, hgt, level,
-                                                    wind_kts=wind_kts)
+            # The COMPUTE half — classification, vortex gates, gradient-wind
+            # scaling, core seeding — lives in jet_core_analysis: one body,
+            # two callers (this chart and fb_meso_global's world view), so
+            # the meteorology cannot fork. Everything from here on only
+            # DRAWS what that seam handed back. Its narration (the sweaty
+            # block) now prints before the streaks are drawn rather than
+            # after; nothing in between printed, so the log reads the same.
+            _jca = jet_core_analysis(grid_x, grid_y, hgt, u, v,
+                                     temp_500, level)
+            jp = _jca["jp"]
+            wind_kts = _jca["wind_kts"]
+            tc_zone_300 = _jca["tc_zone"]
+            _tc_centres = _jca["tc_centres"]
+            cyc_curv_300 = _jca["cyc_curv"]
+            vortex_cell_300 = _jca["vortex_cell"]
+            gw_factor_300 = _jca["gw_factor"]
+            t500_c = _jca["t500_c"]
+            cls_grid_300 = _jca["cls_grid"]
 
             if cls_grid_300 is not None:
                 # Per-class ladders, drawn in the class color, labelled
@@ -15934,52 +16040,17 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             from matplotlib.colors import BoundaryNorm, ListedColormap
             import matplotlib.lines as mlines
 
-            print("\n" + "="*50)
-            print(" ✈️  SWEATY DEBUGGING: JET AXIS ALGORITHM")
-            print("="*50)
-
-            u_smooth = gaussian_filter(u_wind_knots, sigma=1.0)
-            v_smooth = gaussian_filter(v_wind_knots, sigma=1.0)
-
-            # --- per-class thresholds, gradient-wind scaled ----------------
-            _sel = [cls_grid_300 == JET_AJ, cls_grid_300 == JET_PFJ,
-                    cls_grid_300 == JET_STJ]
-            mask_thr = np.select(_sel, [float(jp['mask'][JET_AJ]),
-                                        float(jp['mask'][JET_PFJ]),
-                                        float(jp['mask'][JET_STJ])])
-            core_thr = np.select(_sel, [float(jp['core'][JET_AJ]),
-                                        float(jp['core'][JET_PFJ]),
-                                        float(jp['core'][JET_STJ])])
-            # The gradient-wind factor is clamped at 1.0 wherever it sets a
-            # DETECTION floor — the same call the trace floor below already
-            # makes, for the same reason. The subgeostrophic half (trough
-            # relief, <1) is the half that earns its keep: it finds trough-base
-            # streaks a flat gate misses. The supergeostrophic half only ever
-            # RAISES the bar over ridges, and in a weak regime that is the
-            # difference between "59 kt rejected against a 92-kt effective
-            # floor" and a chart with a jet on it.
-            _gw_gate = np.minimum(gw_factor_300, 1.0)
-            mask_eff = mask_thr * _gw_gate
-            core_eff = core_thr * _gw_gate
-
-            jet_mask = wind_kts >= mask_eff
-            _n_jet = int(jet_mask.sum())
-            if _n_jet:
-                for _cid in (JET_STJ, JET_PFJ, JET_AJ):
-                    _n = int((jet_mask & (cls_grid_300 == _cid)).sum())
-                    print(f"  {JET_CLASS_NAMES[_cid]:>3}: {100.0 * _n / _n_jet:3.0f}% of "
-                          f"jet-grade cells (floor {jp['mask'][_cid]} kt · "
-                          f"jet-max core {jp['core'][_cid]} kt)")
-            # Regime line: every "why is this chart empty?" starts here — the
-            # class floors are absolute knots, so the peak tells you at a
-            # glance whether the field can reach them at all.
-            print(f"• Peak wind on the frame: {float(np.nanmax(wind_kts)):.0f} kt "
-                  f"(class core floors "
-                  f"{'/'.join(str(jp['core'][c]) for c in (JET_AJ, JET_PFJ, JET_STJ))} kt "
-                  f"for AJ/PFJ/STJ)")
-            print(f"• Gradient-wind gate scaling: x{float(np.nanmin(gw_factor_300)):.2f} "
-                  f"(subgeostrophic trough relief) to x{float(np.nanmax(gw_factor_300)):.2f} "
-                  f"(supergeostrophic ridge penalty)")
+            # Thresholds, gates, smoothing and the narration all came from
+            # jet_core_analysis (the sweaty block in the log above) — this
+            # block draws from what it handed back and computes nothing.
+            u_smooth = _jca["u_smooth"]
+            v_smooth = _jca["v_smooth"]
+            _sel = _jca["sel"]
+            mask_thr = _jca["mask_thr"]
+            # The legend block far below asks which classes actually reached
+            # jet grade inside the frame; the mask is one comparison, so it
+            # is recomputed here rather than shipped across the seam.
+            jet_mask = wind_kts >= _jca["mask_eff"]
 
             # --- TC firewall + trace mask ---------------------------------
             # The ONLY thing NaN-ed out of the integration field is the vortex
@@ -16013,13 +16084,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             # confirmed STJ/PFJ superposition paints +20 near its core.
             jet_color_field = np.select(_sel, [-40.0, -20.0, 0.0])
 
-            print("• Scanning for jet maxes (per-class core floors, "
-                  "gradient-wind scaled, 2.5° neighborhood)...")
-            cores = select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth,
-                                     cls_grid_300, core_eff, vortex_cell_300,
-                                     _tc_centres, t500_c, level,
-                                     gw_factor=gw_factor_300,
-                                     mask_thr_eff=mask_eff)
+            cores = _jca["cores"]
 
             for c in cores:
                 if c['superposed']:

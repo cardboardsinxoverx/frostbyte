@@ -38,21 +38,57 @@ def _world(nx=41, ny=21, u_ms=15.0):
 
 
 def test_build_tile_runs_the_engines_own_global_sector(monkeypatch):
-    seen = {}
+    seen = {"levels": [], "extents": []}
 
     def fake_blend(level, extent):
-        seen["level"] = level
-        seen["extent"] = list(extent)
+        seen["levels"].append(level)
+        seen["extents"].append(list(extent))
         return _world()
 
     monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
     tile = fb_meso_global.build_tile(30000)
-    assert seen["level"] == 30000
+    # the level asked for, then the 500-hPa temperature the classification
+    # wants — the same second fetch the drawn chart makes
+    assert seen["levels"] == [30000, 50000]
     # the extent came through apply_sector(GLOBAL_SECTOR), not a local copy
-    assert seen["extent"] == [-180.0, 180.0, -85.0, 85.0]
+    assert seen["extents"][0] == [-180.0, 180.0, -85.0, 85.0]
     assert tile["name"] == fb_meso_global.GLOBAL_TILE_NAME
     ext = tile["extent"]
     assert ext[0] == -180.0 and ext[1] == 180.0
+
+
+def test_the_cores_are_the_charts_own_analysis(monkeypatch):
+    """Rule 1 extended to the jets: the stars on the world view come out of
+    weather_maps.jet_core_analysis — the chart's compute half — translated
+    to the viewer's class names, never re-derived here."""
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _world())
+    monkeypatch.setattr(
+        wm, "jet_core_analysis",
+        lambda *a, **k: {"cores": [
+            {"lon": 159.5, "lat": -49.0, "kt": 156.2,
+             "cls": wm.JET_PFJ, "superposed": False},
+            {"lon": -70.0, "lat": 30.0, "kt": 110.0,
+             "cls": wm.JET_STJ, "superposed": True}]})
+    t = fb_meso_global.build_tile(30000)
+    assert [c["cls"] for c in t["cores"]] == ["PFJ", "STJ"]
+    assert t["cores"][1]["sup"] is True
+    assert abs(t["cores"][0]["kt"] - 156.2) < 0.11
+
+
+def test_a_failed_temperature_blend_degrades_to_no_stars(monkeypatch):
+    """The stitch's skipped-region rule, applied to a fetch: a world without
+    core markers beats no world, and an unclassified core must not be
+    guessed into a class."""
+    def fake_blend(level, extent):
+        if level == 50000:
+            raise RuntimeError("THREDDS is having a day")
+        return _world()
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    t = fb_meso_global.build_tile(30000)
+    assert t["cores"] == []
+    assert t["speed"] is not None
 
 
 def test_the_field_survives_in_knots_within_a_knot(monkeypatch):
@@ -83,6 +119,17 @@ def test_the_engine_is_reset_on_success_and_on_failure(monkeypatch):
     with pytest.raises(RuntimeError, match="no field"):
         fb_meso_global.build_tile(30000)
     assert tuple(wm.UA_EXTRA_TIERS or ()) == ()
+
+
+def test_the_chart_and_the_world_view_share_one_jet_body():
+    """The compute half must have exactly one body. The chart drawing what
+    jet_core_analysis handed back — rather than keeping its own inline
+    copy — is what makes the world view's stars THE chart's stars."""
+    import inspect
+    src = inspect.getsource(wm.generate_upper_air_map)
+    assert "jet_core_analysis(" in src, "the chart stopped using the seam"
+    assert "select_jet_cores(" not in src, "the chart grew its own copy back"
+    assert "SWEATY" not in src, "the narration forked"
 
 
 def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):
