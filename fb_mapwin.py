@@ -13,10 +13,11 @@ changes. That is the whole interaction.
 
 WHY IT IS NOT THE LAUNCHER
 --------------------------
-The Regional Maps tab is for MAKING a chart: set pickers, press Generate, get a
-PNG. That is the right shape when the output is a file you are going to hand to
-someone. It is the wrong shape for the thing a forecaster actually does most of
-the time, which is look -- 500 vorticity, then 300 jet, then surface, then back
+The Products view (the Mesoanalysis tab's other sub-tab, formerly the Regional
+Maps tab) is for MAKING a chart: set pickers, press Generate, get a PNG. That
+is the right shape when the output is a file you are going to hand to someone.
+It is the wrong shape for the thing a forecaster actually does most of the
+time, which is look -- 500 vorticity, then 300 jet, then surface, then back
 to 500, walking the levels to build a picture. Through a launcher that is four
 round trips and the chart you were comparing against is gone.
 
@@ -59,6 +60,7 @@ category, because they are no longer what you are looking at.
 import logging
 import os
 import re
+import sys
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -256,6 +258,15 @@ REGIONS = OrderedDict([
 # rather than testing a string literal in three files.
 GLOBAL_REGION = "Global"
 
+# The two looks a SAVED chart can have: the broadcast banner/watermark plate
+# every saved product historically carried, or the slim minimal header the
+# in-app charts draw (fb_banner.LITE). (label, value) pairs — the value is the
+# config token and the FB_LITE decision, the label is what the combo shows.
+# frostbyte_gui carries a matching pair for the Products page's combo (it must
+# build even when this module fails to import); the two sync BY VALUE, so a
+# label edit there is cosmetic, not breaking.
+SAVED_LOOKS = (("Broadcast (TV)", "tv"), ("Minimal", "minimal"))
+
 # What the stitched view is built FROM: this suite's own regional products,
 # each drawn by the engine that owns it.
 #
@@ -315,10 +326,10 @@ def stitch_jobs():
 # picker geography, not this panel's own region names. This is the one place
 # that translates between them, for the pop-out landing map (_build_landing).
 #
-# No entry routes to a circumpolar disc: Mesoanalysis draws no round
-# whole-hemisphere overview (that is Regional Maps' N-POLAR/S-POLAR product,
-# nested under fb_pickmap_data.REGIONS' arctic/antarctica rows), so the world
-# picker here shows boxes only. Arctic and Antarctica's polar sectors (GR,
+# No entry routes to a circumpolar disc: the Browse view draws no round
+# whole-hemisphere overview (that is the Products view's N-POLAR/S-POLAR
+# product, nested under fb_pickmap_data.REGIONS' arctic/antarctica rows), so
+# the world picker here shows boxes only. Arctic and Antarctica's polar sectors (GR,
 # GS, BK... / AP, WD, DML...) are still reached the same way every other
 # sector is — pick the region, then _sync_region fills the Sector combo —
 # which already puts them "under" the region without a second widget to
@@ -451,9 +462,10 @@ class _ParamButton(QPushButton):
 class MesoPanel(QWidget):
     """The browser itself, as a plain panel.
 
-    A PANEL and not a window, because it lives in the launcher's own tab bar --
-    that is the one place it cannot be missed, and it keeps the Regional Maps
-    tab exactly as it was so the save-a-PNG workflow is untouched. \u29c9 Pop out
+    A PANEL and not a window, because it lives as the Mesoanalysis tab's
+    Browse view -- that is the one place it cannot be missed, and it keeps
+    the Products view (the launcher, formerly the Regional Maps tab) exactly
+    as it was so the save-a-PNG workflow is untouched. \u29c9 Pop out
     detaches this same widget into a top-level window when you want the chart
     to own a screen; Put back returns it to the tab.
 
@@ -552,6 +564,7 @@ class MesoPanel(QWidget):
         self.model.currentIndexChanged.connect(self._on_when)
         self.prefetch.toggled.connect(self._on_prefetch_toggled)
         self.tabs.currentChanged.connect(self._on_category)
+        self.saved_look.currentIndexChanged.connect(self._on_saved_look)
 
         self.fcst_box.setVisible(False)
         self.time_row.setVisible(False)
@@ -560,8 +573,8 @@ class MesoPanel(QWidget):
 
     # -- construction ----------------------------------------------------
     def _build_landing(self):
-        """The pop-out window's entry screen: the same world map Regional
-        Maps uses, no discs (see _WORLD_KEY_TO_REGION), armed on whichever
+        """The pop-out window's entry screen: the same world map the Products
+        view uses, no discs (see _WORLD_KEY_TO_REGION), armed on whichever
         region the strip already carries. That arming is what makes CONUS
         the default without this widget knowing it -- CONUS is just REGIONS'
         own first entry, and armed-by-current-value is true whether "current"
@@ -585,8 +598,8 @@ class MesoPanel(QWidget):
         # where it cannot be mistaken for a region you could zoom into.
         #
         # It lives here and not in fb_pickmap_data.REGIONS because that table
-        # feeds Regional Maps too, and Regional Maps has no global row to jump
-        # to. Mesoanalysis has the Global region; the launcher tab does not.
+        # feeds the Products view too, and Products has no global row to jump
+        # to. The Browse view has the Global region; the launcher does not.
         self._landing_panel.map.set_features(
             [fb_pickmap.Box(key, label, b[0], b[1], b[2], b[3], tip)
              for key, label, b, tip, _disc in fb_pickmap_data.REGIONS]
@@ -712,7 +725,7 @@ class MesoPanel(QWidget):
             self.region_map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             self.region_map_btn.setToolTip(
                 "Pick the region on a map instead of the list — the same "
-                "world picker Regional Maps uses.")
+                "world picker the Products view uses.")
             self.region_map_btn.clicked.connect(self._show_landing)
             row.addWidget(self.region_map_btn)
 
@@ -789,18 +802,51 @@ class MesoPanel(QWidget):
         self.popout_btn.clicked.connect(self.toggle_popout)
         row.addWidget(self.popout_btn)
 
-        # This panel still writes nothing to the output tree itself (see the
-        # module docstring) -- Save hands the chart on screen to the Preview
-        # deck's scratch, exactly like a launcher run would, and the deck's own
-        # 💾 Save is what actually keeps it. One extra click, but it means
-        # Mesoanalysis never grows a second "where do files go" decision.
+        # How 💾 Save styles what leaves the panel. The panel itself ALWAYS
+        # draws the minimal look on screen (fb_banner.LITE, via fb_figcapture);
+        # this only decides the file. Shared state with the Products page's
+        # dropdown -- the owner keeps the two combos in step by value (see
+        # SAVED_LOOKS), and persists the choice in settings.json. Placed
+        # mid-row rather than appended: nothing in this strip is persisted
+        # (Mesoanalysis is out of _UI_STATE_TABS), so the append-only
+        # convention the checkboxes below keep has nothing to protect here,
+        # and the combo belongs beside the button it governs.
+        self.saved_look = QComboBox()
+        for _label, _val in SAVED_LOOKS:
+            self.saved_look.addItem(_label, _val)
+        _pref = getattr(self._owner, "saved_look", None)
+        _cur = _pref() if callable(_pref) else "minimal"
+        _i = self.saved_look.findData(_cur)
+        if _i >= 0:
+            self.saved_look.setCurrentIndex(_i)
+        self.saved_look.setToolTip(
+            "How 💾 Save styles the chart. The view on screen is always the "
+            "minimal look.\n"
+            "Minimal — save exactly what's on screen: slim header, no "
+            "broadcast plate or watermark. Instant (no re-render); lands on "
+            "the Preview deck.\n"
+            "Broadcast (TV) — re-render this chart as a normal launcher job "
+            "and file the full broadcast-banner product. Takes as long as a "
+            "fresh render.\n"
+            "The Products view's Generate buttons follow this same setting.")
+        row.addWidget(self.saved_look)
+
+        # This panel writes nothing to the output tree itself in Minimal (see
+        # the module docstring) -- Save hands the chart on screen to the
+        # Preview deck's scratch, exactly like a launcher run would, and the
+        # deck's own 💾 Save is what actually keeps it. One extra click, but it
+        # means Mesoanalysis never grows a second "where do files go" decision.
+        # In Broadcast (TV) the save IS a launcher run, and files like one.
         self.save_btn = QPushButton("\U0001f4be Save")
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.setToolTip(
-            "Send the chart on screen to the Preview tab, the same way a "
-            "launcher run does. It lands in the scratch as a slide on the "
-            "result deck; press \U0001f4be Save there to keep it in your "
-            "output folder.")
+            "Keep the chart on screen, styled per the Saved-look dropdown "
+            "beside this button.\n"
+            "Minimal sends the on-screen figure to the Preview tab, the same "
+            "way a launcher run does — press \U0001f4be Save there to keep it "
+            "in your output folder.\n"
+            "Broadcast (TV) re-renders it as a launcher job that files the "
+            "full broadcast product.")
         self.save_btn.clicked.connect(self._save_current)
         row.addWidget(self.save_btn)
 
@@ -1793,7 +1839,7 @@ class MesoPanel(QWidget):
         elif key == self._want:
             self.status.setText(
                 "⚠ That parameter doesn't draw its own figure — it fetches a "
-                "finished chart. Run it from the Regional Maps tab instead.")
+                "finished chart. Run it from the Products view instead.")
         if key == self._want:
             # The wait is OVER, however it ended. Leaving _want set meant the
             # next queued job saw an outstanding request it could never
@@ -1865,21 +1911,57 @@ class MesoPanel(QWidget):
         if callable(menu):
             menu(lat, lon)
 
-    def _save_current(self):
-        """Hand the chart on screen to the Preview deck's scratch.
+    def _on_saved_look(self, _i):
+        """Report the pick to the owner, which syncs the Products page's twin
+        combo and persists the choice. A standalone panel (no owner hooks)
+        just keeps its local state -- the combo itself is the truth
+        _save_current reads either way."""
+        setter = getattr(self._owner, "set_saved_look", None)
+        if callable(setter):
+            setter(self.saved_look.currentData())
 
+    def _save_current(self):
+        """Keep the chart on screen, styled per the Saved-look dropdown.
+
+        MINIMAL hands the on-screen figure to the Preview deck's scratch.
         Reuses the launcher's own keep-a-preview machinery via the owner,
         the same way _on_map_click reuses its point-inspect menu -- so a
         chart saved from here is indistinguishable downstream from one a
-        launcher run produced: same scratch, same deck, same Save button."""
+        launcher run produced: same scratch, same deck, same Save button.
+
+        BROADCAST (TV) queues the same chart as a launcher job instead. The
+        figure on screen is the LITE render and cannot be restyled after the
+        fact -- the plate, watermark and layout decisions all happen at draw
+        time -- so the honest broadcast copy is a fresh subprocess render,
+        which also files it exactly the way a Products-page Generate would.
+        `interactive=False` pins the run static: an explicit save must
+        produce a file even while Live-figures mode is on."""
         page = getattr(self._page_widget, "_fb_page", None)
         if page is None:
             return
+        btn = self._checked()
+        label = btn.text() if btn is not None else page.title
+        if self.saved_look.currentData() == "tv":
+            spawn = getattr(self._owner, "_spawn_job", None)
+            if callable(spawn):
+                if btn is None:
+                    self.status.setText("⚠ Pick a parameter first — the "
+                                        "broadcast save re-renders it.")
+                    return
+                cmd, why = self.build_command(btn.subcommand)
+                if cmd is None:
+                    self.status.setText(f"⚠ {why}")
+                    return
+                spawn([sys.executable] + cmd,
+                      output_image_name="DYNAMIC_CONUS", interactive=False)
+                self.status.setText(f"\U0001f4fa Rendering a broadcast copy "
+                                    f"of {label} — watch the Jobs dock.")
+                return
+            # No launcher to hand it to (standalone panel): fall through and
+            # save the minimal figure rather than silently doing nothing.
         keep = getattr(self._owner, "_keep_mesoanalysis_preview", None)
         if not callable(keep):
             return
-        btn = self._checked()
-        label = btn.text() if btn is not None else page.title
         path = keep(page.fig, label, self._where())
         if path:
             self.status.setText(f"\U0001f4be Sent to Preview — {label}")

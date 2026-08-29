@@ -34,6 +34,7 @@ THE RULES THESE PIN.
    screen all have to survive the round trip intact.
 """
 import os
+import sys
 from datetime import datetime, timezone
 
 # Qt first, at module scope: the platform plugin is chosen before frostbyte_gui
@@ -46,7 +47,7 @@ import matplotlib.pyplot as plt                          # noqa: E402
 import pytest                                            # noqa: E402
 from PyQt6.QtCore import Qt                              # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
-                             QPushButton)
+                             QPushButton, QWidget)
 
 import fb_mapwin                                         # noqa: E402
 import frostbyte_gui                                     # noqa: E402
@@ -146,14 +147,40 @@ def test_it_opens_on_the_300mb_jet(win):
 
 
 def test_it_lives_in_the_tab_bar(win):
-    """It is a TAB, not a button hidden on another tab's toolbar -- and the
-    Regional Maps tab keeps its save-a-PNG workflow untouched."""
+    """It is a TAB, not a button hidden on another tab's toolbar. Since the
+    merge it is the Mesoanalysis tab's Browse sub-view, with the launcher
+    (the former Regional Maps tab) beside it as Products — whose save-a-PNG
+    workflow stays untouched, its parameter wall out of it."""
     w = owner()
     assert "Mesoanalysis" in w._tab_pages
-    assert w._meso.parentWidget() is w._tab_pages["Mesoanalysis"]
+    # The panel lives INSIDE the Mesoanalysis page (under the Browse sub-tab),
+    # and the sub-tab strip offers exactly the two merged views.
+    assert w._tab_pages["Mesoanalysis"].isAncestorOf(w._meso)
+    assert [w.meso_subtabs.tabText(i)
+            for i in range(w.meso_subtabs.count())] == ["Browse", "Products"]
+    # The launcher page is a sibling view on the same tab, not the panel's
+    # host — and no Mesoanalysis buttons leak into it.
+    assert w._tab_pages["Mesoanalysis"].isAncestorOf(
+        w._tab_pages["Regional Maps"])
+    assert not w._tab_pages["Regional Maps"].isAncestorOf(w._meso)
     from PyQt6.QtWidgets import QPushButton as _QPB
     assert not [b for b in w._tab_pages["Regional Maps"].findChildren(_QPB)
                 if "Mesoanalysis" in b.text()]
+
+
+def test_regional_maps_is_no_longer_a_top_level_tab():
+    """The merge: one Mesoanalysis tab carries both views, and the old tab
+    name still NAVIGATES — _goto_tab("Regional Maps") is the alias every
+    reveal closure and polar shortcut still calls, and it must land on the
+    Mesoanalysis tab with the Products view frontmost."""
+    w = owner()
+    names = [w._tab_name(i) for i in range(w.tabs.count())]
+    assert "Regional Maps" not in names
+    assert "Mesoanalysis" in names
+    w.meso_subtabs.setCurrentIndex(0)                   # park on Browse
+    w._goto_tab("Regional Maps")
+    assert w._tab_name(w.tabs.currentIndex()) == "Mesoanalysis"
+    assert w.meso_subtabs.currentWidget() is w._meso_products_page
 
 
 # ---------------------------------------------------------------------------
@@ -682,7 +709,7 @@ def test_the_round_trip_keeps_the_cache_and_the_queue():
         assert (len(p._cache), len(p._queue), p._checked().text()) == before
         p.put_back()
         assert (len(p._cache), len(p._queue), p._checked().text()) == before
-        assert p.parentWidget() is w._tab_pages["Mesoanalysis"]
+        assert w._tab_pages["Mesoanalysis"].isAncestorOf(p)
     finally:
         if p.popped_out:
             p.put_back()
@@ -695,8 +722,8 @@ def test_the_tab_shows_a_placeholder_while_popped_out():
     try:
         p.pop_out()
         assert p._stub is not None
-        assert w._tab_pages["Mesoanalysis"].layout().indexOf(p._stub) >= 0
-        assert p.parentWidget() is not w._tab_pages["Mesoanalysis"]
+        assert w._tab_pages["Mesoanalysis"].isAncestorOf(p._stub)
+        assert not w._tab_pages["Mesoanalysis"].isAncestorOf(p)
     finally:
         p.put_back()
     assert p._stub is None
@@ -711,7 +738,7 @@ def test_closing_the_window_puts_it_back_instead_of_destroying_it():
     p.pop_out()
     p.close()
     assert not p.popped_out
-    assert p.parentWidget() is w._tab_pages["Mesoanalysis"]
+    assert w._tab_pages["Mesoanalysis"].isAncestorOf(p)
     assert (len(p._cache), len(p._queue), p._checked().text()) == before
 
 
@@ -1571,3 +1598,132 @@ def test_the_stitch_regions_are_unique():
     assert len(set(labels)) == len(labels), "two tiles share a name"
     mods = [r[1] for r in fb_mapwin.STITCH_REGIONS]
     assert len(set(mods)) == len(mods), mods
+
+
+# ---------------------------------------------------------------------------
+# The Saved-look choice -- how 💾 Save (and the launcher) file a chart
+# ---------------------------------------------------------------------------
+# The panel on screen is ALWAYS the minimal look (fb_banner.LITE via
+# fb_figcapture); the dropdown only decides what a SAVED copy looks like.
+# Minimal saves exactly what's on screen (the keep-a-preview path); Broadcast
+# (TV) re-renders through the launcher, because the LITE figure cannot grow
+# its plate, emblem and watermark after the fact.
+
+class _SaveHost(QWidget):
+    """Owner stub for the save tests: records what the panel hands it."""
+
+    def __init__(self, look="tv"):
+        super().__init__()
+        self.spawned = []
+        self.kept = []
+        self.look = look
+
+    def saved_look(self):
+        return self.look
+
+    def set_saved_look(self, value):
+        self.look = value
+
+    def _spawn_job(self, command, output_image_name=None, want_anim=False,
+                   interactive=None):
+        self.spawned.append((list(command), output_image_name, interactive))
+
+    def _keep_mesoanalysis_preview(self, fig, label, where):
+        self.kept.append((fig, label, where))
+        return "/dev/null"
+
+
+@pytest.fixture
+def save_win():
+    host = _SaveHost()
+    w = fb_mapwin.MesoPanel(
+        host, frostbyte_gui.WeatherLauncherApp._mapwin_script,
+        lambda *a: None)
+    w._render = lambda cmd, ok, log, err: None
+    pw = QWidget()
+    pw._fb_page = Page(plt.figure(), title="a chart on screen")
+    w._page_widget = pw
+    return host, w
+
+
+def _pick_look(w, value):
+    w.saved_look.setCurrentIndex(w.saved_look.findData(value))
+
+
+def test_save_minimal_hands_the_figure_to_preview(save_win):
+    """Minimal is the on-screen figure, kept: instant, no re-render, and it
+    lands on the Preview deck exactly as before the dropdown existed."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    w._save_current()
+    assert host.kept and not host.spawned
+
+
+def test_save_broadcast_queues_a_launcher_job(save_win):
+    """Broadcast (TV) re-renders through the launcher: the same argv a click
+    would draw, python-prefixed, pinned static (interactive=False) so
+    Live-figures mode cannot swallow an explicit save, and filed under the
+    launcher's own DYNAMIC_CONUS resolution."""
+    host, w = save_win
+    _pick_look(w, "tv")
+    w._save_current()
+    assert not host.kept
+    (command, out_name, interactive), = host.spawned
+    argv, why = w.build_command(w._checked().subcommand)
+    assert why is None
+    assert command == [sys.executable] + argv
+    assert interactive is False
+    assert out_name == "DYNAMIC_CONUS"
+
+
+def test_broadcast_save_without_a_chart_does_nothing(save_win):
+    host, w = save_win
+    _pick_look(w, "tv")
+    w._page_widget = None
+    w._save_current()
+    assert not host.spawned and not host.kept
+
+
+def test_the_strip_combo_reports_and_reads_the_owner(save_win):
+    """The combo is the panel's local truth, but every change is reported to
+    the owner (which syncs the Products page's twin), and a fresh panel opens
+    on whatever the owner already holds."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    assert host.look == "minimal"
+    w2 = fb_mapwin.MesoPanel(
+        _SaveHost(look="minimal"),
+        frostbyte_gui.WeatherLauncherApp._mapwin_script, lambda *a: None)
+    assert w2.saved_look.currentData() == "minimal"
+
+
+def test_the_two_views_share_one_saved_look_in_the_app():
+    """The real window: the Browse strip's combo and the Products page's are
+    one setting, synced by VALUE, and the FB_LITE env rides only on the
+    regional engines' commands -- a state map keeps its plate whatever the
+    dropdown says, and Broadcast means no extra env at all."""
+    w = owner()
+    assert len(w._saved_look_combos) >= 2
+    wm_cmd = [sys.executable, frostbyte_gui.SCRIPT_FILES["conus_maps"], "mslp"]
+    other_cmd = [sys.executable, frostbyte_gui.SCRIPT_FILES["skewt"], "KFFC"]
+    was = w.saved_look()
+    try:
+        w.set_saved_look("minimal")
+        assert w.saved_look() == "minimal"
+        assert all(cb.currentData() == "minimal"
+                   for cb in w._saved_look_combos)
+        assert w._saved_look_env(wm_cmd) == {"FB_LITE": "1"}
+        assert w._saved_look_env(other_cmd) is None
+        w.set_saved_look("tv")
+        assert all(cb.currentData() == "tv" for cb in w._saved_look_combos)
+        assert w._saved_look_env(wm_cmd) is None
+    finally:
+        w.set_saved_look(was)
+
+
+def test_the_saved_look_tokens_agree_across_modules():
+    """fb_mapwin.SAVED_LOOKS and frostbyte_gui.SAVED_LOOKS are deliberate
+    twins (the GUI must build the Products page even when fb_mapwin fails to
+    import). They sync BY VALUE, so the values must match exactly; labels are
+    display-only but drifting them apart would show two names for one thing."""
+    assert fb_mapwin.SAVED_LOOKS == frostbyte_gui.SAVED_LOOKS

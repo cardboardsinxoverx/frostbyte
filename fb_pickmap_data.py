@@ -1,7 +1,8 @@
 """fb_pickmap_data.py — what the three picker maps offer, as data.
 
 The catalogs the launcher's picker panels are built from: the world regions on
-Regional Maps, the poster cities on State Maps, and the per-sub-tab target sets
+the regional launcher (Mesoanalysis › Products), the poster cities on State
+Maps, and the per-sub-tab target sets
 on the Specialty hub. They live here rather than in frostbyte_gui.py because
 they are tables, not behavior — a new snow region is a line in a list, and it
 should not mean opening an 18,000-line file.
@@ -21,7 +22,7 @@ does anything, and a second copy is a drift waiting to happen.
 """
 
 # --------------------------------------------------------------------------
-# Regional Maps — the world picker
+# The regional launcher (Mesoanalysis › Products) — the world picker
 # --------------------------------------------------------------------------
 # Boxes are picker geography, not product domains: recognizable, not
 # scientific. `key` must match a key in the launcher's _region_rows registry.

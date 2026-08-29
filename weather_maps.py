@@ -1703,6 +1703,25 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
             draw_map_watermark(ax)
         except Exception:
             pass
+    if fb_banner.lite():
+        # Minimal look — the in-app interactive charts (fb_figcapture) and the
+        # FB_LITE=1 subprocess saves the GUI's "Saved look: Minimal" makes.
+        # No broadcast plate and no clearance shrink: the map keeps its frame
+        # and grows INTO the strip the banner would have occupied instead
+        # (the same conservative reclaim the capture path applies post-hoc;
+        # calling it twice is a no-op, so the two paths cannot fight). The
+        # stamp is still consumed inside draw_banner via take_stamp() below —
+        # a source list left pending here would leak onto the next figure.
+        try:
+            import fb_figcapture
+            fb_figcapture._reclaim_header_space(fig)
+        except Exception as e:
+            logging.warning(f"Lite header reclaim skipped: {e}")
+        fb_banner.draw_banner(fig, title, date_str, 0.0, 1.0, top=1.0,
+                              stamp=fb_banner.take_stamp())
+        _stash_geo(fig, ax)
+        return
+
     fw, fh = fig.get_size_inches()
     frame_left = x0
     frame_right = x0 + width

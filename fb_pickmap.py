@@ -1,8 +1,9 @@
 """fb_pickmap.py — the clickable maps that aim the launcher's rows, in Qt.
 
-WHAT THESE ARE. Three panels sit at the top of Regional Maps, State Maps and
-Specialty Plots: hover a shape for a one-line readout of what it carries, click
-it to aim the product rows below and flash the row you just pointed at. They
+WHAT THESE ARE. Three panels sit at the top of the regional launcher
+(Mesoanalysis › Products), State Maps and Specialty Plots: hover a shape for
+a one-line readout of what it carries, click it to aim the product rows below
+and flash the row you just pointed at. They
 are navigation aids. Launch state lives in the Qt rows either way, so a picker
 that fails to build costs a shortcut, never a product.
 

@@ -40,8 +40,10 @@ _ALIGN = {'bl': (0, 0), 'br': (1, 0), 'tl': (0, 1), 'tr': (1, 1)}
 # See fb_banner.LITE. The tamper-evident background and the ghost watermark
 # are there to protect a FILE that leaves the app; a chart being read inside
 # the app is not going anywhere, and the texture only costs contrast against
-# the data. fb_figcapture flips this for interactive renders.
-LITE = False
+# the data. fb_figcapture flips this for interactive renders, and FB_LITE=1
+# opts a whole process in -- the GUI's "Saved look: Minimal" subprocess saves,
+# which want exactly the in-app look on disk (see fb_banner.LITE).
+LITE = os.environ.get('FB_LITE', '') in ('1', 'true', 'True')
 
 
 def lite():

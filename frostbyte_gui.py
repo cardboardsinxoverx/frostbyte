@@ -951,9 +951,9 @@ PRODUCT_SYNONYMS = {
 }
 
 # Helper-strip text for tabs that have no single "current product" combo to
-# describe. Only the Regional Maps tab carries the *_map_type pickers the strip
-# was originally wired to, so without these the strip kept showing the last
-# regional product no matter which tab you were on.
+# describe. Only the Mesoanalysis tab's Products view carries the *_map_type
+# pickers the strip was originally wired to, so without these the strip kept
+# showing the last regional product no matter which tab you were on.
 TAB_HINTS = {
     "State Maps": "State Maps — full state weather maps, NWS forecasts, SPC severe and "
                   "WPC excessive-rain outlooks, active alerts, and city posters.",
@@ -962,8 +962,9 @@ TAB_HINTS = {
                          "what that view looks like right now.",
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
-                    "Nothing is saved here; this is for LOOKING. Use Regional Maps "
-                    "to render a PNG.",
+                    "The view is always the minimal look; 💾 Save (and the Products "
+                    "view's Generate buttons) file a copy styled per the Saved-look "
+                    "dropdown — Broadcast (TV) or Minimal.",
     "Preview": "Preview — finished maps and animation loops land here; use the player "
                "controls to step, loop or export frames.",
     "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
@@ -1095,9 +1096,11 @@ _ERROR_PATTERNS = [
      "updating the FrostByte environment should fix it."),
 ]
 
-# Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
+# Tab glyphs for the icon-polish pass (tab TEXT stays unchanged). No
+# "Regional Maps" entry any more: the launcher merged into Mesoanalysis as
+# its Products sub-tab.
 TAB_GLYPH = {
-    "State Maps": "🗺", "Regional Maps": "🌎", "Mesoanalysis": "🧭",
+    "State Maps": "🗺", "Mesoanalysis": "🧭",
     "Satellite & Radar": "🛰",
     "Specialty Plots": "📈",
     "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
@@ -1474,6 +1477,31 @@ SCRIPT_FILES = {
     "adeck_watch": "adeck_watch.py",
 }
 
+# The two looks a SAVED regional/mesoanalysis product can have — (label,
+# value) pairs for the "Saved look" dropdown on the Mesoanalysis tab. The
+# value is what settings.json stores and what decides the FB_LITE env; the
+# label is display only. fb_mapwin.SAVED_LOOKS is the deliberate twin for the
+# Browse strip's combo (this module must build the Products page even when
+# fb_mapwin fails to import, so neither can own the constant for both); the
+# two sync BY VALUE, so a label edit is cosmetic, not breaking.
+SAVED_LOOKS = (("Broadcast (TV)", "tv"), ("Minimal", "minimal"))
+
+# The engines whose SAVED files the dropdown governs: the wm family plus its
+# satellites — everything the Mesoanalysis tab (Browse or Products) launches.
+# Keyed by script basename so _saved_look_env can gate at the one place every
+# static run passes through instead of threading a flag into a dozen
+# on_run_* handlers. Products outside this set (state maps, tropical,
+# specialty) keep their broadcast plate whatever the dropdown says — it is a
+# regional-suite choice, not an app-wide theme.
+_MINIMAL_LOOK_SCRIPTS = frozenset(
+    os.path.basename(SCRIPT_FILES[k]) for k in (
+        "conus_maps", "us_maps", "atl_maps", "epac_maps", "cpac_maps",
+        "eu_maps", "mideast_maps", "wpac_maps", "au_maps",
+        "arctic_maps", "arctic_fcst", "arctic_polar",
+        "antarctica_maps", "antarctica_fcst", "antarctica_polar",
+        "fcst_maps", "severe14",
+    ))
+
 # --- Utilities menus --------------------------------------------------------
 # The NWS text products worth putting in a menu, and what they are. Any PIL the
 # NWS issues works — the combo is editable — so this is the common set, not a
@@ -1624,7 +1652,7 @@ class ScriptRunner(QObject):
     sig_done = pyqtSignal(bool)
 
     def __init__(self, command, output_image_name=None, want_anim=False,
-                 want_preview=True, out_root=None):
+                 want_preview=True, out_root=None, extra_env=None):
         super().__init__()
         self.command = command
         self.output_image_name = output_image_name
@@ -1634,6 +1662,9 @@ class ScriptRunner(QObject):
         # output tree); the GUI passes the preview scratch when a render is
         # meant to be looked at before it is kept.
         self.out_root = out_root
+        # Extra env for THIS job's subprocess — the Saved-look dropdown's
+        # FB_LITE=1 rides in here (see _saved_look_env). None = nothing extra.
+        self.extra_env = dict(extra_env) if extra_env else None
         self.process = None            # live Popen handle (its own process group)
         self.cancelled = False
         self._progress_re = re.compile(r'^PROGRESS\s+([0-9.]+)\s+(.*)$')
@@ -1731,6 +1762,8 @@ class ScriptRunner(QObject):
             # under the same root without knowing anything about previewing.
             if self.out_root:
                 child_env["FROSTBYTE_OUTPUT"] = self.out_root
+            if self.extra_env:
+                child_env.update(self.extra_env)
             # Wrap in a resource-capped cgroup scope so the whole job tree (this
             # script + every frame-pool worker) shares one hard MemoryMax and can
             # never OOM the desktop; no-op if scopes are unavailable. `--scope`
@@ -2357,8 +2390,8 @@ class PreviewLabel(QLabel):
 GUIDES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
 
 # Embedded web control panels (QWebEngineView-hosted HTML/JS UI, e.g. the
-# Regional Maps clickable region picker). Separate from GUIDES: these are GUI
-# chrome, not reference documents.
+# Products view's clickable region picker). Separate from GUIDES: these are
+# GUI chrome, not reference documents.
 GUI_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui_web")
 
 # Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
@@ -4551,6 +4584,7 @@ class WeatherLauncherApp(QMainWindow):
         self._deck_web_page = None     # interactive copy of the slide on screen
         self._viewer = None            # the one reusable InteractiveViewer
         self._interactive_switches = []   # every switch onto the same mode
+        self._saved_look_combos = []   # every combo onto the Saved-look choice
 
         # EUMETSAT bring-your-own-key credentials.
         self.eumetsat_key = ""
@@ -4640,8 +4674,13 @@ class WeatherLauncherApp(QMainWindow):
         # minimum height exceeds the screen makes the window manager drop the
         # native maximize button entirely (measured: unwrapped pushed the
         # window minimum to 1079x1093 vs 835x681).
+        # No "Regional Maps" here any more: the launcher merged into the
+        # Mesoanalysis tab as its Products sub-tab (setup_mesoanalysis_tab
+        # builds the sub-tab scaffolding, and still registers the launcher's
+        # content under _tab_pages["Regional Maps"] — that key names the
+        # saved-picker state file's widgets, so it survives the merge).
         self._tab_pages = {}
-        for name in ("State Maps", "Regional Maps", "Mesoanalysis",
+        for name in ("State Maps", "Mesoanalysis",
                      "Satellite & Radar", "Specialty Plots",
                      "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
@@ -4650,8 +4689,10 @@ class WeatherLauncherApp(QMainWindow):
             if name in ("Preview", "Mesoanalysis"):
                 # Not wrapped, for the same reason: both want every pixel.
                 # Preview's animation refit measures the live pane, and
-                # Mesoanalysis IS a big map -- a scroll viewport would cap the
-                # chart at the viewport height and put a scrollbar beside it.
+                # Mesoanalysis's Browse view IS a big map -- a scroll viewport
+                # would cap the chart at the viewport height and put a
+                # scrollbar beside it. Its Products sub-page carries its OWN
+                # scroll area instead (see setup_mesoanalysis_tab).
                 host_lay.setContentsMargins(8, 8, 8, 8)
                 content = host                     # used directly, no scroll
             else:
@@ -4776,8 +4817,11 @@ class WeatherLauncherApp(QMainWindow):
         # they find now, so the "used it" wrappers have to be in place first.
         self._install_recent_tracking()
         self.setup_state_maps_tab()
-        self.setup_regional_maps_tab()
+        # Mesoanalysis FIRST: it builds the Browse/Products sub-tab scaffolding
+        # and registers the Products page as _tab_pages["Regional Maps"], which
+        # setup_regional_maps_tab then fills.
         self.setup_mesoanalysis_tab()
+        self.setup_regional_maps_tab()
         self.setup_sat_radar_tab()
         self.setup_specialty_plots_tab()
         self.setup_utilities_tab()
@@ -6077,6 +6121,17 @@ class WeatherLauncherApp(QMainWindow):
         return sub.tabText(i).replace("&&", "&")
 
     def _goto_tab(self, name):
+        # "Regional Maps" is no longer a top-level tab: the launcher merged
+        # into Mesoanalysis as its Products sub-tab. The alias keeps every
+        # reveal closure, palette jump and polar shortcut working unchanged —
+        # they all still say where the PRODUCT lives, and this is the one
+        # place that knows where that is on screen.
+        if name == "Regional Maps":
+            name = "Mesoanalysis"
+            sub = getattr(self, "meso_subtabs", None)
+            page = getattr(self, "_meso_products_page", None)
+            if sub is not None and page is not None:
+                sub.setCurrentWidget(page)
         for i in range(self.tabs.count()):
             if self._tab_name(i) == name:
                 self.tabs.setCurrentIndex(i)
@@ -6112,7 +6167,8 @@ class WeatherLauncherApp(QMainWindow):
         _tick(pulses)
 
     def _mk_region_reveal(self, gcb, pcb, cat, label, handler):
-        """Reveal closure for a two-stage-picker product: go to Regional Maps,
+        """Reveal closure for a two-stage-picker product: go to the launcher
+        (Mesoanalysis › Products, via the "Regional Maps" alias in _goto_tab),
         arm the category (repopulates products) then the product, flash it, and
         optionally launch. Handlers read the combo we just set, so nothing in
         their signatures changes."""
@@ -6191,7 +6247,7 @@ class WeatherLauncherApp(QMainWindow):
             for cat, labels in self._analysis_groups("CONUS").items():
                 for label in labels:
                     idx.append(self._mk_entry(
-                        label, f"Regional Maps › Analysis (now) › {cat}",
+                        label, f"Mesoanalysis › Products › Analysis (now) › {cat}",
                         "Regional Maps",
                         self._mk_region_reveal(gcb, pcb, cat, label,
                                                self.on_run_conus),
@@ -6202,7 +6258,7 @@ class WeatherLauncherApp(QMainWindow):
             for cat, labels in self._fcst_groups("CONUS").items():
                 for label in labels:
                     idx.append(self._mk_entry(
-                        label, f"Regional Maps › Forecast (future) › {cat}",
+                        label, f"Mesoanalysis › Products › Forecast (future) › {cat}",
                         "Regional Maps", self._mk_fcst_reveal(cat, label),
                         extra_kw=("forecast", "future", "model", "gfs", "tomorrow")))
 
@@ -6289,8 +6345,10 @@ class WeatherLauncherApp(QMainWindow):
             ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
             ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
             ("HF Radio Propagation", "Specialty Plots", "radiohf_product", "on_run_radio_hf"),
-            ("Polar Chart (Antarctic)", "Regional Maps", "polar_product", "on_run_antarctica_polar"),
-            ("Polar Chart (Arctic)", "Regional Maps", "arc_polar_product", "on_run_arctic_polar"),
+            # Anchored on the Products view; _reveal_subtabs raises the inner
+            # Mesoanalysis sub-tab holding the anchor, so plain tab names work.
+            ("Polar Chart (Antarctic)", "Mesoanalysis", "polar_product", "on_run_antarctica_polar"),
+            ("Polar Chart (Arctic)", "Mesoanalysis", "arc_polar_product", "on_run_arctic_polar"),
             ("Mesoscale (W. Pacific)", "Specialty Plots", "meso_product", "on_run_meso"),
             ("Ocean Waves (GFS-Wave)", "Specialty Plots", "wave_product", "on_run_gfswave"),
             ("Bathymetry (Seabed Depth)", "Specialty Plots", "bathy_product", "on_run_bathy"),
@@ -6393,7 +6451,8 @@ class WeatherLauncherApp(QMainWindow):
     # its picker holds at the moment of the run. Every title here has to match
     # one _build_product_index() emits (test_recent_products.py pins that).
     _RECENT_PRODUCT_TITLES = {
-        # Regional Maps — the picker names the product.
+        # Regional launcher (Mesoanalysis › Products) — the picker names the
+        # product.
         "on_run_conus":      lambda s, *a, **k: s.conus_map_type.currentText(),
         "on_run_conus_past": lambda s, *a, **k: s.conus_past_type.currentText(),
         "on_run_fcst":       lambda s, *a, **k: s.fcst_map_type.currentText(),
@@ -6651,10 +6710,10 @@ class WeatherLauncherApp(QMainWindow):
         """Wire the always-on plain-English helper strip to every product
         combo, and seed it with the default CONUS product.
 
-        The combos it describes ALL live on the Regional Maps tab, so the strip
-        also has to follow tab changes -- otherwise it keeps showing the last
-        regional product while you're on, say, Specialty Plots, captioning a
-        tab it has nothing to do with."""
+        The combos it describes ALL live on the Mesoanalysis tab's Products
+        view, so the strip also has to follow tab changes -- otherwise it
+        keeps showing the last regional product while you're on, say,
+        Specialty Plots, captioning a tab it has nothing to do with."""
         for name in ("conus_map_type", "atl_map_type", "au_map_type",
                      "wpac_map_type", "eu_map_type", "mideast_map_type",
                      "ant_map_type", "arc_map_type", "conus_past_type",
@@ -6666,7 +6725,7 @@ class WeatherLauncherApp(QMainWindow):
         if cb is not None:
             self._update_product_helper(cb.currentText())
         self.tabs.currentChanged.connect(lambda *_: self._refresh_product_helper())
-        for sub_attr in ("specialty_subtabs", "satrad_subtabs"):
+        for sub_attr in ("specialty_subtabs", "satrad_subtabs", "meso_subtabs"):
             sub = getattr(self, sub_attr, None)
             if sub is not None:
                 sub.currentChanged.connect(
@@ -6675,7 +6734,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _update_product_helper(self, text):
         """A product picker changed. Remember it, then repaint -- the repaint
-        only actually shows it while the Regional Maps tab is up."""
+        only actually shows it while the Products view is up."""
         if not text:
             return
         self._pe_helper_product = text
@@ -6683,20 +6742,23 @@ class WeatherLauncherApp(QMainWindow):
 
     def _refresh_product_helper(self):
         """Paint the strip for whatever is on screen right now: the selected
-        product on Regional Maps, the active sub-tab on Specialty Plots, a
-        one-line description everywhere else."""
+        product on Mesoanalysis › Products, the active sub-tab on Specialty
+        Plots, a one-line description everywhere else."""
         try:
             tab = self._tab_name(self.tabs.currentIndex())
         except Exception:
             return
-        if tab == "Regional Maps":
+        if (tab == "Mesoanalysis"
+                and self._sub_tab_name(getattr(self, "meso_subtabs", None))
+                == "Products"):
             text = getattr(self, "_pe_helper_product", "")
             if text:
                 gloss = PLAIN_ENGLISH.get(text, "")
                 self._pe_helper.setText(f"{text}  —  {gloss}" if gloss else text)
                 return
-            msg = ("Regional Maps — analysis and forecast charts for CONUS and every "
-                   "overseas region. Pick a category, then a product.")
+            msg = ("Products — analysis and forecast charts for CONUS and every "
+                   "overseas region, saved as files. Pick a category, then a "
+                   "product.")
         elif tab == "Specialty Plots":
             sub = getattr(self, "specialty_subtabs", None)
             name = self._sub_tab_name(sub)
@@ -7808,7 +7870,8 @@ class WeatherLauncherApp(QMainWindow):
     def _attach_runner(self, card, command, output_image_name, want_anim):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
-                              out_root=self._job_out_root())
+                              out_root=self._job_out_root(),
+                              extra_env=self._saved_look_env(command))
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -7868,46 +7931,162 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:
             pass
 
+    # --- the Saved-look choice ---------------------------------------------
+    # One setting, more than one combo — the same pattern as the Interactive
+    # switches above, and for the same reason: the choice governs saves from
+    # BOTH Mesoanalysis views (Browse's 💾 and Products' Generate buttons),
+    # so a control that lived on only one of them would be a mode whose
+    # switch is on another page. What's on screen in Browse is always the
+    # minimal look; this only decides how a SAVED file is styled.
+    def _make_saved_look_combo(self):
+        cb = QComboBox()
+        for label, val in SAVED_LOOKS:
+            cb.addItem(label, val)
+        i = cb.findData(self.saved_look())
+        if i >= 0:
+            cb.setCurrentIndex(i)
+        cb.setToolTip(
+            "How saved files from this tab are styled.\n"
+            "Broadcast (TV) — the full broadcast banner, emblem, byline and "
+            "watermark every saved product historically carried.\n"
+            "Minimal — the slim in-app header instead: title, valid time, a "
+            "hairline, no plate or watermark (FB_LITE=1 on the render).\n"
+            "Applies to the regional engines this tab launches; state maps "
+            "and specialty products keep their own look. The in-app Browse "
+            "view is always minimal regardless.")
+        cb.currentIndexChanged.connect(
+            lambda _i, w=cb: self.set_saved_look(w.currentData()))
+        self._saved_look_combos.append(cb)
+        return cb
+
+    def saved_look(self):
+        """The Saved-look choice: "tv" (broadcast, the default) or "minimal"."""
+        return getattr(self, "_saved_look_pref", "tv")
+
+    def set_saved_look(self, value):
+        """Set the choice everywhere at once: state, every registered combo
+        (matched by item DATA, so fb_mapwin's twin labels can't drift it),
+        and settings.json."""
+        value = "minimal" if value == "minimal" else "tv"
+        self._saved_look_pref = value
+        for cb in self._saved_look_combos:
+            i = cb.findData(value)
+            if i >= 0 and cb.currentIndex() != i:
+                cb.blockSignals(True)
+                cb.setCurrentIndex(i)
+                cb.blockSignals(False)
+        try:
+            self._update_config(saved_look=value)
+        except Exception:
+            pass
+
+    def _saved_look_env(self, command):
+        """Extra child env for a static run, or None: FB_LITE=1 when the
+        Saved look is Minimal AND the command is one of the regional engines
+        the dropdown governs (see _MINIMAL_LOOK_SCRIPTS). Gated here — the
+        one place every static run passes through — rather than in a dozen
+        on_run_* handlers, so palette launches and reveal-and-run take the
+        same styling as a Generate click."""
+        if self.saved_look() != "minimal":
+            return None
+        script = command[1] if len(command) > 1 else ""
+        if os.path.basename(str(script)) in _MINIMAL_LOOK_SCRIPTS:
+            return {"FB_LITE": "1"}
+        return None
+
     # --- the map window -----------------------------------------------
     # A second surface onto the same engines. The launcher cards produce files;
     # this produces a look. It owns no rendering of its own -- it hands argv
     # back here and gets figures, so there is exactly one in-process renderer in
     # the app and fb_mapwin never imports this module (which would be a cycle).
     def setup_mesoanalysis_tab(self):
-        """The SPC-style browser, as a first-class tab.
+        """One tab for the whole regional workflow, in two sub-views.
 
-        A TAB rather than a button that opens a window, because a button on
-        another tab's toolbar is a feature nobody finds -- and because keeping
-        it out of Regional Maps leaves that tab's save-a-PNG workflow exactly
-        as it was. The panel still pops out into a window on demand (its own
-        ⧉ Pop out button); this is where it lives when it is not."""
+        BROWSE is the SPC-style browser (fb_mapwin.MesoPanel) — always the
+        minimal in-app look, because the furniture a saved file wants is an
+        inch of the window spent restating what the app already says. PRODUCTS
+        is the launcher that used to be the Regional Maps tab: pickers,
+        Generate, files. The two were separate tabs making two different-
+        looking products; now the LOOK of a saved file is the Saved-look
+        dropdown (Broadcast (TV) / Minimal) both views share, and the tab
+        split it used to encode is gone.
+
+        A first-class TAB rather than a button that opens a window, because a
+        button on another tab's toolbar is a feature nobody finds. The Browse
+        panel still pops out into a window on demand (its own ⧉ Pop out
+        button); this is where it lives when it is not.
+
+        The Products page registers under _tab_pages["Regional Maps"]: that
+        key names the saved-picker state file's widgets (_UI_STATE_TABS) and
+        is what setup_regional_maps_tab fills, so keeping it is what lets the
+        launcher move house without orphaning either."""
         page = self._tab_pages["Mesoanalysis"]
         lay = page.layout()
+        self.meso_subtabs = QTabWidget()
+        lay.addWidget(self.meso_subtabs, 1)
+
+        # -- Browse: the panel wants every pixel, so no scroll wrap ----------
+        browse = QWidget()
+        blay = QVBoxLayout(browse)
+        blay.setContentsMargins(0, 0, 0, 0)
+        self.meso_subtabs.addTab(browse, "Browse")
+        self.meso_subtabs.setTabToolTip(
+            0, "Look at the fields SPC-style — every parameter one click "
+               "away, always the minimal look. 💾 Save files a copy styled "
+               "per the Saved-look dropdown.")
         try:
             import fb_mapwin
         except Exception as e:
             lab = QLabel(f"Mesoanalysis unavailable: {e}")
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lab.setObjectName("Muted")
-            lay.addWidget(lab, 1)
-            return
-        self._meso = fb_mapwin.MesoPanel(self, self._mapwin_script,
-                                         self._mapwin_render)
-        lay.addWidget(self._meso, 1)
+            blay.addWidget(lab, 1)
+        else:
+            self._meso = fb_mapwin.MesoPanel(self, self._mapwin_script,
+                                             self._mapwin_render)
+            blay.addWidget(self._meso, 1)
+            # The strip's Saved-look combo joins the shared registry so it and
+            # the Products page's twin can never disagree (see set_saved_look).
+            self._saved_look_combos.append(self._meso.saved_look)
+
+        # -- Products: the launcher, scroll-wrapped like a normal tab page --
+        # (Its content can run past a short window; the Browse map cannot be
+        # capped by a viewport, which is why the wrap is per-sub-tab now
+        # rather than a property of the whole tab.)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        QVBoxLayout(content).setContentsMargins(8, 8, 8, 8)
+        scroll.setWidget(content)
+        self._meso_products_page = scroll
+        self.meso_subtabs.addTab(scroll, "Products")
+        self.meso_subtabs.setTabToolTip(
+            1, "Make files: the regional analysis/forecast launcher (formerly "
+               "the Regional Maps tab). Generate writes each product styled "
+               "per the Saved-look dropdown.")
+        self._tab_pages["Regional Maps"] = content
 
     def on_open_map_window(self):
         """Bring the browser up wherever it currently is -- in its tab, or in
         the window it was popped out into."""
         panel = getattr(self, "_meso", None)
         if panel is None:
-            self._goto_tab("Mesoanalysis")
+            self._goto_meso_browse()
             return
         if panel.popped_out:
             panel.show()
             panel.raise_()
             panel.activateWindow()
         else:
-            self._goto_tab("Mesoanalysis")
+            self._goto_meso_browse()
+
+    def _goto_meso_browse(self):
+        """The Mesoanalysis tab with its Browse view frontmost — what every
+        'open the map browser' entry point means, whichever sub-tab was up."""
+        sub = getattr(self, "meso_subtabs", None)
+        if sub is not None and sub.count():
+            sub.setCurrentIndex(0)
+        self._goto_tab("Mesoanalysis")
 
     def _mapwin_globe(self, level_pa, subcommand, done, progress=None):
         """Stitch THIS SUITE'S regional products at `level_pa` into one map.
@@ -8441,7 +8620,7 @@ class WeatherLauncherApp(QMainWindow):
         c2.addWidget(vis_b)
         c2.addWidget(cig_b)
         # WPC Excessive Rainfall: one button PER DAY, so the day is chosen the
-        # same way the Regional Maps tab does it (a distinct entry per day)
+        # same way the regional launcher does it (a distinct entry per day)
         # rather than by a separate combo. Each button's menu picks the state,
         # exactly like its neighbours.
         for _d in (1, 2, 3):
@@ -8801,11 +8980,13 @@ class WeatherLauncherApp(QMainWindow):
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     # ----------------------------------------------------------------------
-    # Regional Maps tab (analysis/forecast cards + satellite catalog)
+    # The regional launcher (analysis/forecast cards), now the Mesoanalysis
+    # tab's Products view. Still registered — and persisted — under the
+    # "Regional Maps" key it had when it was a tab of its own.
     # ----------------------------------------------------------------------
     def _build_region_picker_panel(self, lay):
-        """Clickable world-map region picker at the top of the Regional Maps
-        tab. Hover a region box for a one-line readout of what it carries;
+        """Clickable world-map region picker at the top of the Products
+        view. Hover a region box for a one-line readout of what it carries;
         click to scroll its product row into view, flash it, and focus its
         picker. Pure navigation aid — launch state lives in the Qt rows, so a
         missing fb_pickmap costs the shortcut and nothing else."""
@@ -8890,6 +9071,9 @@ class WeatherLauncherApp(QMainWindow):
             m.set_armed(key)
 
     def setup_regional_maps_tab(self):
+        """Fill the Products view (see setup_mesoanalysis_tab, which builds
+        and registers the page this reads back). The name survives the merge
+        because everything in here still is the regional-maps launcher."""
         page = self._tab_pages["Regional Maps"]
         lay = page.layout()
 
@@ -8897,12 +9081,22 @@ class WeatherLauncherApp(QMainWindow):
         # widget to flash/scroll, first picker widget to focus). Populated as
         # the rows are built below.
         self._region_rows = {}
-        # Every engine on this tab renders live figures now, so the switch for
-        # it belongs here rather than only on the Specialty tab.
+        # Every engine on this view renders live figures now, so the switch
+        # for it belongs here rather than only on the Specialty tab. The
+        # Saved-look combo sits beside it: the two together answer "what does
+        # Generate do" — show it live or save it, and saved in which style.
+        # (New widgets APPEND after the switch: the saved-picker state file
+        # keys widgets by layout index, so the switch keeps its slot.)
         modes = QHBoxLayout()
         modes.setContentsMargins(2, 0, 2, 0)
         modes.addWidget(self._make_interactive_switch(
             "Live figures — view the chart in the app instead of saving a PNG"))
+        modes.addSpacing(18)
+        _sl_lab = QLabel("Saved look")
+        _sl_lab.setToolTip("How saved files from this tab are styled — see "
+                           "the dropdown beside this label.")
+        modes.addWidget(_sl_lab)
+        modes.addWidget(self._make_saved_look_combo())
         modes.addStretch(1)
         lay.addLayout(modes)
         self._build_region_picker_panel(lay)
@@ -9091,8 +9285,8 @@ class WeatherLauncherApp(QMainWindow):
         _, av = _card("Analysis & Regional Maps",
                       "Current-conditions weather maps for any world region — "
                       "pick a category, then a product, then Generate. To "
-                      "LOOK rather than save, the Mesoanalysis tab browses "
-                      "these same engines.")
+                      "LOOK rather than save, the Browse view beside this one "
+                      "walks these same engines.")
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         av.addWidget(grid_w)
@@ -9580,7 +9774,8 @@ class WeatherLauncherApp(QMainWindow):
             ["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=60)
         self.fcst_ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use Regional Maps → POLAR (S-POLAR row; analysis + F-hr forecasts).")
+            "use the POLAR section above (S-POLAR row; analysis + F-hr "
+            "forecasts).")
         self.fcst_ant_domain.setVisible(False)
         top.addWidget(self.fcst_ant_domain)
         self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
@@ -9594,7 +9789,8 @@ class WeatherLauncherApp(QMainWindow):
             ["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=60)
         self.fcst_arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use Regional Maps → POLAR (N-POLAR row; analysis + F-hr forecasts).")
+            "use the POLAR section above (N-POLAR row; analysis + F-hr "
+            "forecasts).")
         self.fcst_arc_domain.setVisible(False)
         top.addWidget(self.fcst_arc_domain)
         self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
@@ -11640,7 +11836,7 @@ class WeatherLauncherApp(QMainWindow):
             cmd.append("--itcz")
 
     def _maybe_roads(self, cmd):
-        """Append --no-roads when the Regional Maps road toggle is OFF.
+        """Append --no-roads when the Products view's road toggle is OFF.
 
         Unlike the other overlay switches this one is ON by default and appends
         on the NEGATIVE, so an untouched install renders exactly what it always
@@ -12835,6 +13031,12 @@ class WeatherLauncherApp(QMainWindow):
         # silently reverts to static every restart, which reads as "the popup
         # maps lost their interactivity" now that static runs pop windows too.
         self._interactive_pref = bool(data.get("interactive_mode", False))
+        # Saved-look dropdown (Mesoanalysis tab): how saved regional products
+        # are styled. "tv" (broadcast banner) is the historical output, so an
+        # absent or unrecognized key renders exactly what it always did.
+        self._saved_look_pref = ("minimal"
+                                 if data.get("saved_look") == "minimal"
+                                 else "tv")
         # Recently launched products (titles), newest first — powers the
         # command palette's empty-state "Recent" list. Merge-written on launch.
         rp = data.get("recent_products", [])
@@ -12903,6 +13105,11 @@ class WeatherLauncherApp(QMainWindow):
     # widget now held the slot -- so fixing the ordering could not fix a state
     # file already written against the broken one. Not restoring the tab ends
     # that for good.
+    # "Regional Maps" is a _tab_pages KEY now rather than a top-level tab (the
+    # launcher lives on as the Mesoanalysis tab's Products view), and it stays
+    # in this tuple under its old name on purpose: the saved state file keys
+    # every one of that page's widgets under it, and renaming would orphan the
+    # lot on the next launch.
     _UI_STATE_TABS = ("State Maps", "Regional Maps",
                       "Satellite & Radar", "Specialty Plots", "Utilities")
 
@@ -15582,9 +15789,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_windrose, width=60))
 
         # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
-        # arctic_polar.py) moved to Regional Maps → POLAR section, where they sit
-        # beneath their ANTARCTICA / ARCTIC sector counterparts. Their widgets
-        # (self.polar_* / self.arc_polar_*) and handlers live there now.
+        # arctic_polar.py) moved to the regional launcher's POLAR section
+        # (Mesoanalysis › Products), where they sit beneath their ANTARCTICA /
+        # ARCTIC sector counterparts. Their widgets (self.polar_* /
+        # self.arc_polar_*) and handlers live there now.
 
         # --- Space & Astro: sun/moon/twilight (astro.py) + SWPC aurora disc
         #     + space-weather charts + HF propagation maps -------------------
@@ -15919,9 +16127,10 @@ class WeatherLauncherApp(QMainWindow):
                 self.on_run_au()
 
     def _goto_polar_tab(self, arctic=False):
-        """Navigate to Regional Maps → POLAR section (the round circumpolar
-        charts). `arctic` picks which counterpart row to scroll to / flash:
-        the Arctic (N-POLAR) or Antarctic (S-POLAR) circumpolar overview."""
+        """Navigate to the Products view's POLAR section (the round
+        circumpolar charts). `arctic` picks which counterpart row to scroll
+        to / flash: the Arctic (N-POLAR) or Antarctic (S-POLAR) circumpolar
+        overview."""
         self._goto_tab("Regional Maps")
         w = getattr(self, "arc_polar_product" if arctic else "polar_product", None)
         if w is not None:
@@ -15931,15 +16140,16 @@ class WeatherLauncherApp(QMainWindow):
     def on_ant_domain_map(self, fcst=False):
         """Antarctica rows (analysis + forecast): pick the sector on a map.
         A full-width POLAR pseudo-box sits behind the sector boxes — clicking
-        it jumps to Regional Maps → POLAR (the S-POLAR row), where the round
-        whole-continent charts live (this is THE discoverable path)."""
+        it jumps to the Products view's POLAR section (the S-POLAR row), where
+        the round whole-continent charts live (this is THE discoverable
+        path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_ant_domains().items()}
         # Big background box: clickable anywhere the sectors aren't (most of
         # the interior). SectorBoxItem z-orders by 1/area, so it never covers
         # the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole continent, round South-Polar charts "
-                          "(Regional Maps → POLAR)", [-180.0, 180.0, -90.0, -50.0])
+                          "(Products → POLAR)", [-180.0, 180.0, -90.0, -50.0])
         dlg = SimpleBoxMapDialog(self, "Select Antarctic domain",
                                  boxes=boxes,
                                  note="Sectors → antarctica charts · POLAR box "
@@ -15955,14 +16165,14 @@ class WeatherLauncherApp(QMainWindow):
     def on_arc_domain_map(self, fcst=False):
         """Arctic rows (analysis + forecast): pick the sector on a map. A
         full-width POLAR pseudo-box sits behind the sector boxes — clicking it
-        jumps to Regional Maps → POLAR (the N-POLAR row), where the round
+        jumps to the Products view's POLAR section (the N-POLAR row), where the round
         whole-Arctic charts live (this is THE discoverable path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_arc_domains().items()}
         # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
         # z-orders by 1/area, so it never covers the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
-                          "(Regional Maps → POLAR)", [-180.0, 180.0, 50.0, 90.0])
+                          "(Products → POLAR)", [-180.0, 180.0, 50.0, 90.0])
         dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
                                  boxes=boxes,
                                  note="Sectors → arctic charts · POLAR box "

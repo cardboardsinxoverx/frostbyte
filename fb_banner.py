@@ -90,17 +90,22 @@ def load_emblem():
     return arr
 
 
-# Lite mode: draw NO header furniture at all. Distinct from FB_BANNER_THEME=0,
-# which selects the older flat gel bar -- this draws nothing.
+# Lite mode: draw the slim one-row header instead of the broadcast plate.
+# Distinct from FB_BANNER_THEME=0, which selects the older flat gel bar --
+# this draws (almost) nothing.
 #
 # It exists for the in-app interactive charts. A saved PNG is a deliverable and
-# wants its plate, emblem, stamp and byline; the same chart inside the
+# usually wants its plate, emblem, stamp and byline; the same chart inside the
 # Mesoanalysis tab is something you are reading on screen for ten seconds, and
 # the title is already on the status line right above it. There the furniture is
 # an inch of the window spent restating what the app has already told you.
-# fb_figcapture turns this on for the duration of an interactive render, so the
-# CLI path -- every saved product -- is untouched.
-LITE = False
+# fb_figcapture turns this on for the duration of an interactive render.
+#
+# FB_LITE=1 opts a WHOLE PROCESS in, which is how a subprocess save gets the
+# same minimal look the in-app charts have: the GUI's "Saved look" dropdown
+# (Mesoanalysis tab) sets it on the child env when Minimal is selected, and
+# never otherwise -- the broadcast plate stays the default for saved files.
+LITE = _os.environ.get('FB_LITE', '') in ('1', 'true', 'True')
 
 
 def lite():
