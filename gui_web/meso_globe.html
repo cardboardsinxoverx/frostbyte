@@ -64,6 +64,10 @@
      to its own max stamped hotter rectangles exactly on the inset
      extents ("everything but speed matches"). */
   var WIND_HI = 60;
+  /* Boxology on the thickness page: shipped in the payload, drawn only on
+     ask — window.FB_BOX(true/false), pushed by the panel's Boxology
+     switch. Off by default, the chart's own opt-in semantics. */
+  var FB_BOX_ON = false;
   var _loadSeq = 0;   /* tile decodes from a superseded payload go quiet */
 
   function hexA(hex, a) {
@@ -137,7 +141,23 @@
               centers: t.centers || [], obs: t.obs || [],
               axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
               streaks: t.streaks || [],
+              /* the thickness chart's own line families + boxology bands */
+              tln: t.tlines || [],
+              box: null, boxm: null,
               img: t.img || null, cv: null, ready: false});
+      if (t.box && t.box_meta) {
+        var tb = T[T.length - 1];
+        var bbin = atob(t.box), bn = bbin.length,
+            bqa = new Uint8Array(bn);
+        for (var bi = 0; bi < bn; bi++) bqa[bi] = bbin.charCodeAt(bi);
+        function hx(h) {
+          var n2 = parseInt(h.slice(1), 16);
+          return [(n2 >> 16) & 255, (n2 >> 8) & 255, n2 & 255];
+        }
+        tb.box = bqa;                       /* byte = band + 8; 8 = clear */
+        tb.boxm = {warm: hx(t.box_meta.warm), cold: hx(t.box_meta.cold),
+                   alpha: t.box_meta.alpha || []};
+      }
     }
     /* Union of every tile, for the initial view and the double-click reset:
        the map frames what was actually stitched, not a fixed world box. */
@@ -341,10 +361,32 @@
           if (v2 === v2) { v = v * w + v2 * (1 - w); break; }
         }
       }
+      var col;
       if (tt.fld && tt.fmeta && tt.fmeta.ramp && tt.fmeta.ramp.length)
-        return rampF(tt.fmeta, v);
-      var hi = tt.spd ? Math.max(WIND_HI, (TH ? TH.floor_kt + 10 : 60)) : 60;
-      return ramp(v, hi);
+        col = rampF(tt.fmeta, v);
+      else {
+        var hi = tt.spd ? Math.max(WIND_HI, (TH ? TH.floor_kt + 10 : 60)) : 60;
+        col = ramp(v, hi);
+      }
+      /* boxology (thickness): the chart's flat warm/cold advection boxes,
+         alpha deepening as the box tightens, composited over the fill and
+         under every line — but only when the GUI's Boxology switch is on,
+         the chart's own opt-in. NEAREST sample: bands are categorical. */
+      if (FB_BOX_ON && tt.box && tt.boxm) {
+        var e4 = tt.fex;
+        var bxi = Math.round((lon - e4[0]) / (e4[1] - e4[0]) * (tt.nx - 1));
+        var byi = Math.round((lat - e4[2]) / (e4[3] - e4[2]) * (tt.ny - 1));
+        var bnd = tt.box[byi * tt.nx + bxi] - 8;
+        if (bnd) {
+          var bc = bnd > 0 ? tt.boxm.warm : tt.boxm.cold;
+          var bai = Math.min(Math.abs(bnd), tt.boxm.alpha.length) - 1;
+          var ba = tt.boxm.alpha[bai] || 0;
+          col = [col[0] * (1 - ba) + bc[0] * ba,
+                 col[1] * (1 - ba) + bc[1] * ba,
+                 col[2] * (1 - ba) + bc[2] * ba, 255];
+        }
+      }
+      return col;
     }
     return null;
   }
@@ -899,6 +941,65 @@
         ctx.rotate(hlbl[hl].ang);
         ctx.strokeText(hlbl[hl].txt, 0, 0);
         ctx.fillText(hlbl[hl].txt, 0, 0);
+        ctx.restore();
+      }
+      ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    }
+
+    /* thickness families — the chart's dashed colored lines: blue cold of
+       540, red warm, the canonical trio bold (528 purple, 540 blue, 570
+       orange), each black-cased, labeled inline IN the line's own color
+       (ax.clabel takes the contour's color there). Style rides with each
+       line on the wire, so the hierarchy is the chart's, not a guess. */
+    var tlbl = [];
+    ctx.setLineDash([7, 5]);
+    for (var tfi = 0; tfi < T.length; tfi++) {
+      var TF = T[tfi].tln || [];
+      for (var tli = 0; tli < TF.length; tli++) {
+        var LT = TF[tli], tp = LT.pts;
+        if (tp.length < 2) continue;
+        var labsT = [];
+        if (vspan < 220) {
+          var ttxt = String(Math.round(LT.dam));
+          var thw = ctx.measureText(ttxt).width / 2 + 4;
+          var acc2 = 0, lp2 = null;
+          for (var tj = 0; tj < tp.length; tj++) {
+            var pq = PT(tp[tj][0], tp[tj][1]);
+            if (!pq[2]) { lp2 = null; continue; }
+            if (lp2) {
+              acc2 += Math.hypot(pq[0] - lp2[0], pq[1] - lp2[1]);
+              if (acc2 > 520) {
+                var an2 = Math.atan2(pq[1] - lp2[1], pq[0] - lp2[0]);
+                if (an2 > Math.PI / 2) an2 -= Math.PI;
+                if (an2 < -Math.PI / 2) an2 += Math.PI;
+                var lb2 = {x: pq[0], y: pq[1], ang: an2, txt: ttxt,
+                           c: Math.cos(an2), s: Math.sin(an2),
+                           hw: thw, hh: 7, color: LT.color};
+                labsT.push(lb2); tlbl.push(lb2);
+                acc2 = 0;
+              }
+            }
+            lp2 = pq;
+          }
+        }
+        ctx.beginPath();
+        strokePtsGapped(tp, labsT);
+        ctx.lineWidth = LT.lw + 1.0; ctx.strokeStyle = "#000000"; ctx.stroke();
+        ctx.lineWidth = LT.lw; ctx.strokeStyle = LT.color; ctx.stroke();
+      }
+    }
+    ctx.setLineDash([]);
+    if (tlbl.length) {
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.lineWidth = 2.4;
+      ctx.strokeStyle = "#000000";   /* the chart's black label halo */
+      for (var tl2 = 0; tl2 < tlbl.length; tl2++) {
+        ctx.save();
+        ctx.translate(tlbl[tl2].x, tlbl[tl2].y);
+        ctx.rotate(tlbl[tl2].ang);
+        ctx.strokeText(tlbl[tl2].txt, 0, 0);
+        ctx.fillStyle = tlbl[tl2].color;
+        ctx.fillText(tlbl[tl2].txt, 0, 0);
         ctx.restore();
       }
       ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
@@ -1508,6 +1609,12 @@
     draw();
   }
   window.FB_LOAD = function (payload) { loadPayload(payload, false); };
+  window.FB_BOX = function (on) {
+    on = !!on;
+    if (on === FB_BOX_ON) return;
+    FB_BOX_ON = on;
+    draw();
+  };
   loadPayload(FB.payload("fb-data"), true);
 })();
 </script>

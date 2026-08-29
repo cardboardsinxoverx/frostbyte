@@ -297,7 +297,8 @@ def test_a_picture_tile_still_carries_the_geometry():
     channel forgotten there would ship on the global view and silently
     vanish from the stitch."""
     keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks",
-            "fld", "fmeta", "marks", "hgt_unit", "centers", "obs"}
+            "fld", "fmeta", "marks", "hgt_unit", "centers", "obs",
+            "tlines", "box", "box_meta"}
     import inspect
     src = inspect.getsource(fb_meso_web.map_tile)
     for k in keys:
@@ -529,3 +530,21 @@ def test_wind_fill_binds_one_ceiling_across_the_composite():
         "a wind tile is ramping to its own max again")
     assert "tt.spd.hi," not in js.replace("T[wq].spd.hi", ""), (
         "a per-tile ceiling survives somewhere")
+
+
+def test_the_thickness_dress_rides_the_wire_and_the_viewer_wears_it():
+    """The thickness page is the CHART: MSLP isobars in the hgt channel,
+    the dashed colored thickness families (with their inline colored
+    labels) in tlines, and fb_boxology's band field toggled by
+    window.FB_BOX — the panel's Boxology switch, the same opt-in the
+    chart's --boxology is. Bands are categorical, so the viewer samples
+    them NEAREST, never bilinear."""
+    t = _tile([-125, -66, 24, 50], name="CONUS",
+              tlines=[{"dam": 540, "color": "#2E7DFF", "lw": 2.0,
+                       "pts": [[-100.0, 40.0], [-99.0, 41.0]]}])
+    assert t["tlines"][0]["color"] == "#2E7DFF"
+    js = _template()
+    assert "window.FB_BOX" in js and "FB_BOX_ON" in js
+    assert "setLineDash([7, 5])" in js, "the thickness families lost the dash"
+    assert "tt.box[byi * tt.nx + bxi]" in js, (
+        "the box bands are no longer nearest-sampled")

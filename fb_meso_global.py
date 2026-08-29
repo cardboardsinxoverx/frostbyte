@@ -1038,6 +1038,18 @@ def build_thickness_tile():
                                "(upstream models unavailable)")
         thk = gaussian_filter(
             (np.asarray(hgt500) - np.asarray(hgt1000)) / 10.0, sigma=1.5)
+        # the CHART's own MSLP, derived from the same 1000 hPa blend
+        # (weather_maps: mslp = 1000.0 + hgt1000 / 8.0) — pinned by test
+        mslp = 1000.0 + np.asarray(hgt1000) / 8.0
+        # 850 mb flow, the chart's barbs: wind crossing the thickness
+        # isopleths reads directly as advection. Optional exactly like the
+        # chart — a failed fetch drops the barbs, never the page.
+        u850 = v850 = None
+        try:
+            _g8x, _g8y, _h8, u850, v850, _t8, _r8 = \
+                wm.blend_upper_air_models(85000, ext)
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global thickness: no 850 mb barbs (%s)", e)
         from matplotlib import colormaps
         import matplotlib.colors as mcolors
         cm = colormaps["RdYlBu_r"]
@@ -1049,29 +1061,72 @@ def build_thickness_tile():
         fm = {"label": "1000-500 mb Thickness (dam)", "lo": 474.0,
               "hi": 600.0, "ramp": ramp,
               "ticks": [float(t) for t in range(474, 601, 6)]}
-        lines = [{"dam": float(lvl), "pts": seg}
-                 for lvl, seg in []]  # contours below
         import contourpy
         sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
-        cg = contourpy.contour_generator(
-            np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
-            np.ma.masked_invalid(np.asarray(thk)[::sy, ::sx]))
-        for lvl in range(474, 601, 6):
-            for seg in cg.lines(float(lvl)):
+
+        def _clines(cgen, lvl):
+            out = []
+            for seg in cgen.lines(float(lvl)):
                 seg = np.asarray(seg)
                 if seg.shape[0] < 4:
                     continue
                 pts = seg[::2]
                 if not np.array_equal(pts[-1], seg[-1]):
                     pts = np.vstack([pts, seg[-1]])
-                lines.append({"dam": float(lvl), "pts": pts.tolist()})
+                out.append(pts.tolist())
+            return out
+
+        # The ISOBARS ride the hgt channel (draw_isobars' 4 mb ladder, the
+        # one-treatment black-on-white with '%d mb' labels)...
+        cg_p = contourpy.contour_generator(
+            np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
+            np.ma.masked_invalid(np.asarray(mslp)[::sy, ::sx]))
+        lines = [{"dam": float(lvl), "pts": pts}
+                 for lvl in range(940, 1081, 4)
+                 for pts in _clines(cg_p, lvl)]
+        # ...and the thickness FAMILIES get their own channel wearing the
+        # chart's colors and weights: blue cold of 540, red warm, and the
+        # canonical trio bold — 528 purple, 540 blue, 570 orange. Literals
+        # copied from the chart's line_specs, tripwired by test_meso_global.
+        cg_t = contourpy.contour_generator(
+            np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
+            np.ma.masked_invalid(np.asarray(thk)[::sy, ::sx]))
+        _accent = {528, 540, 570}
+        line_specs = [
+            ([v for v in range(438, 540, 6) if v not in _accent],
+             "#2E7DFF", 0.9),
+            ([v for v in range(546, 649, 6) if v not in _accent],
+             "#FF4536", 0.9),
+            ([528], "#B84DFF", 1.8),
+            ([540], "#2E7DFF", 2.0),
+            ([570], "#FF8C1A", 1.8),
+        ]
+        tl = [{"dam": float(lvl), "color": color, "lw": lw, "pts": pts}
+              for lvls, color, lw in line_specs
+              for lvl in lvls
+              for pts in _clines(cg_t, lvl)]
+        # Boxology: the chart's band-index field (fb_boxology.box_shading —
+        # the SAME derivation the --boxology chart shades), shipped whole
+        # with the module's own colors. The viewer keeps it dark until the
+        # GUI's Boxology switch asks — the chart's opt-in semantics.
+        box = box_meta = None
+        try:
+            import fb_boxology
+            box = fb_boxology.box_shading(grid_x, grid_y, mslp, thk)
+            box_meta = {"warm": fb_boxology.WARM_COLOR,
+                        "cold": fb_boxology.COLD_COLOR,
+                        "alpha": [float(a) for a in fb_boxology.FILL_ALPHA]}
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global thickness: boxology skipped (%s)", e)
         logging.info("global thickness: field ready")
-        return fb_meso_web.tile(grid_x, grid_y, None, None,
+        return fb_meso_web.tile(grid_x, grid_y, u850, v850,
                                 name=GLOBAL_TILE_NAME,
                                 source="GFS 0.25° · ICON-EU + NAM 3 km "
                                        "where they reach",
-                                hgt_lines=lines, hgt_unit="dam",
-                                field=thk, fmeta=fm, step_deg=0.25)
+                                hgt_lines=lines, hgt_unit="mb",
+                                field=thk, fmeta=fm,
+                                tlines=tl, box=box, box_meta=box_meta,
+                                step_deg=0.25)
     finally:
         wm.reset_engine()
 

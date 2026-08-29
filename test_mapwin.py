@@ -2436,3 +2436,33 @@ def test_the_auto_refresh_teardown_survives_a_dead_process():
     o._globe_auto_proc = _Dead()
     o._globe_auto_done("wind300", 1)     # non-zero exit: logs and returns
     assert o._globe_auto_proc is None
+
+
+def test_the_boxology_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
+    """The thickness globe carries its boxology bands in the payload; the
+    panel's Boxology checkbox turns them on and off LIVE via window.FB_BOX
+    — no rebuild, no reload, the chart's own opt-in semantics. The state
+    is pushed when the page arms, after every payload swap, and on every
+    toggle."""
+    blob = '{"meta":{"title":"x"},"tiles":[]}'
+    body = ('<html><script type="application/json" id="fb-data">'
+            + blob + '</script></html>')
+    f1 = tmp_path / "global_thickness.html"
+    f1.write_text(body)
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    win.boxology.setChecked(False)
+    assert win.show_globe(str(f1))
+    win._globe_load_done(True)               # arm -> pushes current state
+    assert any("FB_BOX(false)" in s for s in web.scripts), (
+        "arming the page never told it the switch position")
+    web.scripts = []
+    win.boxology.setChecked(True)            # toggle -> live push
+    assert any("FB_BOX(true)" in s for s in web.scripts), (
+        "the Boxology toggle no longer reaches the loaded page")
+    web.scripts = []
+    f2 = tmp_path / "global_mslp.html"
+    f2.write_text(body)
+    assert win.show_globe(str(f2))           # swap -> state re-pushed
+    assert any("FB_BOX(true)" in s for s in web.scripts)

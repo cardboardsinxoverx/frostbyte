@@ -1041,6 +1041,9 @@ class MesoPanel(QWidget):
             "Other parameters ignore it — their cached charts are not "
             "redrawn when you toggle this.")
         self.boxology.toggled.connect(self._on_when)
+        # The globe's thickness page carries the boxology bands in its
+        # payload; the toggle drives them live (no rebuild, no reload).
+        self.boxology.toggled.connect(lambda _on: self._push_globe_box())
         row.addWidget(self.boxology)
 
         # APPENDED after Boxology, same convention, same reason (see above).
@@ -2277,6 +2280,7 @@ class MesoPanel(QWidget):
             # product switch and every auto-refresh repaint rides this —
             # the page load below is only ever paid once per pane.
             self._globe_path = path
+            self._push_globe_box()
         elif os.path.abspath(path) != os.path.abspath(self._globe_path or "-"):
             self._globe_path = path
             self._globe_web_ready = False
@@ -2308,8 +2312,27 @@ class MesoPanel(QWidget):
 
         def _arm(has):
             self._globe_web_ready = bool(has)
+            if has:
+                self._push_globe_box()
         try:
             run("typeof window.FB_LOAD === 'function'", _arm)
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _push_globe_box(self):
+        """Tell the loaded viewer whether to draw the boxology bands the
+        thickness payload ships (window.FB_BOX). The switch is the GUI's
+        Boxology checkbox — the same opt-in the chart's --boxology is; a
+        page without the channel takes the call as a no-op."""
+        web = self._globe_web
+        page = getattr(web, "page", None) if web is not None else None
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return
+        on = "true" if self.boxology.isChecked() else "false"
+        try:
+            run("window.FB_BOX && window.FB_BOX(" + on + ");")
         except Exception:                                      # noqa: BLE001
             pass
 

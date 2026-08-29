@@ -349,12 +349,37 @@ def test_thickness_is_the_charts_dual_blend(monkeypatch):
     monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
     t = fb_meso_global.build_thickness_tile()
     assert calls[:2] == [50000, 100000]
+    assert 85000 in calls, "the chart's 850 mb barbs are no longer fetched"
     q = np.frombuffer(__import__("base64").b64decode(t["fld"]["b64"]),
                       dtype="uint8").astype("float64")
     v = t["fld"]["lo"] + (q[q > 0] - 1) / 254.0 * (t["fld"]["hi"]
                                                    - t["fld"]["lo"])
     assert abs(float(np.median(v)) - 552.0) < 1.5   # (5640-120)/10 dam
-    assert t["hgt_unit"] == "dam" and t["fmeta"]["ticks"][0] == 474.0
+    # the hgt channel is the chart's MSLP ISOBARS now (mb); the thickness
+    # lines moved to their own styled channel, and the boxology band field
+    # rides along for the viewer's FB_BOX switch
+    assert t["hgt_unit"] == "mb" and t["fmeta"]["ticks"][0] == 474.0
+    assert "tlines" in t and "box" in t and "box_meta" in t
+
+
+def test_thickness_line_specs_and_boxology_are_the_charts_own():
+    """Tripwired copies: the MSLP derivation and the line families'
+    colors/accents are literals in BOTH the chart and the globe build — a
+    retune on the chart side must break this test, never the map. The
+    boxology colors are the opposite mechanism: read LIVE off fb_boxology,
+    so they can never drift at all."""
+    gsrc = open(fb_meso_global.__file__, encoding="utf-8").read()
+    esrc = open(wm.__file__, encoding="utf-8").read()
+    assert "1000.0 + np.asarray(hgt1000) / 8.0" in gsrc
+    assert "1000.0 + np.asarray(hgt1000) / 8.0" in esrc
+    for probe in ("#2E7DFF", "#FF4536", "#B84DFF", "#FF8C1A",
+                  "{528, 540, 570}"):
+        assert probe in gsrc and probe in esrc, probe
+    assert "fb_boxology.WARM_COLOR" in gsrc and "fb_boxology.COLD_COLOR" in gsrc
+    # one body: the chart shades via shade_boxes, whose bands come from
+    # box_shading — the globe ships box_shading's field directly
+    assert "fb_boxology.box_shading" in gsrc
+    assert "fb_boxology.shade_boxes" in esrc
 
 
 def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):

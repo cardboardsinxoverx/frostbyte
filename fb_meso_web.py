@@ -162,7 +162,8 @@ def _thin(grid_x, grid_y, step_deg):
 
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
-         hgt_unit="dam", centers=None, obs=None, step_deg=None):
+         hgt_unit="dam", centers=None, obs=None, step_deg=None,
+         tlines=None, box=None, box_meta=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -201,6 +202,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
     if field is not None and fm:
         fq = _quantize(np.asarray(field, dtype="float64")[::sy, ::sx],
                        fm.get("lo"), fm.get("hi"))
+    # Boxology's band-index field (thickness only): a small SIGNED integer
+    # per node, -8..8 cold..warm, 0 unshaded — shipped raw (offset +8 into a
+    # byte), because it is categorical: the viewer samples it NEAREST and
+    # never interpolates a band that is not there.
+    bq = None
+    if box is not None:
+        _bb = (np.asarray(box)[::sy, ::sx].astype("int16") + 8)
+        bq = base64.b64encode(np.clip(_bb, 0, 16)
+                              .astype("uint8").tobytes()).decode("ascii")
     ext = [float(gx[0, 0]), float(gx[0, -1]),
            float(gy[0, 0]), float(gy[-1, 0])]
     return {
@@ -234,6 +244,16 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                    "ticks": [round(float(t), 4)
                              for t in fm.get("ticks", [])]}
                   if fq is not None else None),
+        # The thickness chart's own line FAMILIES: dashed, colored, the
+        # three bold reference accents — style rides with each line so the
+        # viewer draws the chart's hierarchy, not a generic contour set.
+        "tlines": [{"dam": float(t2["dam"]), "color": str(t2["color"]),
+                    "lw": round(float(t2["lw"]), 2),
+                    "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                            for p in t2["pts"]]}
+                   for t2 in (tlines or []) if len(t2.get("pts", [])) >= 2],
+        "box": bq,
+        "box_meta": (dict(box_meta) if (bq is not None and box_meta) else None),
         # An axis run carries `arrow` on the seed's LAST run — the viewer
         # draws the downstream arrowhead there, on that run's class, the
         # chart's own rule for where the arrow's color comes from.
@@ -374,7 +394,8 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "shape": None, "speed": None, "u": None, "v": None,
          "fld": None, "fmeta": None, "marks": [],
          "hgt_unit": "dam", "centers": [], "obs": [],
-         "axes": [], "cores": [], "hgt": [], "streaks": []}
+         "axes": [], "cores": [], "hgt": [], "streaks": [],
+         "tlines": [], "box": None, "box_meta": None}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
