@@ -2345,3 +2345,70 @@ def test_keep_mesoanalysis_loop_writes_frames_and_lands_on_the_deck(
     assert sorted(os.listdir(d["dir"])) == \
         ["frame_000.png", "frame_001.png", "frame_002.png"]
     w._anim_reset()                      # stop the deck player it started
+
+
+class _SwapWeb(_StubWeb):
+    """A stub whose page is LIVE: it answers show_globe's FB_LOAD probe and
+    records every script handed to it, so the tests can see which road —
+    navigation or payload swap — the panel took."""
+
+    def __init__(self, has_fb_load=True):
+        super().__init__()
+        self.scripts, self._has = [], has_fb_load
+
+    def page(self):
+        return self
+
+    def runJavaScript(self, script, cb=None):
+        self.scripts.append(script)
+        if cb is not None:
+            cb(self._has)
+
+
+def test_product_switches_are_payload_swaps_not_page_loads(
+        win, tmp_path, monkeypatch):
+    """Once the pane's viewer has loaded and answered to window.FB_LOAD,
+    show_globe hands it each product's fb-data payload over runJavaScript
+    instead of navigating: the camera survives the switch, nothing flashes,
+    and the page load is only ever paid once. A same-path rebuild (the
+    auto-refresher landing) rides the swap too — no reload."""
+    blob = '{"meta":{"title":"x"},"tiles":[]}'
+    body = ('<html><script type="application/json" id="fb-data">'
+            + blob + '</script></html>')
+    f1 = tmp_path / "global_300mb.html"
+    f1.write_text(body)
+    f2 = tmp_path / "global_vort500.html"
+    f2.write_text(body)
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    assert win.show_globe(str(f1))
+    assert web.urls == [str(f1)], "the FIRST show must be a real page load"
+    win._globe_load_done(True)          # the page finished loading...
+    assert win._globe_web_ready, "...but the FB_LOAD probe never armed"
+    assert win.show_globe(str(f2))
+    assert web.urls == [str(f1)], "a swap-capable pane navigated anyway"
+    assert any(s.startswith("window.FB_LOAD && window.FB_LOAD(" + blob)
+               for s in web.scripts), "the payload never reached the page"
+    assert win._globe_path == str(f2)
+    assert win.show_globe(str(f2))      # rebuilt in place -> swap, not
+    assert web.reloads == 0             # reload
+
+
+def test_a_page_without_FB_LOAD_never_arms_the_swap(
+        win, tmp_path, monkeypatch):
+    """A globe baked before the one-viewer refactor has no window.FB_LOAD —
+    'swapping' into it would run a harmless no-op while the screen kept the
+    old product. The load-done probe keeps the navigation road for it."""
+    f1 = tmp_path / "global_300mb.html"
+    f1.write_text("<html>old page, no payload block</html>")
+    f2 = tmp_path / "global_vort500.html"
+    f2.write_text("<html>old page too</html>")
+    web = _SwapWeb(has_fb_load=False)
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    assert win.show_globe(str(f1))
+    win._globe_load_done(True)
+    assert not win._globe_web_ready
+    assert win.show_globe(str(f2))
+    assert web.urls == [str(f1), str(f2)], "an unarmed pane must navigate"

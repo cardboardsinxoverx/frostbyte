@@ -532,6 +532,10 @@ class MesoPanel(QWidget):
         self._globe_keep_btn = None
         self._globe_path = ""
         self._globe_landed = False
+        # True once the pane's viewer page is loaded AND answers to
+        # window.FB_LOAD — from then on, product switches are payload swaps
+        # into the live page (camera survives, no flash), never navigations.
+        self._globe_web_ready = False
         # The forecast model the user actually chose, parked while a
         # GFS-only domain forces the combo to GFS (see _sync_buttons).
         self._model_parked = None
@@ -2264,18 +2268,83 @@ class MesoPanel(QWidget):
             v.addLayout(bar)
             v.addWidget(web, 1)
             self._globe_pane, self._globe_web = pane, web
+            sig = getattr(web, "loadFinished", None)
+            if hasattr(sig, "connect"):
+                sig.connect(self._globe_load_done)
             self.stack.addWidget(pane)
-        if os.path.abspath(path) != os.path.abspath(self._globe_path or "-"):
+        if self._swap_payload(path):
+            # The viewer is live: hand it the new payload in place. Every
+            # product switch and every auto-refresh repaint rides this —
+            # the page load below is only ever paid once per pane.
             self._globe_path = path
+        elif os.path.abspath(path) != os.path.abspath(self._globe_path or "-"):
+            self._globe_path = path
+            self._globe_web_ready = False
             self._globe_web.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         else:
             # Same file rebuilt in place (same level, same day): the URL is
             # unchanged, so only a reload shows the fresh field.
+            self._globe_web_ready = False
             self._globe_web.reload()
         is_prev = getattr(owner, "_is_preview_path", None)
         self._set_globe_saved(not is_prev(path) if is_prev else False)
         self.stack.setCurrentWidget(self._globe_pane)
         self._globe_hold = True
+        return True
+
+    def _globe_load_done(self, ok):
+        """A real page load finished in the pane. Arm the payload-swap road
+        only if the loaded page actually answers to window.FB_LOAD — a globe
+        baked before the one-viewer refactor doesn't, and 'swapping' into it
+        would run a harmless no-op while the screen kept the old product."""
+        self._globe_web_ready = False
+        if not ok or self._globe_web is None:
+            return
+        page = getattr(self._globe_web, "page", None)
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return
+
+        def _arm(has):
+            self._globe_web_ready = bool(has)
+        try:
+            run("typeof window.FB_LOAD === 'function'", _arm)
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _swap_payload(self, path):
+        """Hand a built page's payload to the ALREADY LOADED viewer via
+        window.FB_LOAD instead of navigating to the file: the camera — pan,
+        zoom, spin, which disc — survives the product switch, and an
+        auto-refresh rebuild of the product on screen repaints without a
+        flash. Returns False whenever the live-page road isn't open (first
+        load, no WebEngine, a stub web view in tests, a malformed file),
+        and the caller falls back to setUrl/reload."""
+        if not self._globe_web_ready or self._globe_web is None:
+            return False
+        page = getattr(self._globe_web, "page", None)
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return False
+        tag = '<script type="application/json" id="fb-data">'
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                html = fh.read()
+            i = html.index(tag) + len(tag)
+            j = html.index("</script>", i)
+        except (OSError, ValueError):
+            return False
+        blob = html[i:j].strip()
+        # payload_json escapes </ so the first close tag above is the real
+        # one, and the blob is a JS-legal object literal as it stands.
+        if not blob.startswith("{"):
+            return False
+        try:
+            run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")
+        except Exception:                                      # noqa: BLE001
+            return False
         return True
 
     def land_on_globe(self):

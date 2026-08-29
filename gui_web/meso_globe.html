@@ -41,8 +41,25 @@
    drag smooth: the expensive step (a colormap over ~245k cells) happens on
    load and on nothing else. */
 (function () {
-  var D = FB.payload("fb-data");
-  if (!D) return;
+  /* ---- one viewer, many payloads --------------------------------------
+     Everything derived from the payload is (re)assigned by loadPayload()
+     at the bottom of this script. The panel switches products by handing a
+     fresh payload to window.FB_LOAD instead of reloading the page, so the
+     camera — pan, zoom, spin, disc, all of it — survives the switch, and
+     an auto-refresh build of the product on screen lands without a flash.
+     A page load is only ever paid once. */
+  var D = null, TH = null, INK = null;
+  var T = [], EX = [180, -180, 90, -90];
+  var _loadSeq = 0;   /* tile decodes from a superseded payload go quiet */
+
+  function hexA(hex, a) {
+    var n = parseInt(hex.slice(1), 16);
+    return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," +
+           (n & 255) + "," + a + ")";
+  }
+
+  var cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  var hud = document.getElementById("hud");
 
   /* ---- theme: the SUITE'S look, baked in with the data ----------------
      frostbyte_theme.json says every color the GUI uses lives there, and
@@ -50,33 +67,26 @@
      page, the charts' own isotach colormap for the fill, dark chart ink
      for the line-work over it. A payload emitted without a theme (older
      files) keeps the original baked-in look. */
-  var TH = (D.theme && D.theme.ramp && D.theme.ramp.length) ? D.theme : null;
-  function hexA(hex, a) {
-    var n = parseInt(hex.slice(1), 16);
-    return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," +
-           (n & 255) + "," + a + ")";
+  function applyChrome() {
+    TH = (D.theme && D.theme.ramp && D.theme.ramp.length) ? D.theme : null;
+    /* line-work over the fill: the charts draw dark ink on the bright
+       'cool' colors, so the themed viewer does too */
+    INK = TH ? "rgba(8,11,16,.78)" : null;
+    if (TH) {
+      document.body.style.background = TH.bg;
+      document.body.style.color = TH.muted;
+      var hudEl = document.getElementById("hud");
+      hudEl.style.background = hexA(TH.surface, 0.92);
+      hudEl.style.borderTop = "1px solid " + hexA(TH.accent, 0.25);
+      hudEl.style.color = TH.text;
+      document.getElementById("title").style.color = TH.accent_bright;
+      document.getElementById("sub").style.color = TH.muted;
+      document.getElementById("keys").style.color = TH.muted;
+    }
+    document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
+    document.getElementById("sub").textContent =
+      [D.meta.source, D.meta.valid].filter(Boolean).join("  ·  ");
   }
-  /* line-work over the fill: the charts draw dark ink on the bright
-     'cool' colors, so the themed viewer does too */
-  var INK = TH ? "rgba(8,11,16,.78)" : null;
-  if (TH) {
-    document.body.style.background = TH.bg;
-    document.body.style.color = TH.muted;
-    var hudEl = document.getElementById("hud");
-    hudEl.style.background = hexA(TH.surface, 0.92);
-    hudEl.style.borderTop = "1px solid " + hexA(TH.accent, 0.25);
-    hudEl.style.color = TH.text;
-    document.getElementById("title").style.color = TH.accent_bright;
-    document.getElementById("sub").style.color = TH.muted;
-    document.getElementById("keys").style.color = TH.muted;
-  }
-
-  var cv = document.getElementById("cv"), ctx = cv.getContext("2d");
-  var hud = document.getElementById("hud");
-
-  document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
-  document.getElementById("sub").textContent =
-    [D.meta.source, D.meta.valid].filter(Boolean).join("  ·  ");
 
   /* ---- decode a quantized field back to physical units ---------------- */
   function decode(f) {
@@ -92,27 +102,29 @@
   }
   /* One entry per stitched product. D.tiles arrives biggest-area first, so
      painting in order lands a tight regional tile ON TOP of a broad one. */
-  var T = [];
-  for (var ti = 0; ti < D.tiles.length; ti++) {
-    var t = D.tiles[ti];
-    T.push({name: t.name, source: t.source, ex: t.extent, area: t.area,
-            /* the field is optional and may sit on its own extent */
-            fex: t.field_extent || t.extent,
-            ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
-            spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
-            fld: decode(t.fld), fmeta: t.fmeta || null,
-            marks: t.marks || [], hgtu: t.hgt_unit || "dam",
-            centers: t.centers || [], obs: t.obs || [],
-            axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
-            streaks: t.streaks || [],
-            img: t.img || null, cv: null, ready: false});
-  }
-  /* Union of every tile, for the initial view and the double-click reset:
-     the map frames what was actually stitched, not a fixed world box. */
-  var EX = [180, -180, 90, -90];
-  for (var e = 0; e < T.length; e++) {
-    EX[0] = Math.min(EX[0], T[e].ex[0]); EX[1] = Math.max(EX[1], T[e].ex[1]);
-    EX[2] = Math.min(EX[2], T[e].ex[2]); EX[3] = Math.max(EX[3], T[e].ex[3]);
+  function buildTiles() {
+    T = [];
+    for (var ti = 0; ti < D.tiles.length; ti++) {
+      var t = D.tiles[ti];
+      T.push({name: t.name, source: t.source, ex: t.extent, area: t.area,
+              /* the field is optional and may sit on its own extent */
+              fex: t.field_extent || t.extent,
+              ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
+              spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
+              fld: decode(t.fld), fmeta: t.fmeta || null,
+              marks: t.marks || [], hgtu: t.hgt_unit || "dam",
+              centers: t.centers || [], obs: t.obs || [],
+              axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
+              streaks: t.streaks || [],
+              img: t.img || null, cv: null, ready: false});
+    }
+    /* Union of every tile, for the initial view and the double-click reset:
+       the map frames what was actually stitched, not a fixed world box. */
+    EX = [180, -180, 90, -90];
+    for (var e = 0; e < T.length; e++) {
+      EX[0] = Math.min(EX[0], T[e].ex[0]); EX[1] = Math.max(EX[1], T[e].ex[1]);
+      EX[2] = Math.min(EX[2], T[e].ex[2]); EX[3] = Math.max(EX[3], T[e].ex[3]);
+    }
   }
 
   /* ---- colormap ------------------------------------------------------- */
@@ -245,7 +257,6 @@
 
      A tile without one falls back to painting the quantized field through
      the ramp, which is all a data-only tile can offer. */
-  var pending = 0;
   function paintField(tt) {
     var c2 = document.createElement("canvas");
     c2.width = tt.nx; c2.height = tt.ny;
@@ -287,25 +298,30 @@
     g.putImageData(img, 0, 0);
     tt.cv = c2; tt.ready = true;
   }
-  for (var pi = 0; pi < T.length; pi++) {
-    (function (tt, ti) {
-      if (tt.img) {
-        pending++;
-        var im = new Image();
-        im.onload = function () {
-          tt.cv = im; tt.ready = true;
-          featherTile(tt, ti);
-          if (--pending === 0) draw();      /* one redraw when all are in */
-        };
-        im.onerror = function () {
-          if (tt.nx && tt.ny) { paintField(tt); featherTile(tt, ti); }
-          if (--pending === 0) draw();
-        };
-        im.src = "data:image/png;base64," + tt.img;
-      } else if (tt.nx && tt.ny) {
-        paintField(tt); featherTile(tt, ti);
-      }
-    })(T[pi], pi);
+  function loadTiles(seq) {
+    var pending = 0;
+    for (var pi = 0; pi < T.length; pi++) {
+      (function (tt, ti) {
+        if (tt.img) {
+          pending++;
+          var im = new Image();
+          im.onload = function () {
+            if (seq !== _loadSeq) return;   /* a newer payload took over */
+            tt.cv = im; tt.ready = true;
+            featherTile(tt, ti);
+            if (--pending === 0) draw();    /* one redraw when all are in */
+          };
+          im.onerror = function () {
+            if (seq !== _loadSeq) return;
+            if (tt.nx && tt.ny) { paintField(tt); featherTile(tt, ti); }
+            if (--pending === 0) draw();
+          };
+          im.src = "data:image/png;base64," + tt.img;
+        } else if (tt.nx && tt.ny) {
+          paintField(tt); featherTile(tt, ti);
+        }
+      })(T[pi], pi);
+    }
   }
 
   /* ---- view ----------------------------------------------------------- */
@@ -350,8 +366,8 @@
      zooming back out returns to orbit. Regional payloads (old stitches)
      stay flat throughout. */
   var DEG = Math.PI / 180;
-  var GLOBAL_DATA = (EX[1] - EX[0]) >= 300;
-  var mode = GLOBAL_DATA ? "ortho" : "flat";
+  var GLOBAL_DATA = false;           /* set per payload by loadPayload */
+  var mode = "flat";
   var O = {clon: -95, clat: 38, R: 1};   /* the globe opens facing home */
   /* The polar DISCS — the npolar/spolar products' own framing, drawn from
      this payload: NorthPolarStereo with the pole at centre and the rim at
@@ -926,11 +942,13 @@
       for (var tt5 = 0; tt5 < 9; tt5++)
         ticks2.push(lo2 + (hi2 - lo2) * tt5 / 8);
     }
-    var bw = Math.min(0.5 * W, 560), bh = 12;
-    var bx = 14, by = H - 46;
+    /* clear of the HUD overlay (~26px of absolute-positioned chrome sits
+       over the canvas bottom): bar, tick row and label all end above it */
+    var bw = Math.min(0.5 * W, 560), bh = 14;
+    var bx = 14, by = H - 84;
     ctx.save();
-    ctx.fillStyle = TH ? hexA(TH.surface, 0.85) : "rgba(8,19,31,.85)";
-    ctx.fillRect(bx - 8, by - 8, bw + 16, 44);
+    ctx.fillStyle = TH ? hexA(TH.surface, 0.9) : "rgba(8,19,31,.9)";
+    ctx.fillRect(bx - 8, by - 8, bw + 16, 56);
     var n2 = ticks2.length - 1;
     for (var b2 = 0; b2 < n2; b2++) {
       var mid = ((ticks2[b2] + ticks2[b2 + 1]) / 2 - lo2)
@@ -945,19 +963,19 @@
     ctx.strokeStyle = TH ? hexA(TH.accent, 0.5) : "rgba(140,180,215,.5)";
     ctx.lineWidth = 1;
     ctx.strokeRect(bx, by, bw, bh);
-    ctx.font = "9px 'DejaVu Sans Mono',monospace";
+    ctx.font = "10px 'DejaVu Sans Mono',monospace";
     ctx.fillStyle = TH ? TH.text : "#e6e9f0";
     var lstep = Math.max(1, Math.ceil(ticks2.length / 9));
     for (var t3 = 0; t3 < ticks2.length; t3 += lstep) {
       var v3 = ticks2[t3];
       var txt = Math.abs(v3) >= 10 || v3 === Math.round(v3)
                 ? String(Math.round(v3)) : v3.toFixed(2).replace(/0$/, "");
-      ctx.fillText(txt, bx + t3 * bw / n2 - 3 * txt.length, by + bh + 11);
+      ctx.fillText(txt, bx + t3 * bw / n2 - 3 * txt.length, by + bh + 12);
     }
     if (label2) {
-      ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
+      ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
       ctx.fillStyle = TH ? (TH.accent_bright || TH.accent) : "#aee6ff";
-      ctx.fillText(label2, bx, by + bh + 23);
+      ctx.fillText(label2, bx, by + bh + 27);
     }
     ctx.restore();
   }
@@ -1216,16 +1234,18 @@
     draw();
   }, {passive: false});
 
-  document.getElementById("keys").innerHTML =
-    ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
-     '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
-     '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
-     '<span class="sw" style="background:' + JETC.SUP + '"></span>superposed'
-    ].join("&nbsp; ") + "<br>" +
-    (GLOBAL_DATA
-     ? "drag to spin · scroll in for the flat sector view · " +
-       "N / S for the polar discs · double-click for the globe"
-     : "drag to pan · scroll to zoom · double-click to reset");
+  function setKeys() {
+    document.getElementById("keys").innerHTML =
+      ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
+       '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
+       '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
+       '<span class="sw" style="background:' + JETC.SUP + '"></span>superposed'
+      ].join("&nbsp; ") + "<br>" +
+      (GLOBAL_DATA
+       ? "drag to spin · scroll in for the flat sector view · " +
+         "N / S for the polar discs · double-click for the globe"
+       : "drag to pan · scroll to zoom · double-click to reset");
+  }
 
   /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
      view around the same centre at the same span. */
@@ -1239,6 +1259,33 @@
             lat0: cy - dlat / 2, lat1: cy + dlat / 2};
     draw();
   });
-  FB.fit(cv); view = fitted(EX); if (mode === "ortho") fitOrtho(); draw();
+  /* ---- load: first boot and every product swap ------------------------
+     `first` fits the camera; a swap keeps whatever stand the user has --
+     same spin, same zoom, same disc -- and only replaces the data under
+     it. The one exception: a regional payload can't be orbited, so it
+     forces flat. */
+  function loadPayload(D2, first) {
+    if (!D2 || !D2.tiles) return;
+    D = D2;
+    var seq = ++_loadSeq;
+    applyChrome();
+    buildTiles();
+    loadTiles(seq);
+    GLOBAL_DATA = (EX[1] - EX[0]) >= 300;
+    if (first) {
+      mode = GLOBAL_DATA ? "ortho" : "flat";
+    } else if (!GLOBAL_DATA && mode !== "flat") {
+      mode = "flat"; view = fitted(EX);
+    }
+    COMP = null; COMPn = -1;   /* the world sheet belongs to the old data */
+    setKeys();
+    if (first) {
+      FB.fit(cv); view = fitted(EX);
+      if (mode === "ortho") fitOrtho();
+    }
+    draw();
+  }
+  window.FB_LOAD = function (payload) { loadPayload(payload, false); };
+  loadPayload(FB.payload("fb-data"), true);
 })();
 </script>

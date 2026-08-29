@@ -444,3 +444,29 @@ def test_an_edge_with_nothing_beneath_stays_hard():
     assert "function featherEdges(" in js
     for probe in ("iv.w", "iv.e", "iv.s", "iv.n"):
         assert probe in js, f"edge {probe} is not separately decided"
+
+
+def test_the_viewer_is_one_page_for_many_payloads():
+    """Product switches are payload swaps (window.FB_LOAD), not page loads:
+    the panel boots ONE viewer during the splash and hands it each product's
+    data, so the camera — pan, zoom, spin, disc — survives a switch and an
+    auto-refresh build lands without a flash. The boot itself rides the same
+    road, and tile decodes from a superseded payload go quiet (the seq
+    guard) — without it a slow product's images could land over the one
+    asked for after it."""
+    js = _template()
+    assert "window.FB_LOAD" in js, "the viewer cannot take a payload swap"
+    assert "function loadPayload(" in js
+    assert 'loadPayload(FB.payload("fb-data"), true)' in js, (
+        "the boot no longer rides the same road as a swap")
+    assert js.count("seq !== _loadSeq") >= 2, (
+        "a stale tile decode can paint over the newer payload")
+    assert "if (first)" in js, "a swap re-fits the camera it should keep"
+
+
+def test_the_colorbar_sits_clear_of_the_hud():
+    """~26px of absolutely-positioned HUD chrome sits over the canvas
+    bottom; the bar, its tick row and its label must all end above that
+    (the first cut drew at H-46 and the ramp clipped mid-bar on screen)."""
+    js = _template()
+    assert "by = H - 84" in js, "the colorbar is back under the HUD overlay"
