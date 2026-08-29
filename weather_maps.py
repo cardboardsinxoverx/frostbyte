@@ -3609,6 +3609,20 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
         t500_c = temp_500 - 273.15
         cls_grid = classify_jet_airmass(t500_c, cyc_curv, grid_y, hgt, level,
                                         wind_kts=wind_kts)
+    # The streak field: wind with the vortex ring and PREDOMINANTLY easterly
+    # maxima masked out (mirrors the axis tracer's no-backwards-jets gate; a
+    # summer Tropical Easterly Jet max would otherwise draw streaks with no
+    # axis) — but meridional flow where u ~ 0 keeps its streaks (blocking
+    # legs are real jets). Computed HERE rather than at the chart's streak
+    # block so the world view's streak lines mask exactly what the chart's
+    # do.
+    streak_base = None
+    if cls_grid is not None:
+        _u_sign = gaussian_filter(u, sigma=1.0)
+        _v_sign = gaussian_filter(v, sigma=1.0)
+        _easterly = _u_sign <= -0.3 * np.hypot(_u_sign, _v_sign)
+        streak_base = np.where(vortex_cell | _easterly, np.nan, wind_kts)
+
     out = {"jp": jp, "wind_kts": wind_kts, "tc_zone": tc_zone,
            "tc_centres": tc_centres, "cyc_curv": cyc_curv,
            "vortex_cell": vortex_cell, "gw_factor": gw_factor,
@@ -3616,7 +3630,7 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
            # the grid spacing rides along: the chart clamps axis seeds a
            # cell inside the frame with it, and a recompute would be the
            # second body this seam exists to forbid
-           "d_deg": _d_deg,
+           "d_deg": _d_deg, "streak_base": streak_base,
            "sel": None, "mask_thr": None, "core_thr": None,
            "mask_eff": None, "core_eff": None,
            "u_smooth": None, "v_smooth": None, "cores": []}
@@ -3678,6 +3692,280 @@ def jet_core_analysis(grid_x, grid_y, hgt, u, v, temp_500, level):
     out.update(sel=_sel, mask_thr=mask_thr, core_thr=core_thr,
                mask_eff=mask_eff, core_eff=core_eff,
                u_smooth=u_smooth, v_smooth=v_smooth, cores=cores)
+    return out
+
+
+def trace_jet_axes(ax, grid_x, grid_y, jca, extent):
+    """The jet-axis TRACING — the same one body, two callers rule the rest
+    of the jet block follows. The CHART calls this with its own axes and
+    keeps every artist exactly as it always drew them: per-seed streamplot,
+    per-vertex class coloring, clip_jet_axis trim, one black-cased arrow at
+    the surviving downstream end. fb_meso_global calls it with a throwaway
+    PlateCarree axes that is never rendered, and takes the RETURN instead:
+    the traced trajectories as constant-class runs of [lon, lat] points,
+    ready for the browser to stroke.
+
+    `jca` is jet_core_analysis' dict; nothing is recomputed here that the
+    seam already computed. Returns [] when there is nothing to trace."""
+    from matplotlib.colors import BoundaryNorm, ListedColormap
+
+    jp = jca["jp"]
+    wind_kts = jca["wind_kts"]
+    vortex_cell = jca["vortex_cell"]
+    gw_factor = jca["gw_factor"]
+    cls_grid = jca["cls_grid"]
+    u_smooth = jca["u_smooth"]
+    v_smooth = jca["v_smooth"]
+    _sel = jca["sel"]
+    mask_thr = jca["mask_thr"]
+    d_deg = jca["d_deg"]
+    if cls_grid is None or not jca["cores"]:
+        return []
+
+    # --- TC firewall + trace mask ---------------------------------
+    # The ONLY thing NaN-ed out of the integration field is the vortex
+    # firewall: streamplot integrates 'both' directions, so a legit
+    # jet streamline that brushes a TC would otherwise get captured
+    # and loop the closed circulation. That firewall is a real
+    # topological hazard and has to be a hard hole in the field.
+    #
+    # The SPEED floor deliberately is NOT applied here — it is applied
+    # to the drawn polyline afterwards by clip_jet_axis(). Putting it
+    # in the field was the bug behind "the jet axis is cut off": a
+    # streamline follows the wind, the wind is not parallel to its own
+    # isotachs, so the trajectory crosses the membership isotach a few
+    # degrees from the core and dies on the NaN there. Measured on the
+    # 2026-07-29 CONUS chart, that cost 6 deg of drawn axis out of a
+    # 50-deg jet, and it was NOT a resolution artifact — the native
+    # 0.1-deg grid truncated at exactly the same place as cartopy's
+    # 60x60 regrid. Trace on the flow, trim the line: same end points,
+    # no severed middle.
+    trace_floor = (mask_thr * np.minimum(gw_factor, 1.0) * 0.85)
+    jet_grade = (wind_kts >= trace_floor) & (~vortex_cell)
+    u_jet = np.where(~vortex_cell, u_smooth, np.nan)
+    v_jet = np.where(~vortex_cell, v_smooth, np.nan)
+
+    # --- color field from class sentinels --------------------------
+    # classify_jet_airmass already applied the thermal boundaries
+    # (-16/-34 C), the |lat| gates, the STJ height floor, and BOTH
+    # curvature demotions (STJ = anticyclonic-only, AJ = cyclonic-
+    # only; each demotes to PFJ). Sentinels per class keep the
+    # streamline coloring crisp: AJ -40, PFJ -20, STJ 0, and a
+    # confirmed STJ/PFJ superposition paints +20 near its core.
+    jet_color_field = np.select(_sel, [-40.0, -20.0, 0.0])
+
+    cores = jca["cores"]
+
+    for c in cores:
+        if c['superposed']:
+            _dlon_s = (grid_x - c['lon']) * np.cos(np.deg2rad(grid_y))
+            _dd_s = np.hypot(_dlon_s, grid_y - c['lat'])
+            jet_color_field[(_dd_s <= 3.0) &
+                            (wind_kts >= jp['mask'][JET_PFJ])] = 20.0
+
+    # Cap the dynamic linewidth so the fixed 5-pt black halo always
+    # survives (the ME 200-hPa STJ tops 200 kt -> lw 6.7 uncapped).
+    lw_dynamic = np.minimum(wind_kts / 30.0, 4.5)
+
+    cmap_jets = ListedColormap([JET_CLASS_COLORS[JET_AJ],
+                                JET_CLASS_COLORS[JET_PFJ],
+                                JET_CLASS_COLORS[JET_STJ],
+                                JET_SUP_COLOR])
+    bounds = [-80, -34, -16, 5, 40]
+    norm_jets = BoundaryNorm(bounds, cmap_jets.N)
+
+    # Integration mesh for the axis traces. On a GLOBAL frame this
+    # is decimated, and only this -- the fill, the contours and the
+    # clip mask below all keep the full grid.
+    #
+    # A jet axis is a large-scale curve: it is traced through a field
+    # already smoothed to u_smooth/v_smooth, and its drawn line moves
+    # by well under a linewidth when the integration step doubles.
+    # What DOES double is the number of RK steps each trajectory
+    # takes to cross a 360-degree domain, once per seeded core -- and
+    # that, with the axis budget above, is the seventeen minutes a
+    # measured world run spent here.
+    #
+    # Decimating the mesh (not the data) keeps every field's values
+    # exactly as computed; the tracer simply reads them at every
+    # other point. clip_jet_axis still trims against the FULL-
+    # resolution jet_grade, so the ends of the line land where the
+    # jet-grade flow really ends.
+    _tr = 2 if (extent[1] - extent[0]) > 150 else 1
+    if _tr > 1:
+        print(f"  · Global frame: tracing jet axes on every "
+              f"{_tr}nd grid point (the drawn line is unchanged; the "
+              f"integration is {_tr * _tr}x cheaper).")
+    x_1d = grid_x[0, ::_tr]
+    y_1d = grid_y[::_tr, 0]
+    u_jet = u_jet[::_tr, ::_tr]
+    v_jet = v_jet[::_tr, ::_tr]
+    jet_color_field = jet_color_field[::_tr, ::_tr]
+    lw_dynamic = lw_dynamic[::_tr, ::_tr]
+
+    # One streamplot call PER seed: every call gets a fresh density
+    # occupancy grid, so parallel STJ/PFJ axes 3-6° apart BOTH render
+    # (a single call would suppress the second line as too close).
+    # The flip side: integration_direction='both' traces the WHOLE
+    # jet from any seed, so two same-class maxes far apart along ONE
+    # jet would stack duplicate axes. Draw strongest-first and skip a
+    # seed within 2° of an already-traced SAME-class trajectory —
+    # different classes are never suppressed (that's the split-flow
+    # case the per-seed calls exist for). Its jet-max star stays.
+    _traced = []            # (core, segs, color array) per seed
+    drawn_paths = {cid: np.empty((0, 2)) for cid in
+                   (JET_AJ, JET_PFJ, JET_STJ)}
+    for c in sorted(cores, key=lambda k: -k['kt']):
+        # seed=False members are secondary maxima on an already-traced
+        # jet: they keep their star, they never re-trace an axis.
+        if not c.get('seed', True):
+            continue
+        prev = drawn_paths[c['cls']]
+        if prev.size:
+            _dlon_p = (prev[:, 0] - c['lon']) * np.cos(np.deg2rad(c['lat']))
+            if float(np.min(np.hypot(_dlon_p, prev[:, 1] - c['lat']))) < 2.0:
+                print(f"  ↩ {JET_CLASS_NAMES[c['cls']]} {c['kt']:.0f} kt at "
+                      f"({c['lat']:.1f}, {c['lon']:.1f}): same-class axis already "
+                      f"traced through here — marker kept, duplicate line skipped")
+                continue
+        # Clamp the seed just inside the MAP FRAME: cartopy's
+        # streamplot regrids the vector field to the axes extent, so
+        # a seed in the 0.5° data fringe outside the frame raises
+        # "Starting point outside of data boundaries" — which the
+        # outer try/except would turn into a blank map. A fringe
+        # core's axis still traces from the frame edge along the
+        # whole jet (integration_direction='both').
+        _sx = float(np.clip(c['lon'], extent[0] + d_deg,
+                            extent[1] - d_deg))
+        _sy = float(np.clip(c['lat'], extent[2] + d_deg,
+                            extent[3] - d_deg))
+        # The axis is coloured PER VERTEX, from the class of the cell
+        # each step passes through -- not in one colour off the seed.
+        #
+        # The class is a property of a CELL. The trajectory is not: it
+        # is integrated on the flow with only the vortex firewall
+        # punched out of it (see the trace-mask note above), so nothing
+        # keeps a streamline inside the class it was seeded in, and
+        # nothing should -- a jet that runs out of subtropical air into
+        # polar air is a real thing that happens, and stopping the line
+        # at the boundary would sever an axis that is physically
+        # continuous. What was wrong was PAINTING the whole line the
+        # seed's colour: an STJ seed whose trajectory curved down into
+        # a trough drew a fully subtropical-coloured axis through
+        # polar-front air, and the chart asserted a class for ground
+        # the line only passed over.
+        #
+        # jet_color_field carries one sentinel per class (AJ -40,
+        # PFJ -20, STJ 0, a confirmed superposition +20) and
+        # norm_jets/cmap_jets map those onto the same colours the
+        # class rings and the core stars use, so the axis still reads
+        # as one jet with its streaks -- it just changes colour where
+        # the air it is in changes. Where a line runs one class end to
+        # end, which is the common case, nothing about it changes.
+        #
+        # streamplot with an ARRAY colour emits one two-point segment
+        # per vertex pair with the colour array aligned 1:1, which is
+        # the same property clip_jet_axis relies on to trim per-vertex
+        # (it was written for this case and has been taking the
+        # solid-colour fallback ever since).
+        #
+        # streamplot INTERPOLATES the field along the trajectory, so a
+        # segment straddling a class boundary carries an in-between
+        # value; norm_jets quantises it back into a class bin, so the
+        # drawn colour is always one of the four. The one way that
+        # could invent a class is a boundary whose two sides sit either
+        # side of a THIRD bin -- AJ (-40) directly against STJ (0)
+        # would interpolate through the PFJ bin and paint a PFJ segment
+        # on a boundary that has no PFJ air on it. The classifier's own
+        # latitude gates make that geometry impossible (AJ needs
+        # |lat| >= 50, STJ |lat| <= 40, so the two can never be
+        # adjacent), but it is the assumption to check first if a
+        # one-segment class ever shows up somewhere absurd.
+        _axis_c = (JET_SUP_COLOR if c['superposed']
+                   else JET_CLASS_COLORS[c['cls']])
+        strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
+                             color=jet_color_field,
+                             cmap=cmap_jets, norm=norm_jets,
+                             linewidth=lw_dynamic, arrowsize=3.0,
+                             start_points=[(_sx, _sy)], density=2.0,
+                             integration_direction='both',
+                             zorder=4.5, transform=ccrs.PlateCarree())
+        # No casing on the axis. One stroke width has to serve a
+        # line whose own width varies along its length (lw_dynamic
+        # scales it with speed), so any casing reads thin at the core
+        # and heavy on the flanks -- there is no width that is right
+        # everywhere. The line carries itself: class-coloured, and
+        # thicker than anything else on the chart.
+        # Trim the traced line back to jet-grade flow (see
+        # clip_jet_axis: the speed floor is a POST filter, never a
+        # NaN in the integration field).
+        clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
+        _segs = strm.lines.get_segments()
+        # One arrow at the surviving downstream end. streamplot's own
+        # mid-line arrows are unreliable here -- clip_jet_axis removes
+        # any that sat on a trimmed tail, leaving axes with no
+        # direction at all. See arrow_jet_axis_end.
+        # The arrow takes the class of the ground it is STANDING on,
+        # not the seed's: it marks the downstream end, which is the end
+        # most likely to have left the class it started in, and an
+        # STJ-coloured arrowhead on a PFJ-coloured tail would put the
+        # contradiction at the one place the eye goes first.
+        arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
+                           color=_class_color_at(_segs, grid_x, grid_y,
+                                                 cls_grid, _axis_c)
+                           if not c['superposed'] else _axis_c)
+        if _segs:
+            drawn_paths[c['cls']] = np.vstack([prev] + _segs)
+            _arr = strm.lines.get_array()
+            _traced.append((c, [np.asarray(sg, dtype=float)
+                                for sg in _segs],
+                            None if _arr is None
+                            else np.asarray(_arr, dtype=float)))
+    if cores:
+        for patch in ax.patches:
+            if type(patch) == matplotlib.patches.FancyArrowPatch:
+                patch.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
+                patch.set_zorder(4.6)
+
+
+    # ---- the geometry, for the caller that draws in a browser ----------
+    # Segments arrive one vertex pair at a time with the color array
+    # aligned 1:1 (the same property clip_jet_axis relies on); stitching
+    # consecutive same-class segments back into runs gives the viewer the
+    # chart's per-vertex class coloring at polyline cost. The LAST run of
+    # each seed carries the arrow, on the class of the ground it stands on
+    # -- the chart's own rule for where the arrowhead's color comes from.
+    out = []
+    for c, segs, vals in _traced:
+        seed_cls = ("SUP" if c["superposed"]
+                    else JET_CLASS_NAMES.get(c["cls"], "PFJ"))
+        runs, cur, cur_cls = [], [], None
+        for k, seg in enumerate(segs):
+            if vals is not None and k < len(vals) and np.isfinite(vals[k]):
+                v = float(vals[k])
+                name = ("AJ" if v < bounds[1] else
+                        "PFJ" if v < bounds[2] else
+                        "STJ" if v < bounds[3] else "SUP")
+            else:
+                name = seed_cls
+            p0, p1 = seg[0], seg[-1]
+            joined = (bool(cur) and name == cur_cls
+                      and abs(cur[-1][0] - float(p0[0])) < 1e-9
+                      and abs(cur[-1][1] - float(p0[1])) < 1e-9)
+            if joined:
+                cur.append([float(p1[0]), float(p1[1])])
+            else:
+                if len(cur) >= 2:
+                    runs.append({"cls": cur_cls, "pts": cur})
+                cur = [[float(p0[0]), float(p0[1])],
+                       [float(p1[0]), float(p1[1])]]
+                cur_cls = name
+        if len(cur) >= 2:
+            runs.append({"cls": cur_cls, "pts": cur})
+        if runs:
+            runs[-1]["arrow"] = True
+            out.append({"cls": JET_CLASS_NAMES.get(c["cls"], ""),
+                        "sup": bool(c["superposed"]), "runs": runs})
     return out
 
 
@@ -15908,17 +16196,10 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             _d_deg = _jca["d_deg"]     # the axis-seed clamp reads it below
 
             if cls_grid_300 is not None:
-                # Per-class ladders, drawn in the class color, labelled
-                # "<CLS> <kt> kt". PREDOMINANTLY easterly maxima are masked
-                # out (mirrors the axis tracer's no-backwards-jets gate; a
-                # summer Tropical Easterly Jet max would otherwise draw
-                # streaks with no axis) — but meridional flow where u ~ 0
-                # keeps its streaks (blocking legs are real jets).
-                _u_sign = gaussian_filter(u, sigma=1.0)
-                _v_sign = gaussian_filter(v, sigma=1.0)
-                _easterly = _u_sign <= -0.3 * np.hypot(_u_sign, _v_sign)
-                streak_base = np.where(vortex_cell_300 | _easterly,
-                                       np.nan, wind_kts)
+                # Per-class ladders. The masked field comes off the seam
+                # (see jet_core_analysis's streak_base note), so the world
+                # view's streak lines and these drawn ones mask identically.
+                streak_base = _jca["streak_base"]
                 # NaN = unhatched; a hatched cell carries its oval's bounding
                 # level. Filled by the CORE block (hatch_jet_max runs per
                 # star, and stars exist only once the cores are seeded), then
@@ -16051,219 +16332,19 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         # block only runs when it produced a class grid (wind_speed chart at
         # 30000/20000 Pa with a 500-hPa temperature fetch).
         if level in (30000, 20000) and cls_grid_300 is not None:
-            from matplotlib.colors import BoundaryNorm, ListedColormap
             import matplotlib.lines as mlines
 
-            # Thresholds, gates, smoothing and the narration all came from
-            # jet_core_analysis (the sweaty block in the log above) — this
-            # block draws from what it handed back and computes nothing.
-            u_smooth = _jca["u_smooth"]
-            v_smooth = _jca["v_smooth"]
-            _sel = _jca["sel"]
-            mask_thr = _jca["mask_thr"]
             # The legend block far below asks which classes actually reached
             # jet grade inside the frame; the mask is one comparison, so it
             # is recomputed here rather than shipped across the seam.
             jet_mask = wind_kts >= _jca["mask_eff"]
 
-            # --- TC firewall + trace mask ---------------------------------
-            # The ONLY thing NaN-ed out of the integration field is the vortex
-            # firewall: streamplot integrates 'both' directions, so a legit
-            # jet streamline that brushes a TC would otherwise get captured
-            # and loop the closed circulation. That firewall is a real
-            # topological hazard and has to be a hard hole in the field.
-            #
-            # The SPEED floor deliberately is NOT applied here — it is applied
-            # to the drawn polyline afterwards by clip_jet_axis(). Putting it
-            # in the field was the bug behind "the jet axis is cut off": a
-            # streamline follows the wind, the wind is not parallel to its own
-            # isotachs, so the trajectory crosses the membership isotach a few
-            # degrees from the core and dies on the NaN there. Measured on the
-            # 2026-07-29 CONUS chart, that cost 6 deg of drawn axis out of a
-            # 50-deg jet, and it was NOT a resolution artifact — the native
-            # 0.1-deg grid truncated at exactly the same place as cartopy's
-            # 60x60 regrid. Trace on the flow, trim the line: same end points,
-            # no severed middle.
-            trace_floor = (mask_thr * np.minimum(gw_factor_300, 1.0) * 0.85)
-            jet_grade = (wind_kts >= trace_floor) & (~vortex_cell_300)
-            u_jet = np.where(~vortex_cell_300, u_smooth, np.nan)
-            v_jet = np.where(~vortex_cell_300, v_smooth, np.nan)
-
-            # --- color field from class sentinels --------------------------
-            # classify_jet_airmass already applied the thermal boundaries
-            # (-16/-34 C), the |lat| gates, the STJ height floor, and BOTH
-            # curvature demotions (STJ = anticyclonic-only, AJ = cyclonic-
-            # only; each demotes to PFJ). Sentinels per class keep the
-            # streamline coloring crisp: AJ -40, PFJ -20, STJ 0, and a
-            # confirmed STJ/PFJ superposition paints +20 near its core.
-            jet_color_field = np.select(_sel, [-40.0, -20.0, 0.0])
-
+            # The TRACING lives in trace_jet_axes now — one body, two
+            # callers, same rule as jet_core_analysis: this chart passes its
+            # own axes and keeps every drawn artist exactly as before; the
+            # world view passes a throwaway axes and takes the geometry.
+            trace_jet_axes(ax, grid_x, grid_y, _jca, list(EXTENT))
             cores = _jca["cores"]
-
-            for c in cores:
-                if c['superposed']:
-                    _dlon_s = (grid_x - c['lon']) * np.cos(np.deg2rad(grid_y))
-                    _dd_s = np.hypot(_dlon_s, grid_y - c['lat'])
-                    jet_color_field[(_dd_s <= 3.0) &
-                                    (wind_kts >= jp['mask'][JET_PFJ])] = 20.0
-
-            # Cap the dynamic linewidth so the fixed 5-pt black halo always
-            # survives (the ME 200-hPa STJ tops 200 kt -> lw 6.7 uncapped).
-            lw_dynamic = np.minimum(wind_kts / 30.0, 4.5)
-
-            cmap_jets = ListedColormap([JET_CLASS_COLORS[JET_AJ],
-                                        JET_CLASS_COLORS[JET_PFJ],
-                                        JET_CLASS_COLORS[JET_STJ],
-                                        JET_SUP_COLOR])
-            bounds = [-80, -34, -16, 5, 40]
-            norm_jets = BoundaryNorm(bounds, cmap_jets.N)
-
-            # Integration mesh for the axis traces. On a GLOBAL frame this
-            # is decimated, and only this -- the fill, the contours and the
-            # clip mask below all keep the full grid.
-            #
-            # A jet axis is a large-scale curve: it is traced through a field
-            # already smoothed to u_smooth/v_smooth, and its drawn line moves
-            # by well under a linewidth when the integration step doubles.
-            # What DOES double is the number of RK steps each trajectory
-            # takes to cross a 360-degree domain, once per seeded core -- and
-            # that, with the axis budget above, is the seventeen minutes a
-            # measured world run spent here.
-            #
-            # Decimating the mesh (not the data) keeps every field's values
-            # exactly as computed; the tracer simply reads them at every
-            # other point. clip_jet_axis still trims against the FULL-
-            # resolution jet_grade, so the ends of the line land where the
-            # jet-grade flow really ends.
-            _tr = 2 if (EXTENT[1] - EXTENT[0]) > 150 else 1
-            if _tr > 1:
-                print(f"  · Global frame: tracing jet axes on every "
-                      f"{_tr}nd grid point (the drawn line is unchanged; the "
-                      f"integration is {_tr * _tr}x cheaper).")
-            x_1d = grid_x[0, ::_tr]
-            y_1d = grid_y[::_tr, 0]
-            u_jet = u_jet[::_tr, ::_tr]
-            v_jet = v_jet[::_tr, ::_tr]
-            jet_color_field = jet_color_field[::_tr, ::_tr]
-            lw_dynamic = lw_dynamic[::_tr, ::_tr]
-
-            # One streamplot call PER seed: every call gets a fresh density
-            # occupancy grid, so parallel STJ/PFJ axes 3-6° apart BOTH render
-            # (a single call would suppress the second line as too close).
-            # The flip side: integration_direction='both' traces the WHOLE
-            # jet from any seed, so two same-class maxes far apart along ONE
-            # jet would stack duplicate axes. Draw strongest-first and skip a
-            # seed within 2° of an already-traced SAME-class trajectory —
-            # different classes are never suppressed (that's the split-flow
-            # case the per-seed calls exist for). Its jet-max star stays.
-            drawn_paths = {cid: np.empty((0, 2)) for cid in
-                           (JET_AJ, JET_PFJ, JET_STJ)}
-            for c in sorted(cores, key=lambda k: -k['kt']):
-                # seed=False members are secondary maxima on an already-traced
-                # jet: they keep their star, they never re-trace an axis.
-                if not c.get('seed', True):
-                    continue
-                prev = drawn_paths[c['cls']]
-                if prev.size:
-                    _dlon_p = (prev[:, 0] - c['lon']) * np.cos(np.deg2rad(c['lat']))
-                    if float(np.min(np.hypot(_dlon_p, prev[:, 1] - c['lat']))) < 2.0:
-                        print(f"  ↩ {JET_CLASS_NAMES[c['cls']]} {c['kt']:.0f} kt at "
-                              f"({c['lat']:.1f}, {c['lon']:.1f}): same-class axis already "
-                              f"traced through here — marker kept, duplicate line skipped")
-                        continue
-                # Clamp the seed just inside the MAP FRAME: cartopy's
-                # streamplot regrids the vector field to the axes extent, so
-                # a seed in the 0.5° data fringe outside the frame raises
-                # "Starting point outside of data boundaries" — which the
-                # outer try/except would turn into a blank map. A fringe
-                # core's axis still traces from the frame edge along the
-                # whole jet (integration_direction='both').
-                _sx = float(np.clip(c['lon'], EXTENT[0] + _d_deg,
-                                    EXTENT[1] - _d_deg))
-                _sy = float(np.clip(c['lat'], EXTENT[2] + _d_deg,
-                                    EXTENT[3] - _d_deg))
-                # The axis is coloured PER VERTEX, from the class of the cell
-                # each step passes through -- not in one colour off the seed.
-                #
-                # The class is a property of a CELL. The trajectory is not: it
-                # is integrated on the flow with only the vortex firewall
-                # punched out of it (see the trace-mask note above), so nothing
-                # keeps a streamline inside the class it was seeded in, and
-                # nothing should -- a jet that runs out of subtropical air into
-                # polar air is a real thing that happens, and stopping the line
-                # at the boundary would sever an axis that is physically
-                # continuous. What was wrong was PAINTING the whole line the
-                # seed's colour: an STJ seed whose trajectory curved down into
-                # a trough drew a fully subtropical-coloured axis through
-                # polar-front air, and the chart asserted a class for ground
-                # the line only passed over.
-                #
-                # jet_color_field carries one sentinel per class (AJ -40,
-                # PFJ -20, STJ 0, a confirmed superposition +20) and
-                # norm_jets/cmap_jets map those onto the same colours the
-                # class rings and the core stars use, so the axis still reads
-                # as one jet with its streaks -- it just changes colour where
-                # the air it is in changes. Where a line runs one class end to
-                # end, which is the common case, nothing about it changes.
-                #
-                # streamplot with an ARRAY colour emits one two-point segment
-                # per vertex pair with the colour array aligned 1:1, which is
-                # the same property clip_jet_axis relies on to trim per-vertex
-                # (it was written for this case and has been taking the
-                # solid-colour fallback ever since).
-                #
-                # streamplot INTERPOLATES the field along the trajectory, so a
-                # segment straddling a class boundary carries an in-between
-                # value; norm_jets quantises it back into a class bin, so the
-                # drawn colour is always one of the four. The one way that
-                # could invent a class is a boundary whose two sides sit either
-                # side of a THIRD bin -- AJ (-40) directly against STJ (0)
-                # would interpolate through the PFJ bin and paint a PFJ segment
-                # on a boundary that has no PFJ air on it. The classifier's own
-                # latitude gates make that geometry impossible (AJ needs
-                # |lat| >= 50, STJ |lat| <= 40, so the two can never be
-                # adjacent), but it is the assumption to check first if a
-                # one-segment class ever shows up somewhere absurd.
-                _axis_c = (JET_SUP_COLOR if c['superposed']
-                           else JET_CLASS_COLORS[c['cls']])
-                strm = ax.streamplot(x_1d, y_1d, u_jet, v_jet,
-                                     color=jet_color_field,
-                                     cmap=cmap_jets, norm=norm_jets,
-                                     linewidth=lw_dynamic, arrowsize=3.0,
-                                     start_points=[(_sx, _sy)], density=2.0,
-                                     integration_direction='both',
-                                     zorder=4.5, transform=ccrs.PlateCarree())
-                # No casing on the axis. One stroke width has to serve a
-                # line whose own width varies along its length (lw_dynamic
-                # scales it with speed), so any casing reads thin at the core
-                # and heavy on the flanks -- there is no width that is right
-                # everywhere. The line carries itself: class-coloured, and
-                # thicker than anything else on the chart.
-                # Trim the traced line back to jet-grade flow (see
-                # clip_jet_axis: the speed floor is a POST filter, never a
-                # NaN in the integration field).
-                clip_jet_axis(ax, strm, grid_x, grid_y, jet_grade)
-                _segs = strm.lines.get_segments()
-                # One arrow at the surviving downstream end. streamplot's own
-                # mid-line arrows are unreliable here -- clip_jet_axis removes
-                # any that sat on a trimmed tail, leaving axes with no
-                # direction at all. See arrow_jet_axis_end.
-                # The arrow takes the class of the ground it is STANDING on,
-                # not the seed's: it marks the downstream end, which is the end
-                # most likely to have left the class it started in, and an
-                # STJ-coloured arrowhead on a PFJ-coloured tail would put the
-                # contradiction at the one place the eye goes first.
-                arrow_jet_axis_end(ax, _segs, x_1d, y_1d, u_jet, v_jet,
-                                   color=_class_color_at(_segs, grid_x, grid_y,
-                                                         cls_grid_300, _axis_c)
-                                   if not c['superposed'] else _axis_c)
-                if _segs:
-                    drawn_paths[c['cls']] = np.vstack([prev] + _segs)
-            if cores:
-                for patch in ax.patches:
-                    if type(patch) == matplotlib.patches.FancyArrowPatch:
-                        patch.set_path_effects([pe.Stroke(linewidth=2.0, foreground='black'), pe.Normal()])
-                        patch.set_zorder(4.6)
 
             # --- jet max markers -------------------------------------------
             # Stars stay at the true core. (No "STJ 113 kt" tag any more --

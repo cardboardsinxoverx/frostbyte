@@ -21,13 +21,14 @@ that ladder pins) — runs the blend, and hands the grid straight to the
 browser-side viewer. The browser paints the isotach ramp and answers hover
 queries from the array; nothing is rasterized in Python at all.
 
-The jet CORES ride along: weather_maps.jet_core_analysis is the compute half
-of the chart's own jet block — same classification, same vortex gates, same
-gradient-wind scaling, one body with two callers — so the maxima starred on
-this view are exactly the ones the drawn chart would star. What stays behind
-is the traced AXES: each axis is a streamline integration through the chart's
-matplotlib field, minutes apiece on a world frame, so the stitch remains the
-view with axes on it and this is the view that exists minutes after you ask.
+The whole jet block rides along, through the same seams the chart draws
+from: weather_maps.jet_core_analysis for the classification, gates and cores,
+and weather_maps.trace_jet_axes for the traced axes — the identical
+streamplot, dedupe, clip and per-vertex class coloring, run on a throwaway
+axes and harvested as geometry instead of artists. The per-class streak
+ladders come off the same masked field the chart contours, in the chart's own
+grayscale. One body everywhere, so this view can never disagree with the
+sector charts about where the jet is, what class it is, or how fast.
 """
 
 import logging
@@ -73,6 +74,72 @@ def _height_lines(grid_x, grid_y, hgt, level_pa):
     return out
 
 
+def _trace_axes(grid_x, grid_y, jca):
+    """The chart's OWN axis tracer, run for geometry: weather_maps.
+    trace_jet_axes gets a throwaway PlateCarree axes that is never rendered
+    (a bare Figure, no canvas — safe off the UI thread) and hands back the
+    traced trajectories as constant-class runs. Same streamplot params,
+    same dedupe, same clip, same per-vertex class coloring the drawn
+    charts carry — because it is the same function."""
+    import cartopy.crs as ccrs
+    from matplotlib.figure import Figure
+    import weather_maps as wm
+    if jca["cls_grid"] is None or not jca["cores"]:
+        return []
+    fig = Figure(figsize=(18, 11))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent(list(wm.EXTENT), crs=ccrs.PlateCarree())
+    traced = wm.trace_jet_axes(ax, grid_x, grid_y, jca, list(wm.EXTENT))
+    out = []
+    for t in traced:
+        for run in t["runs"]:
+            out.append({"pts": run["pts"], "cls": run["cls"],
+                        "arrow": bool(run.get("arrow"))})
+    return out
+
+
+def _streak_lines(grid_x, grid_y, jca, level_pa):
+    """The chart's per-class isotach streak ladders, as geometry: the
+    class-masked streak_base off the seam, the fill ladder trimmed to each
+    class's span, and the chart's own grayscale ramp riding each line —
+    gray by design, because isotachs are speed and the axis is the jet
+    (the chart's words). Traced on the wire-thinned grid like the height
+    contours."""
+    import contourpy
+    import weather_maps as wm
+    if jca["cls_grid"] is None or jca["streak_base"] is None:
+        return []
+    sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
+    gx = np.asarray(grid_x)[::sy, ::sx]
+    gy = np.asarray(grid_y)[::sy, ::sx]
+    ladder = [float(v) for v in wm.jet_fill_levels(jca["wind_kts"], 200)]
+    out = []
+    for cid in (wm.JET_AJ, wm.JET_PFJ, wm.JET_STJ):
+        name = wm.JET_CLASS_NAMES.get(cid, "")
+        fld = np.where(jca["cls_grid"] == cid, jca["streak_base"], np.nan)
+        if not np.isfinite(fld).any():
+            continue
+        lo, hi = float(np.nanmin(fld)), float(np.nanmax(fld))
+        lv = [v for v in ladder if lo < v <= hi]
+        if not lv:
+            continue
+        grays = wm.streak_line_grays(lv)
+        f2 = fld[::sy, ::sx]
+        cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(f2))
+        for v, g in zip(lv, grays):
+            gval = round(float(g[0]), 3)
+            for seg in cg.lines(float(v)):
+                seg = np.asarray(seg)
+                if seg.shape[0] < 3:
+                    continue
+                pts = seg[::2]
+                if not np.array_equal(pts[-1], seg[-1]):
+                    pts = np.vstack([pts, seg[-1]])
+                out.append({"kt": int(round(v)), "cls": name, "g": gval,
+                            "pts": pts.tolist()})
+    return out
+
+
 def build_tile(level_pa):
     """The blended global field at `level_pa`, as one fb_meso_web data tile.
 
@@ -108,7 +175,7 @@ def build_tile(level_pa):
         # failure degrades to a field without stars rather than no field:
         # partial truth drawn plainly beats an error for the half that
         # worked (the stitch's skipped-region rule, applied to a fetch).
-        cores = []
+        cores, axes, streaks = [], [], []
         if level_pa in (30000, 20000):
             temp_500 = None
             try:
@@ -124,6 +191,8 @@ def build_tile(level_pa):
                           "cls": wm.JET_CLASS_NAMES.get(c["cls"], ""),
                           "superposed": bool(c.get("superposed", False))}
                          for c in jca["cores"]]
+                axes = _trace_axes(grid_x, grid_y, jca)
+                streaks = _streak_lines(grid_x, grid_y, jca, level_pa)
 
         # NOT _UA_SOURCE_TAG: the engine's tag names the LAST tier blended
         # over the base ("NAM 3 km/GFS"), which is the truth over the nest
@@ -135,7 +204,7 @@ def build_tile(level_pa):
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
         return fb_meso_web.tile(grid_x, grid_y, u, v,
                                 name=GLOBAL_TILE_NAME, source=src,
-                                cores=cores,
+                                axes=axes, cores=cores, streaks=streaks,
                                 hgt_lines=_height_lines(grid_x, grid_y,
                                                         hgt, level_pa))
     finally:
@@ -156,6 +225,5 @@ def emit(out_dir, level_pa, tile=None):
     return fb_meso_web.emit(
         out_dir, f"global_{mb}mb", [tile],
         meta={"title": f"Global {mb} mb Wind",
-              "source": f"{tile.get('source', '')} field · "
-                        f"jet axes ride the stitch",
+              "source": f"{tile.get('source', '')} · jet streaks & axes",
               "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})

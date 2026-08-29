@@ -101,6 +101,7 @@
             ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
             spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
             axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
+            streaks: t.streaks || [],
             img: t.img || null, cv: null, ready: false});
   }
   /* Union of every tile, for the initial view and the double-click reset:
@@ -467,6 +468,48 @@
       }
     }
 
+    /* jet streak ladders — the charts' grayscale isotach rings, dashed,
+       darker as the speed climbs (streak_line_grays rides each line as
+       `g`). Gray by the charts' own design: isotachs are speed, the
+       class-colored axis is the jet. */
+    ctx.setLineDash([6, 4]);
+    var stlbl = [];
+    for (var sti = 0; sti < T.length; sti++) {
+      var SL = T[sti].streaks || [];
+      for (var si = 0; si < SL.length; si++) {
+        var sp2 = SL[si].pts;
+        if (sp2.length < 2) continue;
+        var g8 = Math.round((SL[si].g || 0.3) * 255);
+        ctx.strokeStyle = "rgba(" + g8 + "," + g8 + "," + g8 + ",.95)";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(lon2p(sp2[0][0]), lat2p(sp2[0][1]));
+        for (var sj = 1; sj < sp2.length; sj++) {
+          if (Math.abs(sp2[sj][0] - sp2[sj - 1][0]) > 180)
+            ctx.moveTo(lon2p(sp2[sj][0]), lat2p(sp2[sj][1]));
+          else ctx.lineTo(lon2p(sp2[sj][0]), lat2p(sp2[sj][1]));
+        }
+        ctx.stroke();
+        if (vspan < 160) {
+          var mid = sp2[Math.floor(sp2.length / 2)];
+          stlbl.push([lon2p(mid[0]), lat2p(mid[1]),
+                      SL[si].cls + " " + SL[si].kt + " kt", g8]);
+        }
+      }
+    }
+    ctx.setLineDash([]);
+    if (stlbl.length) {
+      ctx.font = "10px 'DejaVu Sans Mono',monospace";
+      for (var sl2 = 0; sl2 < stlbl.length; sl2++) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = TH ? hexA(TH.text, 0.65) : "rgba(5,12,20,.9)";
+        ctx.strokeText(stlbl[sl2][2], stlbl[sl2][0] + 3, stlbl[sl2][1] - 3);
+        ctx.fillStyle = "rgba(" + stlbl[sl2][3] + "," + stlbl[sl2][3] + ","
+                        + stlbl[sl2][3] + ",1)";
+        ctx.fillText(stlbl[sl2][2], stlbl[sl2][0] + 3, stlbl[sl2][1] - 3);
+      }
+    }
+
     /* wind barbs — drawn from the SAME arrays the hover readout answers
        from, so a barb can never disagree with the number under it. Spacing
        follows the screen, so zooming in refines them the way a chart's
@@ -481,26 +524,67 @@
     for (tk = 0; tk < T.length; tk++) {
       AX = AX.concat(T[tk].axes); CO = CO.concat(T[tk].cores);
     }
-    for (var a = 0; a < AX.length; a++) {
-      var pts = AX[a].pts;
-      if (pts.length < 2) continue;
-      ctx.strokeStyle = JETC[AX[a].cls] || "#ffffff";
-      ctx.lineWidth = 2.6;
-      ctx.beginPath();
-      ctx.moveTo(lon2p(pts[0][0]), lat2p(pts[0][1]));
-      for (var q = 1; q < pts.length; q++) {
-        if (Math.abs(pts[q][0] - pts[q - 1][0]) > 180)
-          ctx.moveTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
-        else ctx.lineTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
+    /* Cased like the chart's arrows: a dark under-stroke pass first, then
+       the class color, so an axis reads over the bright fill and the
+       streak rings alike. The arrowhead sits at the downstream end of the
+       run flagged `arrow` — the seed's last run — on that run's class,
+       which is the chart's own rule for where the arrow's color comes
+       from. */
+    for (var apass = 0; apass < 2; apass++) {
+      for (var a = 0; a < AX.length; a++) {
+        var pts = AX[a].pts;
+        if (pts.length < 2) continue;
+        ctx.strokeStyle = apass ? (JETC[AX[a].cls] || "#ffffff")
+                                : "rgba(0,0,0,.85)";
+        ctx.lineWidth = apass ? 2.8 : 4.4;
+        ctx.beginPath();
+        ctx.moveTo(lon2p(pts[0][0]), lat2p(pts[0][1]));
+        for (var q = 1; q < pts.length; q++) {
+          if (Math.abs(pts[q][0] - pts[q - 1][0]) > 180)
+            ctx.moveTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
+          else ctx.lineTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
+        }
+        ctx.stroke();
       }
-      ctx.stroke();
+    }
+    for (var a2 = 0; a2 < AX.length; a2++) {
+      if (!AX[a2].arrow) continue;
+      var ap = AX[a2].pts;
+      if (ap.length < 2) continue;
+      var e1 = ap[ap.length - 1], e0 = ap[ap.length - 2];
+      var hx2 = lon2p(e1[0]), hy2 = lat2p(e1[1]);
+      var dx2 = hx2 - lon2p(e0[0]), dy2 = hy2 - lat2p(e0[1]);
+      var dn = Math.hypot(dx2, dy2);
+      if (dn < 1e-6) continue;
+      dx2 /= dn; dy2 /= dn;
+      var AL = 11, AW = 5.5;
+      ctx.beginPath();
+      ctx.moveTo(hx2 + dx2 * AL, hy2 + dy2 * AL);
+      ctx.lineTo(hx2 - dy2 * AW, hy2 + dx2 * AW);
+      ctx.lineTo(hx2 + dy2 * AW, hy2 - dx2 * AW);
+      ctx.closePath();
+      ctx.fillStyle = JETC[AX[a2].cls] || "#ffffff";
+      ctx.lineWidth = 2; ctx.strokeStyle = "rgba(0,0,0,.85)";
+      ctx.stroke(); ctx.fill();
     }
 
-    /* jet cores */
+    /* jet cores — STARS, like the charts' jet-max markers */
+    function starPath(px, py, R) {
+      ctx.beginPath();
+      for (var q5 = 0; q5 < 10; q5++) {
+        var ang = -Math.PI / 2 + q5 * Math.PI / 5;
+        var rr = q5 % 2 ? R * 0.45 : R;
+        var xx = px + rr * Math.cos(ang), yy = py + rr * Math.sin(ang);
+        if (q5) ctx.lineTo(xx, yy); else ctx.moveTo(xx, yy);
+      }
+      ctx.closePath();
+    }
     for (var c = 0; c < CO.length; c++) {
       var co = CO[c], px = lon2p(co.lon), py = lat2p(co.lat);
       ctx.fillStyle = co.sup ? JETC.SUP : (JETC[co.cls] || "#fff");
-      ctx.beginPath(); ctx.arc(px, py, 3.5, 0, 6.2832); ctx.fill();
+      starPath(px, py, 5.5);
+      ctx.lineWidth = 1.4; ctx.strokeStyle = "rgba(0,0,0,.85)";
+      ctx.stroke(); ctx.fill();
       if ((view.lon1 - view.lon0) < 220) {
         ctx.font = "10px 'DejaVu Sans Mono',monospace";
         if (TH) {   /* chart ink over the bright fill, haloed to read */

@@ -275,11 +275,28 @@ def test_a_picture_tile_still_carries_the_geometry():
     """map_tile copies every data channel the field tile computes — a new
     channel forgotten there would ship on the global view and silently
     vanish from the stitch."""
-    keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt"}
+    keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks"}
     import inspect
     src = inspect.getsource(fb_meso_web.map_tile)
     for k in keys:
         assert f'"{k}"' in src, f"map_tile does not carry {k}"
+
+
+def test_axes_keep_their_arrow_and_streaks_their_gray():
+    """The arrow flag marks the seed's downstream run (the viewer draws the
+    arrowhead there, chart-style), and a streak line carries the chart's
+    gray with its class and rung."""
+    t = _tile([-125, -66, 24, 50], name="CONUS",
+              axes=[{"pts": [[-110.0, 40.0], [-100.0, 42.0]], "cls": "PFJ"},
+                    {"pts": [[-100.0, 42.0], [-90.0, 41.0]], "cls": "STJ",
+                     "arrow": True}],
+              streaks=[{"kt": 90.0, "cls": "PFJ", "g": 0.25,
+                        "pts": [[-105.5555, 41.0], [-104.0, 41.5]]}])
+    assert "arrow" not in t["axes"][0]
+    assert t["axes"][1]["arrow"] is True
+    s = t["streaks"][0]
+    assert (s["kt"], s["cls"], s["g"]) == (90, "PFJ", 0.25)
+    assert s["pts"][0] == [-105.56, 41.0]
 
 
 def test_a_tiles_edges_feather_into_the_tile_beneath():

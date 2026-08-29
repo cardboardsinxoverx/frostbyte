@@ -65,7 +65,8 @@ def test_the_cores_are_the_charts_own_analysis(monkeypatch):
                         lambda level, extent: _world())
     monkeypatch.setattr(
         wm, "jet_core_analysis",
-        lambda *a, **k: {"cores": [
+        lambda *a, **k: {"cls_grid": None, "streak_base": None,
+                         "cores": [
             {"lon": 159.5, "lat": -49.0, "kt": 156.2,
              "cls": wm.JET_PFJ, "superposed": False},
             {"lon": -70.0, "lat": 30.0, "kt": 110.0,
@@ -147,12 +148,64 @@ def test_the_height_ladder_is_the_charts_own(monkeypatch):
 def test_the_chart_and_the_world_view_share_one_jet_body():
     """The compute half must have exactly one body. The chart drawing what
     jet_core_analysis handed back — rather than keeping its own inline
-    copy — is what makes the world view's stars THE chart's stars."""
+    copy — is what makes the world view's stars THE chart's stars. Same
+    for the tracing: trace_jet_axes is the ONLY streamplot caller, so the
+    world view's axes are the chart's axes."""
     import inspect
     src = inspect.getsource(wm.generate_upper_air_map)
     assert "jet_core_analysis(" in src, "the chart stopped using the seam"
     assert "select_jet_cores(" not in src, "the chart grew its own copy back"
     assert "SWEATY" not in src, "the narration forked"
+    assert "trace_jet_axes(" in src, "the chart stopped using the tracer"
+    assert "ax.streamplot(" not in src, "the chart grew its own tracer back"
+    assert '_jca["streak_base"]' in src, "the streak mask forked"
+
+
+def _jet_world(nx=181, ny=91):
+    """A synthetic world with one real PFJ: a 60 m/s gaussian westerly band
+    at 45N over cold 500-mb air, strong enough to pass the core gates."""
+    lon = np.linspace(-180.0, 180.0, nx)
+    lat = np.linspace(-85.0, 85.0, ny)
+    gx, gy = np.meshgrid(lon, lat)
+    u = 60.0 * np.exp(-(((gy - 45.0) / 6.0) ** 2))
+    v = np.zeros_like(gx)
+    hgt = 9600.0 - 8.0 * gy                       # smooth poleward slope
+    t500 = np.full(gx.shape, 273.15 - 25.0)      # cold: PFJ air
+    return gx, gy, hgt, u, v, t500
+
+
+def test_the_axes_trace_through_the_charts_own_tracer():
+    """trace_jet_axes on a throwaway frame yields the geometry: a westerly
+    PFJ band traces to at least one multi-point run, classed PFJ, with the
+    downstream arrow on the seed's last run."""
+    import fb_meso_global as g
+    gx, gy, hgt, u, v, t500 = _jet_world()
+    jca = wm.jet_core_analysis(gx, gy, hgt, u, v, t500, 30000)
+    assert jca["cores"], "the synthetic jet seeded no cores"
+    import weather_maps
+    old = list(weather_maps.EXTENT)
+    weather_maps.EXTENT[:] = [-180.0, 180.0, -85.0, 85.0]
+    try:
+        axes = g._trace_axes(gx, gy, jca)
+    finally:
+        weather_maps.EXTENT[:] = old
+    assert axes, "the tracer returned no runs"
+    assert any(a["cls"] == "PFJ" and len(a["pts"]) > 10 for a in axes)
+    assert any(a.get("arrow") for a in axes), "no run carries the arrowhead"
+
+
+def test_the_streak_ladders_come_off_the_charts_masked_field():
+    """Per-class isotach lines at the fill ladder, in the chart's grays —
+    every line inside the ladder, classed, with a sane gray."""
+    import fb_meso_global as g
+    gx, gy, hgt, u, v, t500 = _jet_world()
+    jca = wm.jet_core_analysis(gx, gy, hgt, u, v, t500, 30000)
+    lines = g._streak_lines(gx, gy, jca, 30000)
+    assert lines, "a 115-kt jet drew no streak rings"
+    for ln in lines:
+        assert ln["cls"] in ("AJ", "PFJ", "STJ")
+        assert 20 <= ln["kt"] <= 250
+        assert 0.0 <= ln["g"] <= 0.5
 
 
 def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):

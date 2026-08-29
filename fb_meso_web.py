@@ -161,7 +161,7 @@ def _thin(grid_x, grid_y, step_deg):
 
 
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
-         hgt_lines=None):
+         hgt_lines=None, streaks=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -194,9 +194,22 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         "speed": _quantize(spd_kt, 0.0, max(60.0, float(np.nanmax(spd_kt)))),
         "u": _quantize(us, -120.0, 120.0),
         "v": _quantize(vs, -120.0, 120.0),
+        # An axis run carries `arrow` on the seed's LAST run — the viewer
+        # draws the downstream arrowhead there, on that run's class, the
+        # chart's own rule for where the arrow's color comes from.
         "axes": [{"pts": [[round(float(pt[0]), 3), round(float(pt[1]), 3)]
                           for pt in a.get("pts", [])],
-                  "cls": a.get("cls", "")} for a in (axes or [])],
+                  "cls": a.get("cls", ""),
+                  **({"arrow": True} if a.get("arrow") else {})}
+                 for a in (axes or [])],
+        # Streak isotach lines: per-class ladders in the chart's grayscale
+        # (`g` is the gray level), labeled "<cls> <kt> kt" on zoom.
+        "streaks": [{"kt": int(round(float(s["kt"]))),
+                     "cls": s.get("cls", ""),
+                     "g": round(float(s.get("g", 0.3)), 3),
+                     "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                             for p in s.get("pts", [])]}
+                    for s in (streaks or []) if len(s.get("pts", [])) >= 2],
         "cores": [{"lon": round(float(c["lon"]), 3),
                    "lat": round(float(c["lat"]), 3),
                    "kt": round(float(c["kt"]), 1),
@@ -307,12 +320,13 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
-         "axes": [], "cores": [], "hgt": []}
+         "axes": [], "cores": [], "hgt": [], "streaks": []}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
         # is only ever asked "what is the value here".
-        for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt"):
+        for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
+                  "streaks"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t
