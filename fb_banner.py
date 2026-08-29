@@ -113,7 +113,8 @@ def lite():
 LITE_BAND = 0.055
 
 
-def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0):
+def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
+                    right_floor=6.5, title_share=0.34):
     """Keep the title clear of the run stamp on the same row.
 
     The two were placed left-aligned at x0 and right-aligned at x1 with nothing
@@ -124,10 +125,19 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0):
     chart earned, the worse it got: the charts doing the most work were the
     ones that came out unreadable.
 
-    Shrinks the TITLE only -- the stamp is short, factual and already smaller,
+    Shrinks the TITLE first -- the stamp is short, factual and already smaller,
     and shrinking a run time is how you get a run time nobody can read. Below
     the floor it ellipsizes instead, because past a point a smaller font stops
     being legible and the honest move is to admit the row is full.
+
+    But the stamp is not allowed to take the WHOLE row either. It grew when the
+    valid time started carrying the weekday, the year and the local clock as
+    well as the Z time (see fb_valid_time), and on a narrow figure -- an inset
+    map, a squarer regional box -- that string plus a six-source run stamp can
+    be wider than the span on its own. That used to leave nothing to fit the
+    title into, and the function gave up and let the two print through each
+    other. So the stamp yields down to `right_floor` until the title has
+    `title_share` of the row to live in, and only then does the title shrink.
 
     Silent no-op if the backend has no renderer to measure with (the header
     then behaves exactly as it did before this existed)."""
@@ -143,6 +153,17 @@ def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0):
 
     try:
         span = float(x1) - float(x0)
+        # Cap the stamp first, so `avail` below is a real number of inches the
+        # title can be fitted into rather than a negative one.
+        if t_right is not None:
+            cap = (1.0 - title_share - gap_frac) * span
+            for _ in range(8):
+                if _w(t_right) <= cap or t_right.get_fontsize() <= right_floor:
+                    break
+                t_right.set_fontsize(max(
+                    right_floor,
+                    t_right.get_fontsize() * max(0.6, cap / max(_w(t_right),
+                                                                1e-6))))
         avail = span - (_w(t_right) if t_right is not None else 0.0) \
             - gap_frac * span
         if avail <= 0:
@@ -427,13 +448,25 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     #     than the list being truncated: a six-source chip is wide and small, a
     #     one-source chip looks exactly as it always did. ---
     byline_x = in_r - gap_x
+    sub = (sub_text or '').upper()
     if stamp:
         chip = str(stamp).upper()
         cs = max(8, min(ss, int(round(0.29 * 0.38 * full_pt))))
         pad_w = (0.16 * h_in) / fw
         # A long source list may eat at most this much of the safe box; the
-        # sub-bar's own time text and the byline own the rest.
-        chip_max_w = 0.62 * max(in_r - text_x, 0.10)
+        # sub-bar's own time text and the byline own the rest. That share used
+        # to be a flat 0.62, which on a small canvas (a 6-inch inset) left the
+        # valid time less room than it needs now that it carries the weekday,
+        # the year and the local clock as well as Z -- and the time was what
+        # got ellipsized. So the chip is also held to what the time leaves
+        # over. It degrades WELL under that: it drops whole sources off the
+        # end (below) and the run behind the field survives, which is a better
+        # thing to lose than the end of the time. Never below 0.22 of the box,
+        # or a chart with a busy source list would show no chip at all.
+        box_w = max(in_r - text_x, 0.10)
+        chip_max_w = min(0.62 * box_w,
+                         max(box_w - text_frac_w(fig, sub, 8) - 2 * gap_x,
+                             0.22 * box_w))
         while cs > 5 and text_frac_w(fig, chip, cs) + pad_w > chip_max_w:
             cs -= 1
         # Floor reached and still too wide (a narrow product with a long list):
@@ -454,12 +487,21 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     sub_limit = byline_x - gap_x
     if byline:
         bys = max(7, min(int(round(ss * 0.7)), int(round(0.22 * 0.38 * full_pt))))
-        fig.text(byline_x, sub_cy, byline, color='#9AA0A6', fontsize=bys,
-                 ha='right', va='center', zorder=34)
-        sub_limit = byline_x - text_frac_w(fig, byline, bys, weight='normal') - gap_x
+        by_w = text_frac_w(fig, byline, bys, weight='normal')
+        # The byline is a credit; the valid time is information. Since the time
+        # grew to carry the weekday, the year and the local clock as well as Z
+        # (see fb_valid_time), the two can want the same inch on a narrow
+        # product -- and what used to give was the END OF THE TIME, ellipsized
+        # by the loop below. Wrong way round: the emblem in the bezel already
+        # says whose chart this is, and a truncated valid time is one you have
+        # to guess at. So the credit stands down when the time needs its room,
+        # which on the wide products is never.
+        if text_frac_w(fig, sub, 8) <= (byline_x - by_w - gap_x) - text_x:
+            fig.text(byline_x, sub_cy, byline, color='#9AA0A6', fontsize=bys,
+                     ha='right', va='center', zorder=34)
+            sub_limit = byline_x - by_w - gap_x
 
     # --- Sub-bar text, fitted into whatever the chip and byline left ---
-    sub = (sub_text or '').upper()
     avail_sub = max(sub_limit - text_x, 0.05)
     while ss > 8 and text_frac_w(fig, sub, ss) > avail_sub:
         ss -= 1

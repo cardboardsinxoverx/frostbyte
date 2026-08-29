@@ -1511,6 +1511,26 @@ def run_mslp():
     fronts = (_overlay_synth_fronts(ax, extent, g_p, cover=g_cover)
               if DRAW_FRONTS else [])
 
+    # Gridded temperature values over the fill, opt-in (--temp-stamps / the
+    # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
+    # contract: a stamp drops itself where a label or a dot already is, so
+    # everything it has to miss has to be on the axes before it runs.
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+        # MEASURED first, model second. The METAR numbers claim their slots,
+        # then the lattice fills whatever is left -- which over land is the
+        # gaps between stations and over water is everything. Guarded to F000
+        # for the same reason the assimilation is: an ob is valid NOW, and
+        # stamping this hour's temperature on a chart valid in two days would
+        # be a lie told in the most convincing possible place.
+        # The ramp comes off the FILL ITSELF rather than being rebuilt here:
+        # every number is coloured by its own value, and reading cf_temp's own
+        # cmap/norm is the only way that cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        if FHR <= 0:
+            wm.stamp_metar_temperatures(ax, extent=extent, **_ink)
+        wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=extent, **_ink)
+
     isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
     handles = [isobar_line]
@@ -1532,7 +1552,11 @@ def run_mslp():
     wm.draw_glass_map_header(
         fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "
              f"({md['label']})",
-        run_date.strftime('%d %B %Y %H:%MZ') + " valid", x0=map_rect[0],
+        # "valid" LEADS the time rather than trailing it: the header expands
+        # the stamp into weekday + Z + local clock (fb_valid_time), and a
+        # qualifier tacked on the far end of that would sit three fields away
+        # from the time it qualifies.
+        "valid " + run_date.strftime('%d %B %Y %H:%MZ'), x0=map_rect[0],
         width=map_rect[2], tray=_tray, badge_text="FROSTBYTE", ax=ax)
 
     # The key goes in the band under the map \u2014 after the header, which is the
@@ -4939,6 +4963,16 @@ def main(argv=None):
     common.add_argument('--no-roads', action='store_true',
                         help='skip the road overlay (US Interstates and the '
                              'international major-highway net)')
+    common.add_argument('--boxology', action='store_true',
+                        help='thickness chart only: shade the boxes the '
+                             'isobars and thickness lines cut the map into '
+                             '-- red warm, blue cold, deeper as a box '
+                             'tightens (OFF by default; ignored elsewhere)')
+    common.add_argument('--temp-stamps', action='store_true',
+                        help='temperature products only (surface analysis, '
+                             '850/700/500 hPa temperature): print the value on '
+                             'a lat/lon lattice over the fill (OFF by default; '
+                             'ignored by every other product)')
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
@@ -5022,6 +5056,8 @@ def main(argv=None):
 
     wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
                      and not getattr(args, 'no_roads', False))
+    wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     MODEL = str(args.model).lower().strip()
     if MODEL not in MODELS:

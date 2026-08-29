@@ -1074,7 +1074,10 @@ def run_mslp():
     # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
     # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
     if FHR <= 0:
-        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=ANT_EXTENT)
+        # Both lists come back QC'd; the temperature stamps read the
+        # METARs from here rather than pulling the global cache again.
+        _buoys, _metars = wm.ingest_surface_obs(
+            grid_y, grid_x, g_temp, g_dp, g_p, extent=ANT_EXTENT)
 
     # Band under the map for the surface key (wm.key_plate) -- the strip the
     # CONUS plate reserves, so every basin reads the same way.
@@ -1272,6 +1275,27 @@ def run_mslp():
                                           label=f'SYNOP obs ×{n_obs} (≤6 h)'))
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
+
+    # Gridded temperature values over the fill, opt-in (--temp-stamps / the
+    # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
+    # contract: a stamp drops itself where a label, a dot or an H/L already is,
+    # so everything it has to miss has to be on the axes before it runs.
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+        # MEASURED first, model second. The METAR numbers claim their slots,
+        # then the lattice fills whatever is left -- which over land is the
+        # gaps between stations and over water is everything. Guarded to F000
+        # for the same reason the assimilation is: an ob is valid NOW, and
+        # stamping this hour's temperature on a chart valid in two days would
+        # be a lie told in the most convincing possible place.
+        # The ramp comes off the FILL ITSELF rather than being rebuilt here:
+        # every number is coloured by its own value, and reading cf_temp's own
+        # cmap/norm is the only way that cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        if FHR <= 0:
+            wm.stamp_metar_temperatures(ax, extent=ANT_EXTENT, obs=_metars,
+                                        **_ink)
+        wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=ANT_EXTENT, **_ink)
 
     wm.draw_glass_map_header(
         fig, (f"{DOMAIN_NAME} Surface Analysis \u2014 MSLP, Temperature & Winds (GFS)"
@@ -1570,6 +1594,16 @@ def main(argv=None):
                              'default on every map and region)')
     common.add_argument('--no-roads', action='store_true',
                        help='skip the major-highway overlay')
+    common.add_argument('--boxology', action='store_true',
+                        help='thickness chart only: shade the boxes the '
+                             'isobars and thickness lines cut the map into '
+                             '-- red warm, blue cold, deeper as a box '
+                             'tightens (OFF by default; ignored elsewhere)')
+    common.add_argument('--temp-stamps', action='store_true',
+                        help='temperature products only (surface analysis, '
+                             '850/700/500 hPa temperature): print the value on '
+                             'a lat/lon lattice over the fill (OFF by default; '
+                             'ignored by every other product)')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1662,6 +1696,8 @@ def main(argv=None):
     # default and silently undid this when it was set above.
     wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
                      and not getattr(args, 'no_roads', False))
+    wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
     logging.info(f"Domain: {code} \u2014 {DOMAIN_NAME}  extent={ANT_EXTENT}")
 
     global FHR, VALID_DT, DRAW_ITCZ

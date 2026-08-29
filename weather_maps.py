@@ -157,8 +157,20 @@ def sector_barb_skip(base):
     return max(5, int(round(base * scale)))
 
 def blend_grid_res():
-    """0.1 deg on CONUS-scale domains, 0.05 deg on mesoscale sectors."""
-    return 0.1 if (EXTENT[1] - EXTENT[0]) > 40 else 0.05
+    """0.25 deg on global/hemispheric frames, 0.1 deg on CONUS-scale domains,
+    0.05 deg on mesoscale sectors.
+
+    The coarse step is a floor set by the DATA, not a corner cut: the global
+    base is GFS 0.25 deg, so a 0.1 deg display grid over a 360-degree frame
+    interpolates 6.1 million cells out of a source that has no detail below a
+    quarter degree -- six times the memory and the LinearND cost to invent
+    nothing. A world chart is read at synoptic scale anyway; the high-res
+    tiers still land on this grid wherever they reach (see UA_EXTRA_TIERS),
+    which is where the detail on a global frame actually comes from."""
+    span = EXTENT[1] - EXTENT[0]
+    if span > 150:
+        return 0.25
+    return 0.1 if span > 40 else 0.05
 FIG_BG_COLOR = '#333333'
 OCEAN_COLOR = '#1A2A3A'
 LAND_COLOR = '#2B2B2B'
@@ -799,6 +811,26 @@ ROAD_STYLE = None   # {'casing_color','casing_lw','core_color','core_lw'} or Non
 # Roads switch) asks for it; --no-roads is kept as an explicit no-op so old
 # command lines and saved presets do not break.
 SHOW_ROADS = False
+
+# Master on/off for the boxology overlay on run_thickness_pipeline (crosshatch
+# shading of geostrophic thermal advection, read off where the isobars cross
+# the thickness lines -- see fb_boxology). OFF by default: it is a genuinely
+# different reading of the chart, layered densely enough over a sharpening
+# wave to compete with the fill it sits on, not something every thickness
+# chart should carry unasked. --boxology (or the GUI's Boxology switch) turns
+# it on; only run_thickness_pipeline reads this, so it is harmless set on any
+# other product.
+DRAW_BOXOLOGY = False
+
+# Master on/off for the gridded temperature stamps -- the value of the fill,
+# printed on a snapped lat/lon lattice (see fb_temp_stamps). Every product
+# whose FILL is a temperature reads this: the surface analysis in every region
+# and the 850/700/500 hPa temperature charts. OFF by default, because a chart
+# that already carries labelled isotherms does not need the numbers to be
+# legible -- they are for reading a value off a fill the isotherms are too
+# coarse to resolve, which is a choice, not a default. --temp-stamps (or the
+# GUI's Temps switch) turns them on; harmless set on any other product.
+DRAW_TEMP_STAMPS = False
 # Default road core. Chartreuse measures as the ONLY hue that never sinks into
 # any fill this suite uses: 5th-pct dE76 against the worst ramp is 65 (mean 85),
 # where the old WHITE core scored 4 (mean 15) -- white was invisible somewhere on
@@ -819,7 +851,8 @@ ROAD_ACCENT = '#B2FF00'
 # --- Shared reference-layer z band -------------------------------------------
 # Bottom-to-top stacking of the reference stack every product shares:
 #   roads 9.5-11  ->  city dots  ->  Interstate shields 11.5/11.6  ->  STATION
-#   PLOTS  ->  city names  ->  (fronts 15, pressure centers 16, on top of it all).
+#   PLOTS  ->  city names  ->  (fronts 15, temperature stamps 15.5, pressure
+#   centers 16, on top of it all).
 # The station models are DATA, so they ride ABOVE the road net that used to bury
 # them, but stay UNDER the place names that say WHERE the data is; the dot a name
 # belongs to clears the roads with it, so the pair never gets split by a highway.
@@ -1374,6 +1407,8 @@ def _wrap_title_lines(title, avail_frac, fig_w_pt, size_ladder, max_lines=2):
 # ---------------------------------------------------------------------------
 import fb_banner
 import fb_pressure_centers as _fb_hl
+import fb_temp_stamps as _fb_ts
+import fb_valid_time as _fb_vt              # weekday + year + local clock stamp
 from fb_attribution import eumetsat_credit   # EUMETSAT license para. 6 attribution
 BANNER_THEME = fb_banner.banner_enabled()
 BANNER_ACCENT = fb_banner.BANNER_ACCENT
@@ -1634,6 +1669,12 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
     if _SFC_SOURCE_TAG != 'GFS' and title.rstrip().endswith('(GFS)'):
         title = title.rstrip()[:-len('(GFS)')].rstrip() + f' ({_SFC_SOURCE_TAG})'
     _SFC_SOURCE_TAG = 'GFS'
+    # The valid time gets the weekday, the year and THIS MACHINE's local clock
+    # alongside the Z time -- see fb_valid_time for why here rather than at the
+    # forty call sites that hand this string in already formatted. Restates the
+    # instant the caller announced; it never invents one, and a subtitle that
+    # is not a time at all comes back untouched.
+    date_str = _fb_vt.enrich(date_str)
     """Glossy map header in the flat blue-line theme (matching skewt.py): a
     glossy title bar anchored to the map's LEFT edge (title left, valid time
     right), the FrostByte emblem at the top-RIGHT of the frame, and the byline
@@ -1797,11 +1838,19 @@ def draw_glass_map_header(fig, title, date_str, x0, width, tray=None, badge_text
                      color='white', fontsize=ts, fontweight='bold', ha='left', va='center',
                      zorder=33, path_effects=[pe.withStroke(linewidth=3, foreground='black')])
         cy = inner_top - (n_rows - 0.5) * step
+        ds = max(11, min(13, ts - 2))
         fig.text(bar_x0 + 0.012, cy, date_str, color='#BFEFFF',
-                 fontsize=max(11, min(13, ts - 2)), fontweight='bold', ha='left', va='center',
+                 fontsize=ds, fontweight='bold', ha='left', va='center',
                  zorder=33, path_effects=[pe.withStroke(linewidth=2.5, foreground='black')])
-        fig.text(bar_x0 + bar_w - 0.012, cy, "created by: Evan J. Lane",
-                 color='#9AA0A6', fontsize=9, ha='right', va='center', zorder=33)
+        # The byline shares this row with the valid time, and the time now
+        # carries the weekday, the year and the local clock as well as Z (see
+        # fb_valid_time). On the squarer domains that land in this layout at
+        # all, that can be the whole row -- so the credit stands down rather
+        # than printing through the time. Same call as the banner's sub-bar.
+        if ((len(date_str) * ds * 0.72 + 26 * 9 * 0.55) / fig_w_pt
+                <= bar_w - 0.036):
+            fig.text(bar_x0 + bar_w - 0.012, cy, "created by: Evan J. Lane",
+                     color='#9AA0A6', fontsize=9, ha='right', va='center', zorder=33)
 
     # --- FrostByte emblem (or gel fallback) at the frame's top-right ---
     _icon = load_badge_icon()
@@ -2904,6 +2953,18 @@ TC_CURV_RADIUS_M = 400e3
 # pattern. 4 deg is wide enough that two stars never crowd each other.
 JET_STAR_MIN_SEP_DEG = 4.0
 
+# How many jet axes a GLOBAL frame will individually trace. Each one is a
+# separate streamline integration across the whole field, so this is a time
+# budget, not an aesthetic: a measured world 300 mb run seeded 56 axes and
+# spent ~17 minutes on them (its data took ~2.5). Cores past the budget are
+# demoted to stars, so every wind maximum is still marked -- see the demotion
+# in the core builder for why nothing is allowed to simply vanish.
+#
+# 20 is chosen to cover both hemispheres' polar and subtropical jets with
+# room for the split-flow and superposed segments that make a world chart
+# worth reading. Regional frames seed a handful and never reach it.
+JET_GLOBAL_MAX_AXES = 20
+
 
 # --- REGIME TRIMMING -------------------------------------------------
 # Everything above is absolute knots, tuned on a winter/polar jet. That is
@@ -3424,6 +3485,35 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                               'kt': cm['kt'], 'cls': cm['cls'],
                               'superposed': False, 'seed': False})
 
+    # Axis budget on a global frame. Each seeded core is an INDIVIDUAL
+    # streamline integration across a 360-degree field, and a world chart
+    # finds them everywhere -- a measured global 300 mb run seeded 56 and
+    # spent seventeen minutes tracing them, against about two and a half for
+    # all of its data.
+    #
+    # Over budget, the weakest cores are DEMOTED to stars (seed=False), not
+    # dropped: the wind maximum is still marked exactly where it is, it just
+    # does not get its own traced axis. Nothing vanishes from the chart --
+    # the same rule the secondary-max stars above already follow, and the
+    # same reason the RAP-only buttons grey out instead of disappearing.
+    #
+    # Regional frames never reach the cap (a CONUS chart seeds a handful),
+    # so this is global-only in practice as well as in intent.
+    if (EXTENT[1] - EXTENT[0]) > 150:
+        seeded = [c for c in cores if c.get('seed', True)]
+        if len(seeded) > JET_GLOBAL_MAX_AXES:
+            keep = set(id(c) for c in sorted(
+                seeded, key=lambda c: float(c['kt']),
+                reverse=True)[:JET_GLOBAL_MAX_AXES])
+            demoted = 0
+            for c in seeded:
+                if id(c) not in keep:
+                    c['seed'] = False
+                    demoted += 1
+            print(f"  · Global frame: tracing the {JET_GLOBAL_MAX_AXES} "
+                  f"strongest jet axes; {demoted} weaker core(s) kept as "
+                  f"stars without their own axis.")
+
     seeds = sum(1 for c in cores if c.get('seed', True))
     stars = len(cores) - seeds
     merged = len(raw) - len(cores)
@@ -3815,6 +3905,58 @@ def mark_pressure_centers(ax, grid_x, grid_y, mslp_hpa, extent=None, **kw):
     return _fb_hl.mark_pressure_centers(
         ax, grid_x, grid_y, mslp_hpa, extent=extent,
         on_place=lambda pts: register_label_anchors(pts), **kw)
+
+
+# Gridded temperature stamps. Implementation in fb_temp_stamps, for the same
+# reason the H/L stamps live outside this file -- the state maps draw the same
+# numbers from the same rules and share no code with this engine.
+#
+# The wiring done HERE is the anchor registry, and it runs the OPPOSITE way to
+# the pressure centres: a centre REGISTERS itself so city names dodge it, a
+# temperature stamp READS the registry and drops itself where a city dot or a
+# jet star already is. One H is worth moving a label for; one number out of
+# seventy is not, and the lattice reads fine with a hole in it. (The registry
+# carries MARKERS; the module measures the rendered text itself.)
+#
+# Call this LAST, after the cities, the contour labels and the centres -- both
+# of its collision tests read what is already on the chart.
+def stamp_temperatures(ax, grid_x, grid_y, values, extent=None, **kw):
+    """Print a temperature field's values on a lattice. Returns the count."""
+    if extent is None:
+        extent = EXTENT
+    return _fb_ts.stamp_temperatures(ax, grid_x, grid_y, values, extent=extent,
+                                     avoid=list(_LABEL_ANCHORS), **kw)
+
+
+def stamp_metar_temperatures(ax, extent=None, obs=None, **kw):
+    """Stamp the MEASURED 2 m temperature at every METAR station on the map.
+    Returns the count.
+
+    Worldwide by construction, because fetch_metar_obs is: AWC's decoded cache
+    is the whole global network in one file, so this is the same layer over
+    Europe, the Mideast and the Pacific rim as it is over CONUS -- it simply
+    thins out where the network does, which is itself worth seeing.
+
+    Pass `obs` -- the list ingest_surface_obs just QC'd -- wherever the chart
+    has one. Fetching is the FALLBACK, for a product with no assimilation pass;
+    it is not the normal path, because the AWC cache is ~10 MB and pulling it
+    twice for one chart is pure waste. Either way the obs are the ones the
+    blend assimilated, so a sensor whose temperature QC nulled is not -- these
+    numbers and the fill under them come from the same data, and a station
+    contradicting the analysis it was folded into would be a bug on the chart
+    rather than a disagreement worth reading.
+
+    Ordering is freshest first, so where two stations are too close for both to
+    get a slot, the more recent report keeps it."""
+    if extent is None:
+        extent = EXTENT
+    if obs is None:
+        obs = fetch_metar_obs(extent)
+    pts = sorted((o for o in (obs or []) if o.get('atmp_f') is not None),
+                 key=lambda o: o.get('age_h') or 0.0)
+    return _fb_ts.stamp_point_temperatures(
+        ax, [(o['lon'], o['lat'], o['atmp_f']) for o in pts],
+        extent=extent, avoid=list(_LABEL_ANCHORS), **kw)
 
 
 def fetch_and_plot_wpc_pressure_centers(ax, extent, pressure_data=None):
@@ -5231,9 +5373,15 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     METARs over land — into the blend grids IN PLACE, sharing one Natural-Earth
     water mask between them (it is the only expensive part). This is what the
     mslp/tempgrad surface analysis and the surfrh/surfdew products call so all
-    of them carry the same obs-corrected fields. Returns the buoy obs list
-    (for the opt-in --buoy-plots station plots); the METAR obs are always
-    masked, so they are assimilated and discarded.
+    of them carry the same obs-corrected fields.
+
+    Returns (buoy_obs, metar_obs), both QC'd. Neither is PLOTTED by default --
+    the obs go into the grids, not onto the chart -- but both are handed back
+    because the layers that DO draw them must not re-fetch. The METAR list in
+    particular is the ~10 MB global AWC cache: the temperature stamps read the
+    list this pass already pulled and QC'd, so a stamped number and the fill
+    under it come from the same ob, and a sensor whose temperature QC nulled is
+    not stamped at all.
 
     `extent` (lon_min, lon_max, lat_min, lat_max) defaults to the module EXTENT
     (CONUS). The GFS-only regional adapters (Europe / Atlantic / WPac / AU /
@@ -5253,9 +5401,9 @@ def ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=None):
     w_water = _water_weight(grid_y, grid_x) if build_mask else None
     buoy_obs = ingest_buoy_obs(grid_y, grid_x, g_temp, g_dp, g_p,
                                w_water=w_water, extent=extent)
-    ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p,
-                     w_water=w_water, extent=extent)
-    return buoy_obs
+    metar_obs = ingest_metar_obs(grid_y, grid_x, g_temp, g_dp, g_p,
+                                 w_water=w_water, extent=extent)
+    return buoy_obs, metar_obs
 
 
 # Debug sink for the synthetic-axis test harness: when a test binds this to a
@@ -7969,6 +8117,12 @@ _NATIVE_UA_FETCH = fetch_upper_air_model
 _NAM3K_CGI = 'https://nomads.ncep.noaa.gov/cgi-bin/filter_nam_conusnest.pl'
 _NAM3K_PUB = 'https://nomads.ncep.noaa.gov/pub/data/nccf/com/nam/prod/nam.{ymd}/'
 _NAM3K_FILE = 'nam.t{hh:02d}z.conusnest.hiresf{fhr:02d}.tm00.grib2'
+
+# The CONUS nest's own footprint, rounded IN from the native grid corners.
+# fetch_nam3k_upper intersects every request with this, so an oversized ask
+# (a global frame layering the nest over GFS) requests the nest and not a
+# box the model has never covered.
+_NAM3K_DOMAIN = (-134.0, -60.0, 20.0, 53.0)
 _NAM3K_CYCLES = (0, 6, 12, 18)
 _NAM3K_MAX_FHR = 60
 _NAM3K_STRIDE = 3          # ~9 km — plenty for the 0.1°/0.05° display mesh
@@ -8025,12 +8179,26 @@ def fetch_nam3k_upper(level, extent):
         return None
     cycle, fhr = run
     mb = int(level / 100)
+    # Intersect the ask with the nest's OWN footprint. The nest is a CONUS
+    # grid; asking NOMADS for a box outside it is meaningless, and a global
+    # frame (which layers this tier over GFS -- see UA_EXTRA_TIERS) would
+    # otherwise request leftlon=-181. Every regional extent already sits
+    # inside this box on the lon edges, and the lat clamp returns the same
+    # grid either way, so no existing chart's request changes what it gets.
+    w = max(_NAM3K_DOMAIN[0], extent[0] - 1.0)
+    e = min(_NAM3K_DOMAIN[1], extent[1] + 1.0)
+    s = max(_NAM3K_DOMAIN[2], extent[2] - 1.0)
+    n = min(_NAM3K_DOMAIN[3], extent[3] + 1.0)
+    if not (w < e and s < n):
+        logging.info("NAM nest: this frame does not overlap the CONUS nest; "
+                     "no 3 km tier here.")
+        return None
     params = {
         'file': _NAM3K_FILE.format(hh=cycle.hour, fhr=fhr),
         'dir': f"/nam.{cycle:%Y%m%d}",
         'subregion': '',
-        'leftlon': extent[0] - 1.0, 'rightlon': extent[1] + 1.0,
-        'toplat': extent[3] + 1.0, 'bottomlat': extent[2] - 1.0,
+        'leftlon': w, 'rightlon': e,
+        'toplat': n, 'bottomlat': s,
         f'lev_{mb}_mb': 'on',
         'var_HGT': 'on', 'var_TMP': 'on', 'var_RH': 'on',
         'var_UGRD': 'on', 'var_VGRD': 'on',
@@ -8245,6 +8413,24 @@ def fetch_icon_upper(level_pa, extent):
     ICON-EU (6.5 km) when the extent sits inside the Europe box, else the
     pole-safe ICON global (13 km). None on any failure (caller keeps GFS)."""
     if not _ICON_BLEND or FORECAST_HOUR > 0:      # analysis-only tier
+        return None
+    # A tier that has to be thinned below the base it is meant to REFINE is
+    # not a refinement, so a global frame declines this one BEFORE paying for
+    # it. The subset there is the whole 2.9M-cell mesh, the decimation below
+    # takes it to ~220k, and spread over the planet that is ~0.5 deg spacing
+    # -- coarser than the 0.25 deg GFS base. Worse, ICON covers everything,
+    # so the blend weight is ~1 nearly everywhere and the result would be a
+    # SMOOTHER map than plain GFS. (Measured: a global 300 mb run blended
+    # this at "95% of frame at full tier".)
+    #
+    # The global frame takes its detail from the BOUNDED regional models
+    # instead -- ICON-EU over Europe, the NAM nest over CONUS -- which the
+    # adapter layers on through UA_EXTRA_TIERS, each asked for its OWN box.
+    # Same 150-degree threshold blend_grid_res uses to call a frame global.
+    if (extent[1] - extent[0]) > 150:
+        logging.info("ICON: a global frame cannot carry this tier at useful "
+                     "density (the mesh would thin to ~0.5 deg, coarser than "
+                     "the GFS base) — bounded regional tiers only.")
         return None
     model = 'icon-eu' if _extent_in_icon_eu(extent) else 'icon'
     target = _ICON_VALID_DT or ANALYSIS_DT or datetime.now(timezone.utc)
@@ -8810,6 +8996,115 @@ def apply_goes_tpw_correction(grid_x, grid_y, pwat_mm, goes, gain=0.8, clamp_mm=
 
 _UA_SOURCE_TAG = 'RAP'   # 'RAP' or 'NAM 3 km/RAP' — stamped into UA map titles
 
+# Extra high-res tiers a regional adapter wants layered on top of its own, as
+# an ordered (fetch_fn, tag) sequence applied COARSEST FIRST -- fetch_fn takes
+# (level_pa, extent) and returns the fetch_upper_air_model dict shape, or None.
+#
+# Empty for every regional chart, and deliberately so: a regional frame sits
+# inside ONE local model, so its blend is base + that one tier and nothing
+# here changes it. The global adapter is the caller this exists for -- a world
+# chart contains several local models at once, and "blend the local model in
+# where it actually reaches" is only true if more than one can be layered.
+UA_EXTRA_TIERS = ()
+
+
+# Above this many source points, a Delaunay triangulation stops being
+# practical: it is superlinear, and one fetch feeds five fields at every level
+# of every product. Measured on this box -- 47k points (a CONUS GFS fetch)
+# triangulates in 0.3 s, 166k (the US overview) in 1.4 s, and 1.04M (a global
+# 0.25 deg fetch) does not finish inside a fifteen-minute budget. That is what
+# a world frame asks for, so it needs the other path.
+#
+# The threshold sits ABOVE every regional fetch this suite makes on purpose:
+# the fast path is bilinear on the source grid and the slow one is linear on
+# Delaunay triangles, which agree closely but not exactly, and no existing
+# chart should change its numbers because a performance fix landed.
+_REGULAR_GRID_MIN_PTS = 300_000
+
+
+def _regular_axes(model):
+    """The (lon_axis, lat_axis) of a model on a REGULAR lat/lon grid, or None.
+
+    GFS is such a grid; the NAM 3 km nest (Lambert-Conformal) is emphatically
+    not, which is the whole reason the scattered path exists. Detected rather
+    than declared so a fetcher cannot mislabel itself -- every row of lon must
+    be the same axis, every column of lat likewise, and both evenly spaced."""
+    lon, lat = model.get('lon'), model.get('lat')
+    if lon is None or lat is None:
+        return None
+    lon = np.ma.filled(np.asarray(lon), np.nan)
+    lat = np.ma.filled(np.asarray(lat), np.nan)
+    if lon.ndim != 2 or lon.shape != lat.shape or min(lon.shape) < 2:
+        return None
+    if not (np.isfinite(lon).all() and np.isfinite(lat).all()):
+        return None
+    lon_ax, lat_ax = lon[0, :], lat[:, 0]
+    if not (np.allclose(lon, lon_ax[None, :], atol=1e-6)
+            and np.allclose(lat, lat_ax[:, None], atol=1e-6)):
+        return None
+    d_lon, d_lat = np.diff(lon_ax), np.diff(lat_ax)
+    if d_lon.size == 0 or d_lat.size == 0:
+        return None
+    if not (np.allclose(d_lon, d_lon[0], atol=1e-6)
+            and np.allclose(d_lat, d_lat[0], atol=1e-6)):
+        return None
+    if d_lon[0] == 0 or d_lat[0] == 0:
+        return None
+    return lon_ax, lat_ax
+
+
+def _interp_regular_to_grid(model, grid_x, grid_y, axes):
+    """The `_interp_upper_to_grid` contract for a source that is already a
+    regular lat/lon grid: same 6-tuple, same smoothing, same coverage meaning.
+
+    Bilinear on the source grid, which is what a regular grid actually wants
+    -- and O(n) rather than a triangulation, which is the point. Coverage is
+    the source's own box: a regular grid has no concave edge and no hull to
+    bridge, so there is nothing here for the distance test to defend against."""
+    from scipy.interpolate import RegularGridInterpolator
+    lon_ax, lat_ax = axes
+    # RegularGridInterpolator wants ascending axes; GFS ships lat either way.
+    flip_lon, flip_lat = lon_ax[0] > lon_ax[-1], lat_ax[0] > lat_ax[-1]
+    if flip_lon:
+        lon_ax = lon_ax[::-1]
+    if flip_lat:
+        lat_ax = lat_ax[::-1]
+    qy = np.clip(grid_y, lat_ax[0], lat_ax[-1])
+    qx = np.clip(grid_x, lon_ax[0], lon_ax[-1])
+    q = np.stack((qy, qx), axis=-1)
+    cov = ((grid_x >= lon_ax[0]) & (grid_x <= lon_ax[-1])
+           & (grid_y >= lat_ax[0]) & (grid_y <= lat_ax[-1]))
+
+    def interp(field, sigma):
+        a = np.ma.filled(np.asarray(field), np.nan).astype(float)
+        if flip_lon:
+            a = a[:, ::-1]
+        if flip_lat:
+            a = a[::-1, :]
+        # A NaN in the source would poison every cell of its bilinear stencil;
+        # fill from the nearest finite value first so the grid stays defined.
+        if not np.isfinite(a).all():
+            if not np.isfinite(a).any():
+                return None
+            from scipy.ndimage import distance_transform_edt
+            idx = distance_transform_edt(~np.isfinite(a), return_distances=False,
+                                         return_indices=True)
+            a = a[tuple(idx)]
+        fn = RegularGridInterpolator((lat_ax, lon_ax), a, method='linear',
+                                     bounds_error=False, fill_value=None)
+        return gaussian_filter(fn(q), sigma=sigma)
+
+    hgt_g = interp(model['hgt'], 2.0)
+    if hgt_g is None:
+        return None
+    zeros = np.zeros_like(np.asarray(model['hgt'], dtype=float))
+    out = [hgt_g]
+    for key, sigma in (('u', 1.5), ('v', 1.5), ('temp', 1.5), ('rh', 1.5)):
+        field = model.get(key)
+        r = interp(zeros if field is None else field, sigma)
+        out.append(np.zeros_like(hgt_g) if r is None else r)
+    return tuple(out) + (cov,)
+
 
 def _interp_upper_to_grid(model, grid_x, grid_y):
     """Interpolate a fetched upper-air dict (native 2-D lat/lon points) onto the
@@ -8829,6 +9124,26 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
         return None if a is None else np.ma.filled(np.asarray(a).flatten(), np.nan)
 
     try:
+        # A regular lat/lon source too big to triangulate takes the bilinear
+        # path instead (see _REGULAR_GRID_MIN_PTS). This is what makes a
+        # global frame renderable at all.
+        axes = None
+        try:
+            if np.asarray(model['hgt']).size >= _REGULAR_GRID_MIN_PTS:
+                axes = _regular_axes(model)
+        except Exception:
+            axes = None
+        if axes is not None:
+            logging.info("Source is a regular %dx%d grid (%.2fM points) — "
+                         "interpolating on the grid rather than triangulating.",
+                         len(axes[0]), len(axes[1]),
+                         len(axes[0]) * len(axes[1]) / 1e6)
+            r = _interp_regular_to_grid(model, grid_x, grid_y, axes)
+            if r is not None:
+                return r
+            logging.warning("Regular-grid interpolation failed; "
+                            "falling back to the scattered path.")
+
         lon = strip(model['lon']); lon = np.where(lon > 180, lon - 360, lon)
         lat = strip(model['lat'])
         hgt_raw = strip(model['hgt']); temp_raw = strip(model['temp'])
@@ -8865,6 +9180,34 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
         near_native = gd.reshape(grid_x.shape) < cov_thresh
 
         def interp(vals, sigma):
+            # Repair NaN in THIS field before it reaches the interpolators.
+            #
+            # `valid` above admits a point on hgt and temp alone, so a point
+            # with a good height and a missing WIND is kept and carries its
+            # NaN into the values array. LinearNDInterpolator then spreads it
+            # to every triangle touching that point -- and, far worse,
+            # NearestNDInterpolator hands it to every grid cell whose nearest
+            # native point is that one.
+            #
+            # On a regional chart the backfill reaches a few tenths of a
+            # degree and the damage is invisible. On a GLOBAL grid with a
+            # Europe-sized tier, the nearest ICON-EU point to the Southern
+            # Ocean is on the box edge, so one NaN there blanked a third of
+            # the southern hemisphere: measured hgt 0.0% NaN against u/v
+            # 34.4% on a real 300 mb world analysis.
+            #
+            # Filling from the nearest finite NATIVE point keeps the single
+            # shared triangulation (see the docstring) and costs nothing when
+            # the field is clean, which is the usual case.
+            vals = np.asarray(vals, dtype='float64')
+            bad = ~np.isfinite(vals)
+            if bad.any():
+                if bad.all():
+                    return None, np.zeros(grid_x.shape, dtype=bool)
+                good = np.where(~bad)[0]
+                _, nn = cKDTree(pts[good]).query(pts[bad])
+                vals = vals.copy()
+                vals[bad] = vals[good][nn]
             lin = LinearNDInterpolator(tri, vals)
             r = lin(grid_x, grid_y)
             cov = ~np.isnan(r)
@@ -8876,11 +9219,16 @@ def _interp_upper_to_grid(model, grid_x, grid_y):
             return gaussian_filter(r, sigma=sigma), cov
 
         hgt_g, cov = interp(hgts, 2.0)
+        if hgt_g is None:
+            return None
         cov = cov & near_native            # drop convex-hull bridges
-        u_g, _ = interp(us, 1.5)
-        v_g, _ = interp(vs, 1.5)
-        temp_g, _ = interp(temps, 1.5)
-        rh_g, _ = interp(rhs, 1.5)
+
+        def field(vals, sigma):
+            g, _ = interp(vals, sigma)
+            return np.zeros_like(hgt_g) if g is None else g
+
+        u_g, v_g = field(us, 1.5), field(vs, 1.5)
+        temp_g, rh_g = field(temps, 1.5), field(rhs, 1.5)
         return hgt_g, u_g, v_g, temp_g, rh_g, cov
     except Exception as e:
         logging.error(f"Upper-air interpolation failed: {e}")
@@ -8919,42 +9267,59 @@ def blend_upper_air_models(level, extent):
     hgt, u, v, temp, rh, _ = base_i
     _UA_SOURCE_TAG = base_tag
 
-    # High-res tier: NAM nest for the native CONUS analysis, ICON for the OCONUS
-    # adapters. Both return scattered points that _interp_upper_to_grid handles.
+    # High-res tiers, applied COARSEST FIRST so a finer model always wins where
+    # it reaches: NAM nest for the native CONUS analysis, ICON for the OCONUS
+    # adapters. Each returns scattered points _interp_upper_to_grid handles.
+    #
+    # A LIST rather than the single tier this used to carry, because a global
+    # frame has more than one "local model" inside it -- ICON global 13 km
+    # covers the world, and the NAM 3 km nest is still the better answer over
+    # CONUS. Every regional path below yields exactly one tier, so their blend
+    # is bit-for-bit what it was; only a caller that asks for several (the
+    # global adapter, via UA_EXTRA_TIERS) sees the loop do more than one pass.
+    tiers = []
     if native:
-        tier, tier_tag = fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'
+        tiers.append((fetch_nam3k_upper(level, extent), 'NAM 3 km/RAP'))
     elif FORECAST_HOUR > 0:
         # Analysis-only tier (see FORECAST_HOUR). Say so rather than going
         # quiet: "why is this frame not blended" should be answerable from
         # the log, and this is also most of a forecast frame's runtime back.
-        tier, tier_tag = None, None
         logging.info(f"F{FORECAST_HOUR:03d} is a forecast frame — {base_tag} "
                      f"only (the ICON tier blends analyses, not forecasts).")
     else:
-        tier = fetch_icon_upper(level, extent)
-        tier_tag = ('ICON-EU/GFS' if _extent_in_icon_eu(extent) else 'ICON/GFS')
-    tier_i = _interp_upper_to_grid(tier, grid_x, grid_y) if tier else None
-    if tier_i is not None:
-        from scipy.ndimage import binary_erosion
+        tiers.append((fetch_icon_upper(level, extent),
+                      'ICON-EU/GFS' if _extent_in_icon_eu(extent) else 'ICON/GFS'))
+        # Finer nests the adapter wants layered on top of that (global sets
+        # this to the NAM 3 km nest, so CONUS keeps its 3 km inside a world
+        # chart). Fetched here, at the resolution ladder's fine end.
+        for fetch, tag in (UA_EXTRA_TIERS or ()):
+            tiers.append((fetch(level, extent), tag))
+
+    from scipy.ndimage import binary_erosion
+    for tier, tier_tag in tiers:
+        tier_i = _interp_upper_to_grid(tier, grid_x, grid_y) if tier else None
+        if tier_i is None:
+            continue
         nh, nu, nv, nt, nr, cov = tier_i
         # Erode the tier coverage inward to drop its noisy edge ring, then
         # feather the tier->base seam into a 0..1 weight.
         er_it = max(2, int(round(0.4 / res)))
         cov_er = binary_erosion(cov, iterations=er_it, border_value=0)
-        if np.any(cov_er):
-            w = np.clip(gaussian_filter(cov_er.astype(np.float32),
-                                        sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
+        if not np.any(cov_er):
+            logging.info(f"Tier coverage vanished after erosion; "
+                         f"{_UA_SOURCE_TAG}-only.")
+            continue
+        w = np.clip(gaussian_filter(cov_er.astype(np.float32),
+                                    sigma=max(1.5, 0.25 / res)), 0.0, 1.0)
 
-            def mix(a_tier, a_base):
-                return w * a_tier + (1.0 - w) * a_base
+        def mix(a_tier, a_base):
+            return w * a_tier + (1.0 - w) * a_base
 
-            hgt, u, v = mix(nh, hgt), mix(nu, u), mix(nv, v)
-            temp, rh = mix(nt, temp), mix(nr, rh)
-            _UA_SOURCE_TAG = tier_tag
-            logging.info(f"Blended {tier_tag} "
-                         f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full tier).")
-        else:
-            logging.info(f"Tier coverage vanished after erosion; {base_tag}-only.")
+        hgt, u, v = mix(nh, hgt), mix(nu, u), mix(nv, v)
+        temp, rh = mix(nt, temp), mix(nr, rh)
+        _UA_SOURCE_TAG = tier_tag
+        logging.info(f"Blended {tier_tag} "
+                     f"({100.0 * np.mean(w > 0.5):.0f}% of frame at full tier).")
     logging.info("Upper-air data processed successfully")
     return grid_x, grid_y, hgt, u, v, temp, rh
     
@@ -9971,7 +10336,8 @@ def generate_mslp_temp_map():
     #     so the isobars / isotherms carry the obs without
     #     station-plot clutter. METARs are always masked; --buoy-plots
     #     re-enables the classic buoy plots. ---
-    buoy_obs = ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+    buoy_obs, metar_obs = ingest_surface_obs(
+        grid_y, grid_x, g_temp, g_dp, g_p)
 
     # Room under the map for the surface key (see key_plate): a band between the
     # longitude labels and the colorbar. Bought from the canvas, not from the map.
@@ -10053,9 +10419,30 @@ def generate_mslp_temp_map():
     n_metars = 0
     if _METAR_PLOTS:
         try:
-            n_metars = draw_metar_obs(ax, EXTENT)
+            # Same list the blend assimilated -- these plots used to pull
+            # the global cache a second time for obs this chart already had.
+            n_metars = draw_metar_obs(ax, EXTENT, obs=metar_obs)
         except Exception as e:
             logging.error(f"Failed to plot METAR station models on Surface Map: {e}")
+
+    # Temperature values over the fill, opt-in (--temp-stamps / the GUI's Temps
+    # switch). LAST of the in-map furniture, and that is the whole contract: a
+    # stamp drops itself where a label, a dot or an H/L already is, so
+    # everything it has to miss has to be on the axes before it runs -- the
+    # cities, the centres, and the optional station plots above.
+    #
+    # MEASURED first, model second. The METARs claim their slots, then the
+    # lattice fills what is left: over land that is the gaps between stations,
+    # over water it is everything, and the dot under a number is what says
+    # which of the two you are reading.
+    if DRAW_TEMP_STAMPS and g_temp is not None:
+        # The ramp comes off the FILL ITSELF -- every number is coloured by its
+        # own value, and reading cf_temp's own cmap/norm is the only way that
+        # cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        stamp_metar_temperatures(ax, obs=metar_obs, **_ink)
+        stamp_temperatures(ax, grid_x, grid_y, g_temp, **_ink)
 
     # --- CUSTOM LEGEND ---
     isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
@@ -15633,8 +16020,34 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
             bounds = [-80, -34, -16, 5, 40]
             norm_jets = BoundaryNorm(bounds, cmap_jets.N)
 
-            x_1d = grid_x[0, :]
-            y_1d = grid_y[:, 0]
+            # Integration mesh for the axis traces. On a GLOBAL frame this
+            # is decimated, and only this -- the fill, the contours and the
+            # clip mask below all keep the full grid.
+            #
+            # A jet axis is a large-scale curve: it is traced through a field
+            # already smoothed to u_smooth/v_smooth, and its drawn line moves
+            # by well under a linewidth when the integration step doubles.
+            # What DOES double is the number of RK steps each trajectory
+            # takes to cross a 360-degree domain, once per seeded core -- and
+            # that, with the axis budget above, is the seventeen minutes a
+            # measured world run spent here.
+            #
+            # Decimating the mesh (not the data) keeps every field's values
+            # exactly as computed; the tracer simply reads them at every
+            # other point. clip_jet_axis still trims against the FULL-
+            # resolution jet_grade, so the ends of the line land where the
+            # jet-grade flow really ends.
+            _tr = 2 if (EXTENT[1] - EXTENT[0]) > 150 else 1
+            if _tr > 1:
+                print(f"  · Global frame: tracing jet axes on every "
+                      f"{_tr}nd grid point (the drawn line is unchanged; the "
+                      f"integration is {_tr * _tr}x cheaper).")
+            x_1d = grid_x[0, ::_tr]
+            y_1d = grid_y[::_tr, 0]
+            u_jet = u_jet[::_tr, ::_tr]
+            v_jet = v_jet[::_tr, ::_tr]
+            jet_color_field = jet_color_field[::_tr, ::_tr]
+            lw_dynamic = lw_dynamic[::_tr, ::_tr]
 
             # One streamplot call PER seed: every call gets a fresh density
             # occupancy grid, so parallel STJ/PFJ axes 3-6° apart BOTH render
@@ -15894,6 +16307,17 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                             u_wind_knots[::skip, ::skip], v_wind_knots[::skip, ::skip],
                             transform=ccrs.PlateCarree(), length=BARB_LEN,
                             color='black', linewidth=BARB_LW, zorder=4), 'black')
+
+        # Gridded values over the fill, opt-in (--temp-stamps / the GUI's
+        # Temps switch). Last of the in-map furniture, after the isotherm
+        # labels and the jet/vort annotations the stamps have to miss. `data`
+        # IS the Celsius field on this branch (see the dispatch at the top).
+        if DRAW_TEMP_STAMPS and variable == 'temperature':
+            # CELSIUS up here, so the unit override -- and the ramp off the
+            # fill, which is RdYlBu_r over this level's own level ladder.
+            stamp_temperatures(ax, grid_x, grid_y, data, fmt='{:.0f}°C',
+                               cmap=getattr(main_cf, 'cmap', None),
+                               norm=getattr(main_cf, 'norm', None))
 
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=_map_rect[0], width=_map_rect[2], tray=_tray,
@@ -16161,7 +16585,11 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
     try:
         # Band under the map for the reference-line key (see key_plate). This
         # plate's bars are the house pair at y=0.095, not the upper-air one.
-        _fig_size, _map_rect = key_plate(EXTENT, rect=UA_MAP_RECT)
+        # Boxology adds a second row to that band (see DRAW_BOXOLOGY below) --
+        # key_plate has to know the row count before the figure is built, since
+        # it is what decides how tall the canvas grows to fit it.
+        _key_rows = 2 if DRAW_BOXOLOGY else 1
+        _fig_size, _map_rect = key_plate(EXTENT, rect=UA_MAP_RECT, rows=_key_rows)
         fig = plt.figure(figsize=_fig_size, facecolor=FIG_BG_COLOR)
         ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
         ax.set_extent(EXTENT, crs=ccrs.PlateCarree())
@@ -16185,6 +16613,28 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         cf = ax.contourf(grid_x, grid_y, thk, levels=fill_levels, cmap='RdYlBu_r',
                          norm=norm, alpha=0.60, zorder=1.2, extend='both',
                          transform=ccrs.PlateCarree())
+
+        # Boxology: crosshatched warm/cold thermal advection read off where the
+        # isobars cross the thickness lines (see fb_boxology's module doc for
+        # the derivation). Opt-in (--boxology / the GUI's Boxology switch) --
+        # it is a genuinely different reading of the chart, not a default one,
+        # and a hand analyst's own shading is exactly this dense only over a
+        # sharpening wave, so it stays quiet everywhere else. Sits on the fill
+        # and under the precip layer and the contour lines (its own zorder is
+        # already tuned to fall there); a failure here drops the overlay, never
+        # the chart.
+        _boxology_adv = None
+        if DRAW_BOXOLOGY:
+            try:
+                import fb_boxology
+                # shade_boxES, not shade_boxology: the boxes the two contour
+                # families actually cut the map into, each filled flat the way
+                # a hand analyst shades one. The smooth per-pixel field the
+                # hatch version draws is the same quantity, but it is not the
+                # technique -- and at chart scale it read as a faint wash.
+                _boxology_adv = fb_boxology.shade_boxes(ax, grid_x, grid_y, mslp, thk)
+            except Exception as _e:
+                logging.warning(f"Thickness: boxology shading skipped ({_e}).")
 
         # Precip rate over the thickness fill, under the contour lines. Masked
         # below 0.2 mm/hr so dry air keeps the thickness coloring.
@@ -16251,6 +16701,19 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             ]
         except Exception as _e:
             logging.warning(f"Thickness: reference-line key skipped ({_e}).")
+
+        # Boxology's own row, appended below the reference lines rather than
+        # merged into that row -- 3 line handles plus 4 hatch chips in one row
+        # is unreadable, and _key_rows already reserved the second row for
+        # exactly this. n=2 (slack/knotted only): the band is one row of
+        # figure width, not three, so the middle sample from fb_boxology's
+        # standalone key would just crowd it without adding information a
+        # forecaster reading it needs.
+        if DRAW_BOXOLOGY and _boxology_adv is not None:
+            try:
+                _thk_key += fb_boxology.key_handles(n=2)
+            except Exception as _e:
+                logging.warning(f"Thickness: boxology key skipped ({_e}).")
 
         # House white isobars over the top (draw_isobars smooths internally).
         draw_isobars(ax, grid_x, grid_y, mslp, np.arange(940, 1081, 4), fmt='%d mb')
@@ -16341,7 +16804,10 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         draw_glass_map_header(fig, f"{title}", run_date.strftime('%d %B %Y %H:%MZ'),
                               x0=_map_rect[0], width=_map_rect[2], tray=_tray,
                               badge_text="FROSTBYTE", ax=ax)
-        draw_key_band(fig, ax, _thk_key, 'Thickness Reference Lines', fontsize=9)
+        _key_title = ('Thickness Reference Lines + Boxology (Thermal Advection)'
+                     if DRAW_BOXOLOGY and _boxology_adv is not None
+                     else 'Thickness Reference Lines')
+        draw_key_band(fig, ax, _thk_key, _key_title, fontsize=9, rows=_key_rows)
 
         os.makedirs(OUTPUT_DIR, exist_ok=True)
         filename = sector_filename(f"{file_tag}_{run_date.strftime('%Y%m%d_%H%MZ')}.png")
@@ -17494,9 +17960,11 @@ _ENGINE_HOOKS = (
     'fetch_profile_stack', 'compute_vorticity', 'draw_shortwave_axes',
     'draw_major_cities', 'draw_interstates_from_shapefile',
     'COAST_COLOR', 'BORDER_COLOR', 'STATE_COLOR', 'GEO_HALO',
-    'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS',
+    'DRAW_INTL_ROADS', 'DRAW_US_ROADS', 'SHOW_ROADS', 'DRAW_BOXOLOGY',
+    'DRAW_TEMP_STAMPS',
     'POST_SAVE_HOOK', 'FORECAST_HOUR', '_ICON_BLEND', '_ICON_VALID_DT',
     '_UA_BASE_TAG', '_EUMETSAT_IN_FRAME', '_METAR_PLOTS',
+    'UA_EXTRA_TIERS',
 )
 _ENGINE_DEFAULTS = {k: globals()[k] for k in _ENGINE_HOOKS if k in globals()}
 # Names in _ENGINE_HOOKS that this module does NOT define -- an adapter or the
@@ -17553,6 +18021,18 @@ def main(argv=None):
                                     'the international major-highway net). '
                                     'State maps are unaffected -- they carry '
                                     'their own roads.')
+    sector_parent.add_argument('--boxology', action='store_true',
+                               help='thickness chart only: shade the boxes the '
+                                    'isobars and thickness lines cut the map '
+                                    'into -- red warm, blue cold, deeper as a '
+                                    'box tightens (OFF by default; ignored by '
+                                    'every other product)')
+    sector_parent.add_argument('--temp-stamps', action='store_true',
+                               help='temperature products only (surface '
+                                    'analysis, 850/700/500 hPa temperature): '
+                                    'print the value on a lat/lon lattice over '
+                                    'the fill (OFF by default; ignored by '
+                                    'every other product)')
 
     # Surface analysis: NDBC buoy (water) and METAR (land) obs are both
     # assimilated into the grids by default (live-obs only, so --past skips
@@ -17731,6 +18211,12 @@ def main(argv=None):
     global SHOW_ROADS
     SHOW_ROADS = bool(getattr(args, 'roads', False)) and not getattr(
         args, 'no_roads', False)
+
+    global DRAW_BOXOLOGY
+    DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+
+    global DRAW_TEMP_STAMPS
+    DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     if getattr(args, 'no_buoys', False):
         global _BUOY_OBS

@@ -145,8 +145,22 @@ US_SECTORS = {
     'alaska':  ('Alaska',                    [-180.0, -129.0, 51.0,  72.0], 'west'),
     'prcarib': ('Puerto Rico & Caribbean',   [ -85.0,  -58.0,  9.0,  27.0], 'east'),
     'us':      ('United States Overview',    [-170.0,  -52.0,  7.0,  75.0], 'both'),
+    'global':  ('Global',                    [-180.0,  180.0, -85.0,  85.0], 'both'),
 }
 DEFAULT_SECTOR = 'us'
+
+# 'global' is in this table rather than in an adapter of its own because this
+# module IS the GFS adapter -- every run_* below already draws the whole
+# parameter suite off GFS 0.25 deg, which is a GLOBAL feed that the other
+# sectors merely subset. A separate world adapter would be this file with a
+# wider box and a second copy of thirty products to drift out of step.
+#
+# What makes the world chart more than coarse GFS is the tier ladder, not this
+# entry: weather_maps blends ICON global 13 km over the whole frame and the
+# NAM 3 km nest over CONUS on top of the GFS base (see UA_EXTRA_TIERS and
+# _apply_region_patches), so the local models still carry their own ground
+# inside a global frame.
+GLOBAL_SECTOR = 'global'
 
 # Mutated in place by apply_sector(); every fetcher and plot below reads these
 # at call time, the same contract weather_maps.apply_sector relies on.
@@ -207,6 +221,12 @@ def _fetch_box(extent, buf=6.0):
     NCSS on the GFS Global_0p25deg subset accepts negative (°W) longitudes
     directly; the western buffer is clamped to -180 at the dateline (the far
     Aleutians lose at most the ~6° edge pad there)."""
+    if SECTOR_KEY == GLOBAL_SECTOR:
+        # The world, unbuffered and unclamped -- every clamp below is a US
+        # guard rail (east stops at -30 so an Atlantic pad cannot wrap into
+        # Europe), and on a global frame each one would silently cut most of
+        # the planet out of the fetch.
+        return 90.0, -90.0, -180.0, 180.0
     north = min(85.0, extent[3] + buf)
     south = max(-20.0, extent[2] - buf)
     west = max(-180.0, extent[0] - buf)
@@ -350,10 +370,73 @@ def _polite_get_data(ds, query, what):
 # so the labels stack into an unreadable smear at exactly the scale where you
 # least need town-level detail. `wide` marks the entries that still read at
 # that scale; the per-area boxes carry the local detail and ignore the flag.
+# World city labels for the `global` sector. Deliberately SPARSE and spread by
+# geography rather than by population: at 360 degrees of longitude the map has
+# room for roughly one label per 15-20 degrees before they collide, so this is
+# a set chosen to say "where on Earth am I" across every basin and continent --
+# not a top-N list, which would put six labels in Europe and none in the South
+# Pacific. The US entries that survive at this scale are flagged "world" in
+# US_LOCATIONS and appended by draw_us_cities.
+WORLD_LOCATIONS = [
+    # --- South & Central America ---
+    {"name": "Mexico City",   "lat":  19.43, "lon":  -99.13},
+    {"name": "Panama",        "lat":   8.98, "lon":  -79.52},
+    {"name": "Bogota",        "lat":   4.71, "lon":  -74.07},
+    {"name": "Lima",          "lat": -12.05, "lon":  -77.04},
+    {"name": "Manaus",        "lat":  -3.12, "lon":  -60.02},
+    {"name": "Sao Paulo",     "lat": -23.55, "lon":  -46.63},
+    {"name": "Buenos Aires",  "lat": -34.60, "lon":  -58.38},
+    {"name": "Santiago",      "lat": -33.45, "lon":  -70.67},
+    # --- Europe ---
+    {"name": "Reykjavik",     "lat":  64.15, "lon":  -21.94},
+    {"name": "Dublin",        "lat":  53.35, "lon":   -6.26},
+    {"name": "London",        "lat":  51.51, "lon":   -0.13},
+    {"name": "Madrid",        "lat":  40.42, "lon":   -3.70},
+    {"name": "Paris",         "lat":  48.86, "lon":    2.35},
+    {"name": "Rome",          "lat":  41.90, "lon":   12.50},
+    {"name": "Berlin",        "lat":  52.52, "lon":   13.40},
+    {"name": "Oslo",          "lat":  59.91, "lon":   10.75},
+    {"name": "Moscow",        "lat":  55.76, "lon":   37.62},
+    # --- Africa & Middle East ---
+    {"name": "Casablanca",    "lat":  33.57, "lon":   -7.59},
+    {"name": "Lagos",         "lat":   6.52, "lon":    3.38},
+    {"name": "Cairo",         "lat":  30.04, "lon":   31.24},
+    {"name": "Nairobi",       "lat":  -1.29, "lon":   36.82},
+    {"name": "Johannesburg",  "lat": -26.20, "lon":   28.05},
+    {"name": "Cape Town",     "lat": -33.92, "lon":   18.42},
+    {"name": "Dubai",         "lat":  25.20, "lon":   55.27},
+    {"name": "Tehran",        "lat":  35.69, "lon":   51.39},
+    # --- Asia ---
+    {"name": "Karachi",       "lat":  24.86, "lon":   67.01},
+    {"name": "New Delhi",     "lat":  28.61, "lon":   77.21},
+    {"name": "Kolkata",       "lat":  22.57, "lon":   88.36},
+    {"name": "Novosibirsk",   "lat":  55.01, "lon":   82.93},
+    {"name": "Bangkok",       "lat":  13.76, "lon":  100.50},
+    {"name": "Singapore",     "lat":   1.35, "lon":  103.82},
+    {"name": "Jakarta",       "lat":  -6.21, "lon":  106.85},
+    {"name": "Hong Kong",     "lat":  22.32, "lon":  114.17},
+    {"name": "Beijing",       "lat":  39.90, "lon":  116.41},
+    {"name": "Manila",        "lat":  14.60, "lon":  120.98},
+    {"name": "Seoul",         "lat":  37.57, "lon":  126.98},
+    {"name": "Tokyo",         "lat":  35.68, "lon":  139.65},
+    {"name": "Yakutsk",       "lat":  62.03, "lon":  129.73},
+    {"name": "Magadan",       "lat":  59.56, "lon":  150.80},
+    # --- Australia, NZ & the Pacific ---
+    {"name": "Perth",         "lat": -31.95, "lon":  115.86},
+    {"name": "Darwin",        "lat": -12.46, "lon":  130.84},
+    {"name": "Sydney",        "lat": -33.87, "lon":  151.21},
+    {"name": "Auckland",      "lat": -36.85, "lon":  174.76},
+    {"name": "Suva",          "lat": -18.14, "lon":  178.44},
+    {"name": "Midway",        "lat":  28.21, "lon": -177.38},
+    # --- High latitude anchors ---
+    {"name": "Nuuk",          "lat":  64.18, "lon":  -51.72},
+    {"name": "McMurdo",       "lat": -77.85, "lon":  166.67},
+]
+
 US_LOCATIONS = [
     # --- Hawaii ---
     {"name": "Lihue",         "lat": 21.98, "lon": -159.37},
-    {"name": "Honolulu",      "lat": 21.31, "lon": -157.86, "wide": True},
+    {"name": "Honolulu",      "lat": 21.31, "lon": -157.86, "wide": True, "world": True},
     {"name": "Kahului",       "lat": 20.89, "lon": -156.47},
     {"name": "Hilo",          "lat": 19.73, "lon": -155.09},
     # --- Alaska ---
@@ -363,7 +446,7 @@ US_LOCATIONS = [
     {"name": "Fairbanks",     "lat": 64.84, "lon": -147.72, "wide": True},
     {"name": "Nome",          "lat": 64.50, "lon": -165.41},
     {"name": "Bethel",        "lat": 60.79, "lon": -161.76},
-    {"name": "Anchorage",     "lat": 61.22, "lon": -149.90, "wide": True},
+    {"name": "Anchorage",     "lat": 61.22, "lon": -149.90, "wide": True, "world": True},
     {"name": "Valdez",        "lat": 61.13, "lon": -146.35},
     {"name": "Juneau",        "lat": 58.30, "lon": -134.42},
     {"name": "Kodiak",        "lat": 57.79, "lon": -152.41},
@@ -384,13 +467,13 @@ US_LOCATIONS = [
     # --- CONUS anchors, for the overview box only ---
     {"name": "Seattle",       "lat": 47.61, "lon": -122.33, "wide": True},
     {"name": "San Francisco", "lat": 37.77, "lon": -122.42, "wide": True},
-    {"name": "Los Angeles",   "lat": 34.05, "lon": -118.24, "wide": True},
+    {"name": "Los Angeles",   "lat": 34.05, "lon": -118.24, "wide": True, "world": True},
     {"name": "Denver",        "lat": 39.74, "lon": -104.99, "wide": True},
     {"name": "Dallas",        "lat": 32.78, "lon":  -96.80, "wide": True},
-    {"name": "Chicago",       "lat": 41.88, "lon":  -87.63, "wide": True},
+    {"name": "Chicago",       "lat": 41.88, "lon":  -87.63, "wide": True, "world": True},
     {"name": "Atlanta",       "lat": 33.75, "lon":  -84.39, "wide": True},
-    {"name": "Miami",         "lat": 25.77, "lon":  -80.19, "wide": True},
-    {"name": "New York",      "lat": 40.71, "lon":  -74.01, "wide": True},
+    {"name": "Miami",         "lat": 25.77, "lon":  -80.19, "wide": True, "world": True},
+    {"name": "New York",      "lat": 40.71, "lon":  -74.01, "wide": True, "world": True},
     {"name": "Boston",        "lat": 42.36, "lon":  -71.06, "wide": True},
 ]
 
@@ -592,8 +675,16 @@ def draw_us_cities(ax):
     # register_label_anchors reserves space around every point it is given, so
     # registering the ones we then skip would push the surviving labels off
     # their own cities to dodge dots that are never drawn.
-    cities = [c for c in US_LOCATIONS
-              if SECTOR_KEY != 'us' or c.get('wide')]
+    # A global frame is not a bigger overview -- it is a different question.
+    # Every US entry falls inside it and would stack into one unreadable
+    # cluster over North America while the rest of the planet went unlabeled,
+    # so the world chart takes the world list (see WORLD_LOCATIONS) and the
+    # handful of US cities that still read at that scale.
+    if SECTOR_KEY == GLOBAL_SECTOR:
+        cities = WORLD_LOCATIONS + [c for c in US_LOCATIONS if c.get('world')]
+    else:
+        cities = [c for c in US_LOCATIONS
+                  if SECTOR_KEY != 'us' or c.get('wide')]
     wm.register_label_anchors((c['lon'], c['lat']) for c in cities)
     for c in cities:
         lon, lat = c['lon'], c['lat']
@@ -943,7 +1034,7 @@ def _apply_region_patches():
     # and the US Interstate net across 118 degrees of longitude is not a road
     # map, it is a bright mesh laid over the jet -- and the jet is the reason
     # anyone opens this frame. The per-area boxes keep their roads.
-    _wide = (SECTOR_KEY == 'us')
+    _wide = SECTOR_KEY in ('us', GLOBAL_SECTOR)
     wm.DRAW_INTL_ROADS = not _wide
     wm.draw_interstates_from_shapefile = (
         _no_op if _wide else _REAL_INTERSTATES)
@@ -961,6 +1052,29 @@ def _apply_region_patches():
     # This is the whole reason the module exists: RAP has no grid over Hawaii,
     # Alaska or Puerto Rico, so the CONUS engine cannot analyze them at all.
     wm.fetch_upper_air_model = fetch_gfs_upper
+
+    # The tier ladder over that GFS base. weather_maps already lays ICON down
+    # across the whole frame (13 km global, since a world extent is nowhere
+    # near 90% inside the ICON-EU box); this adds the NAM 3 km nest ON TOP of
+    # it, so CONUS is still analyzed at 3 km inside a global chart instead of
+    # dropping to the coarsest thing that covers everything.
+    #
+    # The blender applies these coarsest-first and mixes each one ONLY where
+    # it truly has data, with the seam feathered -- so the nest simply stops
+    # being consulted at its own edge rather than drawing a rectangle of
+    # sharper contours in the middle of the Atlantic.
+    #
+    # Global only. Every other sector here is offshore US, where the CONUS
+    # nest has nothing to say.
+    # Coarsest first. ICON-EU is asked for ITS OWN box, not the frame: that
+    # is what keeps it at 6.5 km instead of being thinned across the planet
+    # (weather_maps.fetch_icon_upper declines a global ask outright, and says
+    # why). The NAM nest clamps itself to the CONUS nest the same way.
+    wm.UA_EXTRA_TIERS = ((
+        (lambda lvl, _ext: wm.fetch_icon_upper(lvl, list(wm._ICON_EU_BOX)),
+         'ICON-EU/GFS'),
+        (wm.fetch_nam3k_upper, 'NAM 3 km/GFS'),
+    ) if SECTOR_KEY == GLOBAL_SECTOR else ())
 
     # Thickness-chart precip layer: same GFS feed, forecast-hour aware.
     wm.fetch_precip_rate = lambda extent: wm._fetch_precip_rate_ncss(
@@ -1193,7 +1307,10 @@ def run_mslp():
     # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
     # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
     if FHR <= 0:
-        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=US_EXTENT)
+        # Both lists come back QC'd; the temperature stamps read the
+        # METARs from here rather than pulling the global cache again.
+        _buoys, _metars = wm.ingest_surface_obs(
+            grid_y, grid_x, g_temp, g_dp, g_p, extent=US_EXTENT)
 
     # Band under the map for the surface key (wm.key_plate) -- the strip the
     # CONUS plate reserves, so every basin reads the same way.
@@ -1270,6 +1387,27 @@ def run_mslp():
     surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
+
+    # Gridded temperature values over the fill, opt-in (--temp-stamps / the
+    # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
+    # contract: a stamp drops itself where a label, a dot or an H/L already is,
+    # so everything it has to miss has to be on the axes before it runs.
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+        # MEASURED first, model second. The METAR numbers claim their slots,
+        # then the lattice fills whatever is left -- which over land is the
+        # gaps between stations and over water is everything. Guarded to F000
+        # for the same reason the assimilation is: an ob is valid NOW, and
+        # stamping this hour's temperature on a chart valid in two days would
+        # be a lie told in the most convincing possible place.
+        # The ramp comes off the FILL ITSELF rather than being rebuilt here:
+        # every number is coloured by its own value, and reading cf_temp's own
+        # cmap/norm is the only way that cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        if FHR <= 0:
+            wm.stamp_metar_temperatures(ax, extent=US_EXTENT, obs=_metars,
+                                        **_ink)
+        wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=US_EXTENT, **_ink)
 
     wm.draw_glass_map_header(
         fig, _rt("%SECTOR% Surface Analysis — MSLP, Temperature & Winds (GFS)"
@@ -1563,6 +1701,16 @@ def main(argv=None):
                              'default on every map and region)')
     common.add_argument('--no-roads', action='store_true',
                        help='skip the major-highway overlay')
+    common.add_argument('--boxology', action='store_true',
+                        help='thickness chart only: shade the boxes the '
+                             'isobars and thickness lines cut the map into '
+                             '-- red warm, blue cold, deeper as a box '
+                             'tightens (OFF by default; ignored elsewhere)')
+    common.add_argument('--temp-stamps', action='store_true',
+                        help='temperature products only (surface analysis, '
+                             '850/700/500 hPa temperature): print the value on '
+                             'a lat/lon lattice over the fill (OFF by default; '
+                             'ignored by every other product)')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1655,6 +1803,8 @@ def main(argv=None):
     # default and silently undid this when it was set above.
     wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
                      and not getattr(args, 'no_roads', False))
+    wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))
     if any(h > 0 for h in hours):
