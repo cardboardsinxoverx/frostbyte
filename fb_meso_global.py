@@ -54,12 +54,18 @@ GLOBAL_TILE_NAME = "Global"
 # drawing path. test_meso_global pins every triple against the engine source,
 # so a retuned chart breaks the TEST, not the map.
 UA_PRODUCTS = {
-    # No 925 winds/dewpoints/advections here, deliberately: the panel marks
-    # them RAP-only ("a level GFS carries too coarsely to plot at this
-    # scale" — the engine's own judgment), and the globe IS a GFS blend.
-    # rh925 stays: the panel marks it "any". Per Evan, 2026-08-29.
+    # The full 925 suite rides: the panel's RAP-only gate on these is about
+    # plotting 925 at SECTOR scale on a chart — GFS carries the level fine,
+    # and a world view is read at synoptic scale anyway. "If 925 is capable
+    # keep it" — Evan, 2026-08-29.
     "wind500":   (50000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 180),
     "wind850":   (85000, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 140),
+    "wind925":   (92500, "wind_speed", "YlOrBr", "Wind Speed (kt)", 20, 120),
+    "dew925":    (92500, "dewpoint", "BuGn", "Dewpoint (°C)", -30, 32),
+    "tAdv925":   (92500, "temp_advection", "RdBu_r",
+                  "Temperature Advection (K/hr)", -3, 3),
+    "mAdv925":   (92500, "moisture_advection", "BrBG",
+                  "Moisture Advection (g/kg/hr)", -4, 4),
     "vort500":   (50000, "vorticity", "seismic",
                   "Vorticity (10⁻⁵/s)", -20, 20),
     "temp500":   (50000, "temperature", "RdYlBu_r",
