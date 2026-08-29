@@ -91,14 +91,24 @@ UA_PRODUCTS = {
                   "Divergence (10⁻⁵/s)", -15, 15),
 }
 
-# The jet charts keep their bespoke path (dual blend, cores, axes, streaks).
+# The jet charts keep their bespoke path (dual blend, cores, axes, streaks),
+# and 500wv keeps its own: the RH-SIMULATED water vapor as the fill — the
+# same fallback the chart takes when no bird covers the frame, which on a
+# global frame is always — with the vorticity maxima marked over it.
 JET_PRODUCTS = {"wind300": 30000, "wind200": 20000}
+WV_PRODUCT = "500wv"
+
+# The chart's own RH -> simulated-brightness-temperature nodes and its custom
+# WV colormap node colors, copied under the same tripwire rule as UA_PRODUCTS.
+WV_RH_POINTS = [0, 15, 30, 50, 70, 85, 100]
+WV_TEMP_POINTS = [0, -15.5, -30, -47, -75, -100, -109]
 
 
 def supports(subcommand):
     """Can this product ride the globe? Upper-air products can; the surface
     and thermodynamic families (RAP/RTMA-derived) have no data path yet."""
-    return subcommand in JET_PRODUCTS or subcommand in UA_PRODUCTS
+    return (subcommand in JET_PRODUCTS or subcommand in UA_PRODUCTS
+            or subcommand == WV_PRODUCT)
 
 
 def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
@@ -134,6 +144,39 @@ def _sample_cmap(name):
     cm = colormaps[name]
     return [[int(round(c * 255)) for c in cm(t)[:3]]
             for t in np.linspace(0.0, 1.0, 24)]
+
+
+def _wv_ramp():
+    """The chart's custom WV colormap, built with the SAME node arithmetic
+    the RH-simulation branch uses and sampled densely (48 stops) so its
+    sharp white/blue node structure survives the viewer's interpolation."""
+    from matplotlib.colors import LinearSegmentedColormap
+    wv_levels = np.array([0, -15.5, -30, -47, -75, -100, -109])
+    C_RED = (1.0, 0.0, 0.0); C_YELLOW = (1.0, 1.0, 0.0)          # noqa: E702
+    C_BLUE = (0.0, 0.0, 1.0); C_WHITE = (1.0, 1.0, 1.0)          # noqa: E702
+    C_GREEN = (0.0, 0.5, 0.0); C_TEAL = (0.0, 1.0, 1.0)          # noqa: E702
+    C_LB = (0.5, 0.5, 1.0)
+    span = wv_levels.max() - wv_levels.min()
+    nodes = np.flip((wv_levels - wv_levels.min()) / span)
+    node_colors = [C_RED, C_YELLOW, C_BLUE, C_WHITE,
+                   C_GREEN, C_TEAL, C_LB][::-1]
+    nodes[0] = 0.0; nodes[-1] = 1.0                              # noqa: E702
+    cm = LinearSegmentedColormap.from_list(
+        "custom_wv_cmap", list(zip(nodes, node_colors)))
+    return [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, 48)]
+
+
+def _vort_marks(grid_x, grid_y, vort):
+    """The chart's vort-max picker: local maxima of the field under a
+    15-cell maximum filter, kept above 10 units — the same yellow-X rule
+    plot_vort_max draws, returned as geometry (tripwired literals)."""
+    from scipy.ndimage import maximum_filter
+    vm = maximum_filter(vort, size=15)
+    local = (vort == vm) & (vort > 10)
+    ys, xs = np.where(local)
+    return [{"lon": float(grid_x[y, x]), "lat": float(grid_y[y, x]),
+             "v": float(vort[y, x])} for y, x in zip(ys, xs)]
 
 
 def _point_global(wm, us):
@@ -369,6 +412,41 @@ def build_product_tile(subcommand):
         wm.reset_engine()
 
 
+def build_wv_tile():
+    """500wv on the globe: the RH-simulated water vapor as the fill (the
+    chart's own fallback formula — RH interpolated onto brightness
+    temperatures, painted through its custom WV colormap), the 500 mb
+    height ladder over it, barbs, and the chart's yellow-X vorticity
+    maxima with their values. Nothing fetched that the blend does not
+    already carry: on a global frame the simulation is not a fallback,
+    it is the only WV there is."""
+    import weather_maps as wm
+    import us_weather_maps as us
+    wm.reset_engine()
+    try:
+        _point_global(wm, us)
+        grid_x, grid_y, hgt, u, v, _temp, rh = wm.blend_upper_air_models(
+            50000, list(wm.EXTENT))
+        if grid_x is None or rh is None:
+            raise RuntimeError(
+                "the global blend produced no field (upstream models "
+                "unavailable)")
+        sim = np.interp(np.clip(rh, 0, 100), WV_RH_POINTS, WV_TEMP_POINTS)
+        vort = wm.compute_vorticity(u, v, grid_y, grid_x)
+        marks = _vort_marks(grid_x, grid_y, vort)
+        src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
+        logging.info("global 500wv: simulated WV ready, %d vort maxima",
+                     len(marks))
+        return fb_meso_web.tile(
+            grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
+            hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
+            field=sim, fmeta={"label": "WV Temp (°C)", "lo": -109.0,
+                              "hi": 0.0, "ramp": _wv_ramp()},
+            marks=marks)
+    finally:
+        wm.reset_engine()
+
+
 def emit_for(out_dir, subcommand):
     """Build ANY supported product's globe page. The jet charts keep their
     established path and filenames (global_300mb / global_200mb); everything
@@ -376,6 +454,15 @@ def emit_for(out_dir, subcommand):
     covers both. Returns the path."""
     if subcommand in JET_PRODUCTS:
         return emit(out_dir, JET_PRODUCTS[subcommand])
+    if subcommand == WV_PRODUCT:
+        from datetime import datetime, timezone
+        return fb_meso_web.emit(
+            out_dir, "global_500wv", [build_wv_tile()],
+            meta={"title": "Global 500 mb Vort / WV (simulated)",
+                  "source": "GFS 0.25° · ICON-EU + NAM 3 km where they "
+                            "reach · RH-simulated water vapor",
+                  "valid": datetime.now(timezone.utc)
+                           .strftime("%d %b %Y %HZ")})
     if subcommand not in UA_PRODUCTS:
         raise ValueError(f"{subcommand} has no globe form yet — the "
                          f"upper-air products do")

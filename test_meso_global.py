@@ -234,8 +234,46 @@ def test_supports_knows_its_families():
     assert fb_meso_global.supports("wind300")      # jets
     assert fb_meso_global.supports("vort500")      # the table
     assert fb_meso_global.supports("rh700")
+    assert fb_meso_global.supports("500wv")        # simulated WV
     assert not fb_meso_global.supports("sbcape")   # no data path yet
     assert not fb_meso_global.supports("")
+
+
+def test_the_simulated_wv_is_the_charts_own_fallback(monkeypatch, tmp_path):
+    """500wv on the globe wears the chart's RH-simulation: the same
+    RH->brightness-temperature nodes, the same custom WV colormap
+    arithmetic (light blue at -109 to red at 0), and plot_vort_max's own
+    yellow-X rule for the maxima. All literals tripwired to the engine."""
+    import inspect
+    src = inspect.getsource(wm)
+    for needle in ("rh_points = [0, 15, 30, 50, 70, 85, 100]",
+                   "temp_points = [0, -15.5, -30, -47, -75, -100, -109]",
+                   "maximum_filter(data, size=15)",
+                   "(data > 10)"):
+        assert needle in src, (
+            f"the engine's WV/vort-max rule changed ({needle!r}) — retune "
+            f"fb_meso_global's copies to match")
+    ramp = fb_meso_global._wv_ramp()
+    assert len(ramp) == 48
+    assert ramp[0] == [128, 128, 255], "cold end stopped being light blue"
+    assert ramp[-1] == [255, 0, 0], "warm end stopped being red"
+
+    # a lone 15-unit peak in a flat field is exactly one yellow X
+    gx, gy = np.meshgrid(np.linspace(-10, 10, 21), np.linspace(0, 10, 11))
+    vort = np.zeros_like(gx)
+    vort[5, 10] = 15.0
+    marks = fb_meso_global._vort_marks(gx, gy, vort)
+    assert len(marks) == 1 and marks[0]["v"] == 15.0
+    assert marks[0]["lon"] == 0.0 and marks[0]["lat"] == 5.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _world())
+    t = fb_meso_global.build_wv_tile()
+    assert t["fld"] is not None
+    assert t["fmeta"]["lo"] == -109.0 and t["fmeta"]["hi"] == 0.0
+    assert t["fmeta"]["label"].startswith("WV")
+    out = fb_meso_global.emit_for(str(tmp_path), "500wv")
+    assert out.endswith("global_500wv.html")
 
 
 def test_a_product_tile_wears_its_charts_own_ramp(monkeypatch, tmp_path):

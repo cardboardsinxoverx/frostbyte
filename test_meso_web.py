@@ -296,7 +296,8 @@ def test_a_picture_tile_still_carries_the_geometry():
     """map_tile copies every data channel the field tile computes — a new
     channel forgotten there would ship on the global view and silently
     vanish from the stitch."""
-    keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks"}
+    keys = {"shape", "speed", "u", "v", "axes", "cores", "hgt", "streaks",
+            "fld", "fmeta", "marks"}
     import inspect
     src = inspect.getsource(fb_meso_web.map_tile)
     for k in keys:

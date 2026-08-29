@@ -101,6 +101,7 @@
             ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
             spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
             fld: decode(t.fld), fmeta: t.fmeta || null,
+            marks: t.marks || [],
             axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
             streaks: t.streaks || [],
             img: t.img || null, cv: null, ready: false});
@@ -788,6 +789,29 @@
           ctx.fillStyle = "#e8f4ff";
         }
         ctx.fillText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
+      }
+    }
+    /* point annotations — the 500wv chart's yellow-X vorticity maxima,
+       value beside each, exactly the plot_vort_max treatment */
+    ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
+    for (var mk = 0; mk < T.length; mk++) {
+      var MK = T[mk].marks || [];
+      for (var mi = 0; mi < MK.length; mi++) {
+        var mp = PT(MK[mi].lon, MK[mi].lat);
+        if (!mp[2]) continue;
+        ctx.lineWidth = 4; ctx.strokeStyle = "rgba(0,0,0,.9)";
+        ctx.beginPath();
+        ctx.moveTo(mp[0] - 5, mp[1] - 5); ctx.lineTo(mp[0] + 5, mp[1] + 5);
+        ctx.moveTo(mp[0] - 5, mp[1] + 5); ctx.lineTo(mp[0] + 5, mp[1] - 5);
+        ctx.stroke();
+        ctx.lineWidth = 2; ctx.strokeStyle = "#ffe14d";
+        ctx.stroke();
+        if (vspan < 220) {
+          ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.9)";
+          ctx.strokeText(MK[mi].v.toFixed(0), mp[0] + 8, mp[1] - 6);
+          ctx.fillStyle = "#ffe14d";
+          ctx.fillText(MK[mi].v.toFixed(0), mp[0] + 8, mp[1] - 6);
+        }
       }
     }
     if (clipped) ctx.restore();

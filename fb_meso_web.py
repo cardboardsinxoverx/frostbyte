@@ -161,7 +161,7 @@ def _thin(grid_x, grid_y, step_deg):
 
 
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
-         hgt_lines=None, streaks=None, field=None, fmeta=None):
+         hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -203,6 +203,12 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         "speed": _quantize(spd_kt, 0.0, max(60.0, float(np.nanmax(spd_kt)))),
         "u": _quantize(us, -120.0, 120.0),
         "v": _quantize(vs, -120.0, 120.0),
+        # Point annotations (the 500wv chart's yellow-X vorticity maxima):
+        # a marker and its value, drawn chart-style by the viewer.
+        "marks": [{"lon": round(float(m["lon"]), 2),
+                   "lat": round(float(m["lat"]), 2),
+                   "v": round(float(m["v"]), 1)}
+                  for m in (marks or [])],
         "fld": fq,
         "fmeta": ({"label": str(fm.get("label", "")),
                    "lo": float(fm.get("lo", 0.0)),
@@ -340,14 +346,14 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
          "img": img_b64,
          "shape": None, "speed": None, "u": None, "v": None,
-         "fld": None, "fmeta": None,
+         "fld": None, "fmeta": None, "marks": [],
          "axes": [], "cores": [], "hgt": [], "streaks": []}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
-                  "streaks", "fld", "fmeta"):
+                  "streaks", "fld", "fmeta", "marks"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t
