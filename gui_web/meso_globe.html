@@ -58,6 +58,12 @@
      A page load is only ever paid once. */
   var D = null, TH = null, INK = null;
   var T = [], EX = [180, -180, 90, -90];
+  /* ONE wind ceiling for the whole composite: the chart ramps one frame
+     to one max, so a 100 kt wind must paint the same color inside a
+     regional inset as on the world tile around it. Stretching each tile
+     to its own max stamped hotter rectangles exactly on the inset
+     extents ("everything but speed matches"). */
+  var WIND_HI = 60;
   var _loadSeq = 0;   /* tile decodes from a superseded payload go quiet */
 
   function hexA(hex, a) {
@@ -140,6 +146,9 @@
       EX[0] = Math.min(EX[0], T[e].ex[0]); EX[1] = Math.max(EX[1], T[e].ex[1]);
       EX[2] = Math.min(EX[2], T[e].ex[2]); EX[3] = Math.max(EX[3], T[e].ex[3]);
     }
+    WIND_HI = 60;
+    for (var wq = 0; wq < T.length; wq++)
+      if (T[wq].spd && T[wq].spd.hi > WIND_HI) WIND_HI = T[wq].spd.hi;
   }
 
   /* ---- colormap ------------------------------------------------------- */
@@ -334,7 +343,7 @@
       }
       if (tt.fld && tt.fmeta && tt.fmeta.ramp && tt.fmeta.ramp.length)
         return rampF(tt.fmeta, v);
-      var hi = tt.spd ? Math.max(tt.spd.hi, (TH ? TH.floor_kt + 10 : 60)) : 60;
+      var hi = tt.spd ? Math.max(WIND_HI, (TH ? TH.floor_kt + 10 : 60)) : 60;
       return ramp(v, hi);
     }
     return null;
@@ -376,8 +385,9 @@
     c2.width = tt.nx; c2.height = tt.ny;
     var g = c2.getContext("2d"), img = g.createImageData(tt.nx, tt.ny);
     var d = img.data, r, j, s, dst, c;
-    /* the tile's own ceiling, like the chart ramps to its frame's max */
-    var hi = tt.spd ? Math.max(tt.spd.hi,
+    /* the COMPOSITE's ceiling, like the chart ramps its one frame to its
+       one max — see WIND_HI */
+    var hi = tt.spd ? Math.max(WIND_HI,
                                (TH ? TH.floor_kt + 10 : 60)) : 60;
     /* a PRODUCT tile paints its own field through its own chart-sampled
        ramp (vorticity through seismic, temperature through RdYlBu_r...);
@@ -1135,7 +1145,7 @@
       label2 = fm2.label || "";
     } else if (TH && base.spd) {
       ramp2 = TH.ramp; lo2 = TH.floor_kt;
-      hi2 = Math.max(base.spd.hi, lo2 + 10);
+      hi2 = Math.max(WIND_HI, lo2 + 10);
       ticks2 = null; label2 = "Wind Speed (kt)";
     } else return;
     if (!ticks2) {

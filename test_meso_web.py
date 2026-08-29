@@ -515,3 +515,17 @@ def test_polar_locations_get_the_polar_charts():
     assert "cn[1] > 60 || cn[1] < -60" in js, (
         "the sector transition no longer routes polar zooms")
     assert 'cn[1] > 60 ? "npolar" : "spolar"' in js
+
+
+def test_wind_fill_binds_one_ceiling_across_the_composite():
+    """The chart ramps its one frame to its one max; the stitched globe
+    must do the same, or a 100 kt wind paints hotter inside a regional
+    inset than on the world tile around it — magenta rectangles stamped
+    exactly on the inset extents ("everything but speed matches"). One
+    WIND_HI, computed across every tile at load, feeds the flat painter,
+    the resampler and the colorbar alike."""
+    js = _template()
+    assert "WIND_HI = 60" in js and js.count("Math.max(WIND_HI") >= 3, (
+        "a wind tile is ramping to its own max again")
+    assert "tt.spd.hi," not in js.replace("T[wq].spd.hi", ""), (
+        "a per-tile ceiling survives somewhere")
