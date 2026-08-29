@@ -1019,6 +1019,48 @@ def build_pwat_tile():
         wm.reset_engine()
 
 
+def _axis_index(src, want):
+    """Nearest index into a monotonic 1-D axis for each wanted coordinate.
+    Handles a descending axis (half the model grids arrive north-first) by
+    interpolating against the reversed pair."""
+    s = np.asarray(src, dtype="float64")
+    if s.size > 1 and s[0] > s[-1]:
+        idx = np.interp(want, s[::-1], np.arange(s.size - 1, -1, -1))
+    else:
+        idx = np.interp(want, s, np.arange(s.size))
+    return np.clip(np.rint(idx).astype("int64"), 0, s.size - 1)
+
+
+def _band_on_grid(grid_x, grid_y, plon, plat, prate, levels):
+    """A rate field banded onto the product grid as the chart's own
+    BoundaryNorm bins: 0 below the first level (dry — the chart masks it
+    and lets the fill show through), 1..n the ladder's bands, n+1 the
+    over color. Integers, not values, because contourf's banding IS the
+    chart's reading; interpolating rates and re-binning in the viewer
+    would blur a band edge the forecaster reads as a threshold.
+
+    Nearest-neighbor onto the target grid: the layer is a categorical
+    wash over a 0.25° base, and both grids are regular."""
+    px = np.asarray(plon, dtype="float64")
+    py = np.asarray(plat, dtype="float64")
+    pv = np.asarray(prate, dtype="float64")
+    pv = np.ma.filled(np.ma.masked_invalid(pv), 0.0)
+    if px.ndim == 2:
+        px = px[0, :]
+    if py.ndim == 2:
+        py = py[:, 0]
+    tx = np.asarray(grid_x, dtype="float64")[0, :]
+    ty = np.asarray(grid_y, dtype="float64")[:, 0]
+    # the precip grid may run 0..360 where the product runs -180..180
+    if float(np.nanmin(px)) >= 0.0:
+        tx = np.where(tx < 0.0, tx + 360.0, tx)
+    vals = pv[np.ix_(_axis_index(py, ty), _axis_index(px, tx))]
+    band = np.zeros(vals.shape, dtype="uint8")
+    for k, lv in enumerate(levels):
+        band[vals >= float(lv)] = k + 1
+    return band
+
+
 def build_thickness_tile():
     """1000-500 mb thickness, the chart's dual blend: heights at 500 and
     1000 through blend_upper_air_models, (Z500−Z1000)/10 smoothed 1.5σ, on
@@ -1105,6 +1147,27 @@ def build_thickness_tile():
               for lvls, color, lw in line_specs
               for lvl in lvls
               for pts in _clines(cg_t, lvl)]
+        # The chart's precip-rate layer ("where the weather actually is —
+        # essential in summer, when the thickness field itself is nearly
+        # flat"), through the SAME adapter-patched hook the chart resolves
+        # (the global patches point it at GFS), banded on the chart's own
+        # BoundaryNorm ladder. Optional exactly like the chart's.
+        pcp = pcp_meta = None
+        try:
+            _pr = wm.fetch_precip_rate(list(wm.EXTENT))
+            if _pr is not None:
+                plon, plat, prate = _pr
+                # the chart's literals, tripwired by test_meso_global
+                p_levels = [0.2, 0.5, 1, 2, 4, 8, 16, 32]
+                p_colors = ['#9BE29B', '#4FCB4F', '#1FA81F', '#F7F754',
+                            '#F7B32B', '#EE5A2A', '#C21F1F']
+                pcp = _band_on_grid(grid_x, grid_y, plon, plat, prate,
+                                    p_levels)
+                pcp_meta = {"levels": p_levels, "colors": p_colors,
+                            "over": '#7A0F0F', "alpha": 0.9}
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("global thickness: precip layer unavailable "
+                            "(%s)", e)
         # Boxology: the chart's band-index field (fb_boxology.box_shading —
         # the SAME derivation the --boxology chart shades), shipped whole
         # with the module's own colors. The viewer keeps it dark until the
@@ -1126,6 +1189,7 @@ def build_thickness_tile():
                                 hgt_lines=lines, hgt_unit="mb",
                                 field=thk, fmeta=fm,
                                 tlines=tl, box=box, box_meta=box_meta,
+                                pcp=pcp, pcp_meta=pcp_meta,
                                 step_deg=0.25)
     finally:
         wm.reset_engine()

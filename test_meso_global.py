@@ -380,6 +380,10 @@ def test_thickness_line_specs_and_boxology_are_the_charts_own():
     # box_shading — the globe ships box_shading's field directly
     assert "fb_boxology.box_shading" in gsrc
     assert "fb_boxology.shade_boxes" in esrc
+    # the precip layer's ladder and its color table, both copies
+    for probe in ("[0.2, 0.5, 1, 2, 4, 8, 16, 32]", "'#9BE29B'", "'#C21F1F'",
+                  "'#7A0F0F'"):
+        assert probe in gsrc and probe in esrc, probe
 
 
 def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
@@ -559,3 +563,25 @@ def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):
     # base plus the CONUS and Europe insets, one payload
     assert len(data["tiles"]) == 3
     assert data["meta"]["title"] == "Global 300 mb Wind"
+
+
+def test_precip_bands_ride_the_charts_boundarynorm():
+    """The precip layer travels as BAND INDICES, not rates: contourf's
+    banding is the chart's reading, and a threshold blurred by
+    interpolation is a threshold misread. 0 is dry (the chart masks below
+    0.2 mm/hr and lets the thickness fill show), 1..7 are the ladder's
+    bands, 8 is the over color. The helper takes a descending-latitude,
+    0..360 precip grid — half the model grids arrive that way — onto the
+    product's own -180..180 ascending grid."""
+    levels = [0.2, 0.5, 1, 2, 4, 8, 16, 32]
+    plon, plat = np.meshgrid(np.linspace(0, 359.5, 720),
+                             np.linspace(90, -90, 361))
+    rate = np.zeros(plon.shape)
+    rate[100:120, 400:420] = 5.0          # squarely in the 4-8 band
+    rate[200:210, 100:110] = 64.0         # past the ladder: the over color
+    gx, gy = np.meshgrid(np.linspace(-180, 179.75, 1440),
+                         np.linspace(-90, 90, 721))
+    band = fb_meso_global._band_on_grid(gx, gy, plon, plat, rate, levels)
+    assert band.dtype == np.dtype("uint8") and band.shape == gx.shape
+    assert set(np.unique(band).tolist()) == {0, 5, 8}
+    assert (band == 0).mean() > 0.9       # dry almost everywhere

@@ -548,3 +548,30 @@ def test_the_thickness_dress_rides_the_wire_and_the_viewer_wears_it():
     assert "setLineDash([7, 5])" in js, "the thickness families lost the dash"
     assert "tt.box[byi * tt.nx + bxi]" in js, (
         "the box bands are no longer nearest-sampled")
+
+
+def test_a_north_first_grid_still_answers(monkeypatch):
+    """A tile's extent is written from its grid, so a DESCENDING latitude
+    axis (the thermodynamic stack: CAPE, the composites) writes
+    [north, south]. The drawing path never noticed — an inverted pair makes
+    drawImage's height negative, which flips the tile and lands it right
+    way up by accident — but `lat < e[2]` with e[2] = 90 rejects every point
+    on Earth, so MLCAPE's fill vanished the moment the settled frame asked
+    for VALUES instead of blitting a picture, and the hover had been
+    answering nothing over the whole planet. The samplers take south/north
+    by min/max and count rows from whichever edge row 0 actually is."""
+    lats = np.linspace(90, -90, 19)          # DESCENDING, like the stack
+    gx, gy = np.meshgrid(np.linspace(-180, 180, 37), lats)
+    t = fb_meso_web.tile(gx, gy, None, None, field=np.full(gx.shape, 1500.0),
+                         fmeta={"label": "MLCAPE (J/kg)", "lo": 100, "hi": 5000,
+                                "ramp": [[0, 0, 255], [255, 0, 0]]})
+    assert t["extent"][2] > t["extent"][3], (
+        "the fixture no longer reproduces a north-first tile")
+    js = _template()
+    for probe in ("function tileS(", "function tileN(", "function tileRow(",
+                  "function tileHas("):
+        assert probe in js, probe
+    assert "e[2] > e[3] ? (tt.ny - 1) - r : r" in js, (
+        "the row index no longer flips for a north-first grid")
+    assert "Math.min(T[e].ex[2], T[e].ex[3])" in js, (
+        "the extent union can go upside-down again")

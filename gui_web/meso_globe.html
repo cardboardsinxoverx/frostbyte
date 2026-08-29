@@ -141,9 +141,10 @@
               centers: t.centers || [], obs: t.obs || [],
               axes: t.axes || [], cores: t.cores || [], hgt: t.hgt || [],
               streaks: t.streaks || [],
-              /* the thickness chart's own line families + boxology bands */
+              /* the thickness chart's own line families, boxology bands
+                 and precip-rate wash */
               tln: t.tlines || [],
-              box: null, boxm: null,
+              box: null, boxm: null, pcp: null, pcpm: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
         var tb = T[T.length - 1];
@@ -158,13 +159,29 @@
         tb.boxm = {warm: hx(t.box_meta.warm), cold: hx(t.box_meta.cold),
                    alpha: t.box_meta.alpha || []};
       }
+      if (t.pcp && t.pcp_meta) {
+        var tp2 = T[T.length - 1];
+        var pbin = atob(t.pcp), pn = pbin.length, pqa = new Uint8Array(pn);
+        for (var pi3 = 0; pi3 < pn; pi3++) pqa[pi3] = pbin.charCodeAt(pi3);
+        function hx2(h) {
+          var n3 = parseInt(h.slice(1), 16);
+          return [(n3 >> 16) & 255, (n3 >> 8) & 255, n3 & 255];
+        }
+        tp2.pcp = pqa;              /* 0 dry, 1..n bands, n+1 the over color */
+        tp2.pcpm = {colors: (t.pcp_meta.colors || []).map(hx2),
+                    over: hx2(t.pcp_meta.over || "#7A0F0F"),
+                    alpha: t.pcp_meta.alpha == null ? 0.9 : t.pcp_meta.alpha};
+      }
     }
     /* Union of every tile, for the initial view and the double-click reset:
        the map frames what was actually stitched, not a fixed world box. */
     EX = [180, -180, 90, -90];
     for (var e = 0; e < T.length; e++) {
       EX[0] = Math.min(EX[0], T[e].ex[0]); EX[1] = Math.max(EX[1], T[e].ex[1]);
-      EX[2] = Math.min(EX[2], T[e].ex[2]); EX[3] = Math.max(EX[3], T[e].ex[3]);
+      /* min/max, not [2]/[3]: a north-first tile would otherwise leave the
+         union upside-down, and fitted() bails on a negative span */
+      EX[2] = Math.min(EX[2], Math.min(T[e].ex[2], T[e].ex[3]));
+      EX[3] = Math.max(EX[3], Math.max(T[e].ex[2], T[e].ex[3]));
     }
     WIND_HI = 60;
     for (var wq = 0; wq < T.length; wq++)
@@ -331,14 +348,37 @@
     if (w < 0.5) return NaN;
     return arr.lo + (v / w - 1) / 254 * (arr.hi - arr.lo);
   }
+  /* ---- grid indexing, either way up -----------------------------------
+     A tile's extent is written from its GRID: [gx[0,0], gx[0,-1],
+     gy[0,0], gy[-1,0]]. Most engine grids ascend in latitude, so that is
+     [south, north] — but the thermodynamic stack (CAPE, the composites)
+     comes off a descending axis and writes [north, south]. The drawing
+     path never noticed: an inverted pair makes drawImage's height
+     negative, which flips the tile and lands it right way up by accident.
+     The SAMPLERS did notice — `lat < e[2]` with e[2] = 90 rejects every
+     point on Earth, so MLCAPE's fill vanished the moment the settled
+     frame started asking for values instead of blitting a picture, and
+     the hover had been answering "no data" over the whole planet.
+     So: south/north by min/max, and the row index counts from whichever
+     edge row 0 actually is. */
+  function tileS(e) { return Math.min(e[2], e[3]); }
+  function tileN(e) { return Math.max(e[2], e[3]); }
+  function tileRow(tt, e, lat) {
+    var r = (lat - tileS(e)) / (tileN(e) - tileS(e)) * (tt.ny - 1);
+    return e[2] > e[3] ? (tt.ny - 1) - r : r;      /* rows run N -> S */
+  }
+  function tileHas(e, lon, lat) {
+    return !(lon < e[0] || lon > e[1] ||
+             lat < tileS(e) || lat > tileN(e));
+  }
   function tileVal(tt, lon, lat) {
     var e = tt.fex;
-    if (lon < e[0] || lon > e[1] || lat < e[2] || lat > e[3]) return NaN;
+    if (!tileHas(e, lon, lat)) return NaN;
     var arr = tt.fld || tt.spd;
     if (!arr) return NaN;
     return bilinVal(arr, tt.nx, tt.ny,
                     (lon - e[0]) / (e[1] - e[0]) * (tt.nx - 1),
-                    (lat - e[2]) / (e[3] - e[2]) * (tt.ny - 1));
+                    tileRow(tt, e, lat));
   }
   function fieldRGBA(lon, lat) {
     /* smallest tile first — the same precedence paint order gives, so the
@@ -352,8 +392,8 @@
       var w = 1, e = tt.ex;
       if (ed.w) w = Math.min(w, (lon - e[0]) / ed.f);
       if (ed.e) w = Math.min(w, (e[1] - lon) / ed.f);
-      if (ed.s) w = Math.min(w, (lat - e[2]) / ed.f);
-      if (ed.n) w = Math.min(w, (e[3] - lat) / ed.f);
+      if (ed.s) w = Math.min(w, (lat - tileS(e)) / ed.f);
+      if (ed.n) w = Math.min(w, (tileN(e) - lat) / ed.f);
       if (w < 1) {
         if (w < 0) w = 0;
         for (var sj = si - 1; sj >= 0; sj--) {
@@ -375,7 +415,7 @@
       if (FB_BOX_ON && tt.box && tt.boxm) {
         var e4 = tt.fex;
         var bxi = Math.round((lon - e4[0]) / (e4[1] - e4[0]) * (tt.nx - 1));
-        var byi = Math.round((lat - e4[2]) / (e4[3] - e4[2]) * (tt.ny - 1));
+        var byi = Math.round(tileRow(tt, e4, lat));
         var bnd = tt.box[byi * tt.nx + bxi] - 8;
         if (bnd) {
           var bc = bnd > 0 ? tt.boxm.warm : tt.boxm.cold;
@@ -384,6 +424,25 @@
           col = [col[0] * (1 - ba) + bc[0] * ba,
                  col[1] * (1 - ba) + bc[1] * ba,
                  col[2] * (1 - ba) + bc[2] * ba, 255];
+        }
+      }
+      /* precip rate — where the weather actually is. The chart's own
+         BoundaryNorm bands at its own alpha, over the fill and the
+         boxology, under every line (the chart's zorder 1.6). Band
+         indices, sampled NEAREST: contourf's banding IS the reading, and
+         a blurred band edge is a blurred threshold. */
+      if (tt.pcp && tt.pcpm) {
+        var e5 = tt.fex;
+        var pxi = Math.round((lon - e5[0]) / (e5[1] - e5[0]) * (tt.nx - 1));
+        var pyi = Math.round(tileRow(tt, e5, lat));
+        var pb = tt.pcp[pyi * tt.nx + pxi];
+        if (pb) {
+          var pcc = pb > tt.pcpm.colors.length
+                    ? tt.pcpm.over : tt.pcpm.colors[pb - 1];
+          var pa = tt.pcpm.alpha;
+          col = [col[0] * (1 - pa) + pcc[0] * pa,
+                 col[1] * (1 - pa) + pcc[1] * pa,
+                 col[2] * (1 - pa) + pcc[2] * pa, 255];
         }
       }
       return col;
@@ -1394,9 +1453,9 @@
     for (var si = T.length - 1; si >= 0; si--) {
       var tt3 = T[si], e3 = tt3.fex;
       if (!tt3.nx || !tt3.ny) continue;      /* picture only, no numbers */
-      if (lon < e3[0] || lon > e3[1] || lat < e3[2] || lat > e3[3]) continue;
+      if (!tileHas(e3, lon, lat)) continue;
       var ix = Math.round((lon - e3[0]) / (e3[1] - e3[0]) * (tt3.nx - 1));
-      var iy = Math.round((lat - e3[2]) / (e3[3] - e3[2]) * (tt3.ny - 1));
+      var iy = Math.round(tileRow(tt3, e3, lat));
       if (ix < 0 || ix >= tt3.nx || iy < 0 || iy >= tt3.ny) continue;
       var k = iy * tt3.nx + ix;
       var kt = tt3.spd ? tt3.spd.at(k) : NaN;
