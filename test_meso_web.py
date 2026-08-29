@@ -486,3 +486,32 @@ def test_contours_wear_the_charts_one_treatment():
         "the contour no longer breaks around its own inline labels")
     assert "measureText" in js and "rotate(hlbl" in js, (
         "labels are no longer set into and along the line")
+
+
+def test_the_fill_is_resampled_by_value_not_stretched():
+    """One pixel per grid node stretched to the screen went blurry on zoom
+    ("this is blurry when you zoom in"); the charts never blur because
+    contourf re-rasterizes the FIELD at output resolution. The viewer does
+    the same now: bilinear value sampling per screen pixel through the
+    chart's ramp — flat mode always, the sphere and the polar discs on the
+    settled full-quality frame — with values feathered across the model
+    handoffs the way the engine blends them. Wheel bursts render at
+    quarter work with a settle repaint, or every tick costs ~170 ms."""
+    js = _template()
+    assert "function drawFlatField(" in js and "function fieldRGBA(" in js, (
+        "the flat fill is a stretched picture again")
+    assert "function bilinVal(" in js, "no value interpolation between nodes"
+    assert "drawCoarseThenFine" in js, (
+        "wheel bursts pay full-resolution sampling per tick")
+
+
+def test_polar_locations_get_the_polar_charts():
+    """'Use the POLAR charts for the POLAR locations of the earth': the
+    ortho->sector zoom transition routes by the latitude under the cursor
+    — poleward of 60 it lands on the npolar/spolar disc framing (rotated
+    to that meridian), never on PlateCarree with the pole smeared across
+    the top of a rectangle."""
+    js = _template()
+    assert "cn[1] > 60 || cn[1] < -60" in js, (
+        "the sector transition no longer routes polar zooms")
+    assert 'cn[1] > 60 ? "npolar" : "spolar"' in js

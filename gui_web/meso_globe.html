@@ -248,6 +248,105 @@
     tt.cv = c;
   }
 
+  /* ---- value-space resampling: the fill stays crisp at ANY zoom -------
+     A tile ships one pixel per grid node (0.25°, 0.1° in the insets), and
+     scaling that little picture up to the screen is what made a deep zoom
+     blurry — the charts never blur because contourf re-rasterizes the
+     FIELD at output resolution. Same idea here: for each screen pixel,
+     read the field bilinearly BETWEEN grid nodes and put that value
+     through the chart's ramp. The handoffs still blend like the engine's:
+     where an inset edge is backed by the basin beneath, the two VALUES
+     feather together across the same FEATHER_DEG the alpha ramp used. */
+  function rampF(FM, v) {
+    if (!FM || !(v === v)) return [10, 26, 40, 0];
+    var t = (v - FM.lo) / Math.max(1e-9, FM.hi - FM.lo);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    var x = t * (FM.ramp.length - 1), i0 = Math.floor(x), f = x - i0;
+    var A = FM.ramp[i0], B = FM.ramp[Math.min(i0 + 1, FM.ramp.length - 1)];
+    return [A[0] + (B[0] - A[0]) * f, A[1] + (B[1] - A[1]) * f,
+            A[2] + (B[2] - A[2]) * f, 255];
+  }
+  function bilinVal(arr, nx, ny, gx, gy) {
+    var x0 = Math.floor(gx), y0 = Math.floor(gy);
+    if (x0 < 0) x0 = 0; else if (x0 > nx - 2) x0 = nx - 2;
+    if (y0 < 0) y0 = 0; else if (y0 > ny - 2) y0 = ny - 2;
+    var fx = gx - x0, fy = gy - y0;
+    if (fx < 0) fx = 0; else if (fx > 1) fx = 1;
+    if (fy < 0) fy = 0; else if (fy > 1) fy = 1;
+    var q = arr.q, r0 = y0 * nx + x0, r1 = r0 + nx;
+    var b00 = q[r0], b10 = q[r0 + 1], b01 = q[r1], b11 = q[r1 + 1];
+    /* 0 is the no-data byte: a missing corner drops out and the rest are
+       renormalized; a mostly-missing cell stays a crisp hole, because
+       interpolating a value INTO a masked region (sub-threshold CAPE,
+       say) would paint data where the chart deliberately shows none */
+    var v = 0, w = 0, wc;
+    if (b00) { wc = (1 - fx) * (1 - fy); v += b00 * wc; w += wc; }
+    if (b10) { wc = fx * (1 - fy);       v += b10 * wc; w += wc; }
+    if (b01) { wc = (1 - fx) * fy;       v += b01 * wc; w += wc; }
+    if (b11) { wc = fx * fy;             v += b11 * wc; w += wc; }
+    if (w < 0.5) return NaN;
+    return arr.lo + (v / w - 1) / 254 * (arr.hi - arr.lo);
+  }
+  function tileVal(tt, lon, lat) {
+    var e = tt.fex;
+    if (lon < e[0] || lon > e[1] || lat < e[2] || lat > e[3]) return NaN;
+    var arr = tt.fld || tt.spd;
+    if (!arr) return NaN;
+    return bilinVal(arr, tt.nx, tt.ny,
+                    (lon - e[0]) / (e[1] - e[0]) * (tt.nx - 1),
+                    (lat - e[2]) / (e[3] - e[2]) * (tt.ny - 1));
+  }
+  function fieldRGBA(lon, lat) {
+    /* smallest tile first — the same precedence paint order gives, so the
+       colour and the hover's number always come from the same product */
+    for (var si = T.length - 1; si >= 0; si--) {
+      var tt = T[si];
+      if (!tt.nx || !tt.ny) continue;
+      var v = tileVal(tt, lon, lat);
+      if (!(v === v)) continue;
+      var ed = tt._fe || (tt._fe = featherEdges(si));
+      var w = 1, e = tt.ex;
+      if (ed.w) w = Math.min(w, (lon - e[0]) / ed.f);
+      if (ed.e) w = Math.min(w, (e[1] - lon) / ed.f);
+      if (ed.s) w = Math.min(w, (lat - e[2]) / ed.f);
+      if (ed.n) w = Math.min(w, (e[3] - lat) / ed.f);
+      if (w < 1) {
+        if (w < 0) w = 0;
+        for (var sj = si - 1; sj >= 0; sj--) {
+          var v2 = tileVal(T[sj], lon, lat);
+          if (v2 === v2) { v = v * w + v2 * (1 - w); break; }
+        }
+      }
+      if (tt.fld && tt.fmeta && tt.fmeta.ramp && tt.fmeta.ramp.length)
+        return rampF(tt.fmeta, v);
+      var hi = tt.spd ? Math.max(tt.spd.hi, (TH ? TH.floor_kt + 10 : 60)) : 60;
+      return ramp(v, hi);
+    }
+    return null;
+  }
+  var _flatCv = document.createElement("canvas");
+  function drawFlatField(step) {
+    var dw = Math.max(2, Math.ceil(W / step));
+    var dh = Math.max(2, Math.ceil(H / step));
+    _flatCv.width = dw; _flatCv.height = dh;
+    var og = _flatCv.getContext("2d");
+    var img = og.createImageData(dw, dh);
+    var d = img.data;
+    for (var j = 0; j < dh; j++) {
+      var lat = view.lat1 - (j + 0.5) / dh * (view.lat1 - view.lat0);
+      for (var i = 0; i < dw; i++) {
+        var lon = view.lon0 + (i + 0.5) / dw * (view.lon1 - view.lon0);
+        var c = fieldRGBA(lon, lat);
+        if (!c) continue;
+        var o = (j * dw + i) * 4;
+        d[o] = c[0]; d[o + 1] = c[1]; d[o + 2] = c[2]; d[o + 3] = c[3];
+      }
+    }
+    og.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(_flatCv, 0, 0, W, H);
+  }
+
   /* Each tile becomes one pre-painted canvas.
 
      A tile with `img` IS the engine's own rendered chart -- your isotach
@@ -270,15 +369,7 @@
        the wind ramp is only for tiles that ARE wind */
     var FM = (tt.fld && tt.fmeta && tt.fmeta.ramp
               && tt.fmeta.ramp.length) ? tt.fmeta : null;
-    function frampc(v) {
-      if (!(v === v)) return [10, 26, 40, 0];
-      var t = (v - FM.lo) / Math.max(1e-9, FM.hi - FM.lo);
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      var x = t * (FM.ramp.length - 1), i0 = Math.floor(x), f = x - i0;
-      var A = FM.ramp[i0], B = FM.ramp[Math.min(i0 + 1, FM.ramp.length - 1)];
-      return [A[0] + (B[0] - A[0]) * f, A[1] + (B[1] - A[1]) * f,
-              A[2] + (B[2] - A[2]) * f, 255];
-    }
+    function frampc(v) { return rampF(FM, v); }
     /* Row 0 of the GRID is the SOUTHERN edge (the engine builds it with an
        ascending latitude axis), while row 0 of an ImageData is the TOP of the
        picture. Reading bottom-up is what puts north at the top -- without it
@@ -518,8 +609,18 @@
   }
   var _discCv = document.createElement("canvas");
   function drawOrthoField(step) {
-    var comp = composite();
-    var cd = comp.px.data, cw = comp.px.width, chh = comp.px.height;
+    /* Drag frames (step > 1) sample the pre-blended composite sheet — a
+       cheap lookup, fluid spin. The settled full-quality frame samples
+       the FIELD by value instead (fieldRGBA), so the sphere and the polar
+       discs stay as crisp as the flat map at any disc zoom. A payload
+       with picture tiles has no values to sample and keeps the sheet. */
+    var anyPic = false;
+    for (var pi2 = 0; pi2 < T.length; pi2++)
+      if (T[pi2].img) { anyPic = true; break; }
+    var fine = !anyPic && T.length > 0 && step === 1;
+    var comp = fine ? null : composite();
+    var cd = comp ? comp.px.data : null;
+    var cw = comp ? comp.px.width : 0, chh = comp ? comp.px.height : 0;
     var R = O.R;
     var dw = Math.max(2, Math.ceil(2 * R / step));
     if (dw > 4096) { dw = 4096; }
@@ -550,13 +651,27 @@
           la = Math.asin(z * sf + y * cf);
           lo = lon0 + Math.atan2(x, z * cf - y * sf);
         }
-        var px2 = (((lo / DEG + 180) % 360 + 360) % 360) / 360 * cw | 0;
-        var py2 = (90 - la / DEG) / 180 * chh | 0;
-        if (px2 >= cw) px2 = cw - 1;
-        if (py2 < 0) py2 = 0; else if (py2 >= chh) py2 = chh - 1;
-        var s = (py2 * cw + px2) * 4, o = (j * dw + i) * 4;
-        d[o] = cd[s]; d[o + 1] = cd[s + 1];
-        d[o + 2] = cd[s + 2]; d[o + 3] = cd[s + 3];
+        var o = (j * dw + i) * 4;
+        if (fine) {
+          var lod = ((lo / DEG + 180) % 360 + 360) % 360 - 180;
+          /* the blend reaches ±89.5; the last half-degree at the disc's
+             very centre answers from the pole row rather than as a hole */
+          var lad = la / DEG;
+          if (lad > 89.45) lad = 89.45; else if (lad < -89.45) lad = -89.45;
+          var c3 = fieldRGBA(lod, lad);
+          if (c3) {
+            d[o] = c3[0]; d[o + 1] = c3[1];
+            d[o + 2] = c3[2]; d[o + 3] = c3[3];
+          }
+        } else {
+          var px2 = (((lo / DEG + 180) % 360 + 360) % 360) / 360 * cw | 0;
+          var py2 = (90 - la / DEG) / 180 * chh | 0;
+          if (px2 >= cw) px2 = cw - 1;
+          if (py2 < 0) py2 = 0; else if (py2 >= chh) py2 = chh - 1;
+          var s = (py2 * cw + px2) * 4;
+          d[o] = cd[s]; d[o + 1] = cd[s + 1];
+          d[o + 2] = cd[s + 2]; d[o + 3] = cd[s + 3];
+        }
       }
     }
     og.putImageData(img, 0, 0);
@@ -570,6 +685,18 @@
   }
 
   var dragQuality = 1;      /* 2 while the pointer is down: quarter work */
+  /* A wheel burst is a drag in disguise: value-sampling every tick at
+     full resolution measured ~170 ms a step. Ticks render at quarter
+     work; a settle timer repaints at full quality once the wheel rests. */
+  var _fineT = null;
+  function drawCoarseThenFine() {
+    var hold = dragQuality;
+    dragQuality = Math.max(2, hold);
+    draw();
+    dragQuality = hold;
+    if (_fineT) clearTimeout(_fineT);
+    _fineT = setTimeout(function () { _fineT = null; draw(); }, 140);
+  }
 
   function draw() {
     W = cv.width; H = cv.height;
@@ -584,13 +711,24 @@
     if (mode !== "flat") {
       drawOrthoField(dragQuality);
     } else {
-      ctx.imageSmoothingEnabled = true;
-      for (var ti2 = 0; ti2 < T.length; ti2++) {
-        var tt2 = T[ti2], te = tt2.ex;
-        if (!tt2.ready || !tt2.cv) continue;   /* still decoding */
-        ctx.drawImage(tt2.cv, lon2p(te[0]), lat2p(te[3]),
-                      lon2p(te[1]) - lon2p(te[0]),
-                      lat2p(te[2]) - lat2p(te[3]));
+      /* data tiles resample by VALUE at screen resolution — crisp at any
+         zoom (see drawFlatField). A picture tile (a stitch page's rendered
+         chart) can only blit, so any picture in the payload keeps the old
+         scaled-blit path for the whole frame. */
+      var anyPic = false;
+      for (var tpi = 0; tpi < T.length; tpi++)
+        if (T[tpi].img) { anyPic = true; break; }
+      if (!anyPic && T.length) {
+        drawFlatField(dragQuality);
+      } else {
+        ctx.imageSmoothingEnabled = true;
+        for (var ti2 = 0; ti2 < T.length; ti2++) {
+          var tt2 = T[ti2], te = tt2.ex;
+          if (!tt2.ready || !tt2.cv) continue;   /* still decoding */
+          ctx.drawImage(tt2.cv, lon2p(te[0]), lat2p(te[3]),
+                        lon2p(te[1]) - lon2p(te[0]),
+                        lat2p(te[2]) - lat2p(te[3]));
+        }
       }
     }
 
@@ -1258,14 +1396,25 @@
       var under = invPT(px, py);
       O.R = Math.max(40, O.R / f);
       /* zoomed in far enough that a sector is what you are looking at:
-         glide into the flat map, centred where the cursor stood */
+         glide into the flat map, centred where the cursor stood — unless
+         the sector is POLAR. A polar location gets the POLAR chart: the
+         npolar/spolar disc framing, rotated so the cursor's meridian
+         faces you, because PlateCarree poleward of 60° smears the pole
+         across the top of a rectangle and that is not any product of
+         this suite. */
       if (spanNow() < 65 && GLOBAL_DATA) {
         var cn = under || [O.clon, O.clat];
         var half = spanNow() / 2;
-        mode = "flat";
-        view = fitted([cn[0] - half, cn[0] + half,
-                       Math.max(-89, cn[1] - half / 2),
-                       Math.min(89, cn[1] + half / 2)]);
+        if (cn[1] > 60 || cn[1] < -60) {
+          mode = cn[1] > 60 ? "npolar" : "spolar";
+          P.lon0 = cn[0];
+          fitOrtho();
+        } else {
+          mode = "flat";
+          view = fitted([cn[0] - half, cn[0] + half,
+                         Math.max(-89, cn[1] - half / 2),
+                         Math.min(89, cn[1] + half / 2)]);
+        }
       }
     } else {
       var lon = p2lon(px), lat = p2lat(py);
@@ -1279,7 +1428,7 @@
         fitOrtho();
       }
     }
-    draw();
+    drawCoarseThenFine();
   }, {passive: false});
 
   function setKeys() {
