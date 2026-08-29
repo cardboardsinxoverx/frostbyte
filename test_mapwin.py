@@ -1626,6 +1626,32 @@ def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
     assert not win.calls
 
 
+def test_every_tropical_section_reaches_the_equator():
+    """A tropical basin whose frame stops short of latitude 0 hides the ITCZ
+    and the genesis belt it exists to watch. NH basins put their SOUTH edge
+    on the equator, the SH basin its NORTH edge, and the offshore Caribbean
+    sector follows the same rule — as do the picker boxes, so the map you
+    click matches the frame you get."""
+    import importlib
+    for mod, attr in (("atl_weather_maps", "ATL_EXTENT"),
+                      ("epac_weather_maps", "EPAC_EXTENT"),
+                      ("cpac_weather_maps", "CPAC_EXTENT"),
+                      ("weather_maps_wpac", "WPAC_EXTENT")):
+        ext = getattr(importlib.import_module(mod), attr)
+        assert ext[2] == 0.0, f"{mod}.{attr} starts at {ext[2]}N, not 0"
+    import au_weather_maps
+    assert au_weather_maps.DOMAINS["AU"]["extent"][3] == 0.0, \
+        "the AU basin domain stops short of the equator"
+    import us_weather_maps
+    assert us_weather_maps.US_SECTORS["prcarib"][1][2] == 0.0, \
+        "the Caribbean sector stops short of the equator"
+    import fb_pickmap_data
+    boxes = {r[0]: r[2] for r in fb_pickmap_data.REGIONS}
+    for key in ("atl", "epac", "cpac", "wpac"):
+        assert boxes[key][2] == 0, f"picker box {key} disagrees with its engine"
+    assert boxes["au"][3] == 0, "picker box au disagrees with its engine"
+
+
 def test_the_global_view_shares_the_stitchs_engine_guards(win):
     """🌐 Global holds the same one engine the stitch and the chart queue
     hold, so it refuses under exactly the same conditions — busy globe,

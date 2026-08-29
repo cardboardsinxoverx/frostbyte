@@ -100,12 +100,14 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # ====================================================================
 # [W, E, S, N] in degrees_east / north. Gulf of Mexico & US East Coast across
 # the tropical MDR to the West African coast, tropics through NH midlatitudes.
-# The box is sized to the SAME ~1.87 aspect ratio as the WPac/EPac/CPac adapters
-# (84° wide x 45° tall) so it fills the 18x11 figure identically instead of
-# rendering as a letterboxed wide strip — the east edge lands at 16W (past
-# Dakar / the Cape Verde genesis region, the eastern edge of the hurricane MDR)
-# and the south edge drops to 5N so the tropical-wave / ITCZ belt is captured.
-ATL_EXTENT = [-100.0, -16.0, 5.0, 50.0]
+# The box is sized close to the ~1.87 aspect ratio of the WPac/EPac/CPac
+# adapters (84° wide) so it fills the 18x11 figure instead of rendering as a
+# letterboxed wide strip — the east edge lands at 16W (past Dakar / the Cape
+# Verde genesis region, the eastern edge of the hurricane MDR) and the south
+# edge sits ON the equator, like every tropical basin in this suite: the old
+# 5N start captured the wave belt but cut the ITCZ itself, and an Atlantic
+# frame that hides the ITCZ hides where the season's waves come from.
+ATL_EXTENT = [-100.0, -16.0, 0.0, 50.0]
 
 # Tropical waves are a deep-tropical feature — cap their drawn northern extent so
 # a wave with no explicit "from A to B" latitudes in the TWD can't default to the
@@ -304,7 +306,11 @@ def _clamped_box(extent, buf=6.0):
     Global_0p25deg subset accepts negative (°W) longitudes, so the whole basin
     is requested directly without a 0-360 wrap."""
     north = min(65.0, extent[3] + buf)
-    south = max(0.0, extent[2] - buf)
+    # -10, not 0: the frame's south edge IS the equator now, and a fetch
+    # clamped at 0 would leave the bottom rows of the regrid with no data
+    # south of them to interpolate against — the same cross-equator pad the
+    # EPac (-10) and WPac (-15) adapters already keep.
+    south = max(-10.0, extent[2] - buf)
     west = max(-140.0, extent[0] - buf)
     east = min(10.0, extent[1] + buf)
     return north, south, west, east

@@ -11,7 +11,7 @@ global GFS data:
 
     hawaii   Hawaii                    [-163, -152,  16.5, 24.5]
     alaska   Alaska                    [-180, -129,  51,   72  ]
-    prcarib  Puerto Rico & Caribbean   [ -85,  -58,   9,   27  ]
+    prcarib  Puerto Rico & Caribbean   [ -85,  -58,   0,   27  ]
     us       United States Overview    [-170,  -52,   7,   75  ]
 
 WHY AN ADAPTER (not a fork)
@@ -143,7 +143,10 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 US_SECTORS = {
     'hawaii':  ('Hawaii',                    [-163.0, -152.0, 16.5,  24.5], 'west'),
     'alaska':  ('Alaska',                    [-180.0, -129.0, 51.0,  72.0], 'west'),
-    'prcarib': ('Puerto Rico & Caribbean',   [ -85.0,  -58.0,  9.0,  27.0], 'east'),
+    # South edge ON the equator, like every tropical section in this suite —
+    # the 9N start cut the far southern Caribbean and the ITCZ out of the one
+    # box that exists to watch tropical weather come at Puerto Rico.
+    'prcarib': ('Puerto Rico & Caribbean',   [ -85.0,  -58.0,  0.0,  27.0], 'east'),
     'us':      ('United States Overview',    [-170.0,  -52.0,  7.0,  75.0], 'both'),
     'global':  ('Global',                    [-180.0,  180.0, -85.0,  85.0], 'both'),
 }

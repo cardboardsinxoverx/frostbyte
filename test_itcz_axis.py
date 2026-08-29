@@ -20,7 +20,7 @@ import numpy as np
 
 import weather_maps as wm
 
-EXTENT = [-100.0, -16.0, 5.0, 50.0]          # the shipped Atlantic box
+EXTENT = [-100.0, -16.0, 0.0, 50.0]          # the shipped Atlantic box
 AXIS_LAT = 10.0
 
 

@@ -247,7 +247,7 @@ def test_a_regional_frame_still_gets_its_icon_tier(monkeypatch):
     monkeypatch.setattr(wm, 'FORECAST_HOUR', 0)
     monkeypatch.setattr(wm, '_icon_resolve', lambda *a, **k: None)  # stop here
     for box in (list(wm._ICON_EU_BOX),        # Europe
-                [-98, -15, 2, 45],            # Atlantic
+                [-98, -15, 0, 45],            # Atlantic
                 [100, 180, 0, 42]):           # West Pacific
         assert (box[1] - box[0]) <= 150, box
         # reaching _icon_resolve (and getting None from the stub) proves the

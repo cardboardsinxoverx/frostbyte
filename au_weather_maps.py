@@ -97,7 +97,10 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 # [W, E, S, N] in degrees_east / degrees_north. East is capped at 180 so the
 # GFS lonlat_box never wraps the dateline (NZ mainland tops out ~178.6E).
 DOMAINS = {
-    "AU": {"extent": [105.0, 180.0, -50.0,  -5.0], "name": "Australia / New Zealand"},
+    # North edge ON the equator, like every tropical basin in this suite: the
+    # old -5 start cut the monsoon trough and the far-northern Coral/Arafura
+    # genesis region out of the one domain that frames the whole basin.
+    "AU": {"extent": [105.0, 180.0, -50.0,   0.0], "name": "Australia / New Zealand"},
     "SY": {"extent": [138.0, 157.0, -38.0, -26.0], "name": "Sydney / New South Wales"},
     "ME": {"extent": [135.0, 152.0, -44.0, -33.0], "name": "Melbourne / Victoria & Tasmania"},
     "BN": {"extent": [135.0, 156.0, -30.0, -10.0], "name": "Brisbane / Queensland"},
@@ -319,7 +322,10 @@ def _clamped_box(extent, buf=6.0):
     """Buffered fetch box clamped to the AU/NZ sector: never north of 5N,
     never south of 60S (Southern Ocean lows matter down here), never past the
     dateline (east <= 180 -> no lon wrap in the THREDDS subset)."""
-    north = min(5.0, extent[3] + buf)
+    # 10, not 5: the AU domain's north edge is the equator now, and the old
+    # 5 clamp would trim its fetch pad to 5° — the same cross-equator room
+    # the EPac (-10) keeps on its side of the line.
+    north = min(10.0, extent[3] + buf)
     south = max(-60.0, extent[2] - buf)
     west = max(90.0, extent[0] - buf)
     east = min(180.0, extent[1] + buf)
