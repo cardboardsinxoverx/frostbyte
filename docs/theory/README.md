@@ -2,7 +2,7 @@
 
 A ~64-page technical reference deriving the governing equations, numerical
 methods, and physical parameterizations behind every FrostByte product,
-organized by scientific domain (20 chapters in 7 parts). Every formula and
+organized by scientific domain (21 chapters in 8 parts). Every formula and
 constant is transcribed directly from the production source.
 
 ## Rebuild the PDF
@@ -23,7 +23,7 @@ If `tectonic` is not on your PATH, the binary lives at `~/.local/bin/tectonic`.
 
 - `frostbyte_theory.tex` — master file (preamble, design system, part/chapter list)
 - `frontmatter/` — title page, colophon, notation table
-- `chapters/01..20` — one file per chapter
+- `chapters/01..21` — one file per chapter
 - `references.bib` — primary-literature bibliography (BibTeX)
 
 ## Design

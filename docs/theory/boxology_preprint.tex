@@ -1,0 +1,304 @@
+%=======================================================================
+%  Boxology: the isobar-thickness box count as an exact advection
+%  integral, and its rendering — standalone EarthArXiv preprint.
+%  Extracted and reformatted from chapters/21_boxology.tex (FrostByte:
+%  Mathematical & Physical Foundations of the Product Suite, Vol. I).
+%  Compile with:  tectonic boxology_preprint.tex
+%=======================================================================
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1.1in]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{mathtools}
+\usepackage{amssymb}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{siunitx}
+\sisetup{detect-all=true}
+\DeclareSIUnit{\kt}{kt}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=3pt,parsep=0pt}
+\usepackage[authoryear,round]{natbib}
+\bibliographystyle{plainnat}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  colorlinks=true, linkcolor=blue!45!black, citecolor=blue!45!black,
+  urlcolor=blue!45!black,
+  pdftitle={Boxology: the isobar-thickness box count as an exact advection integral, and its rendering},
+  pdfauthor={Evan J. Lane}}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt}{4pt}
+
+\newcommand{\pd}[2]{\frac{\partial #1}{\partial #2}}
+\newcommand{\dd}[2]{\frac{\mathrm{d} #1}{\mathrm{d} #2}}
+\newcommand{\vv}[1]{\mathbf{#1}}
+\renewcommand{\vec}[1]{\boldsymbol{#1}}
+\providecommand{\degree}{\ensuremath{^{\circ}}}
+
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{14pt}
+
+\begin{document}
+
+%----------------------------------------------------------------------
+% Coversheet (page 1, per EarthArXiv submission requirements)
+%----------------------------------------------------------------------
+\thispagestyle{empty}
+\begin{center}
+{\Large\bfseries Boxology: the isobar--thickness box count as an exact
+advection integral, and its rendering}
+
+\vspace{10pt}
+{\large Evan J.~Lane}\\[2pt]
+{\ttfamily ORCID: 0009-0001-7841-6087}\\[2pt]
+{\itshape Atmospheric Science, University of Georgia}\\[2pt]
+{\itshape 6842 METOC Operational Forecaster, United States Marine Corps (2010--2014)}\\[2pt]
+{\itshape FrostByte project}\\[2pt]
+{\ttfamily usmclane92@gmail.com} (corresponding author)
+
+\vspace{14pt}
+\noindent\fbox{\begin{minipage}{0.86\textwidth}
+\small\centering
+This is a non-peer-reviewed preprint submitted to EarthArXiv.
+\end{minipage}}
+\end{center}
+
+\vspace{18pt}
+\noindent{\bfseries Abstract.}
+``Boxology'' is the hand-analysis practice of reading thermal advection from
+the angle at which mean-sea-level-pressure isobars cross 1000--500\,hPa
+thickness contours: steep crossings cut the chart into small quadrilaterals
+and imply strong advection, while parallel families imply none. This note
+shows the practice is an identity rather than a rule of thumb, and implements
+it as a rendered chart product. Splitting the layer-mean geostrophic wind
+into its bottom-surface and thermal parts removes the thermal wind exactly,
+since it blows along the thickness contours, so layer-mean thickness
+advection reduces to a Jacobian of the two plotted fields. Treating those
+fields as coordinates makes that Jacobian a change of variables, so the
+advection integrated over any quadrilateral bounded by consecutive isobars
+and consecutive thickness lines is a fixed quantum, independent of the box's
+shape --- a specialization of the solenoid count in Bjerknes' circulation
+theorem. Box area and advection intensity are therefore reciprocal, which is
+what the eye is measuring. A renderer is described that labels the actual
+quadrilaterals by band index and fills each flat at its own
+quantum-over-area rate on a doubling ladder. Constants, smoothing, low-latitude
+tapering, and edge handling are documented.
+
+\vspace{6pt}
+\noindent{\bfseries Keywords:} synoptic analysis; thermal advection;
+circulation theorem; objective analysis; chart rendering
+
+\clearpage
+
+%----------------------------------------------------------------------
+\section{Introduction}
+
+``Boxology'' is the hand-analysis habit of reading thermal advection off a
+surface chart by eye: where the isobars cross the thickness (or isotherm)
+lines at a steep angle, the crossing cuts the plane into small quadrilaterals
+and the air is turning over fast; where the two families run parallel there
+are no boxes and nothing is advecting \citep{lackmann2011}. This note derives
+why the technique is \emph{exact}, not a rule of thumb, and documents a
+renderer that turns the same habit into a field a chart-production pipeline
+computes and shades rather than one left to the reader's eye.
+
+\section{The isobar-parallel wind carries the whole signal}
+\label{sec:isobar-parallel}
+
+Split the $1000$--$500\,\si{\hecto\pascal}$ layer-mean geostrophic wind into
+the bottom-surface geostrophic wind plus half the thermal wind,
+$\vv V=\vv V_0+\tfrac12\vv V_T$. The thermal wind blows \emph{along} the
+thickness contours by construction, so $\vv V_T\!\cdot\!\nabla h\equiv0$ and
+
+\begin{equation}
+  -\vv V\!\cdot\!\nabla h \;=\; -\vv V_0\!\cdot\!\nabla h
+  \label{eq:boxexact}
+\end{equation}
+
+identically. Only the isobar-parallel flow advects thickness --- which is
+\emph{why} the technique is licensed to ignore everything on the chart except
+the two contour families it is already reading, and why it is an identity
+rather than an approximation.
+
+\section{The Jacobian form}
+\label{sec:jacobian}
+
+Substituting the geostrophic relation $\vv V_0=(g/f)\,\hat{\vv k}\times\nabla
+Z_0$ (with $Z_0$ the $1000\,\si{\hecto\pascal}$ height, i.e.\ the isobars
+converted to geopotential metres) into \eqref{eq:boxexact} turns the
+advection into a Jacobian of the two \emph{plotted} fields:
+
+\noindent\textbf{Model (geostrophic thermal advection).}
+\begin{equation}
+  A \;=\; -\frac{g}{f}\,J(Z_0,h) \;=\; -\frac{g}{f}\,
+  \bigl\lvert\nabla Z_0\bigr\rvert\,\bigl\lvert\nabla h\bigr\rvert\,\sin\theta,
+  \qquad
+  J(Z_0,h)=\pd{Z_0}{x}\pd{h}{y}-\pd{Z_0}{y}\pd{h}{x},
+  \label{eq:boxjac}
+\end{equation}
+
+\noindent
+with $\theta$ the angle at which the isobar crosses the thickness line.
+Parallel contours ($\theta=0$) give zero; a perpendicular crossing gives the
+maximum for that pair of gradient magnitudes. Nothing else in the field
+enters --- which is the same claim \eqref{eq:boxexact} made, now in a form a
+renderer can evaluate pointwise.
+
+\section{Box counting as a change of variables}
+\label{sec:boxcounting}
+
+The reason box \emph{area} is the thing a hand analyst's eye is measuring
+follows from treating $(Z_0,h)$ as new coordinates over the plane. The
+Jacobian of that map is exactly $J$ from \eqref{eq:boxjac}, so
+$\lvert J\rvert\,\mathrm dx\,\mathrm dy=\mathrm dZ_0\,\mathrm dh$, and integrating
+$A$ over one quadrilateral bounded by two consecutive isobars ($\delta Z_0$
+apart) and two consecutive thickness lines ($\delta h$ apart) gives
+
+\noindent\textbf{Identity (one box, one quantum).}
+\begin{equation}
+  \iint_{\text{box}} A\;\mathrm dA \;=\; \mp\,\frac{g}{f}\,\delta Z_0\,\delta h,
+  \qquad
+  A_{\text{box}} \;=\; \frac{\delta Z_0\,\delta h}{\lvert J\rvert},
+  \label{eq:boxquantum}
+\end{equation}
+
+\noindent
+the same magnitude for \emph{every} box regardless of its shape. This is a
+specialization of the solenoid count in Bjerknes' circulation theorem to a
+pair of level-set families rather than an arbitrary closed curve
+\citep{lackmann2011}: box \textsc{count} carries the area integral of $A$
+over a region (Green's theorem reduces it to a signed count around the
+boundary, $\iint_R A\,\mathrm dA=-\tfrac{g}{f}\oint_{\partial R}Z_0\,\mathrm dh$);
+box \textsc{area} carries the local intensity, and the two are reciprocal per
+\eqref{eq:boxquantum}. That reciprocity is the whole reason the hand
+technique works by eye, and it is why the renderer described in
+\S\ref{sec:rendering} keys its shading intensity to $A$ (equivalently, to
+$A_{\text{box}}^{-1}$) rather than to any separately-tuned quantity.
+
+\section{Temperature form}
+\label{sec:temperature}
+
+The hypsometric relation $h=(R_d/g)\,\bar T\ln2$ for the $1000$--$500\,
+\si{\hecto\pascal}$ layer converts \eqref{eq:boxjac} to a layer-mean
+temperature tendency,
+
+\begin{equation}
+  \pd{\bar T}{t} \;=\; -\frac{g^{2}}{f R_d\ln2}\,J(Z_0,h),
+  \label{eq:boxtemp}
+\end{equation}
+
+returned in $\si{\kelvin\per\day}$. $Z_0$ is recovered from MSLP via the
+standard $\SI{8}{\meter\per\hecto\pascal}$ conversion
+($p\approx1000+Z_{1000}/8$), so the overlay reads exactly the field the
+isobars on the chart were drawn from.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Symbol / value & Note \\
+\midrule
+Layer coefficient & $g^2/(R_d\ln2)\approx0.4833\ \si{\kelvin\per\second}$ & per unit $J$ \\
+MSLP $\to$ $Z_0$ & $\SI{8}{\meter\per\hecto\pascal}$ & $p\approx1000+Z_{1000}/8$ \\
+Equator fade & $12$--$20\degree$ & tapered, not cut, to $0$ \\
+House contour intervals & $\delta p=4\,\si{\hecto\pascal}$, $\delta h=6\,\si{dam}$ & box-size diagnostic only \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The equator fade exists because $f\to0$ makes \eqref{eq:boxjac} blow up: the
+geostrophic relation itself stops holding well before the true equator, so
+the field is tapered smoothly through $12$--$20\degree$ latitude rather than
+masked at a hard edge, which would draw a false analysis boundary across the
+map.
+
+\section{Rendering: the boxes themselves}
+\label{sec:rendering}
+
+The renderer shades the \emph{actual quadrilaterals}, not a smooth field
+standing in for them. A box is one connected region over which both band
+indices $\lfloor p/\delta p\rfloor$ and $\lfloor h/\delta h\rfloor$ are
+constant: the pair changes exactly where a contour is drawn, so such a region
+\emph{is} the polygon bounded by the four lines around it, and the box-labeling
+routine recovers every box on the chart without tracing or intersecting a
+single contour. Connectivity is 4-way, not 8-way --- two boxes touching only
+at a corner meet \emph{at} an isobar/thickness crossing, which is the one
+place they are guaranteed to be different boxes, and 8-way connectivity welds
+them into a blob straddling the very feature being measured.
+
+Each box is then filled flat, at the rate \eqref{eq:boxquantum} assigns it:
+its own quantum over its own area, so a slack box is weak and a tight one
+intense. The shading routine bins that rate into eight bands, each edge
+\emph{doubling} the one below ($3,6,12,\dots,384\,\si{\kelvin\per\day}$).
+Because $A_{\text{box}}\propto A^{-1/2}$, a doubling ladder in $A$ is a
+matched geometric ladder in box side --- roughly $490\,\si{\kilo\meter}$ at
+the floor down to a $43\,\si{\kilo\meter}$ knot at the top, the same visual
+step at every rung --- and fill opacity climbs with it, ending at $0.82$
+rather than $1$ so the contours and any underlying field stay legible through
+the deepest box.
+
+Boxes touching the frame are discarded. Those are \emph{cut} boxes whose
+measured area is only the part that fits on the chart, so they would read as
+far tighter than they are; a hand analyst does not count a box running off
+the map either.
+
+\subsection{Why not a filled contour of $A$}
+Equation \eqref{eq:boxjac} is defined pointwise, so a filled contour of it is
+available and was the first implementation. It renders the same quantity and
+is not the technique: it smooths across the crossings instead of stopping at
+them, and at chart scale over the thickness ramp it read as a faint wash
+rather than as boxes. The per-pixel version survives as a hatched overlay
+option; the production path draws the discrete boxes.
+
+\subsection{Smoothing}
+The advection field is a product of two gradients, so it amplifies grid
+noise the eye never sees on the chart itself. The defaults match what the
+isobar and thickness fields are already smoothed to on the chart ($\sigma=3.0$
+on MSLP, thickness pre-smoothed at $\sigma=1.5$ upstream) so the shading never
+disagrees with the crossing angle a reader can actually see drawn.
+
+\section{Example output}
+\label{sec:examples}
+
+Figures~\ref{fig:europe} and \ref{fig:conus} show the renderer running on
+live analyses, boxology shading drawn over the same MSLP isobars and
+1000--500\,hPa thickness contours the technique reads by hand.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{boxology_europe.png}
+\caption{Europe, GFS 00Z / ICON-EU 06Z analysis valid 23 August 2026 11:13Z.
+The Atlantic low near Iberia and the developing low over Finland sit inside
+tightly packed boxes on their warm and cold sides respectively, while the
+broad ridge over central Europe shows no boxes at all.}
+\label{fig:europe}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{boxology_conus.png}
+\caption{CONUS, RAP 19Z / NAM 3\,km 18Z analysis valid 22 August 2026 20:30Z.
+Knotted boxes mark the sharp thermal gradients along the northern-tier
+frontal zone and the intermountain lows, against a broad slack-box warm
+sector over the Gulf Coast and Southeast.}
+\label{fig:conus}
+\end{figure}
+
+\clearpage
+\section*{Code and data availability}
+The renderer described here (constants, box labeling, and shading) is
+implemented as part of the FrostByte meteorological product suite. The
+governing equations and constants are documented in full, alongside the rest
+of the suite's physical basis, in the companion technical reference
+\citep{lane2026frostbyte}.
+
+\bibliography{references}
+
+\end{document}

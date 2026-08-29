@@ -96,13 +96,16 @@
   boxed title style={colback=frostblue,arc=1pt,boxrule=0pt},
   title={#1}}
 
-% Definition box
+% Definition box. NOTE: coltitle is WHITE, not frostdeep -- the title bar's
+% background defaults to colframe (frostdeep) when no boxed-title override is
+% given, and frostdeep-on-frostdeep text is invisible. This box went unused
+% until Chapter 21 (boxology), which is how that went uncaught this long.
 \newtcolorbox{defbox}[1][]{
   enhanced, breakable, colback=white, colframe=frostdeep,
   boxrule=0.7pt, arc=1.5pt, left=8pt,right=8pt,top=6pt,bottom=6pt,
   borderline west={2.5pt}{0pt}{frostcyan},
-  fonttitle=\bfseries\sffamily\color{frostdeep},
-  coltitle=frostdeep, title={#1}}
+  fonttitle=\bfseries\sffamily\color{white},
+  coltitle=white, title={#1}}
 
 % Constants / parameters box (gold)
 \newtcolorbox{constbox}[1][]{
@@ -260,6 +263,9 @@
 \part{Geodesy, Cartography, and Astronomy}
 \input{chapters/19_projections_gis}
 \input{chapters/20_solar_lunar}
+
+\part{Applied Synoptic Diagnostics}
+\input{chapters/21_boxology}
 
 %----------------------------------------------------------------------
 \backmatter
