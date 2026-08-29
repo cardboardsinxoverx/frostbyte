@@ -1,0 +1,366 @@
+<meta charset="utf-8">
+<title>FrostByte — Global Mesoanalysis</title>
+<style>__FB_CORE_CSS__</style>
+<style>
+  html, body { margin:0; height:100%; background:#08131f; color:#9db3c9;
+               font-family:'DejaVu Sans Mono',Consolas,monospace; }
+  #wrap { position:relative; width:100%; height:100%; overflow:hidden; }
+  #cv   { display:block; width:100%; height:100%; cursor:crosshair; }
+  #hud  { position:absolute; left:0; right:0; bottom:0; padding:5px 12px;
+          font-size:12px; background:rgba(8,19,31,.86);
+          border-top:1px solid rgba(0,191,255,.25); white-space:pre; }
+  #title{ position:absolute; left:12px; top:9px; font-size:13px;
+          font-weight:bold; color:#aee6ff; text-shadow:0 0 6px #000; }
+  #sub  { position:absolute; left:12px; top:27px; font-size:11px;
+          color:#7f97ad; text-shadow:0 0 6px #000; }
+  #keys { position:absolute; right:12px; top:9px; font-size:11px;
+          text-align:right; color:#7f97ad; text-shadow:0 0 6px #000; }
+  .sw   { display:inline-block; width:22px; height:3px; vertical-align:middle;
+          margin:0 4px 2px 0; }
+</style>
+
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="title"></div>
+  <div id="sub"></div>
+  <div id="keys"></div>
+  <div id="hud">move the pointer over the map</div>
+</div>
+
+<script type="application/json" id="fb-data">__FB_MESO_DATA__</script>
+<script>__FB_CORE_JS__</script>
+<script>__FB_COAST_JS__</script>
+<script>
+/* FrostByte global mesoanalysis — the field is DATA in this page, not a
+   picture of data. Pan and zoom are canvas transforms over an array that is
+   already here, so neither costs a model fetch or a re-render.
+
+   The scalar field is painted once into an offscreen canvas at GRID
+   resolution and then blitted with the view transform. That is what keeps a
+   drag smooth: the expensive step (a colormap over ~245k cells) happens on
+   load and on nothing else. */
+(function () {
+  var D = FB.payload("fb-data");
+  if (!D) return;
+
+  var cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  var hud = document.getElementById("hud");
+
+  document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
+  document.getElementById("sub").textContent =
+    [D.meta.source, D.meta.valid].filter(Boolean).join("  ·  ");
+
+  /* ---- decode a quantized field back to physical units ---------------- */
+  function decode(f) {
+    if (!f) return null;
+    var bin = atob(f.b64), n = bin.length, q = new Uint8Array(n), i;
+    for (i = 0; i < n; i++) q[i] = bin.charCodeAt(i);
+    return {q: q, lo: f.lo, hi: f.hi, w: f.w, h: f.h,
+            /* 0 is the no-data byte; 1..255 span [lo,hi] */
+            at: function (ix) {
+              var b = this.q[ix];
+              return b === 0 ? NaN : this.lo + (b - 1) / 254 * (this.hi - this.lo);
+            }};
+  }
+  /* One entry per stitched product. D.tiles arrives biggest-area first, so
+     painting in order lands a tight regional tile ON TOP of a broad one. */
+  var T = [];
+  for (var ti = 0; ti < D.tiles.length; ti++) {
+    var t = D.tiles[ti];
+    T.push({name: t.name, source: t.source, ex: t.extent, area: t.area,
+            /* the field is optional and may sit on its own extent */
+            fex: t.field_extent || t.extent,
+            ny: t.shape ? t.shape[0] : 0, nx: t.shape ? t.shape[1] : 0,
+            spd: decode(t.speed), u: decode(t.u), v: decode(t.v),
+            axes: t.axes || [], cores: t.cores || [],
+            img: t.img || null, cv: null, ready: false});
+  }
+  /* Union of every tile, for the initial view and the double-click reset:
+     the map frames what was actually stitched, not a fixed world box. */
+  var EX = [180, -180, 90, -90];
+  for (var e = 0; e < T.length; e++) {
+    EX[0] = Math.min(EX[0], T[e].ex[0]); EX[1] = Math.max(EX[1], T[e].ex[1]);
+    EX[2] = Math.min(EX[2], T[e].ex[2]); EX[3] = Math.max(EX[3], T[e].ex[3]);
+  }
+
+  /* ---- colormap: FrostByte's isotach ramp ----------------------------- */
+  var STOPS = [[0,10,26,48],[30,14,64,110],[50,0,140,190],[70,0,200,190],
+               [90,120,225,120],[110,250,220,80],[130,250,150,50],
+               [160,240,70,70],[200,225,90,220],[250,255,255,255]];
+  function ramp(kt) {
+    if (!(kt === kt)) return [10, 26, 40, 0];
+    var i, a, b, t;
+    for (i = 0; i < STOPS.length - 1; i++) {
+      a = STOPS[i]; b = STOPS[i + 1];
+      if (kt <= b[0]) {
+        t = (kt - a[0]) / (b[0] - a[0]); t = t < 0 ? 0 : t;
+        return [a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t, 255];
+      }
+    }
+    a = STOPS[STOPS.length - 1];
+    return [a[1], a[2], a[3], 255];
+  }
+
+  /* Each tile becomes one pre-painted canvas.
+
+     A tile with `img` IS the engine's own rendered chart -- your isotach
+     fill, streaks, axes, barbs and labels -- so it is decoded and blitted as
+     it is. Repainting a field over it would throw the cartography away and
+     leave a heatmap the shape of your map, which is the thing this replaces.
+
+     A tile without one falls back to painting the quantized field through
+     the ramp, which is all a data-only tile can offer. */
+  var pending = 0;
+  function paintField(tt) {
+    var c2 = document.createElement("canvas");
+    c2.width = tt.nx; c2.height = tt.ny;
+    var g = c2.getContext("2d"), img = g.createImageData(tt.nx, tt.ny);
+    var d = img.data, r, j, s, dst, c;
+    /* Row 0 of the GRID is the SOUTHERN edge (the engine builds it with an
+       ascending latitude axis), while row 0 of an ImageData is the TOP of the
+       picture. Reading bottom-up is what puts north at the top -- without it
+       the field renders mirrored about the equator, which is not obviously
+       wrong on a smooth chart: it just moves the jets into the wrong
+       hemisphere. Caught by checking where the brightest DATA row landed on
+       the CANVAS (-26.5 lat drew at +25.6). */
+    for (r = 0; r < tt.ny; r++) {
+      for (j = 0; j < tt.nx; j++) {
+        s = (tt.ny - 1 - r) * tt.nx + j;
+        dst = (r * tt.nx + j) * 4;
+        c = ramp(tt.spd ? tt.spd.at(s) : NaN);
+        d[dst] = c[0]; d[dst + 1] = c[1]; d[dst + 2] = c[2]; d[dst + 3] = c[3];
+      }
+    }
+    g.putImageData(img, 0, 0);
+    tt.cv = c2; tt.ready = true;
+  }
+  for (var pi = 0; pi < T.length; pi++) {
+    (function (tt) {
+      if (tt.img) {
+        pending++;
+        var im = new Image();
+        im.onload = function () {
+          tt.cv = im; tt.ready = true;
+          if (--pending === 0) draw();      /* one redraw when all are in */
+        };
+        im.onerror = function () {
+          if (tt.nx && tt.ny) paintField(tt);
+          if (--pending === 0) draw();
+        };
+        im.src = "data:image/png;base64," + tt.img;
+      } else if (tt.nx && tt.ny) {
+        paintField(tt);
+      }
+    })(T[pi]);
+  }
+
+  /* ---- view ----------------------------------------------------------- */
+  /* The view has to carry the CANVAS's aspect, not the data's.
+     lon2p/lat2p stretch whatever view they are given to fill W x H, so a view
+     shaped like the data draws the data distorted by however much the two
+     disagree. That was invisible while the only payload was one global tile
+     (360 x 170 is about 2:1, and so is the pane) and obvious the moment a
+     stitched union was 360 x 71 in a 1.45:1 pane: everything came out
+     exaggerated three and a half times vertically.
+     So: fit the union INSIDE the canvas aspect, growing the short axis --
+     which shows bare ground around the data rather than misplacing it. */
+  function fitted(box) {
+    var lon0 = box[0], lon1 = box[1], lat0 = box[2], lat1 = box[3];
+    var wpx = cv.width || 1, hpx = cv.height || 1;
+    var dlon = lon1 - lon0, dlat = lat1 - lat0;
+    if (!(dlon > 0 && dlat > 0)) return {lon0: lon0, lon1: lon1, lat0: lat0, lat1: lat1};
+    var want = wpx / hpx, have = dlon / dlat, cx, cy;
+    if (have > want) {                 /* too wide: grow latitude */
+      cy = (lat0 + lat1) / 2; dlat = dlon / want;
+      lat0 = cy - dlat / 2; lat1 = cy + dlat / 2;
+    } else {                           /* too tall: grow longitude */
+      cx = (lon0 + lon1) / 2; dlon = dlat * want;
+      lon0 = cx - dlon / 2; lon1 = cx + dlon / 2;
+    }
+    return {lon0: lon0, lon1: lon1, lat0: lat0, lat1: lat1};
+  }
+  var view = fitted(EX);
+  var W = 1, H = 1;
+  function lon2p(lo) { return (lo - view.lon0) / (view.lon1 - view.lon0) * W; }
+  function lat2p(la) { return (view.lat1 - la) / (view.lat1 - view.lat0) * H; }
+  function p2lon(px) { return view.lon0 + px / W * (view.lon1 - view.lon0); }
+  function p2lat(py) { return view.lat1 - py / H * (view.lat1 - view.lat0); }
+
+  var JETC = {AJ: "#66e0ff", PFJ: "#ffd166", STJ: "#ff7b7b", SUP: "#ff5ce1"};
+
+  function draw() {
+    W = cv.width; H = cv.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#08131f"; ctx.fillRect(0, 0, W, H);
+
+    /* the stitched field: one scaled blit per tile, biggest first, so a
+       tight regional product covers the broad one underneath it. Ground with
+       no tile stays background — an un-built region reads as absent rather
+       than as calm air. */
+    ctx.imageSmoothingEnabled = true;
+    for (var ti2 = 0; ti2 < T.length; ti2++) {
+      var tt2 = T[ti2], te = tt2.ex;
+      if (!tt2.ready || !tt2.cv) continue;   /* still decoding */
+      ctx.drawImage(tt2.cv, lon2p(te[0]), lat2p(te[3]),
+                    lon2p(te[1]) - lon2p(te[0]),
+                    lat2p(te[2]) - lat2p(te[3]));
+    }
+
+    /* graticule */
+    ctx.strokeStyle = "rgba(0,191,255,.10)"; ctx.lineWidth = 1;
+    var step = (view.lon1 - view.lon0) > 180 ? 30 : (view.lon1 - view.lon0) > 60 ? 15 : 5, k;
+    ctx.beginPath();
+    for (k = Math.ceil(view.lon0 / step) * step; k <= view.lon1; k += step) {
+      ctx.moveTo(lon2p(k), 0); ctx.lineTo(lon2p(k), H);
+    }
+    for (k = Math.ceil(view.lat0 / step) * step; k <= view.lat1; k += step) {
+      ctx.moveTo(0, lat2p(k)); ctx.lineTo(W, lat2p(k));
+    }
+    ctx.stroke();
+
+    /* coastlines — the same geometry the Qt pickers draw */
+    if (typeof COAST !== "undefined") {
+      ctx.strokeStyle = "rgba(140,180,215,.55)"; ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (var s = 0; s < COAST.length; s++) {
+        var lons = COAST[s][0], lats = COAST[s][1];
+        ctx.moveTo(lon2p(lons[0]), lat2p(lats[0]));
+        for (var j = 1; j < lons.length; j++) {
+          if (Math.abs(lons[j] - lons[j - 1]) > 180) ctx.moveTo(lon2p(lons[j]), lat2p(lats[j]));
+          else ctx.lineTo(lon2p(lons[j]), lat2p(lats[j]));
+        }
+      }
+      ctx.stroke();
+    }
+
+    /* jet axes — the 17-minute rasterization, as polylines. Per tile: a
+       region's analysis belongs to the region that ran it. */
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    var AX = [], CO = [], tk;
+    for (tk = 0; tk < T.length; tk++) {
+      AX = AX.concat(T[tk].axes); CO = CO.concat(T[tk].cores);
+    }
+    for (var a = 0; a < AX.length; a++) {
+      var pts = AX[a].pts;
+      if (pts.length < 2) continue;
+      ctx.strokeStyle = JETC[AX[a].cls] || "#ffffff";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(lon2p(pts[0][0]), lat2p(pts[0][1]));
+      for (var q = 1; q < pts.length; q++) {
+        if (Math.abs(pts[q][0] - pts[q - 1][0]) > 180)
+          ctx.moveTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
+        else ctx.lineTo(lon2p(pts[q][0]), lat2p(pts[q][1]));
+      }
+      ctx.stroke();
+    }
+
+    /* jet cores */
+    for (var c = 0; c < CO.length; c++) {
+      var co = CO[c], px = lon2p(co.lon), py = lat2p(co.lat);
+      ctx.fillStyle = co.sup ? JETC.SUP : (JETC[co.cls] || "#fff");
+      ctx.beginPath(); ctx.arc(px, py, 3.5, 0, 6.2832); ctx.fill();
+      if ((view.lon1 - view.lon0) < 220) {
+        ctx.fillStyle = "#e8f4ff"; ctx.font = "10px 'DejaVu Sans Mono',monospace";
+        ctx.fillText(co.kt.toFixed(0) + " kt", px + 6, py - 5);
+      }
+    }
+  }
+
+  /* ---- readout: the numbers come from the ARRAY, not from pixels ------ */
+  function sample(lon, lat) {
+    /* Walk the tiles SMALLEST first, so a point inside CONUS is answered by
+       the CONUS product and not by the ocean basin underneath it -- the same
+       precedence the paint order gives the eye, so the number and the colour
+       under the cursor always come from the same product. */
+    for (var si = T.length - 1; si >= 0; si--) {
+      var tt3 = T[si], e3 = tt3.fex;
+      if (!tt3.nx || !tt3.ny) continue;      /* picture only, no numbers */
+      if (lon < e3[0] || lon > e3[1] || lat < e3[2] || lat > e3[3]) continue;
+      var ix = Math.round((lon - e3[0]) / (e3[1] - e3[0]) * (tt3.nx - 1));
+      var iy = Math.round((lat - e3[2]) / (e3[3] - e3[2]) * (tt3.ny - 1));
+      if (ix < 0 || ix >= tt3.nx || iy < 0 || iy >= tt3.ny) continue;
+      var k = iy * tt3.nx + ix;
+      var kt = tt3.spd ? tt3.spd.at(k) : NaN;
+      if (!(kt === kt)) continue;      /* no data here; try the tile beneath */
+      return {kt: kt, u: tt3.u ? tt3.u.at(k) : NaN,
+              v: tt3.v ? tt3.v.at(k) : NaN,
+              name: tt3.name, source: tt3.source};
+    }
+    return null;
+  }
+  function fmtLat(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "S" : "N"); }
+  function fmtLon(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "W" : "E"); }
+
+  cv.addEventListener("mousemove", function (e) {
+    var r = cv.getBoundingClientRect();
+    var px = (e.clientX - r.left) * (cv.width / r.width);
+    var py = (e.clientY - r.top) * (cv.height / r.height);
+    if (drag) {
+      var dlon = (px - drag.px) / W * (view.lon1 - view.lon0);
+      var dlat = (py - drag.py) / H * (view.lat1 - view.lat0);
+      view.lon0 -= dlon; view.lon1 -= dlon;
+      view.lat0 += dlat; view.lat1 += dlat;
+      drag.px = px; drag.py = py; draw(); return;
+    }
+    var lon = p2lon(px), lat = p2lat(py), s = sample(lon, lat);
+    if (!s || !(s.kt === s.kt)) { hud.textContent = fmtLat(lat) + "  " + fmtLon(lon); return; }
+    var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
+    if (dir < 0) dir += 360;
+    hud.textContent = fmtLat(lat) + "  " + fmtLon(lon) +
+      "     " + s.kt.toFixed(0) + " kt" +
+      "     " + dir.toFixed(0) + "°" +
+      "     u " + (s.u * 1.943844).toFixed(0) + " / v " + (s.v * 1.943844).toFixed(0) + " kt" +
+      /* WHICH product answered. On a stitched map the number is only
+         meaningful with the model that produced it: 44 kt from RAP/NAM 3 km
+         over Kansas and 44 kt from GFS over the mid-Atlantic are not the
+         same claim, and the map must not hide which one you are reading. */
+      (s.name ? "        " + s.name : "") +
+      (s.source ? "  ·  " + s.source : "");
+  });
+
+  var drag = null;
+  cv.addEventListener("mousedown", function (e) {
+    var r = cv.getBoundingClientRect();
+    drag = {px: (e.clientX - r.left) * (cv.width / r.width),
+            py: (e.clientY - r.top) * (cv.height / r.height)};
+    cv.style.cursor = "grabbing";
+  });
+  window.addEventListener("mouseup", function () { drag = null; cv.style.cursor = "crosshair"; });
+  cv.addEventListener("dblclick", function () {
+    view = fitted(EX); draw();
+  });
+  cv.addEventListener("wheel", function (e) {
+    e.preventDefault();
+    var r = cv.getBoundingClientRect();
+    var px = (e.clientX - r.left) * (cv.width / r.width);
+    var py = (e.clientY - r.top) * (cv.height / r.height);
+    var lon = p2lon(px), lat = p2lat(py), f = e.deltaY < 0 ? 1 / 1.2 : 1.2;
+    view.lon0 = lon - (lon - view.lon0) * f; view.lon1 = lon + (view.lon1 - lon) * f;
+    view.lat0 = lat - (lat - view.lat0) * f; view.lat1 = lat + (view.lat1 - lat) * f;
+    draw();
+  }, {passive: false});
+
+  document.getElementById("keys").innerHTML =
+    ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
+     '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
+     '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
+     '<span class="sw" style="background:' + JETC.SUP + '"></span>superposed'
+    ].join("&nbsp; ") + "<br>drag to pan · scroll to zoom · double-click to reset";
+
+  /* A resize changes the canvas aspect, so a view that matched the old one
+     no longer matches. Re-fit around the SAME centre at the same longitude
+     span, so the picture keeps its place instead of jumping home. */
+  FB.onResize(function () {
+    var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
+    var dlon = view.lon1 - view.lon0;
+    FB.fit(cv);
+    var dlat = dlon / ((cv.width || 1) / (cv.height || 1));
+    view = {lon0: cx - dlon / 2, lon1: cx + dlon / 2,
+            lat0: cy - dlat / 2, lat1: cy + dlat / 2};
+    draw();
+  });
+  FB.fit(cv); view = fitted(EX); draw();
+})();
+</script>

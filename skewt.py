@@ -10,6 +10,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 import fb_banner        # opt-in broadcast banner (FB_BANNER_THEME=1)
+import fb_point_sounding   # a lat,lon in the station slot -> gridded column
 # --- end FrostByte paths ---
 import pytz
 import requests
@@ -1801,6 +1802,14 @@ async def generate_skewt_plot(args):
                                       fetch_analysis_sounding)
       <station> <XXZ>                 last radiosonde at that synoptic cycle
       <station> <model> <fhr>         model forecast sounding
+
+    A lat,lon pair is accepted anywhere <station> is, and reads the gridded
+    model column at that coordinate instead of a site's BUFKIT profile — the
+    only route to a sounding outside BUFKIT's US site list. See
+    fb_point_sounding for what that trades away near the ground.
+
+      <lat,lon> analysis [model]      model column at the point, valid now
+      <lat,lon> <model> <fhr>         model column at the point, forecast
     """
     logger.info(f"Received skewt command with args: {args}")
     utc_time = datetime.datetime.now(pytz.UTC)
@@ -1812,7 +1821,43 @@ async def generate_skewt_plot(args):
     observed = False
 
     try:
-        if len(args) in (2, 3) and args[1].upper() in ('ANALYSIS', 'ANL', 'F00'):
+        point = fb_point_sounding.parse_point(args[0]) if args else None
+        if point is not None:
+            # --- the model column at a COORDINATE, not at a site ---
+            # A lat,lon in the station slot means the caller wants the profile
+            # over that spot: the mesoanalysis right-click, or anywhere BUFKIT
+            # simply has no site. Same two arities as a station takes, so
+            # `34.2,-85.1 analysis` and `34.2,-85.1 rap 6` both read the way
+            # their station equivalents do.
+            lat, lon = point
+            if len(args) >= 2 and re.match(r'^\d{2}Z$', args[1].upper()):
+                # No balloon has ever been launched from an arbitrary
+                # coordinate. Say so rather than quietly serving a model
+                # column under the cycle label the user asked for.
+                raise ValueError(
+                    f"{args[1].upper()} is an OBSERVED sounding cycle, and "
+                    f"observations come from launch sites, not coordinates. "
+                    f"Use a station code for a radiosonde, or "
+                    f"'{args[0]} analysis' for the model column at that point.")
+            if len(args) >= 3 and args[1].upper() not in ('ANALYSIS', 'ANL', 'F00'):
+                want_model, fhr = args[1].lower(), int(args[2])
+            else:
+                want_model = args[2].lower() if len(args) == 3 else None
+                fhr = 0
+            df, valid_time, model = await asyncio.to_thread(
+                fb_point_sounding.point_profile, lat, lon, want_model, fhr)
+
+            station_code = fb_point_sounding.format_point(lat, lon)
+            station_lat, station_lon = lat, lon
+            kind = "Analysis 0-hr" if not fhr else f"Forecast {fhr}-hr"
+            title = (f"{station_code} {model.upper()} {kind} "
+                     f"({valid_time.strftime('%Y-%m-%d %HZ')})")
+            banner_stamp = (
+                f"{model.upper()} ANALYSIS {valid_time:%H}Z" if not fhr else
+                f"{model.upper()} RUN "
+                f"{(valid_time - datetime.timedelta(hours=fhr)):%H}Z")
+
+        elif len(args) in (2, 3) and args[1].upper() in ('ANALYSIS', 'ANL', 'F00'):
             # --- 0-hour model analysis at the nearest BUFKIT site ---
             requested = args[0].upper()
             want_model = args[2].lower() if len(args) == 3 else None
@@ -3745,7 +3790,13 @@ async def generate_skewt_plot(args):
         # Location now rides at the front of the header sub-title (e.g.
         # "Atlanta, GA - FFC - <time>"); the old right-hand location badge is
         # replaced by the FrostByte emblem inside draw_glass_header.
-        header_sub = f"{station_location_label(station_code)} - {title}"
+        # A station gets its place name in front of the title ("Peachtree City
+        # - FFC NAM Forecast 6-hr"). A POINT has no place name to look up, and
+        # station_location_label falls back to the code it was handed — which
+        # for a point IS the coordinate the title already opens with, printing
+        # "34.26N 85.17W - 34.26N 85.17W RAP Analysis 0-hr" across the header.
+        _place = None if point is not None else station_location_label(station_code)
+        header_sub = f"{_place} - {title}" if _place else title
         draw_glass_header(fig, 'Upper Air Sounding: Skew-T Log-P Diagram', header_sub,
                           stamp=banner_stamp)
         skew.ax.set_title(diagram_title(station_lat, station_lon),
@@ -3838,6 +3889,8 @@ if __name__ == "__main__":
         print("Usage (Analysis): python3 skewt.py <station> analysis [model]")
         print("Usage (Observed): python3 skewt.py <station> <00Z|12Z>")
         print("Usage (Forecast): python3 skewt.py <station> <model> <forecast_hour>")
+        print("Usage (Point):    python3 skewt.py <lat,lon> analysis [rap|gfs]")
+        print("                  python3 skewt.py <lat,lon> <rap|gfs> <forecast_hour>")
         sys.exit(1)
         
     # Grab terminal arguments (excluding the script name itself)

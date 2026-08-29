@@ -49,6 +49,7 @@ import time
 import shlex
 import atexit
 import inspect
+import logging
 import shutil
 import filecmp
 import pathlib
@@ -56,6 +57,7 @@ import webbrowser
 import signal
 import threading
 import subprocess
+from tkinter import filedialog
 try:
     # Kernel-enforced per-job memory/CPU ceiling (cgroup v2 scope). Degrades to a
     # no-op wrapper when unavailable, so a helper hiccup can never block a render.
@@ -5620,6 +5622,38 @@ class WeatherLauncherApp(QMainWindow):
         a_gauge = m.addAction("\U0001F30A  River gauge here")
         a_brief = m.addAction("\U0001F4CB  Weather briefing here")
         m.addSeparator()
+        # Two ways to get a Skew-T here, and they are genuinely different
+        # instruments rather than one being a lesser copy of the other:
+        #
+        #   AT THIS POINT reads the gridded model column at the coordinate
+        #   (fb_point_sounding). Exactly where you clicked, and the only route
+        #   to a sounding outside CONUS -- but isobaric levels are 25 hPa
+        #   apart, so the boundary layer is coarse even with the surface level
+        #   spliced on.
+        #
+        #   NEAREST SITE fetches that site's BUFKIT profile, written on the
+        #   model's NATIVE levels. Better resolved where it matters for a
+        #   parcel, at the cost of being somewhere else -- up to 250 km away,
+        #   and nowhere at all overseas.
+        #
+        # Both offer "analysis" (let the engine pick the model) plus explicit
+        # models, for when the automatic walk didn't land on the one you
+        # wanted to read.
+        sub_snd = m.addMenu("\U0001F321  Create sounding")
+        sub_pt = sub_snd.addMenu(f"At this point — {hemi}")
+        a_pt_auto = sub_pt.addAction("Analysis (RAP inside CONUS, else GFS)")
+        sub_pt.addSeparator()
+        pt_model_actions = {}
+        for label, key in (("RAP 13 km", "rap"), ("GFS 0.25°", "gfs")):
+            pt_model_actions[sub_pt.addAction(label)] = key
+
+        sub_site = sub_snd.addMenu("At the nearest BUFKIT site")
+        a_snd_auto = sub_site.addAction("Analysis (auto model)")
+        sub_site.addSeparator()
+        snd_model_actions = {}
+        for model_label in ("GFS", "HRRR", "NAM", "NAMM", "RAP"):
+            snd_model_actions[sub_site.addAction(model_label)] = model_label.lower()
+        m.addSeparator()
         a_watch = m.addAction("\U0001F514  Watch this location…")
         a_copy = m.addAction("\U0001F4CD  Copy lat, lon")
         chosen = m.exec(QCursor.pos())
@@ -5638,10 +5672,83 @@ class WeatherLauncherApp(QMainWindow):
         elif chosen == a_brief:
             self._spawn_job([sys.executable, SCRIPT_FILES["auto_briefing"], loc],
                             "DYNAMIC_CONUS")
+        elif chosen == a_pt_auto:
+            self._create_point_sounding_at(lat, lon)
+        elif chosen in pt_model_actions:
+            self._create_point_sounding_at(lat, lon,
+                                           model=pt_model_actions[chosen])
+        elif chosen == a_snd_auto:
+            self._create_sounding_at(lat, lon)
+        elif chosen in snd_model_actions:
+            self._create_sounding_at(lat, lon, model=snd_model_actions[chosen])
         elif chosen == a_watch:
             AddWatchDialog(lat, lon, self).exec()
         elif chosen == a_copy:
             QApplication.clipboard().setText(f"{lat:.4f}, {lon:.4f}")
+
+    def _create_point_sounding_at(self, lat, lon, model=None):
+        """Skew-T from the gridded model column at the clicked coordinate.
+
+        skewt.py takes a lat,lon anywhere it takes a station code, so this is
+        the same product run with a different first argument. The coverage
+        check happens HERE rather than in the subprocess: asking RAP for a
+        column over the Norwegian Sea is a mistake worth reporting in a dialog
+        the moment it is made, not sixty seconds later as a failed job card.
+        """
+        try:
+            import fb_point_sounding
+        except Exception as e:                                # noqa: BLE001
+            self._error(f"Point soundings unavailable: {e}")
+            return
+        try:
+            mdl = fb_point_sounding.model_for(lat, lon, model)
+        except ValueError as e:
+            self._error(str(e))
+            return
+        args = [f"{lat:.4f},{lon:.4f}"]
+        args += ["analysis"] if model is None else [mdl, "0"]
+        self._flash_status(
+            f"🌡 {fb_point_sounding.MODELS[mdl]['title']} column at "
+            f"{fb_point_sounding.format_point(lat, lon)}")
+        self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
+
+    def _create_sounding_at(self, lat, lon, model=None):
+        """Skew-T at the nearest BUFKIT site to a clicked point.
+
+        `model` None asks skewt.py for the 0-hour ANALYSIS, which walks its
+        own model order until one answers; a named model instead pins that
+        model at f00.
+
+        The site lookup is filtered by model only when a model was NAMED. A
+        site can be in the catalog and still not be written for the model you
+        want -- RMG carries GFS/NAM/RAP/HRRR but not the NAM nest -- so pinning
+        NAMM there has to fail over to FTY rather than fetch nothing. The
+        analysis path deliberately does NOT filter: skewt.py chooses the model
+        itself and searches around the site on its own, and pre-filtering on
+        HRRR would strand every click outside its domain.
+        """
+        try:
+            import fb_sounding
+        except Exception as e:                                # noqa: BLE001
+            self._error(f"Sounding lookup unavailable: {e}")
+            return
+        sites = fb_sounding.nearest_sites(lat, lon, model, count=1)
+        if not sites:
+            self._error(
+                f"No {model.upper()} sounding site within 250 km of that point."
+                if model else
+                "No BUFKIT sounding site within 250 km of that point.")
+            return
+        code, dist, name, icao = sites[0]
+        args = [code, model, "0"] if model else [code, "analysis"]
+        # Which site, and how far off the click it is: a point in a data-sparse
+        # stretch can land on a profile 90 km away, and that is a thing to know
+        # BEFORE reading a sounding as if it were over the cursor.
+        self._flash_status(f"🌡 Sounding at {code} ({name}) — "
+                           f"{dist:.0f} km from the click")
+        self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
 
     def _pick_locator_region(self):
         """Dropdown for the 'Pick a point' button: CONUS, World, or an SPC
@@ -7135,6 +7242,30 @@ class WeatherLauncherApp(QMainWindow):
                 print(f"[GUI] could not keep {c_src}: {e}")
         return dst
 
+    def _keep_mesoanalysis_preview(self, fig, label, where):
+        """Write a live mesoanalysis figure into the preview scratch and push
+        it onto the result deck, as if a launcher run had just finished.
+
+        Mesoanalysis draws in-process and writes no file of its own (see
+        fb_mapwin's module docstring for why that split exists), so this IS
+        its save path: same <product>/<YYYYMMDD>/<name> layout the scratch
+        sweep and 💾 Save already understand, so the deck cannot tell this
+        slide apart from one a subprocess wrote. Returns the path saved, or
+        None if the write failed."""
+        stamp = datetime.now().strftime("%Y%m%d")
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "chart"
+        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, f"{slug}_{ts}.png")
+            fig.savefig(path, facecolor=fig.get_facecolor())
+        except OSError as e:
+            self._flash_status(f"⚠ Could not save preview: {e}")
+            return None
+        self._on_image_result(path, title=f"{label} — {where}")
+        return path
+
     @staticmethod
     def _run_companions(src):
         """The other files THIS run wrote beside `src` in the scratch, as
@@ -7777,6 +7908,163 @@ class WeatherLauncherApp(QMainWindow):
             panel.activateWindow()
         else:
             self._goto_tab("Mesoanalysis")
+
+    def _mapwin_globe(self, level_pa, subcommand, done, progress=None):
+        """Stitch THIS SUITE'S regional products at `level_pa` into one map.
+
+        Not one global field. The regions are not slices of a single analysis
+        -- CONUS is RAP with the NAM 3 km nest, Europe is GFS with ICON-EU,
+        each basin its own adapter -- and a global GFS field would replace all
+        of that with the one model that happens to cover everything. What goes
+        on the map is what FrostByte actually draws for each part of the world.
+
+        Runs OFF the UI thread and STRICTLY SERIALLY, one region at a time:
+        the adapters re-point weather_maps by mutating its module globals, so
+        two at once would stomp each other's EXTENT and fetchers (the panel
+        holds its own chart queue meanwhile -- see MesoPanel._build_globe).
+
+        A region whose upstream is down is SKIPPED, not fatal. A partial map
+        is the normal case, and the viewer leaves un-built ground bare rather
+        than inventing a field over it.
+
+        `done(path, err)` fires on the UI thread with exactly one set;
+        `progress(label, i, n)` is optional and fires per region.
+        """
+        from PyQt6.QtCore import QThread, pyqtSignal, QObject
+
+        class _StitchWorker(QObject):
+            finished = pyqtSignal(str, str)
+            step = pyqtSignal(str, int, int)
+
+            def run(self):
+                path = err = ""
+                try:
+                    import importlib
+                    import weather_maps as wm
+                    import fb_figcapture
+                    import fb_mapwin
+                    import fb_meso_web
+                    from interactive_viewer import _iter_geoaxes
+                    tiles, failed = [], []
+                    jobs = fb_mapwin.stitch_jobs()
+                    sub = subcommand
+                    for i, (label, modname, domain) in enumerate(jobs, 1):
+                        self.step.emit(label, i, len(jobs))
+                        try:
+                            # reset_engine before every tile: an adapter only
+                            # sets the hooks IT cares about, so whatever the
+                            # last one changed and this one does not mention
+                            # would otherwise survive into it.
+                            wm.reset_engine()
+                            mod = importlib.import_module(modname)
+                            argv = [sub] + (["--domain", domain] if domain
+                                            else [])
+                            # The engine's OWN main(), through the capture
+                            # seam -- the same functions in the same order the
+                            # command line runs, handing back live figures
+                            # instead of saving PNGs. This is what makes the
+                            # tile the real chart rather than a picture of the
+                            # same numbers.
+                            pages = fb_figcapture.run(mod.main, argv)
+                            tile = None
+                            for pg in pages or []:
+                                for gax in _iter_geoaxes(pg):
+                                    try:
+                                        tile = fb_meso_web.map_tile(
+                                            pg.fig, gax, name=label,
+                                            source=getattr(
+                                                wm, "_UA_SOURCE_TAG", ""))
+                                    except Exception:
+                                        continue
+                                    break
+                                if tile is not None:
+                                    break
+                            if tile is None:
+                                raise RuntimeError(
+                                    "the run drew no PlateCarree map axes")
+                            tiles.append(tile)
+                            logging.info("stitch: %s ok", label)
+                        except Exception as e:            # noqa: BLE001
+                            failed.append(label)
+                            logging.warning("stitch: %s skipped (%s)",
+                                            label, e)
+                        finally:
+                            try:
+                                import matplotlib.pyplot as _plt
+                                _plt.close("all")   # captured figs are LIVE
+                            except Exception:
+                                pass
+                            wm.reset_engine()
+                    if not tiles:
+                        raise RuntimeError(
+                            "no region produced a field (upstream models "
+                            "unavailable)")
+                    mb = level_pa // 100
+                    out_dir = os.path.join(PREVIEW_ROOT, "globe")
+                    os.makedirs(out_dir, exist_ok=True)
+                    note = f"{len(tiles)} FrostByte product" \
+                           f"{'s' if len(tiles) != 1 else ''}"
+                    if failed:
+                        note += f"  \u00b7  {len(failed)} unavailable"
+                    path = fb_meso_web.emit(
+                        out_dir, f"stitched_{mb}mb", tiles,
+                        meta={"title": f"Stitched {mb} mb Wind",
+                              "source": note,
+                              "valid": datetime.now(timezone.utc)
+                                       .strftime("%d %b %Y %HZ")})
+                except Exception as e:                          # noqa: BLE001
+                    err = str(e)
+                finally:
+                    try:
+                        import weather_maps as wm2
+                        wm2.reset_engine()
+                    except Exception:
+                        pass
+                self.finished.emit(path, err)
+
+        thread = QThread(self)
+        worker = _StitchWorker()
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        if progress is not None:
+            worker.step.connect(progress)
+
+        def _landed(path, err):
+            thread.quit()
+            if path and not err:
+                try:
+                    self._open_globe_window(path)
+                except Exception as e:                          # noqa: BLE001
+                    err = f"built it, but could not open it: {e}"
+            done(path, err)
+
+        worker.finished.connect(_landed)
+        thread.finished.connect(thread.deleteLater)
+        # Both held on self: a QThread or worker whose only reference is a
+        # local goes out of scope the moment this returns, and Qt collects the
+        # thread out from under the running slot.
+        self._globe_thread, self._globe_worker = thread, worker
+        thread.start()
+
+    def _open_globe_window(self, path):
+        """Show a built globe. One window, reused — a second copy would be a
+        second megabyte of field in a second web process for the same view."""
+        if not HAVE_WEBENGINE:
+            import webbrowser
+            webbrowser.open("file://" + os.path.abspath(path))
+            return
+        win = getattr(self, "_globe_win", None)
+        if win is None:
+            win = HtmlWindow("FrostByte — Globe", path, self)
+            self._globe_win = win
+        else:
+            # set_path, not a poke at _path: it forces the load when the
+            # document changed and keeps the reader's place when it did not,
+            # which is exactly the 300-mb-then-500-mb case here.
+            win.set_path(path)
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     @staticmethod
     def _mapwin_script(key):
@@ -8545,9 +8833,9 @@ class WeatherLauncherApp(QMainWindow):
         panel.setSizePolicy(QSizePolicy.Policy.Expanding,
                             QSizePolicy.Policy.Fixed)
         features = [fb_pickmap.Box(key, label, b[0], b[1], b[2], b[3], tip)
-                    for key, label, b, tip in D.REGIONS]
+                    for key, label, b, tip, _disc in D.REGIONS]
         features += [fb_pickmap.Disc(key, label, lat, tip)
-                     for key, label, lat, tip in D.REGION_DISCS]
+                     for key, label, lat, tip in D.region_discs()]
         panel.map.set_features(features)
         panel.map.picked.connect(lambda f: self._on_region_picked(f.key))
         self._region_map = panel.map
@@ -9229,6 +9517,21 @@ class WeatherLauncherApp(QMainWindow):
                                        "State maps always draw their own roads "
                                        "and ignore this.")
         overlayrow.addWidget(self.regional_roads)
+        # Thickness charts only, every region: crosshatch the geostrophic
+        # warm/cold thermal advection read off where the isobars cross the
+        # thickness lines -- the "boxology" technique of counting how tight
+        # the two contour families cross. Off by default; on appends
+        # --boxology. See fb_boxology.py for the derivation.
+        self.regional_boxology = _switch("Boxology (thermal advection)")
+        self.regional_boxology.setToolTip(
+            "1000-500 mb Thickness charts only, every region: fill the boxes "
+            "the isobars and the thickness lines cut the map into — red where "
+            "the crossing means warm advection, blue where it means cold, and "
+            "deeper the tighter the box. This is the classic hand-analysis "
+            "'boxology' technique, computed exactly rather than eyeballed — "
+            "see the Theory guide for the derivation. Ignored by every other "
+            "product.")
+        overlayrow.addWidget(self.regional_boxology)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out
         # until one is the current CONUS selection. The group combo repopulates
@@ -9446,6 +9749,15 @@ class WeatherLauncherApp(QMainWindow):
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
     def _restore_map_popouts(self):
+        # prewarm_imagery() (called between construction and win.show()) pumps
+        # its own QEventLoop while it waits on the boot window -- enough to
+        # fire this singleShot(0) before the main window is ever shown. Popping
+        # a saved map out here would open it over the splash box instead of
+        # after the launcher, so re-arm for the next tick until we are
+        # actually on screen.
+        if not self.isVisible():
+            QTimer.singleShot(0, self._restore_map_popouts)
+            return
         saved = getattr(self, "_map_popout", None) or {}
         for attr, key in self._MAP_POPOUT_KEYS.items():
             panel = getattr(self, attr, None)
@@ -9563,29 +9875,27 @@ class WeatherLauncherApp(QMainWindow):
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
                       upto=upto, detail=line)
 
-        # The Mesoanalysis tab's opening chart, drawn HERE and WAITED ON, so
-        # the tab is finished when the window opens rather than showing
-        # "Drawing…" at a user who has just arrived.
+        # The Mesoanalysis tab's opening chart is STARTED here and deliberately
+        # NOT waited on.
         #
-        # This is a real wait, not a started-it-and-moved-on: boot.wait runs a
-        # QEventLoop, which is what lets the render thread's completion signal
-        # actually arrive. The cap is generous because the work is genuinely
-        # long -- a live RAP/NAM fetch plus a full contour render, measured
-        # around 90-120 s -- and cutting it short would put us back to a tab
-        # that says "Drawing…". The boot window's own cancel still works
-        # throughout, so this can never be a launcher that cannot be escaped.
+        # It used to be a real boot.wait with a 240 s cap, on the argument that
+        # a finished tab beats a tab that says "Drawing…" at someone who has
+        # just arrived. That argument was wrong about where the waiting hurts.
+        # The work is a live RAP/NAM fetch plus a full contour render -- 90-120
+        # s measured, and the cap existed because it can be worse -- and
+        # spending it on a SPLASH SCREEN holds the entire application shut for
+        # a chart on one tab. Every other tab was ready and unreachable.
         #
-        # warm_landed() goes true on FAILURE too, so a dead upstream releases
-        # the launcher when the render gives up instead of burning the cap.
+        # Started-and-moved-on puts that same wait inside the app, where the
+        # panel already has the right instrument for it: _build_progress draws
+        # a full-width bar across the top of the chart and feeds it the
+        # engine's own PROGRESS lines. So the launcher opens now, every other
+        # tab is usable immediately, and the one tab that is still working says
+        # so, in the place you are already looking.
         meso = getattr(self, "_meso", None)
         if meso is not None:
             try:
                 meso.warm_start()
-                boot.wait(meso.warm_landed, timeout=240.0,
-                          text="Drawing the opening mesoanalysis chart…",
-                          upto=0.995,
-                          detail="weather_maps · RAP/NAM 300 mb · CONUS · "
-                                 "jet streaks, axes and the hatched max")
             except Exception as e:
                 logging.warning(f"Mesoanalysis warm start skipped: {e}")
 
@@ -11341,6 +11651,16 @@ class WeatherLauncherApp(QMainWindow):
                 and not self.regional_roads.isChecked():
             cmd.append("--no-roads")
 
+    def _maybe_boxology(self, cmd, subcommand):
+        """Append --boxology to a Thickness command when the shared Boxology
+        toggle is on. No-op for any non-thickness product -- the flag is
+        harmless there too (see weather_maps.DRAW_BOXOLOGY), but there is
+        nothing for it to draw."""
+        if (subcommand == "thickness"
+                and getattr(self, "regional_boxology", None) is not None
+                and self.regional_boxology.isChecked()):
+            cmd.append("--boxology")
+
     def _maybe_metar_plots(self, cmd, subcommand):
         """Append --metar-plots to a surface-analysis command (CONUS or any
         regional adapter) when the shared station-models toggle is on. No-op
@@ -11443,6 +11763,7 @@ class WeatherLauncherApp(QMainWindow):
         if script_name and os.path.exists(script_name):
             cmd = [sys.executable, script_name, subcommand]
             self._maybe_itcz(cmd, subcommand)
+            self._maybe_boxology(cmd, subcommand)
             self._maybe_roads(cmd)
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
         else:
@@ -11496,6 +11817,7 @@ class WeatherLauncherApp(QMainWindow):
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11540,6 +11862,7 @@ class WeatherLauncherApp(QMainWindow):
         step = self.conus_step.currentText() or "1"
         fps = self._read_fps(self.conus_fps, 8)
         cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._anim_reset()
         self._spawn_job(cmd, want_anim=True)
@@ -11556,6 +11879,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11572,6 +11896,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11588,6 +11913,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11602,6 +11928,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11616,6 +11943,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11630,6 +11958,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11643,6 +11972,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11657,6 +11987,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -11961,6 +12292,7 @@ class WeatherLauncherApp(QMainWindow):
                 "--fhr", f"{a}-{b}/{step}", "--animate", "--fps", fps]
             if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
                 command.append("--fronts")
+            self._maybe_boxology(command, subcommand)
             self._maybe_roads(command)
             self._spawn_job(command, want_anim=True)
             return
@@ -11971,6 +12303,7 @@ class WeatherLauncherApp(QMainWindow):
         command = [sys.executable, script_name, subcommand] + _region_args() + ["--fhr", fhr]
         if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
             command.append("--fronts")
+        self._maybe_boxology(command, subcommand)
         self._maybe_roads(command)
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -14320,7 +14653,6 @@ class WeatherLauncherApp(QMainWindow):
         self._prefetch_stop.clear()
 
         def _work():
-            import logging as _lg
             while not self._prefetch_stop.is_set():
                 try:
                     from goes_prefetch import prefetch_once
@@ -14332,7 +14664,7 @@ class WeatherLauncherApp(QMainWindow):
                     # Never let a warm failure surface as a dialog or kill the
                     # thread -- the cache is an optimization, and the render
                     # path falls back to live S3 on every miss.
-                    _lg.warning(f"satellite pre-fetch sweep skipped: {e}")
+                    logging.warning(f"satellite pre-fetch sweep skipped: {e}")
                 # Interruptible sleep: Event.wait returns as soon as the user
                 # unticks the box, so shutdown is immediate, not up to 10 min.
                 self._prefetch_stop.wait(600)

@@ -715,6 +715,85 @@ def test_closing_the_window_puts_it_back_instead_of_destroying_it():
     assert (len(p._cache), len(p._queue), p._checked().text()) == before
 
 
+# ---------------------------------------------------------------------------
+# The 🗺 landing map -- reachable on demand, never a gate on Pop out
+# ---------------------------------------------------------------------------
+def test_pop_out_goes_straight_to_the_chart():
+    """Pop out must land on the chart, exactly as it always has -- CONUS by
+    construction the first time (REGIONS' own first entry), whatever you
+    were last viewing every other time, since pop_out()/put_back() reparent
+    this same widget rather than rebuilding it. The 🗺 button reaches the
+    map on demand; it must never gate getting here."""
+    p = owner()._meso
+    try:
+        p.pop_out()
+        assert not p._content.isHidden()
+        assert p._landing.isHidden()
+    finally:
+        p.put_back()
+
+
+def test_the_map_button_arms_on_the_current_region():
+    """CONUS by construction the first time; whatever the strip already
+    carried every other time. Both are just "the region combo's current
+    value", which the landing map reads when shown."""
+    p = owner()._meso
+    assert p.region.currentText() == "United States"   # untouched default
+    try:
+        p._show_landing()
+        assert p._landing_panel.map.armed() == "conus"
+    finally:
+        p._hide_landing()
+
+    p.region.setCurrentText("Europe")
+    try:
+        p._show_landing()
+        assert p._landing_panel.map.armed() == "eu"
+    finally:
+        p._hide_landing()
+        p.region.setCurrentText("United States")       # leave as found
+
+
+def test_picking_on_the_landing_map_reveals_the_panel_and_sets_the_region():
+    p = owner()._meso
+    try:
+        p._show_landing()
+        box = next(f for f in p._landing_panel.map._features if f.key == "atl")
+        p._on_landing_picked(box)
+        assert p.region.currentText() == "Atlantic"
+        assert not p._content.isHidden()
+        assert p._landing.isHidden()
+    finally:
+        p._hide_landing()
+        p.region.setCurrentText("United States")
+
+
+def test_keep_the_current_view_skips_the_landing_map():
+    """The armed box is already a valid pick, so this link costs the viewer
+    the same one click as changing their mind would — it is not a second,
+    lesser path."""
+    p = owner()._meso
+    try:
+        p._show_landing()
+        p._skip_landing()
+        assert not p._content.isHidden()
+        assert p._landing.isHidden()
+        assert p.region.currentText() == "United States"   # untouched
+    finally:
+        p._hide_landing()
+
+
+def test_closing_while_on_the_landing_map_still_returns_the_panel():
+    """A window closed while the 🗺 button's map is up must not leave the tab
+    stuck showing the map the next time someone looks at it."""
+    p = owner()._meso
+    p.pop_out()
+    p._show_landing()
+    p.close()                              # closeEvent -> put_back()
+    assert not p.popped_out
+    assert not p._content.isHidden()
+
+
 def test_changing_the_sector_before_any_click_draws_nothing():
     """A parameter is highlighted from construction, so without a gate the
     saved-state restore at startup would kick off a render nobody asked for."""
@@ -771,38 +850,42 @@ def test_warm_start_never_interrupts_a_render_in_flight(win):
 
 
 # ---------------------------------------------------------------------------
-# The boot window WAITS on the opening chart
+# The opening chart lands, or gives up -- but always lands SOMEWHERE
 # ---------------------------------------------------------------------------
-# prewarm_imagery blocks on warm_landed(), so the tab is finished when the
-# window opens rather than showing "Drawing…" at a user who has just arrived.
-# Every one of these is a way the launcher could hang forever if the predicate
+# prewarm_imagery starts this render and no longer blocks on it: a 90-120 s
+# fetch-and-contour spent on the SPLASH SCREEN held the whole application shut
+# for one tab, so the wait moved inside the app where the panel's own progress
+# bar covers it.
+#
+# warm_landed() must still distinguish "working" from "gave up" -- every one of
+# these is a way an indicator reading it could wait forever if the predicate
 # only went true on success.
 def test_the_opening_chart_is_not_landed_until_it_lands(win):
     assert win.warm_landed() is False
     win.warm_start()
-    assert win.warm_landed() is False, "released the boot window before drawing"
+    assert win.warm_landed() is False, "landed before it had drawn anything"
     finish(win, "300 mb Jet")
     assert win.warm_landed() is True
 
 
-def test_a_failed_opening_render_still_releases_the_boot_window(win):
-    """A dead THREDDS must release the launcher when the render gives up, not
-    hold it for the whole 240 s cap."""
+def test_a_failed_opening_render_still_lands(win):
+    """A dead THREDDS must resolve the predicate when the render gives up, so
+    an indicator stops waiting instead of spinning forever."""
     win.warm_start()
     win.calls[-1][3]("THREDDS unreachable")      # the error callback
     assert win.warm_landed() is True
 
 
-def test_a_product_that_draws_nothing_releases_the_boot_window(win):
+def test_a_product_that_draws_nothing_still_lands(win):
     win.warm_start()
     win.calls[-1][1]([])                          # no pages
     assert win.warm_landed() is True
 
 
-def test_an_already_cached_opening_chart_does_not_hang_the_boot(win):
+def test_an_already_cached_opening_chart_lands_immediately(win):
     """Nothing is dispatched, so no completion callback ever fires -- the
-    predicate has to notice that for itself or the boot window waits on a
-    render that was never started."""
+    predicate has to notice that for itself, or it reports "still drawing"
+    for a render that was never started."""
     win._cache[win.key_for("wind300")] = Page(plt.figure(), title="cached")
     win.warm_start()
     assert not win.calls, "a cached chart was re-rendered at boot"
@@ -1064,3 +1147,427 @@ def test_the_loader_travels_with_the_panel_into_the_window():
     finally:
         p.put_back()
     assert p.bar.window() is w and p.detail.window() is w
+
+
+# ---------------------------------------------------------------------------
+# Boxology switch (thickness-only overlay -- see fb_boxology, docs/theory ch.21)
+# ---------------------------------------------------------------------------
+
+def test_boxology_rides_only_on_the_thickness_argv(win):
+    """Every script this panel drives ACCEPTS --boxology, so a blind append
+    would run without error and be silently wrong -- twenty-nine argvs
+    carrying a flag only the thickness pipeline reads."""
+    win.boxology.setChecked(True)
+    thk, _ = win.build_command("thickness")
+    cape, _ = win.build_command("sbcape")
+    assert "--boxology" in thk
+    assert "--boxology" not in cape
+
+
+def test_boxology_off_sends_no_flag_at_all(win):
+    win.boxology.setChecked(False)
+    thk, _ = win.build_command("thickness")
+    assert "--boxology" not in thk
+
+
+def test_boxology_is_in_the_cache_key_for_thickness(win):
+    """Rule 5 again: the same parameter with the overlay on is a DIFFERENT
+    chart, and a key that forgot it would serve the un-shaded image back."""
+    before = win.key_for("thickness")
+    win.boxology.setChecked(True)
+    assert win.key_for("thickness") != before
+
+
+def test_boxology_does_not_invalidate_every_other_parameter(win):
+    """The reason the key entry is SCOPED. Keyed globally it would be honest
+    and wasteful: toggling the switch would miss the cache on all thirty
+    parameters and refetch each one from the model."""
+    before = win.key_for("sbcape")
+    win.boxology.setChecked(True)
+    assert win.key_for("sbcape") == before
+
+
+# ---------------------------------------------------------------------------
+# Temps switch (temperature-fill products only -- see fb_temp_stamps)
+# ---------------------------------------------------------------------------
+
+def test_temps_rides_only_on_the_temperature_argvs(win):
+    """Same trap as Boxology: every script accepts --temp-stamps, so a blind
+    append runs without error and is silently wrong. Four products fill with a
+    temperature -- the surface analysis and 850/700/500 -- and the switch is
+    a no-op on the other twenty-six."""
+    win.temp_stamps.setChecked(True)
+    for sub in ("mslp", "temp850", "temp700", "temp500"):
+        argv, _ = win.build_command(sub)
+        assert "--temp-stamps" in argv, sub
+    for sub in ("sbcape", "rh850", "wind300", "thickness"):
+        argv, _ = win.build_command(sub)
+        assert "--temp-stamps" not in argv, sub
+
+
+def test_temps_off_sends_no_flag_at_all(win):
+    win.temp_stamps.setChecked(False)
+    argv, _ = win.build_command("mslp")
+    assert "--temp-stamps" not in argv
+
+
+def test_temps_opens_checked(win):
+    """The ONE switch in this row that defaults ON, and deliberately: flipping
+    it cannot restamp the chart on screen -- it is in the cache key, so the
+    panel re-runs the whole pipeline and refetches the model to add numbers
+    the figure it is discarding already had. Opening checked is what spares
+    anyone that wait. The ENGINE default stays off; this is a panel decision."""
+    assert win.temp_stamps.isChecked()
+    assert not win.boxology.isChecked()          # the row's other switch, off
+    argv, _ = win.build_command("mslp")
+    assert "--temp-stamps" in argv
+
+
+def test_temps_is_in_the_cache_key_for_a_temperature_chart(win):
+    """Stamped and un-stamped are two different charts; a key that forgot the
+    switch would serve one for the other. Flipped OFF here because ON is now
+    the default -- setting it to what it already is proves nothing."""
+    before = win.key_for("temp850")
+    win.temp_stamps.setChecked(False)
+    assert win.key_for("temp850") != before
+
+
+def test_temps_does_not_invalidate_every_other_parameter(win):
+    before = win.key_for("sbcape")
+    win.temp_stamps.setChecked(False)
+    assert win.key_for("sbcape") == before
+
+
+def test_temps_and_boxology_are_independent_key_members(win):
+    """Both are scoped switches on the same tuple. If the second one had
+    overwritten the first's slot rather than appending, a thickness chart
+    would answer to the wrong flag."""
+    win.boxology.setChecked(True)
+    win.temp_stamps.setChecked(True)
+    thk, _ = win.build_command("thickness")
+    mslp, _ = win.build_command("mslp")
+    assert "--boxology" in thk and "--temp-stamps" not in thk
+    assert "--temp-stamps" in mslp and "--boxology" not in mslp
+
+
+def test_the_forecast_hour_stays_at_index_3(win):
+    """_add and _label_for_key read this tuple POSITIONALLY, so a new member
+    has to go on the end. Inserting one ahead of the hour makes every queued
+    chart label itself wrong and breaks the analysis/forecast test in _add."""
+    assert win.key_for("thickness")[3] == 0
+    forecast(win, 24)
+    assert win.key_for("thickness")[3] == 24
+
+
+# ---------------------------------------------------------------------------
+# Engine-log subrow
+# ---------------------------------------------------------------------------
+
+STREAM = ("Fetching RAP isobaric data for 50000 Pa...\n"
+          "PROGRESS 0.40 blending the nest\n"
+          "Blended NAM 3 km/RAP (82% of frame at full tier).\n")
+
+
+def test_the_log_takes_narration_and_the_bar_takes_progress(win):
+    """Two streams down one pipe. PROGRESS drives the bar and the detail label
+    as it always has; everything else is narration that used to be dropped and
+    now has somewhere to land."""
+    win._want = win._active = win.key_for("vort500")
+    win._on_log(STREAM)
+    body = win.log.toPlainText().splitlines()
+    assert "Fetching RAP isobaric data for 50000 Pa..." in body
+    assert "Blended NAM 3 km/RAP (82% of frame at full tier)." in body
+    assert not any(l.startswith("PROGRESS") for l in body), \
+        "the machine stream leaked into the human one"
+    assert "40%" in win.detail.text()
+    assert win.bar.value() == 400
+
+
+def test_the_log_starts_shut_with_the_newest_line_on_the_header(win):
+    """The tab is here to show a chart. Seven rows of log open by default is
+    the thing you did not come to read -- but 'is it still alive' is what the
+    terminal was being consulted for, so the tail answers that for free."""
+    assert win.log.isHidden()
+    win._want = win._active = win.key_for("vort500")
+    win._on_log(STREAM)
+    assert "82% of frame" in win.log_tail.text()
+
+
+def test_toggling_the_log_can_shut_it_again(win):
+    """isVisible() is False for anything whose ancestor is not showing, so
+    asking it here made `not isVisible()` always True and the button could
+    only ever open the pane. Same trap _queue_prefetch documents."""
+    assert win.log.isHidden()
+    win._toggle_log()
+    assert not win.log.isHidden()
+    win._toggle_log()
+    assert win.log.isHidden(), "the pane would not shut"
+
+
+def test_the_header_keeps_its_width_when_the_pane_opens(win):
+    """The tail is the only stretching item in the header row, so hiding it
+    hands its space back and the button slides to the middle -- the header
+    appearing to move every time you click it."""
+    win._want = win._active = win.key_for("vort500")
+    win._on_log(STREAM)
+    assert win.log_tail.text()
+    win._toggle_log()
+    assert win.log_tail.text() == "", "tail should empty, not vanish"
+    assert not win.log_tail.isHidden(), "tail must keep holding its slot"
+
+
+def test_the_log_is_bounded(win):
+    """A window onto a stream, not an archive of it: a long session fetching
+    twenty products would otherwise hold every line any engine ever printed."""
+    for i in range(fb_mapwin.LOG_MAX_LINES + 120):
+        win._log_write(f"line {i}")
+    lines = win.log.toPlainText().splitlines()
+    assert len(lines) <= fb_mapwin.LOG_MAX_LINES
+    assert lines[-1] == f"line {fb_mapwin.LOG_MAX_LINES + 119}", \
+        "the cap must drop the OLDEST line, not the newest"
+
+
+# ---------------------------------------------------------------------------
+# The 🗺 world picker
+# ---------------------------------------------------------------------------
+def test_every_world_picker_key_routes_to_a_real_region(win):
+    """A stale or misspelled entry in _WORLD_KEY_TO_REGION would silently do
+    nothing when clicked -- setCurrentText on a combo with no matching item is
+    a no-op, not an error."""
+    for key, label in fb_mapwin._WORLD_KEY_TO_REGION.items():
+        assert win.region.findText(label) >= 0, f"{key} -> {label!r}"
+
+
+def test_every_world_picker_box_has_a_route(win):
+    """The inverse: every box fb_pickmap_data offers must have somewhere to
+    land here, or picking it silently does nothing."""
+    import fb_pickmap_data as D
+    for key, _label, _box, _tip, _disc in D.REGIONS:
+        assert key in fb_mapwin._WORLD_KEY_TO_REGION, key
+
+
+def test_picking_a_region_on_the_map_aims_the_combo(win):
+    win._apply_region_pick("eu")
+    assert win.region.currentText() == "Europe"
+
+
+def test_arctic_and_antarctica_carry_no_disc_on_this_picker(win):
+    """Mesoanalysis draws no round whole-hemisphere overview -- that product
+    lives on Regional Maps, nested under fb_pickmap_data.REGIONS' arctic/
+    antarctica rows (region_discs()). This picker offers boxes only, so
+    Arctic/Antarctica's polar sectors are reached the ordinary way: pick the
+    region, then the Sector combo _sync_region fills in."""
+    win._apply_region_pick("arctic")
+    assert win.region.currentText() == "Arctic"
+    assert [win.sector.itemText(i) for i in range(win.sector.count())] == \
+        ["GR", "GS", "BK", "LP", "CH", "BF", "CA"]
+
+    win._apply_region_pick("antarctica")
+    assert win.region.currentText() == "Antarctica"
+    assert [win.sector.itemText(i) for i in range(win.sector.count())] == \
+        ["AP", "WD", "DML", "EA", "WL", "RS", "MB"]
+
+
+# ---------------------------------------------------------------------------
+# The Global region -- GFS base with the local models blended in where they reach
+# ---------------------------------------------------------------------------
+def test_global_is_last_so_the_panel_still_opens_on_conus():
+    """The first REGIONS entry is what the default resolves to, and a world
+    frame is a heavy fetch to make anyone wait for just to reach the tab."""
+    assert list(fb_mapwin.REGIONS)[-1] == "Global"
+    assert list(fb_mapwin.REGIONS)[0] == "United States"
+
+
+def test_global_has_no_sector_to_choose(win):
+    """One fixed sector is not a decision, so the combo goes quiet rather than
+    offering a one-item menu."""
+    win.region.setCurrentText("Global")
+    assert not win.sector.isEnabled()
+    assert [win.sector.itemText(i) for i in range(win.sector.count())] == \
+        ["(whole region)"]
+
+
+def test_global_routes_to_the_gfs_adapters_global_sector(win):
+    """us_weather_maps.py IS the GFS adapter; its 'global' sector unclamps the
+    fetch box. The value comes from the table, not the combo -- the combo is
+    showing '(whole region)' precisely because there was nothing to choose."""
+    win.region.setCurrentText("Global")
+    cmd, err = win.build_command("wind300")
+    assert err is None
+    assert cmd[0] == "us_weather_maps.py"
+    assert cmd[cmd.index("--sector") + 1] == "global"
+
+
+def test_global_forecasts_are_the_same_adapter_at_an_fhr(win):
+    win.region.setCurrentText("Global")
+    forecast(win, hours=12)
+    cmd, err = win.build_command("wind300")
+    assert err is None
+    assert cmd[0] == "us_weather_maps.py"
+    assert cmd[cmd.index("--fhr") + 1] == "12"
+
+
+def test_the_rap_only_parameters_grey_out_on_global(win):
+    """Global is GFS, so the shear ladder and the 925 mb suite cannot be
+    computed -- greyed out, never hidden (Rule 6)."""
+    win.region.setCurrentText("Global")
+    rap = [b for b in all_buttons(win) if b.engine == "rap"]
+    assert rap, "test is vacuous"
+    assert not any(b.isEnabled() for b in rap)
+    assert not any(b.isHidden() for b in rap), "greyed out, not hidden"
+
+
+def test_global_is_a_badge_on_the_landing_map_not_a_box():
+    """The whole planet has no outline to point at, and every box on the map
+    is inside it."""
+    p = owner()._meso
+    p._show_landing()
+    try:
+        badge = next(f for f in p._landing_panel.map._features
+                     if f.key == "global")
+        assert badge.kind == "badge"
+        p._on_landing_picked(badge)
+        assert p.region.currentText() == "Global"
+    finally:
+        p._hide_landing()
+        p.region.setCurrentText("United States")
+
+
+def test_prefetch_is_forced_off_on_the_global_frame(win):
+    """Rule 4's other edge. Prefetch sweeps the WHOLE category in the
+    background -- twenty small fetches on a regional sector, but twenty WORLD
+    renders on the global frame, each measured in minutes. That is hours of
+    fetching for charts nobody asked for, sitting on a queue a user click then
+    has to jump."""
+    click(win, "500 mb Vorticity")
+    assert len(win._queue) > 5, "test is vacuous — nothing was queued"
+    win.region.setCurrentText(fb_mapwin.GLOBAL_REGION)
+    assert not win.prefetch.isChecked()
+    assert not win.prefetch.isEnabled()
+    assert len(win._queue) <= 1, f"global still queued {len(win._queue)} jobs"
+    assert "global" in win.prefetch.toolTip().lower(), \
+        "a control that goes grey must say why"
+
+
+def test_prefetch_comes_back_when_you_leave_the_global_frame(win):
+    win.region.setCurrentText(fb_mapwin.GLOBAL_REGION)
+    assert not win.prefetch.isEnabled()
+    win.region.setCurrentText("United States")
+    assert win.prefetch.isEnabled()
+
+
+# ---------------------------------------------------------------------------
+# The stitch: this suite's products as data, and the ONE engine they share
+# ---------------------------------------------------------------------------
+def test_the_stitch_reads_its_level_off_the_parameter(win):
+    """Every upper-air parameter already ends in its level, so the subcommand
+    IS the mapping -- a second table could be added to without it."""
+    for label, want in (("300 mb Jet", 30000), ("200 mb Jet", 20000),
+                        ("850 mb Temperature", 85000), ("925 mb RH", 92500)):
+        click(win, label)
+        assert win._globe_level_pa() == want, label
+
+
+def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
+    """CAPE and MSLP name no level. The stitch draws a wind field, so it must
+    say so instead of quietly serving 300 mb under a CAPE button."""
+    for label in ("SB CAPE", "Surface Analysis (MSLP)"):
+        click(win, label)
+        assert win._globe_level_pa() is None, label
+        win._active = None
+        win._globe_busy = False
+        win._build_globe()
+        assert not win._globe_busy, f"{label} started a build"
+        assert "level" in win.status.text().lower()
+
+
+def test_the_stitch_will_not_start_while_a_chart_is_rendering(win):
+    """Rule 3. The adapters re-point weather_maps by mutating its module
+    globals, so a blend running beside a chart render would stomp EXTENT and
+    the fetchers and both would come out wrong, silently."""
+    click(win, "500 mb Vorticity")
+    assert win._active is not None, "test is vacuous"
+    win._build_globe()
+    assert not getattr(win, "_globe_busy", False), "the stitch jumped the engine"
+    assert "rendering" in win.status.text().lower()
+
+
+def test_the_queue_is_HELD_while_the_globe_runs_not_dropped(win):
+    """The other direction of the same rule. Held, because dropping would make
+    a stitch build silently cancel the browsing you had queued up."""
+    click(win, "500 mb Vorticity")
+    finish(win, "500 mb Vorticity")
+    win._active = None
+    queued, started = len(win._queue), len(win.calls)
+    assert queued, "test is vacuous — nothing queued"
+
+    win._globe_busy = True
+    win._pump()
+    assert len(win._queue) == queued, "the queue was drained while globe-busy"
+    assert len(win.calls) == started, "a render started while globe-busy"
+
+    win._globe_busy = False
+    win._pump()
+    assert len(win.calls) == started + 1, "the queue did not resume"
+    assert len(win._queue) == queued - 1
+
+
+def test_two_stitch_builds_cannot_overlap(win):
+    click(win, "300 mb Jet")
+    win._active = None
+    win._globe_busy = True
+    win._build_globe()
+    assert "already" in win.status.text().lower()
+
+
+def test_the_stitch_is_built_from_THIS_SUITES_products():
+    """The regression this pins: the button used to build ONE global GFS
+    field and call it the map. That replaces every regional product with the
+    single model that happens to cover everything -- CONUS stops being RAP
+    with the NAM 3 km nest, Europe stops being ICON-EU. The map has to be
+    made of the products FrostByte actually draws."""
+    labels = [j[0] for j in fb_mapwin.stitch_jobs()]
+    assert "CONUS" in labels and "Europe" in labels and "Atlantic" in labels
+    assert len(labels) >= 8, labels
+    # ...and NOT a single global field standing in for them.
+    assert "Global" not in labels
+
+
+def test_conus_stitches_on_the_native_engine():
+    """CONUS is weather_maps itself -- RAP with the NAM 3 km nest -- not an
+    adapter over it."""
+    conus = dict((j[0], j) for j in fb_mapwin.stitch_jobs())["CONUS"]
+    assert conus[1] == "weather_maps"
+    assert conus[2] is None, "CONUS takes no --domain"
+
+
+def test_every_stitch_job_names_a_real_engine_with_a_main():
+    """A typo here is a tile that silently never appears on the map. The
+    engine's own main() is what gets run, so main() is the contract -- and a
+    --domain job has to name an engine whose main actually accepts one."""
+    import importlib
+    for label, modname, domain in fb_mapwin.stitch_jobs():
+        mod = importlib.import_module(modname)
+        assert callable(getattr(mod, "main", None)), \
+            f"{label}: {modname} has no main()"
+        if domain:
+            assert "--domain" in open(mod.__file__, encoding="utf-8").read(), \
+                f"{label}: {modname} takes no --domain"
+
+
+def test_the_domain_engines_expand_to_one_tile_each():
+    """Each domain is its own product over its own box. Stitching only the
+    default would leave the rest of the Arctic bare on a map that has seven
+    products covering it."""
+    jobs = fb_mapwin.stitch_jobs()
+    arctic = [j for j in jobs if j[0].startswith("Arctic")]
+    assert len(arctic) == 7, arctic
+    assert all(j[2] for j in arctic), "an Arctic tile lost its domain"
+    assert len(jobs) == 29, len(jobs)
+
+
+def test_the_stitch_regions_are_unique():
+    labels = [j[0] for j in fb_mapwin.stitch_jobs()]
+    assert len(set(labels)) == len(labels), "two tiles share a name"
+    mods = [r[1] for r in fb_mapwin.STITCH_REGIONS]
+    assert len(set(mods)) == len(mods), mods

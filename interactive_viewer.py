@@ -44,9 +44,10 @@ from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
                                                NavigationToolbar2QT)
 
 from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                              QPushButton, QComboBox, QStackedWidget, QSizePolicy,
-                             QScrollArea)
+                             QScrollArea, QColorDialog)
 
 # FrostByte tooltip palette (kept local so the viewer pulls in no heavy deps).
 GLASS_ACCENT = "#00BFFF"
@@ -466,9 +467,35 @@ class _PageWidget(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(2)
+        self._page = page
         self.canvas = FigureCanvasQTAgg(page.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
-        v.addWidget(self.toolbar)
+
+        # TODO(evan): this is still the MINIMAL freehand sketch -- single
+        # width, gone on the next chart refresh/prefetch swap, no undo.
+        # Revisit for the thorough pass: persistence across redraws,
+        # undo/redo, line width, and baking strokes into Save.
+        self._draw_color = "#FF3B30"
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.addWidget(self.toolbar)
+        bar.addStretch(1)
+        self.draw_btn = QPushButton("Draw")
+        self.draw_btn.setCheckable(True)
+        self.draw_btn.setFixedWidth(56)
+        self.draw_btn.toggled.connect(self._on_draw_toggled)
+        bar.addWidget(self.draw_btn)
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedWidth(28)
+        self.color_btn.setToolTip("Sketch color")
+        self.color_btn.clicked.connect(self._on_pick_color)
+        self._paint_color_btn()
+        bar.addWidget(self.color_btn)
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setFixedWidth(56)
+        self.clear_btn.clicked.connect(self._on_clear_drawing)
+        bar.addWidget(self.clear_btn)
+        v.addLayout(bar)
         try:
             fw = float(page.fig.get_figwidth())
             fh = float(page.fig.get_figheight())
@@ -498,6 +525,28 @@ class _PageWidget(QWidget):
                 pass
         self._box._fb_navigable = navigable
         self.canvas.draw_idle()
+
+    def _on_draw_toggled(self, checked):
+        for gax in _iter_geoaxes(self._page):
+            set_draw_mode(gax, checked)
+
+    def _on_pick_color(self):
+        chosen = QColorDialog.getColor(QColor(self._draw_color), self,
+                                       "Sketch color")
+        if not chosen.isValid():
+            return
+        self._draw_color = chosen.name()
+        self._paint_color_btn()
+        for gax in _iter_geoaxes(self._page):
+            set_draw_color(gax, self._draw_color)
+
+    def _paint_color_btn(self):
+        self.color_btn.setStyleSheet(
+            f"background-color: {self._draw_color}; border: 1px solid #666;")
+
+    def _on_clear_drawing(self):
+        for gax in _iter_geoaxes(self._page):
+            clear_drawing(gax)
 
 
 # Public alias. fb_mapwin embeds the same page widget in its region tabs rather
@@ -740,16 +789,19 @@ def _set_cursor(canvas, shape):
 def enable_map_navigation(ax, on_pick=None, on_readout=None):
     """Wire the gestures above onto one cartopy GeoAxes.
 
-    `on_pick(lon, lat)` fires on a click that did not travel; `on_readout(text)`
-    gets a one-line status string as the cursor moves (and None when it leaves
-    the axes). Both optional. Returns a dict of connection ids, kept on the
-    axes so nothing is garbage-collected out from under the canvas.
+    `on_pick(lon, lat)` fires on a click that did not travel -- LEFT or RIGHT
+    button; `on_readout(text)` gets a one-line status string as the cursor
+    moves (and None when it leaves the axes). Both optional. Returns a dict of
+    connection ids, kept on the axes so nothing is garbage-collected out from
+    under the canvas.
 
     Fully guarded: a page whose axes cannot report a lon/lat simply gets no
     navigation rather than a traceback on every mouse move."""
     canvas = ax.figure.canvas
     state = {"drag": None, "press": None, "measure": None, "line": None,
-             "label": None}
+             "label": None, "draw_mode": False, "draw_color": "#FF3B30",
+             "stroke": None, "stroke_pts": None, "strokes": [],
+             "context": None}
 
     def _limits():
         return list(ax.get_xlim()), list(ax.get_ylim())
@@ -779,7 +831,26 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
         canvas.draw_idle()
 
     def on_press(event):
-        if event.inaxes is not ax or event.button != 1:
+        if event.inaxes is not ax:
+            return
+        if event.button == 3:
+            # The right button is the CONTEXT click and nothing else -- it
+            # never pans, measures or sketches, so it stays available over a
+            # map the left button is busy drawing on. Recorded here only so
+            # the release can tell a click from a stray drag.
+            state["context"] = (event.x, event.y)
+            return
+        if event.button != 1:
+            return
+        if state["draw_mode"]:
+            # Freehand sketch takes the left button whole -- no click/measure
+            # underneath it, so a forecaster circling a feature never
+            # accidentally drags the map instead.
+            state["stroke"] = ax.plot(
+                [event.xdata], [event.ydata], color=state["draw_color"],
+                lw=2.0, zorder=70, solid_capstyle="round",
+                solid_joinstyle="round")[0]
+            state["stroke_pts"] = ([event.xdata], [event.ydata])
             return
         state["press"] = (event.x, event.y)
         if event.key == "shift":
@@ -791,6 +862,17 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
             _set_cursor(canvas, Qt.CursorShape.ClosedHandCursor)
 
     def on_motion(event):
+        # --- freehand sketch ---
+        if state["draw_mode"] and state["stroke"] is not None:
+            if event.inaxes is not ax or event.xdata is None:
+                return
+            xs, ys = state["stroke_pts"]
+            xs.append(event.xdata)
+            ys.append(event.ydata)
+            state["stroke"].set_data(xs, ys)
+            canvas.draw_idle()
+            return
+
         # --- measuring ---
         if state["measure"] is not None:
             here = _lonlat_at(ax, event)
@@ -842,6 +924,24 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
         on_readout(text)
 
     def on_release(event):
+        if event.button == 3:
+            press = state["context"]
+            state["context"] = None
+            if press is None or on_pick is None:
+                return
+            moved = ((event.x - press[0]) ** 2
+                     + (event.y - press[1]) ** 2) ** 0.5
+            if moved <= CLICK_SLOP_PX:
+                ll = _lonlat_at(ax, event)
+                if ll is not None:
+                    on_pick(ll[0], ll[1])
+            return
+        if state["draw_mode"]:
+            if state["stroke"] is not None:
+                state["strokes"].append(state["stroke"])
+            state["stroke"] = None
+            state["stroke_pts"] = None
+            return
         was_measuring = state["measure"] is not None
         press = state["press"]
         state["drag"] = state["press"] = state["measure"] = None
@@ -902,6 +1002,48 @@ def fit_map(ax):
     ax.set_ylim(*home[1])
     ax.figure.canvas.draw_idle()
     return True
+
+
+def set_draw_mode(ax, on):
+    """Toggle freehand sketching on a navigated GeoAxes.
+
+    MINIMAL VERSION -- see TODO at _PageWidget's Draw/Clear buttons for what's
+    still missing (persistence, undo, color/width choice).
+
+    While on, left-drag sketches a line instead of panning the map; wheel-zoom
+    and shift-drag-measure are unaffected. No-op on an axes that never got
+    enable_map_navigation."""
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return
+    nav[1]["draw_mode"] = bool(on)
+
+
+def set_draw_color(ax, color):
+    """Set the color new freehand strokes are drawn in on `ax`.
+
+    Only affects strokes drawn from here on -- existing ones keep the color
+    they were drawn with, same as any other sketch tool. No-op on an axes
+    that never got enable_map_navigation."""
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return
+    nav[1]["draw_color"] = color
+
+
+def clear_drawing(ax):
+    """Remove every freehand stroke drawn on `ax`. No-op if there are none."""
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return
+    state = nav[1]
+    for art in state.get("strokes", []):
+        try:
+            art.remove()
+        except Exception:
+            pass
+    state["strokes"] = []
+    ax.figure.canvas.draw_idle()
 
 
 def is_fitted(ax):

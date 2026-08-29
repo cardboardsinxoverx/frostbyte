@@ -40,8 +40,8 @@ def _region_map():
     m = pm.PickMap(D.WORLD_EXTENT, idle_text=D.REGION_IDLE)
     m.set_features(
         [pm.Box(k, lab, b[0], b[1], b[2], b[3], tip)
-         for k, lab, b, tip in D.REGIONS]
-        + [pm.Disc(k, lab, lat, tip) for k, lab, lat, tip in D.REGION_DISCS])
+         for k, lab, b, tip, _disc in D.REGIONS]
+        + [pm.Disc(k, lab, lat, tip) for k, lab, lat, tip in D.region_discs()])
     m.resize(900, 380)
     return m
 
@@ -179,7 +179,7 @@ def test_every_region_box_has_a_row_to_jump_to():
     then go nowhere."""
     import frostbyte_gui as gui
     src = open(gui.__file__, encoding="utf-8").read()
-    for key, _label, _box, _tip in D.REGIONS:
+    for key, _label, _box, _tip, _disc in D.REGIONS:
         assert f'self._region_rows["{key}"]' in src \
             or f"self._region_rows[{key!r}]" in src, key
 

@@ -1,0 +1,259 @@
+"""The data-driven mesoanalysis viewer: the field goes on the wire, the
+browser draws it.
+
+THE RULES THESE PIN.
+
+1. It ships DATA, not a picture. The page must carry the field itself, so the
+   readout can answer "what is the wind here" from the array rather than from
+   a pixel -- and so pan and zoom cost a canvas transform instead of a model
+   fetch and a re-render.
+
+2. The file is SELF-CONTAINED. Same rule the other viewers keep (see
+   fb_web_assets): no CDN, no sidecar, because a forecaster mails the file or
+   opens it on a box with no route to the internet.
+
+3. Grids go as bytes, not JSON numbers. A world grid is a quarter million
+   cells; as JSON text that is megabytes of decimal digits for a field whose
+   useful precision is about a knot.
+
+4. NO DATA and THE BOTTOM OF THE RANGE must not become the same byte. A
+   quantizer that maps NaN to 0 and also maps the minimum to 0 paints missing
+   data as calm air, which is the failure mode with no symptom.
+"""
+import base64
+import json
+import os
+import re
+
+import numpy as np
+import pytest
+
+import fb_meso_web
+
+
+def _grid(res=0.5):
+    gx, gy = np.meshgrid(np.arange(-180, 180, res), np.arange(-85, 85, res))
+    u = 45 * np.exp(-((gy - 42) / 11.0) ** 2)
+    v = 9 * np.sin(np.radians(gx * 3))
+    return gx, gy, u, v
+
+
+# ---------------------------------------------------------------------------
+# Rules 3 and 4 -- the quantizer
+# ---------------------------------------------------------------------------
+def test_a_field_round_trips_within_a_knot():
+    a = np.linspace(0, 250, 5000).reshape(50, 100)
+    q = fb_meso_web._quantize(a, 0.0, 250.0)
+    raw = np.frombuffer(base64.b64decode(q["b64"]), dtype="uint8")
+    back = q["lo"] + (raw.astype(float) - 1) / 254.0 * (q["hi"] - q["lo"])
+    assert np.max(np.abs(back.reshape(a.shape) - a)) < 1.0
+
+
+def test_missing_data_is_not_calm_air():
+    """Rule 4. NaN must land on the reserved byte, never on a value."""
+    a = np.array([[np.nan, 0.0, 50.0]])
+    q = fb_meso_web._quantize(a, 0.0, 50.0)
+    raw = np.frombuffer(base64.b64decode(q["b64"]), dtype="uint8")
+    assert raw[0] == 0, "NaN did not get the reserved byte"
+    assert raw[1] != 0, "the bottom of the range collided with the NaN byte"
+    assert raw[2] == 255
+
+
+def test_an_all_nan_field_is_dropped_rather_than_faked():
+    assert fb_meso_web._quantize(np.full((4, 4), np.nan)) is None
+
+
+def test_a_flat_field_does_not_divide_by_zero():
+    q = fb_meso_web._quantize(np.full((4, 4), 7.0))
+    assert q is not None and q["hi"] > q["lo"]
+
+
+# ---------------------------------------------------------------------------
+# Rule 1 -- the payload carries the field
+# ---------------------------------------------------------------------------
+def test_the_payload_carries_the_grid_and_its_frame():
+    gx, gy, u, v = _grid()
+    t = fb_meso_web.tile(gx, gy, u, v)
+    assert t["speed"] and t["u"] and t["v"]
+    ny, nx = t["shape"]
+    assert t["speed"]["w"] == nx and t["speed"]["h"] == ny
+    lo, hi, la0, la1 = t["extent"]
+    assert lo < hi and la0 < la1
+
+
+def test_the_wire_grid_is_thinned_but_the_frame_is_not():
+    """Thinning changes the SAMPLING, never the area the page thinks it has
+    -- an extent that drifted would put every readout in the wrong place."""
+    gx, gy, u, v = _grid(res=0.25)
+    t = fb_meso_web.tile(gx, gy, u, v)
+    ny, nx = t["shape"]
+    assert nx < gx.shape[1] and ny < gx.shape[0], "no thinning happened"
+    assert t["extent"][0] == pytest.approx(float(gx[0, 0]))
+    assert t["extent"][2] == pytest.approx(float(gy[0, 0]))
+
+
+def test_analysis_geometry_rides_along_as_vectors():
+    """The jet axes that cost 17 minutes to rasterize are a few hundred
+    vertices here -- and they stay Python's answer, not the page's."""
+    gx, gy, u, v = _grid()
+    axes = [{"pts": [[float(lo), 42.0] for lo in range(-180, 181, 5)],
+             "cls": "PFJ"}]
+    cores = [{"lon": -60.0, "lat": 44.0, "kt": 132.0, "cls": "PFJ",
+              "superposed": True}]
+    t = fb_meso_web.tile(gx, gy, u, v, axes=axes, cores=cores)
+    assert len(t["axes"]) == 1 and len(t["axes"][0]["pts"]) == 73
+    assert t["axes"][0]["cls"] == "PFJ"
+    assert t["cores"][0]["sup"] is True and t["cores"][0]["kt"] == 132.0
+
+
+# ---------------------------------------------------------------------------
+# Rule 2 -- self-contained
+# ---------------------------------------------------------------------------
+def test_the_emitted_page_reaches_for_nothing(tmp_path):
+    gx, gy, u, v = _grid()
+    out = fb_meso_web.emit(str(tmp_path), "poc",
+                           [fb_meso_web.tile(gx, gy, u, v)],
+                           meta={"title": "t", "source": "s", "valid": "v"})
+    html = open(out, encoding="utf-8").read()
+    urls = [x for x in re.findall(r"https?://[^\"'\s)]+", html)
+            if not x.startswith("http://www.w3.org")]
+    assert not urls, f"the page reaches out to {urls}"
+    assert not re.findall(r"__FB_[A-Z_]*__", html), "a placeholder survived"
+    assert "var COAST" in html, "no coastline geometry baked in"
+
+
+def test_the_payload_survives_the_bake_as_parseable_json(tmp_path):
+    gx, gy, u, v = _grid()
+    out = fb_meso_web.emit(str(tmp_path), "poc",
+                           [fb_meso_web.tile(gx, gy, u, v)])
+    html = open(out, encoding="utf-8").read()
+    m = re.search(r'id="fb-data">(.*?)</script>', html, re.S)
+    assert m, "the payload block is not in the page"
+    data = json.loads(m.group(1).replace("<\\/", "</"))
+    assert data["tiles"][0]["speed"]["b64"] and data["tiles"][0]["shape"]
+
+
+# ---------------------------------------------------------------------------
+# Rule 4 -- stitching YOUR products, not one field pretending to be all of them
+# ---------------------------------------------------------------------------
+# The regions are not slices of one analysis: CONUS is RAP with the NAM 3 km
+# nest, Europe is GFS+ICON-EU, each basin its own adapter. A stitched map has
+# to keep them distinct -- which one drew a point decides what its numbers
+# mean -- and has to work with only SOME of them built.
+def _tile(box, res=1.0, **kw):
+    lon = np.arange(box[0], box[1] + res, res)
+    lat = np.arange(box[2], box[3] + res, res)
+    gx, gy = np.meshgrid(lon, lat)
+    u = np.full(gx.shape, 30.0)
+    v = np.zeros_like(gx)
+    return fb_meso_web.tile(gx, gy, u, v, **kw)
+
+
+def test_tiles_are_ordered_biggest_first():
+    """Paint order IS the data's business: a tile added later must not be able
+    to land under one it should cover."""
+    world = _tile([-180, 180, -80, 80], res=2.0, name="Global")
+    conus = _tile([-125, -66, 24, 50], name="CONUS")
+    eu = _tile([-15, 42, 34, 72], name="Europe")
+    p = fb_meso_web.payload([conus, world, eu])
+    names = [t["name"] for t in p["tiles"]]
+    assert names[0] == "Global", names
+    assert set(names) == {"Global", "CONUS", "Europe"}
+    areas = [t["area"] for t in p["tiles"]]
+    assert areas == sorted(areas, reverse=True)
+
+
+def test_each_tile_keeps_the_model_that_drew_it():
+    """44 kt from RAP/NAM 3 km over Kansas and 44 kt from GFS over the
+    mid-Atlantic are not the same claim."""
+    conus = _tile([-125, -66, 24, 50], name="CONUS", source="NAM 3 km/RAP")
+    atl = _tile([-98, -15, 2, 45], name="Atlantic", source="ICON/GFS")
+    p = fb_meso_web.payload([conus, atl])
+    by = {t["name"]: t["source"] for t in p["tiles"]}
+    assert by["CONUS"] == "NAM 3 km/RAP"
+    assert by["Atlantic"] == "ICON/GFS"
+
+
+def test_a_regions_analysis_rides_with_that_region():
+    """A tile's jet axes must not be able to draw over a region that never
+    ran -- so they travel ON the tile, not in a shared bucket."""
+    axes = [{"pts": [[-100.0, 40.0], [-90.0, 42.0]], "cls": "PFJ"}]
+    conus = _tile([-125, -66, 24, 50], name="CONUS", axes=axes)
+    atl = _tile([-98, -15, 2, 45], name="Atlantic")
+    p = fb_meso_web.payload([conus, atl])
+    got = {t["name"]: len(t["axes"]) for t in p["tiles"]}
+    assert got == {"CONUS": 1, "Atlantic": 0}
+
+
+def test_one_tile_is_a_valid_map():
+    """"I know they aren't all made yet" -- whatever exists is the map."""
+    p = fb_meso_web.payload([_tile([-125, -66, 24, 50], name="CONUS")])
+    assert len(p["tiles"]) == 1
+
+
+def test_a_stitched_map_needs_at_least_one_tile(tmp_path):
+    with pytest.raises(ValueError):
+        fb_meso_web.emit(str(tmp_path), "empty", [])
+
+
+def test_emit_accepts_a_bare_tile(tmp_path):
+    """A single product is the common case; wrapping it in a list by hand is
+    a papercut, so emit takes either."""
+    out = fb_meso_web.emit(str(tmp_path), "one",
+                           _tile([-125, -66, 24, 50], name="CONUS"))
+    data = json.loads(re.search(r'id="fb-data">(.*?)</script>',
+                                open(out, encoding="utf-8").read(),
+                                re.S).group(1).replace("<\\/", "</"))
+    assert len(data["tiles"]) == 1
+
+
+def test_tiles_may_differ_in_resolution():
+    """A CONUS RAP tile is finer than an ocean-basin GFS one. Rasterizing them
+    into one shared grid would throw the finer one away, so each keeps its
+    own shape and the viewer blits them separately."""
+    fine = _tile([-125, -66, 24, 50], res=0.25, name="CONUS")
+    coarse = _tile([-180, 180, -80, 80], res=2.0, name="Global")
+    assert fine["shape"] != coarse["shape"]
+    p = fb_meso_web.payload([fine, coarse])
+    assert {t["name"]: t["shape"] for t in p["tiles"]}["CONUS"] == fine["shape"]
+
+
+# ---------------------------------------------------------------------------
+# Rule 5 -- the view carries the CANVAS's aspect, not the data's
+# ---------------------------------------------------------------------------
+# lon2p/lat2p stretch whatever view they are given to fill the canvas, so a
+# view shaped like the DATA draws the data distorted by however much the two
+# disagree. Invisible while the only payload was one global tile (360 x 170 is
+# about 2:1, and so was the pane); glaring the moment a stitched union was
+# 360 x 71 in a 1.45:1 pane -- everything came out exaggerated three and a
+# half times vertically, which reads as tiles landing in the wrong places.
+#
+# STRUCTURAL checks: there is no JS runner in this suite (test_picker_state
+# records that the picker pages' JS used to run under node and that the port
+# to QWidgets removed the need). These pin that the fitting exists and is
+# used everywhere a view is established; the geometry itself was verified in
+# the browser -- deg-per-pixel equal on both axes to 4 decimal places.
+def _template():
+    return open(fb_meso_web.TEMPLATE, encoding="utf-8").read()
+
+
+def test_the_viewer_fits_the_view_to_the_canvas_aspect():
+    js = _template()
+    assert "function fitted(" in js, "no aspect fitting in the viewer"
+    assert "cv.width" in js and "cv.height" in js
+
+
+def test_every_view_reset_goes_through_the_fit():
+    """The initial view, the double-click reset and the resize all establish a
+    view. One of them skipping the fit is a map that looks right until you
+    double-click it."""
+    js = _template()
+    assert js.count("fitted(EX)") >= 3, (
+        "a view is being set without fitting it to the canvas")
+
+
+def test_the_viewer_frames_the_union_of_the_tiles():
+    """The map frames what was actually stitched, so it grows as regions are
+    added rather than sitting inside a fixed world box."""
+    js = _template()
+    assert "Math.min(EX[0]" in js and "Math.max(EX[1]" in js

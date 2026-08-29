@@ -26,37 +26,51 @@ does anything, and a second copy is a drift waiting to happen.
 # Boxes are picker geography, not product domains: recognizable, not
 # scientific. `key` must match a key in the launcher's _region_rows registry.
 # Overlaps resolve smallest-area-wins, so tighter boxes sit "on top".
+#
+# The fifth field is the region's round circumpolar counterpart, or None.
+# Arctic and Antarctica are the only regions with a whole-hemisphere overview
+# product, and it lives ON their row here rather than in a second, parallel
+# table — "the polar disc belongs to ARCTIC" is then a fact the data states
+# once, not a fact two lists have to be kept in agreement by hand. Drawn as
+# an instrument badge over the polar band, amber so it reads as a different
+# kind of control from the boxes; see region_discs() for how callers pull it
+# back out.
 REGIONS = [
     ("conus", "CONUS", (-125, -66, 24, 50),
-     "RAP / NAM-3km analysis · SPC sectors · full severe + outlook suite"),
+     "RAP / NAM-3km analysis · SPC sectors · full severe + outlook suite",
+     None),
     ("atl", "ATL", (-98, -15, 2, 45),
-     "Atlantic basin · GFS + ICON blend · NHC country"),
+     "Atlantic basin · GFS + ICON blend · NHC country", None),
     ("epac", "EPAC", (-140, -80, 0, 30),
-     "NHC East Pacific (140W–75W) · GFS + GOES-West WV"),
+     "NHC East Pacific (140W–75W) · GFS + GOES-West WV", None),
     ("cpac", "CPAC", (-180, -140, 0, 35),
-     "CPHC Central Pacific (180W–140W, Hawaii) · GFS + GOES-West WV"),
+     "CPHC Central Pacific (180W–140W, Hawaii) · GFS + GOES-West WV", None),
     ("eu", "EU", (-15, 42, 34, 72),
-     "Europe · GFS + ICON-EU 6.5 km blend"),
+     "Europe · GFS + ICON-EU 6.5 km blend", None),
     ("mideast", "MIDEAST", (24, 66, 10, 42),
-     "Middle East · Meteosat IODC WV · dust / shamal products"),
+     "Middle East · Meteosat IODC WV · dust / shamal products", None),
     ("wpac", "WPAC", (100, 180, 0, 42),
-     "West Pacific · JTWC window · Himawari-9"),
+     "West Pacific · JTWC window · Himawari-9", None),
     ("au", "AU", (105, 180, -48, -8),
-     "Australia · BoM city domains (click the 🗺 row button for cities)"),
+     "Australia · BoM city domains (click the 🗺 row button for cities)",
+     None),
     ("arctic", "ARCTIC", (-180, 180, 66, 85),
-     "Arctic sectors (Greenland default) · GFS + ICON polar blend"),
+     "Arctic sectors (Greenland default) · GFS + ICON polar blend",
+     ("npolar", "N-POLAR", 75.5,
+      "round North-Polar whole-Arctic disc · z500 / jet / MSLP …")),
     ("antarctica", "ANTARCTICA", (-180, 180, -85, -60),
-     "Antarctic sectors · interior MSLP masked over the ice dome"),
+     "Antarctic sectors · interior MSLP masked over the ice dome",
+     ("spolar", "S-POLAR", -72.5,
+      "round South-Polar whole-continent disc · z500 / jet / MSLP …")),
 ]
 
-# Round circumpolar overviews — drawn as instrument badges over the polar
-# bands, amber so they read as a different kind of control from the boxes.
-REGION_DISCS = [
-    ("npolar", "N-POLAR", 75.5,
-     "round North-Polar whole-Arctic disc · z500 / jet / MSLP …"),
-    ("spolar", "S-POLAR", -72.5,
-     "round South-Polar whole-continent disc · z500 / jet / MSLP …"),
-]
+
+def region_discs():
+    """The (key, label, lat, tip) rows for regions that carry a round
+    circumpolar counterpart — pulled from REGIONS' fifth field rather than a
+    second table, so a picker map that wants both a Box per region and a Disc
+    per polar region builds the Disc list from here."""
+    return [disc for *_row, disc in REGIONS if disc]
 
 WORLD_EXTENT = (-180, 180, -85, 85)
 REGION_IDLE = ("world region picker — hover a box, click to jump to that "

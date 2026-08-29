@@ -58,6 +58,7 @@ category, because they are no longer what you are looking at.
 
 import logging
 import os
+import re
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 
@@ -67,9 +68,19 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QComboBox, QLineEdit,
                              QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
-                             QCheckBox, QFrame, QProgressBar, QSlider)
+                             QCheckBox, QFrame, QProgressBar, QSlider,
+                             QPlainTextEdit)
 
 from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
+
+# The world picker, for the strip's 🗺 button. Guarded like every other
+# fb_pickmap import in this app (see frostbyte_gui.py): the button just does
+# not appear if it is missing, rather than the tab failing to build.
+try:
+    import fb_pickmap
+    import fb_pickmap_data
+except Exception:
+    fb_pickmap = fb_pickmap_data = None
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +96,11 @@ from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
 # Within Upper Air the order is a height ladder, surface-up, NOT alphabetical:
 # 925 -> 850 -> 700 -> 500 -> 300 -> 200 is how you read a sounding and how you
 # click through this tab.
+# The parameters whose FILL is a temperature, and so the only ones the Temps
+# switch changes. Everything else on the panel fills with wind, moisture or an
+# index, and weather_maps.DRAW_TEMP_STAMPS is a no-op on them.
+TEMP_STAMP_PARAMS = ("mslp", "temp850", "temp700", "temp500")
+
 CATEGORIES = [
     ("Surface", [
         ("Surface Analysis (MSLP)",        "mslp",      "any"),
@@ -217,7 +233,106 @@ REGIONS = OrderedDict([
                          ["GR", "GS", "BK", "LP", "CH", "BF", "CA"])),
     ("Antarctica",      ("antarctica_maps", "antarctica_maps", "--domain",
                          ["AP", "WD", "DML", "EA", "WL", "RS", "MB"])),
+    # The whole planet, and LAST so the panel still opens on CONUS -- the
+    # first entry is what the default region resolves to, and a world frame
+    # is a heavy fetch to make anyone wait for just to reach the tab.
+    #
+    # The domain field is a STRING, not a list: Global has exactly one sector
+    # and it is not a choice, so the Sector combo goes quiet the way it does
+    # for Atlantic rather than offering a one-item menu that reads like a
+    # decision. See _sync_region and build_command.
+    #
+    # us_maps because us_weather_maps.py IS the GFS adapter -- it already
+    # draws the whole parameter suite off the global 0.25 deg feed, and its
+    # 'global' sector unclamps the fetch box (see US_SECTORS there). Analysis
+    # and forecast are the same script at a different --fhr, like every
+    # OCONUS adapter.
+    ("Global",          ("us_maps",         "us_maps",         "--sector",
+                         "global")),
 ])
+
+# The one region whose renders are minutes rather than seconds, named once so
+# the places that have to treat it differently (prefetch, above all) say WHY
+# rather than testing a string literal in three files.
+GLOBAL_REGION = "Global"
+
+# What the stitched view is built FROM: this suite's own regional products,
+# each drawn by the engine that owns it.
+#
+# (label, module, patch-attr) -- patch-attr None means the NATIVE engine, which
+# is weather_maps itself with no adapter over it (RAP with the NAM 3 km nest).
+# Every adapter exposes _apply_region_patches, so the table is uniform and a
+# new region is a line here rather than a branch somewhere.
+#
+# ORDER IS THE FILL ORDER, coarsest-covering first, so the tiles that take
+# longest are not the ones you wait on to see anything. Whichever of these
+# actually produce a field is the map; a region whose upstream is down is
+# skipped, not fatal -- "I know they aren't all made yet" is the normal case,
+# not an error condition.
+STITCH_REGIONS = [
+    # (label, engine module, --domain codes or None)
+    #
+    # The engine's own main() is what gets run (through fb_figcapture), so
+    # each one applies its OWN region patches exactly as the command line
+    # would. Nothing here re-does that: a second way to point an adapter at
+    # its region is a second thing to drift.
+    ("CONUS",           "weather_maps",            None),
+    ("Atlantic",        "atl_weather_maps",        None),
+    ("East Pacific",    "epac_weather_maps",       None),
+    ("Central Pacific", "cpac_weather_maps",       None),
+    ("Europe",          "eu_weather_maps",         None),
+    ("Middle East",     "mideast_weather_maps",    None),
+    ("West Pacific",    "weather_maps_wpac",       None),
+    # The DOMAIN engines. Each domain is its own product over its own box, so
+    # each becomes its own tile -- stitching only Greenland would leave the
+    # rest of the Arctic bare on a map that HAS products for it. They come
+    # last so the map fills with the big recognizable pieces first.
+    ("Australia",  "au_weather_maps",
+     ["AU", "SY", "ME", "BN", "AD", "PH", "DN", "R"]),
+    ("Arctic",     "arctic_weather_maps",
+     ["GR", "GS", "BK", "LP", "CH", "BF", "CA"]),
+    ("Antarctica", "antarctica_weather_maps",
+     ["AP", "WD", "DML", "EA", "WL", "RS", "MB"]),
+]
+
+
+def stitch_jobs():
+    """STITCH_REGIONS flattened to one (label, module, domain) job per TILE.
+
+    A domain engine expands to one job per domain; everything else is a single
+    job. One flat list means the worker has no special case and the progress
+    readout counts real tiles rather than table rows."""
+    jobs = []
+    for label, mod, domains in STITCH_REGIONS:
+        if domains:
+            for d in domains:
+                jobs.append((f"{label} \u00b7 {d}", mod, d))
+        else:
+            jobs.append((label, mod, None))
+    return jobs
+
+# fb_pickmap_data.REGIONS keys its world-picker boxes "conus", "atl", ... —
+# picker geography, not this panel's own region names. This is the one place
+# that translates between them, for the pop-out landing map (_build_landing).
+#
+# No entry routes to a circumpolar disc: Mesoanalysis draws no round
+# whole-hemisphere overview (that is Regional Maps' N-POLAR/S-POLAR product,
+# nested under fb_pickmap_data.REGIONS' arctic/antarctica rows), so the world
+# picker here shows boxes only. Arctic and Antarctica's polar sectors (GR,
+# GS, BK... / AP, WD, DML...) are still reached the same way every other
+# sector is — pick the region, then _sync_region fills the Sector combo —
+# which already puts them "under" the region without a second widget to
+# build.
+_WORLD_KEY_TO_REGION = {
+    "conus": "United States", "atl": "Atlantic", "epac": "East Pacific",
+    "cpac": "Central Pacific", "eu": "Europe", "mideast": "Middle East",
+    "wpac": "West Pacific", "au": "Australia", "arctic": "Arctic",
+    "antarctica": "Antarctica",
+    # Not a box in fb_pickmap_data.REGIONS -- the landing map draws it as a
+    # Badge (see _build_landing), since the whole planet has no outline to
+    # point at.
+    "global": "Global",
+}
 
 # The panel's two modes, and the one difference between them: ANALYSIS asks no
 # question about time, FORECAST asks the two it has to (which hour, which
@@ -305,6 +420,13 @@ CACHE_MAX = 48
 
 PARAM_COLUMNS = 6          # buttons per row in a category tab
 
+# Engine-log subrow. Bounded like _failures is bounded: this is a window onto a
+# stream, not an archive of it -- a long session fetching twenty products would
+# otherwise hold every line any engine ever printed. QPlainTextEdit enforces the
+# cap itself by dropping from the TOP, which is the end nobody is reading.
+LOG_MAX_LINES = 400
+LOG_ROWS = 7               # visible lines when the subrow is open
+
 
 class _ParamButton(QPushButton):
     """One parameter. Checkable so the active chart is visibly the active one --
@@ -373,18 +495,47 @@ class MesoPanel(QWidget):
         # The opening chart the boot window waits on. See warm_start.
         self._warm_key = None
         self._warm_done = False
+        # Newest engine narration line, for the log subrow's collapsed tail.
+        # Set before _build_log runs, which reads it to paint the empty tail.
+        self._log_last = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(5)
 
-        root.addWidget(self._build_modes())
-        root.addLayout(self._build_strip())
-        root.addWidget(self._build_timebar())
-        root.addWidget(self._build_categories())
-        root.addWidget(self._build_status())
-        root.addWidget(self._build_progress())
-        root.addWidget(self._build_map(), 1)
+        # Everything the tabbed view shows lives in ONE child (self._content)
+        # rather than directly in root, so pop_out() can swap it out for the
+        # landing map (see _build_landing) without touching the widgets
+        # inside -- their layout, their state, their signal wiring are all
+        # exactly what _sync_region etc. already expect.
+        self._content = QWidget()
+        content = QVBoxLayout(self._content)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(5)
+
+        content.addWidget(self._build_modes())
+        content.addLayout(self._build_strip())
+        content.addWidget(self._build_timebar())
+        content.addWidget(self._build_categories())
+        # Log ABOVE the status strip, not below it: _build_progress is
+        # deliberately the last thing before the chart ("sits against the top
+        # of the chart, which is where your eyes already are while you wait"),
+        # and dropping a seven-row pane between the two would break exactly
+        # the adjacency that docstring is defending.
+        content.addWidget(self._build_log())
+        content.addWidget(self._build_status())
+        content.addWidget(self._build_progress())
+        content.addWidget(self._build_map(), 1)
+        root.addWidget(self._content, 1)
+
+        # The pop-out window's entry screen -- world map, armed on wherever
+        # the strip is already pointed. Hidden until pop_out() shows it; None
+        # (and skipped) if fb_pickmap is not importable, same degrade as
+        # every other fb_pickmap caller in this app.
+        self._landing = self._build_landing() if fb_pickmap is not None else None
+        if self._landing is not None:
+            root.addWidget(self._landing, 1)
+            self._landing.setVisible(False)
 
         # Signals last, and deliberately so. Building the tabs fires
         # currentChanged as the first tab is added, and building the strip
@@ -408,6 +559,75 @@ class MesoPanel(QWidget):
         self._select_default()
 
     # -- construction ----------------------------------------------------
+    def _build_landing(self):
+        """The pop-out window's entry screen: the same world map Regional
+        Maps uses, no discs (see _WORLD_KEY_TO_REGION), armed on whichever
+        region the strip already carries. That arming is what makes CONUS
+        the default without this widget knowing it -- CONUS is just REGIONS'
+        own first entry, and armed-by-current-value is true whether "current"
+        is the untouched default or wherever you left it last, since the
+        combo it reads is the same persistent one the tab strip drives."""
+        card = QWidget()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(24, 20, 24, 16)
+        lay.setSpacing(8)
+
+        head = QLabel("Pop out to — pick a region")
+        head.setStyleSheet("font-weight:bold; font-size:14px;")
+        lay.addWidget(head)
+
+        self._landing_panel = fb_pickmap.PickMapPanel(
+            fb_pickmap_data.WORLD_EXTENT, idle_text=fb_pickmap_data.REGION_IDLE)
+        self._landing_panel.setMinimumHeight(320)
+        # A BADGE for Global, not a box: it has no geography to point at --
+        # every box on the map is inside it -- and fb_pickmap.Badge is the
+        # primitive for exactly that, drawn in pixel space at the top-left
+        # where it cannot be mistaken for a region you could zoom into.
+        #
+        # It lives here and not in fb_pickmap_data.REGIONS because that table
+        # feeds Regional Maps too, and Regional Maps has no global row to jump
+        # to. Mesoanalysis has the Global region; the launcher tab does not.
+        self._landing_panel.map.set_features(
+            [fb_pickmap.Box(key, label, b[0], b[1], b[2], b[3], tip)
+             for key, label, b, tip, _disc in fb_pickmap_data.REGIONS]
+            + [fb_pickmap.Badge(
+                "global", "GLOBAL",
+                "the whole planet · GFS 0.25° base with ICON 13 km over the "
+                "frame and the NAM 3 km nest over CONUS blended in")])
+        self._landing_panel.map.picked.connect(self._on_landing_picked)
+        lay.addWidget(self._landing_panel, 1)
+
+        # The armed box is already a valid pick -- clicking it (or this link)
+        # is the same one click either way, so keeping the view you had costs
+        # no more than changing it.
+        skip = QPushButton("Keep the current view →")
+        skip.setCursor(Qt.CursorShape.PointingHandCursor)
+        skip.setFlat(True)
+        skip.clicked.connect(self._skip_landing)
+        lay.addWidget(skip, 0, Qt.AlignmentFlag.AlignRight)
+        return card
+
+    def _show_landing(self):
+        """Arm the landing map on the region the strip is already pointed at
+        and show it in place of the rest of the panel."""
+        key = next((k for k, lab in _WORLD_KEY_TO_REGION.items()
+                    if lab == self._region()), None)
+        self._landing_panel.map.set_armed(key)
+        self._content.setVisible(False)
+        self._landing.setVisible(True)
+
+    def _hide_landing(self):
+        if self._landing is not None:
+            self._landing.setVisible(False)
+        self._content.setVisible(True)
+
+    def _on_landing_picked(self, f):
+        self._apply_region_pick(f.key)
+        self._hide_landing()
+
+    def _skip_landing(self):
+        self._hide_landing()
+
     def _build_modes(self):
         """Analysis | Forecast, as a tab bar over the sector strip."""
         self.modes = QTabBar()
@@ -486,6 +706,16 @@ class MesoPanel(QWidget):
         self.region.setMinimumWidth(150)
         row.addWidget(self.region)
 
+        if fb_pickmap is not None:
+            self.region_map_btn = QPushButton("\U0001f5fa")
+            self.region_map_btn.setFixedWidth(32)
+            self.region_map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.region_map_btn.setToolTip(
+                "Pick the region on a map instead of the list — the same "
+                "world picker Regional Maps uses.")
+            self.region_map_btn.clicked.connect(self._show_landing)
+            row.addWidget(self.region_map_btn)
+
         row.addWidget(QLabel("Sector"))
         self.sector = QComboBox()
         self.sector.setMinimumWidth(190)
@@ -554,9 +784,47 @@ class MesoPanel(QWidget):
         self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_btn.setToolTip(
             "Detach this panel into its own window \u2014 minimize, maximize and "
-            "park it on a second screen. Press again to put it back in the tab.")
+            "park it on a second screen. Press again to put it back in the "
+            "tab.")
         self.popout_btn.clicked.connect(self.toggle_popout)
         row.addWidget(self.popout_btn)
+
+        # This panel still writes nothing to the output tree itself (see the
+        # module docstring) -- Save hands the chart on screen to the Preview
+        # deck's scratch, exactly like a launcher run would, and the deck's own
+        # 💾 Save is what actually keeps it. One extra click, but it means
+        # Mesoanalysis never grows a second "where do files go" decision.
+        self.save_btn = QPushButton("\U0001f4be Save")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setToolTip(
+            "Send the chart on screen to the Preview tab, the same way a "
+            "launcher run does. It lands in the scratch as a slide on the "
+            "result deck; press \U0001f4be Save there to keep it in your "
+            "output folder.")
+        self.save_btn.clicked.connect(self._save_current)
+        row.addWidget(self.save_btn)
+
+        # 🧵 Stitch: THIS SUITE'S products, as DATA rather than as
+        # pictures, on one canvas -- which is what "zoom out and see the other
+        # sections" actually wants. As rasterized charts a mosaic would cost
+        # fifteen minutes a parameter to composite and again on every
+        # parameter change; as data each region is a tile, and adding one is
+        # a tile rather than a re-render of the others.
+        self.globe_btn = QPushButton("🧵 Stitch")
+        self.globe_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.globe_btn.setToolTip(
+            "Stitch THIS SUITE'S products at this level into one map you can "
+            "pan and zoom — CONUS on RAP with the NAM 3 km nest, Europe on "
+            "ICON-EU, each basin on its own adapter, all on one canvas.\n\n"
+            "Not a global model standing in for them: the readout names which "
+            "product answered, because 44 kt from RAP and 44 kt from GFS are "
+            "not the same claim.\n\n"
+            "Each region is a live fetch and they run one at a time, so this "
+            "takes a few minutes. Regions that are unavailable are left bare "
+            "rather than filled in from somewhere else — whatever built is "
+            "the map. The chart pane keeps working while it runs.")
+        self.globe_btn.clicked.connect(self._build_globe)
+        row.addWidget(self.globe_btn)
 
         self.prefetch = QCheckBox("Prefetch")
         self.prefetch.setChecked(True)
@@ -581,6 +849,53 @@ class MesoPanel(QWidget):
             "chart to read.")
         self.roads.toggled.connect(self._on_when)
         row.addWidget(self.roads)
+
+        # APPENDED after Roads, keeping this row's convention. The stuck-Roads
+        # bug the note above describes cannot bite a new checkbox today --
+        # Mesoanalysis was taken out of _UI_STATE_TABS precisely because of
+        # it, so nothing in this strip is persisted any more, and Boxology
+        # therefore opens OFF every session like the rest of the panel opens
+        # on the CONUS jet. The convention is kept anyway: it costs nothing,
+        # and it is what makes the row safe to persist again if that decision
+        # is ever revisited.
+        self.boxology = QCheckBox("Boxology")
+        self.boxology.setChecked(False)
+        self.boxology.setToolTip(
+            "1000-500 mb Thickness only: fill the boxes the isobars and the "
+            "thickness lines cut the map into — red where the crossing means "
+            "warm advection, blue where it means cold, deeper the tighter the "
+            "box. The hand-analysis technique, computed rather than eyeballed. "
+            "Other parameters ignore it — their cached charts are not "
+            "redrawn when you toggle this.")
+        self.boxology.toggled.connect(self._on_when)
+        row.addWidget(self.boxology)
+
+        # APPENDED after Boxology, same convention, same reason (see above).
+        #
+        # ON by default, unlike every other switch in this row, and for a
+        # reason particular to this one: toggling it cannot restamp the chart
+        # on screen. The panel's only way to change a chart is to re-run the
+        # pipeline, so the switch is in the cache key and flipping it refetches
+        # RAP/HRRR/RTMA -- a wait of about a minute to add numbers that are
+        # already drawn in the figure it is about to throw away. Opening
+        # CHECKED means the numbers are simply there and nobody pays that wait
+        # to get them. (The ENGINE default stays off: a saved PNG asks for them
+        # with --temp-stamps. This is a panel decision, not a suite one.)
+        self.temp_stamps = QCheckBox("Temps")
+        self.temp_stamps.setChecked(True)
+        self.temp_stamps.setToolTip(
+            "Temperature products only (Surface Analysis, 850/700/500 mb "
+            "Temperature): print the value over the fill, so a color can be "
+            "read as a number without hunting for the nearest isotherm. On "
+            "the surface chart those are METAR observations at their stations "
+            "(each on a dot) with a lat/lon lattice filling the gaps between "
+            "them; upstairs it is the lattice alone, in \u00b0C. Numbers that "
+            "would land on a city, an H/L or a jet star are dropped rather "
+            "than moved. ON by default \u2014 turning it OFF re-renders the "
+            "chart from the model, which is a wait. Other parameters ignore "
+            "it, and their cached charts are untouched either way.")
+        self.temp_stamps.toggled.connect(self._on_when)
+        row.addWidget(self.temp_stamps)
         return row
 
     def _build_categories(self):
@@ -640,6 +955,111 @@ class MesoPanel(QWidget):
         self.bar.setFixedHeight(10)
         self.bar.setVisible(False)
         return self.bar
+
+    def _build_log(self):
+        """The engine's own narration, in the panel instead of in a terminal.
+
+        The engines print two streams down one pipe: machine "PROGRESS <frac>
+        <what>" lines, which _on_log has always turned into the bar and the
+        detail label, and plain narration -- which model tier answered, what
+        blended with what, which fetch failed over to which mirror. That second
+        stream used to be dropped on the floor here, on the reasoning that it
+        was "the engine narrating itself to a log nobody has open". That was
+        true of the LAUNCHER's jobs, which get a terminal in the Jobs dock. It
+        was never true of this panel, which has no job card -- so the only
+        place that narration existed was the terminal FrostByte was started
+        from, and reading it meant floating that window over the chart.
+
+        COLLAPSED BY DEFAULT, with the newest line inline on the toggle row.
+        That is the whole point of the split: the tab exists to show a chart,
+        and a log pane that is open by default is seven rows of the thing you
+        did not come here to read. The tail line costs nothing, answers "is it
+        still alive" -- which is what the terminal was actually being consulted
+        for -- and the full pane is one click away when a fetch goes wrong.
+        """
+        box = QFrame()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(4, 0, 4, 0)
+        head.setSpacing(8)
+        self.log_btn = QPushButton("▸ Engine log")
+        self.log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.log_btn.setFlat(True)
+        self.log_btn.setToolTip(
+            "What the render engine is saying as it works — model tiers, "
+            "blends, fetch failovers. The same stream that goes to the "
+            "terminal FrostByte was launched from, so you do not need that "
+            "window open on top of the chart.")
+        self.log_btn.clicked.connect(self._toggle_log)
+        head.addWidget(self.log_btn)
+        # The newest line, shown while the pane is shut. Elided rather than
+        # wrapped: this row must not change height, or every log line would
+        # reflow the chart underneath it. EMPTIED rather than hidden when the
+        # pane opens -- it is the only stretching item in this row, so hiding
+        # it hands its space back and the button slides to the middle, which
+        # reads as the header moving every time you click it.
+        self.log_tail = QLabel("")
+        self.log_tail.setObjectName("Muted")
+        self.log_tail.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        head.addWidget(self.log_tail, 1)
+        lay.addLayout(head)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(LOG_MAX_LINES)
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.log.setVisible(False)
+        fm = self.log.fontMetrics()
+        self.log.setFixedHeight(fm.lineSpacing() * LOG_ROWS + 8)
+        lay.addWidget(self.log)
+        return box
+
+    def _toggle_log(self):
+        """Open/shut the pane. The tail line is the pane's stand-in, so exactly
+        one of the two is ever showing.
+
+        isHidden(), not isVisible(), for the same reason _queue_prefetch says
+        so: isVisible() is False for anything whose ANCESTOR is not showing --
+        another tab on top, the window minimized, the panel mid-reparent
+        through pop_out. Asking it here made `not isVisible()` always True, so
+        the button could only ever open the pane and never shut it again."""
+        show = self.log.isHidden()
+        self.log.setVisible(show)
+        self.log_btn.setText(("▾" if show else "▸") + " Engine log")
+        self._sync_log_tail()
+        if show:
+            self._log_scroll_to_end()
+
+    def _log_scroll_to_end(self):
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _sync_log_tail(self):
+        """The tail carries the newest line only while the pane is shut --
+        open, the same line is already the last row of the pane itself."""
+        if not self.log.isHidden():
+            self.log_tail.setText("")
+            return
+        self.log_tail.setText(
+            self.log_tail.fontMetrics().elidedText(
+                self._log_last, Qt.TextElideMode.ElideRight,
+                max(120, self.log_tail.width())))
+
+    def _log_write(self, line):
+        """One narration line into the pane and onto the tail.
+
+        Follows the bottom unconditionally rather than only when already
+        parked there. A pane you opened mid-fetch to see what is happening
+        should show what is happening; the block cap means there is no long
+        history to lose your place in anyway."""
+        self._log_last = line
+        self.log.appendPlainText(line)
+        self._log_scroll_to_end()
+        self._sync_log_tail()
 
     def _build_status(self):
         bar = QFrame()
@@ -701,7 +1121,7 @@ class MesoPanel(QWidget):
         if self._is_us():
             self.sector.addItems([s[0] for s in US_SECTORS])
             self.sector.setEnabled(True)
-        elif domains:
+        elif domains and not isinstance(domains, str):
             self.sector.addItems(domains)
             self.sector.setEnabled(True)
         else:
@@ -740,6 +1160,30 @@ class MesoPanel(QWidget):
         # choice is still whatever you left it on, so it must not be trampled,
         # or every trip through the analysis tab would quietly reset you to
         # GFS and the blend would never be the default it is supposed to be.
+        # Prefetch is a background sweep of the WHOLE category. On a regional
+        # sector that is the feature -- twenty small fetches while you read
+        # the chart in front of you. On the global frame each of those is a
+        # world render measured in MINUTES, so the same sweep is hours of
+        # fetching for charts nobody asked for, on a queue a user click then
+        # has to jump. It is forced off there, and says why rather than just
+        # going grey.
+        world = (self._region() == GLOBAL_REGION)
+        if world and self.prefetch.isChecked():
+            self.prefetch.blockSignals(True)
+            self.prefetch.setChecked(False)
+            self.prefetch.blockSignals(False)
+            self._drop_prefetch()
+        self.prefetch.setEnabled(not world)
+        self.prefetch.setToolTip(
+            "Off on the global frame: one world chart is a minutes-long "
+            "render, so sweeping a whole category in the background would "
+            "cost hours for charts you have not asked for. Pick a region and "
+            "it comes back."
+            if world else
+            "Quietly draw the rest of this tab's parameters in the background "
+            "so clicking through them is instant. Turn it off on a slow or "
+            "metered connection — each chart is a fresh model fetch.")
+
         can_choose = self._is_us() and self._sector_engine() == "rap"
         self.model.setEnabled(can_choose and self._is_forecast())
         if not can_choose:
@@ -820,6 +1264,17 @@ class MesoPanel(QWidget):
         self.scrub.setValue(max(0, min(SCRUB_HOURS, fhr or 0)))
         self.scrub.blockSignals(False)
         self._sync_when()
+
+    def _apply_region_pick(self, key):
+        """Route a fb_pickmap_data world-picker key to the Region combo.
+
+        Split out from the landing map's picked handler so it can be driven
+        without touching a widget — from a test, or from a future
+        single-Earth picker that has no separate combo to aim and would call
+        this directly."""
+        label = _WORLD_KEY_TO_REGION.get(key)
+        if label:
+            self.region.setCurrentText(label)
 
     def _on_region(self):
         self._sync_region()
@@ -908,7 +1363,17 @@ class MesoPanel(QWidget):
         fhr = self._read_fhr() if fhr is None else int(fhr)
         return (self._region(), self.sector.currentText(), subcommand,
                 fhr, self.model.currentText() if self.model.isEnabled() else "",
-                bool(self.roads.isChecked()))
+                bool(self.roads.isChecked()),
+                # Scoped to the ONE parameter the flag changes. Keying it
+                # globally would be honest but wasteful: toggling Boxology
+                # would miss the cache for all thirty parameters and refetch
+                # every one of them from the model. New members go on the END
+                # -- _add and _label_for_key read this tuple positionally.
+                bool(self.boxology.isChecked()) and subcommand == "thickness",
+                # Scoped the same way, to the four products that draw a
+                # temperature fill -- see TEMP_STAMP_PARAMS.
+                bool(self.temp_stamps.isChecked())
+                and subcommand in TEMP_STAMP_PARAMS)
 
     def _read_fhr(self):
         """Hours out. ANALYSIS is always 0 -- the box keeps whatever it held so
@@ -956,7 +1421,13 @@ class MesoPanel(QWidget):
                     args += ["--sector", key]
         else:
             script_key = analysis_key
-            if domains:
+            if isinstance(domains, str):
+                # A region with ONE fixed sector (Global). The value comes
+                # from the table, not from the combo -- the combo is showing
+                # "(whole region)" precisely because there is nothing here
+                # for the user to have chosen.
+                args += [flag, domains]
+            elif domains:
                 args += [flag, self.sector.currentText()]
         if fhr > 0:
             args += ["--fhr", str(fhr)]
@@ -967,6 +1438,15 @@ class MesoPanel(QWidget):
         # would keep the panel honest.
         if self.roads.isChecked():
             args.append("--roads")
+        # Thickness is the only product that draws it, and every script this
+        # panel drives accepts the flag, so gating here rather than passing it
+        # blind keeps a stray --boxology out of the other twenty-nine argvs.
+        if subcommand == "thickness" and self.boxology.isChecked():
+            args.append("--boxology")
+        # Same contract as --boxology: gated to the products that read it, so
+        # the other twenty-six argvs never carry a flag they ignore.
+        if subcommand in TEMP_STAMP_PARAMS and self.temp_stamps.isChecked():
+            args.append("--temp-stamps")
         script = self.script_for(script_key)
         if not script:
             return None, f"Script not found for '{script_key}'."
@@ -1075,9 +1555,91 @@ class MesoPanel(QWidget):
                        for k, why in list(self._failures)[-12:]))
             if self._failures else "")
 
+    # -- the globe: this analysis as data ---------------------------------
+    def _globe_level_pa(self):
+        """Pressure level of the checked parameter, in Pa, or None.
+
+        Read off the SUBCOMMAND rather than kept in a second table: every
+        upper-air parameter in CATEGORIES already ends in its level
+        ("wind300", "temp850", "rh925"), so the name IS the mapping and a new
+        parameter cannot be added without it."""
+        btn = self._checked()
+        if btn is None:
+            return None
+        m = re.search(r"(\d{3,4})$", btn.subcommand or "")
+        if not m:
+            return None
+        mb = int(m.group(1))
+        return mb * 100 if 100 <= mb <= 1000 else None
+
+    def _build_globe(self):
+        """Build the global field for this level and open it as data.
+
+        SERIALIZED against the chart queue, and that is not caution: the
+        adapters re-point weather_maps by mutating its module globals, so a
+        blend running beside a chart render would stomp EXTENT and the
+        fetchers and both would come out wrong, silently (see the class
+        docstring). This refuses to start while anything is rendering, and
+        the queue refuses to start while this is running.
+        """
+        if getattr(self, "_globe_busy", False):
+            self.status.setText("\u26a0 The globe is already building.")
+            return
+        if self._active is not None:
+            self.status.setText(
+                "\u26a0 A chart is rendering — the globe shares one engine "
+                "with it, so it waits. Try again when the bar clears.")
+            return
+        btn = self._checked()
+        level = self._globe_level_pa()
+        if level is None or btn is None:
+            self.status.setText(
+                "\u26a0 The globe draws a wind field, so it needs a parameter "
+                "that names a level — pick one of the Upper Air products.")
+            return
+
+        owner = self._owner
+        build = getattr(owner, "_mapwin_globe", None)
+        if build is None:
+            self.status.setText("\u26a0 The globe needs the launcher's "
+                                "renderer, which is not available here.")
+            return
+
+        self._globe_busy = True
+        self.globe_btn.setEnabled(False)
+        self._bar_start(f"Stitching the {level // 100} mb products", None)
+
+        def step(label, i, n):
+            # Name the region being fetched, not just a fraction: these are
+            # minutes apart and "which one is it on" is the question you
+            # actually have while waiting.
+            self.status.setText(f"\U0001f9f5 Stitching {level // 100} mb — "
+                                f"{label} ({i}/{n})…")
+            self._bar_progress(float(i - 1) / max(1, n))
+
+        def done(path, err):
+            self._globe_busy = False
+            self.globe_btn.setEnabled(True)
+            self._bar_stop()
+            if err:
+                self.status.setText(f"\u26a0 Stitch: {err}")
+                self._log_write(f"stitch failed: {err}")
+            else:
+                self.status.setText(f"\U0001f9f5 Stitched {level // 100} mb "
+                                    f"— pan and zoom it.")
+            self._pump()          # the queue was held while this ran
+
+        build(level, btn.subcommand, done, progress=step)
+
     def _pump(self):
         """Start the next job if nothing is running."""
         self._update_queue_label()
+        # The globe holds the same engine (see _build_globe): one blend and
+        # one chart render in flight would mutate weather_maps' globals under
+        # each other. The queue is not dropped, only held -- _build_globe
+        # pumps it again when it finishes.
+        if getattr(self, "_globe_busy", False):
+            return
         if self._active is not None or not self._queue:
             return
         key = self._queue.popleft()
@@ -1107,10 +1669,15 @@ class MesoPanel(QWidget):
                      lambda msg, k=key: self._failed(k, msg))
 
     def _on_log(self, text):
-        # Only the progress lines are worth surfacing; the rest is the engine
-        # narrating itself to a log nobody has open.
+        # Two streams down one pipe. PROGRESS lines drive the bar and the
+        # detail label exactly as they always have; everything else is the
+        # engine's narration and now goes to the log subrow (_build_log)
+        # rather than only to the terminal FrostByte was launched from.
         for line in (text or "").splitlines():
             if not line.startswith("PROGRESS "):
+                line = line.rstrip()
+                if line:
+                    self._log_write(line)
                 continue
             bits = line.split(None, 2)
             if len(bits) < 2:
@@ -1287,15 +1854,35 @@ class MesoPanel(QWidget):
 
     # -- what the mouse does on the chart ---------------------------------
     def _on_map_click(self, lon, lat):
-        """A click that did not travel: offer the point products there.
+        """A click that did not travel -- right button or left: offer the point
+        products there.
 
         Reuses the launcher's own menu -- GEFS plume, forecast meteogram, river
-        gauge, briefing, watch, copy -- so a point picked here behaves exactly
-        like a point picked on the Preview tab, rather than being a second,
-        subtly different way to ask the same question."""
+        gauge, briefing, sounding, watch, copy -- so a point picked here behaves
+        exactly like a point picked on the Preview tab, rather than being a
+        second, subtly different way to ask the same question."""
         menu = getattr(self._owner, "_show_point_inspect_menu", None)
         if callable(menu):
             menu(lat, lon)
+
+    def _save_current(self):
+        """Hand the chart on screen to the Preview deck's scratch.
+
+        Reuses the launcher's own keep-a-preview machinery via the owner,
+        the same way _on_map_click reuses its point-inspect menu -- so a
+        chart saved from here is indistinguishable downstream from one a
+        launcher run produced: same scratch, same deck, same Save button."""
+        page = getattr(self._page_widget, "_fb_page", None)
+        if page is None:
+            return
+        keep = getattr(self._owner, "_keep_mesoanalysis_preview", None)
+        if not callable(keep):
+            return
+        btn = self._checked()
+        label = btn.text() if btn is not None else page.title
+        path = keep(page.fig, label, self._where())
+        if path:
+            self.status.setText(f"\U0001f4be Sent to Preview — {label}")
 
     def _on_map_readout(self, text):
         self._sync_fit_btn()
@@ -1351,9 +1938,16 @@ class MesoPanel(QWidget):
     def warm_landed(self):
         """True once the opening chart has been drawn, or has failed trying.
 
-        The boot window waits on this, so it has to go true on FAILURE as well
-        as success -- a dead THREDDS must release the launcher as soon as the
-        render gives up, not hold it for the whole timeout.
+        Goes true on FAILURE as well as success: "still working" and "gave up"
+        are different states, and anything reading this to decide whether to
+        keep showing a wait must not be told to wait forever by a dead
+        upstream.
+
+        The boot window USED to block on this. It no longer does -- the wait
+        moved inside the app (see prewarm_imagery in frostbyte_gui) -- so
+        nothing in the launcher depends on it today. It is kept because it is
+        the honest answer to "is the opening chart finished", which is the
+        question any in-app indicator on this panel has to ask.
         """
         return bool(getattr(self, '_warm_done', False))
 
@@ -1438,6 +2032,11 @@ class MesoPanel(QWidget):
         else:
             self.resize(1400, 950)
         self.popout_btn.setText("\u29c9 Put back")
+        # Opens straight on the chart -- CONUS by construction the first
+        # time (REGIONS' own first entry), whatever you were last viewing
+        # every other time, since pop_out()/put_back() reparent this same
+        # widget rather than rebuilding it. The \ud83d\uddfa button reaches the map on
+        # demand; it does not gate getting here.
         self.show()
         self.raise_()
         self.activateWindow()
@@ -1455,6 +2054,10 @@ class MesoPanel(QWidget):
             stub.setParent(None)
             stub.deleteLater()
         self.setWindowFlags(Qt.WindowType.Widget)
+        # Land back on the tab showing the panel, never the map -- closing
+        # the window before picking anything (see closeEvent) must not leave
+        # the tab stuck on the landing screen.
+        self._hide_landing()
         lay.insertWidget(idx, self, stretch)
         self.popout_btn.setText("\u29c9 Pop out")
         self.show()

@@ -1,0 +1,289 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+FrostByte mesoanalysis, served as DATA rather than as a picture.
+
+Why this exists, and why it is not another PNG
+----------------------------------------------
+Every other mesoanalysis surface in this app ends the same way: matplotlib
+rasterizes a figure and you look at the pixels. That is the right answer for a
+regional chart, and it is measurably the WRONG one for a global frame.
+
+Timed on a world 300 mb analysis (2026-08-24):
+
+    computing the blended global field .......  2.5 min
+    matplotlib rasterizing it ................ 17+ min, never finished
+
+The meteorology was never the expensive part. Turning it into pixels was --
+56 jet axes each integrated and stroked across a 360-degree canvas. And every
+one of those minutes buys a picture that cannot be panned, zoomed or queried
+without paying them again.
+
+So this module does the other thing. The engine's own blended grid goes ON THE
+WIRE, the browser draws it, and panning is a canvas transform instead of a
+re-render. The same jet axes that cost seventeen minutes to rasterize are a
+few hundred polyline vertices here.
+
+What stays in Python, and why
+-----------------------------
+All of it except the drawing. The jet classification, the STJ/PFJ thermal
+gates, the gradient-wind scaling, the superposition test -- that is real
+meteorology with real thresholds, it is tested, and it has no business being
+reimplemented in JavaScript where it would drift out of step with the charts.
+Python computes and hands over GEOMETRY; the page draws geometry. That split
+is the whole design.
+
+This is the opposite call from fb_field_web, and deliberately: a cross-section
+is thousands of filled polygons matplotlib already places correctly, so that
+module bakes the FIGURE in and puts data behind it. A global scalar field is
+one array and a colormap -- the browser does that better, and gets free
+pan/zoom for it.
+
+Wire format
+-----------
+Grids go as base64 bytes, not JSON numbers: a 0.5-degree world grid is 720x341
+= 245k cells, which is ~1.5 MB as JSON text and 245 KB as uint8. Each field
+carries its own linear scale back to physical units.
+
+    fb_meso_web.emit(out_dir, "meso_global_wind300", grid_x, grid_y,
+                     u, v, meta={...}, axes=[...])
+"""
+
+import base64
+import os
+
+import numpy as np
+
+import fb_web_assets
+
+TEMPLATE = os.path.join(fb_web_assets.WEB_DIR, "meso_globe.html")
+PLACEHOLDER = "__FB_MESO_DATA__"
+
+# Detail density for a rendered map tile, in pixels per degree of
+# longitude. The whole file is base64 inside one self-contained page (see
+# fb_web_assets: no sidecars, no CDN), so this is the knob that decides
+# whether a 29-tile stitch is a few megabytes or fifty. Measured on the
+# real CONUS chart: 12 -> ~3.9 MB for 29 tiles, 8 -> ~1.9 MB, 6 -> ~1.1 MB.
+TILE_PX_PER_DEG = 8
+
+# Wire resolution. The display grid is 0.25 deg on a global frame; halving it
+# for the wire quarters the payload and is still finer than the eye resolves
+# at world scale -- and unlike the raster path, zooming in re-reads THIS array
+# rather than asking the engine for another render.
+WIRE_STEP_DEG = 0.5
+
+
+def _quantize(arr, lo=None, hi=None):
+    """A float field as uint8 plus the scale that undoes it.
+
+    uint8 is not a precision compromise anyone will see here: a 0-250 kt wind
+    field lands under a knot per step, which is finer than the contour
+    interval any of these products draw. NaN maps to 0 and is carried as a
+    separate mask, because 'no data' and 'the low end of the range' must not
+    become the same byte."""
+    a = np.asarray(arr, dtype="float64")
+    good = np.isfinite(a)
+    if not good.any():
+        return None
+    lo = float(np.nanmin(a)) if lo is None else float(lo)
+    hi = float(np.nanmax(a)) if hi is None else float(hi)
+    if hi <= lo:
+        hi = lo + 1.0
+    q = np.zeros(a.shape, dtype="uint8")
+    q[good] = np.clip(
+        np.rint((a[good] - lo) / (hi - lo) * 254.0) + 1.0, 1, 255
+    ).astype("uint8")
+    return {"b64": base64.b64encode(q.tobytes()).decode("ascii"),
+            "lo": round(lo, 4), "hi": round(hi, 4),
+            "w": int(a.shape[1]), "h": int(a.shape[0])}
+
+
+def _thin(grid_x, grid_y, step_deg):
+    """Row/column stride that gets the display grid to ~`step_deg`."""
+    dx = abs(float(grid_x[0, 1] - grid_x[0, 0]))
+    dy = abs(float(grid_y[1, 0] - grid_y[0, 0]))
+    return (max(1, int(round(step_deg / max(dx, 1e-9)))),
+            max(1, int(round(step_deg / max(dy, 1e-9)))))
+
+
+def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None):
+    """One product as a TILE: its own field on its own extent, with the model
+    that drew it named on it.
+
+    A tile per region rather than one global field, because the regions are
+    not slices of one analysis -- CONUS is RAP with the NAM 3 km nest, Europe
+    is GFS+ICON-EU, each basin its own adapter. Stitching those is the point:
+    the map shows what FrostByte actually drew for each part of the world, not
+    a single coarse field pretending to be all of them.
+
+    `axes` and `cores` ride ALONG with the tile that produced them, so a
+    region's jet analysis cannot end up drawn over a region that did not run.
+    """
+    sx, sy = _thin(grid_x, grid_y, WIRE_STEP_DEG)
+    gx = np.asarray(grid_x)[::sy, ::sx]
+    gy = np.asarray(grid_y)[::sy, ::sx]
+    us = np.asarray(u, dtype="float64")[::sy, ::sx]
+    vs = np.asarray(v, dtype="float64")[::sy, ::sx]
+    spd_kt = np.hypot(us, vs) * 1.943844
+    ext = [float(gx[0, 0]), float(gx[0, -1]),
+           float(gy[0, 0]), float(gy[-1, 0])]
+    return {
+        "name": str(name),
+        "source": str(source),
+        "extent": ext,
+        # Area decides paint order and hit-test priority in the viewer:
+        # biggest first so a tight regional tile lands ON TOP of a broad one,
+        # the same smallest-area-wins rule fb_pickmap uses for its boxes.
+        "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
+        "shape": [int(gx.shape[0]), int(gx.shape[1])],
+        "speed": _quantize(spd_kt, 0.0, max(60.0, float(np.nanmax(spd_kt)))),
+        "u": _quantize(us, -120.0, 120.0),
+        "v": _quantize(vs, -120.0, 120.0),
+        "axes": [{"pts": [[round(float(pt[0]), 3), round(float(pt[1]), 3)]
+                          for pt in a.get("pts", [])],
+                  "cls": a.get("cls", "")} for a in (axes or [])],
+        "cores": [{"lon": round(float(c["lon"]), 3),
+                   "lat": round(float(c["lat"]), 3),
+                   "kt": round(float(c["kt"]), 1),
+                   "cls": c.get("cls", ""),
+                   "sup": bool(c.get("superposed", False))}
+                  for c in (cores or [])],
+    }
+
+
+def axes_image(fig, ax, px_per_deg=None, max_px=1400):
+    """The MAP AXES of a real rendered chart, as (png_b64, extent).
+
+    This is what makes a tile YOUR map rather than a heatmap of the same
+    field: the pixels come from the chart the engine actually drew -- your
+    isotach fill, jet streaks and axes, barbs, contours, city labels -- with
+    the figure furniture (header, colorbar, margins) cropped away, because
+    only the axes rectangle corresponds to a lon/lat box and can be placed on
+    a shared map.
+
+    The crop is exact for the reason fb_field_web spells out: on a FIXED
+    canvas `ax.get_position()` maps to pixels as (x0*W, (1-y1)*H) and measures
+    true to about a pixel. Matplotlib's y is bottom-up and the image's is
+    top-down, which is the flip in the row arithmetic below.
+
+    Every map axes in this suite is PlateCarree (checked: no adapter overrides
+    it), so the cropped rectangle maps linearly onto its lon/lat extent and can
+    be blitted as a rectangle. A projected axes could NOT be -- it would land
+    the way the stretched view did, plausibly and wrongly -- so this refuses
+    anything else rather than guessing.
+    """
+    import base64
+    import io
+    import cartopy.crs as ccrs
+    from PIL import Image
+
+    proj = getattr(ax, "projection", None)
+    if not isinstance(proj, ccrs.PlateCarree):
+        raise ValueError(f"{type(proj).__name__} is not PlateCarree; its "
+                         f"pixels do not map linearly to a lon/lat box")
+    # A CAPTURED figure arrives with no renderer attached -- fb_figcapture
+    # hands back the Figure itself, and a Figure that was never shown or saved
+    # carries the base FigureCanvasBase, which has no buffer_rgba. Attaching an
+    # Agg canvas is what gives it one; it rasterizes the SAME artists, so this
+    # reads the chart that was drawn rather than re-drawing a different one.
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    if not hasattr(fig.canvas, "buffer_rgba"):
+        FigureCanvasAgg(fig)
+    fig.canvas.draw()
+    buf = np.asarray(fig.canvas.buffer_rgba())
+    h, w = buf.shape[0], buf.shape[1]
+    p = ax.get_position()
+    x0, x1 = int(round(p.x0 * w)), int(round(p.x1 * w))
+    y0, y1 = int(round((1 - p.y1) * h)), int(round((1 - p.y0) * h))
+    x0, x1 = max(0, x0), min(w, x1)
+    y0, y1 = max(0, y0), min(h, y1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        raise ValueError("the map axes cropped to nothing")
+    img = Image.fromarray(buf[y0:y1, x0:x1], "RGBA")
+    west, east, south, north = ax.get_extent(ccrs.PlateCarree())
+
+    # Size by GEOGRAPHY, not by the figure it came out of. A tile's job on a
+    # stitched map is to carry a certain amount of detail per degree, and the
+    # figures do not agree about that -- a 20-degree polar box and a 118-degree
+    # overview both render onto a similar canvas, so sizing by pixels would
+    # give the small box six times the detail density of the big one and spend
+    # the file budget on it. At the default the whole world is about 2900 px
+    # across, which is a real desktop view with room to zoom.
+    span = max(1e-6, abs(east - west))
+    ppd = TILE_PX_PER_DEG if px_per_deg is None else px_per_deg
+    want = int(min(max_px, max(64, round(span * ppd))))
+    if want != img.width:
+        img = img.resize((want, max(1, round(img.height * want / img.width))),
+                         Image.LANCZOS)
+
+    # A 256-colour palette, which is very nearly lossless HERE and nowhere
+    # near it in general: a filled contour chart is built from a discrete
+    # colour ladder plus black line work, so it has few true colours to begin
+    # with. Measured on the CONUS 300 mb chart, this is a quarter the size of
+    # full-colour PNG with the barbs and labels still crisp -- which JPEG at a
+    # comparable size does not manage, because it rings every thin dark line.
+    out = io.BytesIO()
+    img.convert("RGB").convert(
+        "P", palette=Image.ADAPTIVE, colors=256).save(
+            out, format="PNG", optimize=True)
+    return (base64.b64encode(out.getvalue()).decode("ascii"),
+            [float(west), float(east), float(south), float(north)])
+
+
+def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
+             u=None, v=None, axes=None, cores=None):
+    """A tile that SHOWS the real chart and still ANSWERS from the array.
+
+    The picture is the engine's own render; the optional field rides along so
+    hovering reports the wind at that point rather than sampling a pixel. They
+    describe the same place because they come from the same run.
+    """
+    img_b64, ext = axes_image(fig, ax)
+    t = {"name": str(name), "source": str(source),
+         "extent": ext,
+         "area": abs((ext[1] - ext[0]) * (ext[3] - ext[2])),
+         "img": img_b64,
+         "shape": None, "speed": None, "u": None, "v": None,
+         "axes": [], "cores": []}
+    if grid_x is not None and u is not None and v is not None:
+        field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
+        # The IMAGE's extent wins: it is what the viewer draws, and the field
+        # is only ever asked "what is the value here".
+        for k in ("shape", "speed", "u", "v", "axes", "cores"):
+            t[k] = field[k]
+        t["field_extent"] = field["extent"]
+    return t
+
+
+def payload(tiles, meta=None):
+    """The wire payload: a stitched set of tiles, biggest first.
+
+    Sorted HERE rather than in the viewer so the paint order is a property of
+    the data — a tile added later cannot land under one it should cover.
+    """
+    return fb_web_assets.clean({
+        "meta": dict(meta or {}),
+        "tiles": sorted(tiles, key=lambda t: -t["area"]),
+    })
+
+
+def write_viewer(data, out_path, template=None):
+    return fb_web_assets.bake(
+        template or TEMPLATE, out_path, data, PLACEHOLDER,
+        assets={"__FB_COAST_JS__": fb_web_assets.coastline_js()})
+
+
+def emit(out_dir, basename, tiles, meta=None):
+    """Stitch `tiles` and write `<out_dir>/<basename>.html`. Returns the path.
+
+    Whatever tiles you have is a valid map: regions that have not been built
+    are simply absent, and the viewer leaves that ground bare rather than
+    inventing a field over it. Adding a region later is one more tile, not a
+    re-render of the others.
+    """
+    if isinstance(tiles, dict):
+        tiles = [tiles]
+    if not tiles:
+        raise ValueError("a stitched viewer needs at least one tile")
+    out = os.path.join(out_dir, basename + ".html")
+    return write_viewer(payload(tiles, meta), out)
