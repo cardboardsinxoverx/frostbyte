@@ -1065,11 +1065,34 @@ class MesoPanel(QWidget):
         self.globe_last_btn = QPushButton("\U0001f9f5 Last")
         self.globe_last_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.globe_last_btn.setToolTip(
-            "Reopen the newest stitched map already on disk — the one you "
-            "just built, or one kept in your output folder. No refetch, no "
-            "wait. \U0001f9f5 Stitch is the button that builds a fresh one.")
+            "Reopen the newest stitched or global map already on disk — the "
+            "one you just built, or one kept in your output folder. No "
+            "refetch, no wait. \U0001f9f5 Stitch and \U0001f310 Global are "
+            "the buttons that build fresh ones.")
         self.globe_last_btn.clicked.connect(self._reopen_globe)
         row.addWidget(self.globe_last_btn)
+
+        # APPENDED at the end, same convention (see 🧵 Last above). 🌐 Global
+        # is the fast sibling of 🧵 Stitch: ONE blend of the whole planet on
+        # the engine's own global tier ladder (GFS + ICON 13 km + ICON-EU +
+        # the NAM 3 km nest), handed to the browser as data. No regional
+        # engine runs and no rasterizing, so it lands in minutes — the price
+        # is that the jet classification stays on the stitch for now, because
+        # that analysis lives inside the chart pipeline.
+        self.globe_world_btn = QPushButton("\U0001f310 Global")
+        self.globe_world_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.globe_world_btn.setToolTip(
+            "Blend the whole planet at this level and open it as data — pan, "
+            "zoom, and read the wind under the cursor anywhere on Earth.\n\n"
+            "One global FrostByte blend (GFS 0.25° base, ICON 13 km "
+            "across the frame, ICON-EU over Europe, the NAM 3 km nest over "
+            "CONUS), a few minutes end to end. \U0001f9f5 Stitch is the slow "
+            "sibling: every regional product with its full jet analysis, "
+            "half an hour.\n\n"
+            "This view carries the wind field only — jet axes and cores "
+            "still ride the stitch.")
+        self.globe_world_btn.clicked.connect(self._build_global)
+        row.addWidget(self.globe_world_btn)
         return row
 
     def _build_categories(self):
@@ -2089,10 +2112,64 @@ class MesoPanel(QWidget):
 
         build(level, btn.subcommand, done, progress=step)
 
+    def _build_global(self):
+        """Build the one-blend global view for this level and open it as data.
+
+        Same guards as _build_globe, because it is the same hazard: the build
+        re-points weather_maps' module globals, and the engine is one. The
+        shared _globe_busy flag is deliberate — a stitch and a global blend
+        cannot run together any more than two stitches can, and _pump already
+        holds the chart queue on that one flag.
+        """
+        if getattr(self, "_globe_busy", False):
+            self.status.setText("⚠ A globe is already building.")
+            return
+        if self._active is not None:
+            self.status.setText(
+                "⚠ A chart is rendering — the global blend shares one "
+                "engine with it, so it waits. Try again when the bar clears.")
+            return
+        btn = self._checked()
+        level = self._globe_level_pa()
+        if level is None or btn is None:
+            self.status.setText(
+                "⚠ The global view draws a wind field, so it needs a "
+                "parameter that names a level — pick one of the Upper Air "
+                "products.")
+            return
+
+        build = getattr(self._owner, "_mapwin_global", None)
+        if build is None:
+            self.status.setText("⚠ The global view needs the launcher's "
+                                "renderer, which is not available here.")
+            return
+
+        self._globe_busy = True
+        self.globe_world_btn.setEnabled(False)
+        self._bar_start(f"Blending the {level // 100} mb world", None)
+
+        def step(label):
+            self.status.setText(f"\U0001f310 {label}…")
+
+        def done(path, err):
+            self._globe_busy = False
+            self.globe_world_btn.setEnabled(True)
+            self._bar_stop()
+            if err:
+                self.status.setText(f"⚠ Global: {err}")
+                self._log_write(f"global build failed: {err}")
+            else:
+                self.status.setText(
+                    f"\U0001f310 Global {level // 100} mb — pan and zoom it; "
+                    f"the readout answers anywhere.")
+            self._pump()          # the queue was held while this ran
+
+        build(level, done, progress=step)
+
     def _reopen_globe(self):
-        """Open the newest stitched map from disk, no rebuild. Holds no
-        engine and touches no queue — it is a file open, so it needs none of
-        _build_globe's serialization guards."""
+        """Open the newest stitched or global map from disk, no rebuild.
+        Holds no engine and touches no queue — it is a file open, so it needs
+        none of _build_globe's serialization guards."""
         reopen = getattr(self._owner, "_mapwin_globe_reopen", None)
         path = reopen() if reopen is not None else None
         if path:
@@ -2100,8 +2177,8 @@ class MesoPanel(QWidget):
                 f"\U0001f9f5 Reopened {os.path.basename(path)}.")
         else:
             self.status.setText(
-                "⚠ No stitched map on disk yet — \U0001f9f5 Stitch "
-                "builds one.")
+                "⚠ No stitched or global map on disk yet — \U0001f9f5 "
+                "Stitch or \U0001f310 Global builds one.")
 
     def _pump(self):
         """Start the next job if nothing is running."""

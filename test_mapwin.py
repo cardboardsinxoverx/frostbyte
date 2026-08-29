@@ -1626,6 +1626,76 @@ def test_last_with_nothing_on_disk_says_so(win, monkeypatch):
     assert not win.calls
 
 
+def test_the_global_view_shares_the_stitchs_engine_guards(win):
+    """🌐 Global holds the same one engine the stitch and the chart queue
+    hold, so it refuses under exactly the same conditions — busy globe,
+    chart in flight, or a parameter that names no level."""
+    calls = []
+    win._owner._mapwin_global = lambda lvl, done, progress=None: \
+        calls.append(lvl)
+    try:
+        win._globe_busy = True
+        win._build_global()
+        assert not calls, "a global build started over a running globe"
+        win._globe_busy = False
+
+        win._active = object()
+        win._build_global()
+        assert not calls, "a global build jumped the engine"
+        win._active = None
+
+        click(win, "SB CAPE")
+        win._active = None
+        win._build_global()
+        assert not calls, "CAPE names no level but a global build started"
+
+        click(win, "300 mb Jet")
+        win._active = None
+        win._build_global()
+        assert calls == [30000]
+        assert win._globe_busy, "the queue hold was not taken"
+    finally:
+        win._globe_busy = False
+        if hasattr(win._owner, "_mapwin_global"):
+            del win._owner._mapwin_global
+
+
+def test_the_global_build_releases_the_queue_when_it_lands(win):
+    done_cb = {}
+    win._owner._mapwin_global = lambda lvl, done, progress=None: \
+        done_cb.update(done=done)
+    try:
+        click(win, "300 mb Jet")
+        win._active = None
+        win._queue.clear()      # or done()'s _pump repaints the status line
+        win._build_global()
+        assert win._globe_busy
+        done_cb["done"]("", "upstream models unavailable")
+        assert not win._globe_busy, "a failed global build held the queue"
+        assert "upstream" in win.status.text()
+    finally:
+        win._globe_busy = False
+        del win._owner._mapwin_global
+
+
+def test_the_global_worker_reports_back_on_every_exit_path(monkeypatch):
+    """Same contract as the stitch worker: finished fires whatever happens,
+    and it lands on the UI thread."""
+    import fb_meso_global
+    monkeypatch.setattr(
+        fb_meso_global, "build_tile",
+        lambda lvl: (_ for _ in ()).throw(RuntimeError("no field upstream")))
+    got = []
+    owner()._mapwin_global(30000, lambda p, e: got.append((p, e)))
+    deadline = time.time() + 15
+    while not got and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert got, "the global build never reported back"
+    path, err = got[0]
+    assert not path and "no field" in err, (path, err)
+
+
 def test_the_stitch_worker_is_a_daemon_thread_not_a_qthread():
     """Closing the app mid-stitch must end the process. The QThread this
     used to be was parented to the window, so quitting destroyed it under

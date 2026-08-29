@@ -8436,6 +8436,62 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=worker.run, daemon=True,
                          name="fb-stitch").start()
 
+    def _mapwin_global(self, level_pa, done, progress=None):
+        """The whole world at `level_pa` as ONE data tile: the blend without
+        the chart. fb_meso_global runs the same tier ladder the drawn world
+        chart uses (GFS + ICON 13 km + ICON-EU + the NAM nest) and hands the
+        grid to the browser-side viewer — no per-region engine runs, no
+        rasterizing, so this is minutes where the stitch is half an hour.
+
+        Holds the same one engine the stitch and the chart queue hold
+        (fb_meso_global re-points weather_maps' globals), so callers
+        serialize it exactly as they do _mapwin_globe. Same daemon-thread
+        start, same reason: the blend blocks in model fetches, and closing
+        the app must end the process, not orphan a thread into the terminal.
+
+        `done(path, err)` fires on the UI thread with exactly one set;
+        `progress(label)` is optional and names the phase.
+        """
+        from PyQt6.QtCore import pyqtSignal, QObject
+
+        class _GlobalWorker(QObject):
+            finished = pyqtSignal(str, str)
+            step = pyqtSignal(str)
+
+            def run(self):
+                path = err = ""
+                try:
+                    import fb_meso_global
+                    self.step.emit("blending the global field")
+                    tile = fb_meso_global.build_tile(level_pa)
+                    out_dir = os.path.join(
+                        PREVIEW_ROOT, "globe",
+                        datetime.now(timezone.utc).strftime("%Y%m%d"))
+                    os.makedirs(out_dir, exist_ok=True)
+                    path = fb_meso_global.emit(out_dir, level_pa, tile)
+                except BaseException as e:                      # noqa: BLE001
+                    # BaseException: every exit path must reach the emit —
+                    # see _StitchWorker and ProductRenderWorker.
+                    err = str(e) or type(e).__name__
+                self.finished.emit(path, err)
+
+        worker = _GlobalWorker()
+        if progress is not None:
+            worker.step.connect(progress)
+
+        def _landed(path, err):
+            if path and not err:
+                try:
+                    self._open_globe_window(path)
+                except Exception as e:                          # noqa: BLE001
+                    err = f"built it, but could not open it: {e}"
+            done(path, err)
+
+        worker.finished.connect(_landed)
+        self._global_worker = worker
+        threading.Thread(target=worker.run, daemon=True,
+                         name="fb-global").start()
+
     def _open_globe_window(self, path):
         """Show a built globe. One window, reused — a second copy would be a
         second megabyte of field in a second web process for the same view."""
@@ -8464,19 +8520,20 @@ class WeatherLauncherApp(QMainWindow):
         win.activateWindow()
 
     def _mapwin_globe_reopen(self):
-        """The newest stitched map already on disk, reopened without a
-        rebuild — for the window closed before its half hour of serial
-        fetching was done being useful. Previews (dated, and the older
-        undated layout builds before the scheme change left behind) and kept
-        copies all count; newest mtime wins, because "the one I just built"
-        and "the one I kept yesterday" arrive on the same click and recency
-        is the only tiebreak that matches what was meant. Returns the opened
-        path, or None when nothing has ever been stitched."""
+        """The newest stitched or global map already on disk, reopened
+        without a rebuild — for the window closed before its minutes-to-half-
+        an-hour of fetching was done being useful. Previews (dated, and the
+        older undated layout builds before the scheme change left behind) and
+        kept copies all count; newest mtime wins, because "the one I just
+        built" and "the one I kept yesterday" arrive on the same click and
+        recency is the only tiebreak that matches what was meant. Returns the
+        opened path, or None when nothing has ever been built."""
         import glob
-        pats = [os.path.join(PREVIEW_ROOT, "globe", "stitched_*.html"),
-                os.path.join(PREVIEW_ROOT, "globe", "*", "stitched_*.html"),
-                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
-                             "stitched_*.html")]
+        pats = [os.path.join(root, *mid, f"{stem}_*.html")
+                for stem in ("stitched", "global")
+                for root, mid in ((PREVIEW_ROOT, ("globe",)),
+                                  (PREVIEW_ROOT, ("globe", "*")),
+                                  (fb_paths.OUTPUT_DIR, ("globe", "*")))]
         cands = [p for pat in pats for p in glob.glob(pat)]
         if not cands:
             return None
