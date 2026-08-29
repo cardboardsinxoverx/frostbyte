@@ -422,7 +422,8 @@ def test_the_jet_max_is_hatched_when_it_stands_above_its_isotach():
     import weather_maps as wm
     x, y, field = _streak_field(peak_kt=160.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
+    cs = wm.hatch_jet_max(ax, x, y, field, -95.0, 42.0,
+                          [80, 100, 120, 140], "#00BFFF")
     assert cs is not None
     fc = cs.get_facecolor()
     assert fc.size == 0 or float(np.atleast_2d(fc)[0][3]) == 0.0, \
@@ -431,54 +432,149 @@ def test_the_jet_max_is_hatched_when_it_stands_above_its_isotach():
     plt.close(fig)
 
 
-def test_a_ring_that_does_not_close_here_draws_nothing():
-    import weather_maps as wm
-    x, y, field = _streak_field(peak_kt=82.0)
-    fig, ax = plt.subplots(figsize=(9, 5))
-    assert wm.hatch_jet_max(ax, x, y, field, [120], "#00BFFF") is None
-    plt.close(fig)
-
-
 def test_the_hatch_fills_the_innermost_ring():
-    """The innermost ring IS the jet max line. Pinned as a number because it is
-    the whole selection rule."""
+    """The innermost closing ring IS the jet max line. Pinned as a number
+    because it is the whole selection rule. levels goes in as an ndarray
+    here because that is what the call site passes (the fill's levels
+    array) -- a list-only code path shipped a `levels or []` crash once."""
     import weather_maps as wm
     x, y, field = _streak_field(peak_kt=160.0)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
+    cs = wm.hatch_jet_max(ax, x, y, field, -95.0, 42.0,
+                          np.array([80, 100, 120, 140]), "#00BFFF")
     assert cs is not None
-    assert float(min(cs.levels)) == pytest.approx(140.0)   # the top of the ladder
+    assert float(min(cs.levels)) == pytest.approx(140.0)
     plt.close(fig)
 
 
-def test_every_closed_maximum_gets_its_own_oval():
-    """A jet carries several maxima along its length, and where they sit
-    relative to each other says whether the flow is going zonal or meridional.
-    Hatching only where a core was seeded threw that away."""
+def test_no_star_no_oval():
+    """v2 of Evan's complaint: hatching closed FIELD maxima grew green ovals
+    on every 30 kt terrain bump. The hatch is keyed to the seeder's stars
+    now -- and a starless flat corner draws nothing even when asked."""
     import weather_maps as wm
-    import numpy as _np
-    y, x = _np.mgrid[20:55:0.25, -125:-66:0.25]
-    # THREE separate maxima along one notional jet.
+    x, y, field = _streak_field(peak_kt=160.0)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    # far from the jet, the 40 kt background cannot close a ring of its own
+    assert wm.hatch_jet_max(ax, x, y, field, -70.0, 25.0,
+                            [80, 100, 120, 140], "#00BFFF") is None
+    plt.close(fig)
+
+
+def test_every_starred_maximum_gets_its_own_oval():
+    """Round one of the complaint: bounding at the ladder's one TOP rung
+    hatched only the strongest max, so secondary stars sat bare. One call
+    per star, one oval per call."""
+    import weather_maps as wm
+    y, x = np.mgrid[20:55:0.25, -125:-66:0.25]
     field = 40.0
     for cx in (-110.0, -95.0, -80.0):
-        field = field + 110 * _np.exp(-(((x - cx) / 5.0) ** 2 + ((y - 42) / 2.5) ** 2))
+        field = field + 110 * np.exp(-(((x - cx) / 5.0) ** 2 + ((y - 42) / 2.5) ** 2))
+    rung = np.full(field.shape, np.nan)
     fig, ax = plt.subplots(figsize=(9, 5))
-    cs = wm.hatch_jet_max(ax, x, y, field, [80, 100, 120, 140], "#00BFFF")
-    assert cs is not None
-    # One closed path per maximum -- not one for the whole jet, and not none.
-    paths = cs.get_paths()
-    n = sum(len(p.to_polygons()) for p in paths)
-    assert n >= 3, f"expected an oval per maximum, got {n}"
+    for cx in (-110.0, -95.0, -80.0):
+        cs = wm.hatch_jet_max(ax, x, y, field, cx, 42.0,
+                              [80, 100, 120, 140], "#00BFFF", rung_out=rung)
+        assert cs is not None, f"star at {cx} stayed bare"
+        i = np.argmin(np.abs(y[:, 0] - 42)), np.argmin(np.abs(x[0, :] - cx))
+        assert np.isfinite(rung[i])
     plt.close(fig)
 
 
-@pytest.mark.parametrize("levels,nan_field", [([], False), ([80, 100], True)])
-def test_jet_max_hatching_declines_rather_than_raising(levels, nan_field):
-    """On most fields this legitimately draws nothing at all."""
+def test_a_weaker_core_closes_at_its_own_lower_rung():
+    """A 105 kt core downstream of a 150 kt core bounds at 100, not at the
+    ladder's top rung -- its oval is its own innermost ring."""
+    import weather_maps as wm
+    y, x = np.mgrid[20:55:0.25, -125:-66:0.25]
+    strong = 40 + 110 * np.exp(-(((x + 110) / 5.0) ** 2 + ((y - 42) / 2.5) ** 2))
+    weak = 40 + 65 * np.exp(-(((x + 80) / 5.0) ** 2 + ((y - 42) / 2.5) ** 2))
+    field = np.maximum(strong, weak)          # peaks 150 and 105, far apart
+    rung = np.full(field.shape, np.nan)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for cx in (-110.0, -80.0):
+        assert wm.hatch_jet_max(ax, x, y, field, cx, 42.0,
+                                [80, 100, 120, 140], "#00BFFF",
+                                rung_out=rung) is not None
+    ws = np.argmin(np.abs(y[:, 0] - 42)), np.argmin(np.abs(x[0, :] + 110))
+    ww = np.argmin(np.abs(y[:, 0] - 42)), np.argmin(np.abs(x[0, :] + 80))
+    assert rung[ws] == pytest.approx(140.0)
+    assert rung[ww] == pytest.approx(100.0)
+    plt.close(fig)
+
+
+def test_a_shoulder_core_grows_its_ring_off_the_ladder():
+    """A shoulder max whose saddle sits above every rung under its peak
+    closes at no ladder rung -- the bound climbs in 2 kt steps until the
+    ring pinches off above the saddle and is this core's alone."""
+    import weather_maps as wm
+    y, x = np.mgrid[20:55:0.25, -125:-66:0.25]
+    strong = 40 + 110 * np.exp(-(((x + 100) / 9.0) ** 2 + ((y - 42) / 3.0) ** 2))
+    weak = 40 + 56 * np.exp(-(((x + 90) / 4.0) ** 2 + ((y - 42) / 3.0) ** 2))
+    field = np.maximum(strong, weak)   # peaks 150 and 96, saddle ~87 kt
+    levels = [80, 100, 120, 140]
+    rung = np.full(field.shape, np.nan)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    assert wm.hatch_jet_max(ax, x, y, field, -100.0, 42.0, levels,
+                            "#00BFFF", rung_out=rung) is not None
+    cs = wm.hatch_jet_max(ax, x, y, field, -90.0, 42.0, levels,
+                          "#00BFFF", rung_out=rung)
+    assert cs is not None
+    wi = np.argmin(np.abs(y[:, 0] - 42)), np.argmin(np.abs(x[0, :] + 90))
+    assert 80.0 < rung[wi] < 96.0      # off-ladder, above the saddle
+    # A star already inside an oval draws nothing more.
+    assert wm.hatch_jet_max(ax, x, y, field, -100.0, 42.0, levels,
+                            "#00BFFF", rung_out=rung) is None
+    plt.close(fig)
+
+
+def test_a_grazing_peak_bounds_one_rung_down():
+    """A 140.5 kt max over a 140 rung closes a two-cell sliver there -- a
+    green speck that reads as a bare star at chart scale (seen live on a
+    100.1 kt Maine max over its 100 rung). Grazing cases take the next rung
+    down, where the oval has body."""
+    import weather_maps as wm
+    x, y, field = _streak_field(peak_kt=140.5)
+    fig, ax = plt.subplots(figsize=(9, 5))
+    cs = wm.hatch_jet_max(ax, x, y, field, -95.0, 42.0,
+                          [80, 100, 120, 140], "#00BFFF")
+    assert cs is not None
+    assert float(min(cs.levels)) == pytest.approx(120.0)
+    plt.close(fig)
+
+
+def test_an_arc_cut_by_a_mask_draws_no_oval():
+    """A region cut by a masked (NaN) zone has no closed isotach, only an
+    open ARC -- drawing those scattered green fragments along every class
+    and vortex boundary. Closure is required or nothing lands."""
+    import weather_maps as wm
+    x, y, field = _streak_field(peak_kt=160.0)
+    field[:, np.abs(x[0, :] + 95.0) < 0.3] = np.nan   # slice through the max
+    fig, ax = plt.subplots(figsize=(9, 5))
+    assert wm.hatch_jet_max(ax, x, y, field, -96.5, 42.0,
+                            [80, 100, 120, 140], "#00BFFF") is None
+    plt.close(fig)
+
+
+def test_a_core_on_the_grid_edge_still_gets_its_oval():
+    """The grid edge is NOT a mask cut: a Pacific jet entering from BC has
+    maxima whose isotachs run off the domain, and demanding full closure
+    there left every near-edge star bare (seen live: three PNW cores with
+    nothing). The oval draws clipped at the frame, like any real chart."""
+    import weather_maps as wm
+    y, x = np.mgrid[20:55:0.25, -125:-66:0.25]
+    field = 40 + 120 * np.exp(-(((x + 125) / 9.0) ** 2 + ((y - 42) / 3.0) ** 2))
+    fig, ax = plt.subplots(figsize=(9, 5))
+    assert wm.hatch_jet_max(ax, x, y, field, -125.0, 42.0,
+                            [80, 100, 120, 140], "#00BFFF") is not None
+    plt.close(fig)
+
+
+@pytest.mark.parametrize("levels", [[], [80, 100]])
+def test_jet_max_hatching_declines_rather_than_raising(levels):
+    """On an all-NaN field this legitimately draws nothing at all."""
     import weather_maps as wm
     x, y, field = _streak_field()
-    if nan_field:
-        field = np.full_like(field, np.nan)
+    field = np.full_like(field, np.nan)
     fig, ax = plt.subplots(figsize=(9, 5))
-    assert wm.hatch_jet_max(ax, x, y, field, levels, "#00BFFF") is None
+    assert wm.hatch_jet_max(ax, x, y, field, -95.0, 42.0,
+                            levels, "#00BFFF") is None
     plt.close(fig)

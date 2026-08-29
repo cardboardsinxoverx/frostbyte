@@ -1410,56 +1410,153 @@ def streak_line_grays(levels):
     return out
 
 
-def hatch_jet_max(ax, gx, gy, field, levels, color, zorder=4.15):
-    """Hatch the jet MAX -- the small area at the heart of a streak, not the
-    whole nest of rings.
+def hatch_jet_max(ax, gx, gy, field, lon, lat, levels, color, rung_out=None,
+                  zorder=4.15):
+    """Hatch ONE jet max: the closed area at the heart of the streak whose
+    star sits at (lon, lat).
 
-    Bounded at the TOP of the streak ladder -- the innermost ring -- which is
-    the jet max line. Because contourf closes a region around every area that
-    exceeds that level, this draws one oval per DISTINCT maximum in the field,
-    not one per seeded core.
+    Called per SEEDED core, and only per seeded core. The seeder is the one
+    authority on what a jet max IS -- it stars every real wind maximum,
+    keeps a merged cluster's secondary maxima as star-only members, and
+    demotes over-budget cores to stars instead of dropping them -- so the
+    star set and the oval set are the same set by construction. Hatching
+    field maxima the seeder never starred was tried and reverted: every
+    closed 30 kt terrain bump and sub-jet eddy on the chart grew an oval
+    (Evan: "there should only be a green oval around a jet max"). One star,
+    one oval; no star, no oval.
 
-    That difference is the point. A jet routinely carries several maxima along
-    its length, and where they sit relative to each other is what tells you
-    whether the flow is going zonal or meridional -- they track the tight
-    surface temperature gradient underneath. Hatching only where the core
-    seeder happened to plant a star threw most of that away: a closed 60 kt max
-    with no star drew nothing at all, and the pattern the maxima form was the
-    information.
+    The bound starts at the highest ladder rung under the core's local peak
+    and grows in 2 kt steps until the ring both CLOSES and is this core's
+    ALONE:
+
+      closes -- every cell ringing the connected region >= bound is finite.
+      A region cut by a masked (NaN) zone has no closed isotach, only an
+      open ARC, and drawing arcs scattered green fragments along every mask
+      boundary (the other half of the same complaint). This is also why the
+      caller hands over the class-BLIND speed field: the airmass
+      classifier's boundaries slice straight through real jets, and the
+      oval is a statement about the wind maximum, not about class
+      membership. The GRID edge is deliberately NOT a cut: a Pacific jet
+      entering from BC carries maxima whose isotachs run off the top of the
+      domain, and a real chart draws that feature clipped at the frame --
+      the fetch pads the grid past EXTENT, so the open ends land outside
+      the visible frame and the oval reads as continuing off-chart (which
+      it is). Demanding full closure there left every near-edge star bare,
+      which is complaint number one again.
+
+      alone -- the region contains no already-hatched cell, so a secondary
+      core's ring pinches off above the saddle instead of swallowing a
+      stronger neighbour's oval whole.
+
+    If nothing below (peak - 1 kt) manages both, the core has no closed
+    centre of its own and nothing is drawn: either its star already sits
+    inside a neighbour's oval (the box test below returns early on that),
+    or the field is genuinely too flat to close, and inventing a ring would
+    put an isotach on the chart the analysis cannot support.
+
+    `rung_out` (float grid, NaN = unhatched) records each oval's bounding
+    level and is the ledger between calls: it is how a later core knows the
+    ground is taken, and how the streak block turns the inline label on an
+    oval's own bounding ring green.
 
     `color` is the doctrine colour (JET_MAX_HATCH_COLOR), not a step on the
-    speed ramp. The rings carry speed in grayscale; the max is a NAMED feature
-    on an analysed chart and is called out the way the manuals call for it.
+    speed ramp. The rings carry speed in grayscale; the max is a NAMED
+    feature on an analysed chart and is called out the way the manuals call
+    for it.
 
-    Unfilled (colors='none'), so only the hatch marks land and the wind fill,
-    terrain and height contours underneath stay visible. Never fatal: on most
-    fields this legitimately draws nothing at all.
+    Unfilled (colors='none'), so only the hatch marks land and the wind
+    fill, terrain and height contours underneath stay visible. Never fatal:
+    on some cores this legitimately draws nothing at all.
     """
-    lv = [float(x) for x in (levels or [])]
-    if not lv or not np.isfinite(field).any():
-        return None
     try:
-        bound = max(lv)
-        if float(np.nanmax(field)) < bound:
-            return None                    # the innermost ring never closes
-        cs = ax.contourf(gx, gy, field, levels=[bound, 1e4],
+        if not np.isfinite(field).any():
+            return None
+        x1, y1 = gx[0, :], gy[:, 0]
+        j = int(np.argmin(np.abs(x1 - float(lon))))
+        i = int(np.argmin(np.abs(y1 - float(lat))))
+        # A small box, not the exact cell: the star sits at the RAW-grid max,
+        # and the easterly/vortex-masked field can peak a cell or two away
+        # (or be NaN right under the star at a mask-boundary pixel).
+        i0, j0 = max(i - 3, 0), max(j - 3, 0)
+        box = field[i0:i + 4, j0:j + 4]
+        if not np.isfinite(box).any():
+            # Also a bare star, also worth answering from the log.
+            logging.info(f"jet max oval declined at ({lat:.1f}, {lon:.1f}): "
+                         f"field is masked (NaN) across the core box")
+            return None
+        if rung_out is not None and np.isfinite(rung_out[i0:i + 4, j0:j + 4]).any():
+            return None                    # already inside (or on) an oval
+        bi, bj = np.unravel_index(int(np.nanargmax(box)), box.shape)
+        ci, cj = i0 + int(bi), j0 + int(bj)
+        peak = float(box[bi, bj])
+        # levels arrives as the fill's ndarray in production and as a plain
+        # list from the tests -- `levels or []` blows up on the ndarray.
+        _ls = [] if levels is None else np.asarray(levels).ravel().tolist()
+        # <= peak - 2, not < peak: a max that GRAZES its isotach (100.1 kt
+        # over a 100 rung) closes a two-cell sliver there -- a green speck
+        # that reads as a bare star at chart scale. Grazing cases bound one
+        # rung down instead, where the oval has body.
+        lv = sorted({float(x) for x in _ls if float(x) <= peak - 2.0})
+        b = lv[-1] if lv else peak - 6.0
+        b0 = b
+        finite = np.isfinite(field)
+        hatched = np.isfinite(rung_out) if rung_out is not None else None
+        while True:
+            lab = ndimage.label(finite & (field >= b))[0]
+            rid = lab[ci, cj]
+            if rid == 0:
+                return None                # climbed past the core itself
+            mine = lab == rid
+            # An "oval" covering a quarter of the chart is not a jet max,
+            # it is a flat field exceeding a low bound everywhere (an
+            # off-ladder bound over open ocean does exactly that, and its
+            # whole-grid region has an EMPTY ring, which would pass the
+            # closure test below). Climb instead.
+            ok = mine.sum() <= 0.25 * finite.sum()
+            if ok:
+                # Cut by a masked zone: an arc, not a ring. The ring never
+                # reaches past the array, so the grid edge is not a cut
+                # (see the docstring) -- only interior NaN is.
+                ring = ndimage.binary_dilation(mine) & ~mine
+                ok = bool(np.isfinite(field[ring]).all())
+            if ok and (hatched is None or not (mine & hatched).any()):
+                break
+            b += 2.0
+            if b >= peak - 1.0:
+                # The one decline worth a log line: a STAR is on the chart
+                # with no oval, and "why" should be answerable from the
+                # engine log rather than from a debugger.
+                logging.info(
+                    f"jet max oval declined at ({lat:.1f}, {lon:.1f}): "
+                    f"no bound in {b0:.0f}..{peak - 1:.0f} kt closes a ring "
+                    f"of its own (peak {peak:.0f} kt)")
+                return None                # nothing below the peak closes
+        # Contour a copy masked to the region, dilated 2 cells: matplotlib
+        # breaks a contour at NaN corners, and an un-dilated mask ends
+        # exactly ON the crossing it is supposed to trace.
+        band = ndimage.binary_dilation(mine, iterations=2)
+        sub = np.where(band, field, np.nan)
+        cs = ax.contourf(gx, gy, sub, levels=[b, 1e4],
                          colors='none', hatches=['///'], zorder=zorder)
-        # A SOLID outline on the oval. Every other ring on the chart is dashed,
-        # so solid means "this is the max" without needing a legend entry.
-        _edge = ax.contour(gx, gy, field, levels=[bound], colors=[color],
-                           linewidths=2.2, linestyles='-', zorder=zorder + 0.06)
+        # A SOLID outline on the oval. Every other ring on the chart is
+        # dashed, so solid means "this is the max" without a legend entry.
+        _edge_cs = ax.contour(gx, gy, sub, levels=[b], colors=[color],
+                              linewidths=2.2, linestyles='-',
+                              zorder=zorder + 0.06)
         # A THIN BLACK outline. Enough to lift the green off the deep
         # purple/magenta the fastest wind fill paints under it, without the
         # casing becoming the thing you notice.
-        _edge.set_path_effects([pe.Stroke(linewidth=3.4, foreground='black'),
-                                pe.Normal()])
-        try:                               # matplotlib >= 3.8: the set IS the artist
+        _edge_cs.set_path_effects([pe.Stroke(linewidth=3.4, foreground='black'),
+                                   pe.Normal()])
+        try:                           # matplotlib >= 3.8: the set IS the artist
             cs.set_edgecolor(color)
             cs.set_linewidth(0.0)
-        except AttributeError:             # older: per-collection
+        except AttributeError:         # older: per-collection
             for coll in cs.collections:
                 coll.set_edgecolor(color)
                 coll.set_linewidth(0.0)
+        if rung_out is not None:
+            rung_out[mine] = b
         return cs
     except Exception as e:
         logging.warning(f"Jet max hatching skipped: {e}")
@@ -15296,6 +15393,14 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                 _easterly = _u_sign <= -0.3 * np.hypot(_u_sign, _v_sign)
                 streak_base = np.where(vortex_cell_300 | _easterly,
                                        np.nan, wind_kts)
+                # NaN = unhatched; a hatched cell carries its oval's bounding
+                # level. Filled by the CORE block (hatch_jet_max runs per
+                # star, and stars exist only once the cores are seeded), then
+                # read back to turn the inline label on each oval's own ring
+                # green -- so the streak labels are collected here and
+                # recoloured there.
+                _hatch_rung_300 = np.full(grid_x.shape, np.nan)
+                _streak_lbls_300 = []
                 for _cid in (JET_AJ, JET_PFJ, JET_STJ):
                     _fld = np.where(cls_grid_300 == _cid, streak_base, np.nan)
                     # EVERY interval the colorbar carries, not a sparse jet
@@ -15323,9 +15428,13 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                     # meaning; grayscale says "this is speed" and leaves the
                     # red-outlined axis to say "this is the jet".
                     _grays = streak_line_grays(_lv)
-                    # The green jet max oval, back where it was.
-                    hatch_jet_max(ax, grid_x, grid_y, _fld, _lv,
-                                  JET_MAX_HATCH_COLOR)
+                    # No hatching here. The green jet max ovals are drawn in
+                    # the core block, one per STAR -- the seeder decides what
+                    # a jet max is, not the isotach field. Hatching closed
+                    # field maxima from here was tried and reverted twice:
+                    # bounding at the top rung starved the secondary cores,
+                    # and bounding every closed rung grew ovals on 30 kt
+                    # terrain bumps. See hatch_jet_max.
                     # DASHED, so the ladder leading up to the core reads as
                     # a run-up rather than as a stack of equal rings -- and so
                     # the one SOLID oval on the chart is unambiguously the
@@ -15362,16 +15471,17 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                                                inline=True, inline_spacing=2,
                                                fontsize=CONTOUR_LABEL_FS)
                     # Each number wears its own ring's colour, so the label
-                    # and the line read as one object -- EXCEPT the innermost
-                    # ring, which is the one that closes around the jet max and
-                    # gets hatched. That number is the max's speed, so it wears
-                    # the max's green: the hatch and the figure inside it are
-                    # the same colour and read as one statement.
+                    # and the line read as one object -- EXCEPT where the ring
+                    # is the one that closes around a hatched jet max. That
+                    # number is the max's speed, so it wears the max's green.
+                    # The green half happens in the CORE block (the ovals do
+                    # not exist yet); the labels are collected for it here.
                     for lbl in clabels_streak:
                         _m = re.search(r'(\d+)\s*kt', lbl.get_text() or '')
                         _lvl_gray = dict(zip([float(v) for v in _lv], _grays))
                         lbl.set_color(_lvl_gray.get(float(_m.group(1)), (0.3,) * 3)
                                       if _m else (0.3,) * 3)
+                        _streak_lbls_300.append(lbl)
                         lbl.set_fontweight(CONTOUR_LABEL_WEIGHT)
                         # A THIN BLACK outline. Thin is the operative word: a
                         # heavy halo at 7 pt swallows the glyphs and the number
@@ -15645,33 +15755,59 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
                         patch.set_zorder(4.6)
 
             # --- jet max markers -------------------------------------------
-            # Stars stay at the true core; the "STJ 113 kt" tag is placed via
-            # place_map_label so it edge-flips inside the frame and dodges the
-            # city labels drawn earlier (and other stamps) instead of piling
-            # on top of them. reach scales with the domain so global adapter
-            # tags don't crowd the star.
-            _stamp_reach = max(0.4, 0.012 * (EXTENT[1] - EXTENT[0]))
-            # Register every star position first so a tag can't sit on a
+            # Stars stay at the true core. (No "STJ 113 kt" tag any more --
+            # see the comment at the end of the loop -- so the old tag-reach
+            # scaling went with it.)
+            # Register every star position first so a label can't sit on a
             # neighbouring core's star (same rule as the city dots).
             register_label_anchors((c['lon'], c['lat']) for c in cores)
-            # Hatch the MAX itself. Only here, because only here are the cores
-            # known -- the streak block above draws rings without any idea
-            # which of them contains a maximum. The bound is the ring nearest
-            # this core plus 10 kt, so a peak that merely grazes its isotach
-            # draws nothing and only a genuine max gets texture. See
-            # hatch_jet_max.
             for c in cores:
                 _col = JET_SUP_COLOR if c['superposed'] else JET_CLASS_COLORS[c['cls']]
-                _tag = 'SUP' if c['superposed'] else JET_CLASS_NAMES[c['cls']]
                 ax.plot(c['lon'], c['lat'], marker='*', markersize=17,
                         color=_col, markeredgecolor='black', markeredgewidth=1.5,
                         zorder=5.2, transform=ccrs.PlateCarree(), clip_on=True)
                 # No text tag on the core. The jet max identifies itself:
                 # the innermost dashed ring closes around it and carries its
-                # own inline label in the darkest step of the speed ramp, so
-                # "PFJ 80 kt" in near-black at the middle of the hatched oval
-                # IS the statement that this is the max. A second annotation
-                # beside it repeated that in a colour belonging to no scale.
+                # own inline label in the max's green, so the number at the
+                # middle of the hatched oval IS the statement that this is
+                # the max. A second annotation beside it repeated that in a
+                # colour belonging to no scale.
+
+            # The green jet max ovals: one per STAR, drawn here and only
+            # here, because the seeder is the single authority on what a jet
+            # max is -- hatching closed field maxima directly grew ovals on
+            # every 30 kt terrain bump (Evan: "there should only be a green
+            # oval around a jet max"). The CLASS-BLIND field goes in on
+            # purpose: the airmass boundaries slice straight through real
+            # jets, and an oval cut by one is an open arc, which scattered
+            # green fragments along every class edge. `levels` is the fill
+            # ladder; hatch_jet_max grows off it when a rung will not close.
+            for c in cores:
+                hatch_jet_max(ax, grid_x, grid_y, streak_base,
+                              c['lon'], c['lat'],
+                              levels if levels is not None else [],
+                              JET_MAX_HATCH_COLOR,
+                              rung_out=_hatch_rung_300)
+
+            # Now that the ovals exist, the promise deferred by the streak
+            # block: the number on an oval's own bounding ring wears the
+            # max's green, so the hatch and the figure inside it read as one
+            # statement. Position-tested against _hatch_rung_300, not
+            # level-tested, because the same rung can bound an oval at one
+            # max and run as an open corridor two states away.
+            for lbl in _streak_lbls_300:
+                _m = re.search(r'(\d+)\s*kt', lbl.get_text() or '')
+                if _m is None:
+                    continue
+                _lx, _ly = lbl.get_position()
+                _lj = int(np.argmin(np.abs(grid_x[0, :] - _lx)))
+                _li = int(np.argmin(np.abs(grid_y[:, 0] - _ly)))
+                # 2-cell window: the label sits ON the boundary, and the
+                # rung grid marks the area inside it.
+                _win = _hatch_rung_300[max(_li - 2, 0):_li + 3,
+                                       max(_lj - 2, 0):_lj + 3]
+                if np.any(_win == float(_m.group(1))):
+                    lbl.set_color(JET_MAX_HATCH_COLOR)
 
             # Legend entries only for classes actually PRESENT in-frame at
             # jet grade (the AJ, gated to |lat|>=50, is structurally
