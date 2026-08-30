@@ -1550,7 +1550,11 @@
     if (st.r34 && st.r34.length)
       extra.push("34 kt envelope — cone + " +
                  (st.r34_src === "persist" ? "persisted" : "forecast") +
-                 " radii");
+                 " radii" +
+                 /* NHC forecasts the wind field to 72 h and the track to
+                    120. Where the envelope runs past the last size
+                    forecast it is holding it, and says which hour. */
+                 (st.r34_hold ? " (held past " + st.r34_hold + " h)" : ""));
     if (st.members && st.members.length)
       extra.push(st.members.length + " aids" +
                  (st.cycle ? " @ " + st.cycle : ""));

@@ -651,9 +651,23 @@ def _ofcl_radii(adeck_rows, cycle, rad=34):
             continue
         if r.get("rad") != rad:
             continue
-        q = [(_f(x, 0) or 0.0) for x in (r.get("quads") or [])]
-        if len(q) == 4:
-            out[int(r["tau"])] = q
+        raw = (r.get("quads") or [])
+        if len(raw) != 4:
+            continue
+        # ALL FOUR ABSENT is not a wind field of zero -- it is NHC not
+        # forecasting the wind field that far. They publish radii to 72 h
+        # and the track to 120, so reading the empty rows as "no 34 kt
+        # wind" collapsed the envelope onto the cone across the last two
+        # days, exactly where the storm was forecast strongest. Those rows
+        # are dropped, and _quad_at's clamp then holds the last forecast
+        # size forward.
+        #
+        # A row with SOME quadrants missing is different and stays: at
+        # EP112026's tau 60 the northeast really had gone to nothing while
+        # the other three still ran 85-124 nm. Zero is right there.
+        if not any(x for x in raw):
+            continue
+        out[int(r["tau"])] = [(_f(x, 0) or 0.0) for x in raw]
     return out
 
 
@@ -735,7 +749,7 @@ def _wind_envelope(fcst, basin, radii):
         b = math.radians(bearing)
         return [lon + math.sin(b) * rd / clat, lat + math.cos(b) * rd]
 
-    left, right = [], []
+    left, right, rear = [], [], []
     for i, (p, tau) in enumerate(zip(pts, tau_at)):
         lon, lat = p
         j0, j1 = max(0, i - 1), min(len(pts) - 1, i + 1)
@@ -745,10 +759,22 @@ def _wind_envelope(fcst, basin, radii):
         head = math.degrees(math.atan2(dx, dy))          # compass heading
         left.append(edge(lon, lat, tau, head - 90.0))
         right.append(edge(lon, lat, tau, head + 90.0))
+        if i == 0:
+            # THE REAR CAP. Without it the envelope closed on a straight
+            # chord across the storm, and everything the 34 kt field
+            # reaches BEHIND the centre fell outside -- which for a system
+            # running west-northwest with 180 nm of reach to its southeast
+            # is most of the wind field. Measured against NHC's own cone,
+            # 4-6% of its vertices sat outside the envelope, all of them
+            # bunched at the current position.
+            for k in range(1, 12):
+                rear.append(edge(lon, lat, tau, head + 90.0 + 15.0 * k))
         if i == len(pts) - 1:
             for k in range(1, 12):
                 left.append(edge(lon, lat, tau, head - 90.0 + 15.0 * k))
-    ring = left + right[::-1]
+    # right[0] -> around the back -> left[0] -> along the left side -> the
+    # far cap -> back down the right side to right[0].
+    ring = rear + left + right[::-1]
     return [[round(x, 2), round(y, 2)] for x, y in ring]
 
 
@@ -929,8 +955,34 @@ def storm_layers(sys_):
                         for p in fcst}
                 src = "persist"
             if fr34:
-                sys_["r34"] = _wind_envelope(fcst, sys_["basin"], fr34)
+                # ANCHOR AT THE STORM. The forecast's hour 0 is the cycle
+                # time; NHC's cone polygon is drawn from the latest
+                # advisory position, which can be a fix newer than the deck
+                # -- EP122026 sat 54 nm east of its own OFCL hour 0. The
+                # envelope was built on the deck alone, so near the storm
+                # NHC's cone poked outside it. Both are claims about where
+                # the system IS, so the envelope starts where the b-deck
+                # last put it. The forecast LINE is left alone: that one is
+                # NHC's and stays theirs.
+                env_fcst = [dict(q) for q in fcst]
+                if sys_.get("lat") is not None and sys_.get("lon") is not None:
+                    d0 = _haversine_nm(sys_["lat"], sys_["lon"],
+                                       env_fcst[0]["lat"], env_fcst[0]["lon"])
+                    if d0 > 25.0:
+                        env_fcst[0]["lat"] = sys_["lat"]
+                        env_fcst[0]["lon"] = sys_["lon"]
+                env_r34 = dict(fr34)
+                if 0 not in env_r34 and sys_["radii"].get("34"):
+                    env_r34[0] = [(q or 0.0) for q in sys_["radii"]["34"]]
+                sys_["r34"] = _wind_envelope(env_fcst, sys_["basin"], env_r34)
                 sys_["r34_src"] = src if sys_["r34"] else ""
+                # How far the wind field was actually FORECAST, when the
+                # track runs past it. The envelope covers the whole cone;
+                # the reader is told which part of it is held rather than
+                # forecast.
+                last_r, last_f = max(fr34), max(p["tau_h"] for p in fcst)
+                if sys_["r34"] and last_r < last_f:
+                    sys_["r34_hold"] = int(last_r)
     except Exception as e:                                     # noqa: BLE001
         logger.info("storm globe: %s guidance unavailable (%s)", sid, e)
     return sys_

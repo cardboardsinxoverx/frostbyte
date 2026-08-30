@@ -477,6 +477,93 @@ def test_the_swept_cone_is_smooth_not_cornered():
     assert len(ring) >= 40, f"only {len(ring)} vertices: the sweep is cornered"
 
 
+def _inside(pt, poly):
+    """Ray-casting point-in-polygon, for the envelope's containment tests."""
+    x, y = pt
+    n, c, j = len(poly), False, len(poly) - 1
+    for i in range(n):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if ((yi > y) != (yj > y)) and \
+                (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi):
+            c = not c
+        j = i
+    return c
+
+
+def test_the_envelope_does_not_collapse_where_the_radii_stop():
+    """THE BUG Evan caught on the map: at Cat 2 intensity near the end of
+    the cone the envelope was TOUCHING the cone instead of standing well
+    outside it.
+
+    NHC forecasts the wind field to 72 h and the track to 120. Past 72 h
+    the OFCL rows still exist but every quadrant is blank -- and blank was
+    being read as "no 34 kt wind" rather than "not forecast this far", so
+    the envelope shrank to the cone across the last two days, exactly where
+    the storm was strongest. EP122026 grew to 83 nm at 72 h and then to
+    nothing at 96.
+
+    A row with SOME quadrants blank is a different thing and still counts:
+    at EP112026's tau 60 the northeast really had gone to nothing while the
+    other three ran 85-124 nm.
+    """
+    rows = []
+    cyc = "2026083018"
+    real = {0: (60, 180, 90, 160), 24: (40, 150, 85, 140),
+            48: (20, 120, 85, 130), 72: (10, 110, 85, 120)}
+    for tau in (0, 24, 48, 72, 96, 120):
+        q = real.get(tau)
+        tail = ("34, NEQ, %4d, %4d, %4d, %4d" % q if q
+                else "34, NEQ,    0,    0,    0,    0")
+        rows.append("EP, 12, %s, 03, OFCL, %3d, %dN, %dW, 90, 960, HU, %s, "
+                    "1010, 200" % (cyc, tau, 130 + tau // 4,
+                                   1400 + tau * 2, tail))
+    # one PARTIALLY blank row must survive with its zero intact
+    rows.append("EP, 12, %s, 03, OFCL,  36, 135N, 1472W, 90, 960, HU, "
+                "34, NEQ,    0,  140,   85,  135, 1010, 200" % cyc)
+    import tc_discussion as td
+    parsed = td.parse_atcf("\n".join(rows))
+    cycle = parsed[0]["cycle"]
+    r34 = G._ofcl_radii(parsed, cycle, 34)
+    assert sorted(r34) == [0, 24, 36, 48, 72], (
+        "the blank far-out rows were kept, or a partly blank one was "
+        "dropped: %r" % (sorted(r34),))
+    assert r34[36][0] == 0.0, "a real analyzed zero was thrown away"
+    # and the size is HELD past the last forecast rather than going to zero
+    assert G._quad_at(r34, 120, 135.0) == G._quad_at(r34, 72, 135.0) > 0
+
+
+def test_the_envelope_contains_the_cone_end_to_end():
+    """The invariant, tested by containment and not by bounding boxes: the
+    envelope is the cone widened by the wind field, so every point of the
+    cone is inside it -- including behind the storm, which is where the
+    first cut closed on a straight chord and left the whole rear of the
+    wind field outside."""
+    fcst = [{"tau_h": t, "lon": -60.0 - t * 0.12, "lat": 20.0 + t * 0.05}
+            for t in (0, 12, 24, 36, 48, 72, 96, 120)]
+    r34 = {t: [60.0, 180.0, 90.0, 160.0] for t in (0, 24, 48, 72)}
+    cone = G._swept_cone(fcst, "AL")
+    env = G._wind_envelope(fcst, "AL", r34)
+    outside = [p for p in cone if not _inside(p, env)]
+    assert not outside, (
+        "%d of %d cone points fell outside the envelope, worst near %r"
+        % (len(outside), len(cone), outside[0]))
+
+
+def test_the_envelope_wraps_the_rear_of_the_wind_field():
+    """A storm running west-northwest with 180 nm of reach to its southeast
+    has most of its wind field BEHIND it. Closing the envelope on a chord
+    across the centre left all of that outside."""
+    fcst = [{"tau_h": t, "lon": -60.0 - t * 0.1, "lat": 20.0}
+            for t in (0, 24, 48)]          # due west
+    r34 = {t: [0.0, 200.0, 0.0, 0.0] for t in (0, 24, 48)}   # SE only
+    env = G._wind_envelope(fcst, "AL", r34)
+    # a point southeast of and BEHIND the start must be enclosed
+    behind = (-59.0, 18.5)
+    assert _inside(behind, env), (
+        "the wind field behind the storm is outside the envelope")
+
+
 def test_the_34kt_envelope_is_wider_than_the_cone_it_wraps():
     """The cone says where the CENTRE may go; the wind field reaches past
     the centre by the forecast radii. Adding them is where tropical-storm-
