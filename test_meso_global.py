@@ -16,6 +16,7 @@ THE RULES THESE PIN.
 """
 import json
 import re
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -585,3 +586,171 @@ def test_precip_bands_ride_the_charts_boundarynorm():
     assert band.dtype == np.dtype("uint8") and band.shape == gx.shape
     assert set(np.unique(band).tolist()) == {0, 5, 8}
     assert (band == 0).mean() > 0.9       # dry almost everywhere
+
+
+def _cut_world_grid(step=0.25):
+    """The precip feed exactly as the engine's fetch used to hand it over:
+    the model's 0..360 longitudes folded into ±180 IN PLACE, which leaves
+    the axis CUT — 0..180, then -179.75..-0.25 — and the latitude axis
+    north-first. Returns (plon, plat, rate-canvas)."""
+    lon = np.arange(0.0, 360.0, step)
+    lon = np.where(lon > 180.0, lon - 360.0, lon)
+    lat = np.arange(90.0, -90.0 - step / 2, -step)
+    plon, plat = np.meshgrid(lon, lat)
+    return plon, plat, np.zeros(plon.shape)
+
+
+def test_a_cut_longitude_axis_does_not_paint_around_the_planet():
+    """np.interp's binary search does not FAIL on a non-monotonic xp — it
+    answers, wrongly. Fed the cut axis above, it collapsed all 1440 target
+    columns onto three source ones, so a single wet cell smeared its band
+    straight around the Earth at its own latitude: the thickness page came
+    up striped with green latitude circles. Two storms here, one of them
+    straddling the dateline (the array's own cut) and one sitting on the
+    prime meridian (the seam of the fold — the column the collapse used
+    to smear across half the Earth), and all of them have to stay where
+    the weather is."""
+    levels = [0.2, 0.5, 1, 2, 4, 8, 16, 32]
+    plon, plat, rate = _cut_world_grid()
+    atlantic = (plat > 30) & (plat < 40) & (plon > -70) & (plon < -60)
+    dateline = (plat > -10) & (plat < 10) & (np.abs(plon) > 175)
+    meridian = (plat > 45) & (plat < 55) & (np.abs(plon) < 5)
+    rate[atlantic] = 5.0                    # squarely in the 4-8 band
+    rate[dateline] = 5.0
+    rate[meridian] = 5.0
+    gx, gy = np.meshgrid(np.arange(-180.0, 180.0, 0.25),
+                         np.arange(-89.5, 89.75, 0.25))
+    band = fb_meso_global._band_on_grid(gx, gy, plon, plat, rate, levels)
+
+    wet = band > 0
+    assert wet.any(), "the layer lost the weather entirely"
+    # Nothing wraps: the widest wet row is a storm, not a latitude circle.
+    assert wet.sum(axis=1).max() < 0.1 * band.shape[1]
+    # And every wet cell sits inside one of the two storms.
+    in_atlantic = (gy > 29) & (gy < 41) & (gx > -71) & (gx < -59)
+    in_dateline = (gy > -11) & (gy < 11) & (np.abs(gx) > 174)
+    in_meridian = (gy > 44) & (gy < 56) & (np.abs(gx) < 6)
+    storms = in_atlantic | in_dateline | in_meridian
+    assert not (wet & ~storms).any(), "precip landed where there is none"
+    for storm in (in_atlantic, in_dateline, in_meridian):
+        assert (wet & storm).any(), "the layer lost a storm"
+    assert set(np.unique(band[wet]).tolist()) == {5}
+
+
+def test_a_regional_precip_feed_stays_inside_its_own_domain():
+    """np.interp CLAMPS off the end of its axis, which would hand every
+    point on Earth the feed's border column. The default source is RAP
+    CONUS; a regional feed under the world grid has to read dry off its
+    own box, not paint the border cell across the Pacific."""
+    levels = [0.2, 0.5, 1, 2, 4, 8, 16, 32]
+    plon, plat = np.meshgrid(np.arange(-125.0, -66.5, 0.25),
+                             np.arange(20.0, 50.0, 0.25))
+    rate = np.full(plon.shape, 3.0)         # wet over every cell it has
+    gx, gy = np.meshgrid(np.arange(-180.0, 180.0, 0.5),
+                         np.arange(-89.5, 90.0, 0.5))
+    band = fb_meso_global._band_on_grid(gx, gy, plon, plat, rate, levels)
+    wet = band > 0
+    assert wet.any()
+    assert gx[wet].min() >= -125.0 and gx[wet].max() <= -66.5
+    assert gy[wet].min() >= 20.0 and gy[wet].max() <= 50.0
+
+
+def test_the_precip_fetch_hands_back_one_ascending_longitude_run():
+    """The engine's own fetch is where the cut is made, and the drawn
+    global thickness chart reads the same mesh the globe does: a column
+    that jumps 180 -> -179.75 mid-array is a contourf quad 360 degrees
+    wide, and it fills a wet dateline cell clean across the map. So the
+    fold rolls the axis — and the field with it — back into one ascending
+    run at the source. Lives with the globe's tests because the globe's
+    layer is what the cut was found breaking."""
+    step = 0.5
+    lon = np.arange(0.0, 360.0, step)
+    lat = np.arange(90.0, -90.0 - step / 2, -step)
+    field = np.zeros((lat.size, lon.size))
+    field[:, int(190.0 / step)] = 1.0 / 3600.0      # kg m-2 s-1 at 190E
+
+    class _Query:
+        def lonlat_box(self, **kw): return self
+        def accept(self, *a): return self
+        def add_lonlat(self, *a): return self
+        def variables(self, *a): return self
+
+    class _Dataset:
+        variables = ["Precipitation_rate_surface"]
+
+        def query(self): return _Query()
+
+        def get_data(self, q):
+            return type("D", (), {"variables": {
+                "Precipitation_rate_surface": field, "lon": lon, "lat": lat}})
+
+    with mock.patch.object(wm, "_tds_subset", lambda url: _Dataset()):
+        plon, plat, rate = wm._fetch_precip_rate_ncss(
+            "cat", [-180.0, 180.0, -89.5, 89.5], fhr_hook=lambda q: None)
+
+    axis = plon[0, :]
+    assert np.all(np.diff(axis) > 0), "the longitude axis is still cut"
+    assert axis.min() >= -180.0 and axis.max() <= 180.0
+    # the wet column travelled with its coordinate: 190E is 170W
+    wet_lon = np.unique(plon[rate > 0.5])
+    assert wet_lon.size == 1 and abs(float(wet_lon[0]) + 170.0) < 1e-9
+    assert abs(float(rate.max()) - 1.0) < 1e-9      # kg m-2 s-1 -> mm/hr
+
+
+def test_the_feeds_two_edges_are_covered_alike():
+    """The wrap fold has to start half a cell BELOW the axis's first node.
+    Folded from the node itself, a target sitting just west of the western
+    edge is thrown a whole turn east instead of onto the edge cell it
+    belongs to — so the feed keeps a half-cell strip down its eastern side
+    that its western side loses. Both edges reach exactly half a cell out,
+    and neither reaches further."""
+    step = 0.25
+    axis = np.arange(-125.0, -66.4, step)
+    west, east = float(axis[0]), float(axis[-1])
+    inside = np.array([west - 0.4 * step, west, east, east + 0.4 * step])
+    outside = np.array([west - 0.9 * step, east + 0.9 * step])
+    _i, ok_in = fb_meso_global._axis_index(axis, inside, wrap=360.0)
+    _j, ok_out = fb_meso_global._axis_index(axis, outside, wrap=360.0)
+    assert ok_in.all(), "an edge cell's own half-cell is not covered"
+    assert not ok_out.any(), "coverage reaches past half a cell"
+
+
+def test_a_broken_precip_feed_is_an_error_not_a_calm_world():
+    """Rule 3: no field is an ERROR, not a placeholder. Every comparison
+    against NaN is False, so a non-finite axis would mark the whole grid
+    uncovered and ship a dry planet indistinguishable from a genuinely dry
+    one. Same for a field whose shape does not match its own axes. The
+    caller drops the layer and logs why; it must never draw calm."""
+    levels = [0.2, 0.5, 1, 2, 4, 8, 16, 32]
+    plon, plat, rate = _cut_world_grid(step=1.0)
+    rate[:] = 5.0                           # a soaking wet planet
+    gx, gy = np.meshgrid(np.arange(-180.0, 180.0, 2.0),
+                         np.arange(-89.0, 90.0, 2.0))
+    assert (fb_meso_global._band_on_grid(gx, gy, plon, plat, rate,
+                                         levels) > 0).all()
+    nan_lon = plon.copy()
+    nan_lon[0, 3] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        fb_meso_global._band_on_grid(gx, gy, nan_lon, plat, rate, levels)
+    with pytest.raises(ValueError, match="does not match"):
+        fb_meso_global._band_on_grid(gx, gy, plon, plat, rate[:, :-2], levels)
+
+
+def test_a_scrambled_latitude_axis_is_refused():
+    """Only longitude has a cut to lift. An axis that is still not
+    monotonic after that is the one thing np.interp will not report — its
+    binary search has no idea it is lost — so it has to be refused rather
+    than silently misread, the same rule the NaN axis follows."""
+    scrambled = np.array([0.0, 10.0, 5.0, 30.0, 20.0, 40.0])
+    with pytest.raises(ValueError, match="ascending nor descending"):
+        fb_meso_global._axis_index(scrambled, np.array([12.0]))
+    # ...and a longitude axis is allowed ONE cut, not several: lifting each
+    # descent separately would run the axis past a whole turn and leave the
+    # appended seam node behind its own end.
+    with pytest.raises(ValueError, match="ascending nor descending"):
+        fb_meso_global._axis_index(scrambled, np.array([12.0]), wrap=360.0)
+    # ...but the longitude cut is a lift, not a scramble, and still works
+    cut = np.concatenate([np.arange(0.0, 180.1, 0.5),
+                          np.arange(-179.5, 0.0, 0.5)])
+    i, ok = fb_meso_global._axis_index(cut, np.array([-100.0]), wrap=360.0)
+    assert ok.all() and abs(float(cut[i[0]]) + 100.0) < 1e-9

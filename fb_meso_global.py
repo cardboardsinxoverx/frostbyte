@@ -1019,16 +1019,69 @@ def build_pwat_tile():
         wm.reset_engine()
 
 
-def _axis_index(src, want):
-    """Nearest index into a monotonic 1-D axis for each wanted coordinate.
-    Handles a descending axis (half the model grids arrive north-first) by
-    interpolating against the reversed pair."""
+def _axis_index(src, want, wrap=None):
+    """Nearest index into a 1-D coordinate axis for each wanted coordinate,
+    plus the mask of which wanted coordinates that axis actually reaches.
+
+    Two things a model axis does that np.interp forgives neither of:
+
+    * it runs backwards — half the grids arrive north-first;
+    * it is CUT. ``_fetch_precip_rate_ncss`` folds the model's 0..360
+      longitudes into ±180 IN PLACE, so a global ask comes back
+      0..180 followed by -179.75..-0.25. That is not monotonic, and
+      np.interp's binary search does not fail on a non-monotonic xp —
+      it answers, wrongly. On the 0.25° world grid it collapsed all
+      1440 target columns onto three source ones, which is how a single
+      wet cell came to paint its band straight around the planet.
+
+    ``wrap`` (360 for longitude) lifts the cut into one ascending run,
+    folds the wanted coordinates onto that same turn of the circle — so
+    the two grids no longer have to share a longitude convention — and
+    closes the seam of a whole-circle axis. Anything the axis does not
+    reach comes back masked rather than clamped onto the edge cell: a
+    regional feed under a world grid has to read DRY off its own domain,
+    not smear its border column across the rest of the Earth."""
     s = np.asarray(src, dtype="float64")
-    if s.size > 1 and s[0] > s[-1]:
-        idx = np.interp(want, s[::-1], np.arange(s.size - 1, -1, -1))
-    else:
-        idx = np.interp(want, s, np.arange(s.size))
-    return np.clip(np.rint(idx).astype("int64"), 0, s.size - 1)
+    w = np.asarray(want, dtype="float64")
+    if s.size < 2:
+        return (np.zeros(w.shape, dtype="int64"),
+                np.zeros(w.shape, dtype=bool))
+    idx = np.arange(s.size)
+    # Direction off the MEDIAN step, not the endpoints: a cut longitude
+    # axis ends lower than it starts (0..180, -179.75..-0.25) without
+    # being descending at all, and reversing it would bury the cut in the
+    # middle of a run of backwards steps.
+    if float(np.median(np.diff(s))) < 0.0:
+        s, idx = s[::-1], idx[::-1]
+    cuts = np.flatnonzero(np.diff(s) < 0.0)
+    if cuts.size:
+        # A folded longitude axis has exactly ONE descent — the meridian
+        # where the circle was cut. Lift everything after it by a whole
+        # turn and the axis is a single ascending run again. Anything else
+        # (a second descent, or a latitude axis, which has no circle to be
+        # cut on) is the one input np.interp will not report: its binary
+        # search has no idea it is lost. Say so rather than answer wrongly.
+        if not (wrap and cuts.size == 1):
+            raise ValueError("coordinate axis is neither ascending nor "
+                             "descending")
+        k = int(cuts[0]) + 1
+        s = np.concatenate([s[:k], s[k:] + float(wrap)])
+    step = float(np.median(np.diff(s)))
+    if wrap:
+        # Fold onto the axis's own turn of the circle, from HALF A CELL
+        # below its first node — fold from the node itself and a target
+        # sitting just west of the western edge is thrown a whole turn
+        # east instead of onto the edge cell it actually belongs to, so a
+        # regional feed loses a half-cell strip down its western side
+        # that its eastern side keeps.
+        base = s[0] - 0.5 * step
+        w = base + np.mod(w - base, float(wrap))
+    if wrap and s[-1] - s[0] >= float(wrap) - 1.5 * step:
+        s = np.append(s, s[0] + float(wrap))     # whole circle: no seam
+        idx = np.append(idx, idx[0])
+    i = np.rint(np.interp(w, s, np.arange(s.size))).astype("int64")
+    ok = (w >= s[0] - 0.5 * step) & (w <= s[-1] + 0.5 * step)
+    return idx[np.clip(i, 0, s.size - 1)], ok
 
 
 def _band_on_grid(grid_x, grid_y, plon, plat, prate, levels):
@@ -1051,13 +1104,26 @@ def _band_on_grid(grid_x, grid_y, plon, plat, prate, levels):
         py = py[:, 0]
     tx = np.asarray(grid_x, dtype="float64")[0, :]
     ty = np.asarray(grid_y, dtype="float64")[:, 0]
-    # the precip grid may run 0..360 where the product runs -180..180
-    if float(np.nanmin(px)) >= 0.0:
-        tx = np.where(tx < 0.0, tx + 360.0, tx)
-    vals = pv[np.ix_(_axis_index(py, ty), _axis_index(px, tx))]
+    # A non-finite coordinate axis has to be an ERROR, never a quiet blank
+    # layer. Every comparison against NaN is False, so a NaN axis would
+    # mark the whole grid uncovered and ship a dry planet that looks
+    # exactly like a genuinely dry one — the fabricated calm world this
+    # module refuses to draw. The caller drops the layer and says why.
+    if not (np.isfinite(px).all() and np.isfinite(py).all()):
+        raise ValueError("the precip feed's coordinate axes are not finite")
+    if pv.shape != (py.size, px.size):
+        raise ValueError(f"precip field {pv.shape} does not match its axes "
+                         f"({py.size}, {px.size})")
+    # Longitude wraps and the two grids need not agree on where the circle
+    # is cut (the precip feed may run 0..360, or come back folded to ±180
+    # with the seam mid-array); latitude does neither.
+    iy, oky = _axis_index(py, ty)
+    ix, okx = _axis_index(px, tx, wrap=360.0)
+    vals = pv[np.ix_(iy, ix)]
     band = np.zeros(vals.shape, dtype="uint8")
     for k, lv in enumerate(levels):
         band[vals >= float(lv)] = k + 1
+    band[~(oky[:, None] & okx[None, :])] = 0     # off the feed: dry, not smeared
     return band
 
 

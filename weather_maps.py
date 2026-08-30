@@ -16687,6 +16687,21 @@ def _fetch_precip_rate_ncss(catalog_url, extent, fhr_hook=None):
         lon = np.ma.filled(np.squeeze(lon), np.nan).astype('float64')
         lat = np.ma.filled(np.squeeze(lat), np.nan).astype('float64')
         lon = np.where(lon > 180.0, lon - 360.0, lon)   # GFS serves 0-360 (see adapters)
+        # ...and on a GLOBAL ask that fold CUTS the axis: 0..180 followed by
+        # -179.75..-0.25. Roll it (and the field with it) back into one
+        # ascending run. A mesh that jumps 180 -> -179.75 mid-array hands
+        # contourf a quad 360 degrees wide, so a single wet cell at the
+        # dateline fills its band straight across the map -- and a
+        # nearest-neighbor resampler downstream (fb_meso_global's globe
+        # layer) gets a non-monotonic axis, which np.interp does not
+        # reject, it misreads.
+        # A no-op for a regional ask: its axis never crosses the dateline.
+        if lon.ndim == 1 and lon.size > 1 and v.shape[-1] == lon.size:
+            _cut = np.flatnonzero(np.diff(lon) < 0)
+            if _cut.size == 1:
+                _k = int(_cut[0]) + 1
+                lon = np.roll(lon, -_k)
+                v = np.roll(v, -_k, axis=-1)
         if lon.ndim == 1:
             lon2d, lat2d = np.meshgrid(lon, lat)
         else:
