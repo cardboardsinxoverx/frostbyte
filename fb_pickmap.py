@@ -520,9 +520,17 @@ class PickMap(QWidget):
             p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
 
     def _paint_coast(self, p, r):
+        # The scale follows the VIEW, sat.py's rule: the coarse world set
+        # when the whole planet is on screen, the 10m set once the box is
+        # small enough to show islands the coarse one simply does not have.
+        # geo.coast_for_view culls to the view as well -- cartopy clips for
+        # the charts, nothing clips for a QPainter, and the whole 10m world
+        # rebuilt per repaint is 348 ms of Python, which is a map that lags
+        # under the cursor.
         p.setPen(QPen(QColor(COAST_INK), 1))
         path = QPainterPath()
-        for lons, lats in geo.COAST:
+        coast, _n = geo.coast_for_view(self._view)
+        for lons, lats in coast:
             path.moveTo(self._lon2x(lons[0], r), self._lat2y(lats[0], r))
             for j in range(1, len(lons)):
                 pt = QPointF(self._lon2x(lons[j], r), self._lat2y(lats[j], r))

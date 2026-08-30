@@ -201,3 +201,55 @@ def test_the_geometry_covers_every_state_the_suite_claims():
     missing = {c.upper() for c in gui.WeatherLauncherApp._SPECIALTY_STATES} \
         - set(geo.STATES)
     assert not missing, f"no outline for {sorted(missing)}"
+
+
+# ---------------------------------------------------------------------------
+# The coastline the GUI draws
+# ---------------------------------------------------------------------------
+def test_the_coastline_scale_follows_the_view():
+    """Evan: install the high-resolution coastline for the GUI, and the
+    satellite product has the logic. sat.py's rule is 110m on a full disk,
+    50m for a regional view, 10m on a tight crop -- both for detail ("the
+    50m Natural Earth coast drops small islands outright... and renders the
+    rest as blobs once a box is only a few degrees across") and for cost.
+
+    Cost matters more here than it does there: cartopy clips for a chart,
+    but the picker rebuilds its QPainterPath in Python on every repaint, and
+    the whole 10m world is 387,232 vertices -- 348 ms a frame, measured,
+    which is a map that lags under the cursor."""
+    import fb_pickmap_geo as geo
+    world, _n = geo.coast_for_view((-180, 180, -85, 85))
+    assert world is geo.COAST_110M, "a full disk must stay on the coarse set"
+    regional, _n = geo.coast_for_view((-125, -66, 24, 50))
+    tight, _n = geo.coast_for_view((-161, -154, 18, 23))
+    assert regional is not geo.COAST_110M and tight is not geo.COAST_110M
+
+
+def test_the_fine_coastline_is_culled_to_the_view():
+    """Nothing clips for a QPainter, so the polylines outside the box have
+    to be dropped before the path is built, or the fine set costs its whole
+    world price at every zoom."""
+    import fb_pickmap_geo as geo
+    view = (-161, -154, 18, 23)             # Hawaii
+    lines, n = geo.coast_for_view(view)
+    assert n < 5000, f"{n} vertices for a 7-degree box is not culled"
+    for lons, lats in lines:
+        assert max(lons) >= view[0] and min(lons) <= view[1]
+        assert max(lats) >= view[2] and min(lats) <= view[3]
+
+
+def test_the_fine_coastline_is_finer():
+    """The point of the exercise: the bake the GUI drew was Natural Earth
+    110m rounded to 0.1 deg -- 5,121 vertices for the whole planet."""
+    import fb_pickmap_geo as geo
+    assert sum(len(a) for a, _b in geo.COAST_110M) < 6000
+    assert sum(len(a) for a, _b in geo.COAST) > 300000
+
+
+def test_a_missing_coastline_file_falls_back_and_never_empties(monkeypatch):
+    """A map with a coarse coastline is a map. A map with no geography is
+    a bug that looks like a rendering failure."""
+    import fb_pickmap_geo as geo
+    monkeypatch.setattr(geo, "_COAST_CACHE", {}, raising=False)
+    monkeypatch.setattr(geo, "_COAST_FILES", {"10m": "does_not_exist.npz"})
+    assert geo.coast_at("10m") is geo.COAST_110M

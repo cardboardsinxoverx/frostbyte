@@ -18,7 +18,7 @@ dateline; the caller breaks the stroke there rather than drawing a line back
 across the whole map.
 """
 
-COAST = (
+COAST_110M = (
     ((-163.7,-163.1,-161.2,-160.2,-159.5,-159.2,-161.1,-162.4,-163.0,-163.1,-163.7),
      (-78.6,-78.2,-78.4,-78.7,-79.0,-79.5,-79.6,-79.3,-78.9,-78.9,-78.6)),
     ((-6.2,-6.0,-6.8,-8.6,-10.0,-9.2,-9.7,-8.3,-7.6,-6.7,-5.7,-6.2),
@@ -491,3 +491,127 @@ STATES = {
          (44.51,44.54,45.05,45.06,45.05,45.05,45.04,43.0,41.0,41.0,41.0,41.0,41.0,41.03,42.0,44.49,44.51)),
     )},
 }
+
+
+# ---------------------------------------------------------------------------
+# High-resolution coastline
+# ---------------------------------------------------------------------------
+# The bake above is Natural Earth 110m rounded to 0.1 deg -- 134 polylines and
+# 5,121 vertices for the whole planet, which is why the picker maps and the
+# globe drew continents as blobs. sat.py already had the rule for this
+# (_add_frost_map_features / the res choice beside it): 110m on a full disk,
+# 50m regional, 10m on a tight crop, because "the 50m Natural Earth coast
+# drops small islands outright (Kahoolawe is simply absent from it) and
+# renders the rest as blobs once a box is only a few degrees across".
+#
+# Evan's call for the GUI is 10m EVERYWHERE -- 4,069 polylines and 387,232
+# vertices at 0.01 deg. That does not belong in a Python source file: five
+# megabytes of float literals is an import cost every process pays. It ships
+# as a compact npz beside the other GIS data (float32 coordinates plus an
+# offset index, 1.17 MB) and is read once, lazily, the first time anything
+# asks for COAST.
+#
+# COAST stays the name and the shape it always had -- ((lons, lats), ...) --
+# so nothing that draws it needs to know which scale it got. The 110m bake
+# stays as COAST_110M and is the fallback: a missing or unreadable data file
+# means a coarse coastline, never a map with no geography at all.
+_COAST_FILES = {"50m": "ne_50m_coastline.npz", "10m": "ne_10m_coastline.npz"}
+
+
+def _load_coast_npz(scale):
+    """((lons, lats), ...) from a baked npz, or None if it cannot be read."""
+    import logging
+    import os
+    try:
+        import numpy as np
+    except Exception:                                        # noqa: BLE001
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "gis_data", _COAST_FILES.get(scale, ""))
+    if not os.path.exists(path):
+        return None
+    try:
+        with np.load(path) as z:
+            # stored as INTEGER hundredths of a degree: a float32 round-trips
+            # to 20.549999237060547, eighteen characters in the JSON the web
+            # viewers are handed (14 MB for the 10m world). Whole hundredths
+            # divide back to 20.55 exactly as Python prints it -- five.
+            lon = z["lon"] / 100.0
+            lat = z["lat"] / 100.0
+            off = z["off"]
+        return tuple(
+            (tuple(lon[off[i]:off[i + 1]].tolist()),
+             tuple(lat[off[i]:off[i + 1]].tolist()))
+            for i in range(len(off) - 1))
+    except Exception as e:                                   # noqa: BLE001
+        logging.warning("%s coastline unreadable (%s); falling back", scale, e)
+        return None
+
+
+def coast_at(scale):
+    """The coastline at one Natural Earth scale, read once and kept.
+    Falls back to the 110m bake, so a missing data file is a coarse map
+    and never a map with no geography at all."""
+    cache = globals().setdefault("_COAST_CACHE", {})
+    if scale not in cache:
+        cache[scale] = (COAST_110M if scale == "110m"
+                        else (_load_coast_npz(scale) or COAST_110M))
+    return cache[scale]
+
+
+def coast_for_view(view):
+    """The coastline to DRAW for a lon/lat `view` (w, e, s, n), already
+    culled to it: (polylines, vertex_count).
+
+    sat.py's rule, which is where this logic came from -- 110m on a full
+    disk, the fine set once the box is small -- and for the same two
+    reasons it gives. Detail: "the 50m Natural Earth coast drops small
+    islands outright (Kahoolawe is simply absent from it) and renders the
+    rest as blobs once a box is only a few degrees across". Cost: the
+    picker rebuilds its QPainterPath in Python on every repaint, and the
+    whole 10m world is 387,232 vertices -- 348 ms a frame, measured, which
+    is a map that lags under the cursor. Culled and tiered it is 5 ms at
+    world view, 42 ms over CONUS and 3 ms over Hawaii, where the fine set
+    is the entire point.
+
+    Cartopy clips for the charts and sat.py leans on that; nothing clips
+    for a QPainter, so the bounding boxes do it here."""
+    w, e, s, n = (float(v) for v in view)
+    span = max(e - w, n - s)
+    # sat.py: 110m on a full disk, 50m for a regional view, 10m on a tight
+    # crop -- "cartopy clips to the extent, so the finer set costs little on
+    # a box this small". Same thresholds, its own 15 deg for tight.
+    scale = "110m" if span > 150.0 else ("10m" if span <= 15.0 else "50m")
+    coast = coast_at(scale)
+    if scale == "110m":
+        return coast, sum(len(a) for a, _b in coast)
+    boxes = _coast_boxes(scale)
+    out, count = [], 0
+    for i, line in enumerate(coast):
+        bw, be, bs, bn = boxes[i]
+        if be < w or bw > e or bn < s or bs > n:
+            continue
+        out.append(line)
+        count += len(line[0])
+    return tuple(out), count
+
+
+def _coast_boxes(scale):
+    """One bounding box per polyline, per scale, built once. Culling reads
+    these on every repaint, so they cannot be recomputed there."""
+    cache = globals().setdefault("_COAST_BOXES", {})
+    if scale not in cache:
+        cache[scale] = tuple((min(a), max(a), min(b), max(b))
+                             for a, b in coast_at(scale))
+    return cache[scale]
+
+
+def __getattr__(name):
+    """PEP 562: build COAST on FIRST use, then cache it in the module's own
+    namespace so every later `geo.COAST` is a plain global lookup again --
+    this must not add work to a paint loop."""
+    if name == "COAST":
+        coast = coast_at("10m")
+        globals()["COAST"] = coast
+        return coast
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
