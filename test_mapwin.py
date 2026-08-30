@@ -33,6 +33,7 @@ THE RULES THESE PIN.
    through one shared engine (see 3), so the cache, the queue and the chart on
    screen all have to survive the round trip intact.
 """
+import base64
 import os
 import sys
 import time
@@ -46,7 +47,9 @@ import matplotlib                                        # noqa: E402
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt                          # noqa: E402
 import pytest                                            # noqa: E402
-from PyQt6.QtCore import Qt                              # noqa: E402
+from PyQt6.QtCore import (Qt, QBuffer,                   # noqa: E402
+                          QIODevice)
+from PyQt6.QtGui import QColor, QPixmap                  # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
                              QPushButton, QWidget)
 
@@ -2075,6 +2078,168 @@ def test_broadcast_save_without_a_chart_does_nothing(save_win):
     w._page_widget = None
     w._save_current()
     assert not host.spawned and not host.kept
+
+
+def _globe_up(w, path="/tmp/a_globe.html"):
+    """Put the panel in the state it actually opens in: the globe pane on
+    screen. The real pane holds a WebEngine view, which the offscreen
+    platform will not build, so this stands a bare widget in its place --
+    every path under test reads `stack.currentWidget() is _globe_pane` and
+    `_globe_path`, not the browser."""
+    pane = QWidget()
+    w.stack.addWidget(pane)
+    w._globe_pane = pane
+    w._globe_path = path
+    w.stack.setCurrentWidget(pane)
+    return pane
+
+
+class _FakePage:
+    """A page that answers the exporter call straight back, so the save's
+    whole road is exercised without a real web process."""
+
+    def __init__(self, reply):
+        self._reply = reply
+
+    def runJavaScript(self, js, cb):
+        cb(self._reply)
+
+
+class _FakeWeb:
+    def __init__(self, reply, grabbed=None):
+        self._page = _FakePage(reply)
+        self._grabbed = grabbed if grabbed is not None else QPixmap()
+
+    def page(self):
+        return self._page
+
+    def grab(self):
+        return self._grabbed
+
+
+def _png_data_url(w=8, h=6, color="#123456"):
+    pm = QPixmap(w, h)
+    pm.fill(QColor(color))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pm.save(buf, "PNG")
+    return ("data:image/png;base64,"
+            + base64.b64encode(bytes(buf.data())).decode("ascii"))
+
+
+def test_save_on_the_globe_lands_on_the_preview_deck(save_win):
+    """Evan: 'when i click save in the mesoanalysis window, it needs to
+    show up here' -- the Preview deck -- 'so it can go through caching
+    first.'
+
+    The globe is the panel's main view and an analysis click routes there
+    instead of drawing a chart, so there is no figure behind it and the
+    save used to read `page is None` and return, silently. It now takes
+    the same road the chart takes: preview scratch, then the deck, and the
+    deck's own 💾 Save is what files it in the output tree. It must NOT
+    go straight to the output folder -- that is the globe pane's own
+    button, a different keep, and it keeps the interactive HTML."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    w._page_widget = None                  # no chart was ever drawn
+    _globe_up(w)
+    w._globe_web = _FakeWeb(_png_data_url())
+    got = []
+    host._keep_mesoanalysis_globe = lambda pm, label, where: (
+        got.append((pm.width(), pm.height(), label)) or "/dev/null")
+    host._keep_preview = lambda path: pytest.fail(
+        "the strip save filed the globe straight to the output tree")
+    w._save_current()
+    assert got, "the globe never reached the Preview deck"
+    assert got[0][:2] == (8, 6), "what was kept is not the page's own pixels"
+    assert "Sent to Preview" in w.status.text()
+    assert not host.kept, "a globe must not go down the chart's figure path"
+
+
+def test_the_globe_capture_comes_from_the_page_not_the_widget(save_win):
+    """A QWebEngineView renders through its own compositor, and a NESTED
+    one grabs back blank white here while the same view grabs fine
+    top-level. So the pixels come from the page's own exporter, and the
+    widget grab is only the fallback for an older globe on disk that has
+    no exporter in it."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    w._page_widget = None
+    _globe_up(w)
+    white = QPixmap(40, 40)
+    white.fill(QColor("white"))
+    w._globe_web = _FakeWeb(_png_data_url(9, 9, "#204060"), grabbed=white)
+    got = []
+    host._keep_mesoanalysis_globe = lambda pm, label, where: (
+        got.append((pm.width(), pm.height())) or "/dev/null")
+    w._save_current()
+    assert got and got[0] == (9, 9), "the widget grab won over the page"
+
+
+def test_a_blank_capture_is_refused_rather_than_filed(save_win):
+    """A compositor that declined to draw hands back a perfectly good
+    pixmap full of one colour. Filing that as a chart is worse than not
+    saving: it looks like a product and carries nothing."""
+    host, w = save_win
+    _pick_look(w, "minimal")
+    w._page_widget = None
+    _globe_up(w)
+    white = QPixmap(60, 40)
+    white.fill(QColor("white"))
+    w._globe_web = _FakeWeb(None, grabbed=white)      # no exporter, blank grab
+    host._keep_mesoanalysis_globe = lambda *a: pytest.fail(
+        "a blank capture was filed")
+    w._save_current()
+    assert "Could not capture" in w.status.text()
+
+
+def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
+    """The deck holds image/text/anim slides, so the globe reaches it as
+    a picture -- written into the SAME preview scratch layout a launcher
+    run writes, so the deck cannot tell this slide from any other and its
+    own 💾 Save carries it out unchanged."""
+    app_ = owner()
+    before = len(app_._results)
+    pm = QPixmap(24, 18)
+    pm.fill(QColor("#1b3a5c"))
+    path = app_._keep_mesoanalysis_globe(pm, "1000-500 mb Thickness",
+                                         "Global · analysis")
+    assert path and os.path.exists(path)
+    norm = path.replace(os.sep, "/")
+    assert "/cache/preview/mesoanalysis/" in norm, norm
+    assert path.endswith(".png")
+    assert len(app_._results) == before + 1
+    slide = app_._results[-1]
+    assert slide["kind"] == "image" and slide["path"] == path
+    assert "1000-500 mb Thickness" in slide["title"]
+    os.remove(path)
+
+
+def test_broadcast_save_still_re_renders_with_the_globe_up(save_win):
+    """The broadcast branch re-renders the CHECKED BUTTON as a launcher
+    job; it never read the figure at all. The old early return killed it
+    on the globe anyway."""
+    host, w = save_win
+    _pick_look(w, "tv")
+    w._page_widget = None
+    _globe_up(w)
+    w._save_current()
+    assert host.spawned, "broadcast save is still dead on the globe"
+    assert "broadcast copy" in w.status.text()
+
+
+def test_a_save_that_cannot_happen_says_why(save_win):
+    """Rule: no silent no-op. Every way out of the save reports. An empty
+    panel is the one case that must still refuse -- a launcher job for a
+    product nobody has looked at is worse than nothing."""
+    host, w = save_win
+    w._page_widget = None                  # nothing drawn, no globe either
+    for look in ("minimal", "tv"):
+        _pick_look(w, look)
+        w.status.setText("")
+        w._save_current()
+        assert w.status.text().startswith("⚠"), look
+        assert not host.spawned and not host.kept
 
 
 def test_the_strip_combo_reports_and_reads_the_owner(save_win):

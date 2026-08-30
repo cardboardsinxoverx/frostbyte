@@ -1629,6 +1629,95 @@
        : "drag to pan · scroll to zoom · double-click to reset");
   }
 
+  /* ---- export ---------------------------------------------------------
+     The panel saves the globe by asking the PAGE for its pixels rather
+     than grabbing the widget. A QWebEngineView renders through its own
+     compositor, and whether a NESTED one lands in the parent's backing
+     store depends on the platform and the GPU -- grabbing the view
+     top-level gives the picture, grabbing the same view inside the panel
+     came back blank white, and a save cannot be built on that.
+
+     The canvas already carries everything meteorological, the colorbar
+     included; this adds back the two DOM plates that ride on top of it,
+     drawn the way the CSS draws them. The interaction hints and the
+     hover hud stay OUT: they are how you drive the view, not part of
+     what it says, and "move the pointer over the map" does not belong in
+     a saved chart. */
+  function fbExportPNG() {
+    try {
+      var w = cv.width, h = cv.height;
+      if (!w || !h) { return null; }
+      var out = document.createElement("canvas");
+      out.width = w; out.height = h;
+      var x = out.getContext("2d");
+      x.drawImage(cv, 0, 0);
+      /* the plates are laid out in CSS pixels; the canvas is a backing
+         store, which on a HiDPI screen is a multiple of them */
+      var r = cv.getBoundingClientRect();
+      var s = r.width ? (w / r.width) : 1;
+      var FONT = "'DejaVu Sans Mono',Consolas,monospace";
+      var f1 = "bold " + (13 * s) + "px " + FONT;
+      var f2 = (11 * s) + "px " + FONT;
+      var pad = 10 * s, padY = 5 * s, top = 9 * s;
+      function plate(px, py, pw, ph) {
+        var rr = 4 * s;
+        x.fillStyle = "rgba(8,19,31,.86)";
+        x.strokeStyle = "rgba(0,191,255,.25)";
+        x.lineWidth = Math.max(1, s);
+        x.beginPath();
+        x.moveTo(px + rr, py);
+        x.arcTo(px + pw, py, px + pw, py + ph, rr);
+        x.arcTo(px + pw, py + ph, px, py + ph, rr);
+        x.arcTo(px, py + ph, px, py, rr);
+        x.arcTo(px, py, px + pw, py, rr);
+        x.closePath(); x.fill(); x.stroke();
+      }
+      var accent = (typeof TH === "object" && TH && TH.accent_bright)
+                   || "#aee6ff";
+      var muted = (typeof TH === "object" && TH && TH.muted) || "#7f97ad";
+      x.textBaseline = "top";
+      /* the title block, left */
+      var t1 = (document.getElementById("title") || {}).textContent || "";
+      var t2 = (document.getElementById("sub") || {}).textContent || "";
+      x.font = f1; var w1 = x.measureText(t1).width;
+      x.font = f2; var w2 = x.measureText(t2).width;
+      var bw = Math.max(w1, w2) + pad * 2;
+      var bh = padY * 2 + 17 * s + (t2 ? 13 * s : 0);
+      plate(12 * s, top, bw, bh);
+      x.font = f1; x.fillStyle = accent;
+      x.fillText(t1, 12 * s + pad, top + padY);
+      if (t2) {
+        x.font = f2; x.fillStyle = muted;
+        x.fillText(t2, 12 * s + pad, top + padY + 17 * s);
+      }
+      /* the jet key, right -- the meteorological half of #keys */
+      var keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
+                  ["superposed", JETC.SUP]];
+      x.font = f2;
+      var swW = 22 * s, swGap = 6 * s, itemGap = 12 * s, run = 0, i;
+      for (i = 0; i < keys.length; i++) {
+        run += swW + swGap + x.measureText(keys[i][0]).width;
+        if (i < keys.length - 1) { run += itemGap; }
+      }
+      var kw = run + pad * 2, kh = padY * 2 + 13 * s;
+      var kx = w - 12 * s - kw;
+      plate(kx, top, kw, kh);
+      var cx = kx + pad;
+      for (i = 0; i < keys.length; i++) {
+        x.fillStyle = keys[i][1];
+        x.fillRect(cx, top + padY + 5 * s, swW, Math.max(1, 3 * s));
+        cx += swW + swGap;
+        x.fillStyle = muted;
+        x.fillText(keys[i][0], cx, top + padY);
+        cx += x.measureText(keys[i][0]).width + itemGap;
+      }
+      return out.toDataURL("image/png");
+    } catch (e) {
+      return null;
+    }
+  }
+  window.fbExportPNG = fbExportPNG;
+
   /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
      view around the same centre at the same span. */
   FB.onResize(function () {

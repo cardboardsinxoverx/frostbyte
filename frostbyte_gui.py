@@ -7425,6 +7425,42 @@ class WeatherLauncherApp(QMainWindow):
                 print(f"[GUI] could not keep {c_src}: {e}")
         return dst
 
+    def _mesoanalysis_scratch_path(self, label, ext=".png"):
+        """Where a live mesoanalysis save lands in the preview scratch:
+        the same <product>/<YYYYMMDD>/<name> layout the scratch sweep and
+        💾 Save already understand, so the deck cannot tell one of these
+        slides from one a subprocess wrote."""
+        stamp = datetime.now().strftime("%Y%m%d")
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "chart"
+        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp)
+        os.makedirs(out_dir, exist_ok=True)
+        return os.path.join(out_dir, f"{slug}_{ts}{ext}")
+
+    def _keep_mesoanalysis_globe(self, pixmap, label, where):
+        """The GLOBE pane, captured, into the preview scratch and onto the
+        deck — _keep_mesoanalysis_preview's globe-shaped twin.
+
+        The globe is a web view, and the deck holds image/text/anim
+        slides, so what goes on the deck is the picture: the capture
+        carries the canvas AND the page's own chrome (title card, jet
+        key, colorbar), which is the whole read. The interactive HTML is
+        NOT what this keeps — the pane's own 'Save to output folder'
+        button is that, and it files the page itself.
+
+        Same road as every other product: scratch first, deck second, and
+        the deck's own 💾 Save is what puts it in the output tree.
+        Returns the path saved, or None if the write failed."""
+        try:
+            path = self._mesoanalysis_scratch_path(label)
+            if not pixmap.save(path):
+                raise OSError("Qt could not encode the capture")
+        except OSError as e:
+            self._flash_status(f"⚠ Could not save preview: {e}")
+            return None
+        self._on_image_result(path, title=f"{label} — {where}")
+        return path
+
     def _keep_mesoanalysis_preview(self, fig, label, where):
         """Write a live mesoanalysis figure into the preview scratch and push
         it onto the result deck, as if a launcher run had just finished.

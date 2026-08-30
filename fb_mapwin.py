@@ -66,7 +66,8 @@ from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("QT_API", "pyqt6")
 
-from PyQt6.QtCore import Qt, QTimer, QUrl
+from PyQt6.QtCore import Qt, QTimer, QUrl, QByteArray
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QComboBox, QLineEdit,
                              QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
@@ -2404,6 +2405,88 @@ class MesoPanel(QWidget):
                 f"\U0001f310 Saved to {os.path.basename(os.path.dirname(kept))}/"
                 f"{os.path.basename(kept)}.")
 
+    def _keep_globe_preview(self, label):
+        """MINIMAL on the globe: the pane as a picture, into the preview
+        scratch and onto the Preview deck — the same road the chart takes.
+
+        Evan: a save from this tab has to show up on the Preview deck, and
+        it has to go through the cache to get there. So this does NOT file
+        the globe in the output tree; the deck's own 💾 Save is what does
+        that, exactly as it does for a chart, and Mesoanalysis still grows
+        no second "where do files go" decision. The pane's own 'Save to
+        output folder' button is a different keep and still keeps the
+        interactive HTML.
+
+        The pixels come from the PAGE (fbExportPNG), not from grabbing the
+        widget: a QWebEngineView renders through its own compositor, and a
+        nested one grabs back blank white on at least one platform here.
+        The page always knows its own canvas. An older globe on disk has
+        no exporter, so the widget grab stays as the fallback -- checked
+        for blankness, because a blank grab is not null, it is white."""
+        web = self._globe_web
+        keep = getattr(self._owner, "_keep_mesoanalysis_globe", None)
+        if web is None or not callable(keep):
+            self.status.setText("⚠ No globe on screen to save.")
+            return
+        page = getattr(web, "page", None)
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if not callable(run):
+            self._globe_captured(None, label)
+            return
+        self.status.setText("\U0001f4be Capturing the globe\u2026")
+        run("window.fbExportPNG ? window.fbExportPNG() : null",
+            lambda url: self._globe_captured(url, label))
+
+    @staticmethod
+    def _blank(pixmap):
+        """Is this capture featureless? A compositor that declined to draw
+        hands back a perfectly good pixmap full of one color, which would
+        otherwise be saved and filed as a chart."""
+        img = pixmap.toImage()
+        if img.isNull():
+            return True
+        seen = set()
+        for px in range(0, max(img.width(), 1), 29):
+            for py in range(0, max(img.height(), 1), 29):
+                seen.add(img.pixel(px, py))
+                if len(seen) > 2:
+                    return False
+        return True
+
+    def _globe_captured(self, data_url, label):
+        """The page handed its pixels back (or did not, and the widget
+        grab gets its turn). Runs from runJavaScript's callback, so every
+        way out of it has to report -- there is no caller left to."""
+        pm = None
+        if isinstance(data_url, str) and "," in data_url:
+            raw = QByteArray.fromBase64(
+                data_url.split(",", 1)[1].encode("ascii"))
+            got = QPixmap()
+            if got.loadFromData(raw, "PNG") and not got.isNull():
+                pm = got
+        if pm is None and self._globe_web is not None:
+            got = self._globe_web.grab()
+            if got is not None and not got.isNull() and not self._blank(got):
+                pm = got
+        if pm is None:
+            self.status.setText("⚠ Could not capture the globe — nothing "
+                                "was saved.")
+            return
+        keep = getattr(self._owner, "_keep_mesoanalysis_globe", None)
+        path = keep(pm, label, self._where()) if callable(keep) else None
+        if path:
+            self.status.setText(f"\U0001f4be Sent to Preview — {label}")
+        else:
+            self.status.setText(f"⚠ Could not send {label} to Preview.")
+
+    def _showing_globe(self):
+        """Is the globe pane the view on screen? A chart can sit painted
+        underneath it (_paint keeps background renders below the hold), so
+        "is there a figure" is not the same question and never was."""
+        return (self._globe_pane is not None
+                and self.stack.currentWidget() is self._globe_pane)
+
     def _set_globe_saved(self, saved):
         if self._globe_keep_btn is None:
             return
@@ -2687,18 +2770,37 @@ class MesoPanel(QWidget):
         time -- so the honest broadcast copy is a fresh subprocess render,
         which also files it exactly the way a Products-page Generate would.
         `interactive=False` pins the run static: an explicit save must
-        produce a file even while Live-figures mode is on."""
+        produce a file even while Live-figures mode is on.
+
+        THE GLOBE is this panel's main view, and an analysis click routes
+        there instead of drawing a chart (_globe_click returns before
+        _show), so there is normally NO figure behind it -- this used to
+        read `page is None` and return, silently, which made the button
+        dead in the mode the panel opens in. Save saves WHAT IS ON SCREEN:
+        the globe when the globe is up, through the same _keep_globe its
+        own chrome button uses, so either button leaves the same file and
+        the same "✓ Saved" state. Broadcast still re-renders the selected
+        product as a launcher job -- that path never needed the figure,
+        only the checked button, and the old early return killed it too.
+        Every remaining way out says why."""
         page = getattr(self._page_widget, "_fb_page", None)
-        if page is None:
-            return
         btn = self._checked()
-        label = btn.text() if btn is not None else page.title
+        label = (btn.text() if btn is not None
+                 else (page.title if page is not None else "this view"))
         if self.saved_look.currentData() == "tv":
             spawn = getattr(self._owner, "_spawn_job", None)
             if callable(spawn):
                 if btn is None:
                     self.status.setText("⚠ Pick a parameter first — the "
                                         "broadcast save re-renders it.")
+                    return
+                if page is None and not self._showing_globe():
+                    # An EMPTY panel must not kick off a launcher job for a
+                    # product nobody has looked at. A globe counts as
+                    # looked at: the branch re-renders the checked button,
+                    # not the figure, so it never needed one.
+                    self.status.setText("⚠ Nothing on screen yet — click a "
+                                        "parameter first.")
                     return
                 cmd, why = self.build_command(btn.subcommand)
                 if cmd is None:
@@ -2711,12 +2813,23 @@ class MesoPanel(QWidget):
                 return
             # No launcher to hand it to (standalone panel): fall through and
             # save the minimal figure rather than silently doing nothing.
+        if self._showing_globe():
+            self._keep_globe_preview(label)
+            return
+        if page is None:
+            self.status.setText(
+                "⚠ Nothing to save yet — click a parameter, or \U0001f5fa "
+                "Chart to draw one.")
+            return
         keep = getattr(self._owner, "_keep_mesoanalysis_preview", None)
         if not callable(keep):
+            self.status.setText("⚠ No Preview deck to save into.")
             return
         path = keep(page.fig, label, self._where())
         if path:
             self.status.setText(f"\U0001f4be Sent to Preview — {label}")
+        else:
+            self.status.setText(f"⚠ Could not send {label} to Preview.")
 
     def _on_map_readout(self, text):
         self._sync_fit_btn()
