@@ -2380,6 +2380,16 @@ class MesoPanel(QWidget):
             return
         if self.stack.currentIndex() != 0:      # a chart is already up
             return
+        # The checked parameter's OWN newest build first -- 300 mb Jet by
+        # default, "where a synoptic look starts", which is what a person
+        # opening the tab should be looking at. Only if that product has
+        # never been built does the newest globe of any product stand in.
+        btn = self._checked()
+        own = getattr(self._owner, "_mapwin_globe_product_path",
+                      lambda s: None)(getattr(btn, "subcommand", None))
+        if own and self.show_globe(own):
+            self._globe_landed = True
+            return
         newest = getattr(self._owner, "_mapwin_globe_newest", lambda: None)()
         if newest and self.show_globe(newest):
             self._globe_landed = True
@@ -2882,14 +2892,14 @@ class MesoPanel(QWidget):
         btn = self._checked()
         if btn is None or self._active is not None:
             return
-        # Globe-first boot: with the region on Global and a built globe on
-        # disk, the OPENING VIEW is the landing pane, and pre-rendering a
-        # full GLOBAL PlateCarree chart behind it would hold the render
-        # queue for minutes against the user's first real ask. Regional
-        # defaults keep the warm chart exactly as before.
-        if self._region() == "Global" and \
-                getattr(self._owner, "_mapwin_globe_newest",
-                        lambda: None)():
+        # Globe-first boot: on Global the opening view is the GLOBE, not a
+        # pre-rendered PlateCarree chart -- rendering one behind the landing
+        # pane would hold the render queue for minutes against the user's
+        # first real ask. land_on_globe is what actually opens it (at boot,
+        # behind the splash, and again on first show); this only declines to
+        # draw a chart nobody asked for. Landing from HERE as well was a
+        # second navigation racing the first, and the pane came up white.
+        if self._region() == "Global":
             self._warm_done = True
             return
         self._warm_key = self.key_for(btn.subcommand)

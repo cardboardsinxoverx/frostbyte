@@ -1705,9 +1705,9 @@ class _StubWeb(QWidget):
 
 
 def test_the_globe_is_the_panels_main_view(win, tmp_path, monkeypatch):
-    """The panel lands on the newest globe off disk — the main view — and
-    the same file shown again reloads rather than being ignored, because a
-    rebuild overwrites its own path."""
+    """The panel lands on a globe off disk — the main view — and the same
+    file shown again reloads rather than being ignored, because a rebuild
+    overwrites its own path."""
     f = tmp_path / "global_300mb.html"
     f.write_text("<html></html>")
     web = _StubWeb()
@@ -1715,6 +1715,8 @@ def test_the_globe_is_the_panels_main_view(win, tmp_path, monkeypatch):
                         raising=False)
     monkeypatch.setattr(owner(), "_mapwin_globe_newest",
                         lambda: str(f), raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda sub: None, raising=False)
     win.land_on_globe()
     assert win.stack.currentWidget() is win._globe_pane
     assert web.urls == [str(f)]
@@ -2631,3 +2633,38 @@ def test_the_boxology_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
     f2.write_text(body)
     assert win.show_globe(str(f2))           # swap -> state re-pushed
     assert any("FB_BOX(true)" in s for s in web.scripts)
+
+
+def test_the_panel_lands_on_the_checked_product_not_just_the_newest(
+        win, tmp_path, monkeypatch):
+    """Evan: "i want wind 300 to be the first thing people see." 300 mb Jet
+    is the parameter checked at construction -- "where a synoptic look
+    starts" -- so the landing shows ITS newest build, and only falls back to
+    whatever globe is newest when that product has never been built."""
+    own = tmp_path / "global_300mb.html"
+    own.write_text("<html></html>")
+    other = tmp_path / "global_mslp.html"
+    other.write_text("<html></html>")
+    web = _StubWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest",
+                        lambda: str(other), raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda sub: str(own) if sub == "wind300" else None,
+                        raising=False)
+    win.land_on_globe()
+    assert web.urls == [str(own)], "the landing ignored the checked product"
+
+
+def test_only_one_thing_lands_the_globe(win, monkeypatch):
+    """land_on_globe is the boot lander -- it runs behind the splash and
+    again on first show. warm_start must NOT navigate as well: two
+    show_globe calls race, the second interrupts the first's load, and the
+    pane comes up WHITE. warm_start's job on Global is only to decline to
+    render a chart nobody asked for."""
+    calls = []
+    monkeypatch.setattr(win, "show_globe", lambda p: calls.append(p) or True)
+    win.region.setCurrentText("Global")
+    win.warm_start()
+    assert calls == [], "warm_start navigated the globe pane"
