@@ -1,0 +1,1696 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+Every live tropical system on one globe — the storm picker as DATA.
+
+Why this exists
+---------------
+Picking a storm used to be a dropdown: two feeds merged into a flat list of
+ids, and you chose one by reading "WP092026" off a menu. That works and it
+tells you nothing. Which of those is the one bearing down on Luzon, which is
+a fish, which two are close enough to be doing the Fujiwhara — a list cannot
+say, and a forecaster answers those questions by LOOKING.
+
+So the same globe the Mesoanalysis tab flies (gui_web/meso_globe.html: spin
+the sphere, scroll into a flat sector, N/S for the polar discs, the state
+maps' terrain under everything) gets a second kind of payload. Every live
+system in every basin lands on it at once — position, best track behind it,
+the official forecast ahead, the cone, the guidance spread, the wind field's
+own footprint — over an environment fill you can switch, with genesis areas
+where nothing is spinning yet. Click a storm and the launcher's rows aim at
+it. The map IS the picker.
+
+The split is fb_meso_web's founding rule, unchanged: Python computes and
+ships geometry, the browser draws. Nothing here rasterizes anything.
+
+One body of meteorology
+-----------------------
+Nothing in this file re-derives science that already exists in the suite:
+
+  * the storm feeds        tc_discussion.list_active_storms (NHC) and
+                           sat_tcweb.active_storms (NRL/JTWC, invests too)
+  * decks and their parse  tc_discussion.fetch_bdeck / fetch_adeck /
+                           spliced_adeck / parse_atcf / official_forecast
+  * intensity colors       fb_track_web.category — the same Saffir-Simpson
+                           fills the drawn spaghetti maps give their dots
+  * the cone               NHC's own GIS polygon when the storm has one
+  * genesis areas          NHC's gtwo_shapefiles.zip, the same source
+                           tropical_outlook_atl reads (all basins here)
+  * deep-layer shear       tropical_shear_atl.fetch_gfs_shear on a world
+                           extent, binned on tc_diagnostics._SHEAR_BINS —
+                           the identical favorability ladder the per-storm
+                           shear trend and the basin shear maps use
+  * SST                    atl_sst_currents.fetch_oisst, painted through
+                           weather_maps' ga_temp colormap on that product's
+                           own normalization
+
+What the page gets
+------------------
+    payload["storms"]   one entry per live system: where it is, what it is,
+                        its history, its official forecast, its cone, its
+                        guidance members, its 34/50/64 kt wind radii
+    payload["gtwo"]     NHC genesis areas (2-day and 7-day) and 0% points
+    payload["tiles"]    the environment fills, each tagged `layer` so the
+                        viewer paints ONE of them and the toggles switch
+    payload["meta"]     title/source/valid, the terrain base, and the flag
+                        that tells the viewer to show ground where no tile
+                        answers (a storm map is not a field map: bare ocean
+                        is the normal case, not a hole in the analysis)
+
+    python fb_storm_globe.py <out_dir> [--no-env] [--quick]
+"""
+
+import concurrent.futures
+import io
+import logging
+import math
+import os
+import re
+import zipfile
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+
+import fb_meso_web
+import fb_web_assets
+
+logger = logging.getLogger(__name__)
+
+# The world the globe opens on. The blend products run to +/-89.5; a storm
+# map has nothing to say above 60 either way, but the TILE still ships the
+# whole band the fills cover so spinning to a pole shows ocean rather than
+# an edge.
+WORLD = (-180.0, 180.0, -80.0, 80.0)
+
+# How far back the best track is drawn, and how far ahead the official
+# forecast runs. Five days each way is the NHC advisory's own horizon.
+HISTORY_H = 120
+FORECAST_H = 120
+
+# HOW OLD A FORECAST MAY BE AND STILL BE A FORECAST.
+#
+# The bug this exists to stop, seen live on AL042026 DOLLY: NHC had stopped
+# advising it (a remnant low, carried only by the NRL feed), so the newest
+# OFCL in its a-deck was the FINAL advisory and `<sid>_5day_latest.zip` was
+# the last cone ever drawn for it. Both were served as current -- a forecast
+# track and a cone sitting eleven degrees of longitude behind a storm that
+# had gone on without them. Nothing in the payload said they were old.
+#
+# Warnings run on a six-hourly cycle and post a few hours behind it, so
+# twelve hours is two cycles of slack. Past that a forecast is history, and
+# a map that draws history as a forecast is worse than one that draws
+# neither.
+FORECAST_MAX_AGE_H = 12.0
+# Guidance gets longer: an a-deck mirror genuinely lags, the plume is
+# labeled with its own cycle in the readout, and a spread one cycle back is
+# still the spread. A DAY back it is not.
+GUIDANCE_MAX_AGE_H = 24.0
+# And a geometric backstop for what the clock cannot catch. Whatever the
+# cycle stamps say, a forecast whose hour-0 position is nowhere near the
+# storm's current fix does not describe this storm's future -- that is the
+# shape the Dolly bug actually took on screen.
+FORECAST_ANCHOR_NM = 180.0
+
+# ---------------------------------------------------------------------------
+# The cone, when NHC does not hand us one.
+#
+# For AL/EP/CP the authoritative cone is NHC's own polygon out of the
+# [storm]_5day_latest.zip and that is what ships. These radii exist for the
+# JTWC basins, which publish no cone GIS at all, and for the rare NHC storm
+# whose zip is missing.
+#
+# They are NOMINAL 2/3-probability track-error circles, and the viewer labels
+# any cone built from them "approx." for exactly that reason: the real tables
+# are re-derived every season from the previous five years of verification,
+# and a swept circle drawn from last season's numbers must never be read as
+# the official product. The shape is right; the season is not pinned.
+_CONE_NM = {
+    "AL": {12: 26, 24: 41, 36: 55, 48: 69, 60: 86, 72: 102, 96: 148, 120: 200},
+    "EP": {12: 25, 24: 38, 36: 51, 48: 64, 60: 78, 72: 90, 96: 128, 120: 165},
+    "CP": {12: 25, 24: 38, 36: 51, 48: 64, 60: 78, 72: 90, 96: 128, 120: 165},
+    # JTWC's basins, off its own annual verification summaries.
+    "WP": {12: 30, 24: 52, 36: 74, 48: 96, 72: 138, 96: 190, 120: 240},
+    "IO": {12: 32, 24: 58, 36: 82, 48: 106, 72: 152, 96: 205, 120: 260},
+    "SH": {12: 32, 24: 58, 36: 82, 48: 106, 72: 152, 96: 205, 120: 260},
+}
+
+# How a guidance aid is CLASSIFIED for drawing.
+#
+# A hardcoded whitelist of model names was the first cut and it was wrong:
+# the public a-deck mirror for the JTWC basins carries no AVNO, no EMX and no
+# OFCL at all -- what it carries is the GEFS, NAVGEM and CMC ensembles
+# (AP01..AP30, NP01..NP20, CP01..CP20 plus their AC00/CC00/NC00 controls),
+# their means, and a handful of deterministic aids. A whitelist drew nothing
+# for a West Pacific typhoon while a genuine 70-member plume sat in the file.
+#
+# So the rule is structural instead. ATCF numbers ensemble members in the last
+# two characters of the tech id, which is a convention every producer follows
+# and which no deterministic aid uses (COAMPS-TC's CHP2..CHP7 nests are three
+# letters and one digit, and stay deterministic where they belong).
+_ENS_RE = re.compile(r"^[A-Z]{2}\d{2}$")
+# Averages of the members above. They are not independent forecasts -- this is
+# the same exclusion tc_discussion.guidance_spread makes when it measures
+# spread -- so they are drawn as their own heavier class rather than counted
+# among the members.
+CONSENSUS_TECHS = frozenset((
+    "AEMN", "CEMN", "NEMN", "EEMN", "TVCN", "TVCE", "TVCX", "HCCA",
+    "IVCN", "IVDR", "GFEX", "CONU", "TCOA", "TCOE",
+))
+OFFICIAL_TECHS = frozenset(("OFCL", "OFCI", "JTWC"))
+# The analysis, not a forecast: CARQ is where the storm IS at the cycle, and
+# drawing it as a guidance line puts a one-point "member" on every storm.
+SKIP_TECHS = frozenset(("CARQ", "BEST", "WRNG"))
+
+
+def _tech_kind(tech):
+    """'ens' | 'cons' | 'det' for a guidance aid, or None to skip it."""
+    if tech in SKIP_TECHS or tech in OFFICIAL_TECHS:
+        return None
+    if tech in CONSENSUS_TECHS:
+        return "cons"
+    if _ENS_RE.match(tech):
+        return "ens"
+    return "det"
+
+
+# WHO WRITES ABOUT A SYSTEM, by basin.
+#
+# Not "which feed did we find it in", which is what the first cut recorded
+# and which is wrong for a whole class of systems: the NRL worldwide list
+# carries Atlantic and East Pacific invests, and it carries storms NHC has
+# stopped advising (AL042026 DOLLY, a remnant low). Tagging those from the
+# feed made the map offer to fetch a JTWC warning for a system in the
+# Caribbean.
+#
+# Warning responsibility is geography. NHC/Miami has the Atlantic and the
+# East Pacific; CPHC/Honolulu has the Central Pacific east of the dateline
+# from 140W (its own outlook, TWOCP, is a different product from Miami's);
+# JTWC/Pearl Harbor has everything west and south.
+WARNING_AGENCY = {"AL": "NHC", "EP": "NHC", "CP": "CPHC",
+                  "WP": "JTWC", "IO": "JTWC", "SH": "JTWC"}
+
+
+def warning_agency(basin):
+    """The office with warning responsibility for `basin`, or "" if the
+    basin is not one we know — in which case the caller says "the warning
+    agency" rather than naming the wrong one."""
+    return WARNING_AGENCY.get((basin or "").strip().upper(), "")
+
+
+_HDRS = {"User-Agent": "FrostByte/1.0"}
+
+
+def _f(v, nd=2):
+    """A finite float rounded for the wire, or None. Every number in this
+    payload goes through here: a NaN that reaches JSON becomes the literal
+    NaN, which is not JSON and takes the whole page down with it."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x):
+        return None
+    return round(x, nd)
+
+
+def _unwrap(pts):
+    """Put a track in one continuous longitude frame.
+
+    Same rule fb_track_web._unwrap applies and for the same reason: ATCF
+    stores East longitude past the dateline as (E - 360), so a West Pacific
+    track drawn raw stretches a line clear across the map. Each step is
+    pulled to within 180 degrees of the one before it.
+
+    The globe then re-wraps for drawing (strokePts breaks a flat-mode line
+    at the antimeridian and the sphere has no seam at all), so what matters
+    here is only that consecutive points stay neighbors.
+    """
+    out, prev = [], None
+    for lon, lat in pts:
+        if lon is None or lat is None:
+            continue
+        v = float(lon)
+        if prev is not None:
+            while v - prev > 180.0:
+                v -= 360.0
+            while prev - v > 180.0:
+                v += 360.0
+        prev = v
+        out.append([round(v, 2), round(float(lat), 2)])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# WHAT IS ALIVE
+# ---------------------------------------------------------------------------
+def active_systems(timeout=25):
+    """Every live system worldwide, in one shape.
+
+    The same two feeds the dropdown picker merges — NHC's CurrentStorms for
+    AL/EP/CP (with intensity, pressure and motion) and the NRL tcweb
+    worldwide list for WP/IO/SH and the invests — with NHC winning any
+    duplicate, because on its own basins NHC is the analysis and tcweb is a
+    satellite catalog that mirrors it.
+
+    Returns a list of dicts. `invest` is the 90-series flag the launcher
+    already keys on: TC Discussion covers named systems but not invests, and
+    the viewer greys an invest's pick accordingly.
+    """
+    out, seen = [], set()
+    try:
+        import tc_discussion
+        for s in (tc_discussion.list_active_storms(timeout=timeout) or []):
+            sid = str(s.get("id") or "").upper()
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            out.append({
+                "id": sid, "name": (s.get("name") or "").upper(),
+                "agency": warning_agency(sid[:2]) or "NHC",
+                # Which feed this turned up in, kept apart from who warns on
+                # it: a system in NHC's active list is being actively
+                # advised, and one that is only in the NRL list is not.
+                "feed": "NHC", "basin": sid[:2],
+                "cls": s.get("classification") or "",
+                "lat": _f(s.get("lat")), "lon": _f(s.get("lon")),
+                "vmax": _f(s.get("vmax_kt"), 0), "mslp": _f(s.get("mslp_mb"), 0),
+                "mdir": s.get("movement_dir"), "mkt": _f(s.get("movement_kt"), 0),
+                "adv": str(s.get("advisory") or ""),
+                # Where NHC's own words live. Carried on the wire so a
+                # right-click on the map can go straight to them instead of
+                # re-asking CurrentStorms for a URL it already had.
+                "adv_url": str(s.get("advisory_url") or ""),
+                "disc_url": str(s.get("discussion_url") or ""),
+                "invest": False,
+            })
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("storm globe: NHC feed failed (%s: %s)",
+                       type(e).__name__, e)
+    try:
+        import sat_tcweb
+        for s in (sat_tcweb.active_storms() or []):
+            m = re.match(r"^([a-z]{2})(\d{2})(\d{4})",
+                         str(s.get("id") or "").lower())
+            if not m:
+                continue
+            sid = "".join(m.groups()).upper()
+            if sid in seen:
+                continue
+            seen.add(sid)
+            num = int(m.group(2))
+            out.append({
+                "id": sid, "name": (s.get("name") or "").upper(),
+                "agency": warning_agency(sid[:2]) or "JTWC",
+                "feed": "NRL", "basin": sid[:2],
+                "cls": s.get("type") or "",
+                "lat": _f(s.get("lat")), "lon": _f(s.get("lon")),
+                "vmax": _f(s.get("vmax"), 0), "mslp": None,
+                "mdir": None, "mkt": None, "adv": "",
+                "adv_url": "", "disc_url": "",
+                "invest": num >= 90,
+            })
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("storm globe: NRL tcweb feed failed (%s: %s)",
+                       type(e).__name__, e)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# ONE STORM'S GEOMETRY
+# ---------------------------------------------------------------------------
+def _bdeck_track(rows):
+    """Best-track history as [[lon, lat, vmax], ...], oldest first.
+
+    A b-deck repeats every fix once per wind-radii threshold (34/50/64 kt),
+    so the rows are collapsed on their cycle before anything is drawn --
+    otherwise a mature hurricane's track is three coincident polylines and
+    the casing under it goes three times as dark.
+    """
+    # BEST at tau 0, and CARQ only where a deck carries no BEST at all.
+    # The first cut took either, first row wins -- which is fine on a real
+    # b-deck (they are pure BEST at tau 0, checked on three live storms) and
+    # wrong the moment anything else reaches this function: CARQ carries
+    # tau -12 and -24 rows on the SAME cycle, so a negative-tau analysis
+    # could become "the fix" and put the marker twelve hours behind the
+    # storm. Requiring tau 0 makes that impossible either way.
+    best, fallback = {}, {}
+    for r in rows:
+        if r.get("tau"):
+            continue                       # tau 0 only; -12 is not a fix
+        if r["tech"] == "BEST":
+            best.setdefault(r["cycle"], r)
+        elif r["tech"] == "CARQ":
+            fallback.setdefault(r["cycle"], r)
+    if not best:
+        best = fallback
+    if not best:
+        return [], None
+    newest = max(best)
+    cut = newest.timestamp() - HISTORY_H * 3600.0
+    keep = [best[c] for c in sorted(best) if c.timestamp() >= cut]
+    # Paired explicitly rather than zipped against a separately built list:
+    # _unwrap DROPS a point with a missing coordinate, and a shorter list
+    # zipped back against the rows would silently pair every later fix with
+    # the wrong intensity.
+    keep = [r for r in keep if r["lon"] is not None and r["lat"] is not None]
+    pts = _unwrap([(r["lon"], r["lat"]) for r in keep])
+    return [[p[0], p[1], _f(r["vmax"], 0)] for p, r in zip(pts, keep)], \
+        (keep[-1] if keep else None)
+
+
+def _wind_radii(rows, fix_cycle):
+    """The 34/50/64 kt quadrant radii (nm, NE/SE/SW/NW) at the latest fix.
+
+    This is the only public record of how big the storm's wind field
+    actually is, and it is what turns a dot on a globe into a system with a
+    footprint. ATCF pads unanalyzed radii with zero, and tc_discussion._col
+    already collapses that to None, so a quadrant that was never analyzed
+    stays absent instead of drawing a zero-radius arc.
+    """
+    out = {}
+    for r in rows:
+        if r["tech"] not in ("BEST", "CARQ") or r["cycle"] != fix_cycle:
+            continue
+        rad = r.get("rad")
+        if rad not in (34, 50, 64):
+            continue
+        q = [_f(x, 0) for x in (r.get("quads") or [])]
+        if len(q) == 4 and any(v for v in q):
+            out[str(rad)] = q
+    return out
+
+
+def _forecast_track(adeck_rows):
+    """(official forecast points, cycle) from the newest cycle that has one.
+
+    NHC's basins carry OFCL in the interagency deck. Walks back through
+    cycles because the newest cycle in an a-deck is routinely a model-only
+    line posted before the official forecast lands.
+    """
+    import tc_discussion
+    cycles = sorted({r["cycle"] for r in adeck_rows
+                     if r["tech"] in ("OFCL", "OFCI")}, reverse=True)
+    for cyc in cycles[:4]:
+        pts = tc_discussion.official_forecast(adeck_rows, cyc)
+        pts = [p for p in pts if p["tau_h"] <= FORECAST_H]
+        if len(pts) >= 2:
+            return pts, cyc
+    return [], None
+
+
+def _jtwc_forecast(sid, basin):
+    """The JTWC official forecast, out of the warning prose.
+
+    The a-decks for the JTWC basins carry no official tech at all -- the
+    forecast exists only in the warning text (tc_discussion says so in
+    parse_jtwc_forecast's own docstring, and the deck audit above confirmed
+    it: WP202026's newest cycle held CARQ and nothing else). So the West
+    Pacific, Indian Ocean and Southern Hemisphere get their forecast line
+    from the same place the TC Discussion reads it.
+    """
+    import tc_discussion
+    try:
+        txt = tc_discussion.fetch_jtwc_warning(sid)
+        if not txt:
+            return [], None
+        base, pts = tc_discussion.parse_jtwc_forecast(txt, basin)
+        # The warning file stays on the server after the FINAL warning, so
+        # "it fetched" is not "it is current" -- the base time decides.
+        return ([p for p in pts if p["tau_h"] <= FORECAST_H],
+                _dtg_age_h(base))
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("storm globe: %s JTWC warning unavailable (%s)", sid, e)
+        return [], None
+
+
+def _guidance_cycle(adeck_rows):
+    """The newest cycle with a real spread on it, or None.
+
+    "Newest cycle" alone is not it: a deck's last cycle is often one aid's
+    early row, and drawing that as the guidance would show a single line
+    where forty exist six hours back. This takes the newest cycle carrying
+    at least three distinct forecast aids.
+    """
+    by_cycle = {}
+    for r in adeck_rows:
+        k = _tech_kind(r["tech"])
+        if k is None or r["tau"] <= 0:
+            continue
+        by_cycle.setdefault(r["cycle"], set()).add(r["tech"])
+    for cyc in sorted(by_cycle, reverse=True):
+        if len(by_cycle[cyc]) >= 3:
+            return cyc
+    return max(by_cycle) if by_cycle else None
+
+
+def _members(adeck_rows, cycle):
+    """The guidance spread at `cycle` as drawable polylines.
+
+    One line per aid, taus ascending, deduped on tau because an a-deck
+    repeats a model's row per wind threshold exactly as a b-deck does. Each
+    line carries its class so the viewer can draw an ensemble member as a
+    hairline, a consensus aid as a solid line, and a deterministic model as
+    something you can actually pick out of the plume.
+    """
+    by_tech = {}
+    for r in adeck_rows:
+        if r["cycle"] != cycle:
+            continue
+        kind = _tech_kind(r["tech"])
+        if kind is None or r["tau"] > FORECAST_H:
+            continue
+        by_tech.setdefault(r["tech"], {}).setdefault(r["tau"], r)
+    out = []
+    for tech, taus in sorted(by_tech.items()):
+        rows = [taus[t] for t in sorted(taus)]
+        if len(rows) < 2:
+            continue
+        out.append({"tech": tech, "kind": _tech_kind(tech),
+                    "pts": _unwrap([(r["lon"], r["lat"]) for r in rows])})
+    return out
+
+
+def _swept_cone(fcst, basin):
+    """A cone swept from nominal track-error circles along `fcst`.
+
+    The cone IS a swept circle -- the envelope of the 2/3-probability
+    circles at each forecast time -- so this builds it the way NHC defines
+    it rather than approximating the shape some other way: interpolate a
+    radius at each point, walk the left-hand offsets out and the right-hand
+    offsets back, and close on the final circle.
+
+    Used ONLY where no official polygon exists (the JTWC basins). The radii
+    are nominal, the payload says so, and the viewer draws it dashed and
+    labeled "approx." so it can never be mistaken for NHC's own product.
+    """
+    table = _CONE_NM.get(basin)
+    if not table or len(fcst) < 2:
+        return []
+    taus = sorted(table)
+
+    def radius(tau):
+        if tau <= taus[0]:
+            return table[taus[0]] * (tau / max(taus[0], 1e-6))
+        for a, b in zip(taus, taus[1:]):
+            if a <= tau <= b:
+                f = (tau - a) / (b - a)
+                return table[a] + (table[b] - table[a]) * f
+        return table[taus[-1]]
+
+    # DENSIFY the centerline first. A JTWC warning gives four forecast
+    # points across five days; sweeping circles off four points draws a
+    # cone with four corners, which reads as a claim about where the track
+    # bends rather than as the smooth envelope the cone actually is.
+    # Resampling to 6-hourly along the great-circle-ish segments costs
+    # nothing and puts the boundary where the swept circles really are.
+    raw = _unwrap([(p["lon"], p["lat"]) for p in fcst])
+    # ftaus, not taus: `taus` is the RADIUS TABLE's tau ladder, closed over
+    # by radius() above. Rebinding it here silently fed the forecast's own
+    # taus into the table lookup and the cone came back empty.
+    ftaus = [float(p["tau_h"]) for p in fcst]
+    pts, tau_at = [], []
+    for i in range(len(raw) - 1):
+        span = ftaus[i + 1] - ftaus[i]
+        steps = max(1, int(round(span / 6.0)))
+        for k in range(steps):
+            f = k / float(steps)
+            pts.append([raw[i][0] + (raw[i + 1][0] - raw[i][0]) * f,
+                        raw[i][1] + (raw[i + 1][1] - raw[i][1]) * f])
+            tau_at.append(ftaus[i] + span * f)
+    pts.append(raw[-1])
+    tau_at.append(ftaus[-1])
+    rads = [radius(t) for t in tau_at]
+    left, right = [], []
+    for i, (p, r_nm) in enumerate(zip(pts, rads)):
+        lon, lat = p
+        # Local heading, in the plane the map draws: dlon shrinks with
+        # latitude, so the offset that looks perpendicular on screen is
+        # computed in that same stretched frame and then converted back.
+        j0, j1 = max(0, i - 1), min(len(pts) - 1, i + 1)
+        clat = max(0.15, math.cos(math.radians(lat)))
+        dx = (pts[j1][0] - pts[j0][0]) * clat
+        dy = pts[j1][1] - pts[j0][1]
+        n = math.hypot(dx, dy) or 1.0
+        # perpendicular, in degrees of latitude
+        r_deg = r_nm / 60.0
+        px, py = -dy / n * r_deg, dx / n * r_deg
+        left.append([lon + px / clat, lat + py])
+        right.append([lon - px / clat, lat - py])
+        if i == len(pts) - 1:
+            # cap the far end with the last circle rather than a flat chord
+            for k in range(1, 12):
+                a = math.pi * k / 12.0
+                ca, sa = math.cos(a), math.sin(a)
+                ex = (px * ca + dx / n * r_deg * sa)
+                ey = (py * ca + dy / n * r_deg * sa)
+                left.append([lon + ex / clat, lat + ey])
+    ring = left + right[::-1]
+    return [[round(x, 2), round(y, 2)] for x, y in ring]
+
+
+def _hours_since(when):
+    """Hours between `when` (aware UTC) and now, or None."""
+    if when is None:
+        return None
+    try:
+        return (datetime.now(timezone.utc) - when).total_seconds() / 3600.0
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _dtg_age_h(dtg):
+    """Hours since a JTWC 'DDHHMM' warning base time, or None.
+
+    Same month-rollover care tc_discussion._product_age_h takes: the day of
+    month is all the stamp carries, so a stamp from last month must not read
+    as one from next week.
+    """
+    if not dtg or len(str(dtg)) != 6:
+        return None
+    try:
+        dd, hh, mm = (int(str(dtg)[i:i + 2]) for i in (0, 2, 4))
+    except ValueError:
+        return None
+    now = datetime.now(timezone.utc)
+    try:
+        t = now.replace(day=dd, hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError:
+        return None
+    if t > now + timedelta(hours=6):
+        t -= timedelta(days=28)
+    return max(0.0, (now - t).total_seconds() / 3600.0)
+
+
+def _forecast_is_current(fcst, age_h, lat, lon):
+    """(ok, why) for an official forecast that is about to be drawn.
+
+    Two independent tests, because they fail in different ways. The CLOCK
+    catches a storm the agency stopped advising -- its last forecast stays
+    on the server forever and nothing in the file says it is final. The
+    ANCHOR catches everything else: a forecast whose hour-0 position is not
+    where the storm is cannot be describing this storm's future, whatever
+    its header claims.
+    """
+    if not fcst:
+        return False, ""
+    if age_h is not None and age_h > FORECAST_MAX_AGE_H:
+        return False, f"last forecast {age_h:.0f} h ago"
+    if lat is None or lon is None:
+        return True, ""
+    p0 = min(fcst, key=lambda p: p["tau_h"])
+    if p0["tau_h"] > 6:
+        return True, ""            # no hour-0 row to anchor against
+    d = _haversine_nm(lat, lon, p0["lat"], p0["lon"])
+    if d > FORECAST_ANCHOR_NM:
+        return False, f"forecast starts {d:.0f} nm from the current fix"
+    return True, ""
+
+
+def _members_anchored(members, lat, lon):
+    """(ok, why) for a guidance plume about to be drawn.
+
+    Measured on the members' own starting points rather than on the cycle
+    stamp: a deck can post a fresh cycle whose aids all begin at the last
+    analyzed position, and that is exactly as detached as an old cycle.
+    """
+    if lat is None or lon is None or not members:
+        return True, ""
+    d = [_haversine_nm(lat, lon, m["pts"][0][1], m["pts"][0][0])
+         for m in members if m.get("pts")]
+    if not d:
+        return True, ""
+    d.sort()
+    med = d[len(d) // 2]
+    if med > FORECAST_ANCHOR_NM:
+        return False, f"guidance starts {med:.0f} nm from the current fix"
+    return True, ""
+
+
+def _haversine_nm(lat1, lon1, lat2, lon2):
+    """Great-circle distance in nautical miles."""
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (math.sin(dlat / 2) ** 2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2))
+         * math.sin(dlon / 2) ** 2)
+    return 2 * math.asin(min(1.0, math.sqrt(a))) * 3440.065
+
+
+def _nhc_cone(sid, adv=""):
+    """NHC's OWN cone polygon for this storm, or [].
+
+    The [storm]_5day_latest.zip is the same GIS package tropical_atl reads
+    for coastal watch/warning breakpoints; the `pgn` layer in it is the cone
+    of uncertainty exactly as NHC drew it, so where this answers there is no
+    reason to sweep our own.
+    """
+    import requests
+    try:
+        import shapefile                                   # pyshp
+    except Exception:                                          # noqa: BLE001
+        return []
+    urls = []
+    if adv:
+        digits = "".join(ch for ch in str(adv) if ch.isdigit())
+        if digits:
+            urls.append("https://www.nhc.noaa.gov/gis/forecast/archive/"
+                        f"{sid.lower()}_5day_{digits.zfill(3)}.zip")
+    urls.append("https://www.nhc.noaa.gov/gis/forecast/archive/"
+                f"{sid.lower()}_5day_latest.zip")
+    for url in urls:
+        try:
+            r = requests.get(url, headers=_HDRS, timeout=25)
+            if r.status_code != 200 or len(r.content) < 500:
+                continue
+            with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+                names = zf.namelist()
+                base = None
+                for n in names:
+                    low = n.lower()
+                    if low.endswith(".shp") and "pgn" in low:
+                        base = n[:-4]
+                        break
+                if base is None:
+                    continue
+                sf = shapefile.Reader(
+                    shp=io.BytesIO(zf.read(base + ".shp")),
+                    dbf=io.BytesIO(zf.read(base + ".dbf")),
+                    shx=io.BytesIO(zf.read(base + ".shx")))
+                shapes = sf.shapes()
+                if not shapes:
+                    continue
+                # The cone is one polygon; take the largest part so a
+                # multipart record cannot ship a stray islet as the cone.
+                best, best_n = None, -1
+                for sh in shapes:
+                    parts = list(sh.parts) + [len(sh.points)]
+                    for a, b in zip(parts, parts[1:]):
+                        if b - a > best_n:
+                            best_n, best = b - a, sh.points[a:b]
+                if best:
+                    return [[round(float(x), 2), round(float(y), 2)]
+                            for x, y in best]
+        except Exception as e:                                 # noqa: BLE001
+            logger.info("storm globe: cone %s from %s failed (%s)",
+                        sid, url.rsplit("/", 1)[-1], e)
+    return []
+
+
+def storm_layers(sys_):
+    """Everything drawable for ONE system, merged into its dict.
+
+    Every fetch is guarded independently: a storm whose a-deck has not been
+    posted yet still gets its history and its marker, and one whose decks
+    are entirely missing (a fresh invest, usually) still gets the position
+    the feed gave it. A picker that drops a storm because a track file was
+    late is worse than one that shows the storm with less on it.
+    """
+    import tc_discussion
+    sid = sys_["id"]
+    sys_.setdefault("hist", [])
+    sys_.setdefault("fcst", [])
+    sys_.setdefault("cone", [])
+    sys_.setdefault("cone_src", "")
+    sys_.setdefault("members", [])
+    sys_.setdefault("radii", {})
+    try:
+        btxt = tc_discussion.fetch_bdeck(sid)
+        if btxt:
+            brows = tc_discussion.parse_atcf(btxt)
+            sys_["hist"], fix = _bdeck_track(brows)
+            if fix is not None:
+                sys_["radii"] = _wind_radii(brows, fix["cycle"])
+                # The feed's position can lag the deck by a fix; where the
+                # b-deck is newer it IS the analysis, so the marker moves.
+                if sys_.get("lat") is None or sys_.get("lon") is None:
+                    sys_["lat"], sys_["lon"] = _f(fix["lat"]), _f(fix["lon"])
+                if sys_.get("vmax") is None:
+                    sys_["vmax"] = _f(fix["vmax"], 0)
+                if sys_.get("mslp") is None:
+                    sys_["mslp"] = _f(fix["mslp"], 0)
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("storm globe: %s b-deck unavailable (%s)", sid, e)
+    try:
+        # The archive first: the tropical plotters splice HAFS, the GFS
+        # tracker, COAMPS-TC, ECMWF and the house aids from their own feeds
+        # and archive the result, which for a JTWC storm routinely carries
+        # eight aids where the aggregated public deck carries none.
+        atxt = None
+        spliced = tc_discussion.spliced_adeck(sid)
+        if spliced and spliced[0]:
+            atxt = spliced[0]
+        if not atxt:
+            atxt = tc_discussion.fetch_adeck(sid)
+        fcst, age_h = [], None
+        if atxt:
+            arows = tc_discussion.parse_atcf(atxt)
+            fcst, cyc = _forecast_track(arows)
+            age_h = _hours_since(cyc)
+            # The guidance cycle is chosen on its OWN evidence rather than
+            # taken from the official track: for the JTWC basins there is no
+            # official row in the deck at all, and keying the plume off one
+            # would have drawn nothing over a live 70-member ensemble.
+            gcyc = _guidance_cycle(arows)
+            gage = _hours_since(gcyc)
+            mem = _members(arows, gcyc) if gcyc is not None else []
+            # The plume gets BOTH gates the official forecast gets. Dolly
+            # is why: its models kept running twenty hours after NHC's last
+            # advisory, so the clock alone let a plume through that started
+            # where the storm had been the previous evening. A spread drawn
+            # from a superseded position is noise wearing the authority of
+            # a forecast.
+            gok = bool(mem) and (gage is None or gage <= GUIDANCE_MAX_AGE_H)
+            if gok:
+                gok, gwhy = _members_anchored(mem, sys_.get("lat"),
+                                              sys_.get("lon"))
+            if gok:
+                sys_["members"] = mem
+                sys_["cycle"] = gcyc.strftime("%d/%HZ")
+            elif mem:
+                sys_["guidance_stale_h"] = (round(gage, 1)
+                                            if gage is not None else None)
+        if not fcst:
+            fcst, age_h = _jtwc_forecast(sid, sys_["basin"])
+        ok, why = _forecast_is_current(fcst, age_h, sys_.get("lat"),
+                                       sys_.get("lon"))
+        if not ok:
+            if fcst:
+                # The reader gets told, on the storm, why the line they
+                # expect is not there.
+                sys_["no_fcst"] = why
+                logger.info("storm globe: %s forecast withheld (%s)",
+                            sid, why)
+            fcst = []
+        sys_["fcst"] = [{"tau": p["tau_h"], "lon": _f(p["lon"]),
+                         "lat": _f(p["lat"]), "vmax": _f(p["vmax_kt"], 0)}
+                        for p in fcst]
+        if fcst:
+            # The cone rides the forecast it belongs to: with no current
+            # forecast there is nothing for a cone to be the uncertainty OF,
+            # and `<sid>_5day_latest.zip` would happily hand over the last
+            # one this storm ever had.
+            if sys_["basin"] in ("AL", "EP", "CP"):
+                sys_["cone"] = _nhc_cone(sid, sys_.get("adv"))
+                sys_["cone_src"] = "NHC" if sys_["cone"] else ""
+            if not sys_["cone"]:
+                sys_["cone"] = _swept_cone(fcst, sys_["basin"])
+                sys_["cone_src"] = "approx" if sys_["cone"] else ""
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("storm globe: %s guidance unavailable (%s)", sid, e)
+    return sys_
+
+
+# ---------------------------------------------------------------------------
+# WHAT THE WARNING AGENCY ACTUALLY SAID
+# ---------------------------------------------------------------------------
+# The basin outlooks, for systems that have no advisory of their own. An
+# invest IS the outlook's subject -- "a tropical wave over the central
+# Atlantic ... 30 percent through 7 days" is the only official prose that
+# exists about it -- so a right-click on one goes here rather than coming
+# back empty.
+_TWO_URL = {
+    "AL": "https://www.nhc.noaa.gov/text/MIATWOAT.shtml",
+    "EP": "https://www.nhc.noaa.gov/text/MIATWOEP.shtml",
+    "CP": "https://www.nhc.noaa.gov/text/HFOTWOCP.shtml",
+}
+# JTWC issues its outlook as TWO bulletins, not one, and they split by
+# geography rather than by hemisphere:
+#
+#   ABPW10  "WESTERN AND SOUTH PACIFIC OCEANS" — the West Pacific (180 to
+#           the Malay Peninsula) and the South Pacific (South America to
+#           135E)
+#   ABIO10  "INDIAN OCEAN" — the North Indian Ocean (Malay Peninsula west
+#           to Africa) and the South Indian Ocean (135E west to Africa)
+#
+# So the Southern Hemisphere is cut at 135E and belongs to whichever
+# bulletin's box it falls in. The first cut served ABPW10 to everything,
+# which handed a Bay of Bengal invest a West Pacific bulletin that does not
+# mention it.
+_ABPW_URL = "https://www.metoc.navy.mil/jtwc/products/abpwweb.txt"
+_ABIO_URL = "https://www.metoc.navy.mil/jtwc/products/abioweb.txt"
+
+
+def jtwc_outlook_url(basin, lon=None):
+    """Which JTWC bulletin actually covers this system."""
+    b = (basin or "").strip().upper()
+    if b == "IO":
+        return _ABIO_URL
+    if b == "SH":
+        try:
+            v = ((float(lon) + 180.0) % 360.0) - 180.0
+        except (TypeError, ValueError):
+            return _ABPW_URL          # unplaceable: the bigger box
+        return _ABIO_URL if 0.0 <= v < 135.0 else _ABPW_URL
+    return _ABPW_URL
+
+
+def _clean_product(text):
+    """A WMO text product, with the web page's leftovers off the front.
+
+    The NHC text pages are HTML wrappers around a <pre>, and the wrapper's
+    navigation ("en Español") survives the tag strip and lands above the
+    WMO header. Everything from the header on is the product.
+    """
+    t = (text or "").replace("\r\n", "\n").strip()
+    m = re.search(r"^[A-Z]{4}\d{2}\s+[A-Z]{4}\s+\d{6}", t, re.M)
+    if m and m.start() < 400:
+        t = t[m.start():]
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+def _fetch_jtwc_outlook(url, timeout=20):
+    """JTWC's Significant Tropical Weather Advisory — the JTWC-basin twin of
+    NHC's outlook, and the only prose that covers a bare invest. Same
+    bulletin family tropical_outlook_wpac parses its disturbance rings
+    from."""
+    import requests
+    try:
+        r = requests.get(url, headers=_HDRS, verify=False, timeout=timeout)
+        if r.status_code == 200 and "SIGNIFICANT TROPICAL" in r.text.upper():
+            return r.text
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("storm globe: %s unavailable (%s)",
+                    url.rsplit("/", 1)[-1], e)
+    return ""
+
+
+def official_text(storm, timeout=20):
+    """Everything the warning agency has written about ONE system, now.
+
+    Fetched at ASK TIME rather than baked into the page: these products roll
+    on the six-hourly warning cycle and the map on screen may be an hour
+    old, so a discussion carried in the payload would routinely be a cycle
+    behind the storm drawn next to it.
+
+    Returns a list of {title, body, age_h, source} — newest product first,
+    empty when the agency has published nothing. Each entry's `age_h` comes
+    from the product's own WMO header, because a six-hour-old discussion can
+    be behind FrostByte's satellite reads rather than ahead of them and the
+    reader has to be able to see which.
+
+    Both agencies' products are US Government works and carry no copyright.
+    They are shown verbatim and attributed, never paraphrased into the app's
+    own voice: the reader is asking what NHC said, not what we make of it.
+    """
+    import tc_discussion as td
+    sid = str(storm.get("id") or "")
+    basin = (storm.get("basin") or sid[:2]).upper()
+    # By BASIN, so a Caribbean system found in the NRL list is not asked of
+    # JTWC. `agency` on the payload already says the same thing; this reads
+    # it from the id so the function is right about a storm dict assembled
+    # anywhere else too.
+    agency = warning_agency(basin) or storm.get("agency") or ""
+    nhc_side = agency in ("NHC", "CPHC")
+    out = []
+
+    def _add(title, body, source):
+        body = _clean_product(body)
+        if len(body) < 40:
+            return
+        out.append({"title": title, "body": body, "source": source,
+                    "age_h": td._product_age_h(body)})
+
+    if not storm.get("invest"):
+        if nhc_side:
+            try:
+                _add("Forecast Discussion",
+                     td.fetch_advisory_text(storm.get("disc_url") or "",
+                                            timeout=timeout),
+                     f"{agency} / NWS")
+            except Exception as e:                             # noqa: BLE001
+                logger.info("storm globe: %s discussion failed (%s)", sid, e)
+            try:
+                _add("Public Advisory",
+                     td.fetch_advisory_text(storm.get("adv_url") or "",
+                                            timeout=timeout),
+                     f"{agency} / NWS")
+            except Exception as e:                             # noqa: BLE001
+                logger.info("storm globe: %s advisory failed (%s)", sid, e)
+        else:
+            try:
+                _add("Prognostic Reasoning",
+                     td.fetch_official_reasoning(sid, "JTWC", timeout=timeout),
+                     "JTWC")
+            except Exception as e:                             # noqa: BLE001
+                logger.info("storm globe: %s reasoning failed (%s)", sid, e)
+            try:
+                _add("Warning", td.fetch_jtwc_warning(sid, timeout=timeout),
+                     "JTWC")
+            except Exception as e:                             # noqa: BLE001
+                logger.info("storm globe: %s warning failed (%s)", sid, e)
+
+    # The basin outlook: the whole answer for an invest, and a useful last
+    # resort for a named system whose own products did not come back.
+    if not out or storm.get("invest"):
+        if basin in _TWO_URL:
+            try:
+                _add("Tropical Weather Outlook",
+                     td.fetch_advisory_text(_TWO_URL[basin], timeout=timeout),
+                     f"{agency or 'NHC'} / NWS")
+            except Exception as e:                             # noqa: BLE001
+                logger.info("storm globe: outlook failed (%s)", e)
+        else:
+            _add("Significant Tropical Weather Advisory",
+                 _fetch_jtwc_outlook(
+                     jtwc_outlook_url(basin, storm.get("lon")), timeout),
+                 "JTWC")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# WHERE NOTHING IS SPINNING YET
+# ---------------------------------------------------------------------------
+def genesis_areas(timeout=25):
+    """NHC's graphical outlook: the genesis areas and the 0% points.
+
+    tropical_outlook_atl reads the same zip and keeps only its own basin;
+    a world map wants all of them, so this filters nothing and carries the
+    BASIN attribute through for the readout. Both windows ride: the 7-day
+    odds are what the outlook headlines, the 2-day are what decides whether
+    anyone is up tonight.
+
+    The MOTION LINES ride too — NHC's own arrow from the X to the area it
+    is expected to move into. The rule the drawn outlook already states,
+    kept verbatim here: they only publish a line when they mean it, most
+    areas ship none, and anything synthesized instead (an X-to-centroid
+    arc, say) is a forecast movement NHC never issued. A missing line means
+    NO arrow.
+    """
+    import requests
+    try:
+        import shapefile                                   # pyshp
+    except Exception:                                          # noqa: BLE001
+        logger.info("storm globe: pyshp missing; genesis areas skipped")
+        return {"areas": [], "points": [], "lines": []}
+    out = {"areas": [], "points": [], "lines": []}
+    try:
+        r = requests.get("https://www.nhc.noaa.gov/xgtwo/gtwo_shapefiles.zip",
+                         headers=_HDRS, timeout=timeout)
+        if r.status_code != 200:
+            return out
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            names = zf.namelist()
+
+            def _reader(prefix):
+                base = next((n[:-4] for n in names
+                             if n.startswith(prefix) and n.endswith(".shp")),
+                            None)
+                if base is None:
+                    return None, []
+                sf = shapefile.Reader(
+                    shp=io.BytesIO(zf.read(base + ".shp")),
+                    dbf=io.BytesIO(zf.read(base + ".dbf")),
+                    shx=io.BytesIO(zf.read(base + ".shx")))
+                return sf, [f[0] for f in sf.fields[1:]]
+
+            sf, fields = _reader("gtwo_areas_")
+            if sf is not None:
+                def _pct(rec, key):
+                    if key not in fields:
+                        return None
+                    v = rec[fields.index(key)]
+                    try:
+                        return int(str(v).replace("%", "").strip() or 0)
+                    except (TypeError, ValueError):
+                        return None
+                def _area_id(rec):
+                    """NHC's AREA tag ('1', '2'...), the only thing tying a
+                    polygon, its X and its motion line together. Two areas
+                    routinely share a formation chance, so the odds alone
+                    cannot pair them."""
+                    if "AREA" not in fields:
+                        return ""
+                    return str(rec[fields.index("AREA")]).strip()
+
+                for sh, rec in zip(sf.shapes(), sf.records()):
+                    if not sh.points:
+                        continue
+                    parts = list(sh.parts) + [len(sh.points)]
+                    for a, b in zip(parts, parts[1:]):
+                        ring = sh.points[a:b]
+                        if len(ring) < 3:
+                            continue
+                        bsn = (str(rec[fields.index("BASIN")]).strip()
+                               if "BASIN" in fields else "")
+                        out["areas"].append({
+                            "pts": [[round(float(x), 2), round(float(y), 2)]
+                                    for x, y in ring],
+                            "d2": _pct(rec, "PROB2DAY"),
+                            "d7": _pct(rec, "PROB7DAY"),
+                            "basin": bsn,
+                            "area": _area_id(rec),
+                        })
+            sf, fields = _reader("gtwo_points_")
+            if sf is not None:
+                for sh, rec in zip(sf.shapes(), sf.records()):
+                    if not sh.points:
+                        continue
+                    x, y = sh.points[0]
+
+                    def _p(key):
+                        if key not in fields:
+                            return None
+                        try:
+                            return int(str(rec[fields.index(key)])
+                                       .replace("%", "").strip() or 0)
+                        except (TypeError, ValueError):
+                            return None
+                    out["points"].append({
+                        "lon": round(float(x), 2), "lat": round(float(y), 2),
+                        "d2": _p("PROB2DAY"), "d7": _p("PROB7DAY"),
+                        "basin": (str(rec[fields.index("BASIN")]).strip()
+                                  if "BASIN" in fields else ""),
+                        "area": (str(rec[fields.index("AREA")]).strip()
+                                 if "AREA" in fields else ""),
+                    })
+            sf, fields = _reader("gtwo_lines_")
+            if sf is not None:
+                # Where each area's X is, so the arrow can be pointed
+                # DOWNSTREAM: NHC's vertex order is not guaranteed, and an
+                # arrow drawn backwards says the disturbance is heading for
+                # where it already is.
+                # Keyed on BASIN + AREA, not AREA alone: NHC numbers its
+                # areas per basin, so "1" is both a Gulf disturbance and one
+                # off Mexico on the same day, and the bare number would let
+                # a Pacific X decide which way an Atlantic arrow points.
+                xs = {(p.get("basin", ""), p["area"]): (p["lon"], p["lat"])
+                      for p in out["points"] if p.get("area")}
+                for sh, rec in zip(sf.shapes(), sf.records()):
+                    if not sh.points:
+                        continue
+                    aid = (str(rec[fields.index("AREA")]).strip()
+                           if "AREA" in fields else "")
+                    bsn = (str(rec[fields.index("BASIN")]).strip()
+                           if "BASIN" in fields else "")
+                    track = [(float(x), float(y)) for x, y in sh.points]
+                    if len(track) < 2:
+                        continue
+                    x0 = xs.get((bsn, aid))
+                    if x0 is not None:
+                        head = ((track[0][0] - x0[0]) ** 2
+                                + (track[0][1] - x0[1]) ** 2)
+                        tail = ((track[-1][0] - x0[0]) ** 2
+                                + (track[-1][1] - x0[1]) ** 2)
+                        if tail < head:
+                            track.reverse()
+                    # 300 vertices is far more than any arrow shows; thin
+                    # them, but always keep the last so the head lands
+                    # where NHC put it (the drawn outlook's own rule).
+                    step = max(1, len(track) // 24)
+                    pts = track[::step]
+                    if pts[-1] != track[-1]:
+                        pts.append(track[-1])
+                    out["lines"].append({
+                        "pts": [[round(x, 2), round(y, 2)] for x, y in pts],
+                        "area": aid, "basin": bsn,
+                    })
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("storm globe: genesis outlook unavailable (%s: %s)",
+                       type(e).__name__, e)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# THE ENVIRONMENT UNDER IT ALL
+# ---------------------------------------------------------------------------
+def _mesh(lon, lat):
+    """(grid_x, grid_y) for fb_meso_web.tile from 1-D axes."""
+    return np.meshgrid(np.asarray(lon, dtype="float64"),
+                       np.asarray(lat, dtype="float64"))
+
+
+def _iso_lines(grid_x, grid_y, field, levels, step_deg=0.5, key=None):
+    """A field's isolines as polylines, one entry per level.
+
+    Same tracing the height ladders and the surface isobars go through
+    (fb_meso_global._height_lines / _mslp_lines): contourpy on the thinned
+    grid, geometry on the wire, the browser draws it. Thinned harder than
+    the fill because an isotherm is a LINE the eye follows and a 0.25 deg
+    OISST field traces one with more vertices than any screen can show --
+    the payload was four times the size of the temperature field it
+    described before this stride went in.
+    """
+    import contourpy
+    sx, sy = fb_meso_web._thin(grid_x, grid_y, step_deg)
+    gx = np.asarray(grid_x)[::sy, ::sx]
+    gy = np.asarray(grid_y)[::sy, ::sx]
+    fv = np.asarray(field, dtype="float64")[::sy, ::sx]
+    cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(fv))
+    out = []
+    for lvl in levels:
+        for seg in cg.lines(float(lvl)):
+            seg = np.asarray(seg)
+            if seg.shape[0] < 4:
+                continue
+            ln = {"v": float(lvl),
+                  "pts": [[round(float(a), 2), round(float(b), 2)]
+                          for a, b in seg[::2]]}
+            # A KEY isoline is one the reader is always looking for, so it
+            # is exempt from the viewer's zoom thinning and drawn heavier.
+            # Which line that is, is meteorology, so it is decided here and
+            # not in the browser.
+            if key is not None and abs(float(lvl) - float(key)) < 1e-6:
+                ln["key"] = True
+            out.append(ln)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# THE ENVIRONMENT MENU
+#
+# What CIMSS's TCTrak puts beside a storm, as far as this suite can actually
+# source it: the ocean under the system, the shear over it, the moisture
+# around it, the spin below and the outflow above, and where the deep-layer
+# flow is going to take it. One GFS subset feeds all of them.
+#
+# NOT here, and why: ocean heat content (RSMAS publishes no feed this app
+# reaches), maximum potential intensity (Emanuel's, which needs a sounding
+# stack this build does not assemble), and everything imagery-side --
+# IR/WV/VIS, AMSU and ATMS channels, 85/183 GHz microwave, GLM lightning,
+# ASCAT and scatterometer winds. Those are pipelines, not layers, and the
+# per-storm satellite work already lives in tc_discussion's microwave and
+# infrared structure reads.
+#
+# spec: (label, source expression, colormap, lo, hi, alpha, tick step)
+# Every derivation is the ENGINE's -- weather_maps.compute_vorticity and
+# compute_divergence through fb_meso_global._derive's own dispatch -- so a
+# retuned chart moves this map with it.
+GFS_LEVELS = (200, 500, 850)
+_GFS_CACHE_TAG = "fb_stormglobe_gfs"
+
+
+def _gfs_fields(timeout=180):
+    """One global GFS f000 subset carrying every environment layer's input.
+
+    Deliberately NOT tropical_shear_atl.fetch_gfs_shear: that function is
+    UGRD/VGRD at two levels and its cache key belongs to the shear charts,
+    while this needs five variables at four levels. What IS shared is the
+    interpretation -- the deep-layer shear built from these fields is binned
+    on tc_diagnostics._SHEAR_BINS through that module's own colormap, so
+    green here means what green means on the per-storm shear trend.
+
+    Returns a dict of 2-D arrays plus `lon`, `lat`, `cycle`, or None.
+    Cached per cycle beside the other NOMADS pulls; a cache hit makes the
+    whole environment half of a rebuild free.
+    """
+    import tempfile
+    import requests
+    now = datetime.now(timezone.utc)
+    base = (now - timedelta(hours=3, minutes=30)).replace(
+        minute=0, second=0, microsecond=0)
+    newest = base.replace(hour=(base.hour // 6) * 6)
+    lev_q = ("".join(f"&lev_{lv}_mb=on" for lv in sorted(set(GFS_LEVELS) | {700}))
+             + "&lev_mean_sea_level=on"
+             + "&lev_entire_atmosphere_%5C%28considered_as_a_single_layer%5C%29=on")
+    var_q = ("&var_UGRD=on&var_VGRD=on&var_RH=on&var_PWAT=on&var_PRMSL=on")
+    tmp = tempfile.gettempdir()
+    for k in range(5):
+        cyc = newest - timedelta(hours=6 * k)
+        key = cyc.strftime("%Y%m%d%H")
+        cache = os.path.join(tmp, f"{_GFS_CACHE_TAG}_{key}.npz")
+        if os.path.exists(cache):
+            try:
+                with np.load(cache) as d:
+                    out = {n: d[n].copy() for n in d.files}
+                out["cycle"] = cyc
+                logger.info("storm globe: GFS field cache hit (%s)", key)
+                return out
+            except Exception:                                  # noqa: BLE001
+                pass                       # unreadable cache: refetch below
+        url = (tropical_shear_url()
+               + f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
+                 f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000"
+               + var_q + lev_q + "&subregion=&leftlon=-180&rightlon=180"
+                                 "&toplat=85&bottomlat=-85")
+        logger.info("storm globe: GFS fields, trying %s f000", key)
+        try:
+            r = requests.get(url, headers=_HDRS, timeout=timeout,
+                             allow_redirects=False)
+        except Exception as e:                                 # noqa: BLE001
+            logger.info("storm globe: %s request failed (%s)", key, e)
+            continue
+        # A redirect or an HTML body is NOMADS refusing us, not a missing
+        # cycle -- the same distinction fetch_gfs_shear draws.
+        if (r.status_code != 200 or len(r.content) < 5000
+                or r.content[:1] == b"<"):
+            logger.info("storm globe: %s unavailable (HTTP %s, %d bytes)",
+                        key, r.status_code, len(r.content))
+            continue
+        got = _read_gfs_grib(r.content)
+        if got is None:
+            continue
+        got["cycle"] = cyc
+        try:
+            np.savez_compressed(
+                cache, **{n: v for n, v in got.items() if n != "cycle"})
+        except Exception:                                      # noqa: BLE001
+            pass                           # a cache we cannot write is fine
+        return got
+    logger.warning("storm globe: no GFS cycle answered for the "
+                   "environment layers")
+    return None
+
+
+def tropical_shear_url():
+    """The NOMADS grib filter, named once so the fetch above and the shear
+    products cannot drift apart on the endpoint."""
+    import tropical_shear_atl as tsa
+    return tsa.NOMADS_FILTER
+
+
+def _read_gfs_grib(blob):
+    """The subset as named arrays, or None. Each level type is opened on its
+    own because cfgrib will not mix them in one dataset."""
+    import tempfile
+    import xarray as xr
+    tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
+    tf.write(blob)
+    tf.close()
+    out, lat, lon = {}, None, None
+    try:
+        try:
+            ds = xr.open_dataset(
+                tf.name, engine="cfgrib", backend_kwargs=dict(
+                    indexpath="",
+                    filter_by_keys={"typeOfLevel": "isobaricInhPa"}))
+        except Exception as e:                                 # noqa: BLE001
+            logger.warning("storm globe: isobaric levels unreadable (%s)", e)
+            return None
+        lat = ds["latitude"].values.astype("float64")
+        lon = ds["longitude"].values.astype("float64")
+        for lv in GFS_LEVELS:
+            for src, dst in (("u", "u"), ("v", "v")):
+                try:
+                    out[f"{dst}{lv}"] = (ds[src].sel(isobaricInhPa=lv)
+                                         .values.astype("float32"))
+                except Exception:                              # noqa: BLE001
+                    pass
+        try:
+            out["rh700"] = (ds["r"].sel(isobaricInhPa=700)
+                            .values.astype("float32"))
+        except Exception:                                      # noqa: BLE001
+            pass
+        ds.close()
+        for keys, name, dst in (
+                ({"typeOfLevel": "meanSea"}, "prmsl", "prmsl"),
+                ({"typeOfLevel": "atmosphereSingleLayer"}, "pwat", "pwat")):
+            try:
+                d2 = xr.open_dataset(tf.name, engine="cfgrib",
+                                     backend_kwargs=dict(
+                                         indexpath="", filter_by_keys=keys))
+                var = name if name in d2 else list(d2.data_vars)[0]
+                out[dst] = d2[var].values.astype("float32")
+                d2.close()
+            except Exception as e:                             # noqa: BLE001
+                logger.info("storm globe: %s not in the subset (%s)", dst, e)
+    finally:
+        for junk in (tf.name, tf.name + ".923a8.idx"):
+            try:
+                os.unlink(junk)
+            except OSError:
+                pass
+    if lat is None or not out:
+        return None
+    out["lat"], out["lon"] = lat, lon
+    return out
+
+
+def sst_tile():
+    """Global SST as the suite's OWN sea-surface product paints it.
+
+    atl_sst_currents fetches OISST v2.1 and fills it through the ga_temp
+    colormap on Normalize(-73.333, 54.444) -- a colormap that spans the
+    whole temperature range every FrostByte surface product uses, of which
+    an ocean occupies one slice. Sampling the ramp only across THAT slice
+    is what makes 28 C here the same color as 28 C on the drawn chart; a
+    ramp stretched 0-34 over the full colormap would be a different map
+    wearing the same palette.
+    """
+    import atl_sst_currents
+    sst, when = atl_sst_currents.fetch_oisst([-175.0, 175.0, -75.0, 75.0])
+    if sst is None:
+        return None
+    lon = np.asarray(sst.lon.values, dtype="float64")
+    lat = np.asarray(sst.lat.values, dtype="float64")
+    val = np.asarray(sst.values, dtype="float64")
+    gx, gy = _mesh(lon, lat)
+    lo, hi = 0.0, 34.0
+    cm_lo, cm_hi = -73.333, 54.444
+    from matplotlib import colormaps
+    try:
+        import weather_maps as wm
+        cm = wm.get_ga_temp_cmap()
+    except Exception:                                          # noqa: BLE001
+        cm = colormaps["turbo"]
+    ramp = [[int(round(c * 255)) for c in
+             cm((lo + (hi - lo) * t - cm_lo) / (cm_hi - cm_lo))[:3]]
+            for t in np.linspace(0.0, 1.0, 48)]
+    fm = {"label": "Sea Surface Temperature (°C)", "lo": lo, "hi": hi,
+          "ramp": ramp, "alpha": 0.86,
+          "ticks": [float(t) for t in np.arange(0, 35, 4)]}
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="Ocean",
+        source="OISST v2.1 daily analysis" + (f" · {when}" if when else ""),
+        field=val, fmeta=fm, step_deg=0.25)
+    # Isotherms every 2 degrees -- the sea-surface chart's own interval
+    # ("Evan's pick over 4 C -- the dense mesoscale detail is wanted", see
+    # atl_sst_currents). The fill says roughly how warm; the lines are what
+    # you actually read a gradient, an eddy or a cold wake off.
+    # 26 C is marked as the key line. It is the canonical tropical-cyclone
+    # threshold -- the depth-integrated heat matters more than the skin
+    # temperature, but 26 is the line every forecaster looks for first, and
+    # on a map whose whole subject is cyclones it should not be one of
+    # seventeen identical dashes that the zoom thinning may drop.
+    t["iso"] = _iso_lines(gx, gy, val, np.arange(0.0, 34.1, 2.0), key=26.0)
+    t["iso_unit"] = "°C"
+    t["iso_label"] = "Isotherms"
+    t["layer"] = "sst"
+    t["layer_label"] = "SST"
+    return t
+
+
+def _cmap_ramp(name, n=32):
+    from matplotlib import colormaps
+    cm = colormaps[name]
+    return [[int(round(c * 255)) for c in cm(t)[:3]]
+            for t in np.linspace(0.0, 1.0, n)]
+
+
+def _shear_ramp():
+    """The favorability ladder, sampled so its band edges survive the
+    viewer's linear interpolation: the chart bands this through a
+    BoundaryNorm, and 128 stops put every band edge within a third of a
+    knot of where the chart draws it."""
+    import tropical_shear_atl as tsa
+    _cm, _n, bounds, _lab, colors = tsa._favorability_cmap()
+    lo, hi = float(bounds[0]), float(bounds[-1])
+    ramp = []
+    for t in np.linspace(0.0, 1.0, 128):
+        v = lo + (hi - lo) * t
+        idx = max(0, min(len(colors) - 1,
+                         int(np.searchsorted(bounds, v, side="right")) - 1))
+        h = colors[idx].lstrip("#")
+        ramp.append([int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)])
+    return ramp, lo, hi, [float(b) for b in bounds]
+
+
+# What the rack offers, in the order it offers it. Each entry says how to
+# get its field out of one GFS subset and how the charts paint it.
+ENV_SPECS = [
+    ("shear", "Shear", "200–850 mb Shear (kt)"),
+    ("midshear", "Mid shear", "500–850 mb Shear (kt)"),
+    ("steer", "Steering", "850–200 mb Mean Flow (kt)"),
+    ("tpw", "TPW", "Precipitable Water (in)"),
+    ("dryair", "Dry air", "700 mb Relative Humidity (%)"),
+    ("vort850", "Vorticity", "850 mb Rel. Vorticity (10⁻⁵ s⁻¹)"),
+    ("divg200", "Outflow", "200 mb Divergence (10⁻⁵ s⁻¹)"),
+    ("mslp", "MSLP", "Mean Sea Level Pressure (mb)"),
+]
+
+
+def _gfs_env_tile(key, label, g):
+    """One environment layer off the shared GFS subset, or None.
+
+    Table-driven because these are eight readings of one download, and eight
+    near-identical builders is eight places for a ladder to drift.
+    """
+    import fb_meso_global as fg
+    lon = np.asarray(g["lon"], dtype="float64")
+    lat = np.asarray(g["lat"], dtype="float64")
+
+    def have(*names):
+        return all(n in g for n in names)
+
+    kt = 1.943844
+    fld = ramp = ticks = None
+    lo = hi = None
+    alpha = 0.82
+    unit_note = ""
+
+    if key in ("shear", "midshear"):
+        top, bot = (200, 850) if key == "shear" else (500, 850)
+        if not have(f"u{top}", f"v{top}", f"u{bot}", f"v{bot}"):
+            return None
+        fld = np.hypot(g[f"u{top}"] - g[f"u{bot}"],
+                       g[f"v{top}"] - g[f"v{bot}"]) * kt
+        ramp, lo, hi, ticks = _shear_ramp()
+        alpha = 0.80
+    elif key == "steer":
+        # The deep-layer mean flow — what actually carries a cyclone.
+        # Mass-weighted over the three levels the subset carries, which is
+        # the standard 850/500/200 stack the steering discussion cites.
+        if not have("u200", "u500", "u850"):
+            return None
+        wts = {850: 0.4, 500: 0.35, 200: 0.25}
+        um = sum(g[f"u{lv}"] * w for lv, w in wts.items())
+        vm = sum(g[f"v{lv}"] * w for lv, w in wts.items())
+        fld = np.hypot(um, vm) * kt
+        ramp, lo, hi = _cmap_ramp("cool"), 0.0, 50.0
+        ticks = list(np.arange(0, 51, 5.0))
+    elif key == "tpw":
+        if not have("pwat"):
+            return None
+        import weather_maps as wm
+        fld = np.asarray(g["pwat"], dtype="float64") / 25.4      # mm -> in
+        ramp = [[int(round(c * 255)) for c in wm.get_pwat_cmap()(t)[:3]]
+                for t in np.linspace(0.0, 1.0, 48)]
+        lo, hi = 0.0, 3.0
+        ticks = list(np.arange(0, 3.01, 0.25))
+    elif key == "dryair":
+        if not have("rh700"):
+            return None
+        fld = np.asarray(g["rh700"], dtype="float64")
+        ramp, lo, hi = _cmap_ramp("BuGn"), 0.0, 100.0
+        ticks = list(np.arange(0, 101, 10.0))
+    elif key in ("vort850", "divg200"):
+        lv = 850 if key == "vort850" else 200
+        if not have(f"u{lv}", f"v{lv}"):
+            return None
+        gx, gy = _mesh(lon, lat)
+        # The ENGINE's derivation, through fb_meso_global's own dispatch --
+        # the same call generate_upper_air_map makes.
+        fld = fg._derive("vorticity" if key == "vort850" else "divergence",
+                         lv * 100, gx, gy, g[f"u{lv}"], g[f"v{lv}"],
+                         None, None)
+        # No rescaling. Both engine functions already return 10^-5 s^-1
+        # (compute_vorticity and compute_divergence each end `* 1e5`), and
+        # the first cut here guessed the units from the data's magnitude --
+        # a heuristic that silently multiplies a physical field by 100000
+        # when it guesses wrong is worse than no guard at all.
+        fld = np.asarray(fld, dtype="float64")
+        # The charts' OWN ladders, not new ones: vort500 runs -20..20 and
+        # divcon300 -15..15 in fb_meso_global.UA_PRODUCTS. A tropical map
+        # saturating on a cyclone's own core is expected -- the core wears
+        # a glyph; these layers are for finding the gyre it is embedded in
+        # and the outflow channel above it.
+        ramp = _cmap_ramp("seismic" if key == "vort850" else "RdBu_r")
+        lo, hi = (-20.0, 20.0) if key == "vort850" else (-15.0, 15.0)
+        ticks = list(np.arange(lo, hi + 0.01, (hi - lo) / 6.0))
+        if key == "divg200":
+            unit_note = "  (red = outflow)"
+    elif key == "mslp":
+        if not have("prmsl"):
+            return None
+        fld = np.asarray(g["prmsl"], dtype="float64") / 100.0    # Pa -> mb
+        ramp, lo, hi = _cmap_ramp("RdYlBu"), 960.0, 1040.0
+        ticks = list(np.arange(960, 1041, 10.0))
+    if fld is None:
+        return None
+
+    gx, gy = _mesh(lon, lat)
+    fm = {"label": label + unit_note, "lo": float(lo), "hi": float(hi),
+          "ramp": ramp, "alpha": alpha,
+          "ticks": [float(t) for t in (ticks or [])]}
+    cyc = g.get("cycle")
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="Environment",
+        source="GFS 0.25° f000"
+               + (cyc.strftime(" · %d %b %HZ") if cyc is not None else ""),
+        field=fld, fmeta=fm, step_deg=0.5)
+    # MSLP gets the charts' isobar ladder as lines on top of its own fill —
+    # a pressure field is read off the contours, not off the colour.
+    if key == "mslp":
+        # The charts' own 4 mb isobar ladder (draw_isobars, and the surface
+        # globe's SFC_ISOBAR_LADDER runs the same interval). 1012 and not
+        # 1013.25: the standard-atmosphere value is not ON a ladder that
+        # steps 940, 944, 948 ... so flagging it marked a contour that is
+        # never traced, and the reference line silently never drew.
+        isobars = np.arange(940.0, 1061.0, 4.0)
+        t["iso"] = _iso_lines(gx, gy, fld, isobars, step_deg=1.0, key=1012.0)
+        t["iso_unit"] = ""
+    t["layer"] = key
+    return t
+
+
+def env_tiles(which=None, progress=None):
+    """Every environment layer the rack can offer, each guarded on its own.
+
+    Separate from build_payload because they are the SLOW half: the storm
+    layers are a handful of small text fetches and land in seconds, while
+    an OPeNDAP slice and a global grib subset are tens of seconds each. The
+    launcher puts the storms on screen first and folds these in after, so
+    the globe is never a spinner.
+
+    ONE grib subset feeds all eight GFS layers, so offering eight readings
+    of the atmosphere costs one download rather than eight.
+    """
+    def say(msg):
+        logger.info("storm globe: %s", msg)
+        if progress:
+            progress(msg)
+
+    out = []
+    want = set(which) if which else None
+    if want is None or "sst" in want:
+        say("building the SST field")
+        try:
+            t = sst_tile()
+            if t is not None:
+                # The rack reads in a DECLARED order -- ocean, then what the
+                # air is doing to it -- and not in the order the tiles
+                # happen to sort. Tiles are ordered by AREA for painting,
+                # which put SST at the bottom of the menu purely because
+                # OISST stops at 80 degrees and the GFS subset reaches 85.
+                t["layer_rank"] = 0
+                out.append(t)
+        except Exception as e:                                 # noqa: BLE001
+            logger.warning("storm globe: SST unavailable (%s: %s)",
+                           type(e).__name__, e)
+    specs = [sp for sp in ENV_SPECS if want is None or sp[0] in want]
+    if specs:
+        say("fetching the GFS environment fields")
+        try:
+            g = _gfs_fields()
+        except Exception as e:                                 # noqa: BLE001
+            logger.warning("storm globe: GFS subset failed (%s: %s)",
+                           type(e).__name__, e)
+            g = None
+        if g:
+            for key, chip, label in specs:
+                try:
+                    t = _gfs_env_tile(key, label, g)
+                except Exception as e:                         # noqa: BLE001
+                    logger.warning("storm globe: %s layer failed (%s: %s)",
+                                   key, type(e).__name__, e)
+                    continue
+                if t is None:
+                    logger.info("storm globe: %s has no field in this "
+                                "subset", key)
+                    continue
+                t["layer_label"] = chip
+                t["layer_rank"] = 1 + [sp[0] for sp in ENV_SPECS].index(key)
+                # What the contour switch is CALLED on this layer: an
+                # isotherm on the ocean, an isobar on the pressure field.
+                t["iso_label"] = ("Isobars" if key == "mslp" else "Contours")
+                out.append(t)
+            say(f"{len(out)} environment layer(s) ready")
+    return out
+
+
+def build_payload(env=True, decks=True, progress=None):
+    """The whole storm globe as one wire payload.
+
+    `decks` off gives the fast pass: markers and genesis areas only, which
+    is everything you need to SEE what is alive while the track fetches are
+    still running. `env` off skips the two field builds -- the launcher
+    passes False and folds them in with add_env once the page is up.
+    """
+    def say(msg):
+        logger.info("storm globe: %s", msg)
+        if progress:
+            progress(msg)
+
+    say("asking who is alive")
+    systems = active_systems()
+    say(f"{len(systems)} live system(s)")
+
+    if decks and systems:
+        say("fetching tracks, forecasts and guidance")
+        # One thread per storm, capped: each storm is two or three
+        # independent HTTP fetches against different hosts, so this is
+        # latency-bound and the wall clock is one storm's worth, not ten.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(storm_layers, systems))
+
+    say("fetching the genesis outlook")
+    gtwo = genesis_areas()
+
+    tiles = env_tiles(progress=progress) if env else []
+
+    named = [s for s in systems if not s["invest"]]
+    meta = {
+        "title": "Tropical Systems — Worldwide",
+        "source": ("NHC advisories · NRL/JTWC worldwide feed · "
+                   "ATCF best track + guidance"),
+        "valid": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
+        # A storm map is mostly bare ocean, and bare ocean is the ANSWER
+        # here, not a gap in an analysis. The mesoanalysis globe's rule --
+        # ground with no tile stays background, so an un-built region reads
+        # as absent -- is exactly wrong for this payload, so it is switched.
+        "bare_relief": True,
+        # What the picker is for: the viewer sends this id back when a storm
+        # is clicked, and the launcher aims its rows at it.
+        "pick": True,
+        "counts": {"storms": len(named),
+                   "invests": len(systems) - len(named),
+                   "areas": len(gtwo["areas"])},
+    }
+    try:
+        import fb_meso_global
+        meta = fb_meso_global._relief_meta(meta)
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("storm globe: terrain base unavailable (%s)", e)
+
+    return fb_web_assets.clean({
+        "meta": meta,
+        "theme": fb_meso_web.theme(),
+        "tiles": sorted(tiles, key=lambda t: -t["area"]),
+        "storms": systems,
+        "gtwo": gtwo,
+    })
+
+
+def add_env(payload, progress=None):
+    """Fold the environment fills into an ALREADY BUILT payload, in place.
+
+    The storm half of a payload costs a few seconds and the fields cost a
+    minute; rebuilding the first to get the second would double every fetch
+    and, worse, could move the storms between the page the user is looking
+    at and the one that replaces it.
+    """
+    tiles = list(payload.get("tiles") or []) + env_tiles(progress=progress)
+    payload["tiles"] = sorted(tiles, key=lambda t: -t["area"])
+    return payload
+
+
+def write_payload(payload, out_dir, basename="storm_globe"):
+    """Bake `payload` into `<out_dir>/<basename>.html`; returns the path."""
+    os.makedirs(out_dir, exist_ok=True)
+    return fb_meso_web.write_viewer(
+        payload, os.path.join(out_dir, basename + ".html"))
+
+
+def emit(out_dir, basename="storm_globe", **kw):
+    """Write `<out_dir>/<basename>.html` and return the path."""
+    return write_payload(build_payload(**kw), out_dir, basename)
+
+
+if __name__ == "__main__":
+    # The launcher's entry point: a SUBPROCESS build, so the fetches and
+    # the grib decode never contend with the GUI's engine or its event loop.
+    #
+    #   python fb_storm_globe.py <out_dir> [--no-env] [--quick]
+    #
+    # The default run prints the path TWICE: once as soon as the storms are
+    # on the page (seconds), and again with the environment fills baked in.
+    # The launcher opens the first and swaps the payload into the live page
+    # when the second lands, so the globe is up while the fields are still
+    # downloading. The storm half is built ONCE and reused for both writes.
+    import sys as _sys
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    _out = _sys.argv[1]
+    _args = _sys.argv[2:]
+    _pay = build_payload(env=False, decks="--quick" not in _args)
+    print("GLOBE_READY " + write_payload(_pay, _out), flush=True)
+    if "--no-env" not in _args:
+        print("GLOBE_FULL " + write_payload(add_env(_pay), _out), flush=True)

@@ -41,6 +41,13 @@ try:
     import fb_cities
 except Exception:
     fb_cities = None
+# The worldwide storm globe (the tropical picker's map form). Guarded the
+# same way: without it the Storm globe button says so and the dropdown
+# picker beside it is untouched.
+try:
+    import fb_storm_globe
+except Exception:
+    fb_storm_globe = None
 # --- end FrostByte paths ---
 import re
 import sys
@@ -71,7 +78,7 @@ from datetime import datetime, timedelta, timezone
 os.environ.setdefault("QT_API", "pyqt6")
 
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
-                          QThread, pyqtSignal, pyqtSlot, QUrl, QDate)
+                          QThread, QProcess, pyqtSignal, pyqtSlot, QUrl, QDate)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -1595,6 +1602,12 @@ PREVIEW_KEEP_DAYS = 3
 # it. 45 minutes rides the RAP/HRRR hourly cadence with headroom; GFS-driven
 # products simply re-blend the same run until the next one lands.
 GLOBE_REFRESH_S = 45 * 60
+
+# How old the storm globe may be before opening it re-asks the feeds. The
+# advisory cycle is six-hourly and the b-decks update on the same beat, so
+# a twenty-minute-old map is the same map -- this only decides whether
+# opening the window costs every feed a request or none.
+STORM_GLOBE_FRESH_S = 20 * 60
 
 # The run stamp a product puts in a filename: the `_2026-08-19_061545` that
 # save_frostbyte_figure appends to its dated copy, or the `_20260819_101935`
@@ -3129,6 +3142,529 @@ class HtmlWindow(QDialog):
             return
         self._mtime = mtime
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
+
+
+class StormTextWindow(QDialog):
+    """What NHC or JTWC actually wrote about one system.
+
+    The globe can say where a storm is, how fast it is moving and how far
+    apart the models are. It cannot say that the low-level center is exposed
+    to the southwest, that the ADT and the SATCON disagree by half a
+    category, or that a mid-level ridge is expected to build. That is in the
+    discussion, and this is the discussion — one right-click from the dot
+    rather than a storm id retyped into another window.
+
+    VERBATIM AND ATTRIBUTED. Both agencies' products are US Government works
+    and carry no copyright, so nothing here is a permission question — it is
+    a product-integrity one. The text is shown exactly as issued, in the
+    fixed-width font its columns were laid out for, under the name of the
+    office that wrote it and the age of the product. It is never summarized
+    into the app's own voice: the reader right-clicked to find out what NHC
+    said, not what FrostByte makes of it.
+
+    The AGE is on the tab for a reason. A six-hour-old discussion can be
+    behind FrostByte's own satellite reads rather than ahead of them, and a
+    forecaster has to be able to see which before weighing it.
+    """
+
+    def __init__(self, parent=None, size=(880, 900)):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — Official Discussion")
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
+        self._head = QLabel("")
+        self._head.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._head.setWordWrap(True)
+        lay.addWidget(self._head)
+        self._sub = QLabel("")
+        self._sub.setObjectName("Muted")
+        self._sub.setWordWrap(True)
+        lay.addWidget(self._sub)
+        self._tabs = QTabWidget()
+        lay.addWidget(self._tabs, 1)
+
+    def set_busy(self, who, name):
+        self._head.setText(name)
+        self._sub.setText(f"asking {who}…")
+        self._tabs.clear()
+
+    def show_fetch_failed(self, storm, who):
+        """The fetch itself died. Distinct from "nothing is published":
+        one means try again, the other means there is nothing to try for."""
+        sid = storm.get("id", "")
+        name = storm.get("name") or sid
+        self._head.setText(f"{name}  ({sid})" if name != sid else sid)
+        self._sub.setText(
+            f"Could not reach {who}. Nothing was published to read here — "
+            "this is the fetch failing, not the agency being silent. "
+            "Right-click the system again to retry.")
+        self._tabs.clear()
+
+    def show_products(self, storm, products):
+        """Fill the window with what came back."""
+        sid = storm.get("id", "")
+        name = storm.get("name") or sid
+        pretty = f"{name}  ({sid})" if name != sid else sid
+        self._head.setText(pretty)
+        self.setWindowTitle(f"FrostByte — {pretty}")
+        self._tabs.clear()
+        if not products:
+            self._sub.setText(
+                "Neither agency has a current text product for this system. "
+                + ("Invests are covered by the basin outlook, which did not "
+                   "answer just now." if storm.get("invest") else
+                   "A system between advisories, or one the agency has "
+                   "stopped writing on, has nothing out."))
+            return
+        srcs = sorted({p["source"] for p in products})
+        self._sub.setText(
+            "Issued by " + " and ".join(srcs) +
+            ", shown verbatim. These are US Government products; the age on "
+            "each tab is off its own WMO header, because a discussion a few "
+            "hours old can be behind the satellite rather than ahead of it.")
+        for prod in products:
+            body = QPlainTextEdit()
+            body.setReadOnly(True)
+            body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            # Fixed width, always: these products are laid out in columns —
+            # forecast tables, wind-radii blocks, the 34/50/64 kt grids —
+            # and a proportional font turns every one of them into rubble.
+            f = QFont("DejaVu Sans Mono")
+            f.setStyleHint(QFont.StyleHint.Monospace)
+            f.setPointSize(10)
+            body.setFont(f)
+            body.setPlainText(prod["body"])
+            age = prod.get("age_h")
+            label = prod["title"] + (f"  ({age:.0f} h)" if age is not None
+                                     else "")
+            self._tabs.addTab(body, label)
+
+
+class StormGlobeWindow(QDialog):
+    """The tropical picker as a MAP.
+
+    The launcher's other way to pick a storm is a dropdown of ATCF ids, and a
+    list cannot say which of them is bearing down on Luzon, which is a fish,
+    or which two are close enough to be interacting. So this is the same
+    globe the Mesoanalysis tab flies -- spin the sphere, scroll into a flat
+    sector, N/S for the polar discs -- carrying every live system worldwide
+    at once, with its track behind it, its forecast and cone ahead, the
+    guidance plume around it, the wind field's own footprint, and NHC's
+    genesis areas where nothing is spinning yet. Every one of those is a
+    switch on the map's own rack. Click a system and every tropical row in
+    the launcher aims at it.
+
+    Its own top-level window on purpose: you leave it open beside the rows
+    and pick from it more than once, which a modal cannot do and the
+    Mesoanalysis pane would cost you the tab you are working in.
+
+    THE BUILD is a subprocess (fb_storm_globe), for the reason the globe
+    auto-refresher is one: its own interpreter and its own engine, so a
+    grib decode never contends with a chart render or blocks the event
+    loop. It runs in two stages and says so on the status line -- the
+    storms are on screen in seconds and the environment fields are folded
+    into the LIVE page afterwards, through the same window.FB_LOAD payload
+    swap the mesoanalysis pane uses, so the camera never moves.
+
+    THE PICK comes back by POLLING the page rather than over a QWebChannel.
+    fb_pickmap's own header says why the pickers dropped their channel: a
+    page-ready race can only ever lose a click. The page holds the pick in
+    window.FB_TAKE_PICK until someone comes for it, so a click made before
+    Qt is listening is still there when it arrives.
+    """
+
+    picked = pyqtSignal(str, str)          # ATCF id, storm name
+
+    POLL_MS = 200
+
+    def __init__(self, parent=None, size=(1420, 900)):
+        super().__init__(parent)
+        self._path = None
+        self._proc = None
+        self._stage = ""
+        self.setWindowTitle("FrostByte — Tropical Systems")
+        # A real top-level window with the full button set and its own
+        # taskbar entry, same reasoning as HtmlWindow: this is read beside
+        # the launcher for as long as the shift lasts, not dismissed.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 4)
+        self._status = QLabel("starting…")
+        self._status.setObjectName("Muted")
+        bar.addWidget(self._status)
+        bar.addStretch(1)
+        self._refresh_btn = QPushButton("\u21bb Refresh")
+        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_btn.setToolTip(
+            "Re-ask both feeds and rebuild every track, forecast and field. "
+            "The advisories move on a six-hourly cycle, so this is worth a "
+            "click after a synoptic hour and rarely between them.")
+        self._refresh_btn.clicked.connect(lambda: self.rebuild(force=True))
+        bar.addWidget(self._refresh_btn)
+        lay.addLayout(bar)
+
+        self._view = QWebEngineView()
+        _prof = _fb_web_profile()
+        if _prof is not None and QWebEnginePage is not None:
+            self._page = QWebEnginePage(_prof, self._view)
+            self._view.setPage(self._page)
+        try:
+            # Same white-flash cure the meso pane's view gets: an empty
+            # QWebEngineView paints white until the document has a
+            # background, and the viewer's own is the theme's terminal_bg.
+            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                     # noqa: BLE001
+            pass
+        lay.addWidget(self._view, 1)
+
+        # The page calls preventDefault on contextmenu so its own
+        # right-click handler owns the gesture; this turns off the menu Qt
+        # would otherwise put up around it. Either alone leaves a menu on
+        # one platform or the other.
+        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self._ready = False
+        self._has_env = False       # does the page on screen carry fields?
+        self._text_busy = False
+        self._text_queued = None
+        self._view.loadFinished.connect(self._load_done)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
+
+    # -- the build ---------------------------------------------------------
+    def out_dir(self):
+        return os.path.join(PREVIEW_ROOT, "globe",
+                            datetime.now(timezone.utc).strftime("%Y%m%d"))
+
+    def existing(self):
+        """The newest storm globe already on disk, or None. Opening on it
+        is the difference between a map that is up before you let go of the
+        mouse and one that makes you wait for two feeds and a grib."""
+        import glob
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "storm_globe.html"),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
+                             "storm_globe.html")]
+        found = [f for pat in pats for f in glob.glob(pat)]
+        if not found:
+            return None
+        return max(found, key=os.path.getmtime)
+
+    def rebuild(self, force=False):
+        """Start (or restart) the two-stage build.
+
+        `force` off means "only if what is on disk has gone stale" -- the
+        advisory cycle is six-hourly and the b-decks update on the same
+        beat, so rebuilding a fifteen-minute-old map buys nothing and costs
+        every feed a request.
+        """
+        if self._proc is not None:
+            return
+        cur = self.existing()
+        if cur and not force:
+            try:
+                age = time.time() - os.path.getmtime(cur)
+            except OSError:
+                age = 1e12
+            self.show_page(cur)
+            if age < STORM_GLOBE_FRESH_S:
+                self._set_status(
+                    f"{self._age_text(age)} old — Refresh to re-ask the feeds")
+                return
+        elif cur:
+            self.show_page(cur)
+        script = os.path.abspath(fb_storm_globe.__file__)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_output)
+        proc.finished.connect(self._on_finished)
+        self._proc = proc
+        self._buf = ""
+        self._refresh_btn.setEnabled(False)
+        self._set_status("asking who is alive…")
+        proc.start(sys.executable, [script, self.out_dir()])
+
+    def _on_output(self):
+        """Read the builder's narration.
+
+        It prints GLOBE_READY the moment the storms are on a page and
+        GLOBE_FULL when the environment fields have been folded in; every
+        other line is progress worth showing, because a minute of silence
+        while a global grib downloads reads as a hang.
+        """
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            self._buf += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                     # noqa: BLE001
+            return
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("GLOBE_READY ") or line.startswith("GLOBE_FULL "):
+                tag, path = line.split(" ", 1)
+                if tag == "GLOBE_READY" and self._has_env:
+                    # A REFRESH, not a first open. Stage one carries the
+                    # systems and no environment fields at all, so swapping
+                    # it in would take the ocean off the map for the minute
+                    # the fields take to download and put it back after --
+                    # which is what "the overlay resets" looked like from
+                    # the outside. A map that is already complete waits for
+                    # the complete one.
+                    self._set_status("systems are current — refreshing the "
+                                     "environment fields…")
+                else:
+                    self.show_page(path)
+                    self._set_status(
+                        "systems are up — building the ocean fields…"
+                        if tag == "GLOBE_READY" else "up to date")
+            elif line.startswith("storm globe: "):
+                self._set_status(line[len("storm globe: "):])
+
+    def _on_finished(self, code, _status):
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass          # the C++ half went first (app-teardown race)
+        self._refresh_btn.setEnabled(True)
+        if code != 0:
+            # A build that fails with a page already on screen is a stale
+            # map, not a broken window -- say which it is and leave the map.
+            self._set_status("the rebuild failed — showing the last good map"
+                             if self._path else
+                             "could not reach the storm feeds")
+            logging.warning("storm globe: build failed (exit %s)", code)
+        elif self._path:
+            self._set_status("up to date")
+
+    @staticmethod
+    def _age_text(seconds):
+        m = int(seconds // 60)
+        return f"{m} min" if m < 90 else f"{m // 60} h"
+
+    def _set_status(self, text):
+        self._status.setText(text)
+
+    # -- the page ----------------------------------------------------------
+    @staticmethod
+    def _page_has_env(path):
+        """Does this build carry environment fields, or is it stage one?
+
+        Read off the file rather than inferred from which line announced
+        it, so a page reopened from disk is classified the same way a
+        freshly built one is.
+        """
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                return '"layer": "' in fh.read()
+        except OSError:
+            return False
+
+    def show_page(self, path):
+        """Show a built page, swapping the PAYLOAD into the live viewer when
+        one is already up so the camera survives the second stage."""
+        if not path or not os.path.exists(path):
+            return
+        self._has_env = self._page_has_env(path)
+        if self._ready and self._swap_payload(path):
+            self._path = path
+            return
+        self._path = path
+        self._ready = False
+        self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def _swap_payload(self, path):
+        """Hand the page's payload to the loaded viewer through FB_LOAD.
+
+        Byte-for-byte the road MesoPanel._swap_payload takes, and for the
+        same reason: the fields land a minute after the storms, and a
+        setUrl there would throw away wherever the user had spun to.
+        """
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return False
+        tag = '<script type="application/json" id="fb-data">'
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                html = fh.read()
+            i = html.index(tag) + len(tag)
+            j = html.index("</script>", i)
+        except (OSError, ValueError):
+            return False
+        blob = html[i:j].strip()
+        if not blob.startswith("{"):
+            return False
+        try:
+            run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")
+        except Exception:                                     # noqa: BLE001
+            return False
+        return True
+
+    def _load_done(self, ok):
+        self._ready = bool(ok)
+        if ok:
+            self._timer.start(self.POLL_MS)
+
+    # -- the pick ----------------------------------------------------------
+    def _poll(self):
+        """Collect whatever the map is holding for us.
+
+        BOTH actions in one call: a left-click's pick and a right-click's
+        request for the agency's prose. Each hands over exactly once, so
+        neither can be applied twice however often this fires, and one
+        round-trip serves both rather than two timers racing.
+        """
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return
+        try:
+            run("[window.FB_TAKE_PICK ? window.FB_TAKE_PICK() : null,"
+                " window.FB_TAKE_TEXT ? window.FB_TAKE_TEXT() : null]",
+                self._got_action)
+        except Exception:                                     # noqa: BLE001
+            pass
+
+    def _got_action(self, got):
+        if not isinstance(got, list) or len(got) != 2:
+            return
+        self._got_pick(got[0])
+        self._got_text_request(got[1])
+
+    def _got_pick(self, got):
+        if not isinstance(got, dict):
+            return
+        sid = str(got.get("id") or "")
+        if not sid:
+            return
+        name = str(got.get("name") or "")
+        self.picked.emit(sid, name)
+        pretty = f"{name} ({sid})" if name and name != sid else sid
+        self._set_status(f"aimed every tropical row at {pretty}")
+
+    # -- the agency's own words --------------------------------------------
+    def _got_text_request(self, storm):
+        """A right-click landed on a system: go and get what was written.
+
+        Fetched HERE and not baked into the page, because these products
+        roll on the six-hourly warning cycle while the map on screen may be
+        an hour old — a discussion carried in the payload would routinely be
+        a cycle behind the storm drawn beside it. Off the GUI thread, since
+        it is two or three HTTP round trips to two different agencies.
+        """
+        if not isinstance(storm, dict) or not storm.get("id"):
+            return
+        if self._text_busy:
+            # Right-clicking a second system while the first is still in
+            # flight used to DROP the second: the page had already handed
+            # its request over (once only, by design), so the map said
+            # "asking JTWC…" and nothing ever arrived. Hold the latest ask
+            # and run it when this one lands.
+            self._text_queued = storm
+            return
+        self._text_busy = True
+        sid = str(storm.get("id"))
+        name = str(storm.get("name") or sid)
+        who = storm.get("agency") or "the warning agency"
+        win = self._text_window()
+        win.set_busy(who, f"{name}  ({sid})")
+        win.show()
+        win.raise_()
+        self._set_status(f"asking {who} about {name}…")
+
+        def _work():
+            import fb_storm_globe as g
+            return g.official_text(storm)
+
+        def _done(result):
+            self._text_busy = False
+            queued, self._text_queued = self._text_queued, None
+            # AiWorker delivers None when the call died -- it never hands
+            # back the exception. "The fetch failed" and "the agency has
+            # published nothing" are different answers and must not both
+            # come out as an empty window.
+            if result is None or isinstance(result, BaseException):
+                self._set_status(f"could not reach {who}")
+                win.show_fetch_failed(storm, who)
+                if queued is not None:
+                    self._got_text_request(queued)
+                return
+            win.show_products(storm, result)
+            self._set_status(
+                f"{who}: {len(result)} product(s) for {name}" if result
+                else f"{who} has nothing current out on {name}")
+            if queued is not None:
+                self._got_text_request(queued)
+
+        owner = self.parent()
+        runner = getattr(owner, "_run_ai", None)
+        if runner is None:               # no launcher (tests): do it inline
+            try:
+                _done(_work())
+            except Exception as e:                            # noqa: BLE001
+                logging.warning("storm globe: text fetch failed (%s)", e)
+                _done(None)
+            return
+        try:
+            runner(_work, _done)
+        except Exception as e:                                # noqa: BLE001
+            # A runner that fails to even start would otherwise leave
+            # _text_busy set and every later right-click silently ignored.
+            logging.warning("storm globe: could not start the fetch (%s)", e)
+            _done(None)
+
+    def _text_window(self):
+        """The one text window, kept: a forecaster reads a discussion beside
+        the map and then right-clicks the next storm, and a window per storm
+        would bury the map in a minute."""
+        win = getattr(self, "_textwin", None)
+        if win is None:
+            win = StormTextWindow(self)
+            self._textwin = win
+        return win
+
+    def closeEvent(self, ev):
+        self._timer.stop()
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            # A build outliving its window is a subprocess nobody will ever
+            # read; the globe auto-refresher learned the same lesson. The
+            # signal goes FIRST: kill() emits finished(), and _on_finished
+            # would then set the status and re-enable a button on a window
+            # that is closing.
+            try:
+                proc.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                proc.readyReadStandardOutput.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                proc.kill()
+                proc.waitForFinished(2000)
+            except Exception:                                 # noqa: BLE001
+                pass
+        super().closeEvent(ev)
 
 
 class ServedPageWindow(QDialog):
@@ -8593,6 +9129,16 @@ class WeatherLauncherApp(QMainWindow):
             page = QWebEnginePage(prof, view)
             view.setPage(page)
             view._fb_page = page       # held: a page only C++ references
+        # A QWebEngineView paints WHITE until the document it was given has
+        # a background of its own — so every navigation flashes a white
+        # rectangle the size of the map, and a page still loading IS that
+        # rectangle. The viewer's own background is the theme's terminal_bg
+        # (fb_meso_web.theme maps it to `bg`), so painting the same color
+        # underneath makes the load invisible instead of blinding.
+        try:
+            view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                     # noqa: BLE001
+            pass                       # a Qt without it still loads the page
         return view                    # is collected under the view
 
     def _open_globe_window(self, path):
@@ -10598,6 +11144,39 @@ class WeatherLauncherApp(QMainWindow):
                     panel.warm()
                 except Exception:
                     pass                    # a dead panel is not a dead launch
+
+        # The Mesoanalysis tab starts BOTH of its openings here, with the
+        # imagery, rather than after it — they run in the same event loop the
+        # waits below spin, so starting them first is free.
+        #
+        #   warm_start — the opening CHART, started and deliberately NOT
+        #     waited on. It used to be a real boot.wait with a 240 s cap, on
+        #     the argument that a finished tab beats a tab that says
+        #     "Drawing…" at someone who has just arrived. That argument was
+        #     wrong about where the waiting hurts: the work is a live RAP/NAM
+        #     fetch plus a full contour render — 90-120 s measured, and the
+        #     cap existed because it can be worse — and spending it on a
+        #     SPLASH SCREEN holds the whole application shut for a chart on
+        #     one tab. Every other tab was ready and unreachable. Started-
+        #     and-moved-on puts that wait inside the app instead, where the
+        #     panel has the right instrument for it: _build_progress draws a
+        #     full-width bar across the top of the chart and feeds it the
+        #     engine's own PROGRESS lines.
+        #
+        #   land_on_globe — the LANDING VIEW, a built page off local disk in
+        #     about a second. That one IS waited on (bottom of this method),
+        #     and starting it here is what usually makes the wait free.
+        meso = getattr(self, "_meso", None)
+        if meso is not None:
+            try:
+                meso.warm_start()
+            except Exception as e:
+                logging.warning(f"Mesoanalysis warm start skipped: {e}")
+            try:
+                meso.land_on_globe()
+            except Exception as e:
+                logging.warning(f"Globe landing skipped: {e}")
+
         deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
         for text, panel, cap, upto, detail in live:
             if panel is None:
@@ -10610,39 +11189,26 @@ class WeatherLauncherApp(QMainWindow):
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
                       upto=upto, detail=line)
 
-        # The Mesoanalysis tab's opening chart is STARTED here and deliberately
-        # NOT waited on.
+        # The landing view is WAITED on. Evan: "the 300 mb wind chart should
+        # be loaded when the splash screen of the app closes and the main app
+        # opens, aka ready to browse. not be white."
         #
-        # It used to be a real boot.wait with a 240 s cap, on the argument that
-        # a finished tab beats a tab that says "Drawing…" at someone who has
-        # just arrived. That argument was wrong about where the waiting hurts.
-        # The work is a live RAP/NAM fetch plus a full contour render -- 90-120
-        # s measured, and the cap existed because it can be worse -- and
-        # spending it on a SPLASH SCREEN holds the entire application shut for
-        # a chart on one tab. Every other tab was ready and unreachable.
-        #
-        # Started-and-moved-on puts that same wait inside the app, where the
-        # panel already has the right instrument for it: _build_progress draws
-        # a full-width bar across the top of the chart and feeds it the
-        # engine's own PROGRESS lines. So the launcher opens now, every other
-        # tab is usable immediately, and the one tab that is still working says
-        # so, in the place you are already looking.
-        meso = getattr(self, "_meso", None)
+        # A page handed to a QWebEngineView that has not finished loading is
+        # a blank rectangle the size of the map, and the splash closing over
+        # one is exactly the white pane. This is a local file that started
+        # loading back with the imagery, so the wait is usually already
+        # satisfied when it is reached; the leash is short because a page
+        # that has not landed in eight seconds is not going to be the reason
+        # someone keeps waiting at a splash screen.
+        if meso is not None and hasattr(meso, "globe_ready"):
+            try:
+                boot.wait(meso.globe_ready, timeout=8.0,
+                          text="Opening the mesoanalysis…", upto=0.99,
+                          detail=self._meso_boot_detail())
+            except Exception as e:
+                logging.warning(f"Globe landing wait skipped: {e}")
+
         if meso is not None:
-            try:
-                meso.warm_start()
-            except Exception as e:
-                logging.warning(f"Mesoanalysis warm start skipped: {e}")
-            # The globe MAIN VIEW loads during boot, behind this window: the
-            # newest build comes off disk into the embedded pane in about a
-            # second, so the tab opens already showing the planet while the
-            # warm chart is still fetching underneath. The warm chart stays
-            # started — a parameter click wants it ready — it just no longer
-            # gets to yank the landing off screen when it arrives (_paint).
-            try:
-                meso.land_on_globe()
-            except Exception as e:
-                logging.warning(f"Globe landing skipped: {e}")
             # The constant refresh: one stale product rebuilt at a time in
             # its own process, forever. First look shortly after boot, then
             # once a minute (the tick itself decides whether anything is
@@ -10651,6 +11217,22 @@ class WeatherLauncherApp(QMainWindow):
             self._globe_auto_timer.timeout.connect(self._globe_auto_tick)
             self._globe_auto_timer.start(60_000)
             QTimer.singleShot(20_000, self._globe_auto_tick)
+
+    def _meso_boot_detail(self):
+        """The landing view, named: the checked parameter and how fresh the
+        build being opened is. Read off the panel, so the boot line describes
+        the page actually loading rather than a generic one."""
+        panel = getattr(self, "_meso", None)
+        btn = panel._checked() if hasattr(panel, "_checked") else None
+        label = (btn.text() if btn is not None else "") or "the landing view"
+        try:
+            path = self._mapwin_globe_product_path(
+                getattr(btn, "subcommand", None))
+            built = time.strftime("%H:%M", time.localtime(
+                os.path.getmtime(path))) if path else None
+        except (OSError, TypeError):
+            built = None
+        return f"{label} · built {built}" if built else label
 
     def _sat_boot_detail(self):
         """The satellite fetch, named: who is being asked, for which bird,
@@ -15931,6 +16513,27 @@ class WeatherLauncherApp(QMainWindow):
             "this section. TC Discussion covers NHC + JTWC storms but not "
             "invests; Aircraft Recon is NHC-only.")
         r.addWidget(self.storm_pick_btn)
+        # The same pick, as a MAP. The dropdown answers "what is alive";
+        # this answers "what is alive AND where, and which of them matters
+        # to me" -- which is the question a list cannot be asked. Both aim
+        # the same rows through _apply_active_storm, so neither is the
+        # authority and using one never rules out the other.
+        self.storm_globe_btn = _btn("\U0001f30e Storm globe…",
+                                    self.on_storm_globe, width=150,
+                                    kind="outline")
+        self.storm_globe_btn.setToolTip(
+            "Every live system worldwide on the spinnable globe: position, "
+            "best track, official forecast and cone, the guidance plume, "
+            "the 34/50/64 kt wind field, and NHC's genesis areas — over SST "
+            "or deep-layer shear, each layer switchable on the map. Click a "
+            "system to aim every row in this section at it.")
+        if fb_storm_globe is None or not HAVE_WEBENGINE:
+            self.storm_globe_btn.setEnabled(False)
+            self.storm_globe_btn.setToolTip(
+                "The storm globe needs QtWebEngine and fb_storm_globe; this "
+                "install has neither reaching it. The picker beside it works "
+                "regardless.")
+        r.addWidget(self.storm_globe_btn)
         self.storm_pick_status = QLabel("")
         self.storm_pick_status.setObjectName("Muted")
         r.addWidget(self.storm_pick_status)
@@ -17219,6 +17822,30 @@ class WeatherLauncherApp(QMainWindow):
             menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
 
         self._run_ai(_work, _done)
+
+    def on_storm_globe(self):
+        """Open (or re-raise) the worldwide storm globe.
+
+        One window, kept: it is meant to stay up beside the rows and be
+        picked from more than once, and a second copy would be a second web
+        process holding a second copy of the same 13 MB page.
+        """
+        if fb_storm_globe is None or not HAVE_WEBENGINE:
+            self._error("The storm globe needs QtWebEngine and "
+                        "fb_storm_globe.py. Use 'Pick active storm…' "
+                        "instead — it reads the same two feeds.")
+            return
+        win = getattr(self, "_storm_globe_win", None)
+        if win is None:
+            win = StormGlobeWindow(self)
+            win.picked.connect(self._apply_active_storm)
+            self._storm_globe_win = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        # After show(), so the window is on screen while the feeds answer
+        # rather than appearing when they do.
+        win.rebuild()
 
     def _apply_active_storm(self, sid, name=""):
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""

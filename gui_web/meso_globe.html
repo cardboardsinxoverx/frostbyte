@@ -23,6 +23,25 @@
           border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   .sw   { display:inline-block; width:22px; height:3px; vertical-align:middle;
           margin:0 4px 2px 0; }
+  /* The layer rack. A storm payload carries a dozen things at once and the
+     whole point is deciding which of them you are reading right now, so the
+     switches live ON the map beside the key rather than in the launcher --
+     the map is the instrument, and its controls belong on it. Hidden
+     entirely for a mesoanalysis payload, which has one product by
+     construction and nothing to choose between. */
+  #lay  { position:absolute; right:12px; top:9px; font-size:11px;
+          background:rgba(8,19,31,.9); border:1px solid rgba(0,191,255,.25);
+          border-radius:4px; padding:6px 8px; max-height:78%;
+          overflow-y:auto; display:none; }
+  #lay .grp { color:#7f97ad; margin:5px 0 3px; letter-spacing:.5px;
+              text-transform:uppercase; font-size:9px; }
+  #lay .grp:first-child { margin-top:0; }
+  #lay label { display:block; cursor:pointer; padding:1px 0; color:#c7d6e4;
+               white-space:nowrap; user-select:none; }
+  #lay label.off { color:#63798f; }
+  #lay label.dead { color:#4a5a6b; cursor:default; text-decoration:line-through; }
+  #lay input { vertical-align:middle; margin:0 6px 2px 0; }
+  #lay .cnt { color:#7f97ad; }
 </style>
 
 <div id="wrap">
@@ -32,6 +51,7 @@
     <div id="sub"></div>
   </div>
   <div id="keys"></div>
+  <div id="lay"></div>
   <div id="hud">move the pointer over the map</div>
 </div>
 
@@ -69,6 +89,29 @@
      switch. Off by default, the chart's own opt-in semantics. */
   var FB_BOX_ON = false;
   var _loadSeq = 0;   /* tile decodes from a superseded payload go quiet */
+
+  /* ---- the tropical payload -------------------------------------------
+     A second kind of page rides this same viewer (fb_storm_globe): every
+     live system worldwide instead of one analyzed field. Everything below
+     is inert on a mesoanalysis payload -- SG stays null, the layer rack
+     stays hidden, and not one line of the field path changes.
+
+     LY is what the rack switches. `env` names which environment tile is
+     painted, because two of them ship and painting both would stack an SST
+     map under a shear map and call the result neither. */
+  var SG = null, GT = null;
+  var LY = {env: "sst", iso: true, storms: true, invest: true, hist: true,
+            fcst: true, cone: true, det: false, ens: false, cons: false,
+            radii: false, gtwo: true, names: true};
+  var PICK = null;          /* the storm under the cursor, for the click */
+  var _lblBoxes = [];       /* placed label boxes, for the declutter */
+  var _pending = null;      /* what the launcher's poll will collect */
+  var _pendingText = null;  /* a right-click asking for the agency's prose */
+  var _dragged = false;     /* a spin ends in a click; that is not a pick */
+  /* The environment field the READER asked for, or null while they have
+     not asked. Distinct from LY.env, which is what the current payload can
+     actually honour -- see the staged-rebuild note in loadPayload. */
+  var _envWanted = null;
 
   function hexA(hex, a) {
     var n = parseInt(hex.slice(1), 16);
@@ -131,6 +174,11 @@
     T = [];
     for (var ti = 0; ti < D.tiles.length; ti++) {
       var t = D.tiles[ti];
+      /* A tile tagged with a `layer` belongs to a SWITCHED set (the storm
+         page ships SST and shear together and paints one). An untagged
+         tile is an ordinary stitched product and always paints -- which is
+         every tile a mesoanalysis payload has ever carried. */
+      if (t.layer && t.layer !== LY.env) continue;
       T.push({name: t.name, source: t.source, ex: t.extent, area: t.area,
               /* the field is optional and may sit on its own extent */
               fex: t.field_extent || t.extent,
@@ -144,6 +192,12 @@
               /* the thickness chart's own line families, boxology bands
                  and precip-rate wash */
               tln: t.tlines || [],
+              /* isolines of the tile's OWN field, on its own ladder: the
+                 SST page's 2 C isotherms. Distinct from `hgt`, which is
+                 the height/isobar channel and wears the charts' heavy
+                 black-on-white isobar treatment -- an isotherm over a
+                 temperature fill is a thin line, not a pressure contour. */
+              iso: t.iso || [], isou: t.iso_unit || "",
               box: null, boxm: null, pcp: null, pcpm: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
@@ -176,6 +230,12 @@
     /* Union of every tile, for the initial view and the double-click reset:
        the map frames what was actually stitched, not a fixed world box. */
     EX = [180, -180, 90, -90];
+    /* No tiles at all is a legitimate page now: the storm globe with its
+       environment fill switched off is a world of tracks over terrain. The
+       union would stay inverted, fitted() would bail on the negative span
+       and GLOBAL_DATA would come out false -- so the planet is the frame
+       when nothing else claims one. */
+    if (!T.length) EX = [-180, 180, -85, 85];
     for (var e = 0; e < T.length; e++) {
       EX[0] = Math.min(EX[0], T[e].ex[0]); EX[1] = Math.max(EX[1], T[e].ex[1]);
       /* min/max, not [2]/[3]: a north-first tile would otherwise leave the
@@ -391,36 +451,81 @@
 
      A picture, not a per-node array: the relief is 1.85 km ground sample
      and the product grid is 0.25 deg, so pinning it to the grid is what
-     made the first attempt read as blocky noise the moment you zoomed. */
+     made the first attempt read as blocky noise the moment you zoomed.
+
+     The picture is sampled BILINEAR, and that matters as much as how big it
+     is. Rounding to the nearest relief pixel paints one flat tile per
+     texel, so the moment the flat sector view zooms past a texel-per-screen-
+     pixel the ground goes to plaid -- the same blocky wash, just wearing a
+     bigger picture. Four taps and a lerp cost nothing here (one field
+     sample already walks the tile stack) and the terrain reads as ground at
+     every zoom the viewer offers. */
   var FILL_ALPHA = 0.72;
-  var RELIEF = null, RELIEF_EX = null;
+  var RELIEF = null, RELIEF_EX = null, RELIEF_WAIT = false;
+  var BARE_RELIEF = false;   /* set per payload; see fieldRGBA's tail */
+  var RELIEF_IMG = null;     /* the decoded picture, for the world sheet */
   function reliefReady() {
-    if (RELIEF !== null || !D.meta || !D.meta.relief) return;
+    if (RELIEF !== null || RELIEF_WAIT || !D.meta || !D.meta.relief) return;
+    RELIEF_WAIT = true;              /* one decode, however often we are asked */
     var img = new Image();
     img.onload = function () {
+      /* Kept as ONE BYTE per pixel, not the four an ImageData carries: the
+         relief is gray (R=G=B), and at 6144x3072 the difference is a 19 MB
+         array against a 75 MB one. Decoded in strips for the same reason --
+         a full-frame getImageData would materialize all four channels of the
+         world at once. */
+      var w = img.width, h = img.height;
+      var g = new Uint8Array(w * h);
+      var band = Math.max(1, Math.min(h, Math.floor(4194304 / w)));
       var rc = document.createElement("canvas");
-      rc.width = img.width; rc.height = img.height;
-      var rg = rc.getContext("2d");
-      rg.drawImage(img, 0, 0);
-      RELIEF = {d: rg.getImageData(0, 0, rc.width, rc.height).data,
-                w: rc.width, h: rc.height};
+      rc.width = w; rc.height = band;
+      var rg = rc.getContext("2d", {willReadFrequently: true});
+      for (var y0 = 0; y0 < h; y0 += band) {
+        var hh = Math.min(band, h - y0);
+        rg.clearRect(0, 0, w, hh);
+        rg.drawImage(img, 0, y0, w, hh, 0, 0, w, hh);
+        var px = rg.getImageData(0, 0, w, hh).data;
+        for (var k = 0, n = w * hh, o = y0 * w; k < n; k++)
+          g[o + k] = px[k * 4];
+      }
+      RELIEF = {g: g, w: w, h: h};
+      /* the element itself is kept as well as the gray array: the value
+         path samples the array, and the drag-quality world sheet blits
+         the picture in one call rather than four million lookups */
+      RELIEF_IMG = img;
       RELIEF_EX = D.meta.relief_extent || [-180, 180, -90, 90];
+      RELIEF_WAIT = false;
+      /* the sheet was built before the ground existed; on a bare-relief
+         page that sheet IS the ground */
+      COMP = null; COMPn = -1;
       draw();
     };
+    img.onerror = function () { RELIEF_WAIT = false; };
     img.src = D.meta.relief;
   }
+  /* Gray level 0..255 under (lon, lat), bilinear, or -1 where the picture
+     has no ground to offer. A number rather than an [r,g,b]: this runs once
+     per drawn pixel per frame, and the array it used to build was a garbage
+     collection the map paid for on every pan. */
   function reliefAt(lon, lat) {
-    if (RELIEF === null) return null;
-    var e = RELIEF_EX;
+    if (RELIEF === null) return -1;
+    var e = RELIEF_EX, w = RELIEF.w, h = RELIEF.h, g = RELIEF.g;
     var fx = (lon - e[0]) / (e[1] - e[0]);
-    if (fx < 0 || fx > 1) fx = fx - Math.floor(fx);
-    var x = Math.min(RELIEF.w - 1, Math.max(0, Math.round(fx * (RELIEF.w - 1))));
-    /* the PNG's row 0 is NORTH */
+    fx = fx - Math.floor(fx);                    /* the world wraps in lon */
+    /* row 0 of the picture is NORTH */
     var fy = (e[3] - lat) / (e[3] - e[2]);
-    if (fy < 0 || fy > 1) return null;
-    var y = Math.min(RELIEF.h - 1, Math.max(0, Math.round(fy * (RELIEF.h - 1))));
-    var k = (y * RELIEF.w + x) * 4;
-    return [RELIEF.d[k], RELIEF.d[k + 1], RELIEF.d[k + 2]];
+    if (fy < 0 || fy > 1) return -1;
+    var x = fx * w - 0.5, y = fy * h - 0.5;      /* pixel CENTERS */
+    var x0 = Math.floor(x), y0 = Math.floor(y);
+    var tx = x - x0, ty = y - y0;
+    var x1 = (x0 + 1) % w; x0 = ((x0 % w) + w) % w;
+    if (x1 < 0) x1 += w;
+    var y1 = y0 + 1;
+    if (y0 < 0) y0 = 0; else if (y0 > h - 1) y0 = h - 1;
+    if (y1 < 0) y1 = 0; else if (y1 > h - 1) y1 = h - 1;
+    var r0 = y0 * w, r1 = y1 * w;
+    var a = g[r0 + x0], b = g[r0 + x1], c = g[r1 + x0], d = g[r1 + x1];
+    return (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
   }
 
   function fieldRGBA(lon, lat) {
@@ -454,7 +559,7 @@
       /* the terrain is the GROUND, so the fill goes on top of it, at the
          alpha its own contourf uses on the drawn chart */
       var grd = reliefAt(lon, lat);
-      if (grd) {
+      if (grd >= 0) {
         /* The chart's own fill alpha where the tile carries one (thickness
            runs 0.60). The wind fills have no fmeta -- they ride the wind
            ramp -- and the drawn chart puts them down at 0.90, which leaves
@@ -463,9 +568,10 @@
            themselves while the relief stays legible under them. */
         var fa = (tt.fmeta && tt.fmeta.alpha != null) ? tt.fmeta.alpha
                                                       : FILL_ALPHA;
-        col = [col[0] * fa + grd[0] * (1 - fa),
-               col[1] * fa + grd[1] * (1 - fa),
-               col[2] * fa + grd[2] * (1 - fa), 255];
+        var ga = (1 - fa) * grd;                 /* gray: R = G = B */
+        col = [col[0] * fa + ga,
+               col[1] * fa + ga,
+               col[2] * fa + ga, 255];
       }
       /* boxology (thickness): the chart's flat warm/cold advection boxes,
          alpha deepening as the box tightens, composited over the fill and
@@ -505,6 +611,23 @@
         }
       }
       return col;
+    }
+    /* Ground with no tile over it. The mesoanalysis rule is that this stays
+       background -- an un-built region must read as ABSENT, not as calm air
+       -- and that rule is untouched. A storm map inverts it: bare ocean is
+       the answer there, not a gap, so its payload asks for the terrain on
+       its own (meta.bare_relief) and gets the relief at chart weight with
+       the sea left dark. */
+    if (BARE_RELIEF) {
+      var g0 = reliefAt(lon, lat);
+      if (g0 >= 0) {
+        var b0 = TH ? TH.bg : "#08131f";
+        var bn = parseInt(b0.slice(1), 16);
+        var f2 = 0.62;              /* how much ground, how much night */
+        return [((bn >> 16) & 255) * (1 - f2) + g0 * f2,
+                ((bn >> 8) & 255) * (1 - f2) + g0 * f2,
+                (bn & 255) * (1 - f2) + g0 * f2, 255];
+      }
     }
     return null;
   }
@@ -774,6 +897,17 @@
     c.width = 2880; c.height = 1440;
     var g = c.getContext("2d");
     g.imageSmoothingEnabled = true;
+    /* the ground first, when this payload asks for it: one blit of the
+       relief picture across the whole sheet, dimmed to the same mix
+       fieldRGBA's bare branch uses, with every tile painting over it */
+    if (BARE_RELIEF && RELIEF_IMG) {
+      g.fillStyle = TH ? TH.bg : "#08131f";
+      g.fillRect(0, 0, c.width, c.height);
+      g.globalAlpha = 0.62;
+      try { g.drawImage(RELIEF_IMG, 0, 0, c.width, c.height); }
+      catch (e) { /* a picture that never decoded: bare ground, no crash */ }
+      g.globalAlpha = 1;
+    }
     for (var i2 = 0; i2 < T.length; i2++) {
       var t = T[i2];
       if (!t.ready || !t.cv) continue;
@@ -802,16 +936,38 @@
     var anyPic = false;
     for (var pi2 = 0; pi2 < T.length; pi2++)
       if (T[pi2].img) { anyPic = true; break; }
-    var fine = !anyPic && T.length > 0 && step === 1;
+    /* `|| BARE_RELIEF`: a storm page with its environment fill switched off
+       has no tiles at all, and the old test sent it down the composite path
+       -- which, with nothing to composite, painted an empty sheet and the
+       planet came out as coastlines on black. */
+    var fine = !anyPic && (T.length > 0 || BARE_RELIEF) && step === 1;
     var comp = fine ? null : composite();
     var cd = comp ? comp.px.data : null;
     var cw = comp ? comp.px.width : 0, chh = comp ? comp.px.height : 0;
+    /* Render the VISIBLE RECTANGLE, not the whole sphere.
+       The first cut sized this buffer to the disc — 2R on a side — and
+       inverse-projected every pixel of it. That is fine at world scale and
+       ruinous zoomed in: R grows without limit, so the buffer went
+       1104² → 4096² (a 67 MB ImageData and 16.7 million inversions per
+       frame) while barely two million of those pixels were ever on screen,
+       and the 4096 clamp meant the part you WERE looking at came back
+       softer than the screen it was drawn on. Zoomed far enough the frame
+       simply stopped arriving and the fill vanished.
+       Clipping the disc to the canvas first bounds the work by the SCREEN
+       at every zoom — cheaper than the old code at world scale, where the
+       disc is smaller than the pane, and bounded rather than quadratic
+       past it. */
     var R = O.R;
-    var dw = Math.max(2, Math.ceil(2 * R / step));
-    if (dw > 4096) { dw = 4096; }
-    _discCv.width = dw; _discCv.height = dw;
+    var bx0 = Math.max(0, Math.floor(W / 2 - R));
+    var bx1 = Math.min(W, Math.ceil(W / 2 + R));
+    var by0 = Math.max(0, Math.floor(H / 2 - R));
+    var by1 = Math.min(H, Math.ceil(H / 2 + R));
+    var bw = Math.max(2, bx1 - bx0), bh = Math.max(2, by1 - by0);
+    var dw = Math.max(2, Math.ceil(bw / step));
+    var dh = Math.max(2, Math.ceil(bh / step));
+    _discCv.width = dw; _discCv.height = dh;
     var og = _discCv.getContext("2d");
-    var img = og.createImageData(dw, dw);
+    var img = og.createImageData(dw, dh);
     var d = img.data;
     var f0 = O.clat * DEG, sf = Math.sin(f0), cf = Math.cos(f0);
     var lon0 = O.clon * DEG;
@@ -819,10 +975,11 @@
        npolar/spolar products frame (pole at centre, rim at 50) */
     var pm = mode === "npolar" ? 1 : mode === "spolar" ? 2 : 0;
     var prA = _prA(), plon0 = P.lon0 * DEG;
-    for (var j = 0; j < dw; j++) {
-      var y = -((j + 0.5) / dw * 2 - 1);
+    for (var j = 0; j < dh; j++) {
+      /* screen pixel -> disc-normalized, instead of the other way round */
+      var y = -((by0 + (j + 0.5) / dh * bh) - H / 2) / R;
       for (var i = 0; i < dw; i++) {
-        var x = (i + 0.5) / dw * 2 - 1;
+        var x = ((bx0 + (i + 0.5) / dw * bw) - W / 2) / R;
         var r2 = x * x + y * y;
         if (r2 > 1) continue;
         var la, lo;
@@ -861,7 +1018,7 @@
     }
     og.putImageData(img, 0, 0);
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(_discCv, W / 2 - R, H / 2 - R, 2 * R, 2 * R);
+    ctx.drawImage(_discCv, bx0, by0, bw, bh);
     ctx.beginPath();
     ctx.arc(W / 2, H / 2, R, 0, 6.2832);
     ctx.strokeStyle = TH ? hexA(TH.accent, 0.45) : "rgba(140,180,215,.45)";
@@ -874,6 +1031,651 @@
      full resolution measured ~170 ms a step. Ticks render at quarter
      work; a settle timer repaints at full quality once the wheel rests. */
   var _fineT = null;
+  /* ---- the tropical layer ----------------------------------------------
+     A storm globe is a different reading from a field globe: what matters
+     is not a number under the cursor but WHICH SYSTEM this is, where it has
+     been, where it is going and how sure anyone is. So the whole block
+     below draws relations -- track, forecast, cone, plume, footprint --
+     and every one of them is a switch on the rack, because a forecaster
+     reading the plume does not want the cone over it.
+
+     None of it runs on a mesoanalysis payload: SG is null and every entry
+     point returns immediately. */
+
+  /* Saffir-Simpson fills, the SAME ladder fb_track_web.CATEGORY_COLORS
+     gives the drawn spaghetti maps their dots -- so a Cat 3 is the same
+     orange here as on the PNG beside it. */
+  var CAT = [[34, "#00BFFF", "TD"], [64, "#00FA9A", "TS"],
+             [83, "#FFD700", "Cat 1"], [96, "#FFA500", "Cat 2"],
+             [113, "#FF4500", "Cat 3"], [137, "#DA70D6", "Cat 4"],
+             [1e9, "#000000", "Cat 5"]];
+  /* Cat 5 is BLACK — fb_track_web.CATEGORY_COLORS and tropical_atl's
+     get_category_color both say so ("black fill, white number"), and the
+     first cut here substituted a magenta of its own. That is exactly the
+     hand-copied drift this suite keeps warning about: a dot on the globe
+     has to be the colour the drawn map gives the same storm.
+     It does mean the darkest category sits on the darkest map, so the
+     CASING flips instead: light ink under a dark fill, dark ink under a
+     bright one. Same rule the charts use for the number inside the dot. */
+  function isDark(hex) {
+    var n = parseInt(String(hex).slice(1), 16);
+    if (!(n >= 0)) return false;
+    /* Rec. 601 luma, the same weights the relief pipeline uses */
+    return (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255)
+            + 0.114 * (n & 255)) < 70;
+  }
+  function caseFor(hex, a) {
+    return isDark(hex) ? "rgba(255,255,255," + a + ")"
+                       : "rgba(0,0,0," + a + ")";
+  }
+  function catOf(kt) {
+    if (kt === null || kt === undefined || !(kt === kt)) return ["#9db3c9", "?"];
+    for (var i = 0; i < CAT.length; i++)
+      if (kt < CAT[i][0]) return [CAT[i][1], CAT[i][2]];
+    return [CAT[CAT.length - 1][1], CAT[CAT.length - 1][2]];
+  }
+
+  /* ---- the dateline, in the flat sector view --------------------------
+     The storm layer is the one geometry on this page that is UNWRAPPED:
+     _unwrap puts a track in one continuous longitude frame, so a West
+     Pacific system running 175E to 175W ships as 175 .. 185 rather than
+     flipping sign mid-track. That is exactly right on the sphere, where
+     PT's trigonometry does not care, and exactly wrong in flat mode, where
+     lon2p is linear: a sector view centred on 178W spans about -179..-177,
+     and a track stored at 174..182 projects a full 360 degrees off the
+     right-hand edge.
+
+     Measured before the fix: at the dateline the marker drew and every one
+     of its four track vertices landed off-screen. You got a dot with no
+     history, no forecast, no cone and no plume, and nothing looked broken.
+
+     So flat mode shifts each piece of storm geometry by whichever multiple
+     of 360 brings it into the view's own frame. ONE shift per line, taken
+     from its middle -- shifting per vertex would tear the track back apart
+     at the seam _unwrap existed to cross. */
+  function frameLon(lon) {
+    if (mode !== "flat") return lon;
+    var c = (view.lon0 + view.lon1) / 2;
+    return lon + Math.round((c - lon) / 360) * 360;
+  }
+  function inFrame(pts) {
+    if (mode !== "flat" || !pts || !pts.length) return pts;
+    var c = (view.lon0 + view.lon1) / 2;
+    var mid = (pts[0][0] + pts[pts.length - 1][0]) / 2;
+    var k = Math.round((c - mid) / 360);
+    if (!k) return pts;
+    /* Copy the WHOLE point, not just the pair. A best-track vertex is
+       [lon, lat, vmax] and the segment after it is colored by that third
+       element; rebuilding it as a pair dropped the intensity and the
+       track came out uniformly gray. */
+    var out = new Array(pts.length), i;
+    for (i = 0; i < pts.length; i++) {
+      out[i] = pts[i].slice();
+      out[i][0] = pts[i][0] + k * 360;
+    }
+    return out;
+  }
+
+  /* A polygon through the projection. Filled from the VISIBLE vertices
+     only: a cone or a genesis area straddling the limb has no closed shape
+     on this side of the planet, and filling the broken ring would paint a
+     chord across the globe. Under three visible vertices there is nothing
+     honest to fill, so nothing is. */
+  function polyPath(pts) {
+    var n = 0, started = false;
+    ctx.beginPath();
+    for (var i = 0; i < pts.length; i++) {
+      var q = PT(pts[i][0], pts[i][1]);
+      if (!q[2]) continue;
+      if (mode === "flat" && started && i &&
+          Math.abs(pts[i][0] - pts[i - 1][0]) > 180) { started = false; }
+      if (!started) { ctx.moveTo(q[0], q[1]); started = true; }
+      else ctx.lineTo(q[0], q[1]);
+      n++;
+    }
+    if (started) ctx.closePath();
+    return n >= 3;
+  }
+
+  /* The cyclone glyph: a disc in the intensity's own color under two
+     spiral arms, and the arms turn the way the storm does -- counter-
+     clockwise north of the equator, clockwise south of it. A hemisphere
+     flip is not decoration; it is the first thing that looks wrong to
+     anyone who has stood a watch in the other one. */
+  function cycloneGlyph(x, y, r, fill, spiral, south) {
+    var ink = caseFor(fill, 0.92);
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832);
+    ctx.fillStyle = fill; ctx.fill();
+    ctx.lineWidth = Math.max(1.2, r * 0.28);
+    ctx.strokeStyle = caseFor(fill, 0.9);
+    ctx.stroke();
+    if (!spiral) return;
+    var sgn = south ? -1 : 1;
+    ctx.lineWidth = Math.max(1.4, r * 0.34);
+    ctx.strokeStyle = ink;
+    ctx.lineCap = "round";
+    for (var k = 0; k < 2; k++) {
+      var a0 = k * Math.PI;
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(a0) * r * 0.5, y + Math.sin(a0) * r * 0.5,
+              r * 0.5, a0 - sgn * 0.4, a0 + sgn * 2.5, south);
+      ctx.stroke();
+    }
+    ctx.lineCap = "butt";
+  }
+
+  /* The wind field's own footprint: the 34 / 50 / 64 kt quadrant radii off
+     the latest best-track fix. Drawn in lon/lat and then projected, so the
+     ring keeps its true shape on the sphere and on the polar discs instead
+     of being a screen-space circle pasted over a projection.
+
+     A quadrant ATCF never analyzed is absent, not zero (see
+     tc_discussion._col) -- so it simply does not draw, rather than pinching
+     the ring to the center and claiming calm. */
+  var RADII_STYLE = {"64": ["#FF4500", 2.0], "50": ["#FFD700", 1.6],
+                     "34": ["#00FA9A", 1.3]};
+  function drawRadii(st) {
+    var keys = ["34", "50", "64"], lat = st.lat, lon = frameLon(st.lon);
+    var clat = Math.max(0.15, Math.cos(lat * DEG));
+    for (var ki = 0; ki < keys.length; ki++) {
+      var q = st.radii[keys[ki]];
+      if (!q) continue;
+      var sty = RADII_STYLE[keys[ki]];
+      for (var qi = 0; qi < 4; qi++) {
+        var nm = q[qi];
+        if (!nm) continue;
+        var rd = nm / 60.0;                       /* nm -> degrees of lat */
+        var pts = [[lon, lat]];
+        /* ATCF quadrant order is NE, SE, SW, NW, measured clockwise from
+           north -- so quadrant qi spans compass bearings 90qi .. 90qi+90. */
+        for (var b = 0; b <= 18; b++) {
+          var brg = (qi * 90 + b * 5) * DEG;
+          pts.push([lon + Math.sin(brg) * rd / clat,
+                    lat + Math.cos(brg) * rd]);
+        }
+        pts.push([lon, lat]);
+        ctx.lineWidth = sty[1] + 1.6; ctx.strokeStyle = "rgba(0,0,0,.75)";
+        ctx.beginPath(); strokePts(pts); ctx.stroke();
+        ctx.lineWidth = sty[1]; ctx.strokeStyle = sty[0];
+        ctx.beginPath(); strokePts(pts); ctx.stroke();
+      }
+    }
+  }
+
+  function drawStorms(vspan) {
+    if (!SG) return;
+    var i, j, st, p;
+
+    /* --- genesis areas, underneath everything with a center in them ----
+       NHC's own graphical outlook. Filled on the 7-day odds because that
+       is the number the outlook headlines; the 2-day rides the readout.
+       Amber below 40%, orange to 60%, red above -- the outlook's own
+       low/medium/high break. */
+    if (LY.gtwo && GT) {
+      for (i = 0; i < GT.areas.length; i++) {
+        var ga = GT.areas[i], pc = (ga.d7 === null ? ga.d2 : ga.d7) || 0;
+        var gc = pc >= 60 ? [255, 69, 0] : pc >= 40 ? [255, 149, 0]
+                                                    : [255, 214, 64];
+        if (polyPath(inFrame(ga.pts))) {
+          ctx.fillStyle = "rgba(" + gc.join(",") + ",.20)";
+          ctx.fill();
+        }
+        ctx.setLineDash([6, 4]);
+        ctx.lineWidth = 2.4; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.stroke();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = "rgb(" + gc.join(",") + ")"; ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      /* NHC's OWN motion arrow, from the X to the area it is expected to
+         move into. Only ever theirs: the drawn outlook's rule is that they
+         publish a line when they mean it, most areas ship none, and an
+         X-to-centroid arc synthesized in its place is a forecast movement
+         NHC never issued. A missing line means no arrow. */
+      for (i = 0; i < (GT.lines || []).length; i++) {
+        var gl2 = GT.lines[i];
+        if (gl2.pts.length < 2) continue;
+        var gpts = inFrame(gl2.pts);
+        ctx.beginPath(); strokePts(gpts);
+        ctx.lineWidth = 4.2; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.stroke();
+        ctx.lineWidth = 2.2; ctx.strokeStyle = "#FFB020"; ctx.stroke();
+        /* the head, on the last visible pair so it lands where NHC put it */
+        var h1 = null, h0 = null;
+        for (var hj = gpts.length - 1; hj >= 1; hj--) {
+          var pa = PT(gpts[hj][0], gpts[hj][1]);
+          var pb = PT(gpts[hj - 1][0], gpts[hj - 1][1]);
+          if (pa[2] && pb[2]) { h1 = pa; h0 = pb; break; }
+        }
+        if (h1) {
+          var ang = Math.atan2(h1[1] - h0[1], h1[0] - h0[0]);
+          var hl = 11, hw = 5.5;
+          ctx.beginPath();
+          ctx.moveTo(h1[0], h1[1]);
+          ctx.lineTo(h1[0] - hl * Math.cos(ang) + hw * Math.sin(ang),
+                     h1[1] - hl * Math.sin(ang) - hw * Math.cos(ang));
+          ctx.lineTo(h1[0] - hl * Math.cos(ang) - hw * Math.sin(ang),
+                     h1[1] - hl * Math.sin(ang) + hw * Math.cos(ang));
+          ctx.closePath();
+          ctx.fillStyle = "#FFB020";
+          ctx.lineWidth = 1.6; ctx.strokeStyle = "rgba(0,0,0,.85)";
+          ctx.fill(); ctx.stroke();
+        }
+      }
+      /* the 0% points: an X where NHC is watching something it does not
+         yet give odds to */
+      ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
+      for (i = 0; i < GT.points.length; i++) {
+        var gp = GT.points[i], pp = PT(frameLon(gp.lon), gp.lat);
+        if (!pp[2]) continue;
+        var gpc = ((gp.d7 === null ? gp.d2 : gp.d7) || 0) >= 40
+                  ? "#FF9500" : "#FFD640";
+        ctx.lineWidth = 4; ctx.strokeStyle = "rgba(0,0,0,.85)";
+        ctx.beginPath();
+        ctx.moveTo(pp[0] - 5, pp[1] - 5); ctx.lineTo(pp[0] + 5, pp[1] + 5);
+        ctx.moveTo(pp[0] - 5, pp[1] + 5); ctx.lineTo(pp[0] + 5, pp[1] - 5);
+        ctx.stroke();
+        ctx.lineWidth = 2; ctx.strokeStyle = gpc; ctx.stroke();
+      }
+    }
+    if (!LY.storms) return;
+
+    /* --- the guidance plume, under the official line ------------------
+       Ensemble members are hairlines at low alpha because their MASS is
+       the message and any one of them is noise; deterministic aids are
+       drawn so you can follow one; consensus sits on top of both. */
+    for (i = 0; i < SG.length; i++) {
+      st = SG[i];
+      if (st.invest && !LY.invest) continue;
+      for (j = 0; j < (st.members || []).length; j++) {
+        var mb = st.members[j];
+        if (mb.kind === "ens" && !LY.ens) continue;
+        if (mb.kind === "det" && !LY.det) continue;
+        if (mb.kind === "cons" && !LY.cons) continue;
+        ctx.beginPath(); strokePts(inFrame(mb.pts));
+        if (mb.kind === "ens") {
+          /* .42 and not .30: over a bright favorability or SST fill the
+             thinner wash disappeared entirely, and a plume you cannot see
+             is a switch that does nothing */
+          ctx.lineWidth = 0.9; ctx.strokeStyle = "rgba(235,245,255,.42)";
+        } else if (mb.kind === "cons") {
+          ctx.lineWidth = 2.6; ctx.strokeStyle = "rgba(0,0,0,.7)";
+          ctx.stroke();
+          ctx.lineWidth = 1.5; ctx.strokeStyle = "#41E4FF";
+        } else {
+          ctx.lineWidth = 1.9; ctx.strokeStyle = "rgba(0,0,0,.6)";
+          ctx.stroke();
+          ctx.lineWidth = 1.0; ctx.strokeStyle = "rgba(200,215,235,.75)";
+        }
+        ctx.stroke();
+      }
+    }
+
+    /* --- the cone ------------------------------------------------------
+       NHC's own polygon where one exists; a swept envelope off nominal
+       track errors where none does (the JTWC basins publish no cone GIS).
+       The second kind is drawn DASHED and says "approx." in the readout,
+       because a cone is a specific probabilistic claim and ours is not
+       the same claim NHC's is. */
+    if (LY.cone) {
+      for (i = 0; i < SG.length; i++) {
+        st = SG[i];
+        if (!st.cone || !st.cone.length) continue;
+        if (st.invest && !LY.invest) continue;
+        var approx = st.cone_src !== "NHC";
+        if (polyPath(inFrame(st.cone))) {
+          ctx.fillStyle = approx ? "rgba(255,255,255,.10)"
+                                 : "rgba(255,255,255,.16)";
+          ctx.fill();
+        }
+        if (approx) ctx.setLineDash([7, 5]);
+        ctx.lineWidth = 3.0; ctx.strokeStyle = "rgba(0,0,0,.7)"; ctx.stroke();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(255,255,255,.85)";
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    /* --- best track behind, official forecast ahead -------------------- */
+    for (i = 0; i < SG.length; i++) {
+      st = SG[i];
+      if (st.invest && !LY.invest) continue;
+      if (LY.hist && st.hist && st.hist.length > 1) {
+        var HP = inFrame(st.hist);
+        /* colored by the intensity it had at each step, which is the
+           whole reason a track is drawn rather than described. Each
+           segment is cased individually so a Cat 5's black lies over
+           light ink rather than over more black. */
+        for (j = 1; j < HP.length; j++) {
+          var segc = catOf(HP[j][2])[0];
+          ctx.beginPath();
+          strokePts([HP[j - 1], HP[j]]);
+          ctx.lineWidth = 4.0; ctx.strokeStyle = caseFor(segc, 0.75);
+          ctx.stroke();
+          ctx.lineWidth = 2.2; ctx.strokeStyle = segc;
+          ctx.stroke();
+        }
+      }
+      if (LY.fcst && st.fcst && st.fcst.length > 1) {
+        var fp = [];
+        for (j = 0; j < st.fcst.length; j++)
+          fp.push([st.fcst[j].lon, st.fcst[j].lat]);
+        fp = inFrame(fp);
+        ctx.setLineDash([9, 5]);
+        ctx.lineWidth = 4.0; ctx.strokeStyle = "rgba(0,0,0,.75)";
+        ctx.beginPath(); strokePts(fp); ctx.stroke();
+        ctx.lineWidth = 2.2; ctx.strokeStyle = "#ffffff";
+        ctx.beginPath(); strokePts(fp); ctx.stroke();
+        ctx.setLineDash([]);
+        /* a dot per forecast time, in the intensity forecast for it, with
+           the day/hour beside it once the zoom has room */
+        ctx.font = "bold 9px 'DejaVu Sans Mono',monospace";
+        for (j = 0; j < st.fcst.length; j++) {
+          var fq = PT(fp[j][0], fp[j][1]);
+          if (!fq[2]) continue;
+          var fc = catOf(st.fcst[j].vmax)[0];
+          ctx.beginPath(); ctx.arc(fq[0], fq[1], 3.4, 0, 6.2832);
+          ctx.fillStyle = fc;
+          ctx.lineWidth = 1.2; ctx.strokeStyle = caseFor(fc, 0.9);
+          ctx.fill(); ctx.stroke();
+          if (vspan < 60 && st.fcst[j].tau) {
+            var ft = st.fcst[j].tau + "h";
+            ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.85)";
+            ctx.strokeText(ft, fq[0] + 6, fq[1] - 4);
+            ctx.fillStyle = "#dfe9f5";
+            ctx.fillText(ft, fq[0] + 6, fq[1] - 4);
+          }
+        }
+      }
+      if (LY.radii && st.radii && st.lat !== null && st.lon !== null)
+        drawRadii(st);
+    }
+
+    /* --- the systems themselves, on top ------------------------------- */
+    PICK = PICK || null;
+    _lblBoxes = [];             /* one frame's worth of placed name boxes */
+    /* Strongest first, so when two names cannot both fit it is the weaker
+       system that loses its label -- and never the hurricane. */
+    var order = SG.slice().sort(function (a, b) {
+      return (b.vmax || 0) - (a.vmax || 0);
+    });
+    for (i = 0; i < order.length; i++) {
+      st = order[i];
+      if (st.invest && !LY.invest) continue;
+      if (st.lat === null || st.lon === null) continue;
+      p = PT(frameLon(st.lon), st.lat);
+      st._x = p[2] ? p[0] : null; st._y = p[2] ? p[1] : null;
+      if (!p[2]) continue;
+      var cc = catOf(st.vmax);
+      var r = st.invest ? 5 : (st.vmax >= 64 ? 9 : st.vmax >= 34 ? 7.5 : 6);
+      if (PICK === st) {
+        /* the standing ring under the cursor -- fb_pickmap's armed amber,
+           so hovering a storm here reads the way hovering a basin box
+           reads on the launcher's own picker */
+        ctx.beginPath(); ctx.arc(p[0], p[1], r + 6, 0, 6.2832);
+        ctx.lineWidth = 2; ctx.strokeStyle = "#FFB020"; ctx.stroke();
+      }
+      if (st.invest) {
+        ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832);
+        ctx.fillStyle = "rgba(255,176,32,.35)"; ctx.fill();
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 2.4; ctx.strokeStyle = "rgba(0,0,0,.85)"; ctx.stroke();
+        ctx.lineWidth = 1.4; ctx.strokeStyle = "#FFB020"; ctx.stroke();
+        ctx.setLineDash([]);
+      } else {
+        cycloneGlyph(p[0], p[1], r, cc[0], st.vmax >= 64, st.lat < 0);
+      }
+      if (LY.names) {
+        var txt = (st.name && st.name !== "INVEST" ? st.name : st.id);
+        if (st.vmax) txt += "  " + st.vmax.toFixed(0) + "kt";
+        ctx.font = "bold 11px 'DejaVu Sans Mono',monospace";
+        /* Two systems 2 degrees apart wrote their names through each other
+           at world scale (BANG-LANG straight across ETAU). Try the four
+           quarters around the glyph and take the first that is clear;
+           when none is, the label is dropped rather than stacked --
+           an unreadable name is worse than none, and the hover still
+           answers for the storm under the cursor. */
+        var tw = ctx.measureText(txt).width, th = 12;
+        var cand = [[r + 4, 4], [-(r + 4 + tw), 4],
+                    [r + 4, -(r + 2)], [-(r + 4 + tw), -(r + 2)]];
+        var put = null;
+        for (var ci2 = 0; ci2 < cand.length && !put; ci2++) {
+          var bx2 = p[0] + cand[ci2][0], by2 = p[1] + cand[ci2][1];
+          var clash = false;
+          for (var bi2 = 0; bi2 < _lblBoxes.length; bi2++) {
+            var B = _lblBoxes[bi2];
+            if (bx2 < B[0] + B[2] && bx2 + tw > B[0] &&
+                by2 - th < B[1] + B[3] && by2 > B[1]) { clash = true; break; }
+          }
+          if (!clash) put = [bx2, by2];
+        }
+        if (put) {
+          _lblBoxes.push([put[0], put[1] - th, tw, th + 3]);
+          ctx.lineWidth = 3.2; ctx.strokeStyle = "rgba(0,0,0,.9)";
+          ctx.strokeText(txt, put[0], put[1]);
+          ctx.fillStyle = st.invest ? "#FFB020" : "#f2f6fb";
+          ctx.fillText(txt, put[0], put[1]);
+        }
+      }
+    }
+  }
+
+  /* Who writes about this system, and what they call the thing they write.
+     The payload derives the agency from the BASIN (fb_storm_globe's
+     warning_agency) and not from the feed the system turned up in — an
+     Atlantic invest and a storm NHC has stopped advising both come off the
+     NRL worldwide list, and reading the agency off the feed had the map
+     offering to fetch a Pearl Harbor warning for a system in the
+     Caribbean. */
+  function agencyOf(st) {
+    return (st && st.agency) || "the warning agency";
+  }
+  function wroteWhat(st) {
+    if (st.invest) return "the basin outlook";
+    if (st.agency === "JTWC") return "the JTWC warning";
+    return st.agency ? st.agency + "'s discussion" : "the official discussion";
+  }
+
+  /* What the hud says about one system. Everything a forecaster would ask
+     of a dot on a map before deciding to open it: what it is, how strong,
+     how it is moving, who is warning on it, and how much of the rest of
+     this page belongs to it. */
+  function stormLine(st) {
+    var bits = [(st.name && st.name !== "INVEST" ? st.name + "  " : "") +
+                "(" + st.id + ")"];
+    if (st.cls) bits.push(st.cls);
+    if (st.vmax) bits.push(st.vmax.toFixed(0) + " kt " + catOf(st.vmax)[1]);
+    if (st.mslp) bits.push(st.mslp.toFixed(0) + " mb");
+    if (st.mdir && st.mkt) bits.push("moving " + st.mdir + " " +
+                                     st.mkt.toFixed(0) + " kt");
+    bits.push(fmtLat(st.lat) + " " + fmtLon(st.lon));
+    if (st.agency) bits.push(st.agency);
+    /* A system in the NRL worldwide list but NOT in its own agency's active
+       list is one nobody is advising — which is the whole explanation for
+       a storm with a track and no forecast. */
+    if (st.feed === "NRL" && st.agency && st.agency !== "JTWC")
+      bits.push("not in " + st.agency + "'s active list");
+    var extra = [];
+    if (st.fcst && st.fcst.length) extra.push("forecast to " +
+        st.fcst[st.fcst.length - 1].tau + " h");
+    if (st.cone && st.cone.length)
+      extra.push(st.cone_src === "NHC" ? "NHC cone" : "cone (approx.)");
+    if (st.members && st.members.length)
+      extra.push(st.members.length + " aids" +
+                 (st.cycle ? " @ " + st.cycle : ""));
+    if (st.invest) extra.push("invest — no official forecast");
+    /* Why the line you expect is not drawn. The builder withholds a
+       forecast whose cycle has gone stale or whose hour-0 sits nowhere
+       near the storm; saying so is the difference between a map that is
+       missing something and a map that has decided something. */
+    if (st.no_fcst) extra.push("no current forecast — " + st.no_fcst);
+    if (st.guidance_stale_h)
+      extra.push("guidance " + st.guidance_stale_h + " h stale, not drawn");
+    return bits.join("   ·   ") +
+           (extra.length ? "        " + extra.join("  ·  ") : "") +
+           "        click to aim the rows · right-click for " +
+           wroteWhat(st);
+  }
+
+  /* Which system is under the cursor, or null. Screen-space nearest within
+     a finger's width, so a click near a storm still lands on it -- the same
+     forgiveness fb_pickmap gives its dots. */
+  function stormAt(px, py) {
+    if (!SG || !LY.storms) return null;
+    var best = null, bd = 20 * 20;
+    for (var i = 0; i < SG.length; i++) {
+      var st = SG[i];
+      if (st._x === null || st._x === undefined) continue;
+      if (st.invest && !LY.invest) continue;
+      var dx = st._x - px, dy = st._y - py, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = st; }
+    }
+    return best;
+  }
+
+  /* ---- the layer rack --------------------------------------------------
+     Built from the payload, so a switch only appears where there is
+     something for it to switch: no genesis areas today means no genesis
+     row, and a page whose shear field failed to build says so with a dead
+     entry rather than a switch that does nothing. */
+  /* Which environment layer is actually on the map. LY.env is intent; a
+     payload that has not built that field yet paints terrain, and the rack
+     must say terrain rather than showing a field nobody can see. */
+  function effEnv() {
+    if (LY.env === "none") return "none";
+    for (var i = 0; i < (D.tiles || []).length; i++)
+      if (D.tiles[i].layer === LY.env) return LY.env;
+    return "none";
+  }
+
+  function buildRack() {
+    var el = document.getElementById("lay");
+    if (!SG) { el.style.display = "none"; el.innerHTML = ""; return; }
+    /* The environment menu, in the order the BUILDER declares (layer_rank)
+       rather than the order the tiles happen to sit in -- they are sorted
+       by area for painting, which put the ocean at the bottom of the menu
+       because OISST stops at 80 degrees and the GFS subset reaches 85. */
+    var envs = [];
+    for (var i = 0; i < (D.tiles || []).length; i++)
+      if (D.tiles[i].layer)
+        envs.push([D.tiles[i].layer,
+                   D.tiles[i].layer_label || D.tiles[i].layer,
+                   D.tiles[i].layer_rank == null ? 99 : D.tiles[i].layer_rank]);
+    envs.sort(function (a, b) { return a[2] - b[2]; });
+    var nEns = 0, nDet = 0, nCons = 0, nCone = 0, nRad = 0, nInv = 0;
+    for (i = 0; i < SG.length; i++) {
+      if (SG[i].invest) nInv++;
+      if (SG[i].cone && SG[i].cone.length) nCone++;
+      if (SG[i].radii && Object.keys(SG[i].radii).length) nRad++;
+      for (var j = 0; j < (SG[i].members || []).length; j++) {
+        var k = SG[i].members[j].kind;
+        if (k === "ens") nEns++; else if (k === "det") nDet++; else nCons++;
+      }
+    }
+    var rows = [
+      ["grp", "Environment"],
+      ["radio", "env", "none", "None (terrain)", 1],
+    ];
+    for (i = 0; i < envs.length; i++)
+      rows.push(["radio", "env", envs[i][0], envs[i][1], 1]);
+    /* Only the fields that actually SHIP isolines get the switch; a
+       shear map has no isotherms and never claimed to. */
+    var nIso = 0, isoName = "Contours";
+    for (i = 0; i < (D.tiles || []).length; i++)
+      if (D.tiles[i].layer === effEnv() && (D.tiles[i].iso || []).length) {
+        nIso = D.tiles[i].iso.length;
+        isoName = D.tiles[i].iso_label || "Contours";
+      }
+    rows.push(["check", "iso", null, isoName, nIso]);
+    rows.push(["grp", "Systems"]);
+    rows.push(["check", "storms", null, "Storms", SG.length - nInv]);
+    rows.push(["check", "invest", null, "Invests", nInv]);
+    rows.push(["check", "names", null, "Labels", 1]);
+    rows.push(["grp", "Track"]);
+    rows.push(["check", "hist", null, "Best track", 1]);
+    rows.push(["check", "fcst", null, "Official forecast", 1]);
+    rows.push(["check", "cone", null, "Cone", nCone]);
+    rows.push(["check", "radii", null, "Wind radii", nRad]);
+    rows.push(["grp", "Guidance"]);
+    rows.push(["check", "cons", null, "Consensus", nCons]);
+    rows.push(["check", "det", null, "Models", nDet]);
+    rows.push(["check", "ens", null, "Ensemble", nEns]);
+    if (GT && (GT.areas.length || GT.points.length)) {
+      rows.push(["grp", "Genesis"]);
+      rows.push(["check", "gtwo", null, "NHC outlook",
+                 GT.areas.length + GT.points.length]);
+    }
+    var html = [];
+    for (i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      if (r[0] === "grp") { html.push('<div class="grp">' + r[1] + "</div>"); continue; }
+      var key = r[1], val = r[2], label = r[3], n = r[4];
+      var on = (r[0] === "radio") ? (effEnv() === val) : !!LY[key];
+      var dead = !n;
+      html.push('<label class="' + (dead ? "dead" : on ? "" : "off") +
+                '" data-k="' + key + '" data-v="' + (val === null ? "" : val) +
+                '" data-t="' + r[0] + '">' +
+                '<input type="' + (r[0] === "radio" ? "radio" : "checkbox") +
+                '"' + (r[0] === "radio" ? ' name="env"' : "") +
+                (on ? " checked" : "") + (dead ? " disabled" : "") + ">" +
+                label + (n > 1 ? ' <span class="cnt">' + n + "</span>" : "") +
+                "</label>");
+    }
+    el.innerHTML = html.join("");
+    el.style.display = "block";
+    var labels = el.querySelectorAll("label");
+    for (i = 0; i < labels.length; i++) {
+      labels[i].addEventListener("change", function (ev) {
+        var lab = ev.currentTarget;
+        setLayer(lab.getAttribute("data-k"),
+                 lab.getAttribute("data-t") === "radio"
+                   ? lab.getAttribute("data-v") : !!ev.target.checked);
+      });
+    }
+  }
+
+  /* The switch itself, as a FUNCTION rather than as an event handler.
+     Three things wanted it that way: the rack's checkbox, a test that has
+     to drive a layer without a DOM, and the launcher, which can aim the
+     globe at a layer the same way it aims the mesoanalysis pane at a
+     product. window.FB_LAYER is the door for the last two. */
+  function setLayer(key, val) {
+    if (key === "env") {
+      _envWanted = val;            /* the reader has now chosen; remember */
+      if (LY.env === val) return;
+      LY.env = val;
+      /* the env switch changes which TILE is in play, so the tile stack is
+         rebuilt and re-decoded -- everything else is a repaint of geometry
+         that is already here */
+      var seq = ++_loadSeq;
+      buildTiles(); loadTiles(seq);
+      COMP = null; COMPn = -1;
+      /* the Isotherms row belongs to the field that is up: SST has them,
+         shear does not, so the rack is REBUILT here rather than resynced */
+      buildRack();
+      draw();
+      return;
+    }
+    if (!(key in LY)) return;
+    LY[key] = !!val;
+    syncRack();
+    draw();
+  }
+
+  /* Bring the rack's own appearance back in line with LY, so a layer
+     switched from Qt or from a test looks switched on the map too. */
+  function syncRack() {
+    var el = document.getElementById("lay");
+    if (!el || el.style.display === "none") return;
+    var ls = el.querySelectorAll("label");
+    for (var q = 0; q < ls.length; q++) {
+      var lab = ls[q], inp = lab.querySelector && lab.querySelector("input");
+      if (!inp || lab.className === "dead") continue;
+      var key = lab.getAttribute("data-k");
+      inp.checked = (lab.getAttribute("data-t") === "radio")
+        ? (effEnv() === lab.getAttribute("data-v")) : !!LY[key];
+      lab.className = inp.checked ? "" : "off";
+    }
+  }
+
   function drawCoarseThenFine() {
     var hold = dragQuality;
     dragQuality = Math.max(2, hold);
@@ -903,7 +1705,7 @@
       var anyPic = false;
       for (var tpi = 0; tpi < T.length; tpi++)
         if (T[tpi].img) { anyPic = true; break; }
-      if (!anyPic && T.length) {
+      if (!anyPic && (T.length || BARE_RELIEF)) {
         drawFlatField(dragQuality);
       } else {
         ctx.imageSmoothingEnabled = true;
@@ -931,31 +1733,107 @@
       clipped = true;
     }
 
-    /* graticule */
-    ctx.strokeStyle = TH ? hexA(TH.accent, 0.10) : "rgba(0,191,255,.10)";
+    /* ---- graticule ---------------------------------------------------
+       Dashed, and every line says which one it is. An unlabeled grid on a
+       sphere you can spin tells you a line is there and nothing about
+       where you are; the number is the whole point of drawing it. Labels
+       are placed at the line's first visible crossing near the frame edge
+       so they sit out of the map's way, and each is dropped when its slot
+       is already taken -- the meridians converge at the poles, and near a
+       pole every one of them wants the same corner. */
+    /* The ladder runs down to a degree: a 5-degree step in a 3-degree
+       sector view puts at most one line on screen, and a reference frame
+       with one line in it is not a reference frame. It stops at 1 because
+       gLat/gLon name whole degrees. */
+    var step = vspan > 180 ? 30 : vspan > 60 ? 15 : vspan > 20 ? 5
+             : vspan > 8 ? 2 : 1, k;
+    var gcol = TH ? hexA(TH.accent, 0.22) : "rgba(0,191,255,.22)";
+    ctx.save();
+    ctx.setLineDash([4, 5]);
+    ctx.strokeStyle = gcol;
     ctx.lineWidth = 1;
-    var step = vspan > 180 ? 30 : vspan > 60 ? 15 : 5, k;
     ctx.beginPath();
-    if (mode !== "flat") {
-      for (k = -180; k < 180; k += step) {
-        var mer = [];
-        for (var gm = -89; gm <= 89; gm += 4) mer.push([k, gm]);
-        strokePts(mer);
-      }
-      for (k = -75; k <= 75; k += step) {
-        var par = [];
-        for (var gp = -180; gp <= 180; gp += 5) par.push([gp, k]);
-        strokePts(par);
-      }
-    } else {
+    /* Where each line's NUMBER goes.
+       The first cut took "the first visible vertex inside the frame",
+       which on a sphere is the limb -- so every mark ended up crowded
+       around the rim, half of them clipped, exactly where the projection
+       is most foreshortened and the reader is least likely to be looking.
+       An orthographic view wants its marks on the CROSS THROUGH THE
+       MIDDLE instead: meridians labeled along the parallel you are facing,
+       parallels along the meridian you are facing. The polar discs get the
+       same idea against their own centre, and the flat sector puts them on
+       the two frame edges the way any chart does. */
+    var anchor = [];
+    if (mode === "flat") {
       for (k = Math.ceil(view.lon0 / step) * step; k <= view.lon1; k += step) {
         ctx.moveTo(lon2p(k), 0); ctx.lineTo(lon2p(k), H);
+        anchor.push([[lon2p(k), 14], gLon(k), true]);
       }
       for (k = Math.ceil(view.lat0 / step) * step; k <= view.lat1; k += step) {
         ctx.moveTo(0, lat2p(k)); ctx.lineTo(W, lat2p(k));
+        anchor.push([[6, lat2p(k)], gLat(k), false]);
+      }
+    } else {
+      var cLon = mode === "ortho" ? O.clon : P.lon0;
+      /* On a disc the meridian marks RING the frame, so they want to sit
+         well out toward the rim where the circle is long enough to hold
+         two dozen of them. Halfway to the pole packed them into a circle
+         half the radius and the declutter had to drop most of them. */
+      var cLat = mode === "ortho" ? O.clat
+                 : (mode === "npolar" ? P.nrim + 8 : P.srim - 8);
+      for (k = -180; k < 180; k += step) {
+        var mer = [];
+        for (var gm = -88; gm <= 88; gm += 2) mer.push([k, gm]);
+        strokePts(mer);
+        var ma = PT(k, cLat);
+        if (ma[2]) anchor.push([[ma[0], ma[1]], gLon(k), true]);
+      }
+      var latLo = mode === "npolar" ? 0 : -80;
+      var latHi = mode === "spolar" ? 0 : 80;
+      for (k = latLo; k <= latHi; k += step) {
+        var par = [];
+        for (var gp = -180; gp <= 180; gp += 3) par.push([gp, k]);
+        strokePts(par);
+        var pa = PT(cLon, k);
+        if (pa[2]) anchor.push([[pa[0], pa[1]], gLat(k), false]);
       }
     }
     ctx.stroke();
+    ctx.restore();
+    /* the marks. Drawn after the whole grid so the dash pattern is set
+       once, and BEFORE the coastlines so geography stays on top of its
+       own reference frame. */
+    ctx.font = "10px 'DejaVu Sans Mono',monospace";
+    ctx.textBaseline = "middle";
+    /* The chrome plates ride ON the canvas, so a mark placed under the
+       title block, the intensity legend, the layer rack, the colorbar or
+       the hud is a mark nobody can read. They are seeded into the same
+       occupied-boxes list the marks already test each other against, so
+       one rule covers both. */
+    var gtaken = chromeBoxes();
+    for (var gl = 0; gl < anchor.length; gl++) {
+      var spot = anchor[gl][0], txt = anchor[gl][1];
+      var isMer = anchor[gl][2];
+      if (spot[0] < 4 || spot[0] > W - 30 ||
+          spot[1] < 10 || spot[1] > H - 34) continue;
+      var gw = ctx.measureText(txt).width;
+      var gx2 = isMer ? spot[0] - gw / 2 : spot[0] + 4;
+      var gy2 = spot[1];
+      var busy = false;
+      for (var gt = 0; gt < gtaken.length; gt++) {
+        var GT2 = gtaken[gt];
+        if (gx2 < GT2[0] + GT2[2] + 6 && gx2 + gw + 6 > GT2[0] &&
+            gy2 - 7 < GT2[1] + 14 && gy2 + 7 > GT2[1]) { busy = true; break; }
+      }
+      if (busy) continue;
+      gtaken.push([gx2, gy2 - 7, gw, 14]);
+      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.75)";
+      ctx.strokeText(txt, gx2, gy2);
+      ctx.fillStyle = TH ? hexA(TH.accent_bright, 0.85) : "rgba(174,230,255,.85)";
+      ctx.fillText(txt, gx2, gy2);
+    }
+    ctx.textBaseline = "alphabetic";
+    ctx.lineWidth = 1;
 
     /* coastlines — the same geometry the Qt pickers draw. Themed, they
        take the adapters' own treatment: brand cyan over a dark halo. */
@@ -1062,6 +1940,75 @@
         ctx.restore();
       }
       ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    }
+
+    /* ---- isotherms ------------------------------------------------
+       The sea-surface chart draws "thin black dashed isotherms every
+       2 C" over its fill, and that is what these are. Thinned by zoom
+       like the height ladder, labeled in the tile's own unit once there
+       is room, and cased in a light halo so they survive the hot end of
+       the temperature ramp as well as the cold. */
+    if (LY.iso !== false) {
+      var istride = vspan > 150 ? 2 : 1;
+      ctx.font = "9px 'DejaVu Sans Mono',monospace";
+      for (var iti = 0; iti < T.length; iti++) {
+        var IS = T[iti].iso || [];
+        if (!IS.length) continue;
+        /* rung thinning by VALUE, so the same isotherms survive a zoom
+           step rather than the set reshuffling under the reader. A line
+           flagged `key` by the builder never thins out: on the SST page
+           that is 26 C, the threshold the map exists to be read against. */
+        for (var ii = 0; ii < IS.length; ii++) {
+          var IL = IS[ii];
+          if (!IL.key && istride > 1 &&
+              Math.abs(Math.round(IL.v / 2)) % istride) continue;
+          if (IL.pts.length < 2) continue;
+          ctx.beginPath(); strokePts(IL.pts);
+          ctx.lineWidth = IL.key ? 3.4 : 2.0;
+          ctx.strokeStyle = IL.key ? "rgba(255,255,255,.85)"
+                                   : "rgba(255,255,255,.45)";
+          ctx.stroke();
+          ctx.setLineDash(IL.key ? [] : [5, 4]);
+          ctx.lineWidth = IL.key ? 1.6 : 1.0;
+          ctx.strokeStyle = IL.key ? "rgba(8,11,16,.95)"
+                                   : "rgba(10,14,20,.85)";
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        /* one number per line per screenful, spaced along it */
+        for (var i2 = 0; i2 < IS.length; i2++) {
+          {
+            var IL2 = IS[i2];
+            /* the key line is named at every zoom; the rest wait for room */
+            if (!IL2.key && vspan >= 120) continue;
+            if (!IL2.key && istride > 1 &&
+                Math.abs(Math.round(IL2.v / 2)) % istride) continue;
+            var itxt = Math.round(IL2.v) + (T[iti].isou || "");
+            var iacc = 0, ilp = null;
+            for (var ij = 0; ij < IL2.pts.length; ij++) {
+              var ipp = PT(IL2.pts[ij][0], IL2.pts[ij][1]);
+              if (!ipp[2]) { ilp = null; continue; }
+              if (ilp) {
+                iacc += Math.hypot(ipp[0] - ilp[0], ipp[1] - ilp[1]);
+                if (iacc > (IL2.key ? 380 : 520) &&
+                    ipp[0] > 20 && ipp[0] < W - 20 &&
+                    ipp[1] > 20 && ipp[1] < H - 40) {
+                  ctx.font = (IL2.key ? "bold 10px" : "9px") +
+                             " 'DejaVu Sans Mono',monospace";
+                  ctx.lineWidth = 3.0;
+                  ctx.strokeStyle = "rgba(255,255,255,.85)";
+                  ctx.strokeText(itxt, ipp[0], ipp[1]);
+                  ctx.fillStyle = "rgba(8,11,16,.95)";
+                  ctx.fillText(itxt, ipp[0], ipp[1]);
+                  iacc = 0;
+                }
+              }
+              ilp = ipp;
+            }
+          }
+        }
+      }
+      ctx.lineWidth = 1;
     }
 
     /* thickness families — the chart's dashed colored lines: blue cold of
@@ -1345,8 +2292,37 @@
         }
       }
     }
+    /* the tropical layer, over every field and every contour: on a storm
+       page the systems ARE the subject and nothing may be drawn across
+       them. Inert on a mesoanalysis payload. */
+    drawStorms(vspan);
+
     if (clipped) ctx.restore();
     drawColorbar();
+  }
+
+  /* Where the page's own furniture sits, in CANVAS pixels: the absolutely
+     positioned plates (title, legend, rack, hud) measured from the DOM and
+     scaled by the canvas's device ratio, plus the colorbar this script
+     paints itself. Anything placed by the drawing code checks against
+     these so it never lands underneath them. */
+  function chromeBoxes() {
+    var out = [], r0 = cv.getBoundingClientRect();
+    var sx = (r0.width ? cv.width / r0.width : 1);
+    var sy = (r0.height ? cv.height / r0.height : 1);
+    var ids = ["tl", "keys", "lay", "hud"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el || (el.style && el.style.display === "none")) continue;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || !r.width) continue;
+      out.push([(r.left - r0.left) * sx, (r.top - r0.top) * sy,
+                r.width * sx, r.height * sy]);
+    }
+    /* the colorbar is drawn, not DOM: same rectangle drawColorbar uses */
+    if (T.length && (T[0].fmeta || T[0].spd))
+      out.push([6, H - 100, Math.min(0.5 * W, 560) + 16, 64]);
+    return out;
   }
 
   /* ---- the normal colorbar -------------------------------------------- */
@@ -1533,6 +2509,19 @@
   }
   function fmtLat(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "S" : "N"); }
   function fmtLon(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "W" : "E"); }
+  /* Grid marks read as whole degrees — the readout is where tenths belong,
+     and "30.0N" on a gridline is a decimal nobody asked for. The two lines
+     everyone navigates from get their names instead of their numbers. */
+  function gLat(v) {
+    var n = Math.round(v);
+    return n === 0 ? "EQ" : Math.abs(n) + (n < 0 ? "S" : "N");
+  }
+  function gLon(v) {
+    var n = Math.round(v);
+    if (n === 0) return "0";
+    if (n === 180 || n === -180) return "180";
+    return Math.abs(n) + (n < 0 ? "W" : "E");
+  }
 
   cv.addEventListener("mousemove", function (e) {
     var r = cv.getBoundingClientRect();
@@ -1563,7 +2552,17 @@
         view.lon0 -= dlon; view.lon1 -= dlon;
         view.lat0 += dlat; view.lat1 += dlat;
       }
+      if (Math.abs(px - drag.x0) + Math.abs(py - drag.y0) > 4) _dragged = true;
       drag.px = px; drag.py = py; draw(); return;
+    }
+    /* a storm under the cursor answers FIRST: on this page the question is
+       which system this is, and the SST beneath it is the background to
+       that answer rather than the answer */
+    if (SG) {
+      var hit = stormAt(px, py);
+      if (hit !== PICK) { PICK = hit; draw(); }
+      cv.style.cursor = hit ? "pointer" : "crosshair";
+      if (hit) { hud.textContent = stormLine(hit); return; }
     }
     var ll = invPT(px, py);
     if (!ll) { hud.textContent = "off the disc — drag to spin"; return; }
@@ -1596,6 +2595,8 @@
     var r = cv.getBoundingClientRect();
     drag = {px: (e.clientX - r.left) * (cv.width / r.width),
             py: (e.clientY - r.top) * (cv.height / r.height)};
+    drag.x0 = drag.px; drag.y0 = drag.py;
+    _dragged = false;
     dragQuality = 2;
     cv.style.cursor = "grabbing";
   });
@@ -1603,6 +2604,72 @@
     if (drag) { drag = null; dragQuality = 1; draw(); }
     cv.style.cursor = "crosshair";
   });
+  /* THE PICK. A click on a system leaves its id where the launcher's poll
+     will find it (FB_TAKE_PICK, below) and the Qt side aims every tropical
+     row at it.
+
+     A poll rather than a QWebChannel bridge, for the reason fb_pickmap
+     gives for dropping its own channel: a page-ready race can only ever
+     lose a click. The page holds the pick until someone comes for it, so
+     a click that happens before Qt is listening is still there when it
+     arrives.
+
+     Guarded on movement, because a drag ENDS on the storm you started
+     spinning from and would otherwise pick it. */
+  cv.addEventListener("click", function (e) {
+    if (!SG || !(D.meta && D.meta.pick)) return;
+    var r = cv.getBoundingClientRect();
+    var px = (e.clientX - r.left) * (cv.width / r.width);
+    var py = (e.clientY - r.top) * (cv.height / r.height);
+    if (_dragged) { _dragged = false; return; }
+    var hit = stormAt(px, py);
+    if (!hit) return;
+    _pending = {id: hit.id, name: hit.name || "",
+                invest: !!hit.invest};
+    /* say so on the map: the launcher is a window away and the click has
+       to acknowledge itself here */
+    hud.textContent = "picked  " + (hit.name || hit.id) + "  (" + hit.id +
+                      ")  —  every tropical row now aims at it";
+  });
+  /* The launcher polls this; it hands over the pending pick exactly once
+     so a pick can never be applied twice. */
+  window.FB_TAKE_PICK = function () {
+    var p = _pending; _pending = null; return p;
+  };
+
+  /* RIGHT-CLICK: what the warning agency actually wrote about this system.
+     The map can say where a storm is and how sure the models are; it cannot
+     say that the center is exposed to the southwest or that the ADT and
+     the SATCON disagree. That is in the discussion, and the discussion is
+     one click away from the dot rather than a storm id typed into another
+     window.
+
+     preventDefault stops Chromium's own menu from opening over the map --
+     the Qt side also sets NoContextMenu, because either alone leaves a
+     menu on one platform or the other. */
+  cv.addEventListener("contextmenu", function (e) {
+    e.preventDefault();
+    if (!SG) return;
+    var r = cv.getBoundingClientRect();
+    var px = (e.clientX - r.left) * (cv.width / r.width);
+    var py = (e.clientY - r.top) * (cv.height / r.height);
+    var hit = stormAt(px, py);
+    if (!hit) {
+      hud.textContent = "right-click a system for what " +
+        "NHC or JTWC has written about it";
+      return;
+    }
+    _pendingText = {id: hit.id, name: hit.name || "",
+                    agency: hit.agency || "", basin: hit.basin || "",
+                    invest: !!hit.invest,
+                    adv_url: hit.adv_url || "", disc_url: hit.disc_url || ""};
+    hud.textContent = "asking " + agencyOf(hit) + " what it has written " +
+      "about " + (hit.name || hit.id) + "…";
+  });
+  /* Collected by the same poll the pick rides, handed over exactly once. */
+  window.FB_TAKE_TEXT = function () {
+    var t = _pendingText; _pendingText = null; return t;
+  };
   cv.addEventListener("dblclick", function () {
     if (GLOBAL_DATA) { mode = "ortho"; fitOrtho(); }
     else view = fitted(EX);
@@ -1676,7 +2743,33 @@
   }, {passive: false});
 
   function setKeys() {
-    document.getElementById("keys").innerHTML =
+    /* The storm page's legend is the intensity ladder. It cannot stay in
+       the top right (the layer rack is there) and it cannot go bottom left
+       (drawColorbar paints the field's own legend from H-92 to H-36, and
+       the first cut put the ladder straight through its tick row). Under
+       the title block on the left is the one corner nothing else claims. */
+    var keysEl = document.getElementById("keys");
+    if (SG) {
+      var sw = [];
+      for (var ci = 0; ci < CAT.length; ci++)
+        sw.push('<span style="white-space:nowrap"><span class="sw" ' +
+                'style="height:9px;background:' + CAT[ci][1] +
+                (isDark(CAT[ci][1])
+                 ? ';outline:1px solid rgba(230,240,250,.65)' : '') +
+                '"></span>' + CAT[ci][2] + "</span>");
+      keysEl.style.right = "auto";
+      keysEl.style.left = "12px";
+      keysEl.style.top = "66px";
+      keysEl.style.bottom = "auto";
+      keysEl.style.maxWidth = "330px";
+      keysEl.style.textAlign = "left";
+      keysEl.innerHTML = sw.join("&nbsp; ") + "<br>" +
+        "drag to spin · scroll in for the flat sector view · " +
+        "N / S for the polar discs · click a system to aim the rows · " +
+        "right-click one for what NHC or JTWC wrote";
+      return;
+    }
+    keysEl.innerHTML =
       ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
        '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
        '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
@@ -1798,6 +2891,51 @@
     if (!D2 || !D2.tiles) return;
     D = D2;
     var seq = ++_loadSeq;
+    /* the tropical half of the payload, or null on every field page */
+    SG = D.storms || null;
+    GT = D.gtwo || null;
+    /* PICK points at an object from the OUTGOING payload; kept across a
+       swap it can never match again, so the armed ring would just stop
+       appearing until the pointer moved. */
+    PICK = null;
+    BARE_RELIEF = !!(D.meta && D.meta.bare_relief);
+    /* ---- which environment field is up, across a staged rebuild -------
+       The build ships TWICE: the systems first with no fields at all, the
+       fields folded in a minute later. So a payload with no layered tiles
+       is not the reader choosing terrain -- it is the first stage, or a
+       Refresh that has just started one.
+
+       THE BUG THIS REPLACES: the old code let a tile-less payload write
+       LY.env = "none", and guarded the restore on a flag that latched
+       true after the first full build. Net effect, every Refresh: stage
+       one knocked the ocean off, stage two looked at LY.env === "none",
+       decided the reader had asked for terrain, and left it there. The
+       overlay "reset back to no overlay" and stayed reset.
+
+       So LY.env is the reader's INTENT and nothing but an explicit choice
+       writes it. A payload with no fields leaves it alone; buildTiles
+       simply matches no tile and the map is terrain until the fields
+       land. The rack shows what is actually PAINTED (see effEnv). */
+    if (SG) {
+      var avail = [];
+      for (var q1 = 0; q1 < D.tiles.length; q1++)
+        if (D.tiles[q1].layer) avail.push(D.tiles[q1].layer);
+      if (avail.length) {
+        if (_envWanted && avail.indexOf(_envWanted) >= 0) {
+          LY.env = _envWanted;                  /* their pick is back */
+        } else if (_envWanted === "none") {
+          LY.env = "none";                      /* they asked for terrain */
+        } else if (avail.indexOf(LY.env) < 0) {
+          /* Nothing chosen yet, or what was chosen did not build this
+             time. SST by preference and not "whichever tile sorted
+             first": tiles are ordered by AREA for painting, so the
+             opening fill would otherwise be decided by which field
+             happened to cover more of the planet. The water is what a
+             tropical map is read over. */
+          LY.env = avail.indexOf("sst") >= 0 ? "sst" : avail[0];
+        }
+      }
+    }
     applyChrome();
     buildTiles();
     loadTiles(seq);
@@ -1808,8 +2946,9 @@
       mode = "flat"; view = fitted(EX);
     }
     COMP = null; COMPn = -1;   /* the world sheet belongs to the old data */
-    reliefReady();     /* decodes once; redraws itself when the PNG lands */
+    reliefReady();     /* decodes once; redraws itself when it lands */
     setKeys();
+    buildRack();
     if (first) {
       FB.fit(cv); view = fitted(EX);
       if (mode === "ortho") fitOrtho();
@@ -1817,6 +2956,13 @@
     draw();
   }
   window.FB_LOAD = function (payload) { loadPayload(payload, false); };
+  /* Drive a layer from outside the page: FB_LAYER("cone", false),
+     FB_LAYER("env", "sst"). Returns the layer state so a caller can read
+     what a storm page is currently showing. */
+  window.FB_LAYER = function (key, val) {
+    if (key !== undefined) setLayer(key, val);
+    return LY;
+  };
   window.FB_BOX = function (on) {
     on = !!on;
     if (on === FB_BOX_ON) return;

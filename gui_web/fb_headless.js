@@ -57,7 +57,21 @@ function Ctx(canvas) {
   };
 });
 Ctx.prototype.getImageData = function (x, y, w, h) {
-  return {data: new Uint8ClampedArray(Math.max(0, w * h * 4))};
+  return {data: new Uint8ClampedArray(Math.max(0, w * h * 4)),
+          width: w, height: h};
+};
+// The globe viewers paint their scalar fill through ImageData rather than
+// through path ops. Recording it as one op keeps the vector census (the
+// thing these tests actually assert on) readable, while letting the field
+// path run to completion instead of dying on a missing method.
+Ctx.prototype.createImageData = function (w, h) {
+  return {width: w, height: h,
+          data: new Uint8ClampedArray(Math.max(0, w * h * 4))};
+};
+Ctx.prototype.putImageData = function () {
+  this.ops.push({op: "putImageData", args: [], fill: this.fillStyle,
+                 stroke: this.strokeStyle, lw: this.lineWidth,
+                 alpha: this.globalAlpha});
 };
 
 /* ------------------------------------------------------------- element */
@@ -202,9 +216,29 @@ function run(html, opts) {
   function setT(fn) { timers.push(fn); return timers.length; }
   function clearT(id) { if (id >= 1 && id <= timers.length) timers[id - 1] = null; }
 
+  // Window-level listeners are RECORDED, not dropped. The viewers put real
+  // behaviour there -- mouseup ends a drag, keydown opens the polar discs --
+  // and a stub that swallows the registration makes a drag impossible to
+  // release under test: every later mousemove keeps panning, the hover
+  // readout never runs, and the test measures a camera that is still
+  // sliding. Dispatch them with r.fire(type, event).
+  var winHandlers = {};
   var win = {
     innerWidth: W, innerHeight: H, devicePixelRatio: opts.dpr || 1,
-    addEventListener: function () {},
+    addEventListener: function (ev, fn) {
+      (winHandlers[ev] || (winHandlers[ev] = [])).push(fn);
+    },
+    removeEventListener: function (ev, fn) {
+      var a = winHandlers[ev] || [];
+      var i = a.indexOf(fn);
+      if (i >= 0) a.splice(i, 1);
+    },
+    dispatchEvent: function (e) {
+      (winHandlers[(e && e.type) || ""] || []).forEach(function (fn) {
+        fn.call(win, e);
+      });
+      return true;
+    },
     requestAnimationFrame: function (fn) { raf.push(fn); return raf.length; },
     setTimeout: setT, clearTimeout: clearT,
     ResizeObserver: function (fn) {
@@ -258,6 +292,21 @@ function run(html, opts) {
   return {
     FB: FB,
     doc: doc,
+    // The page's own window. Viewers put their outside-the-page API here
+    // (FB_LOAD, FB_LAYER, FB_TAKE_PICK...) -- the same entry points the Qt
+    // panel drives -- and a test that can only reach the DOM cannot touch
+    // any of it. innerHTML is stored, not parsed, by design (see El), so
+    // for a control rack built as markup this is the ONLY road in.
+    window: win,
+    // Fire a window-level event (mouseup, keydown, resize...) at whatever
+    // the page registered for it.
+    fire: function (type, ev) {
+      var e = ev || {};
+      e.type = type;
+      if (!e.preventDefault) e.preventDefault = function () {};
+      (winHandlers[type] || []).forEach(function (fn) { fn.call(win, e); });
+      return (winHandlers[type] || []).length;
+    },
     settle: settle,
     canvas: function (id) {
       var el = doc.getElementById(id);
