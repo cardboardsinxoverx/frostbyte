@@ -636,6 +636,122 @@ def _haversine_nm(lat1, lon1, lat2, lon2):
     return 2 * math.asin(min(1.0, math.sqrt(a))) * 3440.065
 
 
+def _ofcl_radii(adeck_rows, cycle, rad=34):
+    """The official forecast's own quadrant radii per tau, in nm.
+
+    NHC forecasts the wind field, not just the track: every OFCL row at a
+    tau carries NE/SE/SW/NW radii for 34, 50 and 64 kt. That is what makes a
+    real wind envelope possible rather than a guess bolted onto the cone.
+    A quadrant ATCF never analyzed comes back None from tc_discussion._col
+    and is read as "no 34 kt wind that way" -- zero reach, not zero radius.
+    """
+    out = {}
+    for r in adeck_rows:
+        if r["tech"] not in ("OFCL", "OFCI") or r["cycle"] != cycle:
+            continue
+        if r.get("rad") != rad:
+            continue
+        q = [(_f(x, 0) or 0.0) for x in (r.get("quads") or [])]
+        if len(q) == 4:
+            out[int(r["tau"])] = q
+    return out
+
+
+def _quad_at(radii, tau, bearing_deg):
+    """The wind reach in nm at `bearing_deg` and `tau`, interpolated.
+
+    Quadrants are ATCF's: NE spans 0-90 clockwise from north, then SE, SW,
+    NW. Interpolated ACROSS the quadrant boundary as well as across tau, so
+    an asymmetric field (60 nm northeast, 180 southeast, is a real forecast)
+    turns into a smooth envelope instead of four steps.
+    """
+    if not radii:
+        return 0.0
+    taus = sorted(radii)
+    if tau <= taus[0]:
+        q = radii[taus[0]]
+    elif tau >= taus[-1]:
+        q = radii[taus[-1]]
+    else:
+        a = max(t for t in taus if t <= tau)
+        b = min(t for t in taus if t >= tau)
+        f = 0.0 if b == a else (tau - a) / float(b - a)
+        q = [radii[a][i] + (radii[b][i] - radii[a][i]) * f for i in range(4)]
+    # the four values sit at the quadrant CENTRES (45, 135, 225, 315)
+    ang = (bearing_deg % 360.0 - 45.0) / 90.0
+    i0 = int(math.floor(ang)) % 4
+    fr = ang - math.floor(ang)
+    return q[i0] * (1.0 - fr) + q[(i0 + 1) % 4] * fr
+
+
+def _wind_envelope(fcst, basin, radii):
+    """Where 34 kt winds could reach once track uncertainty is allowed for.
+
+    THE CLAIM, stated plainly because it is FrostByte's and not NHC's: the
+    cone says where the CENTRE may go; the wind field extends past the
+    centre by the forecast radii. Adding them -- the uncertainty circle
+    swollen, direction by direction, by the 34 kt reach on that side -- is
+    where tropical-storm-force winds could occur if the track verifies
+    anywhere inside its own cone.
+
+    That is the same quantity NHC's wind-speed-probability products answer
+    with a full Monte Carlo over track, intensity and size. This is the
+    deterministic outline of it, so the viewer draws it dashed and the
+    readout names it as ours.
+    """
+    table = _CONE_NM.get(basin)
+    if not table or len(fcst) < 2 or not radii:
+        return []
+    taus = sorted(table)
+
+    def cone_r(tau):
+        if tau <= taus[0]:
+            return table[taus[0]] * (tau / max(taus[0], 1e-6))
+        for a, b in zip(taus, taus[1:]):
+            if a <= tau <= b:
+                f = (tau - a) / (b - a)
+                return table[a] + (table[b] - table[a]) * f
+        return table[taus[-1]]
+
+    raw = _unwrap([(p["lon"], p["lat"]) for p in fcst])
+    ftaus = [float(p["tau_h"]) for p in fcst]
+    pts, tau_at = [], []
+    for i in range(len(raw) - 1):
+        span = ftaus[i + 1] - ftaus[i]
+        steps = max(1, int(round(span / 6.0)))
+        for k in range(steps):
+            f = k / float(steps)
+            pts.append([raw[i][0] + (raw[i + 1][0] - raw[i][0]) * f,
+                        raw[i][1] + (raw[i + 1][1] - raw[i][1]) * f])
+            tau_at.append(ftaus[i] + span * f)
+    pts.append(raw[-1])
+    tau_at.append(ftaus[-1])
+
+    def edge(lon, lat, tau, bearing):
+        """One boundary point, at `bearing` from the centre."""
+        r_nm = cone_r(tau) + _quad_at(radii, tau, bearing)
+        rd = r_nm / 60.0
+        clat = max(0.15, math.cos(math.radians(lat)))
+        b = math.radians(bearing)
+        return [lon + math.sin(b) * rd / clat, lat + math.cos(b) * rd]
+
+    left, right = [], []
+    for i, (p, tau) in enumerate(zip(pts, tau_at)):
+        lon, lat = p
+        j0, j1 = max(0, i - 1), min(len(pts) - 1, i + 1)
+        clat = max(0.15, math.cos(math.radians(lat)))
+        dx = (pts[j1][0] - pts[j0][0]) * clat
+        dy = pts[j1][1] - pts[j0][1]
+        head = math.degrees(math.atan2(dx, dy))          # compass heading
+        left.append(edge(lon, lat, tau, head - 90.0))
+        right.append(edge(lon, lat, tau, head + 90.0))
+        if i == len(pts) - 1:
+            for k in range(1, 12):
+                left.append(edge(lon, lat, tau, head - 90.0 + 15.0 * k))
+    ring = left + right[::-1]
+    return [[round(x, 2), round(y, 2)] for x, y in ring]
+
+
 def _nhc_cone(sid, adv=""):
     """NHC's OWN cone polygon for this storm, or [].
 
@@ -713,6 +829,8 @@ def storm_layers(sys_):
     sys_.setdefault("cone_src", "")
     sys_.setdefault("members", [])
     sys_.setdefault("radii", {})
+    sys_.setdefault("r34", [])
+    sys_.setdefault("r34_src", "")
     try:
         btxt = tc_discussion.fetch_bdeck(sid)
         if btxt:
@@ -741,11 +859,13 @@ def storm_layers(sys_):
             atxt = spliced[0]
         if not atxt:
             atxt = tc_discussion.fetch_adeck(sid)
-        fcst, age_h = [], None
+        fcst, age_h, fr34 = [], None, {}
         if atxt:
             arows = tc_discussion.parse_atcf(atxt)
             fcst, cyc = _forecast_track(arows)
             age_h = _hours_since(cyc)
+            if cyc is not None:
+                fr34 = _ofcl_radii(arows, cyc, 34)
             # The guidance cycle is chosen on its OWN evidence rather than
             # taken from the official track: for the JTWC basins there is no
             # official row in the deck at all, and keying the plume off one
@@ -795,6 +915,22 @@ def storm_layers(sys_):
             if not sys_["cone"]:
                 sys_["cone"] = _swept_cone(fcst, sys_["basin"])
                 sys_["cone_src"] = "approx" if sys_["cone"] else ""
+            # The 34 kt envelope. NHC forecasts the wind field tau by tau,
+            # so where it does the radii are the OFFICIAL ones. The JTWC
+            # basins publish no OFCL row at all, so the latest ANALYZED
+            # radii are carried forward instead -- which is what the decks
+            # themselves fall back to ("INITIAL WIND RADII BASIS:
+            # PERSISTENCE"), and the payload says which it used so the
+            # readout can too.
+            src = "forecast"
+            if not fr34 and sys_["radii"].get("34"):
+                fr34 = {int(p["tau_h"]): [(q or 0.0) for q in
+                                          sys_["radii"]["34"]]
+                        for p in fcst}
+                src = "persist"
+            if fr34:
+                sys_["r34"] = _wind_envelope(fcst, sys_["basin"], fr34)
+                sys_["r34_src"] = src if sys_["r34"] else ""
     except Exception as e:                                     # noqa: BLE001
         logger.info("storm globe: %s guidance unavailable (%s)", sid, e)
     return sys_

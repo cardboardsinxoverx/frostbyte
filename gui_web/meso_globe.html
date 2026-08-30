@@ -101,8 +101,8 @@
      map under a shear map and call the result neither. */
   var SG = null, GT = null;
   var LY = {env: "sst", iso: true, storms: true, invest: true, hist: true,
-            fcst: true, cone: true, det: false, ens: false, cons: false,
-            radii: false, gtwo: true, names: true};
+            fcst: true, cone: true, r34: true, det: false, ens: false,
+            cons: false, radii: false, gtwo: true, names: true};
   var PICK = null;          /* the storm under the cursor, for the click */
   var _lblBoxes = [];       /* placed label boxes, for the declutter */
   var _pending = null;      /* what the launcher's poll will collect */
@@ -1172,8 +1172,19 @@
      A quadrant ATCF never analyzed is absent, not zero (see
      tc_discussion._col) -- so it simply does not draw, rather than pinching
      the ring to the center and claiming calm. */
-  var RADII_STYLE = {"64": ["#FF4500", 2.0], "50": ["#FFD700", 1.6],
-                     "34": ["#00FA9A", 1.3]};
+  /* Yellow, orange, red — the threshold ladder every wind-radii plot in
+     the trade uses, and two thirds of it is already the suite's: the drawn
+     Atlantic map rings 34 kt in #FFD400 and 64 kt in #FF3B3B
+     (tropical_atl's `rings`). It draws no 50 kt ring, so the middle rung
+     takes the shear ladder's own orange rather than a fourth invented
+     value. The first cut here ran green/gold/orange-red, which put 34 kt
+     in the SAME green the intensity legend gives a tropical storm — two
+     different meanings, one colour, on the same map. */
+  var RADII_STYLE = {"64": ["#FF3B3B", 2.0], "50": ["#FF9500", 1.6],
+                     "34": ["#FFD400", 1.3]};
+  /* The 34 kt envelope belongs to the 34 kt ring: same threshold, same
+     colour, so the pair reads as one claim about one wind speed. */
+  var R34_COLOR = "#FFD400";
   function drawRadii(st) {
     var keys = ["34", "50", "64"], lat = st.lat, lon = frameLon(st.lon);
     var clat = Math.max(0.15, Math.cos(lat * DEG));
@@ -1306,6 +1317,44 @@
           ctx.lineWidth = 1.0; ctx.strokeStyle = "rgba(200,215,235,.75)";
         }
         ctx.stroke();
+      }
+    }
+
+    /* --- the 34 kt envelope, UNDER the cone ---------------------------
+       Where tropical-storm-force winds could occur if the track verifies
+       anywhere inside its own cone: the uncertainty circle swollen, side
+       by side, by the forecast 34 kt reach on that side.
+
+       Drawn beneath the cone because the cone is the tighter and more
+       authoritative claim, and in the 34 kt ring's own yellow so the pair
+       reads as one claim about one wind speed. Dashed and named in the
+       readout
+       as FrostByte's, because NHC answers this question with a full Monte
+       Carlo over track, intensity and size and this is the deterministic
+       outline of it. */
+    if (LY.r34) {
+      for (i = 0; i < SG.length; i++) {
+        st = SG[i];
+        if (!st.r34 || !st.r34.length) continue;
+        if (st.invest && !LY.invest) continue;
+        if (polyPath(inFrame(st.r34))) {
+          ctx.fillStyle = "rgba(255,212,0,.11)";
+          ctx.fill();
+        }
+        /* A LONG dash, not the genesis oval's short one. Both are dashed
+           amber-ish shapes and a low-chance outlook area strokes #FFD640,
+           which at a glance is this yellow -- the stroke pattern is what
+           keeps "where a storm might form" and "where 34 kt might blow"
+           from reading as the same kind of claim. */
+        ctx.setLineDash([13, 7]);
+        ctx.lineWidth = 2.6; ctx.strokeStyle = "rgba(0,0,0,.55)"; ctx.stroke();
+        /* Wider than the 34 kt RING it shares a colour with (1.3), and
+           dashed where the ring is solid: same threshold, deliberately the
+           same yellow, but a swept envelope and an analyzed wind field are
+           two different objects and must not be indistinguishable. */
+        ctx.lineWidth = 1.9; ctx.strokeStyle = R34_COLOR;
+        ctx.stroke();
+        ctx.setLineDash([]);
       }
     }
 
@@ -1498,6 +1547,10 @@
         st.fcst[st.fcst.length - 1].tau + " h");
     if (st.cone && st.cone.length)
       extra.push(st.cone_src === "NHC" ? "NHC cone" : "cone (approx.)");
+    if (st.r34 && st.r34.length)
+      extra.push("34 kt envelope — cone + " +
+                 (st.r34_src === "persist" ? "persisted" : "forecast") +
+                 " radii");
     if (st.members && st.members.length)
       extra.push(st.members.length + " aids" +
                  (st.cycle ? " @ " + st.cycle : ""));
@@ -1561,9 +1614,11 @@
                    D.tiles[i].layer_rank == null ? 99 : D.tiles[i].layer_rank]);
     envs.sort(function (a, b) { return a[2] - b[2]; });
     var nEns = 0, nDet = 0, nCons = 0, nCone = 0, nRad = 0, nInv = 0;
+    var nR34 = 0;
     for (i = 0; i < SG.length; i++) {
       if (SG[i].invest) nInv++;
       if (SG[i].cone && SG[i].cone.length) nCone++;
+      if (SG[i].r34 && SG[i].r34.length) nR34++;
       if (SG[i].radii && Object.keys(SG[i].radii).length) nRad++;
       for (var j = 0; j < (SG[i].members || []).length; j++) {
         var k = SG[i].members[j].kind;
@@ -1593,6 +1648,7 @@
     rows.push(["check", "hist", null, "Best track", 1]);
     rows.push(["check", "fcst", null, "Official forecast", 1]);
     rows.push(["check", "cone", null, "Cone", nCone]);
+    rows.push(["check", "r34", null, "34 kt envelope", nR34]);
     rows.push(["check", "radii", null, "Wind radii", nRad]);
     rows.push(["grp", "Guidance"]);
     rows.push(["check", "cons", null, "Consensus", nCons]);

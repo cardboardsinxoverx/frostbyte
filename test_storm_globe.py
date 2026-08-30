@@ -71,8 +71,14 @@ def _adeck(hours_old=3):
     rows = []
     for tau, lat, lon, vmax in ((0, 170, 634, 95), (12, 178, 648, 100),
                                 (24, 186, 663, 105), (48, 203, 690, 95)):
-        rows.append("AL, 05, {}, 03, OFCL, {:3d}, {}N, {}W, {}, 960, HU"
-                    .format(cyc, tau, lat, lon, vmax))
+        # A real OFCL row carries the forecast WIND FIELD too: 34/50/64 kt
+        # quadrant radii past the stable prefix. The envelope is built from
+        # them, so a fixture without them exercises only the fallback.
+        rows.append("AL, 05, {}, 03, OFCL, {:3d}, {}N, {}W, {}, 960, HU, "
+                    "34, NEQ, {:4d}, {:4d}, {:4d}, {:4d}, 1010, 200, 25"
+                    .format(cyc, tau, lat, lon, vmax,
+                            90 - tau // 2, 150 - tau // 2,
+                            70 - tau // 3, 110 - tau // 3))
         for tech, dlat in (("AVNO", 2), ("EMX", -3), ("TVCN", 0),
                            ("AP01", 5), ("AP02", -5), ("AP03", 8),
                            ("AC00", 1)):
@@ -469,6 +475,95 @@ def test_the_swept_cone_is_smooth_not_cornered():
               {"tau_h": 120, "lon": 133.0, "lat": 31.0}]
     ring = G._swept_cone(coarse, "WP")
     assert len(ring) >= 40, f"only {len(ring)} vertices: the sweep is cornered"
+
+
+def test_the_34kt_envelope_is_wider_than_the_cone_it_wraps():
+    """The cone says where the CENTRE may go; the wind field reaches past
+    the centre by the forecast radii. Adding them is where tropical-storm-
+    force winds could occur if the track verifies anywhere inside its own
+    cone -- so the envelope contains the cone by construction, and if it
+    ever does not, the arithmetic is wrong."""
+    fcst = [{"tau_h": t, "lon": -60.0 - t * 0.1, "lat": 20.0 + t * 0.06}
+            for t in (0, 24, 48, 72, 96, 120)]
+    r34 = {t: [90.0, 120.0, 80.0, 100.0] for t in (0, 24, 48, 72, 96, 120)}
+    cone = G._swept_cone(fcst, "AL")
+    env = G._wind_envelope(fcst, "AL", r34)
+    assert len(env) >= 40, env
+    cl = [p[0] for p in cone]
+    el = [p[0] for p in env]
+    ct = [p[1] for p in cone]
+    et = [p[1] for p in env]
+    assert min(el) < min(cl) and max(el) > max(cl), (
+        "the envelope is not wider than the cone in longitude")
+    assert min(et) < min(ct) and max(et) > max(ct), (
+        "the envelope is not wider than the cone in latitude")
+
+
+def test_the_envelope_is_asymmetric_when_the_wind_field_is():
+    """60 nm northeast and 180 southeast is a real forecast, and an
+    envelope that averages the two throws away the thing a forecaster
+    right-clicked to find out."""
+    fcst = [{"tau_h": t, "lon": -60.0, "lat": 20.0 + t * 0.08}
+            for t in (0, 24, 48)]          # heading due north
+    wide_e = {t: [0.0, 200.0, 0.0, 0.0] for t in (0, 24, 48)}   # SE only
+    env = G._wind_envelope(fcst, "AL", wide_e)
+    east = max(p[0] for p in env) + 60.0
+    west = -60.0 - min(p[0] for p in env)
+    assert east > west * 1.8, (
+        "a one-sided wind field came out symmetric: E %.1f W %.1f"
+        % (east, west))
+
+
+def test_no_radii_means_no_envelope():
+    """A system nobody has sized gets no claim about its wind field."""
+    fcst = [{"tau_h": t, "lon": -60.0, "lat": 20.0 + t * 0.05}
+            for t in (0, 24, 48)]
+    assert G._wind_envelope(fcst, "AL", {}) == []
+    assert G._wind_envelope([], "AL", {0: [50.0] * 4}) == []
+    assert G._wind_envelope(fcst, "ZZ", {0: [50.0] * 4}) == []
+
+
+def test_the_quadrants_are_atcfs_own_and_interpolate():
+    """ATCF order is NE, SE, SW, NW clockwise from north, and the values sit
+    at the quadrant centres — so due east is halfway between NE and SE."""
+    r = {0: [100.0, 200.0, 0.0, 0.0]}
+    assert abs(G._quad_at(r, 0, 45.0) - 100.0) < 1e-6, "NE centre"
+    assert abs(G._quad_at(r, 0, 135.0) - 200.0) < 1e-6, "SE centre"
+    assert abs(G._quad_at(r, 0, 90.0) - 150.0) < 1e-6, "due east, halfway"
+    assert abs(G._quad_at(r, 0, 225.0)) < 1e-6, "SW, nothing there"
+    assert G._quad_at({}, 0, 0.0) == 0.0
+
+
+def test_the_envelope_says_whose_radii_it_used(stubbed, monkeypatch):
+    """NHC forecasts the wind field tau by tau; the JTWC basins publish no
+    OFCL row at all, so the latest ANALYZED radii are carried forward --
+    which is what the decks themselves fall back to. Which one was used is
+    a different claim and the payload has to say so."""
+    st = _sys("AL052026", "AL")
+    G.storm_layers(st)
+    assert st["r34"], "an NHC storm with forecast radii got no envelope"
+    assert st["r34_src"] == "forecast", st["r34_src"]
+
+
+def test_a_basin_with_no_forecast_radii_persists_the_analyzed_ones(
+        stubbed, monkeypatch):
+    """The JTWC basins publish no OFCL row at all, so there are no forecast
+    radii to sweep. The latest ANALYZED radii are carried forward instead --
+    which is exactly what the decks fall back to ("INITIAL WIND RADII BASIS:
+    PERSISTENCE") -- and the payload says which it used, because a persisted
+    wind field is a weaker claim than a forecast one."""
+    import tc_discussion as td
+    st = _sys("WP122026", "WP")
+    st["lat"], st["lon"] = 17.0, -63.4     # where the fixture b-deck is
+    monkeypatch.setattr(td, "fetch_adeck", lambda sid: None)
+    monkeypatch.setattr(
+        G, "_jtwc_forecast",
+        lambda sid, basin: ([{"tau_h": t, "lon": -63.4 - t * 0.05,
+                              "lat": 17.0 + t * 0.05, "vmax_kt": 60}
+                             for t in (0, 24, 48)], 1.0))
+    G.storm_layers(st)
+    assert st["r34"], "no envelope at all where radii were analyzed"
+    assert st["r34_src"] == "persist", st["r34_src"]
 
 
 def test_no_forecast_means_no_cone():
@@ -870,6 +965,9 @@ def page(tmp_path_factory):
             "cone": [[lon0 - 3, lat0 - 2], [lon0 + 5, lat0 + 3],
                      [lon0 + 4, lat0 + 6], [lon0 - 5, lat0 + 2]],
             "cone_src": "NHC" if sid.startswith("AL") else "approx",
+            "r34": [[lon0 - 6, lat0 - 4], [lon0 + 8, lat0 + 5],
+                    [lon0 + 7, lat0 + 9], [lon0 - 8, lat0 + 4]],
+            "r34_src": "forecast",
             "members": [
                 {"tech": "AVNO", "kind": "det",
                  "pts": [[lon0, lat0], [lon0 + 3, lat0 + 4]]},
@@ -1188,6 +1286,61 @@ def test_sst_is_what_a_tropical_map_opens_on(page):
     assert got == "sst"
 
 
+def test_the_34kt_envelope_draws_under_the_cone_and_switches(page):
+    """It wears the 34 kt ring's own yellow so the pair reads as one claim
+    about one wind speed, and it sits BENEATH the cone because the cone is
+    the tighter and more authoritative claim."""
+    got = _run(page, """
+      function reset() { r.el('cv')._ctx.ops.length = 0; }
+      function env() {
+        const ops = r.ops('cv');
+        return {line: ops.filter(o => o.op === 'stroke' &&
+                                      o.stroke === '#FFD400' &&
+                                      Math.abs(o.lw - 1.9) < 0.01).length,
+                fill: ops.filter(o => o.op === 'fill' &&
+                                 String(o.fill).indexOf('255,212,0') > 0).length,
+                // where the envelope sits relative to the cone in paint order
+                firstEnv: ops.findIndex(o => o.op === 'stroke' &&
+                          o.stroke === '#FFD400' &&
+                          Math.abs(o.lw - 1.9) < 0.01),
+                firstCone: ops.findIndex(o => o.op === 'stroke' &&
+                          o.stroke === 'rgba(255,255,255,.85)' &&
+                          Math.abs(o.lw - 1.5) < 0.01)};
+      }
+      reset(); r.window.FB_LAYER('r34', true);  const on = env();
+      reset(); r.window.FB_LAYER('r34', false); const off = env();
+      console.log(JSON.stringify({on: on, off: off}));
+    """)
+    assert got["on"]["line"] > 0, "no 34 kt envelope was drawn"
+    assert got["on"]["fill"] > 0, "the envelope has no wash"
+    assert got["off"]["line"] == 0, "the envelope outlived its switch"
+    assert got["on"]["firstEnv"] < got["on"]["firstCone"], (
+        "the envelope painted over the cone rather than under it")
+
+
+def test_the_radii_ladder_is_yellow_orange_red(page):
+    """34 / 50 / 64 kt, and none of them in a colour the intensity legend
+    already owns. tropical_atl rings 34 kt #FFD400 and 64 kt #FF3B3B; the
+    50 kt rung takes the shear ladder's orange between them."""
+    got = _run(page, r"""
+      r.el('cv')._ctx.ops.length = 0;
+      r.window.FB_LAYER('radii', true);
+      const ops = r.ops('cv');
+      const seen = {};
+      ['#FFD400','#FF9500','#FF3B3B'].forEach(c => {
+        seen[c] = ops.filter(o => o.op === 'stroke' && o.stroke === c).length;
+      });
+      // the TS green must not be carrying a wind radius any more
+      seen.green = ops.filter(o => o.op === 'stroke' &&
+                                   o.stroke === '#00FA9A' &&
+                                   Math.abs(o.lw - 1.3) < 0.01).length;
+      console.log(JSON.stringify(seen));
+    """)
+    assert got["#FFD400"] > 0 and got["#FF9500"] > 0 and got["#FF3B3B"] > 0, got
+    assert got["green"] == 0, (
+        "34 kt is still drawn in the intensity legend's TS green")
+
+
 def test_an_approximate_cone_is_drawn_dashed(page):
     """A swept cone is not NHC's cone, and the map must not let the two look
     alike. TESTB's is 'approx' in the fixture."""
@@ -1365,11 +1518,12 @@ def test_wind_radii_skip_the_quadrant_nobody_analyzed(page):
     collapses that to None. Drawing it pinches the ring to the center and
     claims calm where nothing was measured.
 
-    Counted per threshold and by LINE WIDTH, because the 34/50/64 kt arcs
-    wear the same three colors the intensity ladder does -- a filter on
-    color alone counts the track segments under them too. The fixture gives
-    all three systems 4 + 4 + 3 analyzed quadrants; the missing one is the
-    64 kt southwest.
+    Counted per threshold and by LINE WIDTH: the ladder is yellow, orange,
+    red -- tropical_atl's own #FFD400 and #FF3B3B for the two rings it
+    draws, the shear ladder's orange between them. The first cut put 34 kt
+    in the intensity legend's TS green, which is two different meanings
+    wearing one colour on the same map. The fixture gives all three systems
+    4 + 4 + 3 analyzed quadrants; the missing one is the 64 kt southwest.
     """
     got = _run(page, """
       reset(); r.window.FB_LAYER('radii', true);
@@ -1379,13 +1533,17 @@ def test_wind_radii_skip_the_quadrant_nobody_analyzed(page):
                                Math.abs(o.lw - lw) < 0.01).length;
       }
       console.log(JSON.stringify(
-        {kt34: n('#00FA9A', 1.3), kt50: n('#FFD700', 1.6),
-         kt64: n('#FF4500', 2.0)}));
+        {kt34: n('#FFD400', 1.3), kt50: n('#FF9500', 1.6),
+         kt64: n('#FF3B3B', 2.0),
+         // the envelope shares the 34 kt yellow on purpose; it is told
+         // apart by width (1.9, dashed) and must not be counted as a ring
+         envelope: n('#FFD400', 1.9)}));
     """)
     assert got["kt34"] == 3 * 4, got
     assert got["kt50"] == 3 * 4, got
     assert got["kt64"] == 3 * 3, ("the unanalyzed 64 kt quadrant was drawn "
                                   "as a zero-radius arc: %r" % (got,))
+    assert got["envelope"] > 0, "the envelope stopped being distinguishable"
 
 
 # ---------------------------------------------------------------------------
