@@ -258,6 +258,10 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                             for row in fm.get("ramp", [])],
                    # the chart's own contourf ladder, for the colorbar's
                    # bands and tick labels
+                   # what the chart's own contourf uses, so the terrain
+                   # under the fill shows through by exactly as much here
+                   # as it does on the drawn map
+                   "alpha": float(fm.get("alpha", 0.9)),
                    "ticks": [round(float(t), 4)
                              for t in fm.get("ticks", [])]}
                   if fq is not None else None),

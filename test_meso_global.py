@@ -767,84 +767,65 @@ def test_a_scrambled_latitude_axis_is_refused():
     assert ok.all() and abs(float(cut[i[0]]) + 100.0) < 1e-9
 
 
-def _dem_with_a_mountain(shape=(180, 360)):
-    """A synthetic ETOPO stand-in: ocean at -3000 m, one continent at 200 m,
-    and a ridge inside it. get_dem's contract is metres with row 0 NORTH."""
-    dem = np.full(shape, -3000.0)
-    h, w = shape
-    dem[h // 3:2 * h // 3, w // 3:2 * w // 3] = 200.0          # a continent
-    r0, c0 = h // 2, w // 2
-    for k in range(-6, 7):                                      # a ridge in it
-        dem[r0 + k, c0 - 20:c0 + 20] = 200.0 + 2500.0 * (1 - abs(k) / 7.0)
-    return dem
+def test_the_globe_wears_the_STATE_MAPS_terrain():
+    """Evan, looking at the ETOPO overlay that went in first: "this is NOT
+    the topography i was speaking of. please go get the topo thats used on
+    the state maps."
+
+    fb_topo lays a signed-alpha HILLSHADE over the data fill -- it darkens
+    and lightens whatever colour is already there and has no picture of its
+    own. The state maps draw a BASE MAP: Natural Earth's
+    NE1_HR_LC_SR_W_DR raster, flattened to luminance, clipped 50..200
+    ("to crush blacks/whites for drama"), and run through
+    LightSource(315, 45).shade at vert_exag 1.5, blend_mode 'soft', laid
+    down at zorder 0.5 with the data drawn OVER it. The globe wears that
+    one, and the pipeline has to stay the state maps' pipeline."""
+    src = open("fb_meso_global.py", encoding="utf-8").read()
+    for probe in ("NE1_HR_LC_SR_W_DR", "0.299", "0.587", "0.114",
+                  "np.clip(grey, 50, 200)", "azdeg=315, altdeg=45",
+                  "vert_exag=1.5", 'blend_mode="soft"'):
+        assert probe in src, probe
+    # and it must NOT have gone back to the overlay (the module is still
+    # named in the comment that explains why it is the wrong thing here)
+    assert "import fb_topo" not in src, "the ETOPO overlay came back"
+    assert "draw_terrain_shading" not in src
 
 
-def test_the_globe_wears_the_charts_own_terrain(monkeypatch):
-    """Evan: apply the topograph the regional and state maps wear to the
-    mesoanalysis products. Those get it from fb_topo through
-    weather_maps._draw_geo_features; the globe is drawn by the viewer and
-    wore none. Same DEM and the same LightSource -- what differs is only
-    that the shade travels as a signed byte, because there is no
-    matplotlib on the far end.
-
-    128 is 'no shading', and the sea has to hold it: fb_topo masks at or
-    below sea level precisely so ETOPO's bathymetry never shades ocean."""
-    import fb_topo
-    dem = _dem_with_a_mountain()
-    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: dem)
-    gx, gy = np.meshgrid(np.arange(-180.0, 180.0, 0.5),
-                         np.arange(-89.0, 89.5, 0.5))
-    byte, meta = fb_meso_global._terrain_on_grid(gx, gy)
-    assert byte is not None and byte.dtype == np.dtype("uint8")
-    assert byte.shape == gx.shape
-    assert meta["strength"] == fb_meso_global.TERRAIN_STRENGTH
-
-    shaded = byte != 128
-    assert shaded.any(), "no relief came through at all"
-    # the continent is the middle third in both axes; everything outside it
-    # is ocean at -3000 m and must be untouched
-    lon = np.arange(-180.0, 180.0, 0.5)
-    lat = np.arange(-89.0, 89.5, 0.5)
-    # a couple of cells of margin either side of the synthetic coastline:
-    # the claim under test is that OPEN SEA carries no shading, not that a
-    # nearest-neighbour resample splits the shoreline cell one way
-    open_sea = (((lon < -64) | (lon > 64))[None, :]
-                | ((lat < -34) | (lat > 34))[:, None])
-    inland = (((lon > -55) & (lon < 55))[None, :]
-              & ((lat > -25) & (lat < 25))[:, None])
-    assert not shaded[open_sea].any(), "the open sea was shaded"
-    assert shaded[inland].any(), "the land was not"
-    # a ridge lights one flank and shadows the other
-    assert (byte > 128).any() and (byte < 128).any()
+def test_the_relief_travels_as_a_picture_under_the_fill():
+    """A picture, not a per-node array. The relief is 1.85 km ground sample
+    and the product grid is 0.25 deg; pinning it to the grid is exactly what
+    made the first attempt read as blocky noise the moment Evan zoomed in.
+    And it goes UNDER the fill, at the alpha that fill uses on its own
+    drawn chart -- 0.60 for thickness, 0.90 for the upper-air wind."""
+    js = open("gui_web/meso_globe.html", encoding="utf-8").read()
+    assert "function reliefAt(" in js and "D.meta.relief" in js
+    assert "col[0] * fa + grd[0] * (1 - fa)" in js, (
+        "the fill no longer composites over the terrain")
+    assert "tt.topo" not in js, "the per-node overlay came back"
 
 
-def test_terrain_is_skipped_rather_than_faked(monkeypatch):
-    """Terrain is texture: a DEM that will not come is a map without
-    shading, never a map that waits or dies. And --no-topo / FB_NO_TOPO
-    has to reach the globe too, or the switch means one thing on a chart
-    and another on the world."""
-    import fb_topo
-    import weather_maps as wm
-    gx, gy = np.meshgrid(np.arange(-180.0, 180.0, 2.0),
-                         np.arange(-88.0, 89.0, 2.0))
-    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: None)
-    assert fb_meso_global._terrain_on_grid(gx, gy) == (None, None)
+def test_a_missing_relief_raster_is_skipped_not_faked(monkeypatch, tmp_path):
+    """The raster is a 700 MB GeoTIFF the state maps download. Without it
+    the globe is a globe with no terrain -- never a wait, never a crash."""
+    import fb_paths
+    monkeypatch.setattr(fb_paths, "CACHE_DIR", str(tmp_path))
+    png, ext = fb_meso_global._relief_png()
+    assert png is None and ext is None
 
-    def _boom(extent):
-        raise RuntimeError("NCEI is down")
-    monkeypatch.setattr(fb_topo, "get_dem", _boom)
-    assert fb_meso_global._terrain_on_grid(gx, gy) == (None, None)
 
-    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: _dem_with_a_mountain())
-    monkeypatch.setattr(wm, "DRAW_TERRAIN", False)
-    assert fb_meso_global._terrain_on_grid(gx, gy) == (None, None)
+def test_every_globe_page_carries_the_terrain():
+    """Five emit sites build globe pages. The relief belongs at all of
+    them, so none may build its meta by hand."""
+    src = open("fb_meso_global.py", encoding="utf-8").read()
+    assert src.count("fb_meso_web.emit(") == src.count("meta=_relief_meta("), (
+        "a globe page is being emitted without its terrain")
 
 
 def test_every_globe_tile_goes_through_the_terrain_door():
-    """Eleven call sites built tiles; terrain belongs at ONE of them, the
-    way _draw_geo_features is the one place a drawn chart gets it. If a
-    new product calls fb_meso_web.tile directly it silently loses its
-    terrain, so nothing may."""
+    """Eleven call sites built tiles, and they go through one door -- the
+    same reason _draw_geo_features is the single place a drawn chart picks
+    up its geography. Anything a tile must carry is added in exactly one
+    place or a new product silently ships without it."""
     src = open("fb_meso_global.py", encoding="utf-8").read()
     body = src.split("def _tile(", 1)[1]
     outside = src.split("def _tile(", 1)[0] + body.split("\n\n", 1)[1]

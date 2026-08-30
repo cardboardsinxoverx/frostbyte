@@ -437,6 +437,20 @@ def build_tile(level_pa):
         wm.reset_engine()
 
 
+
+def _relief_meta(meta):
+    """Add the state maps' relief base to a page's meta, once. Every globe
+    emit goes through here so no product can ship without its terrain."""
+    png, ext = _relief_png()
+    if png:
+        import base64
+        meta = dict(meta or {})
+        meta["relief"] = ("data:image/png;base64,"
+                          + base64.b64encode(png).decode("ascii"))
+        meta["relief_extent"] = ext
+    return meta
+
+
 def emit(out_dir, level_pa, tile=None):
     """Write the global viewer for `level_pa` into `out_dir`; returns the path.
 
@@ -451,9 +465,9 @@ def emit(out_dir, level_pa, tile=None):
     tiles = [tile] + (tile.pop("_insets", None) or [])
     return fb_meso_web.emit(
         out_dir, f"global_{mb}mb", tiles,
-        meta={"title": f"Global {mb} mb Wind",
+        meta=_relief_meta({"title": f"Global {mb} mb Wind",
               "source": f"{tile.get('source', '')} · jet streaks & axes",
-              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})
+              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")}))
 
 
 def build_product_tile(subcommand):
@@ -720,21 +734,21 @@ def emit_for(out_dir, subcommand):
         _t = build_sfc_tile()
         return fb_meso_web.emit(
             out_dir, "global_mslp", [_t] + (_t.pop("_insets", None) or []),
-            meta={"title": "Global Surface Analysis & MSLP",
+            meta=_relief_meta({"title": "Global Surface Analysis & MSLP",
                   "source": "RAP · HRRR · RTMA blended, GFS beyond · "
                             "NDBC + METAR assimilated",
                   "valid": datetime.now(timezone.utc)
-                           .strftime("%d %b %Y %HZ")})
+                           .strftime("%d %b %Y %HZ")}))
     if subcommand == WV_PRODUCT:
         from datetime import datetime, timezone
         _t = build_wv_tile()
         return fb_meso_web.emit(
             out_dir, "global_500wv", [_t] + (_t.pop("_insets", None) or []),
-            meta={"title": "Global 500 mb Vort / WV (simulated)",
+            meta=_relief_meta({"title": "Global 500 mb Vort / WV (simulated)",
                   "source": "GFS 0.25° · ICON-EU + NAM 3 km where they "
                             "reach · RH-simulated water vapor",
                   "valid": datetime.now(timezone.utc)
-                           .strftime("%d %b %Y %HZ")})
+                           .strftime("%d %b %Y %HZ")}))
     if subcommand in (THERMO_PRODUCTS + COMPOSITE_PRODUCTS
                       + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS):
         from datetime import datetime, timezone
@@ -749,12 +763,12 @@ def emit_for(out_dir, subcommand):
         return fb_meso_web.emit(
             out_dir, f"global_{subcommand}",
             [_t] + (_t.pop("_insets", None) or []),
-            meta={"title": "Global " +
+            meta=_relief_meta({"title": "Global " +
                            str(title.get("label", subcommand))
                            .split(" (")[0],
                   "source": _t.get("source", ""),
                   "valid": datetime.now(timezone.utc)
-                           .strftime("%d %b %Y %HZ")})
+                           .strftime("%d %b %Y %HZ")}))
     if subcommand not in UA_PRODUCTS:
         raise ValueError(f"{subcommand} has no globe form yet — the "
                          f"upper-air products do")
@@ -764,10 +778,10 @@ def emit_for(out_dir, subcommand):
     tiles = [tile] + (tile.pop("_insets", None) or [])
     return fb_meso_web.emit(
         out_dir, f"global_{subcommand}", tiles,
-        meta={"title": f"Global {level_pa // 100} mb "
+        meta=_relief_meta({"title": f"Global {level_pa // 100} mb "
                        f"{label.split(' (')[0]}",
               "source": tile.get("source", ""),
-              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")})
+              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")}))
 
 
 # ---------------------------------------------------------------------------
@@ -1084,65 +1098,82 @@ def _axis_index(src, want, wrap=None):
     return idx[np.clip(i, 0, s.size - 1)], ok
 
 
-# The suite's terrain strength, the value Evan picked for the drawn charts
-# (fb_topo.draw_terrain_shading's own default). One number, both renderers.
-TERRAIN_STRENGTH = 0.65
+# The state maps' terrain, and the globe wears the same one.
+#
+# NOT fb_topo. That is an ETOPO hillshade laid as a signed-alpha OVERLAY on
+# top of the data fill -- it darkens and lightens whatever colour is already
+# there and has no picture of its own. Evan, looking at it: "this is NOT the
+# topography i was speaking of. please go get the topo thats used on the
+# state maps."
+#
+# The state maps (fetch_and_plot_topography, in every `state maps/*.py`) draw
+# a BASE MAP instead: Natural Earth's NE1_HR_LC_SR_W_DR raster -- land cover,
+# shaded relief, water and drainages, 21600x10800 at 1/60 deg -- read as RGB,
+# flattened to luminance on the usual 0.299/0.587/0.114 weights, clipped to
+# 50..200 ("to crush blacks/whites for drama before calculating shadows"),
+# normalised, and run through LightSource(315, 45).shade with vert_exag 1.5
+# and blend_mode 'soft'. It goes down at zorder 0.5, UNDER everything, and
+# the data is drawn over it.
+#
+# So the globe gets a picture, not an overlay: the same pipeline, verbatim,
+# rendered once for the world and shipped as a PNG the viewer lays under the
+# fill. A picture is also the only honest way to carry it -- the relief is
+# 1.85 km ground sample and the product grid is 0.25 deg, and pinning it to
+# the grid is exactly what made the first attempt read as blocky noise the
+# moment Evan zoomed in.
+RELIEF_TIF = "NE1_HR_LC_SR_W_DR.tif"
+RELIEF_PX = (2048, 1024)          # 0.176 deg/px; ~1.0 MB of PNG for the world
 
 
-def _terrain_on_grid(grid_x, grid_y):
-    """The chart's OWN terrain, banded onto the product grid.
-
-    weather_maps hangs fb_topo.draw_terrain_shading off _draw_geo_features,
-    so every DRAWN chart in the suite wears an ETOPO hillshade -- the
-    regional maps and the state maps both. The globe is drawn by the
-    viewer, which had no terrain at all. Same DEM, same LightSource, same
-    strength; the only thing that changes is that the shade travels as one
-    SIGNED BYTE per node and the viewer composites it, because there is no
-    matplotlib on the far end.
-
-    128 is 'no shading' -- flat ground, ocean, and everything at or below
-    sea level, exactly the mask fb_topo applies so ETOPO's bathymetry never
-    shades the sea. Above 128 is a sunlit slope (white), below a shadowed
-    one (black), and the distance from 128 over 127 is the alpha fb_topo
-    would have handed imshow. Returns (None, None) whenever the DEM is not
-    available: terrain is texture, and a map without it is still the map.
-
-    The DEM is asked for in -180..180 and the target longitudes are folded
-    onto its own turn of the circle, so the world grid's 0.75 deg of
-    self-overlap reads the right ground on both sides of the dateline."""
-    import weather_maps as wm
-    if not getattr(wm, "DRAW_TERRAIN", True):
-        return None, None
+def _relief_png():
+    """The world shaded-relief base map as (png_bytes, [w, e, s, n]), or
+    (None, None). Built once and cached beside the raster it came from: the
+    read alone is a 700 MB GeoTIFF."""
+    import logging
+    import os
     try:
-        import fb_topo
-        tx = np.asarray(grid_x, dtype="float64")[0, :]
-        ty = np.asarray(grid_y, dtype="float64")[:, 0]
-        ext = [max(-180.0, float(min(tx[0], tx[-1]))),
-               min(180.0, float(max(tx[0], tx[-1]))),
-               max(-89.9, float(min(ty[0], ty[-1]))),
-               min(89.9, float(max(ty[0], ty[-1])))]
-        dem = fb_topo.get_dem(ext)
-        if dem is None or np.asarray(dem).ndim != 2:
+        import fb_paths
+        cache = os.path.join(fb_paths.CACHE_DIR, "state_maps")
+        src = os.path.join(cache, RELIEF_TIF)
+        out = os.path.join(cache, "relief_world_%dx%d.png" % RELIEF_PX)
+        if os.path.exists(out):
+            with open(out, "rb") as fh:
+                return fh.read(), [-180.0, 180.0, -90.0, 90.0]
+        if not os.path.exists(src):
+            logging.info("globe relief: %s not cached yet (the state maps "
+                         "download it); skipping terrain", RELIEF_TIF)
             return None, None
-        w, e, s, n = fb_topo._norm_extent(ext)
-        rgba = fb_topo._shade_rgba(dem, (w, e, s, n), TERRAIN_STRENGTH,
-                                   315, 45, 8.0)
-        # fb_topo paints white where the slope faces the light and black
-        # where it faces away, at alpha |mod|; one signed number carries both
-        signed = np.where(rgba[..., 0] > 0.5, 1.0, -1.0) * rgba[..., 3]
-        dem = np.asarray(dem)
-        dlon = np.linspace(w, e, dem.shape[1])
-        dlat = np.linspace(n, s, dem.shape[0])       # get_dem: row 0 is NORTH
-        iy, oky = _axis_index(dlat, ty)
-        ix, okx = _axis_index(dlon, tx, wrap=360.0)
-        v = signed[np.ix_(iy, ix)]
-        v = np.where(oky[:, None] & okx[None, :], v, 0.0)
-        byte = np.clip(np.rint(v * 127.0) + 128.0, 1, 255).astype("uint8")
-        if not (byte != 128).any():
-            return None, None                 # all flat: ship nothing
-        return byte, {"strength": TERRAIN_STRENGTH}
+        import io
+        import numpy as np
+        import rasterio
+        from rasterio.enums import Resampling
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import LightSource
+        from PIL import Image
+        w_px, h_px = RELIEF_PX
+        with rasterio.open(src) as ds:
+            data = ds.read((1, 2, 3), out_shape=(3, h_px, w_px),
+                           resampling=Resampling.average)
+        # the state maps' pipeline, verbatim
+        r, g, b = data[0], data[1], data[2]
+        grey = 0.299 * r + 0.587 * g + 0.114 * b
+        grey = np.clip(grey, 50, 200)
+        grey = (grey - 50) / (200 - 50)
+        ls = LightSource(azdeg=315, altdeg=45)
+        shaded = ls.shade(grey, cmap=plt.cm.gray, vert_exag=1.5,
+                          blend_mode="soft")
+        lum = np.rint(shaded[..., 0] * 255).astype("uint8")   # gray: R=G=B
+        buf = io.BytesIO()
+        Image.fromarray(lum, mode="L").save(buf, format="PNG", optimize=True)
+        png = buf.getvalue()
+        try:
+            with open(out, "wb") as fh:
+                fh.write(png)
+        except OSError:
+            pass                       # cache is a nicety, not a requirement
+        return png, [-180.0, 180.0, -90.0, 90.0]
     except Exception as e:                                     # noqa: BLE001
-        logging.warning("globe terrain skipped (%s)", e)
+        logging.warning("globe relief unavailable (%s)", e)
         return None, None
 
 
@@ -1150,8 +1181,6 @@ def _tile(grid_x, grid_y, *a, **kw):
     """Every globe tile through ONE door, so terrain lands on all of them
     the way _draw_geo_features lands it on every drawn chart -- rather than
     eleven call sites each having to remember."""
-    if kw.get("topo") is None:
-        kw["topo"], kw["topo_meta"] = _terrain_on_grid(grid_x, grid_y)
     return fb_meso_web.tile(grid_x, grid_y, *a, **kw)
 
 
@@ -1324,7 +1353,7 @@ def build_thickness_tile():
                                 source="GFS 0.25° · ICON-EU + NAM 3 km "
                                        "where they reach",
                                 hgt_lines=lines, hgt_unit="mb",
-                                field=thk, fmeta=fm,
+                                field=thk, fmeta=dict(fm, alpha=0.60),
                                 tlines=tl, box=box, box_meta=box_meta,
                                 pcp=pcp, pcp_meta=pcp_meta,
                                 step_deg=0.25)
