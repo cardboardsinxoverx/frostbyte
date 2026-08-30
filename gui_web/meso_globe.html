@@ -144,7 +144,7 @@
               /* the thickness chart's own line families, boxology bands
                  and precip-rate wash */
               tln: t.tlines || [],
-              box: null, boxm: null, pcp: null, pcpm: null,
+              box: null, boxm: null, pcp: null, pcpm: null, topo: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
         var tb = T[T.length - 1];
@@ -158,6 +158,13 @@
         tb.box = bqa;                       /* byte = band + 8; 8 = clear */
         tb.boxm = {warm: hx(t.box_meta.warm), cold: hx(t.box_meta.cold),
                    alpha: t.box_meta.alpha || []};
+      }
+      if (t.topo) {
+        var tt2 = T[T.length - 1];
+        var tbin = atob(t.topo), tn2 = tbin.length;
+        var tqa = new Uint8Array(tn2);
+        for (var ti2 = 0; ti2 < tn2; ti2++) tqa[ti2] = tbin.charCodeAt(ti2);
+        tt2.topo = tqa;             /* 128 none, >128 sunlit, <128 shadow */
       }
       if (t.pcp && t.pcp_meta) {
         var tp2 = T[T.length - 1];
@@ -443,6 +450,24 @@
           col = [col[0] * (1 - pa) + pcc[0] * pa,
                  col[1] * (1 - pa) + pcc[1] * pa,
                  col[2] * (1 - pa) + pcc[2] * pa, 255];
+        }
+      }
+      /* ETOPO hillshade, last of the washes. The drawn chart runs terrain
+         at zorder 1.75 -- above the fill, above the boxology, above the
+         precip, and below every line -- so it goes on top of them here
+         too, and a shaded ridge dims the wash over it exactly the way it
+         does on the chart. 128 is flat ground and sea: untouched. */
+      if (tt.topo) {
+        var e6 = tt.fex;
+        var txi = Math.round((lon - e6[0]) / (e6[1] - e6[0]) * (tt.nx - 1));
+        var tyi = Math.round(tileRow(tt, e6, lat));
+        var tb = tt.topo[tyi * tt.nx + txi];
+        if (tb !== undefined && tb !== 128) {
+          var ta = Math.abs(tb - 128) / 127;
+          var tc = tb > 128 ? 255 : 0;
+          col = [col[0] * (1 - ta) + tc * ta,
+                 col[1] * (1 - ta) + tc * ta,
+                 col[2] * (1 - ta) + tc * ta, 255];
         }
       }
       return col;

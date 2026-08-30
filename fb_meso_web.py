@@ -164,7 +164,7 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
          hgt_unit="dam", centers=None, obs=None, step_deg=None,
          tlines=None, box=None, box_meta=None,
-         pcp=None, pcp_meta=None):
+         pcp=None, pcp_meta=None, topo=None, topo_meta=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -219,6 +219,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
     if pcp is not None:
         pq = base64.b64encode(np.clip(np.asarray(pcp)[::sy, ::sx], 0, 255)
                               .astype("uint8").tobytes()).decode("ascii")
+    # ETOPO hillshade, the same one fb_topo lays under every drawn chart:
+    # one SIGNED byte per node, 128 = no shading (flat ground and sea), and
+    # the distance from 128 is the alpha. Raw and nearest like the other
+    # categorical layers -- interpolating a shade across a coastline would
+    # bleed terrain into the water the mask exists to keep clear.
+    tq = None
+    if topo is not None:
+        tq = base64.b64encode(np.clip(np.asarray(topo)[::sy, ::sx], 0, 255)
+                              .astype("uint8").tobytes()).decode("ascii")
     ext = [float(gx[0, 0]), float(gx[0, -1]),
            float(gy[0, 0]), float(gy[-1, 0])]
     return {
@@ -264,6 +273,9 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         "box_meta": (dict(box_meta) if (bq is not None and box_meta) else None),
         "pcp": pq,
         "pcp_meta": (dict(pcp_meta) if (pq is not None and pcp_meta) else None),
+        "topo": tq,
+        "topo_meta": (dict(topo_meta)
+                      if (tq is not None and topo_meta) else None),
         # An axis run carries `arrow` on the seed's LAST run — the viewer
         # draws the downstream arrowhead there, on that run's class, the
         # chart's own rule for where the arrow's color comes from.
@@ -406,7 +418,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "hgt_unit": "dam", "centers": [], "obs": [],
          "axes": [], "cores": [], "hgt": [], "streaks": [],
          "tlines": [], "box": None, "box_meta": None,
-         "pcp": None, "pcp_meta": None}
+         "pcp": None, "pcp_meta": None, "topo": None, "topo_meta": None}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)
         # The IMAGE's extent wins: it is what the viewer draws, and the field

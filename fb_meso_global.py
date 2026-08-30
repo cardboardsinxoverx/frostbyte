@@ -240,7 +240,7 @@ def _inset_tiles(level_pa, variable=None, fmeta=None, wv=False):
                               u, v, temp, rh)
                 fm = dict(fmeta or {})
             src = getattr(wm, "_UA_SOURCE_TAG", "") or "GFS"
-            out.append(fb_meso_web.tile(
+            out.append(_tile(
                 grid_x, grid_y, u, v, name=label, source=src,
                 field=fld, fmeta=fm, step_deg=0.1))
             logging.info("global inset %s: %s ready", label, src)
@@ -425,7 +425,7 @@ def build_tile(level_pa):
         logging.info("global field: %s at %d mb ready, %d jet core(s) "
                      "(last tier tag: %s)", src, level_pa // 100,
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
-        t = fb_meso_web.tile(grid_x, grid_y, u, v,
+        t = _tile(grid_x, grid_y, u, v,
                              name=GLOBAL_TILE_NAME, source=src,
                              axes=axes, cores=cores, streaks=streaks,
                              hgt_lines=_height_lines(grid_x, grid_y,
@@ -483,7 +483,7 @@ def build_product_tile(subcommand):
               "ticks": ([float(t) for t in
                          np.arange(lo, hi + step / 2.0, step)]
                         if step else [])}
-        t = fb_meso_web.tile(
+        t = _tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
             field=fld, fmeta=fm, step_deg=0.25)
@@ -521,7 +521,7 @@ def build_wv_tile():
         fm = {"label": "WV Temp (°C)", "lo": -109.0, "hi": 0.0,
               "ramp": _wv_ramp(),
               "ticks": sorted(float(t) for t in WV_TEMP_POINTS)}
-        t = fb_meso_web.tile(
+        t = _tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
             field=sim, fmeta=fm, marks=marks, step_deg=0.25)
@@ -676,7 +676,7 @@ def build_sfc_tile():
               "lo": SFC_TEMP_LO, "hi": SFC_TEMP_HI,
               "ramp": _ga_temp_ramp(),
               "ticks": [float(t) for t in range(-40, 121, 10)]}
-        t = fb_meso_web.tile(
+        t = _tile(
             grid_x, grid_y, u_ms, v_ms, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
             field=g_temp, fmeta=fm,
@@ -696,7 +696,7 @@ def build_sfc_tile():
                 rap2, hrrr2, rtma2, cext, gfs_data=gfs2)
             del rap2, hrrr2, rtma2, gfs2
             if gx2 is not None:
-                t["_insets"] = [fb_meso_web.tile(
+                t["_insets"] = [_tile(
                     gx2, gy2, np.asarray(u2, dtype="float64") / KT,
                     np.asarray(v2, dtype="float64") / KT,
                     name="CONUS", source="RAP · HRRR · RTMA",
@@ -879,7 +879,7 @@ def build_thermo_tile(sub):
         if gx.ndim == 1:
             gx, gy = np.meshgrid(gx, gy)
         logging.info("global %s: field ready", sub)
-        return fb_meso_web.tile(gx, gy, None, None,
+        return _tile(gx, gy, None, None,
                                 name=GLOBAL_TILE_NAME,
                                 source="GFS 0.25° isobaric stack",
                                 field=fld, fmeta=fm, step_deg=0.25)
@@ -926,7 +926,7 @@ def build_composite_tile(sub):
         spec, fm = _spec_fmeta(sub)
         fld = _masked(fld, spec)
         logging.info("global %s: field ready", sub)
-        return fb_meso_web.tile(gx, gy, None, None,
+        return _tile(gx, gy, None, None,
                                 name=GLOBAL_TILE_NAME, source=src2,
                                 field=fld, fmeta=fm, step_deg=0.25)
     finally:
@@ -968,7 +968,7 @@ def build_sfc_extra_tile(sub):
                   "ticks": [float(t) for t in range(0, 101, 10)]}
         KT = 1.943844
         logging.info("global %s: field ready", sub)
-        return fb_meso_web.tile(
+        return _tile(
             grid_x, grid_y,
             np.asarray(g_u, dtype="float64") / KT,
             np.asarray(g_v, dtype="float64") / KT,
@@ -1010,7 +1010,7 @@ def build_pwat_tile():
                        for t in np.linspace(0.0, 1.0, 48)],
               "ticks": [round(0.25 * k, 2) for k in range(0, 13)]}
         logging.info("global pwat: field ready")
-        return fb_meso_web.tile(grid_x, grid_y, None, None,
+        return _tile(grid_x, grid_y, None, None,
                                 name=GLOBAL_TILE_NAME,
                                 source="HRRR > RAP > GFS tiered · GOES TPW "
                                        "corrected where seen",
@@ -1082,6 +1082,77 @@ def _axis_index(src, want, wrap=None):
     i = np.rint(np.interp(w, s, np.arange(s.size))).astype("int64")
     ok = (w >= s[0] - 0.5 * step) & (w <= s[-1] + 0.5 * step)
     return idx[np.clip(i, 0, s.size - 1)], ok
+
+
+# The suite's terrain strength, the value Evan picked for the drawn charts
+# (fb_topo.draw_terrain_shading's own default). One number, both renderers.
+TERRAIN_STRENGTH = 0.65
+
+
+def _terrain_on_grid(grid_x, grid_y):
+    """The chart's OWN terrain, banded onto the product grid.
+
+    weather_maps hangs fb_topo.draw_terrain_shading off _draw_geo_features,
+    so every DRAWN chart in the suite wears an ETOPO hillshade -- the
+    regional maps and the state maps both. The globe is drawn by the
+    viewer, which had no terrain at all. Same DEM, same LightSource, same
+    strength; the only thing that changes is that the shade travels as one
+    SIGNED BYTE per node and the viewer composites it, because there is no
+    matplotlib on the far end.
+
+    128 is 'no shading' -- flat ground, ocean, and everything at or below
+    sea level, exactly the mask fb_topo applies so ETOPO's bathymetry never
+    shades the sea. Above 128 is a sunlit slope (white), below a shadowed
+    one (black), and the distance from 128 over 127 is the alpha fb_topo
+    would have handed imshow. Returns (None, None) whenever the DEM is not
+    available: terrain is texture, and a map without it is still the map.
+
+    The DEM is asked for in -180..180 and the target longitudes are folded
+    onto its own turn of the circle, so the world grid's 0.75 deg of
+    self-overlap reads the right ground on both sides of the dateline."""
+    import weather_maps as wm
+    if not getattr(wm, "DRAW_TERRAIN", True):
+        return None, None
+    try:
+        import fb_topo
+        tx = np.asarray(grid_x, dtype="float64")[0, :]
+        ty = np.asarray(grid_y, dtype="float64")[:, 0]
+        ext = [max(-180.0, float(min(tx[0], tx[-1]))),
+               min(180.0, float(max(tx[0], tx[-1]))),
+               max(-89.9, float(min(ty[0], ty[-1]))),
+               min(89.9, float(max(ty[0], ty[-1])))]
+        dem = fb_topo.get_dem(ext)
+        if dem is None or np.asarray(dem).ndim != 2:
+            return None, None
+        w, e, s, n = fb_topo._norm_extent(ext)
+        rgba = fb_topo._shade_rgba(dem, (w, e, s, n), TERRAIN_STRENGTH,
+                                   315, 45, 8.0)
+        # fb_topo paints white where the slope faces the light and black
+        # where it faces away, at alpha |mod|; one signed number carries both
+        signed = np.where(rgba[..., 0] > 0.5, 1.0, -1.0) * rgba[..., 3]
+        dem = np.asarray(dem)
+        dlon = np.linspace(w, e, dem.shape[1])
+        dlat = np.linspace(n, s, dem.shape[0])       # get_dem: row 0 is NORTH
+        iy, oky = _axis_index(dlat, ty)
+        ix, okx = _axis_index(dlon, tx, wrap=360.0)
+        v = signed[np.ix_(iy, ix)]
+        v = np.where(oky[:, None] & okx[None, :], v, 0.0)
+        byte = np.clip(np.rint(v * 127.0) + 128.0, 1, 255).astype("uint8")
+        if not (byte != 128).any():
+            return None, None                 # all flat: ship nothing
+        return byte, {"strength": TERRAIN_STRENGTH}
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("globe terrain skipped (%s)", e)
+        return None, None
+
+
+def _tile(grid_x, grid_y, *a, **kw):
+    """Every globe tile through ONE door, so terrain lands on all of them
+    the way _draw_geo_features lands it on every drawn chart -- rather than
+    eleven call sites each having to remember."""
+    if kw.get("topo") is None:
+        kw["topo"], kw["topo_meta"] = _terrain_on_grid(grid_x, grid_y)
+    return fb_meso_web.tile(grid_x, grid_y, *a, **kw)
 
 
 def _band_on_grid(grid_x, grid_y, plon, plat, prate, levels):
@@ -1248,7 +1319,7 @@ def build_thickness_tile():
         except Exception as e:                                 # noqa: BLE001
             logging.warning("global thickness: boxology skipped (%s)", e)
         logging.info("global thickness: field ready")
-        return fb_meso_web.tile(grid_x, grid_y, u850, v850,
+        return _tile(grid_x, grid_y, u850, v850,
                                 name=GLOBAL_TILE_NAME,
                                 source="GFS 0.25° · ICON-EU + NAM 3 km "
                                        "where they reach",
