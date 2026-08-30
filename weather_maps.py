@@ -2985,6 +2985,72 @@ JET_STAR_MIN_SEP_DEG = 4.0
 JET_GLOBAL_MAX_AXES = 20
 
 
+def apply_jet_axis_budget(cores):
+    """Spend the global axis budget across BOTH hemispheres and both jet
+    families, instead of handing every slot to whichever hemisphere is in
+    winter.
+
+    Each seeded core is an individual streamline integration across a
+    360-degree field -- a measured world 300 mb run seeded 56 and spent
+    seventeen minutes on them, against about two and a half for all of its
+    data -- so the cap is a TIME budget and it still holds exactly. What
+    changed is who spends it.
+
+    Ranked by knots alone, the planet's twenty strongest cores on 30 Aug
+    2026 were ALL southern (171 down to 142 kt, the SH in winter) and the
+    strongest northern core -- 124 kt at 63.5N -- ranked thirty-third. So
+    every northern core was demoted and the world chart traced no northern
+    axis at all: the jet "never shows on the northern hemisphere", and in
+    February it would be the south that vanished. The budget's own comment
+    always said it was sized "to cover both hemispheres' polar and
+    subtropical jets"; a global speed ranking cannot deliver that, because
+    a summer jet never outranks a winter one.
+
+    So: round-robin over hemisphere x class, taking the strongest core left
+    in each group in turn. Both hemispheres and both families reach the
+    chart, an empty group yields its turn rather than wasting a slot, and
+    within any one group it is still strongest-first. Over budget, cores
+    are DEMOTED to stars (seed=False), never dropped -- the wind maximum
+    stays marked exactly where it is.
+
+    Regional frames never reach the cap (a CONUS chart seeds a handful), so
+    this is global-only in practice as well as in intent. Returns the number
+    demoted."""
+    if (EXTENT[1] - EXTENT[0]) <= 150:
+        return 0
+    seeded = [c for c in cores if c.get('seed', True)]
+    if len(seeded) <= JET_GLOBAL_MAX_AXES:
+        return 0
+    groups = {}
+    for c in seeded:
+        groups.setdefault((float(c['lat']) >= 0.0, c.get('cls')), []).append(c)
+    for g in groups.values():
+        g.sort(key=lambda c: float(c['kt']), reverse=True)
+    keep, turns = set(), sorted(groups, key=lambda k: (not k[0], str(k[1])))
+    while len(keep) < JET_GLOBAL_MAX_AXES:
+        took = False
+        for k in turns:
+            if not groups[k]:
+                continue
+            keep.add(id(groups[k].pop(0)))
+            took = True
+            if len(keep) >= JET_GLOBAL_MAX_AXES:
+                break
+        if not took:
+            break
+    demoted = 0
+    for c in seeded:
+        if id(c) not in keep:
+            c['seed'] = False
+            demoted += 1
+    kept = [c for c in seeded if id(c) in keep]
+    print(f"  · Global frame: tracing {len(kept)} jet axes "
+          f"({sum(1 for c in kept if float(c['lat']) >= 0)} northern, "
+          f"{sum(1 for c in kept if float(c['lat']) < 0)} southern); "
+          f"{demoted} weaker core(s) kept as stars without their own axis.")
+    return demoted
+
+
 # --- REGIME TRIMMING -------------------------------------------------
 # Everything above is absolute knots, tuned on a winter/polar jet. That is
 # correct physics and stays, but a chart also has to READ in a regime the
@@ -3504,34 +3570,7 @@ def select_jet_cores(grid_x, grid_y, wind_kts, u_smooth, v_smooth, cls_grid,
                               'kt': cm['kt'], 'cls': cm['cls'],
                               'superposed': False, 'seed': False})
 
-    # Axis budget on a global frame. Each seeded core is an INDIVIDUAL
-    # streamline integration across a 360-degree field, and a world chart
-    # finds them everywhere -- a measured global 300 mb run seeded 56 and
-    # spent seventeen minutes tracing them, against about two and a half for
-    # all of its data.
-    #
-    # Over budget, the weakest cores are DEMOTED to stars (seed=False), not
-    # dropped: the wind maximum is still marked exactly where it is, it just
-    # does not get its own traced axis. Nothing vanishes from the chart --
-    # the same rule the secondary-max stars above already follow, and the
-    # same reason the RAP-only buttons grey out instead of disappearing.
-    #
-    # Regional frames never reach the cap (a CONUS chart seeds a handful),
-    # so this is global-only in practice as well as in intent.
-    if (EXTENT[1] - EXTENT[0]) > 150:
-        seeded = [c for c in cores if c.get('seed', True)]
-        if len(seeded) > JET_GLOBAL_MAX_AXES:
-            keep = set(id(c) for c in sorted(
-                seeded, key=lambda c: float(c['kt']),
-                reverse=True)[:JET_GLOBAL_MAX_AXES])
-            demoted = 0
-            for c in seeded:
-                if id(c) not in keep:
-                    c['seed'] = False
-                    demoted += 1
-            print(f"  · Global frame: tracing the {JET_GLOBAL_MAX_AXES} "
-                  f"strongest jet axes; {demoted} weaker core(s) kept as "
-                  f"stars without their own axis.")
+    apply_jet_axis_budget(cores)
 
     seeds = sum(1 for c in cores if c.get('seed', True))
     stars = len(cores) - seeds

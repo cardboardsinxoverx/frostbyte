@@ -267,18 +267,13 @@ def test_the_eu_box_is_what_the_global_adapter_asks_icon_for():
 # The global time budget: cap the traced axes, decimate the trace mesh
 # ---------------------------------------------------------------------------
 def _cap(cores, span):
-    """Mirror of the axis budget in the core builder, driven by EXTENT."""
+    """Run the REAL budget, driven by EXTENT. This used to be a copy of the
+    budget's logic living here in the test, which is why the test went on
+    passing while the shipped rule starved a whole hemisphere: a mirror
+    only ever tests itself."""
     wm.EXTENT[:] = [-180.0, -180.0 + span, -85.0, 85.0]
     try:
-        if (wm.EXTENT[1] - wm.EXTENT[0]) > 150:
-            seeded = [c for c in cores if c.get('seed', True)]
-            if len(seeded) > wm.JET_GLOBAL_MAX_AXES:
-                keep = set(id(c) for c in sorted(
-                    seeded, key=lambda c: float(c['kt']),
-                    reverse=True)[:wm.JET_GLOBAL_MAX_AXES])
-                for c in seeded:
-                    if id(c) not in keep:
-                        c['seed'] = False
+        wm.apply_jet_axis_budget(cores)
         return cores
     finally:
         wm.reset_extent()
@@ -287,6 +282,18 @@ def _cap(cores, span):
 def _cores(n):
     return [{'kt': 60 + i, 'seed': True, 'lon': 0.0, 'lat': 0.0}
             for i in range(n)]
+
+
+def _two_hemispheres(n_south=40, n_north=16):
+    """A late-August world: the southern hemisphere in winter carrying every
+    fast core on the planet, the northern in summer with a real but slower
+    jet. Measured on 30 Aug 2026 the fastest northern core was 124 kt and
+    the twenty fastest cores on Earth ran 171 down to 142 kt, all southern."""
+    south = [{'kt': 142.0 + i, 'seed': True, 'lon': float(i),
+              'lat': -45.0, 'cls': 'PFJ'} for i in range(n_south)]
+    north = [{'kt': 108.0 + i, 'seed': True, 'lon': float(i),
+              'lat': 55.0, 'cls': 'PFJ'} for i in range(n_north)]
+    return south + north
 
 
 def test_a_global_frame_caps_the_traced_axes():
@@ -311,6 +318,42 @@ def test_capped_cores_are_demoted_to_stars_never_dropped():
     cores = _cap(_cores(56), 360)
     assert len(cores) == 56, "a core disappeared instead of being demoted"
     assert sum(1 for c in cores if not c['seed']) == 56 - wm.JET_GLOBAL_MAX_AXES
+
+
+def test_the_budget_reaches_both_hemispheres():
+    """Evan: the jet never shows on the northern hemisphere.
+
+    Ranked by knots alone the budget hands every slot to whichever
+    hemisphere is in WINTER -- on 30 Aug 2026 the planet's twenty
+    strongest cores were all southern and the strongest northern core
+    ranked thirty-third, so the world chart traced no northern axis at
+    all, and in February the south would vanish instead. The cap is a
+    TIME budget and still holds exactly; it just has to be SPENT across
+    both hemispheres, which is what its own comment always claimed it was
+    sized for."""
+    cores = _cap(_two_hemispheres(), 360)
+    kept = [c for c in cores if c['seed']]
+    assert len(kept) == wm.JET_GLOBAL_MAX_AXES, "the time budget moved"
+    north = [c for c in kept if c['lat'] > 0]
+    south = [c for c in kept if c['lat'] < 0]
+    assert north, "the northern hemisphere got no axis at all"
+    assert south, "the southern hemisphere got no axis at all"
+    # and within a hemisphere it is still strongest-first
+    assert min(c['kt'] for c in north) == max(
+        c['kt'] for c in cores if c['lat'] > 0 and not c['seed']) + 1
+
+
+def test_the_budget_spreads_across_jet_families_too():
+    """The same starvation one level down: a hemisphere whose subtropical
+    jet is slower than its polar jet would lose the STJ entirely. The
+    budget covers 'both hemispheres' polar and subtropical jets' -- so the
+    round-robin runs over hemisphere x class, not hemisphere alone."""
+    cores = ([{'kt': 150.0 + i, 'seed': True, 'lon': float(i),
+               'lat': -45.0, 'cls': 'PFJ'} for i in range(30)]
+             + [{'kt': 90.0 + i, 'seed': True, 'lon': float(i),
+                 'lat': -28.0, 'cls': 'STJ'} for i in range(30)])
+    kept = [c for c in _cap(cores, 360) if c['seed']]
+    assert {c['cls'] for c in kept} == {'PFJ', 'STJ'}
 
 
 def test_a_regional_frame_never_reaches_the_cap():
