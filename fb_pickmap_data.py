@@ -112,16 +112,60 @@ def _set(label, box, combo, value, rows, tip):
                          "rows": rows})
 
 
+# The tropical hub's basin targets.
+#
+# THREE of them aim the Basin Environment rows, because three is all those
+# products cover: Outlook, Shear and SST each offer Atlantic / E. Pacific /
+# W. Pacific and nothing else. A box that aimed at a basin the products
+# cannot draw would be a click that silently does nothing.
+#
+# The REST of JTWC's area of responsibility is boxed anyway, on the regions
+# JTWC itself warns by -- its Significant Tropical Weather Advisories split
+# the world at the Malay Peninsula and at 135E, not into one "WPAC". Those
+# boxes carry no environment basin, because none exists for them; what they
+# do carry is the ACE row, which does take WP / IO / SH. The tooltip on each
+# says which rows it reaches, so the map never promises more than it aims.
 _BASINS = [
     dict(label="ATL basin", box=(-100, -15, 3, 45), glyph="tc",
-         tip="Atlantic hurricane basin — sets Outlook / Shear / SST / Waves to Atlantic",
-         payload={"kind": "basin", "basin": "Atlantic"}),
+         tip="Atlantic hurricane basin — sets Outlook / Shear / SST / Waves "
+             "to Atlantic, and Cumulative ACE to AL",
+         payload={"kind": "basin", "basin": "Atlantic", "ace": "AL"}),
     dict(label="EPAC basin", box=(-142, -82, 0, 32), glyph="tc",
-         tip="NHC East Pacific — sets Outlook / Shear / SST / Waves to E. Pacific",
-         payload={"kind": "basin", "basin": "E. Pacific"}),
+         tip="NHC East Pacific — sets Outlook / Shear / SST / Waves to "
+             "E. Pacific, and Cumulative ACE to EP",
+         payload={"kind": "basin", "basin": "E. Pacific", "ace": "EP"}),
+    # JTWC's own regions, off its ABPW10 and ABIO10 boxes.
     dict(label="WPAC basin", box=(100, 180, 0, 45), glyph="tc",
-         tip="JTWC West Pacific — sets Outlook / Shear / SST / Waves to W. Pacific",
-         payload={"kind": "basin", "basin": "W. Pacific"}),
+         tip="JTWC Western North Pacific (180 to the Malay Peninsula) — sets "
+             "Outlook / Shear / SST / Waves to W. Pacific, and ACE to WP",
+         payload={"kind": "basin", "basin": "W. Pacific", "ace": "WP"}),
+    dict(label="N INDIAN", box=(40, 100, 0, 30), glyph="tc",
+         tip="JTWC North Indian Ocean (Malay Peninsula west to Africa) — "
+             "aims Cumulative ACE at IO. The Outlook / Shear / SST products "
+             "do not cover this basin.",
+         payload={"kind": "basin", "ace": "IO"}),
+    dict(label="S INDIAN", box=(30, 135, -40, 0), glyph="tc",
+         tip="JTWC South Indian Ocean (135E west to Africa) — aims "
+             "Cumulative ACE at SH. The Outlook / Shear / SST products do "
+             "not cover this basin.",
+         payload={"kind": "basin", "ace": "SH"}),
+    # The South Pacific runs 135E east to South America, so it crosses the
+    # antimeridian and a single lon0..lon1 box cannot hold it. Two boxes,
+    # one payload -- clicking either aims the same row. They carry explicit
+    # KEYS because the key is what the armed ring is drawn on and what the
+    # launcher remembers per mode; two features sharing one would fight
+    # over it, and padding a label with a space to break the tie would put
+    # the hack in the thing the user reads.
+    dict(label="S PACIFIC", key="spac_w", box=(135, 180, -40, 0), glyph="tc",
+         tip="JTWC South Pacific (135E to the South American coast) — aims "
+             "Cumulative ACE at SH. The Outlook / Shear / SST products do "
+             "not cover this basin.",
+         payload={"kind": "basin", "ace": "SH"}),
+    dict(label="S PACIFIC", key="spac_e", box=(-180, -70, -40, 0), glyph="tc",
+         tip="JTWC South Pacific (135E to the South American coast) — aims "
+             "Cumulative ACE at SH. The Outlook / Shear / SST products do "
+             "not cover this basin.",
+         payload={"kind": "basin", "ace": "SH"}),
 ]
 
 SPECIALTY_MODES = {
@@ -129,8 +173,10 @@ SPECIALTY_MODES = {
         view=WORLD_EXTENT, grat=30, boxes=_BASINS, discs=[], badges=[],
         point=dict(targets=["wave_pt", "bathy_loc"], rows=["waves", "bathy"],
                    tip="drop a point → fills Waves point-forecast + Bathymetry"),
-        idle="TROPICAL — click a basin to aim the Outlook / Shear / SST / Waves "
-             "rows, or any open-ocean point for Waves + Bathymetry"),
+        idle="TROPICAL — live systems are dotted at their own intensity; "
+             "click one to aim every Active Storm row at it. Click a basin "
+             "for the Outlook / Shear / SST / Waves rows, or any open-ocean "
+             "point for Waves + Bathymetry"),
     "Aviation": dict(
         view=WORLD_EXTENT, grat=30,
         boxes=[

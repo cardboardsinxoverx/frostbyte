@@ -159,14 +159,23 @@ class Poly(Feature):
 
 
 class Dot(Feature):
-    """A point site -- the 7-day poster cities."""
+    """A point site -- the 7-day poster cities, and the live cyclones on the
+    Specialty hub.
+
+    `color` is an (r, g, b) triple for a dot that carries a MEANING in its
+    colour: a storm dot wears its Saffir-Simpson fill so the hub says how
+    strong at a glance, the way the globe does. Everything else leaves it
+    None and keeps the amber every other pickable point has always used.
+    """
 
     kind = "dot"
     amber = True
 
-    def __init__(self, key, label, lon, lat, tip="", payload=None):
+    def __init__(self, key, label, lon, lat, tip="", payload=None,
+                 color=None):
         super().__init__(key, label, tip, payload)
         self.lon, self.lat = lon, lat
+        self.color = color
 
 
 # --------------------------------------------------------------------------
@@ -652,10 +661,17 @@ class PickMap(QWidget):
     def _paint_dot(self, p, r, f, hot, glow):
         c = QPointF(self._lon2x(f.lon, r), self._lat2y(f.lat, r))
         rad = DOT_R + 1 if hot else DOT_R - 1
+        tint = getattr(f, "color", None) or AMBER
         path = QPainterPath()
         path.addEllipse(c, rad, rad)
-        self._glow(p, path, AMBER, glow, 1.0)
-        p.fillPath(path, _c(AMBER, 0.95 if hot else 0.6))
+        self._glow(p, path, tint, glow, 1.0)
+        p.fillPath(path, _c(tint, 0.95 if hot else 0.75))
+        # A coloured dot is carrying a reading, so it gets a casing to keep
+        # a dark fill (Cat 5 is black) legible on the night plate.
+        if getattr(f, "color", None):
+            p.setPen(QPen(_c((10, 14, 20), 0.9), 1.1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(c, rad, rad)
         if hot:
             p.setPen(QPen(_c(AMBER, 0.95), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)

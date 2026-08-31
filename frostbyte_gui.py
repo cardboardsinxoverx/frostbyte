@@ -1609,6 +1609,19 @@ GLOBE_REFRESH_S = 45 * 60
 # opening the window costs every feed a request or none.
 STORM_GLOBE_FRESH_S = 20 * 60
 
+# How stale the Specialty hub's live-storm dots may get before the next look
+# at the tab re-asks the feeds. Shorter than the globe's window because this
+# is two small text fetches rather than a build, and the dots are the first
+# thing the tab says.
+SPECIALTY_STORMS_FRESH_S = 5 * 60
+
+# Worker threads that were still running when the window closed. They are
+# reparented out of the window and parked here so Python does not collect
+# them and Qt does not destroy them mid-run -- see WeatherLauncherApp's
+# closeEvent. Nothing ever reads this list; holding the reference IS the
+# job, and the process exits from under them moments later.
+_ORPHANED_WORKERS = []
+
 # The run stamp a product puts in a filename: the `_2026-08-19_061545` that
 # save_frostbyte_figure appends to its dated copy, or the `_20260819_101935`
 # city_discussion stamps a whole run's files with. Anchored on both sides so a
@@ -7634,6 +7647,33 @@ class WeatherLauncherApp(QMainWindow):
                 gproc.kill()
                 gproc.waitForFinished(3000)
             except Exception:                             # noqa: BLE001
+                pass
+        # In-flight AiWorker THREADS, same lesson from the other direction.
+        # A QThread destroyed while it is still running aborts the process,
+        # and these are parented to this window, so closing takes them with
+        # it. That was survivable while every one of them was started by a
+        # deliberate click; the Specialty hub now kicks a storm-feed fetch
+        # off by itself the moment the tropical tab is shown, so a close a
+        # second later lands squarely on a running thread.
+        #
+        # Short wait, then ORPHAN rather than block: an AI call can run for
+        # a minute and nobody closing a window wants to watch it finish.
+        # Reparenting to None takes them out of the window's destruction,
+        # and the module-level list keeps Python from collecting them; they
+        # go down with the process a moment later.
+        workers = [w for w in getattr(self, "_ai_workers", ()) or ()]
+        for wkr in workers:
+            try:
+                if wkr.isRunning():
+                    wkr.wait(300)
+            except RuntimeError:
+                pass                       # already gone; nothing to wait on
+        for wkr in workers:
+            try:
+                if wkr.isRunning():
+                    wkr.setParent(None)
+                    _ORPHANED_WORKERS.append(wkr)
+            except RuntimeError:
                 pass
         proc = getattr(self, "_bathy_map_proc", None)   # browser-fallback path
         if proc is not None and proc.poll() is None:
@@ -16189,6 +16229,11 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_panel = panel
         self._specialty_armed = {}
         self._specialty_mode = None
+        # The hub's live systems, filled off-thread by
+        # _specialty_storms_refresh and read by _specialty_storm_dots.
+        self._specialty_storms = []
+        self._specialty_storms_at = 0.0
+        self._specialty_storms_busy = False
         v.addWidget(panel)
         # The panel is built before the sub-tab strip it follows, so the first
         # aim has to wait for the strip to exist. Adding the first tab fires
@@ -16223,8 +16268,9 @@ class WeatherLauncherApp(QMainWindow):
             panel.map.set_idle_text("")
             return
         panel.map.set_extent(mode["view"], mode["grat"])
-        features = [fb_pickmap.Box(b["label"], b["label"], *b["box"],
-                                   tip=b["tip"], payload=b["payload"],
+        features = [fb_pickmap.Box(b.get("key", b["label"]), b["label"],
+                                   *b["box"], tip=b["tip"],
+                                   payload=b["payload"],
                                    glyph=b.get("glyph"))
                     for b in mode["boxes"]]
         features += [fb_pickmap.Disc(d["label"], d["label"], d["lat"],
@@ -16234,10 +16280,96 @@ class WeatherLauncherApp(QMainWindow):
         features += [fb_pickmap.Badge(b["label"], b["label"], tip=b["tip"],
                                       payload=b["payload"])
                      for b in mode["badges"]]
+        # THE LIVE HALF. The hub used to be a static picture: you clicked
+        # "ATL basin" without knowing whether anything was in it. The same
+        # feed the storm globe flies puts every live system on it as a
+        # pickable dot at its own intensity, so the map answers "what is
+        # alive and where" before you open anything. Clicking one aims the
+        # Active Storm rows; clicking a basin still aims the Basin
+        # Environment rows, which is a different question and stays a
+        # different gesture.
+        features += self._specialty_storm_dots(name)
         panel.map.set_features(features)
         panel.map.set_idle_text(mode["idle"])
         panel.map.set_point_mode(mode["point"]["tip"] if mode["point"] else None)
         panel.map.set_armed(self._specialty_armed.get(name))
+
+    # -- the hub's live systems ------------------------------------------
+    def _specialty_storm_dots(self, mode_name):
+        """Pickable dots for every system alive right now, or [].
+
+        Read from a CACHE that a background pass fills. The hub is rebuilt
+        on every sub-tab change and every mode re-apply, and two feeds
+        fetched on the GUI thread at each of those would stall the tab for
+        seconds and hammer NHC besides.
+        """
+        if mode_name != "Tropical":
+            return []
+        self._specialty_storms_refresh()
+        out = []
+        for st in (self._specialty_storms or []):
+            if st.get("lat") is None or st.get("lon") is None:
+                continue
+            sid = st.get("id") or ""
+            name = (st.get("name") or "").strip()
+            shown = name if name and name != "INVEST" else sid
+            vmax = st.get("vmax")
+            # The SUITE's own Saffir-Simpson fill, so a dot here is the
+            # colour the drawn map and the globe give the same storm.
+            try:
+                import fb_track_web
+                color, cat = fb_track_web.category(vmax)
+            except Exception:                                 # noqa: BLE001
+                color, cat = None, None
+            rgb = None
+            if color:
+                h = color.lstrip("#")
+                rgb = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+            bits = [shown]
+            if vmax:
+                bits.append(f"{vmax:.0f} kt" + (f" {cat}" if cat else ""))
+            if st.get("mslp"):
+                bits.append(f"{st['mslp']:.0f} mb")
+            bits.append(st.get("agency") or "")
+            tip = " · ".join(b for b in bits if b) + \
+                " — click to aim every Active Storm row at it"
+            out.append(fb_pickmap.Dot(
+                "storm:" + sid, shown, float(st["lon"]), float(st["lat"]),
+                tip=tip, color=rgb,
+                payload={"kind": "storm", "id": sid, "name": name}))
+        return out
+
+    def _specialty_storms_refresh(self, force=False):
+        """Keep the hub's storm cache warm, off the GUI thread.
+
+        The advisory cycle is six-hourly, so a list a few minutes old is the
+        same list -- this only decides whether opening the tab costs the
+        feeds a request or none."""
+        import time
+        if getattr(self, "_specialty_storms_busy", False):
+            return
+        age = time.time() - getattr(self, "_specialty_storms_at", 0.0)
+        if not force and age < SPECIALTY_STORMS_FRESH_S:
+            return
+        if fb_storm_globe is None:
+            return
+        self._specialty_storms_busy = True
+
+        def _work():
+            return fb_storm_globe.active_systems()
+
+        def _done(result):
+            self._specialty_storms_busy = False
+            self._specialty_storms_at = time.time()
+            if not isinstance(result, list):
+                return                     # the feeds are down; keep the old
+            self._specialty_storms = result
+            # Redraw only if the hub is still showing the tropical mode --
+            # the answer arrives seconds late and the user may have moved on.
+            if self._specialty_mode == "Tropical":
+                self._apply_specialty_mode()
+
+        self._run_ai(_work, _done)
 
     def _on_specialty_picked(self, feature):
         """A hub target was clicked. The ring is armed here rather than pushed
@@ -16326,6 +16458,11 @@ class WeatherLauncherApp(QMainWindow):
                 w = getattr(self, "_specialty_named_rows", {}).get(row)
                 if w is not None:
                     self._flash_row(w)
+        elif kind == "storm":
+            # The same road the dropdown picker and the globe take, so no
+            # matter which of the three you used, the rows end up the same.
+            self._specialty_goto("Tropical")
+            self._apply_active_storm(d.get("id", ""), d.get("name", ""))
         elif kind == "basin":
             basin = d.get("basin", "")
             self._specialty_goto("Tropical")
@@ -16340,10 +16477,28 @@ class WeatherLauncherApp(QMainWindow):
                           getattr(self, "recon_basin", None)):
                 if combo is not None and combo.findText(basin) >= 0:
                     combo.setCurrentText(basin)
-            for w in getattr(self, "_specialty_basin_rows", []):
-                self._flash_row(w)
+            # Cumulative ACE takes basins the environment products do not
+            # (WP, IO, SH), which is the whole reason JTWC's own regions can
+            # be boxed at all -- see fb_pickmap_data._BASINS.
+            ace = d.get("ace")
+            if ace and getattr(self, "tcace_target", None) is not None:
+                self.tcace_target.setText(ace)
+                combo = getattr(self, "tcace_product", None)
+                if combo is not None and combo.findText("Season ACE (Basin)") >= 0:
+                    combo.setCurrentText("Season ACE (Basin)")
+            # Flash only what actually MOVED. A JTWC-region box aims the ACE
+            # row and nothing else -- flashing the environment rows for it
+            # would say four products had been aimed at a basin they cannot
+            # draw, which is the opposite of what the box's tooltip promises.
+            if basin:
+                for w in getattr(self, "_specialty_basin_rows", []):
+                    self._flash_row(w)
+            if ace:
+                row = getattr(self, "_specialty_ace_row", None)
+                if row is not None:
+                    self._flash_row(row)
             focus = getattr(self, "trop_outlook_basin", None)
-            if focus is not None:
+            if basin and focus is not None:
                 focus.setFocus(Qt.FocusReason.OtherFocusReason)
         elif kind == "aurora":
             hemi = d.get("hemi", "north")
@@ -16618,6 +16773,9 @@ class WeatherLauncherApp(QMainWindow):
         # season chart is useful even with nothing on the map.
         r = _hrow(trop)
         r.addWidget(_bold("Cumulative ACE"))
+        # Kept as its own handle: the hub's JTWC-region boxes aim THIS row
+        # and nothing else, so it is the only thing that may flash for them.
+        self._specialty_ace_row = r.parentWidget()
         self.tcace_target = _entry("Basin (WP) or TC (12W)", width=140)
         r.addWidget(self.tcace_target)
         self.tcace_product = _combo(["Season ACE (Basin)", "Storm ACE"],

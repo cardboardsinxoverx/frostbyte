@@ -43,6 +43,26 @@ def launcher():
     return _launcher()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _close_launcher():
+    """Close the window when the module is done.
+
+    Not politeness: the hub kicks a storm-feed fetch off by itself the
+    moment the tropical tab is shown, and a QThread still running when the
+    interpreter tears down ABORTS the process. Without this the suite
+    passed every assertion and then died on the way out, which in CI reads
+    as a failing test file.
+    """
+    yield
+    global _win
+    if _win is not None:
+        try:
+            _win.close()
+        except Exception:                                     # noqa: BLE001
+            pass
+        _win = None
+
+
 # ---------------------------------------------------------------------------
 def test_the_storm_globe_has_its_own_button(launcher):
     """A SEPARATE button, not a replacement: the dropdown answers 'what is
@@ -381,4 +401,177 @@ def test_a_second_right_click_while_one_is_in_flight_is_not_lost(launcher,
     assert "TESTB" in win._textwin._head.text(), "the window kept the first"
     win._textwin.close()
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# The Specialty hub: the same storms, on the tab's own map
+# ---------------------------------------------------------------------------
+_FEED = [
+    {"id": "AL052026", "name": "TESTA", "agency": "NHC", "basin": "AL",
+     "feed": "NHC", "cls": "HU", "lat": 20.0, "lon": -60.0, "vmax": 140.0,
+     "mslp": 920.0, "mdir": "WNW", "mkt": 12.0, "adv": "3", "invest": False,
+     "adv_url": "", "disc_url": ""},
+    {"id": "WP202026", "name": "TESTB", "agency": "JTWC", "basin": "WP",
+     "feed": "NRL", "cls": "TS", "lat": 15.0, "lon": 140.0, "vmax": 45.0,
+     "mslp": None, "mdir": None, "mkt": None, "adv": "", "invest": False,
+     "adv_url": "", "disc_url": ""},
+    {"id": "AL972026", "name": "INVEST", "agency": "NHC", "basin": "AL",
+     "feed": "NRL", "cls": "", "lat": 12.0, "lon": -40.0, "vmax": 25.0,
+     "mslp": None, "mdir": None, "mkt": None, "adv": "", "invest": True,
+     "adv_url": "", "disc_url": ""},
+]
+
+
+def _hub(launcher, monkeypatch, feed=None):
+    """The tropical hub with a stubbed storm feed, already refreshed."""
+    import time
+    import fb_storm_globe
+    monkeypatch.setattr(fb_storm_globe, "active_systems",
+                        lambda timeout=25: list(_FEED if feed is None else feed))
+    launcher._specialty_storms = list(_FEED if feed is None else feed)
+    launcher._specialty_storms_at = time.time()
+    launcher._specialty_goto("Tropical")
+    launcher._apply_specialty_mode()
+    return launcher._specialty_panel.map._features
+
+
+def test_the_hub_carries_the_live_systems(launcher, monkeypatch):
+    """The hub was a static picture: you clicked "ATL basin" without knowing
+    whether anything was in it. The same feed the globe flies now dots every
+    live system on it, at the SUITE's own Saffir-Simpson fill, so a dot here
+    is the colour the globe and the drawn map give the same storm."""
+    feats = _hub(launcher, monkeypatch)
+    dots = {f.label: f for f in feats if f.kind == "dot"}
+    assert set(dots) >= {"TESTA", "TESTB"}, sorted(dots)
+    import fb_track_web
+    want, _cat = fb_track_web.category(140.0)          # Cat 5 -> black
+    h = want.lstrip("#")
+    assert dots["TESTA"].color == (int(h[0:2], 16), int(h[2:4], 16),
+                                   int(h[4:6], 16))
+    # an invest has no name worth showing, so it wears its id
+    assert "AL972026" in dots
+
+
+def test_clicking_a_storm_on_the_hub_aims_the_same_rows(launcher, monkeypatch):
+    """Three ways in now -- the dropdown, the globe and the hub -- and all
+    three go through _apply_active_storm, so the rows cannot disagree about
+    which storm you picked."""
+    feats = _hub(launcher, monkeypatch)
+    dot = next(f for f in feats if f.kind == "dot" and f.label == "TESTA")
+    launcher.trop_storm_id.setText("")
+    launcher._on_specialty_picked(dot)
+    assert launcher.trop_storm_id.text() == "AL052026"
+    assert launcher.meso_storm.text() == "AL052026"
+    assert "TESTA" in launcher.storm_pick_status.text()
+
+
+def test_a_jtwc_region_aims_only_what_it_can(launcher, monkeypatch):
+    """JTWC's own regions are boxed because the ACE row takes WP / IO / SH.
+    The Outlook, Shear and SST products do NOT cover them, so those boxes
+    must not touch those combos -- and must not flash their rows either,
+    which would say four products had been aimed at a basin they cannot
+    draw."""
+    feats = _hub(launcher, monkeypatch)
+    flashed = []
+    monkeypatch.setattr(launcher, "_flash_row", flashed.append)
+    launcher.trop_outlook_basin.setCurrentText("Atlantic")
+    box = next(f for f in feats if f.kind == "box" and f.label == "N INDIAN")
+    launcher._on_specialty_picked(box)
+    assert launcher.tcace_target.text() == "IO"
+    assert launcher.tcace_product.currentText() == "Season ACE (Basin)"
+    assert launcher.trop_outlook_basin.currentText() == "Atlantic", (
+        "a JTWC-region box moved a product that does not cover it")
+    assert not [w for w in flashed if w in launcher._specialty_basin_rows], (
+        "the environment rows flashed for a box that never aimed them")
+    assert launcher._specialty_ace_row in flashed
+
+
+def test_the_environment_basins_still_aim_their_four_rows(launcher,
+                                                          monkeypatch):
+    """The three that DO have products keep working exactly as before, and
+    now set the ACE basin as well."""
+    feats = _hub(launcher, monkeypatch)
+    flashed = []
+    monkeypatch.setattr(launcher, "_flash_row", flashed.append)
+    box = next(f for f in feats if f.kind == "box" and f.label == "ATL basin")
+    launcher._on_specialty_picked(box)
+    for combo in (launcher.trop_outlook_basin, launcher.shear_basin,
+                  launcher.sst_basin):
+        assert combo.currentText() == "Atlantic", combo
+    assert launcher.tcace_target.text() == "AL"
+    assert all(w in flashed for w in launcher._specialty_basin_rows)
+
+
+def test_every_hub_box_aims_something_real(launcher, monkeypatch):
+    """A box that aims at nothing is a click that silently does nothing.
+    Every tropical box has to carry an environment basin the combos offer,
+    or an ACE basin tc_ace accepts, or both."""
+    feats = _hub(launcher, monkeypatch)
+    offered = {launcher.trop_outlook_basin.itemText(i)
+               for i in range(launcher.trop_outlook_basin.count())}
+    ace_ok = {"AL", "EP", "CP", "WP", "IO", "SH"}
+    for f in feats:
+        if f.kind != "box":
+            continue
+        d = f.payload
+        basin, ace = d.get("basin"), d.get("ace")
+        assert basin or ace, f"{f.label} aims at nothing"
+        if basin:
+            assert basin in offered, f"{f.label} aims {basin!r}, not offered"
+        if ace:
+            assert ace in ace_ok, f"{f.label} aims ACE at {ace!r}"
+
+
+def test_every_hub_feature_has_its_own_key(launcher, monkeypatch):
+    """The key is what the armed ring is drawn on and what the launcher
+    remembers per mode, so two features sharing one would fight over it.
+    The South Pacific needs two boxes because it crosses the antimeridian
+    and a single lon0..lon1 box cannot hold it -- they get explicit keys
+    rather than a label padded with a space to break the tie."""
+    feats = _hub(launcher, monkeypatch)
+    keys = [f.key for f in feats]
+    assert len(keys) == len(set(keys)), (
+        "two hub features share a key: %r"
+        % ([k for k in keys if keys.count(k) > 1],))
+    # and no label carries whitespace padding to force uniqueness
+    for f in feats:
+        assert f.label == f.label.strip(), repr(f.label)
+
+
+def test_the_hub_does_not_re_ask_the_feeds_on_every_repaint(launcher,
+                                                            monkeypatch):
+    """The hub is rebuilt on every sub-tab change and every mode re-apply.
+    Two feeds fetched on the GUI thread at each of those would stall the tab
+    and hammer NHC besides."""
+    import time
+    import fb_storm_globe
+    calls = []
+    monkeypatch.setattr(fb_storm_globe, "active_systems",
+                        lambda timeout=25: calls.append(1) or list(_FEED))
+    launcher._specialty_storms = list(_FEED)
+    launcher._specialty_storms_at = time.time()
+    launcher._specialty_storms_busy = False
+    for _ in range(5):
+        launcher._apply_specialty_mode()
+    assert calls == [], "a fresh cache was refetched"
+    # and once it goes stale, exactly one pass starts
+    launcher._specialty_storms_at = 0.0
+    launcher._specialty_storm_dots("Tropical")
+    launcher._specialty_storm_dots("Tropical")
+    assert launcher._specialty_storms_busy, "no refresh started when stale"
+
+
+def test_a_running_worker_is_not_destroyed_with_the_window(launcher):
+    """A QThread destroyed while it is still running ABORTS the process, and
+    these are parented to the window. That was survivable while every one
+    was started by a deliberate click; the hub now kicks a storm-feed fetch
+    off by itself when the tropical tab is shown, so a close a second later
+    lands squarely on a running thread."""
+    import inspect
+    src = inspect.getsource(frostbyte_gui.WeatherLauncherApp.closeEvent)
+    assert "_ai_workers" in src, (
+        "closeEvent drains jobs and subprocesses but not worker threads")
+    assert "setParent(None)" in src and "_ORPHANED_WORKERS" in src, (
+        "a worker still running at close must be reparented out of the "
+        "window, not merely waited on")
 
