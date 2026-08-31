@@ -77,8 +77,9 @@ from datetime import datetime, timedelta, timezone
 # matplotlib must resolve its Qt binding to PyQt6 for the embedded skew-T canvas.
 os.environ.setdefault("QT_API", "pyqt6")
 
-from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
-                          QThread, QProcess, pyqtSignal, pyqtSlot, QUrl, QDate)
+from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRect, QRectF, QPoint,
+                          QPointF, QEvent, QThread, QProcess, pyqtSignal,
+                          pyqtSlot, QUrl, QDate)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -88,6 +89,7 @@ from PyQt6.QtWidgets import (
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
     QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox, QStackedWidget,
+    QLayout, QWidgetItem,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -987,13 +989,13 @@ TAB_HINTS = {
 # Same idea one level down for the Satellite & Radar child tabs.
 SATRAD_SUBTAB_HINTS = {
     "Satellite": "Satellite — GOES / Himawari / Meteosat imagery and storm "
-                 "floaters. Click a sector on the map (or use the combos); the "
-                 "side pane previews that view live, and Generate renders the "
-                 "full product or an animation.",
+                 "floaters. Rest the cursor on a sector to drill the map into "
+                 "it, click to pick it (or use the combos), and Generate "
+                 "renders the full product or an animation.",
     "Radar": "Radar — NOAA MRMS mosaics for the US plus the RainViewer "
-             "worldwide composite. Click a sector, split one with Sub-sectors, "
-             "or SHIFT-drag a custom box; the side pane previews the echoes "
-             "there right now.",
+             "worldwide composite. Rest the cursor on a sector to drill in; "
+             "click to pick it, split one with Sub-sectors, or SHIFT-drag a "
+             "custom box.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -3762,10 +3764,139 @@ class WebPageBridge(QObject):
 
 
 # small helpers to keep the tab builders readable ----------------------------
-def _hrow(parent_layout, spacing=6):
+class FlowLayout(QLayout):
+    """A row that wraps instead of squeezing.
+
+    Written for the Satellite & Radar rail. Those cards are strips of combos
+    and switches built for the full width of a tab, and the rail is 260px
+    wide -- in a QHBoxLayout every widget in the row gets crushed toward its
+    minimum and the strip becomes unreadable. Wrapping puts each control on
+    the next line instead, which is what turns one horizontal card into COD's
+    stacked left menu without rewriting how the card is built.
+
+    Deliberately minimal: heightForWidth (that IS the wrap), and spacers
+    dropped on the way in, because `addStretch` in a wrapping row means
+    nothing. Everything else is the standard Qt flow-layout shape.
+    """
+
+    def __init__(self, parent=None, spacing=6):
+        super().__init__(parent)
+        self._items = []
+        self._breaks = set()          # widgets that must start a line
+        self.setSpacing(spacing)
+
+    def set_break_before(self, w):
+        """`w` starts a line rather than tucking onto the end of the last one.
+
+        Captions want this. "Sector" is a label for the combo AFTER it, and
+        flowed purely by width it landed at the end of the previous line —
+        "0.0°, 75.2°W geostationary  Sector" read as one phrase about the
+        satellite's position, which is not what it says at all.
+        """
+        self._breaks.add(w)
+
+    def addItem(self, item):
+        # A spacer in a row that wraps has nothing to stretch against; keeping
+        # it would just leave a phantom gap mid-line.
+        if not isinstance(item, QWidgetItem):
+            return
+        self._items.append(item)
+
+    def addStretch(self, _stretch=0):
+        """Accepted and ignored — QBoxLayout's, which the cards call. The rows
+        were written to push a trailing button to the right edge of a full-width
+        card; in the rail they wrap instead, and there is no right edge left to
+        push anything to."""
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._lay(QRect(0, 0, w, 0), test=True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._lay(rect, test=False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        """The widest single item, and the height that width wraps to.
+
+        The height matters: a QScrollArea sizing its inner widget asks for
+        minimumSize before it ever asks heightForWidth, and a one-line answer
+        there is what lets the column clip its own last row.
+        """
+        s = QSize()
+        for it in self._items:
+            s = s.expandedTo(it.minimumSize())
+        m = self.contentsMargins()
+        s += QSize(m.left() + m.right(), m.top() + m.bottom())
+        geo = self.geometry()
+        if geo.width() > 0:
+            s.setHeight(max(s.height(), self.heightForWidth(geo.width())))
+        return s
+
+    def _lay(self, rect, test):
+        """Place (or just measure) the items; returns the height used."""
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        gap = self.spacing()
+        for it in self._items:
+            hint = it.sizeHint()
+            w = min(hint.width(), eff.width())      # never wider than the rail
+            nxt = x + w
+            over = nxt > eff.right() + 1
+            starts = it.widget() in self._breaks and x > eff.x()
+            if (over or starts) and line_h > 0:
+                x, y = eff.x(), y + line_h + gap    # wrap
+                nxt = x + w
+                line_h = 0
+            # A word-wrapped label is taller than its one-line sizeHint says
+            # once it is squeezed to the rail; ask it, or the tail of the text
+            # is clipped ("(MRMS · ~2-min cadence · full-res loo|").
+            h = it.heightForWidth(w) if it.hasHeightForWidth() else hint.height()
+            if not test:
+                it.setGeometry(QRect(QPoint(x, y), QSize(w, h)))
+            x = nxt + gap
+            line_h = max(line_h, h)
+        return y + line_h - rect.y() + m.bottom()
+
+
+def _hrow(parent_layout, spacing=6, flow=False):
+    """One row of a card. `flow=True` lets it wrap — see FlowLayout; used by
+    the cards that live in the Satellite & Radar rail."""
     w = QWidget()
-    h = QHBoxLayout(w)
-    h.setContentsMargins(6, 4, 6, 4)
+    if flow:
+        h = FlowLayout(w, spacing)
+        # tighter than a full-width row: the rail stacks four of these plus the
+        # sector list, and 2px a row is a whole entry's worth of list by the end
+        h.setContentsMargins(6, 2, 6, 2)
+        # Without this the row is handed its single-line sizeHint by the
+        # column above it and everything past the first wrap is clipped --
+        # QWidgetItem only asks for heightForWidth when the POLICY says the
+        # widget has one.
+        sp = w.sizePolicy()
+        sp.setHeightForWidth(True)
+        sp.setVerticalPolicy(QSizePolicy.Policy.Minimum)
+        w.setSizePolicy(sp)
+    else:
+        h = QHBoxLayout(w)
+        h.setContentsMargins(6, 4, 6, 4)
     h.setSpacing(spacing)
     parent_layout.addWidget(w)
     return h
@@ -11128,11 +11259,84 @@ class WeatherLauncherApp(QMainWindow):
 
         lay.addStretch(1)
 
+    # The rail is COD's. Their satrad page is #navigation at a fixed 250px on
+    # the left and #display taking the whole remaining ~80%, with the imagery
+    # filling 100% of that width. Ours was the opposite shape -- a full-width
+    # card stacked ON TOP of the map, so the picture lost ~150px of height to
+    # controls before it started, and a full disk (square, height-bound) came
+    # out about 455px wide in a 1900px window. Same controls, moved 90 degrees:
+    # the card and the sector list share one narrow column and the map gets
+    # everything else, in both axes.
+    _RAIL_W = 268           # COD's 250 + room for our combos' text
+
+    def _make_rail(self):
+        """The left column: a fixed-width scroller that a card can be built
+        into. Scrolls because the satellite card is four rows of controls and
+        the sector list under it can run to 30 entries — taller than a 1080p
+        tab, and neither half may push the other off."""
+        rail = QScrollArea()
+        rail.setWidgetResizable(True)
+        rail.setFixedWidth(self._RAIL_W)
+        rail.setFrameShape(QFrame.Shape.NoFrame)
+        rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail.setStyleSheet("QScrollArea { background: transparent; }"
+                           "QScrollArea > QWidget > QWidget "
+                           "{ background: transparent; }")
+        inner = QWidget()
+        box = QVBoxLayout(inner)
+        box.setContentsMargins(0, 0, 4, 0)
+        box.setSpacing(6)
+        rail.setWidget(inner)
+        return rail, box
+
+    @staticmethod
+    def _fit_to_rail(root, usable):
+        """Let controls written for a full-width card fit a narrow column.
+
+        The rows were sized for the whole width of a tab — the product combo
+        alone is pinned to 260px, wider than COD's entire rail — and a fixed
+        width that large drags the rail's scroll area out past its own frame.
+        None of those numbers mean anything in a column, so everything is
+        relaxed to at most the rail's width and left to elide its own text.
+        """
+        for w in [root] + root.findChildren(QWidget):
+            if w.minimumWidth() > usable:
+                w.setMinimumWidth(0)
+            if w.maximumWidth() > usable:
+                w.setMaximumWidth(usable)
+        # A SECTION label claims its whole line, which is what turns a
+        # horizontal strip into COD's stacked menu: "Bird" over its combo,
+        # "Floater" over its cluster. Left to flow, it tucks in beside whatever
+        # preceded it -- "0.0°, 75.2°W geostationary  Sector" came out as one
+        # line, and the word Sector had nothing to do with the position it was
+        # sitting next to.
+        #
+        # Only the bold ones. "Frames" and "FPS" caption a 50px entry each and
+        # belong on one line together; giving every label a line of its own
+        # made the card taller than the rail and pushed the sector list, which
+        # is the actual navigation, below the fold.
+        for lab in root.findChildren(QLabel):
+            par = lab.parentWidget()
+            if par is None or not isinstance(par.layout(), FlowLayout):
+                continue
+            lab.setWordWrap(True)       # or a long note runs off the rail
+            full = usable - 12
+            # A section head, or a note too long for one line either way, takes
+            # the whole line. A short caption only has to START one -- pinning
+            # "Frames" and "FPS" to full width as well made the card taller
+            # than the rail and pushed the sector list below the fold.
+            if ("bold" in lab.styleSheet().lower()
+                    or lab.fontMetrics().horizontalAdvance(lab.text()) > full):
+                lab.setMinimumWidth(full)
+            else:
+                par.layout().set_break_before(lab)
+
     def setup_sat_radar_tab(self):
         """Satellite & Radar: a dedicated main tab with a child tab per
-        instrument. Each page is its product card on top of an always-on
-        clickable sector map (the old 🗺 Map popup, embedded as a side panel)
-        whose live pane previews the SELECTED sector — not just the full
+        instrument. Each page is COD's two-column shape — every control in a
+        fixed rail on the left, and an always-on clickable sector map (the old
+        🗺 Map popup, embedded as a panel) taking the whole rest of the page.
+        The map's live pane previews the SELECTED sector — not just the full
         disk / full CONUS mosaic."""
         page = self._tab_pages["Satellite & Radar"]
         lay = page.layout()
@@ -11141,18 +11345,25 @@ class WeatherLauncherApp(QMainWindow):
         lay.addWidget(sub, 1)
 
         sat_page = QWidget()
-        sv = QVBoxLayout(sat_page)
+        sv = QHBoxLayout(sat_page)
         sv.setContentsMargins(6, 6, 6, 6)
-        sv.setSpacing(6)
+        sv.setSpacing(8)
         sub.addTab(sat_page, "Satellite")
         rad_page = QWidget()
-        rv = QVBoxLayout(rad_page)
+        rv = QHBoxLayout(rad_page)
         rv.setContentsMargins(6, 6, 6, 6)
-        rv.setSpacing(6)
+        rv.setSpacing(8)
         sub.addTab(rad_page, "Radar")
 
-        self._build_satellite_card(sv)
-        self._build_radar_card(rv)
+        self.sat_rail, sat_rail = self._make_rail()
+        self.radar_rail, radar_rail = self._make_rail()
+        sv.addWidget(self.sat_rail)
+        rv.addWidget(self.radar_rail)
+        self._build_satellite_card(sat_rail)
+        self._build_radar_card(radar_rail)
+        usable = self._RAIL_W - 28      # margins + room for the rail's scrollbar
+        self._fit_to_rail(self.sat_card, usable)
+        self._fit_to_rail(self.radar_card, usable)
 
         # Embedded map panels (sector_map.py). Built AFTER the cards so the
         # combos they mirror exist; their live fetches wait for first show.
@@ -11163,6 +11374,17 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_map_panel = RadarMapPanel(
             self, on_picked=self._on_radar_panel_pick)
         rv.addWidget(self.radar_map_panel, 1)
+
+        # ...and the second half of each rail is that panel's own sector list,
+        # moved out from beside the map. The panel still owns it — only the
+        # widget moves, and popping the map out takes it back (rehome_side_list).
+        # The stretch goes in FIRST so the list has a fixed slot above it to
+        # return to when the map comes back from a window.
+        elide = self._RAIL_W - 28       # rail minus its margins and scrollbar
+        for panel, box in ((self.sat_map_panel, sat_rail),
+                           (self.radar_map_panel, radar_rail)):
+            box.addStretch(1)
+            panel.rehome_side_list(box, box.count() - 1, elide)
 
         # ⧉ Pop out: the same panel as its own window — the map is wider than
         # any tab, and this is the only thing that gives it both axes and a
@@ -11810,7 +12032,7 @@ class WeatherLauncherApp(QMainWindow):
         self._GOES_FLOATER_REGIONS = {"goes_east_floater", "goes_west_floater"}
 
         # Row 1: bird / pos / sector / product / Generate
-        f1 = _hrow(v)
+        f1 = _hrow(v, flow=True)
         # Not width-pinned to the 74px gutter the rows below share: row 1 is the
         # widest row in the card, and padding its label just to line up with
         # "Floater" would spend 49px of the scarcest space here on cosmetics.
@@ -11857,7 +12079,7 @@ class WeatherLauncherApp(QMainWindow):
             "goes_east_floater": "Atlantic", "goes_west_floater": "E. Pacific",
             "meteosat_0_floater": "Atlantic", "meteosat_iodc_floater": "N. Indian",
         }
-        f2 = _hrow(v)
+        f2 = _hrow(v, flow=True)
         # Same 74px label gutter as the Microwave and Animation rows, so the card's
         # rows start on one vertical line.
         flab = _bold("Floater"); flab.setFixedWidth(74); f2.addWidget(flab)
@@ -11919,7 +12141,7 @@ class WeatherLauncherApp(QMainWindow):
         # the card and the readout, being last and unfixed, was the first thing to
         # clip. They also apply to exactly one bird, so the whole row hides itself
         # off the tcweb floater and costs the GOES sectors no vertical space.
-        f2b = _hrow(v)
+        f2b = _hrow(v, flow=True)
         self.sat_mw_row = f2b.parentWidget()
         self.sat_mw_row.setVisible(False)
         mwlab = _bold("Microwave"); mwlab.setFixedWidth(74); f2b.addWidget(mwlab)
@@ -11965,7 +12187,7 @@ class WeatherLauncherApp(QMainWindow):
         f2b.addStretch(1)
 
         # Row 3: animation controls
-        af = _hrow(v)
+        af = _hrow(v, flow=True)
         lab = _bold("Animation"); lab.setFixedWidth(74); af.addWidget(lab)
         self.sat_animate_switch = _switch("Animate"); af.addWidget(self.sat_animate_switch)
         af.addWidget(QLabel("Frames"))
@@ -12024,7 +12246,7 @@ class WeatherLauncherApp(QMainWindow):
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
         # Row 1: continent → sublocation cascade / product / Generate
-        r1 = _hrow(v)
+        r1 = _hrow(v, flow=True)
         r1.addWidget(_bold("Region"))
         self.radar_continent = _combo(
             [name for name, _ in self.RADAR_CONTINENTS], "CONUS", width=104)
@@ -12064,7 +12286,7 @@ class WeatherLauncherApp(QMainWindow):
         r1.addWidget(_btn("Generate", self.on_run_radar, width=90))
 
         # Row 2: animation controls (same layout as the satellite card)
-        r2 = _hrow(v)
+        r2 = _hrow(v, flow=True)
         albl = _bold("Animation"); albl.setFixedWidth(74); r2.addWidget(albl)
         self.radar_animate = _switch("Animate"); r2.addWidget(self.radar_animate)
         r2.addWidget(QLabel("Frames"))
