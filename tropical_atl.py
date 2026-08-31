@@ -713,6 +713,53 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
         except Exception:
             fences = []
 
+    # --- what actually DECIDES: the drawn label's own box --------------------------------
+    # The separation test below compares ANCHOR POINTS. A place name is wide and short --
+    # 'W. Palm Beach' runs about a tenth of the frame -- so two anchors a legal 0.048 apart
+    # still put one name straight through the other, and a country label (spaced caps, a
+    # third of the frame wide) counts for no more than its centre dot. That is 'W. Palm
+    # Beach' over 'Great Abaco', and 'Birmingham' over UNITED STATES.
+    #
+    # The radius stays, as a cheap pre-filter. What decides is the label as drawn: measured,
+    # compared against everything already down, and against the FRAME -- an anchor a legal
+    # 0.012 inside the right edge still hangs its name over the edge to be clipped, which
+    # is what truncated 'Great Abaco'.
+    from matplotlib.transforms import Bbox as _Bbox
+    try:
+        _rendg = ax.figure.canvas.get_renderer()
+        _axpx = ax.get_window_extent(_rendg)
+    except Exception:
+        _rendg, _axpx = None, None
+    _boxes = []
+    if _rendg is not None and fence:
+        for _t in list(ax.texts):
+            if not _t.get_visible() or not str(_t.get_text()).strip():
+                continue
+            try:
+                _boxes.append(_t.get_window_extent(renderer=_rendg))
+            except Exception:
+                pass
+
+    def _keep(_t):
+        """Keep a just-drawn label only if it stays inside the frame and clear of every
+        label already placed; otherwise take it straight back off the axes."""
+        if _rendg is None:
+            return True
+        try:
+            _b = _t.get_window_extent(renderer=_rendg)
+        except Exception:
+            return True
+        _b = _Bbox.from_extents(_b.x0 - 2.0, _b.y0 - 1.5, _b.x1 + 2.0, _b.y1 + 1.5)
+        _bad = any(_b.overlaps(_o) for _o in _boxes)
+        if not _bad and _axpx is not None:
+            _bad = (_b.x0 < _axpx.x0 or _b.x1 > _axpx.x1
+                    or _b.y0 < _axpx.y0 or _b.y1 > _axpx.y1)
+        if _bad:
+            _t.remove()
+            return False
+        _boxes.append(_b)
+        return True
+
     def _fenced(fx, fy, name):
         # probe the anchor plus the estimated middle/end of the label's own extent, so a
         # name can't START clear of a stamp and still run into it.
@@ -734,31 +781,36 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
             continue
         if _fenced(fx, fy, name):
             continue          # would sit under a forecast stamp/callout -> skip this name
-        placed.append((fx, fy))
         if kind == 'country':
-            ax.text(lo, la, ' '.join(name.upper()), transform=ccrs.PlateCarree(),
+            if not _keep(ax.text(lo, la, ' '.join(name.upper()), transform=ccrs.PlateCarree(),
                     color=GLASS_ACCENT, fontsize=12, fontweight='bold', alpha=0.9,
-                    ha='center', va='center', zorder=zorder, path_effects=thin, clip_on=True)
+                    ha='center', va='center', zorder=zorder, path_effects=thin, clip_on=True)):
+                continue
         elif kind == 'region':
             # major landmass/region names (Luzon, Mindanao, Palawan, Hainan, Kyushu...):
             # kept THIN and italic with no marker, just recolored to the accent cyan.
-            ax.text(lo, la, name, transform=ccrs.PlateCarree(), color=GLASS_ACCENT,
+            if not _keep(ax.text(lo, la, name, transform=ccrs.PlateCarree(), color=GLASS_ACCENT,
                     fontsize=8.5, style='italic', alpha=0.85, ha='center', va='center',
-                    zorder=zorder, path_effects=thin, clip_on=True)
+                    zorder=zorder, path_effects=thin, clip_on=True)):
+                continue
         else:
             _city = (kind == 'city')
-            ax.scatter([lo], [la], s=(11 if _city else 8),
-                       facecolors=('#FFD966' if _city else GLASS_ACCENT),
-                       edgecolors='black', linewidths=0.5,
-                       transform=ccrs.PlateCarree(), zorder=zorder, clip_on=True)
-            ax.text(lo + 0.006 * spanx, la + 0.004 * spany, name,
+            # Name FIRST, then its dot: a name that loses the collision test takes its
+            # marker off with it, instead of leaving a naked dot on the map.
+            if not _keep(ax.text(lo + 0.006 * spanx, la + 0.004 * spany, name,
                     transform=ccrs.PlateCarree(),
                     color=GLASS_ACCENT,
                     fontsize=(9.0 if _city else 8.2),
                     fontweight='bold',
                     style=('normal' if _city else 'italic'),
                     ha='left', va='bottom', zorder=zorder,
-                    path_effects=thin, clip_on=True)
+                    path_effects=thin, clip_on=True)):
+                continue
+            ax.scatter([lo], [la], s=(11 if _city else 8),
+                       facecolors=('#FFD966' if _city else GLASS_ACCENT),
+                       edgecolors='black', linewidths=0.5,
+                       transform=ccrs.PlateCarree(), zorder=zorder, clip_on=True)
+        placed.append((fx, fy))
 
     # Secondary cities: a progressive zoom-in fill layered on the SAME declutter surface
     # (placed / fences), so they can never collide with the major cities, the country/island
@@ -775,12 +827,14 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
             continue
         if _fenced(fx, fy, _name):
             continue
+        if not _keep(ax.text(_lo + 0.006 * spanx, _la + 0.004 * spany, _name,
+                transform=ccrs.PlateCarree(),
+                color=GLASS_ACCENT, fontsize=8.0, fontweight='bold', ha='left', va='bottom',
+                zorder=zorder, path_effects=thin, clip_on=True)):
+            continue
         placed.append((fx, fy))
         ax.scatter([_lo], [_la], s=8, facecolors='#FFD966', edgecolors='black', linewidths=0.5,
                    transform=ccrs.PlateCarree(), zorder=zorder, clip_on=True)
-        ax.text(_lo + 0.006 * spanx, _la + 0.004 * spany, _name, transform=ccrs.PlateCarree(),
-                color=GLASS_ACCENT, fontsize=8.0, fontweight='bold', ha='left', va='bottom',
-                zorder=zorder, path_effects=thin, clip_on=True)
 
 # --- PROJECTION SETUP (GOES-East / GOES-19 @ 75.2W) ---
 map_proj = ccrs.PlateCarree()
@@ -8057,14 +8111,6 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
                                      levels=_wave_levels, colors=_wave_colors, extend='max',
                                      transform=ccrs.PlateCarree(), alpha=0.72, zorder=1.5)
 
-            # Reference geography (same thin base layer as the track maps; filters itself
-            # to this extent and declutters).
-            if SHOW_GEO_LABELS:
-                try:
-                    draw_geo_labels(ax_map, zorder=6.2)
-                except Exception as _e:
-                    print(f"[DEBUG] Marine geo labels skipped: {_e}")
-
             _handles, _labels = [], []
             _ot = draw_observed_track(ax_map, obs_lons, obs_lats, pe_stroke)
             if _ot is not None:
@@ -8118,6 +8164,17 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
                 _handles.append(Line2D([0], [0], marker='*', color='none', markerfacecolor='yellow',
                                        markeredgecolor='black', markersize=12, linestyle='None'))
                 _labels.append(f'{int(fc_fhrs[idx_120])}-h Forecast Position')
+
+            # Reference geography LAST, the way the track products order it. draw_geo_labels
+            # fences against the text already on the axes, so anything drawn AFTER it is
+            # invisible to it. Placed first, as it was here, the place names had no idea the
+            # storm label and the forecast-hour stamp were still coming, and were free to sit
+            # exactly where those would land.
+            if SHOW_GEO_LABELS:
+                try:
+                    draw_geo_labels(ax_map, zorder=6.2)
+                except Exception as _e:
+                    print(f"[DEBUG] Marine geo labels skipped: {_e}")
 
             # --- Seas colorbar: a real axes under the map (was 9 Rectangles drawn in map
             #     data coords, which pinned the scale to a hard-coded lon/lat and put it on
