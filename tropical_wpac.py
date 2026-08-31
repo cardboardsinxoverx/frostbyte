@@ -4268,13 +4268,18 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # leaves an uncovered strip. We estimate the swath bbox from the cone points + their 34-kt
     # radius + track error + buffer -- the same envelope the cone draws -- and keep it slightly
     # generous so the accurate refit below always lands inside the imagery we fetched.
-    if show_cone_and_forecast and official_forecast and _forecast_has_track(official_forecast):
+    # `_extent_fc`, not `official_forecast`: an INVEST has no official forecast at
+    # all -- the cone is the multi-model consensus, which _extent_fc already falls
+    # back to just above. Testing the official one here meant every consensus cone
+    # skipped the swath fit and kept the basin-wide default.
+    _prefit_fc = _extent_fc if show_cone_and_forecast else None
+    if _prefit_fc is not None and _forecast_has_track(_prefit_fc):
         try:
-            _pl = np.asarray(official_forecast['lon'], dtype=float)
-            _pa = np.asarray(official_forecast['lat'], dtype=float)
-            _pf = np.asarray(official_forecast['fhr'], dtype=float)
+            _pl = np.asarray(_prefit_fc['lon'], dtype=float)
+            _pa = np.asarray(_prefit_fc['lat'], dtype=float)
+            _pf = np.asarray(_prefit_fc['fhr'], dtype=float)
             _tek = sorted(TRACK_ERROR_NM); _tev = [TRACK_ERROR_NM[k] for k in _tek]
-            _rd_of = (official_forecast.get('radii', {}) or {}).get(34, radii_34) or radii_34
+            _rd_of = (_prefit_fc.get('radii', {}) or {}).get(34, radii_34) or radii_34
             _x0 = _x1 = _y0 = _y1 = None
             for _j in range(len(_pf)):
                 if not (np.isfinite(_pl[_j]) and np.isfinite(_pa[_j])):
@@ -4292,6 +4297,24 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _b = CONE_SWATH_BUFFER_DEG + 3.0   # generous: the cone-calibrated final swath can
                                                    # run wider than this table-based pre-estimate
                 _x0 -= _b; _x1 += _b; _y0 -= _b; _y1 += _b
+                # Let the map take the SHAPE of what it is showing. The axes
+                # is a fixed letterbox and the extent fit squares the danger
+                # area up to it, so a storm running north -- swath taller than
+                # wide -- got its longitude stretched to fill with ocean. The
+                # axes narrows to the content instead, centred in the space it
+                # gives up; the title band, legend and text panel are all
+                # inch-positioned and unaffected.
+                _c_agg = (_x1 - _x0) / max(1e-6, _y1 - _y0)
+                if _c_agg < map_aspect:
+                    _w_min = 0.55 * ax_width_in      # never a sliver
+                    _w_new = max(_w_min, min(ax_width_in, ax_height_in * _c_agg))
+                    if _w_new < ax_width_in - 0.05:
+                        _shrunk = ax_width_in - _w_new
+                        left_margin_in += _shrunk / 2.0
+                        ax_width_in = _w_new
+                        map_aspect = ax_width_in / ax_height_in
+                        print(f"[DEBUG] Cone map narrowed to its danger area: "
+                              f"content {_c_agg:.2f}:1 -> axes {map_aspect:.2f}:1.")
                 _latside = max(_y1 - _y0, (_x1 - _x0) / map_aspect)
                 _lonside = _latside * map_aspect
                 _cx, _cy = (_x0 + _x1) / 2.0, (_y0 + _y1) / 2.0
