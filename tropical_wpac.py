@@ -743,23 +743,82 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
         for t in ax.texts:
             try:
                 bb = t.get_window_extent(renderer)
+                # A framed label (the consensus note) fences off its FRAME, not just its
+                # glyphs: Text.get_window_extent stops at the text, so a callout was free
+                # to tuck under the note's rim and padding.
+                _fp = t.get_bbox_patch()
+                if _fp is not None:
+                    try:
+                        bb = Bbox.union([bb, _fp.get_window_extent(renderer)])
+                    except Exception:
+                        pass
                 if bb.width > 1 and bb.height > 1:
                     occupied.append(_pad(bb))
             except Exception:
                 pass
     tr = ccrs.PlateCarree()._as_mpl_transform(ax)
 
-    def _cands(sign, base):
+    # KEEP EVERY LABEL ON THE MAP.
+    #
+    # The candidate ladder below reaches 250 pt -- three and a half inches -- and a
+    # placement past the frame was never rejected: the axes CLIPS the text, but
+    # get_window_extent still reports the full, unclipped box. So the placer booked
+    # space the reader never sees, the visible half of the label was free to sit on
+    # top of the next callout, and the ones that ran off the top edge were sliced in
+    # two. Bounding the search to the frame's inside is what makes the overlap test
+    # mean what it says.
+    try:
+        _ax_bb = ax.get_window_extent(renderer) if renderer is not None else None
+    except Exception:
+        _ax_bb = None
+    if _ax_bb is not None:
+        _in = 3.0                       # hold the label off the frame's own rim
+        _ax_bb = Bbox.from_extents(_ax_bb.x0 + _in, _ax_bb.y0 + _in,
+                                   _ax_bb.x1 - _in, _ax_bb.y1 - _in)
+
+    def _inside(bb):
+        return _ax_bb is None or (bb.x0 >= _ax_bb.x0 and bb.x1 <= _ax_bb.x1
+                                  and bb.y0 >= _ax_bb.y0 and bb.y1 <= _ax_bb.y1)
+
+    def _overlap_area(bb):
+        """Total area `bb` shares with what is already down -- the tie-break when no
+        placement is completely clear, so the least-bad one wins instead of the
+        first one tried."""
+        _tot = 0.0
+        for o in occupied:
+            _w = min(bb.x1, o.x1) - max(bb.x0, o.x0)
+            _h = min(bb.y1, o.y1) - max(bb.y0, o.y0)
+            if _w > 0 and _h > 0:
+                _tot += _w * _h
+        return _tot
+
+    def _lengths(base):
+        """Leader lengths to try, nearest-the-preferred first: the requested length,
+        then alternately longer and SHORTER.
+
+        The old ladder only ever grew -- `range(b, b + 250)`. `base` reaches 150 pt so
+        the long-range points fan out, and on a map barely twice that tall EVERY
+        candidate for a mid-track point was a throw clean past the frame. It had
+        nowhere legal to go, so it went off the top edge and the axes sliced it in
+        half. Being allowed to pull IN is what gives it somewhere to land."""
         b = int(base)
+        out = [b]
+        for d in range(20, 252, 20):
+            out.append(b + d)
+            if b - d >= 12:                 # never let the label sit on its own marker
+                out.append(b - d)
+        return out
+
+    def _cands(sign, base):
         c = []
-        # vertical, preferred side then the other, growing far before giving up
-        for L in range(b, b + 250, 20):
+        # vertical, preferred side then the other
+        for L in _lengths(base):
             c.append((0, sign * L, 'center'))
             c.append((0, -sign * L, 'center'))
-        # diagonals at widening horizontal offsets, each growing outward
+        # diagonals at widening horizontal offsets
         for dx in (28, -28, 52, -52, 84, -84, 120, -120):
             ha = 'left' if dx > 0 else 'right'
-            for L in range(b, b + 210, 28):
+            for L in _lengths(base):
                 c.append((dx, sign * L, ha))
                 c.append((dx, -sign * L, ha))
         return c
@@ -782,6 +841,7 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
         final = (0, sign * base)
         if renderer is not None:
             placed = False
+            best = None      # (overlap_area, (dx, dy, ha), bb) -- least-bad on-map spot
             for (dx, dy, ha) in _cands(sign, base):
                 ann.set_position((dx, dy))
                 ann.set_ha(ha)
@@ -792,20 +852,37 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
                     placed = True
                     final = (dx, dy)
                     break
-                if not any(bb.overlaps(o) for o in occupied):
+                if not _inside(bb):
+                    continue          # off the map: it would only be clipped
+                _ov = _overlap_area(bb)
+                if _ov <= 0.0:
                     occupied.append(bb)
                     placed = True
                     final = (dx, dy)
                     break
-            if not placed:   # everything collided -> farthest preferred-side vertical anyway
-                final = (0, sign * (base + 250))
-                ann.set_position(final)
-                ann.set_ha('center')
-                ann.set_va('bottom' if final[1] > 0 else 'top')
-                try:
-                    occupied.append(_pad(ann.get_window_extent(renderer)))
-                except Exception:
-                    pass
+                if best is None or _ov < best[0]:
+                    best = (_ov, (dx, dy, ha), bb)
+            if not placed:
+                # Nothing was completely clear. Take the least-overlapping spot that is
+                # still ON the map. The old fallback shoved the label a flat 250 pt to the
+                # preferred side, which on a crowded map put it through the frame -- a
+                # collision AND a truncation, which is what the top-edge callouts were.
+                if best is not None:
+                    _ov, (dx, dy, ha), bb = best
+                    final = (dx, dy)
+                    ann.set_position(final)
+                    ann.set_ha(ha)
+                    ann.set_va('bottom' if dy > 0 else 'top')
+                    occupied.append(bb)
+                else:
+                    final = (0, sign * base)      # label taller than the frame: leave it home
+                    ann.set_position(final)
+                    ann.set_ha('center')
+                    ann.set_va('bottom' if final[1] > 0 else 'top')
+                    try:
+                        occupied.append(_pad(ann.get_window_extent(renderer)))
+                    except Exception:
+                        pass
         # draw the leader from the data point to wherever the label ended up
         if leader:
             if r.get('leader_dashed_blue'):
@@ -3996,32 +4073,6 @@ def _capture_label(title_suffix, storm_name):
     return f"{storm_name} — {title_suffix}"
 
 
-def _axes_width_for_content(content_aspect, ax_width_in, ax_height_in,
-                            floor=0.55):
-    """How wide the map box should be to hold `content_aspect` without slack.
-
-    The map axes is a fixed letterbox and every extent fit in this file
-    squares its content up to that ratio -- so anything TALLER than the frame
-    gets its longitude stretched to fill. On a storm running north that is
-    fifteen degrees of ocean added for no reason but the frame's proportions,
-    and on a tight ensemble it is the difference between reading the spread
-    and hunting for it.
-
-    So the box narrows to the content instead. Returns the unchanged width
-    when the content is already as wide as the frame (nothing to gain), or
-    when the change would be under a twentieth of an inch (not worth the
-    layout churn). Never goes below `floor` of the original: a map is still
-    a map, and a sliver between two empty margins is not.
-    """
-    if not (content_aspect > 0):
-        return ax_width_in
-    if content_aspect >= ax_width_in / max(1e-6, ax_height_in):
-        return ax_width_in
-    want = max(floor * ax_width_in,
-               min(ax_width_in, ax_height_in * content_aspect))
-    return want if want < ax_width_in - 0.05 else ax_width_in
-
-
 async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, show_cone_and_forecast=False, ensemble_name=None, output_dir=OUTPUT_DIR, kmz_file=None, consensus_forecast=None, ensemble_mean=None, obs_vmax=None, product_kind='standard'):
     os.makedirs(output_dir, exist_ok=True)
     # Forecast points get a category marker + wind-radii wedges + callout at every standard
@@ -4232,23 +4283,6 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         
         width = max_lon - min_lon
         height = max_lat - min_lat
-        # Narrow the map box to the SPREAD before fitting, the same way the cone
-        # narrows to its danger area. An ensemble that runs north -- which most
-        # recurving members do -- had its longitude stretched to the frame's
-        # ratio and drew the plume as a thin ribbon in a wide, mostly empty
-        # ocean. Done BEFORE the fit below so lat_span/lon_span use the new
-        # ratio; the fit itself is unchanged and still grows whichever span is
-        # short so nothing is ever clipped.
-        _w_new = _axes_width_for_content(width / max(1e-6, height),
-                                         ax_width_in, ax_height_in)
-        if _w_new < ax_width_in:
-            _shrunk = ax_width_in - _w_new
-            left_margin_in += _shrunk / 2.0
-            ax_width_in = _w_new
-            map_aspect = ax_width_in / ax_height_in
-            print(f"[DEBUG] {ensemble_name or title_suffix}: map narrowed to the "
-                  f"spread: axes {map_aspect:.2f}:1 "
-                  f"({ax_width_in:.2f}in of {ax_width_in + _shrunk:.2f}in).")
         # Fit the window to the MAP BOX's aspect (wide, JTWC-style): grow whichever span is
         # short so lon-span / lat-span == map_aspect and everything still fits.
         lat_span = max(height, width / map_aspect)
@@ -4349,20 +4383,6 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _b = CONE_SWATH_BUFFER_DEG + 3.0   # generous: the cone-calibrated final swath can
                                                    # run wider than this table-based pre-estimate
                 _x0 -= _b; _x1 += _b; _y0 -= _b; _y1 += _b
-                # Let the map box take the shape of the danger area rather
-                # than stretching it to the frame's -- see
-                # _axes_width_for_content.
-                _w_new = _axes_width_for_content(
-                    (_x1 - _x0) / max(1e-6, _y1 - _y0), ax_width_in,
-                    ax_height_in)
-                if _w_new < ax_width_in:
-                    _shrunk = ax_width_in - _w_new
-                    left_margin_in += _shrunk / 2.0
-                    ax_width_in = _w_new
-                    map_aspect = ax_width_in / ax_height_in
-                    print(f"[DEBUG] Cone map narrowed to its danger area: "
-                          f"axes {map_aspect:.2f}:1 "
-                          f"({ax_width_in:.2f}in of {ax_width_in + _shrunk:.2f}in).")
                 _latside = max(_y1 - _y0, (_x1 - _x0) / map_aspect)
                 _lonside = _latside * map_aspect
                 _cx, _cy = (_x0 + _x1) / 2.0, (_y0 + _y1) / 2.0
@@ -4393,11 +4413,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     cax_h = ax_h
     # Left-edge colorbar slot (ensemble member MSLP). Fixed inches from the figure's left
     # edge; the widened ensemble left margin guarantees it clears the map's lat labels.
-    # Relative to the map's left edge, not a fixed inch: the box can narrow to
-    # its content now (see _axes_width_for_content) and a colorbar pinned at
-    # 0.80in would be left stranded out in the margin. 1.55 - 0.75 = 0.80, so
-    # an unnarrowed ensemble lands exactly where it always did.
-    lcax_x0 = max(0.10, left_margin_in - 0.75) / fig_width
+    lcax_x0 = 0.80 / fig_width
     lcax_w = 0.15 / fig_width
     
     # Re-centre the map projection on the window when it crosses the antimeridian, so a WPAC
@@ -5018,13 +5034,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                                         'leader': True, 'leader_dashed_blue': True,
                                         'zorder': 7.0})
 
-            # Place all cone callouts at once with the collision-aware leader placer. Process the
-            # crowded near-storm points (east) first so they claim the close-in slots and the
-            # sparse long-range points fan outward around them.
-            if cone_label_reqs:
-                cone_label_reqs.sort(key=lambda r: -r['xy'][0])
-                declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline)
-
+        # The consensus note is drawn BEFORE the callouts, not after. The placer fences
+        # off every text artist already on the axes, so a note added afterwards is
+        # invisible to it -- which is how the bottom-left note ended up underneath a
+        # forecast callout. Nothing about the note itself changes; it just goes down
+        # first, so the callouts have to route around it.
         if cone_is_consensus:
             _note = ('Cone = JTWC official (advisory KMZ)\nCenterline = multi-model consensus'
                      if drew_cone_from_kmz else
@@ -5034,6 +5048,13 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     ha='left', va='bottom', path_effects=text_outline,
                     bbox=dict(facecolor=AX_COLOR, alpha=0.85, edgecolor='#00E5FF', pad=4),
                     zorder=13, clip_on=True)
+
+        # Place all cone callouts at once with the collision-aware leader placer. Process the
+        # crowded near-storm points (east) first so they claim the close-in slots and the
+        # sparse long-range points fan outward around them.
+        if cone_label_reqs:
+            cone_label_reqs.sort(key=lambda r: -r['xy'][0])
+            declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline)
 
     if 0 in radii_64: plot_wind_field(ax, lon, lat, radii_64[0], 'red', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
     if 0 in radii_34: plot_wind_field(ax, lon, lat, radii_34[0], 'yellow', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.8)
