@@ -575,3 +575,122 @@ def test_a_running_worker_is_not_destroyed_with_the_window(launcher):
         "a worker still running at close must be reparented out of the "
         "window, not merely waited on")
 
+
+# ---------------------------------------------------------------------------
+# Products already on disk: don't make the user wait for what exists
+# ---------------------------------------------------------------------------
+def _make(root, rel):
+    import os
+    path = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "wb").close()
+    return path
+
+
+def test_the_id_is_found_wherever_the_product_puts_it(launcher):
+    """Three naming shapes in the tree, and all three are real products:
+    most lead with the ATCF id, the TC diagnostics put it LAST
+    (tc_shear_<id>), and the marine key messages put it in the MIDDLE
+    (marine_<id>_<stamp>). A front-anchored match found only the first and
+    quietly hid the other two."""
+    k = frostbyte_gui.WeatherLauncherApp._storm_product_kind
+    assert k("WP122026_typhoon_dolphin_gefs_tracks_20260809_083150",
+             "WP122026") == "GEFS tracks"
+    assert k("marine_WP122026_20260809_082734", "WP122026") == \
+        "Marine key messages"
+    assert k("tc_shear_WP122026", "WP122026") == "Shear trend"
+    assert k("tc_consensus_mslp_WP122026", "WP122026") == \
+        "Intensity consensus · MSLP"
+    # the storm's own NAME sits between the id and the kind and changes as
+    # it intensifies, so only the tail may be matched
+    assert k("AL942026_tropical_depression_invest_fbyt_ensemble_tracks_"
+             "20260813_192539", "AL942026") == "FrostByte ensemble"
+    assert k("WP122026_typhoon_dolphin_fbyt_ensemble_tracks_20260809_083200",
+             "WP122026") == "FrostByte ensemble"
+
+
+def test_a_product_the_table_has_not_met_is_still_offered(launcher):
+    """A file the launcher cannot name is still a product the user made.
+    Silently dropping it would be worse than an ugly label."""
+    k = frostbyte_gui.WeatherLauncherApp._storm_product_kind
+    got = k("WP122026_discussion_HANDWRITTEN_20260805", "WP122026")
+    assert got and "Handwritten" in got, got
+
+
+def test_only_the_newest_of_each_kind_is_offered(launcher, monkeypatch,
+                                                 tmp_path):
+    """The watch scripts rewrite these all day. Twenty GEFS runs is one
+    product, and the one you want is today's."""
+    import os
+    import time
+    root = tmp_path / "out"
+    old = _make(str(root), "tropical_wpac/20260808/"
+                "WP122026_typhoon_dolphin_gefs_tracks_20260808_010101.png")
+    new = _make(str(root), "tropical_wpac/20260809/"
+                "WP122026_typhoon_dolphin_gefs_tracks_20260809_083150.png")
+    os.utime(old, (1, 1))
+    os.utime(new, (time.time(), time.time()))
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    made = launcher.storm_products("WP122026")
+    assert [k for k, _m, _p in made] == ["GEFS tracks"]
+    assert made[0][2] == new
+
+
+def test_the_search_is_media_only_and_id_bounded(launcher, monkeypatch,
+                                                 tmp_path):
+    """An ATCF id is a basin and six digits, so a substring match is safe --
+    but only on a token boundary, and only for things that can be shown."""
+    root = tmp_path / "out"
+    _make(str(root), "tropical_atl/20260813/AL942026_shear_closeup.png")
+    _make(str(root), "tropical_atl/20260813/AL942026_adeck.dat")   # not media
+    _make(str(root), "tropical_atl/20260813/XAL9420260_notes.png")  # not a token
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    made = launcher.storm_products("AL942026")
+    assert [k for k, _m, _p in made] == ["Shear closeup"], made
+
+
+def test_a_malformed_id_searches_nothing(launcher, monkeypatch, tmp_path):
+    """The id goes into a glob. Anything that is not a real ATCF id is
+    refused rather than turned into a pattern."""
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(tmp_path))
+    for bad in ("", "AL05", "*", "../..", None):
+        assert launcher.storm_products(bad) == [], bad
+
+
+def test_picking_a_storm_offers_what_is_already_made(launcher, monkeypatch,
+                                                     tmp_path):
+    """The whole point: the tropical products are rendered on their own
+    schedule, so by the time a storm is picked the cone, the spaghetti, the
+    SST and the marine messages are usually already on disk. All three pick
+    routes land in _apply_active_storm, so the button follows the dropdown,
+    the globe and the hub alike."""
+    root = tmp_path / "out"
+    _make(str(root), "tropical_wpac/20260809/"
+          "WP122026_typhoon_dolphin_gefs_tracks_20260809_083150.png")
+    _make(str(root), "tropical_wpac/20260809/marine_WP122026_20260809.png")
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    launcher._apply_active_storm("WP122026", "DOLPHIN")
+    btn = launcher.storm_made_btn
+    assert btn.isEnabled()
+    assert "2" in btn.text(), btn.text()
+    assert "Marine key messages" in btn.toolTip()
+    assert "DOLPHIN" in btn.toolTip()
+    # and a storm nobody has rendered yet says so instead of offering junk
+    launcher._apply_active_storm("EP992026", "NOTHING")
+    assert not btn.isEnabled()
+    assert "No products" in btn.text()
+
+
+def test_unkept_previews_are_not_offered_as_products(launcher, monkeypatch,
+                                                     tmp_path):
+    """An unkept preview is three days from the sweep. Offering one as a
+    finished product hands the user a file that quietly disappears."""
+    root = tmp_path / "out"
+    prev = tmp_path / "preview"
+    _make(str(prev), "tropical_wpac/20260809/WP122026_gefs_tracks.png")
+    _make(str(root), "tropical_wpac/20260809/WP122026_shear_closeup.png")
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(root))
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(prev))
+    made = launcher.storm_products("WP122026")
+    assert [k for k, _m, _p in made] == ["Shear closeup"], made
+

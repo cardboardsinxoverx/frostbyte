@@ -16391,6 +16391,21 @@ class WeatherLauncherApp(QMainWindow):
                                    "targets": point["targets"],
                                    "rows": point["rows"]})
 
+    def _scroll_row_into_view(self, w):
+        """Bring a row into view inside whatever scroll area holds it.
+
+        Same walk _on_region_picked makes: the launcher's rows sit several
+        widgets deep inside one QScrollArea per tab, so the row itself
+        cannot be asked to scroll -- the ancestor has to be found first.
+        """
+        if w is None:
+            return
+        sc = w.parentWidget()
+        while sc is not None and not isinstance(sc, QScrollArea):
+            sc = sc.parentWidget()
+        if sc is not None:
+            sc.ensureWidgetVisible(w, 50, 60)
+
     def _flash_row(self, w):
         """Brief cyan flash on a row/container widget (shared by the picker
         panels). Plain QWidget containers ignore background styles unless
@@ -16497,9 +16512,19 @@ class WeatherLauncherApp(QMainWindow):
                 row = getattr(self, "_specialty_ace_row", None)
                 if row is not None:
                     self._flash_row(row)
-            focus = getattr(self, "trop_outlook_basin", None)
-            if basin and focus is not None:
+            # Jump to whatever this box actually aimed. An environment
+            # basin lands on the Outlook row; a JTWC region has only ever
+            # touched Cumulative ACE, so that is where it takes you --
+            # otherwise the click moves a row three screens down and leaves
+            # you looking at the one it did not touch.
+            focus = (getattr(self, "trop_outlook_basin", None) if basin
+                     else getattr(self, "tcace_target", None))
+            if focus is not None:
                 focus.setFocus(Qt.FocusReason.OtherFocusReason)
+                row = (getattr(self, "_specialty_ace_row", None) if not basin
+                       else None)
+                if row is not None:
+                    self._scroll_row_into_view(row)
         elif kind == "aurora":
             hemi = d.get("hemi", "north")
             self._specialty_goto("Space & Astro")
@@ -16689,6 +16714,17 @@ class WeatherLauncherApp(QMainWindow):
                 "install has neither reaching it. The picker beside it works "
                 "regardless.")
         r.addWidget(self.storm_globe_btn)
+        # What is ALREADY on disk for the picked storm. The tropical
+        # products are rendered on their own schedule, so by the time you
+        # pick a cyclone the cone, the spaghetti, the SST and the marine
+        # messages are usually sitting in the output tree already -- this
+        # opens them instead of making you generate them again and wait.
+        self.storm_made_btn = _btn("\U0001f5bc No products yet",
+                                   self.on_open_storm_products, width=160,
+                                   kind="outline")
+        self.storm_made_btn.setEnabled(False)
+        self.storm_made_btn.setToolTip("Pick a storm first.")
+        r.addWidget(self.storm_made_btn)
         self.storm_pick_status = QLabel("")
         self.storm_pick_status.setObjectName("Muted")
         r.addWidget(self.storm_pick_status)
@@ -18005,6 +18041,165 @@ class WeatherLauncherApp(QMainWindow):
         # rather than appearing when they do.
         win.rebuild()
 
+    # What a rendered storm product is called, read off the END of its
+    # filename. Every tropical product writes
+    # <ATCF id>_[<classification>_<name>_]<kind>_<stamp>.<ext>, and the
+    # middle is the storm's own name, which changes as it intensifies
+    # ("tropical_depression_invest" becomes "typhoon_dolphin"). Only the
+    # tail is stable, so only the tail is matched -- longest first, so
+    # landfall_impacts_locations is not read as landfall_impacts.
+    _STORM_PRODUCT_KINDS = (
+        ("model_intensity_guidance_intensity", "Intensity guidance"),
+        ("deepmind_fgn_ensemble_tracks", "DeepMind FGN tracks"),
+        ("landfall_impacts_locations", "Impacts · locations"),
+        ("navgem_ensemble_tracks", "NAVGEM tracks"),
+        ("gencast_ensemble_tracks", "GenCast tracks"),
+        ("multi-model_consensus_cone", "Consensus cone"),
+        ("fbyt_ensemble_tracks", "FrostByte ensemble"),
+        ("sst_and_ocean_currents", "SST & currents"),
+        ("model_track_guidance", "Track guidance"),
+        ("jtwc_cone_forecast", "JTWC cone"),
+        ("nhc_cone_forecast", "NHC cone"),
+        ("landfall_impacts", "Landfall impacts"),
+        ("shear_closeup", "Shear closeup"),
+        ("geps_tracks", "GEPS tracks"),
+        ("gefs_tracks", "GEFS tracks"),
+        ("eps_tracks", "ECMWF EPS tracks"),
+        ("discussion", "AI discussion"),
+        ("recon", "Aircraft recon"),
+        ("surge", "Storm surge"),
+        # The TC-diagnostics family writes the id LAST (tc_shear_<id>), so
+        # after the id is removed the whole tail is the kind.
+        ("tc_consensus_mslp", "Intensity consensus · MSLP"),
+        ("tc_consensus", "Intensity consensus"),
+        ("tc_dvorak", "Dvorak trend"),
+        ("tc_shear", "Shear trend"),
+        ("tc_ace", "Cumulative ACE"),
+        ("ace", "Cumulative ACE"),
+    )
+    _STORM_PRODUCT_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".mp4", ".webp")
+
+    @classmethod
+    def _storm_product_kind(cls, stem, sid):
+        """A readable product name for one rendered file, or None.
+
+        The id is removed from WHEREVER it sits, not just off the front:
+        most tropical products lead with it, but the marine key messages
+        write `marine_<id>_<stamp>` and a front-anchored strip missed them
+        entirely -- which quietly hid one of the products this whole
+        feature exists to surface.
+        """
+        tail = re.sub(r"(?:^|_)" + re.escape(sid) + r"(?=_|$)", "_", stem,
+                      flags=re.I)
+        tail = PREVIEW_RUN_STAMP.sub("", tail)
+        # a couple of products stamp Zulu instead: _2026_08_22_1506Z
+        tail = re.sub(r"_\d{4}_\d{2}_\d{2}_\d{4}Z$", "", tail)
+        # A bare trailing date, which the handwritten discussions carry
+        # instead of a full run stamp.
+        tail = re.sub(r"_\d{8}$", "", tail)
+        tail = re.sub(r"_{2,}", "_", tail).strip("_")
+        low = tail.lower()
+        for suffix, label in cls._STORM_PRODUCT_KINDS:
+            if low.endswith(suffix):
+                return label
+        if low.startswith("marine"):
+            return "Marine key messages"
+        # Something new this table has not met. Show it rather than hide it:
+        # a product the launcher cannot name is still a product the user
+        # made, and a silently dropped file is worse than an ugly label.
+        pretty = tail.replace("_", " ").strip()
+        return pretty[:40].title() if pretty else None
+
+    def storm_products(self, sid):
+        """Every product already RENDERED for this storm, newest of each kind.
+
+        The whole point is not waiting. These are made on their own schedule
+        -- the watch scripts keep them current -- so by the time a storm is
+        picked the cone, the spaghetti, the SST and the marine messages are
+        usually already sitting in the output tree. Finding them is a glob,
+        because every tropical product prefixes its filename with the ATCF
+        id.
+
+        Returns [(label, mtime, path)], newest first, one entry per kind.
+        Previews are deliberately NOT searched: an unkept preview is three
+        days from the sweep, and offering one as a finished product would
+        hand the user a file that quietly disappears.
+        """
+        import glob
+        sid = (sid or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}\d{6}", sid):
+            return []
+        root = fb_paths.OUTPUT_DIR
+        # `*<id>*`, not `<id>_*`: the marine products put the id in the
+        # MIDDLE of the name. The id is a two-letter basin and six digits,
+        # so a substring match cannot collide with anything else, and the
+        # kind reader below requires it to sit on a token boundary.
+        pats = [os.path.join(root, "*", "*" + sid + "*"),
+                os.path.join(root, "*", "*", "*" + sid + "*")]
+        best = {}
+        for pat in pats:
+            for path in glob.glob(pat):
+                stem, ext = os.path.splitext(os.path.basename(path))
+                if ext.lower() not in self._STORM_PRODUCT_EXTS:
+                    continue
+                if not re.search(r"(?:^|_)" + re.escape(sid) + r"(?=_|$)",
+                                 stem, re.I):
+                    continue          # the id has to be a token, not a slice
+                kind = self._storm_product_kind(stem, sid)
+                if not kind:
+                    continue
+                try:
+                    mt = os.path.getmtime(path)
+                except OSError:
+                    continue
+                if kind not in best or mt > best[kind][0]:
+                    best[kind] = (mt, path)
+        return sorted(((k, v[0], v[1]) for k, v in best.items()),
+                      key=lambda r: -r[1])
+
+    def _refresh_storm_products_btn(self, sid, name=""):
+        """Point the 'already made' button at whatever exists for `sid`."""
+        btn = getattr(self, "storm_made_btn", None)
+        if btn is None:
+            return
+        made = self.storm_products(sid)
+        self._storm_made = (sid, name, made)
+        if not made:
+            btn.setEnabled(False)
+            btn.setText("\U0001f5bc No products yet")
+            btn.setToolTip(
+                "Nothing has been rendered for this storm yet. Generate any "
+                "row above and it will show up here." if sid else
+                "Pick a storm first.")
+            return
+        newest = max(r[1] for r in made)
+        btn.setEnabled(True)
+        btn.setText(f"\U0001f5bc Open {len(made)} made")
+        btn.setToolTip(
+            f"{len(made)} product(s) already rendered for "
+            f"{name or sid}, newest {self._ago(newest)} — opens them all "
+            "without regenerating anything:\n  "
+            + "\n  ".join(f"{k} · {self._ago(m)}" for k, m, _ in made[:12]))
+
+    @staticmethod
+    def _ago(mtime):
+        """'12 min ago' / '3 h ago' / '2 d ago' for a file's mtime."""
+        import time
+        s = max(0.0, time.time() - mtime)
+        if s < 5400:
+            return f"{int(s // 60)} min ago"
+        if s < 172800:
+            return f"{int(s // 3600)} h ago"
+        return f"{int(s // 86400)} d ago"
+
+    def on_open_storm_products(self):
+        """Show every product already made for the picked storm."""
+        sid, name, made = getattr(self, "_storm_made", ("", "", []))
+        if not made:
+            return
+        pretty = f"{name} ({sid})" if name and name != sid else sid
+        self._open_product_popup([r[2] for r in made], f"{pretty} — already made")
+
     def _apply_active_storm(self, sid, name=""):
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""
         for entry in (self.trop_storm_id, self.meso_storm, self.tcdiag_storm):
@@ -18029,6 +18224,10 @@ class WeatherLauncherApp(QMainWindow):
                 "Atlantic" if basin == "AL" else "E. Pacific")
         pretty = f"{name} ({sid})" if name and name != sid else sid
         self.storm_pick_status.setText(f"→ {pretty}")
+        # Whatever has ALREADY been rendered for this storm, offered without
+        # a wait. All three pick routes land here, so the button follows the
+        # dropdown, the globe and the hub alike.
+        self._refresh_storm_products_btn(sid, name)
         for w in getattr(self, "_active_storm_rows", []):
             self._flash_row(w)
 
