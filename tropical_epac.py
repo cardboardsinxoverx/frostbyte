@@ -4709,6 +4709,32 @@ def _capture_label(title_suffix, storm_name):
     return f"{storm_name} — {title_suffix}"
 
 
+def _axes_width_for_content(content_aspect, ax_width_in, ax_height_in,
+                            floor=0.55):
+    """How wide the map box should be to hold `content_aspect` without slack.
+
+    The map axes is a fixed letterbox and every extent fit in this file
+    squares its content up to that ratio -- so anything TALLER than the frame
+    gets its longitude stretched to fill. On a storm running north that is
+    fifteen degrees of ocean added for no reason but the frame's proportions,
+    and on a tight ensemble it is the difference between reading the spread
+    and hunting for it.
+
+    So the box narrows to the content instead. Returns the unchanged width
+    when the content is already as wide as the frame (nothing to gain), or
+    when the change would be under a twentieth of an inch (not worth the
+    layout churn). Never goes below `floor` of the original: a map is still
+    a map, and a sliver between two empty margins is not.
+    """
+    if not (content_aspect > 0):
+        return ax_width_in
+    if content_aspect >= ax_width_in / max(1e-6, ax_height_in):
+        return ax_width_in
+    want = max(floor * ax_width_in,
+               min(ax_width_in, ax_height_in * content_aspect))
+    return want if want < ax_width_in - 0.05 else ax_width_in
+
+
 async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, show_cone_and_forecast=False, ensemble_name=None, output_dir=OUTPUT_DIR, kmz_file=None, consensus_forecast=None, ensemble_mean=None, obs_vmax=None, product_kind='standard'):
     os.makedirs(output_dir, exist_ok=True)
     # Forecast points get a category marker + wind-radii wedges + callout at every standard
@@ -4903,13 +4929,39 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         all_lons_unwrapped = _unwrap_lons_to_ref(np.asarray(all_lons, dtype=float), _ens_ref_lon)
         
         # The cone product already folds the full cone envelope into all_lons/all_lats,
-        # so it only needs a small breathing margin; the spaghetti maps keep the wider pad.
-        pad = 2.5 if show_cone_and_forecast else 8.0
+        # so it only needs a small breathing margin. The spaghetti maps pad more --
+        # but PROPORTIONALLY, not eight fixed degrees. A flat 8 was set for a plume
+        # that spans a basin; on a tight one it was most of the picture. AL972026's
+        # GEFS spread measured 8.5 x 9.0 deg and the pad alone added sixteen, so the
+        # members drew as a knot near Houston inside a map reaching Baja. Scaled to
+        # the spread, a tight plume gets a tight frame and a basin-wide one keeps the
+        # margin it always had.
+        _raw_w = float(max(all_lons_unwrapped) - min(all_lons_unwrapped))
+        _raw_h = float(max(all_lats) - min(all_lats))
+        pad = (2.5 if show_cone_and_forecast
+               else min(8.0, max(2.0, 0.35 * max(_raw_w, _raw_h))))
         min_lon, max_lon = min(all_lons_unwrapped) - pad, max(all_lons_unwrapped) + pad
         min_lat, max_lat = min(all_lats) - pad, max(all_lats) + pad
         
         width = max_lon - min_lon
         height = max_lat - min_lat
+        # Narrow the map box to the SPREAD before fitting, the same way the cone
+        # narrows to its danger area. An ensemble that runs north -- which most
+        # recurving members do -- had its longitude stretched to the frame's
+        # ratio and drew the plume as a thin ribbon in a wide, mostly empty
+        # ocean. Done BEFORE the fit below so lat_span/lon_span use the new
+        # ratio; the fit itself is unchanged and still grows whichever span is
+        # short so nothing is ever clipped.
+        _w_new = _axes_width_for_content(width / max(1e-6, height),
+                                         ax_width_in, ax_height_in)
+        if _w_new < ax_width_in:
+            _shrunk = ax_width_in - _w_new
+            left_margin_in += _shrunk / 2.0
+            ax_width_in = _w_new
+            map_aspect = ax_width_in / ax_height_in
+            print(f"[DEBUG] {ensemble_name or title_suffix}: map narrowed to the "
+                  f"spread: axes {map_aspect:.2f}:1 "
+                  f"({ax_width_in:.2f}in of {ax_width_in + _shrunk:.2f}in).")
         # Fit the window to the MAP BOX's aspect (wide, JTWC-style): grow whichever span is
         # short so lon-span / lat-span == map_aspect and everything still fits.
         lat_span = max(height, width / map_aspect)
@@ -5021,24 +5073,20 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 _b = CONE_SWATH_BUFFER_DEG + 3.0   # generous: the cone-calibrated final swath can
                                                    # run wider than this table-based pre-estimate
                 _x0 -= _b; _x1 += _b; _y0 -= _b; _y1 += _b
-                # Let the map take the SHAPE of what it is showing. The axes
-                # is a fixed letterbox and the extent fit squares the danger
-                # area up to it, so a storm running north -- swath taller than
-                # wide -- got its longitude stretched to fill with ocean. The
-                # axes narrows to the content instead, centred in the space it
-                # gives up; the title band, legend and text panel are all
-                # inch-positioned and unaffected.
-                _c_agg = (_x1 - _x0) / max(1e-6, _y1 - _y0)
-                if _c_agg < map_aspect:
-                    _w_min = 0.55 * ax_width_in      # never a sliver
-                    _w_new = max(_w_min, min(ax_width_in, ax_height_in * _c_agg))
-                    if _w_new < ax_width_in - 0.05:
-                        _shrunk = ax_width_in - _w_new
-                        left_margin_in += _shrunk / 2.0
-                        ax_width_in = _w_new
-                        map_aspect = ax_width_in / ax_height_in
-                        print(f"[DEBUG] Cone map narrowed to its danger area: "
-                              f"content {_c_agg:.2f}:1 -> axes {map_aspect:.2f}:1.")
+                # Let the map box take the shape of the danger area rather
+                # than stretching it to the frame's -- see
+                # _axes_width_for_content.
+                _w_new = _axes_width_for_content(
+                    (_x1 - _x0) / max(1e-6, _y1 - _y0), ax_width_in,
+                    ax_height_in)
+                if _w_new < ax_width_in:
+                    _shrunk = ax_width_in - _w_new
+                    left_margin_in += _shrunk / 2.0
+                    ax_width_in = _w_new
+                    map_aspect = ax_width_in / ax_height_in
+                    print(f"[DEBUG] Cone map narrowed to its danger area: "
+                          f"axes {map_aspect:.2f}:1 "
+                          f"({ax_width_in:.2f}in of {ax_width_in + _shrunk:.2f}in).")
                 _latside = max(_y1 - _y0, (_x1 - _x0) / map_aspect)
                 _lonside = _latside * map_aspect
                 _cx, _cy = (_x0 + _x1) / 2.0, (_y0 + _y1) / 2.0
@@ -5069,7 +5117,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     cax_h = ax_h
     # Left-edge colorbar slot (ensemble member MSLP). Fixed inches from the figure's left
     # edge; the widened ensemble left margin guarantees it clears the map's lat labels.
-    lcax_x0 = 0.80 / fig_width
+    # Relative to the map's left edge, not a fixed inch: the box can narrow to
+    # its content now (see _axes_width_for_content) and a colorbar pinned at
+    # 0.80in would be left stranded out in the margin. 1.55 - 0.75 = 0.80, so
+    # an unnarrowed ensemble lands exactly where it always did.
+    lcax_x0 = max(0.10, left_margin_in - 0.75) / fig_width
     lcax_w = 0.15 / fig_width
     
     # Re-centre the map projection on the window when it crosses the antimeridian, so a WPAC
