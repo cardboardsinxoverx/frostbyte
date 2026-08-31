@@ -694,3 +694,86 @@ def test_unkept_previews_are_not_offered_as_products(launcher, monkeypatch,
     made = launcher.storm_products("WP122026")
     assert [k for k, _m, _p in made] == ["Shear closeup"], made
 
+
+# ---------------------------------------------------------------------------
+# The product window the "already made" button opens
+# ---------------------------------------------------------------------------
+def test_the_product_window_is_a_real_window(launcher, tmp_path):
+    """A bare Qt.Window gets a close button and nothing else from most
+    window managers. A stack of charts you page through is exactly the
+    thing you want to minimise while you work and maximise to read."""
+    from PyQt6.QtCore import Qt
+    img = tmp_path / "AL052026_demo.png"
+    img.write_bytes(b"")
+    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", [str(img)])
+    f = win.windowFlags()
+    assert f & Qt.WindowType.WindowMinimizeButtonHint
+    assert f & Qt.WindowType.WindowMaximizeButtonHint
+    assert f & Qt.WindowType.WindowCloseButtonHint
+    win.close()
+
+
+def test_an_already_kept_stack_can_still_be_saved(launcher, monkeypatch,
+                                                  tmp_path):
+    """THE GAP. The save button was hidden whenever nothing in the stack was
+    an unkept preview -- so opening the products a storm already had gave
+    you no way to save any of them anywhere. Those are already in the output
+    tree, so saving them means writing a copy where you ask."""
+    out = tmp_path / "out"
+    out.mkdir()
+    imgs = []
+    for n in ("a", "b"):
+        p_ = out / f"AL052026_{n}.png"
+        p_.write_bytes(b"x")
+        imgs.append(str(p_))
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
+    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", imgs)
+    assert win.save_one_btn.isEnabled() and win.save_btn.isEnabled()
+    # the LABEL says which of the two meanings applies
+    assert "as" in win.save_one_btn.text() or "…" in win.save_one_btn.text()
+    assert "…" in win.save_btn.text(), win.save_btn.text()
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    monkeypatch.setattr(frostbyte_gui.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(dest)))
+    win._save_all()
+    assert sorted(os.listdir(dest)) == ["AL052026_a.png", "AL052026_b.png"]
+    win.close()
+
+
+def test_an_unkept_stack_still_means_keep(launcher, monkeypatch, tmp_path):
+    """The other half: straight off a run the stack IS preview, and saving
+    it has always meant keeping it in the output tree before the sweep
+    takes it. That meaning must not change."""
+    img = tmp_path / "AL052026_demo.png"
+    img.write_bytes(b"x")
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: True)
+    kept = []
+    monkeypatch.setattr(launcher, "_keep_preview",
+                        lambda p: kept.append(p) or str(img))
+    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", [str(img)])
+    assert win.save_one_btn.text() == "💾 Save this"
+    assert win.save_btn.text() == "💾 Save all"
+    win._save_one()
+    assert kept == [str(img)], "saving a preview stopped keeping it"
+    win.close()
+
+
+def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
+                                                tmp_path):
+    """After a keep the stack is IN the output tree, which is exactly when
+    the buttons become an export. The old code set them to '✓ Saved' and
+    disabled them, which is what made an already-kept stack unsaveable."""
+    img = tmp_path / "AL052026_demo.png"
+    img.write_bytes(b"x")
+    state = {"preview": True}
+    monkeypatch.setattr(launcher, "_is_preview_path",
+                        lambda p: state["preview"])
+    monkeypatch.setattr(launcher, "_keep_preview", lambda p: str(img))
+    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", [str(img)])
+    state["preview"] = False           # the keep landed
+    win._sync_save_buttons()
+    assert win.save_btn.isEnabled(), "the stack became unsaveable after a keep"
+    assert "…" in win.save_btn.text()
+    win.close()
+

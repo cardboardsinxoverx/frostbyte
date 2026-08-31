@@ -4185,7 +4185,15 @@ class ProductPreviewWindow(QWidget):
     _cascade = 0
 
     def __init__(self, owner, title, paths):
-        super().__init__(owner, Qt.WindowType.Window)
+        # A REAL top-level window, not a bare Qt.Window: without the hints
+        # most window managers give this only a close button, and a stack of
+        # charts you page through is exactly the thing you want to minimise
+        # while you work and maximise to read. Still parented, so it goes
+        # down with the launcher.
+        super().__init__(owner, Qt.WindowType.Window
+                         | Qt.WindowType.WindowMinimizeButtonHint
+                         | Qt.WindowType.WindowMaximizeButtonHint
+                         | Qt.WindowType.WindowCloseButtonHint)
         self.owner = owner
         self._paths = list(paths)
         self._idx = 0
@@ -4225,14 +4233,19 @@ class ProductPreviewWindow(QWidget):
         self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
         self.folder_btn.setToolTip("Open the folder for this product, with the "
                                    "file selected")
-        # One run, one decision: a stack of products (cone + spaghetti + shear +
-        # closeup) is worth keeping or it isn't, and paging through four windows
+        # SAVING, both ways round. A stack straight off a run is unkept
+        # preview and "save" means keep it in the output tree -- one
+        # decision for the whole run, because paging through four windows
         # pressing Save four times is not a choice anyone wants to make.
+        # A stack opened from the output tree is ALREADY kept, and the old
+        # code simply hid the button there: opening the products a storm
+        # already had gave you no way to save any of them anywhere. For
+        # those, saving means exporting a copy where you ask.
+        self.save_one_btn = _btn("💾 Save this", self._save_one, width=104,
+                                 kind="outline")
         self.save_btn = _btn("💾 Save all", self._save_all, width=96,
                              kind="outline")
-        self.save_btn.setToolTip("Keep every product from this run: copy them "
-                                 "into your output folder")
-        self.save_btn.setVisible(bool(owner._preview_paths(paths)))
+        self._sync_save_buttons()
         bl.addWidget(self.prev_btn)
         bl.addWidget(self.counter)
         bl.addWidget(self.next_btn)
@@ -4240,6 +4253,7 @@ class ProductPreviewWindow(QWidget):
         bl.addWidget(self.name_lbl, 1)
         bl.addWidget(self.explain_btn)
         bl.addWidget(self.gis_btn)
+        bl.addWidget(self.save_one_btn)
         bl.addWidget(self.save_btn)
         bl.addWidget(self.folder_btn)
         root.addWidget(bar)
@@ -4328,9 +4342,103 @@ class ProductPreviewWindow(QWidget):
         if path and os.path.exists(path):
             self.owner._reveal_in_file_browser(path)
 
+    def _unkept(self):
+        """Which of the stack are still unkept previews."""
+        return self.owner._preview_paths(self._paths)
+
+    def _sync_save_buttons(self):
+        """Say what the buttons will actually DO with this stack.
+
+        The same word means two things depending on where the files came
+        from, so the label says which: a preview is KEPT into the output
+        tree, and something already in the tree is EXPORTED to a folder you
+        pick. Naming both "Save" and letting the behaviour differ silently
+        is how you end up with a copy somewhere you did not expect."""
+        unkept = self._unkept()
+        if unkept:
+            self.save_one_btn.setText("💾 Save this")
+            self.save_one_btn.setToolTip(
+                "Keep this product: copy it into your output folder before "
+                f"the preview sweep takes it in {PREVIEW_KEEP_DAYS} days")
+            self.save_btn.setText("💾 Save all")
+            self.save_btn.setToolTip(
+                f"Keep all {len(unkept)} unsaved product(s) from this run: "
+                "copy them into your output folder")
+        else:
+            self.save_one_btn.setText("💾 Save this as…")
+            self.save_one_btn.setToolTip(
+                "Write a copy of this chart wherever you choose. It is "
+                "already in your output folder; this is for sending it on.")
+            self.save_btn.setText("💾 Save all to…")
+            self.save_btn.setToolTip(
+                f"Write copies of all {len(self._paths)} charts into a "
+                "folder you choose. They are already in your output "
+                "folder; this is for sending them on.")
+        self.save_one_btn.setEnabled(bool(self._paths))
+        self.save_btn.setEnabled(bool(self._paths))
+
+    def _save_one(self):
+        """Save the chart on screen -- keep it if it is a preview, otherwise
+        write a copy where the user asks."""
+        path = self._current()
+        if not path or not os.path.exists(path):
+            return
+        if self.owner._is_preview_path(path):
+            try:
+                kept = self.owner._keep_preview(path)
+            except OSError as e:
+                self.owner._error(f"Could not save to your output folder:\n{e}")
+                return
+            self._paths[self._paths.index(path)] = kept
+            self.owner._last_product_batch = (self._run_title,
+                                              list(self._paths))
+            self.owner._flash_status(f"💾 Saved to {os.path.dirname(kept)}")
+            self._sync_save_buttons()
+            self._render()
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "Save this chart", os.path.join(
+                os.path.expanduser("~"), os.path.basename(path)),
+            "Images (*.png *.jpg *.gif);;All files (*)")
+        if not dest:
+            return
+        try:
+            shutil.copy2(path, dest)
+        except OSError as e:
+            self.owner._error(f"Could not write that file:\n{e}")
+            return
+        self.owner._flash_status(f"💾 Saved {os.path.basename(dest)}")
+
+    def _export_all(self):
+        """Write a copy of every chart into a folder the user picks."""
+        folder = QFileDialog.getExistingDirectory(
+            self, "Save all charts into…", os.path.expanduser("~"))
+        if not folder:
+            return
+        done, failed = 0, None
+        for path in self._paths:
+            if not os.path.exists(path):
+                continue
+            try:
+                shutil.copy2(path, os.path.join(folder,
+                                                os.path.basename(path)))
+                done += 1
+            except OSError as e:
+                failed = e
+                break
+        if failed is not None:
+            self.owner._error(f"Could not write into that folder:\n{failed}")
+        if done:
+            self.owner._flash_status(f"💾 Saved {done} chart(s) to {folder}")
+
     def _save_all(self):
         """Keep this run's whole stack. The window then works off the kept
         copies, so Folder and GIS land in the output tree from here on."""
+        if not self._unkept():
+            # Nothing to keep -- these already live in the output tree, so
+            # the only thing "save all" can mean is a copy somewhere else.
+            self._export_all()
+            return
         kept = []
         for i, path in enumerate(self._paths):
             if not self.owner._is_preview_path(path):
@@ -4343,11 +4451,14 @@ class ProductPreviewWindow(QWidget):
                 break
         if kept:
             self.owner._last_product_batch = (self._run_title, list(self._paths))
-            self.save_btn.setText("✓ Saved")
-            self.save_btn.setEnabled(False)
             self.owner._flash_status(
                 f"💾 Saved {len(kept)} product(s) to "
                 f"{os.path.dirname(kept[0])}")
+            # Not "✓ Saved" and disabled any more: the stack is now IN the
+            # output tree, which is exactly when the buttons become an
+            # export. Leaving them dead there was what made an already-kept
+            # stack unsaveable.
+            self._sync_save_buttons()
             self._render()
 
     def _on_map_click(self, fx, fy):
