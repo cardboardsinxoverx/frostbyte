@@ -26,7 +26,7 @@ THE BUGS THESE PIN.
 """
 import os
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -1224,19 +1224,79 @@ def test_the_readouts_carry_numbers_not_just_sentences(model):
         assert 0.0 <= body["az"] < 360.0
 
 
+def _well_up(model, when, frame):
+    """Every body the readouts put more than 20 deg above the horizon."""
+    return [b for b in model.readouts(when, frame)
+            if b.get("obj") is not None and " Alt " in b["lines"][0]
+            and float(b["lines"][0].split("Alt")[1].split("\u00b0")[0]) > 20]
+
+
 def test_the_almanac_names_the_rising_that_already_happened(model):
     """ephem's NEXT rising for a body already up is tomorrow's — true, and a
-    strange thing to read about something you are looking at."""
+    strange thing to read about something you are looking at.
+
+    Checked on every well-up body that actually RISES. This used to take
+    whichever one sorted first and assert on that alone, which made the test a
+    coin flip on the hour: from Atlanta anything north of about +56 dec is
+    circumpolar, so on a night when Dubhe or Polaris came first the almanac
+    correctly returned nothing but a transit and the test called it a bug.
+    That case is a rule of its own now — see below.
+    """
     when = L.SkyClock().now()
     frame = model.frame(when)
-    up = [b for b in model.readouts(when, frame)
-          if b.get("obj") is not None and " Alt " in b["lines"][0]
-          and float(b["lines"][0].split("Alt")[1].split("\u00b0")[0]) > 20]
+    up = _well_up(model, when, frame)
     assert up, "nothing well up to check"
-    alm = astro.body_almanac(model.obs, when, up[0]["obj"])
+    checked = []
+    for b in up:
+        alm = astro.body_almanac(model.obs, when, b["obj"])
+        if alm["circumpolar"] or alm["never_up"]:
+            continue                  # no rising to name; the next test owns it
+        labels = [k for k, _v in alm["events"]]
+        assert "Rose" in labels and "Rises" not in labels, (b["title"], labels)
+        assert "Sets" in labels, (b["title"], labels)
+        checked.append(b["title"])
+    assert checked, ("everything up right now reads as circumpolar or never "
+                     "up, which is not a sky — suspect the rise/set search")
+
+
+def test_a_circumpolar_body_has_no_rising_to_name():
+    """The case that used to break the test above. A body that never sets has
+    no rise and no set, and the almanac must say so rather than inventing one
+    — the events list simply carries the transit.
+
+    Deterministic, unlike anything keyed to the sky overhead: Polaris from 70N
+    is circumpolar on every date there is.
+    """
+    o = ephem.Observer()
+    o.lat, o.lon, o.elevation = "70:00:00", "0:00:00", 0.0
+    when = datetime(2026, 3, 21, 0, 0, tzinfo=pytz.UTC)
+    alm = astro.body_almanac(o, when, ephem.star("Polaris"))
+    assert alm["circumpolar"] is True
+    assert alm["never_up"] is False
     labels = [k for k, _v in alm["events"]]
-    assert "Rose" in labels and "Rises" not in labels, labels
-    assert "Sets" in labels
+    assert "Rose" not in labels and "Rises" not in labels, labels
+    assert "Sets" not in labels, labels
+
+
+def test_a_body_that_never_clears_the_horizon_says_so():
+    """The other end of the same rule: from 70N the far southern sky never
+    comes up, and an almanac for it must flag that rather than invent a rise.
+
+    It still reports a TRANSIT, and that is not a bug — a body crosses the
+    meridian whether or not the crossing is above your horizon. never_up is
+    the flag that tells a caller what the time means.
+    """
+    o = ephem.Observer()
+    o.lat, o.lon, o.elevation = "70:00:00", "0:00:00", 0.0
+    when = datetime(2026, 3, 21, 0, 0, tzinfo=pytz.UTC)
+    south = ephem.FixedBody()
+    south._ra, south._dec = ephem.hours("6:00:00"), ephem.degrees("-80:00:00")
+    alm = astro.body_almanac(o, when, south)
+    assert alm["never_up"] is True
+    assert alm["circumpolar"] is False
+    labels = [k for k, _v in alm["events"]]
+    assert "Rises" not in labels and "Rose" not in labels, labels
+    assert "Sets" not in labels, labels
 
 
 def test_the_almanac_leaves_the_callers_observer_alone(model):
