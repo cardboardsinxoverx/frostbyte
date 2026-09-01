@@ -1302,11 +1302,31 @@ class SectorMapView(QGraphicsView):
         # used to push the zone you were watching off toward one edge.
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
 
+    _FIT_MARGIN = 8           # breathing room fit_all leaves around the scene
+
     def fit_all(self):
-        r = self.scene().itemsBoundingRect().adjusted(-8, -8, 8, 8)
+        r = self.scene().itemsBoundingRect().adjusted(
+            -self._FIT_MARGIN, -self._FIT_MARGIN,
+            self._FIT_MARGIN, self._FIT_MARGIN)
         self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
         self._set_fitted(True)
         self._notify_zoom()
+
+    def fit_scale(self):
+        """The magnification fit_all would land on, from the scene AS IT IS.
+
+        Computed rather than remembered on purpose: the scene is rebuilt under
+        this view constantly (a bird switch, a region, a drill-in), and each
+        rebuild changes what "the whole map" means. A cached number would be
+        the floor for a scene that is no longer on screen.
+        """
+        r = self.scene().itemsBoundingRect().adjusted(
+            -self._FIT_MARGIN, -self._FIT_MARGIN,
+            self._FIT_MARGIN, self._FIT_MARGIN)
+        vp = self.viewport().rect()
+        if r.isEmpty() or vp.isEmpty():
+            return None
+        return min(vp.width() / r.width(), vp.height() / r.height())
 
     def zoom_to_rect(self, rect, pad_frac=0.06):
         """Frame `rect` (scene coords) instead of the whole scene. Returns
@@ -1367,8 +1387,23 @@ class SectorMapView(QGraphicsView):
             self.fit_all()
 
     def wheelEvent(self, ev):
-        self._set_fitted(False)
         s = 1.18 if ev.angleDelta().y() > 0 else 1 / 1.18
+        # THE WHEEL BOTTOMS OUT ON THE FITTED VIEW. Zooming out past fit only
+        # ever bought a smaller picture adrift in a bigger pane -- there is
+        # nothing outside itemsBoundingRect to go and look at -- and on a map
+        # whose whole job is the imagery that is the one direction with no
+        # payoff in it. In is still unbounded: the drape upscales deliberately
+        # (see the SmoothPixmapTransform note above).
+        if s < 1.0:
+            floor = self.fit_scale()
+            # A hair of slack, so the last notch out lands ON the fit instead
+            # of a percent above it and leaving ⤢ Fit lit with nothing to undo.
+            if floor is not None and self.transform().m11() * s <= floor * 1.02:
+                # ...and it lands on the fit properly: at the floor after a pan,
+                # the scale would be right and the framing still off to one side.
+                self.fit_all()
+                return
+        self._set_fitted(False)
         self.scale(s, s)
         self._notify_zoom()
 
@@ -1826,6 +1861,21 @@ class _BaseMapDialog(QDialog):
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
+
+    def _set_side_visible(self, on):
+        """Show or hide the sector column beside the map.
+
+        NEVER shows it once the list has been rehomed into a rail. The rehome
+        takes side_scroll out of the mid layout and leaves it behind as an empty
+        container (see rehome_side_list), so showing it hands it its default
+        geometry -- a 230x480 rectangle in the panel's top-left corner, right on
+        top of the breadcrumb row and the corner of the map. It is transparent
+        and empty, so nothing looks wrong; it just swallows every click that
+        lands inside it, the ← button among them. A rebuild is what re-showed
+        it, which is why the button worked until the map was first rebuilt and
+        never again."""
+        self.side_scroll.setVisible(
+            bool(on) and getattr(self, "_side_host", None) is None)
 
     def _add_side_header(self, text):
         h = QLabel(text)
@@ -4350,7 +4400,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             self._add_side_header("FULL DISK / FLOATERS")
             for key, label in side:
                 self._add_side_button(key, label)
-        self.side_scroll.setVisible(bool(geo or side))
+        self._set_side_visible(bool(geo or side))
         self.side_box.addStretch(1)
         self._update_crumb(bird)
         self.view.fit_all()
@@ -5440,7 +5490,7 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             for key in self._quads:
                 self._add_side_button(key, self._quad_labels.get(key, key))
         self.side_box.addStretch(1)
-        self.side_scroll.setVisible(True)
+        self._set_side_visible(True)
         self._mark_side_selected(getattr(self, "_sel_key", None))
 
     @staticmethod
