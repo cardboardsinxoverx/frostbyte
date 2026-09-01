@@ -48,6 +48,13 @@ try:
     import fb_storm_globe
 except Exception:
     fb_storm_globe = None
+# The Tropical tab's background build schedule (which product for which storm,
+# and what is already fresh enough to skip). Guarded like the rest: without it
+# the tab is exactly the hand-driven tab it has always been.
+try:
+    import fb_trop_auto
+except Exception:
+    fb_trop_auto = None
 # --- end FrostByte paths ---
 import re
 import sys
@@ -7777,6 +7784,23 @@ class WeatherLauncherApp(QMainWindow):
                 gproc.waitForFinished(3000)
             except Exception:                             # noqa: BLE001
                 pass
+        # The tropical auto-build's subprocess, torn down the same way and for
+        # the same three reasons. Its ledger entry is already banked as a
+        # failed attempt (see _trop_auto_tick), so a build killed here is
+        # retried on the short leash rather than immediately at next launch.
+        tproc = getattr(self, "_trop_auto_proc", None)
+        if tproc is not None:
+            self._trop_auto_proc = None
+            self._trop_auto_job = None
+            try:
+                tproc.finished.disconnect()
+            except Exception:                             # noqa: BLE001
+                pass
+            try:
+                tproc.kill()
+                tproc.waitForFinished(3000)
+            except Exception:                             # noqa: BLE001
+                pass
         # In-flight AiWorker THREADS, same lesson from the other direction.
         # A QThread destroyed while it is still running aborts the process,
         # and these are parented to this window, so closing takes them with
@@ -8748,6 +8772,12 @@ class WeatherLauncherApp(QMainWindow):
         # what a batch replays is exactly what the app just ran.
         self._last_run_command = [str(a) for a in command]
         self._last_run_title = card._dur_key
+        # Cross this product off the auto-build's list if it is one the
+        # schedule covers. Here for the same reason _last_run_command is
+        # here: it is the one point every run passes through, pre-flighted
+        # or not, hand-clicked or replayed from a batch, so nothing that
+        # actually got built can be built again behind your back.
+        self._trop_auto_credit_command(command, card)
         if interactive is None:
             interactive = getattr(self, "_interactive_pref", False)
         if interactive and not want_anim:
@@ -9452,6 +9482,370 @@ class WeatherLauncherApp(QMainWindow):
                 panel.show_globe(path)
             except Exception:                        # noqa: BLE001
                 pass
+
+    # --- the Tropical tab's constant build ---------------------------------
+    # The same idea as the globe refresh above, aimed at the products people
+    # actually wait on. A cone or a spaghetti plot is a minute of fetching for
+    # a storm that moves on a six-hour advisory cycle, so the honest schedule
+    # is "in the background, always" rather than "when you click Generate".
+    # fb_trop_auto decides WHAT (every live cyclone worldwide plus every
+    # basin's environment, minus whatever is already fresh); these four
+    # methods are only the running of it.
+
+    def _trop_auto_toggled(self, on):
+        """The 🔁 Auto switch. On starts the queue draining immediately; off
+        stops offering work and kills the build in flight, because a switch
+        that leaves a subprocess running has not turned anything off."""
+        if on:
+            QTimer.singleShot(0, self._trop_auto_tick)
+            return
+        self._trop_auto_say("")
+        proc = getattr(self, "_trop_auto_proc", None)
+        if proc is not None:
+            self._trop_auto_proc = None
+            self._trop_auto_job = None
+            try:
+                proc.finished.disconnect()
+            except Exception:                        # noqa: BLE001
+                pass
+            try:
+                proc.kill()
+            except Exception:                        # noqa: BLE001
+                pass
+
+    def _trop_auto_say(self, text):
+        lbl = getattr(self, "trop_auto_status", None)
+        if lbl is not None:
+            try:
+                lbl.setText(text)
+            except RuntimeError:
+                pass                                 # window going down
+
+    @staticmethod
+    def _trop_auto_log(msg, warn=False):
+        """Narrate to the TERMINAL, and to the log for anyone collecting it.
+
+        The print is not redundant. Nothing in this app calls
+        logging.basicConfig, so the root logger has no handler and Python's
+        last-resort one drops everything below WARNING — which meant this
+        feature reported its failures and nothing else, and a background
+        build that only ever speaks up when it breaks looks broken when it is
+        working. flush because stdout is block-buffered whenever it is a pipe
+        rather than a terminal, and a progress line that arrives ten minutes
+        late is not a progress line.
+        """
+        print(f"[trop-auto] {msg}", flush=True)
+        (logging.warning if warn else logging.info)("tropical auto-build: %s",
+                                                    msg)
+
+    def _trop_auto_credit_command(self, command, card=None):
+        """Bank a run made BY HAND against the auto-build's ledger.
+
+        The output tree already catches most of this — a cone is a cone
+        whoever rendered it — but not all of it, and the misses are the ones
+        that hurt. An Interactive run draws live figures instead of writing
+        the product's usual file; a recon plot for a storm no aircraft flew
+        writes nothing at all; a run that lands somewhere the freshness glob
+        does not look writes nothing the planner can see. All three read as
+        "never built", so the schedule would turn round and build them again
+        while you were still looking at yours.
+
+        Two stages, the same as an automatic build. The attempt is banked at
+        LAUNCH, which stops the schedule starting a second copy of what you
+        are already waiting on; success promotes it to the product's full
+        window, and failure leaves the short leash so a run that broke gets
+        picked up by the schedule instead of being suppressed for half a day.
+        """
+        try:
+            key = fb_trop_auto.key_for_command(command)
+        except Exception:                            # noqa: BLE001
+            return
+        if not key:
+            return                        # not a product the schedule covers
+        self._trop_auto_credit(key, None)
+        if card is not None:
+            try:
+                card.sig_finished.connect(
+                    lambda ok, k=key: self._trop_auto_credit(k, bool(ok)))
+            except (AttributeError, RuntimeError):
+                pass                      # a card without the signal, or gone
+
+    def _trop_auto_credit(self, key, ok):
+        """Record one hand-made run. `ok=None` is the launch."""
+        try:
+            self._trop_auto_ledger().record(key, ok=bool(ok))
+        except Exception:                            # noqa: BLE001
+            return
+        # Only narrate when the schedule is actually running: with the switch
+        # off there is no list to be crossed off, and saying so would be
+        # describing a feature that is not on.
+        sw = getattr(self, "trop_auto", None)
+        if sw is None or not sw.isChecked():
+            return
+        if ok is None:
+            self._trop_auto_log(f"{key} — you are building it here, so the "
+                                f"schedule will leave it alone")
+        elif ok:
+            held = fb_trop_auto.describe_hold(fb_trop_auto.hold_for(key))
+            self._trop_auto_log(f"{key} — crossed off for {held}, "
+                                f"you just made it")
+        else:
+            held = fb_trop_auto.describe_hold(
+                fb_trop_auto.hold_for(key, False))
+            self._trop_auto_log(f"{key} — that run failed, so the schedule "
+                                f"picks it up again in {held}")
+
+    def _trop_auto_output(self, key):
+        """Echo the running build's own narration, line by line.
+
+        The products already narrate themselves ("PROGRESS 0.35 Best track…",
+        "Success: … -> <path>"); reading that is the difference between a
+        terminal that shows the work and one that sits silent for the four
+        minutes a spaghetti plot takes. Line-buffered because a read can land
+        mid-line, prefixed with the job key because several products look
+        alike in the middle of a run.
+        """
+        proc = getattr(self, "_trop_auto_proc", None)
+        if proc is None:
+            return
+        try:
+            self._trop_auto_buf += bytes(
+                proc.readAllStandardOutput()).decode("utf-8", "replace")
+        except Exception:                            # noqa: BLE001
+            return
+        while "\n" in self._trop_auto_buf:
+            line, self._trop_auto_buf = self._trop_auto_buf.split("\n", 1)
+            line = line.strip()
+            if line:
+                print(f"[trop-auto]   {key} | {line}", flush=True)
+
+    def _trop_auto_start(self):
+        """Boot entry: start the heartbeat and go find out what is alive."""
+        if fb_trop_auto is None or not hasattr(self, "trop_auto"):
+            return
+        if getattr(self, "_trop_auto_timer", None) is None:
+            self._trop_auto_timer = QTimer(self)
+            self._trop_auto_timer.timeout.connect(self._trop_auto_tick)
+            self._trop_auto_timer.start(60_000)
+        self._trop_auto_fetch_storms()
+
+    def _trop_auto_fetch_storms(self):
+        """Ask the feeds what is alive, off the GUI thread.
+
+        Repeated, not once per launch. A cyclone that forms an hour into a
+        session has to join the schedule by itself — otherwise leaving the app
+        open all day quietly means building this morning's storms — and a feed
+        that was down at launch must not cost the whole session.
+        """
+        if getattr(self, "_trop_auto_fetching", False):
+            return
+        self._trop_auto_fetching = True
+        if not getattr(self, "_trop_auto_storms_at", 0):
+            self._trop_auto_say("looking for live storms…")
+
+        def _work():
+            # ONE definition of "alive", shared with the globe. Both used to
+            # ask the feeds separately, and the schedule inherited exactly
+            # the fault the map had: AL042026 DOLLY, whose final advisory
+            # and 30% regeneration area were both gone, was still queued for
+            # a tracker, a shear trend, a recon plot that could only ever be
+            # a no-op, and a PAID AI discussion. fb_storm_globe.is_advised
+            # is the test; invests are dropped here (they are a genesis
+            # candidate, not a product set) which is what this path always
+            # did.
+            try:
+                if fb_storm_globe is not None:
+                    return [s for s in (fb_storm_globe.active_systems() or [])
+                            if not s.get("invest")]
+                import tc_discussion
+                # No globe module: the advised test is unavailable, so this
+                # falls back to the raw worldwide list and may briefly carry
+                # a system nobody is warning on.
+                return tc_discussion.list_active_storms_worldwide()
+            except Exception as e:                   # noqa: BLE001
+                return e
+
+        self._run_ai(_work, self._trop_auto_storms_ready)
+
+    def _trop_auto_storms_ready(self, result):
+        """The worldwide list came back. Aim the rows, then start building."""
+        self._trop_auto_fetching = False
+        if isinstance(result, Exception):
+            self._trop_auto_log(f"storm feed unreachable ({result}) — "
+                                f"retrying shortly", warn=True)
+            self._trop_auto_say("storm feed unreachable — retrying")
+            # Leave the previous list (and its build queue) in place, and come
+            # back sooner than the normal refresh. A dropped connection is not
+            # news that every storm dissipated.
+            self._trop_auto_storms_at = (time.time()
+                                         - fb_trop_auto.STORMS_REFRESH_S
+                                         + fb_trop_auto.STORMS_RETRY_S)
+            return
+        storms = fb_trop_auto.normalize_storms(result)
+        first = not getattr(self, "_trop_auto_storms_at", 0)
+        known = {s[0] for s in getattr(self, "_trop_auto_storms", [])}
+        self._trop_auto_storms = storms
+        self._trop_auto_storms_at = time.time()
+        new = [s[0] for s in storms if s[0] not in known]
+        if first or new:
+            named = ", ".join(f"{n or i} ({i})" for i, n, _v in storms)
+            self._trop_auto_log(f"{len(storms)} live system(s): "
+                                f"{named or 'none'}")
+            if new and not first:
+                self._trop_auto_log(f"new since last check: {', '.join(new)}")
+            try:
+                self._trop_auto_log(
+                    fb_trop_auto.summarize(self._trop_auto_plan())
+                    or "everything is current")
+            except Exception:                        # noqa: BLE001
+                pass
+
+        # Aim the tab at something, so it opens on a storm instead of on empty
+        # boxes. Only when the tracker box is empty or holds a storm that is
+        # no longer alive: a storm typed by hand (or restored from the last
+        # session) is a deliberate choice and outranks the strongest-storm
+        # default, and re-aiming under someone mid-read is worse than useless.
+        pick = fb_trop_auto.strongest(storms)
+        if pick is not None:
+            cur, _b = self._normalize_storm_id(self.trop_storm_id.text())
+            if not cur or cur not in {s[0] for s in storms}:
+                self._apply_active_storm(pick[0], pick[1])
+            elif first:
+                self._refresh_storm_products_btn(cur)
+
+        if first:
+            # Forget last season, keep this one. Once per launch, here, where
+            # the live list is in hand.
+            try:
+                led = self._trop_auto_ledger()
+                led.prune(j.key for j in self._trop_auto_plan(include_fresh=True))
+            except Exception as e:                   # noqa: BLE001
+                logging.debug("tropical auto-build: prune skipped (%s)", e)
+            self._trop_auto_log("watching — one product at a time, skipping "
+                                "whatever is already fresh")
+
+        QTimer.singleShot(1_500, self._trop_auto_tick)
+
+    def _trop_auto_ledger(self):
+        """The attempt record, read once and kept. It is the half of the
+        freshness test that mtimes cannot cover — see fb_trop_auto."""
+        led = getattr(self, "_trop_auto_led", None)
+        if led is None:
+            led = self._trop_auto_led = fb_trop_auto.Ledger()
+        return led
+
+    def _trop_auto_plan(self, include_fresh=False):
+        """What is worth building right now, most valuable first."""
+        return fb_trop_auto.plan(
+            getattr(self, "_trop_auto_storms", []),
+            SCRIPT_FILES.get,
+            ai_ok=self._tc_discussion_ready()[0],
+            ledger=self._trop_auto_ledger(),
+            include_fresh=include_fresh)
+
+    def _trop_auto_tick(self):
+        """One step: take the most valuable overdue product and render it in a
+        SUBPROCESS — its own interpreter, so a background cone never contends
+        with a chart the user asked for — then let its completion pull the
+        next one.
+
+        The attempt is banked BEFORE the run, marked failed. That looks odd
+        until you close the app during a four-minute spaghetti build: with the
+        record written only on success, that job is unfinished business at
+        every launch forever, and in a tree that gets relaunched twenty times
+        an hour it never gets past the first storm. Recording up front costs a
+        45-minute hold on a build that was interrupted; recording only at the
+        end costs the feature.
+        """
+        if fb_trop_auto is None:
+            return
+        auto = getattr(self, "trop_auto", None)
+        if auto is None or not auto.isChecked():
+            return
+        # Keep the storm list current. Cheap (two small JSON reads, off the
+        # GUI thread) and self-throttling, so the heartbeat can just ask.
+        if (time.time() - getattr(self, "_trop_auto_storms_at", 0)
+                > fb_trop_auto.STORMS_REFRESH_S):
+            self._trop_auto_fetch_storms()
+        if getattr(self, "_trop_auto_proc", None) is not None:
+            return                                   # one build at a time
+        try:
+            jobs = self._trop_auto_plan()
+        except Exception as e:                       # noqa: BLE001
+            self._trop_auto_log(f"planning failed ({e})", warn=True)
+            return
+        if not jobs:
+            self._trop_auto_say("all current")
+            if not getattr(self, "_trop_auto_idle", False):
+                self._trop_auto_idle = True          # say it once, not hourly
+                self._trop_auto_log("everything is current — nothing to build")
+            return
+        self._trop_auto_idle = False
+        job = jobs[0]
+        job.prepare()                # make its output folder, now that it runs
+        self._trop_auto_ledger().record(job.key, ok=False)
+        from PyQt6.QtCore import QProcess
+        proc = QProcess(self)
+        proc.setWorkingDirectory(fb_paths.BASE_DIR)
+        # Read the child's narration instead of discarding it — see
+        # _trop_auto_output. Merged, because the products write progress to
+        # both channels and interleaving them is what a person reading a
+        # terminal actually wants.
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._trop_auto_buf = ""
+        proc.readyReadStandardOutput.connect(
+            lambda k=job.key: self._trop_auto_output(k))
+        proc.finished.connect(
+            lambda code, _st, k=job.key: self._trop_auto_done(k, code))
+        self._trop_auto_proc = proc
+        self._trop_auto_job = job
+        # No out_root override, deliberately: the child inherits the real
+        # output tree rather than the preview scratch. Nobody is at the
+        # keyboard to press Keep on these, the scratch is swept on a timer,
+        # and writing them where saved products live is what lets the next
+        # launch SEE them and skip the work.
+        proc.start(job.argv[0], [str(a) for a in job.argv[1:]])
+        self._trop_auto_say(f"building {job.label} · {len(jobs) - 1} to go")
+        self._trop_auto_log(f"building {job.label}  [{job.key}] "
+                            f"· {len(jobs) - 1} still queued")
+
+    def _trop_auto_done(self, key, code):
+        proc = getattr(self, "_trop_auto_proc", None)
+        job = getattr(self, "_trop_auto_job", None)
+        self._trop_auto_proc = None
+        self._trop_auto_job = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass          # the C++ half died first (app-teardown race)
+        ok = (code == 0)
+        try:
+            self._trop_auto_ledger().record(key, ok=ok)
+        except Exception:                            # noqa: BLE001
+            pass
+        label = job.label if job is not None else key
+        if ok:
+            self._trop_auto_log(f"✔ {label}")
+        else:
+            self._trop_auto_log(f"✘ {label} failed (exit {code})", warn=True)
+        # The visible payoff: "Open N made" counts what this just added, for
+        # the storm the tab is aimed at.
+        sid, name = "", ""
+        try:
+            sid, _b = self._normalize_storm_id(self.trop_storm_id.text())
+            name = getattr(self, "_storm_made", ("", "", []))[1]
+        except Exception:                            # noqa: BLE001
+            pass
+        if sid:
+            try:
+                self._refresh_storm_products_btn(sid, name)
+            except Exception:                        # noqa: BLE001
+                pass
+        self._trop_auto_say(("built " if ok else "failed ") + label)
+        # Straight on to the next one rather than waiting out the heartbeat:
+        # the queue is long on the first launch of a busy season.
+        QTimer.singleShot(2_000, self._trop_auto_tick)
 
     def _mapwin_globe_product_path(self, subcommand):
         """The newest built globe page for ONE product, or None. What a
@@ -11477,6 +11871,19 @@ class WeatherLauncherApp(QMainWindow):
             self._globe_auto_timer.timeout.connect(self._globe_auto_tick)
             self._globe_auto_timer.start(60_000)
             QTimer.singleShot(20_000, self._globe_auto_tick)
+
+        # The Tropical tab's equivalent, started from the same place and for
+        # the same reason. Evan: the tropical tab should have every product it
+        # can make already made by the time the splash closes. It cannot all
+        # be ready AT that instant -- a full worldwide set is an hour of
+        # fetching, not a wait anyone should sit through -- so the tab opens
+        # aimed at the strongest live storm, shows whatever is already on
+        # disk, and fills in behind you from there.
+        #
+        # Kicked off just after the window is up rather than inside the boot
+        # wait: this is the one warm-up whose value does not depend on being
+        # finished before the user sees the app.
+        QTimer.singleShot(2_000, self._trop_auto_start)
 
     def _meso_boot_detail(self):
         """The landing view, named: the checked parameter and how fresh the
@@ -16949,6 +17356,32 @@ class WeatherLauncherApp(QMainWindow):
         self.storm_pick_status.setObjectName("Muted")
         r.addWidget(self.storm_pick_status)
         r.addStretch(1)
+        # The constant build. Everything below this header is rendered in the
+        # background for every live system worldwide, so the tab is FULL when
+        # you open it rather than a set of buttons to start waiting at. Same
+        # shape as the mesoanalysis globe's 🔁 Auto: one subprocess at a time,
+        # skipping whatever is already fresh on disk.
+        self.trop_auto = QCheckBox("🔁 Auto")
+        self.trop_auto.setChecked(True)
+        self.trop_auto.setToolTip(
+            "Build the tropical products by themselves, starting when the "
+            "splash screen closes.\n"
+            "Covers every live cyclone worldwide (NHC and JTWC both) — "
+            "tracker, shear trend, AI discussion, recon — plus each basin's "
+            "genesis outlook, shear map, SST and wave field.\n"
+            "One at a time, in its own process, so nothing here competes with "
+            "a chart you asked for. Anything already rendered recently — by "
+            "this, by the watch scripts or by hand — is skipped, and what it "
+            "tries is remembered across restarts, so relaunching does not "
+            "start the whole set over.\n"
+            "Meso Model and Bathymetry are left out: a GRIB download per "
+            "storm is too heavy to run unasked, and bathymetry has no default "
+            "location to draw.")
+        self.trop_auto.toggled.connect(self._trop_auto_toggled)
+        r.addWidget(self.trop_auto)
+        self.trop_auto_status = QLabel("")
+        self.trop_auto_status.setObjectName("Muted")
+        r.addWidget(self.trop_auto_status)
         self._active_storm_rows = []
 
         r = _hrow(trop)
@@ -20763,6 +21196,12 @@ if __name__ == "__main__":
         _BOOT.finish()
     else:
         win.show()
+        # The cold start with no boot window never runs prewarm_imagery, which
+        # is where the tropical auto-build is normally kicked off. Start it
+        # here too, so a broken fb_splash costs the splash screen and not the
+        # Tropical tab as well. Idempotent by design — the splash path calling
+        # it as well would be harmless.
+        QTimer.singleShot(2_000, win._trop_auto_start)
     # Fired after show() and off the GUI thread, so a slow or unreachable
     # GitHub can never delay the window appearing. Reports only when there is
     # actually a newer release; silent otherwise, including on failure.

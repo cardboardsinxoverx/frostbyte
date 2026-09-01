@@ -335,7 +335,9 @@ def test_an_atlantic_system_off_the_nrl_feed_is_still_nhcs(monkeypatch):
          "vmax": 30, "type": "DB", "basin": "ATL"},
         {"id": "wp202026", "name": "bang-lang", "lat": 33.3, "lon": 167.3,
          "vmax": 45, "type": "TS", "basin": "WPAC"}])
-    got = {s["id"]: s for s in G.active_systems()}
+    # advised_only=False: this is about how a system is ATTRIBUTED, and
+    # Dolly is exactly the system the advised filter now removes.
+    got = {s["id"]: s for s in G.active_systems(advised_only=False)}
     assert got["AL042026"]["agency"] == "NHC", (
         "an Atlantic storm was attributed to JTWC")
     assert got["AL042026"]["feed"] == "NRL"
@@ -1853,3 +1855,91 @@ def test_the_field_page_keeps_absent_ground_absent(field_page):
     i = html.index(tag) + len(tag)
     blob = json.loads(html[i:html.index("</script>", i)].replace("<\\/", "</"))
     assert "bare_relief" not in blob["meta"]
+
+
+# --------------------------------------------------------------------------
+# a system nobody is warning on is not a system
+# --------------------------------------------------------------------------
+def _feeds(monkeypatch, nhc, nrl):
+    import tc_discussion as td
+    import sat_tcweb
+    monkeypatch.setattr(td, "list_active_storms", lambda timeout=20: nhc)
+    monkeypatch.setattr(sat_tcweb, "active_storms", lambda: nrl)
+
+
+DOLLY = {"id": "al042026", "name": "dolly", "lat": 17.9, "lon": -64.1,
+         "vmax": 30, "type": "DB", "basin": "ATL"}
+EDOUARD = {"id": "AL052026", "name": "Edouard", "lat": 26.0, "lon": -94.0,
+           "vmax_kt": 35, "classification": "TS"}
+
+
+def test_a_storm_nhc_has_stopped_advising_is_not_drawn(monkeypatch):
+    """THE BUG. NHC issued Dolly's final advisory and then took down the 30%
+    regeneration area, so she had no NHC product of any kind — and the globe
+    still drew her at 30 kt beside Edouard on the strength of the NRL
+    catalog alone. A remnant that might come back is what the genesis layer
+    is for; one nobody writes about at all is neither."""
+    _feeds(monkeypatch, [EDOUARD], [DOLLY])
+    ids = {s["id"] for s in G.active_systems()}
+    assert "AL052026" in ids
+    assert "AL042026" not in ids, "a storm with no advisory is not a system"
+
+
+def test_the_dropped_system_is_still_reachable_when_asked_for(monkeypatch):
+    """The filter is a default, not a deletion — anything that genuinely
+    wants the raw union of the feeds can still have it."""
+    _feeds(monkeypatch, [EDOUARD], [DOLLY])
+    got = {s["id"]: s for s in G.active_systems(advised_only=False)}
+    assert set(got) == {"AL052026", "AL042026"}
+    assert got["AL042026"]["advised"] is False
+    assert got["AL052026"]["advised"] is True
+
+
+def test_an_invest_is_never_judged_by_this(monkeypatch):
+    """An invest reaches us only through NRL and is classed DB — the exact
+    shape the filter drops. It is a genesis candidate with its own layer and
+    its own toggle, not a storm nobody is warning on."""
+    _feeds(monkeypatch, [], [
+        {"id": "ep952026", "name": "invest", "lat": 12.0, "lon": -110.0,
+         "vmax": 30, "type": "DB"},
+        {"id": "wp942026", "name": "invest", "lat": 8.0, "lon": 130.0,
+         "vmax": 35, "type": "MD"}])
+    ids = {s["id"] for s in G.active_systems()}
+    assert ids == {"EP952026", "WP942026"}
+
+
+def test_a_jtwc_storm_under_warning_survives_the_nrl_only_test(monkeypatch):
+    """The authoritative test — 'not in NHC's list' — would delete every
+    W. Pacific storm alive, because none of them ever reach that list."""
+    _feeds(monkeypatch, [], [
+        {"id": "wp202026", "name": "bang-lang", "lat": 33.3, "lon": 167.3,
+         "vmax": 45, "type": "TS"},
+        {"id": "wp212026", "name": "etau", "lat": 20.0, "lon": 140.0,
+         "vmax": 65, "type": "TY"}])
+    ids = {s["id"] for s in G.active_systems()}
+    assert ids == {"WP202026", "WP212026"}, \
+        "JTWC basins are judged on class, not on NHC's list"
+
+
+def test_a_dead_jtwc_system_goes_too(monkeypatch):
+    """SAUDEL's shape: a JTWC storm NRL has downgraded to a disturbance."""
+    _feeds(monkeypatch, [], [
+        {"id": "wp172026", "name": "saudel", "lat": 15.0, "lon": 125.0,
+         "vmax": 25, "type": "DB"}])
+    assert G.active_systems() == []
+
+
+def test_the_classes_that_mean_nobody_is_warning():
+    for cls in ("DB", "LO", "EX", "DS"):
+        assert not G.is_advised({"basin": "WP", "feed": "NRL", "cls": cls})
+    # A monsoon depression is a live shape, not a death certificate.
+    assert G.is_advised({"basin": "WP", "feed": "NRL", "cls": "MD"})
+    for cls in ("TD", "TS", "TY", "STY", "HU"):
+        assert G.is_advised({"basin": "WP", "feed": "NRL", "cls": cls})
+
+
+def test_an_nhc_basin_is_judged_on_the_advisory_not_the_class():
+    """A storm can be a weakening 30-kt DB and still be advised — what
+    settles it in NHC's basins is whether NHC is still writing about it."""
+    assert G.is_advised({"basin": "AL", "feed": "NHC", "cls": "DB"})
+    assert not G.is_advised({"basin": "AL", "feed": "NRL", "cls": "TS"})

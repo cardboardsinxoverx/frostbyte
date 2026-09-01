@@ -243,7 +243,42 @@ def _unwrap(pts):
 # ---------------------------------------------------------------------------
 # WHAT IS ALIVE
 # ---------------------------------------------------------------------------
-def active_systems(timeout=25):
+# NRL's classes for a system nobody is warning on. A storm under warning is
+# typed by its intensity (TD/TS/HU/TY/STY); these are what is left when the
+# warnings stop -- a disturbance, a bare low, an extratropical or dissipating
+# remnant. MD (monsoon depression) is deliberately absent: it is a shape the
+# feed uses for live invests, not a death certificate.
+NOT_WARNED_CLS = ("DB", "LO", "EX", "DS")
+
+
+def is_advised(system):
+    """Is any agency still warning on this system?
+
+    The bug this answers, seen live on AL042026 DOLLY: NHC had issued its
+    final advisory AND taken down the 30% regeneration area, so she had no
+    NHC product of any kind -- and the map still drew her at 30 kt beside
+    Edouard, on the strength of NRL's tcweb catalog alone. A remnant that
+    might come back is what the GENESIS layer is for; one that NHC has
+    stopped writing about at all is neither a storm nor a genesis area, and
+    drawing it as the former is the map claiming something nobody said.
+
+    An invest is never "advised" in this sense and is not judged here: it is
+    a genesis candidate with its own layer and its own toggle.
+
+    For AL/EP/CP the test is authoritative — NHC's CurrentStorms IS the list
+    of systems being advised, so a system that reached us only through the
+    NRL mirror is one NHC has dropped. The JTWC basins have no equivalent
+    warning feed on this path, so they fall back to NRL's own class, which
+    is a weaker signal: it reads the storm rather than the warning.
+    """
+    if system.get("invest"):
+        return True
+    if (system.get("basin") or "").upper() in ("AL", "EP", "CP"):
+        return (system.get("feed") or "") == "NHC"
+    return (system.get("cls") or "").upper() not in NOT_WARNED_CLS
+
+
+def active_systems(timeout=25, advised_only=True):
     """Every live system worldwide, in one shape.
 
     The same two feeds the dropdown picker merges — NHC's CurrentStorms for
@@ -312,7 +347,18 @@ def active_systems(timeout=25):
     except Exception as e:                                     # noqa: BLE001
         logger.warning("storm globe: NRL tcweb feed failed (%s: %s)",
                        type(e).__name__, e)
-    return out
+    for s in out:
+        s["advised"] = is_advised(s)
+    if not advised_only:
+        return out
+    kept = [s for s in out if s["advised"]]
+    for s in out:
+        if not s["advised"]:
+            logger.info("storm globe: %s %s is no longer advised "
+                        "(feed=%s cls=%s) — not drawn as a system",
+                        s.get("id"), s.get("name"), s.get("feed"),
+                        s.get("cls"))
+    return kept
 
 
 # ---------------------------------------------------------------------------
