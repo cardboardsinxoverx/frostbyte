@@ -1,0 +1,125 @@
+"""fb_flow.py -- FlowLayout: a row of widgets that wraps instead of squeezing.
+
+Its own module because two panels in two files need it and neither imports the
+other. frostbyte_gui builds the Satellite & Radar cards with it; fb_mapwin
+builds the Mesoanalysis sector strip with it, and fb_mapwin is imported BY
+frostbyte_gui (lazily, so a test can build panels without paying for the tab),
+so the layout cannot live in either one without the import going the wrong way.
+"""
+
+from PyQt6.QtCore import Qt, QPoint, QRect, QSize
+from PyQt6.QtWidgets import QLayout, QSizePolicy, QWidget, QWidgetItem
+
+
+class FlowLayout(QLayout):
+    """A row that wraps instead of squeezing.
+
+    Written for the fixed left rails -- Satellite & Radar's, and the
+    Mesoanalysis panel's. Both are strips of combos and switches built for the
+    full width of a tab, dropped into a column under 300px wide; in a
+    QHBoxLayout every widget in such a row gets crushed toward its minimum and
+    the strip becomes unreadable. Wrapping puts each control on the next line
+    instead, which is what turns one horizontal card into COD's stacked left
+    menu without rewriting how the card is built.
+
+    Deliberately minimal: heightForWidth (that IS the wrap), and spacers
+    dropped on the way in, because `addStretch` in a wrapping row means
+    nothing. Everything else is the standard Qt flow-layout shape.
+    """
+
+    def __init__(self, parent=None, spacing=6):
+        super().__init__(parent)
+        self._items = []
+        self._breaks = set()          # widgets that must start a line
+        self.setSpacing(spacing)
+
+    def set_break_before(self, w):
+        """`w` starts a line rather than tucking onto the end of the last one.
+
+        Captions want this. "Sector" is a label for the combo AFTER it, and
+        flowed purely by width it landed at the end of the previous line —
+        "0.0°, 75.2°W geostationary  Sector" read as one phrase about the
+        satellite's position, which is not what it says at all.
+        """
+        self._breaks.add(w)
+
+    def addItem(self, item):
+        # A spacer in a row that wraps has nothing to stretch against; keeping
+        # it would just leave a phantom gap mid-line.
+        if not isinstance(item, QWidgetItem):
+            return
+        self._items.append(item)
+
+    def addStretch(self, _stretch=0):
+        """Accepted and ignored — QBoxLayout's, which the cards call. The rows
+        were written to push a trailing button to the right edge of a full-width
+        card; in the rail they wrap instead, and there is no right edge left to
+        push anything to."""
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._lay(QRect(0, 0, w, 0), test=True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._lay(rect, test=False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        """The widest single item, and the height that width wraps to.
+
+        The height matters: a QScrollArea sizing its inner widget asks for
+        minimumSize before it ever asks heightForWidth, and a one-line answer
+        there is what lets the column clip its own last row.
+        """
+        s = QSize()
+        for it in self._items:
+            s = s.expandedTo(it.minimumSize())
+        m = self.contentsMargins()
+        s += QSize(m.left() + m.right(), m.top() + m.bottom())
+        geo = self.geometry()
+        if geo.width() > 0:
+            s.setHeight(max(s.height(), self.heightForWidth(geo.width())))
+        return s
+
+    def _lay(self, rect, test):
+        """Place (or just measure) the items; returns the height used."""
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        gap = self.spacing()
+        for it in self._items:
+            hint = it.sizeHint()
+            w = min(hint.width(), eff.width())      # never wider than the rail
+            nxt = x + w
+            over = nxt > eff.right() + 1
+            starts = it.widget() in self._breaks and x > eff.x()
+            if (over or starts) and line_h > 0:
+                x, y = eff.x(), y + line_h + gap    # wrap
+                nxt = x + w
+                line_h = 0
+            # A word-wrapped label is taller than its one-line sizeHint says
+            # once it is squeezed to the rail; ask it, or the tail of the text
+            # is clipped ("(MRMS · ~2-min cadence · full-res loo|").
+            h = it.heightForWidth(w) if it.hasHeightForWidth() else hint.height()
+            if not test:
+                it.setGeometry(QRect(QPoint(x, y), QSize(w, h)))
+            x = nxt + gap
+            line_h = max(line_h, h)
+        return y + line_h - rect.y() + m.bottom()

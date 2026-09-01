@@ -826,8 +826,21 @@ def enable_map_navigation(ax, on_pick=None, on_readout=None):
         factor = (1.0 / ZOOM_STEP) if event.button == "up" else ZOOM_STEP
         (x0, x1), (y0, y1) = _limits()
         cx, cy = event.xdata, event.ydata
-        ax.set_xlim(cx + (x0 - cx) * factor, cx + (x1 - cx) * factor)
-        ax.set_ylim(cy + (y0 - cy) * factor, cy + (y1 - cy) * factor)
+        nx0, nx1 = cx + (x0 - cx) * factor, cx + (x1 - cx) * factor
+        ny0, ny1 = cy + (y0 - cy) * factor, cy + (y1 - cy) * factor
+        # THE WHEEL BOTTOMS OUT ON THE DRAWN FRAMING. Zooming out past it only
+        # ever bought a smaller map adrift in a bigger pane: the product framed
+        # this extent, and there is no more chart outside it to go and find.
+        # In stays unbounded -- that is where the detail is.
+        home = state.get("home")
+        if factor > 1.0 and home:
+            (hx0, hx1), (hy0, hy1) = home
+            if (nx1 - nx0) >= (hx1 - hx0) or (ny1 - ny0) >= (hy1 - hy0):
+                # Land ON the framing rather than a hair inside it, so
+                # is_fitted() agrees and the Fit button grays back out.
+                nx0, nx1, ny0, ny1 = hx0, hx1, hy0, hy1
+        ax.set_xlim(nx0, nx1)
+        ax.set_ylim(ny0, ny1)
         canvas.draw_idle()
 
     def on_press(event):

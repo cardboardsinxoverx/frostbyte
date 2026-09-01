@@ -8,9 +8,12 @@ THE RULES THESE PIN.
    the map needs a modal toolbar toggle, which is exactly the thing that makes
    the matplotlib toolbar wrong for reading a map.
 
-2. THE WHEEL ZOOMS ABOUT THE CURSOR. Zooming about the CENTRE is what makes a
-   map feel like it is fighting you when you chase a feature into a corner --
-   the thing you are pointing at has to stay under the pointer.
+2. THE WHEEL ZOOMS ABOUT THE CURSOR, AND STOPS AT THE DRAWN FRAMING. Zooming
+   about the CENTRE is what makes a map feel like it is fighting you when you
+   chase a feature into a corner -- the thing you are pointing at has to stay
+   under the pointer. And out has a floor: the product framed this extent and
+   there is no more chart outside it, so past the framing the wheel only ever
+   bought a smaller map adrift in a bigger pane.
 
 3. SHIFT+DRAG MEASURES AND MUST NOT PAN. The two gestures are one button apart,
    so a measuring drag that also dragged the map would be unusable.
@@ -105,6 +108,36 @@ def test_the_wheel_zooms_about_the_cursor_not_the_centre(page):
     before_frac = (cx - EXTENT[0]) / (EXTENT[1] - EXTENT[0])
     after_frac = (cx - x0) / (x1 - x0)
     assert after_frac == pytest.approx(before_frac, abs=1e-6)
+
+
+def test_the_wheel_will_not_zoom_out_past_the_drawn_framing(page):
+    """Rule 2, the floor. There is nothing outside the product's extent."""
+    _pv, ax, _p, _r = page
+    home = ax.get_xlim()[1] - ax.get_xlim()[0]
+    for _ in range(6):
+        fire(ax, ax.figure.canvas, "scroll_event", -95, 38, scroll="down")
+    assert ax.get_xlim()[1] - ax.get_xlim()[0] == pytest.approx(home, rel=1e-6)
+
+
+def test_zooming_back_out_lands_ON_the_framing(page):
+    """Not a hair inside it — is_fitted() has to agree, or the Fit button sits
+    lit with nothing left to undo."""
+    _pv, ax, _p, _r = page
+    for _ in range(3):
+        fire(ax, ax.figure.canvas, "scroll_event", -95, 38, scroll="up")
+    assert not IV.is_fitted(ax)
+    for _ in range(10):
+        fire(ax, ax.figure.canvas, "scroll_event", -95, 38, scroll="down")
+    assert IV.is_fitted(ax)
+
+
+def test_zooming_in_is_still_unbounded(page):
+    """The floor is one-sided: in is where the detail is."""
+    _pv, ax, _p, _r = page
+    w0 = ax.get_xlim()[1] - ax.get_xlim()[0]
+    for _ in range(12):
+        fire(ax, ax.figure.canvas, "scroll_event", -95, 38, scroll="up")
+    assert (ax.get_xlim()[1] - ax.get_xlim()[0]) < w0 / 5
 
 
 def test_the_scroll_area_stops_eating_the_wheel(page):

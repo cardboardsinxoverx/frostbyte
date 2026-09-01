@@ -774,7 +774,12 @@
      rimmed at 50S (0°E at twelve). lon0 rotates the disc, exactly the
      products' --lon0. */
   var P = {lon0: 0, nrim: 50, srim: -50};
-  function fitOrtho() { O.R = 0.46 * Math.min(cv.width || 1, cv.height || 1); }
+  /* The globe's FITTED radius -- the whole planet in the pane, which is both
+     what the view opens on and, since it is also the smallest the sphere is
+     allowed to get, the floor the wheel bottoms out on. Named rather than
+     inlined because the wheel handler needs the same number fitOrtho sets. */
+  function orthoFitR() { return 0.46 * Math.min(cv.width || 1, cv.height || 1); }
+  function fitOrtho() { O.R = orthoFitR(); }
   function _prA() {   /* rim radius the stereographic r is normalized by */
     return Math.tan((90 - P.nrim) / 2 * DEG);
   }
@@ -2765,7 +2770,12 @@
       }
     } else if (mode === "ortho") {
       var under = invPT(px, py);
-      O.R = Math.max(40, O.R / f);
+      /* SCROLLING OUT STOPS AT THE WHOLE PLANET. Past the fit the sphere just
+         shrinks into a marble adrift in a dark pane -- there is no more world
+         to bring into frame, because the frame already holds all of it. In is
+         another matter entirely: it keeps going until the sector view takes
+         over below. */
+      O.R = Math.max(orthoFitR(), O.R / f);
       /* zoomed in far enough that a sector is what you are looking at:
          glide into the flat map, centred where the cursor stood — unless
          the sector is POLAR. A polar location gets the POLAR chart: the

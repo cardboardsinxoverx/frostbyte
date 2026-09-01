@@ -109,6 +109,25 @@ def test_analysis_geometry_rides_along_as_vectors():
 # ---------------------------------------------------------------------------
 # Rule 2 -- self-contained
 # ---------------------------------------------------------------------------
+def test_the_globe_will_not_scroll_smaller_than_the_whole_planet(tmp_path):
+    """Past the fit the sphere just shrinks into a marble adrift in a dark
+    pane — the frame already holds all the world there is.
+
+    Asserted on the SHIPPED page rather than by driving it: the wheel handler
+    closes over the camera, so there is no way in from outside the document to
+    read O.R back. Reading the emitted file (not the template) is what proves
+    the rule survives the bake."""
+    gx, gy, u, v = _grid()
+    out = fb_meso_web.emit(str(tmp_path), "poc",
+                           [fb_meso_web.tile(gx, gy, u, v)])
+    src = open(out, encoding="utf-8").read()
+    # One definition of "fitted", shared by the opening framing and the floor.
+    assert "function orthoFitR()" in src
+    assert re.search(r"function fitOrtho\(\)\s*\{\s*O\.R\s*=\s*orthoFitR\(\)", src)
+    # ...and the ortho branch of the wheel floors on it.
+    assert re.search(r"O\.R\s*=\s*Math\.max\(\s*orthoFitR\(\)\s*,\s*O\.R\s*/\s*f\s*\)", src)
+
+
 def test_the_emitted_page_reaches_for_nothing(tmp_path):
     gx, gy, u, v = _grid()
     out = fb_meso_web.emit(str(tmp_path), "poc",

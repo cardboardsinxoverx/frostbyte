@@ -72,8 +72,9 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QComboBox, QLineEdit,
                              QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
                              QCheckBox, QFrame, QProgressBar, QSlider,
-                             QPlainTextEdit)
+                             QPlainTextEdit, QScrollArea)
 
+from fb_flow import FlowLayout
 from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
 
 # The world picker, for the strip's 🗺 button. Guarded like every other
@@ -447,7 +448,10 @@ def blend_base_for(lead, now=None):
 # one.
 CACHE_MAX = 48
 
-PARAM_COLUMNS = 6          # buttons per row in a category tab
+# ONE per row: the parameter wall lives in the left rail now (see the layout
+# in MesoPanel.__init__), and a rail is a column. At six across they were
+# 45px wide with "925 mb Moisture Adv" elided to nothing.
+PARAM_COLUMNS = 1
 
 # Engine-log subrow. Bounded like _failures is bounded: this is a window onto a
 # stream, not an archive of it -- a long session fetching twenty products would
@@ -570,24 +574,40 @@ class MesoPanel(QWidget):
         # landing map (see _build_landing) without touching the widgets
         # inside -- their layout, their state, their signal wiring are all
         # exactly what _sync_region etc. already expect.
+        # TWO COLUMNS, not a stack. Everything that is not the map lives in a
+        # fixed rail on the left and the map takes the whole rest of the page,
+        # which is College of DuPage's satrad shape and the same one the
+        # Satellite & Radar tab wears (see setup_sat_radar_tab). Stacked, the
+        # chrome came to ~300px -- a mode bar, a strip, a five-row wall of
+        # parameter buttons, a log toggle -- so on a 1080p window the earth
+        # this panel exists to show got less than half the height and none of
+        # the width it was already wasting.
         self._content = QWidget()
-        content = QVBoxLayout(self._content)
+        content = QHBoxLayout(self._content)
         content.setContentsMargins(0, 0, 0, 0)
-        content.setSpacing(5)
+        content.setSpacing(6)
 
-        content.addWidget(self._build_modes())
-        content.addLayout(self._build_strip())
-        content.addWidget(self._build_timebar())
-        content.addWidget(self._build_categories())
-        # Log ABOVE the status strip, not below it: _build_progress is
-        # deliberately the last thing before the chart ("sits against the top
-        # of the chart, which is where your eyes already are while you wait"),
-        # and dropping a seven-row pane between the two would break exactly
-        # the adjacency that docstring is defending.
-        content.addWidget(self._build_log())
-        content.addWidget(self._build_status())
-        content.addWidget(self._build_progress())
-        content.addWidget(self._build_map(), 1)
+        self._rail, rail = self._build_rail()
+        rail.addWidget(self._build_modes())
+        rail.addWidget(self._build_strip())
+        rail.addWidget(self._build_timebar())
+        rail.addWidget(self._build_categories())
+        rail.addWidget(self._build_log())
+        rail.addStretch(1)
+        content.addWidget(self._rail)
+
+        # The status line and the progress bar stay with the MAP, not with the
+        # controls: _build_progress is deliberately "the last thing before the
+        # chart -- it sits against the top of the chart, which is where your
+        # eyes already are while you wait", and that adjacency is the whole
+        # point of it. In the rail it would be a bar in a menu.
+        right = QVBoxLayout()
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(4)
+        right.addWidget(self._build_status())
+        right.addWidget(self._build_progress())
+        right.addWidget(self._build_map(), 1)
+        content.addLayout(right, 1)
         root.addWidget(self._content, 1)
 
         # The pop-out window's entry screen -- world map, armed on wherever
@@ -622,6 +642,32 @@ class MesoPanel(QWidget):
         self._select_default()
 
     # -- construction ----------------------------------------------------
+    # COD's satrad page is a fixed 250px #navigation with #display taking the
+    # remaining ~80%. Ours is a touch wider: the parameter wall is in here, and
+    # "925 mb Moisture Adv" on a button needs the room.
+    RAIL_W = 300
+
+    def _build_rail(self):
+        """The left column, and the (scroller, layout) to fill it with.
+
+        It SCROLLS because the wall of parameters is thirty buttons a category
+        once it is one-per-row, which is taller than a 1080p tab on its own —
+        and the map must not be the thing that gives way for it."""
+        rail = QScrollArea()
+        rail.setWidgetResizable(True)
+        rail.setFixedWidth(self.RAIL_W)
+        rail.setFrameShape(QFrame.Shape.NoFrame)
+        rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail.setStyleSheet("QScrollArea { background: transparent; }"
+                           "QScrollArea > QWidget > QWidget "
+                           "{ background: transparent; }")
+        inner = QWidget()
+        box = QVBoxLayout(inner)
+        box.setContentsMargins(0, 0, 4, 0)
+        box.setSpacing(5)
+        rail.setWidget(inner)
+        return rail, box
+
     def _build_landing(self):
         """The pop-out window's entry screen: the same world map the Products
         view uses, no discs (see _WORLD_KEY_TO_REGION), armed on whichever
@@ -840,9 +886,16 @@ class MesoPanel(QWidget):
 
     def _build_strip(self):
         """Sector strip: region, sector, forecast hour, model. Everything that
-        says WHERE and WHEN, in one row, so the tabs below are purely WHAT."""
-        row = QHBoxLayout()
-        row.setSpacing(6)
+        says WHERE and WHEN, plus the actions, in one row.
+
+        A WRAPPING row (see fb_flow.FlowLayout), because that row is now a
+        300px column: eighteen controls laid side by side would each be
+        crushed to nothing. Built exactly as it always was and left to fold
+        itself, so every widget, signal and index in here is untouched.
+        """
+        strip = QWidget()
+        row = FlowLayout(strip, spacing=6)
+        row.setContentsMargins(0, 0, 0, 0)
 
         row.addWidget(QLabel("Region"))
         self.region = QComboBox()
@@ -1145,7 +1198,12 @@ class MesoPanel(QWidget):
             "on redraws itself when its fresh build lands. Turn it off on "
             "a slow or metered connection.")
         row.addWidget(self.globe_auto)
-        return row
+        # Captions start their own line rather than tucking onto the end of
+        # the last one -- "Region" labels the combo AFTER it. Same rule the
+        # Satellite & Radar rail keeps.
+        for lab in strip.findChildren(QLabel):
+            row.set_break_before(lab)
+        return strip
 
     def _build_categories(self):
         """The tabs. Each is a wall of parameter buttons -- no dropdown, no
