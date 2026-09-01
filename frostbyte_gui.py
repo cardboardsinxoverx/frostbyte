@@ -11922,13 +11922,20 @@ class WeatherLauncherApp(QMainWindow):
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
         """Card combos -> satellite panel: follow the bird, drape the map in the
-        picked product (IR, WV, an RGB…) and preview the selected sector."""
+        picked product (IR, WV, an RGB…), carry the GLM/Radar overlays onto the
+        live imagery, and preview the selected sector.
+
+        The overlays used to reach only the RENDERED product — you flipped a
+        switch and the map under it went on showing bare imagery until you paid
+        for a Generate to find out what you had asked for."""
         p = getattr(self, "sat_map_panel", None)
         if p is None:
             return
         p.sync(bird=self.sat_bird.currentText(),
                product=self._current_product_code(),
-               key=self._current_region(), label=self.sat_sector.currentText())
+               key=self._current_region(), label=self.sat_sector.currentText(),
+               glm=self.glm_switch.isChecked() and self.glm_switch.isEnabled(),
+               radar=self.radar_switch.isChecked())
 
     def _sync_radar_panel(self):
         """Card combos -> radar panel: preview the selected region (custom
@@ -12501,6 +12508,12 @@ class WeatherLauncherApp(QMainWindow):
         # carry GLM, so re-evaluate the toggle when either changes.
         self.sat_source.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
+        # The two overlay switches drive the live map as well as the render.
+        # Debounced inside the panel like a product change: a switch is one
+        # deliberate act, but _sync_glm_enabled can clear GLM as a side effect
+        # of a region change, and that must not queue a second fetch.
+        self.glm_switch.toggled.connect(lambda _on: self._sync_sat_panel())
+        self.radar_switch.toggled.connect(lambda _on: self._sync_sat_panel())
         # A new storm means a different set of microwave passes -> re-probe which
         # tcweb products actually exist and re-gate the menu. Debounced: the storm
         # box is editable, so typing "09W" would otherwise fire three probes.

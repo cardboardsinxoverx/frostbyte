@@ -3734,6 +3734,216 @@ def _frame_age_note(ts_str, stale_h=3.0):
         return ""
 
 
+# ---------------------------------------------------------------------------
+# Live overlays: GLM flashes and MRMS echoes on the satellite map
+# ---------------------------------------------------------------------------
+# The card's two switches used to reach only the RENDERED product. sat.py drew
+# lightning and echoes into the file Generate wrote, and the map directly under
+# the switch went on showing bare imagery -- so the thing you toggled and the
+# thing you were looking at disagreed until you paid for a render to find out
+# what you had actually asked for. These put the same two layers on the live
+# map, on the panel's own extent.
+#
+# PER FRAME, not once. A loop carrying one instant of echoes frozen over an
+# hour of moving cloud tops is worse than no echoes at all: it reads as a storm
+# that stopped raining. Each ABI scan takes the radar sweep nearest its own
+# time, and flashes are selected by the window they actually fell in.
+#
+# The colors are sat.py's, deliberately. A flash on the live map and the same
+# flash in the product Generate writes must not be two different colors.
+
+# The composite reflectivity the Radar panel and the rendered radar products
+# both use, so all three show the same field.
+_MRMS_OVERLAY_PRODUCT = "MergedReflectivityQCComposite"
+GLM_PANEL_WINDOW_S = 300.0        # matches sat.GLM_WINDOW_SEC
+GLM_PANEL_BIN_S = 5.0             # matches sat.GLM_AGE_BIN_SEC
+# purple = earliest in the window, red = mid, yellow = newest
+_GLM_STOPS = ((0.0, (0x8B, 0x00, 0xFF)),
+              (0.5, (0xFF, 0x20, 0x20)),
+              (1.0, (0xFF, 0xE6, 0x00)))
+
+
+def _ts_to_dt(ts_str):
+    """A frame's caption timestamp back to an aware UTC datetime, or None."""
+    import datetime as _dt
+    try:
+        t = _dt.datetime.strptime(
+            str(ts_str).replace(" UTC", "").strip(), "%Y-%m-%d %H:%M")
+        return t.replace(tzinfo=_dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def _alpha_over(base, over):
+    """Alpha-composite an (H,W,4) overlay onto an (H,W,3|4) uint8 base."""
+    import numpy as _np
+    if base is None or over is None:
+        return base
+    b, o = _np.asarray(base), _np.asarray(over)
+    if o.ndim != 3 or o.shape[2] != 4 or o.shape[:2] != b.shape[:2]:
+        return base
+    a = o[:, :, 3:4].astype(_np.float32) / 255.0
+    out = b.copy()
+    out[:, :, :3] = _np.clip(
+        b[:, :, :3].astype(_np.float32) * (1.0 - a)
+        + o[:, :, :3].astype(_np.float32) * a, 0, 255).astype(_np.uint8)
+    return out
+
+
+def _glm_color(recency):
+    """sat.py's purple->red->yellow age ramp. 0 = oldest in window, 1 = newest."""
+    r = max(0.0, min(1.0, float(recency)))
+    for (a, ca), (b, cb) in zip(_GLM_STOPS, _GLM_STOPS[1:]):
+        if r <= b:
+            t = 0.0 if b == a else (r - a) / (b - a)
+            return tuple(int(round(ca[i] + (cb[i] - ca[i]) * t)) for i in range(3))
+    return _GLM_STOPS[-1][1]
+
+
+def _glm_bird_name(bird):
+    """The card's bird label as the name sat.py's GLM helpers expect.
+
+    They test `"goes" in satellite_name` case-SENSITIVELY, and pick the bucket
+    on `'east' in name.lower()`. The card's label is "GOES-East (GOES-19)",
+    which fails that first test outright -- the helper logs "GLM is only
+    available for GOES satellites" and hands back an empty list, so the overlay
+    would have come up permanently, silently empty.
+
+    Normalized here rather than loosened there: the render path passes its own
+    keys through those same helpers, and a live preview is not the place to
+    change what the product pipeline accepts.
+
+    None for anything with no Lightning Mapper to ask -- Himawari, the
+    Meteosats -- and for a two-disk composite, which names no single one.
+    """
+    b = (bird or "").lower()
+    if "goes" not in b:
+        return None
+    if "east" in b:
+        return "goes_east" if "west" not in b else None
+    return "goes_west" if "west" in b else None
+
+
+def fetch_glm_flashes(bird, end_dt, window_s=GLM_PANEL_WINDOW_S):
+    """Flashes for `bird` in the window ending at `end_dt`, or None."""
+    name = _glm_bird_name(bird)
+    if name is None:
+        return None
+    try:
+        import sat as _sat
+        urls = _sat.get_glm_files_window(name, end_dt, window_s)
+        return _sat.load_glm_flashes(urls, end_dt, window_s)
+    except Exception as e:
+        print(f"[sector_map] GLM unavailable ({type(e).__name__}: {e})",
+              file=sys.stderr)
+        return None
+
+
+def paint_glm_on_image(img, glm, extent, end_dt, window_s=GLM_PANEL_WINDOW_S):
+    """Draw the flashes that fell in [end_dt - window, end_dt] onto `img`.
+
+    Newest drawn last, so a fresh strike is never hidden under a stale one --
+    the same ordering sat.py's scatter gets from sorting on recency.
+
+    Returns the number of flashes drawn (0 for none, which is not a failure:
+    most frames of most sectors have no lightning in them).
+    """
+    import numpy as _np
+    if img is None or not glm or end_dt is None:
+        return 0
+    try:
+        lon = _np.asarray(glm["lon"], dtype=float)
+        lat = _np.asarray(glm["lat"], dtype=float)
+        t = _np.asarray(glm["time"])
+        end_np = _np.datetime64(end_dt.replace(tzinfo=None), "ns")
+        age = (end_np - t) / _np.timedelta64(1, "s")
+        keep = (age >= 0) & (age <= window_s)
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent[:4])
+        keep &= (lon >= lon0) & (lon <= lon1) & (lat >= lat0) & (lat <= lat1)
+        if not _np.any(keep):
+            return 0
+        lon, lat, age = lon[keep], lat[keep], age[keep]
+        # Quantized to the same 5 s bins the product uses, so two frames a few
+        # seconds apart do not shimmer through slightly different colors.
+        binned = _np.floor(age / GLM_PANEL_BIN_S) * GLM_PANEL_BIN_S
+        recency = 1.0 - _np.clip(binned / max(window_s, 1.0), 0.0, 1.0)
+        w, h = img.width(), img.height()
+        px = (lon - lon0) / max(lon1 - lon0, 1e-9) * w
+        py = (lat1 - lat) / max(lat1 - lat0, 1e-9) * h
+        order = _np.argsort(recency)                  # oldest first
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen()
+        pen.setWidthF(1.1)
+        arm = 2.5
+        for i in order:
+            r, g, b = _glm_color(float(recency[i]))
+            pen.setColor(QColor(r, g, b))
+            painter.setPen(pen)
+            x, y = float(px[i]), float(py[i])
+            painter.drawLine(QPointF(x - arm, y), QPointF(x + arm, y))
+            painter.drawLine(QPointF(x, y - arm), QPointF(x, y + arm))
+        painter.end()
+        return int(order.size)
+    except Exception as e:
+        print(f"[sector_map] GLM overlay failed ({type(e).__name__}: {e})",
+              file=sys.stderr)
+        return 0
+
+
+def fetch_mrms_overlay(extent, out_w, out_h, n_frames=1):
+    """MRMS reflectivity over `extent` as [(datetime, (H,W,4) uint8), ...].
+
+    The same grids radar_mrms draws the rendered radar products from and the
+    same grids the Radar panel's own map is built on -- read once here and
+    resampled onto the satellite panel's pixel grid, so the echoes line up with
+    the cloud tops they belong to.
+
+    [] outside the mosaics (MRMS is a US product) and [] on any failure: a
+    satellite map with no echoes on it beats one with an error where the
+    weather should be.
+    """
+    try:
+        import radar_mrms as _rm
+    except Exception:
+        return []
+    try:
+        domain = _rm.domain_for_extent(list(extent))
+        if domain is None:
+            return []                     # off the mosaics
+        grids = _rm.panel_frames(list(extent), n_frames=max(1, int(n_frames)),
+                                 product=_MRMS_OVERLAY_PRODUCT, domain=domain)
+        out = []
+        for lon_c, lat_c, rgba, ts in grids or []:
+            arr = resample_rgba_to_extent(rgba, lon_c, lat_c, list(extent),
+                                          out_w, out_h)
+            if arr is not None:
+                out.append((_ts_to_dt(ts), arr))
+        return out
+    except Exception as e:
+        print(f"[sector_map] MRMS overlay unavailable "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        return []
+
+
+def nearest_overlay(frames, when):
+    """The (dt, array) whose time is closest to `when`, or the newest if the
+    frame carries no usable time. Time-matching per frame is the whole reason
+    the loop is fetched rather than one scan reused."""
+    if not frames:
+        return None
+    if when is None:
+        return frames[-1][1]
+    best, best_gap = None, None
+    for t, arr in frames:
+        if t is None:
+            continue
+        gap = abs((t - when).total_seconds())
+        if best_gap is None or gap < best_gap:
+            best, best_gap = arr, gap
+    return best if best is not None else frames[-1][1]
+
+
 class _ImagerySignals(QObject):
     """Carries an off-thread map-imagery fetch back to the GUI thread.
     Payload: (list of (MapPanel, QImage), caption, token) -- QImage is safe to
@@ -4248,6 +4458,16 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
     match the Bird/Sector combo texts so the GUI can setCurrentText() them."""
 
     hover_boxes = True    # the sky is the point; the boxes are the instrument
+    # The card's two overlay switches, mirrored onto the live map. Off by
+    # default and off for every standalone use of this dialog: they cost a
+    # fetch each, and nothing but the GUI panel has a switch to turn them on.
+    _overlay_glm = False
+    _overlay_radar = False
+    # How many MRMS sweeps a loop is worth matching against. A 48-frame ABI
+    # loop spans four hours; fetching 48 mosaics to decorate it would cost more
+    # than the imagery it is decorating, and the sweeps are 2 minutes apart, so
+    # a dozen covers the recent end where the echoes are worth looking at.
+    _RADAR_OVERLAY_FRAMES = 12
 
     def __init__(self, parent=None, satellites=None, current_bird=None):
         super().__init__(parent, "Select satellite sector on map")
@@ -4625,7 +4845,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 "floaters are polar orbiters.")
             return
         product = self._product_code
-        want = (tuple(ids), tuple(round(v, 3) for v in panel.extent), product)
+        # The overlays are part of WHAT IS SHOWING, so they belong in the key:
+        # flipping GLM or Radar has to refetch rather than leave the last bare
+        # frame up, and the still cache must not answer an overlaid request
+        # with the plain frame it stored earlier.
+        glm_on = bool(getattr(self, "_overlay_glm", False))
+        radar_on = bool(getattr(self, "_overlay_radar", False))
+        want = (tuple(ids), tuple(round(v, 3) for v in panel.extent), product,
+                glm_on, radar_on)
         fresh = (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
                  <= self._STALE_S)
         # The panel identity is part of "already showing this": Himawari-9 and
@@ -4655,16 +4882,51 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
 
-        def _frame(arr, ts, source, no_prod):
-            """One fetched frame -> ([(panel, QImage)], caption)."""
+        def _frame(arr, ts, source, no_prod, radar=(), glm=None):
+            """One fetched frame -> ([(panel, QImage)], caption).
+
+            `radar` and `glm` are the overlay sets for the whole loop; each
+            frame takes the radar sweep nearest ITS time and the flashes that
+            fell in the window ending at it (see the overlay helpers)."""
             cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
             if no_prod:
                 cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
             elif _mostly_dark(arr):
                 cap += "  \u00b7  night side \u2014 this channel is dark now"
+            when = _ts_to_dt(ts)
+            if radar:
+                arr = _alpha_over(arr, nearest_overlay(radar, when))
+                cap += "  \u00b7  + MRMS reflectivity"
+            img = _qimage_from_array(arr)
+            if glm:
+                n = paint_glm_on_image(img, glm, ext, when)
+                cap += (f"  \u00b7  + {n} GLM flash{'es' if n != 1 else ''} "
+                        f"({int(GLM_PANEL_WINDOW_S)}s)" if n else
+                        "  \u00b7  no GLM flashes in this window")
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
-            return ([(panel, _qimage_from_array(arr))], cap)
+            return ([(panel, img)], cap)
+
+        def _overlays(loop):
+            """The overlay sets for a loop, fetched ONCE and handed to every
+            frame in it.
+
+            The radar side is a handful of MRMS grids the frames then match
+            themselves against by time. The flashes are one windowed pull
+            ending at the NEWEST frame: frames older than that window come back
+            without lightning rather than wearing somebody else's, because a
+            flash drawn at a time it did not happen is worse than no flash.
+            """
+            got = {"radar": (), "glm": None}
+            if radar_on:
+                got["radar"] = tuple(fetch_mrms_overlay(
+                    ext, out_w, out_h,
+                    min(len(loop), self._RADAR_OVERLAY_FRAMES)))
+            if glm_on:
+                newest = _ts_to_dt(loop[-1][1]) if loop else None
+                if newest is not None:
+                    got["glm"] = fetch_glm_flashes(bird, newest)
+            return got
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
@@ -4681,6 +4943,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             if hit is None:
                 first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product)
                 if first is not None:
+                    # Deliberately BARE. This still exists to get something on
+                    # screen inside the boot window's ten seconds, and an MRMS
+                    # decode plus a GLM pull in front of it would spend that
+                    # budget on a frame the loop replaces moments later.
                     pairs, cap = _frame(*first)
                     # Say the animation is still coming. Play works off the
                     # frames that have landed, so pressing it on the still
@@ -4694,8 +4960,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 # error the map has just disproved.
                 if hit is not None or first is None:
                     return ([], "Live imagery unavailable right now.")
-                return [_frame(*first)]
-            frames_out = [_frame(*f) for f in raw_loop]
+                return [_frame(*first, **_overlays([first]))]
+            ov = _overlays(raw_loop)
+            frames_out = [_frame(*f, **ov) for f in raw_loop]
             if frames_out:
                 last = frames_out[-1]
                 self._cache_frame(want, last[0][0][1], last[1])
@@ -6383,8 +6650,25 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
                 w.setVisible(False)
 
     # -- GUI-driven state --------------------------------------------------
-    def sync(self, bird=None, product=None, key=None, label=None):
-        """The whole card state in one call — bird, product, sector.
+    def set_overlays(self, glm=None, radar=None):
+        """Mirror the card's GLM / Radar switches onto the live map.
+
+        Returns whether anything changed, so sync() can decide whether this is
+        the change that has to refetch (an overlay is baked into the frames --
+        see _refresh_imagery -- so there is no cheaper way to add or remove
+        one than to draw them again)."""
+        changed = False
+        for attr, val in (("_overlay_glm", glm), ("_overlay_radar", radar)):
+            if val is None:
+                continue
+            if bool(val) != bool(getattr(self, attr, False)):
+                setattr(self, attr, bool(val))
+                changed = True
+        return changed
+
+    def sync(self, bird=None, product=None, key=None, label=None,
+             glm=None, radar=None):
+        """The whole card state in one call — bird, product, sector, overlays.
 
         One entry point rather than three setters because a bird switch
         repopulates the product menu: called separately, the panel would fetch
@@ -6392,10 +6676,11 @@ class SatSectorMapPanel(_EmbeddedMixin, SatSectorMapDialog):
         product is adopted quietly first, so whichever change is going to
         rebuild does it once, already knowing which channel to ask for."""
         product_changed = self.set_product(product, refresh=False)
+        overlay_changed = self.set_overlays(glm, radar)
         if bird and bird != self.bird_combo.currentText() \
                 and self.bird_combo.findText(bird) >= 0:
             self.bird_combo.setCurrentText(bird)      # fires _rebuild -> fetch
-        elif product_changed:
+        elif product_changed or overlay_changed:
             # Debounced, because this is the combo a held arrow key walks: a
             # bird or sector change is one deliberate act, a product change can
             # be fifteen on the way to the one you wanted.
