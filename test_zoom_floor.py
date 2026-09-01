@@ -1,4 +1,4 @@
-"""The wheel bottoms out on the fitted view; zooming IN stays unbounded.
+"""The wheel bottoms out on the fitted view, and the view cannot drift off it.
 
 Zooming out past fit only ever bought a smaller picture adrift in a bigger
 pane. There is nothing outside itemsBoundingRect to go and look at — the
@@ -110,3 +110,57 @@ def test_the_floor_is_recomputed_not_remembered():
     v.scene().addRect(0, 0, 1600, 1200)          # a much bigger "whole map"
     app.processEvents()
     assert v.fit_scale() < was
+
+
+# --- the scroll range is the picture, and nothing more ---------------------
+# QGraphicsScene's implicit sceneRect only ever GROWS -- it is the union of
+# everything the scene has ever held, and scene.clear() does not take it back.
+# These scenes are rebuilt constantly at different extents, so the scroll range
+# went on belonging to the biggest map of the session: at the FITTED view of a
+# drilled-in meso you could still scroll 183 px, into the empty space where a
+# CONUS frame used to be.
+def test_a_fitted_view_cannot_scroll_at_all():
+    """Nothing is off screen, so there is nowhere to go."""
+    v = _view()
+    assert v.verticalScrollBar().maximum() == 0
+    assert v.horizontalScrollBar().maximum() == 0
+
+
+def test_the_scroll_range_shrinks_with_the_scene():
+    """The stale-sceneRect bug: a rebuild onto a SMALLER map used to leave the
+    range sized for the bigger one it replaced."""
+    v = _view()
+    big = v.scene().sceneRect()
+    v.scene().clear()
+    v.scene().addRect(0, 0, 120, 90)          # a much smaller "whole map"
+    v.fit_all()
+    app.processEvents()
+    assert v.scene().sceneRect().width() < big.width()
+    assert v.verticalScrollBar().maximum() == 0
+    assert v.horizontalScrollBar().maximum() == 0
+
+
+def test_zoomed_in_you_can_pan_but_only_across_the_image():
+    """The bars come back when there IS more picture than pane -- that is what
+    they are for -- and they stop at its edges."""
+    v = _view()
+    for _ in range(5):
+        _wheel(v, up=True)
+    vb = v.verticalScrollBar()
+    assert vb.maximum() > 0, "zoomed in with nothing to pan to"
+    vb.setValue(vb.maximum())
+    app.processEvents()
+    # The bottom edge of the scene is the furthest the view may go.
+    seen = v.mapToScene(v.viewport().rect()).boundingRect()
+    assert seen.bottom() <= v.scene().sceneRect().bottom() + 1
+
+
+def test_bottoming_out_puts_the_range_back_to_nothing():
+    v = _view()
+    for _ in range(5):
+        _wheel(v, up=True)
+    assert v.verticalScrollBar().maximum() > 0
+    for _ in range(20):
+        _wheel(v, up=False)
+    assert v.verticalScrollBar().maximum() == 0
+    assert v.horizontalScrollBar().maximum() == 0

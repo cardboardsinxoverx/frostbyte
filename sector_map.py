@@ -1304,10 +1304,35 @@ class SectorMapView(QGraphicsView):
 
     _FIT_MARGIN = 8           # breathing room fit_all leaves around the scene
 
-    def fit_all(self):
-        r = self.scene().itemsBoundingRect().adjusted(
+    def _framed_rect(self):
+        """The current scene, padded — what both the fit and the scroll range
+        are measured against."""
+        return self.scene().itemsBoundingRect().adjusted(
             -self._FIT_MARGIN, -self._FIT_MARGIN,
             self._FIT_MARGIN, self._FIT_MARGIN)
+
+    def _pin_scene_rect(self):
+        """Bound scrolling by what is on the scene NOW.
+
+        QGraphicsScene's implicit sceneRect only ever GROWS: it is the union of
+        everything the scene has ever held, and scene.clear() does not take it
+        back. These scenes are rebuilt constantly at different extents -- an
+        index, a region, a drilled-in sector -- so the scroll range went on
+        belonging to the biggest map of the session. Sitting at the FITTED view
+        of a drilled-in meso you could still scroll 183 px, and what that
+        scrolls to is the empty space where a CONUS frame used to be.
+
+        Pinned to the current items, the range is exactly the picture: zero at
+        the fit (so the bars go away and nothing can drift), and no further
+        than the edges once you have zoomed in.
+        """
+        r = self._framed_rect()
+        if not r.isEmpty():
+            self.scene().setSceneRect(r)
+
+    def fit_all(self):
+        self._pin_scene_rect()
+        r = self._framed_rect()
         self.fitInView(r, Qt.AspectRatioMode.KeepAspectRatio)
         self._set_fitted(True)
         self._notify_zoom()
@@ -1320,9 +1345,7 @@ class SectorMapView(QGraphicsView):
         rebuild changes what "the whole map" means. A cached number would be
         the floor for a scene that is no longer on screen.
         """
-        r = self.scene().itemsBoundingRect().adjusted(
-            -self._FIT_MARGIN, -self._FIT_MARGIN,
-            self._FIT_MARGIN, self._FIT_MARGIN)
+        r = self._framed_rect()
         vp = self.viewport().rect()
         if r.isEmpty() or vp.isEmpty():
             return None
@@ -1343,6 +1366,7 @@ class SectorMapView(QGraphicsView):
                 and rect.height() >= 0.85 * full.height()):
             self.fit_all()
             return False
+        self._pin_scene_rect()
         px, py = rect.width() * pad_frac, rect.height() * pad_frac
         self.fitInView(rect.adjusted(-px, -py, px, py),
                        Qt.AspectRatioMode.KeepAspectRatio)
@@ -1387,6 +1411,10 @@ class SectorMapView(QGraphicsView):
             self.fit_all()
 
     def wheelEvent(self, ev):
+        # The scene may have been rebuilt since the last framing (a hover
+        # drill, a product swap) without anything refitting it, so re-pin
+        # before a gesture that can move the view off the picture.
+        self._pin_scene_rect()
         s = 1.18 if ev.angleDelta().y() > 0 else 1 / 1.18
         # THE WHEEL BOTTOMS OUT ON THE FITTED VIEW. Zooming out past fit only
         # ever bought a smaller picture adrift in a bigger pane -- there is
@@ -1409,6 +1437,7 @@ class SectorMapView(QGraphicsView):
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.MiddleButton:
+            self._pin_scene_rect()      # same reason as the wheel
             self._panning = True
             self._pan_last = ev.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
