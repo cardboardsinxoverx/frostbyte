@@ -1,22 +1,26 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-FrostByte interactive viewer — one reusable PyQt6 window that pages through the
-LIVE matplotlib figures a product run produced (never a pile of pop-ups).
+FrostByte live-figure widgets — the one right way to put a matplotlib Figure on
+screen in this app.
+
+This module is the WIDGET layer, not a window. `PageView` is a live figure with
+everything a forecaster expects around it: the matplotlib toolbar, read-only
+hover tooltips wired to the real data, wheel-zoom and drag-pan that need no
+modal toolbar button, zoom-reveals-more-detail on cartopy maps, and a freehand
+sketch layer. `frostbyte_gui.ProductWindow` pages a run's figures with it, and
+`fb_mapwin` embeds it in the mesoanalysis region tabs — two very different
+frames around the identical canvas behaviour, which is the point of it living
+here rather than in either of them.
 
 Design
 ------
 A product, when its "Interactive" toggle is on, is rendered IN-PROCESS (the same
 trick the skew-T popup uses) and hands back a list of `Page` objects. Each Page
-carries a live `matplotlib.figure.Figure` plus optional hover metadata. This
-window shows them as pages you flip with ◀ ▶ (or a jump dropdown), each with the
-standard matplotlib pan/zoom/save toolbar, and read-only hover tooltips wired to
-the real data — so hovering a storm's forecast point shows its lat/lon/wind, and
-hovering a contour field shows the value under the cursor.
-
-The window is a singleton the GUI keeps and REUSES: a new interactive run calls
-`show_pages(...)` again and the same window repopulates. Static PNGs are still
-written by the product's own `savefig`; interactive mode only ADDS this window.
+carries a live `matplotlib.figure.Figure` plus optional hover metadata. The
+product window shows them as pages you flip with ‹ › (or a jump dropdown), and
+hovering a storm's forecast point shows its lat/lon/wind while hovering a
+contour field shows the value under the cursor.
 
 Contract each product implements
 --------------------------------
@@ -37,7 +41,6 @@ cartopy GeoAxes, rectangular axes and polar axes alike.
 """
 
 import os
-import re
 os.environ.setdefault("QT_API", "pyqt6")
 
 import matplotlib.patheffects as pe
@@ -46,9 +49,8 @@ from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-                             QPushButton, QComboBox, QStackedWidget, QSizePolicy,
-                             QScrollArea, QColorDialog, QMessageBox)
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+                             QScrollArea, QColorDialog)
 
 # FrostByte tooltip palette (kept local so the viewer pulls in no heavy deps).
 GLASS_ACCENT = "#00BFFF"
@@ -556,332 +558,6 @@ class _PageWidget(QWidget):
 # it. Kept as an alias so the class above stays where the viewer's own code
 # expects it.
 PageView = _PageWidget
-
-
-class InteractiveViewer(QDialog):
-    """The one reusable multi-page interactive window."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("FrostByte — Interactive Viewer")
-        # Non-modal so the main app stays usable while this is open.
-        self.setModal(False)
-        # A QDialog asks the window manager for a dialog frame, and most of them
-        # hang a close button on that and nothing else -- so a chart you wanted
-        # full-screen could only be resized by dragging a corner, and could not
-        # be parked on the taskbar at all.
-        #
-        # SET the flags, never OR them onto windowFlags(). Qt.Dialog is
-        # Qt.Window | 0x2, so `windowFlags() | Qt.Window` leaves the Dialog bit
-        # exactly where it was -- the window type is a FIELD under
-        # WindowType_Mask, not a bag of bits you add to. The min/max hints did
-        # arrive, but the window still announced itself to the WM as
-        # _NET_WM_WINDOW_TYPE_DIALOG, and a window manager gives a dialog a
-        # close button and ignores the rest. Assigning the type outright is
-        # what every other FrostByte window does, and why they all got their
-        # buttons while this one sat there with a lone X.
-        self.setWindowFlags(Qt.WindowType.Window
-                            | Qt.WindowType.WindowMinimizeButtonHint
-                            | Qt.WindowType.WindowMaximizeButtonHint
-                            | Qt.WindowType.WindowCloseButtonHint)
-        self.resize(1200, 820)
-        self._pages = []
-        self._product = None           # output-tree folder for a keep
-        self._run_title = ""           # what the run called itself
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(4)
-
-        # --- Top nav strip: ◀  title (i/N)  [jump]  ▶ ---
-        nav = QHBoxLayout()
-        self.prev_btn = QPushButton("◀")
-        self.prev_btn.setFixedWidth(40)
-        self.prev_btn.clicked.connect(self._prev)
-        nav.addWidget(self.prev_btn)
-
-        self.title_label = QLabel("—")
-        self.title_label.setStyleSheet("font-weight: bold; font-size: 13px;")
-        nav.addWidget(self.title_label)
-
-        self.counter_label = QLabel("0 / 0")
-        self.counter_label.setStyleSheet("color: #9AA3B4;")
-        nav.addWidget(self.counter_label)
-
-        nav.addStretch(1)
-
-        # KEEPING. A captured page is not a file anywhere: fb_figcapture
-        # suppresses the engine's path-writes, so the Figure on screen IS the
-        # only copy of this chart. The matplotlib toolbar's floppy can write
-        # one, but it opens on the last matplotlib directory and knows nothing
-        # about the output tree -- so a chart you spent a minute zooming and
-        # annotating had no obvious way home. These two mean what Save means
-        # everywhere else in the app: keep it in the output folder, one click,
-        # no dialog.
-        self.save_one_btn = QPushButton("💾 Keep this")
-        self.save_one_btn.setFixedWidth(104)
-        self.save_one_btn.setToolTip(
-            "Keep the chart on screen — your zoom and any sketch on it "
-            "included — in your output folder, beside this product's other "
-            "charts. Saved as “…_view”, because this is the working view and "
-            "not the printed deliverable: the banner plate, emblem and stamp "
-            "are off in here.")
-        self.save_one_btn.clicked.connect(self._save_one)
-        nav.addWidget(self.save_one_btn)
-
-        self.save_all_btn = QPushButton("💾 Keep all")
-        self.save_all_btn.setFixedWidth(96)
-        self.save_all_btn.setToolTip(
-            "Keep every page of this run in your output folder, each as it "
-            "currently stands on screen.")
-        self.save_all_btn.clicked.connect(self._save_all)
-        nav.addWidget(self.save_all_btn)
-        # Nothing to save until a run hands over pages.
-        self.save_one_btn.setEnabled(False)
-        self.save_all_btn.setEnabled(False)
-
-        self.jump = QComboBox()
-        self.jump.setMinimumWidth(220)
-        self.jump.currentIndexChanged.connect(self._on_jump)
-        nav.addWidget(self.jump)
-
-        self.next_btn = QPushButton("▶")
-        self.next_btn.setFixedWidth(40)
-        self.next_btn.clicked.connect(self._next)
-        nav.addWidget(self.next_btn)
-        root.addLayout(nav)
-
-        self.stack = QStackedWidget()
-        root.addWidget(self.stack, 1)
-
-        # Keyboard: Left/Right arrows page through.
-        self.prev_btn.setShortcut(Qt.Key.Key_Left)
-        self.next_btn.setShortcut(Qt.Key.Key_Right)
-
-    # ------------------------------------------------------------------
-    def show_pages(self, pages, run_title="", product=None):
-        """Replace the current pages with `pages` (a list of Page) and show. Safe
-        to call repeatedly — the same window repopulates instead of spawning new
-        ones. Must be called on the GUI thread.
-
-        `product` is the output-tree folder a keep from this window lands in —
-        the engine's script stem (`weather_maps`), which is what
-        `fb_paths.output_dir()` resolves to when that script runs as __main__
-        for real. It has to be passed IN: under capture the engine's own
-        OUTPUT_DIR is repointed at the scratch, so by the time the figures get
-        here the product folder they would have used is gone. Falls back to the
-        run title's first word, which carries the same stem."""
-        self._clear()
-        self._product = product
-        self._run_title = run_title or ""
-        self._pages = list(pages or [])
-        self.jump.blockSignals(True)
-        self.jump.clear()
-        for i, pg in enumerate(self._pages):
-            w = _PageWidget(pg)
-            self.stack.addWidget(w)
-            self.jump.addItem(f"{i + 1}. {pg.title}")
-        self.jump.blockSignals(False)
-
-        if run_title:
-            self.setWindowTitle(f"FrostByte — {run_title}")
-        if self._pages:
-            self._goto(0)
-        self.showMaximized()              # fill the monitor
-        self.raise_()
-        self.activateWindow()
-
-    def _clear(self):
-        while self.stack.count():
-            w = self.stack.widget(0)
-            self.stack.removeWidget(w)
-            try:
-                w.canvas.close()      # release the Agg/Qt canvas
-            except Exception:
-                pass
-            w.setParent(None)
-            w.deleteLater()
-        self._pages = []
-
-    def _goto(self, i):
-        if not self._pages:
-            self.title_label.setText("—")
-            self.counter_label.setText("0 / 0")
-            self.save_one_btn.setEnabled(False)
-            self.save_all_btn.setEnabled(False)
-            return
-        self.save_one_btn.setEnabled(True)
-        self.save_all_btn.setEnabled(True)
-        i = max(0, min(len(self._pages) - 1, i))
-        self.stack.setCurrentIndex(i)
-        self.title_label.setText(self._pages[i].title)
-        self.counter_label.setText(f"{i + 1} / {len(self._pages)}")
-        if self.jump.currentIndex() != i:
-            self.jump.blockSignals(True)
-            self.jump.setCurrentIndex(i)
-            self.jump.blockSignals(False)
-        one = len(self._pages) > 1
-        self.prev_btn.setEnabled(one)
-        self.next_btn.setEnabled(one)
-
-    def _prev(self):
-        self._goto(self.stack.currentIndex() - 1)
-
-    def _next(self):
-        self._goto(self.stack.currentIndex() + 1)
-
-    def _on_jump(self, idx):
-        if idx >= 0:
-            self._goto(idx)
-
-    # -- saving --------------------------------------------------------------
-    # ONE CLICK, INTO THE OUTPUT TREE. No dialog: the whole point of a keep is
-    # that you already know where it goes -- output/<product>/<YYYYMMDD>/, the
-    # same folder the static run of this product writes into, so a kept view
-    # sits with the charts it belongs to and the Folder button finds it. Saving
-    # somewhere else is what the toolbar's floppy is for.
-    #
-    # What gets written is the figure AS IT STANDS: the axes carry the zoom, and
-    # the freehand strokes are real Line2D artists on them, so savefig picks up
-    # both without any special casing. That is the point -- what you save is
-    # what you were looking at.
-    def _product_slug(self):
-        """The output-tree folder for a keep. The explicit `product` the GUI
-        passed, else the first word of the run title ('weather_maps · wwaadv'),
-        which is the same script stem. 'interactive' only if neither is there,
-        so a keep never lands loose in the root of the tree.
-
-        Off the STORED run title, never off windowTitle(): the window title
-        carries the 'FrostByte — ' prefix and, for four seconds after a keep,
-        the flash message too. Parsing it would put a keep somewhere different
-        depending on how recently you last saved."""
-        for cand in (self._product, self._run_title):
-            stem = str(cand or "").split("·")[0].strip()
-            stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")
-            if stem:
-                return stem
-        return "interactive"
-
-    def _keep_dir(self):
-        """output/<product>/<YYYYMMDD>/, created on demand. fb_paths is read at
-        call time so an output folder changed in Settings is honored."""
-        import fb_paths
-        return fb_paths.output_dir(self._product_slug())
-
-    def _slug(self, i):
-        """A filename for page `i` from its title, e.g. 'CONUS Advisories' ->
-        'conus_advisories'. Titles come from the engine's own chart header, so
-        they are the words the forecaster already knows the chart by."""
-        try:
-            title = self._pages[i].title or f"page{i + 1}"
-        except Exception:
-            title = f"page{i + 1}"
-        stem = re.sub(r"[^A-Za-z0-9]+", "_", str(title)).strip("_").lower()
-        return stem or f"page{i + 1}"
-
-    def _dest_for(self, i, stamp):
-        """Where page `i` is kept.
-
-        `_view` is in the name on purpose. A viewer keep is NOT the printed
-        deliverable: fb_figcapture renders these with fb_banner.LITE and
-        fb_watermark.LITE on, so the chart carries no banner plate, emblem,
-        stamp or byline -- and it may carry a freehand sketch that no product
-        run would ever produce. Dropping that into the product folder under a
-        name indistinguishable from the real thing is how a briefing goes out
-        with a chart that cannot be sourced. One word in the filename settles
-        it at a glance in a directory listing.
-
-        The timestamp is wall clock, not a model run: successive keeps of the
-        same chart while you annotate it are different artifacts, and silently
-        overwriting the last one is the wrong answer."""
-        base = f"{self._slug(i)}_view_{stamp}"
-        d = self._keep_dir()
-        dest = os.path.join(d, base + ".png")
-        n = 2
-        while os.path.exists(dest):          # two keeps inside one minute
-            dest = os.path.join(d, f"{base}-{n}.png")
-            n += 1
-        return dest
-
-    def _figure_at(self, i):
-        w = self.stack.widget(i)
-        return getattr(w, "canvas", None) and w.canvas.figure
-
-    def _write(self, i, dest):
-        """Rasterize page `i` to `dest`. Facecolor is taken from the figure so
-        the dark chart background survives -- savefig otherwise defaults to
-        white and hands back a chart nobody can read."""
-        fig = self._figure_at(i)
-        if fig is None:
-            raise OSError("that page has no figure to save")
-        fig.savefig(dest, dpi=150, facecolor=fig.get_facecolor(),
-                    edgecolor="none")
-
-    @staticmethod
-    def _stamp():
-        from datetime import datetime
-        return datetime.now().strftime("%Y%m%d_%H%M")
-
-    def _save_one(self):
-        if not self._pages:
-            return
-        i = self.stack.currentIndex()
-        try:
-            dest = self._dest_for(i, self._stamp())
-            self._write(i, dest)
-        except Exception as e:
-            QMessageBox.warning(self, "Could not save",
-                                f"Could not write into your output folder:\n{e}")
-            return
-        self._flash(f"Kept {os.path.basename(dest)} in {os.path.dirname(dest)}")
-
-    def _save_all(self):
-        if not self._pages:
-            return
-        stamp = self._stamp()                # one stamp for the whole run
-        done, failed, where = 0, None, ""
-        for i in range(len(self._pages)):
-            try:
-                dest = self._dest_for(i, stamp)
-                self._write(i, dest)
-                where = os.path.dirname(dest)
-                done += 1
-            except Exception as e:
-                failed = e
-                break
-        if failed is not None:
-            QMessageBox.warning(
-                self, "Could not save",
-                f"Kept {done} of {len(self._pages)} before this stopped it:"
-                f"\n{failed}")
-            return
-        self._flash(f"Kept {done} view(s) in {where}")
-
-    def _flash(self, msg):
-        """Say it on the window's own title bar for a few seconds. The viewer
-        has no status bar and is often the only window you are looking at, so
-        a keep that says nothing reads as a keep that did not happen."""
-        # Rebuild the base rather than reading it back off the window: keep
-        # twice inside four seconds and the second flash would otherwise take
-        # the FIRST flash as its base and compound them, then restore to that.
-        base = (f"FrostByte — {self._run_title}" if self._run_title
-                else "FrostByte — Interactive Viewer")
-        flashed = f"{base}   ·   💾 {msg}"
-        self.setWindowTitle(flashed)
-
-        def _restore():
-            # Only if nothing else has renamed the window meanwhile: a new run
-            # can call show_pages inside these four seconds, and restoring
-            # blindly would put the PREVIOUS run's title back over it.
-            if self.windowTitle() == flashed:
-                self.setWindowTitle(base)
-
-        QTimer.singleShot(4000, _restore)
-
-    def closeEvent(self, ev):
-        # Tear down canvases so a re-open starts clean; keep the object for reuse.
-        self._clear()
-        super().closeEvent(ev)
 
 
 # ---------------------------------------------------------------------------

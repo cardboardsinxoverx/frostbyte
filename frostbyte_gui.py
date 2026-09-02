@@ -367,7 +367,7 @@ if _BOOT:
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
-from interactive_viewer import InteractiveViewer
+from interactive_viewer import PageView
 
 if _BOOT:
     _BOOT.step("Loading the sector maps…", 0.30,
@@ -2005,8 +2005,8 @@ class ScriptRunner(QObject):
 # ============================================================================
 # In-process product rendering — the mechanism behind "Interactive" mode.
 # A worker script that implements `render_interactive(argv) -> list[Page]` is
-# imported once and called off-thread; its live figures are handed to the shared
-# InteractiveViewer. Scripts without the hook fall back to the static subprocess.
+# imported once and called off-thread; its live figures are handed to the one
+# ProductWindow. Scripts without the hook fall back to the static subprocess.
 # ============================================================================
 _PRODUCT_MODULES = {}
 
@@ -4460,30 +4460,84 @@ def _load_pixmap(path):
 
 
 # ============================================================================
-# ProductPreviewWindow — a standalone, non-modal window showing the products of
-# ONE script run. tropical_atl.py & friends emit many maps per run (cone,
-# spaghetti, shear, closeup…); rather than dropping a single slide onto the
-# Preview tab, each run pops one of these so you can page through EVERY product
-# with ‹ ›, and GIS-export / reveal the one on screen. Clicking a georeferenced
-# map offers point products, exactly like the Preview tab.
+# ProductWindow — THE window a finished product appears in. One window, one nav
+# bar, one set of tools, for both of the ways a run can hand its charts over:
+# live matplotlib figures from an in-process render (Interactive on), and PNGs
+# written to disk by the static subprocess.
+#
+# It was two windows until it wasn't. The interactive viewer showed figures and
+# the preview window showed files, so which tools you had depended on which way
+# the run had gone -- Explain worked on a static chart and not a live one, the
+# matplotlib toolbar existed on one and not the other, saving meant different
+# things in each, and a multi-basin evening left a pile of them on the taskbar
+# with nothing to say which held the charts you had not kept yet. Nothing about
+# reading a chart says those should be different windows.
+#
+# tropical_atl.py & friends emit many maps per run (cone, spaghetti, shear,
+# closeup…), so a run's whole output is a stack you page with ‹ › or the jump
+# box, and clicking a georeferenced map offers point products either way: a PNG
+# through its .geo.json sidecar, a live figure through its cartopy axes.
 # ============================================================================
-class ProductPreviewWindow(QWidget):
-    _cascade = 0
+class _Slide:
+    """One thing the product window shows: a live matplotlib Figure, or a PNG
+    on disk.
 
-    def __init__(self, owner, title, paths):
+    These used to be two different WINDOWS -- the interactive viewer for
+    figures, the preview window for files -- which meant two nav bars, two save
+    stories, and a toolset that depended on which way the run happened to have
+    gone. Explain worked on a static chart and not on a live one; the point
+    forecast worked on both but through different code; the matplotlib toolbar
+    existed on one and not the other. Nothing about a forecaster's job says
+    those should be different windows. They are one window now, and this is the
+    seam: a slide knows which of the two it is, and the window turns on the
+    tools that make sense for it.
+
+    A slide can end up as BOTH. Keeping a live view writes a PNG, and from that
+    moment the slide has a path, so Folder works on it like any other product.
+    """
+    __slots__ = ("title", "fig", "panels", "path")
+
+    def __init__(self, title="", fig=None, panels=None, path=None):
+        self.title = title or (os.path.basename(path) if path else "Figure")
+        self.fig = fig
+        self.panels = list(panels or [])
+        self.path = path
+
+    @property
+    def live(self):
+        return self.fig is not None
+
+
+class ProductWindow(QWidget):
+    """THE product window: one window for everything a run made.
+
+    Whatever a run hands back -- live figures from an in-process render, or
+    PNGs from the static subprocess -- lands here, in one pager, with one set
+    of tools. It is a singleton the launcher keeps and restocks.
+    """
+
+    def __init__(self, owner, title="", paths=()):
         # A REAL top-level window, not a bare Qt.Window: without the hints
         # most window managers give this only a close button, and a stack of
         # charts you page through is exactly the thing you want to minimise
         # while you work and maximise to read. Still parented, so it goes
         # down with the launcher.
+        #
+        # ASSIGN the flags, never OR them onto an existing set: Qt.Dialog is
+        # Qt.Window | 0x2, so OR-ing Qt.Window onto a dialog's flags leaves it
+        # a dialog, and a window manager gives a dialog a close button and
+        # ignores the minimise/maximise hints entirely. That was the old
+        # interactive viewer's lone-X bug.
         super().__init__(owner, Qt.WindowType.Window
                          | Qt.WindowType.WindowMinimizeButtonHint
                          | Qt.WindowType.WindowMaximizeButtonHint
                          | Qt.WindowType.WindowCloseButtonHint)
         self.owner = owner
-        self._paths = list(paths)
+        self._slides = []
         self._idx = 0
         self._run_title = title or "Products"
+        self._product = None            # output-tree folder for a live keep
+        self._shown_once = False
         self.setObjectName("Surface")
         self.setStyleSheet(build_stylesheet())     # theme independent of parent
         self.resize(1100, 780)
@@ -4506,8 +4560,15 @@ class ProductPreviewWindow(QWidget):
         self.counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.next_btn = _btn("›", self._next, width=34)
         self.next_btn.setToolTip("Next product")
-        self.name_lbl = QLabel("")
-        self.name_lbl.setObjectName("Muted")
+        # The jump box IS the name of the chart on screen -- there was a
+        # separate label beside it saying the same thing, which cost the bar
+        # two hundred pixels it did not have and clipped the save buttons off
+        # the right edge at anything short of a maximised window.
+        self.jump = QComboBox()
+        self.jump.setMinimumWidth(180)
+        self.jump.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Fixed)
+        self.jump.currentIndexChanged.connect(self._on_jump)
         self.gis_btn = _btn("⤓ GIS", self._gis, width=66, kind="outline")
         self.gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world file "
                                 "(for QGIS / Google Earth)")
@@ -4519,24 +4580,26 @@ class ProductPreviewWindow(QWidget):
         self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
         self.folder_btn.setToolTip("Open the folder for this product, with the "
                                    "file selected")
-        # SAVING, both ways round. A stack straight off a run is unkept
-        # preview and "save" means keep it in the output tree -- one
-        # decision for the whole run, because paging through four windows
-        # pressing Save four times is not a choice anyone wants to make.
-        # A stack opened from the output tree is ALREADY kept, and the old
-        # code simply hid the button there: opening the products a storm
-        # already had gave you no way to save any of them anywhere. For
-        # those, saving means exporting a copy where you ask.
-        self.save_one_btn = _btn("💾 Save this", self._save_one, width=104,
+        # SAVING, THREE WAYS ROUND, and the label always says which one.
+        #
+        #   a live figure      -> KEEP the view as it stands (zoom and sketch
+        #                         included) into the output tree
+        #   an unkept preview  -> KEEP the file into the output tree before the
+        #                         sweep takes it
+        #   already in the tree-> EXPORT a copy where you ask
+        #
+        # Naming all three "Save" and letting the behaviour differ silently is
+        # how you end up with a copy somewhere you did not expect, so the
+        # button is relabelled per slide.
+        self.save_one_btn = _btn("💾 Save this", self._save_one, width=112,
                                  kind="outline")
-        self.save_btn = _btn("💾 Save all", self._save_all, width=96,
+        self.save_btn = _btn("💾 Save all", self._save_all, width=104,
                              kind="outline")
-        self._sync_save_buttons()
         bl.addWidget(self.prev_btn)
         bl.addWidget(self.counter)
         bl.addWidget(self.next_btn)
         bl.addSpacing(8)
-        bl.addWidget(self.name_lbl, 1)
+        bl.addWidget(self.jump, 1)
         bl.addWidget(self.explain_btn)
         bl.addWidget(self.gis_btn)
         bl.addWidget(self.save_one_btn)
@@ -4544,133 +4607,228 @@ class ProductPreviewWindow(QWidget):
         bl.addWidget(self.folder_btn)
         root.addWidget(bar)
 
-        # --- image -----------------------------------------------------------
-        self.label = PreviewLabel("")
-        self.label.on_map_click = self._on_map_click
-        root.addWidget(self.label, 1)
+        # --- the chart itself -------------------------------------------------
+        # One widget per slide: a PageView (canvas + matplotlib toolbar + hover
+        # + wheel-zoom + Draw) for a live figure, a PreviewLabel for a PNG.
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+        self._empty = PreviewLabel("No product on screen.")
+        self.stack.addWidget(self._empty)
 
-        # Cascade successive windows so a multi-basin run doesn't stack exactly.
-        off = (ProductPreviewWindow._cascade % 6) * 30
-        ProductPreviewWindow._cascade += 1
         try:
             g = owner.geometry()
-            self.move(g.x() + 60 + off, g.y() + 60 + off)
+            self.move(g.x() + 60, g.y() + 60)
         except Exception:
             pass
 
-        self._render()
+        if paths:
+            self.set_stack(title, paths)
+        else:
+            self._sync()
 
     # -- restocking ----------------------------------------------------------
+    # Two doors into the same window. THE WINDOW IS A SINGLETON: it used to be
+    # one fresh window per static run (cascaded 30px so they didn't overlap
+    # exactly -- which is a tell) plus a separate viewer for interactive runs.
+    # Replacing, not appending: the launcher only ever remembers the LAST batch
+    # (`_last_product_batch`, what the ⧉ Products button reopens), so a stack
+    # that accumulated would outlive the only handle back to it.
     def set_stack(self, title, paths):
-        """Point this window at another run's products.
+        """Show a static run's products: PNGs on disk."""
+        self._load([_Slide(path=p) for p in (paths or []) if p],
+                   title or "Products", None)
 
-        THE WINDOW IS A SINGLETON. It used to be one fresh window per run,
-        cascaded 30px so they didn't overlap exactly -- which is a tell: the
-        cascade existed because a multi-basin evening left a deck of near
-        identical windows on the taskbar, each with its own Save button, and
-        nothing said which one held the charts you had not kept yet. A run's
-        products go to the one product window, the way an interactive run's
-        figures go to the one viewer.
+    def show_pages(self, pages, run_title="", product=None):
+        """Show an in-process run's live figures.
 
-        Replacing, not appending: the launcher only ever remembers the LAST
-        batch (`_last_product_batch`, what the ⧉ Products button reopens), so
-        a stack that accumulated would outlive the only handle back to it."""
-        self._paths = [p for p in (paths or []) if p]
+        `product` is the output-tree folder a keep from this window lands in --
+        the engine's script stem (`weather_maps`), which is what
+        `fb_paths.output_dir()` resolves to when that script runs as __main__
+        for real. It has to be passed IN: under capture the engine's own
+        OUTPUT_DIR is repointed at the scratch, so by the time the figures get
+        here the product folder they would have used is gone."""
+        self._load([_Slide(title=p.title, fig=p.fig, panels=p.panels)
+                    for p in (pages or [])], run_title, product)
+        self.show_window()
+
+    def _load(self, slides, run_title, product):
+        self._clear()
+        self._slides = list(slides)
+        self._run_title = run_title or "Products"
+        self._product = product
+        self.jump.blockSignals(True)
+        self.jump.clear()
+        for i, s in enumerate(self._slides):
+            if s.live:
+                w = PageView(s, on_pick=self._on_pick)
+            else:
+                w = PreviewLabel("")
+                w.on_map_click = (lambda fx, fy, n=i: self._on_map_click(n, fx, fy))
+            self.stack.addWidget(w)
+            self.jump.addItem(f"{i + 1}. {s.title}")
+        self.jump.blockSignals(False)
         self._idx = 0
-        self._run_title = title or "Products"
-        self._sync_save_buttons()
-        self._render()
+        self._goto(0)
+
+    def _clear(self):
+        while self.stack.count() > 1:            # index 0 is the empty label
+            w = self.stack.widget(1)
+            self.stack.removeWidget(w)
+            try:
+                w.canvas.close()                 # release the Agg/Qt canvas
+            except Exception:
+                pass
+            w.setParent(None)
+            w.deleteLater()
+        self._slides = []
+
+    def show_window(self):
+        """Put the window on screen, wherever the user last left it.
+
+        Maximised the FIRST time only: a chart wants the monitor, and the old
+        interactive viewer maximised on every single run -- which fought
+        anyone who had deliberately sized it down to sit beside something."""
+        if not self._shown_once:
+            self._shown_once = True
+            self.showMaximized()
+        elif self.isMinimized():
+            # A plain show() on a minimised window leaves it minimised on
+            # X11, so the run would report products into a window the user
+            # never sees come back.
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
 
     # -- paging --------------------------------------------------------------
     def _prev(self):
-        if self._idx > 0:
-            self._idx -= 1
-            self._render()
+        self._goto(self._idx - 1)
 
     def _next(self):
-        if self._idx < len(self._paths) - 1:
-            self._idx += 1
-            self._render()
+        self._goto(self._idx + 1)
+
+    def _on_jump(self, idx):
+        if idx >= 0:
+            self._goto(idx)
 
     def _current(self):
-        if 0 <= self._idx < len(self._paths):
-            return self._paths[self._idx]
+        if 0 <= self._idx < len(self._slides):
+            return self._slides[self._idx]
         return None
 
-    def _render(self):
-        n = len(self._paths)
-        path = self._current()
+    def _goto(self, i):
+        if not self._slides:
+            self._idx = 0
+            self.stack.setCurrentIndex(0)
+            self._sync()
+            return
+        i = max(0, min(len(self._slides) - 1, i))
+        # Free the pixmap of the static slide we are leaving. Paging a stack
+        # of eight full-res charts while holding every one of them decoded is
+        # a hundred megabytes for no reason -- the old window kept exactly one
+        # and reloaded on each page, and that is still the right trade.
+        old = self.stack.currentWidget()
+        if old is not None and isinstance(old, PreviewLabel) and old is not self._empty:
+            old.clear_source("")
+        self._idx = i
+        self.stack.setCurrentIndex(i + 1)        # +1: index 0 is the empty label
+        self._paint(i)
+        if self.jump.currentIndex() != i:
+            self.jump.blockSignals(True)
+            self.jump.setCurrentIndex(i)
+            self.jump.blockSignals(False)
+        self._sync()
+
+    def _paint(self, i):
+        """Put slide `i`'s picture on its widget. Live pages are already drawn
+        on their own canvas; a static page's pixmap is loaded here, on the way
+        in, so only the visible one is held."""
+        s = self._slides[i]
+        if s.live:
+            return
+        w = self.stack.widget(i + 1)
+        pix = _load_pixmap(s.path) if s.path else None
+        if pix is None:
+            w.clear_source(f"Preview failed: {s.path}")
+            return
+        w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w.set_source(pix)
+        clickable = bool(s.path) and os.path.exists(s.path + ".geo.json")
+        w.setCursor(Qt.CursorShape.PointingHandCursor if clickable
+                    else Qt.CursorShape.ArrowCursor)
+        w.setToolTip(
+            "Click anywhere on the map for a point forecast (plume / meteogram)"
+            if clickable else "")
+
+    # -- what the bar says ---------------------------------------------------
+    def _sync(self):
+        n = len(self._slides)
+        s = self._current()
         self.counter.setText(f"{self._idx + 1} / {n}" if n else "0 / 0")
         self.prev_btn.setEnabled(self._idx > 0)
         self.next_btn.setEnabled(self._idx < n - 1)
-        if not path:
-            self.label.clear_source("No product on screen.")
-            self.name_lbl.setText("")
-            self.gis_btn.setEnabled(False)
-            self.explain_btn.setEnabled(False)
-            self.folder_btn.setEnabled(False)
+        self._sync_save_buttons()
+        if s is None:
+            for b in (self.gis_btn, self.explain_btn, self.folder_btn):
+                b.setEnabled(False)
             self.setWindowTitle(f"FrostByte — {self._run_title}")
             return
-        self.name_lbl.setText(os.path.basename(path))
-        pix = _load_pixmap(path)
-        if pix is None:
-            self.label.clear_source(f"Preview failed: {path}")
-        else:
-            self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.label.set_source(pix)
-        clickable = os.path.exists(path + ".geo.json")
-        self.label.setCursor(Qt.CursorShape.PointingHandCursor if clickable
-                             else Qt.CursorShape.ArrowCursor)
-        self.label.setToolTip(
-            "Click anywhere on the map for a point forecast (plume / meteogram)"
-            if clickable else "")
-        self.gis_btn.setEnabled(clickable)
-        # Explain needs a readable image, not a georeference — so it is live for
-        # every product here. It is the one AI feature the bundled local model
-        # cannot serve (text-only), hence the explicit "vision" task kind.
-        self.explain_btn.setEnabled(os.path.exists(path) and fb_ai is not None
-                                    and fb_ai.available("vision"))
-        self.folder_btn.setEnabled(os.path.exists(path))
-        self.setWindowTitle(
-            f"FrostByte — {self._run_title}  ·  {os.path.basename(path)} "
-            f"({self._idx + 1}/{n})")
-
-    # -- actions -------------------------------------------------------------
-    def _gis(self):
-        self.owner._run_gis_export(self._current())
-
-    def _explain(self):
-        path = self._current()
-        self.owner.explain_image(path, f"{self._run_title} — "
-                                       f"{os.path.basename(path)}" if path else "")
-
-    def _folder(self):
-        path = self._current()
-        if path and os.path.exists(path):
-            self.owner._reveal_in_file_browser(path)
+        # GIS needs a georeference, which only a written product has: the
+        # sidecar is written beside the PNG. A live figure has no sidecar --
+        # keep it first and the button lights up.
+        self.gis_btn.setEnabled(bool(s.path)
+                                and os.path.exists(s.path + ".geo.json"))
+        # Explain needs a readable image, not a georeference, so it is live for
+        # every slide -- a live figure gets rasterized to the scratch on the
+        # way in. It is the one AI feature the bundled local model cannot serve
+        # (text-only), hence the explicit "vision" task kind.
+        self.explain_btn.setEnabled(
+            (s.live or (s.path and os.path.exists(s.path)))
+            and fb_ai is not None and fb_ai.available("vision"))
+        self.folder_btn.setEnabled(bool(s.path) and os.path.exists(s.path))
+        shown = os.path.basename(s.path) if s.path else s.title
+        self.jump.setToolTip(f"{shown}\n\nJump to any chart in this run")
+        self.setWindowTitle(f"FrostByte — {self._run_title}  ·  {shown} "
+                            f"({self._idx + 1}/{n})")
 
     def _unkept(self):
         """Which of the stack are still unkept previews."""
-        return self.owner._preview_paths(self._paths)
+        return self.owner._preview_paths([s.path for s in self._slides if s.path])
 
     def _sync_save_buttons(self):
         """Say what the buttons will actually DO with this stack.
 
-        The same word means two things depending on where the files came
-        from, so the label says which: a preview is KEPT into the output
-        tree, and something already in the tree is EXPORTED to a folder you
-        pick. Naming both "Save" and letting the behaviour differ silently
-        is how you end up with a copy somewhere you did not expect."""
-        unkept = self._unkept()
-        if unkept:
+        Off the CURRENT slide, because with live figures and files in the same
+        window the answer genuinely differs per slide and a stack-wide label
+        would be wrong for half of it."""
+        s = self._current()
+        n = len(self._slides)
+        if s is None:
+            self.save_one_btn.setEnabled(False)
+            self.save_btn.setEnabled(False)
+            return
+        if s.live:
+            self.save_one_btn.setText("💾 Keep this")
+            self.save_one_btn.setToolTip(
+                "Keep the chart on screen — your zoom and any sketch on it "
+                "included — in your output folder, beside this product's other "
+                "charts. Saved as “…_view”, because this is the working view "
+                "and not the printed deliverable: the banner plate, emblem and "
+                "stamp are off in here.")
+            self.save_btn.setText("💾 Keep all")
+            self.save_btn.setToolTip(
+                f"Keep all {n} page(s) of this run in your output folder, each "
+                "as it currently stands on screen.")
+        elif self._unkept():
             self.save_one_btn.setText("💾 Save this")
             self.save_one_btn.setToolTip(
                 "Keep this product: copy it into your output folder before "
                 f"the preview sweep takes it in {PREVIEW_KEEP_DAYS} days")
             self.save_btn.setText("💾 Save all")
             self.save_btn.setToolTip(
-                f"Keep all {len(unkept)} unsaved product(s) from this run: "
-                "copy them into your output folder")
+                f"Keep all {len(self._unkept())} unsaved product(s) from this "
+                "run: copy them into your output folder")
         else:
             self.save_one_btn.setText("💾 Save this as…")
             self.save_one_btn.setToolTip(
@@ -4678,30 +4836,154 @@ class ProductPreviewWindow(QWidget):
                 "already in your output folder; this is for sending it on.")
             self.save_btn.setText("💾 Save all to…")
             self.save_btn.setToolTip(
-                f"Write copies of all {len(self._paths)} charts into a "
-                "folder you choose. They are already in your output "
-                "folder; this is for sending them on.")
-        self.save_one_btn.setEnabled(bool(self._paths))
-        self.save_btn.setEnabled(bool(self._paths))
+                f"Write copies of all {n} charts into a folder you choose. "
+                "They are already in your output folder; this is for sending "
+                "them on.")
+        self.save_one_btn.setEnabled(True)
+        self.save_btn.setEnabled(True)
+
+    # -- actions -------------------------------------------------------------
+    def _gis(self):
+        s = self._current()
+        if s is not None and s.path:
+            self.owner._run_gis_export(s.path)
+
+    def _explain(self):
+        s = self._current()
+        if s is None:
+            return
+        path = s.path
+        if s.live and not path:
+            # Rasterize to the scratch so Explain works on a live figure too.
+            # This is a look, not a keep, so it does NOT go to the output tree.
+            try:
+                path = self._scratch_png(self._idx)
+            except Exception as e:                       # noqa: BLE001
+                self.owner._error(f"Could not render that chart to explain:\n{e}")
+                return
+        if path:
+            self.owner.explain_image(
+                path, f"{self._run_title} — {os.path.basename(path)}")
+
+    def _folder(self):
+        s = self._current()
+        if s is not None and s.path and os.path.exists(s.path):
+            self.owner._reveal_in_file_browser(s.path)
+
+    # -- saving --------------------------------------------------------------
+    # What a live keep writes is the figure AS IT STANDS: the axes carry the
+    # zoom, and the freehand strokes are real Line2D artists on them, so
+    # savefig picks up both without any special casing. That is the point --
+    # what you save is what you were looking at.
+    def _product_slug(self):
+        """The output-tree folder for a live keep. The explicit `product` the
+        launcher passed, else the first word of the run title ('weather_maps ·
+        wwaadv'), which is the same script stem. 'interactive' only if neither
+        is there, so a keep never lands loose in the root of the tree.
+
+        Off the STORED run title, never off windowTitle(): that carries the
+        'FrostByte — ' prefix and the current slide's name, so parsing it would
+        put a keep somewhere different depending on which page you were on."""
+        for cand in (self._product, self._run_title):
+            stem = str(cand or "").split("·")[0].strip()
+            stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")
+            if stem and stem != "Products":
+                return stem
+        return "interactive"
+
+    @staticmethod
+    def _stamp():
+        return datetime.now().strftime("%Y%m%d_%H%M")
+
+    def _slug(self, i):
+        """A filename for slide `i` from its title, e.g. 'CONUS Advisories' ->
+        'conus_advisories'. Titles come from the engine's own chart header, so
+        they are the words the forecaster already knows the chart by."""
+        try:
+            title = self._slides[i].title or f"page{i + 1}"
+        except Exception:
+            title = f"page{i + 1}"
+        stem = re.sub(r"[^A-Za-z0-9]+", "_", str(title)).strip("_").lower()
+        return stem or f"page{i + 1}"
+
+    def _write_figure(self, i, dest):
+        """Rasterize slide `i`'s figure to `dest`. Facecolor is taken from the
+        figure so the dark chart background survives -- savefig otherwise
+        defaults to white and hands back a chart nobody can read."""
+        fig = self._slides[i].fig
+        if fig is None:
+            raise OSError("that page has no figure to save")
+        fig.savefig(dest, dpi=150, facecolor=fig.get_facecolor(),
+                    edgecolor="none")
+        return dest
+
+    def _scratch_png(self, i):
+        """Slide `i` rendered into the preview scratch -- for Explain, which
+        needs a file to read but is not a request to keep anything."""
+        d = os.path.join(PREVIEW_ROOT, "_interactive")
+        os.makedirs(d, exist_ok=True)
+        return self._write_figure(
+            i, os.path.join(d, f"{self._slug(i)}_{self._stamp()}.png"))
+
+    def _keep_dest(self, i, stamp):
+        """Where a live slide is kept.
+
+        `_view` is in the name on purpose. A viewer keep is NOT the printed
+        deliverable: fb_figcapture renders these with fb_banner.LITE and
+        fb_watermark.LITE on, so the chart carries no banner plate, emblem,
+        stamp or byline -- and it may carry a freehand sketch that no product
+        run would ever produce. Dropping that into the product folder under a
+        name indistinguishable from the real thing is how a briefing goes out
+        with a chart that cannot be sourced.
+
+        The timestamp is wall clock, not a model run: successive keeps of the
+        same chart while you annotate it are different artifacts, and silently
+        overwriting the last one is the wrong answer."""
+        d = fb_paths.output_dir(self._product_slug())
+        base = f"{self._slug(i)}_view_{stamp}"
+        dest = os.path.join(d, base + ".png")
+        n = 2
+        while os.path.exists(dest):              # two keeps inside one minute
+            dest = os.path.join(d, f"{base}-{n}.png")
+            n += 1
+        return dest
+
+    def _keep_live(self, i, stamp):
+        dest = self._write_figure(i, self._keep_dest(i, stamp))
+        # The slide now HAS a file, so Folder (and GIS, if a sidecar ever
+        # turns up beside it) work on it like any other product.
+        self._slides[i].path = dest
+        return dest
 
     def _save_one(self):
-        """Save the chart on screen -- keep it if it is a preview, otherwise
-        write a copy where the user asks."""
-        path = self._current()
+        """Save the chart on screen. Keep a live view, keep an unkept preview,
+        export anything already in the output tree."""
+        s = self._current()
+        if s is None:
+            return
+        if s.live:
+            try:
+                dest = self._keep_live(self._idx, self._stamp())
+            except Exception as e:                       # noqa: BLE001
+                self.owner._error(
+                    f"Could not keep that chart in your output folder:\n{e}")
+                return
+            self.owner._flash_status(f"💾 Kept {os.path.basename(dest)} in "
+                                     f"{os.path.dirname(dest)}")
+            self._sync()
+            return
+        path = s.path
         if not path or not os.path.exists(path):
             return
         if self.owner._is_preview_path(path):
             try:
-                kept = self.owner._keep_preview(path)
+                s.path = self.owner._keep_preview(path)
             except OSError as e:
                 self.owner._error(f"Could not save to your output folder:\n{e}")
                 return
-            self._paths[self._paths.index(path)] = kept
-            self.owner._last_product_batch = (self._run_title,
-                                              list(self._paths))
-            self.owner._flash_status(f"💾 Saved to {os.path.dirname(kept)}")
-            self._sync_save_buttons()
-            self._render()
+            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._flash_status(f"💾 Saved to {os.path.dirname(s.path)}")
+            self._sync()
             return
         dest, _ = QFileDialog.getSaveFileName(
             self, "Save this chart", os.path.join(
@@ -4723,12 +5005,12 @@ class ProductPreviewWindow(QWidget):
         if not folder:
             return
         done, failed = 0, None
-        for path in self._paths:
-            if not os.path.exists(path):
+        for s in self._slides:
+            if not s.path or not os.path.exists(s.path):
                 continue
             try:
-                shutil.copy2(path, os.path.join(folder,
-                                                os.path.basename(path)))
+                shutil.copy2(s.path, os.path.join(folder,
+                                                  os.path.basename(s.path)))
                 done += 1
             except OSError as e:
                 failed = e
@@ -4739,25 +5021,46 @@ class ProductPreviewWindow(QWidget):
             self.owner._flash_status(f"💾 Saved {done} chart(s) to {folder}")
 
     def _save_all(self):
-        """Keep this run's whole stack. The window then works off the kept
-        copies, so Folder and GIS land in the output tree from here on."""
+        """Keep this run's whole stack -- one decision for the run, because
+        paging through four charts pressing Save four times is not a choice
+        anyone wants to make."""
+        live = [i for i, s in enumerate(self._slides) if s.live]
+        if live:
+            stamp = self._stamp()                # one stamp for the whole run
+            done, where, failed = 0, "", None
+            for i in live:
+                try:
+                    dest = self._keep_live(i, stamp)
+                    where = os.path.dirname(dest)
+                    done += 1
+                except Exception as e:           # noqa: BLE001
+                    failed = e
+                    break
+            if failed is not None:
+                self.owner._error(
+                    f"Kept {done} of {len(live)} before this stopped it:"
+                    f"\n{failed}")
+            if done:
+                self.owner._flash_status(f"💾 Kept {done} view(s) in {where}")
+            self._sync()
+            return
         if not self._unkept():
             # Nothing to keep -- these already live in the output tree, so
             # the only thing "save all" can mean is a copy somewhere else.
             self._export_all()
             return
         kept = []
-        for i, path in enumerate(self._paths):
-            if not self.owner._is_preview_path(path):
+        for s in self._slides:
+            if not s.path or not self.owner._is_preview_path(s.path):
                 continue
             try:
-                self._paths[i] = self.owner._keep_preview(path)
-                kept.append(self._paths[i])
+                s.path = self.owner._keep_preview(s.path)
+                kept.append(s.path)
             except OSError as e:
                 self.owner._error(f"Could not save to your output folder:\n{e}")
                 break
         if kept:
-            self.owner._last_product_batch = (self._run_title, list(self._paths))
+            self.owner._last_product_batch = (self._run_title, self.paths())
             self.owner._flash_status(
                 f"💾 Saved {len(kept)} product(s) to "
                 f"{os.path.dirname(kept[0])}")
@@ -4765,13 +5068,28 @@ class ProductPreviewWindow(QWidget):
             # output tree, which is exactly when the buttons become an
             # export. Leaving them dead there was what made an already-kept
             # stack unsaveable.
-            self._sync_save_buttons()
-            self._render()
+            self._sync()
 
-    def _on_map_click(self, fx, fy):
-        ll = self.owner._latlon_from_sidecar(self._current(), fx, fy)
+    def paths(self):
+        """The files this window is backed by, for the launcher's "reopen the
+        last batch" handle. Live slides that have not been kept have no file
+        and are simply not in it."""
+        return [s.path for s in self._slides if s.path]
+
+    # -- clicking the map ----------------------------------------------------
+    # Both kinds of slide can hand back a lat/lon, by different routes: a PNG
+    # through its .geo.json sidecar, a live cartopy axes through the canvas
+    # itself. They meet here, so the point-forecast menu is one behaviour.
+    def _on_map_click(self, i, fx, fy):
+        s = self._slides[i] if 0 <= i < len(self._slides) else None
+        if s is None or not s.path:
+            return
+        ll = self.owner._latlon_from_sidecar(s.path, fx, fy)
         if ll is not None:
             self.owner._show_point_inspect_menu(*ll)
+
+    def _on_pick(self, lon, lat):
+        self.owner._show_point_inspect_menu(lat, lon)
 
     def keyPressEvent(self, ev):
         k = ev.key()
@@ -5649,7 +5967,6 @@ class WeatherLauncherApp(QMainWindow):
         self._explain_dlg = None       # the one reusable ExplainDialog
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
         self._deck_web_page = None     # interactive copy of the slide on screen
-        self._viewer = None            # the one reusable InteractiveViewer
         self._interactive_switches = []   # every switch onto the same mode
         self._saved_look_combos = []   # every combo onto the Saved-look choice
 
@@ -5800,7 +6117,7 @@ class WeatherLauncherApp(QMainWindow):
         # list holds the live ref so it isn't GC'd, and the last batch lets
         # "⧉ Products" put it back after it's been closed.
         self._product_popups = []
-        self._product_win = None           # the one ProductPreviewWindow
+        self._product_win = None           # the one ProductWindow
         self._last_product_batch = None    # (title, [paths])
 
         self._anim_timer = QTimer(self)
@@ -6993,7 +7310,7 @@ class WeatherLauncherApp(QMainWindow):
         wants the same window back, in the same place)."""
         win = getattr(self, "_product_win", None)
         if win is None:
-            win = self._product_win = ProductPreviewWindow(self, "", [])
+            win = self._product_win = ProductWindow(self, "", [])
             self._product_popups.append(win)
         return win
 
@@ -7008,15 +7325,7 @@ class WeatherLauncherApp(QMainWindow):
         self._last_product_batch = (title, list(paths))
         win = self._product_window()
         win.set_stack(title, paths)
-        # showNormal, not show: a window left minimised stays minimised under
-        # a plain show() on X11, so the run would report products into a
-        # window the user never sees come back.
-        if win.isMinimized():
-            win.showNormal()
-        else:
-            win.show()
-        win.raise_()
-        win.activateWindow()
+        win.show_window()
         self._update_deck_nav()          # light up the ⧉ Products reopen button
 
     def _reopen_last_products(self):
@@ -10253,10 +10562,6 @@ class WeatherLauncherApp(QMainWindow):
         worker.sig_log.connect(on_log)
         worker.start()
 
-    def _interactive_viewer(self):
-        if self._viewer is None:
-            self._viewer = InteractiveViewer(self)
-        return self._viewer
 
     def _run_interactive(self, card, command, output_image_name, want_anim):
         """Render the product in-process and show its live figures in the shared
@@ -10291,7 +10596,7 @@ class WeatherLauncherApp(QMainWindow):
             # out for itself: under capture the engine's OUTPUT_DIR has
             # already been repointed at the scratch.
             product = os.path.splitext(os.path.basename(command[1]))[0]
-            self._interactive_viewer().show_pages(pages, title, product=product)
+            self._product_window().show_pages(pages, title, product=product)
             card.set_status(f"Interactive: {n} figure(s) — see viewer.")
             card.append_log(f"Opened {n} figure(s) in the interactive viewer.\n")
             card.mark_done(True)

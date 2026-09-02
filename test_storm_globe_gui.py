@@ -705,7 +705,7 @@ def test_the_product_window_is_a_real_window(launcher, tmp_path):
     from PyQt6.QtCore import Qt
     img = tmp_path / "AL052026_demo.png"
     img.write_bytes(b"")
-    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", [str(img)])
+    win = frostbyte_gui.ProductWindow(launcher, "demo", [str(img)])
     f = win.windowFlags()
     assert f & Qt.WindowType.WindowMinimizeButtonHint
     assert f & Qt.WindowType.WindowMaximizeButtonHint
@@ -727,7 +727,7 @@ def test_an_already_kept_stack_can_still_be_saved(launcher, monkeypatch,
         p_.write_bytes(b"x")
         imgs.append(str(p_))
     monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
-    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", imgs)
+    win = frostbyte_gui.ProductWindow(launcher, "demo", imgs)
     assert win.save_one_btn.isEnabled() and win.save_btn.isEnabled()
     # the LABEL says which of the two meanings applies
     assert "as" in win.save_one_btn.text() or "…" in win.save_one_btn.text()
@@ -751,7 +751,7 @@ def test_an_unkept_stack_still_means_keep(launcher, monkeypatch, tmp_path):
     kept = []
     monkeypatch.setattr(launcher, "_keep_preview",
                         lambda p: kept.append(p) or str(img))
-    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", [str(img)])
+    win = frostbyte_gui.ProductWindow(launcher, "demo", [str(img)])
     assert win.save_one_btn.text() == "💾 Save this"
     assert win.save_btn.text() == "💾 Save all"
     win._save_one()
@@ -770,7 +770,7 @@ def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
     monkeypatch.setattr(launcher, "_is_preview_path",
                         lambda p: state["preview"])
     monkeypatch.setattr(launcher, "_keep_preview", lambda p: str(img))
-    win = frostbyte_gui.ProductPreviewWindow(launcher, "demo", [str(img)])
+    win = frostbyte_gui.ProductWindow(launcher, "demo", [str(img)])
     state["preview"] = False           # the keep landed
     win._sync_save_buttons()
     assert win.save_btn.isEnabled(), "the stack became unsaveable after a keep"
@@ -780,7 +780,7 @@ def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
 
 
 def test_a_second_run_restocks_the_one_product_window(launcher, tmp_path):
-    """THE PILE. It used to be a fresh ProductPreviewWindow per run, cascaded
+    """THE PILE. It used to be a fresh product window per run, cascaded
     30px so a multi-basin evening didn't stack them exactly -- which is the
     tell: you ended up with a deck of near-identical windows on the taskbar,
     each with its own Save button, and nothing saying which held the charts
@@ -799,10 +799,10 @@ def test_a_second_run_restocks_the_one_product_window(launcher, tmp_path):
     launcher._product_popups = []
     launcher._open_product_popup(a, "run A")
     first = launcher._product_win
-    assert first is not None and first._paths == a
+    assert first is not None and first.paths() == a
     launcher._open_product_popup(b, "run B")
     assert launcher._product_win is first, "a second run opened a second window"
-    assert first._paths == b, "the window still holds the previous run's stack"
+    assert first.paths() == b, "the window still holds the previous run's stack"
     assert first._idx == 0, "restocking left the pager on a page that is gone"
     assert first._run_title == "run B"
     assert len(launcher._product_popups) == 1
@@ -824,4 +824,235 @@ def test_closing_the_product_window_keeps_it_for_the_next_run(launcher,
     launcher._open_product_popup([str(img), str(img)], "run B")
     assert launcher._product_win is win
     assert win.isVisible(), "the reused window never came back on screen"
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# ONE window for both kinds of product: live figures and files on disk
+# ---------------------------------------------------------------------------
+# These used to be two windows -- interactive_viewer.InteractiveViewer for the
+# figures an in-process render hands back, ProductPreviewWindow for the PNGs
+# the static subprocess writes -- so which tools you had depended on which way
+# the run had gone. What is pinned here is that they are one window now: one
+# pager over both kinds of slide, and each tool live exactly when it can work.
+import matplotlib                                                # noqa: E402
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt                                  # noqa: E402
+from interactive_viewer import Page                              # noqa: E402
+
+
+def _make_png(path, w=40, h=30):
+    """A real PNG, so QPixmap actually loads it."""
+    from PyQt6.QtGui import QImage, QColor
+    im = QImage(w, h, QImage.Format.Format_RGB32)
+    im.fill(QColor("#204060"))
+    im.save(str(path), "PNG")
+    return str(path)
+
+
+def _pages(n=2):
+    out = []
+    for i in range(n):
+        fig = plt.figure(figsize=(4, 3))
+        fig.add_subplot().plot([0, 1], [0, 1])
+        out.append(Page(fig, title=f"CONUS Advisories {i + 1}"))
+    return out
+
+
+def _live_window(launcher, n=2, product="weather_maps"):
+    launcher._product_win = None
+    launcher._product_popups = []
+    win = launcher._product_window()
+    win.show_pages(_pages(n), run_title="weather_maps · wwaadv",
+                   product=product)
+    app.processEvents()
+    return win
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    """An output tree of our own, so a keep never touches the real one."""
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(tmp_path))
+    return tmp_path
+
+
+def test_live_figures_and_files_share_one_window(launcher, tmp_path):
+    """THE MERGE. Both doors lead to the same window object -- the interactive
+    run's figures and the static run's PNGs are pages of one pager."""
+    img = tmp_path / "AL052026_cone.png"
+    img.write_bytes(b"x")
+    win = _live_window(launcher, 2)
+    assert len(win._slides) == 2 and all(s.live for s in win._slides)
+    launcher._open_product_popup([str(img), str(img)], "tropical_atl · AL05")
+    assert launcher._product_win is win, "the static route opened a 2nd window"
+    assert len(win._slides) == 2 and not any(s.live for s in win._slides)
+    win.close()
+
+
+def test_the_window_is_a_window_and_not_a_dialog(launcher, tmp_path):
+    """Qt.Dialog IS Qt.Window | 0x2, so OR-ing Qt.Window onto a dialog's flags
+    could never clear the Dialog bit -- the type is a field under
+    WindowType_Mask, not a bag of bits you add to. The old viewer's hints
+    arrived and were ignored, because the window still told the WM it was
+    _NET_WM_WINDOW_TYPE_DIALOG. Checking the hints alone does NOT catch it."""
+    from PyQt6.QtCore import Qt
+    win = _live_window(launcher, 1)
+    f = win.windowFlags()
+    assert (f & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
+    assert f & Qt.WindowType.WindowMinimizeButtonHint
+    assert f & Qt.WindowType.WindowMaximizeButtonHint
+    assert f & Qt.WindowType.WindowCloseButtonHint
+    win.close()
+
+
+def test_a_live_slide_is_kept_into_this_products_output_folder(launcher, tree):
+    """One click, no dialog: output/<product>/<YYYYMMDD>/, the same folder a
+    STATIC run of the same command writes into."""
+    from datetime import datetime
+    win = _live_window(launcher, 2)
+    assert win.save_one_btn.text() == "💾 Keep this"
+    win._save_one()
+    folder = tree / "weather_maps" / datetime.now().strftime("%Y%m%d")
+    kept = list(folder.iterdir())
+    assert len(kept) == 1 and kept[0].stat().st_size > 0
+    assert kept[0].name.startswith("conus_advisories_1_view_"), kept[0].name
+    win.close()
+
+
+def test_keeping_a_live_slide_gives_it_a_file_and_lights_up_folder(launcher,
+                                                                   tree):
+    """A slide can end up as BOTH kinds. Before the keep there is no file, so
+    Folder has nothing to reveal; after it, the slide is a product like any
+    other."""
+    win = _live_window(launcher, 1)
+    assert win._slides[0].path is None
+    assert not win.folder_btn.isEnabled()
+    win._save_one()
+    assert win._slides[0].path and os.path.exists(win._slides[0].path)
+    assert win.folder_btn.isEnabled(), "Folder stayed dead on a kept view"
+    win.close()
+
+
+def test_keep_all_writes_every_live_page_under_one_stamp(launcher, tree):
+    win = _live_window(launcher, 3)
+    assert win.save_btn.text() == "💾 Keep all"
+    win._save_all()
+    kept = sorted(p.name for p in (tree / "weather_maps").rglob("*.png"))
+    assert [n.split("_view_")[0] for n in kept] == [
+        "conus_advisories_1", "conus_advisories_2", "conus_advisories_3"]
+    assert len({n.split("_view_")[1] for n in kept}) == 1, "one run, one stamp"
+    win.close()
+
+
+def test_a_second_keep_in_the_same_minute_does_not_overwrite_the_first(launcher,
+                                                                       tree):
+    """Successive keeps while you annotate are different artifacts."""
+    win = _live_window(launcher, 1)
+    win._save_one()
+    win._slides[0].fig.axes[0].plot([0.2, 0.8], [0.8, 0.2], color="#FF3B30",
+                                    lw=4)
+    win._save_one()
+    kept = sorted((tree / "weather_maps").rglob("*.png"))
+    assert len(kept) == 2, [p.name for p in kept]
+    assert kept[0].read_bytes() != kept[1].read_bytes()
+    win.close()
+
+
+def test_a_sketch_and_a_zoom_are_in_what_gets_kept(launcher, tree):
+    """The point of keeping from HERE rather than re-running the product: the
+    strokes are real artists on the axes and the zoom is the axes' own limits,
+    so what lands on disk is the view you were reading."""
+    win = _live_window(launcher, 1)
+    ax = win._slides[0].fig.axes[0]
+    win._save_one()
+    ax.set_xlim(0.2, 0.4)
+    ax.plot([0.25, 0.35], [0.25, 0.35], color="#FF3B30", lw=4)
+    win._save_one()
+    a, b = sorted((tree / "weather_maps").rglob("*.png"))
+    assert a.read_bytes() != b.read_bytes()
+    win.close()
+
+
+def test_the_product_folder_falls_back_to_the_run_title(launcher, tree):
+    """Off the STORED run title, never off windowTitle() -- that carries the
+    'FrostByte — ' prefix and the current slide's name, so parsing it would
+    put a keep somewhere different depending on which page you were on."""
+    win = _live_window(launcher, 2, product=None)
+    assert win._product_slug() == "weather_maps"
+    win._goto(1)
+    assert win._product_slug() == "weather_maps"
+    win.close()
+
+
+def test_the_save_button_is_relabelled_per_slide(launcher, tmp_path,
+                                                 monkeypatch):
+    """Three meanings, and the label always says which. A stack-wide label
+    would be wrong for half a window that can hold both kinds."""
+    win = _live_window(launcher, 1)
+    assert win.save_one_btn.text() == "💾 Keep this"
+    img = tmp_path / "AL052026_a.png"
+    img.write_bytes(b"x")
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: True)
+    win.set_stack("demo", [str(img)])
+    assert win.save_one_btn.text() == "💾 Save this"
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
+    win._sync_save_buttons()
+    assert win.save_one_btn.text() == "💾 Save this as…"
+    win.close()
+
+
+def test_explain_reaches_a_live_figure_too(launcher, tmp_path, monkeypatch):
+    """Explain needs a readable image, not a georeference, so it should work
+    on either kind of slide -- it just could not reach a live one before,
+    because a captured figure is not a file anywhere. It gets rasterized to
+    the SCRATCH: explaining a chart is a look, not a request to keep it."""
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(tmp_path))
+    asked = []
+    monkeypatch.setattr(launcher, "explain_image",
+                        lambda path, title="": asked.append(path))
+    win = _live_window(launcher, 1)
+    win._explain()
+    assert len(asked) == 1 and os.path.exists(asked[0])
+    assert str(tmp_path) in asked[0], "an explain wrote into the output tree"
+    win.close()
+
+
+def test_gis_stays_off_for_a_live_slide_with_no_sidecar(launcher, tree):
+    """GIS needs a georeference, and the sidecar is written beside a real
+    product. A live figure has none."""
+    win = _live_window(launcher, 1)
+    assert not win.gis_btn.isEnabled()
+    win.close()
+
+
+def test_a_failed_keep_says_so_instead_of_raising(launcher, tree, monkeypatch):
+    said = []
+    monkeypatch.setattr(launcher, "_error", lambda msg, **k: said.append(msg))
+    win = _live_window(launcher, 1)
+    monkeypatch.setattr(win, "_keep_dest",
+                        lambda *a: (_ for _ in ()).throw(OSError("read-only")))
+    win._save_one()
+    win._save_all()
+    assert len(said) == 2, "a failed keep said nothing"
+    win.close()
+
+
+def test_paging_frees_the_pixmap_of_the_slide_you_left(launcher, tmp_path):
+    """Paging a stack of eight full-res charts while holding every one of them
+    decoded is a hundred megabytes for no reason."""
+    imgs = []
+    for n in ("a", "b"):
+        p_ = tmp_path / f"AL052026_{n}.png"
+        _make_png(p_)
+        imgs.append(str(p_))
+    launcher._product_win = None
+    launcher._product_popups = []
+    win = launcher._product_window()
+    win.set_stack("demo", imgs)
+    app.processEvents()
+    first = win.stack.widget(1)
+    assert first._src is not None, "the visible slide has no pixmap"
+    win._goto(1)
+    assert first._src is None, "the slide we left is still holding its pixmap"
+    assert win.stack.widget(2)._src is not None
     win.close()
