@@ -9215,13 +9215,49 @@ class WeatherLauncherApp(QMainWindow):
         # (Its content can run past a short window; the Browse map cannot be
         # capped by a viewport, which is why the wrap is per-sub-tab now
         # rather than a property of the whole tab.)
+        # Laid out the way the specialty tabs are: controls in a column on
+        # the left, the region map beside them with the whole height.
+        #
+        # NOT the 268px rail those use, though. These rows are wider than a
+        # specialty row -- 460px for EU, 776px for CONUS with its sector
+        # picker and Find/Save -- so a narrow column would wrap every one of
+        # them into a stack. Sized to the widest row instead, they each stay
+        # on one line and the whole catalogue reads down the page, which is
+        # what a rail is for in the first place. The map still comes out
+        # ahead: 1840x330 letterboxed becomes about 1050x830, half the width
+        # for two and a half times the height, and a world map wants height.
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
         QVBoxLayout(content).setContentsMargins(8, 8, 8, 8)
         scroll.setWidget(content)
-        self._meso_products_page = scroll
-        self.meso_subtabs.addTab(scroll, "Products")
+        # The SCROLLER is the controls column, whose width the map toggle
+        # changes; the PAGE is what the sub-tab strip holds. They used to be
+        # the same widget and the split made them different — and
+        # _goto_tab("Regional Maps"), the alias every reveal closure and
+        # polar shortcut still calls, does setCurrentWidget(page). Handed the
+        # scroller it matches no tab and silently does nothing.
+        self._meso_products_scroll = scroll
+        products = QWidget()
+        pv = QHBoxLayout(products)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(8)
+        # FIXED, not just capped: setWidgetResizable(True) makes the scroller
+        # size its child to the viewport, so its own sizeHint says nothing
+        # about how wide the rows are and the layout hands it far less than
+        # they need.
+        scroll.setFixedWidth(self._MESO_RAIL_W)
+        pv.addWidget(scroll, 0)
+        maphost = QWidget()
+        QVBoxLayout(maphost).setContentsMargins(0, 0, 0, 0)
+        pv.addWidget(maphost, 1)
+        self._meso_map_host = maphost
+        self._meso_products_split = pv
+        self._meso_products_page = products
+        self.meso_subtabs.addTab(products, "Products")
         self.meso_subtabs.setTabToolTip(
             1, "Make files: the regional analysis/forecast launcher (formerly "
                "the Regional Maps tab). Generate writes each product styled "
@@ -10232,7 +10268,10 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(panel)
 
         def _toggle():
-            show = not panel.isVisible()
+            # isHidden, not isVisible: the latter is the EFFECTIVE state and
+            # is False for everything on a tab that is not current, so the
+            # toggle could only ever open.
+            show = panel.isHidden()
             panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
@@ -10779,6 +10818,51 @@ class WeatherLauncherApp(QMainWindow):
     # tab's Products view. Still registered — and persisted — under the
     # "Regional Maps" key it had when it was a tab of its own.
     # ----------------------------------------------------------------------
+    def _meso_grid_columns(self, cols):
+        """Re-lay the region grid in `cols` columns, keeping its order.
+
+        A post-pass rather than a rewrite of the twelve region rows: they are
+        placed by hand at (row, col) all through setup_regional_maps_tab, and
+        threading a column count through every one of those calls would be a
+        much larger edit than reading the placement back and replaying it.
+
+        Two-up is right across a whole tab and wrong in an 812px column,
+        where the second column would be off the edge; one-up is right in the
+        column and wastes half a tab when the map is hidden. So it moves.
+        """
+        grid = getattr(self, "_meso_region_grid", None)
+        if grid is None or cols not in (1, 2):
+            return
+        if getattr(self, "_meso_grid_cols", 2) == cols:
+            return
+        items = []
+        for i in range(grid.count()):
+            it = grid.itemAt(i)
+            w = it.widget()
+            if w is None:
+                continue
+            r, c, rs, cs = grid.getItemPosition(i)
+            items.append((r, c, rs, cs, w))
+        # Reading order, so a section header still introduces its own regions.
+        items.sort(key=lambda t: (t[0], t[1]))
+        while grid.count():
+            grid.takeAt(0)
+        row, col = 0, 0
+        for _r, _c, _rs, cspan, w in items:
+            if cspan >= 2:                  # a section divider
+                if col:                     # close a half-filled row first
+                    row += 1
+                    col = 0
+                grid.addWidget(w, row, 0, 1, cols)
+                row += 1
+                continue
+            grid.addWidget(w, row, col)
+            col += 1
+            if col >= cols:
+                row += 1
+                col = 0
+        self._meso_grid_cols = cols
+
     def _build_region_picker_panel(self, lay):
         """Clickable world-map region picker at the top of the Products
         view. Hover a region box for a one-line readout of what it carries;
@@ -10805,9 +10889,15 @@ class WeatherLauncherApp(QMainWindow):
         D = fb_pickmap_data
         panel = fb_pickmap.PickMapPanel(
             D.WORLD_EXTENT, idle_text=D.REGION_IDLE)
-        panel.setFixedHeight(330)
-        panel.setSizePolicy(QSizePolicy.Policy.Expanding,
-                            QSizePolicy.Policy.Fixed)
+        # Beside the controls it owns its column, so it takes the height.
+        # Pinned to 330 only when it has to share the page top-to-bottom.
+        if getattr(self, "_meso_map_host", None) is None:
+            panel.setFixedHeight(330)
+            panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Fixed)
+        else:
+            panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Expanding)
         features = [fb_pickmap.Box(key, label, b[0], b[1], b[2], b[3], tip)
                     for key, label, b, tip, _disc in D.REGIONS]
         features += [fb_pickmap.Disc(key, label, lat, tip)
@@ -10818,8 +10908,28 @@ class WeatherLauncherApp(QMainWindow):
         v.addWidget(panel)
 
         def _toggle():
-            show = not panel.isVisible()
+            show = panel.isHidden()
             panel.setVisible(show)
+            # isHidden, not isVisible: the latter is False for everything on
+            # a sub-tab that is not current, so the toggle would only ever
+            # open. Same trap as the specialty rail's section folds.
+            host = getattr(self, "_meso_map_host", None)
+            if host is not None:
+                host.setVisible(show)
+                sc = getattr(self, "_meso_products_scroll", None)
+                if sc is not None:
+                    if show:
+                        sc.setFixedWidth(self._MESO_RAIL_W)
+                    else:
+                        sc.setMinimumWidth(0)
+                        sc.setMaximumWidth(self._QT_MAX_W)
+                split = getattr(self, "_meso_products_split", None)
+                if split is not None:
+                    split.setStretch(0, 0 if show else 1)
+                    split.setStretch(1, 1 if show else 0)
+                # Hidden map means a full-width page, which is what the
+                # two-up grid was written for.
+                self._meso_grid_columns(2 if not show else 1)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
@@ -10894,7 +11004,12 @@ class WeatherLauncherApp(QMainWindow):
         modes.addWidget(self._make_saved_look_combo())
         modes.addStretch(1)
         lay.addLayout(modes)
-        self._build_region_picker_panel(lay)
+        # Beside the controls now rather than above them (see
+        # setup_mesoanalysis_tab). Falls back to the top of this page if the
+        # host is missing, which is what a fb_pickmap-less install gets.
+        host = getattr(self, "_meso_map_host", None)
+        self._build_region_picker_panel(
+            host.layout() if host is not None else lay)
 
         # --- Grouped product catalogs (drive the two-stage pickers) -------
         # Labels are exactly the strings _ANALYSIS_CMD / the forecast
@@ -11085,6 +11200,9 @@ class WeatherLauncherApp(QMainWindow):
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         av.addWidget(grid_w)
+        # Kept so the two-up grid can be restacked into one column when the
+        # controls move into their own pane — see _meso_grid_columns.
+        self._meso_region_grid = grid
 
         def _tag(row_layout, text):
             lab = _bold(text); lab.setFixedWidth(54)
@@ -11702,6 +11820,12 @@ class WeatherLauncherApp(QMainWindow):
         self._on_fcst_mode()                   # gray the inactive output cluster
 
         lay.addStretch(1)
+        # Every region row exists now, so the two-up grid can be stacked into
+        # the column it lives in. Only when the map actually took the other
+        # half — without fb_pickmap there is no split and the page is the
+        # full-width one it always was.
+        if getattr(self, "_meso_map_host", None) is not None:
+            self._meso_grid_columns(1)
 
     # The rail is COD's. Their satrad page is #navigation at a fixed 250px on
     # the left and #display taking the whole remaining ~80%, with the imagery
@@ -11712,6 +11836,15 @@ class WeatherLauncherApp(QMainWindow):
     # the card and the sector list share one narrow column and the map gets
     # everything else, in both axes.
     _RAIL_W = 268           # COD's 250 + room for our combos' text
+    # The Products view's column. Wider than _RAIL_W on purpose: its widest
+    # row (CONUS -- sector combo, archive button, group, product, Generate +
+    # Find + Save) needs 776px to stay on one line, and a row that wraps is
+    # the thing this layout exists to avoid.
+    # 776 for the row itself, plus the page margins, the card's own padding
+    # and room for the vertical scrollbar. Short of this the CONUS row's
+    # Generate / Find / Save fall off the edge of a pane whose horizontal
+    # scrollbar is deliberately off, which is a button you cannot reach.
+    _MESO_RAIL_W = 860
 
     def _make_rail(self):
         """The left column: a fixed-width scroller that a card can be built
@@ -15186,6 +15319,31 @@ class WeatherLauncherApp(QMainWindow):
         parts.reverse()
         return "/".join(parts)
 
+    def _ui_state_attr_names(self):
+        """widget id -> the attribute it is bound to on this window.
+
+        Built once and cached. This is the key saved picker state SHOULD have
+        been using all along: `self.conus_sector` is the same name whatever
+        layout the combo is sitting in, whereas the positional path it used
+        before changed the moment a widget gained a parent — which is exactly
+        what the specialty rail and the Products column did to it, and would
+        have cost a whole session's pickers on both tabs.
+
+        Measured on this build: 229 of 245 tracked widgets are bound to an
+        attribute, and none is bound to two. The other 16 keep the old path.
+        """
+        cached = getattr(self, "_ui_attr_names", None)
+        if cached is not None:
+            return cached
+        rev = {}
+        for name, val in vars(self).items():
+            if name.startswith("_ui_attr"):
+                continue
+            if isinstance(val, (QComboBox, QCheckBox, QLineEdit)):
+                rev.setdefault(id(val), name)
+        self._ui_attr_names = rev
+        return rev
+
     def _ui_state_slots(self, tab):
         """[(widget, key), ...] for one tab, in traversal order.
 
@@ -15199,8 +15357,12 @@ class WeatherLauncherApp(QMainWindow):
         if page is None:
             return []
         slots, seen = [], {}
+        names = self._ui_state_attr_names()
         for w in self._ui_state_widgets(tab):
-            key = self._ui_state_path(w, page)
+            # "@name" cannot collide with a path, which is always a chain of
+            # "Class@slot" steps and never starts with the marker.
+            key = names.get(id(w))
+            key = f"@{key}" if key else self._ui_state_path(w, page)
             if key is None:
                 continue
             n = seen.get(key, 0) + 1
@@ -15226,6 +15388,59 @@ class WeatherLauncherApp(QMainWindow):
     def _restore_ui_state(self):
         """Re-apply last session's pickers, saved on close."""
         self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
+
+    @staticmethod
+    def _ui_state_subtab_of(path):
+        """Which sub-tab a positional path is under, or "" for none. The path
+        format names sub-tabs by label ("QWidget@tab:Snow"), which is the one
+        part of it that never moved."""
+        m = re.search(r"@tab:([^/]*)", path or "")
+        return m.group(1) if m else ""
+
+    def _ui_state_migrate_paths(self, tab, entries, slots):
+        """Rescue a snapshot whose keys are paths into a layout that is gone.
+
+        The paths cannot be matched — they describe where widgets USED to
+        sit. What survives is the order they were written in, because both
+        then and now the list comes from _ui_state_widgets walking
+        findChildren, and a layout change moves widgets deeper without
+        reordering them.
+
+        Replayed PER SUB-TAB rather than per tab. A whole-tab replay has to
+        decline if anything anywhere on the tab gained or lost a widget, and
+        on Specialty Plots something had: the Aviation rows picked up a
+        control after this snapshot was written, which under a single replay
+        would have cost the seven innocent sub-tabs their pickers too. The
+        sub-tab is the one thing the old key still tells us reliably, so each
+        is checked and replayed on its own — Aviation declines, Tropical and
+        Snow and the rest come back.
+        """
+        page = self._tab_pages.get(tab)
+        if page is None:
+            return {}
+        saved = {}
+        for key, ent in entries.items():
+            saved.setdefault(self._ui_state_subtab_of(key), []).append(ent)
+        current = {}
+        for w, key in slots:
+            path = self._ui_state_path(w, page) or ""
+            current.setdefault(self._ui_state_subtab_of(path), []).append(
+                (w, key))
+        out = {}
+        for bucket, want in current.items():
+            have = saved.get(bucket)
+            if not have or len(have) != len(want):
+                continue                      # this sub-tab changed shape
+            pairs = []
+            for (w, key), ent in zip(want, have):
+                if (not isinstance(ent, (list, tuple)) or len(ent) < 2
+                        or ent[0] != self._ui_state_kind(w)):
+                    pairs = None
+                    break
+                pairs.append((key, list(ent)))
+            if pairs:
+                out.update(pairs)
+        return out
 
     def _ui_state_from_positional(self, tab, entries, slots):
         """Read a pre-path snapshot — one flat list per tab, replayed by index.
@@ -15271,6 +15486,24 @@ class WeatherLauncherApp(QMainWindow):
             entries = saved.get(tab)
             if isinstance(entries, list):     # snapshot from before the keys
                 entries = self._ui_state_from_positional(tab, entries, slots)
+            elif isinstance(entries, dict) and not any(
+                    k.startswith("@") for k in entries):
+                # A snapshot from before the keys were attribute names: every
+                # key is a positional path, and those paths described a layout
+                # that no longer exists. They cannot be matched, but the ORDER
+                # they were written in is still the order the widgets come
+                # back in -- _ui_state_widgets walks findChildren, and neither
+                # the specialty rail nor the Products restack changed the
+                # sequence tracked widgets appear in, only their depth. So
+                # replay by position, under the same two guards the old
+                # list-format migration used: the count has to match and so
+                # does the kind sequence, since a single added checkbox would
+                # otherwise land every value one slot off.
+                #
+                # Worst case this declines and the tab opens on defaults,
+                # which is what would have happened anyway. Best case a whole
+                # session's pickers survive a layout change.
+                entries = self._ui_state_migrate_paths(tab, entries, slots)
             if not isinstance(entries, dict):
                 continue
             # Keyed, so a widget that has moved, been added or been removed
@@ -17057,7 +17290,10 @@ class WeatherLauncherApp(QMainWindow):
         QTimer.singleShot(0, self._apply_specialty_mode)
 
         def _toggle():
-            show = not panel.isVisible()
+            # isHidden, not isVisible: the latter is the EFFECTIVE state and
+            # is False for everything on a tab that is not current, so the
+            # toggle could only ever open.
+            show = panel.isHidden()
             panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
