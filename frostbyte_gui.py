@@ -3927,13 +3927,25 @@ class StormGlobeWindow(QWidget):
             self._timer.start(self.POLL_MS)
 
     def globe_ready(self):
-        """Has a page actually painted? What the boot window waits on.
+        """Has a page actually landed AT A SIZE? What the boot window waits on.
 
-        A QWebEngineView handed a page that has not finished loading is a
-        blank rectangle the size of the map, and the splash closing over one
-        is exactly the empty pane the Tropical tab used to open on.
+        Both halves matter. A QWebEngineView handed a page that has not
+        finished loading is a blank rectangle the size of the map — but a
+        finished load is not enough either, because a view that has never
+        been laid out hands the page no size to work with and its canvas
+        comes out one pixel square. loadFinished fires over that quite
+        happily, which is how the splash used to close on a black globe.
+
+        The width check is the cheap synchronous half of that: no geometry,
+        no page. main() lays the window out before the warm-up so this is
+        satisfied honestly rather than waited out.
         """
-        return bool(self._ready)
+        if not self._ready:
+            return False
+        try:
+            return self._view.width() > 1
+        except RuntimeError:
+            return True                  # the view is gone; do not stall boot
 
     # -- the pick ----------------------------------------------------------
     def _poll(self):
@@ -13196,6 +13208,12 @@ class WeatherLauncherApp(QMainWindow):
         #   land_on_globe — the LANDING VIEW, a built page off local disk in
         #     about a second. That one IS waited on (bottom of this method),
         #     and starting it here is what usually makes the wait free.
+        # BEFORE either globe is warmed: a web view with no geometry hands
+        # its page no size — and worse, never finishes loading at all. The
+        # pass makes each web tab current for a moment and builds the storm
+        # globe while its own tab is up. See _layout_web_tabs.
+        self._layout_web_tabs()
+
         meso = getattr(self, "_meso", None)
         if meso is not None:
             try:
@@ -13274,7 +13292,6 @@ class WeatherLauncherApp(QMainWindow):
         # reason the meso one is — a page that has not landed in eight
         # seconds is not worth holding the whole application shut for, and
         # it goes on loading behind the launcher either way.
-        self._enable_tropical_globe()
         globe = getattr(self, "_storm_globe_win", None)
         if globe is not None and hasattr(globe, "globe_ready"):
             try:
@@ -13283,6 +13300,68 @@ class WeatherLauncherApp(QMainWindow):
                           detail=self._storm_globe_boot_detail())
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Storm globe wait skipped: {e}")
+
+    def _layout_web_tabs(self):
+        """Give the tabs that carry a web view real geometry, briefly.
+
+        The last piece of the black-globe bug. main() shows the window with
+        WA_DontShowOnScreen so everything lays out without appearing — but
+        Qt only lays out the VISIBLE path, and a QTabWidget page that is not
+        current gets a stub 640x480 that never reaches its children. The
+        globes sat at 100x30, handed their pages no size, and the canvas came
+        out one pixel square exactly as before.
+
+        So each web tab is made current for a moment. Measured: with the tab
+        current the storm globe's view is 1592x813 and its canvas comes back
+        [1592, 813]; without it, 100x30 and nothing drawn. Nothing is on the
+        desktop while this happens, and whatever tab the session restored is
+        put back before the splash closes.
+        """
+        tabs = getattr(self, "tabs", None)
+        if tabs is None:
+            return
+        was_main = tabs.currentIndex()
+        was_sub = {}
+        for attr in ("specialty_subtabs", "meso_subtabs"):
+            sub = getattr(self, attr, None)
+            if sub is not None:
+                was_sub[attr] = sub.currentIndex()
+        try:
+            for tab_name, sub_attr, sub_name in (
+                    ("Specialty Plots", "specialty_subtabs", "Tropical"),
+                    ("Mesoanalysis", "meso_subtabs", "Browse")):
+                for i in range(tabs.count()):
+                    if self._tab_name(i) != tab_name:
+                        continue
+                    tabs.setCurrentIndex(i)
+                    sub = getattr(self, sub_attr, None)
+                    if sub is not None:
+                        for j in range(sub.count()):
+                            if self._sub_tab_name(sub, j) == sub_name:
+                                sub.setCurrentIndex(j)
+                                break
+                    QApplication.processEvents()
+                    if tab_name == "Specialty Plots":
+                        # Here, not before: this is the only moment the
+                        # Tropical page has real geometry to give the globe.
+                        self._enable_tropical_globe()
+                        QApplication.processEvents()
+                    break
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("web-tab layout pass skipped: %s", e)
+        finally:
+            for attr, idx in was_sub.items():
+                sub = getattr(self, attr, None)
+                if sub is not None:
+                    try:
+                        sub.setCurrentIndex(idx)
+                    except RuntimeError:
+                        pass
+            try:
+                tabs.setCurrentIndex(was_main)
+            except RuntimeError:
+                pass
+            QApplication.processEvents()
 
     def _storm_globe_boot_detail(self):
         """The globe being opened, named: how fresh the build is, so the
@@ -18975,7 +19054,7 @@ class WeatherLauncherApp(QMainWindow):
             if row is not None:
                 self._flash_row(row)
 
-    def _tropical_globe(self):
+    def _tropical_globe(self, start=True):
         """The storm globe widget, built and already loading. One, ever.
 
         Deliberately NOT tied to the Tropical tab being current: the splash
@@ -18992,14 +19071,24 @@ class WeatherLauncherApp(QMainWindow):
             win.picked.connect(self._apply_active_storm)
             win.pointPicked.connect(self._on_globe_point)
             self._storm_globe_win = win
-            # Starts the page: a cached build opens off local disk in about
-            # a second, which is what makes waiting on it at the splash
-            # affordable. A stale one refreshes itself behind the page.
-            try:
-                win.rebuild()
-            except Exception as e:                       # noqa: BLE001
-                logging.warning("storm globe build skipped: %s", e)
+            # `start` off means "made, but do not load yet". Chromium does
+            # not FINISH a load for a view with no geometry — loadStarted
+            # fires, loadFinished never does — so the page must not be
+            # handed over until the widget is in a laid-out tab. See
+            # _enable_tropical_globe.
+            if start:
+                self._start_globe_page(win)
         return win
+
+    @staticmethod
+    def _start_globe_page(win):
+        """Hand the globe its page: a cached build opens off local disk in
+        about a second, which is what makes waiting on it at the splash
+        affordable. A stale one refreshes itself behind the page."""
+        try:
+            win.rebuild()
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("storm globe build skipped: %s", e)
 
     def _enable_tropical_globe(self):
         """Let the Tropical tab have its globe, now the window is up.
@@ -19014,8 +19103,20 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._globe_tab_ready = True
         try:
-            self._tropical_globe()          # build + start loading now
+            # MADE, HOSTED, LAID OUT, and only then handed its page — in
+            # that order, because Chromium will not finish a load for a view
+            # with no geometry. Building and loading in one step started the
+            # page at 100x30 and it never landed at all.
+            win = self._tropical_globe(start=False)
+            host = self._specialty_rail_hosts.get("Tropical")
+            if (win is not None and host is not None and not win.popped_out
+                    and win.parentWidget() is not host):
+                host.layout().addWidget(win, 1)
+                win.show()
             self._rehome_specialty_map()
+            QApplication.processEvents()    # the geometry lands here
+            if win is not None:
+                self._start_globe_page(win)
         except Exception as e:                           # noqa: BLE001
             logging.warning("tropical globe not hosted: %s", e)
 
@@ -23425,9 +23526,28 @@ if __name__ == "__main__":
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
     if _BOOT:
+        # LAID OUT FIRST, and this is not cosmetic.
+        #
+        # The warm-up loads two globes into QWebEngineViews, and a view that
+        # has never been laid out has no size to give the page: measured on
+        # xcb, the page loads, loadFinished fires, and its canvas comes out
+        # ONE PIXEL SQUARE. Both globes therefore reported "ready" to the
+        # boot window over a map that had drawn nothing, and the tab opened
+        # black and filled in seconds later once the widget finally had
+        # geometry -- which is exactly what Evan saw on both tabs.
+        #
+        # WA_DontShowOnScreen is the fix: the window is shown, so every child
+        # gets real geometry and the pages lay out at full size, but it is
+        # never mapped onto the desktop, so nothing appears in front of the
+        # splash. Cleared below, and the hide/show is what re-maps it for
+        # real -- toggling the attribute on a window already shown does not.
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        win.show()
         # Everything that used to load in front of the user happens here, with
-        # the launcher window still hidden behind the boot box.
+        # the launcher window still invisible behind the boot box.
         win.prewarm_imagery(_BOOT)
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+        win.hide()
         win.show()
         _BOOT.finish()
     else:

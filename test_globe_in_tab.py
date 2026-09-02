@@ -339,3 +339,70 @@ def test_the_boot_line_names_what_is_opening(win):
     detail = win._storm_globe_boot_detail()
     assert isinstance(detail, str) and detail
     assert "systems" in detail
+
+
+# --------------------------------------------------------------------------
+# the black-globe bug
+# --------------------------------------------------------------------------
+def test_a_view_with_no_geometry_is_not_ready(win):
+    """THE BUG. Measured on xcb: a QWebEngineView that has never been laid
+    out fires loadStarted and never loadFinished, and if it does land the
+    canvas comes out ONE PIXEL SQUARE. loadFinished alone therefore reported
+    'ready' over a map that had drawn nothing, and both tabs opened black and
+    filled in seconds later."""
+    globe = win._storm_globe_win
+    was = globe._ready
+    try:
+        globe._ready = True
+        real = globe._view.width()
+        assert globe.globe_ready() == (real > 1)
+    finally:
+        globe._ready = was
+
+
+def test_the_page_is_not_handed_over_before_the_widget_is_laid_out(win):
+    """Ordering, not decoration: building and loading in one step started
+    the page at 100x30 and it never landed at all. `start=False` makes it,
+    hosting and layout give it a size, and only then does it get the page."""
+    calls = []
+    real = G.WeatherLauncherApp._start_globe_page
+    G.WeatherLauncherApp._start_globe_page = staticmethod(
+        lambda w: calls.append(w))
+    saved = win._storm_globe_win
+    try:
+        win._storm_globe_win = None
+        made = win._tropical_globe(start=False)
+        assert made is not None
+        assert calls == [], "the page was handed over before any layout"
+        win._tropical_globe(start=True)   # already made; must not re-load
+        assert calls == []
+    finally:
+        G.WeatherLauncherApp._start_globe_page = real
+        win._storm_globe_win = saved
+
+
+def test_the_layout_pass_puts_every_tab_back(win):
+    """It makes the web tabs current for a moment to give their pages a
+    size. Whatever the session restored has to be what the splash opens on."""
+    tabs = win.tabs
+    for i in range(tabs.count()):
+        if win._tab_name(i) == "State Maps":
+            tabs.setCurrentIndex(i)
+            break
+    _goto(win, "Snow")
+    before_main = win._tab_name(tabs.currentIndex())
+    before_sub = win._sub_tab_name(win.specialty_subtabs)
+    win._layout_web_tabs()
+    QApplication.processEvents()
+    assert win._tab_name(tabs.currentIndex()) == before_main
+    assert win._sub_tab_name(win.specialty_subtabs) == before_sub
+
+
+def test_the_layout_pass_survives_a_missing_tab_strip(win):
+    """It runs at boot, where half the app may not exist yet."""
+    saved = win.tabs
+    try:
+        win.tabs = None
+        win._layout_web_tabs()          # must not raise
+    finally:
+        win.tabs = saved
