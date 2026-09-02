@@ -26,10 +26,32 @@ This works on any map that was drawn with georeferencing---the analysis, forecas
 regional maps---because each one saves a small sidecar file recording how its pixels map to
 the Earth.
 
+\section{Right-click: what is here?}
+\label{sec:rightclick}
+
+A left-click asks \emph{what can I make for this spot?} A \textbf{right-click} asks a
+different question---\emph{what is already here?}---and the answer is whatever document or
+number stands behind the thing under your cursor. It works on the app's live maps, and what
+comes back depends on what kind of map it is.
+
+\begin{optbox}[What a right-click returns]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Aviation} & The \textbf{bulletin the agency actually issued} for that hazard---the AIRMET or SIGMET text, verbatim and attributed, rather than a paraphrase of the polygon you clicked (Chapter~\ref{ch:aviation}).\\
+\menu{Tropical} & \textbf{What the Hurricane Center or the Joint Typhoon Warning Center wrote} about that storm, verbatim and attributed (Chapter~\ref{ch:tropical}).\\
+\menu{Mesoanalysis} & The \textbf{value of the field} under the point, which model answered there, and the nearby pressure center---plus that station's own METAR or buoy report if you clicked a plotted station (Section~\ref{sec:globeask}).\\
+\menu{Satellite \& Radar} & \textbf{What is under the point}: the sectors that overlap it, and what the imagery and the live hazard layers say is there (Chapter~\ref{ch:satradar}).\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The common thread is that none of it is re-derived. Where an agency published prose, you
+get the prose; where the answer is a number, you get the number in its own units, with the
+source and the time it belongs to.
+
 \subsection{Pick a point without making a map first}
 
 You do not need a rendered product just to click a location. The \uikey{Pick a point}
-button on the Preview deck bar drops a plain, clickable \textbf{locator basemap} onto the
+button on the Preview bar drops a plain, clickable \textbf{locator basemap} onto the
 deck---choose \menu{CONUS}, \menu{World}, one of the SPC mesoscale sectors, or an
 individual US state or territory (a tight zoom with county lines, ideal for picking an
 exact town)---and then click it exactly as you would any other map. The locator is georeferenced like every other
@@ -68,7 +90,7 @@ FrostByte keeping an eye on the places you care about.
 \section{GIS export}
 
 Any map in the \menu{Preview} can leave the app and enter a GIS. Press the \uikey{GIS} button
-on the Preview deck bar and FrostByte writes the current map as a \textbf{GeoTIFF}, a
+on the Preview bar---or in the product window---and FrostByte writes the current map as a \textbf{GeoTIFF}, a
 \textbf{KMZ} (for Google Earth), and a \textbf{world file}---all correctly georeferenced in
 WGS84---into a \texttt{gis/} folder beside the image.
 
@@ -82,7 +104,7 @@ the app as a real figure. Pan it, zoom it, hover it, and nothing is written anyw
 you save it from the viewer.
 
 \begin{findbox}
-\textbf{Find it:} the \menu{Live figures} switch at the top of the \menu{Regional Maps}
+\textbf{Find it:} the \menu{Live figures} switch at the top of the \menu{Mesoanalysis}
 tab, or the \menu{Interactive} switch on the \menu{Storm Tracker} row
 (Chapter~\ref{ch:tropical}). It is one mode with two switches---either one shows and sets
 it---and FrostByte remembers it between launches.
@@ -99,7 +121,7 @@ falls back to a normal run rather than failing.
 little more time up front (the render happens in the app, satellite underlays and all) and
 leaves no file behind. Use the save button on the figure's own toolbar---which also
 carries the pan and zoom tools---for a PNG, or turn the switch off for the ordinary
-render-to-file path with the Preview deck and its \uikey{Save}
+render-to-file path with the product window and its \uikey{Save this}
 (Section~\ref{sec:previewfirst}).
 \end{tipbox}
 

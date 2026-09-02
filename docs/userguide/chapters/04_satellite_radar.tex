@@ -35,6 +35,13 @@ the storms-refresh button to update the list) to auto-center on it---plus toggle
 \emph{GLM} lightning overlay and a \emph{radar} overlay, a \emph{next-passes} predictor
 for the microwave birds, and an \emph{Animate} row for looped imagery.
 
+Both overlays reach the \textbf{live map under the switch}, not just the file a
+\uikey{Generate} writes---so what you toggle and what you are looking at agree without
+paying for a render to find out. They come from the same sources the products use, in the
+same colors, and in a loop each frame takes the radar sweep nearest its \emph{own} time: an
+hour of moving cloud tops over one frozen instant of echoes reads as a storm that stopped
+raining.
+
 \section{The live sector map}
 \label{sec:sectormap}
 
@@ -55,6 +62,20 @@ satellite you picked. Click a region and the map rebuilds as that region's own v
 sectors only, framed on them, and the imagery refetched at that extent, so a CONUS page
 is genuinely sharper rather than merely bigger. A breadcrumb and a \uikey{Back} button
 above the map are the way out.
+
+\textbf{Rest the cursor on a box} and the panel drills into it on its own: reframed on
+that sector, with the loop refetched at its extent. That earns its keep on the small
+ones---the eleven SPC mesoscale sectors stack across the middle of a CONUS frame, each a
+couple of hundred pixels of a picture drawn for a domain thirty times its size.
+
+\begin{tipbox}
+\textbf{Right-click asks what is underneath.} These maps are pictures---an imagery sector
+is a crop, not something anyone wrote a bulletin about---so a right-click answers the
+question the picture itself raises: \emph{that is a cloud top, or an echo, so what is going
+on down there?} The nearest reporting station answers verbatim, with how far away it is and
+its own report time, alongside the one thing only the map knows: which of the boxes stacked
+on that spot actually cover it.
+\end{tipbox}
 
 \begin{optbox}[Working the map]
 \begin{tabularx}{\linewidth}{@{}lX@{}}

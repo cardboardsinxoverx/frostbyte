@@ -1,6 +1,6 @@
 # FrostByte User Guide
 
-A ~81-page landscape practical guide to the FrostByte app: a tour of the interface, then
+A ~95-page landscape practical guide to the FrostByte app: a tour of the interface, then
 a walkthrough of every product family, with real screenshots. Source-controlled and
 rebuildable (the old `FrostByte_User_Guide.pdf` and `FrostByte-Install-Guide.pdf` at the
 repo root had no source, still said v0.1.0, and shipped inside both installers; they were
