@@ -3289,24 +3289,26 @@ class StormTextWindow(QDialog):
             self._tabs.addTab(body, label)
 
 
-class MesoPointWindow(QDialog):
-    """Everything the meso globe is carrying at one point.
+class PointWindow(QDialog):
+    """Everything the app knows about one point on a map.
 
-    The hover strip answers the question in one line because it has to fit
-    in one line. This is the same question asked properly: the product's own
-    value in its own units, the wind as speed AND direction AND components,
-    which model actually answered, the pressure centre you are standing
-    near, and — when the right-click landed on a station — what that station
-    itself reported.
+    Two maps ask this and get different answers, which is why the window
+    takes SECTIONS rather than a fixed layout. The meso globe answers with
+    the field it is carrying there — the product's own value in its own
+    units, the wind three ways, which model actually answered, the pressure
+    centre you are standing near. The satellite and radar maps answer with
+    the sectors covering the spot and the nearest station's live report,
+    because a picture of a cloud top raises the question of what is going
+    on underneath it and cannot answer it.
 
-    A field map has no drawn thing with a document behind it the way a
-    SIGMET or a cyclone does, so on this globe the POINT is the subject.
-    Two clocks are shown on purpose and never merged: the build's valid
-    time, which is when the grids were good for, and the report's own time,
-    which is when the observer took it. A station model plotted from a
-    45-minute-old build sitting beside a METAR issued ten minutes ago is a
-    normal, informative disagreement, and collapsing them into one "valid"
-    line would hide it.
+    Neither map has a drawn thing with a document behind it the way a SIGMET
+    or a cyclone does, so on both of them the POINT is the subject.
+
+    Where two clocks appear they are never merged: a build's valid time says
+    when the grids were good for, a report's own group says when the
+    observer took it. Those routinely disagree by half an hour, the
+    disagreement is information, and one "valid" line covering both would
+    hide it.
     """
 
     def __init__(self, parent=None, size=(720, 620)):
@@ -3379,6 +3381,25 @@ class MesoPointWindow(QDialog):
             return []
         w = max(len(a) for a, _b in rows)
         return ["  %-*s   %s" % (w, a, b) for a, b in rows]
+
+    def show_sections(self, head, sub, sections):
+        """Fill the window from [(HEADING, body), ...], where a body is
+        either a list of (label, value) rows or a list of ready lines. The
+        callers know their own subject; this knows the house layout."""
+        self._head.setText(head)
+        self.setWindowTitle("FrostByte — " + head)
+        self._sub.setText(sub)
+        out = []
+        for title, body in sections:
+            if out:
+                out.append("")
+            out.append(title)
+            rows = list(body or [])
+            if rows and isinstance(rows[0], (tuple, list)):
+                out += self._table([(str(a), str(b)) for a, b in rows])
+            else:
+                out += ["  " + str(ln) for ln in rows]
+        self.body.setPlainText("\n".join(out))
 
     def show_point(self, d, report=None, why=None):
         """Fill the window. `report` is (text, source) once a station's own
@@ -18076,8 +18097,66 @@ class WeatherLauncherApp(QMainWindow):
         next spot."""
         win = getattr(self, "_mesoptwin", None)
         if win is None:
-            win = MesoPointWindow(self)
+            win = PointWindow(self)
             self._mesoptwin = win
+        return win
+
+    def _on_map_point(self, lon, lat, sectors=(), which=""):
+        """A right-click on the satellite or radar map asked what is at a
+        spot.
+
+        These maps are PICTURES — imagery sectors and echo mosaics — so
+        unlike a SIGMET or a cyclone there is no document behind the thing
+        under the cursor. What the question really means here is the one a
+        picture raises and cannot answer: that is a cloud top / an echo, so
+        what is it doing on the ground underneath? The nearest reporting
+        station answers that, verbatim.
+
+        The sector list rides along because it is the other thing only the
+        map knows: which of the boxes stacked on that spot actually cover
+        it.
+        """
+        win = self._map_point_window()
+        head = PointWindow.place(lat, lon)
+        sub = which or "Map point"
+        boxes = [("", s) for s in (sectors or [])] or [("", "(none here)")]
+        sections = [("SECTORS COVERING THIS POINT", [s for _b, s in boxes]),
+                    ("NEAREST REPORTING STATION", ["asking the AWC…"])]
+        win.show_sections(head, sub, sections)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        if fb_station_report is None:
+            return
+
+        def _work():
+            return fb_station_report.nearest_metar(lat, lon)
+
+        def _done(st):
+            if not isinstance(st, dict):
+                body = ["no station within about a degree of here reported "
+                        "recently — open ocean, or the network is down"]
+            else:
+                where = "%s%s · %.0f km away" % (
+                    st.get("id") or "?",
+                    "  " + st["name"] if st.get("name") else "", st["km"])
+                body = [where, "", st["raw"]]
+                if st.get("time"):
+                    body.insert(1, "reported %s (its own clock, not the "
+                                   "picture's)" % st["time"])
+            win.show_sections(head, sub,
+                              [("SECTORS COVERING THIS POINT",
+                                [s for _b, s in boxes]),
+                               ("NEAREST REPORTING STATION", body)])
+
+        self._run_ai(_work, _done)
+
+    def _map_point_window(self):
+        """The one map-point window, kept and restocked."""
+        win = getattr(self, "_mappointwin", None)
+        if win is None:
+            win = PointWindow(self)
+            self._mappointwin = win
         return win
 
     def _on_meso_detail(self, det):

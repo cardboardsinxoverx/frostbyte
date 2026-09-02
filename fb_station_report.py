@@ -65,6 +65,59 @@ def buoy_report(station_id):
     return _get(NDBC_LATEST % sid)
 
 
+def _haversine_km(lat0, lon0, lat1, lon1):
+    import math
+    r0, r1 = math.radians(lat0), math.radians(lat1)
+    dlat = r1 - r0
+    dlon = math.radians(lon1 - lon0)
+    a = (math.sin(dlat / 2) ** 2
+         + math.cos(r0) * math.cos(r1) * math.sin(dlon / 2) ** 2)
+    return 6371.0 * 2 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def nearest_metar(lat, lon, box_deg=1.2):
+    """The closest reporting station to a point: a dict of
+    {id, name, lat, lon, km, raw, time} or None.
+
+    Asked by BOX rather than by id, because the caller is a finger on a map
+    and has no station in mind -- this is "what is it actually doing on the
+    ground under that cloud top", which is the question a satellite or radar
+    picture raises and cannot answer. One request; the AWC hands back every
+    station in the box with its position, so the nearest is picked here
+    rather than by walking a local catalog that would go stale.
+    """
+    import requests
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return None
+    bbox = "%.2f,%.2f,%.2f,%.2f" % (lat - box_deg, lon - box_deg,
+                                    lat + box_deg, lon + box_deg)
+    try:
+        r = requests.get(AWC_METAR, params={"bbox": bbox, "format": "json"},
+                         timeout=15)
+        r.raise_for_status()
+        rows = r.json()
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] nearest metar: fetch failed ({e}).")
+        return None
+    best = None
+    for rec in rows or []:
+        try:
+            slat, slon = float(rec["lat"]), float(rec["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        raw = (rec.get("rawOb") or "").strip()
+        if not raw:
+            continue                       # a station in the box with
+        km = _haversine_km(lat, lon, slat, slon)   # nothing to report is
+        if best is None or km < best["km"]:        # not an answer
+            best = {"id": rec.get("icaoId") or "", "name": rec.get("name") or "",
+                    "lat": slat, "lon": slon, "km": km, "raw": raw,
+                    "time": rec.get("reportTime") or ""}
+    return best
+
+
 def station_report(station_id, kind):
     """The report behind one plotted station: (text, source) or (None, why).
 

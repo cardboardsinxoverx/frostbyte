@@ -1264,6 +1264,18 @@ class MapPanel:
         return QPointF(self.x0 + (lon - self.extent[0]) * self.ppd,
                        self.y0 + (self.extent[3] - lat) * self.ppd)
 
+    def lonlat_for(self, pos):
+        """pos_for run backwards: a scene point as (lon, lat), or None when
+        it is outside this panel's own rectangle. A dialog can be showing
+        several panels at once — CONUS with the OCONUS insets beneath it —
+        and each carries its own extent, so "which panel" has to be settled
+        before "where in it"."""
+        if not self.scene_rect().contains(pos):
+            return None
+        lon = self.extent[0] + (pos.x() - self.x0) / self.ppd
+        lat = self.extent[3] - (pos.y() - self.y0) / self.ppd
+        return lon, lat
+
 
 class SectorMapView(QGraphicsView):
     """Fit-to-window view with wheel zoom, middle-drag pan, and a right-click
@@ -1514,16 +1526,34 @@ class SectorMapView(QGraphicsView):
             cb(scene_pos)
 
     def contextMenuEvent(self, ev):
+        """Right-click: pick a box out of a stack of them, or ask the point
+        itself what is there.
+
+        The disambiguation menu came first and stays first — nested boxes
+        are the reason it exists, and it is the only way to reach one buried
+        under three others. "What is here" is added UNDER it rather than in
+        place of it, so a right-click that used to select a sector still
+        selects that sector, and the new answer is one more line down.
+        """
         pos = self.mapToScene(ev.pos())
         hits = [it for it in self.scene().items(pos)
                 if isinstance(it, SectorBoxItem)]
-        if not hits:
-            return
         hits.sort(key=lambda it: -it.zValue())    # smallest area first
         menu = QMenu(self)
         for it in hits:
             menu.addAction(it.label,
                            lambda k=it.key, l=it.label: self.owner.on_pick(k, l))
+        ll = self.owner.scene_to_lonlat(pos) \
+            if hasattr(self.owner, "scene_to_lonlat") else None
+        explain = getattr(self.owner, "explain_point", None)
+        if ll is not None and explain is not None:
+            if hits:
+                menu.addSeparator()
+            menu.addAction("What's here…  %.2f, %.2f" % (ll[1], ll[0]),
+                           lambda p=ll: explain(p[0], p[1],
+                                                [h.label for h in hits]))
+        if menu.isEmpty():
+            return
         menu.exec(ev.globalPos())
 
 
@@ -1733,12 +1763,50 @@ class MapPlayerControls(QFrame):
 # Dialog core
 # ---------------------------------------------------------------------------
 _HINT = ("Hover a sector to light it up · click to select · right-click for "
-         "overlapping sectors · wheel zooms, middle-drag pans")
+         "overlapping sectors and what's under the point · wheel zooms, "
+         "middle-drag pans")
 
 
 class _BaseMapDialog(QDialog):
     """Shared chrome: readout bar, graphics view, side-sector column,
     generate-now checkbox. Subclasses fill the scene via _rebuild()."""
+
+    # -- where did I just right-click, and who answers for it ---------------
+    def scene_to_lonlat(self, pos):
+        """A scene point as (lon, lat), or None if it is off every panel.
+
+        Walked over the LIVE panels, newest first: a dialog can show several
+        at once — CONUS with the OCONUS insets beneath it — each with its
+        own extent, so "which panel" has to be settled before "where in it".
+        Panels a rebuild superseded are marked cancelled and skipped, or a
+        click would be answered by the extent of a map that is gone."""
+        for p in reversed(list(getattr(self, "_live_map_panels", ()))):
+            if getattr(p, "_cancelled", False):
+                continue
+            try:
+                ll = p.lonlat_for(pos)
+            except Exception:                                  # noqa: BLE001
+                continue
+            if ll is not None:
+                return ll
+        return None
+
+    def explain_point(self, lon, lat, sectors=()):
+        """Hand the point up to whoever can answer for it.
+
+        The map knows WHERE; it does not know what is worth saying about a
+        place, and it must not import the launcher to find out. So it walks
+        up its own parents for something that answers `_on_map_point` — the
+        launcher does — and a dialog running standalone (the demo, the
+        tests) simply finds nobody and does nothing."""
+        w = self.parent()
+        while w is not None:
+            fn = getattr(w, "_on_map_point", None)
+            if callable(fn):
+                fn(lon, lat, list(sectors), self.windowTitle())
+                return True
+            w = w.parent() if hasattr(w, "parent") else None
+        return False
 
     def __init__(self, parent=None, title="Select sector"):
         super().__init__(parent)

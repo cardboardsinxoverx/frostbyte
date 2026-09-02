@@ -110,7 +110,7 @@ _OBS = {"id": "KATL", "k": "metar", "lat": 33.64, "lon": -84.43,
 
 def _win():
     import frostbyte_gui as G
-    return G.MesoPointWindow()
+    return G.PointWindow()
 
 
 def test_the_point_window_reads_the_field_it_was_handed():
