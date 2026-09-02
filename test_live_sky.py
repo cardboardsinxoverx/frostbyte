@@ -157,14 +157,16 @@ def test_the_glyph_memo_actually_hits(model):
 def test_a_frame_is_cheap_once_warm(model):
     """The whole design rests on this: the astronomy is free, the drawing is
     what costs. If frame() creeps back into the tens of milliseconds, the memo
-    has broken again."""
+    has broken again.
+
+    CPU time, not wall clock: see the note on the star-field budget below."""
     when = L.SkyClock().now()
     model.frame(when)                                  # warm the day + glyphs
-    t = time.time()
+    t = time.process_time()
     for i in range(20):
         model.frame(when + timedelta(seconds=3 * i))
-    per_frame = (time.time() - t) / 20
-    assert per_frame < 0.020, f"{per_frame*1000:.1f} ms per frame"
+    per_frame = (time.process_time() - t) / 20
+    assert per_frame < 0.020, f"{per_frame*1000:.1f} ms of CPU per frame"
 
 
 def test_the_day_cache_is_per_day_not_per_frame(model):
@@ -458,18 +460,31 @@ def test_the_ecliptic_is_one_artist_of_many_dashes(model):
 
 def test_the_star_field_is_cheap_to_build(model):
     """The whole point. If this creeps back toward 80 ms, something has gone
-    back to drawing the field one artist at a time."""
+    back to drawing the field one artist at a time.
+
+    Counted in CPU time, because the question is how much WORK the build does,
+    not how long the box took to get around to it. On wall clock this failed at
+    90 and 112 ms while the suite shared the machine with a chart-render
+    subprocess — the field itself was unchanged. Pinned against a busy core,
+    wall clock reads 30-50 ms for a build that costs 8-13 ms of CPU; the CPU
+    figure is the one that holds still. The build is single-threaded, so this
+    counts the same work wall clock would on an idle box.
+
+    The budget stays at 40 ms: ~8 ms is the real cost on a quiet machine and
+    ~13 ms is the worst seen under contention (cache and clock pressure slow
+    the work itself, which CPU time correctly still sees), against the 80 ms
+    regression this exists to catch."""
     ax = _star_axes(model)
     astro.draw_constellations(ax, model.obs, model.plot_az, enable_glow=False,
                               project=astro._dome_xy, night_factor=0.9)
-    t = time.time()
+    t = time.process_time()
     for _ in range(5):
         ax.clear()
         astro.draw_constellations(ax, model.obs, model.plot_az, enable_glow=False,
                                   project=astro._dome_xy, night_factor=0.9)
         astro.draw_ecliptic(ax, model.obs, model.plot_az, project=astro._dome_xy)
-    per = (time.time() - t) / 5
-    assert per < 0.040, f"{per*1000:.1f} ms to build the star field"
+    per = (time.process_time() - t) / 5
+    assert per < 0.040, f"{per*1000:.1f} ms of CPU to build the star field"
 
 
 def test_the_rectangle_panel_still_splits_at_the_azimuth_seam():
