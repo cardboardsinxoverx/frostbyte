@@ -224,10 +224,78 @@ def fetch_ocean_currents(extent):
         return None, None, None, None, None, None
 
 
+# How long a cached OISST slice is served without re-asking PSL. The product
+# is a DAILY analysis posted once a day with about a day's lag, so anything
+# short of a day is conservative; six hours also means a cache written before
+# a cycle boundary is not trusted into the next one.
+_OISST_TTL_S = 6 * 3600
+
+
+def _oisst_cache_paths(extent):
+    """Where a slice for `extent` is kept, plus its sidecar.
+
+    Keyed by the extent because the callers ask for different windows — the
+    storm globe wants very nearly the whole world, the basin products want
+    their own box — and a cache that ignored that would serve the Atlantic a
+    global grid or worse.
+    """
+    import hashlib
+    key = hashlib.sha1(
+        repr([round(float(v), 3) for v in extent]).encode()).hexdigest()[:12]
+    d = os.path.join(fb_paths.CACHE_DIR, "oisst")
+    os.makedirs(d, exist_ok=True)
+    base = os.path.join(d, f"oisst_{key}")
+    return base + ".nc", base + ".json"
+
+
+def _oisst_cached(extent):
+    """The cached slice for `extent`, or None. Never raises."""
+    try:
+        path, side = _oisst_cache_paths(extent)
+        if not (os.path.exists(path) and os.path.exists(side)):
+            return None
+        if time.time() - os.path.getmtime(path) > _OISST_TTL_S:
+            return None
+        import json
+        with open(side, encoding="utf-8") as fh:
+            when = json.load(fh).get("analysis_date")
+        da = xr.open_dataarray(path).load()
+        logging.info("OISST cache hit (%s)", when)
+        return da, when
+    except Exception as e:                                     # noqa: BLE001
+        logging.debug(f"OISST cache unreadable ({e}).")
+        return None
+
+
+def _oisst_store(extent, sst, analysis_date):
+    """Keep a slice for next time. Best effort: a cache we cannot write is
+    not a reason to fail a fetch that already succeeded."""
+    try:
+        path, side = _oisst_cache_paths(extent)
+        import json
+        tmp = path + ".tmp"
+        sst.to_netcdf(tmp)
+        os.replace(tmp, path)
+        with open(side, "w", encoding="utf-8") as fh:
+            json.dump({"analysis_date": analysis_date}, fh)
+    except Exception as e:                                     # noqa: BLE001
+        logging.debug(f"OISST not cached ({e}).")
+
+
 def fetch_oisst(extent):
     """Latest OISST v2.1 daily analysis SST (°C) over `extent` via PSL THREDDS
     (moved from the outlook's overlay, with the hardcoded year made dynamic).
-    Returns (sst_DataArray, analysis_date) or (None, None)."""
+    Returns (sst_DataArray, analysis_date) or (None, None).
+
+    CACHED, because this opens an OPeNDAP dataset over the network on every
+    call and the answer changes once a day. The storm globe rebuilds its
+    environment layers on a timer and this was 3.5 of the 3.8 seconds that
+    took — the whole GFS half, fifteen megabytes of it, costs 0.2s off its
+    own cache by comparison.
+    """
+    hit = _oisst_cached(extent)
+    if hit is not None:
+        return hit
     year = datetime.now(timezone.utc).year
     for yr in (year, year - 1):     # Jan 1: current-year file may not exist yet
         sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{yr}.nc"
@@ -251,7 +319,9 @@ def fetch_oisst(extent):
                     if east.lon.size:
                         parts.append(east)
                 sst = xr.concat(parts, dim='lon') if len(parts) > 1 else parts[0]
-                return sst.load(), analysis_date
+                sst = sst.load()
+                _oisst_store(extent, sst, analysis_date)
+                return sst, analysis_date
         except Exception as e:
             logging.warning(f"OISST fetch failed for {yr} ({e}).")
     return None, None
