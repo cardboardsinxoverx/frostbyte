@@ -67,6 +67,7 @@ from tropical_outlook_atl import (
     GLASS_ACCENT, GLASS_FILL, icon_dir, proj, x_min, x_max, y_min, y_max,
     fetch_composite_ir, fetch_satellite_image, fetch_shapefile_data,
     get_color_from_chance, get_category_color, is_within_extent, ImageHandler,
+    draw_outlook_track,
 )
 
 # FrostByte emblem badge -- shared with the WPac outlook so every product
@@ -361,14 +362,7 @@ async def shear_map_ATL(output_path):
         marker_lat = dist['x_marker'][1] if dist.get('x_marker') else (sum(lats) / len(lats))
 
         if is_within_extent(marker_lon, marker_lat):
-            if dist.get('x_marker'):
-                arrow = FancyArrowPatch((marker_lon, marker_lat),
-                                        (sum(lons) / len(lons), sum(lats) / len(lats)),
-                                        connectionstyle="arc3,rad=0.3",
-                                        arrowstyle="->,head_width=4.0,head_length=4.0",
-                                        color=color, linewidth=8,
-                                        transform=ccrs.PlateCarree(), zorder=4.5)
-                ax.add_patch(arrow)
+            draw_outlook_track(ax, dist, color)
 
             ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(),
                     fontsize=18, fontweight='bold', ha='center', va='center',
@@ -490,7 +484,21 @@ async def shear_map_ATL(output_path):
     fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
                                     marker=_hdr_mark, byline=None)
 
-    # --- LEGEND (NHC symbology; shear favorability lives on the colorbar) ---
+    # --- NHC SYMBOLOGY KEY (bottom strip, flush right against the map) ---
+    # The key used to sit inside the map's upper-right corner, over the flow it
+    # was there to explain -- and that corner is open ocean in this basin, so
+    # what it covered was streamlines rather than coastline. The bottom margin
+    # already carries one piece of plate furniture, the favorability colorbar,
+    # so the key joins it there instead: over the canvas background, flush with
+    # the map's right edge, and centred on the bar's own line so the strip reads
+    # as one band rather than two things that happen to be down there.
+    #
+    # The colorbar's geometry is declared here rather than beside the colorbar
+    # because the key hangs off it; the bar itself is still drawn further down.
+    cb_x_in, cb_w_in = left_margin_in, 5.8
+    cb_y_in, cb_h_in = 0.52, 0.18
+    key_mid_in = cb_y_in + cb_h_in / 2.0
+
     td_icon_path = os.path.join(icon_dir, 'tropical_depression.png')
     ts_icon_path = os.path.join(icon_dir, 'tropical_storm.png')
     hu_icon_path = os.path.join(icon_dir, 'hurricane.png')
@@ -518,9 +526,9 @@ async def shear_map_ATL(output_path):
     leg = ax.legend(handles=legend_elements,
                     labels=[h.get_label() if h not in legend_labels else legend_labels[h]
                             for h in legend_elements],
-                    handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
-                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)),
-                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
+                    handler_map=handler_map, loc='center right', ncol=2,
+                    bbox_to_anchor=(ax_x0 + ax_w, key_mid_in / fig_height),
+                    bbox_transform=fig.transFigure,
                     fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82,
                     edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.25,
                     borderpad=0.6, handletextpad=0.4, handlelength=1.0)
@@ -533,8 +541,6 @@ async def shear_map_ATL(output_path):
         text.set_path_effects(legend_outline)
 
     # --- FAVORABILITY COLORBAR (bottom margin, glass-styled) ---
-    cb_x_in, cb_w_in = left_margin_in, 5.8
-    cb_y_in, cb_h_in = 0.52, 0.18
     cax = fig.add_axes([cb_x_in / fig_width, cb_y_in / fig_height,
                         cb_w_in / fig_width, cb_h_in / fig_height])
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)

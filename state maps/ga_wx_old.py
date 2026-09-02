@@ -127,6 +127,9 @@ from scipy.interpolate import NearestNDInterpolator
 # card sizes -- so every run puts every card in the same place.
 from city_cards import plan_card_slots, make_card_annotation, thin_by_spacing
 from fb_legend import attach_legend   # single-draw legend attach
+from fb_pressure_centers import (mark_pressure_centers,
+                                 artist_snapshot, added_in_frame)
+import fb_statekey                    # the key band under the map
 
 # LOCAL
 
@@ -3796,20 +3799,28 @@ def add_non_ga_veil(ax, extent, clip_patch=None, facecolor=FIG_BG_COLOR,
 
 def build_ga_base_map(main_title, sub_title, header_bg=HEADER_ACCENT,
                       header_text='white', right_badge="LIVE", add_cities=True,
-                      shield_zorder=3.5):
+                      shield_zorder=3.5, key_rows=None):
     """Construct the shared FrostByte GA base map and return (fig, ax, clip_patch).
 
     Mirrors the base-geography stack of generate_georgia_weather_map (glossy
     header, ocean, hillshaded terrain, rivers/lakes, GDOT urban tint, counties,
     states, highways, interstate shields, gridlines, cyan frame) so the focused
     single-purpose maps look like the same product with only their own data
-    layer drawn on top."""
-    fig = plt.figure(figsize=(16, 16), facecolor=FIG_BG_COLOR)
+    layer drawn on top.
+
+    `key_rows` is the row spec of whatever key band the caller means to draw
+    under the map (fb_statekey.SPC_ROWS, WWA_ROWS, ...). The canvas has to buy
+    that band here, at figure-creation time, because it is paid for in figure
+    height -- the caller draws into it a few hundred lines later with
+    fb_statekey.draw_key_bands. Left None the plate is sized exactly as before."""
+    _fig_in, _map_rect = fb_statekey.plate((16, 16), (0.09, 0.12, 0.83, 0.73),
+                                           key_rows or (), extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_fig_in, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
     draw_broadcast_header(fig, main_title, sub_title, right_badge_text=right_badge,
                           title_bg_color=header_bg, title_text_color=header_text)
 
-    map_x, map_y, map_w, map_h = 0.09, 0.12, 0.83, 0.73
+    map_x, map_y, map_w, map_h = _map_rect
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -4354,9 +4365,14 @@ def generate_georgia_weather_map():
     # 3. PLOT INITIALIZATION & BASE GEOGRAPHY
     # ==========================================
     print("\n• Initializing Matplotlib Figure...", end=" ", flush=True)
-    fig = plt.figure(figsize=(16, 16), facecolor=FIG_BG_COLOR)
+    # The canvas buys the key band up front: both keys live UNDER the map now
+    # (see fb_statekey), and the room for them is paid for in figure height so
+    # the map keeps every inch it had.
+    _FIG_IN, _MAP_RECT = fb_statekey.plate((16, 16), (0.09, 0.12, 0.83, 0.73),
+                                           fb_statekey.WX_ROWS, extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_FIG_IN, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
-    current_time = datetime.now().strftime('%Y-%m-%d %I:%M %p') 
+    current_time = datetime.now().strftime('%Y-%m-%d %I:%M %p')
     
     # Static header (cyan banner). The old alert-driven reactive banner (TORNADO
     # WARNING mode, etc.) moved to the dedicated ga_wwa.py map with the WWA polygons.
@@ -4365,7 +4381,7 @@ def generate_georgia_weather_map():
                           title_bg_color=HEADER_ACCENT, title_text_color='white')
 
     # 3.1 Create the Map Axis (ax)
-    map_x, map_y, map_w, map_h = 0.09, 0.12, 0.83, 0.73
+    map_x, map_y, map_w, map_h = _MAP_RECT
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -4423,10 +4439,19 @@ def generate_georgia_weather_map():
     # (RAP MSLP isobar contours removed -- grid_p still feeds the H/L pressure centers.)
 
     # --- WPC PRESSURE CENTERS ---
+    _hl_before = artist_snapshot(ax)
     try: 
         rap_pack = (rap_lat, rap_lon, rap_p)
         fetch_and_plot_wpc_pressure_centers(ax, rap_data=rap_pack)
     except: fetch_and_plot_wpc_pressure_centers(ax)
+    # WPC is a NATIONAL product, queried over a 15-degree buffer and CLAMPED to
+    # the frame edge -- so on a state-scale frame it nearly always stamps
+    # SOMETHING, and that something is usually a system hundreds of miles away
+    # pinned to the border. "It drew nothing" was therefore the wrong test: it
+    # made this fallback dead code on the charts that needed it most. The
+    # question is whether WPC put a centre ON THIS MAP.
+    if not added_in_frame(ax, _hl_before, MAP_EXTENT):
+        mark_pressure_centers(ax, rap_lon, rap_lat, rap_p, extent=MAP_EXTENT)
     
     try: fetch_and_plot_wpc_fronts(ax)
     except: pass
@@ -4676,15 +4701,14 @@ def generate_georgia_weather_map():
 
     # Deterministic sat.py-style card slots: a pure function of the
     # static station geometry and the frame, so each card lands in the
-    # same place on every run. The bottom-left corner is reserved for
-    # the two legends built below.
+    # same place on every run. No corner is reserved any more -- both keys
+    # moved off the map into the band beneath it (fb_statekey), so the
+    # upper-right and lower-left are open ground the cards can use.
     _card_slots = plan_card_slots(
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
         MAP_EXTENT, ax=ax, card_pt=(180.0, 110.0), gap_pt=12.0,
         priority=GLOW_CITIES,
-        reserved_axes_fracs=[(0.0, 0.0, 0.24, 0.20),   # flight rules (lower-left)
-                             (0.62, 0.84, 1.0, 1.0)],  # data key (upper-right)
     )
 
     for icao, data in all_station_data.items():
@@ -4831,21 +4855,8 @@ def generate_georgia_weather_map():
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
-    leg = ax.legend(handles=legend_handles, loc='upper right', fontsize=12,
-                    bbox_to_anchor=(1.0, 1.0), facecolor='white', framealpha=0.9, 
-                    edgecolor=HEADER_ACCENT, fancybox=True, ncol=2,
-                    handletextpad=0.5, borderpad=0.4, columnspacing=1.0)
-    leg.set_zorder(100)
-    
-    main_leg_stroke = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
-    
-    for t in leg.get_texts(): 
-        t.set_color(HEADER_ACCENT) 
-        t.set_fontweight('bold')   
-        t.set_path_effects(main_leg_stroke) 
-
-    # --- FLIGHT CATEGORY LEGEND (Bottom Left) ---
-    arrow_icon = mlines.Line2D([], [], color='black', marker='>', 
+    # --- FLIGHT CATEGORY LEGEND ---
+    arrow_icon = mlines.Line2D([], [], color='black', marker='>',
                                linestyle='None', markersize=12, 
                                mec='black', mfc='black', label='Wind Direction')
 
@@ -4861,30 +4872,20 @@ def generate_georgia_weather_map():
         arrow_icon 
     ]
 
-    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=10, 
-                           title="Station Flight Rules",
-                           bbox_to_anchor=(0.02, 0.02), facecolor='white', 
-                           framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True)
-    leg_flight.set_zorder(100)
-
-    title = leg_flight.get_title()
-    title.set_color(HEADER_ACCENT) 
-    title.set_fontweight('bold')
-    title.set_path_effects([pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()])
-
-    thin_black_stroke = [pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()]
-    
-    for text in leg_flight.get_texts():
-        text.set_color(HEADER_ACCENT) 
-        text.set_fontweight('normal') 
-        text.set_path_effects(thin_black_stroke)
-
-    # FrostByte cyan rim on both legends (weather_maps.py style)
-    outline_legend(leg)
-    outline_legend(leg_flight)
-
-    attach_legend(ax, leg)
-    attach_legend(ax, leg_flight)
+    # Both keys are PLATE furniture now, not map furniture: a strip under the
+    # frame, map-wide, entries laid across it -- the data key on top, Station
+    # Flight Rules beneath it. The room was bought from the canvas at figure
+    # creation (fb_statekey.WX_ROWS above), so the map lost nothing for it.
+    # Drawn last, after the colorbars and the header, because every band is
+    # measured off the axes exactly as it ended up sitting.
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(legend_handles, title="Map Key",
+                            rows=fb_statekey.WX_ROWS[0], fontsize=12,
+                            labelcolor=HEADER_ACCENT),
+        fb_statekey.KeySpec(flight_handles, title="Station Flight Rules",
+                            rows=fb_statekey.WX_ROWS[1], fontsize=10,
+                            labelcolor=HEADER_ACCENT),
+    ], accent=HEADER_ACCENT, outline=outline_legend)
 
     # --- SAVE LOGIC ---
     try: 
@@ -4896,8 +4897,9 @@ def generate_georgia_weather_map():
     if not os.path.exists(OUTPUT_DIR): 
         os.makedirs(OUTPUT_DIR)
     
-    # FrostByte watermark: bottom-right here -- the Station Flight Rules
-    # legend owns this map's bottom-left corner.
+    # FrostByte watermark stays bottom-right. The keys vacated both bottom
+    # corners when they moved under the map, but the cards took the space and
+    # bottom-right is the emptier of the two on this domain (Atlantic).
     if draw_map_watermark:
         draw_map_watermark(ax, corner='br')
     # Quiet creator credit, bottom-right corner (matches the split-out GA

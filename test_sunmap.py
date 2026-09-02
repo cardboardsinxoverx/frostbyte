@@ -91,3 +91,54 @@ def test_altitude_matches_direct_ephem_observer():
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------------------
+# The daylit ramp
+# ---------------------------------------------------------------------------
+# THE BUG THESE PIN. The day side is shaded by solar altitude and carries a
+# colourbar promising 0 to 90 degrees, but the ramp held red at 1.0 the whole
+# way and only moved green and blue — and under the basemap at alpha 0.52 the
+# whole daylit hemisphere came out a flat wash. Measured off a rendered map:
+# 0.139 of luminance from horizon to zenith, with red dead flat at 0.569. The
+# hemisphere told you nothing about where the Sun actually was.
+
+def _ramp(n=64):
+    import numpy as _np
+    return _np.array([astro.SUNMAP_DAY_CMAP(t)[:3]
+                      for t in _np.linspace(0.0, 1.0, n)])
+
+
+def test_the_daylit_ramp_brightens_all_the_way_up():
+    lum = _ramp().mean(axis=1)
+    assert np.all(np.diff(lum) > -1e-9), "ramp must not dip on the way up"
+    assert lum[-1] > lum[0]
+
+
+def test_the_daylit_ramp_spans_enough_to_read():
+    """0.139 was the washed-out one, measured on a real render."""
+    lum = _ramp().mean(axis=1)
+    assert np.ptp(lum) > 0.45, f"only {np.ptp(lum):.3f} of luminance"
+
+
+def test_every_channel_does_some_work():
+    """Red used to be pinned at 1.0 from horizon to zenith, which threw away a
+    third of the colour space and most of the contrast with it."""
+    ramp = _ramp()
+    for i, name in enumerate("RGB"):
+        assert np.ptp(ramp[:, i]) > 0.2, f"{name} spans only {np.ptp(ramp[:, i]):.3f}"
+
+
+def test_the_day_layer_is_not_drowned_by_the_basemap():
+    """The other half of it: at 0.52 the map underneath ate what range was left.
+    Coastlines and borders draw above this layer, so opacity costs nothing that
+    is read off the map."""
+    assert astro.SUNMAP_DAY_ALPHA >= 0.8
+
+
+def test_the_low_sun_end_is_dim_and_the_high_end_is_not():
+    """Physically the point: a Sun on the horizon is dim and reddened, a Sun
+    overhead is white. That ordering is what makes the ramp legible."""
+    lo, hi = astro.SUNMAP_DAY_CMAP(0.0)[:3], astro.SUNMAP_DAY_CMAP(1.0)[:3]
+    assert lo[0] > lo[2] and (lo[0] - lo[2]) > 0.3      # low Sun: red, not blue
+    assert min(hi) > 0.85                                # high Sun: near white

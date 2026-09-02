@@ -31,6 +31,8 @@ import time
 import numpy as np
 import requests
 
+import fb_bathy_topo
+
 USER_AGENT = "FrostByte-bathy/1.0 (local research use)"
 TIMEOUT = 60
 
@@ -241,12 +243,85 @@ def _get_samples(service: dict, geometry: dict, geom_type: str, extra: dict) -> 
     return data.get("samples") or []
 
 
-def sample_points(coords: list[list[float]]) -> list[dict]:
+def _splice_land(coords: list[list[float]], out: list[dict]) -> None:
+    """Swap coarse land samples for 30 m Copernicus topography, in place.
+
+    Only the land half of the surface is touched, and no depth is ever
+    rewritten: GLO-30 has no bathymetry to offer, so the one case where it
+    reports water AND the mosaic reports water is the one case that does not
+    move. See the truth table below for the other three.
+    """
+    if not fb_bathy_topo.ENABLED:
+        return
+    # Anything already known to be deep cannot turn out to be an island, and a
+    # nodata sample is worth a second look — the gap may well be dry ground.
+    # A sample the mosaic already answered at finer than GLO-30 is left alone:
+    # see BEATS_ABOVE_M. Resolution is per sample, not per track, so one line
+    # can be refined where it runs past a Gulf island and untouched where it
+    # crosses a US shore that CUDEM already has at three metres.
+    cand = [i for i, o in enumerate(out)
+            if o is not None
+            and (o["elevation_m"] is None
+                 or o["elevation_m"] > fb_bathy_topo.LAND_SEARCH_MIN_M)
+            and (o["resolution_m"] is None
+                 or o["resolution_m"] > fb_bathy_topo.BEATS_ABOVE_M)]
+    if not cand:
+        return
+    try:
+        heights = fb_bathy_topo.sample_points([coords[i] for i in cand])
+    except Exception:                                          # noqa: BLE001
+        return  # a refinement that fails leaves a correct coarse answer behind
+
+    for local, gi in enumerate(cand):
+        h = heights[local]
+        prev = out[gi]
+        pe = prev["elevation_m"]
+
+        # Wherever a GLO-30 tile covers the point, the 30 m source decides the
+        # waterline, not the 405 m one. Three of the four cases move:
+        #
+        #   GLO-30 land, coarse land   refine   the height, ten times sharper
+        #   GLO-30 land, coarse water  promote  an islet the coarse cell lost
+        #   GLO-30 sea,  coarse land   waterline  see below
+        #   GLO-30 sea,  coarse water  keep     coarse water is the only depth
+        #
+        # The waterline case is the one that bites. A 405 m cell straddling a
+        # shore averages cliff and sea into a positive height of a few tens of
+        # metres, which lands in the middle of a 30 m coastline as a needle.
+        # GLO-30 finding no terrain there is the better evidence, so the sample
+        # is reported at sea level rather than at the average of two things.
+        if fb_bathy_topo.is_land(h):
+            elev, kind = h, ("promoted" if pe is not None and pe < 0 else "refined")
+        elif fb_bathy_topo.is_sea(h) and pe is not None and pe >= 0:
+            elev, kind = 0.0, "waterline"
+        else:
+            continue
+
+        out[gi] = {
+            **_describe(elev),
+            "source": fb_bathy_topo.SOURCE_NAME,
+            "source_id": fb_bathy_topo.SOURCE_ID,
+            "resolution_deg": fb_bathy_topo.RESOLUTION_DEG,
+            "resolution_m": fb_bathy_topo.resolution_m(coords[gi][1]),
+            "refined_from": {
+                "source": prev["source"],
+                "source_id": prev["source_id"],
+                "elevation_m": pe,
+                "resolution_m": prev["resolution_m"],
+                "kind": kind,
+            },
+        }
+
+
+def sample_points(coords: list[list[float]], high_res_land: bool = True) -> list[dict]:
     """Sample a list of [lon, lat] points.
 
     Walks SERVICES in order; a point only falls through to the next service if
     the better one had no data there. Results are reassembled by the server's
     locationId, never by reply order.
+
+    Land is then refined to 30 m from Copernicus GLO-30 unless high_res_land is
+    off — see fb_bathy_topo for why the water is left alone.
     """
     n = len(coords)
     out: list[dict | None] = [None] * n
@@ -308,6 +383,8 @@ def sample_points(coords: list[list[float]]) -> list[dict]:
     for i in pending:  # every service answered, none had data here
         out[i] = {**_describe(None), "source": None, "source_id": None,
                   "resolution_deg": None, "resolution_m": None}
+    if high_res_land:
+        _splice_land(coords, out)
     return [o for o in out if o is not None]
 
 
@@ -324,21 +401,32 @@ def gmrt_point(lat: float, lon: float) -> dict | None:
     return {**_describe(elev), "source": "GMRT", "source_id": "gmrt"}
 
 
-def point(lat: float, lon: float, cross_check: bool = True) -> dict:
+def point(lat: float, lon: float, cross_check: bool = True,
+          high_res_land: bool = True) -> dict:
     """Depth at one point, with provenance and an optional second opinion."""
-    res = sample_points([[lon, lat]])[0]
+    res = sample_points([[lon, lat]], high_res_land=high_res_land)[0]
     res["lat"], res["lon"] = lat, lon
     if cross_check:
         other = gmrt_point(lat, lon)
-        if other and other["elevation_m"] is not None and res["elevation_m"] is not None:
-            diff = abs(other["elevation_m"] - res["elevation_m"])
+        # GMRT is a coarse global grid, and so is the sample it was chosen to
+        # check. Where land has been refined to 30 m the comparison is made
+        # against the coarse value that was replaced, not against the
+        # refinement: otherwise an islet that GMRT smoothed into open water
+        # reads as two sources contradicting each other, when in truth they
+        # agree and one of them simply has ten times the resolution.
+        base = (res.get("refined_from") or {}).get("elevation_m")
+        if base is None:
+            base = res["elevation_m"]
+        if other and other["elevation_m"] is not None and base is not None:
+            diff = abs(other["elevation_m"] - base)
             res["cross_check"] = {
                 "source": other["source"],
                 "elevation_m": other["elevation_m"],
                 "difference_m": diff,
+                "compared_against_m": base,
                 # Grids of different resolution legitimately disagree on slopes.
                 # Flag only a gap too large to explain that way.
-                "disagrees": diff > max(50.0, 0.15 * abs(res["elevation_m"])),
+                "disagrees": diff > max(50.0, 0.15 * abs(base)),
             }
         elif other:
             res["cross_check"] = {"source": other["source"], **_describe(other["elevation_m"])}
@@ -350,11 +438,16 @@ def point(lat: float, lon: float, cross_check: bool = True) -> dict:
 # --------------------------------------------------------------------------
 
 
-def profile(coords: list[list[float]], samples: int = 200) -> dict:
+def profile(coords: list[list[float]], samples: int = 200,
+            high_res_land: bool = True) -> dict:
     """Sample along a polyline. coords are [lon, lat]; returns along-track distance.
 
     Distances are geodesic (pyproj Geod on WGS84), not planar, so long
     transects and high latitudes stay honest.
+
+    Land is refined to 30 m unless high_res_land is off, so a track that
+    crosses a shoreline can carry two resolutions at once — refined_samples and
+    resolution_m report how much of it is which.
     """
     from pyproj import Geod
 
@@ -395,9 +488,21 @@ def profile(coords: list[list[float]], samples: int = 200) -> dict:
             lon, lat, _ = geod.fwd(lon1, lat1, az, dist * frac)
             pts.append([lon, lat])
 
-    vals = sample_points(pts)
+    vals = sample_points(pts, high_res_land=high_res_land)
     used = sorted({v["source"] for v in vals if v["source"]})
     res_m = [v["resolution_m"] for v in vals if v["resolution_m"]]
+    spacing = total / (samples - 1)
+    # Sampling finer than the grid invents detail it does not have — but that
+    # is now a property of each sample rather than of the track. A spliced
+    # profile carries 30 m land and 405 m seabed at once, so testing the
+    # spacing against the FINEST cell present would let the coarse half of the
+    # curve invent detail unremarked. Count the samples that are actually
+    # oversampled instead, and the warning can say how much of the line it means.
+    over = sum(1 for r in res_m if spacing < r * 0.5)
+    kinds = [(v.get("refined_from") or {}).get("kind") for v in vals]
+    refined = sum(1 for k in kinds if k in ("refined", "promoted"))
+    promoted = sum(1 for k in kinds if k == "promoted")
+    waterline = sum(1 for k in kinds if k == "waterline")
     return {
         "distance_m": [float(t) for t in targets],
         "total_m": total,
@@ -405,9 +510,12 @@ def profile(coords: list[list[float]], samples: int = 200) -> dict:
         "samples": vals,
         "sources": used,
         "resolution_m": {"min": min(res_m), "max": max(res_m)} if res_m else None,
-        # Sampling finer than the grid invents detail it does not have.
-        "oversampled": bool(res_m and (total / (samples - 1)) < min(res_m) * 0.5),
-        "spacing_m": total / (samples - 1),
+        "oversampled": bool(over),
+        "oversampled_samples": over,
+        "refined_samples": refined,
+        "promoted_samples": promoted,
+        "waterline_samples": waterline,
+        "spacing_m": spacing,
     }
 
 
@@ -416,12 +524,100 @@ def profile(coords: list[list[float]], samples: int = 200) -> dict:
 # --------------------------------------------------------------------------
 
 
-def fetch_grid(bbox: tuple[float, float, float, float], max_px: int = 512):
+# Below this the coarse mosaic is already finer than anything GLO-30 adds once
+# it has been averaged down, so the splice is all cost and no detail. A whole
+# sea at 512 px is nowhere near it; a harbour approach is well inside it.
+GRID_TOPO_MAX_CELL_M = 250.0
+
+
+def _grid_probe_points(arr: np.ndarray, bbox, limit: int = 25) -> list[list[float]]:
+    """Up to `limit` land cell centres spread across the grid, as [lon, lat]."""
+    w, s, e, n = bbox
+    height, width = arr.shape
+    rows, cols = np.nonzero(np.isfinite(arr) & (arr >= 0))
+    if rows.size == 0:
+        return []
+    # Evenly spaced through the land cells rather than the first N of them,
+    # which would all sit on the northern edge of whatever land is in the box.
+    pick = np.linspace(0, rows.size - 1, min(limit, rows.size)).astype(int)
+    return [[w + (cols[i] + 0.5) * (e - w) / width,
+             n - (rows[i] + 0.5) * (n - s) / height] for i in pick]
+
+
+def _grid_is_coarse(arr: np.ndarray, bbox) -> bool:
+    """Is the mosaic's land here coarse enough for GLO-30 to be an upgrade?
+
+    exportImage returns pixels and no provenance, so unlike the point path
+    there is no per-cell resolution to test. One getSamples call on a scatter
+    of this box's own land cells answers it, and the cache means a box that is
+    re-rendered pays for it once.
+    """
+    probes = _grid_probe_points(arr, bbox)
+    if not probes:
+        return False  # no land in the box, so nothing for GLO-30 to improve
+    try:
+        got = sample_points(probes, high_res_land=False)
+    except SourceError:
+        return False
+    res = [g["resolution_m"] for g in got if g["resolution_m"]]
+    if not res:
+        return False
+    # Median, not min: a box spanning a CUDEM harbour and a coarse offshore
+    # island should not be disqualified by whichever end got probed first.
+    return float(np.median(res)) > fb_bathy_topo.BEATS_ABOVE_M
+
+
+def _splice_land_grid(arr: np.ndarray, bbox) -> tuple[np.ndarray, int]:
+    """Overlay 30 m land on a coarse elevation grid. Returns (grid, n_cells)."""
+    if not fb_bathy_topo.ENABLED:
+        return arr, 0
+    w, s, e, n = bbox
+    height, width = arr.shape
+    cell_m = ((e - w) / width) * 111_320.0 * max(np.cos(np.radians((s + n) / 2)), 0.01)
+    if cell_m > GRID_TOPO_MAX_CELL_M:
+        return arr, 0
+    if not _grid_is_coarse(arr, bbox):
+        return arr, 0
+    try:
+        topo = fb_bathy_topo.fetch_grid((w, s, e, n), width, height)
+    except Exception:                                          # noqa: BLE001
+        return arr, 0  # a refinement that fails leaves a correct grid behind
+    if topo is None:
+        return arr, 0
+    # GLO-30 returns a real zero over water, so a bare isfinite() test here
+    # would flood the seabed with sea-level cells. Only genuine terrain moves.
+    land = np.isfinite(topo) & (topo > fb_bathy_topo.SEA_EPS_M)
+    take = land & (~np.isfinite(arr) | (arr > fb_bathy_topo.LAND_SEARCH_MIN_M))
+    # NOTE the asymmetry with _splice_land: a grid does NOT move the waterline,
+    # and that is deliberate. The coarse grid reaches this resolution by
+    # bilinear upsampling, so its coast is a ramp several hundred metres wide
+    # running from cliff down through zero to seabed. On a profile the two or
+    # three samples that land in that ramp make a visible needle between their
+    # 30 m neighbours, and putting them at sea level is a clear improvement.
+    # On a grid the same rule rewrites a 400 m BAND, and every value it could
+    # write there is worse than leaving it alone: exact zero lands on the
+    # ramp's neutral slate and draws a halo the coast does not have, and nodata
+    # draws the same halo in black. The coarse cells are not unknown — they are
+    # known coarsely, which is what they were before this splice existed. So
+    # the fringe keeps the only real measurement anyone has of it, and the
+    # island inside it gets ten times the detail.
+    if not np.any(take):
+        return arr, 0
+    out = arr.copy()
+    out[take] = topo[take]
+    return out, int(np.sum(take))
+
+
+def fetch_grid(bbox: tuple[float, float, float, float], max_px: int = 512,
+               high_res_land: bool = True):
     """Download a bbox as a float32 elevation grid.
 
     bbox is (west, south, east, north) in degrees. Returns
     (array, transform, meta); array is float32 with NaN for nodata, oriented
     north-up (row 0 is the northern edge).
+
+    Land is overlaid from Copernicus GLO-30 when the grid is fine enough for
+    30 m to show — see GRID_TOPO_MAX_CELL_M.
     """
     import rasterio
 
@@ -467,9 +663,17 @@ def fetch_grid(bbox: tuple[float, float, float, float], max_px: int = 512):
             if np.all(np.isnan(arr)):
                 last_err = SourceError(f"{service['name']} had no data in this box")
                 continue
+            refined = 0
+            if high_res_land:
+                arr, refined = _splice_land_grid(arr, (w, s, e, n))
+            meta_sources = [service["name"]]
+            if refined:
+                meta_sources.append(fb_bathy_topo.SOURCE_NAME)
             return arr, transform, {
                 "source": service["name"],
                 "source_id": service["id"],
+                "sources": meta_sources,
+                "land_refined_cells": refined,
                 "width": arr.shape[1],
                 "height": arr.shape[0],
                 "bbox": [w, s, e, n],

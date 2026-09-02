@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrostByte — Interactive Meteogram</title>
+<style>__FB_CORE_CSS__</style>
+<style>
+/* Viewer-specific chrome. Everything general lives in fb_core.css. */
+#side{flex:0 0 318px}
+#readout .t{color:var(--accent); font-weight:700; text-align:left}
+#readout td.k{max-width:150px; overflow:hidden; text-overflow:ellipsis}
+#panel-list{display:flex; flex-direction:column; gap:2px}
+#panel-list .row{
+  display:flex; align-items:center; gap:6px; cursor:pointer; padding:2px 4px;
+  border-radius:3px; font-size:11.5px;
+}
+#panel-list .row:hover{background:rgba(255,255,255,.06)}
+#panel-list .row .sw{width:9px; height:9px; border-radius:2px; flex:0 0 auto}
+#panel-list .row.off{opacity:.42}
+#panel-list .row.off .nm{text-decoration:line-through; color:var(--dim)}
+#mem-note{color:var(--dim); font-size:11px; margin-top:4px}
+#mem-note b{color:var(--gold)}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="h-title">Meteogram</h1>
+    <div class="sub" id="h-sub"></div>
+    <div class="stamp" id="h-stamp"></div>
+  </header>
+
+  <div id="tools">
+    <span class="lbl">Show</span>
+    <button class="btn" data-layer="members">Members</button>
+    <button class="btn" data-layer="bands">Spread</button>
+    <button class="btn" data-layer="lines">Guidance</button>
+    <button class="btn" data-layer="points">Steps</button>
+    <span class="sep"></span>
+    <span class="lbl">Span</span>
+    <button class="btn" data-span="all">All</button>
+    <button class="btn" data-span="120">5 days</button>
+    <button class="btn" data-span="48">48 h</button>
+    <button class="btn" data-span="24">24 h</button>
+    <span class="sep"></span>
+    <button class="btn" id="btn-png">⭳ PNG</button>
+    <button class="btn" id="btn-help">? Keys</button>
+  </div>
+
+  <main>
+    <div id="plot-pane">
+      <canvas id="bg"></canvas>
+      <canvas id="fg"></canvas>
+      <div class="help" id="help">
+        <div class="box">
+          <h3>Interactive meteogram — controls</h3>
+          <dl>
+            <dt>Move</dt><dd>Reads every panel at the nearest forecast step.</dd>
+            <dt>Click</dt><dd>On the spaghetti, isolates that member across all panels.</dd>
+            <dt>Drag</dt><dd>Sweep a time window to zoom into it.</dd>
+            <dt>Wheel</dt><dd>Zoom the time axis about the cursor.</dd>
+            <dt>Legend</dt><dd>Click a chip to hide a trace, Ctrl-click to isolate it.</dd>
+            <dt>Double-click</dt><dd>Reset the view.</dd>
+            <dt>Esc</dt><dd>Clear the isolated member and the zoom.</dd>
+            <dt>H</dt><dd>This panel.</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <div id="side">
+      <div class="card" id="readout-card">
+        <h2>At cursor <span id="readout-when">hover the plot</span></h2>
+        <table id="readout"></table>
+        <div id="mem-note"></div>
+      </div>
+
+      <div class="card">
+        <h2>Traces <span>click to hide</span></h2>
+        <div class="legend" id="legend"></div>
+      </div>
+
+      <div class="card">
+        <h2>Panels <span>click to hide</span></h2>
+        <div id="panel-list"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span style="flex:1"></span>
+    <span id="png-link"></span>
+    <span>FrostByte</span>
+  </footer>
+</div>
+
+<script id="fb-meteogram" type="application/json">__FB_METEOGRAM_DATA__</script>
+<script>__FB_CORE_JS__</script>
+<script>
+"use strict";
+/* =====================================================================
+ * FrostByte interactive meteogram / ensemble plume
+ *
+ * The figure this accompanies draws the plume at alpha 0.16 on purpose —
+ * the mass is the message. That makes the one member you actually want to
+ * interrogate the one you cannot pick out, which is what this page fixes:
+ * hover reads every panel at a real step, and clicking the spaghetti
+ * isolates that member across all of them at once.
+ *
+ * Nothing is recomputed here. Percentile envelopes, means and derived
+ * series all arrive precomputed from the product that drew the PNG, so the
+ * two cannot disagree.
+ * ===================================================================== */
+
+var D = FB.payload("fb-meteogram");
+if (D) { boot(); }
+
+function boot() {
+
+var T = D.times || [];
+var PANELS = (D.panels || []).map(function (p, i) {
+  p.on = true; p.idx = i; return p;
+});
+
+/* Layer visibility. `points` is off by default — step dots on a 65-step
+ * plume are noise until you have zoomed into a couple of days. */
+var LAYER = {members: true, bands: true, lines: true, points: false};
+var hidden = {};          // series key -> true when its legend chip is off
+var solo = null;          // isolated member index, or null
+var hover = null;         // {i, px, py} at the nearest step
+var drag = null;          // rubber-band time zoom in progress
+
+var pane = document.getElementById("plot-pane");
+var bg = document.getElementById("bg"), fg = document.getElementById("fg");
+var tip = new FB.Tip(pane);
+var view = new FB.View([T[0], T[T.length - 1], 0, 1], [58, 16, 8, 40]);
+view.clampY = false;      // y is per-panel; only the time axis pans/zooms
+
+/* ------------------------------------------------------------ layout */
+/* Panels split the plot box evenly, exactly as the figure's gridspec
+ * does, and each keeps its own y scale. GAP is the gutter that stops the
+ * top panel's bottom tick label colliding with the next panel's frame. */
+var GAP = 10;
+function layout() {
+  var b = view.plot();
+  var on = PANELS.filter(function (p) { return p.on; });
+  var h = (b.h - GAP * Math.max(0, on.length - 1)) / Math.max(1, on.length);
+  on.forEach(function (p, k) {
+    p.rect = {x: b.x, y: b.y + k * (h + GAP), w: b.w, h: h};
+  });
+  PANELS.forEach(function (p) { if (!p.on) p.rect = null; });
+  return on;
+}
+
+/* Per-panel y range over everything currently VISIBLE, so hiding the
+ * members rescales to the guidance lines instead of leaving them squashed
+ * into the middle of an envelope that is no longer drawn. */
+function yrange(p) {
+  var lo = Infinity, hi = -Infinity;
+  function eat(v) {
+    if (v == null || !isFinite(v)) return;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (LAYER.bands) {
+    p.bands.forEach(function (bd) {
+      if (hidden[p.key + "/" + bd.key]) return;
+      bd.lo.forEach(eat); bd.hi.forEach(eat);
+    });
+  }
+  if (LAYER.members && p.members) {
+    p.members.values.forEach(function (r) { r.forEach(eat); });
+  }
+  if (LAYER.lines) {
+    p.series.forEach(function (s) {
+      if (hidden[p.key + "/" + s.key]) return;
+      s.values.forEach(eat);
+    });
+  }
+  // Everything hidden, or a panel of nothing but nulls: fall back to a unit
+  // box so the frame and its labels still draw rather than the panel
+  // vanishing into a divide-by-zero.
+  // A pinned tick ladder pins the range with it: a compass has to read
+  // N..N whether or not the wind ever blew from the north.
+  if (p.yticks && p.yticks.length) {
+    p.y0 = p.yticks[0][0];
+    p.y1 = p.yticks[p.yticks.length - 1][0];
+    return;
+  }
+  if (!isFinite(lo) || !isFinite(hi)) { lo = 0; hi = 1; }
+  if (hi - lo < 1e-9) { lo -= 0.5; hi += 0.5; }
+  var padv = (hi - lo) * 0.08;
+  lo -= padv; hi += padv;
+  if (p.floor != null && lo < p.floor) lo = p.floor;
+  if (p.ceil != null && hi > p.ceil) hi = p.ceil;
+  p.y0 = lo; p.y1 = hi;
+}
+
+function y2p(p, v) {
+  return p.rect.y + (p.y1 - v) / (p.y1 - p.y0) * p.rect.h;
+}
+
+/* ------------------------------------------------------------ drawing */
+function drawBG() {
+  var f = FB.fit(bg);
+  var c = f.ctx;
+  view.size(f.w, f.h);
+  c.clearRect(0, 0, f.w, f.h);
+
+  var on = layout();
+  on.forEach(yrange);
+
+  var tt = FB.timeTicks(view.cur[0], view.cur[1], 8);
+
+  on.forEach(function (p) {
+    var r = p.rect;
+    c.save();
+    c.fillStyle = "#20262F";
+    c.fillRect(r.x, r.y, r.w, r.h);
+
+    /* grid + y ticks — a pinned ladder (compass points) wins over the
+       computed one, labels and all. */
+    var yt, labels = null;
+    if (p.yticks && p.yticks.length) {
+      yt = p.yticks.map(function (t) { return t[0]; });
+      labels = p.yticks.map(function (t) { return t[1]; });
+    } else {
+      yt = FB.ticks(p.y0, p.y1, Math.max(3, Math.round(r.h / 38)));
+    }
+    var nd = FB.tickDigits(yt.length > 1 ? yt[1] - yt[0] : 1);
+    c.strokeStyle = "#3A4450";
+    c.lineWidth = 0.6;
+    c.fillStyle = "#9fb3c8";
+    c.font = "10px 'DejaVu Sans',sans-serif";
+    c.textAlign = "right";
+    c.textBaseline = "middle";
+    yt.forEach(function (v, k) {
+      var y = y2p(p, v);
+      if (y < r.y - 0.5 || y > r.y + r.h + 0.5) return;
+      c.beginPath(); c.moveTo(r.x, y); c.lineTo(r.x + r.w, y); c.stroke();
+      c.fillText(labels ? labels[k] : v.toFixed(nd), r.x - 6, y);
+    });
+    /* time grid */
+    tt.ticks.forEach(function (t) {
+      var x = view.x2p(t);
+      c.beginPath(); c.moveTo(x, r.y); c.lineTo(x, r.y + r.h); c.stroke();
+    });
+
+    c.save();
+    c.beginPath();
+    c.rect(r.x, r.y, r.w, r.h);
+    c.clip();
+
+    /* bands, behind everything */
+    if (LAYER.bands) {
+      p.bands.forEach(function (bd) {
+        if (hidden[p.key + "/" + bd.key]) return;
+        fillBand(c, p, bd);
+      });
+    }
+
+    /* member spaghetti */
+    if (LAYER.members && p.members) {
+      var mv = p.members.values;
+      c.lineWidth = 0.7;
+      c.strokeStyle = p.members.color;
+      c.globalAlpha = solo == null ? 0.17 : 0.06;
+      for (var m = 0; m < mv.length; m++) {
+        if (solo === m) continue;
+        poly(c, p, mv[m]);
+      }
+      c.globalAlpha = 1;
+      if (solo != null && solo < mv.length) {
+        c.strokeStyle = "#FFD700";
+        c.lineWidth = 2.0;
+        poly(c, p, mv[solo]);
+      }
+    }
+
+    /* named guidance lines, emphasis last so it lands on top */
+    if (LAYER.lines) {
+      var lines = p.series.slice().sort(function (a, b) {
+        return (a.emphasis ? 1 : 0) - (b.emphasis ? 1 : 0);
+      });
+      lines.forEach(function (s) {
+        if (hidden[p.key + "/" + s.key]) return;
+        if (s.mode === "dots") {
+          // Circular or sparse: never joined. See fb_meteogram_web.series.
+          marks(c, p, s, 2.4);
+        } else if (s.mode === "bars") {
+          bars(c, p, s);
+        } else {
+          c.strokeStyle = s.color;
+          c.lineWidth = s.width;
+          c.setLineDash(s.dash || []);
+          poly(c, p, s.values);
+          c.setLineDash([]);
+          if (LAYER.points) dots(c, p, s.values, s.color);
+        }
+      });
+    }
+    c.restore();
+
+    /* frame + label */
+    c.strokeStyle = "#00BFFF";
+    c.lineWidth = 1;
+    c.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+    c.save();
+    c.translate(r.x - 42, r.y + r.h / 2);
+    c.rotate(-Math.PI / 2);
+    c.fillStyle = "#00BFFF";
+    c.font = "bold 11px 'DejaVu Sans',sans-serif";
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    c.fillText(p.label, 0, 0);
+    c.restore();
+    c.restore();
+  });
+
+  /* shared time axis under the bottom panel */
+  if (on.length) {
+    var last = on[on.length - 1].rect;
+    c.fillStyle = "#ffffff";
+    c.font = "10px 'DejaVu Sans',sans-serif";
+    c.textAlign = "center";
+    c.textBaseline = "top";
+    tt.ticks.forEach(function (t) {
+      var x = view.x2p(t);
+      var parts = FB.fmtTime(t, tt.stepH).split("\n");
+      parts.forEach(function (ln, k) {
+        c.fillText(ln, x, last.y + last.h + 6 + k * 11);
+      });
+    });
+  }
+}
+
+function poly(c, p, vals) {
+  c.beginPath();
+  var pen = false;
+  for (var i = 0; i < vals.length; i++) {
+    var v = vals[i];
+    // A null is a real gap in the series, not a zero — lift the pen so the
+    // line breaks instead of drawing a ramp across missing steps.
+    if (v == null) { pen = false; continue; }
+    var x = view.x2p(T[i]), y = y2p(p, v);
+    if (!pen) { c.moveTo(x, y); pen = true; } else { c.lineTo(x, y); }
+  }
+  c.stroke();
+}
+
+/** Unjoined samples. `point_colors` lets each mark carry its own color —
+ *  precip bars colored by type, where rain and freezing rain in the same hour
+ *  are the whole story. */
+function marks(c, p, s, rad) {
+  var vals = s.values, pc = s.point_colors;
+  for (var i = 0; i < vals.length; i++) {
+    if (vals[i] == null) continue;
+    var x = view.x2p(T[i]);
+    if (x < p.rect.x - 3 || x > p.rect.x + p.rect.w + 3) continue;
+    c.fillStyle = (pc && pc[i]) || s.color;
+    c.beginPath();
+    c.arc(x, y2p(p, vals[i]), rad, 0, 6.2832);
+    c.fill();
+  }
+}
+
+/** An amount in a bucket, drawn from the panel floor. Width comes from the
+ *  gap between samples so a 5-minute METAR and a 6-hourly model step both get
+ *  a bar you can see without them overlapping. */
+function bars(c, p, s) {
+  var vals = s.values, pc = s.point_colors;
+  var base = y2p(p, Math.max(p.y0, p.floor != null ? p.floor : p.y0));
+  var step = T.length > 1 ? (view.x2p(T[1]) - view.x2p(T[0])) : 8;
+  var w = Math.max(1.5, Math.min(18, Math.abs(step) * 0.8));
+  for (var i = 0; i < vals.length; i++) {
+    if (vals[i] == null) continue;
+    var x = view.x2p(T[i]);
+    if (x < p.rect.x - w || x > p.rect.x + p.rect.w + w) continue;
+    var y = y2p(p, vals[i]);
+    c.fillStyle = (pc && pc[i]) || s.color;
+    c.fillRect(x - w / 2, Math.min(y, base), w, Math.max(1, Math.abs(base - y)));
+  }
+}
+
+function dots(c, p, vals, color) {
+  c.fillStyle = color;
+  for (var i = 0; i < vals.length; i++) {
+    if (vals[i] == null) continue;
+    var x = view.x2p(T[i]);
+    if (x < p.rect.x - 2 || x > p.rect.x + p.rect.w + 2) continue;
+    c.beginPath();
+    c.arc(x, y2p(p, vals[i]), 1.9, 0, 6.2832);
+    c.fill();
+  }
+}
+
+function fillBand(c, p, bd) {
+  /* Walk the band in runs of consecutive present steps; a gap has to break
+   * the polygon or the fill closes across it and shades a region the
+   * ensemble never occupied. */
+  c.fillStyle = bd.color;
+  c.globalAlpha = bd.alpha;
+  var i = 0, n = Math.min(bd.lo.length, bd.hi.length);
+  while (i < n) {
+    while (i < n && (bd.lo[i] == null || bd.hi[i] == null)) i++;
+    var s = i;
+    while (i < n && bd.lo[i] != null && bd.hi[i] != null) i++;
+    if (i - s >= 2) {
+      c.beginPath();
+      for (var k = s; k < i; k++) c.lineTo(view.x2p(T[k]), y2p(p, bd.hi[k]));
+      for (var k2 = i - 1; k2 >= s; k2--) c.lineTo(view.x2p(T[k2]), y2p(p, bd.lo[k2]));
+      c.closePath();
+      c.fill();
+    }
+  }
+  c.globalAlpha = 1;
+}
+
+function drawFG() {
+  var f = FB.fit(fg);
+  var c = f.ctx;
+  c.clearRect(0, 0, f.w, f.h);
+  var on = PANELS.filter(function (p) { return p.on && p.rect; });
+  if (!on.length) return;
+
+  /* rubber-band time zoom */
+  if (drag && Math.abs(drag.x1 - drag.x0) > 3) {
+    var b = view.plot();
+    c.fillStyle = "rgba(0,191,255,.14)";
+    c.strokeStyle = "#00BFFF";
+    c.lineWidth = 1;
+    var x0 = Math.min(drag.x0, drag.x1), w = Math.abs(drag.x1 - drag.x0);
+    c.fillRect(x0, b.y, w, b.h);
+    c.strokeRect(x0 + 0.5, b.y + 0.5, w, b.h - 1);
+    return;
+  }
+
+  if (hover == null) return;
+  var x = view.x2p(T[hover.i]);
+  var b2 = view.plot();
+  c.strokeStyle = "rgba(255,255,255,.55)";
+  c.lineWidth = 1;
+  c.setLineDash([4, 3]);
+  c.beginPath();
+  c.moveTo(x, b2.y);
+  c.lineTo(x, b2.y + b2.h);
+  c.stroke();
+  c.setLineDash([]);
+
+  /* a dot on every visible line at the hovered step */
+  on.forEach(function (p) {
+    if (!LAYER.lines) return;
+    p.series.forEach(function (s) {
+      if (hidden[p.key + "/" + s.key]) return;
+      var v = s.values[hover.i];
+      if (v == null) return;
+      c.fillStyle = s.color;
+      c.strokeStyle = "#0b0f14";
+      c.lineWidth = 1.2;
+      c.beginPath();
+      c.arc(x, y2p(p, v), 3.4, 0, 6.2832);
+      c.fill();
+      c.stroke();
+    });
+    if (solo != null && LAYER.members && p.members && p.members.values[solo]) {
+      var mv = p.members.values[solo][hover.i];
+      if (mv != null) {
+        c.fillStyle = "#FFD700";
+        c.strokeStyle = "#0b0f14";
+        c.beginPath();
+        c.arc(x, y2p(p, mv), 3.6, 0, 6.2832);
+        c.fill();
+        c.stroke();
+      }
+    }
+  });
+}
+
+function redraw() { drawBG(); drawFG(); }
+
+/* ------------------------------------------------------------ readout */
+function fillReadout() {
+  var tbl = document.getElementById("readout");
+  var when = document.getElementById("readout-when");
+  var note = document.getElementById("mem-note");
+  if (hover == null) {
+    tbl.innerHTML = "";
+    when.textContent = "hover the plot";
+    note.innerHTML = solo == null ? "" :
+      "Isolated <b>" + FB.esc(memberName(solo)) + "</b> — click it again, or press Esc, to release.";
+    return;
+  }
+  var i = hover.i;
+  when.textContent = FB.fmtStamp(T[i]) + "  ·  " + tauLabel(i);
+  var h = "";
+  PANELS.forEach(function (p) {
+    if (!p.on) return;
+    h += '<tr><td class="k t" colspan="2">' + FB.esc(p.label) + "</td></tr>";
+    if (LAYER.lines) {
+      p.series.forEach(function (s) {
+        if (hidden[p.key + "/" + s.key]) return;
+        h += row(s.label, s.values[i], p, s.color);
+      });
+    }
+    if (solo != null && LAYER.members && p.members && p.members.values[solo]) {
+      h += row(memberName(solo), p.members.values[solo][i], p, "#FFD700");
+    }
+    if (LAYER.bands) {
+      p.bands.forEach(function (bd) {
+        if (hidden[p.key + "/" + bd.key]) return;
+        var lo = bd.lo[i], hi = bd.hi[i];
+        if (lo == null || hi == null) return;
+        h += '<tr><td class="k">' + FB.esc(bd.label) + '</td><td class="val" style="color:'
+           + bd.color + '">' + lo.toFixed(p.digits) + " – " + hi.toFixed(p.digits)
+           + "</td></tr>";
+      });
+    }
+  });
+  tbl.innerHTML = h;
+  note.innerHTML = solo == null
+    ? (PANELS.some(function (p) { return p.members; })
+        ? "Click the spaghetti to isolate a member." : "")
+    : "Isolated <b>" + FB.esc(memberName(solo)) + "</b> — Esc to release.";
+}
+
+function row(label, v, p, color) {
+  return '<tr><td class="k">' + FB.esc(label) + '</td><td class="val" style="color:'
+       + color + '">' + (v == null ? "—" : v.toFixed(p.digits)
+       + (p.unit ? " " + p.unit : "")) + "</td></tr>";
+}
+
+function memberName(m) {
+  var p = PANELS.find(function (q) { return q.members; });
+  var lab = p && p.members.labels[m];
+  return lab || ("member " + (m + 1));
+}
+
+/** Forecast lead time at step i, which is how a forecaster refers to a
+ *  point on a plume ("the 84-hour") far more often than by its valid time. */
+function tauLabel(i) {
+  var h = Math.round((T[i] - T[0]) / 3600e3);
+  return "F" + (h < 100 ? ("00" + h).slice(-3) : h);
+}
+
+/* ------------------------------------------------------------ hit test */
+/** Nearest member trace to the cursor, in pixels, within a tolerance —
+ *  the whole point of the isolate click, and it has to work on a mass of
+ *  31 lines drawn 0.7 px wide. Searches only the hovered panel. */
+function nearestMember(px, py) {
+  var p = panelAt(py);
+  if (!p || !p.members || !LAYER.members) return null;
+  var i = FB.nearest(T, view.p2x(px));
+  if (i < 0) return null;
+  var best = null, bestD = 9;
+  p.members.values.forEach(function (r, m) {
+    var v = r[i];
+    if (v == null) return;
+    var d = Math.abs(y2p(p, v) - py);
+    if (d < bestD) { bestD = d; best = m; }
+  });
+  return best;
+}
+
+function panelAt(py) {
+  return PANELS.find(function (p) {
+    return p.on && p.rect && py >= p.rect.y && py <= p.rect.y + p.rect.h;
+  }) || null;
+}
+
+/* ------------------------------------------------------------- events */
+fg.addEventListener("mousemove", function (ev) {
+  var r = fg.getBoundingClientRect();
+  var px = ev.clientX - r.left, py = ev.clientY - r.top;
+  if (drag) { drag.x1 = px; drawFG(); return; }
+  if (!view.inPlot(px, py)) {
+    if (hover !== null) { hover = null; drawFG(); fillReadout(); tip.hide(); }
+    return;
+  }
+  var i = FB.nearest(T, view.p2x(px));
+  var changed = hover == null || hover.i !== i;
+  hover = {i: i, px: px, py: py};
+  if (changed) { drawFG(); fillReadout(); }
+
+  var p = panelAt(py);
+  if (p) {
+    var rows = [];
+    if (LAYER.lines) {
+      p.series.forEach(function (s) {
+        if (hidden[p.key + "/" + s.key]) return;
+        rows.push([s.label, s.values[i] == null ? null
+                   : s.values[i].toFixed(p.digits) + (p.unit ? " " + p.unit : "")]);
+      });
+    }
+    var m = nearestMember(px, py);
+    if (m != null) {
+      var mv = p.members.values[m][i];
+      rows.push([memberName(m), mv == null ? null
+                 : mv.toFixed(p.digits) + (p.unit ? " " + p.unit : "")]);
+    }
+    tip.show(px, py, FB.Tip.rows(p.label + "  " + tauLabel(i), rows));
+    fg.style.cursor = m != null ? "pointer" : "crosshair";
+  } else {
+    tip.hide();
+    fg.style.cursor = "crosshair";
+  }
+});
+
+fg.addEventListener("mouseleave", function () {
+  hover = null; drag = null; tip.hide(); drawFG(); fillReadout();
+});
+
+fg.addEventListener("mousedown", function (ev) {
+  if (ev.button !== 0) return;
+  var r = fg.getBoundingClientRect();
+  var px = ev.clientX - r.left, py = ev.clientY - r.top;
+  if (!view.inPlot(px, py)) return;
+  var m = nearestMember(px, py);
+  if (m != null) {
+    solo = (solo === m) ? null : m;
+    status(solo == null ? "Released." : "Isolated " + memberName(solo) + ".");
+    redraw(); fillReadout();
+    return;
+  }
+  drag = {x0: px, x1: px};
+});
+
+window.addEventListener("mouseup", function () {
+  if (!drag) return;
+  var d = drag; drag = null;
+  if (Math.abs(d.x1 - d.x0) > 6) {
+    var a = view.p2x(Math.min(d.x0, d.x1)), b = view.p2x(Math.max(d.x0, d.x1));
+    view.cur[0] = a; view.cur[1] = b;
+    view.clamp();
+    status("Zoomed to " + FB.fmtStamp(a) + " – " + FB.fmtStamp(b) + ".");
+  }
+  redraw();
+});
+
+fg.addEventListener("wheel", function (ev) {
+  var r = fg.getBoundingClientRect();
+  var px = ev.clientX - r.left, py = ev.clientY - r.top;
+  if (!view.inPlot(px, py)) return;
+  ev.preventDefault();
+  view.zoom(ev.deltaY > 0 ? 1.18 : 0.85, null, view.p2x(px), 0);
+  redraw();
+}, {passive: false});
+
+fg.addEventListener("dblclick", function () {
+  view.reset(); redraw(); status("View reset.");
+});
+
+window.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape") {
+    solo = null; view.reset(); redraw(); fillReadout(); status("Cleared.");
+  } else if (ev.key === "h" || ev.key === "H") {
+    document.getElementById("help").classList.toggle("show");
+  }
+});
+
+document.getElementById("help").addEventListener("click", function () {
+  this.classList.remove("show");
+});
+document.getElementById("btn-help").addEventListener("click", function () {
+  document.getElementById("help").classList.toggle("show");
+});
+document.getElementById("btn-png").addEventListener("click", function () {
+  FB.png([bg, fg], (D.meta.slug || "meteogram") + ".png", "#333333");
+  status("PNG saved.");
+});
+
+/* A control for something this product does not have is worse than no
+ * control: an observed METAR meteogram has no ensemble members and no spread,
+ * so "Members" and "Spread" would sit there lit up and do nothing when
+ * clicked. Each toggle is shown only when some panel can answer it. */
+var HAS = {
+  members: PANELS.some(function (p) { return p.members; }),
+  bands: PANELS.some(function (p) { return p.bands && p.bands.length; }),
+  lines: PANELS.some(function (p) { return p.series && p.series.length; }),
+  points: PANELS.some(function (p) {
+    return (p.series || []).some(function (s) {
+      return !s.mode || s.mode === "line";
+    });
+  })
+};
+Array.prototype.forEach.call(document.querySelectorAll("[data-layer]"), function (b) {
+  if (!HAS[b.dataset.layer]) { b.style.display = "none"; return; }
+  b.classList.toggle("on", !!LAYER[b.dataset.layer]);
+  b.addEventListener("click", function () {
+    LAYER[b.dataset.layer] = !LAYER[b.dataset.layer];
+    b.classList.toggle("on", LAYER[b.dataset.layer]);
+    redraw(); fillReadout();
+  });
+});
+
+Array.prototype.forEach.call(document.querySelectorAll("[data-span]"), function (b) {
+  b.addEventListener("click", function () {
+    if (b.dataset.span === "all") {
+      view.reset();
+    } else {
+      var h = parseFloat(b.dataset.span);
+      view.cur[0] = view.full[0];
+      view.cur[1] = Math.min(view.full[1], view.full[0] + h * 3600e3);
+      view.clamp();
+    }
+    redraw();
+    status("Span: " + b.textContent + ".");
+  });
+});
+
+/* --------------------------------------------------------- side panels */
+/* One legend for the whole page. Series keys repeat across panels (every
+ * panel has a "mean"), so a chip toggles that trace everywhere at once —
+ * which is what "hide the control member" means to a forecaster. */
+(function buildLegend() {
+  var seen = {}, items = [];
+  PANELS.forEach(function (p) {
+    p.series.forEach(function (s) {
+      if (seen[s.key]) return;
+      seen[s.key] = 1;
+      items.push({key: s.key, label: s.label, color: s.color});
+    });
+    p.bands.forEach(function (bd) {
+      if (seen[bd.key]) return;
+      seen[bd.key] = 1;
+      items.push({key: bd.key, label: bd.label, color: bd.color});
+    });
+  });
+  if (!items.length) {
+    document.getElementById("legend").innerHTML =
+      '<span class="muted">no named traces</span>';
+    return;
+  }
+  FB.legend(document.getElementById("legend"), items, function (vis) {
+    hidden = {};
+    PANELS.forEach(function (p) {
+      p.series.forEach(function (s) { if (!vis[s.key]) hidden[p.key + "/" + s.key] = true; });
+      p.bands.forEach(function (bd) { if (!vis[bd.key]) hidden[p.key + "/" + bd.key] = true; });
+    });
+    redraw(); fillReadout();
+  });
+})();
+
+(function buildPanelList() {
+  var host = document.getElementById("panel-list");
+  function paint() {
+    host.innerHTML = "";
+    PANELS.forEach(function (p) {
+      var row = document.createElement("div");
+      row.className = "row" + (p.on ? "" : " off");
+      var sw = document.createElement("span");
+      sw.className = "sw";
+      sw.style.background = p.color;
+      var nm = document.createElement("span");
+      nm.className = "nm";
+      nm.textContent = p.label;
+      row.appendChild(sw);
+      row.appendChild(nm);
+      row.addEventListener("click", function () {
+        // Never let the last panel be switched off — an empty plot pane
+        // reads as a broken export rather than a hidden panel.
+        if (p.on && PANELS.filter(function (q) { return q.on; }).length === 1) {
+          status("At least one panel has to stay visible.");
+          return;
+        }
+        p.on = !p.on;
+        paint(); redraw(); fillReadout();
+      });
+      host.appendChild(row);
+    });
+  }
+  paint();
+})();
+
+/* ---------------------------------------------------------------- head */
+function status(s) { document.getElementById("status").textContent = s; }
+
+(function head() {
+  var m = D.meta || {};
+  document.getElementById("h-title").textContent = m.title || "Meteogram";
+  document.getElementById("h-sub").textContent = m.subtitle || m.location || "";
+  document.getElementById("h-stamp").textContent = m.stamp || "";
+  document.title = "FrostByte — " + (m.title || "Meteogram");
+  if (D.png) {
+    document.getElementById("png-link").innerHTML =
+      "figure: <b>" + FB.esc(D.png) + "</b>";
+  }
+})();
+
+FB.observe(pane, redraw);
+redraw();
+fillReadout();
+status(T.length + " steps · " + FB.fmtStamp(T[0]) + " to " + FB.fmtStamp(T[T.length - 1]));
+
+}
+</script>
+</body>
+</html>

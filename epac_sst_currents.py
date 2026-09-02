@@ -67,6 +67,27 @@ GLASS_FILL = '#222A35'
 LAND_FILL = '#1C1F28'
 
 
+# --- OISST slice cache (fb_oisst_cache) --------------------------------
+# Guarded: a missing helper module costs the cache and nothing else, which
+# matters because these run as render subprocesses.
+_OISST_VARIANT = "epac"
+
+
+def _oisst_cache_read(extent):
+    try:
+        import fb_oisst_cache
+        return fb_oisst_cache.read(_OISST_VARIANT, extent)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _oisst_cache_store(extent, sst, analysis_date):
+    try:
+        import fb_oisst_cache
+        fb_oisst_cache.store(_OISST_VARIANT, extent, sst, analysis_date)
+    except Exception:                                          # noqa: BLE001
+        pass
+
 def fetch_oisst(extent):
     """Latest OISST v2.1 daily analysis SST (°C) over `extent` via PSL THREDDS.
     Returns (sst_DataArray, analysis_date) or (None, None). EPac variant of the
@@ -75,6 +96,9 @@ def fetch_oisst(extent):
     and fold to a -180..-75 axis; folding a monotonic run keeps it monotonic, so
     contourf sees no wrap seam. The pad reaches past both edges so the fill meets
     the map frame instead of stopping a native half-cell short."""
+    hit = _oisst_cache_read(extent)
+    if hit is not None:
+        return hit
     year = datetime.now(timezone.utc).year
     for yr in (year, year - 1):     # Jan 1: current-year file may not exist yet
         sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{yr}.nc"
@@ -91,6 +115,7 @@ def fetch_oisst(extent):
                 hi = min(360.0, 360.0 + extent[1] + 5.0)   # -70  -> 290
                 sst = sst.sel(lon=slice(lo, hi)).load()
                 sst = sst.assign_coords(lon=sst.lon - 360.0)
+                _oisst_cache_store(extent, sst, analysis_date)
                 return sst, analysis_date
         except Exception as e:
             logging.warning(f"OISST fetch failed for {yr} ({e}).")

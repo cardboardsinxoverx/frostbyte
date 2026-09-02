@@ -1,0 +1,1541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrostByte — Interactive Skew-T</title>
+<style>
+/* ------------------------------------------------------------------ *
+ * FrostByte glass palette — same accents the matplotlib figure uses,  *
+ * so the interactive copy reads as the same product.                  *
+ * ------------------------------------------------------------------ */
+:root{
+  --fig-bg:#333333; --axes-bg:#2B2B2B; --glass-fill:#222A35; --accent:#00BFFF;
+  --grid:#3932A0; --ink:#ffffff; --dim:#9fb3c8; --rule:#48505c;
+  --temp:#FF4D4D; --dewp:#3CD070; --wetb:#4D96FF; --parcel:#ffffff;
+  --hot:#FF6B6B; --cool:#4D96FF; --gold:#FFD700; --violet:#C780FA;
+  --green:#6BCB77; --orange:#FFA500;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--fig-bg); color:var(--ink);
+  font:13px/1.45 "DejaVu Sans","Segoe UI",system-ui,sans-serif;
+  overflow:hidden; -webkit-font-smoothing:antialiased;
+}
+button,select{font-family:inherit}
+
+/* ---------- shell ---------- */
+#app{display:flex; flex-direction:column; height:100%}
+header{
+  display:flex; align-items:center; gap:14px; padding:8px 14px;
+  background:linear-gradient(180deg,#2c3644,#1d242e);
+  border-bottom:2px solid var(--accent); flex:0 0 auto;
+}
+header h1{
+  margin:0; font-size:15px; font-weight:700; letter-spacing:.3px; white-space:nowrap;
+}
+header .sub{color:var(--dim); font-size:12px; white-space:nowrap; overflow:hidden;
+  text-overflow:ellipsis; flex:1 1 auto}
+header .stamp{
+  background:rgba(0,191,255,.14); border:1px solid var(--accent); color:var(--accent);
+  border-radius:4px; padding:2px 9px; font-size:11px; font-weight:700; white-space:nowrap;
+}
+main{display:flex; flex:1 1 auto; min-height:0}
+#plot-pane{flex:1 1 auto; min-width:0; position:relative; background:var(--axes-bg)}
+#plot-pane canvas{position:absolute; inset:0; width:100%; height:100%}
+#fg{cursor:crosshair}
+#side{
+  flex:0 0 372px; overflow-y:auto; padding:10px; display:flex; flex-direction:column;
+  gap:10px; background:#2a313b; border-left:1px solid var(--rule);
+}
+
+/* ---------- toolbar ---------- */
+#tools{
+  display:flex; flex-wrap:wrap; gap:6px; padding:6px 14px; flex:0 0 auto;
+  background:#262d38; border-bottom:1px solid var(--rule); align-items:center;
+}
+#tools .sep{width:1px; height:20px; background:var(--rule); margin:0 4px}
+#tools .lbl{color:var(--dim); font-size:11px; text-transform:uppercase;
+  letter-spacing:.6px; margin-right:2px}
+.btn{
+  background:var(--glass-fill); color:var(--ink); border:1px solid var(--rule);
+  border-radius:4px; padding:3px 9px; font-size:12px; cursor:pointer; white-space:nowrap;
+}
+.btn:hover{border-color:var(--accent); background:#2b3646}
+.btn.on{background:rgba(0,191,255,.2); border-color:var(--accent); color:var(--accent);
+  font-weight:700}
+
+/* ---------- cards ---------- */
+.card{background:var(--glass-fill); border:1px solid var(--rule); border-radius:6px;
+  padding:8px 10px}
+.card h2{
+  margin:0 0 6px; font-size:11px; letter-spacing:1px; text-transform:uppercase;
+  color:var(--accent); font-weight:700; display:flex; justify-content:space-between;
+  align-items:baseline;
+}
+.card h2 span{color:var(--dim); font-weight:400; letter-spacing:0; text-transform:none}
+table{width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums}
+th,td{padding:2px 3px; text-align:right; font-size:12px}
+th{color:var(--dim); font-weight:600; font-size:10px; text-transform:uppercase;
+  letter-spacing:.4px; border-bottom:1px solid var(--rule)}
+td.k,th.k{text-align:left; color:var(--dim)}
+tr.sel td{background:rgba(0,191,255,.13)}
+tr.sel td.k{color:var(--accent); font-weight:700}
+tr.pick{cursor:pointer}
+tr.pick:hover td{background:rgba(255,255,255,.06)}
+.val{font-weight:700}
+.muted{color:var(--dim)}
+#hodo{width:100%; display:block; border-radius:4px; background:var(--axes-bg)}
+#readout td.v{font-weight:700}
+#idx{display:grid; grid-template-columns:1fr 1fr; gap:1px 10px}
+#idx .row{display:flex; justify-content:space-between; gap:6px; font-size:11.5px}
+#idx .row b{font-variant-numeric:tabular-nums}
+#idx .grp{grid-column:1/-1; color:var(--accent); font-size:10px; letter-spacing:.8px;
+  text-transform:uppercase; margin-top:5px; border-bottom:1px solid var(--rule)}
+footer{
+  flex:0 0 auto; padding:4px 14px; background:#262d38; border-top:1px solid var(--rule);
+  color:var(--dim); font-size:11px; display:flex; gap:16px; align-items:center;
+}
+footer b{color:var(--ink); font-weight:600}
+#err{padding:24px; color:var(--hot); font-size:14px}
+
+/* ---------- help ---------- */
+#help{
+  position:absolute; inset:0; background:rgba(15,19,25,.93); display:none;
+  align-items:center; justify-content:center; z-index:20;
+}
+#help.show{display:flex}
+#help .box{max-width:560px; background:var(--glass-fill); border:1px solid var(--accent);
+  border-radius:8px; padding:18px 22px}
+#help h3{margin:0 0 10px; color:var(--accent); font-size:14px; letter-spacing:.5px}
+#help dl{display:grid; grid-template-columns:auto 1fr; gap:5px 14px; margin:0}
+#help dt{font-weight:700; white-space:nowrap; color:var(--gold)}
+#help dd{margin:0; color:#dbe4ee}
+@media (max-width:1080px){
+  main{flex-direction:column}
+  #side{flex:0 0 auto; max-height:44%}
+  #plot-pane{min-height:340px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="h-title">Skew-T Log-P</h1>
+    <div class="sub" id="h-sub"></div>
+    <div class="stamp" id="h-stamp"></div>
+  </header>
+
+  <div id="tools">
+    <span class="lbl">Parcel</span>
+    <button class="btn" data-parcel="sb">SFC</button>
+    <button class="btn" data-parcel="ml">ML 100mb</button>
+    <button class="btn" data-parcel="mu">Most Unstable</button>
+    <button class="btn" data-parcel="custom" id="btn-custom" disabled>Custom</button>
+    <span class="sep"></span>
+    <span class="lbl">Show</span>
+    <button class="btn" data-layer="dry">Dry adiabats</button>
+    <button class="btn" data-layer="moist">Moist adiabats</button>
+    <button class="btn" data-layer="mixr">Mixing ratio</button>
+    <button class="btn" data-layer="wetbulb">Wet bulb</button>
+    <button class="btn" data-layer="virtual">Virtual T</button>
+    <button class="btn" data-layer="barbs">Barbs</button>
+    <button class="btn" data-layer="shade">CAPE / CIN</button>
+    <button class="btn" data-layer="eil">Eff. inflow</button>
+    <span class="sep"></span>
+    <span class="lbl">Zoom</span>
+    <button class="btn" data-zoom="full">Full</button>
+    <button class="btn" data-zoom="trop">Troposphere</button>
+    <button class="btn" data-zoom="low">Low levels</button>
+    <button class="btn" data-zoom="bl">Sub-cloud</button>
+    <span class="sep"></span>
+    <button class="btn" id="btn-help">? Keys</button>
+  </div>
+
+  <main>
+    <div id="plot-pane">
+      <canvas id="bg"></canvas>
+      <canvas id="fg"></canvas>
+      <div id="help">
+        <div class="box">
+          <h3>Interactive Skew-T — controls</h3>
+          <dl>
+            <dt>Move</dt><dd>Live readout of the level under the cursor.</dd>
+            <dt>Click</dt><dd>Lift a parcel from that level — CAPE, CIN, LCL, LFC and EL recompute.</dd>
+            <dt>Drag</dt><dd>Sweep a layer for its shear, SRH, lapse rate and mean wind.</dd>
+            <dt>Wheel</dt><dd>Zoom the pressure axis about the cursor.</dd>
+            <dt>Shift + wheel</dt><dd>Zoom the temperature axis.</dd>
+            <dt>Right-drag</dt><dd>Pan.</dd>
+            <dt>Double-click</dt><dd>Reset the view.</dd>
+            <dt>Esc</dt><dd>Clear the layer and the custom parcel.</dd>
+            <dt>H</dt><dd>This panel.</dd>
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <div id="side">
+      <div class="card">
+        <h2>Hodograph <span id="hodo-note">kt</span></h2>
+        <canvas id="hodo"></canvas>
+        <table id="storm-tbl"></table>
+      </div>
+
+      <div class="card" id="readout-card">
+        <h2>Level <span id="readout-src">hover the diagram</span></h2>
+        <table id="readout"></table>
+      </div>
+
+      <div class="card" id="layer-card" style="display:none">
+        <h2>Layer <span id="layer-span"></span></h2>
+        <table id="layer-tbl"></table>
+      </div>
+
+      <div class="card">
+        <h2>Parcels <span id="parcel-note">SHARPpy</span></h2>
+        <table id="parcel-tbl"></table>
+      </div>
+
+      <div class="card">
+        <h2>Indices</h2>
+        <div id="idx"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span style="flex:1"></span>
+    <span id="png-link"></span>
+    <span>FrostByte</span>
+  </footer>
+</div>
+
+<script id="fb-sounding" type="application/json">__FB_SOUNDING_DATA__</script>
+<script>
+"use strict";
+/* =====================================================================
+ * FrostByte interactive Skew-T
+ *
+ * The whole diagram is redrawn in the browser from the profile skewt.py
+ * exported, so a parcel lifted from an arbitrary level is a real
+ * calculation and not a picture of one. The thermodynamics below are a
+ * straight port of SHARPpy's sharptab.thermo (Wobus moist adiabat and
+ * all), which is what the static figure's numbers came from — the two
+ * agree to a tenth of a degree rather than "about".
+ * ===================================================================== */
+
+/* --- FB-THERMO-START ---  (sliced out by the node test harness) */
+const ZEROCNK = 273.15, ROCP = 0.28571426, RD = 287.04, EPS = 0.62197;
+const c1 = 0.0498646455, c2 = 2.4082965, c3 = 7.07475,
+      c4 = 38.9114, c5 = 0.0915, c6 = 1.2035;
+const KT2MS = 0.514444;
+
+function theta(p, t, p2) {                 // potential temperature, degC
+  p2 = (p2 === undefined) ? 1000 : p2;
+  return (t + ZEROCNK) * Math.pow(p2 / p, ROCP) - ZEROCNK;
+}
+function thalvl(th, t) {                   // pressure a parcel of theta sits at
+  return 1000 / Math.pow((th + ZEROCNK) / (t + ZEROCNK), 1 / ROCP);
+}
+function lcltemp(t, td) {
+  const s = t - td;
+  const dlt = s * (1.2185 + 0.001278 * t +
+                   s * (-0.00219 + 1.173e-5 * s - 0.0000052 * t));
+  return t - dlt;
+}
+function drylift(p, t, td) {               // -> [pLCL, tLCL]
+  const t2 = lcltemp(t, td);
+  return [thalvl(theta(p, t, 1000), t2), t2];
+}
+function wobf(t) {                         // Wobus correction to theta
+  t = t - 20;
+  if (t <= 0) {
+    const npol = 1 + t * (-8.8416605e-3 + t * (1.4714143e-4 + t *
+                 (-9.671989e-7 + t * (-3.2607217e-8 + t * (-3.8598073e-10)))));
+    return 15.13 / Math.pow(npol, 4);
+  }
+  let ppol = t * (4.9618922e-07 + t * (-6.1059365e-09 + t *
+             (3.9401551e-11 + t * (-1.2588129e-13 + t * 1.6688280e-16))));
+  ppol = 1 + t * (3.6182989e-03 + t * (-1.3603273e-05 + ppol));
+  return (29.93 / Math.pow(ppol, 4)) + (0.96 * t) - 14.8;
+}
+function satlift(p, thetam, conv) {        // saturated parcel temp at p
+  conv = conv || 0.1;
+  if (Math.abs(p - 1000) - 0.001 <= 0) return thetam;
+  let eor = 999, pwrp = 1, t1 = 0, t2 = 0, e1 = 0, e2 = 0, rate = 1, guard = 0;
+  while (Math.abs(eor) - conv > 0) {
+    if (eor === 999) {
+      pwrp = Math.pow(p / 1000, ROCP);
+      t1 = (thetam + ZEROCNK) * pwrp - ZEROCNK;
+      e1 = wobf(t1) - wobf(thetam);
+      rate = 1;
+    } else {
+      rate = (t2 - t1) / (e2 - e1);
+      t1 = t2; e1 = e2;
+    }
+    t2 = t1 - e1 * rate;
+    e2 = (t2 + ZEROCNK) / pwrp - ZEROCNK;
+    e2 += wobf(t2) - wobf(e2) - thetam;
+    eor = e2 * rate;
+    if (++guard > 60 || !isFinite(eor)) break;   // the SHARP iteration can stall
+  }
+  return t2 - eor;
+}
+function wetlift(p, t, p2) {               // moist-adiabatic lift, degC
+  const thta = theta(p, t, 1000);
+  return satlift(p2, thta - wobf(thta) + wobf(t));
+}
+function vappres(t) {                      // saturation vapor pressure, hPa
+  let pol = t * (1.1112018e-17 + (t * -3.0994571e-20));
+  pol = t * (2.1874425e-13 + (t * (-1.789232e-15 + pol)));
+  pol = t * (4.3884180e-09 + (t * (-2.988388e-11 + pol)));
+  pol = t * (7.8736169e-05 + (t * (-6.111796e-07 + pol)));
+  pol = 0.99999683 + (t * (-9.082695e-03 + pol));
+  return 6.1078 / Math.pow(pol, 8);
+}
+function mixratio(p, t) {                  // g/kg
+  const x = 0.02 * (t - 12.5 + (7500 / p));
+  const wfw = 1 + (0.0000045 * p) + (0.0014 * x * x);
+  const fwesw = wfw * vappres(t);
+  return 621.97 * (fwesw / (p - fwesw));
+}
+function tempAtMixrat(w, p) {              // degC of air at w g/kg and p
+  let x = Math.log10(w * p / (622 + w));
+  x = (Math.pow(10, (c1 * x) + c2) - c3 +
+       (c4 * Math.pow(Math.pow(10, c5 * x) - c6, 2))) - ZEROCNK;
+  return x;
+}
+function virtemp(p, t, td) {               // virtual temperature, degC
+  if (td === null || !isFinite(td)) return t;
+  const w = 0.001 * mixratio(p, td);
+  return (t + ZEROCNK) * (1 + w / EPS) / (1 + w) - ZEROCNK;
+}
+function wetbulb(p, t, td) {
+  const d = drylift(p, t, td);
+  return wetlift(d[0], d[1], p);
+}
+function thetae(p, t, td) {
+  const d = drylift(p, t, td);
+  return theta(100, wetlift(d[0], d[1], 100), 1000);
+}
+function thetaw(p, t, td) {                // wet-bulb POTENTIAL temperature
+  const d = drylift(p, t, td);
+  return wetlift(d[0], d[1], 1000);
+}
+function relh(p, t, td) {                  // SHARPpy uses the vapor-pressure ratio
+  return 100 * vappres(td) / vappres(t);
+}
+/* --- FB-THERMO-END --- */
+
+/* =====================================================================
+ * Data
+ * ===================================================================== */
+let DATA = null;
+try { DATA = JSON.parse(document.getElementById("fb-sounding").textContent); }
+catch (e) { DATA = null; }
+
+if (!DATA || !DATA.levels || !DATA.levels.p || DATA.levels.p.length < 3) {
+  document.body.innerHTML =
+    '<div id="err">No sounding payload in this file — the Skew-T run did not ' +
+    'reach the export step. Re-run the plot and open the new HTML.</div>';
+  throw new Error("no payload");
+}
+
+/* Levels as objects: three thousand of them at worst, and every render walks
+   the list, so the per-level derived values are computed once here. */
+const LV = (function build() {
+  const L = DATA.levels, out = [];
+  for (let i = 0; i < L.p.length; i++) {
+    const p = L.p[i], t = L.t[i], td = (L.td[i] === null) ? null : Math.min(L.td[i], L.t[i]);
+    const o = {p: p, z: L.z[i], t: t, td: td, u: L.u[i], v: L.v[i]};
+    o.spd = (o.u === null || o.v === null) ? null : Math.hypot(o.u, o.v);
+    o.dir = (o.u === null || o.v === null) ? null
+          : (270 - Math.atan2(o.v, o.u) * 180 / Math.PI + 360) % 360;
+    if (td !== null) {
+      o.rh = relh(p, t, td); o.w = mixratio(p, td);
+      o.wb = wetbulb(p, t, td); o.the = thetae(p, t, td) + ZEROCNK;
+      o.tv = virtemp(p, t, td);
+    } else {
+      o.rh = o.w = o.wb = o.the = null; o.tv = t;
+    }
+    o.th = theta(p, t) + ZEROCNK;
+    out.push(o);
+  }
+  return out;
+})();
+
+const SFC = LV[0];
+const PMAX = LV[0].p, PMIN = LV[LV.length - 1].p;
+const HAS_Z = LV.every(function (o) { return o.z !== null; });
+const HAS_WIND = LV.some(function (o) { return o.u !== null; });
+
+/* --- profile helpers ------------------------------------------------ */
+function agl(z) { return (z === null || SFC.z === null) ? null : z - SFC.z; }
+
+function interpP(p, key) {         // linear in log-p, the way soundings behave
+  if (p >= LV[0].p) return LV[0][key];
+  const last = LV[LV.length - 1];
+  if (p <= last.p) return last[key];
+  for (let i = 1; i < LV.length; i++) {
+    if (LV[i].p <= p) {
+      const a = LV[i - 1], b = LV[i];
+      if (a[key] === null || b[key] === null) return null;
+      const f = (Math.log(a.p) - Math.log(p)) / (Math.log(a.p) - Math.log(b.p));
+      return a[key] + f * (b[key] - a[key]);
+    }
+  }
+  return null;
+}
+function nearestIdx(p) {           // index of the level closest in log-p
+  let best = 0, bd = Infinity;
+  for (let i = 0; i < LV.length; i++) {
+    const d = Math.abs(Math.log(LV[i].p) - Math.log(p));
+    if (d < bd) { bd = d; best = i; }
+  }
+  return best;
+}
+function pAtAgl(m) {               // pressure at a height above ground
+  if (!HAS_Z) return null;
+  const target = SFC.z + m;
+  for (let i = 1; i < LV.length; i++) {
+    if (LV[i].z >= target) {
+      const a = LV[i - 1], b = LV[i];
+      const f = (target - a.z) / (b.z - a.z || 1);
+      return Math.exp(Math.log(a.p) + f * (Math.log(b.p) - Math.log(a.p)));
+    }
+  }
+  return null;
+}
+
+/* =====================================================================
+ * Parcel theory — lift, then integrate. Everything the parcel buttons and
+ * the click-to-lift share.
+ * ===================================================================== */
+function parcelTrace(p0, t0, td0) {
+  const d = drylift(p0, t0, td0), plcl = d[0], tlcl = d[1];
+  const th0 = theta(p0, t0, 1000);
+  const w0 = mixratio(p0, td0);
+  const pts = [];
+
+  function at(p) {
+    let tp, tdp;
+    if (p >= plcl) {                       // below the LCL: dry, w conserved
+      tp = theta(1000, th0, p);
+      tdp = tempAtMixrat(w0, p);
+    } else {                               // above it: saturated, Td = T
+      tp = wetlift(plcl, tlcl, p);
+      tdp = tp;
+    }
+    return {p: p, t: tp, tv: virtemp(p, tp, tdp)};
+  }
+
+  const levels = [p0];
+  for (let i = 0; i < LV.length; i++) {
+    if (LV[i].p < p0 && LV[i].p >= 50) levels.push(LV[i].p);
+  }
+  if (plcl < p0 && plcl > 50 && levels.indexOf(plcl) < 0) {
+    levels.push(plcl);
+    levels.sort(function (a, b) { return b - a; });
+  }
+  for (let i = 0; i < levels.length; i++) pts.push(at(levels[i]));
+
+  /* CAPE / CIN by the book: Rd * (Tv_parcel - Tv_env) integrated in ln p,
+     positive area above the LFC, negative area beneath it. */
+  let cape = 0, cin = 0, lfc = null, el = null;
+  let prevBuoy = null, prevP = null;
+  const cross = [];
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    const te = interpP(pt.p, "t"), tde = interpP(pt.p, "td");
+    if (te === null) continue;
+    const tve = virtemp(pt.p, te, (tde === null ? te : tde));
+    const buoy = pt.tv - tve;
+    if (prevBuoy !== null && prevP !== null) {
+      const dlnp = Math.log(prevP / pt.p);
+      const chunk = RD * 0.5 * (buoy + prevBuoy) * dlnp;
+      if (prevBuoy * buoy < 0) {           // the level where it changes sign
+        const f = prevBuoy / (prevBuoy - buoy);
+        const pc = Math.exp(Math.log(prevP) + f * (Math.log(pt.p) - Math.log(prevP)));
+        cross.push({p: pc, up: buoy > 0});
+      }
+      if (chunk > 0) cape += chunk; else cin += chunk;
+    }
+    prevBuoy = buoy; prevP = pt.p;
+  }
+  /* LFC = the lowest crossing into positive buoyancy that actually leads to
+     CAPE; EL = the highest crossing back out of it. */
+  for (let i = 0; i < cross.length; i++) {
+    if (cross[i].up && lfc === null) lfc = cross[i].p;
+    if (!cross[i].up && lfc !== null) el = cross[i].p;
+  }
+  if (lfc !== null && el === null) el = pts[pts.length - 1].p;
+
+  /* CIN is only the negative area a parcel has to survive to reach its LFC —
+     anything above the EL is not a cap, so re-integrate with that bound. */
+  if (lfc !== null) {
+    cin = 0; prevBuoy = null; prevP = null;
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      if (pt.p < lfc) break;
+      const te = interpP(pt.p, "t"), tde = interpP(pt.p, "td");
+      if (te === null) continue;
+      const buoy = pt.tv - virtemp(pt.p, te, (tde === null ? te : tde));
+      if (prevBuoy !== null) {
+        const chunk = RD * 0.5 * (buoy + prevBuoy) * Math.log(prevP / pt.p);
+        if (chunk < 0) cin += chunk;
+      }
+      prevBuoy = buoy; prevP = pt.p;
+    }
+  } else {
+    /* No LFC: the parcel never becomes buoyant, so there is no CAPE and no cap
+       to break either — the accumulated negative area up to the top of the
+       sounding is not a CIN and reporting it as one is nonsense. */
+    cape = 0; cin = 0;
+  }
+
+  return {
+    pts: pts, p0: p0, t0: t0, td0: td0,
+    lcl: plcl, lfc: lfc, el: el,
+    cape: cape, cin: cin,
+    /* Lifted index the way SHARPpy defines it — virtual temperature on both
+       sides of the difference, not the dry-bulb one. */
+    li: (function () {
+      const t5 = interpP(500, "t"), td5 = interpP(500, "td");
+      if (t5 === null || 500 <= PMIN || 500 >= p0) return null;
+      return virtemp(500, t5, (td5 === null ? t5 : td5)) - at(500).tv;
+    })()
+  };
+}
+
+/* The three canonical parcels, computed here so their traces and the traces
+   of a hand-picked parcel come out of the same routine. */
+function sbParcel() { return parcelTrace(SFC.p, SFC.t, SFC.td === null ? SFC.t - 30 : SFC.td); }
+
+function mlParcel(depth) {
+  depth = depth || 100;
+  let n = 0, sumTh = 0, sumW = 0;
+  for (let i = 0; i < LV.length; i++) {
+    const o = LV[i];
+    if (o.p < SFC.p - depth) break;
+    if (o.td === null) continue;
+    sumTh += theta(o.p, o.t, 1000); sumW += mixratio(o.p, o.td); n++;
+  }
+  if (!n) return sbParcel();
+  const t = theta(1000, sumTh / n, SFC.p);
+  const td = tempAtMixrat(sumW / n, SFC.p);
+  return parcelTrace(SFC.p, t, Math.min(td, t));
+}
+
+function muParcel(depth) {
+  depth = depth || 300;
+  let best = null, bestThe = -Infinity;
+  for (let i = 0; i < LV.length; i++) {
+    const o = LV[i];
+    if (o.p < SFC.p - depth) break;
+    if (o.td === null || o.the === null) continue;
+    if (o.the > bestThe) { bestThe = o.the; best = o; }
+  }
+  if (!best) return sbParcel();
+  return parcelTrace(best.p, best.t, best.td);
+}
+
+/* =====================================================================
+ * Layer diagnostics — what a drag across the diagram is worth
+ * ===================================================================== */
+function layerStats(pBot, pTop) {
+  if (pBot < pTop) { const s = pBot; pBot = pTop; pTop = s; }
+  const inLayer = LV.filter(function (o) { return o.p <= pBot && o.p >= pTop; });
+  const st = {pBot: pBot, pTop: pTop, n: inLayer.length};
+
+  const zb = interpP(pBot, "z"), zt = interpP(pTop, "z");
+  st.zBot = zb; st.zTop = zt;
+  st.depth = (zb === null || zt === null) ? null : zt - zb;
+
+  const tb = interpP(pBot, "t"), tt = interpP(pTop, "t");
+  st.lapse = (st.depth && st.depth > 0 && tb !== null && tt !== null)
+           ? -(tt - tb) / st.depth * 1000 : null;
+
+  if (HAS_WIND) {
+    const ub = interpP(pBot, "u"), vb = interpP(pBot, "v");
+    const ut = interpP(pTop, "u"), vt = interpP(pTop, "v");
+    if (ub !== null && ut !== null) {
+      st.shear = Math.hypot(ut - ub, vt - vb);
+      st.shearDir = (270 - Math.atan2(vt - vb, ut - ub) * 180 / Math.PI + 360) % 360;
+    }
+    let su = 0, sv = 0, n = 0;
+    for (let i = 0; i < inLayer.length; i++) {
+      if (inLayer[i].u === null) continue;
+      su += inLayer[i].u; sv += inLayer[i].v; n++;
+    }
+    if (n) {
+      st.meanU = su / n; st.meanV = sv / n;
+      st.meanSpd = Math.hypot(st.meanU, st.meanV);
+      st.meanDir = (270 - Math.atan2(st.meanV, st.meanU) * 180 / Math.PI + 360) % 360;
+    }
+    /* SRH about the right-mover, the same storm motion the hodograph plots. */
+    const sm = DATA.storm && DATA.storm.rm;
+    if (sm && inLayer.length > 1) {
+      let srh = 0;
+      const cu = sm[0] * KT2MS, cv = sm[1] * KT2MS;
+      for (let i = 1; i < inLayer.length; i++) {
+        const a = inLayer[i - 1], b = inLayer[i];
+        if (a.u === null || b.u === null) continue;
+        srh += ((b.u * KT2MS - cu) * (a.v * KT2MS - cv)) -
+               ((a.u * KT2MS - cu) * (b.v * KT2MS - cv));
+      }
+      st.srh = srh;
+    }
+  }
+  let rh = 0, rn = 0, wsum = 0;
+  for (let i = 0; i < inLayer.length; i++) {
+    if (inLayer[i].rh === null) continue;
+    rh += inLayer[i].rh; wsum += inLayer[i].w; rn++;
+  }
+  if (rn) { st.meanRH = rh / rn; st.meanW = wsum / rn; }
+  return st;
+}
+
+/* =====================================================================
+ * View state + transforms
+ * ===================================================================== */
+const VIEW_FULL = {pBot: 1050, pTop: 100, tMin: -40, tMax: 60};
+const ZOOMS = {
+  full: VIEW_FULL,
+  trop: {pBot: 1050, pTop: 200, tMin: -40, tMax: 55},
+  low:  {pBot: 1050, pTop: 700, tMin: -15, tMax: 45},
+  bl:   {pBot: 1035, pTop: 850, tMin: -5,  tMax: 40}
+};
+let view = Object.assign({}, VIEW_FULL);
+
+const state = {
+  parcelKind: "sb",
+  parcel: null,
+  hoverP: null, hoverX: 0, hoverY: 0,
+  layer: null,
+  drag: null,
+  show: {dry: true, moist: true, mixr: true, wetbulb: true,
+         virtual: false, barbs: true, shade: true, eil: true}
+};
+
+const bg = document.getElementById("bg"), fg = document.getElementById("fg");
+const bgx = bg.getContext("2d"), fgx = fg.getContext("2d");
+const pane = document.getElementById("plot-pane");
+
+/* Plot rectangle inside the canvas: room for pressure labels on the left, the
+   barb column on the right, isotherm labels underneath. */
+let L = 52, R = 66, TOP = 12, BOT = 34, W = 100, H = 100, B = 100, skewC = 60;
+let dpr = 1;
+
+function layout() {
+  dpr = window.devicePixelRatio || 1;
+  const w = pane.clientWidth, h = pane.clientHeight;
+  [bg, fg].forEach(function (c) {
+    c.width = Math.max(1, Math.round(w * dpr));
+    c.height = Math.max(1, Math.round(h * dpr));
+  });
+  bgx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  fgx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  R = state.show.barbs && HAS_WIND ? 66 : 18;
+  W = Math.max(50, w - L - R);
+  H = Math.max(50, h - TOP - BOT);
+  B = TOP + H;
+  /* Isotherms sit at a true 45 degrees on screen whatever the pane's shape or
+     the current zoom, which is what "rotation=45" buys you in the figure. */
+  skewC = (H / W) * (view.tMax - view.tMin);
+}
+
+function fy(p) {
+  return (Math.log(view.pBot) - Math.log(p)) /
+         (Math.log(view.pBot) - Math.log(view.pTop));
+}
+function PX(t, p) { return L + (t + skewC * fy(p) - view.tMin) / (view.tMax - view.tMin) * W; }
+function PY(p) { return B - fy(p) * H; }
+function invert(x, y) {
+  const f = (B - y) / H;
+  const p = Math.exp(Math.log(view.pBot) - f * (Math.log(view.pBot) - Math.log(view.pTop)));
+  const t = (x - L) / W * (view.tMax - view.tMin) + view.tMin - skewC * f;
+  return {p: p, t: t, f: f};
+}
+
+/* =====================================================================
+ * Background render — grid, adiabats, traces, shading, barbs
+ * ===================================================================== */
+const PLINES = [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100, 70, 50];
+
+function clipPlot(ctx) {
+  ctx.save(); ctx.beginPath(); ctx.rect(L, TOP, W, H); ctx.clip();
+}
+
+function polyline(ctx, pts) {
+  if (pts.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.stroke();
+}
+
+/* Every family of background curves is sampled on the same pressure ladder so
+   they stay smooth when the pressure axis is zoomed way in. */
+function pLadder(n) {
+  const out = [], a = Math.log(view.pBot), b = Math.log(view.pTop);
+  n = n || 26;
+  for (let i = 0; i <= n; i++) out.push(Math.exp(a + (b - a) * i / n));
+  return out;
+}
+
+function drawBackground() {
+  const ctx = bgx;
+  ctx.clearRect(0, 0, bg.width, bg.height);
+  ctx.fillStyle = "#2B2B2B";
+  ctx.fillRect(0, 0, bg.width, bg.height);
+
+  /* The figure's pale cyan bands, kept because they make the skew read fast. */
+  clipPlot(ctx);
+  ctx.fillStyle = "rgba(0,255,255,0.045)";
+  for (let i = 0; i < 8; i++) {
+    const t1 = -100 + i * 20, t2 = t1 + 10;
+    ctx.beginPath();
+    ctx.moveTo(PX(t1, view.pBot), PY(view.pBot));
+    ctx.lineTo(PX(t2, view.pBot), PY(view.pBot));
+    ctx.lineTo(PX(t2, view.pTop), PY(view.pTop));
+    ctx.lineTo(PX(t1, view.pTop), PY(view.pTop));
+    ctx.closePath(); ctx.fill();
+  }
+
+  const ladder = pLadder(30);
+
+  /* --- dry adiabats --- */
+  if (state.show.dry) {
+    ctx.strokeStyle = "rgba(255,160,60,0.34)"; ctx.lineWidth = 0.9;
+    for (let th = -40; th <= 200; th += 10) {
+      const pts = ladder.map(function (p) { return [PX(theta(1000, th, p), p), PY(p)]; });
+      polyline(ctx, pts);
+    }
+  }
+  /* --- moist adiabats --- */
+  if (state.show.moist) {
+    ctx.strokeStyle = "rgba(80,220,150,0.32)"; ctx.lineWidth = 0.9;
+    ctx.setLineDash([]);
+    for (let tw = -20; tw <= 40; tw += 4) {
+      const pts = [];
+      for (let i = 0; i < ladder.length; i++) {
+        const p = ladder[i];
+        pts.push([PX(wetlift(1000, tw, p), p), PY(p)]);
+      }
+      polyline(ctx, pts);
+    }
+  }
+  /* --- mixing ratio lines --- */
+  if (state.show.mixr) {
+    ctx.strokeStyle = "rgba(120,200,255,0.45)"; ctx.lineWidth = 0.9;
+    ctx.setLineDash([5, 4]);
+    const ws = [0.4, 1, 2, 3, 5, 8, 12, 16, 20, 28];
+    for (let i = 0; i < ws.length; i++) {
+      const pts = [];
+      for (let j = 0; j < ladder.length; j++) {
+        const p = ladder[j];
+        if (p < 350) continue;
+        pts.push([PX(tempAtMixrat(ws[i], p), p), PY(p)]);
+      }
+      polyline(ctx, pts);
+      if (pts.length) {
+        const last = pts[pts.length - 1];
+        if (last[0] > L && last[0] < L + W) {
+          ctx.setLineDash([]);
+          ctx.fillStyle = "rgba(150,215,255,0.8)";
+          ctx.font = "10px DejaVu Sans, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(String(ws[i]), last[0], last[1] - 3);
+          ctx.setLineDash([5, 4]);
+        }
+      }
+    }
+    ctx.setLineDash([]);
+  }
+  /* --- isotherms --- */
+  ctx.lineWidth = 0.9;
+  for (let t = -140; t <= 60; t += 10) {
+    ctx.strokeStyle = (t === 0) ? "rgba(255,255,255,0.55)" : "rgba(57,50,160,0.85)";
+    ctx.lineWidth = (t === 0) ? 1.6 : 0.9;
+    polyline(ctx, [[PX(t, view.pBot), PY(view.pBot)], [PX(t, view.pTop), PY(view.pTop)]]);
+  }
+  /* --- isobars --- */
+  ctx.lineWidth = 0.9;
+  ctx.strokeStyle = "rgba(57,50,160,0.85)";
+  for (let i = 0; i < PLINES.length; i++) {
+    const p = PLINES[i];
+    if (p > view.pBot || p < view.pTop) continue;
+    polyline(ctx, [[L, PY(p)], [L + W, PY(p)]]);
+  }
+  ctx.restore();
+
+  drawShading(ctx);
+  drawTraces(ctx);
+  drawEIL(ctx);
+  drawAxes(ctx);
+  if (state.show.barbs && HAS_WIND) drawBarbs(ctx);
+  drawParcelMarks(ctx);
+}
+
+function traceOf(key) {
+  const pts = [];
+  for (let i = 0; i < LV.length; i++) {
+    const o = LV[i], val = o[key];
+    if (val === null || o.p > view.pBot * 1.15 || o.p < view.pTop * 0.6) continue;
+    pts.push([PX(val, o.p), PY(o.p)]);
+  }
+  return pts;
+}
+
+function drawTraces(ctx) {
+  clipPlot(ctx);
+  ctx.lineJoin = "round"; ctx.lineCap = "round";
+
+  if (state.show.wetbulb) {
+    ctx.strokeStyle = "#4D96FF"; ctx.lineWidth = 1.6; ctx.setLineDash([6, 4]);
+    polyline(ctx, traceOf("wb")); ctx.setLineDash([]);
+  }
+  if (state.show.virtual) {
+    ctx.strokeStyle = "rgba(255,120,120,0.85)"; ctx.lineWidth = 1.4;
+    ctx.setLineDash([3, 3]);
+    polyline(ctx, traceOf("tv")); ctx.setLineDash([]);
+  }
+  /* Parcel under the environment so the traces stay legible on top of it. */
+  if (state.parcel) {
+    const pts = state.parcel.pts.map(function (q) { return [PX(q.t, q.p), PY(q.p)]; });
+    ctx.strokeStyle = "rgba(255,255,255,0.92)"; ctx.lineWidth = 2.2;
+    ctx.setLineDash([7, 5]);
+    polyline(ctx, pts);
+    ctx.setLineDash([]);
+  }
+  ctx.strokeStyle = "#3CD070"; ctx.lineWidth = 2.6; polyline(ctx, traceOf("td"));
+  ctx.strokeStyle = "#FF4D4D"; ctx.lineWidth = 2.6; polyline(ctx, traceOf("t"));
+  ctx.restore();
+}
+
+function drawShading(ctx) {
+  if (!state.show.shade || !state.parcel) return;
+  const pc = state.parcel;
+  clipPlot(ctx);
+  /* Fill between the parcel and the environment, positive area warm, the cap
+     blue — bounded by the LFC so the shading means what the numbers mean. */
+  let run = [], runPos = null;
+  function flush() {
+    if (run.length > 1 && runPos !== null) {
+      ctx.beginPath();
+      ctx.moveTo(run[0][0], run[0][1]);
+      for (let i = 1; i < run.length; i++) ctx.lineTo(run[i][0], run[i][1]);
+      for (let i = run.length - 1; i >= 0; i--) ctx.lineTo(run[i][2], run[i][1]);
+      ctx.closePath();
+      ctx.fillStyle = runPos ? "rgba(255,77,77,0.26)" : "rgba(77,150,255,0.28)";
+      ctx.fill();
+    }
+    run = [];
+  }
+  for (let i = 0; i < pc.pts.length; i++) {
+    const q = pc.pts[i];
+    const te = interpP(q.p, "t");
+    if (te === null) continue;
+    const pos = q.t > te;
+    /* Only shade the cap the parcel actually has to punch through. */
+    if (!pos && pc.lfc !== null && q.p < pc.lfc) { flush(); runPos = null; continue; }
+    if (pos && pc.lfc !== null && q.p > pc.lfc) { flush(); runPos = null; continue; }
+    if (pos && pc.el !== null && q.p < pc.el) { flush(); runPos = null; continue; }
+    if (runPos !== null && pos !== runPos) flush();
+    runPos = pos;
+    run.push([PX(q.t, q.p), PY(q.p), PX(te, q.p)]);
+  }
+  flush();
+  ctx.restore();
+}
+
+function drawEIL(ctx) {
+  if (!state.show.eil || !DATA.eil) return;
+  const a = PY(Math.min(DATA.eil.pbot, view.pBot));
+  const b = PY(Math.max(DATA.eil.ptop, view.pTop));
+  if (DATA.eil.pbot < view.pTop || DATA.eil.ptop > view.pBot) return;
+  clipPlot(ctx);
+  ctx.fillStyle = "rgba(155,48,255,0.16)";
+  ctx.fillRect(L, b, W, a - b);
+  ctx.strokeStyle = "rgba(155,48,255,0.75)"; ctx.lineWidth = 1;
+  ctx.strokeRect(L, b, W, a - b);
+  ctx.fillStyle = "#c79bff"; ctx.font = "10px DejaVu Sans, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("EFF INFLOW", L + 5, b + 11);
+  ctx.restore();
+}
+
+function drawParcelMarks(ctx) {
+  const pc = state.parcel;
+  if (!pc) return;
+  clipPlot(ctx);
+  ctx.font = "bold 10px DejaVu Sans, sans-serif";
+  ctx.textAlign = "left";
+  const marks = [["LCL", pc.lcl, "#FFA500"], ["LFC", pc.lfc, "#00FF00"],
+                 ["EL", pc.el, "#00BFFF"]];
+  for (let i = 0; i < marks.length; i++) {
+    const p = marks[i][1];
+    if (p === null || p > view.pBot || p < view.pTop) continue;
+    const y = PY(p);
+    ctx.strokeStyle = marks[i][2]; ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 4]);
+    polyline(ctx, [[L, y], [L + W, y]]);
+    ctx.setLineDash([]);
+    const zh = HAS_Z ? agl(interpP(p, "z")) : null;
+    const lbl = marks[i][0] + (zh === null ? "" : "  " + Math.round(zh) + " m");
+    ctx.fillStyle = marks[i][2];
+    ctx.fillText(lbl, L + W - 96, y - 3);
+  }
+  /* The level the parcel was lifted from. */
+  const x = PX(pc.t0, pc.p0), y = PY(pc.p0);
+  ctx.fillStyle = "#ffffff"; ctx.strokeStyle = "#000";
+  ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function drawAxes(ctx) {
+  ctx.strokeStyle = "#00BFFF"; ctx.lineWidth = 1.5;
+  ctx.strokeRect(L, TOP, W, H);
+  ctx.font = "11px DejaVu Sans, sans-serif";
+  ctx.fillStyle = "#dbe4ee";
+
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  for (let i = 0; i < PLINES.length; i++) {
+    const p = PLINES[i];
+    if (p > view.pBot || p < view.pTop) continue;
+    const y = PY(p);
+    ctx.fillText(String(p), L - 6, y);
+    if (HAS_Z) {                                  /* height in km on the inside */
+      const z = interpP(p, "z");
+      if (z !== null && p <= PMAX && p >= PMIN) {
+        ctx.fillStyle = "rgba(107,203,119,0.9)";
+        ctx.textAlign = "left";
+        ctx.fillText((agl(z) / 1000).toFixed(1), L + 4, y - 8);
+        ctx.fillStyle = "#dbe4ee"; ctx.textAlign = "right";
+      }
+    }
+  }
+  ctx.save();
+  ctx.translate(13, TOP + H / 2); ctx.rotate(-Math.PI / 2);
+  ctx.textAlign = "center"; ctx.fillStyle = "#9fb3c8";
+  ctx.fillText("hPa      km AGL", 0, 0);
+  ctx.restore();
+
+  ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.fillStyle = "#dbe4ee";
+  const step = (view.tMax - view.tMin) > 60 ? 10 : ((view.tMax - view.tMin) > 25 ? 5 : 2);
+  for (let t = Math.ceil(view.tMin / step) * step; t <= view.tMax; t += step) {
+    const x = PX(t, view.pBot);
+    if (x < L - 2 || x > L + W + 2) continue;
+    ctx.fillText(String(t), x, B + 5);
+  }
+  ctx.fillStyle = "#9fb3c8";
+  ctx.fillText("Temperature (°C)", L + W / 2, B + 19);
+}
+
+/* --- wind barbs ----------------------------------------------------- */
+function barb(ctx, x, y, spd, dir, size) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(dir * Math.PI / 180);          /* staff points into the wind */
+  ctx.strokeStyle = "#ffffff"; ctx.fillStyle = "#ffffff"; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -size); ctx.stroke();
+  let rem = Math.round(spd / 5) * 5, off = -size, gap = size / 6.5;
+  if (rem < 5) {                            /* calm: a small open circle */
+    ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI * 2); ctx.stroke();
+    ctx.restore(); return;
+  }
+  while (rem >= 50) {                       /* pennants */
+    ctx.beginPath();
+    ctx.moveTo(0, off); ctx.lineTo(-size * 0.45, off + gap * 0.75); ctx.lineTo(0, off + gap * 1.5);
+    ctx.closePath(); ctx.fill();
+    off += gap * 1.7; rem -= 50;
+  }
+  while (rem >= 10) {                       /* full barbs */
+    ctx.beginPath();
+    ctx.moveTo(0, off); ctx.lineTo(-size * 0.45, off + gap * 0.8); ctx.stroke();
+    off += gap; rem -= 10;
+  }
+  if (rem >= 5) {                           /* half barb */
+    if (off === -size) off += gap;          /* never sits on the staff's tip */
+    ctx.beginPath();
+    ctx.moveTo(0, off); ctx.lineTo(-size * 0.23, off + gap * 0.4); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBarbs(ctx) {
+  const x = L + W + 30;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(L + W, TOP, R, H); ctx.clip();
+  /* One barb per ~22 px of column, so zooming in gives you more of them
+     instead of the same fixed handful. */
+  const want = Math.max(4, Math.floor(H / 22));
+  const picked = [];
+  let lastY = 1e9;
+  for (let i = 0; i < LV.length; i++) {
+    const o = LV[i];
+    if (o.u === null || o.p > view.pBot || o.p < view.pTop) continue;
+    const y = PY(o.p);
+    if (lastY - y < H / want) continue;
+    picked.push(o); lastY = y;
+  }
+  for (let i = 0; i < picked.length; i++) {
+    barb(ctx, x, PY(picked[i].p), picked[i].spd, picked[i].dir, 17);
+  }
+  ctx.restore();
+}
+
+/* =====================================================================
+ * Foreground render — crosshair, hovered level, layer band
+ * ===================================================================== */
+function drawForeground() {
+  const ctx = fgx;
+  ctx.clearRect(0, 0, fg.width, fg.height);
+
+  if (state.layer) {
+    const a = PY(Math.min(state.layer.pBot, view.pBot));
+    const b = PY(Math.max(state.layer.pTop, view.pTop));
+    ctx.save(); ctx.beginPath(); ctx.rect(L, TOP, W + R, H); ctx.clip();
+    ctx.fillStyle = "rgba(0,191,255,0.13)";
+    ctx.fillRect(L, b, W + R, a - b);
+    ctx.strokeStyle = "rgba(0,191,255,0.85)"; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(L, a); ctx.lineTo(L + W + R, a);
+    ctx.moveTo(L, b); ctx.lineTo(L + W + R, b);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (state.hoverP === null) return;
+  const p = state.hoverP, y = PY(p);
+  if (y < TOP || y > B) return;
+  ctx.save(); ctx.beginPath(); ctx.rect(L, TOP, W, H); ctx.clip();
+  ctx.strokeStyle = "rgba(255,255,255,0.5)"; ctx.lineWidth = 1;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(L + W, y);
+  ctx.moveTo(state.hoverX, TOP); ctx.lineTo(state.hoverX, B);
+  ctx.stroke(); ctx.setLineDash([]);
+
+  /* Dots where the traces cross the hovered level. */
+  const o = LV[nearestIdx(p)];
+  const dots = [[interpP(p, "t"), "#FF4D4D"], [interpP(p, "td"), "#3CD070"]];
+  for (let i = 0; i < dots.length; i++) {
+    if (dots[i][0] === null) continue;
+    ctx.fillStyle = dots[i][1];
+    ctx.beginPath(); ctx.arc(PX(dots[i][0], p), y, 3.6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  /* Pressure tag on the left rail. */
+  ctx.fillStyle = "#00BFFF";
+  ctx.fillRect(0, y - 8, L - 3, 16);
+  ctx.fillStyle = "#0d1116"; ctx.font = "bold 11px DejaVu Sans, sans-serif";
+  ctx.textAlign = "right"; ctx.textBaseline = "middle";
+  ctx.fillText(p.toFixed(0), L - 6, y);
+
+  const cur = invert(state.hoverX, state.hoverY);
+  ctx.fillStyle = "#00BFFF";
+  ctx.fillRect(state.hoverX - 22, B + 1, 44, 15);
+  ctx.fillStyle = "#0d1116"; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  ctx.fillText(cur.t.toFixed(1) + "°", state.hoverX, B + 3);
+  void o;
+}
+
+/* =====================================================================
+ * Hodograph
+ * ===================================================================== */
+const hodo = document.getElementById("hodo");
+const hox = hodo.getContext("2d");
+let hoRing = 10, hoCx = 0, hoCy = 0, hoScale = 1;
+
+function hodoLayout() {
+  const w = hodo.clientWidth || 340;
+  const h = Math.round(w * 0.92);
+  hodo.width = Math.round(w * dpr); hodo.height = Math.round(h * dpr);
+  hodo.style.height = h + "px";
+  hox.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return {w: w, h: h};
+}
+
+function drawHodo() {
+  const g = hodoLayout(), w = g.w, h = g.h;
+  hox.clearRect(0, 0, w, h);
+  hox.fillStyle = "#2B2B2B"; hox.fillRect(0, 0, w, h);
+  if (!HAS_WIND) {
+    hox.fillStyle = "#9fb3c8"; hox.font = "12px DejaVu Sans, sans-serif";
+    hox.textAlign = "center";
+    hox.fillText("no wind data", w / 2, h / 2);
+    return;
+  }
+  /* Fit the plotted winds (0-12 km) plus the storm motion inside the box. */
+  let maxr = 25;
+  const use = LV.filter(function (o) {
+    return o.u !== null && (!HAS_Z || agl(o.z) <= 12000);
+  });
+  for (let i = 0; i < use.length; i++) maxr = Math.max(maxr, Math.hypot(use[i].u, use[i].v));
+  const sm = DATA.storm || {};
+  ["rm", "lm", "mw"].forEach(function (k) {
+    if (sm[k]) maxr = Math.max(maxr, Math.hypot(sm[k][0], sm[k][1]));
+  });
+  maxr = Math.ceil((maxr + 6) / 10) * 10;
+  hoCx = w / 2; hoCy = h / 2; hoScale = Math.min(w, h) / 2 / maxr * 0.94;
+  hoRing = maxr;
+
+  const HX = function (u) { return hoCx + u * hoScale; };
+  const HY = function (v) { return hoCy - v * hoScale; };
+
+  hox.strokeStyle = "rgba(57,50,160,0.9)"; hox.lineWidth = 1;
+  hox.fillStyle = "#9fb3c8"; hox.font = "9px DejaVu Sans, sans-serif";
+  hox.textAlign = "center"; hox.textBaseline = "middle";
+  for (let r = 10; r <= maxr; r += 10) {
+    hox.beginPath(); hox.arc(hoCx, hoCy, r * hoScale, 0, Math.PI * 2); hox.stroke();
+    if (r % 20 === 0) hox.fillText(String(r), hoCx + r * hoScale, hoCy - 7);
+  }
+  hox.strokeStyle = "rgba(255,255,255,0.35)";
+  hox.beginPath();
+  hox.moveTo(HX(-maxr), hoCy); hox.lineTo(HX(maxr), hoCy);
+  hox.moveTo(hoCx, HY(-maxr)); hox.lineTo(hoCx, HY(maxr));
+  hox.stroke();
+
+  /* Trace colored by height band, the SHARPpy convention. */
+  const bands = [[0, 1000, "#FF4D4D"], [1000, 3000, "#3CD070"],
+                 [3000, 6000, "#FFD700"], [6000, 9000, "#00BFFF"],
+                 [9000, 99000, "#C780FA"]];
+  hox.lineWidth = 2.4; hox.lineJoin = "round";
+  for (let b = 0; b < bands.length; b++) {
+    hox.strokeStyle = bands[b][2];
+    hox.beginPath();
+    let started = false;
+    for (let i = 0; i < use.length; i++) {
+      const a = HAS_Z ? agl(use[i].z) : (i * 500);
+      if (a < bands[b][0] || a > bands[b][1]) { started = false; continue; }
+      const x = HX(use[i].u), y = HY(use[i].v);
+      if (!started) { hox.moveTo(x, y); started = true; } else hox.lineTo(x, y);
+    }
+    hox.stroke();
+  }
+
+  /* The layer picked on the skew-T, redrawn thick here — the fastest way to
+     see whether a sweep of the profile is straight or curved. */
+  if (state.layer) {
+    hox.strokeStyle = "#ffffff"; hox.lineWidth = 3.4;
+    hox.beginPath();
+    let started = false;
+    for (let i = 0; i < use.length; i++) {
+      if (use[i].p > state.layer.pBot || use[i].p < state.layer.pTop) { started = false; continue; }
+      const x = HX(use[i].u), y = HY(use[i].v);
+      if (!started) { hox.moveTo(x, y); started = true; } else hox.lineTo(x, y);
+    }
+    hox.stroke();
+  }
+
+  /* Storm motion markers. */
+  const marks = [["rm", "#FF4D4D", "RM"], ["lm", "#00BFFF", "LM"], ["mw", "#FFD700", "MW"]];
+  hox.font = "bold 10px DejaVu Sans, sans-serif";
+  for (let i = 0; i < marks.length; i++) {
+    const v = sm[marks[i][0]];
+    if (!v) continue;
+    const x = HX(v[0]), y = HY(v[1]);
+    hox.strokeStyle = marks[i][1]; hox.lineWidth = 1.8;
+    hox.beginPath(); hox.arc(x, y, 5, 0, Math.PI * 2); hox.stroke();
+    hox.fillStyle = marks[i][1];
+    hox.fillText(marks[i][2], x + 9, y);
+  }
+
+  /* Hovered level. */
+  if (state.hoverP !== null) {
+    const u = interpP(state.hoverP, "u"), v = interpP(state.hoverP, "v");
+    if (u !== null) {
+      hox.fillStyle = "#ffffff"; hox.strokeStyle = "#000"; hox.lineWidth = 1;
+      hox.beginPath(); hox.arc(HX(u), HY(v), 4.5, 0, Math.PI * 2);
+      hox.fill(); hox.stroke();
+    }
+  }
+}
+
+/* =====================================================================
+ * Side panels
+ * ===================================================================== */
+function fmt(v, nd, dash) {
+  if (v === null || v === undefined || !isFinite(v)) return dash || "—";
+  return v.toFixed(nd === undefined ? 0 : nd);
+}
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, function (c) {
+    return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c];
+  });
+}
+
+function renderHeader() {
+  const m = DATA.meta || {};
+  document.getElementById("h-title").textContent =
+    (m.station || "Sounding") + " — Skew-T Log-P";
+  /* Coordinates only when there are coordinates — the figure drops the clause
+     the same way rather than printing a placeholder. */
+  const where = (typeof m.lat === "number" && typeof m.lon === "number")
+    ? Math.abs(m.lat).toFixed(2) + (m.lat < 0 ? "S " : "N ") +
+      Math.abs(m.lon).toFixed(2) + (m.lon < 0 ? "W" : "E")
+    : null;
+  document.getElementById("h-sub").textContent =
+    [m.location, m.title, where].filter(Boolean).join("  ·  ");
+  document.getElementById("h-stamp").textContent = m.stamp || "";
+  document.title = "FrostByte Skew-T — " + (m.station || "");
+  if (DATA.png) {
+    document.getElementById("png-link").innerHTML =
+      '<a href="' + encodeURI(DATA.png) + '" style="color:#00BFFF" target="_blank">static PNG</a>';
+  }
+}
+
+function renderReadout() {
+  const el = document.getElementById("readout");
+  if (state.hoverP === null) {
+    el.innerHTML = '<tr><td class="k muted" colspan="4">Move the cursor over the ' +
+                   'diagram for a level readout.</td></tr>';
+    document.getElementById("readout-src").textContent = "hover the diagram";
+    return;
+  }
+  const p = state.hoverP;
+  const t = interpP(p, "t"), td = interpP(p, "td"), z = interpP(p, "z");
+  const u = interpP(p, "u"), v = interpP(p, "v");
+  const rhv = (t !== null && td !== null) ? relh(p, t, td) : null;
+  const wv = (td !== null) ? mixratio(p, td) : null;
+  const wbv = (t !== null && td !== null) ? wetbulb(p, t, td) : null;
+  const thev = (t !== null && td !== null) ? thetae(p, t, td) + ZEROCNK : null;
+  const thv = (t !== null) ? theta(p, t) + ZEROCNK : null;
+  const spd = (u === null) ? null : Math.hypot(u, v);
+  const dir = (u === null) ? null : (270 - Math.atan2(v, u) * 180 / Math.PI + 360) % 360;
+
+  document.getElementById("readout-src").textContent =
+    fmt(p, 0) + " hPa" + (z === null ? "" : "  ·  " + fmt(agl(z), 0) + " m AGL");
+
+  const rows = [
+    ["Pressure", fmt(p, 1) + " hPa", "Height MSL", z === null ? "—" : fmt(z, 0) + " m"],
+    ["Temp", fmt(t, 1) + "°C", "Height AGL", z === null ? "—" : fmt(agl(z), 0) + " m"],
+    ["Dewpoint", fmt(td, 1) + "°C", "Dep", fmt(t !== null && td !== null ? t - td : null, 1) + "°"],
+    ["Wet bulb", fmt(wbv, 1) + "°C", "RH", fmt(rhv, 0) + "%"],
+    ["Mix ratio", fmt(wv, 1) + " g/kg", "θ", fmt(thv, 1) + " K"],
+    ["θe", fmt(thev, 1) + " K", "θw",
+     fmt(t !== null && td !== null ? thetaw(p, t, td) : null, 1) + "°C"],
+    ["Wind", dir === null ? "—" : fmt(dir, 0) + "° / " + fmt(spd, 0) + " kt",
+     "U / V", u === null ? "—" : fmt(u, 0) + " / " + fmt(v, 0)]
+  ];
+  el.innerHTML = rows.map(function (r) {
+    return '<tr><td class="k">' + r[0] + '</td><td class="v">' + esc(r[1]) +
+           '</td><td class="k">' + r[2] + '</td><td class="v">' + esc(r[3]) + '</td></tr>';
+  }).join("");
+}
+
+function renderLayer() {
+  const card = document.getElementById("layer-card");
+  if (!state.layer) { card.style.display = "none"; return; }
+  card.style.display = "";
+  const s = state.layer;
+  document.getElementById("layer-span").textContent =
+    fmt(s.pBot, 0) + " → " + fmt(s.pTop, 0) + " hPa";
+  const rows = [
+    ["Depth", s.depth === null ? "—" : fmt(s.depth, 0) + " m"],
+    ["Base / top AGL", (s.zBot === null ? "—" :
+        fmt(agl(s.zBot), 0) + " / " + fmt(agl(s.zTop), 0) + " m")],
+    ["Lapse rate", fmt(s.lapse, 1) + " °C/km"],
+    ["Bulk shear", s.shear === undefined ? "—" :
+        fmt(s.shear, 0) + " kt  (" + fmt(s.shearDir, 0) + "°)"],
+    ["Mean wind", s.meanSpd === undefined ? "—" :
+        fmt(s.meanDir, 0) + "° / " + fmt(s.meanSpd, 0) + " kt"],
+    ["SRH (right)", s.srh === undefined ? "—" : fmt(s.srh, 0) + " m²/s²"],
+    ["Mean RH", s.meanRH === undefined ? "—" : fmt(s.meanRH, 0) + "%"],
+    ["Mean mix ratio", s.meanW === undefined ? "—" : fmt(s.meanW, 1) + " g/kg"]
+  ];
+  document.getElementById("layer-tbl").innerHTML = rows.map(function (r) {
+    return '<tr><td class="k">' + r[0] + '</td><td class="v" colspan="3">' +
+           esc(r[1]) + '</td></tr>';
+  }).join("");
+}
+
+function renderParcels() {
+  const P = DATA.parcels || {};
+  const rows = [["sb", "SFC"], ["ml", "ML 100mb"], ["mu", "Most unstbl"]];
+  let html = '<tr><th class="k">Parcel</th><th>CAPE</th><th>CIN</th>' +
+             '<th>LCL</th><th>LFC</th><th>EL</th><th>LI</th></tr>';
+  for (let i = 0; i < rows.length; i++) {
+    const k = rows[i][0], s = P[k] || {};
+    const h = function (v) { return (v === null || v === undefined) ? "—"
+                                  : fmt(agl(v), 0); };
+    html += '<tr class="pick' + (state.parcelKind === k ? " sel" : "") +
+            '" data-parcel="' + k + '">' +
+            '<td class="k">' + rows[i][1] + '</td>' +
+            '<td class="val" style="color:#FF6B6B">' + fmt(s.cape) + '</td>' +
+            '<td class="val" style="color:#C780FA">' + fmt(s.cin) + '</td>' +
+            '<td style="color:#FFA500">' + h(s.lcl) + '</td>' +
+            '<td style="color:#6BCB77">' + h(s.lfc) + '</td>' +
+            '<td style="color:#00BFFF">' + h(s.el) + '</td>' +
+            '<td>' + fmt(s.li, 1) + '</td></tr>';
+  }
+  /* The live row is only worth a line when it says something the three rows
+     above do not — i.e. when the parcel came off a level the user picked. */
+  const pc = (state.parcelKind === "custom") ? state.parcel : null;
+  if (pc) {
+    const hh = function (p) {
+      if (p === null) return "—";
+      const z = interpP(p, "z");
+      return z === null ? fmt(p, 0) + "mb" : fmt(agl(z), 0);
+    };
+    html += '<tr class="' + (state.parcelKind === "custom" ? "sel" : "") + '">' +
+            '<td class="k">Live ▸ ' + fmt(pc.p0, 0) + 'mb</td>' +
+            '<td class="val" style="color:#FF6B6B">' + fmt(pc.cape) + '</td>' +
+            '<td class="val" style="color:#C780FA">' + fmt(pc.cin) + '</td>' +
+            '<td style="color:#FFA500">' + hh(pc.lcl) + '</td>' +
+            '<td style="color:#6BCB77">' + hh(pc.lfc) + '</td>' +
+            '<td style="color:#00BFFF">' + hh(pc.el) + '</td>' +
+            '<td>' + fmt(pc.li, 1) + '</td></tr>';
+  }
+  const tbl = document.getElementById("parcel-tbl");
+  tbl.innerHTML = html;
+  Array.prototype.forEach.call(tbl.querySelectorAll("tr[data-parcel]"), function (tr) {
+    tr.addEventListener("click", function () { setParcel(tr.dataset.parcel); });
+  });
+  document.getElementById("parcel-note").textContent = pc
+    ? "heights m AGL · live row computed here"
+    : "heights m AGL";
+}
+
+function renderStorm() {
+  const sm = DATA.storm || {};
+  const cell = function (k, name) {
+    const v = sm[k];
+    if (!v) return "";
+    const spd = Math.hypot(v[0], v[1]);
+    const dir = (270 - Math.atan2(v[1], v[0]) * 180 / Math.PI + 360) % 360;
+    return '<tr><td class="k">' + name + '</td><td class="val">' +
+           fmt(dir, 0) + "° / " + fmt(spd, 0) + ' kt</td></tr>';
+  };
+  document.getElementById("storm-tbl").innerHTML =
+    cell("rm", "Right mover") + cell("lm", "Left mover") + cell("mw", "Mean wind");
+}
+
+function renderIndices() {
+  const box = document.getElementById("idx");
+  const idx = DATA.indices || [];
+  if (!idx.length) { box.innerHTML = '<div class="row muted">No indices exported.</div>'; return; }
+  let html = "", group = null;
+  for (let i = 0; i < idx.length; i++) {
+    if (idx[i].group !== group) {
+      group = idx[i].group;
+      html += '<div class="grp">' + esc(group) + "</div>";
+    }
+    html += '<div class="row"><span class="muted">' + esc(idx[i].label) +
+            '</span><b style="color:' + esc(idx[i].color || "#fff") + '">' +
+            esc(idx[i].value) + "</b></div>";
+  }
+  box.innerHTML = html;
+}
+
+/* =====================================================================
+ * Actions
+ * ===================================================================== */
+function setParcel(kind, p0) {
+  state.parcelKind = kind;
+  if (kind === "sb") state.parcel = sbParcel();
+  else if (kind === "ml") state.parcel = mlParcel(100);
+  else if (kind === "mu") state.parcel = muParcel(300);
+  else if (kind === "custom" && p0 !== undefined) {
+    const o = LV[nearestIdx(p0)];
+    state.parcel = parcelTrace(o.p, o.t, o.td === null ? o.t - 30 : o.td);
+    document.getElementById("btn-custom").disabled = false;
+  } else if (kind === "custom" && state.parcel) {
+    /* keep whatever the last hand-picked parcel was */
+  }
+  syncButtons();
+  drawBackground();
+  renderParcels();
+  status(kind === "custom"
+    ? "Parcel lifted from " + fmt(state.parcel.p0, 0) + " hPa — CAPE " +
+      fmt(state.parcel.cape) + " J/kg, CIN " + fmt(state.parcel.cin) + " J/kg."
+    : "Showing the " + ({sb: "surface", ml: "mixed-layer", mu: "most-unstable"}[kind]) +
+      " parcel.");
+}
+
+function setZoom(name) {
+  view = Object.assign({}, ZOOMS[name] || VIEW_FULL);
+  redrawAll();
+}
+
+function clampView() {
+  view.pBot = Math.min(1100, Math.max(view.pBot, view.pTop * 1.05));
+  view.pTop = Math.max(20, Math.min(view.pTop, view.pBot * 0.95));
+  if (view.tMax - view.tMin < 8) {
+    const mid = (view.tMax + view.tMin) / 2;
+    view.tMin = mid - 4; view.tMax = mid + 4;
+  }
+}
+
+function status(msg) { document.getElementById("status").textContent = msg; }
+
+function syncButtons() {
+  Array.prototype.forEach.call(document.querySelectorAll("[data-parcel]"), function (b) {
+    if (b.tagName === "BUTTON") b.classList.toggle("on", b.dataset.parcel === state.parcelKind);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-layer]"), function (b) {
+    b.classList.toggle("on", !!state.show[b.dataset.layer]);
+  });
+}
+
+function redrawAll() {
+  clampView();
+  layout();
+  drawBackground();
+  drawForeground();
+  drawHodo();
+}
+
+/* =====================================================================
+ * Events
+ * ===================================================================== */
+function pos(ev) {
+  const r = fg.getBoundingClientRect();
+  return {x: ev.clientX - r.left, y: ev.clientY - r.top};
+}
+
+fg.addEventListener("mousemove", function (ev) {
+  const q = pos(ev);
+  if (state.drag && state.drag.kind === "pan") {
+    const d = state.drag;
+    const dy = (q.y - d.y0) / H;
+    const dt = (q.x - d.x0) / W * (view.tMax - view.tMin);
+    const span = Math.log(d.pBot0) - Math.log(d.pTop0);
+    view.pBot = Math.exp(Math.log(d.pBot0) + dy * span);
+    view.pTop = Math.exp(Math.log(d.pTop0) + dy * span);
+    view.tMin = d.tMin0 - dt; view.tMax = d.tMax0 - dt;
+    redrawAll();
+    return;
+  }
+  const inv = invert(q.x, q.y);
+  state.hoverX = q.x; state.hoverY = q.y;
+  state.hoverP = (q.y < TOP || q.y > B || q.x < L || q.x > L + W + R) ? null : inv.p;
+
+  if (state.drag && state.drag.kind === "layer" && state.hoverP !== null) {
+    if (Math.abs(q.y - state.drag.y0) > 5) {
+      state.drag.moved = true;
+      state.layer = layerStats(state.drag.p0, inv.p);
+      renderLayer();
+    }
+  }
+  drawForeground();
+  renderReadout();
+  drawHodo();
+});
+
+fg.addEventListener("mouseleave", function () {
+  state.hoverP = null;
+  drawForeground(); renderReadout(); drawHodo();
+});
+
+fg.addEventListener("mousedown", function (ev) {
+  const q = pos(ev);
+  if (ev.button === 2 || ev.altKey) {
+    state.drag = {kind: "pan", x0: q.x, y0: q.y, pBot0: view.pBot, pTop0: view.pTop,
+                  tMin0: view.tMin, tMax0: view.tMax};
+    fg.style.cursor = "grabbing";
+    return;
+  }
+  if (ev.button !== 0) return;
+  const inv = invert(q.x, q.y);
+  state.drag = {kind: "layer", y0: q.y, p0: inv.p, moved: false};
+});
+
+window.addEventListener("mouseup", function () {
+  if (!state.drag) return;
+  const d = state.drag;
+  state.drag = null;
+  fg.style.cursor = "crosshair";
+  if (d.kind === "layer") {
+    if (d.moved) {
+      status("Layer " + fmt(state.layer.pBot, 0) + "–" + fmt(state.layer.pTop, 0) +
+             " hPa — shear " + fmt(state.layer.shear) + " kt, lapse " +
+             fmt(state.layer.lapse, 1) + " °C/km.");
+    } else {
+      setParcel("custom", d.p0);            /* a click, not a sweep: lift here */
+    }
+  }
+});
+
+fg.addEventListener("contextmenu", function (ev) { ev.preventDefault(); });
+
+fg.addEventListener("dblclick", function () {
+  view = Object.assign({}, VIEW_FULL);
+  redrawAll();
+  status("View reset.");
+});
+
+fg.addEventListener("wheel", function (ev) {
+  ev.preventDefault();
+  const q = pos(ev);
+  const f = Math.exp((ev.deltaY > 0 ? 1 : -1) * 0.14);
+  if (ev.shiftKey) {                        /* temperature axis */
+    const inv = invert(q.x, q.y);
+    view.tMin = inv.t + (view.tMin - inv.t) * f;
+    view.tMax = inv.t + (view.tMax - inv.t) * f;
+  } else {                                  /* pressure axis, about the cursor */
+    const anchor = Math.log(invert(q.x, q.y).p);
+    view.pBot = Math.exp(anchor + (Math.log(view.pBot) - anchor) * f);
+    view.pTop = Math.exp(anchor + (Math.log(view.pTop) - anchor) * f);
+  }
+  redrawAll();
+}, {passive: false});
+
+window.addEventListener("keydown", function (ev) {
+  if (ev.key === "Escape") {
+    state.layer = null; renderLayer();
+    setParcel("sb");
+    drawForeground(); drawHodo();
+    status("Cleared.");
+  } else if (ev.key === "h" || ev.key === "H" || ev.key === "?") {
+    document.getElementById("help").classList.toggle("show");
+  } else if (ev.key === "r" || ev.key === "R") {
+    view = Object.assign({}, VIEW_FULL); redrawAll();
+  }
+});
+
+document.getElementById("help").addEventListener("click", function () {
+  this.classList.remove("show");
+});
+document.getElementById("btn-help").addEventListener("click", function () {
+  document.getElementById("help").classList.toggle("show");
+});
+
+Array.prototype.forEach.call(document.querySelectorAll("button[data-parcel]"), function (b) {
+  b.addEventListener("click", function () { setParcel(b.dataset.parcel); });
+});
+Array.prototype.forEach.call(document.querySelectorAll("button[data-layer]"), function (b) {
+  b.addEventListener("click", function () {
+    state.show[b.dataset.layer] = !state.show[b.dataset.layer];
+    syncButtons();
+    redrawAll();
+  });
+});
+Array.prototype.forEach.call(document.querySelectorAll("button[data-zoom]"), function (b) {
+  b.addEventListener("click", function () { setZoom(b.dataset.zoom); });
+});
+
+let resizeTimer = null;
+window.addEventListener("resize", function () {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(redrawAll, 60);
+});
+
+/* =====================================================================
+ * Go
+ * ===================================================================== */
+renderHeader();
+renderStorm();
+renderIndices();
+setParcel("sb");
+redrawAll();
+renderReadout();
+renderParcels();
+status("Click a level to lift a parcel from it · drag to measure a layer · H for keys.");
+</script>
+</body>
+</html>

@@ -10,6 +10,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 import fb_banner        # opt-in broadcast banner (FB_BANNER_THEME=1)
+import fb_point_sounding   # a lat,lon in the station slot -> gridded column
 # --- end FrostByte paths ---
 import pytz
 import requests
@@ -484,12 +485,21 @@ EXTRA_BUFKIT_SITES = {
 STATIONS = {}           # {code: (lat, lon)} — the union, see above
 NWS_STATIONS = {}       # {code: BUFKIT id}
 ICAO_LOCATIONS = {}     # {ICAO or BUFKIT id: 'Place, ST'} for the header badge
+# {other name the user might type: the code the tables above are keyed by}.
+# The tables key on the bare code (FFC), but the ICAO of the launch site (KFFC)
+# and SPC's file name (KEY for Key West) are just as reasonable to type, and
+# the fetch already accepts all three — skewt_raob_sites.idents() hands each
+# feed the name it wants. Without this index everything that then LOOKS the
+# station up misses: the coordinates on the title, the place on the header
+# badge, the analysis search radius.
+STATION_ALIASES = {}
 
 for _code, (_lat, _lon, _place, _bid) in EXTRA_BUFKIT_SITES.items():
     STATIONS[_code] = (_lat, _lon)
     if _bid:
         NWS_STATIONS[_code] = _bid
         ICAO_LOCATIONS[_bid] = _place
+        STATION_ALIASES[_bid] = _code           # KPDX -> PDX
 
 # The observed network. Its coordinates are the LAUNCH point and win over the
 # airport ones above wherever a code appears in both — the header badge, the
@@ -501,6 +511,14 @@ try:
     for _code, _row in RAOB_SITES.items():
         STATIONS[_code] = (_row[0], _row[1])
         ICAO_LOCATIONS[_row[3]] = _row[2]
+        # The launch site's ICAO and SPC's file name, both pointing back at the
+        # key. Plain assignment for the ICAO so a radiosonde site wins over an
+        # airport of the same name, the way its coordinates do just above;
+        # setdefault for the SPC id, which is usually the ICAO minus its K and
+        # so collides with a bare code that is already somebody else's key.
+        STATION_ALIASES[_row[3]] = _code                    # KFFC -> FFC
+        if _row[5]:
+            STATION_ALIASES.setdefault(_row[5], _code)      # KEY  -> EYW
         _bid = _row[7]
         if _bid:
             NWS_STATIONS[_code] = _bid
@@ -540,6 +558,85 @@ def resolve_cycle(hour, now=None):
         return cycle - datetime.timedelta(days=1) if cycle > now else cycle
 
 
+def canonical_station(station_code):
+    """The key STATIONS / RAOB_SITES are actually keyed by, for whichever of a
+    station's names the user typed.
+
+    `$skewt KFFC 12Z` fetches fine — idents() hands SPC the 'FFC' it wants —
+    but every TABLE lookup downstream was still being done with the string the
+    user typed, and KFFC is not a key. That is how a sounding ended up titled
+    "Latitude: nan, Longitude: nan" while plotting Peachtree City's balloon
+    perfectly well. Resolution order:
+
+      the code as typed -> the alias index (launch ICAO, SPC id) -> the same
+      bare-code/K-ICAO surgery idents() falls back to, tried both ways
+
+    Returns the code unchanged when nothing resolves, so callers can keep
+    using it as a label."""
+    sc = str(station_code).strip().upper()
+    if sc in STATIONS:
+        return sc
+    alias = STATION_ALIASES.get(sc)
+    if alias:
+        return alias
+    # Not in any table: guess the way idents() does. Right for a US airport,
+    # wrong for everything else — which is what the tables above are for.
+    guess = sc[1:] if (len(sc) == 4 and sc.startswith("K")) else f"K{sc}"
+    if guess in STATIONS:
+        return guess
+    return sc
+
+
+def station_coordinates(station_code, df=None):
+    """(lat, lon) for a station, or (None, None) when nothing knows.
+
+    Never NaN. The old inline lookup fell back to `df.get('latitude',
+    [np.nan])[0]`, which yields NaN for every source but Wyoming (SPC and IEM
+    send levels only), and NaN then rode all the way onto the saved PNG. A
+    station we cannot place is a fact worth representing honestly, so callers
+    get None and drop the clause instead of printing it.
+
+    `df` is the fetched sounding, checked last: Wyoming's page carries the
+    launch point in its header, and for an international site that no table
+    here has ever heard of, that is the only coordinate in the building."""
+    row = STATIONS.get(canonical_station(station_code))
+    if row:
+        try:
+            lat, lon = float(row[0]), float(row[1])
+            if np.isfinite(lat) and np.isfinite(lon):
+                return lat, lon
+        except (TypeError, ValueError):
+            pass
+    if df is not None:
+        try:
+            lat = float(df['latitude'].iloc[0])
+            lon = float(df['longitude'].iloc[0])
+            if np.isfinite(lat) and np.isfinite(lon):
+                return lat, lon
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+    logger.warning(f"No coordinates for station {station_code}; "
+                   f"the plot will omit them.")
+    return None, None
+
+
+def diagram_title(station_lat, station_lon):
+    """The Skew-T axes title, with the coordinates appended only when there are
+    coordinates. A station nothing could place used to print "Latitude: nan,
+    Longitude: nan" — onto the axes, and from there onto the saved PNG. NaN is
+    checked as well as None: station_coordinates never returns one, but this is
+    the single place that decides whether the clause is printable."""
+    try:
+        ok = (station_lat is not None and station_lon is not None
+              and np.isfinite(float(station_lat)) and np.isfinite(float(station_lon)))
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        return 'Skew-T Log-P Diagram'
+    return (f'Skew-T Log-P Diagram - Latitude: {station_lat:.2f}, '
+            f'Longitude: {station_lon:.2f}')
+
+
 def station_location_label(station_code):
     """Return a recognizable place name for the header badge.
 
@@ -547,6 +644,7 @@ def station_location_label(station_code):
     BUFKIT stand-in is: FFC is Peachtree City even though its model profile is
     borrowed from Atlanta. Everything else falls back to the BUFKIT id's place,
     then the id itself, then the raw code."""
+    station_code = canonical_station(station_code)
     row = RAOB_SITES.get(station_code)
     if row:
         return row[2]
@@ -559,9 +657,10 @@ def station_location_label(station_code):
     return icao if icao else station_code
 
 # NOTE: the per-run output dir is resolved at SAVE time in generate_skewt_plot
-# with an explicit 'skewt' product — the GUI imports this module and runs it
-# in-process, so fb_paths.output_dir()'s __main__ inference would otherwise
-# file the PNG under a frostbyte_gui/ folder instead of skewt/.
+# with an explicit 'skewt' product rather than by fb_paths.output_dir()'s
+# __main__ inference, so the PNG files under skewt/ for whoever calls the
+# function — the GUI runs this as a subprocess, but anything importing it
+# would otherwise land its sounding under its own name.
 
 def parse_bufkit_text(bufkit_text, forecast_hour):
     lines = bufkit_text.splitlines()
@@ -1607,6 +1706,91 @@ def reframe_to_content(fig, pad_in=0.15):
         return fig
 
 
+# ---------------------------------------------------------------------------
+# Interactive export — hands the finished profile to fb_skewt_web, which drops
+# a browser-side copy of this sounding next to the PNG. Everything the plot
+# already computed is reused; nothing new is calculated here, so the HTML can
+# never disagree with the figure about what the sounding says.
+# ---------------------------------------------------------------------------
+def _emit_interactive(out_dir, basename, *, png_name, station_code, title,
+                      banner_stamp, station_lat, station_lon,
+                      p, z, T, Td, u, v, sb_stats, ml_stats, mu_stats,
+                      srwind, RM, LM, MW, eil_pbot, eil_ptop,
+                      index_columns, format_value):
+    import fb_skewt_web
+
+    def _mag(q, unit=None):
+        """A plain float list out of a pint Quantity (or a bare array)."""
+        if unit is not None:
+            try:
+                q = q.to(unit)
+            except Exception:
+                pass
+        return list(np.asarray(getattr(q, 'magnitude', q), dtype=float))
+
+    def _knots(vec):
+        """A (u, v) storm-motion pair in knots, or None. SHARPpy hands these
+        back in knots already; MetPy's bunkers_storm_motion uses m/s."""
+        if vec is None:
+            return None
+        try:
+            a, b = vec[0], vec[1]
+            if hasattr(a, 'to'):
+                a, b = a.to('knots').magnitude, b.to('knots').magnitude
+            a, b = float(a), float(b)
+            if not (np.isfinite(a) and np.isfinite(b)) or -9999.0 in (a, b):
+                return None
+            return (a, b)
+        except Exception:
+            return None
+
+    # Both movers come out of SHARPpy's bunkers_storm_motion (rstu, rstv, lstu,
+    # lstv, all knots) — that is the storm motion the figure's effective-inflow
+    # SRH was measured against, and taking the pair from one source keeps the
+    # hodograph's two markers straddling the same shear vector. MetPy's are the
+    # fallback. MW stays MetPy's 0-6 km mean wind, which is a different
+    # quantity from the effective-layer mean the movers deviate off of.
+    rm = lm = None
+    try:
+        if srwind is not None and len(srwind) >= 4:
+            rm = _knots((srwind[0], srwind[1]))
+            lm = _knots((srwind[2], srwind[3]))
+    except Exception:
+        rm = lm = None
+    if rm is None:
+        rm = _knots(RM)
+    if lm is None:
+        lm = _knots(LM)
+
+    indices = []
+    for group, items in index_columns:
+        for label, value, color in items:
+            try:
+                text = format_value(label, value)
+            except Exception:
+                text = 'N/A'
+            indices.append({'group': group, 'label': label,
+                            'value': text, 'color': color})
+
+    return fb_skewt_web.emit(
+        out_dir, basename,
+        meta={'station': station_code,
+              'location': station_location_label(station_code),
+              'title': title,
+              'stamp': banner_stamp or '',
+              'lat': None if station_lat is None else float(station_lat),
+              'lon': None if station_lon is None else float(station_lon),
+              'generated': datetime.datetime.now(pytz.UTC).strftime('%Y-%m-%d %H:%MZ')},
+        p=_mag(p, 'hPa'), z=_mag(z, 'm'), t=_mag(T, 'degC'), td=_mag(Td, 'degC'),
+        u_kt=_mag(u, 'knots'), v_kt=_mag(v, 'knots'),
+        parcels={'sb': sb_stats, 'ml': ml_stats, 'mu': mu_stats},
+        storm={'rm': rm, 'lm': lm, 'mw': _knots(MW)},
+        eil=({'pbot': eil_pbot, 'ptop': eil_ptop}
+             if eil_pbot is not None and eil_ptop is not None else None),
+        indices=indices,
+        png_name=png_name)
+
+
 async def generate_skewt_plot(args):
     """
     Generate an enhanced Skew-T diagram from analysis, observed or forecast
@@ -1618,6 +1802,14 @@ async def generate_skewt_plot(args):
                                       fetch_analysis_sounding)
       <station> <XXZ>                 last radiosonde at that synoptic cycle
       <station> <model> <fhr>         model forecast sounding
+
+    A lat,lon pair is accepted anywhere <station> is, and reads the gridded
+    model column at that coordinate instead of a site's BUFKIT profile — the
+    only route to a sounding outside BUFKIT's US site list. See
+    fb_point_sounding for what that trades away near the ground.
+
+      <lat,lon> analysis [model]      model column at the point, valid now
+      <lat,lon> <model> <fhr>         model column at the point, forecast
     """
     logger.info(f"Received skewt command with args: {args}")
     utc_time = datetime.datetime.now(pytz.UTC)
@@ -1629,15 +1821,50 @@ async def generate_skewt_plot(args):
     observed = False
 
     try:
-        if len(args) in (2, 3) and args[1].upper() in ('ANALYSIS', 'ANL', 'F00'):
+        point = fb_point_sounding.parse_point(args[0]) if args else None
+        if point is not None:
+            # --- the model column at a COORDINATE, not at a site ---
+            # A lat,lon in the station slot means the caller wants the profile
+            # over that spot: the mesoanalysis right-click, or anywhere BUFKIT
+            # simply has no site. Same two arities as a station takes, so
+            # `34.2,-85.1 analysis` and `34.2,-85.1 rap 6` both read the way
+            # their station equivalents do.
+            lat, lon = point
+            if len(args) >= 2 and re.match(r'^\d{2}Z$', args[1].upper()):
+                # No balloon has ever been launched from an arbitrary
+                # coordinate. Say so rather than quietly serving a model
+                # column under the cycle label the user asked for.
+                raise ValueError(
+                    f"{args[1].upper()} is an OBSERVED sounding cycle, and "
+                    f"observations come from launch sites, not coordinates. "
+                    f"Use a station code for a radiosonde, or "
+                    f"'{args[0]} analysis' for the model column at that point.")
+            if len(args) >= 3 and args[1].upper() not in ('ANALYSIS', 'ANL', 'F00'):
+                want_model, fhr = args[1].lower(), int(args[2])
+            else:
+                want_model = args[2].lower() if len(args) == 3 else None
+                fhr = 0
+            df, valid_time, model = await asyncio.to_thread(
+                fb_point_sounding.point_profile, lat, lon, want_model, fhr)
+
+            station_code = fb_point_sounding.format_point(lat, lon)
+            station_lat, station_lon = lat, lon
+            kind = "Analysis 0-hr" if not fhr else f"Forecast {fhr}-hr"
+            title = (f"{station_code} {model.upper()} {kind} "
+                     f"({valid_time.strftime('%Y-%m-%d %HZ')})")
+            banner_stamp = (
+                f"{model.upper()} ANALYSIS {valid_time:%H}Z" if not fhr else
+                f"{model.upper()} RUN "
+                f"{(valid_time - datetime.timedelta(hours=fhr)):%H}Z")
+
+        elif len(args) in (2, 3) and args[1].upper() in ('ANALYSIS', 'ANL', 'F00'):
             # --- 0-hour model analysis at the nearest BUFKIT site ---
             requested = args[0].upper()
             want_model = args[2].lower() if len(args) == 3 else None
             df, valid_time, station_code, model, dist_km = \
                 await fetch_analysis_sounding(requested, want_model)
 
-            station_lat = STATIONS[station_code][0]
-            station_lon = STATIONS[station_code][1]
+            station_lat, station_lon = station_coordinates(station_code, df)
             title = (f"{station_code} {model.upper()} Analysis 0-hr "
                      f"({valid_time.strftime('%Y-%m-%d %HZ')})")
             # f00 IS the run, so valid time and run time are the same clock —
@@ -1693,8 +1920,7 @@ async def generate_skewt_plot(args):
                     f"(last: {last_err})"
                 )
                 
-            station_lat = STATIONS.get(station_code, (df.get('latitude', [np.nan])[0], df.get('longitude', [np.nan])[0]))[0]
-            station_lon = STATIONS.get(station_code, (df.get('latitude', [np.nan])[0], df.get('longitude', [np.nan])[0]))[1]
+            station_lat, station_lon = station_coordinates(station_code, df)
             title = f"{station_code} - {now.strftime('%Y-%m-%d %HZ')}"
             # Official clock for the banner chip: the cycle actually launched
             # (which the fallback loop above may have stepped back to).
@@ -1709,8 +1935,7 @@ async def generate_skewt_plot(args):
             if df is None: 
                 raise ValueError("Failed to fetch data (df is None).")
                 
-            station_lat = STATIONS[station_code][0]
-            station_lon = STATIONS[station_code][1]
+            station_lat, station_lon = station_coordinates(station_code, df)
             title = f"{station_code} {model.upper()} Forecast {forecast_hour}-hr ({valid_time.strftime('%Y-%m-%d %HZ')})"
             # Official clock for the banner chip: the model RUN behind this
             # profile (valid time minus the forecast hour), not the valid time
@@ -3398,7 +3623,11 @@ async def generate_skewt_plot(args):
             # 0-1 / 0-3 km SRH (m^2/s^2) with the SHARPpy Bunkers right-mover (rstu/rstv, kts)
             srh1 = _sf(winds.helicity(prof_spc, 0., 1000., stu=rstu, stv=rstv)[0], 0.0)
             srh3 = _sf(winds.helicity(prof_spc, 0., 3000., stu=rstu, stv=rstv)[0], 0.0)
-            if station_lat < 0:   # southern hemisphere: left-mover convention negates SRH
+            # An unplaceable station is treated as northern: guessing a
+            # hemisphere from nothing would silently flip the sign of every SRH
+            # in the SARS search, and the north is where all but a handful of
+            # this network's balloons fly.
+            if station_lat is not None and station_lat < 0:   # southern hemisphere: left-mover convention negates SRH
                 srh1, srh3 = -srh1, -srh3
 
             # Hail search wants shears in m/s; supercell search wants them in kts.
@@ -3561,10 +3790,17 @@ async def generate_skewt_plot(args):
         # Location now rides at the front of the header sub-title (e.g.
         # "Atlanta, GA - FFC - <time>"); the old right-hand location badge is
         # replaced by the FrostByte emblem inside draw_glass_header.
-        header_sub = f"{station_location_label(station_code)} - {title}"
+        # A station gets its place name in front of the title ("Peachtree City
+        # - FFC NAM Forecast 6-hr"). A POINT has no place name to look up, and
+        # station_location_label falls back to the code it was handed — which
+        # for a point IS the coordinate the title already opens with, printing
+        # "34.26N 85.17W - 34.26N 85.17W RAP Analysis 0-hr" across the header.
+        _place = None if point is not None else station_location_label(station_code)
+        header_sub = f"{_place} - {title}" if _place else title
         draw_glass_header(fig, 'Upper Air Sounding: Skew-T Log-P Diagram', header_sub,
                           stamp=banner_stamp)
-        skew.ax.set_title(f'Skew-T Log-P Diagram - Latitude: {station_lat:.2f}, Longitude: {station_lon:.2f}', color='white', path_effects=text_outline)
+        skew.ax.set_title(diagram_title(station_lat, station_lon),
+                          color='white', path_effects=text_outline)
 
         logger.info(f"Skew-T diagram generated and returning figure for {station_code}")
 
@@ -3605,8 +3841,37 @@ async def generate_skewt_plot(args):
             fig.savefig(out_path, dpi=150, facecolor=fig.get_facecolor(),
                         **({} if fb_banner.banner_enabled() else {'bbox_inches': 'tight'}))
             logger.info(f"✅ Skew-T diagram saved to: {out_path}")
+            # The marker every product prints: it is how the GUI learns which
+            # file this run made, and what its preview pane then shows.
+            print(f"✅ Saved: {out_path}", flush=True)
         except Exception as e:
             logger.error(f"Failed to save Skew-T image: {e}")
+
+        # --- INTERACTIVE COPY -------------------------------------------
+        # The PNG is the record; the HTML beside it is the one you can poke
+        # at (lift a parcel off any level, sweep a layer for its shear).
+        # Best-effort by design: this runs after the figure is finished and
+        # saved, so nothing it does can cost us the plot. fb_skewt_web prints
+        # the "🌐 Interactive:" marker on its way out — that line, not an
+        # attribute on the figure, is what tells the GUI the copy exists.
+        try:
+            _emit_interactive(
+                out_dir, f"skewt_{clean_title}",
+                png_name=os.path.basename(out_path),
+                station_code=station_code, title=title, banner_stamp=banner_stamp,
+                station_lat=station_lat, station_lon=station_lon,
+                p=p, z=z, T=T, Td=Td, u=u, v=v,
+                sb_stats=sb_stats, ml_stats=ml_stats, mu_stats=mu_stats,
+                srwind=locals().get('srwind'),
+                RM=locals().get('RM'), LM=locals().get('LM'), MW=locals().get('MW'),
+                eil_pbot=locals().get('spc_eil_pbot'),
+                eil_ptop=locals().get('spc_eil_ptop'),
+                index_columns=[('Thermodynamic', col1_thermo),
+                               ('Kinematic', col2_kinematic),
+                               ('Composite', col3_mixed)],
+                format_value=format_value)
+        except Exception as e:
+            logger.error(f"Interactive Skew-T export skipped: {e}")
 
         return fig
     
@@ -3624,13 +3889,19 @@ if __name__ == "__main__":
         print("Usage (Analysis): python3 skewt.py <station> analysis [model]")
         print("Usage (Observed): python3 skewt.py <station> <00Z|12Z>")
         print("Usage (Forecast): python3 skewt.py <station> <model> <forecast_hour>")
+        print("Usage (Point):    python3 skewt.py <lat,lon> analysis [rap|gfs]")
+        print("                  python3 skewt.py <lat,lon> <rap|gfs> <forecast_hour>")
         sys.exit(1)
         
     # Grab terminal arguments (excluding the script name itself)
     terminal_args = sys.argv[1:]
     
-    # Run the async plotting function loop
+    # Run the async plotting function loop. A failure has to leave a non-zero
+    # status behind: the GUI runs this as a subprocess and reads the exit code,
+    # so swallowing the exception here reported a sounding that was never
+    # plotted as a run that completed successfully.
     try:
         asyncio.run(generate_skewt_plot(terminal_args))
     except Exception as e:
         print(f"Execution failed: {e}")
+        sys.exit(1)

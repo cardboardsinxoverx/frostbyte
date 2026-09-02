@@ -54,6 +54,7 @@ import matplotlib.colors as mcolors
 from matplotlib.patches import FancyBboxPatch, Rectangle, Circle
 import colorsys
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+from matplotlib.collections import LineCollection
 from matplotlib.font_manager import FontProperties
 
 # --- Setup Logging ---
@@ -186,6 +187,16 @@ def _box_shadow(offset=(2.4, -2.4), alpha=0.38):
     glass header's depth."""
     return pe.withSimplePatchShadow(offset=offset, shadow_rgbFace='black',
                                     alpha=alpha)
+
+
+# In-process capture, set by render_interactive() while the GUI renders astro
+# inside its own process. Two things follow from it: the run hands its hover
+# panels over ON THE FIGURE instead of standing up the Tk window below (the Qt
+# viewer owns the window and binds the hover itself -- a second toolkit's
+# mainloop inside the Qt app hangs it, and the render runs off the UI thread
+# besides), and the interactive path is taken whether or not argv asked for it,
+# because an in-process render is the interactive view by definition.
+_INTERACTIVE_CAPTURE = False
 
 
 def show_figure_scrollable(fig, attach=None, win_title="FrostByte \u2014 interactive"):
@@ -1556,10 +1567,16 @@ def _clip_glyph_to_horizon(ax, offset_image, above=True):
         pass
 
 
+# Earthshine: the colour the Moon's night side takes when the Earth is lighting
+# it. Cool and blue-grey because that is what it is -- sunlight off ocean and
+# cloud. Well above the unlit dark_col below, nowhere near the sunlit limb.
+EARTHSHINE_COL = np.array([0.33, 0.385, 0.48])
+
+
 def make_moon_image(illum_frac, waning, px=420, with_glow=True,
                     glow_color=(0.82, 0.90, 1.0), glow_reach=1.95,
                     glow_strength=0.55, eclipse=None, alt_deg=None,
-                    limb_angle=None):
+                    limb_angle=None, earthshine=True):
     """RGBA image of the Moon showing its current phase.
 
     illum_frac : fraction illuminated, 0..1 (ephem's moon.phase / 100).
@@ -1575,6 +1592,13 @@ def make_moon_image(illum_frac, waning, px=420, with_glow=True,
         total  : True when the Moon is fully inside the umbra (blood moon)
     The shadowed part of the disc is darkened and tinted coppery-red with a
     curved umbra edge; a total eclipse paints the whole disc blood-red.
+
+    earthshine: light the night side with earthlight, strongest at a thin
+    crescent. Physical rather than decorative -- the Earth's phase seen from the
+    Moon is the complement of the Moon's seen from here, so a thin crescent for
+    us means a nearly full Earth for the Moon's dark side. It is why "the old
+    Moon in the new Moon's arms" is a crescent-only sight and never a gibbous
+    one, and the ramp below follows that rather than a taste in glows.
     """
     illum_frac = float(np.clip(illum_frac, 0.0, 1.0))
     span = GLYPH_SPAN
@@ -1619,6 +1643,16 @@ def make_moon_image(illum_frac, waning, px=420, with_glow=True,
     base = np.empty((px, px, 3))
     base[:] = dark_col
     base[lit_full] = lit_col
+    if earthshine:
+        # Full by ~2% illuminated, gone by ~45%, which is about where the real
+        # thing stops being visible: past a fat crescent the Earth lighting the
+        # night side is itself only a crescent, and the sunlit limb beside it is
+        # bright enough to drown what is left. Applied BEFORE the albedo map
+        # multiplies in, so the maria still read through the earthlight -- which
+        # is exactly how it looks in a photograph.
+        _es = _smoothstep(0.45, 0.02, illum_frac)
+        if _es > 0.0:
+            base[~lit_full] = dark_col + _es * (EARTHSHINE_COL - dark_col)
     shade = np.clip(1.0 - 0.16 * R, 0.80, 1.0)     # gentle 3-D shading
     base *= shade[..., None]
     tex = _moon_map_texture(X, Y)                    # real albedo map if configured
@@ -1949,11 +1983,21 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
 
     # Time-of-day palette stops (horizon colour, zenith colour).
     hor_night = np.array([0.03, 0.04, 0.10]); zen_night = np.array([0.015, 0.02, 0.06])
-    hor_dusk  = np.array([0.34, 0.22, 0.36]); zen_dusk  = np.array([0.06, 0.07, 0.20])
+    hor_dusk  = np.array([0.38, 0.26, 0.42]); zen_dusk  = np.array([0.09, 0.17, 0.42])
     hor_day   = np.array([0.62, 0.78, 0.93]); zen_day   = np.array([0.16, 0.40, 0.76])
 
-    duskness = _smoothstep(-15.0, 2.0, SA)         # night -> dusk
-    dayness  = _smoothstep(-6.0, 10.0, SA)         # dusk  -> full day
+    # The twilight ramp is anchored on the tiers it is drawing, because the sky
+    # itself is: the definitions ARE the appearance. Astronomical twilight ends
+    # at -18 because that is where the sky stops changing, so that is where this
+    # reaches night -- and it holds a real blue up to about -3, because a sky
+    # with the Sun three degrees down is still plainly blue overhead.
+    #
+    # It used to run -15 to +2, which put the sky at the night floor by -15,
+    # three degrees early, and left the zenith at -10 (mid nautical twilight)
+    # sitting at 0.023/0.029/0.086 -- black with a hint of blue, when the real
+    # thing overhead is still unmistakably blue. Measured against the sky.
+    duskness = _smoothstep(-18.0, -3.0, SA)        # night -> twilight
+    dayness  = _smoothstep(-6.0, 10.0, SA)         # twilight -> full day
     hor = hor_night + (hor_dusk - hor_night) * duskness
     zen = zen_night + (zen_dusk - zen_night) * duskness
     hor = hor + (hor_day - hor) * dayness
@@ -2070,6 +2114,11 @@ def _dome_xy(az, alt):
 # axes aspect, so backdrop, grid, stars, glyphs and paths all foreshorten
 # together. Glyphs, markers, labels and line widths keep their true size.
 DOME_TILT = 0.64
+# Half-width of the dome panel's view box. The bowl runs to r=1, so this leaves
+# a margin for the cardinal labels hung just outside it. Named because the live
+# view puts an overlay axes in this same frame, and an overlay half a percent
+# out of register would sit every body slightly off the track drawn under it.
+DOME_VIEW = 1.13
 
 # Cyan dotted wireframe of the *true* dome curving up over the flat map: meridian
 # ribs that grow out of the horizon ellipse and arc up to a lifted zenith apex,
@@ -2331,6 +2380,171 @@ def _mask_digits(txt):
     return txt.translate(_MASK_DIGITS_TABLE)
 
 
+def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
+                    sun_zoom, moon_zoom, sun_img, moon_img,
+                    sun_ghost_img=None, moon_ghost_img=None,
+                    labels=None, moon_labels=None, highs=None,
+                    extra_markers=None, eclipse_callout=None,
+                    planets=None, satellites=None, starlink_zone=None,
+                    moon_alpha=1.0):
+    """Everything on the dome that MOVES: the Sun and Moon glyphs, the hour and
+    culmination chips, the planets, the satellites, the Starlink cone.
+
+    Split out of make_polar_sky_panel (which calls it, so the poster keeps one
+    code path) because the live view needs these separable from the dome behind
+    them. The dome, its twilight annuli, the wireframe, the star field and the
+    diurnal tracks all change on the scale of minutes or of a whole day; these
+    change every frame. Drawing them into their own axes lets the live panel
+    cache the slow half as a bitmap and repaint only this on top -- 63 ms
+    against 400 for the whole panel, measured at 1080p.
+
+    Coordinates are dome coordinates, so this only makes sense on an axes that
+    make_polar_sky_panel has set up (or one sharing its limits and aspect).
+    """
+    from matplotlib.patches import Circle
+    def _place(img, ghost, az, alt, zoom, alpha=1.0):
+        if img is None:
+            return
+        x, y = _dome_xy(az, alt)
+        # above-horizon part: full glyph, clipped INSIDE the horizon circle
+        oi = OffsetImage(img, zoom=zoom, alpha=alpha)
+        ax.add_artist(AnnotationBbox(oi, (float(x), float(y)), frameon=False,
+                                     pad=0.0, zorder=6))
+        _clip_glyph_to_dome_horizon(ax, oi, inside=True)
+        # below-horizon part: dim ghost, clipped OUTSIDE the horizon circle, so
+        # the body dims on its set part even while straddling the horizon.
+        below_alpha = (0.5 if alt > -GLYPH_ALT_RADIUS_DEG else 0.30) * alpha
+        og = OffsetImage(ghost if ghost is not None else img, zoom=zoom,
+                         alpha=below_alpha)
+        ax.add_artist(AnnotationBbox(og, (float(x), float(y)), frameon=False,
+                                     pad=0.0, zorder=5))
+        _clip_glyph_to_dome_horizon(ax, og, inside=False)
+    try:
+        _place(sun_img, sun_ghost_img, sun_az, sun_alt, sun_zoom)
+        _place(moon_img, moon_ghost_img, moon_az, moon_alt, moon_zoom,
+               alpha=moon_alpha)
+    except Exception:
+        pass
+    # TEXT RIDES ON TOP. The Sun/Moon glyphs sit at zorder 6, and every text
+    # chip used to sit at or below that -- so a setting eclipse swallowed its
+    # own hour stamps and the "high" boxes vanished under the disc. All chip/
+    # label text now lives in the 7.x band: markers stay under the glyphs,
+    # words never do.
+    # Parity-stagger the clock labels: alternate ones are pushed further off the
+    # track so the marks that bunch near the horizon don't pile into each other.
+    for _i, (az, alt, txt) in enumerate(labels or []):
+        x, y = _dome_xy(az, alt)
+        _dy = 0.0 if _i % 2 == 0 else 0.030
+        ax.text(x, y + _dy, txt, fontsize=6.0, ha="center", va="bottom",
+                color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
+                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
+                          ec=GLASS_ACCENT, alpha=0.85))
+    # Moon-path clock labels: same idea as the Sun's, but tagged with a pale
+    # moon-blue edge and hung below the track so the two don't collide.
+    for _i, (az, alt, txt) in enumerate(moon_labels or []):
+        x, y = _dome_xy(az, alt)
+        _dy = -0.018 if _i % 2 == 0 else -0.048
+        ax.text(x, y + _dy, txt, fontsize=6.0, ha="center", va="top",
+                color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
+                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
+                          ec="#CFE8FF", alpha=0.85))
+    for _i, (az, alt, txt, col) in enumerate(highs or []):
+        x, y = _dome_xy(az, alt)
+        ax.scatter([x], [y], s=80, color=col, edgecolors="white", marker="^",
+                   zorder=6.2)
+        # Stagger the two "high" boxes: first above its marker, second below,
+        # and far enough out (0.065 vs the old 0.02) that at a midday eclipse
+        # -- Sun and Moon culminating on the same spot -- the pair frames the
+        # glyph instead of lying across the corona.
+        _hy, _hva = (y + 0.065, "bottom") if _i % 2 == 0 else (y - 0.065, "top")
+        ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
+                color="white", weight="bold", zorder=7.2,
+                path_effects=TEXT_OUTLINE,
+                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
+                          alpha=0.9))
+        # Words cyan, numbers white, inside ONE chip: see _mask_digits.
+        ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center", va=_hva,
+                color=GLASS_ACCENT, weight="bold", zorder=7.3,
+                path_effects=TEXT_OUTLINE)
+    # Eclipse callout: (az, alt, text, edge_colour) anchored on the eclipsed
+    # glyph, offset RADIALLY -- +12 deg altitude walks the chip toward the
+    # zenith (dome centre) whatever the azimuth, so it never slides off the
+    # rim the way a fixed screen-y offset would; a near-zenith glyph pushes
+    # it outward instead. Same content as the rectangle panel's chip.
+    if eclipse_callout is not None:
+        try:
+            _eaz, _ealt, _etxt, _eec = eclipse_callout
+            _calt = _ealt + 12.0 if _ealt <= 76.0 else _ealt - 12.0
+            _ex, _ey = _dome_xy(_eaz, _calt)
+            ax.text(_ex, _ey, _etxt, fontsize=7.5, ha="center", va="center",
+                    color="white", weight="bold", zorder=7.5,
+                    path_effects=TEXT_OUTLINE,
+                    bbox=dict(boxstyle="round,pad=0.22", fc=GLASS_FILL,
+                              ec=_eec, alpha=0.92))
+        except Exception:
+            pass
+    for az, alt, txt, col, marker in (extra_markers or []):
+        x, y = _dome_xy(az, alt)
+        ax.scatter([x], [y], marker=marker, s=130, color=col, edgecolors="black",
+                   zorder=6.1, path_effects=TEXT_OUTLINE)
+        ax.text(x, y + 0.02, txt, fontsize=8.5, ha="center", va="bottom",
+                color=col, weight="bold", zorder=7.1, path_effects=TEXT_OUTLINE)
+    # --- Planets visible from here: colour from the system plots, size by the
+    #     planet's apparent angular diameter, a shine in the planet's OWN colour
+    #     when it's up, and a dimmed/ghosted look when it's below the horizon
+    #     (same idea as the Sun & Moon ghosts). ---
+    for pname, paz, palt, pcol, psize, pshine in (planets or []):
+        x, y = _dome_xy(paz, palt)
+        up = palt > 0.0
+        a_main = 1.0 if up else 0.40
+        if up:
+            # Bloom like the Sun/Moon glyphs: smooth image-based halo in
+            # the planet's OWN colour, scaled by its brightness (pshine
+            # 0..1) and the night factor -- same sprite as the star glow.
+            _nf_pl = night_factor(sun_alt)
+            add_glow_sprite(ax, x, y, pcol,
+                            dia_pts=3.6 * np.sqrt(psize) + 10.0,
+                            alpha=(0.16 + 0.42 * _nf_pl)
+                                  * (0.35 + 0.65 * float(pshine)),
+                            zorder=5.2)
+        ax.scatter([x], [y], s=psize * (1.0 if up else 0.72), color=pcol,
+                   edgecolors="white" if up else "#cfd6e6", linewidths=0.5,
+                   alpha=a_main, zorder=5.6)
+        ax.text(x, y + 0.022, pname, fontsize=6.6, ha="center", va="bottom",
+                color=pcol, weight="bold", alpha=1.0 if up else 0.5,
+                zorder=7.0, path_effects=TEXT_OUTLINE)
+    # --- Satellites: geostationary birds are FIXED aim points (no tracks);
+    #     a LEO point (ISS) is a single snapshot. People aim dishes at these. ---
+    for sname, saz, salt, scol, skind in (satellites or []):
+        x, y = _dome_xy(saz, salt)
+        mk = "s" if skind == "geo" else "P"
+        ax.scatter([x], [y], marker=mk, s=72, color=scol, edgecolors="black",
+                   linewidths=0.6, zorder=5.8, path_effects=TEXT_OUTLINE)
+        ax.text(x, y - 0.028, sname, fontsize=6.0, ha="center", va="top",
+                color=scol, weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE)
+    # --- Starlink: terminals auto-track, so show the clear-sky aim cone (the
+    #     region a dish needs unobstructed) rather than the moving sats. ---
+    if starlink_zone is not None:
+        try:
+            # 3-tuple (az, alt, radius) keeps the classic 0.07 fill; a 4th
+            # element scales the fill down (night/eclipse skies, where the
+            # pale wash reads as a smudge -- same logic as the rectangle).
+            caz, calt, rad = starlink_zone[:3]
+            _stk_fa = 0.07 * (float(starlink_zone[3])
+                              if len(starlink_zone) > 3 else 1.0)
+            cx, cy = _dome_xy(caz, calt)
+            from matplotlib.colors import to_rgba as _to_rgba
+            ax.add_patch(Circle((cx, cy), rad, fill=True,
+                                fc=_to_rgba("#9AB7FF", _stk_fa),
+                                ec="#9AB7FF", lw=1.1, ls=(0, (4, 3)),
+                                zorder=1.2))
+            ax.text(cx, cy + rad + 0.012, "Starlink aim cone", fontsize=7,
+                    ha="center", va="bottom", color=GLASS_ACCENT, alpha=0.9,
+                    zorder=1.3, path_effects=TEXT_OUTLINE)
+        except Exception:
+            pass
+
+
 def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          sun_alt, sun_az, moon_alt, moon_az,
                          sun_zoom, moon_zoom, sun_img, moon_img,
@@ -2338,12 +2552,19 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
                          labels=None, highs=None, extra_markers=None,
                          sky_kwargs=None, draw_stars=None, moon_labels=None,
                          satellites=None, planets=None, starlink_zone=None,
-                         eclipse_callout=None,
+                         eclipse_callout=None, draw_bodies=True,
                          moon_alpha=1.0, legend_loc="upper right", legend_bbox=None,
                          legend_fontsize=7.0, legend_ncol=1,
-                         legend_labelspacing=0.38):
+                         legend_labelspacing=0.38, legend_columnspacing=1.1,
+                         legend_bbox_transform=None, legend_handleheight=None):
     """Draw the whole top panel as a polar dome. Every piece is guarded so a
-    failure in one element can't blank the panel."""
+    failure in one element can't blank the panel.
+
+    `draw_bodies=False` draws everything EXCEPT the moving half (see
+    draw_sky_bodies) while still taking the body lists, so the legend keeps its
+    planet / satellite / Starlink entries. That is the live view's background
+    pass, which caches this as a bitmap and paints the bodies on top itself.
+    """
     from matplotlib.patches import Circle, Wedge
     ax.set_facecolor(AXES_BG_COLOR)
     try:
@@ -2447,147 +2668,17 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
             ax.plot(xs, ys, color=color, lw=2.6, linestyle=ls, zorder=2,
                     path_effects=TEXT_OUTLINE)
 
-    def _place(img, ghost, az, alt, zoom, alpha=1.0):
-        if img is None:
-            return
-        x, y = _dome_xy(az, alt)
-        # above-horizon part: full glyph, clipped INSIDE the horizon circle
-        oi = OffsetImage(img, zoom=zoom, alpha=alpha)
-        ax.add_artist(AnnotationBbox(oi, (float(x), float(y)), frameon=False,
-                                     pad=0.0, zorder=6))
-        _clip_glyph_to_dome_horizon(ax, oi, inside=True)
-        # below-horizon part: dim ghost, clipped OUTSIDE the horizon circle, so
-        # the body dims on its set part even while straddling the horizon.
-        below_alpha = (0.5 if alt > -GLYPH_ALT_RADIUS_DEG else 0.30) * alpha
-        og = OffsetImage(ghost if ghost is not None else img, zoom=zoom,
-                         alpha=below_alpha)
-        ax.add_artist(AnnotationBbox(og, (float(x), float(y)), frameon=False,
-                                     pad=0.0, zorder=5))
-        _clip_glyph_to_dome_horizon(ax, og, inside=False)
-    try:
-        _place(sun_img, sun_ghost_img, sun_az, sun_alt, sun_zoom)
-        _place(moon_img, moon_ghost_img, moon_az, moon_alt, moon_zoom,
-               alpha=moon_alpha)
-    except Exception:
-        pass
-    # TEXT RIDES ON TOP. The Sun/Moon glyphs sit at zorder 6, and every text
-    # chip used to sit at or below that -- so a setting eclipse swallowed its
-    # own hour stamps and the "high" boxes vanished under the disc. All chip/
-    # label text now lives in the 7.x band: markers stay under the glyphs,
-    # words never do.
-    # Parity-stagger the clock labels: alternate ones are pushed further off the
-    # track so the marks that bunch near the horizon don't pile into each other.
-    for _i, (az, alt, txt) in enumerate(labels or []):
-        x, y = _dome_xy(az, alt)
-        _dy = 0.0 if _i % 2 == 0 else 0.030
-        ax.text(x, y + _dy, txt, fontsize=6.0, ha="center", va="bottom",
-                color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
-                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
-                          ec=GLASS_ACCENT, alpha=0.85))
-    # Moon-path clock labels: same idea as the Sun's, but tagged with a pale
-    # moon-blue edge and hung below the track so the two don't collide.
-    for _i, (az, alt, txt) in enumerate(moon_labels or []):
-        x, y = _dome_xy(az, alt)
-        _dy = -0.018 if _i % 2 == 0 else -0.048
-        ax.text(x, y + _dy, txt, fontsize=6.0, ha="center", va="top",
-                color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
-                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
-                          ec="#CFE8FF", alpha=0.85))
-    for _i, (az, alt, txt, col) in enumerate(highs or []):
-        x, y = _dome_xy(az, alt)
-        ax.scatter([x], [y], s=80, color=col, edgecolors="white", marker="^",
-                   zorder=6.2)
-        # Stagger the two "high" boxes: first above its marker, second below,
-        # and far enough out (0.065 vs the old 0.02) that at a midday eclipse
-        # -- Sun and Moon culminating on the same spot -- the pair frames the
-        # glyph instead of lying across the corona.
-        _hy, _hva = (y + 0.065, "bottom") if _i % 2 == 0 else (y - 0.065, "top")
-        ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
-                color="white", weight="bold", zorder=7.2,
-                path_effects=TEXT_OUTLINE,
-                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
-                          alpha=0.9))
-        # Words cyan, numbers white, inside ONE chip: see _mask_digits.
-        ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center", va=_hva,
-                color=GLASS_ACCENT, weight="bold", zorder=7.3,
-                path_effects=TEXT_OUTLINE)
-    # Eclipse callout: (az, alt, text, edge_colour) anchored on the eclipsed
-    # glyph, offset RADIALLY -- +12 deg altitude walks the chip toward the
-    # zenith (dome centre) whatever the azimuth, so it never slides off the
-    # rim the way a fixed screen-y offset would; a near-zenith glyph pushes
-    # it outward instead. Same content as the rectangle panel's chip.
-    if eclipse_callout is not None:
-        try:
-            _eaz, _ealt, _etxt, _eec = eclipse_callout
-            _calt = _ealt + 12.0 if _ealt <= 76.0 else _ealt - 12.0
-            _ex, _ey = _dome_xy(_eaz, _calt)
-            ax.text(_ex, _ey, _etxt, fontsize=7.5, ha="center", va="center",
-                    color="white", weight="bold", zorder=7.5,
-                    path_effects=TEXT_OUTLINE,
-                    bbox=dict(boxstyle="round,pad=0.22", fc=GLASS_FILL,
-                              ec=_eec, alpha=0.92))
-        except Exception:
-            pass
-    for az, alt, txt, col, marker in (extra_markers or []):
-        x, y = _dome_xy(az, alt)
-        ax.scatter([x], [y], marker=marker, s=130, color=col, edgecolors="black",
-                   zorder=6.1, path_effects=TEXT_OUTLINE)
-        ax.text(x, y + 0.02, txt, fontsize=8.5, ha="center", va="bottom",
-                color=col, weight="bold", zorder=7.1, path_effects=TEXT_OUTLINE)
-    # --- Planets visible from here: colour from the system plots, size by the
-    #     planet's apparent angular diameter, a shine in the planet's OWN colour
-    #     when it's up, and a dimmed/ghosted look when it's below the horizon
-    #     (same idea as the Sun & Moon ghosts). ---
-    for pname, paz, palt, pcol, psize, pshine in (planets or []):
-        x, y = _dome_xy(paz, palt)
-        up = palt > 0.0
-        a_main = 1.0 if up else 0.40
-        if up:
-            # Bloom like the Sun/Moon glyphs: smooth image-based halo in
-            # the planet's OWN colour, scaled by its brightness (pshine
-            # 0..1) and the night factor -- same sprite as the star glow.
-            _nf_pl = _smoothstep(6.0, -12.0, sun_alt)
-            add_glow_sprite(ax, x, y, pcol,
-                            dia_pts=3.6 * np.sqrt(psize) + 10.0,
-                            alpha=(0.16 + 0.42 * _nf_pl)
-                                  * (0.35 + 0.65 * float(pshine)),
-                            zorder=5.2)
-        ax.scatter([x], [y], s=psize * (1.0 if up else 0.72), color=pcol,
-                   edgecolors="white" if up else "#cfd6e6", linewidths=0.5,
-                   alpha=a_main, zorder=5.6)
-        ax.text(x, y + 0.022, pname, fontsize=6.6, ha="center", va="bottom",
-                color=pcol, weight="bold", alpha=1.0 if up else 0.5,
-                zorder=7.0, path_effects=TEXT_OUTLINE)
-    # --- Satellites: geostationary birds are FIXED aim points (no tracks);
-    #     a LEO point (ISS) is a single snapshot. People aim dishes at these. ---
-    for sname, saz, salt, scol, skind in (satellites or []):
-        x, y = _dome_xy(saz, salt)
-        mk = "s" if skind == "geo" else "P"
-        ax.scatter([x], [y], marker=mk, s=72, color=scol, edgecolors="black",
-                   linewidths=0.6, zorder=5.8, path_effects=TEXT_OUTLINE)
-        ax.text(x, y - 0.028, sname, fontsize=6.0, ha="center", va="top",
-                color=scol, weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE)
-    # --- Starlink: terminals auto-track, so show the clear-sky aim cone (the
-    #     region a dish needs unobstructed) rather than the moving sats. ---
-    if starlink_zone is not None:
-        try:
-            # 3-tuple (az, alt, radius) keeps the classic 0.07 fill; a 4th
-            # element scales the fill down (night/eclipse skies, where the
-            # pale wash reads as a smudge -- same logic as the rectangle).
-            caz, calt, rad = starlink_zone[:3]
-            _stk_fa = 0.07 * (float(starlink_zone[3])
-                              if len(starlink_zone) > 3 else 1.0)
-            cx, cy = _dome_xy(caz, calt)
-            from matplotlib.colors import to_rgba as _to_rgba
-            ax.add_patch(Circle((cx, cy), rad, fill=True,
-                                fc=_to_rgba("#9AB7FF", _stk_fa),
-                                ec="#9AB7FF", lw=1.1, ls=(0, (4, 3)),
-                                zorder=1.2))
-            ax.text(cx, cy + rad + 0.012, "Starlink aim cone", fontsize=7,
-                    ha="center", va="bottom", color=GLASS_ACCENT, alpha=0.9,
-                    zorder=1.3, path_effects=TEXT_OUTLINE)
-        except Exception:
-            pass
+    if draw_bodies:
+        draw_sky_bodies(
+            ax, sun_alt=sun_alt, sun_az=sun_az,
+            moon_alt=moon_alt, moon_az=moon_az,
+            sun_zoom=sun_zoom, moon_zoom=moon_zoom,
+            sun_img=sun_img, moon_img=moon_img,
+            sun_ghost_img=sun_ghost_img, moon_ghost_img=moon_ghost_img,
+            labels=labels, moon_labels=moon_labels, highs=highs,
+            extra_markers=extra_markers, eclipse_callout=eclipse_callout,
+            planets=planets, satellites=satellites, starlink_zone=starlink_zone,
+            moon_alpha=moon_alpha)
     # Legend: the same entries (and order) as the rectangle panel.
     from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
@@ -2630,8 +2721,8 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
             _draw_dome_axes(ax)
         except Exception:
             pass
-    ax.set_xlim(-1.13, 1.13)
-    ax.set_ylim(-1.13, 1.13)
+    ax.set_xlim(-DOME_VIEW, DOME_VIEW)
+    ax.set_ylim(-DOME_VIEW, DOME_VIEW)
     ax.set_aspect(DOME_TILT)
     ax.axis("off")
     # borderaxespad=0 when an explicit bbox_to_anchor is given: the default
@@ -2639,16 +2730,386 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
     # with the panels stacked above/beside it.
     _leg_kw = dict(loc=legend_loc, fontsize=legend_fontsize, framealpha=0.85,
                    borderaxespad=(0.0 if legend_bbox is not None else 0.4),
-                   ncol=legend_ncol, columnspacing=1.1,
+                   ncol=legend_ncol, columnspacing=legend_columnspacing,
                    handletextpad=0.6, labelspacing=legend_labelspacing,
                    borderpad=0.9)
     # borderpad: the frosted frame is rounded (rounding_size 0.55em), and the
     # corner arcs begin right at the content bbox -- with the default 0.4em
     # padding the corner-row labels sat ON the cyan border. 0.9em keeps every
     # label clear of the curve.
+    # Row height comes from the FONT, not from the handles: at the default 0.7
+    # a 6 pt legend gives every row 4.2 pt to hold markers drawn at 9 to 12,
+    # so the icons overflow into each other. Callers running small type with
+    # house-sized markers set this to at least markersize/fontsize.
+    if legend_handleheight is not None:
+        _leg_kw['handleheight'] = legend_handleheight
     if legend_bbox is not None:
         _leg_kw['bbox_to_anchor'] = legend_bbox
+        # An anchor is resolved through a transform, and the default one is the
+        # AXES', which moves with the axes box. Callers that want the anchor
+        # pinned to the figure instead pass transFigure here.
+        if legend_bbox_transform is not None:
+            _leg_kw['bbox_transform'] = legend_bbox_transform
     _frost_legend(ax.legend(handles=_h, **_leg_kw))
+
+
+# --- What kind of thing is it -----------------------------------------------
+# Spectral types for the stars the chart names, from the standard catalogues.
+# Curated rather than complete: a star that is not in here falls back to the
+# colour class below, which is derived from the colour the chart is already
+# drawing it with, so it can never disagree with the picture.
+STAR_SPECTRAL = {
+    'Sirius': 'A1V', 'Canopus': 'A9II', 'Arcturus': 'K1.5III',
+    'Vega': 'A0V', 'Capella': 'G8III + G0III', 'Rigel': 'B8Ia',
+    'Procyon': 'F5IV-V', 'Achernar': 'B6Vep', 'Betelgeuse': 'M1-2Ia-Iab',
+    'Altair': 'A7Vn', 'Aldebaran': 'K5III', 'Antares': 'M1.5Iab',
+    'Spica': 'B1III-IV', 'Pollux': 'K0III', 'Fomalhaut': 'A3V',
+    'Deneb': 'A2Ia', 'Regulus': 'B8IVn', 'Castor': 'A1V',
+    'Bellatrix': 'B2III', 'Elnath': 'B7III', 'Alnilam': 'B0Ia',
+    'Alnitak': 'O9.7Ib', 'Mintaka': 'O9.5II', 'Saiph': 'B0.5Ia',
+    'Adhara': 'B2II', 'Mirzam': 'B1II-III', 'Wezen': 'F8Ia',
+    'Alphard': 'K3II-III', 'Hamal': 'K2III', 'Dubhe': 'K0III',
+    'Alkaid': 'B3V', 'Shaula': 'B2IV', 'Polaris': 'F7Ib',
+    'Denebola': 'A3V', 'Alhena': 'A1IV', 'Kochab': 'K4III',
+    'Schedar': 'K0IIIa', 'Algieba': 'K1III', 'Diphda': 'K0III',
+    'Menkar': 'M1.5IIIa', 'Merak': 'A1V',
+}
+
+# Luminosity class -> what to call it, so "K1.5III" reads as something.
+_LUM_WORD = (('Ia', 'bright supergiant'), ('Iab', 'supergiant'),
+             ('Ib', 'supergiant'), ('II', 'bright giant'), ('III', 'giant'),
+             ('IV', 'subgiant'), ('V', 'main-sequence star'))
+_SPEC_WORD = {'O': 'blue', 'B': 'blue-white', 'A': 'white', 'F': 'yellow-white',
+              'G': 'yellow', 'K': 'orange', 'M': 'red'}
+
+
+def star_kind(name, mag):
+    """A phrase for what sort of star this is.
+
+    From the catalogued spectral type where the chart has one, and otherwise
+    from the colour it is being DRAWN with — which keeps the words and the dot
+    agreeing even for the stars there is no type on file for.
+    """
+    spec = STAR_SPECTRAL.get(name)
+    if spec:
+        letter = _SPEC_WORD.get(spec[0], '')
+        lum = ''
+        for suffix, word in sorted(_LUM_WORD, key=lambda t: -len(t[0])):
+            if suffix in spec.replace('-', ''):
+                lum = word
+                break
+        return f"{spec} — {letter} {lum}".strip() if lum else f"{spec} — {letter} star"
+    # No catalogued type: name the colour the chart gave it.
+    r, g, b = star_color(name, mag)
+    if b > r + 0.04:
+        return 'blue-white star'
+    if r > b + 0.16:
+        return 'red or orange star'
+    if r > b + 0.05:
+        return 'yellow star'
+    return 'white star'
+
+
+# Sub-types for the deep-sky showpieces. DEEP_SKY only knows galaxy / open /
+# globular / nebula, which does not distinguish a planetary nebula from the
+# Orion Nebula, or a spiral from an elliptical.
+DSO_DETAIL = {
+    'Andromeda Galaxy (M31)':  'barred spiral galaxy',
+    'Triangulum Galaxy (M33)': 'spiral galaxy',
+    'Whirlpool Galaxy (M51)':  'interacting spiral galaxy',
+    "Bode's Galaxy (M81)":     'spiral galaxy',
+    'Sombrero Galaxy (M104)':  'lenticular / spiral galaxy',
+    'Pleiades (M45)':          'open cluster with reflection nebulosity',
+    'Beehive Cluster (M44)':   'open cluster',
+    'Double Cluster':          'pair of open clusters',
+    'Ptolemy Cluster (M7)':    'open cluster',
+    'Hercules Cluster (M13)':  'globular cluster',
+    'Sagittarius Cluster (M22)': 'globular cluster',
+    'Great Cluster (M3)':      'globular cluster',
+    'M5':                      'globular cluster',
+    'Omega Centauri':          'globular cluster — the largest in the Galaxy',
+    'Orion Nebula (M42)':      'emission nebula — a star-forming region',
+    'Lagoon Nebula (M8)':      'emission nebula',
+    'Ring Nebula (M57)':       'planetary nebula',
+    'Dumbbell Nebula (M27)':   'planetary nebula',
+}
+
+# What sort of world each planet is.
+PLANET_KIND = {
+    'Mercury': 'terrestrial planet', 'Venus': 'terrestrial planet',
+    'Mars': 'terrestrial planet', 'Jupiter': 'gas giant',
+    'Saturn': 'gas giant', 'Uranus': 'ice giant', 'Neptune': 'ice giant',
+}
+
+
+_COMPASS_16 = ('N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+               'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW')
+
+
+def compass_point(az_deg):
+    """16-point compass name for a TRUE azimuth. Chart azimuth is mirrored in
+    the southern sky, so pass the real one, not the plotted one."""
+    return _COMPASS_16[int((float(az_deg) % 360.0) / 22.5 + 0.5) % 16]
+
+
+def airmass(alt_deg):
+    """Air mass at an apparent altitude, or None below the horizon.
+
+    Kasten & Young (1989) rather than a plain secant: at 10 degrees up the two
+    differ by a couple of percent, and near the horizon secant runs away
+    entirely (it goes to infinity at 0, where the real value is about 38).
+    """
+    h = float(alt_deg)
+    if h <= 0.0:
+        return None
+    return 1.0 / (np.sin(np.radians(h))
+                  + 0.50572 * (h + 6.07995) ** -1.6364)
+
+
+def body_almanac(obs, when_utc, obj, tz=None):
+    """Rise / transit / set around `when_utc`, plus apparent coordinates.
+
+    Computed on a COPY of the observer, because ephem's rising/setting search
+    walks the observer's date forward and would otherwise leave the caller's
+    looking at some other time. Geometric, matching the observer it is handed --
+    the chart draws geometric altitudes, so a card that disagreed with the dot
+    it is describing would be worse than no card.
+
+    Returns a dict of datetimes (aware, UTC) and strings; any of the three may
+    be None for a body that is circumpolar or never up from here.
+    """
+    out = {'events': [], 'ra': None, 'dec': None,
+           'circumpolar': False, 'never_up': False, 'up': None}
+    try:
+        o = obs.copy()
+        o.date = ephem.Date(when_utc)
+        body = obj.copy() if hasattr(obj, 'copy') else obj
+        body.compute(o)
+        out['ra'], out['dec'] = str(body.ra), str(body.dec)
+        up = float(body.alt) > 0.0
+        out['up'] = up
+
+        def _ev(fn):
+            try:
+                o.date = ephem.Date(when_utc)
+                return ephem_to_utc_datetime(fn(body))
+            except ephem.AlwaysUpError:
+                out['circumpolar'] = True
+            except ephem.NeverUpError:
+                out['never_up'] = True
+            except Exception:
+                pass
+            return None
+
+        # Which rising is worth naming depends on whether it has happened yet.
+        # For a body already up, ephem's NEXT rising is tomorrow's -- true, and
+        # a strange thing to read about something you are looking at. Report the
+        # one it actually came up on.
+        nxt_set = _ev(o.next_setting)
+        nxt_tr, prv_tr = _ev(o.next_transit), _ev(o.previous_transit)
+        if up:
+            out['events'].append(('Rose', _ev(o.previous_rising)))
+            if nxt_tr and nxt_set and nxt_tr < nxt_set:
+                out['events'].append(('Transits', nxt_tr))
+            else:
+                out['events'].append(('Transited', prv_tr))
+            out['events'].append(('Sets', nxt_set))
+        else:
+            out['events'].append(('Rises', _ev(o.next_rising)))
+            out['events'].append(('Transits', nxt_tr))
+            out['events'].append(('Sets', nxt_set))
+        out['events'] = [(k, v) for k, v in out['events'] if v is not None]
+    except Exception:
+        pass
+    return out
+
+
+def sky_body_readouts(obs, when_utc, lat, lon, plot_az, project=None,
+                      moon_phase=0.0, moon_waning=False, apophis_hz=None):
+    """Every body worth naming, with where it is and what to say about it.
+
+    Returns [{x, y, title, color, lines}] in whatever coordinates `project`
+    maps into -- the dome for the polar panel, plain (az, alt) for the
+    rectangle. The Sun, the Moon, the seven planets, Apophis, the geostationary
+    birds, the named stars and the deep-sky showpieces, each with its azimuth
+    and altitude and whatever else is worth knowing: phase and distance for the
+    Moon, magnitude and constellation for a planet, type and distance for a
+    galaxy.
+
+    Split out of generate_astro_plot's hover-tooltip builder (which calls it, so
+    the poster keeps one code path) because the live sky panel wants the same
+    answers when you click something. Nothing here draws -- it is only the
+    readout -- so it can be called for a pointer position without touching a
+    figure.
+    """
+    if project is None:
+        def project(az, alt):
+            return (az, alt)
+
+    sun, moon = ephem.Sun(), ephem.Moon()
+    _AU_KM = AU_KM
+    _phase_names = [(0.04, 'New'), (0.18, 'Waxing crescent'),
+                    (0.32, 'First quarter'), (0.68, 'Waxing gibbous'),
+                    (0.82, 'Full'), (0.96, 'Waning gibbous'),
+                    (1.0, 'Last quarter')]
+
+    def _ud(alt):
+        return 'up' if alt > 0 else 'below horizon'
+
+    southern = float(lat) < 0
+
+    def _true_az(plotted):
+        """Undo the southern mirror, so a compass point names the real quarter
+        of the sky rather than the chart's."""
+        return (-plotted + 180.0) % 360.0 if southern else plotted % 360.0
+
+    sky = []
+    obs.date = ephem.Date(when_utc)
+    sun.compute(obs); moon.compute(obs)
+    s_az = plot_az(np.degrees(float(sun.az)))
+    s_alt = np.degrees(float(sun.alt))
+    sx, sy = project(s_az, s_alt)
+    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', obj=sun,
+                    az=s_az, alt=s_alt, kind='G2V main-sequence star', lines=[
+        f"Az {s_az:.1f}\u00b0  Alt {s_alt:.1f}\u00b0  ({_ud(s_alt)})",
+        "G2V main-sequence star",
+        f"App. size {float(sun.size)/60.0:.1f}\u2032   "
+        f"Dist {float(sun.earth_distance):.3f} AU"]))
+    m_az = plot_az(np.degrees(float(moon.az)))
+    m_alt = np.degrees(float(moon.alt))
+    mx, my = project(m_az, m_alt)
+    _ph = moon_phase / 100.0
+    _pname = next((nm for thr, nm in _phase_names if _ph <= thr), 'Full')
+    sky.append(dict(x=mx, y=my, title='Moon', color='white', obj=moon,
+                    az=m_az, alt=m_alt, kind='natural satellite', lines=[
+        f"Az {m_az:.1f}\u00b0  Alt {m_alt:.1f}\u00b0  ({_ud(m_alt)})",
+        "Natural satellite \u2014 Earth's",
+        f"Phase {moon_phase:.1f}% "
+        f"{'waning' if moon_waning else 'waxing'} ({_pname})",
+        f"App. size {float(moon.size)/60.0:.1f}\u2032   "
+        f"Dist {float(moon.earth_distance)*_AU_KM:,.0f} km"]))
+    for _pn, _pcls, _pc in [
+            ('Mercury', ephem.Mercury, '#B0B0B0'),
+            ('Venus', ephem.Venus, '#EEDD82'),
+            ('Mars', ephem.Mars, '#FF6B6B'),
+            ('Jupiter', ephem.Jupiter, '#FFA500'),
+            ('Saturn', ephem.Saturn, '#FFD700'),
+            ('Uranus', ephem.Uranus, '#00FFFF'),
+            ('Neptune', ephem.Neptune, '#4D96FF')]:
+        try:
+            _pl = _pcls(); _pl.compute(obs)
+            _paz = plot_az(np.degrees(float(_pl.az)))
+            _palt = np.degrees(float(_pl.alt))
+            _px, _py = project(_paz, _palt)
+            _lines = [f"Az {_paz:.1f}\u00b0  Alt {_palt:.1f}\u00b0  "
+                      f"({_ud(_palt)})",
+                      f"Mag {float(_pl.mag):+.1f}   "
+                      f"App. size {float(_pl.size):.1f}\u2033"]
+            try:
+                _cons = ephem.constellation(_pl)[1]
+            except Exception:
+                _cons = None
+            _dl = f"Dist {float(_pl.earth_distance):.3f} AU"
+            if _cons:
+                _dl += f"   in {_cons}"
+            _lines.append(_dl)
+            if _pn in ('Mercury', 'Venus'):
+                try:
+                    _lines.append(f"Illuminated {float(_pl.phase):.0f}%")
+                except Exception:
+                    pass
+            _pkind = PLANET_KIND.get(_pn, 'planet')
+            _lines.insert(1, _pkind[0].upper() + _pkind[1:])   # under az/alt, as the rest do
+            sky.append(dict(x=_px, y=_py, title=_pn, color=_pc, obj=_pl,
+                            az=_paz, alt=_palt, kind=_pkind, lines=_lines))
+        except Exception:
+            pass
+    try:
+        _ap = make_apophis(); _ap.compute(obs)
+        if apophis_hz and ('az' in apophis_hz):
+            _aaz = plot_az(np.degrees(apophis_hz['az']))
+            _aalt = np.degrees(apophis_hz['alt'])
+        else:
+            _aaz = plot_az(np.degrees(float(_ap.az)))
+            _aalt = np.degrees(float(_ap.alt))
+        _ax_, _ay_ = project(_aaz, _aalt)
+        if apophis_hz and ('gx' in apophis_hz):
+            _d = (apophis_hz['gx']**2 + apophis_hz['gy']**2 +
+                  apophis_hz['gz']**2) ** 0.5 * _AU_KM
+            _dl = f"Dist {_d:,.0f} km  [Horizons]"
+        else:
+            _dl = (f"Dist {float(_ap.earth_distance):.4f} AU  "
+                   f"[two-body est.]")
+        sky.append(dict(x=_ax_, y=_ay_, title='Apophis (99942 NEO)',
+                        color=APOPHIS_COLOR, obj=_ap, az=_aaz, alt=_aalt,
+                        kind='near-Earth asteroid (Aten group)', lines=[
+            f"Az {_aaz:.1f}\u00b0  Alt {_aalt:.1f}\u00b0  ({_ud(_aalt)})",
+            'Near-Earth asteroid \u2014 Aten group',
+            _dl, f"Mag {float(_ap.mag):.1f}"]))
+    except Exception:
+        pass
+    for _sn, _slon, _sc in GEOSTATIONARY_SATS:
+        try:
+            _saz, _sel = geostationary_look(lat, lon, _slon)
+            if _sel <= 2.0:
+                continue
+            _sp = plot_az(_saz)
+            _gx, _gy = project(_sp, _sel)
+            _hemi = f"{abs(_slon):.1f}\u00b0{'E' if _slon >= 0 else 'W'}"
+            sky.append(dict(x=_gx, y=_gy, title=f"{_sn} ({_hemi})",
+                            color=_sc, az=_sp, alt=_sel,
+                            kind='geostationary satellite', lines=[
+                f"Az {_sp:.0f}\u00b0  Alt {_sel:.0f}\u00b0",
+                "Geostationary \u2014 fixed aim point"]))
+        except Exception:
+            pass
+    # Bright named stars: name, magnitude, constellation, az/alt.
+    for _starnm, (_ra_h, _dec_d, _mag) in STAR_DATA.items():
+        try:
+            _st = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
+                _starnm, _hms(_ra_h), _dms(_dec_d), _mag))
+            _st.compute(obs)
+            _saz2 = plot_az(np.degrees(float(_st.az)))
+            _salt2 = np.degrees(float(_st.alt))
+            _stx, _sty = project(_saz2, _salt2)
+            try:
+                _scon = ephem.constellation(_st)[1]
+            except Exception:
+                _scon = None
+            _skind = star_kind(_starnm, _mag)
+            _slines = [f"Az {_saz2:.1f}\u00b0  Alt {_salt2:.1f}\u00b0  "
+                       f"({_ud(_salt2)})",
+                       _skind[0].upper() + _skind[1:],
+                       f"Star \u00b7 mag {_mag:+.2f}"]
+            if _scon:
+                _slines.append(f"in {_scon}")
+            sky.append(dict(x=_stx, y=_sty, title=_starnm,
+                            color=mcolors.to_hex(star_color(_starnm, _mag)),
+                            obj=_st, az=_saz2, alt=_salt2, kind=_skind,
+                            lines=_slines))
+        except Exception:
+            pass
+    # Deep-sky objects: type, magnitude, distance, az/alt.
+    for _dn, (_dra, _ddec, _dtyp, _dmag, _ddist, _dshort) in DEEP_SKY.items():
+        try:
+            _do = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
+                _dshort.encode('ascii', 'replace').decode(),
+                _hms(_dra), _dms(_ddec), _dmag))
+            _do.compute(obs)
+            _daz = plot_az(np.degrees(float(_do.az)))
+            _dalt = np.degrees(float(_do.alt))
+            _dx, _dy = project(_daz, _dalt)
+            _dkind = DSO_DETAIL.get(_dn, DSO_STYLE.get(_dtyp, ('', _dtyp))[1])
+            sky.append(dict(x=_dx, y=_dy, title=_dn,
+                            color=DSO_STYLE.get(_dtyp, ('#CCCCCC',))[0],
+                            obj=_do, az=_daz, alt=_dalt, kind=_dkind, lines=[
+                f"Az {_daz:.1f}\u00b0  Alt {_dalt:.1f}\u00b0  ({_ud(_dalt)})",
+                _dkind[0].upper() + _dkind[1:],
+                f"mag {_dmag:.1f}",
+                f"Dist {_ddist}"]))
+        except Exception:
+            pass
+    return sky
 
 
 def detect_eclipses(sun, moon, sun_az_plot, sun_alt_deg, moon_az_plot, moon_alt_deg):
@@ -2892,9 +3353,17 @@ def apophis_horizons(when_utc, lat=None, lon=None, elev_m=0.0):
     return out
 
 
+_APOPHIS_TRACK_CACHE = {}
+
+
 def apophis_horizons_geo_track(t0_utc, hours=6.0, step_min=15):
     """Single-call Horizons geocentric-ecliptic track (km) of Apophis over
-    +/- `hours` about t0. Returns (x_km, y_km) arrays, or None on failure."""
+    +/- `hours` about t0. Returns (x_km, y_km) arrays, or None on failure.
+    Memoised per (t0, span, step): a run draws the flyby on both the panel
+    plate and the dome plate, and that is the same track twice."""
+    key = (t0_utc, hours, step_min)
+    if key in _APOPHIS_TRACK_CACHE:
+        return _APOPHIS_TRACK_CACHE[key]
     try:
         from astroquery.jplhorizons import Horizons
         start = t0_utc - timedelta(hours=hours)
@@ -2903,59 +3372,170 @@ def apophis_horizons_geo_track(t0_utc, hours=6.0, step_min=15):
                   'stop': stop.strftime('%Y-%m-%d %H:%M'),
                   'step': f'{int(step_min)}m'}
         v = _hz_query(Horizons, 'vectors', '@399', epochs)
-        return (np.array(v['x'], dtype=float) * AU_KM,
-                np.array(v['y'], dtype=float) * AU_KM)
+        track = (np.array(v['x'], dtype=float) * AU_KM,
+                 np.array(v['y'], dtype=float) * AU_KM)
     except Exception as e:
-        logging.info(f"Apophis flyby-inset track unavailable ({e}).")
+        logging.info(f"Apophis flyby track unavailable ({e}).")
+        track = None
+    _APOPHIS_TRACK_CACHE[key] = track
+    return track
+
+
+def apophis_flyby_track_span(lim_km):
+    """(hours, step_min) for a geocentric track that covers a view of half-width
+    `lim_km`, instead of the short stub a fixed span leaves once the box is
+    zoomed out. Apophis crosses the Earth's neighbourhood at roughly 7 km/s, so
+    covering the box takes ~1.6*lim/v either side of now. The step then cuts
+    that span into a fixed number of points, which keeps the hyperbolic bend at
+    closest approach smooth (the view is tight there, so the span is short and
+    the step fine) without asking Horizons for thousands of rows out at the edge
+    of the window. Capped at 3 days: past ~1.5 million km Apophis is well
+    outside Earth's sphere of influence and the path is a straight line, which
+    _extend_track_to_view can carry the rest of the way for free."""
+    V_KM_S = 7.0                                 # typical geocentric speed
+    hours = min(72.0, max(3.0, (lim_km * 1.6 / V_KM_S) / 3600.0))
+    return hours, max(1, int(round(hours * 0.4)))
+
+
+def _extend_track_to_view(x, y, lim):
+    """Run the track's two ends out past the view box. Horizons hands back a
+    finite arc and how far it reaches depends on Apophis's actual speed, so
+    rather than guess a span that always clears the frame, take the end
+    segments -- effectively straight that far from Earth -- and push them out
+    to 3x the view half-width. The axes clip the overshoot, so the path reads
+    edge to edge whatever the zoom."""
+    if len(x) < 2:
+        return x, y
+    reach = 3.0 * lim
+
+    def _out(x0, y0, x1, y1):
+        """Point `reach` km beyond (x1,y1) along the (x0,y0)->(x1,y1) heading."""
+        dx, dy = x1 - x0, y1 - y0
+        n = (dx * dx + dy * dy) ** 0.5
+        if n <= 0:
+            return x1, y1
+        return x1 + dx / n * reach, y1 + dy / n * reach
+
+    hx, hy = _out(x[1], y[1], x[0], y[0])        # backwards off the head
+    tx, ty = _out(x[-2], y[-2], x[-1], y[-1])    # forwards off the tail
+    return (np.concatenate(([hx], x, [tx])),
+            np.concatenate(([hy], y, [ty])))
+
+
+def apophis_flyby_km(hz):
+    """Geocentric distance (km) of Apophis from a Horizons vector, but only
+    while it is inside its close-approach window (< ~3 million km). None
+    otherwise -- which is what keeps the flyby graphic off the plates on every
+    date except the run-up to the 2029-Apr-13 encounter."""
+    if not hz or 'gx' not in hz:
         return None
+    gx, gy, gz = hz['gx'] * AU_KM, hz['gy'] * AU_KM, hz['gz'] * AU_KM
+    d = (gx * gx + gy * gy + gz * gz) ** 0.5
+    return d if d <= 0.02 * AU_KM else None
+
+
+def _paint_apophis_flyby(ax, hz, when_utc, d, glass=False, fontscale=1.0,
+                         title='Apophis flyby (geocentric)', box_aspect=1.0):
+    """Paint the flyby geometry -- Earth, the GEO ring, Apophis's track and its
+    current position -- into an axes that the caller has already placed. Set
+    `glass` when the host supplies its own frosted frame, which drops the opaque
+    fill and the cyan spines so the panel shows through. `box_aspect` is the
+    axes' physical width/height: the view is widened along the axes' long side
+    to match it, so equal aspect has no square to shrink to and the drawing
+    fills the frame it was given."""
+    gx, gy = hz['gx'] * AU_KM, hz['gy'] * AU_KM
+    if not glass:
+        ax.set_facecolor('#0B1020')
+    else:
+        ax.set_facecolor('none')
+    R_E, R_GEO = 6371.0, 42164.0
+    # `lim` is the half-width of the SHORT side of the view; the long side is
+    # stretched to the box aspect so equal aspect has no square to shrink the
+    # axes to, and the drawing fills the frame it was given.
+    lim = max(R_GEO * 1.45, d * 1.3)
+    xlim = lim * max(1.0, box_aspect)
+    ylim = lim * max(1.0, 1.0 / box_aspect)
+    th = np.linspace(0, 2 * np.pi, 240)
+    ax.plot(R_GEO * np.cos(th), R_GEO * np.sin(th), color='#5AA9E6',
+            lw=1.0, ls='--', alpha=0.85, zorder=1)
+    ax.add_patch(Circle((0, 0), R_E, facecolor='#2E6FB7',
+                        edgecolor='white', lw=0.6, zorder=3))
+    # Track span is sized to the view, then its straight ends are run out past
+    # the frame, so the path crosses the whole box instead of stubbing out.
+    track = apophis_horizons_geo_track(when_utc, *apophis_flyby_track_span(lim))
+    if track is not None:
+        tx, ty = _extend_track_to_view(track[0], track[1], max(xlim, ylim))
+        ax.plot(tx, ty, color=APOPHIS_COLOR, lw=1.3, alpha=0.75, zorder=2)
+    ax.scatter([gx], [gy], marker='*', s=90 * fontscale, color=APOPHIS_COLOR,
+               edgecolor='white', linewidths=0.6, zorder=4)
+    ax.set_xlim(-xlim, xlim)
+    ax.set_ylim(-ylim, ylim)
+    ax.set_aspect('equal')
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_title(title,
+                 fontsize=8 * fontscale,
+                 color=GLASS_ACCENT if glass else 'white',
+                 fontweight='bold' if glass else 'normal',
+                 path_effects=TEXT_OUTLINE)
+    # Earth reads BELOW its dot and GEO above-right of the ring: at the wide
+    # zoom the approach opens with, both Earth and the ring collapse toward the
+    # centre, and two labels stacked on the same side land on top of each other.
+    ax.text(0, -max(R_E * 2.4, lim * 0.05), 'Earth', fontsize=6.5 * fontscale,
+            ha='center', va='top', color='white', path_effects=TEXT_OUTLINE)
+    ax.text(R_GEO * 0.70 + lim * 0.015, R_GEO * 0.70 + lim * 0.015, 'GEO',
+            fontsize=6.0 * fontscale, color='#9CCBF0',
+            path_effects=TEXT_OUTLINE)
+    ax.text(0.5, -0.04, f'miss \u2248 {d:,.0f} km', transform=ax.transAxes,
+            ha='center', va='top', fontsize=6.5 * fontscale, color='#CFEFFF',
+            fontweight='bold' if glass else 'normal',
+            path_effects=TEXT_OUTLINE)
+    for s in ax.spines.values():
+        s.set_visible(not glass)
+        s.set_color(GLASS_ACCENT)
+        s.set_linewidth(1.2)
 
 
 def draw_apophis_flyby_inset(ax_parent, hz, when_utc):
-    """If Apophis is inside its close-approach window (< ~3 million km) and we
-    have a geocentric Horizons vector, draw a small Earth-centred inset showing
-    the flyby geometry: Earth, the GEO ring, and Apophis's track. No-op
-    otherwise (so it only appears around the 2029-Apr-13 encounter)."""
-    if not hz or 'gx' not in hz:
-        return
-    gx, gy, gz = hz['gx'] * AU_KM, hz['gy'] * AU_KM, hz['gz'] * AU_KM
-    d = (gx * gx + gy * gy + gz * gz) ** 0.5
-    if d > 0.02 * AU_KM:                         # only near the flyby
+    """If Apophis is inside its close-approach window and we have a geocentric
+    Horizons vector, draw a small Earth-centred inset off `ax_parent` showing
+    the flyby geometry. No-op otherwise."""
+    d = apophis_flyby_km(hz)
+    if d is None:
         return
     try:
-        ins = ax_parent.inset_axes([0.60, -0.04, 0.44, 0.44])
-        ins.set_facecolor('#0B1020')
-        R_E, R_GEO = 6371.0, 42164.0
-        th = np.linspace(0, 2 * np.pi, 240)
-        ins.plot(R_GEO * np.cos(th), R_GEO * np.sin(th), color='#5AA9E6',
-                 lw=1.0, ls='--', alpha=0.85, zorder=1)
-        ins.add_patch(Circle((0, 0), R_E, facecolor='#2E6FB7',
-                              edgecolor='white', lw=0.6, zorder=3))
-        track = apophis_horizons_geo_track(when_utc)
-        if track is not None:
-            ins.plot(track[0], track[1], color=APOPHIS_COLOR, lw=1.3,
-                     alpha=0.75, zorder=2)
-        ins.scatter([gx], [gy], marker='*', s=90, color=APOPHIS_COLOR,
-                    edgecolor='white', linewidths=0.6, zorder=4)
-        lim = max(R_GEO * 1.45, d * 1.3)
-        ins.set_xlim(-lim, lim)
-        ins.set_ylim(-lim, lim)
-        ins.set_aspect('equal')
-        ins.set_xticks([])
-        ins.set_yticks([])
-        ins.set_title('Apophis flyby (geocentric)', fontsize=8, color='white',
-                      path_effects=TEXT_OUTLINE)
-        ins.text(0, R_E * 2.4, 'Earth', fontsize=6.5, ha='center',
-                 color='white', path_effects=TEXT_OUTLINE)
-        ins.text(R_GEO * 0.70, R_GEO * 0.70, 'GEO', fontsize=6.0,
-                 color='#9CCBF0', path_effects=TEXT_OUTLINE)
-        ins.text(0.5, -0.10, f'miss \u2248 {d:,.0f} km', transform=ins.transAxes,
-                 ha='center', va='top', fontsize=6.5, color='#CFEFFF',
-                 path_effects=TEXT_OUTLINE)
-        for s in ins.spines.values():
-            s.set_color(GLASS_ACCENT)
-            s.set_linewidth(1.2)
+        _paint_apophis_flyby(ax_parent.inset_axes([0.60, -0.04, 0.44, 0.44]),
+                             hz, when_utc, d)
     except Exception:
         pass
+
+
+def draw_apophis_flyby_panel(fig, rect, hz, when_utc, fontscale=1.0,
+                             title='Apophis flyby'):
+    """The same flyby graphic as a standalone frosted-glass panel on `fig`. The
+    dome plate has no solar-system axes to hang an inset off, so it gets the
+    figure-level version instead. `rect` is (x, y, w, h) in figure fractions;
+    the plot fills it wall to wall, leaving room for the title above and the
+    miss distance below. No-op away from the close approach (the corner just
+    stays empty), returns True when it drew."""
+    d = apophis_flyby_km(hz)
+    if d is None:
+        return False
+    try:
+        x, y, w, h = rect
+        add_glass_panel(fig, x, y, w, h, alpha=0.85, radius=0.012, zorder=6)
+        aw, ah = w - 0.012, h - 0.068         # plot area, minus title/caption
+        ax = fig.add_axes([x + 0.006, y + 0.030, aw, ah], zorder=7)
+        # Physical (inch) aspect, not the fraction one: the dome plate is not
+        # square, so a 'wider than tall' rect in figure units may be neither.
+        fw, fh = fig.get_size_inches()
+        _paint_apophis_flyby(ax, hz, when_utc, d, glass=True,
+                             fontscale=fontscale, title=title,
+                             box_aspect=(aw * fw) / (ah * fh))
+        return True
+    except Exception:
+        logging.info("Apophis flyby panel skipped.", exc_info=True)
+        return False
 
 
 def load_celestial_bodies():
@@ -3312,6 +3892,12 @@ def draw_deep_sky(ax, observer, get_plot_az, project=None, night_factor=1.0,
     above-horizon objects are bright, below-horizon ones ghosted. Rectangle by
     default; pass project=(az,alt)->(x,y) for the dome."""
     nf = float(np.clip(night_factor, 0.0, 1.0))
+    # NOT batched, deliberately. Grouping these into a ring scatter and a disc
+    # scatter reorders them: they are drawn in catalog order today, and the two
+    # groups interleave. Where an open cluster overlaps a galaxy the compositing
+    # changes, which is 976 pixels of difference for 12 ms on a 319 ms
+    # background -- and the deep-sky pass is already dropped at the compressed
+    # rates, where the frames would actually be worth something.
     for name, (ra_h, dec_d, typ, mag, dist, short) in DEEP_SKY.items():
         try:
             obj = ephem.readdb("%s,f,%s,%s,%.2f,2000" %
@@ -3361,15 +3947,15 @@ def _dms(deg):
 def _star_marker_size(mag):
     return float(np.clip((2.7 - mag) * 7.0 + 7.0, 3.0, 54.0))
 
-def _plot_az_seg(ax, a1, y1, a2, y2, **kw):
-    """Plot a segment in plot-azimuth space, splitting cleanly across the 0/360 seam."""
+def _az_segments(a1, y1, a2, y2):
+    """The segment(s) for a line in plot-azimuth space, split across the 0/360
+    seam. Returns [((x,y), (x,y)), ...] for a LineCollection rather than drawing:
+    the star field is a hundred of these and they go down in one artist."""
     if abs(a1 - a2) > 180.0:
         if a1 < a2:
-            ax.plot([a1 + 360, a2], [y1, y2], **kw); ax.plot([a1, a2 - 360], [y1, y2], **kw)
-        else:
-            ax.plot([a1, a2 + 360], [y1, y2], **kw); ax.plot([a1 - 360, a2], [y1, y2], **kw)
-    else:
-        ax.plot([a1, a2], [y1, y2], **kw)
+            return [((a1 + 360, y1), (a2, y2)), ((a1, y1), (a2 - 360, y2))]
+        return [((a1, y1), (a2 + 360, y2)), ((a1 - 360, y1), (a2, y2))]
+    return [((a1, y1), (a2, y2))]
 
 def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
                         project=None, night_factor=1.0):
@@ -3393,7 +3979,13 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             pos[name] = (az, alt, mag)
         except Exception:
             continue
-    # Asterism lines first (under the dots).
+    # Asterism lines first (under the dots). One LineCollection, not a hundred
+    # Line2Ds: the segments are independent paths inside it, so they render
+    # exactly as the separate plots did -- same order, same per-segment colour --
+    # for a twentieth of the artist-building cost. capstyle is set explicitly
+    # because Line2D takes its solid caps from rcParams ('projecting') while a
+    # Collection defaults to 'butt', and that difference shows on every stub.
+    _segs, _cols = [], []
     for cname, (label_star, segs) in CONSTELLATIONS.items():
         for s1, s2 in segs:
             if s1 not in pos or s2 not in pos:
@@ -3403,15 +3995,25 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             lcol = above_c if up else below_c
             if project is not None:
                 x1, yy1 = XY(a1, y1); x2, yy2 = XY(a2, y2)
-                ax.plot([x1, x2], [yy1, yy2], color=lcol, lw=1.0,
-                        alpha=(0.55 if up else 0.18) * (0.4 + 0.6 * nf),
-                        zorder=1.5)
+                _segs.append(((x1, yy1), (x2, yy2)))
+                _cols.append(mcolors.to_rgba(
+                    lcol, (0.55 if up else 0.18) * (0.4 + 0.6 * nf)))
             else:
-                _plot_az_seg(ax, a1, y1, a2, y2, color=lcol, lw=1.0,
-                             alpha=0.55 if up else 0.18, zorder=1.5)
+                _a = mcolors.to_rgba(lcol, 0.55 if up else 0.18)
+                for _s in _az_segments(a1, y1, a2, y2):
+                    _segs.append(_s)
+                    _cols.append(_a)
+    if _segs:
+        ax.add_collection(LineCollection(
+            _segs, colors=_cols, linewidths=1.0, zorder=1.5,
+            capstyle='projecting'), autolim=False)
     # Star dots (+ bloom). Brighter stars are bigger, more opaque, and bloom in
     # their own spectral colour; the whole field strengthens at night.
+    # Same again for the dots: one scatter carrying per-star size and colour
+    # instead of a PathCollection each. The glow sprites stay individual -- they
+    # are images, and only the few stars brighter than glow_cut get one.
     glow_cut = 2.0 + 0.8 * nf
+    _sx, _sy, _ss, _sc = [], [], [], []
     for name, (az, alt, mag) in pos.items():
         up = alt > 0
         px, py = XY(az, alt)
@@ -3421,9 +4023,11 @@ def draw_constellations(ax, observer, get_plot_az, enable_glow=True,
             add_glow_sprite(ax, px, py, scol,
                             dia_pts=4.6 * np.sqrt(gs) + 6.0,
                             alpha=0.20 + 0.50 * nf, zorder=1.6)
-        ax.scatter([px], [py], s=_star_marker_size(mag), color=scol,
-                   alpha=(star_alpha(mag, nf) if up else 0.05 + 0.20 * nf),
-                   edgecolors='none', zorder=1.7)
+        _sx.append(px); _sy.append(py); _ss.append(_star_marker_size(mag))
+        _sc.append(mcolors.to_rgba(
+            scol, star_alpha(mag, nf) if up else 0.05 + 0.20 * nf))
+    if _sx:
+        ax.scatter(_sx, _sy, s=_ss, facecolors=_sc, edgecolors='none', zorder=1.7)
     # Constellation labels at the brightest star, only if it's well up.
     for cname, (label_star, segs) in CONSTELLATIONS.items():
         if label_star in pos and pos[label_star][1] > 3:
@@ -3451,6 +4055,11 @@ def draw_ecliptic(ax, observer, get_plot_az, project=None, color='#E7C66B'):
                         np.degrees(float(b.alt))))
         except Exception:
             pts.append(None)
+    # 180 two-point dashes, in one artist. They stay SEPARATE paths inside the
+    # collection, so each restarts the dash pattern exactly as its own plot call
+    # did -- batching them into a single polyline instead would run one
+    # continuous pattern along the curve and look different.
+    _segs = []
     last = None
     for p in pts + [None]:
         if p is None:
@@ -3462,12 +4071,15 @@ def draw_ecliptic(ax, observer, get_plot_az, project=None, color='#E7C66B'):
             if project is not None:
                 x1, yy1 = project(a1, y1)
                 x2, yy2 = project(a2, y2)
-                ax.plot([x1, x2], [yy1, yy2], color=color, lw=1.1,
-                        ls=(0, (5, 4)), alpha=0.42, zorder=1.45)
+                _segs.append(((x1, yy1), (x2, yy2)))
             elif abs(a1 - a2) <= 180.0:      # skip the 0/360 seam segment
-                ax.plot([a1, a2], [y1, y2], color=color, lw=1.1,
-                        ls=(0, (5, 4)), alpha=0.42, zorder=1.45)
+                _segs.append(((a1, y1), (a2, y2)))
         last = p
+    if _segs:
+        ax.add_collection(LineCollection(
+            _segs, colors=[mcolors.to_rgba(color, 0.42)], linewidths=1.1,
+            linestyles=[(0, (5, 4))], zorder=1.45, capstyle='butt'),
+            autolim=False)
     # Label at the ecliptic's highest visible point.
     up = [(a, al) for q in pts if q is not None for (a, al) in [q] if al > 8]
     if up:
@@ -3689,6 +4301,27 @@ def get_diurnal_az_alt(body, target_time, base_obs, freeze_time, is_southern):
         az_deg = az_deg % 360
     return az_deg, np.degrees(body.alt)
 
+def resolve_location(location):
+    """`(lat, lon, label, file_slug)` for an ICAO code or a "lat/lon" pair.
+
+    Module level because the live sky view resolves the same box the poster
+    does: one place decides what "KATL" and "34.1/-84.8" mean, so the two can
+    never disagree about where the user is standing.
+    """
+    if '/' in location:
+        lat, lon = map(float, location.split('/'))
+        lat, lon = round(lat, 4), round(lon, 4)
+        return lat, lon, f"Lat: {lat}, Lon: {lon}", \
+            f"{lat}_{lon}".replace('-', 'M').replace('.', 'p')
+    airports = airportsdata.load('icao')
+    airport = airports.get(location.upper())
+    if not airport:
+        raise ValueError(f"Airport ICAO code '{location.upper()}' not found.")
+    lat, lon = round(airport['lat'], 4), round(airport['lon'], 4)
+    return lat, lon, f"{location.upper()} ({airport.get('name', 'N/A')})", \
+        location.upper()
+
+
 def generate_astro_plot(location: str, time_str: str = None, date_str: str = None,
                         also_polar: bool = None, interactive: bool = False,
                         light: bool = False):
@@ -3699,20 +4332,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             also_polar = POLAR_IMAGE
         logging.info(f"🛰️ Generating astronomical data for {location}...")
         
-        if '/' in location:
-            lat, lon = map(float, location.split('/'))
-            lat, lon = round(lat, 4), round(lon, 4)
-            location_str = f"Lat: {lat}, Lon: {lon}"
-            loc_file_slug = f"{lat}_{lon}".replace('-', 'M').replace('.', 'p')
-        else:
-            airports = airportsdata.load('icao')
-            airport = airports.get(location.upper())
-            if not airport:
-                raise ValueError(f"Airport ICAO code '{location.upper()}' not found.")
-            lat, lon = round(airport['lat'], 4), round(airport['lon'], 4)
-            location_str = f"{location.upper()} ({airport.get('name', 'N/A')})"
-            loc_file_slug = location.upper()
-            
+        lat, lon, location_str, loc_file_slug = resolve_location(location)
+        
         tf = TimezoneFinder()
         timezone_str = tf.timezone_at(lng=lon, lat=lat)
         if not timezone_str:
@@ -3808,6 +4429,11 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             (_R_SKY, _R_SKYLEG, _R_TOP,
              _R_SIDE, _R_LEG, _R_TXT) = 0, 1, 2, 3, 4, 5
         fig.set_facecolor(FIG_BG_COLOR)
+        # Page identity for the GUI's interactive viewer (see render_interactive).
+        # The location already rides in the figure header and the job title, so
+        # the label says which page this is, not where it is.
+        fig._fb_page_title = "Sky & Solar System"
+        fig._fb_page_order = 0
         
         ax1 = fig.add_subplot(gs[_R_SKY, :])
         ax1.set_facecolor(AXES_BG_COLOR)
@@ -4151,7 +4777,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         else:
             _nf_ecl = (0.45 * _smoothstep(0.85, 1.0, float(eclipse_solar_frac))
                        * _ecl_gate)
-        night_factor_now = max(_smoothstep(6.0, -12.0, current_sun_alt), _nf_ecl)
+        night_factor_now = max(night_factor(current_sun_alt), _nf_ecl)
 
         # Star map snapshot for this location & time (above-horizon bright, below ghosted).
         try:
@@ -5374,11 +6000,14 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         # its own Tk root, after which creating another figure can fail, so all
         # file outputs must be flushed first. Same data as the in-figure dome,
         # rendered big on its own square canvas so it never needs zooming.
+        dome_fig = dome_ax = None
         if also_polar:
             try:
                 dome_fig = plt.figure(figsize=(16, 13.5))
                 _dome_bg = twilight_figure_bg(current_sun_alt)
                 dome_fig.set_facecolor(_dome_bg)
+                dome_fig._fb_page_title = "Sky Dome"
+                dome_fig._fb_page_order = 1
                 # Wide dome filling the frame; banner on top, data box underneath.
                 # Dome rect is an exact 0.64 aspect so it fills width edge-to-edge
                 # with no internal dead band.
@@ -5489,6 +6118,12 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                              path_effects=TEXT_OUTLINE)
                 except Exception:
                     pass
+                # Apophis close-approach panel, mirroring the moon panel across
+                # the plate: same size, same baseline, right edge at 0.96 to
+                # match the moon panel's left edge at 0.04. Only draws inside
+                # the flyby window, so the corner is empty on ordinary dates.
+                draw_apophis_flyby_panel(dome_fig, (0.845, 0.19, 0.115, 0.165),
+                                         apophis_hz, now_utc, fontscale=1.35)
                 draw_glass_astro_header(
                     dome_fig,
                     header_title,
@@ -5507,7 +6142,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 dome_fig.savefig(os.path.join(fb_paths.output_dir(), "astro_polar.png"), dpi=130,
                                  facecolor=dome_fig.get_facecolor())
                 plt.close(dome_fig)
-                logging.info(f"✅ Generated {dome_dynamic}")
+                if not _INTERACTIVE_CAPTURE:
+                    logging.info(f"✅ Generated {dome_dynamic}")
             except Exception:
                 logging.error("Standalone polar dome image failed.",
                               exc_info=True)
@@ -5530,136 +6166,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                 def _build_hover_panels():
                     panels = []
                     sky = []
-                    obs.date = ephem.Date(now_utc)
-                    sun.compute(obs); moon.compute(obs)
-                    s_az = get_plot_az(np.degrees(float(sun.az)))
-                    s_alt = np.degrees(float(sun.alt))
-                    sx, sy = _xy(s_az, s_alt)
-                    sky.append(dict(x=sx, y=sy, title='Sun', color='#FFD700', lines=[
-                        f"Az {s_az:.1f}\u00b0  Alt {s_alt:.1f}\u00b0  ({_ud(s_alt)})",
-                        f"App. size {float(sun.size)/60.0:.1f}\u2032   "
-                        f"Dist {float(sun.earth_distance):.3f} AU"]))
-                    m_az = get_plot_az(np.degrees(float(moon.az)))
-                    m_alt = np.degrees(float(moon.alt))
-                    mx, my = _xy(m_az, m_alt)
-                    _ph = moon_phase / 100.0
-                    _pname = next((nm for thr, nm in _phase_names if _ph <= thr), 'Full')
-                    sky.append(dict(x=mx, y=my, title='Moon', color='white', lines=[
-                        f"Az {m_az:.1f}\u00b0  Alt {m_alt:.1f}\u00b0  ({_ud(m_alt)})",
-                        f"Phase {moon_phase:.1f}% "
-                        f"{'waning' if moon_is_waning else 'waxing'} ({_pname})",
-                        f"App. size {float(moon.size)/60.0:.1f}\u2032   "
-                        f"Dist {float(moon.earth_distance)*_AU_KM:,.0f} km"]))
-                    for _pn, _pcls, _pc in [
-                            ('Mercury', ephem.Mercury, '#B0B0B0'),
-                            ('Venus', ephem.Venus, '#EEDD82'),
-                            ('Mars', ephem.Mars, '#FF6B6B'),
-                            ('Jupiter', ephem.Jupiter, '#FFA500'),
-                            ('Saturn', ephem.Saturn, '#FFD700'),
-                            ('Uranus', ephem.Uranus, '#00FFFF'),
-                            ('Neptune', ephem.Neptune, '#4D96FF')]:
-                        try:
-                            _pl = _pcls(); _pl.compute(obs)
-                            _paz = get_plot_az(np.degrees(float(_pl.az)))
-                            _palt = np.degrees(float(_pl.alt))
-                            _px, _py = _xy(_paz, _palt)
-                            _lines = [f"Az {_paz:.1f}\u00b0  Alt {_palt:.1f}\u00b0  "
-                                      f"({_ud(_palt)})",
-                                      f"Mag {float(_pl.mag):+.1f}   "
-                                      f"App. size {float(_pl.size):.1f}\u2033"]
-                            try:
-                                _cons = ephem.constellation(_pl)[1]
-                            except Exception:
-                                _cons = None
-                            _dl = f"Dist {float(_pl.earth_distance):.3f} AU"
-                            if _cons:
-                                _dl += f"   in {_cons}"
-                            _lines.append(_dl)
-                            if _pn in ('Mercury', 'Venus'):
-                                try:
-                                    _lines.append(f"Illuminated {float(_pl.phase):.0f}%")
-                                except Exception:
-                                    pass
-                            sky.append(dict(x=_px, y=_py, title=_pn, color=_pc,
-                                            lines=_lines))
-                        except Exception:
-                            pass
-                    try:
-                        _ap = make_apophis(); _ap.compute(obs)
-                        if apophis_hz and ('az' in apophis_hz):
-                            _aaz = get_plot_az(np.degrees(apophis_hz['az']))
-                            _aalt = np.degrees(apophis_hz['alt'])
-                        else:
-                            _aaz = get_plot_az(np.degrees(float(_ap.az)))
-                            _aalt = np.degrees(float(_ap.alt))
-                        _ax_, _ay_ = _xy(_aaz, _aalt)
-                        if apophis_hz and ('gx' in apophis_hz):
-                            _d = (apophis_hz['gx']**2 + apophis_hz['gy']**2 +
-                                  apophis_hz['gz']**2) ** 0.5 * _AU_KM
-                            _dl = f"Dist {_d:,.0f} km  [Horizons]"
-                        else:
-                            _dl = (f"Dist {float(_ap.earth_distance):.4f} AU  "
-                                   f"[two-body est.]")
-                        sky.append(dict(x=_ax_, y=_ay_, title='Apophis (99942 NEO)',
-                                        color=APOPHIS_COLOR, lines=[
-                            f"Az {_aaz:.1f}\u00b0  Alt {_aalt:.1f}\u00b0  ({_ud(_aalt)})",
-                            _dl, f"Mag {float(_ap.mag):.1f}"]))
-                    except Exception:
-                        pass
-                    for _sn, _slon, _sc in GEOSTATIONARY_SATS:
-                        try:
-                            _saz, _sel = geostationary_look(lat, lon, _slon)
-                            if _sel <= 2.0:
-                                continue
-                            _sp = get_plot_az(_saz)
-                            _gx, _gy = _xy(_sp, _sel)
-                            _hemi = f"{abs(_slon):.1f}\u00b0{'E' if _slon >= 0 else 'W'}"
-                            sky.append(dict(x=_gx, y=_gy, title=f"{_sn} ({_hemi})",
-                                            color=_sc, lines=[
-                                f"Az {_sp:.0f}\u00b0  Alt {_sel:.0f}\u00b0",
-                                "Geostationary \u2014 fixed aim point"]))
-                        except Exception:
-                            pass
-                    # Bright named stars: name, magnitude, constellation, az/alt.
-                    for _starnm, (_ra_h, _dec_d, _mag) in STAR_DATA.items():
-                        try:
-                            _st = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
-                                _starnm, _hms(_ra_h), _dms(_dec_d), _mag))
-                            _st.compute(obs)
-                            _saz2 = get_plot_az(np.degrees(float(_st.az)))
-                            _salt2 = np.degrees(float(_st.alt))
-                            _stx, _sty = _xy(_saz2, _salt2)
-                            try:
-                                _scon = ephem.constellation(_st)[1]
-                            except Exception:
-                                _scon = None
-                            _slines = [f"Az {_saz2:.1f}\u00b0  Alt {_salt2:.1f}\u00b0  "
-                                       f"({_ud(_salt2)})", f"Star \u00b7 mag {_mag:+.2f}"]
-                            if _scon:
-                                _slines.append(f"in {_scon}")
-                            sky.append(dict(x=_stx, y=_sty, title=_starnm,
-                                            color=mcolors.to_hex(star_color(_starnm, _mag)),
-                                            lines=_slines))
-                        except Exception:
-                            pass
-                    # Deep-sky objects: type, magnitude, distance, az/alt.
-                    for _dn, (_dra, _ddec, _dtyp, _dmag, _ddist, _dshort) in DEEP_SKY.items():
-                        try:
-                            _do = ephem.readdb("%s,f,%s,%s,%.2f,2000" % (
-                                _dshort.encode('ascii', 'replace').decode(),
-                                _hms(_dra), _dms(_ddec), _dmag))
-                            _do.compute(obs)
-                            _daz = get_plot_az(np.degrees(float(_do.az)))
-                            _dalt = np.degrees(float(_do.alt))
-                            _dx, _dy = _xy(_daz, _dalt)
-                            sky.append(dict(x=_dx, y=_dy, title=_dn,
-                                            color=DSO_STYLE.get(_dtyp, ('#CCCCCC',))[0],
-                                            lines=[
-                                f"Az {_daz:.1f}\u00b0  Alt {_dalt:.1f}\u00b0  ({_ud(_dalt)})",
-                                f"{DSO_STYLE.get(_dtyp, ('', _dtyp))[1]} \u00b7 mag {_dmag:.1f}",
-                                f"Dist {_ddist}"]))
-                        except Exception:
-                            pass
+                    sky = sky_body_readouts(
+                        obs, now_utc, lat, lon, get_plot_az, project=_xy,
+                        moon_phase=moon_phase, moon_waning=moon_is_waning,
+                        apophis_hz=apophis_hz)
                     if POLAR_SKY:
                         def _cursor(x, y):
                             r = (x * x + y * y) ** 0.5
@@ -5680,21 +6190,38 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                         pass
                     return panels
 
-                # Render at native size in a scrollable window so a landscape
-                # screen can't squash the tall portrait layout (which is what
-                # jumbled the titles/labels). Hover binds to the live canvas.
-                logging.info("Interactive window open: hover bodies to inspect "
-                             "(read-only). Scroll to pan; layout matches the "
-                             "saved PNG. Close the window to continue.")
-                show_figure_scrollable(
-                    fig, attach=lambda f: attach_hover_tooltips(f, _build_hover_panels()))
+                if _INTERACTIVE_CAPTURE:
+                    # In-process: hand the panels over on the figure and let the
+                    # Qt viewer bind them. Same panels, same hit-testing -- only
+                    # the window they land in is different.
+                    _panels = _build_hover_panels()
+                    fig._fb_hover_panels = _panels
+                    # The standalone dome is the same projection as ax1 when the
+                    # sky panel IS a dome, so the identical body coordinates land
+                    # on it: give that page the same readouts rather than a page
+                    # you can only look at.
+                    if POLAR_SKY and dome_fig is not None and dome_ax is not None and _panels:
+                        dome_fig._fb_hover_panels = [dict(_panels[0], ax=dome_ax)]
+                else:
+                    # Render at native size in a scrollable window so a landscape
+                    # screen can't squash the tall portrait layout (which is what
+                    # jumbled the titles/labels). Hover binds to the live canvas.
+                    logging.info("Interactive window open: hover bodies to inspect "
+                                 "(read-only). Scroll to pan; layout matches the "
+                                 "saved PNG. Close the window to continue.")
+                    show_figure_scrollable(
+                        fig, attach=lambda f: attach_hover_tooltips(f, _build_hover_panels()))
             except Exception as e:
                 logging.warning(f"Interactive mode failed ({e!r}); the image "
                                 f"files were still saved.")
 
         plt.close(fig)
 
-        logging.info(f"✅ Generated {dynamic_filename}")
+        if _INTERACTIVE_CAPTURE:
+            logging.info("✅ Figures handed to the interactive viewer "
+                         "(nothing written — save from the viewer).")
+        else:
+            logging.info(f"✅ Generated {dynamic_filename}")
         print("\n" + "="*30)
         print("Astronomical Data")
         print("="*30)
@@ -5734,6 +6261,52 @@ _SUNMAP_NIGHT_TIERS = [
     (-18.0, (0.04, 0.08, 0.15), 0.82, "Astronomical twilight (−12° to −18°)"),
     (-90.0, (0.02, 0.03, 0.06), 0.92, "Night (Sun below −18°)"),
 ]
+
+
+# --- The sun map's daylit ramp ---------------------------------------------
+# Solar altitude, 0 deg at the terminator to 90 at the sub-solar point, and it
+# has to be READ at a glance. The first version was not: it held red at 1.0 the
+# whole way and moved only green and blue, so a third of the colour space did no
+# work, and under the map layer the daylit hemisphere came out a flat wash --
+# measured, 0.14 of luminance from horizon to zenith with red dead flat at
+# 0.569, against a colourbar advertising the full span. You could not see where
+# the Sun was high.
+#
+# A low Sun is genuinely dim and reddened, so the bottom end runs down to a deep
+# ember rather than starting at full-brightness amber. That buys back the range
+# in every channel at once: 0.54 of luminance now, with red carrying 0.38 of it.
+SUNMAP_DAY_CMAP = LinearSegmentedColormap.from_list('fb_sun_day', [
+    (0.62, 0.22, 0.05),   #  0deg  low-Sun ember at the terminator
+    (0.86, 0.40, 0.10),   # ~12deg sunrise orange
+    (0.98, 0.62, 0.22),   # ~30deg amber
+    (1.00, 0.80, 0.44),   # ~55deg gold
+    (1.00, 0.92, 0.70),   # ~75deg pale gold
+    (1.00, 0.99, 0.93),   # ~90deg high-Sun warm white
+])
+
+# The other half of the washout. At 0.52 the basemap ate most of what range was
+# left; the coastlines and borders are drawn ABOVE this layer (z=3), so opening
+# it up costs the land tint under the daylit half and nothing that is actually
+# read off the map.
+SUNMAP_DAY_ALPHA = 0.88
+
+
+def night_factor(sun_alt_deg):
+    """How dark the sky is for drawing purposes: 0 with the Sun on the horizon,
+    1 once astronomical twilight is over.
+
+    Anchored on -18 for the same reason the sky tint is (see make_sky_image):
+    that is where the sky stops changing, so it is where the star field should
+    have finished coming out. It used to run +6 to -12, which had the stars at
+    full strength in the middle of NAUTICAL twilight -- against a sky that is
+    still blue there, so the chart drew a full night's worth of stars over a
+    daylit-looking dome.
+
+    Note this floors at 0 rather than vanishing: the star field is chart
+    furniture as well as a picture, and draw_constellations keeps it faintly
+    drawn at 0 so a daytime chart still shows which constellations are up.
+    """
+    return _smoothstep(0.0, -18.0, float(sun_alt_deg))
 
 
 def _subsolar_point(dt_utc):
@@ -5823,6 +6396,8 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
         WORLD = [-180.0, 180.0, -90.0, 90.0]
         wm.EXTENT[:] = list(WORLD)
         fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
+        fig._fb_page_title = "Day/Night World Map"
+        fig._fb_page_order = 0
         # Inset a touch from the old full-bleed rect: this opens a clean strip of
         # background beneath the map for the colorbar + twilight key (so they no
         # longer crowd each other) and leaves side margins for the lat labels.
@@ -5855,19 +6430,14 @@ def generate_sun_map(date_str: str = None, time_str: str = None):
                     transform=ccrs.PlateCarree(), zorder=1.5)
 
         # ---- Day side: warm solar-altitude gradient (where the Sun is up) -
-        day_cmap = LinearSegmentedColormap.from_list('fb_sun_day', [
-            (1.00, 0.68, 0.26),   #  0deg  amber sunrise glow at the terminator
-            (1.00, 0.80, 0.42),   # ~15deg gold
-            (1.00, 0.89, 0.60),   # ~40deg pale gold
-            (1.00, 0.95, 0.78),   # ~65deg warm cream
-            (1.00, 0.99, 0.92),   # ~90deg high-Sun warm white
-        ])
+        day_cmap = SUNMAP_DAY_CMAP
         # Smooth continuous glow (pcolormesh, night side masked out) so the
         # daylit hemisphere reads as sunlight rather than a stack of hard
         # contour "bullseye" rings. The mappable still feeds the colorbar.
         day_field = np.ma.masked_less(alt, 0.0)
         day_cf = ax.pcolormesh(gx, gy, day_field, cmap=day_cmap,
-                              vmin=0.0, vmax=90.0, shading='auto', alpha=0.52,
+                              vmin=0.0, vmax=90.0, shading='auto',
+                              alpha=SUNMAP_DAY_ALPHA,
                               transform=ccrs.PlateCarree(), zorder=1.45)
 
         # ---- Twilight tier lines + the terminator ------------------------
@@ -6003,9 +6573,13 @@ nautical / astronomical twilight tiers on the night side.
 _SUNMAP_KEYWORDS = ('sunmap', 'sun-map', 'daynight', 'day-night', 'worldsun',
                     'twilightmap', 'terminator')
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        location_arg = sys.argv[1]
+def main(argv=None):
+    """The command line, as a function. `__main__` and the interactive hook both
+    come through here, so an in-process render dispatches on exactly the same
+    argv the CLI does and there is no second entry point to keep in step."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv:
+        location_arg = argv[0]
         # Extra args may be a date and/or a time, in any order -- classify by
         # format so old "astro.py LOC HH:MM" calls keep working unchanged.
         date_arg = None
@@ -6015,7 +6589,7 @@ if __name__ == "__main__":
         light_arg = False
         # Global daylight/twilight world map -- no location; date/time are UTC.
         if location_arg.lower() in _SUNMAP_KEYWORDS:
-            for extra in sys.argv[2:]:
+            for extra in argv[1:]:
                 extra = extra.strip()
                 if re.match(r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$', extra):
                     time_arg = extra
@@ -6023,8 +6597,8 @@ if __name__ == "__main__":
                       or re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', extra)):
                     date_arg = extra
             generate_sun_map(date_arg, time_arg)
-            sys.exit(0)
-        for extra in sys.argv[2:]:
+            return
+        for extra in argv[1:]:
             extra = extra.strip()
             if re.match(r'^([01]?[0-9]|2[0-3]):[0-5][0-9]$', extra):
                 time_arg = extra
@@ -6039,13 +6613,14 @@ if __name__ == "__main__":
             elif extra.lower() in ('-l', '--light', 'light', 'print'):
                 light_arg = True
         generate_astro_plot(location_arg, time_arg, date_arg,
-                            also_polar=also_polar_arg, interactive=interactive_arg,
+                            also_polar=also_polar_arg,
+                            interactive=interactive_arg or _INTERACTIVE_CAPTURE,
                             light=light_arg)
-        sys.exit(0)
+        return
 
     print("--- Standalone Astronomical Plot Generator ---")
     print("Type 'help' for instructions or 'quit' to exit.")
-    
+
     try:
         while True:
             location = input("\nEnter location (ICAO or lat/lon): ").strip()
@@ -6071,3 +6646,39 @@ if __name__ == "__main__":
     except Exception as e:
         logging.error(f"A critical error occurred: {e}", exc_info=True)
         print(f"A critical error occurred: {e}")
+
+
+def render_interactive(argv):
+    """FrostByte interactive hook: run the SAME pipeline the command line runs
+    and hand the GUI the live figures instead of writing PNGs.
+
+    The capture rides on the `plt.close()` every figure here already ends with
+    (see fb_figcapture), so there is no second rendering path to keep in step.
+    On top of the generic capture this does two astro-specific things: it forces
+    the interactive path on -- which is what builds the hover bodies -- and it
+    carries each figure's own page label and running order across, so the viewer
+    opens on the poster rather than on whichever figure happened to close first.
+    """
+    global _INTERACTIVE_CAPTURE
+    import fb_figcapture
+    _INTERACTIVE_CAPTURE = True
+    try:
+        pages = fb_figcapture.run(main, argv)
+    finally:
+        _INTERACTIVE_CAPTURE = False
+    for page in pages:
+        title = getattr(page.fig, "_fb_page_title", None)
+        if title:
+            page.title = title
+        panels = getattr(page.fig, "_fb_hover_panels", None)
+        if panels:
+            page.panels = panels
+    # Capture order is close order, and the standalone dome is flushed to disk
+    # before the poster it was cut from. Sort back into reading order, leaving
+    # anything unlabeled at the end in the order it was drawn.
+    pages.sort(key=lambda pg: getattr(pg.fig, "_fb_page_order", 99))
+    return pages
+
+
+if __name__ == "__main__":
+    main()

@@ -1,22 +1,26 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-FrostByte interactive viewer — one reusable PyQt6 window that pages through the
-LIVE matplotlib figures a product run produced (never a pile of pop-ups).
+FrostByte live-figure widgets — the one right way to put a matplotlib Figure on
+screen in this app.
+
+This module is the WIDGET layer, not a window. `PageView` is a live figure with
+everything a forecaster expects around it: the matplotlib toolbar, read-only
+hover tooltips wired to the real data, wheel-zoom and drag-pan that need no
+modal toolbar button, zoom-reveals-more-detail on cartopy maps, and a freehand
+sketch layer. `frostbyte_gui.ProductWindow` pages a run's figures with it, and
+`fb_mapwin` embeds it in the mesoanalysis region tabs — two very different
+frames around the identical canvas behaviour, which is the point of it living
+here rather than in either of them.
 
 Design
 ------
 A product, when its "Interactive" toggle is on, is rendered IN-PROCESS (the same
 trick the skew-T popup uses) and hands back a list of `Page` objects. Each Page
-carries a live `matplotlib.figure.Figure` plus optional hover metadata. This
-window shows them as pages you flip with ◀ ▶ (or a jump dropdown), each with the
-standard matplotlib pan/zoom/save toolbar, and read-only hover tooltips wired to
-the real data — so hovering a storm's forecast point shows its lat/lon/wind, and
-hovering a contour field shows the value under the cursor.
-
-The window is a singleton the GUI keeps and REUSES: a new interactive run calls
-`show_pages(...)` again and the same window repopulates. Static PNGs are still
-written by the product's own `savefig`; interactive mode only ADDS this window.
+carries a live `matplotlib.figure.Figure` plus optional hover metadata. The
+product window shows them as pages you flip with ‹ › (or a jump dropdown), and
+hovering a storm's forecast point shows its lat/lon/wind while hovering a
+contour field shows the value under the cursor.
 
 Contract each product implements
 --------------------------------
@@ -44,9 +48,9 @@ from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
                                                NavigationToolbar2QT)
 
 from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-                             QPushButton, QComboBox, QStackedWidget, QSizePolicy,
-                             QScrollArea)
+from PyQt6.QtGui import QColor
+from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+                             QScrollArea, QColorDialog)
 
 # FrostByte tooltip palette (kept local so the viewer pulls in no heavy deps).
 GLASS_ACCENT = "#00BFFF"
@@ -217,6 +221,19 @@ class _FitWidthScroll(QScrollArea):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setStyleSheet("background:#000000;")
+
+    def wheelEvent(self, e):
+        """Let the wheel reach the canvas when it is over a navigable map.
+
+        The canvas sits inside this scroll area, so by default a wheel notch
+        scrolls the VIEWPORT and the map never sees the event -- the zoom
+        gesture would silently scroll instead. Swallow it here whenever the
+        page has a navigable map; otherwise fall through so a tall product
+        (the cone + advisory panel) still scrolls the way it always did."""
+        if getattr(self, "_fb_navigable", False):
+            e.accept()
+            return
+        super().wheelEvent(e)
 
     def resizeEvent(self, e):
         self._fit()
@@ -448,14 +465,40 @@ def enable_zoom_detail(ax):
 class _PageWidget(QWidget):
     """One stack page: a live Figure canvas (aspect-locked) + nav toolbar + hover
     + zoom-reveals-detail on any map axes."""
-    def __init__(self, page, parent=None):
+    def __init__(self, page, parent=None, on_pick=None, on_readout=None):
         super().__init__(parent)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(2)
+        self._page = page
         self.canvas = FigureCanvasQTAgg(page.fig)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
-        v.addWidget(self.toolbar)
+
+        # TODO(evan): this is still the MINIMAL freehand sketch -- single
+        # width, gone on the next chart refresh/prefetch swap, no undo.
+        # Revisit for the thorough pass: persistence across redraws,
+        # undo/redo, line width, and baking strokes into Save.
+        self._draw_color = "#FF3B30"
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.addWidget(self.toolbar)
+        bar.addStretch(1)
+        self.draw_btn = QPushButton("Draw")
+        self.draw_btn.setCheckable(True)
+        self.draw_btn.setFixedWidth(56)
+        self.draw_btn.toggled.connect(self._on_draw_toggled)
+        bar.addWidget(self.draw_btn)
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedWidth(28)
+        self.color_btn.setToolTip("Sketch color")
+        self.color_btn.clicked.connect(self._on_pick_color)
+        self._paint_color_btn()
+        bar.addWidget(self.color_btn)
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setFixedWidth(56)
+        self.clear_btn.clicked.connect(self._on_clear_drawing)
+        bar.addWidget(self.clear_btn)
+        v.addLayout(bar)
         try:
             fw = float(page.fig.get_figwidth())
             fh = float(page.fig.get_figheight())
@@ -467,128 +510,433 @@ class _PageWidget(QWidget):
         self._hover_cid = None
         if page.panels:
             self._hover_cid = attach_hover_tooltips(page.fig, page.panels)
-        # Zoom-reveals-more-detail for any cartopy map axes on the page.
+        # Zoom-reveals-more-detail, and the mouse gestures, for any cartopy
+        # map axes on the page. Both hang off axes-limit changes, so they
+        # cooperate: wheeling in moves the limits, which is what makes the
+        # borders and town labels fill in.
+        navigable = False
         for gax in _iter_geoaxes(page):
             try:
                 enable_zoom_detail(gax)
             except Exception:
                 pass
-        self.canvas.draw_idle()
-
-
-class InteractiveViewer(QDialog):
-    """The one reusable multi-page interactive window."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("FrostByte — Interactive Viewer")
-        # Non-modal so the main app stays usable while this is open.
-        self.setModal(False)
-        self.resize(1200, 820)
-        self._pages = []
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(4)
-
-        # --- Top nav strip: ◀  title (i/N)  [jump]  ▶ ---
-        nav = QHBoxLayout()
-        self.prev_btn = QPushButton("◀")
-        self.prev_btn.setFixedWidth(40)
-        self.prev_btn.clicked.connect(self._prev)
-        nav.addWidget(self.prev_btn)
-
-        self.title_label = QLabel("—")
-        self.title_label.setStyleSheet("font-weight: bold; font-size: 13px;")
-        nav.addWidget(self.title_label)
-
-        self.counter_label = QLabel("0 / 0")
-        self.counter_label.setStyleSheet("color: #9AA3B4;")
-        nav.addWidget(self.counter_label)
-
-        nav.addStretch(1)
-
-        self.jump = QComboBox()
-        self.jump.setMinimumWidth(220)
-        self.jump.currentIndexChanged.connect(self._on_jump)
-        nav.addWidget(self.jump)
-
-        self.next_btn = QPushButton("▶")
-        self.next_btn.setFixedWidth(40)
-        self.next_btn.clicked.connect(self._next)
-        nav.addWidget(self.next_btn)
-        root.addLayout(nav)
-
-        self.stack = QStackedWidget()
-        root.addWidget(self.stack, 1)
-
-        # Keyboard: Left/Right arrows page through.
-        self.prev_btn.setShortcut(Qt.Key.Key_Left)
-        self.next_btn.setShortcut(Qt.Key.Key_Right)
-
-    # ------------------------------------------------------------------
-    def show_pages(self, pages, run_title=""):
-        """Replace the current pages with `pages` (a list of Page) and show. Safe
-        to call repeatedly — the same window repopulates instead of spawning new
-        ones. Must be called on the GUI thread."""
-        self._clear()
-        self._pages = list(pages or [])
-        self.jump.blockSignals(True)
-        self.jump.clear()
-        for i, pg in enumerate(self._pages):
-            w = _PageWidget(pg)
-            self.stack.addWidget(w)
-            self.jump.addItem(f"{i + 1}. {pg.title}")
-        self.jump.blockSignals(False)
-
-        if run_title:
-            self.setWindowTitle(f"FrostByte — {run_title}")
-        if self._pages:
-            self._goto(0)
-        self.showMaximized()              # fill the monitor
-        self.raise_()
-        self.activateWindow()
-
-    def _clear(self):
-        while self.stack.count():
-            w = self.stack.widget(0)
-            self.stack.removeWidget(w)
             try:
-                w.canvas.close()      # release the Agg/Qt canvas
+                enable_map_navigation(gax, on_pick=on_pick,
+                                      on_readout=on_readout)
+                navigable = True
             except Exception:
                 pass
-            w.setParent(None)
-            w.deleteLater()
-        self._pages = []
+        self._box._fb_navigable = navigable
+        self.canvas.draw_idle()
 
-    def _goto(self, i):
-        if not self._pages:
-            self.title_label.setText("—")
-            self.counter_label.setText("0 / 0")
+    def _on_draw_toggled(self, checked):
+        for gax in _iter_geoaxes(self._page):
+            set_draw_mode(gax, checked)
+
+    def _on_pick_color(self):
+        chosen = QColorDialog.getColor(QColor(self._draw_color), self,
+                                       "Sketch color")
+        if not chosen.isValid():
             return
-        i = max(0, min(len(self._pages) - 1, i))
-        self.stack.setCurrentIndex(i)
-        self.title_label.setText(self._pages[i].title)
-        self.counter_label.setText(f"{i + 1} / {len(self._pages)}")
-        if self.jump.currentIndex() != i:
-            self.jump.blockSignals(True)
-            self.jump.setCurrentIndex(i)
-            self.jump.blockSignals(False)
-        one = len(self._pages) > 1
-        self.prev_btn.setEnabled(one)
-        self.next_btn.setEnabled(one)
+        self._draw_color = chosen.name()
+        self._paint_color_btn()
+        for gax in _iter_geoaxes(self._page):
+            set_draw_color(gax, self._draw_color)
 
-    def _prev(self):
-        self._goto(self.stack.currentIndex() - 1)
+    def _paint_color_btn(self):
+        self.color_btn.setStyleSheet(
+            f"background-color: {self._draw_color}; border: 1px solid #666;")
 
-    def _next(self):
-        self._goto(self.stack.currentIndex() + 1)
+    def _on_clear_drawing(self):
+        for gax in _iter_geoaxes(self._page):
+            clear_drawing(gax)
 
-    def _on_jump(self, idx):
-        if idx >= 0:
-            self._goto(idx)
 
-    def closeEvent(self, ev):
-        # Tear down canvases so a re-open starts clean; keep the object for reuse.
-        self._clear()
-        super().closeEvent(ev)
+# Public alias. fb_mapwin embeds the same page widget in its region tabs rather
+# than growing a second copy of the canvas/toolbar/hover/zoom wiring -- there is
+# exactly one right way to put a live Figure on screen in this app, and this is
+# it. Kept as an alias so the class above stays where the viewer's own code
+# expects it.
+PageView = _PageWidget
+
+
+# ---------------------------------------------------------------------------
+# Map navigation: wheel zoom, drag pan, click, readout, measure
+# ---------------------------------------------------------------------------
+# The matplotlib toolbar can already pan and zoom, but only in MODES -- press
+# the magnifier, rubber-band a box, press it again to get out. That is fine for
+# a figure you are dissecting and wrong for a map you are reading, where you
+# want to lean on the wheel and shove the map around without ever thinking
+# about which mode you are in. The Live Sky window settled this already; this
+# is the same feel, on a matplotlib canvas instead of a hand-painted one.
+#
+# The gestures, and why they can coexist:
+#
+#   wheel            zoom about the CURSOR, not the center -- so the feature
+#                    you are pointing at stays under the pointer
+#   drag             pan
+#   click            a press that travelled <= 4 px is a CLICK, not a tiny
+#                    drag. That one rule is what lets click-for-data share the
+#                    left button with drag-to-pan (borrowed from fb_live_sky)
+#   shift + drag     measure: great-circle distance and bearing along the leg
+#   move             live lat/lon + the field value under the cursor
+#
+# Zoom and pan work by moving the axes limits, which is exactly what
+# enable_zoom_detail listens for -- so geography and town labels fill in as you
+# work the map, with no extra wiring.
+CLICK_SLOP_PX = 4.0          # a press that travels no further than this is a click
+ZOOM_STEP = 1.25             # per wheel notch
+
+
+def _lonlat_at(ax, event):
+    """(lon, lat) under a mouse event on a cartopy GeoAxes, or None."""
+    import cartopy.crs as ccrs
+    if event.inaxes is not ax or event.xdata is None:
+        return None
+    try:
+        lon, lat = ccrs.PlateCarree().transform_point(
+            event.xdata, event.ydata, ax.projection)
+    except Exception:
+        return None
+    if lon != lon or lat != lat:          # NaN off the projection's disc
+        return None
+    return lon, lat
+
+
+def _value_at(ax, event):
+    """The plotted field's value under the cursor, or None.
+
+    Asks the artists themselves via get_cursor_data, topmost first. Images and
+    pcolormesh answer; FILLED CONTOURS DO NOT -- matplotlib has no way to
+    invert a contour set back to a value, and most of these products are
+    contourf. So this returns None a lot, and the readout is written to degrade
+    to lat/lon alone rather than to pretend."""
+    best = None
+    for art in ax.get_children():
+        if not getattr(art, "get_visible", lambda: False)():
+            continue
+        getter = getattr(art, "get_cursor_data", None)
+        if getter is None:
+            continue
+        try:
+            val = getter(event)
+        except Exception:
+            continue
+        if val is not None:
+            best = val                    # later children draw on top
+    try:
+        return float(best) if best is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _great_circle(lon1, lat1, lon2, lat2):
+    """(kilometres, initial bearing degrees) between two lon/lat points."""
+    import math
+    R = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    dp = p2 - p1
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    dist = 2 * R * math.asin(min(1.0, math.sqrt(a)))
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return dist, (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _set_cursor(canvas, shape):
+    """Set the mouse cursor if this canvas is a Qt one.
+
+    enable_map_navigation is wired from the Qt page widget in normal use, but
+    the same axes can be handed a plain Agg canvas -- a headless render, or a
+    test -- and Agg has no setCursor. An unstyled cursor is not worth an
+    exception on every mouse press."""
+    setter = getattr(canvas, "setCursor", None)
+    if setter is None:
+        return
+    try:
+        setter(shape)
+    except Exception:
+        pass
+
+
+def enable_map_navigation(ax, on_pick=None, on_readout=None):
+    """Wire the gestures above onto one cartopy GeoAxes.
+
+    `on_pick(lon, lat)` fires on a click that did not travel -- LEFT or RIGHT
+    button; `on_readout(text)` gets a one-line status string as the cursor
+    moves (and None when it leaves the axes). Both optional. Returns a dict of
+    connection ids, kept on the axes so nothing is garbage-collected out from
+    under the canvas.
+
+    Fully guarded: a page whose axes cannot report a lon/lat simply gets no
+    navigation rather than a traceback on every mouse move."""
+    canvas = ax.figure.canvas
+    state = {"drag": None, "press": None, "measure": None, "line": None,
+             "label": None, "draw_mode": False, "draw_color": "#FF3B30",
+             "stroke": None, "stroke_pts": None, "strokes": [],
+             "context": None}
+
+    def _limits():
+        return list(ax.get_xlim()), list(ax.get_ylim())
+
+    def _clear_measure():
+        for key in ("line", "label"):
+            art = state[key]
+            if art is not None:
+                try:
+                    art.remove()
+                except Exception:
+                    pass
+                state[key] = None
+
+    def on_scroll(event):
+        if event.inaxes is not ax or event.xdata is None:
+            return
+        # Anchor on the cursor: the point under the pointer must not move, so
+        # each limit is pulled toward it by the zoom factor. Zooming about the
+        # CENTER instead is the thing that makes a map feel like it is fighting
+        # you when you are chasing a feature into a corner.
+        factor = (1.0 / ZOOM_STEP) if event.button == "up" else ZOOM_STEP
+        (x0, x1), (y0, y1) = _limits()
+        cx, cy = event.xdata, event.ydata
+        nx0, nx1 = cx + (x0 - cx) * factor, cx + (x1 - cx) * factor
+        ny0, ny1 = cy + (y0 - cy) * factor, cy + (y1 - cy) * factor
+        # THE WHEEL BOTTOMS OUT ON THE DRAWN FRAMING. Zooming out past it only
+        # ever bought a smaller map adrift in a bigger pane: the product framed
+        # this extent, and there is no more chart outside it to go and find.
+        # In stays unbounded -- that is where the detail is.
+        home = state.get("home")
+        if factor > 1.0 and home:
+            (hx0, hx1), (hy0, hy1) = home
+            if (nx1 - nx0) >= (hx1 - hx0) or (ny1 - ny0) >= (hy1 - hy0):
+                # Land ON the framing rather than a hair inside it, so
+                # is_fitted() agrees and the Fit button grays back out.
+                nx0, nx1, ny0, ny1 = hx0, hx1, hy0, hy1
+        ax.set_xlim(nx0, nx1)
+        ax.set_ylim(ny0, ny1)
+        canvas.draw_idle()
+
+    def on_press(event):
+        if event.inaxes is not ax:
+            return
+        if event.button == 3:
+            # The right button is the CONTEXT click and nothing else -- it
+            # never pans, measures or sketches, so it stays available over a
+            # map the left button is busy drawing on. Recorded here only so
+            # the release can tell a click from a stray drag.
+            state["context"] = (event.x, event.y)
+            return
+        if event.button != 1:
+            return
+        if state["draw_mode"]:
+            # Freehand sketch takes the left button whole -- no click/measure
+            # underneath it, so a forecaster circling a feature never
+            # accidentally drags the map instead.
+            state["stroke"] = ax.plot(
+                [event.xdata], [event.ydata], color=state["draw_color"],
+                lw=2.0, zorder=70, solid_capstyle="round",
+                solid_joinstyle="round")[0]
+            state["stroke_pts"] = ([event.xdata], [event.ydata])
+            return
+        state["press"] = (event.x, event.y)
+        if event.key == "shift":
+            state["measure"] = _lonlat_at(ax, event)
+            state["drag"] = None
+        else:
+            state["measure"] = None
+            state["drag"] = (event.xdata, event.ydata)
+            _set_cursor(canvas, Qt.CursorShape.ClosedHandCursor)
+
+    def on_motion(event):
+        # --- freehand sketch ---
+        if state["draw_mode"] and state["stroke"] is not None:
+            if event.inaxes is not ax or event.xdata is None:
+                return
+            xs, ys = state["stroke_pts"]
+            xs.append(event.xdata)
+            ys.append(event.ydata)
+            state["stroke"].set_data(xs, ys)
+            canvas.draw_idle()
+            return
+
+        # --- measuring ---
+        if state["measure"] is not None:
+            here = _lonlat_at(ax, event)
+            if here is None:
+                return
+            lon0, lat0 = state["measure"]
+            km, brg = _great_circle(lon0, lat0, here[0], here[1])
+            _clear_measure()
+            import cartopy.crs as ccrs
+            state["line"] = ax.plot(
+                [lon0, here[0]], [lat0, here[1]], transform=ccrs.Geodetic(),
+                color=GLASS_ACCENT, lw=1.8, zorder=60,
+                path_effects=TEXT_OUTLINE)[0]
+            state["label"] = ax.annotate(
+                f"{km:,.0f} km · {km * 0.539957:,.0f} nm · {brg:03.0f}°",
+                xy=(event.xdata, event.ydata), xycoords="data",
+                xytext=(10, 10), textcoords="offset points",
+                color="white", fontsize=9, zorder=61,
+                bbox=dict(boxstyle="round,pad=0.3", fc=GLASS_FILL,
+                          ec=GLASS_ACCENT, alpha=0.92))
+            canvas.draw_idle()
+            return
+
+        # --- panning ---
+        if state["drag"] is not None and event.xdata is not None:
+            # Move the limits by how far the CURSOR moved in data space, so the
+            # ground stays glued to the pointer.
+            dx = state["drag"][0] - event.xdata
+            dy = state["drag"][1] - event.ydata
+            (x0, x1), (y0, y1) = _limits()
+            ax.set_xlim(x0 + dx, x1 + dx)
+            ax.set_ylim(y0 + dy, y1 + dy)
+            canvas.draw_idle()
+            return
+
+        # --- readout ---
+        if on_readout is None:
+            return
+        ll = _lonlat_at(ax, event)
+        if ll is None:
+            on_readout(None)
+            return
+        lon, lat = ll
+        text = (f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'}  "
+                f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+        val = _value_at(ax, event)
+        if val is not None:
+            text += f"   ·   {val:,.1f}"
+        on_readout(text)
+
+    def on_release(event):
+        if event.button == 3:
+            press = state["context"]
+            state["context"] = None
+            if press is None or on_pick is None:
+                return
+            moved = ((event.x - press[0]) ** 2
+                     + (event.y - press[1]) ** 2) ** 0.5
+            if moved <= CLICK_SLOP_PX:
+                ll = _lonlat_at(ax, event)
+                if ll is not None:
+                    on_pick(ll[0], ll[1])
+            return
+        if state["draw_mode"]:
+            if state["stroke"] is not None:
+                state["strokes"].append(state["stroke"])
+            state["stroke"] = None
+            state["stroke_pts"] = None
+            return
+        was_measuring = state["measure"] is not None
+        press = state["press"]
+        state["drag"] = state["press"] = state["measure"] = None
+        _set_cursor(canvas, Qt.CursorShape.CrossCursor)
+        if was_measuring:
+            return                     # leave the leg on screen to read
+        if press is None or event.button != 1:
+            return
+        moved = ((event.x - press[0]) ** 2 + (event.y - press[1]) ** 2) ** 0.5
+        # A press that did not travel is a CLICK, not a very short drag. This
+        # one rule is what lets click-for-data share the left button with
+        # drag-to-pan without a modal toolbar button.
+        if moved <= CLICK_SLOP_PX and on_pick is not None:
+            ll = _lonlat_at(ax, event)
+            if ll is not None:
+                on_pick(ll[0], ll[1])
+
+    def on_leave(_event):
+        if on_readout is not None:
+            on_readout(None)
+
+    cids = {
+        "scroll": canvas.mpl_connect("scroll_event", on_scroll),
+        "press": canvas.mpl_connect("button_press_event", on_press),
+        "motion": canvas.mpl_connect("motion_notify_event", on_motion),
+        "release": canvas.mpl_connect("button_release_event", on_release),
+        "leave": canvas.mpl_connect("axes_leave_event", on_leave),
+    }
+    # The extent the PRODUCT framed, captured before the user touches
+    # anything. Fit restores this rather than matplotlib's Home, which walks a
+    # navigation stack the wheel and drag never push onto.
+    state["home"] = (tuple(ax.get_xlim()), tuple(ax.get_ylim()))
+    ax._fb_nav = (cids, state)     # keep the closures alive with the axes
+    _set_cursor(canvas, Qt.CursorShape.CrossCursor)
+    return cids
+
+
+def fit_map(ax):
+    """Put a navigated map back to the extent the product framed it at.
+
+    Not matplotlib's Home: that replays a navigation stack the toolbar
+    maintains, and wheel-zoom and drag-pan never push onto it -- pressing Home
+    after wheeling around does nothing at all. The framing is captured by
+    enable_map_navigation before the user's first gesture, so this is the
+    product's own choice of extent rather than wherever the toolbar last was.
+
+    Returns True if it moved something, so a caller can gray its own button.
+    """
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return False
+    home = nav[1].get("home")
+    if not home:
+        return False
+    if (tuple(ax.get_xlim()), tuple(ax.get_ylim())) == home:
+        return False
+    ax.set_xlim(*home[0])
+    ax.set_ylim(*home[1])
+    ax.figure.canvas.draw_idle()
+    return True
+
+
+def set_draw_mode(ax, on):
+    """Toggle freehand sketching on a navigated GeoAxes.
+
+    MINIMAL VERSION -- see TODO at _PageWidget's Draw/Clear buttons for what's
+    still missing (persistence, undo, color/width choice).
+
+    While on, left-drag sketches a line instead of panning the map; wheel-zoom
+    and shift-drag-measure are unaffected. No-op on an axes that never got
+    enable_map_navigation."""
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return
+    nav[1]["draw_mode"] = bool(on)
+
+
+def set_draw_color(ax, color):
+    """Set the color new freehand strokes are drawn in on `ax`.
+
+    Only affects strokes drawn from here on -- existing ones keep the color
+    they were drawn with, same as any other sketch tool. No-op on an axes
+    that never got enable_map_navigation."""
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return
+    nav[1]["draw_color"] = color
+
+
+def clear_drawing(ax):
+    """Remove every freehand stroke drawn on `ax`. No-op if there are none."""
+    nav = getattr(ax, "_fb_nav", None)
+    if not nav:
+        return
+    state = nav[1]
+    for art in state.get("strokes", []):
+        try:
+            art.remove()
+        except Exception:
+            pass
+    state["strokes"] = []
+    ax.figure.canvas.draw_idle()
+
+
+def is_fitted(ax):
+    """True when `ax` is still at the extent the product framed."""
+    nav = getattr(ax, "_fb_nav", None)
+    home = nav[1].get("home") if nav else None
+    if not home:
+        return True
+    return (tuple(ax.get_xlim()), tuple(ax.get_ylim())) == home

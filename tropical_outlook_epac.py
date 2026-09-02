@@ -12,8 +12,6 @@ carries only the basin identity. The differences that are NOT cosmetic:
     does) is not safe here -- see fetch_shapefile_data.
   * Background. GOES-West + GOES-East composite, both on public S3, so none of
     the Atlantic's EUMETSAT credential/throttle scaffolding applies.
-
-The old pre-theme version of this script is kept as tropical_outlook_epac_legacy.py.
 """
 
 import os
@@ -64,6 +62,8 @@ from tropycal import realtime as realtime_obj
 # carries the identical brand mark (SVG rasterizer + degenerate-render guard
 # live there).
 from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SIZE
+# One copy of the GTWO motion-arrow drawing, so the basins cannot drift.
+from tropical_outlook_atl import draw_outlook_track
 
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -449,6 +449,36 @@ async def fetch_shapefile_data(session):
                         zero_percent_points.append({'lon': x_lon, 'lat': x_lat,
                                                     'chance': p_chance})
 
+            # NHC's own motion track. They ship one only for areas they mean to
+            # mark, so no line means no arrow -- see tropical_outlook_atl.py.
+            l_sf, l_field_names = _read_layer(zf, namelist, 'gtwo_lines_')
+            if l_sf is not None and by_area:
+                l_basin_index = (l_field_names.index('BASIN')
+                                 if 'BASIN' in l_field_names else None)
+                l_area_index = (l_field_names.index('AREA')
+                                if 'AREA' in l_field_names else None)
+
+                for k, l_shape in enumerate(l_sf.shapes()):
+                    l_record = l_sf.records()[k]
+                    if l_basin_index is not None and \
+                            str(l_record[l_basin_index]).strip().lower() != 'pacific':
+                        continue
+                    if not l_shape.points or l_area_index is None:
+                        continue
+
+                    dist = by_area.get(str(l_record[l_area_index]).strip())
+                    if dist is None:
+                        continue
+
+                    track = [(pt[0], pt[1]) for pt in l_shape.points]
+                    if dist.get('x_marker'):
+                        xl, xt = dist['x_marker']
+                        d_head = (track[0][0] - xl) ** 2 + (track[0][1] - xt) ** 2
+                        d_tail = (track[-1][0] - xl) ** 2 + (track[-1][1] - xt) ** 2
+                        if d_tail < d_head:
+                            track.reverse()
+                    dist['track'] = track
+
         logging.info(f"GTWO: {len(disturbances)} Pacific area(s), "
                      f"{len(zero_percent_points)} standalone point(s).")
         return disturbances, zero_percent_points
@@ -475,6 +505,37 @@ def get_category_color(vmax_kt):
 
 def is_within_extent(lon, lat):
     return (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN <= lat <= EXTENT_LAT_MAX)
+
+
+def format_latlon(lon, lat):
+    """'18.4N 108.2W' -- plain-language fix for the declutter leader line."""
+    ns = 'N' if lat >= 0 else 'S'
+    ew = 'E' if lon >= 0 else 'W'
+    return f"{abs(lat):.1f}°{ns} {abs(lon):.1f}°{ew}"
+
+
+def leader_target(lon, lat, away_lon, away_lat, avoid_polygons=None, dx=3.2, dy=3.0, max_steps=4):
+    """Decluttered label anchor near (lon, lat), leaning away from the genesis
+    area's centroid (away_lon, away_lat), clear of the map edge, and -- when
+    two areas overlap (adjacent invests can share one continuous hatch blob) --
+    stepped further out until it clears every polygon in avoid_polygons."""
+    from matplotlib.path import Path as _MplPath
+    avoid_paths = [_MplPath(p) for p in (avoid_polygons or [])]
+
+    def _in_any(x, y):
+        return any(p.contains_point((x, y)) for p in avoid_paths)
+
+    tlon, tlat = lon, lat
+    for step in range(1, max_steps + 1):
+        tlon = lon + (dx if away_lon < lon else -dx) * step
+        tlat = lat + dy * step
+        if not is_within_extent(tlon, tlat):
+            tlat = lat - dy * step
+        if not is_within_extent(tlon, tlat):
+            tlon = lon
+        if not _in_any(tlon, tlat):
+            break
+    return tlon, tlat
 
 
 # --- Storm labelling -------------------------------------------------------------
@@ -559,7 +620,26 @@ async def seven_day_outlook_EPAC(output_path):
             left_margin_in = 0.5
             right_margin_in = 0.5
             top_margin_in = 1.6  # Room for title, legend, and logo
-            bottom_margin_in = 0.5
+            # The key comes off the map and into the strip beneath it (same move
+            # the shear plates got in b245e20). There is no colorbar down here to
+            # hang it beside, so the strip is sized for the key itself: the
+            # creator credit keeps the floor, the key sits above it, and the
+            # CANVAS grows by the difference. The map keeps every inch it had.
+            #
+            # key_h_in is this chart's key as DRAWN -- six entries in two columns
+            # at 7.5 pt, measured on Agg, not guessed -- plus 0.18 in of clear air
+            # above it.
+            #
+            # That clear air is measured from the LONGITUDE LABELS, not the map
+            # frame: cartopy hangs the bottom gridline labels outside the axes,
+            # and at 10 pt they reach lon_label_h_in below it. Budgeting only to
+            # the frame put the key's top edge through the easternmost label
+            # (80°W on EPAC, 0°W on ATL).
+            key_fs, key_ncol = 7.5, 2
+            key_h_in = 0.49
+            key_floor_in = 0.34          # clear of the creator credit at 0.03
+            lon_label_h_in = 0.21        # 10 pt bottom labels, measured on Agg
+            bottom_margin_in = key_floor_in + key_h_in + lon_label_h_in + 0.18
 
             ax_width_in = fig_width - left_margin_in - right_margin_in
             # Axes box shaped exactly to the extent's lon:lat span ratio (the map
@@ -654,19 +734,22 @@ async def seven_day_outlook_EPAC(output_path):
                 logging.error(f"Could not list active east_pacific storms: {e}")
 
             active_tc_fixes = []   # (lon, lat) of warned, NUMBERED cyclones (invests excluded)
+            invest_fixes = []      # (lon, lat) of live invests, for the area-collision declutter below
             for storm_id in active_storms:
                 try:
                     s = rt.get_storm(storm_id)
                     sid = str(getattr(s, 'id', storm_id) or storm_id)
                     m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', sid)
                     snum = int(m.group(1)) if m else None
+                    slat = s.lat[-1] if isinstance(s.lat, (list, np.ndarray)) else s.lat
+                    slon = s.lon[-1] if isinstance(s.lon, (list, np.ndarray)) else s.lon
                     # Invests carry ATCF numbers 90-99; a numbered TC is <90. Only a
                     # designated TC should silence its formation area -- a live invest
                     # is a genuine separate disturbance that SHOULD still hatch.
                     if bool(getattr(s, 'invest', False)) or (snum is not None and snum >= 90):
+                        if slat is not None and slon is not None:
+                            invest_fixes.append((float(slon), float(slat)))
                         continue
-                    slat = s.lat[-1] if isinstance(s.lat, (list, np.ndarray)) else s.lat
-                    slon = s.lon[-1] if isinstance(s.lon, (list, np.ndarray)) else s.lon
                     if slat is None or slon is None:
                         continue
                     active_tc_fixes.append((float(slon), float(slat)))
@@ -698,6 +781,58 @@ async def seven_day_outlook_EPAC(output_path):
                         return True
                 return False
 
+            def _match_invest_areas(dists, fixes):
+                """Pair each live invest with ITS OWN GTWO area -- the one whose
+                own X marker/centroid actually sits closest to the invest -- not
+                just any polygon whose outline happens to reach the invest's fix.
+                A broad, lower-probability cone routinely stretches out and
+                swallows a neighboring, much closer higher-probability area (e.g.
+                2026-08-13: a 50% cone reaching west over 92L's own 80% area 16
+                degrees away), so nearest-marker wins and 'my polygon merely
+                contains the point' is only used as a last resort, and always
+                loses to a real marker match. Returns {(lon,lat) rounded -> dist}."""
+                if not fixes:
+                    return {}
+                from matplotlib.path import Path as _MplPath
+                matches = {}
+                for ilon, ilat in fixes:
+                    best, best_score = None, None
+                    for dist in dists:
+                        lons = [c[0] for c in dist['polygon']]
+                        lats = [c[1] for c in dist['polygon']]
+                        if dist.get('x_marker'):
+                            mlon, mlat = dist['x_marker']
+                        else:
+                            mlon, mlat = sum(lons) / len(lons), sum(lats) / len(lats)
+                        d = ((mlon - ilon) ** 2 + (mlat - ilat) ** 2) ** 0.5
+                        if d <= 3.5:
+                            score = d
+                        else:
+                            try:
+                                score = 3.5 + d if _MplPath(dist['polygon']).contains_point((ilon, ilat)) else None
+                            except Exception:
+                                score = None
+                        if score is not None and (best_score is None or score < best_score):
+                            best, best_score = dist, score
+                    if best is not None:
+                        matches[(round(ilon, 2), round(ilat, 2))] = best
+                return matches
+
+            live_dists = [d for d in disturbances if not _superseded_by_tc(d)]
+            invest_area_matches = _match_invest_areas(live_dists, invest_fixes)
+            matched_dist_ids = {id(d) for d in invest_area_matches.values()}
+
+            colocated_areas = {}   # (round(lon,2), round(lat,2)) of an invest -> its area's chance/centroid
+            for key, d in invest_area_matches.items():
+                lons = [c[0] for c in d['polygon']]
+                lats = [c[1] for c in d['polygon']]
+                colocated_areas[key] = {
+                    'chance': d['formation_chance'],
+                    'centroid': (sum(lons) / len(lons), sum(lats) / len(lats)),
+                }
+
+            hatched_polygons = []  # every still-hatching GTWO area, so a leader line can dodge them all
+
             for dist in disturbances:
                 if _superseded_by_tc(dist):
                     logging.info("GTWO area superseded by a nearby designated TC; "
@@ -708,6 +843,7 @@ async def seven_day_outlook_EPAC(output_path):
                                         edgecolor='black', linewidth=0.5,
                                         transform=ccrs.PlateCarree(), zorder=4)
                 ax.add_patch(polygon_shape)
+                hatched_polygons.append(dist['polygon'])
 
                 lons = [c[0] for c in dist['polygon']]
                 lats = [c[1] for c in dist['polygon']]
@@ -715,22 +851,16 @@ async def seven_day_outlook_EPAC(output_path):
                 marker_lat = dist['x_marker'][1] if dist.get('x_marker') else (sum(lats) / len(lats))
 
                 if is_within_extent(marker_lon, marker_lat):
-                    if dist.get('x_marker'):
-                        arrow = FancyArrowPatch((marker_lon, marker_lat),
-                                                (sum(lons) / len(lons), sum(lats) / len(lats)),
-                                                connectionstyle="arc3,rad=0.3",
-                                                arrowstyle="->,head_width=4.0,head_length=4.0",
-                                                color=color, linewidth=8,
-                                                transform=ccrs.PlateCarree(), zorder=4.5)
-                        ax.add_patch(arrow)
+                    draw_outlook_track(ax, dist, color)
 
-                    ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(), fontsize=18,
-                            fontweight='bold', ha='center', va='center', color=color, zorder=5,
-                            path_effects=text_outline)
-                    _lx, _ly = place_label(marker_lon, marker_lat)
-                    ax.text(_lx, _ly, f"{dist['formation_chance']}%",
-                            transform=ccrs.PlateCarree(), fontsize=14, ha='left', va='center',
-                            fontweight='bold', color='white', zorder=6, path_effects=text_outline)
+                    if id(dist) not in matched_dist_ids:
+                        ax.text(marker_lon, marker_lat, 'X', transform=ccrs.PlateCarree(), fontsize=18,
+                                fontweight='bold', ha='center', va='center', color=color, zorder=5,
+                                path_effects=text_outline)
+                        _lx, _ly = place_label(marker_lon, marker_lat)
+                        ax.text(_lx, _ly, f"{dist['formation_chance']}%",
+                                transform=ccrs.PlateCarree(), fontsize=14, ha='left', va='center',
+                                fontweight='bold', color='white', zorder=6, path_effects=text_outline)
 
             for point in zero_percent_points:
                 if is_within_extent(point['lon'], point['lat']):
@@ -761,8 +891,30 @@ async def seven_day_outlook_EPAC(output_path):
                                      "outside the map window; skipped.")
                         continue
 
-                    # Map vmax to the correct custom icon
-                    if vmax < 34:
+                    # A still-hatching GTWO area sitting right on this invest's true
+                    # fix swallows the red L into its own hatching -- move the icon
+                    # (and its label) off the area on a leader line so it can actually
+                    # be seen, and mark the true fix with a small anchor dot instead.
+                    area = colocated_areas.get((round(lon, 2), round(lat, 2)))
+                    if area is not None:
+                        clon, clat = area['centroid']
+                        icon_lon, icon_lat = leader_target(lon, lat, clon, clat, avoid_polygons=hatched_polygons)
+                    else:
+                        icon_lon, icon_lat = lon, lat
+
+                    # Map vmax to the correct custom icon. An invest hasn't been
+                    # designated a tropical cyclone yet -- NHC always plots it as a
+                    # red L (surface low), no matter what the intensity estimate
+                    # says, so only a numbered/designated system earns the TS or
+                    # hurricane icon.
+                    sid = str(getattr(storm, 'id', storm_id) or storm_id)
+                    m = re.match(r'[A-Za-z]{2}(\d{2})\d{4}', sid)
+                    snum = int(m.group(1)) if m else None
+                    is_invest = bool(getattr(storm, 'invest', False)) or (snum is not None and snum >= 90)
+
+                    if is_invest:
+                        tc_type = 'tropical_depression'
+                    elif vmax < 34:
                         tc_type = 'tropical_depression'
                     elif vmax < 64:
                         tc_type = 'tropical_storm'
@@ -773,7 +925,7 @@ async def seven_day_outlook_EPAC(output_path):
                     plotted_icon = False
 
                     # Attempt to plot the custom image
-                    if os.path.exists(icon_path):
+                    if os.path.exists(icon_path) and is_within_extent(icon_lon, icon_lat):
                         try:
                             arr = mpimg.imread(icon_path)
                             zoom = 0.05  # Adjust this if the icons are too big/small
@@ -782,7 +934,7 @@ async def seven_day_outlook_EPAC(output_path):
                             # degrees -- place the icon directly (a geostationary
                             # transform here strands it millions of units off-map).
                             imagebox = OffsetImage(arr, zoom=zoom)
-                            ab = AnnotationBbox(imagebox, (lon, lat), xycoords='data',
+                            ab = AnnotationBbox(imagebox, (icon_lon, icon_lat), xycoords='data',
                                                 frameon=False, box_alignment=(0.5, 0.5),
                                                 pad=0, zorder=10)
                             ax.add_artist(ab)
@@ -793,15 +945,27 @@ async def seven_day_outlook_EPAC(output_path):
                     # Fallback to the standard dot if the icon is missing or fails to load
                     if not plotted_icon:
                         color, marker = get_category_color(vmax)
-                        ax.scatter(lon, lat, color=color, marker=marker, s=250, edgecolors='black',
+                        ax.scatter(icon_lon, icon_lat, color=color, marker=marker, s=250, edgecolors='black',
                                    linewidths=1.5, transform=ccrs.PlateCarree(), zorder=10)
 
                     # Add the storm label below it ('GENEVIEVE (07E)' -- name AND ATCF tag)
                     _label = storm_map_label(getattr(storm, 'name', None),
                                              getattr(storm, 'id', storm_id) or storm_id)
-                    ax.text(lon, lat - 1.5, f"{_label}\n{vmax} kt", color='white',
-                            fontweight='bold', ha='center', path_effects=text_outline,
-                            transform=ccrs.PlateCarree(), zorder=11)
+
+                    if area is None:
+                        ax.text(lon, lat - 1.5, f"{_label}\n{vmax} kt", color='white',
+                                fontweight='bold', ha='center', path_effects=text_outline,
+                                transform=ccrs.PlateCarree(), zorder=11)
+                    else:
+                        ax.scatter(lon, lat, s=28, color='red', edgecolors='black', linewidths=0.8,
+                                   transform=ccrs.PlateCarree(), zorder=9)
+                        ax.plot([lon, icon_lon], [lat, icon_lat], color='white', linewidth=1.1,
+                                solid_capstyle='round', transform=ccrs.PlateCarree(),
+                                zorder=9, path_effects=line_outline)
+                        ax.text(icon_lon, icon_lat - 1.5,
+                                f"{_label}  {area['chance']}%\n{vmax} kt\n{format_latlon(lon, lat)}",
+                                color='white', fontweight='bold', ha='center', va='top',
+                                path_effects=text_outline, transform=ccrs.PlateCarree(), zorder=11)
                 except Exception as e:
                     logging.error(f"Could not plot active storm {storm_id}: {e}")
 
@@ -895,13 +1059,14 @@ async def seven_day_outlook_EPAC(output_path):
                 td_handle, ts_handle, hu_handle
             ]
 
-            # Scaled down fontsize and padding to match the logo's height proportionally
+            # --- KEY (bottom strip, flush right against the map) ---
             leg = ax.legend(handles=legend_elements,
                       labels=[h.get_label() if h not in legend_labels else legend_labels[h]
                               for h in legend_elements],
-                      handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'lower right'),
-                      bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, band_bottom)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
-                      fontsize=7.5, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
+                      handler_map=handler_map, loc='lower right', ncol=key_ncol,
+                      bbox_to_anchor=(ax_x0 + ax_w, key_floor_in / fig_height),
+                      bbox_transform=fig.transFigure,
+                      fontsize=key_fs, facecolor=GLASS_FILL, framealpha=0.82, edgecolor=GLASS_ACCENT,
                       fancybox=True, labelspacing=0.25, borderpad=0.6, handletextpad=0.4,
                       handlelength=1.0)
             leg.get_frame().set_linewidth(1.6)

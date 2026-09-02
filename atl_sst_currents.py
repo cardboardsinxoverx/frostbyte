@@ -224,10 +224,41 @@ def fetch_ocean_currents(extent):
         return None, None, None, None, None, None
 
 
+# --- OISST slice cache (fb_oisst_cache) --------------------------------
+# Guarded: a missing helper module costs the cache and nothing else, which
+# matters because these run as render subprocesses.
+_OISST_VARIANT = "atl"
+
+
+def _oisst_cache_read(extent):
+    try:
+        import fb_oisst_cache
+        return fb_oisst_cache.read(_OISST_VARIANT, extent)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _oisst_cache_store(extent, sst, analysis_date):
+    try:
+        import fb_oisst_cache
+        fb_oisst_cache.store(_OISST_VARIANT, extent, sst, analysis_date)
+    except Exception:                                          # noqa: BLE001
+        pass
+
 def fetch_oisst(extent):
     """Latest OISST v2.1 daily analysis SST (°C) over `extent` via PSL THREDDS
     (moved from the outlook's overlay, with the hardcoded year made dynamic).
-    Returns (sst_DataArray, analysis_date) or (None, None)."""
+    Returns (sst_DataArray, analysis_date) or (None, None).
+
+    CACHED, because this opens an OPeNDAP dataset over the network on every
+    call and the answer changes once a day. The storm globe rebuilds its
+    environment layers on a timer and this was 3.5 of the 3.8 seconds that
+    took — the whole GFS half, fifteen megabytes of it, costs 0.2s off its
+    own cache by comparison.
+    """
+    hit = _oisst_cache_read(extent)
+    if hit is not None:
+        return hit
     year = datetime.now(timezone.utc).year
     for yr in (year, year - 1):     # Jan 1: current-year file may not exist yet
         sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{yr}.nc"
@@ -251,7 +282,9 @@ def fetch_oisst(extent):
                     if east.lon.size:
                         parts.append(east)
                 sst = xr.concat(parts, dim='lon') if len(parts) > 1 else parts[0]
-                return sst.load(), analysis_date
+                sst = sst.load()
+                _oisst_cache_store(extent, sst, analysis_date)
+                return sst, analysis_date
         except Exception as e:
             logging.warning(f"OISST fetch failed for {yr} ({e}).")
     return None, None

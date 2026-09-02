@@ -696,9 +696,7 @@ def draw_mideast_cities(ax):
             continue
         ax.plot(lon, lat, marker='o', color=wm.GLASS_ACCENT, markeredgecolor='black',
                 markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
-        wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
-                           extent=ME_EXTENT, fontsize=10,
-                           zorder=wm.Z_CITY_LABEL)
+        wm.place_city_label(ax, lon, lat, c['name'], ME_EXTENT)
 
 
 def _no_op(*args, **kwargs):
@@ -979,6 +977,14 @@ def _apply_region_patches():
     also captured the original list object as a default argument at import time.
     Mutating the same list updates both the global reads and that captured
     default, so the glass tray/header stay aligned to the Mideast aspect ratio."""
+    # Start from the engine as it shipped, not from whatever region ran last
+    # in this process. The map window renders every tab in-process, so a
+    # session goes Atlantic -> CONUS -> Hawaii through this one weather_maps
+    # module, and each adapter only ever set the hooks IT cares about -- so an
+    # overlay or a color the previous region changed and this one does not
+    # mention used to survive into this chart. See weather_maps.reset_engine.
+    wm.reset_engine()
+
     wm.EXTENT[:] = ME_EXTENT
 
     # Major-highway overlay (the international equivalent of US Interstates),
@@ -1225,10 +1231,17 @@ def run_mslp():
     # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
     # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
     if FHR <= 0:
-        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=ME_EXTENT)
+        # Both lists come back QC'd; the temperature stamps read the
+        # METARs from here rather than pulling the global cache again.
+        _buoys, _metars = wm.ingest_surface_obs(
+            grid_y, grid_x, g_temp, g_dp, g_p, extent=ME_EXTENT)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Band under the map for the surface key (wm.key_plate) -- the strip the
+    # CONUS plate reserves, so every basin reads the same way.
+    _fig_size, _map_rect = wm.key_plate(ME_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
+                                        figsize=(18.0, 11.0))
+    fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(ME_EXTENT, crs=ccrs.PlateCarree())
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
@@ -1257,6 +1270,10 @@ def run_mslp():
         # Siberian-high fringe, plus the summer Persian (Iraq/Gulf) thermal
         # low; 4 mb isobars keep all of those legible without crowding.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(952, 1056, 4), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=ME_EXTENT)
 
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
@@ -1293,21 +1310,39 @@ def run_mslp():
     surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
-    leg = ax.legend(handles=surf_handles,
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Surface Analysis", fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
+
+    # Gridded temperature values over the fill, opt-in (--temp-stamps / the
+    # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
+    # contract: a stamp drops itself where a label, a dot or an H/L already is,
+    # so everything it has to miss has to be on the axes before it runs.
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+        # MEASURED first, model second. The METAR numbers claim their slots,
+        # then the lattice fills whatever is left -- which over land is the
+        # gaps between stations and over water is everything. Guarded to F000
+        # for the same reason the assimilation is: an ob is valid NOW, and
+        # stamping this hour's temperature on a chart valid in two days would
+        # be a lie told in the most convincing possible place.
+        # The ramp comes off the FILL ITSELF rather than being rebuilt here:
+        # every number is coloured by its own value, and reading cf_temp's own
+        # cmap/norm is the only way that cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        if FHR <= 0:
+            wm.stamp_metar_temperatures(ax, extent=ME_EXTENT, obs=_metars,
+                                        **_ink)
+        wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=ME_EXTENT, **_ink)
 
     # Title kept <= ~55 chars: see the header-width note in run_wind300.
     wm.draw_glass_map_header(
         fig, ("Mideast Surface Analysis — MSLP, Temp & Winds (GFS)"
               if FHR <= 0 else
               f"Mideast Surface F{FHR:03d} — MSLP, Temp & Winds (GFS)"),
-        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+        width=_map_rect[2],
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    # The key goes in the band under the map -- after the header, which is
+    # the last thing that can move the map's bottom edge.
+    wm.draw_key_band(fig, ax, surf_handles, "Surface Analysis", fontsize=10)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
 
@@ -1451,8 +1486,13 @@ def run_dust():
         logging.error("No GFS gust data; aborting dust map.")
         return
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Two rows of band: the gate line ('dry = RH₂ₘ ≤ 25%, soil ≤ 0.15') is a
+    # sentence, not a label — the CONUS dust plate reserves the same.
+    _fig_size, _map_rect = wm.key_plate(ME_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
+                                        figsize=(18.0, 11.0),
+                                        rows=wm.DUST_KEY_ROWS)
+    fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(ME_EXTENT, crs=ccrs.PlateCarree())
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
@@ -1499,6 +1539,10 @@ def run_dust():
 
     if g_p is not None:
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(952, 1056, 4), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=ME_EXTENT)
 
     if g_u is not None and g_v is not None:
         skip = 12
@@ -1517,19 +1561,15 @@ def run_dust():
     gate_line = mlines.Line2D([], [], color='none',
                               label=f'dry = RH₂ₘ ≤ {DUST_RH_MAX_PCT:.0f}%'
                                     + (f', soil ≤ {DUST_SOIL_MAX:.2f}' if g_soil is not None else ''))
-    leg = ax.legend(handles=[isobar_line, mod_patch, high_patch, gate_line],
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Dust / Shamal", fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
 
     wm.draw_glass_map_header(
         fig, ("Mideast Dust / Shamal Potential (GFS)" if FHR <= 0 else
               f"Mideast Dust / Shamal Potential F{FHR:03d} (GFS)"),
-        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+        width=_map_rect[2],
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    wm.draw_key_band(fig, ax, [isobar_line, mod_patch, high_patch, gate_line],
+                     "Dust / Shamal", fontsize=10, rows=wm.DUST_KEY_ROWS)
 
     wm.add_clean_colorbar(fig, ax, cf_gust, '10 m Wind Gust (knots)')
 
@@ -1800,8 +1840,21 @@ def main(argv=None):
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--roads', action='store_true',
+                        help='draw the major-highway overlay (OFF by '
+                             'default on every map and region)')
     common.add_argument('--no-roads', action='store_true',
                        help='skip the major-highway overlay')
+    common.add_argument('--boxology', action='store_true',
+                        help='thickness chart only: shade the boxes the '
+                             'isobars and thickness lines cut the map into '
+                             '-- red warm, blue cold, deeper as a box '
+                             'tightens (OFF by default; ignored elsewhere)')
+    common.add_argument('--temp-stamps', action='store_true',
+                        help='temperature products only (surface analysis, '
+                             '850/700/500 hPa temperature): print the value on '
+                             'a lat/lon lattice over the fill (OFF by default; '
+                             'ignored by every other product)')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1877,12 +1930,17 @@ def main(argv=None):
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
 
-    if getattr(args, 'no_roads', False):
-        wm.SHOW_ROADS = False
     DRAW_ITCZ = bool(getattr(args, 'itcz', False))
 
     # Point the engine at the Middle East before any pipeline runs.
     _apply_region_patches()
+    # AFTER the region patch, not before: its first act is
+    # wm.reset_engine(), which restores SHOW_ROADS to the module
+    # default and silently undid this when it was set above.
+    wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
+                     and not getattr(args, 'no_roads', False))
+    wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))
     if any(h > 0 for h in hours):

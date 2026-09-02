@@ -37,7 +37,7 @@ import os
 import sys
 import time
 
-from PyQt6.QtCore import Qt, QEventLoop, QSize, QTimer
+from PyQt6.QtCore import Qt, QEventLoop, QSize, QTimer, QT_VERSION_STR
 from PyQt6.QtGui import QCursor, QIcon, QPixmap
 from PyQt6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                              QProgressBar, QVBoxLayout, QWidget)
@@ -66,6 +66,18 @@ except Exception:
 
 def _C(token):
     return _THEME.get(token) or _FALLBACK.get(token, "#FF00FF")
+
+
+def _runtime_line():
+    """What is already loaded at the moment the box appears — the interpreter
+    and the Qt underneath it. Stands as the detail line through the first
+    blocking imports, which happen before frostbyte_gui can name a stage."""
+    try:
+        v = sys.version_info
+        return (f"Python {v.major}.{v.minor}.{v.micro} · Qt {QT_VERSION_STR}"
+                " · PyQt6 widgets + QtWebEngine")
+    except Exception:
+        return ""
 
 
 def app_icon():
@@ -152,7 +164,7 @@ class BootWindow(QWidget):
         self._bar.setFixedHeight(12)
         lay.addWidget(self._bar)
 
-        self._detail = QLabel("")
+        self._detail = QLabel(_runtime_line())
         self._detail.setObjectName("BootDetail")
         self._detail.setWordWrap(True)
         lay.addWidget(self._detail)

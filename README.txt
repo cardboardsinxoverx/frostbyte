@@ -1,14 +1,15 @@
 ===============================================================================
                     FrostByte  —  Weather Visualization Suite
-                              Version 0.3.6 (Beta)
+                              Version 0.4.0 (Beta)
                                   README.txt
 ===============================================================================
 
 Thank you for installing FrostByte. Please read this file BEFORE first use.
 FrostByte is a desktop application that renders live meteorological, oceanic,
 tropical-cyclone, aviation, radar/satellite, and space-weather graphics from
-official public data sources. A full illustrated overview and how-to is in the
-accompanying "FrostByte_User_Guide.pdf".
+official public data sources. A full illustrated overview and how-to is the
+User Guide, which the app opens from the Jobs bar on any tab (button
+"User Guide"); on disk it is docs/userguide/frostbyte_userguide.pdf.
 
 
 -------------------------------------------------------------------------------
@@ -143,8 +144,9 @@ accompanying "FrostByte_User_Guide.pdf".
   — without credentials those specific products are simply skipped; GOES,
   Himawari, and the rest of the app are unaffected. For a step-by-step guide to
   creating the account and finding your key (including the easy-to-miss licence
-  step), see "Getting a free EUMETSAT key" in the Settings section of
-  FrostByte_User_Guide.pdf, then enter the key on the app's Settings tab.
+  step), see "Getting a free EUMETSAT key" in the Settings chapter of the
+  User Guide (Jobs bar -> "User Guide"), then enter the key on the app's
+  Settings tab.
 
   Data providers may occasionally be slow, throttle requests, or have outages.
   When that happens a product may fail or fall back to slightly older data —

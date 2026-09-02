@@ -539,7 +539,32 @@ async def tropical_outlook_WPAC(output_path):
             # --- FIGURE / MARGINS ---
             fig_width = 16.0
             left_margin_in, right_margin_in = 0.5, 0.5
-            top_margin_in, bottom_margin_in = 1.6, 0.5
+            top_margin_in = 1.6
+            # The key comes off the map and into the strip beneath it (same move
+            # the shear plates got in b245e20). There is no colorbar down here to
+            # hang it beside, so the strip is sized for the key itself: the
+            # creator credit keeps the floor, the key sits above it, and the
+            # CANVAS grows by the difference. The map keeps every inch it had.
+            #
+            # key_h_in is this chart's key as DRAWN -- seven entries in two
+            # columns at 8 pt, measured on Agg, not guessed -- plus 0.18 in of
+            # clear air above it. That clear air is measured from the LONGITUDE
+            # LABELS, not the map frame: this basin hand-places its bottom
+            # labels 8 pt under the frame (see the graticule block below), so at
+            # 9.5 pt bold their ink reaches lon_label_h_in past it. Budgeting
+            # only to the frame ran the key's top edge through them.
+            #
+            # The key runs taller than the Atlantic and East Pacific keys
+            # because this basin's key has an extra row and roomier spacing
+            # (labelspacing 0.6, handleheight 1.4), which is the price of its
+            # own styling, not of the strip. The refit further down shrinks the
+            # type if a label change ever outgrows this, so it is a reservation
+            # rather than a promise.
+            key_fs, key_ncol = 8.0, 2
+            key_h_in = 0.89
+            key_floor_in = 0.34          # clear of the creator credit at 0.03
+            lon_label_h_in = 0.25        # 9.5 pt labels at -8 pt, measured on Agg
+            bottom_margin_in = key_floor_in + key_h_in + lon_label_h_in + 0.18
             ax_width_in = fig_width - left_margin_in - right_margin_in
             map_aspect = 1.9  # tuned to the cropped geostationary proj extent; if you
             #                   see thin bars above/below the map, nudge this value
@@ -828,8 +853,7 @@ async def tropical_outlook_WPAC(output_path):
                              f"({now.strftime('%I:%M %p %a %b %d %Y')})")
 
             map_top = ax_y0 + ax_h
-            band_bottom = map_top + 0.012          # common baseline for all three boxes
-            band_top = band_bottom + BADGE_SIZE    # common TOP line: plate, legend, badge
+            band_bottom = map_top + 0.012          # baseline for the plate + badge
             right_edge = ax_x0 + ax_w              # align badge to the map's right edge
 
             # FROSTBYTE emblem badge (right edge flush with the map). Falls back to
@@ -869,11 +893,7 @@ async def tropical_outlook_WPAC(output_path):
             fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
                                             marker=_hdr_mark, byline=None)
 
-            # --- LEGEND (mid-right), TOP-aligned with the title plate / badge ---
-            # It used to hang off the band's bottom baseline and grow upward, which
-            # ran its top off the canvas. Anchor the top to `band_top` instead, then
-            # shrink the type just enough to clear the map frame (the legend is the
-            # only box in the band whose height isn't fixed).
+            # --- KEY handles (drawn into the bottom strip further down) ---
             td_handle = plt.Line2D([0], [0], marker='none', linestyle='none', label=resolve_icon('tropical_depression'))
             ts_handle = plt.Line2D([0], [0], marker='none', linestyle='none', label=resolve_icon('tropical_storm'))
             ty_handle = plt.Line2D([0], [0], marker='none', linestyle='none', label=resolve_icon('typhoon'))
@@ -899,10 +919,12 @@ async def tropical_outlook_WPAC(output_path):
                                    for h in legend_elements]
             legend_outline = [patheffects.Stroke(linewidth=1.2, foreground='black'), patheffects.Normal()]
 
+            # --- KEY (bottom strip, flush right against the map) ---
             def _build_legend(fontsize):
                 l = ax.legend(handles=legend_elements, labels=legend_labels_final,
-                              handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'upper right'),
-                              bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.015, band_top)), bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure),
+                              handler_map=handler_map, loc='lower right', ncol=key_ncol,
+                              bbox_to_anchor=(ax_x0 + ax_w, key_floor_in / fig_height),
+                              bbox_transform=fig.transFigure,
                               fontsize=fontsize, facecolor=GLASS_FILL, framealpha=0.82,
                               edgecolor=GLASS_ACCENT, fancybox=True, labelspacing=0.6,
                               borderpad=0.8, handletextpad=0.5, handlelength=1.4,
@@ -912,30 +934,19 @@ async def tropical_outlook_WPAC(output_path):
                     t.set_color('white'); t.set_fontweight('bold'); t.set_path_effects(legend_outline)
                 return l
 
-            # Where the imagery actually starts: the map axes keeps an equal aspect,
-            # so it letterboxes and its box top sits ABOVE the drawn cyan frame. Fit
-            # against the frame we can see, not the axes rectangle.
-            def _visible_map_top():
-                try:
-                    (xd0, xd1), (yd0, yd1) = ax.get_xlim(), ax.get_ylim()
-                    pos = ax.get_position()
-                    fw_in, fh_in = fig.get_size_inches()
-                    drawn_h_in = min(pos.height * fh_in,
-                                     pos.width * fw_in * (yd1 - yd0) / (xd1 - xd0))
-                    return pos.y0 + pos.height / 2 + (drawn_h_in / fh_in) / 2
-                except Exception:
-                    return map_top
-
-            leg = _build_legend(8)
+            leg = _build_legend(key_fs)
             try:
-                avail = band_top - (_visible_map_top() + 0.006)   # 0.006 = clearance
+                # The refit now defends the STRIP, not the header gap: the canvas
+                # bought key_h_in for this key, and if a future label pushes it
+                # past that the type comes down rather than the box climbing onto
+                # the map frame. Every spacing knob above is in font-size units,
+                # so height scales linearly and one corrective rebuild is exact.
+                avail = key_h_in / fig_height
                 fig_h_px = fig.dpi * fig.get_size_inches()[1]
                 leg_h = leg.get_window_extent(fig.canvas.get_renderer()).height / fig_h_px
-                # Every spacing knob above is in font-size units, so height scales
-                # linearly with the point size -- one corrective rebuild is exact.
                 if leg_h > avail > 0:
                     leg.remove()
-                    leg = _build_legend(max(5.5, 8 * (avail / leg_h) * 0.98))
+                    leg = _build_legend(max(5.5, key_fs * (avail / leg_h) * 0.98))
             except Exception as _le:
                 logging.debug(f"legend autofit skipped ({_le})")
 

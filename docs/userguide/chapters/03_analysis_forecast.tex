@@ -1,15 +1,143 @@
-\chapter{Analysis and Forecast Maps}
+\chapter{Mesoanalysis: Browsing and Building Maps}
 \label{ch:maps}
 
-The heart of FrostByte is the \menu{Regional Maps} tab, which holds two map engines: an
-\textbf{analysis} card that draws the current state of the atmosphere, and a
-\textbf{forecast} card that steps a model forward in time. They share the same category
-picker, so once you know one you know both.
+The heart of FrostByte is the \menu{Mesoanalysis} tab, and it has two halves that answer
+two different questions.
+
+\menu{Browse} is for \emph{looking}. Every parameter is one click away, the chart redraws
+in place, and nothing is written to disk until you say so---the way you work a shift when
+you do not yet know what you are looking for. \menu{Products} is for \emph{making}: the
+region-by-region launcher with pickers and a \uikey{Generate} that files a styled map.
+
+They drive the same engines. The difference is what you get at the end---a look, or a
+file.
 
 \begin{findbox}
-\textbf{Find it:} \menu{Regional Maps} tab \; $\rightarrow$ \; \menu{Analysis \& Regional
-Maps} card (top) and \menu{Forecast Models} card (below it).
+\textbf{Find it:} \menu{Mesoanalysis} tab \; $\rightarrow$ \; \menu{Browse} sub-tab (the
+browser) or \menu{Products} sub-tab (the launcher, with the \menu{Analysis \& Regional
+Maps} and \menu{Forecast Models} cards).
 \end{findbox}
+
+\begin{tipbox}
+\textbf{If you are looking for the Regional Maps tab,} this is it. The launcher moved in
+here as the \menu{Products} sub-tab: the two used to be separate tabs producing two
+different-looking maps, and now the look of a saved file is a dropdown both halves share.
+\end{tipbox}
+
+\section{Browse: every parameter one click away}
+\label{sec:browse}
+
+The \menu{Browse} panel opens already drawing---the CONUS 300\,mb jet---rather than on an
+empty pane waiting for you to choose something. From there the parameters are laid out as
+tabs of buttons: \menu{Surface}, \menu{Upper Air}, \menu{Thermodynamics}, \menu{Wind
+Shear}, and \menu{Composite Indices}. Click one and the chart is replaced in place. There
+is no \uikey{Generate} here and no job card; the point is the speed of the next click.
+
+Above the parameters sit \menu{Analysis} and \menu{Forecast} mode tabs, and a strip that
+says \emph{where} and \emph{when}: \menu{Region}, \menu{Sector}, \menu{Model} and an
+\menu{F-hr} box. Blank or \texttt{0} in \menu{F-hr} draws the analysis; any other whole
+number draws that forecast hour. The \menu{Model} box picks which model \emph{bases} the
+blend---FrostByte builds the same base-plus-high-res mixture the analysis does, so this
+chooses the base rather than replacing the mixture.
+
+\begin{optbox}[Browse controls]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Fit}            & Put the chart back to the framing the product drew it at. Grayed out until you have zoomed or panned.\\
+\uikey{Hide controls}  & Fold the parameter tabs away and give the whole pane to the chart. The sector strip stays, so you can still change where and when without unfolding.\\
+\uikey{Pop out}        & Detach the panel into its own window---minimize it, maximize it, park it on a second screen. Press again to put it back on the tab.\\
+\uikey{Save}           & Keep the chart on screen in your output folder, styled per the \menu{Saved look} dropdown beside the button.\\
+\menu{Saved look}      & How \uikey{Save} styles the file: \menu{Broadcast (TV)} for the full furniture, or \menu{Minimal} to save exactly what is on screen. The view on screen is always the minimal one---the browser is for reading, and an inch of window spent restating what the app already says is an inch not spent on the map.\\
+\uikey{Chart} \; \uikey{Last} & Swap between the drawn chart and the globe. \uikey{Last} brings back the newest globe---one you just built, one kept in your output folder, or an older stitched map---with no refetch and no wait.\\
+\end{tabularx}
+\end{optbox}
+
+\shot[0.95]{browse.png}{The \menu{Browse} panel with the globe up. The parameter
+categories are tabs down the left, with the sector strip above them. The plate across the
+top of the map names the product and the blend behind it; the line opposite it is the
+gesture key---drag to spin, scroll in for the flat sector view, N or S for the polar
+discs. The readout under the map follows the pointer.}{fig:browse}
+
+\subsection{The forecast fan}
+
+On the \menu{Forecast} tab the hour becomes a \textbf{fan} you can scroll through: the
+next 24 hours, an hour a step. A playback row appears with \uikey{$\blacktriangleright$}
+to play it, a \emph{stride} box for hours per step (\texttt{1} plays every hour,
+\texttt{6} the synoptic ladder---F000, F006, F012\,\dots), a speed control cycling
+$1\times$ through $8\times$, and a loop-mode button that switches between a straight
+repeat and a rocker that bounces back and forth.
+
+\uikey{Save loop} keeps the fan as an animation rather than a still. Styled
+\menu{Broadcast (TV)} it encodes an MP4 at the playback speed you set; styled
+\menu{Minimal} it sends the drawn hours, at the stride, to the product window.
+
+\section{The globe}
+\label{sec:globe}
+
+\uikey{Global} blends the whole planet for the parameter you have selected and opens it
+as \textbf{data} rather than as a picture. One FrostByte blend---GFS at
+$0.25\degree$ for the base, ICON at 13\,km across the frame, ICON-EU over Europe, and the
+NAM 3\,km nest over CONUS---a few minutes end to end. Every \menu{Upper Air} product
+rides it.
+
+Because it is data and not a rendered image, the map is yours to move:
+
+\begin{itemize}\itemsep2pt
+  \item \textbf{Orbit} the sphere by dragging.
+  \item \textbf{Zoom} with the wheel; past a point the projection flattens into a sector
+        view so you can work a region without the curvature fighting you.
+  \item \uikey{N} and \uikey{S} snap to the polar discs---the pole-centered view that a
+        rectangular map cannot show without tearing the vortex in half.
+  \item The value under the cursor is read out continuously, anywhere on the globe.
+\end{itemize}
+
+The globe is the panel's main view, not a separate window: a parameter click swaps the
+drawn chart back over it, and \uikey{Last} brings the globe back.
+
+\begin{tipbox}
+\textbf{The terrain is real.} The globe wears the same shaded-relief base the state maps
+use, sampled finely enough to stay smooth when you zoom into a flat sector---so coastlines
+and mountains stay legible underneath the fill rather than dissolving into blocks.
+\end{tipbox}
+
+\subsection{Asking a point what it is}
+\label{sec:globeask}
+
+A \textbf{right-click} anywhere on the globe asks the point to explain itself, and the
+answer is the same question the hover readout asks, put properly:
+
+\begin{itemize}\itemsep2pt
+  \item the product's own value at that point, in its own units;
+  \item for a wind field, the speed and direction \emph{and} the components;
+  \item \textbf{which model actually answered} there---the blend is a mixture, and over
+        CONUS or Europe the number under your cursor may not have come from the base
+        model;
+  \item the pressure center you are standing near.
+\end{itemize}
+
+If the right-click lands on a \textbf{plotted station}, it also fetches that station's own
+report---the METAR or the NDBC block, verbatim---which carries the remarks, the sky layers
+and the pressure tendency a station model has no room to draw.
+
+\begin{tipbox}
+\textbf{Two clocks, and they are supposed to disagree.} The build's \emph{valid} time says
+when the grids were good for; the report's own group says when the observer took it. A
+station model plotted from a 45-minute-old build sitting beside a METAR issued ten minutes
+ago is a normal and informative disagreement, so the report is shown under its own heading
+with its own source and time rather than folded into one ``valid'' line that would hide it.
+\end{tipbox}
+
+\section{Products: the map launcher}
+\label{sec:products}
+
+The \menu{Products} sub-tab is the launcher: pick a region, a category and a product, press
+\uikey{Generate}, and get a styled file. Its controls run down a column on the left with the
+region map beside them.
+
+\shot[0.95]{products.png}{The \menu{Products} launcher. Each region has its own row---%
+category, product, \protect\uikey{Generate}---and the \menu{World Region Picker} beside them is
+live: hover a box to see what that region carries, click it to jump to the matching row.
+The \menu{Saved look} dropdown at the top is the same control the \menu{Browse} panel
+carries.}{fig:products}
 
 \section{Analysis maps by region}
 
@@ -36,7 +164,7 @@ the analysis-chart counterparts to the tropical tools in Chapter~\ref{ch:tropica
 
 \begin{optbox}[Product categories]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, and HRRR smoke.\\
+\menu{Surface}     & Surface analysis (MSLP), 1000--500\,mb thickness, precipitable water, 2\,m RH and dewpoint. CONUS adds dust, haboob, HRRR smoke, and the flight-category pair---surface visibility (fog) and cloud ceiling---see Section~\ref{sec:visibility}.\\
 \menu{Upper Air}   & Temperature, wind, RH, vorticity, advection, and frontogenesis at 925/850/700/500/300/200\,mb (sorted into a level ladder).\\
 \menu{Severe Wx}   & The CAPE family (SB/ML/MU, 0--3\,km, normalized, DCAPE), lifted index, the composite parameters (supercell, significant tornado), and---on CONUS---the bulk-shear suite.\\
 \menu{Radio Wx}    & Tropospheric ducting for VHF/UHF propagation.\\
@@ -78,6 +206,94 @@ precipitation, cloud cover, simulated reflectivity, and simulated satellite).
 \shot[0.62]{map_gfs850.png}{An 850\,mb wind-speed forecast at F024 from the
 \menu{Upper Air} category. On the CONUS \menu{MSLP} product a \emph{Fronts} toggle
 overlays analyzed frontal boundaries.}{fig:gfs850}
+
+\section{Visibility, ceiling and flight category}
+\label{sec:visibility}
+
+Two charts, one question. \menu{Surface Visibility \& Fog} answers how far you can see
+along the ground; \menu{Cloud Ceiling \& Flight Category} answers how low the deck is.
+Between them they are what the FAA flight category is actually the worse of. Both are in
+the \menu{Surface} category on the analysis and forecast cards, and both have state-level
+twins (Chapter~\ref{ch:state}).
+
+The fill is surface visibility in statute miles, and the colors are the
+\textbf{flight categories} they define---magenta LIFR below a mile, red IFR from one to
+three, blue MVFR from three to five, green VFR above five. Air with better than six
+miles' visibility is \emph{not painted at all}, so the terrain, the interstates and the
+city labels read straight through on the clear part of the map and your eye goes to the
+restriction. The shades within each category get finer toward the bottom of the scale:
+there are six bands below one mile, because a quarter mile and three quarters of a mile
+are very different mornings.
+
+\begin{tipbox}
+\textbf{The category here is visibility only.} The FAA's flight category is the worse of
+visibility \emph{and} ceiling; this chart analyzes visibility. Turn on \emph{Station
+models} and the METAR plots drawn over the fill carry the true, both-halves category in
+their sky-cover symbol---so a station showing IFR over a green field is telling you the
+ceiling is what is low.
+\end{tipbox}
+
+\subsection*{Where the numbers come from}
+
+The analysis blends three feeds in priority order---RTMA first (it publishes its own
+observation-assimilated visibility analysis), then HRRR, then RAP---and \textbf{then
+nudges the result onto the METAR visibility network}, because an airport's visibility
+sensor is the instrument the category is defined by, while a model's visibility is
+inferred from what it thinks is in the air. On a foggy morning that correction is worth
+a factor of eight. The source line in the bottom-left corner of every chart names the
+tiers that drew and how many observations were folded in.
+
+Restricted reports are checked for physical sense rather than against their neighbors:
+visibility below three miles has to come with near-saturated air or a reported
+obscuration (fog, mist, dust, smoke, precipitation). That is deliberate---fog is patchy,
+and a river-valley station reading a quarter mile while the ridge station twenty
+kilometers away reads ten is not an error, it is the most useful observation on the map.
+
+The forecast version carries no observations---there are none at a future valid time---so
+it shows the model's own diagnostic, and says so on the chart. Every model but ECMWF
+provides one; the ECMWF open-data set has no visibility parameter, and picking it returns
+a note rather than a blank map. HRRR is the one to reach for: at 2.5\,km it is the only
+model here that resolves valley fog as valley fog.
+
+\subsection*{The ceiling chart}
+
+\menu{Cloud Ceiling \& Flight Category} draws the same ladder over the other quantity:
+magenta LIFR below 500\,ft, red IFR from 500 to 1000, blue MVFR from 1000 to 3000, green
+VFR above. Anything above 4000\,ft is unpainted, for the same reason the visibility chart
+leaves clear air alone. The scale is in feet above ground.
+
+\begin{tipbox}
+\textbf{Above ground, not above sea level.} The models publish ceiling as a geopotential
+height above \emph{mean sea level}; a ceiling is by definition height above \emph{ground}.
+FrostByte subtracts the terrain before drawing. It matters most exactly where you would
+care---a 1500\,m deck over a 1400\,m ridge is a 330\,ft LIFR ceiling, but taken raw it
+would read as nearly 5000\,ft and not be drawn at all.
+\end{tipbox}
+
+Like the visibility chart, this one leads with an \textbf{RTMA analysis} rather than a
+model forecast---and RTMA's ceiling is already measured above ground, so it skips the
+reduction described above entirely. HRRR and GFS fill in behind it. A note for anyone
+reading the code: RTMA's ceiling does not ride the same feed as its visibility, which is
+why it can look absent; it lives in RTMA's own files rather than the relay FrostByte
+takes most analysis fields from.
+
+METAR ceilometers correct the blend on top of that, and they matter most wherever RTMA
+does not reach and a model tier is carrying the pixel. A station reporting \emph{no}
+ceiling is folded in as an unlimited one rather than dropped, so a model's spurious deck
+gets cleared away over stations that are looking at clear sky.
+
+\begin{tipbox}
+\textbf{Round bullseyes are single stations.} Where one airport reports a deck the
+background missed entirely, the correction spreads from that station alone and draws as a
+ring. That is the analysis telling you the truth about its evidence---one observation,
+limited reach---not an artifact to squint past. You will see far fewer of them now that
+the chart starts from an analysis instead of a forecast.
+\end{tipbox}
+
+On the forecast card the ceiling chart runs on \menu{HRRR}, \menu{NAM 3km} and
+\menu{GFS}, at the same forecast range as every other product from those models.
+\menu{NAM} (12\,km) and \menu{ECMWF} publish no ceiling field at all and will tell you
+so rather than draw a blank map.
 
 \section{Live hazards: watches, warnings, and advisories}
 \label{sec:hazards}

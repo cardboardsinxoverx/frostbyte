@@ -18,6 +18,13 @@ surface analysis with the state's mesonet and METAR observations, winterized rad
 local geography (Figure~\ref{fig:sample} on page~\pageref{fig:sample} is one of these). The
 map-picker button lets you click the state on a locator instead.
 
+\textbf{Right-click a state on that picker} and it tells you what the National Weather
+Service has out over it right now---the thing worth knowing \emph{before} you open any map
+of it, and the one question a picker could never answer. Loudest first: an Extreme warning
+sitting under three Minor advisories is a list that has buried its own headline. Right-click
+a \emph{poster city} instead and it answers with the weather actually being reported nearest
+it, because a 7-day poster is a forecast and that is where a forecast starts.
+
 Twenty-four states render on the current suite:
 
 \begin{optbox}[States on the surface-map suite]
@@ -44,9 +51,9 @@ authoritative public forecast, rendered in FrostByte's style.
 
 \section{SPC outlooks and hazards}
 
-The \menu{State Specialty} card carries five dropdown buttons, each opening a state
-list. Every state on the surface-map suite carries these too---the same four products
-across all twenty-four.
+The \menu{State Specialty} card carries a column of dropdown buttons, each opening a
+state list. Every product below is available for every state on the surface-map suite---
+all twenty-four of them.
 
 \begin{optbox}[State specialty products]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
@@ -55,6 +62,8 @@ across all twenty-four.
 \uikey{Non-Convective} & Winter, flood, marine, and the other non-thunderstorm watches and warnings.\\
 \uikey{Advisories}  & The advisory tier---heat, fog, wind, air quality---on its own, uncluttered map.\\
 \uikey{Mesoscale Disc} & Active SPC Mesoscale Discussions and WPC Mesoscale Precipitation Discussions over the state.\\
+\uikey{Visibility / Fog} & Surface visibility on the flight-category ladder---the state-scale twin of the CONUS chart in Section~\ref{sec:visibility}. The state frame is where this product earns its keep: at this zoom a valley fog bank and the clear ridge above it are separate features, and the road net underneath tells you which highway is in it.\\
+\uikey{Ceiling} & Cloud ceiling on the same ladder, in feet above ground---the other half of the flight category, and the state twin of the CONUS ceiling chart. Read the two together: a low deck with good visibility underneath is a very different morning from fog on the ground.\\
 \end{tabularx}
 \end{optbox}
 
@@ -69,6 +78,51 @@ poster---day tiles with condition art, highs and lows, the dewpoint curve, moon 
 and an alert timeline---for a chosen city (Rome, Atlanta, and Savannah in Georgia;
 Jacksonville, Florida; Biloxi, Mississippi). Pick the city and press
 \uikey{Generate Poster}; the result is sized for sharing as-is.
+
+\subsection{The forecast discussion, and changing its words}
+
+Tick \uikey{Discussion} and the run also writes the reasoning a broadcaster would say
+over the poster: a long-form card with the storm ingredients and hazards beside it, a
+short card sized to post as image two next to the poster, and a copy-paste post pack.
+\uikey{Engine} picks who drafts it, exactly as elsewhere.
+
+The cards are pictures, so changing one sentence used to mean paying for another run. It
+does not any more---this works the same way as the TC discussion (\S6), and the file
+format is the same one.
+
+\begin{stepbox}[Editing a discussion]
+\begin{enumerate}[leftmargin=1.5em]
+\item Tick \uikey{Review first} as well, and \uikey{Generate}. The draft opens as text,
+      in labeled sections.
+\item Ask the model for a change---which it may decline, if the forecast will not carry
+      the claim---\emph{or} type straight into the pane and press \uikey{Use my text}.
+      That renders exactly what is written there: no model turn, nothing to approve it.
+\item Approve, and the cards are drawn from the words in front of you.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+Every run also writes the discussion as an editable text file beside the cards, sections
+labeled, with the post pack. Come back to it a day later, edit it in any text editor, and
+re-render both cards straight from it:
+
+\begin{center}\small\ttfamily
+python3 city\_discussion.py -{}-from-text <city>\_discussion\_<stamp>.txt
+\end{center}
+
+\noindent
+No fetch, no AI call, no cost. That re-renders \emph{over} the cards the file came with,
+reading the forecast itself from the \texttt{<city>\_draft\_<stamp>.json} banked beside
+it---so keep the two together. Key points, hazards and the confidence meters are laid out
+by the card rather than written as paragraphs, so they appear in the file as one block per
+entry with their fields on their own lines; the file explains its own rules at the top,
+and a line starting with \texttt{\#} is a note to you that never renders.
+
+And whichever route you take, the cards are stamped: an \texttt{EDITED BY HUMAN} chip in
+the header row, and a footer that reads \texttt{AI DRAFT, EDITED BY HUMAN} rather than
+\texttt{AI-GENERATED DISCUSSION}, once a person has touched the words. The card is the
+thing that gets screenshotted and posted, so it should never credit the model for a
+forecaster's judgment---or hide that a forecaster signed off on it.
 
 \section{Daily climate report}
 

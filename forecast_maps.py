@@ -76,7 +76,6 @@ from siphon.catalog import TDSCatalog
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
 import fb_prs_profile                 # CAM full-depth profiles (wrfprs/nest)
-from fb_legend import attach_legend   # single-draw legend attach
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -172,6 +171,7 @@ RUN_DT = None      # model cycle time (UTC)
 VALID_DT = None    # RUN_DT + FHR
 RUN_PIN = None     # --run YYYYMMDDHH: pin a specific cycle instead of latest
 _PIN_CAT = None    # resolved per-run THREDDS catalog URL when RUN_PIN is set
+HRRR_NOMADS_RUN = False   # active HRRR cycle is one THREDDS doesn't carry yet
 
 
 def _banner_run_stamp():
@@ -200,7 +200,12 @@ def _active_catalog():
     None for models with no THREDDS collection at all (the NAM 3 km nest):
     their profile products read the model's own pressure-level files, so the
     catalog argument is carried through the engine signatures and never
-    opened."""
+    opened. Also None on an HRRR cycle THREDDS hasn't relayed yet — falling
+    back to 'latest.xml' there would quietly draw the PREVIOUS cycle's fields
+    under this one's title, which is the failure the per-run pin exists to
+    prevent."""
+    if HRRR_NOMADS_RUN:
+        return None
     return _PIN_CAT or _md().get('cat')
 
 
@@ -219,11 +224,71 @@ def _thredds_run_refs():
     return runs
 
 
-def _apply_run_pin():
+# --- HRRR: NCEP posts a cycle about an hour before UCAR relays it -----
+# The UCAR collection is fed by the NOAAPort/IDD broadcast, so its newest
+# HRRR run trails NCEP's own site by roughly a cycle (measured 2026-08-13:
+# at 1644Z the newest run on THREDDS was 14Z while 15Z had been complete
+# through F18 on NOMADS since ~1550Z). Products that read the wrfsfc files
+# end to end have no reason to wait for the relay — they resolve 'latest'
+# against NOMADS instead. Anything drawn off the THREDDS feed still does.
+
+
+def _hrrr_nomads_posted(run, fhr=0):
+    """Has NOMADS posted this HRRR cycle out to hour ``fhr``? HEADs the
+    file's .idx — a few kB against the wrfsfc file's ~130 MB, and NCEP writes
+    it only once the grib2 beside it is complete."""
+    md = MODELS['hrrr']
+    url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
+           + md['file_tpl'].format(hh=run.hour, fhr=int(fhr)) + '.idx')
+    try:
+        return _retry(lambda: requests.head(url, timeout=15,
+                                            allow_redirects=True).status_code,
+                      'HRRR cycle probe', tries=1) == 200
+    except Exception:
+        return False
+
+
+def _hrrr_nomads_latest(need_fhr=0):
+    """Newest HRRR cycle NOMADS carries THROUGH hour ``need_fhr`` -> run
+    datetime, or None when the site answers nothing at all.
+
+    Probing the hour the request actually needs is the whole point: the cycle
+    being written right now answers for f00 a good while before it answers
+    for f18, and half a run is worse than the previous whole one. Every HRRR
+    cycle reaches F18, so that's the ceiling worth probing — past it,
+    _preflight_hours does the 00/06/12/18Z trimming as it always has."""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    need = max(0, min(int(need_fhr), 18))
+    for back in range(0, 8):
+        run = now - timedelta(hours=back)
+        if _hrrr_nomads_posted(run, need):
+            return run
+    return None
+
+
+def _hrrr_nomads_run_refs(limit=30, newer_than=None):
+    """HRRR cycles on NOMADS that THREDDS hasn't relayed yet, newest first.
+    Walked back hourly from the newest complete cycle and stopped at
+    ``newer_than`` (the newest run the THREDDS catalog already lists), so the
+    run picker only pays for the gap between the two feeds — usually one
+    cycle, occasionally two."""
+    newest = _hrrr_nomads_latest(18)
+    if newest is None:
+        return []
+    out = []
+    for back in range(0, limit):
+        run = newest - timedelta(hours=back)
+        if newer_than is not None and run <= newer_than:
+            break
+        out.append(run)
+    return out
+
+
+def _apply_run_pin(command=None, need_fhr=0):
     """Aim the process at the --run cycle (validating it actually exists on
     the model's feed) instead of resolving 'latest'. Raises RuntimeError with
     a `runs`-command hint when the cycle isn't posted / already purged."""
-    global RUN_DT, _PIN_CAT
+    global RUN_DT, _PIN_CAT, HRRR_NOMADS_RUN
     md = _md()
     hint = f"; `forecast_maps.py runs --model {MODEL}` lists what's available"
     if md['kind'] == 'thredds':
@@ -235,6 +300,27 @@ def _apply_run_pin():
                 logging.info(f"Pinned {md['label']} cycle {RUN_PIN:%Y-%m-%d %HZ} "
                              f"({name}).")
                 return
+        # The newest HRRR cycle or two live on NOMADS before UCAR relays
+        # them, and the run picker offers them (flagged). Honor the pin for
+        # the products that read those files anyway; for the rest, say which
+        # feed is missing it rather than 'not posted yet'.
+        if MODEL == 'hrrr':
+            need = max(0, min(int(need_fhr), 18))
+            if _hrrr_nomads_only(command) and _hrrr_nomads_posted(RUN_PIN, need):
+                RUN_DT = RUN_PIN
+                HRRR_NOMADS_RUN = True
+                logging.info(f"Pinned {md['label']} cycle "
+                             f"{RUN_PIN:%Y-%m-%d %HZ} (NOMADS wrfsfc — UCAR's "
+                             f"feed hasn't relayed this cycle yet).")
+                return
+            if _hrrr_nomads_posted(RUN_PIN):
+                raise RuntimeError(
+                    f"The {RUN_PIN:%HZ} HRRR is posted at NCEP but hasn't "
+                    f"reached UCAR's feed yet, and this chart is drawn from "
+                    f"that feed (it usually relays about an hour behind). "
+                    f"Pick the newest unflagged cycle for this product, or "
+                    f"use {RUN_PIN:%HZ} for simulated reflectivity/satellite, "
+                    f"smoke or the precip totals.")
         raise RuntimeError(f"{md['label']} has no {want} run on THREDDS "
                            f"(not posted yet, or already purged){hint}.")
     if RUN_PIN.hour not in md.get('cycles', range(24)):
@@ -263,8 +349,26 @@ def list_runs():
     sites cycle-by-cycle (HEAD requests, throttled)."""
     md = _md()
     runs = []
+    notes = {}
     if md['kind'] == 'thredds':
-        runs = [dt for dt, _ in _thredds_run_refs()][:30]
+        if MODEL == 'hrrr':
+            # The relay lag leaves the newest cycle or two on NOMADS only.
+            # They're real, complete runs and the imagery/precip products
+            # draw them fine, so list them — flagged, because the upper-air
+            # charts and the parcel products can't reach them yet. UCAR being
+            # unreachable is not a reason to list nothing: the cycles NCEP has
+            # are still worth offering, all of them flagged.
+            try:
+                runs = [dt for dt, _ in _thredds_run_refs()][:30]
+            except Exception as e:
+                logging.warning(f"UCAR's HRRR catalog didn't answer ({e}); "
+                                f"listing the cycles NCEP has instead.")
+            ahead = _hrrr_nomads_run_refs(
+                newer_than=runs[0] if runs else None)
+            notes = {r: ' (imagery/precip only)' for r in ahead}
+            runs = sorted(set(ahead) | set(runs), reverse=True)[:30]
+        else:
+            runs = [dt for dt, _ in _thredds_run_refs()][:30]
     else:
         now = datetime.now(timezone.utc)
         days = 3 if md['kind'] == 'ecmwf' else 2
@@ -293,7 +397,8 @@ def list_runs():
         raise RuntimeError("no cycles found (posting site unreachable, or "
                            "collection empty)")
     for run in runs:
-        print(f"RUN {run:%Y%m%d%H} {run:%d %b %HZ}", flush=True)
+        print(f"RUN {run:%Y%m%d%H} {run:%d %b %HZ}{notes.get(run, '')}",
+              flush=True)
 
 
 def _parse_fhr_spec(spec, max_fhr):
@@ -445,8 +550,29 @@ _TR_CACHE = {}
 HOURS_SPAN = None   # (first_valid, last_valid); set by main() for multi-hour runs
 
 
-def _thredds_resolve_run():
-    global RUN_DT, _PIN_CAT
+def _thredds_resolve_run(command=None, need_fhr=0):
+    global RUN_DT, _PIN_CAT, HRRR_NOMADS_RUN
+    # HRRR products served entirely off NOMADS take NCEP's newest cycle
+    # rather than UCAR's, which is a cycle older (see _hrrr_nomads_latest).
+    # A miss here is not fatal: fall through to the relay and draw the run
+    # THREDDS does have.
+    if _hrrr_nomads_only(command):
+        run = _hrrr_nomads_latest(need_fhr)
+        if run is not None:
+            newest_relayed = None
+            try:
+                newest_relayed = (_thredds_run_refs() or [(None, '')])[0][0]
+            except Exception:
+                pass
+            if newest_relayed is None or run > newest_relayed:
+                RUN_DT, _PIN_CAT, HRRR_NOMADS_RUN = run, None, True
+                ahead = ('' if newest_relayed is None else
+                         f" — UCAR's feed is still on "
+                         f"{newest_relayed:%HZ}")
+                logging.info(f"HRRR cycle {run:%Y-%m-%d %HZ} off NOMADS"
+                             f"{ahead}. This product reads NCEP's wrfsfc "
+                             f"files, so it doesn't wait for the relay.")
+                return
     try:
         def go():
             cat = TDSCatalog(_md()['cat'])
@@ -1345,8 +1471,11 @@ def run_mslp():
      g_cover) = _surface_to_display(raw, extent)
     run_date = VALID_DT or datetime.now(timezone.utc)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Room under the map for the surface key, same band the analysis plate
+    # reserves (wm.key_plate) — the two products are read side by side.
+    fig_size, map_rect = wm.key_plate(extent, rect=(0.085, 0.16, 0.855, 0.75))
+    fig = plt.figure(figsize=fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(extent, crs=ccrs.PlateCarree())
 
     # Surface-analysis boundary theme: cyan-over-black, heavier than the shared
@@ -1382,6 +1511,26 @@ def run_mslp():
     fronts = (_overlay_synth_fronts(ax, extent, g_p, cover=g_cover)
               if DRAW_FRONTS else [])
 
+    # Gridded temperature values over the fill, opt-in (--temp-stamps / the
+    # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
+    # contract: a stamp drops itself where a label or a dot already is, so
+    # everything it has to miss has to be on the axes before it runs.
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+        # MEASURED first, model second. The METAR numbers claim their slots,
+        # then the lattice fills whatever is left -- which over land is the
+        # gaps between stations and over water is everything. Guarded to F000
+        # for the same reason the assimilation is: an ob is valid NOW, and
+        # stamping this hour's temperature on a chart valid in two days would
+        # be a lie told in the most convincing possible place.
+        # The ramp comes off the FILL ITSELF rather than being rebuilt here:
+        # every number is coloured by its own value, and reading cf_temp's own
+        # cmap/norm is the only way that cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        if FHR <= 0:
+            wm.stamp_metar_temperatures(ax, extent=extent, **_ink)
+        wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=extent, **_ink)
+
     isobar_line = mlines.Line2D([], [], color='black', linewidth=2.4, label='MSLP (mb)',
                                 path_effects=[pe.Stroke(linewidth=4.5, foreground='white'), pe.Normal()])
     handles = [isobar_line]
@@ -1397,23 +1546,22 @@ def run_mslp():
                     [], [], color=col, linewidth=2.5, label=lab,
                     path_effects=[pe.Stroke(linewidth=4.0, foreground='black'),
                                   pe.Normal()]))
-    leg = ax.legend(handles=handles,
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Surface Forecast",
-                    fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
-
     # Banner chip: the model INIT cycle. The sub-bar carries the VALID time, so
     # the run behind the forecast is the official clock that isn't shown yet.
     _banner_run_stamp()
     wm.draw_glass_map_header(
         fig, f"CONUS Surface F{FHR:03d} Forecast \u2014 MSLP, Temperature & Winds "
              f"({md['label']})",
-        run_date.strftime('%d %B %Y %H:%MZ') + " valid", x0=0.085, width=0.855,
-        tray=_tray, badge_text="FROSTBYTE", ax=ax)
+        # "valid" LEADS the time rather than trailing it: the header expands
+        # the stamp into weekday + Z + local clock (fb_valid_time), and a
+        # qualifier tacked on the far end of that would sit three fields away
+        # from the time it qualifies.
+        "valid " + run_date.strftime('%d %B %Y %H:%MZ'), x0=map_rect[0],
+        width=map_rect[2], tray=_tray, badge_text="FROSTBYTE", ax=ax)
+
+    # The key goes in the band under the map \u2014 after the header, which is the
+    # last thing that can move the map's bottom edge.
+    wm.draw_key_band(fig, ax, handles, "Surface Forecast", fontsize=10)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (\u00b0F)')
 
@@ -2181,6 +2329,8 @@ _HRRR_SFC_REQ = {
              ('10u', 'u10', 'u')),
     'v':    ({'lev_10_m_above_ground': 'on', 'var_VGRD': 'on'},
              ('10v', 'v10', 'v')),
+    'vis':  ({'lev_surface': 'on', 'var_VIS': 'on'},
+             ('vis', 'visib')),
 }
 _HRRR_SFC_CACHE = {}   # ONE hour's fields; reset when the frame moves on
 
@@ -2233,6 +2383,8 @@ def _hrrr_off_thredds_span():
     2.5 km mid-animation. Same rule the APCP router uses."""
     if MODEL != 'hrrr':
         return False
+    if HRRR_NOMADS_RUN:
+        return True     # THREDDS doesn't carry this cycle at ANY hour yet
     end = float(FHR)
     if HOURS_SPAN and RUN_DT is not None:
         end = max(end, (HOURS_SPAN[1] - RUN_DT).total_seconds() / 3600.0)
@@ -2423,8 +2575,10 @@ def _hrrr_apcp_nomads(h0, h1):
     t1, la, lo = total_at(h1)
     t0, _, _ = total_at(h0)
     amt = t1 - (t0 if not np.isscalar(t0) else 0.0)
+    why = ("UCAR hasn't relayed this cycle yet" if HRRR_NOMADS_RUN
+           else "THREDDS feed stops at F18")
     logging.info(f"    HRRR window F{int(h0):03d}→F{int(h1):03d} via NOMADS "
-                 f"run-total differencing (THREDDS feed stops at F18).")
+                 f"run-total differencing ({why}).")
     return np.clip(amt, 0.0, None), la, lo
 
 
@@ -2459,7 +2613,7 @@ def fetch_accum_precip(kind, h0, h1):
         if HOURS_SPAN and RUN_DT is not None:
             span_end = max(span_end,
                            (HOURS_SPAN[1] - RUN_DT).total_seconds() / 3600.0)
-        if MODEL == 'hrrr' and span_end > 18:
+        if MODEL == 'hrrr' and (span_end > 18 or HRRR_NOMADS_RUN):
             try:
                 return _hrrr_apcp_nomads(h0, h1)
             except Exception as e:
@@ -2708,10 +2862,28 @@ def _draw_mslp_overlay(ax, mslp_got, hl=True):
         logging.warning(f"H/L markers skipped ({e}).")
 
 
+# Arrow length easing (see _draw_wind_vectors). LEN_REF is the speed whose
+# arrow keeps its true linear length; below it arrows are stretched, above it
+# compressed, and LEN_MIN is the floor that keeps a near-calm grid point
+# readable instead of a 4-pixel nub.
+_ARROW_LEN_REF = 25.0        # kt — the pivot, drawn at its literal length
+_ARROW_LEN_MIN = 11.0        # kt-equivalent — shortest arrow that still reads
+
+
 def _draw_wind_vectors(ax, wind_got):
-    """COD-style 10 m wind arrows (kt): light gray with a thin black edge so
-    they read over both the dark bed and bright echo cores. Decimated to a
-    fixed on-screen density regardless of the source mesh."""
+    """COD-style 10 m wind arrows: light gray with a thin black edge so they
+    read over both the dark bed and bright echo cores. Decimated to a fixed
+    on-screen density regardless of the source mesh.
+
+    Length is EASED, not linear in knots. A straight kt->length mapping tuned
+    so a 40 kt jet doesn't overrun the frame leaves the 3-6 kt boundary-layer
+    winds that cover most of a daytime land mask drawing at a few pixels —
+    they were on the chart all along, just too short to see, so the map read
+    as 'arrows over water only'. sqrt easing about _ARROW_LEN_REF pulls the
+    light end up without letting the strong end run away (50 kt lands at 35
+    kt-equivalent), and _ARROW_LEN_MIN floors the near-calm points. Direction
+    is untouched; longer still means stronger, it just isn't a scale you can
+    measure a speed off of — which is what the source line now says."""
     if wind_got is None:
         return False
     u_ms, v_ms, la, lo = wind_got
@@ -2724,12 +2896,28 @@ def _draw_wind_vectors(ax, wind_got):
     vis = ((np.asarray(lo) >= wm.EXTENT[0]) & (np.asarray(lo) <= wm.EXTENT[1]))
     cols_vis = max(1, int(vis.any(axis=0).sum()))
     skip = max(1, int(round(cols_vis / 46.0)))
+    u_kt, v_kt = u_kt[::skip, ::skip], v_kt[::skip, ::skip]
+    # Re-length each vector along its own direction. Guard the divide so a
+    # dead-calm point (spd == 0) has no direction to stretch and stays put.
+    spd = np.hypot(u_kt, v_kt)
+    eased = np.maximum(_ARROW_LEN_MIN,
+                       np.sqrt(np.maximum(spd, 0.0) * _ARROW_LEN_REF))
+    gain = np.where(spd > 0.05, eased / np.where(spd > 0.05, spd, 1.0), 0.0)
     ax.quiver(lo[::skip, ::skip], la[::skip, ::skip],
-              u_kt[::skip, ::skip], v_kt[::skip, ::skip],
+              u_kt * gain, v_kt * gain,
               transform=ccrs.PlateCarree(), color='#d4dae2',
-              edgecolor='black', linewidth=0.35, width=0.0015,
-              scale=1500, scale_units='width', headwidth=3.6,
-              headlength=4.2, minshaft=1.8, zorder=2.6, alpha=0.95)
+              # Head geometry is in units of shaft WIDTH, so the old fat
+              # 0.0015 shaft grew a head longer than a floored arrow — the
+              # light-wind points came out as headless darts. A finer shaft
+              # with a shorter head leaves a real tail at the floor and still
+              # reads at 40 kt; it's also closer to the COD arrow.
+              edgecolor='black', linewidth=0.35, width=0.0011,
+              scale=1500, scale_units='width', headwidth=3.2,
+              # minshaft=1.8 shrank the whole arrow — head and all — below
+              # ~17 kt, double-penalizing exactly the light winds the easing
+              # above is there to rescue. 1.0 (matplotlib's default) only
+              # kicks in under the floor, where nothing is left to shrink.
+              headlength=3.4, minshaft=1.0, zorder=2.6, alpha=0.95)
     return True
 
 
@@ -2745,19 +2933,22 @@ def _overlay_thickness_lines(ax):
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
-        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 1.4),
-                              (np.arange(546, 649, 6), '#FF4536', 1.4),
-                              ([540], '#2E7DFF', 3.0)]:
+        # Same weights as the analysis thickness block in weather_maps: this
+        # is the same chart drawn from a forecast field, and the two sat at
+        # different line weights.
+        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 0.9),
+                              (np.arange(546, 649, 6), '#FF4536', 0.9),
+                              ([540], '#2E7DFF', 2.0)]:
             cs = ax.contour(gx, gy, thk, levels=lv, colors=color,
                             linewidths=lw, linestyles='dashed', zorder=2.2,
                             transform=ccrs.PlateCarree())
-            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.5,
+            cs.set_path_effects([pe.Stroke(linewidth=lw + 1.0,
                                            foreground='black'), pe.Normal()])
-            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=10,
-                               fontsize=9)
+            labels = ax.clabel(cs, fmt='%d', inline=True, inline_spacing=2,
+                               fontsize=wm.CONTOUR_LABEL_FS)
             for lb in labels:
-                lb.set_fontweight('bold')
-                lb.set_path_effects([pe.withStroke(linewidth=3,
+                lb.set_fontweight(wm.CONTOUR_LABEL_WEIGHT)
+                lb.set_path_effects([pe.withStroke(linewidth=wm.CONTOUR_LABEL_STROKE,
                                                    foreground='black'),
                                      pe.Normal()])
         return True
@@ -3255,7 +3446,7 @@ def run_refc():
     arrows = _draw_wind_vectors(ax, _fetch_wind10())
     src = (f"{_md()['label']} · simulated composite reflectivity "
            f"(entire column max) · white: MSLP"
-           + (" · arrows: 10 m wind (kt)" if arrows else ""))
+           + (" · arrows: 10 m wind (longer = stronger)" if arrows else ""))
     _glass_cbar(fig, ax, pm, 'Simulated Composite Reflectivity (dBZ)',
                 ticks=_DBZ_BOUNDS[::2], extend='max')
     _finish_chart(fig, ax, tray, _title('Simulated Composite Reflectivity'),
@@ -3631,6 +3822,221 @@ def _fcst_smoke(kind):
         VALID_DT or datetime.now(timezone.utc),
         src_note=f"HRRR-Smoke · {'MASSDEN 8 m' if kind == 'sfc' else 'COLMD column'} "
                  f"(NOMADS wrfsfc) · F{FHR:03d}")
+
+
+# --- Ceiling off the NOMADS grib filter (HRRR wrfsfc / NAM 3 km nest) -----
+# THE TWO-REQUEST TRICK. A ceiling has to be reduced from the file's MSL
+# geopotential height to height above ground, so the fetch needs BOTH
+# HGT:cloud ceiling and HGT:surface. Asked for together they come back as two
+# records that both decode to shortName 'gh', and nothing in the message
+# distinguishes them -- which is why this product originally stopped at the
+# THREDDS feed's F18 wall. Asked for SEPARATELY, one level per request, each
+# reply carries exactly one record and there is nothing to disambiguate.
+#
+# The cost is one extra round trip per frame, and it is paid once per run:
+# terrain does not move, so the surface request is cached per (model, box) and
+# an animation's remaining frames reuse it.
+_TERRAIN_CACHE = {}      # (MODEL, box tuple) -> (field, lat2d, lon2d)
+
+
+def _nomads_terrain(box):
+    """HGT:surface for the active model and box -> (field, lat2d, lon2d) or
+    None. Cached: the ground is the same at every forecast hour, so a 48-frame
+    animation fetches it once rather than 48 times."""
+    key = (MODEL, tuple(sorted(box.items())))
+    if key not in _TERRAIN_CACHE:
+        got = _nam3k_field({'lev_surface': 'on', 'var_HGT': 'on'},
+                           ('gh', 'orog', 'hgt'), what='surface height')
+        _TERRAIN_CACHE[key] = got
+    return _TERRAIN_CACHE[key]
+
+
+def _nomads_ceiling_agl():
+    """Cloud ceiling in HUNDREDS OF FEET AGL at F{FHR} off the grib filter,
+    for the models whose ceiling is not on the THREDDS relay (HRRR past F18,
+    and the NAM 3 km nest at any hour) -> (ceil_hft, lat2d, lon2d) or None.
+
+    Two requests, one level each — see the note above. Both are cropped
+    server-side to the active box, so a --sector frame pays for what it draws.
+
+    (_nam3k_field is named for the model it was written for, but it reads the
+    file and filter templates off the ACTIVE model like every other NOMADS
+    helper here, so it serves the HRRR wrfsfc path unchanged.)
+    """
+    got = _nam3k_field({'lev_cloud_ceiling': 'on', 'var_HGT': 'on'},
+                       ('gh', 'ceil', 'hgt'), what='cloud ceiling')
+    if got is None:
+        return None
+    ter = _nomads_terrain(_fetch_box())
+    if ter is None:
+        logging.error("The run carries a ceiling field but no surface height "
+                      "to reduce it against, so an AGL ceiling can't be built "
+                      "— the chart is skipped rather than drawn as MSL.")
+        return None
+    ceil_msl_m, la, lo = got
+    terrain_m = np.asarray(ter[0], dtype='float64')
+    ceil_msl_m = np.asarray(ceil_msl_m, dtype='float64')
+    if terrain_m.shape != ceil_msl_m.shape:
+        logging.error(f"Ceiling mesh {ceil_msl_m.shape} and terrain mesh "
+                      f"{terrain_m.shape} disagree; the reduction to AGL would "
+                      f"be meaningless. Chart skipped.")
+        return None
+    no_deck = ~np.isfinite(ceil_msl_m) | (np.abs(ceil_msl_m) > 1e10)
+    ceil_hft = np.clip((ceil_msl_m - terrain_m) / wm._CEIL_M_PER_FT / 100.0,
+                       0.0, wm._CEIL_MAX_HFT)
+    ceil_hft[no_deck] = wm._CEIL_MAX_HFT
+    return ceil_hft, la, lo
+
+
+def run_ceil():
+    """Cloud ceiling & flight category FORECAST — the other half of the flight
+    category at F{FHR}, sharing wm.render_ceil_chart (and therefore the ladder,
+    palette and key band) with the CONUS analysis.
+
+    EVERY MODEL BUT NAM 12 km AND ECMWF, which publish no ceiling anywhere.
+    GFS and HRRR-through-F18 read the field off the THREDDS relay; HRRR past
+    F18 and the NAM 3 km nest read it off the NOMADS grib filter with the
+    two-request fetch above, which is what lets the ceiling chart reach the
+    same F048 the visibility product does.
+
+    Every path reduces the model's MSL geopotential height to height above
+    ground before drawing (see the ceiling section in weather_maps.py). The
+    analysis chart skips that step entirely — RTMA's ceiling is already AGL.
+
+    No ob assimilation: there are no observations at a future valid time.
+
+    No ob assimilation: there are no observations at a future valid time."""
+    md = _md()
+    if MODEL not in ('hrrr', 'gfs', 'nam3k'):
+        logging.error(f"{md['label']} doesn't publish a cloud-ceiling field, so "
+                      f"there's no ceiling chart from this model — switch the "
+                      f"model to HRRR or the NAM 3 km nest (both resolve low "
+                      f"stratus) or GFS.")
+        return
+    logging.info(f"CONUS cloud ceiling forecast ({md['label']}, F{FHR:03d})...")
+    try:
+        if MODEL == 'nam3k' or (MODEL == 'hrrr' and _hrrr_off_thredds_span()):
+            got = _nomads_ceiling_agl()
+            if got is None:
+                return
+            ceil_hft, la, lo = got
+        else:
+            raw = _thredds_at_valid(['Geopotential_height_cloud_ceiling'])
+            ter = _thredds_at_valid(['Geopotential_height_surface'])
+            if raw is None:
+                return
+            if ter is None:
+                logging.error("The run carries a ceiling field but no surface "
+                              "height to reduce it against, so an AGL ceiling "
+                              "can't be built — the chart is skipped rather "
+                              "than drawn as MSL.")
+                return
+            ceil_msl_m, la, lo = raw
+            terrain_m = np.asarray(ter[0], dtype='float64')
+            ceil_msl_m = np.asarray(ceil_msl_m, dtype='float64')
+            if terrain_m.shape != ceil_msl_m.shape:
+                logging.error(f"Ceiling mesh {ceil_msl_m.shape} and terrain "
+                              f"mesh {terrain_m.shape} disagree; the reduction "
+                              f"to AGL would be meaningless. Chart skipped.")
+                return
+            # A deckless cell (NaN on HRRR, a cirrus-height value on GFS) lands
+            # past the ladder either way.
+            no_deck = ~np.isfinite(ceil_msl_m) | (np.abs(ceil_msl_m) > 1e10)
+            ceil_hft = np.clip(
+                (ceil_msl_m - terrain_m) / wm._CEIL_M_PER_FT / 100.0,
+                0.0, wm._CEIL_MAX_HFT)
+            ceil_hft[no_deck] = wm._CEIL_MAX_HFT
+    except Exception as e:
+        logging.error(f"Ceiling fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+
+    mslp_got, wind_got = _fetch_mslp_hpa(), _fetch_wind10()
+
+    def _overlay(ax):
+        _draw_mslp_overlay(ax, mslp_got)
+        _draw_wind_vectors(ax, wind_got)
+
+    arrows = wind_got is not None
+    src = (f"{md['label']} · cloud ceiling (MSL reduced to AGL) · F{FHR:03d} · "
+           f"model diagnostic, no obs"
+           + ("  ·  white: MSLP" if mslp_got else "")
+           + ("  ·  arrows: 10 m wind (longer = stronger)" if arrows else ""))
+    wm.render_ceil_chart(
+        lo, la, ceil_hft, VALID_DT or datetime.now(timezone.utc),
+        _title('Cloud Ceiling & Flight Category'),
+        f"fcst_{MODEL}_ceil_f{FHR:03d}",
+        src_note=src,
+        overlay=_overlay if (mslp_got is not None or arrows) else None,
+        # Current observations over a future valid time; never.
+        station_plots=False)
+
+
+def run_vis():
+    """Surface visibility & flight category FORECAST — the fog chart at
+    F{FHR}, sharing wm.render_vis_chart (and therefore the exact ladder,
+    palette and key band) with the CONUS analysis.
+
+    Every model here except ECMWF diagnoses a surface visibility field.
+    ECMWF's open-data set carries no visibility parameter at all, so that
+    backend is turned away with a note rather than silently drawing nothing.
+
+    NO OB ASSIMILATION, unlike the analysis: there are no observations at a
+    future valid time. What the chart shows is the model's own diagnostic,
+    and the source line says so.
+
+    HRRR reaches past the THREDDS feed's F18 wall through the same wrfsfc
+    side door the reflectivity and smoke products use."""
+    md = _md()
+    if md['kind'] == 'ecmwf':
+        logging.error("ECMWF's open-data set doesn't include a surface "
+                      "visibility field, so there's no fog chart from this "
+                      "model — switch the model to HRRR (best for fog), "
+                      "NAM 3 km, NAM or GFS.")
+        return
+    logging.info(f"CONUS surface visibility forecast ({md['label']}, F{FHR:03d})...")
+    try:
+        if MODEL == 'hrrr' and _hrrr_off_thredds_span():
+            got = _hrrr_wrfsfc(('vis',))['vis']
+        elif md['kind'] == 'thredds':
+            got = _thredds_at_valid(['Visibility_surface'])
+        else:
+            got = _nam3k_field({'lev_surface': 'on', 'var_VIS': 'on'},
+                               ('vis', 'visib'), what='VIS')
+    except Exception as e:
+        logging.error(f"Visibility fetch failed: {e}{_beyond_run_hint(str(e))}")
+        return
+    if got is None:
+        return
+    vis_m, la, lo = got
+    # Metres on every feed. The sanity ceiling is the engine's, not the top of
+    # the display ladder — the fill's transparent over-side is what leaves
+    # unrestricted air unpainted, and it only fires above the last boundary.
+    vis_sm = _phys(np.asarray(vis_m, dtype='float64') * wm._VIS_SM_PER_M,
+                   0.0, wm._VIS_MAX_SM)
+
+    mslp_got, wind_got = _fetch_mslp_hpa(), _fetch_wind10()
+
+    def _overlay(ax):
+        """The forecast side's own native-mesh overlays: house isobars with
+        H/L markers, and the eased 10 m wind arrows. Each rides its own model
+        mesh, which is why render_vis_chart takes a callback rather than a
+        second set of grids."""
+        _draw_mslp_overlay(ax, mslp_got)
+        _draw_wind_vectors(ax, wind_got)
+
+    arrows = wind_got is not None
+    src = (f"{md['label']} · surface visibility · F{FHR:03d} · model "
+           f"diagnostic, no obs" + ("  ·  white: MSLP" if mslp_got else "")
+           + ("  ·  arrows: 10 m wind (longer = stronger)" if arrows else ""))
+    wm.render_vis_chart(
+        lo, la, vis_sm, VALID_DT or datetime.now(timezone.utc),
+        _title('Surface Visibility & Flight Category'),
+        f"fcst_{MODEL}_vis_f{FHR:03d}",
+        src_note=src,
+        overlay=_overlay if (mslp_got is not None or arrows) else None,
+        # Never: the station models carry CURRENT observations, and this chart
+        # is valid in the future.
+        station_plots=False)
 
 
 def run_smoke(): _fcst_smoke('sfc')
@@ -4186,6 +4592,8 @@ COMMANDS = {
     'refc': run_refc,
     'simsat': run_simsat,
     'simwv': run_simwv,
+    'vis': run_vis,
+    'ceil': run_ceil,
     'dust': run_dust,
     'haboob': run_haboob,
     'smoke': run_smoke,
@@ -4351,12 +4759,12 @@ def _apply_model_patches():
     wm.fetch_goes_wv_single = lambda *a, **k: None
 
 
-def _resolve_run():
+def _resolve_run(command=None, need_fhr=0):
     kind = _md()['kind']
     if RUN_PIN is not None:
-        _apply_run_pin()
+        _apply_run_pin(command, need_fhr)
     elif kind == 'thredds':
-        _thredds_resolve_run()
+        _thredds_resolve_run(command, need_fhr)
     elif kind == 'nomads_filter':
         _nomads_resolve_run()
     else:
@@ -4371,7 +4779,25 @@ def _resolve_run():
 # 00/06/12/18z cycles) rather than the THREDDS NOAAPort feed (F18 on EVERY
 # cycle). Everything else on hrrr is THREDDS-fed and stops at F18.
 _HRRR_NOMADS_CMDS = {'simsat', 'simwv', 'smoke', 'smokecol', 'refc',
-                     'slpprecip', 'ptotal', 'p6', 'p12', 'p24'}
+                     'slpprecip', 'ptotal', 'p6', 'p12', 'p24', 'vis',
+                     'ceil'}
+
+# ...and the subset of those that touch NO THREDDS data at any hour, so they
+# can be drawn from a cycle UCAR hasn't relayed yet (_hrrr_nomads_latest).
+# The fill, the isobars and the wind arrows all come out of the same wrfsfc
+# file, and no engine call is handed a catalog.
+#
+# slpprecip is deliberately NOT here: its 1000-500 thickness dashes come off
+# the THREDDS isobaric feed, and running a cycle ahead of that feed would
+# either drop the lines or draw the previous run's. The profile family is out
+# for the same reason — it reaches the wrfprs files through the wm engines,
+# which are handed _active_catalog() for their own overlays.
+_HRRR_WRFSFC_ONLY_CMDS = _HRRR_NOMADS_CMDS - {'slpprecip'}
+
+
+def _hrrr_nomads_only(command):
+    """True when THIS request can run a cycle ahead of the UCAR relay."""
+    return MODEL == 'hrrr' and command in _HRRR_WRFSFC_ONLY_CMDS
 
 
 def _hrrr_off_thredds(command):
@@ -4474,6 +4900,12 @@ def _explain_no_hours(command):
 
 def main(argv=None):
     global MODEL, FHR, VALID_DT
+    # Undo any regional adapter that re-pointed the shared engine earlier in
+    # this process -- the map window runs CONUS forecasts in the same process
+    # as the OCONUS tabs, and this suite sets only the hooks it needs, so an
+    # Atlantic run's cyan coastlines and GFS-for-RAP swap used to survive into
+    # a CONUS forecast chart. See weather_maps.reset_engine.
+    wm.reset_engine()
     # This suite is CONUS-only, so give every chart the same US Interstate net
     # the CONUS analysis maps carry. Set here in main() (the entry point when
     # forecast_maps is run as a subprocess) rather than at module scope, so it
@@ -4525,9 +4957,22 @@ def main(argv=None):
                              "monsoon edge) can read as fronts in theta-e.")
     common.add_argument('--no-fronts', action='store_true',
                         help=argparse.SUPPRESS)   # legacy no-op (off is default)
+    common.add_argument('--roads', action='store_true',
+                        help='draw the road overlay (OFF by default on every '
+                             'map and region)')
     common.add_argument('--no-roads', action='store_true',
                         help='skip the road overlay (US Interstates and the '
                              'international major-highway net)')
+    common.add_argument('--boxology', action='store_true',
+                        help='thickness chart only: shade the boxes the '
+                             'isobars and thickness lines cut the map into '
+                             '-- red warm, blue cold, deeper as a box '
+                             'tightens (OFF by default; ignored elsewhere)')
+    common.add_argument('--temp-stamps', action='store_true',
+                        help='temperature products only (surface analysis, '
+                             '850/700/500 hPa temperature): print the value on '
+                             'a lat/lon lattice over the fill (OFF by default; '
+                             'ignored by every other product)')
 
     sub = parser.add_subparsers(dest='command', required=True, help='Map type target')
     for name, help_text in [
@@ -4570,6 +5015,8 @@ def main(argv=None):
         ('refc', 'Simulated composite reflectivity + 10 m wind (hrrr/nam3k only)'),
         ('simsat', 'Simulated IR satellite (hrrr/nam3k only)'),
         ('simwv', 'Simulated mid-level water vapor (hrrr only)'),
+        ('vis', 'Surface visibility & flight category / fog (not ecmwf)'),
+        ('ceil', 'Cloud ceiling & flight category (not nam/ecmwf)'),
         ('dust', 'Dust / blowing-dust potential (gust + dryness gates)'),
         ('haboob', 'Haboob potential (dust gate near simulated storm cells; not ecmwf)'),
         ('smoke', 'HRRR-Smoke near-surface smoke (MASSDEN 8 m; hrrr only)'),
@@ -4607,8 +5054,10 @@ def main(argv=None):
     DRAW_FRONTS = (bool(getattr(args, 'fronts', False))
                    and not getattr(args, 'no_fronts', False))
 
-    if getattr(args, 'no_roads', False):
-        wm.SHOW_ROADS = False
+    wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
+                     and not getattr(args, 'no_roads', False))
+    wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     MODEL = str(args.model).lower().strip()
     if MODEL not in MODELS:
@@ -4644,7 +5093,10 @@ def main(argv=None):
     hours = _parse_fhr_spec(args.fhr, MODELS[MODEL]['max_fhr'])
     _apply_model_patches()
     try:
-        _resolve_run()
+        # The command decides which feed 'latest' is resolved against, and the
+        # furthest hour asked for decides how much of that cycle has to be on
+        # the wire before it counts as posted.
+        _resolve_run(args.command, max(hours) if hours else 0)
     except Exception as e:
         logging.error(f"Couldn't work out which {_md()['label']} run to use: {e}")
         sys.exit(1)
@@ -4731,8 +5183,8 @@ def main(argv=None):
                 cmd += ['--sector', args.sector]
             if DRAW_FRONTS:
                 cmd += ['--fronts']
-            if getattr(args, 'no_roads', False):
-                cmd += ['--no-roads']
+            if wm.SHOW_ROADS:
+                cmd += ['--roads']
             return cmd
 
         names = [n for n in COMMANDS if n not in skip]

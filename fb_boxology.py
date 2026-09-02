@@ -1,0 +1,468 @@
+"""Boxology — thermal advection read off the isobar/thickness crossings.
+
+WHAT IT IS. On a MSLP + 1000-500 hPa thickness chart the two contour families
+cut the map into quadrilaterals. Where they cross at a wide angle the boxes are
+small, and the layer is being warmed or cooled hard; where they run parallel
+there are no boxes and nothing is happening. Hand analysts shade those regions
+red and blue by eye. This module does the same integral numerically and shades
+it, so the chart carries the answer the technique is reaching for instead of
+leaving every reader to do it in their head.
+
+WHY IT IS EXACT, NOT A RULE OF THUMB. Split the layer-mean geostrophic wind
+into the bottom-surface wind plus half the thermal wind, V = V0 + Vt/2. The
+thermal wind blows ALONG the thickness contours, so Vt . grad(h) is identically
+zero and
+
+    -V . grad(h)  =  -V0 . grad(h)
+
+exactly. Only the isobar-parallel flow advects thickness -- which is why the
+technique is allowed to ignore everything on the chart except the two contour
+families, and why it is not an approximation. Substituting the geostrophic
+relation V0 = (g/f) k x grad(Z0) turns the advection into a Jacobian of the two
+PLOTTED fields,
+
+    A  =  -(g/f) J(Z0, h)  =  -(g/f) |grad Z0| |grad h| sin(theta)
+
+with theta the crossing angle. Parallel contours give zero; perpendicular give
+the maximum. Nothing else in the atmosphere enters.
+
+WHY BOX AREA IS THE STRENGTH. Change variables from (x, y) to (Z0, h): the
+Jacobian of that map IS J, so |J| dx dy = dZ0 dh, and one box bounded by two
+consecutive isobars and two consecutive thickness lines integrates to
+
+    integral over box of A dA  =  -/+ (g/f) dZ0 dh
+
+the same magnitude for every box no matter its size or shape. Box COUNT carries
+the integral; box AREA carries the local intensity, because area and |J| are
+reciprocal: A_box = dZ0 dh / |J|. That reciprocity is the whole reason a
+forecaster can integrate this by eye, and it is why the alpha ramp below is
+keyed to intensity -- shading darkens exactly as the boxes shrink.
+
+Converted to temperature through the hypsometric relation h = (R/g) T ln 2,
+
+    dT/dt  =  -(g^2 / (f R ln 2)) J(Z0, h)          [K/s]
+
+which is what advection_field() returns (in K/day).
+
+TWO THINGS THIS IS DELIBERATELY SHAPED AROUND.
+
+  * SHADE WHAT IS DRAWN. J is a product of gradients, so it amplifies every
+    wiggle the eye never sees -- and shading that disagrees with the visible
+    crossing angles reads as a broken chart, not as extra information. Both
+    input fields are therefore smoothed here to match what the chart's own
+    contour calls smooth (draw_isobars uses sigma=3.0 internally; the pipeline
+    hands us thickness already at sigma=1.5), and the defaults below are those
+    numbers rather than whatever makes the field prettiest.
+  * GEOSTROPHY HAS A LATITUDE FLOOR. 1/f runs away at the equator, so a
+    tropical chart would shade a band of nonsense across its middle. The field
+    is faded out between LAT_FADE_LO and LAT_FADE_HI rather than cut at a
+    threshold, because a hard cut draws a straight line across the map that
+    looks like an analysis boundary.
+"""
+import logging
+
+import cartopy.crs as ccrs
+import numpy as np
+from scipy.ndimage import gaussian_filter
+
+# Physical constants (suite values; see docs/theory ch. 21).
+OMEGA = 7.2921e-5        # Earth rotation rate, rad/s
+G = 9.80665              # standard gravity, m/s^2
+R_D = 287.058            # dry-air gas constant, J/kg/K
+LN2 = np.log(2.0)        # ln(1000/500) -- the hypsometric factor for THIS layer
+EARTH_R = 6.371e6        # mean Earth radius, m
+
+# hPa -> geopotential metres at the 1000 hPa surface. The INVERSE of the
+# pipeline's own mslp = 1000 + Z1000/8, so the boxology reads the same field
+# the isobars were drawn from even on charts that carry true MSLP instead.
+HPA_TO_GPM = 8.0
+
+# K/day per unit Jacobian, before the 1/f. g^2/(R ln2) ~ 0.4833 K/s.
+_K = G * G / (R_D * LN2)
+
+# Colours: the suite's warm/cold pair, same red and blue as the H/L stamps and
+# the thickness line families, so the chart has one colour language.
+WARM_COLOR = '#FF4536'   # warm advection
+COLD_COLOR = '#2E7DFF'   # cold advection
+
+# Bands of |advection| in K/day -> (fill alpha, hatch density). Edges DOUBLE
+# each step (3, 6, 12, ... 384), which is a geometric ladder in box side too
+# (side ~ 1/sqrt(rate)) -- each band is the same VISUAL step down in box size,
+# right down to a ~43 km box at the top end. The floor is the point where the
+# technique stops having anything to say: at 50 deg, 3 K/day is a 490 km box,
+# a region a hand analyst would walk past. Set it lower and two thirds of a
+# mid-latitude chart shades.
+#
+# The FILL climbs from barely-there to a real stain as the boxes shrink --
+# "deeper" is the point, this is where a tight knot of crossings should read
+# as unmistakably intense, not just tinted. Hatch DENSITY climbs alongside it
+# so the strength survives a grayscale print, and the two families LEAN
+# OPPOSITE WAYS so the sign survives with it.
+BANDS = [
+    (3.0,     6.0, 0.04, 1),   # ~490-346 km -- background, barely a stain
+    (6.0,    12.0, 0.07, 1),   # ~346-245 km
+    (12.0,   24.0, 0.11, 2),   # ~245-173 km
+    (24.0,   48.0, 0.16, 2),   # ~173-122 km
+    (48.0,   96.0, 0.22, 3),   # ~122-87 km
+    (96.0,  192.0, 0.29, 4),   # ~87-61 km
+    (192.0, 384.0, 0.37, 5),   # ~61-43 km
+    (384.0, np.inf, 0.46, 6),  # <43 km -- a knot tight enough to name
+]
+# Hatch stroke opacity across the same bands -- the ramp the eye actually
+# reads. Kept separate from the fill alpha because contourf applies one alpha
+# to face and edge together, and a stroke faint enough to be a tasteful fill is
+# invisible as a line.
+HATCH_ALPHA = [0.20, 0.28, 0.37, 0.46, 0.56, 0.67, 0.80, 0.95]
+
+# Fill opacity for the BOX shading (shade_boxes), which is a different job
+# from the hatch overlay's fill. There the tint only had to outline a region
+# the hatching was already marking, so it stayed near-invisible; here the
+# colour IS the answer, and the fill in BANDS was far too faint to read over
+# the thickness ramp -- a shaded CONUS chart came out looking unshaded.
+# Ends at 0.82 rather than 1.0 so the isobars, thickness lines and precip
+# stay legible THROUGH the deepest box; opaque boxes would win an argument
+# with the chart they are annotating.
+FILL_ALPHA = [0.22, 0.31, 0.40, 0.49, 0.58, 0.67, 0.75, 0.82]
+WARM_HATCH, COLD_HATCH = '/', '\\'
+HATCH_LW = 0.55          # matplotlib's default hatch line is too fine to read
+
+# Equator fade (degrees). Nothing below LO, full strength above HI.
+LAT_FADE_LO, LAT_FADE_HI = 12.0, 20.0
+
+# Contour intervals the technique is being read against, for the box-size
+# diagnostic only -- they do NOT enter the advection itself.
+DEF_DP_HPA = 4.0         # isobar interval on the house surface charts
+DEF_DTHK_DAM = 6.0       # thickness interval on the house thickness charts
+
+ZORDER = 1.75            # over the thickness fill (1.2) and precip (1.6),
+                         # under the contour lines (2.2) and the H/L stamps
+
+
+def _metric(lon2d, lat2d):
+    """dx, dy in metres for a lon/lat mesh (lon along axis 1, lat along axis 0
+    -- the suite convention, same as the vorticity/divergence operators).
+
+    Longitude is unwrapped before differencing: on a global mesh the 0/360 seam
+    otherwise puts a 360-degree jump in one column, which becomes a near-zero
+    dx and a spike of advection down the edge of the map."""
+    lon = np.unwrap(np.radians(np.asarray(lon2d, dtype='float64')), axis=1)
+    lat = np.radians(np.asarray(lat2d, dtype='float64'))
+    dx = EARTH_R * np.cos(lat) * np.gradient(lon, axis=1)
+    dy = EARTH_R * np.gradient(lat, axis=0)
+    # A degenerate row/column (repeated coordinate) would divide by zero.
+    dx = np.where(np.abs(dx) < 1.0, np.nan, dx)
+    dy = np.where(np.abs(dy) < 1.0, np.nan, dy)
+    return dx, dy
+
+
+def advection_field(lon2d, lat2d, mslp_hpa, thk_dam,
+                    mslp_sigma=3.0, thk_sigma=0.0):
+    """Layer-mean (1000-500 hPa) geostrophic temperature advection, K/day.
+
+    Positive is warm advection. Returns a masked array -- masked over the
+    equatorial belt where the geostrophic relation does not hold.
+
+    ``mslp_sigma`` / ``thk_sigma`` are the EXTRA smoothing applied here. The
+    defaults assume the caller is the house thickness chart, which hands over
+    raw MSLP (draw_isobars will smooth it at sigma=3.0 when it draws it) and
+    thickness already smoothed at sigma=1.5. Match them to whatever the chart
+    actually contours; see the module docstring."""
+    lat = np.asarray(lat2d, dtype='float64')
+    p = np.asarray(mslp_hpa, dtype='float64')
+    h = np.asarray(thk_dam, dtype='float64') * 10.0        # dam -> m
+
+    if mslp_sigma:
+        p = gaussian_filter(p, sigma=mslp_sigma)
+    if thk_sigma:
+        h = gaussian_filter(h, sigma=thk_sigma)
+
+    z0 = (p - 1000.0) * HPA_TO_GPM                          # 1000 hPa height, m
+
+    dx, dy = _metric(lon2d, lat)
+    dzdx = np.gradient(z0, axis=1) / dx
+    dzdy = np.gradient(z0, axis=0) / dy
+    dhdx = np.gradient(h, axis=1) / dx
+    dhdy = np.gradient(h, axis=0) / dy
+
+    jac = dzdx * dhdy - dzdy * dhdx                         # dimensionless
+
+    # Equator fade: taper to zero through the belt rather than cutting a line
+    # across the chart, and drop the belt itself, where 1/f is meaningless.
+    #
+    # The belt is excluded from the DIVISION, not just from the result. Dividing
+    # first and masking after produces inf inside the belt, and inf * 0 (the
+    # taper's own zero) is nan, not zero -- so every chart reaching the tropics
+    # raised "invalid value encountered in multiply" on its way to an answer
+    # that was going to be masked regardless.
+    a = np.abs(lat)
+    belt = a < LAT_FADE_LO
+    f = 2.0 * OMEGA * np.sin(np.radians(lat))
+    f = np.where(belt, np.nan, f)
+    taper = np.clip((a - LAT_FADE_LO) / (LAT_FADE_HI - LAT_FADE_LO), 0.0, 1.0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        adv = -(_K / f) * jac * taper * 86400.0             # K/day
+
+    return np.ma.masked_invalid(np.ma.masked_where(belt, adv))
+
+
+def box_side_km(lon2d, lat2d, mslp_hpa, thk_dam,
+                dp_hpa=DEF_DP_HPA, dthk_dam=DEF_DTHK_DAM, **kw):
+    """Side of the equivalent square box, km -- the thing the eye is actually
+    measuring. A_box = dZ0 dh / |J|, so this is just the advection field read
+    back through the contour intervals; supplied for labelling and for the
+    self-test, not used by the shading."""
+    adv = advection_field(lon2d, lat2d, mslp_hpa, thk_dam, **kw)
+    f = 2.0 * OMEGA * np.sin(np.radians(np.asarray(lat2d, dtype='float64')))
+    dz = dp_hpa * HPA_TO_GPM
+    dh = dthk_dam * 10.0
+    with np.errstate(divide='ignore', invalid='ignore'):
+        area = _K * dz * dh * 86400.0 / (np.abs(f) * np.abs(adv))
+    return np.ma.masked_invalid(np.ma.sqrt(area)) / 1000.0
+
+
+def label_boxes(lon2d, lat2d, mslp_hpa, thk_dam,
+                dp_hpa=DEF_DP_HPA, dthk_dam=DEF_DTHK_DAM,
+                mslp_sigma=3.0, thk_sigma=0.0):
+    """Label the actual quadrilaterals the two contour families cut the map
+    into -- the BOXES, as drawn, not a smooth field standing in for them.
+
+    A box is one connected region over which both band indices are constant:
+    floor(p / dp) picks which pair of isobars you are between, floor(h / dthk)
+    which pair of thickness lines. The pair changes exactly where a contour is
+    drawn, so a region of constant (iz, ih) IS the polygon bounded by the four
+    lines around it. Nothing here has to trace or intersect a contour.
+
+    4-connectivity, not 8: two boxes touching only at a corner meet AT the
+    crossing point of one isobar and one thickness line, which is the one place
+    they are guaranteed to be different boxes. 8-connectivity welds them into a
+    single blob straddling the crossing -- exactly the feature being measured.
+
+    Returns (labels, count), labels 0 where nothing is boxed.
+    """
+    from scipy.ndimage import label as _label
+
+    p = np.asarray(mslp_hpa, dtype='float64')
+    h = np.asarray(thk_dam, dtype='float64')
+    if mslp_sigma:
+        p = gaussian_filter(p, sigma=mslp_sigma)
+    if thk_sigma:
+        h = gaussian_filter(h, sigma=thk_sigma)
+
+    iz = np.floor(p / float(dp_hpa))
+    ih = np.floor(h / float(dthk_dam))
+    good = np.isfinite(iz) & np.isfinite(ih)
+    # One integer per (isobar band, thickness band) pair. The multiplier only
+    # has to exceed the thickness-band span to keep pairs from colliding.
+    pair = np.where(good, iz * 100003.0 + ih, np.nan)
+
+    labels = np.zeros(pair.shape, dtype=np.int32)
+    n = 0
+    # ~10 isobar bands x ~10 thickness bands on a synoptic chart, so this loop
+    # is tens of iterations, not thousands.
+    for v in np.unique(pair[good]):
+        lab, k = _label(pair == v)
+        if k:
+            labels[lab > 0] = lab[lab > 0] + n
+            n += k
+    return labels, n
+
+
+def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
+                dp_hpa=DEF_DP_HPA, dthk_dam=DEF_DTHK_DAM,
+                drop_edge=True, **kw):
+    """Per-box band index: 0 = unshaded, +k = warm band k, -k = cold band k.
+
+    THE WHOLE TECHNIQUE, evaluated the way it is actually taught. Each box
+    integrates to the same quantum of advection (see the module docstring), so
+    a box's MEAN rate is that quantum over its own area -- big slack box, weak;
+    small tight box, strong. Every cell of a box gets its box's band, so a box
+    fills as one flat colour the way a hand analyst shades it, instead of the
+    smooth per-pixel field a contourf of the same quantity would give.
+
+    ``drop_edge`` discards boxes touching the frame: those are CUT boxes whose
+    measured area is the part that fits on the chart, not the box's real area,
+    so they would read as far tighter than they are. A hand analyst does not
+    count a box running off the map either.
+    """
+    from scipy.ndimage import mean as _lmean, sum as _lsum
+
+    labels, n = label_boxes(lon2d, lat2d, mslp_hpa, thk_dam,
+                            dp_hpa, dthk_dam, **kw)
+    out = np.zeros(labels.shape, dtype=np.int16)
+    if not n:
+        return out
+
+    adv = advection_field(lon2d, lat2d, mslp_hpa, thk_dam, **kw)
+    lat = np.asarray(lat2d, dtype='float64')
+    dx, dy = _metric(lon2d, lat)
+    cell = np.abs(dx * dy)                                  # m^2 per grid cell
+
+    idx = np.arange(1, n + 1)
+    area = np.asarray(_lsum(np.nan_to_num(cell), labels, idx))          # m^2
+    signed = np.asarray(_lmean(np.nan_to_num(adv.filled(0.0)), labels, idx))
+    fbar = np.asarray(_lmean(np.abs(2.0 * OMEGA * np.sin(np.radians(lat))),
+                             labels, idx))
+
+    # The quantum, per box: (g^2/(R ln2)) * dZ0 * dh / f, in K.m^2/day.
+    quantum = (_K * (dp_hpa * HPA_TO_GPM) * (dthk_dam * 10.0) * 86400.0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        rate = quantum / (fbar * area)                      # K/day, box mean
+
+    if drop_edge:
+        edge = set(np.unique(np.concatenate([
+            labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]])))
+        edge.discard(0)
+    else:
+        edge = set()
+
+    lo_edges = np.array([b[0] for b in BANDS])
+    for i, lab in enumerate(idx):
+        r = rate[i]
+        if lab in edge or not np.isfinite(r) or r < BANDS[0][0]:
+            continue
+        if signed[i] == 0.0:
+            continue
+        band = int(np.searchsorted(lo_edges, r, side='right'))   # 1..len(BANDS)
+        out[labels == lab] = band if signed[i] > 0 else -band
+    return out
+
+
+def shade_boxes(ax, lon2d, lat2d, mslp_hpa, thk_dam, *,
+                zorder=ZORDER, transform=None, alpha_scale=1.0, **kw):
+    """Fill each box solid: red warm, blue cold, deeper as the box tightens.
+
+    Drawn as ONE pcolormesh over a band-index field rather than a polygon per
+    box. pcolormesh takes the mesh as given, so it needs no assumption that the
+    grid is evenly spaced, and the band edges land exactly on the contour lines
+    already drawn on top of it -- which is the point: the colour has to stop
+    where the isobar is, or it is not shading a box.
+    """
+    import matplotlib.colors as mcolors
+
+    if transform is None:
+        transform = ccrs.PlateCarree()
+    band = box_shading(lon2d, lat2d, mslp_hpa, thk_dam, **kw)
+    if not np.any(band):
+        return None
+
+    nb = len(BANDS)
+    # Colour table indexed by band: cold -nb..-1, then warm 1..nb.
+    cold = [mcolors.to_rgba(COLD_COLOR, min(1.0, FILL_ALPHA[i] * alpha_scale))
+            for i in range(nb)][::-1]
+    warm = [mcolors.to_rgba(WARM_COLOR, min(1.0, FILL_ALPHA[i] * alpha_scale))
+            for i in range(nb)]
+    cmap = mcolors.ListedColormap(cold + warm)
+    # Bin edges around the integer band values, skipping 0 (unshaded).
+    levels = [-nb - 0.5] + [v + 0.5 for v in range(-nb, 0)] \
+             + [v + 0.5 for v in range(1, nb + 1)]
+    norm = mcolors.BoundaryNorm(levels, cmap.N)
+
+    shown = np.ma.masked_where(band == 0, band)
+    ax.pcolormesh(lon2d, lat2d, shown, cmap=cmap, norm=norm,
+                  shading='nearest', zorder=zorder, transform=transform)
+    return band
+
+
+def shade_boxology(ax, lon2d, lat2d, mslp_hpa, thk_dam, *,
+                   zorder=ZORDER, transform=None, **kw):
+    """Crosshatch warm (red) and cold (blue) advection onto ``ax``.
+
+    Returns the advection field so a caller can annotate from it. Never raises:
+    a failure here drops the overlay, never the chart."""
+    import matplotlib as mpl
+    import matplotlib.colors as mcolors
+
+    if transform is None:
+        transform = ccrs.PlateCarree()
+    adv = advection_field(lon2d, lat2d, mslp_hpa, thk_dam, **kw)
+    if adv is None or adv.count() == 0:
+        return None
+
+    prev_lw = mpl.rcParams.get('hatch.linewidth')
+    mpl.rcParams['hatch.linewidth'] = HATCH_LW
+    try:
+        for color, hatch, sign in ((WARM_COLOR, WARM_HATCH, 1.0),
+                                   (COLD_COLOR, COLD_HATCH, -1.0)):
+            # Multiply through by the sign so both passes read as "bigger is
+            # stronger" and the band table is written once.
+            signed = adv * sign
+            top = float(signed.max()) if signed.count() else 0.0
+            for i, (lo, hi, alpha, dens) in enumerate(BANDS):
+                if top <= lo:
+                    break
+                hi_eff = top + 1.0 if not np.isfinite(hi) else hi
+                # Two passes. contourf applies ONE alpha to face and edge, and
+                # the fill has to stay far fainter than the hatch, so the tint
+                # and the strokes are drawn separately.
+                ax.contourf(lon2d, lat2d, signed, levels=[lo, hi_eff],
+                            colors=[color], alpha=alpha, zorder=zorder,
+                            extend='neither', transform=transform)
+                cs = ax.contourf(lon2d, lat2d, signed, levels=[lo, hi_eff],
+                                 colors='none', hatches=[hatch * dens],
+                                 zorder=zorder + 0.01, extend='neither',
+                                 transform=transform)
+                edge = mcolors.to_rgba(color, HATCH_ALPHA[i])
+                try:
+                    cs.set_edgecolor(edge)
+                except Exception:
+                    # Older matplotlib exposes the parts as .collections.
+                    for c in getattr(cs, 'collections', []):
+                        c.set_edgecolor(edge)
+    except Exception as e:
+        logging.warning(f"Boxology: advection shading skipped ({e}).")
+        return None
+    finally:
+        if prev_lw is not None:
+            mpl.rcParams['hatch.linewidth'] = prev_lw
+    return adv
+
+
+def key_handles(n=3, hatched=False):
+    """Legend handles for the key band under the map: ``n`` chips per sign,
+    sampled off the 8-band ladder from slack to knotted-tight, each labelled
+    with the box size the threshold corresponds to at 50 deg so the reader can
+    go back to counting boxes with a calibrated eye.
+
+    ``hatched`` matches the chip to shade_boxology's crosshatch; the default
+    matches shade_boxes' solid fill, which is what the chart draws.
+
+    ``n=3`` (the default) is right for a standalone key -- e.g. the theory
+    figure -- where there is room to show the ramp has real depth. The house
+    thickness chart embeds this INTO the existing reference-line key band,
+    which has room for one more row, not three; it calls ``n=2`` (slack and
+    knotted only) to fit."""
+    from matplotlib.patches import Patch
+
+    n = max(2, min(n, len(BANDS)))
+    idx = sorted({0, len(BANDS) - 1} | {round(i * (len(BANDS) - 1) / (n - 1))
+                                        for i in range(n)})
+    labels = {0: 'slack', len(BANDS) - 1: 'knotted'}
+
+    def chip(color, hatch, i, sign_label):
+        lo, hi, alpha, dens = BANDS[i]
+        side = box_side_for_rate(lo)
+        end = labels.get(i, 'closing')
+        rate = f'>{lo:.0f}' if not np.isfinite(hi) else f'{lo:.0f}-{hi:.0f}'
+        # The chip has to be the swatch the map actually draws, at the alpha
+        # the map actually draws it: a solid chip beside crosshatched boxes
+        # (or a fully opaque one beside a 0.22 fill) is a key that describes a
+        # different chart.
+        return Patch(facecolor=color, alpha=1.0 if hatched else FILL_ALPHA[i],
+                     hatch=(hatch * dens) if hatched else None,
+                     edgecolor=color,
+                     label=f'{sign_label} \u2014 {end} box '
+                           f'(~{side:.0f} km, {rate} K/day)')
+
+    handles = [chip(WARM_COLOR, WARM_HATCH, i, 'warm advection') for i in idx]
+    handles += [chip(COLD_COLOR, COLD_HATCH, i, 'cold advection') for i in idx]
+    return handles
+
+
+def box_side_for_rate(k_per_day, lat=50.0, dp_hpa=DEF_DP_HPA,
+                      dthk_dam=DEF_DTHK_DAM):
+    """Side of the square box that produces ``k_per_day`` at ``lat``, km. The
+    inverse of the shading ramp, for labelling: it is what "this dark" means
+    back in the units the technique is actually read in."""
+    f = 2.0 * OMEGA * np.sin(np.radians(lat))
+    area = _K * (dp_hpa * HPA_TO_GPM) * (dthk_dam * 10.0) * 86400.0 / (f * k_per_day)
+    return float(np.sqrt(area)) / 1000.0

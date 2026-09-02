@@ -1617,13 +1617,28 @@ def draw_full_graphic():
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
 
+    # Dual-save, the way every other state product saves: a timestamped copy in
+    # the dated folder that nothing ever overwrites, and a stable copy at the
+    # product's top level that always points at the latest poster. This wrote
+    # one un-stamped file in the dated folder, so the morning poster and the
+    # afternoon reissue were the same name on the same day and the second one
+    # silently replaced the first.
     out_dir = fb_paths.output_dir("city7day")
-    path = os.path.join(out_dir, f"{CITY_KEY}_7day.png")
+    ts = datetime.now().strftime('%Y-%m-%d_%H%M%S')
     # No bbox_inches='tight': the tight pass expands the saved image past the
     # figure canvas (edge tick labels poke out) and paints that ring with the
     # flat facecolor, so the anti-tamper texture visibly stopped short of the
     # borders. The layout is full-bleed by design — save the exact canvas.
-    plt.savefig(path, dpi=130, facecolor=fig.get_facecolor())
+    _buf = io.BytesIO()
+    plt.savefig(_buf, format='png', dpi=130, facecolor=fig.get_facecolor())
+    _png = _buf.getvalue()
+    # One render, written twice -- the same bytes, so the archive copy and the
+    # latest copy can never disagree.
+    with open(os.path.join(out_dir, f"{CITY_KEY}_7day_{ts}.png"), 'wb') as f:
+        f.write(_png)
+    path = os.path.join(os.path.dirname(out_dir), f"{CITY_KEY}_7day.png")
+    with open(path, 'wb') as f:
+        f.write(_png)
     print(f"✅ Saved: {path}")
     plt.close()
 

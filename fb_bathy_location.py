@@ -411,13 +411,37 @@ def parse_utm(spec: str) -> Resolved:
 
 
 def parse_mgrs(spec: str) -> Resolved:
-    """MGRS is deliberately not implemented -- see the message."""
-    raise LocationError(
-        "MGRS is not supported. The 100 km square lettering has three "
-        "column schemes and a per-zone row offset, and a subtly wrong "
-        "implementation would put you kilometers off without any error. "
-        "Convert to UTM or lat/lon first, or install the 'mgrs' package and "
-        "wire it into parse_mgrs()."
+    """MGRS grid reference -> point, WGS84 only.
+
+    This used to refuse, on the grounds that the 100 km square lettering has
+    more than one column scheme and a per-zone row offset, so a subtly wrong
+    implementation lands kilometers off with nothing to catch it. That reason
+    was about the DATUM: the alternate column sets belong to Bessel-ellipsoid
+    datums (ED50, Tokyo), and this app is WGS84 end to end, where the scheme is
+    the standard one. fb_wxmath.from_mgrs implements it, checked against real
+    references in five zones including both zone exceptions and a southern
+    point (see test_wxmath.py) — which is what makes it safe to accept here.
+
+    A reference from a Bessel-datum chart still resolves silently to the wrong
+    place, so that limit is stated in the warning rather than assumed known."""
+    try:
+        import fb_wxmath
+    except ImportError as exc:                                # pragma: no cover
+        raise LocationError("MGRS input needs fb_wxmath") from exc
+    body = spec.split(":", 1)[1] if ":" in spec else spec
+    try:
+        lat, lon = fb_wxmath.from_mgrs(body)
+    except ValueError as exc:
+        raise LocationError(str(exc)) from None
+    _validate(lat, lon)
+    return _point(
+        lat,
+        lon,
+        how="MGRS",
+        warnings=["MGRS is read on WGS84. A reference plotted from a chart on "
+                  "a local datum (ED50, Tokyo) will resolve to the wrong "
+                  "place, without error."],
+        label=f"MGRS {body.strip().upper()} = {fmt_point(lat, lon)}",
     )
 
 

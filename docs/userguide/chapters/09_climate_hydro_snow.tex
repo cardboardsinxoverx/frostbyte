@@ -2,7 +2,7 @@
 \label{ch:climate}
 
 Three sub-tabs cover the longer time scales and the water cycle: large-scale climate
-patterns, rivers, and snow.
+patterns, rivers and the seabed under them, and snow.
 
 \begin{findbox}
 \textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Climate},
@@ -25,6 +25,14 @@ The \menu{Climate} sub-tab tracks the modes that steer weeks-to-months of weathe
 The \menu{Anomaly maps} card shows how far today's atmosphere departs from the
 1991--2020 climatology---500\,mb height, MSLP, or 2\,m temperature anomalies on a
 red/blue diverging scale.
+
+\begin{optbox}[Reading the anomaly maps]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{The hemispheres are discs} & \menu{NHEM} and \menu{SHEM} draw as round polar-stereographic charts running all the way to the equator. What matters at $70\degree$N is a ring around the pole, and a cylindrical map cuts that ring in half at the top edge while stretching it sideways. The sector regions stay rectangular, where that projection is the right answer.\\
+\textbf{A day, not an instant} & Temperature and MSLP are differenced as a true $24$-hour mean against the daily climatology, so a $12$Z analysis---which is near the overnight minimum across the U.S.---no longer reads as a continent-wide cold anomaly that is really just the time of day. $500$\,mb height has no diurnal cycle worth the trouble and stays the latest snapshot.\\
+\textbf{The scale fits the day} & The color ramp is chosen per run from the field itself rather than fixed, so a quiet CONUS summer and a Southern Hemisphere winter both use their own range instead of flattening into the middle two bins.\\
+\end{tabularx}
+\end{optbox}
 
 \begin{tipbox}
 \textbf{Point climate, not pattern climate?} For yesterday's highs and lows at an
@@ -49,6 +57,30 @@ The \menu{Hydrology} sub-tab plots NOAA river-gauge data. Pick a product and reg
 Clicking a georeferenced map and choosing \emph{River gauge here} pulls the point
 hydrograph for the nearest gauge---observed and forecast stage with the flood-category
 bands shaded (Chapter~\ref{ch:interactive}).
+
+\section{Bathymetry}
+\label{sec:bathy}
+
+The \menu{Bathymetry} card sits under the river rows on the \menu{Hydrology}
+sub-tab---the same question the gauges ask, pointed at the bed instead of the
+surface. It charts the seabed itself:
+\menu{Depth} renders depth-shaded terrain with contours and area statistics for a named
+place or a lat/lon box; \menu{Slope} and \menu{Ruggedness} derive seafloor steepness and
+texture; \menu{Profile} draws the depth cross-section along a typed route; and
+\menu{Point} looks up a spot depth with an independent GMRT cross-check. Data come from
+NOAA NCEI's multi-resolution global mosaic---roughly 10\,m cells in US coastal waters,
+GEBCO-class resolution elsewhere---and every chart names the source tier and cell size it
+was answered from. Depths are referenced to mean sea level, \emph{not} chart datum, and
+the maps say so: this is briefing imagery, not a navigation product.
+
+The \uikey{Map} button beside \uikey{Generate} opens the \textbf{interactive bathymetry
+map} in-app: click any point for a spot depth, click out a route for an instant profile,
+shift-drag a box for area statistics, and hover for a live depth readout. Explore on the
+map, then \uikey{Generate} the poster of what you found.
+
+\shot[0.62]{bathy_depth.png}{A seabed-depth chart of Monterey Bay---the submarine canyon
+plunges from the beach to abyssal depths. The plate lists depth range, area, water
+volume, and mean slope for the framed window.}{fig:bathy}
 
 \section{Snow}
 

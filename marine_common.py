@@ -63,18 +63,28 @@ def style_category_header(legend, accent):
 
 
 def frame_marine_window(obs_lons, obs_lats, fc_lons, fc_lats,
-                        base_ext, lon_clamp, lat_clamp):
-    """Frame the marine map on the storm PATH (observed + official forecast) instead of the
-    whole AOR. Bounds every finite track point, pads for the wind-radii / seas hazards, holds
-    a minimum size so a slow/stationary storm keeps geographic context, locks to `base_ext`'s
-    aspect ratio (so the figure + right-hand panel geometry is unchanged), and slides -- never
-    squashes -- the box back inside `lon_clamp`/`lat_clamp` (the wave field is a plain lon/lat
-    slice that cannot wrap). Returns `base_ext` unchanged on empty input or any failure."""
+                        base_ext, lon_clamp, lat_clamp, obs_tail=5):
+    """Frame the marine map on WHERE THE STORM IS AND WHERE IT IS GOING -- the current fix and
+    the official forecast track -- rather than on its whole life history. Only the last
+    `obs_tail` observed fixes (~24 h at 6-hourly b-deck spacing) are bound, so recent motion
+    still frames but a storm that crossed 40 deg of ocean since genesis no longer forces the
+    full-AOR box and shrinks the part a mariner is planning around to a corner of the chart.
+    The older observed track still DRAWS; it simply runs off the edge instead of setting it.
+
+    Pads for the wind-radii / seas hazards, holds a minimum size so a slow/stationary storm
+    keeps geographic context, locks to `base_ext`'s aspect ratio (so the figure + right-hand
+    panel geometry is unchanged), and slides -- never squashes -- the box back inside
+    `lon_clamp`/`lat_clamp` (the wave field is a plain lon/lat slice that cannot wrap).
+    Returns `base_ext` unchanged on empty input or any failure."""
     base = list(base_ext)
     try:
         aspect = (base[1] - base[0]) / (base[3] - base[2])          # width / height
-        xs = [float(v) for v in list(obs_lons) + list(fc_lons) if np.isfinite(float(v))]
-        ys = [float(v) for v in list(obs_lats) + list(fc_lats) if np.isfinite(float(v))]
+        # Tail slice, not the full history. `obs_tail=None` restores whole-track framing.
+        n = None if obs_tail is None else max(1, int(obs_tail))
+        ox = list(obs_lons)[-n:] if n else list(obs_lons)
+        oy = list(obs_lats)[-n:] if n else list(obs_lats)
+        xs = [float(v) for v in ox + list(fc_lons) if np.isfinite(float(v))]
+        ys = [float(v) for v in oy + list(fc_lats) if np.isfinite(float(v))]
         if not xs or not ys:
             return base
         x0, x1 = min(xs), max(xs)

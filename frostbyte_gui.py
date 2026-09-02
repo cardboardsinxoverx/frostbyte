@@ -12,7 +12,7 @@ side changes. The only thing that changed is the toolkit:
                               same FrostByte color tokens
     tk .after() UI marshal -> Qt signals/slots (thread-safe queued connections)
     tk.Canvas RangeSlider  -> a QWidget with a custom paintEvent
-    FigureCanvasTkAgg      -> FigureCanvasQTAgg (skew-T popup)
+    FigureCanvasTkAgg      -> FigureCanvasQTAgg (the live-figure viewer)
 
 Run:  python3 frostbyte_gui_qt.py
 Deps: pip install PyQt6   (matplotlib/Pillow already required by the project)
@@ -41,6 +41,20 @@ try:
     import fb_cities
 except Exception:
     fb_cities = None
+# The worldwide storm globe (the tropical picker's map form). Guarded the
+# same way: without it the Storm globe button says so and the dropdown
+# picker beside it is untouched.
+try:
+    import fb_storm_globe
+except Exception:
+    fb_storm_globe = None
+# The Tropical tab's background build schedule (which product for which storm,
+# and what is already fresh enough to skip). Guarded like the rest: without it
+# the tab is exactly the hand-driven tab it has always been.
+try:
+    import fb_trop_auto
+except Exception:
+    fb_trop_auto = None
 # --- end FrostByte paths ---
 import re
 import sys
@@ -48,12 +62,16 @@ import json
 import time
 import shlex
 import atexit
+import inspect
+import logging
 import shutil
+import filecmp
 import pathlib
 import webbrowser
 import signal
 import threading
 import subprocess
+from tkinter import filedialog
 try:
     # Kernel-enforced per-job memory/CPU ceiling (cgroup v2 scope). Degrades to a
     # no-op wrapper when unavailable, so a helper hiccup can never block a render.
@@ -61,13 +79,14 @@ try:
 except Exception:
     def _wrap_command(cmd, **_kw):
         return list(cmd)
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # matplotlib must resolve its Qt binding to PyQt6 for the embedded skew-T canvas.
 os.environ.setdefault("QT_API", "pyqt6")
 
-from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF, QEvent,
-                          QThread, pyqtSignal, pyqtSlot, QUrl, QDate)
+from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF,
+                          QEvent, QThread, QProcess, pyqtSignal, pyqtSlot,
+                          QUrl, QDate)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -76,7 +95,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy, QMessageBox,
     QDialog, QRadioButton, QButtonGroup, QMenu, QListWidget, QListWidgetItem,
     QTextBrowser, QCompleter, QCalendarWidget, QWidgetAction,
-    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox,
+    QInputDialog, QFileDialog, QSpinBox, QDialogButtonBox, QStackedWidget,
 )
 
 # Optional Claude-powered features (Explain-this-map, natural-language search).
@@ -113,6 +132,41 @@ try:
     import fb_diag
 except Exception:
     fb_diag = None
+try:
+    import fb_school_export
+except Exception:
+    fb_school_export = None
+# The three picker maps (Regional / State / Specialty). Guarded like the rest:
+# every panel builder returns early when this is None, and the tab is fully
+# usable without it — the maps aim the rows, they never launch anything.
+try:
+    import fb_pickmap
+    import fb_pickmap_data
+    import fb_pickmap_geo
+except Exception:
+    fb_pickmap = fb_pickmap_data = fb_pickmap_geo = None
+# The AWC AIR/SIGMET feed reader the Aviation picker paints live hazard
+# polygons from (shared with airsigmet_map.py, which draws the chart).
+# Guarded like the rest: without it the Aviation map is the plain region
+# picker it always was.
+try:
+    import fb_airsig_live
+except Exception:
+    fb_airsig_live = None
+# The raw observation behind a plotted station, for the meso globe's
+# right-click. Guarded like the rest: without it the point window still
+# shows everything the page sent, minus the station's own report.
+try:
+    import fb_station_report
+except Exception:
+    fb_station_report = None
+# What the NWS has out over a state, for the state picker's right-click.
+# Guarded like the rest; wwa_overlay reads the same feed but imports a
+# plotting stack to draw it, which the launcher must not pay for to ask.
+try:
+    import fb_alerts_live
+except Exception:
+    fb_alerts_live = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -315,22 +369,19 @@ from PIL import Image
 # them), so each gets a line on the boot window on its way past. The fractions
 # are an honest ordering of the work, not a timer — see fb_splash.
 if _BOOT:
-    _BOOT.step("Loading the plotting engine…", 0.10,
-               "matplotlib · Skew-T · sounding math")
-# skewt.py returns a matplotlib Figure; we embed it with the Qt Agg canvas.
-from skewt import generate_skewt_plot
-
-if _BOOT:
-    _BOOT.step("Loading the interactive viewer…", 0.22)
+    _BOOT.step("Loading the interactive viewer…", 0.10,
+               "interactive_viewer · matplotlib · numpy · Qt figure canvas")
 # Interactive (live-figure) viewer + in-process product rendering.
 import importlib.util
 import traceback
-from interactive_viewer import InteractiveViewer
+from interactive_viewer import PageView
 
 if _BOOT:
     _BOOT.step("Loading the sector maps…", 0.30,
-               "coastlines · sector boxes · station catalogs")
+               "sector_map · cartopy coastlines · CONUS sector boxes · "
+               "METAR/buoy/gauge catalogs")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
+from fb_flow import FlowLayout
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
@@ -393,10 +444,45 @@ def C(token):
     return _BRAND_FALLBACK.get(token, "#FF00FF")
 
 
+def _chevron_asset():
+    """Path to the combo-box drop-down chevron, written to the cache on first
+    use. Styling QComboBox::drop-down in QSS suppresses the platform arrow, and
+    Qt does not honor the CSS transparent-border triangle trick (it paints a
+    solid box), so the indicator has to come from an image. Returns a QSS-safe
+    url() path, or "" if the cache is not writable — the caller then leaves the
+    drop-down unstyled so the platform arrow comes back rather than nothing."""
+    color = C('text_muted')
+    path = os.path.join(fb_paths.CACHE_DIR, f"chevron_{color.lstrip('#')}.svg")
+    try:
+        if not os.path.isfile(path):
+            os.makedirs(fb_paths.CACHE_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="10" '
+                    'height="7" viewBox="0 0 10 7"><path d="M1 1.5 L5 5.5 L9 '
+                    f'1.5" fill="none" stroke="{color}" stroke-width="1.6" '
+                    'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    except Exception:                                        # noqa: BLE001
+        return ""
+    return path.replace("\\", "/")
+
+
 def build_stylesheet():
     """Assemble the app-wide QSS from the FrostByte color tokens. This is the Qt
     equivalent of the customtkinter theme: every widget class is styled once here
     so the whole app reads as one dark, cyan-accented system."""
+    _chevron = _chevron_asset()
+    # Every combo in the app is a picker; without an arrow a closed one reads as
+    # a plain text box, and an editable one (the DTG zone) doubly so.
+    _drop_down = f"""
+    QComboBox::drop-down {{
+        subcontrol-origin: padding; subcontrol-position: center right;
+        border: none; width: 20px;
+    }}
+    QComboBox::down-arrow {{
+        image: url({_chevron}); width: 10px; height: 7px; margin-right: 6px;
+    }}
+    """ if _chevron else ""
     return f"""
     QWidget {{
         background-color: {C('bg')};
@@ -441,6 +527,34 @@ def build_stylesheet():
     QPushButton#Ghost {{ background-color: transparent; color: {C('text_muted')}; }}
     QPushButton#Ghost:hover {{ background-color: {C('surface_high')}; }}
     QPushButton#Danger:hover {{ background-color: {C('danger')}; }}
+    /* Mesoanalysis parameter buttons (fb_mapwin). A wall of thirty of these
+       under the default accent fill reads as thirty active buttons, so the
+       resting state is deliberately quiet and CHECKED is the loud one -- the
+       highlighted parameter is how you keep your place while clicking around,
+       which is most of what makes the SPC page usable. */
+    QPushButton#Param {{
+        background-color: {C('surface')};
+        color: {C('text_muted')};
+        border: 1px solid {C('border')};
+        font-weight: normal;
+        padding: 5px 8px;
+    }}
+    QPushButton#Param:hover {{
+        background-color: {C('outline_btn_hover')};
+        color: {C('text')};
+        border: 1px solid {C('cyan')};
+    }}
+    QPushButton#Param:checked {{
+        background-color: {C('accent')};
+        color: {C('text')};
+        border: 1px solid {C('cyan_bright')};
+        font-weight: bold;
+    }}
+    QPushButton#Param:disabled {{
+        background-color: transparent;
+        color: {C('text_faint')};
+        border: 1px solid {C('surface_high')};
+    }}
 
     QLineEdit {{
         background-color: {C('surface')};
@@ -469,7 +583,7 @@ def build_stylesheet():
         padding: 4px 8px;
     }}
     QComboBox:disabled {{ color: {C('text_faint')}; background-color: {C('inset')}; }}
-    QComboBox::drop-down {{ border: none; width: 18px; }}
+    {_drop_down}
     QComboBox QAbstractItemView {{
         background-color: {C('inset')};
         color: {C('text')};
@@ -638,6 +752,8 @@ PLAIN_ENGLISH = {
     "Dust / Shamal Potential": "Middle-East shamal wind dust-storm potential.",
     "Haboob Potential": "Potential for a haboob — a wall of dust kicked up by thunderstorm outflow.",
     "Near-Surface Smoke (HRRR)": "Wildfire smoke concentration near the ground (what you'd breathe / smell).",
+    "Surface Visibility & Fog": "How far you can see at ground level, colored by flight category — where fog and haze are shutting visibility down.",
+    "Cloud Ceiling & Flight Category": "How low the cloud deck is, colored by flight category — the other half of what makes conditions IFR.",
     "Column Smoke (HRRR)": "Wildfire smoke through the whole air column (hazy skies overhead).",
     # ---- Upper air ----
     "925 mb Relative Humidity": "Humidity just above the surface (about 2,500 ft up).",
@@ -746,10 +862,13 @@ PLAIN_ENGLISH = {
     "AIRMET / SIGMET (Aviation)": "Aviation hazard advisories — turbulence, icing, thunderstorms for pilots.",
     "Climate Indices (MJO/ENSO)": "Big-picture climate patterns like El Nino/La Nina, MJO, AO and NAO.",
     "Anomaly Maps": "How far above or below normal the weather is (departures from average).",
+    "CFS Seasonal Outlook": "Next season's temperature, rain, ocean and pattern forecast from the CFS climate model.",
+    "CFS ENSO / Point Outlook": "El Nino forecast tracks and a month-by-month outlook for one spot.",
     "Hydrology / Rivers": "River levels and streamflow — flooding and drought conditions.",
     "Single River Gauge": "Water level and flow history at one specific river gauge.",
     "Snow (Depth & Water)": "Snowpack: how deep the snow is and how much water it holds.",
     "Astronomy (Sun & Moon)": "Sunrise, sunset, moon phase, twilight and night-sky info for a location.",
+    "Live Sky (animated dome)": "The sky over a location, moving as time passes — real time or sped up.",
     "Sun / Day-Night World Map": "A world map showing where it's day and night right now.",
     "Space Weather / Aurora": "Aurora (northern lights) forecast and solar/geomagnetic conditions.",
     "Space Weather Dashboard": "Solar wind, Kp index and other space-weather gauges at a glance.",
@@ -768,6 +887,8 @@ PLAIN_ENGLISH = {
     "State Warnings & Alerts (WWA)": "Active convective hazards for your state — tornado / severe watches and warnings, flash flood, Special Weather Statements — plus SPC watch boxes.",
     "State Non-Convective W/W": "Active synoptic watches and warnings for your state — winter, heat and cold, wind, fire, marine, tropical.",
     "State Advisories": "Active advisories for your state — heat, fog, wind, air quality — on their own map.",
+    "State Visibility & Fog": "How far you can see across your state right now, colored by flight category — where fog is down to a quarter mile and where it is not.",
+    "State Ceiling": "How low the cloud deck is across your state, colored by flight category — the other half of what makes conditions IFR.",
     "State Excessive Rain (WPC Day 1)": "Today's flash-flood / excessive-rainfall risk for your state, from the Weather Prediction Center.",
     "State Excessive Rain (WPC Day 2)": "Tomorrow's flash-flood / excessive-rainfall risk for your state.",
     "State Excessive Rain (WPC Day 3)": "Day-3 flash-flood / excessive-rainfall risk for your state.",
@@ -776,7 +897,8 @@ PLAIN_ENGLISH = {
     "Airport Forecast (TAF)": "Airport terminal aerodrome forecast (TAF) for pilots.",
     "State Alerts List": "A text list of active alerts for a state.",
     "Point Forecast": "The plain forecast for a city, ZIP or coordinates.",
-    "World Times / Clock": "Current time in time zones around the world (and UTC/Zulu).",
+    "World Times / Clock": "Zulu time, DTG and the current synoptic cycle, plus the "
+                           "time in zones around the world with their offsets.",
     "Unit Converter": "Convert between weather units (temperature, wind, pressure, distance).",
 }
 
@@ -787,6 +909,13 @@ PRODUCT_SYNONYMS = {
     "Cumulative ACE (Season)": ["ace", "accumulated cyclone energy", "season activity", "hurricane season", "busy season"],
     "Precipitable Water (PWAT)": ["moisture", "humid", "muggy", "tropical moisture", "atmospheric river"],
     "Surface 2 m Dewpoint": ["muggy", "sticky", "humidity", "comfort"],
+    "Surface Visibility & Fog": ["fog", "visibility", "vis", "mist", "haze",
+                                 "flight", "category", "ifr", "lifr", "mvfr",
+                                 "vfr", "aviation", "ceiling", "obscuration"],
+    "Cloud Ceiling & Flight Category": ["ceiling", "cig", "cloud base", "deck",
+                                        "stratus", "overcast", "flight",
+                                        "category", "ifr", "lifr", "mvfr",
+                                        "vfr", "aviation", "low clouds"],
     "1000-500 mb Thickness": ["rain snow line", "snow", "cold air"],
     "500 mb Relative Vorticity": ["trough", "ridge", "spin", "energy aloft"],
     "300 mb Wind Speed": ["jet stream", "upper winds"],
@@ -814,9 +943,17 @@ PRODUCT_SYNONYMS = {
     "Ensemble Plume (GEFS)": ["spaghetti", "ensemble", "confidence", "spread"],
     "AIRMET / SIGMET (Aviation)": ["aviation", "pilot", "turbulence", "icing", "flying"],
     "Climate Indices (MJO/ENSO)": ["el nino", "la nina", "enso", "mjo", "oscillation", "teleconnection"],
+    "CFS Seasonal Outlook": ["cfs", "cfsv2", "seasonal", "season", "outlook",
+                             "months ahead", "long range", "climate forecast",
+                             "winter outlook", "summer outlook", "hovmoller"],
+    "CFS ENSO / Point Outlook": ["cfs", "cfsv2", "nino", "nino 3.4", "el nino",
+                                 "la nina", "enso forecast", "seasonal plume",
+                                 "seasonal outlook for"],
     "Hydrology / Rivers": ["river", "flood", "streamflow", "drought", "water level"],
     "Snow (Depth & Water)": ["snow", "snowpack", "snowfall", "winter", "swe"],
     "Astronomy (Sun & Moon)": ["sunrise", "sunset", "moon", "twilight", "night sky", "golden hour"],
+    "Live Sky (animated dome)": ["live", "animated", "animation", "real time", "moving",
+                                 "planetarium", "sky dome", "time lapse"],
     "Sun / Day-Night World Map": ["daylight", "day night", "terminator", "sunrise", "sunset"],
     "Space Weather / Aurora": ["aurora", "northern lights", "solar storm", "kp", "geomagnetic"],
     "HF Radio Propagation": ["ham radio", "shortwave", "propagation", "muf", "bands"],
@@ -835,6 +972,12 @@ PRODUCT_SYNONYMS = {
                                       "special weather statement", "sps", "convective"],
     "State Non-Convective W/W": ["winter storm warning", "heat warning", "freeze",
                                  "wind warning", "red flag", "non-convective", "state"],
+    "State Visibility & Fog": ["fog", "visibility", "vis", "mist", "haze",
+                               "flight", "category", "ifr", "lifr", "mvfr",
+                               "vfr", "aviation", "valley fog", "obscuration"],
+    "State Ceiling": ["ceiling", "cig", "cloud base", "deck", "stratus",
+                      "overcast", "flight", "category", "ifr", "lifr", "mvfr",
+                      "vfr", "aviation", "low clouds"],
     "State Advisories": ["advisory", "advisories", "heat advisory", "dense fog",
                          "air quality", "state"],
     "State Excessive Rain (WPC Day 1)": ["flash flood", "flooding", "heavy rain",
@@ -846,19 +989,27 @@ PRODUCT_SYNONYMS = {
 }
 
 # Helper-strip text for tabs that have no single "current product" combo to
-# describe. Only the Regional Maps tab carries the *_map_type pickers the strip
-# was originally wired to, so without these the strip kept showing the last
-# regional product no matter which tab you were on.
+# describe. Only the Mesoanalysis tab's Products view carries the *_map_type
+# pickers the strip was originally wired to, so without these the strip kept
+# showing the last regional product no matter which tab you were on.
 TAB_HINTS = {
     "State Maps": "State Maps — full state weather maps, NWS forecasts, SPC severe and "
                   "WPC excessive-rain outlooks, active alerts, and city posters.",
     "Satellite & Radar": "Satellite & Radar — live imagery pickers. Choose a sector "
                          "on the map (or the combos above it); the side pane previews "
                          "what that view looks like right now.",
+    "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
+                    "SPC mesoanalysis page: pick a sector, then click parameters. "
+                    "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
+                    "bar style, and 🎞 Save loop sends it to the Preview deck. "
+                    "The view is always the minimal look; 💾 Save (and the Products "
+                    "view's Generate buttons) file a copy styled per the Saved-look "
+                    "dropdown — Broadcast (TV) or Minimal.",
     "Preview": "Preview — finished maps and animation loops land here; use the player "
                "controls to step, loop or export frames.",
-    "Utilities": "Utilities — housekeeping and one-off tools that sit outside the map "
-                 "products.",
+    "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
+                 "discussions, buoys and ships), the feed-status board, the desk "
+                 "calculators, and housekeeping for the cache and output folders.",
     "Guides": "Guides — the Weather School course plus the reading guides for satellite "
               "RGB products, radio weather and bathymetry.",
     "Settings": "Settings — API keys, defaults and preferences. Nothing here renders a map.",
@@ -867,13 +1018,13 @@ TAB_HINTS = {
 # Same idea one level down for the Satellite & Radar child tabs.
 SATRAD_SUBTAB_HINTS = {
     "Satellite": "Satellite — GOES / Himawari / Meteosat imagery and storm "
-                 "floaters. Click a sector on the map (or use the combos); the "
-                 "side pane previews that view live, and Generate renders the "
-                 "full product or an animation.",
+                 "floaters. Rest the cursor on a sector to drill the map into "
+                 "it, click to pick it (or use the combos), and Generate "
+                 "renders the full product or an animation.",
     "Radar": "Radar — NOAA MRMS mosaics for the US plus the RainViewer "
-             "worldwide composite. Click a sector, split one with Sub-sectors, "
-             "or SHIFT-drag a custom box; the side pane previews the echoes "
-             "there right now.",
+             "worldwide composite. Rest the cursor on a sector to drill in; "
+             "click to pick it, split one with Sub-sectors, or SHIFT-drag a "
+             "custom box.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -888,9 +1039,10 @@ SPECIALTY_SUBTAB_HINTS = {
     "Windrose": "Windrose — wind direction and speed climatology for a station.",
     "Space & Astro": "Space & Astro — sun/moon and twilight charts, the aurora polar "
                      "disc, space weather and HF propagation.",
-    "Climate": "Climate — teleconnection indices and anomaly maps against normals.",
-    "Hydrology": "Hydrology — river flood and streamflow maps, plus single-gauge "
-                 "hydrographs.",
+    "Climate": "Climate — teleconnection indices, anomaly maps against normals, "
+               "and CFSv2 seasonal outlooks out to nine months.",
+    "Hydrology": "Hydrology — river flood and streamflow maps, single-gauge "
+                 "hydrographs, and bathymetry (how deep the water is).",
     "Snow": "Snow — snow depth, snow water equivalent and snowfall analyses.",
 }
 
@@ -984,9 +1136,12 @@ _ERROR_PATTERNS = [
      "updating the FrostByte environment should fix it."),
 ]
 
-# Tab glyphs for the icon-polish pass (tab TEXT stays unchanged).
+# Tab glyphs for the icon-polish pass (tab TEXT stays unchanged). No
+# "Regional Maps" entry any more: the launcher merged into Mesoanalysis as
+# its Products sub-tab.
 TAB_GLYPH = {
-    "State Maps": "🗺", "Regional Maps": "🌎", "Satellite & Radar": "🛰",
+    "State Maps": "🗺", "Mesoanalysis": "🧭",
+    "Satellite & Radar": "🛰",
     "Specialty Plots": "📈",
     "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
 }
@@ -1001,6 +1156,21 @@ def _tokenize(text):
         return set()
     return {t for t in re.findall(r"[a-z0-9]+", str(text).lower())
             if len(t) > 1 and t not in _SEARCH_STOP}
+
+
+def _accepted_arg_count(fn):
+    """How many positional arguments `fn` will take, or None when it takes
+    any number (*args) and the question doesn't apply. Used to keep a
+    pass-through wrapper from forwarding a Qt signal argument the wrapped
+    method never asked for."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is p.VAR_POSITIONAL for p in params):
+        return None
+    return sum(1 for p in params
+               if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
 
 
 def _is_subsequence(sub, s):
@@ -1064,6 +1234,58 @@ SCRIPT_FILES = {
     "tn_md": "state maps/tn_md.py",
     "sc_md": "state maps/sc_md.py",
     "nc_md": "state maps/nc_md.py",
+    # State surface visibility / flight category -- the fog chart.
+    # Shared state_vis implementation; one thin wrapper per state.
+    "ga_vis": "state maps/ga_vis.py",
+    "fl_vis": "state maps/fl_vis.py",
+    "al_vis": "state maps/al_vis.py",
+    "ms_vis": "state maps/ms_vis.py",
+    "la_vis": "state maps/la_vis.py",
+    "pa_vis": "state maps/pa_vis.py",
+    "tn_vis": "state maps/tn_vis.py",
+    "sc_vis": "state maps/sc_vis.py",
+    "nc_vis": "state maps/nc_vis.py",
+    "ar_vis": "state maps/ar_vis.py",
+    "ca_vis": "state maps/ca_vis.py",
+    "co_vis": "state maps/co_vis.py",
+    "il_vis": "state maps/il_vis.py",
+    "ia_vis": "state maps/ia_vis.py",
+    "ks_vis": "state maps/ks_vis.py",
+    "mn_vis": "state maps/mn_vis.py",
+    "mo_vis": "state maps/mo_vis.py",
+    "mt_vis": "state maps/mt_vis.py",
+    "ne_vis": "state maps/ne_vis.py",
+    "oh_vis": "state maps/oh_vis.py",
+    "ok_vis": "state maps/ok_vis.py",
+    "tx_vis": "state maps/tx_vis.py",
+    "va_vis": "state maps/va_vis.py",
+    "wv_vis": "state maps/wv_vis.py",
+    # State cloud ceiling / flight category. Shares state_flightcat
+    # with the visibility chart; one thin wrapper per state.
+    "ga_ceil": "state maps/ga_ceil.py",
+    "fl_ceil": "state maps/fl_ceil.py",
+    "al_ceil": "state maps/al_ceil.py",
+    "ms_ceil": "state maps/ms_ceil.py",
+    "la_ceil": "state maps/la_ceil.py",
+    "pa_ceil": "state maps/pa_ceil.py",
+    "tn_ceil": "state maps/tn_ceil.py",
+    "sc_ceil": "state maps/sc_ceil.py",
+    "nc_ceil": "state maps/nc_ceil.py",
+    "ar_ceil": "state maps/ar_ceil.py",
+    "ca_ceil": "state maps/ca_ceil.py",
+    "co_ceil": "state maps/co_ceil.py",
+    "il_ceil": "state maps/il_ceil.py",
+    "ia_ceil": "state maps/ia_ceil.py",
+    "ks_ceil": "state maps/ks_ceil.py",
+    "mn_ceil": "state maps/mn_ceil.py",
+    "mo_ceil": "state maps/mo_ceil.py",
+    "mt_ceil": "state maps/mt_ceil.py",
+    "ne_ceil": "state maps/ne_ceil.py",
+    "oh_ceil": "state maps/oh_ceil.py",
+    "ok_ceil": "state maps/ok_ceil.py",
+    "tx_ceil": "state maps/tx_ceil.py",
+    "va_ceil": "state maps/va_ceil.py",
+    "wv_ceil": "state maps/wv_ceil.py",
     # State WPC Excessive Rainfall Outlook. One script per state; the day
     # (1/2/3) rides in as --day, the way the WWA split uses --non-convective.
     "ga_wpc": "state maps/ga_wpc.py",
@@ -1225,6 +1447,9 @@ SCRIPT_FILES = {
     "wpac_maps": "weather_maps_wpac.py",
     "epac_maps": "epac_weather_maps.py",
     "cpac_maps": "cpac_weather_maps.py",
+    # GFS adapter for the US areas RAP cannot reach (Hawaii, Alaska,
+    # Puerto Rico, and the whole-country overview). See us_weather_maps.py.
+    "us_maps": "us_weather_maps.py",
     "mideast_maps": "mideast_weather_maps.py",
     "antarctica_maps": "antarctica_weather_maps.py",
     "antarctica_fcst": "antarctica_forecast_maps.py",
@@ -1267,6 +1492,10 @@ SCRIPT_FILES = {
     "gefs_plume": "gefs_plume_meteogram.py",
     "climate_indices": "climate_indices.py",
     "anomaly_maps": "anomaly_maps.py",
+    # CFSv2 seasonal outlooks — maps + Hovmoller (cfs_maps) and the ENSO plume
+    # + point seasonal meteogram (cfs_plume); shared fetch layer in cfs_common.
+    "cfs_maps": "cfs_maps.py",
+    "cfs_plume": "cfs_plume.py",
     "hydro_maps": "hydro_maps.py",
     "snow_maps": "snow_maps.py",
     "gis_export": "gis_export.py",
@@ -1279,8 +1508,104 @@ SCRIPT_FILES = {
     # unreviewed path runs inside the poster script instead.
     "city_discussion": "city_discussion.py",
     "tc_recon": "tc_recon.py",
+    # Text products, marine observations and the feed-status board. Deliberately
+    # a separate CLI from main_cli: frostbyte.py imports cartopy, geopandas and
+    # matplotlib at module scope, which is four seconds of nothing before an
+    # 8 KB forecast discussion can come back.
+    "wx_text": "wx_text.py",
+    "location_watch": "location_watch.py",
+    "adeck_watch": "adeck_watch.py",
 }
 
+# The two looks a SAVED regional/mesoanalysis product can have — (label,
+# value) pairs for the "Saved look" dropdown on the Mesoanalysis tab. The
+# value is what settings.json stores and what decides the FB_LITE env; the
+# label is display only. fb_mapwin.SAVED_LOOKS is the deliberate twin for the
+# Browse strip's combo (this module must build the Products page even when
+# fb_mapwin fails to import, so neither can own the constant for both); the
+# two sync BY VALUE, so a label edit is cosmetic, not breaking.
+SAVED_LOOKS = (("Broadcast (TV)", "tv"), ("Minimal", "minimal"))
+
+# The engines whose SAVED files the dropdown governs: the wm family plus its
+# satellites — everything the Mesoanalysis tab (Browse or Products) launches.
+# Keyed by script basename so _saved_look_env can gate at the one place every
+# static run passes through instead of threading a flag into a dozen
+# on_run_* handlers. Products outside this set (state maps, tropical,
+# specialty) keep their broadcast plate whatever the dropdown says — it is a
+# regional-suite choice, not an app-wide theme.
+_MINIMAL_LOOK_SCRIPTS = frozenset(
+    os.path.basename(SCRIPT_FILES[k]) for k in (
+        "conus_maps", "us_maps", "atl_maps", "epac_maps", "cpac_maps",
+        "eu_maps", "mideast_maps", "wpac_maps", "au_maps",
+        "arctic_maps", "arctic_fcst", "arctic_polar",
+        "antarctica_maps", "antarctica_fcst", "antarctica_polar",
+        "fcst_maps", "severe14",
+    ))
+
+# --- Utilities menus --------------------------------------------------------
+# The NWS text products worth putting in a menu, and what they are. Any PIL the
+# NWS issues works — the combo is editable — so this is the common set, not a
+# whitelist. Kept beside the GUI rather than imported from wx_text so building
+# the tab never depends on the fetch layer being importable.
+_NWS_PILS = [
+    ("AFD", "Area Forecast Discussion — the reasoning behind the forecast"),
+    ("HWO", "Hazardous Weather Outlook — days 1-7 hazards"),
+    ("SPS", "Special Weather Statement — sub-warning hazards now"),
+    ("NOW", "Short Term Forecast — the next few hours"),
+    ("ZFP", "Zone Forecast Product — the worded public forecast"),
+    ("LSR", "Local Storm Report — what was observed on the ground"),
+    ("PNS", "Public Information Statement — surveys, records, notices"),
+    ("CLI", "Daily Climate Report — yesterday against the record"),
+    ("RWR", "Regional Weather Roundup — a state's obs in one table"),
+    ("RTP", "Regional Temperature/Precipitation table"),
+    ("FWF", "Fire Weather Forecast"),
+    ("ESF", "Hydrologic Outlook"),
+    ("FFA", "Flood Watch"),
+    ("SVS", "Severe Weather Statement — follow-ups on live warnings"),
+    ("TCD", "Tropical Cyclone Discussion (NHC/CPHC)"),
+    ("TCP", "Tropical Cyclone Public Advisory"),
+    ("TCM", "Tropical Cyclone Forecast/Advisory — the numbers"),
+    ("TWO", "Tropical Weather Outlook — 7-day formation odds"),
+    ("TWD", "Tropical Weather Discussion — the whole basin"),
+]
+_MARINE_PILS = [
+    ("CWF", "Coastal Waters Forecast"),
+    ("NSH", "Nearshore Marine Forecast"),
+    ("OFF", "Offshore Waters Forecast"),
+    ("HSF", "High Seas Forecast"),
+    ("MIM", "Marine Interpretation Message"),
+    ("SMW", "Special Marine Warning"),
+    ("MWS", "Marine Weather Statement"),
+]
+
+# Zones offered in the time card. 'local' resolves at conversion time to
+# whatever the workstation is set to, which is the one people want most and the
+# one an IANA list cannot name. The rest are the ones a US forecaster with an
+# overseas beat actually reaches for; the combo is editable for the others.
+_TIMEZONE_CHOICES = [
+    "local", "UTC", "US/Eastern", "US/Central", "US/Mountain", "US/Pacific",
+    "US/Alaska", "Pacific/Honolulu", "Europe/London", "Europe/Berlin",
+    "Asia/Tokyo", "Asia/Manila", "Asia/Dubai", "Australia/Sydney",
+]
+
+try:
+    import fb_units
+    _UNIT_CATEGORIES = fb_units.categories()
+except Exception:                                            # noqa: BLE001
+    fb_units = None
+    _UNIT_CATEGORIES = {}
+
+# The desk math behind the calculator cards. Imported directly, not shelled
+# out to: it is pure stdlib arithmetic with no network and no matplotlib, so a
+# heat index answers in the time it takes to click the button.
+try:
+    import fb_wxmath
+except Exception:                                            # noqa: BLE001
+    fb_wxmath = None
+
+# The output root as it stood at import. Settings → Output folder can move it
+# mid-session, so anything that RUNS later must read fb_paths.OUTPUT_DIR rather
+# than this constant, which does not follow the change.
 OUTPUT_DIR = fb_paths.OUTPUT_DIR
 try:
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -1304,6 +1629,123 @@ PREVIEW_ROOT = os.path.join(fb_paths.CACHE_DIR, "preview")
 # a second output tree.
 PREVIEW_KEEP_DAYS = 3
 
+# How old a globe product may grow before the background refresher rebuilds
+# it. 45 minutes rides the RAP/HRRR hourly cadence with headroom; GFS-driven
+# products simply re-blend the same run until the next one lands.
+GLOBE_REFRESH_S = 45 * 60
+
+# How old the storm globe may be before opening it re-asks the feeds. The
+# advisory cycle is six-hourly and the b-decks update on the same beat, so
+# a twenty-minute-old map is the same map -- this only decides whether
+# opening the window costs every feed a request or none.
+STORM_GLOBE_FRESH_S = 20 * 60
+
+# How stale the Specialty hub's live-storm dots may get before the next look
+# at the tab re-asks the feeds. Shorter than the globe's window because this
+# is two small text fetches rather than a build, and the dots are the first
+# thing the tab says.
+SPECIALTY_STORMS_FRESH_S = 5 * 60
+
+# How stale the Aviation picker's live AIR/SIGMET polygons may get before the
+# next look at the tab re-asks the AWC feeds. SIGMETs are issued and amended
+# continuously, so this sits on the storms' five-minute beat: two small JSON
+# fetches, and the polygons are what the tab exists to show.
+AIRSIG_FRESH_S = 5 * 60
+
+# Worker threads that were still running when the window closed. They are
+# reparented out of the window and parked here so Python does not collect
+# them and Qt does not destroy them mid-run -- see WeatherLauncherApp's
+# closeEvent. Nothing ever reads this list; holding the reference IS the
+# job, and the process exits from under them moments later.
+_ORPHANED_WORKERS = []
+
+# The run stamp a product puts in a filename: the `_2026-08-19_061545` that
+# save_frostbyte_figure appends to its dated copy, or the `_20260819_101935`
+# city_discussion stamps a whole run's files with. Anchored on both sides so a
+# plain date in a name (astro's `_20260810_0045`) is not mistaken for one.
+PREVIEW_RUN_STAMP = re.compile(r"_(\d{4}-\d{2}-\d{2}_\d{6}|\d{8}_\d{6})(?=\.|_|$)")
+# How far apart a stable copy and its dated twin may be written and still be
+# read as the same run. They go down back-to-back inside one save call, so this
+# only has to be wider than a slow disk -- wide enough to be sure, narrow enough
+# that yesterday's leftover twin is never carried in place of today's.
+PREVIEW_TWIN_WINDOW = 900
+
+# How many dated folders "📁 Find my map" will step back through looking for one
+# that actually holds a file, when there is no result on screen to answer with.
+# A handful covers the empty folders a cancelled or failed run leaves behind
+# without turning a button press into a walk of the whole tree.
+_NEWEST_OUTPUT_TRIES = 8
+
+# Products that ship a browser-side copy (the interactive Skew-T, meteogram,
+# plume and track viewers) announce it on stdout the same way they announce the
+# PNG. Keeping it to a marker line means a product opts in by printing one
+# string, and the GUI needs no per-product table of which ones have an export.
+#
+# BOTH run paths need this: the static subprocess reads it off the pipe, and the
+# in-process interactive renderer tees the product's stdout into the job card,
+# where the same line arrives. A tropical run in Interactive mode still writes
+# its track viewer — it just used to have no way to offer it.
+_INTERACTIVE_RE = re.compile(r'🌐\s*Interactive:\s*(\S+\.html)')
+
+
+def _anim_pad_filter(first_frame):
+    """ffmpeg -vf for a frame set: even dimensions (libx264 refuses odd), and
+    every frame scaled/padded onto the first one's canvas so a stray odd-sized
+    frame cannot kill the encode. The same filter weather_maps'
+    _finish_animation builds, computed with QImage instead of pyplot because
+    this is the GUI and the frame is already a PNG on disk."""
+    img = QImage(first_frame)
+    if not img.isNull():
+        w = img.width() - (img.width() % 2)
+        h = img.height() - (img.height() % 2)
+        if w > 0 and h > 0:
+            return (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
+    return "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+
+
+def _encode_anim_mp4(frames_dir, frames, fps, vf):
+    """Encode frame_%03d.png into anim.mp4, returning (mp4_path, note) --
+    the encode half of weather_maps._finish_animation, minus the manifest
+    print (the caller IS the GUI; there is no stdout pipe to announce on).
+    No Qt in here, so it can run on a worker thread. A missing ffmpeg or a
+    failed encode is a NOTE, not an error: the deck's flip-player runs off
+    the frames alone, exactly as it does for an engine run whose encode
+    failed."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        try:
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            return "", ("ffmpeg not found. Install ffmpeg, or: "
+                        "pip install imageio-ffmpeg")
+    mp4 = os.path.join(frames_dir, "anim.mp4")
+    cmd = [exe, "-y", "-framerate", str(fps),
+           "-i", os.path.join(frames_dir, "frame_%03d.png"),
+           "-vf", vf, "-c:v", "libx264", "-crf", "18",
+           "-pix_fmt", "yuv420p", mp4]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except Exception as e:
+        err = (getattr(e, "stderr", "") or str(e)).strip()[-300:]
+        return "", f"ffmpeg failed: {err}"
+    return mp4, ""
+
+
+def _resolve_interactive_pages(log_text):
+    """Every interactive viewer a run reported, in save order, deduped and
+    filtered to files that actually exist — a product that announced an export
+    it did not finish would otherwise get a button onto an empty pane."""
+    out, seen = [], set()
+    for m in _INTERACTIVE_RE.finditer(log_text or ""):
+        p = m.group(1).strip()
+        if p not in seen and os.path.exists(p):
+            seen.add(p)
+            out.append(p)
+    return out
+
+
 # ============================================================================
 # Script runner — the CTk run_script_in_thread, re-expressed with Qt signals.
 # The subprocess-reading loop is byte-for-byte the same; only the UI marshaling
@@ -1321,10 +1763,11 @@ class ScriptRunner(QObject):
     sig_preview_text = pyqtSignal(str)
     sig_anim = pyqtSignal(str, int, int, str, str)   # dir, count, fps, mp4, note
     sig_error_box = pyqtSignal(str)
+    sig_interactive = pyqtSignal(list)     # emitted HTML viewers this run wrote
     sig_done = pyqtSignal(bool)
 
     def __init__(self, command, output_image_name=None, want_anim=False,
-                 want_preview=True, out_root=None):
+                 want_preview=True, out_root=None, extra_env=None):
         super().__init__()
         self.command = command
         self.output_image_name = output_image_name
@@ -1334,6 +1777,9 @@ class ScriptRunner(QObject):
         # output tree); the GUI passes the preview scratch when a render is
         # meant to be looked at before it is kept.
         self.out_root = out_root
+        # Extra env for THIS job's subprocess — the Saved-look dropdown's
+        # FB_LITE=1 rides in here (see _saved_look_env). None = nothing extra.
+        self.extra_env = dict(extra_env) if extra_env else None
         self.process = None            # live Popen handle (its own process group)
         self.cancelled = False
         self._progress_re = re.compile(r'^PROGRESS\s+([0-9.]+)\s+(.*)$')
@@ -1394,6 +1840,13 @@ class ScriptRunner(QObject):
                 return [m[-1].strip()]
         return []
 
+    def _resolve_interactive(self, log_text_pure):
+        """Every interactive viewer this run reported. See the module-level
+        _resolve_interactive_pages — the in-process renderer needs the same
+        scrape, so the implementation is shared rather than living on whichever
+        runner grew it first."""
+        return _resolve_interactive_pages(log_text_pure)
+
     def _execute(self):
         _finstate = {"done": False}
 
@@ -1424,6 +1877,8 @@ class ScriptRunner(QObject):
             # under the same root without knowing anything about previewing.
             if self.out_root:
                 child_env["FROSTBYTE_OUTPUT"] = self.out_root
+            if self.extra_env:
+                child_env.update(self.extra_env)
             # Wrap in a resource-capped cgroup scope so the whole job tree (this
             # script + every frame-pool worker) shares one hard MemoryMax and can
             # never OOM the desktop; no-op if scopes are unavailable. `--scope`
@@ -1497,6 +1952,13 @@ class ScriptRunner(QObject):
                         self.sig_log.emit("\nAnimation manifest missing/short; nothing to play.\n")
                     return
 
+                # Interactive viewers are independent of the preview path: a
+                # product can write one whether or not the GUI asked for a
+                # preview, and a text-only run can still have produced one.
+                _pages = self._resolve_interactive("\n".join(stdout_lines))
+                if _pages:
+                    self.sig_interactive.emit(_pages)
+
                 if self.want_preview and self.output_image_name:
                     time.sleep(0.3)
                     log_text_pure = "\n".join(stdout_lines)
@@ -1548,33 +2010,10 @@ class ScriptRunner(QObject):
 
 
 # ============================================================================
-# Skew-T worker — runs generate_skewt_plot off-thread, hands the Figure back.
-# ============================================================================
-class SkewtWorker(QObject):
-    sig_fig = pyqtSignal(object)
-    sig_error = pyqtSignal(str)
-
-    def __init__(self, args):
-        super().__init__()
-        self.args = args
-
-    def start(self):
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def _run(self):
-        import asyncio
-        try:
-            fig = asyncio.run(generate_skewt_plot(self.args))
-            self.sig_fig.emit(fig)
-        except Exception as e:
-            self.sig_error.emit(str(e))
-
-
-# ============================================================================
 # In-process product rendering — the mechanism behind "Interactive" mode.
 # A worker script that implements `render_interactive(argv) -> list[Page]` is
-# imported once and called off-thread; its live figures are handed to the shared
-# InteractiveViewer. Scripts without the hook fall back to the static subprocess.
+# imported once and called off-thread; its live figures are handed to the one
+# ProductWindow. Scripts without the hook fall back to the static subprocess.
 # ============================================================================
 _PRODUCT_MODULES = {}
 
@@ -1604,12 +2043,16 @@ class ProductRenderWorker(QObject):
     sig_unsupported = pyqtSignal()         # no render_interactive hook -> fall back
     sig_error = pyqtSignal(str)
     sig_log = pyqtSignal(str)
+    sig_interactive = pyqtSignal(list)     # browser-side viewers this run wrote
 
     def __init__(self, script_path, argv, run_title):
         super().__init__()
         self.script_path = script_path
         self.argv = list(argv)
         self.run_title = run_title
+        # The teed stdout, kept so the interactive-viewer marker can be scraped
+        # out of it once the render finishes.
+        self._out = []
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -1651,12 +2094,32 @@ class ProductRenderWorker(QObject):
                     self._emit(s)
                 return len(s)
 
-        tee = _Tee(self.sig_log.emit)
+        def _keep(s):
+            # Buffer as well as forward: an in-process render still writes its
+            # browser-side viewer, and the marker announcing it comes through
+            # here rather than off a subprocess pipe.
+            self._out.append(s)
+            self.sig_log.emit(s)
+
+        tee = _Tee(_keep)
         try:
             with contextlib.redirect_stdout(tee), contextlib.redirect_stderr(tee):
                 pages = hook(self.argv)
+            _pages = _resolve_interactive_pages("".join(self._out))
+            if _pages:
+                self.sig_interactive.emit(_pages)
             self.sig_pages.emit(pages, self.run_title)
-        except Exception:
+        except BaseException:
+            # BaseException, not Exception. An engine's main() can raise
+            # SystemExit -- argparse does it on a bad flag, and a product does
+            # it to bail out -- and SystemExit is NOT an Exception. Catching
+            # only Exception let it kill the render thread with no signal
+            # emitted at all, which strands the caller: the panel's _active
+            # never clears, the queue never drains, and the status bar sits on
+            # "1 queued" forever with nothing to say why.
+            #
+            # Every exit path has to emit a terminal signal. Whatever went
+            # wrong, someone is waiting to be told it is over.
             self.sig_error.emit(traceback.format_exc())
 
 
@@ -1738,6 +2201,50 @@ class JobCard(QFrame):
         self.log.setReadOnly(True)
         self.log.setFixedHeight(104)
         root.addWidget(self.log)
+
+        # Row for the interactive viewers this run wrote. Hidden until a run
+        # actually reports one, so a card for a product with no browser-side
+        # copy looks exactly as it always has.
+        self._web_host = QWidget()
+        self._web_row = QHBoxLayout(self._web_host)
+        self._web_row.setContentsMargins(0, 2, 0, 0)
+        self._web_row.setSpacing(6)
+        self._web_row.addStretch(1)          # buttons insert ahead of this
+        self._web_host.hide()
+        root.addWidget(self._web_host)
+        self._web_pages = []
+
+    def add_interactive(self, paths, opener):
+        """Show a button per interactive viewer this run produced. `opener` is
+        called with the path when one is clicked."""
+        try:
+            for p in paths:
+                if p in self._web_pages:
+                    continue
+                self._web_pages.append(p)
+                name = os.path.splitext(os.path.basename(p))[0]
+                # The basename is the product's full slug (storm, cycle, tau);
+                # a card is narrow, so lead with the verb and let the tooltip
+                # carry the identity.
+                btn = QPushButton("🌐 Interactive")
+                btn.setToolTip(f"Open the interactive version of this product\n"
+                               f"in a browser pane:\n    {name}")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setStyleSheet(
+                    "QPushButton {"
+                    f"  background:{C('outline_btn_bg')}; color:{C('cyan')};"
+                    f"  border:1px solid {C('cyan')}; border-radius:5px;"
+                    "   padding:2px 10px; font-size:11px; font-weight:bold;"
+                    "}"
+                    f"QPushButton:hover {{ background:{C('outline_btn_hover')}; }}")
+                btn.clicked.connect(lambda _=False, path=p: opener(path))
+                # Insert before the trailing stretch so a second viewer lands
+                # next to the first rather than after the spacer.
+                self._web_row.insertWidget(self._web_row.count() - 1, btn)
+            if self._web_pages:
+                self._web_host.show()
+        except RuntimeError:
+            pass
 
     def _set_border(self, color):
         try:
@@ -1998,9 +2505,52 @@ class PreviewLabel(QLabel):
 GUIDES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
 
 # Embedded web control panels (QWebEngineView-hosted HTML/JS UI, e.g. the
-# Regional Maps clickable region picker). Separate from GUIDES: these are GUI
-# chrome, not reference documents.
+# Products view's clickable region picker). Separate from GUIDES: these are
+# GUI chrome, not reference documents.
 GUI_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui_web")
+
+# THE GLOBE PAGES THAT SHIP WITH THE INSTALLER.
+#
+# A globe is a page the app BUILDS, and a first launch has none -- a fresh
+# install's output tree has no globe/ folder at all -- so the Mesoanalysis tab
+# opened on an empty pane and the Tropical tab on a blank rectangle for the
+# several minutes the first blend takes. The app cannot build one during the
+# splash either: that is minutes of fetching, not seconds.
+#
+# So one of each is built at release time (packaging/make_seed_globes.py) and
+# shipped here. Both tabs open on a real map immediately, and the refresh
+# timers that already exist notice it is stale and replace it within the
+# minute -- which is the whole point: seen once, then never again.
+#
+# LAST RESORT, ALWAYS. Every lookup that can find one searches its real
+# locations first and only falls back here when they turn up nothing, so a
+# build the user actually made can never lose to the shipped sample -- and
+# the mtimes cannot decide it, because dpkg's are whatever the install wrote.
+SEED_GLOBE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "seed", "globe")
+
+
+def seed_globe(name):
+    """The shipped page called `name`, or None when none was shipped.
+
+    Callers treat a hit as "nothing of my own exists yet", never as a build,
+    which is why this is the last thing any lookup asks."""
+    p = os.path.join(SEED_GLOBE_DIR, name)
+    return p if os.path.exists(p) else None
+
+
+def is_seed_globe(path):
+    """True when `path` is a shipped page rather than something built here.
+
+    What the status line reads to say so: a seeded map is a picture of the
+    sky on the day the installer was cut, and it must never pass for current
+    weather just because it is on screen."""
+    try:
+        return bool(path) and (os.path.dirname(os.path.abspath(path))
+                               == os.path.abspath(SEED_GLOBE_DIR))
+    except Exception:                                          # noqa: BLE001
+        return False
+
 
 # Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
 # _open_theory). Built with Tectonic from docs/userguide and docs/theory.
@@ -2056,6 +2606,29 @@ RGB_GUIDES = [
     ("dayconvection", "Day Convection RGB",
      "How to read the Day Convection RGB — updraft strength, glaciation, and "
      "severe-storm cues."),
+]
+
+# The 16 single-ABI-band reading guides (make_band_guides.py), in channel
+# order. Same four-PNG page contract as RGB_GUIDES; base is band<NN> so
+# _guide_pages / _guide_pdf resolve without special-casing. The short label is
+# what the Guides tab grid shows -- sixteen full titles would not fit.
+BAND_GUIDES = [
+    (1,  "Blue",           "0.47 µm — aerosol, haze and the blue leg of true color."),
+    (2,  "Red Visible",    "0.64 µm — the 0.5 km workhorse: cloud texture and structure."),
+    (3,  "Veggie",         "0.86 µm — vegetation, flood extent and burn scars."),
+    (4,  "Cirrus",         "1.37 µm — high cloud only; everything below is absorbed out."),
+    (5,  "Snow/Ice",       "1.61 µm — liquid reflects, ice absorbs: the phase band."),
+    (6,  "Particle Size",  "2.24 µm — droplet size, and daytime fire hot spots."),
+    (7,  "Shortwave Win",  "3.9 µm — nighttime fog detection and hot spots."),
+    (8,  "Upper WV",       "6.2 µm — upper-tropospheric moisture and jet dynamics."),
+    (9,  "Mid WV",         "6.9 µm — the default water-vapor channel, mid-level flow."),
+    (10, "Lower WV",       "7.3 µm — low-level moisture; feeds the Airmass difference."),
+    (11, "Cloud-Top Phase","8.4 µm — nighttime phase discrimination and dust."),
+    (12, "Ozone",          "9.6 µm — tropopause folds and stratospheric intrusion."),
+    (13, "Clean Window",   "10.3 µm — the reference band for cloud-top temperature."),
+    (14, "Longwave Window","11.2 µm — the heritage IR window behind Dvorak BD."),
+    (15, "Dirty Window",   "12.3 µm — split-window moisture, dust and ash."),
+    (16, "CO\u2082",           "13.3 µm — cloud-top height and pressure retrieval."),
 ]
 
 
@@ -2498,10 +3071,13 @@ class HtmlWindow(QDialog):
     Only constructed when HAVE_WEBENGINE is True — callers must check and fall
     back to webbrowser.open otherwise."""
 
-    def __init__(self, title, path, parent=None, size=(1280, 860)):
+    def __init__(self, title, path, parent=None, size=(1280, 860),
+                 on_keep=None):
         super().__init__(parent)
         self._path = path
         self._mtime = None
+        self._on_keep = on_keep
+        self._keep_btn = None
         self.setWindowTitle(title)
         # Same reasoning as ServedPageWindow: a parented QDialog is a TRANSIENT
         # window, so most window managers give it no minimize button and pin it
@@ -2516,6 +3092,24 @@ class HtmlWindow(QDialog):
         self.resize(*size)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        # A document that can be KEPT (the stitched globe: a preview the
+        # 3-day sweep will otherwise take) gets one button of chrome. Pages
+        # that are already files someone owns (Weather School, kept products)
+        # pass no hook and keep the bare pane this window has always been.
+        if on_keep is not None:
+            bar = QHBoxLayout()
+            bar.setContentsMargins(8, 4, 8, 4)
+            self._keep_btn = QPushButton("\U0001f4be Save to output folder")
+            self._keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._keep_btn.setToolTip(
+                "Copy this page into your output folder. Until then it lives "
+                "in the preview scratch, which is swept after "
+                f"{PREVIEW_KEEP_DAYS} days — closing this window does not "
+                "delete it, but the sweep eventually will.")
+            self._keep_btn.clicked.connect(self._keep_clicked)
+            bar.addStretch(1)
+            bar.addWidget(self._keep_btn)
+            lay.addLayout(bar)
         self._view = QWebEngineView()
         # Persistent profile, so the Weather School's progress survives a
         # restart. self._page is held deliberately — a page whose only
@@ -2525,6 +3119,108 @@ class HtmlWindow(QDialog):
             self._page = QWebEnginePage(_prof, self._view)
             self._view.setPage(self._page)
         lay.addWidget(self._view, 1)
+        # A page that calls window.print() in QtWebEngine does NOT print: the
+        # engine emits printRequested and expects the app to do the rendering.
+        # Unhandled, the Weather School's Print / PDF button would look broken
+        # in the very window most people read it in.
+        try:
+            self._view.page().printRequested.connect(self._print_requested)
+        except Exception:                             # noqa: BLE001
+            pass                                      # older Qt: browser path only
+        self.reload_page()
+
+    def _print_requested(self):
+        """Render the page to a PDF the reader picks the location of.
+
+        The page has to prepare itself first — reveal every lesson, open the
+        collapsed math, redraw the canvas labs at paper width — and be put back
+        afterwards. That handshake is driven from here rather than left to the
+        page's own beforeprint/afterprint, because afterprint fires the moment
+        window.print() returns, long before printToPdf has rendered anything.
+
+        FBWS_PRINT.wantAll says which the reader asked for: the topbar button
+        sets it (the whole course), a bare Ctrl-P leaves it false (the lesson
+        on screen). A page with no FBWS_PRINT at all still prints as-is."""
+        self._view.page().runJavaScript(
+            "window.FBWS_PRINT ? (window.FBWS_PRINT.wantAll ? 1 : 0) : -1",
+            self._print_to_pdf)
+
+    def _print_to_pdf(self, want_all):
+        if want_all is None:              # page went away mid-question
+            want_all = -1
+        page = self._view.page()
+
+        def restore():
+            page.runJavaScript("window.FBWS_PRINT && window.FBWS_PRINT.restore()")
+
+        name = "FrostByte-Weather-School.pdf" if want_all == 1 else \
+            os.path.splitext(os.path.basename(self._path))[0] + ".pdf"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save as PDF", os.path.join(os.path.expanduser("~"), name),
+            "PDF (*.pdf)")
+        if not path:
+            restore()
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+
+        def done(written, ok):
+            restore()
+            try:
+                page.pdfPrintingFinished.disconnect(done)
+            except Exception:                         # noqa: BLE001
+                pass
+            if not ok:
+                QMessageBox.warning(self, "Could not save the PDF",
+                                    f"Nothing was written to:\n{written}")
+
+        try:
+            page.pdfPrintingFinished.connect(done)
+        except Exception:                             # noqa: BLE001
+            pass
+        if want_all >= 0:
+            page.runJavaScript("window.FBWS_PRINT.prepare(%s)"
+                               % ("true" if want_all == 1 else "false"))
+        # Ninety-odd labs redrawing at paper width: let the layout settle
+        # before the renderer walks it.
+        QTimer.singleShot(600 if want_all == 1 else 250,
+                          lambda: page.printToPdf(path))
+
+    def _keep_clicked(self):
+        """Hand the current document to the keep hook. The hook returns the
+        kept path (or raises), and the button reads ✓ Saved for THIS document
+        — set_path re-arms it when a different one swaps in."""
+        try:
+            kept = self._on_keep(self._path)
+        except OSError as e:
+            QMessageBox.warning(self, "Could not save",
+                                f"Nothing was copied:\n{e}")
+            return
+        if kept:
+            self.set_keep_saved(True)
+
+    def set_keep_saved(self, saved):
+        """Reflect whether the current document already lives in the output
+        tree — a page opened FROM the tree has nothing left to save, and a
+        button offering to save it would imply it is at risk."""
+        if self._keep_btn is None:
+            return
+        self._keep_btn.setText("✓ Saved" if saved
+                               else "\U0001f4be Save to output folder")
+        self._keep_btn.setEnabled(not saved)
+
+    def set_path(self, path):
+        """Point the pane at a DIFFERENT document. Callers that keep one window
+        per kind rather than one per file (the interactive Skew-T, which
+        repopulates the way the figure viewer does) use this; keying by path
+        would otherwise leave a window per sounding open forever."""
+        if os.path.abspath(path) != os.path.abspath(self._path):
+            self._path = path
+            self._mtime = None          # force the load; it is a new document
+            # A new document has not been kept, whatever the last one was.
+            # Callers that know better (the globe opener, on a path already
+            # in the output tree) correct this right after.
+            self.set_keep_saved(False)
         self.reload_page()
 
     def reload_page(self):
@@ -2539,6 +3235,968 @@ class HtmlWindow(QDialog):
             return
         self._mtime = mtime
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
+
+
+class StormTextWindow(QDialog):
+    """What NHC or JTWC actually wrote about one system.
+
+    The globe can say where a storm is, how fast it is moving and how far
+    apart the models are. It cannot say that the low-level center is exposed
+    to the southwest, that the ADT and the SATCON disagree by half a
+    category, or that a mid-level ridge is expected to build. That is in the
+    discussion, and this is the discussion — one right-click from the dot
+    rather than a storm id retyped into another window.
+
+    VERBATIM AND ATTRIBUTED. Both agencies' products are US Government works
+    and carry no copyright, so nothing here is a permission question — it is
+    a product-integrity one. The text is shown exactly as issued, in the
+    fixed-width font its columns were laid out for, under the name of the
+    office that wrote it and the age of the product. It is never summarized
+    into the app's own voice: the reader right-clicked to find out what NHC
+    said, not what FrostByte makes of it.
+
+    The AGE is on the tab for a reason. A six-hour-old discussion can be
+    behind FrostByte's own satellite reads rather than ahead of them, and a
+    forecaster has to be able to see which before weighing it.
+    """
+
+    def __init__(self, parent=None, size=(880, 900)):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — Official Discussion")
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
+        self._head = QLabel("")
+        self._head.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._head.setWordWrap(True)
+        lay.addWidget(self._head)
+        self._sub = QLabel("")
+        self._sub.setObjectName("Muted")
+        self._sub.setWordWrap(True)
+        lay.addWidget(self._sub)
+        self._tabs = QTabWidget()
+        lay.addWidget(self._tabs, 1)
+
+    def set_busy(self, who, name):
+        self._head.setText(name)
+        self._sub.setText(f"asking {who}…")
+        self._tabs.clear()
+
+    def show_fetch_failed(self, storm, who):
+        """The fetch itself died. Distinct from "nothing is published":
+        one means try again, the other means there is nothing to try for."""
+        sid = storm.get("id", "")
+        name = storm.get("name") or sid
+        self._head.setText(f"{name}  ({sid})" if name != sid else sid)
+        self._sub.setText(
+            f"Could not reach {who}. Nothing was published to read here — "
+            "this is the fetch failing, not the agency being silent. "
+            "Right-click the system again to retry.")
+        self._tabs.clear()
+
+    def show_products(self, storm, products):
+        """Fill the window with what came back."""
+        sid = storm.get("id", "")
+        name = storm.get("name") or sid
+        pretty = f"{name}  ({sid})" if name != sid else sid
+        self._head.setText(pretty)
+        self.setWindowTitle(f"FrostByte — {pretty}")
+        self._tabs.clear()
+        if not products:
+            self._sub.setText(
+                "Neither agency has a current text product for this system. "
+                + ("Invests are covered by the basin outlook, which did not "
+                   "answer just now." if storm.get("invest") else
+                   "A system between advisories, or one the agency has "
+                   "stopped writing on, has nothing out."))
+            return
+        srcs = sorted({p["source"] for p in products})
+        self._sub.setText(
+            "Issued by " + " and ".join(srcs) +
+            ", shown verbatim. These are US Government products; the age on "
+            "each tab is off its own WMO header, because a discussion a few "
+            "hours old can be behind the satellite rather than ahead of it.")
+        for prod in products:
+            body = QPlainTextEdit()
+            body.setReadOnly(True)
+            body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            # Fixed width, always: these products are laid out in columns —
+            # forecast tables, wind-radii blocks, the 34/50/64 kt grids —
+            # and a proportional font turns every one of them into rubble.
+            f = QFont("DejaVu Sans Mono")
+            f.setStyleHint(QFont.StyleHint.Monospace)
+            f.setPointSize(10)
+            body.setFont(f)
+            body.setPlainText(prod["body"])
+            age = prod.get("age_h")
+            label = prod["title"] + (f"  ({age:.0f} h)" if age is not None
+                                     else "")
+            self._tabs.addTab(body, label)
+
+
+class PointWindow(QDialog):
+    """Everything the app knows about one point on a map.
+
+    Two maps ask this and get different answers, which is why the window
+    takes SECTIONS rather than a fixed layout. The meso globe answers with
+    the field it is carrying there — the product's own value in its own
+    units, the wind three ways, which model actually answered, the pressure
+    centre you are standing near. The satellite and radar maps answer with
+    the sectors covering the spot and the nearest station's live report,
+    because a picture of a cloud top raises the question of what is going
+    on underneath it and cannot answer it.
+
+    Neither map has a drawn thing with a document behind it the way a SIGMET
+    or a cyclone does, so on both of them the POINT is the subject.
+
+    Where two clocks appear they are never merged: a build's valid time says
+    when the grids were good for, a report's own group says when the
+    observer took it. Those routinely disagree by half an hour, the
+    disagreement is information, and one "valid" line covering both would
+    hide it.
+    """
+
+    def __init__(self, parent=None, size=(720, 620)):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — Point")
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
+        self._head = QLabel("")
+        self._head.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._head.setWordWrap(True)
+        lay.addWidget(self._head)
+        self._sub = QLabel("")
+        self._sub.setObjectName("Muted")
+        self._sub.setWordWrap(True)
+        lay.addWidget(self._sub)
+        self.body = QPlainTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        f = QFont("DejaVu Sans Mono")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPointSize(10)
+        self.body.setFont(f)
+        lay.addWidget(self.body, 1)
+
+    # -- wording -----------------------------------------------------------
+    @staticmethod
+    def place(lat, lon):
+        return "%.2f%s  %.2f%s" % (abs(lat), "S" if lat < 0 else "N",
+                                   abs(lon), "W" if lon < 0 else "E")
+
+    def field_lines(self, d):
+        """The point's numbers, as aligned label/value rows."""
+        rows = []
+        fv, flabel = d.get("fv"), (d.get("flabel") or "").strip()
+        if isinstance(fv, (int, float)):
+            label = re.sub(r"\s*\(.*\)$", "", flabel) or "value"
+            units = re.search(r"\(([^)]*)\)\s*$", flabel)
+            rows.append((label, "%.1f %s" % (fv, units.group(1) if units
+                                             else "")))
+        kt, direction = d.get("kt"), d.get("dir")
+        if isinstance(kt, (int, float)):
+            rows.append(("wind", "%.0f kt" % kt))
+        if isinstance(direction, (int, float)):
+            rows.append(("direction", "%.0f°" % direction))
+        u, v = d.get("u_kt"), d.get("v_kt")
+        if isinstance(u, (int, float)) and isinstance(v, (int, float)):
+            # "-0 kt" is a rounding artifact, not a westerly component.
+            def _c(x):
+                s = "%.0f" % x
+                return "0" if s == "-0" else s
+            rows.append(("u / v", "%s / %s kt" % (_c(u), _c(v))))
+        c = d.get("center")
+        if isinstance(c, dict) and c.get("k"):
+            near = "%s%s, %.0f km away" % (
+                "high" if c["k"] == "H" else "low",
+                " %d mb" % c["mb"] if isinstance(c.get("mb"), (int, float))
+                else "", float(c.get("deg") or 0) * 111.0)
+            rows.append(("nearest centre", near))
+        return rows
+
+    @staticmethod
+    def _table(rows):
+        if not rows:
+            return []
+        w = max(len(a) for a, _b in rows)
+        return ["  %-*s   %s" % (w, a, b) for a, b in rows]
+
+    def show_sections(self, head, sub, sections):
+        """Fill the window from [(HEADING, body), ...], where a body is
+        either a list of (label, value) rows or a list of ready lines. The
+        callers know their own subject; this knows the house layout."""
+        self._head.setText(head)
+        self.setWindowTitle("FrostByte — " + head)
+        self._sub.setText(sub)
+        out = []
+        for title, body in sections:
+            if out:
+                out.append("")
+            out.append(title)
+            rows = list(body or [])
+            if rows and isinstance(rows[0], (tuple, list)):
+                out += self._table([(str(a), str(b)) for a, b in rows])
+            else:
+                out += ["  " + str(ln) for ln in rows]
+        self.body.setPlainText("\n".join(out))
+
+    def show_point(self, d, report=None, why=None):
+        """Fill the window. `report` is (text, source) once a station's own
+        observation has come back; `why` says why it could not."""
+        lat, lon = float(d.get("lat", 0.0)), float(d.get("lon", 0.0))
+        obs = d.get("obs") if isinstance(d.get("obs"), dict) else None
+        sid = (obs or {}).get("id") or ""
+        head = self.place(lat, lon) + (("   ·   " + sid) if sid else "")
+        self._head.setText(head)
+        self.setWindowTitle("FrostByte — " + head)
+        answered = " · ".join(x for x in (d.get("name"), d.get("model")) if x)
+        self._sub.setText(
+            " · ".join(x for x in (d.get("title"), d.get("valid")) if x)
+            + (("      answered by " + answered) if answered else ""))
+
+        out = list(self._table(self.field_lines(d)))
+        if not out:
+            out = ["  (this product carries no value at that point — it is",
+                   "   off the grid, or the field is masked there)"]
+        out.insert(0, "THE FIELD, AS BUILT")
+        if obs:
+            out += ["", "THE STATION, AS PLOTTED"]
+            rows = [(k, v) for k, v in (
+                ("id", sid), ("kind", "buoy / C-MAN" if obs.get("k") == "buoy"
+                              else "METAR site"),
+                ("temperature", _fmt_u(obs.get("t"), "°F")),
+                ("dewpoint", _fmt_u(obs.get("d"), "°F")),
+                ("pressure", _fmt_u(obs.get("p"), "mb", 1)),
+                ("wind", _fmt_u(obs.get("ws"), "kt")),
+                ("direction", _fmt_u(obs.get("wd"), "°"))) if v]
+            out += self._table(rows)
+            out += ["", "THE STATION'S OWN REPORT"]
+            if report:
+                text, src = report
+                out += ["  (issued by %s, verbatim — its own time, not the "
+                        "build's)" % src, ""]
+                out += ["  " + ln for ln in text.splitlines()]
+            elif why:
+                out += ["  " + why]
+            else:
+                out += ["  asking…"]
+        self.body.setPlainText("\n".join(out))
+
+
+def _fmt_u(v, unit, nd=0):
+    """A plotted value with its unit, or "" when the station did not send
+    one — a station model's blanks are information and must not become
+    zeroes."""
+    if not isinstance(v, (int, float)):
+        return ""
+    # A degree sign rides against its number; every other unit takes a space.
+    return "%.*f%s%s" % (nd, v, "" if unit == "°" else " ", unit)
+
+
+class AirSigmetWindow(QDialog):
+    """What the AWC actually issued for one AIRMET or SIGMET.
+
+    The hub map can say where a hazard is, what class it is and how high it
+    reaches. It cannot say that the tops are to FL390 and the area is moving
+    200 at 20, that the ash is from Sabancaya and forecast to still be at
+    SFC/FL220 six hours out, or which FIR's office wrote it and why. That is
+    in the bulletin, and this is the bulletin — one right-click on the
+    polygon rather than the same hazard looked up again on another site.
+
+    VERBATIM AND ATTRIBUTED, for the reason [StormTextWindow] is: these are
+    US Government products carrying no copyright, so nothing here is a
+    permission question — it is a product-integrity one. A SIGMET is read
+    and flown on, and a paraphrase of one is a liability rather than a
+    convenience. So the text is shown exactly as issued, in the fixed-width
+    font its columns were laid out for. The decoded line above it is
+    FrostByte's own reading, and says so by sitting outside the text.
+
+    One window, restocked: a forecaster reads one hazard beside the map and
+    then right-clicks the next, and a window per SIGMET would bury the map
+    in a minute.
+    """
+
+    def __init__(self, parent=None, size=(760, 620)):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — AIRMET / SIGMET")
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
+        self._head = QLabel("")
+        self._head.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._head.setWordWrap(True)
+        lay.addWidget(self._head)
+        self._sub = QLabel("")
+        self._sub.setObjectName("Muted")
+        self._sub.setWordWrap(True)
+        lay.addWidget(self._sub)
+        self.body = QPlainTextEdit()
+        self.body.setReadOnly(True)
+        # No wrap, fixed width: a bulletin's position lines are columns of
+        # lat/lon pairs, and reflowing them turns a readable area into a
+        # paragraph nobody can check against a chart.
+        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        f = QFont("DejaVu Sans Mono")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPointSize(10)
+        self.body.setFont(f)
+        lay.addWidget(self.body, 1)
+
+    def decoded_line(self, d):
+        """FrostByte's reading of the record's coded fields — the facts a
+        pilot wants first and the raw text spells out in WMO shorthand.
+
+        Severity is skipped unless the feed sends words: it arrives as a
+        bare number most of the time, and a scale this app cannot name is
+        noise dressed as information."""
+        bits = []
+        alt = fb_airsig_live.fmt_altitudes(d.get("alt_lo"), d.get("alt_hi"))
+        if alt:
+            bits.append(alt)
+        sev = d.get("severity")
+        if isinstance(sev, str) and sev.strip():
+            bits.append(sev.strip())
+        frm = fb_airsig_live.fmt_valid(d.get("valid_from"))
+        to = fb_airsig_live.fmt_valid(d.get("valid_to"))
+        if frm and to:
+            bits.append(f"valid {frm} – {to}")
+        elif to:
+            bits.append(f"valid until {to}")
+        if d.get("fir"):
+            bits.append(f"{d['fir']} FIR")
+        return " · ".join(bits)
+
+    def show_hazard(self, label, d):
+        """Fill the window with one normalized AWC record."""
+        self._head.setText(label)
+        self.setWindowTitle(f"FrostByte — {label}")
+        decoded = self.decoded_line(d)
+        self._sub.setText(
+            (decoded + "  —  " if decoded else "")
+            + "issued by the NWS Aviation Weather Center (ADDS) and shown "
+              "verbatim below; the line above is FrostByte's reading of the "
+              "coded fields, not part of the bulletin.")
+        raw = (d.get("raw") or "").strip()
+        self.body.setPlainText(raw or (
+            "The feed carried this hazard's area and coding but no raw "
+            "bulletin text. Everything known about it is in the line "
+            "above — this is the feed being terse, not the product being "
+            "missing."))
+
+
+class StormGlobeWindow(QWidget):
+    """The tropical picker as a MAP.
+
+    The launcher's other way to pick a storm is a dropdown of ATCF ids, and a
+    list cannot say which of them is bearing down on Luzon, which is a fish,
+    or which two are close enough to be interacting. So this is the same
+    globe the Mesoanalysis tab flies -- spin the sphere, scroll into a flat
+    sector, N/S for the polar discs -- carrying every live system worldwide
+    at once, with its track behind it, its forecast and cone ahead, the
+    guidance plume around it, the wind field's own footprint, and NHC's
+    genesis areas where nothing is spinning yet. Every one of those is a
+    switch on the map's own rack. Click a system and every tropical row in
+    the launcher aims at it.
+
+    Its own top-level window on purpose: you leave it open beside the rows
+    and pick from it more than once, which a modal cannot do and the
+    Mesoanalysis pane would cost you the tab you are working in.
+
+    THE BUILD is a subprocess (fb_storm_globe), for the reason the globe
+    auto-refresher is one: its own interpreter and its own engine, so a
+    grib decode never contends with a chart render or blocks the event
+    loop. It runs in two stages and says so on the status line -- the
+    storms are on screen in seconds and the environment fields are folded
+    into the LIVE page afterwards, through the same window.FB_LOAD payload
+    swap the mesoanalysis pane uses, so the camera never moves.
+
+    THE PICK comes back by POLLING the page rather than over a QWebChannel.
+    fb_pickmap's own header says why the pickers dropped their channel: a
+    page-ready race can only ever lose a click. The page holds the pick in
+    window.FB_TAKE_PICK until someone comes for it, so a click made before
+    Qt is listening is still there when it arrives.
+    """
+
+    picked = pyqtSignal(str, str)          # ATCF id, storm name
+    # A click on open water: the basin rows and the wave/bathymetry rows both
+    # aim at it. The picker this globe replaced answered these with basin
+    # boxes; here the point itself is the question — see fb_pickmap_data
+    # .basin_at.
+    pointPicked = pyqtSignal(float, float)     # lat, lon
+
+    POLL_MS = 200
+
+    def __init__(self, parent=None, size=(1420, 900)):
+        super().__init__(parent)
+        self._path = None
+        self._proc = None
+        self._stage = ""
+        self.setWindowTitle("FrostByte — Tropical Systems")
+        # Where it came from when it is popped out: (layout, index, stretch),
+        # or None while it is living in the tab. Same shape as MesoPanel's,
+        # and for the same reason — the page, the camera and the build in
+        # flight are state on THIS widget, so it is reparented, never rebuilt.
+        self._home = None
+        self._stub = None
+        self._geo = None
+        self._owner = parent
+        self._popsize = size
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 4)
+        self._status = QLabel("starting…")
+        self._status.setObjectName("Muted")
+        bar.addWidget(self._status)
+        bar.addStretch(1)
+        self._refresh_btn = QPushButton("\u21bb Refresh")
+        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_btn.setToolTip(
+            "Re-ask both feeds and rebuild every track, forecast and field. "
+            "The advisories move on a six-hourly cycle, so this is worth a "
+            "click after a synoptic hour and rarely between them.")
+        self._refresh_btn.clicked.connect(lambda: self.rebuild(force=True))
+        bar.addWidget(self._refresh_btn)
+        self._pop_btn = QPushButton("\u29c9 Enlarge")
+        self._pop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pop_btn.setToolTip(
+            "Open the globe in its own window — bigger, and it stays up "
+            "beside the rows while you work. Close it to put it back.")
+        self._pop_btn.clicked.connect(self.toggle_popout)
+        bar.addWidget(self._pop_btn)
+        lay.addLayout(bar)
+
+        self._view = QWebEngineView()
+        _prof = _fb_web_profile()
+        if _prof is not None and QWebEnginePage is not None:
+            self._page = QWebEnginePage(_prof, self._view)
+            self._view.setPage(self._page)
+        try:
+            # Same white-flash cure the meso pane's view gets: an empty
+            # QWebEngineView paints white until the document has a
+            # background, and the viewer's own is the theme's terminal_bg.
+            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                     # noqa: BLE001
+            pass
+        lay.addWidget(self._view, 1)
+
+        # The page calls preventDefault on contextmenu so its own
+        # right-click handler owns the gesture; this turns off the menu Qt
+        # would otherwise put up around it. Either alone leaves a menu on
+        # one platform or the other.
+        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self._ready = False
+        # A load that FINISHED, however it went, and whether one was ever
+        # STARTED. Both separate from _ready, which means "a page loaded
+        # successfully and will answer FB_LOAD" and is what the payload-swap
+        # road tests. The boot wait needs the other question -- is there still
+        # something coming? -- and answering it with _ready made a failed load
+        # and a globe that was never handed a page both look like a load still
+        # in flight, and spent the wait's whole leash on each. See globe_ready.
+        self._up = False
+        self._navigated = False
+        self._has_env = False       # does the page on screen carry fields?
+        self._text_busy = False
+        self._text_queued = None
+        self._view.loadFinished.connect(self._load_done)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
+
+    # -- in the tab, or in a window ---------------------------------------
+    # The globe lives in the Tropical tab and the "Storm globe…" button
+    # enlarges it, rather than the globe being a window the button conjures.
+    # Evan: "the pop up storm globe can be the one in the main GUI, and then
+    # the storm globe button can just enlarge it."
+    #
+    # Reparented, never rebuilt — the page on screen, the camera the user
+    # spun it to, and any build in flight are all state on this widget, and
+    # a rebuild costs a subprocess and a 13 MB page. Straight from MesoPanel,
+    # which does the same trip for the mesoanalysis pane.
+    @property
+    def popped_out(self):
+        return self._home is not None
+
+    def toggle_popout(self):
+        self.put_back() if self.popped_out else self.pop_out()
+
+    def pop_out(self):
+        """Become a top-level window, leaving a placeholder in the tab."""
+        if self.popped_out:
+            self.raise_()
+            self.activateWindow()
+            return
+        lay = self.parentWidget().layout() if self.parentWidget() else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if lay is None or idx < 0:
+            # Never embedded (no rail host, or fb_pickmap missing). Show it
+            # as the standalone window it used to be and leave it at that.
+            self.setWindowFlags(Qt.WindowType.Window
+                                | Qt.WindowType.WindowMinimizeButtonHint
+                                | Qt.WindowType.WindowMaximizeButtonHint
+                                | Qt.WindowType.WindowCloseButtonHint)
+            self.resize(*self._popsize)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            return
+        self._home = (lay, idx, lay.stretch(idx))
+        stub = QLabel("The storm globe is open in its own window.\n"
+                      "Close it, or press \u29c9 Put back, to return it here.")
+        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        stub.setObjectName("Muted")
+        stub.setWordWrap(True)
+        self._stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._home[2])
+        self.setParent(self._owner, Qt.WindowType.Window)
+        # All three named explicitly: a plain Qt.Window gets a close button
+        # and nothing else on most window managers, which would leave a
+        # full-screen globe with no way onto the taskbar.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.setGeometry(self._geo) if self._geo is not None \
+            else self.resize(*self._popsize)
+        self._pop_btn.setText("\u29c9 Put back")
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def put_back(self):
+        """Return to the Tropical tab."""
+        if not self.popped_out:
+            return
+        lay, idx, stretch = self._home
+        self._geo = self.geometry()        # remembered for the next enlarge
+        self._home = None
+        stub, self._stub = self._stub, None
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._pop_btn.setText("\u29c9 Enlarge")
+        self.show()
+
+    # -- the build ---------------------------------------------------------
+    def out_dir(self):
+        return os.path.join(PREVIEW_ROOT, "globe",
+                            datetime.now(timezone.utc).strftime("%Y%m%d"))
+
+    def existing(self):
+        """The newest storm globe already on disk, or None. Opening on it
+        is the difference between a map that is up before you let go of the
+        mouse and one that makes you wait for two feeds and a grib."""
+        import glob
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "storm_globe.html"),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
+                             "storm_globe.html")]
+        found = [f for pat in pats for f in glob.glob(pat)]
+        if found:
+            return max(found, key=os.path.getmtime)
+        # First launch: nothing has ever been built here. The shipped page
+        # carries its own build time in its header and the panel says on the
+        # status line that it is the sample, because stale storm positions
+        # must not read as live ones.
+        return seed_globe("storm_globe.html")
+
+    def rebuild(self, force=False):
+        """Start (or restart) the two-stage build.
+
+        `force` off means "only if what is on disk has gone stale" -- the
+        advisory cycle is six-hourly and the b-decks update on the same
+        beat, so rebuilding a fifteen-minute-old map buys nothing and costs
+        every feed a request.
+        """
+        if self._proc is not None:
+            return
+        cur = self.existing()
+        if cur and not force:
+            try:
+                age = time.time() - os.path.getmtime(cur)
+            except OSError:
+                age = 1e12
+            self.show_page(cur)
+            if age < STORM_GLOBE_FRESH_S:
+                self._set_status(
+                    f"{self._age_text(age)} old — Refresh to re-ask the feeds")
+                return
+        elif cur:
+            self.show_page(cur)
+        script = os.path.abspath(fb_storm_globe.__file__)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_output)
+        proc.finished.connect(self._on_finished)
+        self._proc = proc
+        self._buf = ""
+        self._refresh_btn.setEnabled(False)
+        self._set_status("asking who is alive…")
+        proc.start(sys.executable, [script, self.out_dir()])
+
+    def _on_output(self):
+        """Read the builder's narration.
+
+        It prints GLOBE_READY the moment the storms are on a page and
+        GLOBE_FULL when the environment fields have been folded in; every
+        other line is progress worth showing, because a minute of silence
+        while a global grib downloads reads as a hang.
+        """
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            self._buf += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                     # noqa: BLE001
+            return
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("GLOBE_READY ") or line.startswith("GLOBE_FULL "):
+                tag, path = line.split(" ", 1)
+                if tag == "GLOBE_READY" and self._has_env:
+                    # A REFRESH, not a first open. Stage one carries the
+                    # systems and no environment fields at all, so swapping
+                    # it in would take the ocean off the map for the minute
+                    # the fields take to download and put it back after --
+                    # which is what "the overlay resets" looked like from
+                    # the outside. A map that is already complete waits for
+                    # the complete one.
+                    self._set_status("systems are current — refreshing the "
+                                     "environment fields…")
+                else:
+                    self.show_page(path)
+                    self._set_status(
+                        "systems are up — building the ocean fields…"
+                        if tag == "GLOBE_READY" else "up to date")
+            elif line.startswith("storm globe: "):
+                self._set_status(line[len("storm globe: "):])
+
+    def _on_finished(self, code, _status):
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass          # the C++ half went first (app-teardown race)
+        self._refresh_btn.setEnabled(True)
+        if code != 0:
+            # A build that fails with a page already on screen is a stale
+            # map, not a broken window -- say which it is and leave the map.
+            self._set_status("the rebuild failed — showing the last good map"
+                             if self._path else
+                             "could not reach the storm feeds")
+            logging.warning("storm globe: build failed (exit %s)", code)
+        elif self._path:
+            self._set_status("up to date")
+
+    @staticmethod
+    def _age_text(seconds):
+        m = int(seconds // 60)
+        return f"{m} min" if m < 90 else f"{m // 60} h"
+
+    def _set_status(self, text):
+        self._status.setText(text)
+
+    # -- the page ----------------------------------------------------------
+    @staticmethod
+    def _page_has_env(path):
+        """Does this build carry environment fields, or is it stage one?
+
+        Read off the file rather than inferred from which line announced
+        it, so a page reopened from disk is classified the same way a
+        freshly built one is.
+        """
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                return '"layer": "' in fh.read()
+        except OSError:
+            return False
+
+    def show_page(self, path):
+        """Show a built page, swapping the PAYLOAD into the live viewer when
+        one is already up so the camera survives the second stage."""
+        if not path or not os.path.exists(path):
+            return
+        self._has_env = self._page_has_env(path)
+        if is_seed_globe(path):
+            # Storm positions above all: a seeded map shows where systems
+            # were on the day the installer was cut, and a forecaster
+            # glancing at a globe full of storms has every reason to read
+            # them as live. Say it plainly until the real build lands.
+            self._set_status(
+                "shipped sample — these are the systems from the day this "
+                "build was made, not live. Refreshing now.")
+        if self._ready and self._swap_payload(path):
+            self._path = path
+            return
+        self._path = path
+        self._ready = False
+        self._up = False
+        self._navigated = True
+        self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def _swap_payload(self, path):
+        """Hand the page's payload to the loaded viewer through FB_LOAD.
+
+        Byte-for-byte the road MesoPanel._swap_payload takes, and for the
+        same reason: the fields land a minute after the storms, and a
+        setUrl there would throw away wherever the user had spun to.
+        """
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return False
+        tag = '<script type="application/json" id="fb-data">'
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                html = fh.read()
+            i = html.index(tag) + len(tag)
+            j = html.index("</script>", i)
+        except (OSError, ValueError):
+            return False
+        blob = html[i:j].strip()
+        if not blob.startswith("{"):
+            return False
+        try:
+            run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")
+        except Exception:                                     # noqa: BLE001
+            return False
+        return True
+
+    def _load_done(self, ok):
+        # Whatever the outcome: the load is OVER, and a page that failed is
+        # not going to get better for being sat on at a splash screen. Only
+        # _ready -- the payload-swap road -- cares whether it worked.
+        self._up = True
+        self._ready = bool(ok)
+        if ok:
+            self._timer.start(self.POLL_MS)
+
+    def globe_ready(self):
+        """Has a page actually landed AT A SIZE? What the boot window waits on.
+
+        Three questions, in the order that keeps the boot honest AND short.
+
+        SIZE first. A view that has never been laid out hands its page no
+        size and the canvas comes out one pixel square; loadFinished fires
+        over that quite happily, which is how the splash used to close on a
+        black globe. main() lays the window out before the warm-up, so this
+        is satisfied honestly rather than waited out.
+
+        Then: was a page ever HANDED to the view? On a first launch there is
+        no cached build, so rebuild() starts its subprocess and navigates
+        nothing — there is no load in flight and none coming within the
+        leash. Waiting cost eight seconds of dead splash on exactly the
+        launch that can least afford it, the first one after an install.
+
+        Then: is the load OVER? Over, not successful — a page that failed is
+        not going to get better for being sat on, and the splash is not the
+        place to find out. This is the same reading MesoPanel takes, and the
+        reason both are now `_up` rather than the success flag: `_ready` says
+        a page loaded and will answer FB_LOAD, which is the payload-swap
+        road's question, not the boot's.
+        """
+        try:
+            if self._view.width() <= 1:
+                return False
+        except RuntimeError:
+            return True                  # the view is gone; do not stall boot
+        if not self._navigated:
+            return True
+        return bool(self._up)
+
+    # -- the pick ----------------------------------------------------------
+    def _poll(self):
+        """Collect whatever the map is holding for us.
+
+        BOTH actions in one call: a left-click's pick and a right-click's
+        request for the agency's prose. Each hands over exactly once, so
+        neither can be applied twice however often this fires, and one
+        round-trip serves both rather than two timers racing.
+        """
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return
+        try:
+            run("[window.FB_TAKE_PICK ? window.FB_TAKE_PICK() : null,"
+                " window.FB_TAKE_TEXT ? window.FB_TAKE_TEXT() : null,"
+                " window.FB_TAKE_POINT ? window.FB_TAKE_POINT() : null]",
+                self._got_action)
+        except Exception:                                     # noqa: BLE001
+            pass
+
+    def _got_action(self, got):
+        # Length-tolerant: an OLD page on disk (the build is cached, and a
+        # stale one opens instantly by design) has no FB_TAKE_POINT and
+        # returns two entries, not three. Requiring three would break the
+        # storm pick on every globe built before this shipped.
+        if not isinstance(got, list) or len(got) < 2:
+            return
+        self._got_pick(got[0])
+        self._got_text_request(got[1])
+        if len(got) > 2:
+            self._got_point(got[2])
+
+    def _got_point(self, got):
+        """A click on open water, handed over once."""
+        if not isinstance(got, dict):
+            return
+        try:
+            lat = float(got.get("lat"))
+            lon = float(got.get("lon"))
+        except (TypeError, ValueError):
+            return
+        self.pointPicked.emit(lat, lon)
+
+    def _got_pick(self, got):
+        if not isinstance(got, dict):
+            return
+        sid = str(got.get("id") or "")
+        if not sid:
+            return
+        name = str(got.get("name") or "")
+        self.picked.emit(sid, name)
+        pretty = f"{name} ({sid})" if name and name != sid else sid
+        self._set_status(f"aimed every tropical row at {pretty}")
+
+    # -- the agency's own words --------------------------------------------
+    def _got_text_request(self, storm):
+        """A right-click landed on a system: go and get what was written.
+
+        Fetched HERE and not baked into the page, because these products
+        roll on the six-hourly warning cycle while the map on screen may be
+        an hour old — a discussion carried in the payload would routinely be
+        a cycle behind the storm drawn beside it. Off the GUI thread, since
+        it is two or three HTTP round trips to two different agencies.
+        """
+        if not isinstance(storm, dict) or not storm.get("id"):
+            return
+        if self._text_busy:
+            # Right-clicking a second system while the first is still in
+            # flight used to DROP the second: the page had already handed
+            # its request over (once only, by design), so the map said
+            # "asking JTWC…" and nothing ever arrived. Hold the latest ask
+            # and run it when this one lands.
+            self._text_queued = storm
+            return
+        self._text_busy = True
+        sid = str(storm.get("id"))
+        name = str(storm.get("name") or sid)
+        who = storm.get("agency") or "the warning agency"
+        win = self._text_window()
+        win.set_busy(who, f"{name}  ({sid})")
+        win.show()
+        win.raise_()
+        self._set_status(f"asking {who} about {name}…")
+
+        def _work():
+            import fb_storm_globe as g
+            return g.official_text(storm)
+
+        def _done(result):
+            self._text_busy = False
+            queued, self._text_queued = self._text_queued, None
+            # AiWorker delivers None when the call died -- it never hands
+            # back the exception. "The fetch failed" and "the agency has
+            # published nothing" are different answers and must not both
+            # come out as an empty window.
+            if result is None or isinstance(result, BaseException):
+                self._set_status(f"could not reach {who}")
+                win.show_fetch_failed(storm, who)
+                if queued is not None:
+                    self._got_text_request(queued)
+                return
+            win.show_products(storm, result)
+            self._set_status(
+                f"{who}: {len(result)} product(s) for {name}" if result
+                else f"{who} has nothing current out on {name}")
+            if queued is not None:
+                self._got_text_request(queued)
+
+        owner = self.parent()
+        runner = getattr(owner, "_run_ai", None)
+        if runner is None:               # no launcher (tests): do it inline
+            try:
+                _done(_work())
+            except Exception as e:                            # noqa: BLE001
+                logging.warning("storm globe: text fetch failed (%s)", e)
+                _done(None)
+            return
+        try:
+            runner(_work, _done)
+        except Exception as e:                                # noqa: BLE001
+            # A runner that fails to even start would otherwise leave
+            # _text_busy set and every later right-click silently ignored.
+            logging.warning("storm globe: could not start the fetch (%s)", e)
+            _done(None)
+
+    def _text_window(self):
+        """The one text window, kept: a forecaster reads a discussion beside
+        the map and then right-clicks the next storm, and a window per storm
+        would bury the map in a minute."""
+        win = getattr(self, "_textwin", None)
+        if win is None:
+            win = StormTextWindow(self)
+            self._textwin = win
+        return win
+
+    def closeEvent(self, ev):
+        # Closing the ENLARGED window returns the globe to the Tropical tab
+        # instead of tearing it down: the page, the camera and any build in
+        # flight live on this widget, and a close here means "done with the
+        # big view", not "throw away the 13 MB page and start again". Ahead
+        # of the teardown below, which is for the globe going away for good.
+        if self.popped_out:
+            ev.ignore()
+            self.put_back()
+            return
+        self._timer.stop()
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            # A build outliving its window is a subprocess nobody will ever
+            # read; the globe auto-refresher learned the same lesson. The
+            # signal goes FIRST: kill() emits finished(), and _on_finished
+            # would then set the status and re-enable a button on a window
+            # that is closing.
+            try:
+                proc.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                proc.readyReadStandardOutput.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                proc.kill()
+                proc.waitForFinished(2000)
+            except Exception:                                 # noqa: BLE001
+                pass
+        super().closeEvent(ev)
 
 
 class ServedPageWindow(QDialog):
@@ -2604,19 +4262,18 @@ class ServedPageWindow(QDialog):
         super().closeEvent(ev)
 
 
-class RegionPickerBridge(QObject):
-    """QWebChannel endpoint the embedded picker pages call into. Registered
-    as `frostbyte` on each panel's channel; the pages invoke regionPicked(key)
-    (Regional Maps world map) or action(json) (Specialty hub — richer payloads
-    like {"kind":"basin","basin":"Atlantic"}) and we re-emit them as Qt
-    signals so the main window can connect without the page holding a window
-    reference."""
-    picked = pyqtSignal(str)
-    acted = pyqtSignal(str)
+class WebPageBridge(QObject):
+    """QWebChannel endpoint for the one page FrostByte still hosts that has to
+    talk back: the interactive bathymetry map (bathy_web), which is a real
+    Leaflet app on a local server rather than a picture of one. It calls
+    `frostbyte.action(json)` and we re-emit it as a Qt signal, so the page
+    never holds a window reference.
 
-    @pyqtSlot(str)
-    def regionPicked(self, key):
-        self.picked.emit(key)
+    The three picker maps used to come through here too. They are QWidgets
+    now (fb_pickmap.py) and hand their catalog entry straight to a slot —
+    no channel, no JSON, and no page-ready race to lose a click to.
+    """
+    acted = pyqtSignal(str)
 
     @pyqtSlot(str)
     def action(self, payload):
@@ -2624,10 +4281,26 @@ class RegionPickerBridge(QObject):
 
 
 # small helpers to keep the tab builders readable ----------------------------
-def _hrow(parent_layout, spacing=6):
+def _hrow(parent_layout, spacing=6, flow=False):
+    """One row of a card. `flow=True` lets it wrap — see FlowLayout; used by
+    the cards that live in the Satellite & Radar rail."""
     w = QWidget()
-    h = QHBoxLayout(w)
-    h.setContentsMargins(6, 4, 6, 4)
+    if flow:
+        h = FlowLayout(w, spacing)
+        # tighter than a full-width row: the rail stacks four of these plus the
+        # sector list, and 2px a row is a whole entry's worth of list by the end
+        h.setContentsMargins(6, 2, 6, 2)
+        # Without this the row is handed its single-line sizeHint by the
+        # column above it and everything past the first wrap is clipped --
+        # QWidgetItem only asks for heightForWidth when the POLICY says the
+        # widget has one.
+        sp = w.sizePolicy()
+        sp.setHeightForWidth(True)
+        sp.setVerticalPolicy(QSizePolicy.Policy.Minimum)
+        w.setSizePolicy(sp)
+    else:
+        h = QHBoxLayout(w)
+        h.setContentsMargins(6, 4, 6, 4)
     h.setSpacing(spacing)
     parent_layout.addWidget(w)
     return h
@@ -2829,6 +4502,19 @@ def _airport_items():
     return [f"{c}  {n}" for c, n in zip(codes, names)]
 
 
+def _route_airport_items():
+    """Worldwide METAR-ish airports, for the cross-section waypoint fields.
+
+    Those fields feed cross_section.py, which resolves any ICAO through the AWC
+    station lookup and cuts great-circle legs anywhere GFS reaches — and the
+    route map is now a world map, so a drawn route can write YPPH into the End
+    box. Validating that box against the US/CA catalog tinted it bad for a
+    waypoint the picker itself had just chosen."""
+    import sector_map as SM
+    codes, names, _lats, _lons = SM._airport_catalog("world")
+    return [f"{c}  {n}" for c, n in zip(codes, names)]
+
+
 def _world_airport_items():
     """Worldwide ICAO catalog for the Astro field. astro.py resolves any ICAO
     on the planet via airportsdata, so validating this field against the US/CA
@@ -3023,22 +4709,447 @@ def _load_pixmap(path):
 
 
 # ============================================================================
-# ProductPreviewWindow — a standalone, non-modal window showing the products of
-# ONE script run. tropical_atl.py & friends emit many maps per run (cone,
-# spaghetti, shear, closeup…); rather than dropping a single slide onto the
-# Preview tab, each run pops one of these so you can page through EVERY product
-# with ‹ ›, and GIS-export / reveal the one on screen. Clicking a georeferenced
-# map offers point products, exactly like the Preview tab.
+# ProductWindow — THE window a finished product appears in. One window, one nav
+# bar, one set of tools, for both of the ways a run can hand its charts over:
+# live matplotlib figures from an in-process render (Interactive on), and PNGs
+# written to disk by the static subprocess.
+#
+# It was two windows until it wasn't. The interactive viewer showed figures and
+# the preview window showed files, so which tools you had depended on which way
+# the run had gone -- Explain worked on a static chart and not a live one, the
+# matplotlib toolbar existed on one and not the other, saving meant different
+# things in each, and a multi-basin evening left a pile of them on the taskbar
+# with nothing to say which held the charts you had not kept yet. Nothing about
+# reading a chart says those should be different windows.
+#
+# The Preview tab's result deck was the third of them, and the reason this
+# window ACCUMULATES rather than replacing: single-chart runs and mesoanalysis
+# captures land here one at a time, and the deck's whole value was that the
+# last one did not wipe the one before it. So this is a deck now -- capped,
+# oldest ages out, ‹ › walks the history, and the loop player came across with
+# the loops so an --animate run's output sits beside the stills from the same
+# run instead of in a different part of the app.
+#
+# tropical_atl.py & friends emit many maps per run (cone, spaghetti, shear,
+# closeup…), so a run's whole output arrives as a group, and clicking a
+# georeferenced map offers point products either way: a PNG through its
+# .geo.json sidecar, a live figure through its cartopy axes.
 # ============================================================================
-class ProductPreviewWindow(QWidget):
-    _cascade = 0
+class AnimPlayer(QWidget):
+    """A frame loop with a player around it: play/pause, scrub, speed, loop,
+    the MP4 if one was encoded, and the shareable one-file web page.
 
-    def __init__(self, owner, title, paths):
-        super().__init__(owner, Qt.WindowType.Window)
+    Lifted out of the Preview tab, where it was a dozen widgets and eight
+    pieces of state hanging off the main window and sharing that tab's single
+    preview label. It had to come out for loops to live in the product window
+    beside the stills from the same run -- but it is also just a better shape:
+    everything a loop needs is now in one object that can be created, paged
+    away from, and thrown away, instead of a mode the main window is in.
+
+    LOADING IS LAZY AND REVERSIBLE. `load()` decodes and scales every frame,
+    which for a 13-frame radar loop is tens of megabytes; `reset()` gives it
+    all back. The product window calls those as you page onto and off the
+    slide, so a deck of twelve results never holds more than one loop decoded.
+    """
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
         self.owner = owner
-        self._paths = list(paths)
+        self._frames = []          # display-scaled frames for the current box
+        self._paths = []           # source PNGs (full res) for refits
+        self._box = QSize(0, 0)
+        self._idx = 0
+        self._playing = False
+        self._fps = 5
+        self._dir = ""
+        self._mp4 = ""
+        self._mp4_note = ""
+        self._refit_token = 0
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        self.label = PreviewLabel("")
+        self.label.on_resized = self._schedule_refit
+        v.addWidget(self.label, 1)
+
+        self.controls = QFrame()
+        self.controls.setObjectName("Inset")
+        acl = QHBoxLayout(self.controls)
+        acl.setContentsMargins(6, 4, 6, 4)
+        self.play_btn = _btn("▶ Play", self.toggle, width=84)
+        acl.addWidget(self.play_btn)
+        self.frame_count_label = QLabel("0/0")
+        self.frame_count_label.setFixedWidth(46)
+        acl.addWidget(self.frame_count_label)
+        self.scrub = QSlider(Qt.Orientation.Horizontal)
+        self.scrub.setRange(0, 1)
+        self.scrub.valueChanged.connect(self._on_scrub)
+        acl.addWidget(self.scrub, 1)
+        self.loop_check = _switch("Loop")
+        self.loop_check.setChecked(True)
+        acl.addWidget(self.loop_check)
+        acl.addWidget(QLabel("Speed"))
+        self.fps_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fps_slider.setRange(1, 30)
+        self.fps_slider.setValue(5)
+        self.fps_slider.setFixedWidth(92)
+        self.fps_slider.valueChanged.connect(self._on_fps)
+        acl.addWidget(self.fps_slider)
+        self.fps_label = QLabel("5 fps")
+        self.fps_label.setFixedWidth(52)
+        acl.addWidget(self.fps_label)
+        self.mp4_btn = _btn("Open MP4", self.open_mp4, width=90, kind="outline")
+        acl.addWidget(self.mp4_btn)
+        # The loop as a file you can send someone. An MP4 loses per-frame
+        # control and a folder of PNGs loses the ordering and the timing;
+        # this keeps both, in one file, with no player to install.
+        self.loop_html_btn = _btn("🌐 Save loop", self.save_html, width=110,
+                                  kind="outline")
+        self.loop_html_btn.setToolTip(
+            "Save this loop as a single self-contained web page — scrub, step, "
+            "rock, and blink any two frames against each other. Works with no "
+            "network and nothing installed, so it can be emailed as-is.")
+        acl.addWidget(self.loop_html_btn)
+        v.addWidget(self.controls)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._advance)
+        self._refit_timer = QTimer(self)
+        self._refit_timer.setSingleShot(True)
+        self._refit_timer.timeout.connect(self._refit)
+
+    # -- loading / unloading -------------------------------------------------
+    def reset(self):
+        """Stop, and give the decoded frames back. Called when the product
+        window pages away from this slide."""
+        self._timer.stop()
+        self._refit_timer.stop()
+        self._refit_token += 1          # invalidate any in-flight refit worker
+        self._playing = False
+        self._frames = []
+        self._paths = []
+        self._box = QSize(0, 0)
+        self._idx = 0
+        self.play_btn.setText("▶ Play")
+
+    def load(self, frames_dir="", fps=10, mp4="", note="", autoplay=True):
+        """Decode this loop into the player. Frames are re-globbed from the
+        run's own timestamped folder, so two concurrent loops never share
+        frames."""
+        self.reset()
+        self._fps = max(1, int(fps or 10))
+        self._mp4 = mp4 or ""
+        self._mp4_note = note or ""
+        self._dir = frames_dir or ""
+        try:
+            names = sorted(n for n in os.listdir(frames_dir)
+                           if n.lower().endswith(".png") and not n.startswith("_"))
+        except OSError:
+            names = []
+        paths = [os.path.join(frames_dir, n) for n in names]
+        if len(paths) < 2:
+            self.label.clear_source("Animation load failed (frames missing).")
+            return False
+        box = self._target_box()
+        frames, kept = [], []
+        for p in paths:
+            pix = QPixmap(p)
+            if pix.isNull():
+                continue
+            kept.append(p)
+            frames.append(pix.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation))
+        if len(frames) < 2:
+            self.reset()
+            self.label.clear_source("Animation load failed (frames unreadable).")
+            return False
+        self._frames, self._paths, self._box = frames, kept, box
+        self._idx = 0
+        self.fps_slider.blockSignals(True)
+        self.fps_slider.setValue(self._fps)
+        self.fps_slider.blockSignals(False)
+        self.fps_label.setText(f"{self._fps} fps")
+        self.scrub.blockSignals(True)
+        self.scrub.setRange(0, len(self._frames) - 1)
+        self.scrub.setValue(0)
+        self.scrub.blockSignals(False)
+        self.mp4_btn.setEnabled(True)
+        self._show(0)
+        if autoplay:
+            self.play()
+        return True
+
+    def _target_box(self):
+        """Box the frames should fill: the player's own label. Falls back to
+        the widget's own size while the window has not been laid out yet (a
+        job can finish with the product window still hidden); the refit pass
+        snaps frames to the exact size the moment it does show."""
+        lab = self.label
+        if lab.isVisible() and lab.width() > 80 and lab.height() > 80:
+            return QSize(lab.width(), lab.height())
+        ctrl_h = self.controls.sizeHint().height() + 6
+        if self.width() > 300 and self.height() > 300:
+            return QSize(max(self.width(), 300),
+                         max(self.height() - ctrl_h, 300))
+        return QSize(1200, 650)
+
+    # -- transport -----------------------------------------------------------
+    def _show(self, i):
+        if not self._frames:
+            return
+        i = max(0, min(len(self._frames) - 1, int(round(i))))
+        self._idx = i
+        pix = self._frames[i]
+        lab = self.label
+        # Never clip: if the cached scale outsizes the pane (load-time estimate
+        # was generous, or the window shrank), squeeze the displayed copy while
+        # the debounced refit rebuilds the cache at the proper size.
+        if pix.width() > lab.width() or pix.height() > lab.height():
+            pix = pix.scaled(lab.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.FastTransformation)
+        lab.set_frame(pix)
+        self.frame_count_label.setText(f"{i + 1}/{len(self._frames)}")
+
+    def _advance(self):
+        if not self._playing or not self._frames:
+            self.pause()
+            return
+        nxt = self._idx + 1
+        if nxt >= len(self._frames):
+            if self.loop_check.isChecked():
+                nxt = 0
+            else:
+                self.pause()
+                return
+        self._show(nxt)
+        self.scrub.blockSignals(True)
+        self.scrub.setValue(nxt)
+        self.scrub.blockSignals(False)
+
+    def play(self):
+        if not self._frames or self._playing:
+            return
+        self._playing = True
+        self.play_btn.setText("⏸ Pause")
+        self._timer.start(int(1000 / max(1, self._fps)))
+
+    def pause(self):
+        self._playing = False
+        self.play_btn.setText("▶ Play")
+        self._timer.stop()
+
+    def toggle(self):
+        self.pause() if self._playing else self.play()
+
+    def _on_scrub(self, val):
+        if not self._frames:
+            return
+        self.pause()
+        self._show(val)
+
+    def _on_fps(self, val):
+        self._fps = max(1, int(round(float(val))))
+        self.fps_label.setText(f"{self._fps} fps")
+        if self._playing:
+            self._timer.start(int(1000 / max(1, self._fps)))
+
+    # -- refit: keep a loaded loop scaled to the live pane size --------------
+    def _schedule_refit(self):
+        """Label resized (maximize, window shown, drag). Debounce so a
+        drag-resize triggers one rebuild at the end, not dozens."""
+        if not self._paths:
+            return
+        self._refit_timer.start(200)
+
+    def _refit(self):
+        if not self._paths:
+            return
+        box = self._target_box()
+        if box.width() < 80 or box.height() < 80:
+            return
+        # Rebuild when frames overhang the pane (else _show squeezes a copy
+        # every tick) or when there's meaningfully more room to fill; ignore
+        # couple-pixel growth so resize wiggles don't churn rebuilds.
+        f0 = self._frames[0] if self._frames else None
+        overhang = f0 is not None and (f0.width() > box.width() or
+                                       f0.height() > box.height())
+        grown = (box.width() > self._box.width() + 11 or
+                 box.height() > self._box.height() + 11)
+        if not (overhang or grown):
+            return
+        self._refit_token += 1
+        token = self._refit_token
+        paths = list(self._paths)
+
+        def _work():
+            # QImage (unlike QPixmap) is safe off the GUI thread; playback
+            # keeps flipping the old frames until the new set swaps in.
+            imgs = []
+            for p in paths:
+                if token != self._refit_token:
+                    return              # superseded by a newer resize/load
+                im = QImage(p)
+                imgs.append(None if im.isNull() else
+                            im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation))
+            self.owner.sig_invoke.emit(
+                lambda: self._refit_apply(token, box, imgs))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _refit_apply(self, token, box, imgs):
+        if token != self._refit_token or len(imgs) != len(self._frames):
+            return
+        self._frames = [old if im is None else QPixmap.fromImage(im)
+                        for old, im in zip(self._frames, imgs)]
+        self._box = box
+        self._show(self._idx)
+
+    # -- the loop as a file --------------------------------------------------
+    def save_html(self):
+        """Bake the current loop into one shareable HTML page.
+
+        Off the UI thread: a 13-frame radar loop is ~35 MB of source PNG and
+        re-encoding it takes a few seconds, which on the UI thread reads as the
+        app having hung mid-loop."""
+        paths = list(self._paths)
+        if len(paths) < 2:
+            self.owner._info("No loop to save",
+                             "Load an animation into the preview first.")
+            return
+        out_dir = self._dir or os.path.dirname(paths[0])
+        out_path = os.path.join(out_dir, "loop.html")
+        title = os.path.basename(out_dir.rstrip(os.sep)) or "FrostByte loop"
+        self.loop_html_btn.setEnabled(False)
+        self.loop_html_btn.setText("Saving…")
+        fps = self._fps
+
+        def _work():
+            # sig_invoke is the app's existing way back onto the GUI thread;
+            # no new signals needed for a one-shot job like this.
+            try:
+                import fb_loop_web
+                info = fb_loop_web.emit(
+                    out_path, paths,
+                    meta={"title": title,
+                          "stamp": datetime.now().strftime("%Y-%m-%d %H:%MZ")},
+                    fps=fps)
+                self.owner.sig_invoke.emit(lambda: self._on_saved(info))
+            except Exception as e:                              # noqa: BLE001
+                msg = f"{type(e).__name__}: {e}"
+                self.owner.sig_invoke.emit(lambda: self._on_failed(msg))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _reset_loop_btn(self):
+        self.loop_html_btn.setEnabled(True)
+        self.loop_html_btn.setText("🌐 Save loop")
+
+    def _on_saved(self, info):
+        """Opening the page IS the confirmation, so there is no dialog to
+        dismiss; what the export actually did (re-encoded? scaled?) rides in
+        the page's own header rather than in a message the user loses."""
+        self._reset_loop_btn()
+        self.owner._show_html(info["path"], "FrostByte — Loop", key="fb-loop")
+
+    def _on_failed(self, msg):
+        self._reset_loop_btn()
+        self.owner._info("Could not save the loop", msg)
+
+    def open_mp4(self):
+        if self._mp4 and os.path.exists(self._mp4):
+            try:
+                if sys.platform.startswith("darwin"):
+                    subprocess.run(["open", self._mp4])
+                elif os.name == "nt":
+                    os.startfile(self._mp4)  # type: ignore[attr-defined]
+                else:
+                    subprocess.run(["xdg-open", self._mp4])
+            except Exception:
+                self.owner._info("MP4 saved", f"Saved at:\n{self._mp4}")
+            return
+        note = self._mp4_note or "No MP4 was created for this animation."
+        frames_dir = self._dir or "the animation folder"
+        self.owner._info(
+            "MP4 not available",
+            f"{note}\n\nThe PNG frames are still here:\n{frames_dir}\n\n"
+            f"To enable MP4 export, do ONE of:\n"
+            f"  - Install ffmpeg and make sure it's on your PATH, or\n"
+            f"  - pip install imageio-ffmpeg\nthen run the animation again.")
+
+
+class _Slide:
+    """One thing the product window shows. Three kinds, one pager:
+
+        a live matplotlib Figure   an in-process render handed back
+        a PNG on disk              the static subprocess wrote it
+        a folder of frames         an --animate run's loop
+
+    These used to be spread over two windows and a tab -- the interactive
+    viewer for figures, the preview window for files, the Preview tab's deck
+    for single results and loops -- so which tools you had, and what Save even
+    meant, depended on which way the run had happened to go. Nothing about
+    reading a chart says those should be different places. A slide knows which
+    kind it is, and the window turns on the tools that make sense for it.
+
+    A slide can end up as more than one. Keeping a live view writes a PNG, and
+    from that moment the slide has a path, so Folder works on it like any other
+    product.
+    """
+    __slots__ = ("title", "fig", "panels", "path", "anim")
+
+    def __init__(self, title="", fig=None, panels=None, path=None, anim=None):
+        self.title = title or (os.path.basename(str(path).rstrip(os.sep))
+                               if path else "Figure")
+        self.fig = fig
+        self.panels = list(panels or [])
+        self.path = path
+        self.anim = dict(anim) if anim else None
+
+    @property
+    def live(self):
+        return self.fig is not None
+
+    @property
+    def is_anim(self):
+        return self.anim is not None
+
+
+class ProductWindow(QWidget):
+    """THE product window: one window for everything a run made.
+
+    Whatever a run hands back -- live figures, PNGs, or a loop -- lands here,
+    in one pager, with one set of tools. It is a singleton the launcher keeps,
+    and it ACCUMULATES: results append and the newest is shown, so a run does
+    not wipe the one before it and a chart you captured five minutes ago is
+    still a couple of ‹ presses away. Capped, oldest first, like any deck.
+    """
+
+    DECK_MAX = 12
+
+    def __init__(self, owner, title="", paths=()):
+        # A REAL top-level window, not a bare Qt.Window: without the hints
+        # most window managers give this only a close button, and a stack of
+        # charts you page through is exactly the thing you want to minimise
+        # while you work and maximise to read. Still parented, so it goes
+        # down with the launcher.
+        #
+        # ASSIGN the flags, never OR them onto an existing set: Qt.Dialog is
+        # Qt.Window | 0x2, so OR-ing Qt.Window onto a dialog's flags leaves it
+        # a dialog, and a window manager gives a dialog a close button and
+        # ignores the minimise/maximise hints entirely. That was the old
+        # interactive viewer's lone-X bug.
+        super().__init__(owner, Qt.WindowType.Window
+                         | Qt.WindowType.WindowMinimizeButtonHint
+                         | Qt.WindowType.WindowMaximizeButtonHint
+                         | Qt.WindowType.WindowCloseButtonHint)
+        self.owner = owner
+        self._slides = []
         self._idx = 0
         self._run_title = title or "Products"
+        self._product = None            # output-tree folder for a live keep
+        self._shown_once = False
         self.setObjectName("Surface")
         self.setStyleSheet(build_stylesheet())     # theme independent of parent
         self.resize(1100, 780)
@@ -3055,14 +5166,21 @@ class ProductPreviewWindow(QWidget):
         bl.setContentsMargins(8, 4, 8, 4)
         bl.setSpacing(6)
         self.prev_btn = _btn("‹", self._prev, width=34)
-        self.prev_btn.setToolTip("Previous product")
+        self.prev_btn.setToolTip("Previous product (older)")
         self.counter = QLabel("0 / 0")
         self.counter.setFixedWidth(66)
         self.counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.next_btn = _btn("›", self._next, width=34)
-        self.next_btn.setToolTip("Next product")
-        self.name_lbl = QLabel("")
-        self.name_lbl.setObjectName("Muted")
+        self.next_btn.setToolTip("Next product (newer)")
+        # The jump box IS the name of the chart on screen -- there was a
+        # separate label beside it saying the same thing, which cost the bar
+        # two hundred pixels it did not have and clipped the save buttons off
+        # the right edge at anything short of a maximised window.
+        self.jump = QComboBox()
+        self.jump.setMinimumWidth(140)
+        self.jump.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Fixed)
+        self.jump.currentIndexChanged.connect(self._on_jump)
         self.gis_btn = _btn("⤓ GIS", self._gis, width=66, kind="outline")
         self.gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world file "
                                 "(for QGIS / Google Earth)")
@@ -3074,135 +5192,621 @@ class ProductPreviewWindow(QWidget):
         self.folder_btn = _btn("📁 Folder", self._folder, width=88, kind="outline")
         self.folder_btn.setToolTip("Open the folder for this product, with the "
                                    "file selected")
-        # One run, one decision: a stack of products (cone + spaghetti + shear +
-        # closeup) is worth keeping or it isn't, and paging through four windows
-        # pressing Save four times is not a choice anyone wants to make.
-        self.save_btn = _btn("💾 Save all", self._save_all, width=96,
+        # SAVING, THREE WAYS ROUND, and the label always says which one.
+        #
+        #   a live figure      -> KEEP the view as it stands (zoom and sketch
+        #                         included) into the output tree
+        #   an unkept preview  -> KEEP the file (or the whole frames folder)
+        #                         into the output tree before the sweep takes it
+        #   already in the tree-> EXPORT a copy where you ask
+        #
+        # Naming all three "Save" and letting the behaviour differ silently is
+        # how you end up with a copy somewhere you did not expect, so the
+        # button is relabelled per slide.
+        # Min widths sized for the LONGEST label each button can wear, so
+        # relabelling per slide never clips one -- and the jump box, which is
+        # the only Expanding thing on the bar, absorbs the difference.
+        self.save_one_btn = _btn("💾 Save this", self._save_one, width=124,
+                                 kind="outline")
+        self.save_btn = _btn("💾 Save all", self._save_all, width=116,
                              kind="outline")
-        self.save_btn.setToolTip("Keep every product from this run: copy them "
-                                 "into your output folder")
-        self.save_btn.setVisible(bool(owner._preview_paths(paths)))
+        self.close_btn = _btn("✕", self._remove_current, width=34,
+                              kind="outline")
+        self.close_btn.setToolTip("Drop the product currently on screen")
+        self.clear_btn = _btn("Clear", self.clear_all, width=60, kind="outline")
+        self.clear_btn.setToolTip("Drop every product in this window")
+        # Size the two save buttons for the LONGEST label each can ever wear,
+        # MEASURED rather than guessed. Their text changes per slide, and a
+        # min width picked by eye clips the moment the theme's font or padding
+        # moves -- which is exactly what "Save all to…" did, rendering as
+        # "Save all" with the ellipsis chopped off.
+        for _b, _labels in ((self.save_one_btn,
+                             ("💾 Keep this", "💾 Save this", "💾 Save as…")),
+                            (self.save_btn,
+                             ("💾 Keep all", "💾 Save all", "💾 Save all…"))):
+            # fontMetrics, not sizeHint: the QSS padding is not folded into
+            # sizeHint until the widget is polished, and at construction time
+            # it reports a width narrower than the text -- which is how a
+            # button set to 124px still rendered "Save all to…" clipped.
+            _fm = _b.fontMetrics()
+            _b.setMinimumWidth(
+                max(_fm.horizontalAdvance(_t) for _t in _labels) + 34)
+
         bl.addWidget(self.prev_btn)
         bl.addWidget(self.counter)
         bl.addWidget(self.next_btn)
         bl.addSpacing(8)
-        bl.addWidget(self.name_lbl, 1)
+        bl.addWidget(self.jump, 1)
         bl.addWidget(self.explain_btn)
         bl.addWidget(self.gis_btn)
+        bl.addWidget(self.save_one_btn)
         bl.addWidget(self.save_btn)
         bl.addWidget(self.folder_btn)
+        bl.addSpacing(6)
+        bl.addWidget(self.close_btn)
+        bl.addWidget(self.clear_btn)
         root.addWidget(bar)
 
-        # --- image -----------------------------------------------------------
-        self.label = PreviewLabel("")
-        self.label.on_map_click = self._on_map_click
-        root.addWidget(self.label, 1)
+        # --- the chart itself -------------------------------------------------
+        # One widget per slide: a PageView (canvas + matplotlib toolbar + hover
+        # + wheel-zoom + Draw) for a live figure, an AnimPlayer for a loop, a
+        # PreviewLabel for a PNG.
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack, 1)
+        self._empty = PreviewLabel(
+            "Products will appear here.\n\n"
+            "Every chart a run makes — live figures, saved PNGs and loops —\n"
+            "lands in this window, newest first.")
+        self.stack.addWidget(self._empty)
 
-        # Cascade successive windows so a multi-basin run doesn't stack exactly.
-        off = (ProductPreviewWindow._cascade % 6) * 30
-        ProductPreviewWindow._cascade += 1
         try:
             g = owner.geometry()
-            self.move(g.x() + 60 + off, g.y() + 60 + off)
+            self.move(g.x() + 60, g.y() + 60)
         except Exception:
             pass
 
-        self._render()
+        if paths:
+            self.set_stack(title, paths)
+        else:
+            self._sync()
+
+    # -- the doors in ---------------------------------------------------------
+    # Four ways a product reaches this window, all of them APPENDING. The
+    # window used to replace its whole stack per run, which was fine while it
+    # only ever held one run's static charts -- but the Preview tab's deck it
+    # replaces kept a history, and mesoanalysis captures arrive ONE AT A TIME,
+    # so replacing meant each capture wiped the one before it.
+    def set_stack(self, title, paths):
+        """A static run's products: PNGs on disk."""
+        self.add_slides([_Slide(path=p) for p in (paths or []) if p], title)
+
+    def show_pages(self, pages, run_title="", product=None):
+        """An in-process run's live figures.
+
+        `product` is the output-tree folder a keep from this window lands in --
+        the engine's script stem (`weather_maps`), which is what
+        `fb_paths.output_dir()` resolves to when that script runs as __main__
+        for real. It has to be passed IN: under capture the engine's own
+        OUTPUT_DIR is repointed at the scratch, so by the time the figures get
+        here the product folder they would have used is gone."""
+        self.add_slides([_Slide(title=p.title, fig=p.fig, panels=p.panels)
+                         for p in (pages or [])], run_title, product)
+        self.show_window()
+
+    def add_anim(self, frames_dir, count, fps, mp4, note, title=""):
+        """An --animate run's loop: a folder of frames, not a file."""
+        self.add_slides([_Slide(
+            title=title or os.path.basename(str(frames_dir).rstrip(os.sep)),
+            path=frames_dir,
+            anim={"dir": frames_dir, "count": count, "fps": fps,
+                  "mp4": mp4, "note": note})], title)
+
+    def add_slides(self, slides, run_title="", product=None):
+        slides = [s for s in (slides or []) if s is not None]
+        if not slides:
+            return
+        if run_title:
+            self._run_title = run_title
+        if product is not None:
+            self._product = product
+        first_new = len(self._slides)
+        for s in slides:
+            self._slides.append(s)
+            self.stack.addWidget(self._widget_for(s))
+        # Cap it, oldest first. Dropping from the front shifts every index, so
+        # the slide we mean to land on is tracked as an offset from the end.
+        from_end = len(self._slides) - first_new
+        while len(self._slides) > self.DECK_MAX:
+            self._drop(0)
+        self._rebuild_jump()
+        self._goto(len(self._slides) - from_end)
+
+    def _widget_for(self, s):
+        if s.live:
+            return PageView(s, on_pick=self._on_pick)
+        if s.is_anim:
+            return AnimPlayer(self.owner, self)
+        w = PreviewLabel("")
+        w.on_map_click = (lambda fx, fy, sl=s: self._on_map_click(sl, fx, fy))
+        return w
+
+    def _drop(self, i):
+        """Remove slide `i` and destroy its widget."""
+        if not (0 <= i < len(self._slides)):
+            return
+        w = self.stack.widget(i + 1)             # +1: index 0 is the empty page
+        if w is not None:
+            self.stack.removeWidget(w)
+            for release in ("reset", "canvas"):
+                try:
+                    if release == "reset":
+                        w.reset()                # AnimPlayer: give frames back
+                    else:
+                        w.canvas.close()         # PageView: release the canvas
+                except Exception:
+                    pass
+            w.setParent(None)
+            w.deleteLater()
+        self._slides.pop(i)
+
+    def clear_all(self):
+        while self._slides:
+            self._drop(0)
+        self._rebuild_jump()
+        self._idx = 0
+        self._goto(0)
+
+    def _remove_current(self):
+        if not self._slides:
+            return
+        i = self._idx
+        self._drop(i)
+        self._rebuild_jump()
+        self._goto(min(i, len(self._slides) - 1))
+
+    def _rebuild_jump(self):
+        """Renumber the jump box. Cheap at twelve items, and dropping from the
+        front renumbers everything, so rebuilding beats patching."""
+        self.jump.blockSignals(True)
+        self.jump.clear()
+        for i, s in enumerate(self._slides):
+            self.jump.addItem(f"{i + 1}. {s.title}")
+        self.jump.blockSignals(False)
+
+    def show_window(self):
+        """Put the window on screen, wherever the user last left it.
+
+        Maximised the FIRST time only: a chart wants the monitor, and the old
+        interactive viewer maximised on every single run -- which fought
+        anyone who had deliberately sized it down to sit beside something."""
+        if not self._shown_once:
+            self._shown_once = True
+            self.showMaximized()
+        elif self.isMinimized():
+            # A plain show() on a minimised window leaves it minimised on
+            # X11, so the run would report products into a window the user
+            # never sees come back.
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
 
     # -- paging --------------------------------------------------------------
     def _prev(self):
-        if self._idx > 0:
-            self._idx -= 1
-            self._render()
+        self._goto(self._idx - 1)
 
     def _next(self):
-        if self._idx < len(self._paths) - 1:
-            self._idx += 1
-            self._render()
+        self._goto(self._idx + 1)
+
+    def _on_jump(self, idx):
+        if idx >= 0:
+            self._goto(idx)
 
     def _current(self):
-        if 0 <= self._idx < len(self._paths):
-            return self._paths[self._idx]
+        if 0 <= self._idx < len(self._slides):
+            return self._slides[self._idx]
         return None
 
-    def _render(self):
-        n = len(self._paths)
-        path = self._current()
+    def _goto(self, i):
+        # Let go of whatever the slide we are leaving was holding. Twelve
+        # results is a hundred megabytes of decoded pixmaps and several times
+        # that in loop frames if every one of them stays loaded; the old deck
+        # held exactly one and reloaded on navigation, and that is still right.
+        self._release(self.stack.currentWidget())
+        if not self._slides:
+            self._idx = 0
+            self.stack.setCurrentIndex(0)
+            self._sync()
+            return
+        i = max(0, min(len(self._slides) - 1, i))
+        self._idx = i
+        self.stack.setCurrentIndex(i + 1)        # +1: index 0 is the empty page
+        self._paint(i)
+        if self.jump.currentIndex() != i:
+            self.jump.blockSignals(True)
+            self.jump.setCurrentIndex(i)
+            self.jump.blockSignals(False)
+        self._sync()
+
+    def _release(self, w):
+        if w is None or w is self._empty:
+            return
+        if isinstance(w, AnimPlayer):
+            w.reset()                            # stop the timer, drop frames
+        elif isinstance(w, PreviewLabel):
+            w.clear_source("")
+
+    def _paint(self, i):
+        """Put slide `i`'s picture on its widget. Live pages are already drawn
+        on their own canvas; a PNG's pixmap and a loop's frames are loaded
+        here, on the way in, so only the visible one is held."""
+        s = self._slides[i]
+        if s.live:
+            return
+        w = self.stack.widget(i + 1)
+        if s.is_anim:
+            w.load(s.anim.get("dir", ""), fps=s.anim.get("fps", 10),
+                   mp4=s.anim.get("mp4", ""), note=s.anim.get("note", ""))
+            return
+        pix = _load_pixmap(s.path) if s.path else None
+        if pix is None:
+            w.clear_source(f"Preview failed: {s.path}")
+            return
+        w.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        w.set_source(pix)
+        clickable = bool(s.path) and os.path.exists(s.path + ".geo.json")
+        w.setCursor(Qt.CursorShape.PointingHandCursor if clickable
+                    else Qt.CursorShape.ArrowCursor)
+        w.setToolTip(
+            "Click anywhere on the map for a point forecast (plume / meteogram)"
+            if clickable else "")
+
+    # -- what the bar says ---------------------------------------------------
+    def _sync(self):
+        n = len(self._slides)
+        s = self._current()
         self.counter.setText(f"{self._idx + 1} / {n}" if n else "0 / 0")
         self.prev_btn.setEnabled(self._idx > 0)
         self.next_btn.setEnabled(self._idx < n - 1)
-        if not path:
-            self.label.clear_source("No product on screen.")
-            self.name_lbl.setText("")
-            self.gis_btn.setEnabled(False)
-            self.explain_btn.setEnabled(False)
-            self.folder_btn.setEnabled(False)
+        self.close_btn.setEnabled(bool(n))
+        self.clear_btn.setEnabled(bool(n))
+        self._sync_save_buttons()
+        if s is None:
+            for b in (self.gis_btn, self.explain_btn, self.folder_btn):
+                b.setEnabled(False)
             self.setWindowTitle(f"FrostByte — {self._run_title}")
             return
-        self.name_lbl.setText(os.path.basename(path))
-        pix = _load_pixmap(path)
-        if pix is None:
-            self.label.clear_source(f"Preview failed: {path}")
-        else:
-            self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.label.set_source(pix)
-        clickable = os.path.exists(path + ".geo.json")
-        self.label.setCursor(Qt.CursorShape.PointingHandCursor if clickable
-                             else Qt.CursorShape.ArrowCursor)
-        self.label.setToolTip(
-            "Click anywhere on the map for a point forecast (plume / meteogram)"
-            if clickable else "")
-        self.gis_btn.setEnabled(clickable)
-        # Explain needs a readable image, not a georeference — so it is live for
-        # every product here. It is the one AI feature the bundled local model
-        # cannot serve (text-only), hence the explicit "vision" task kind.
-        self.explain_btn.setEnabled(os.path.exists(path) and fb_ai is not None
-                                    and fb_ai.available("vision"))
-        self.folder_btn.setEnabled(os.path.exists(path))
-        self.setWindowTitle(
-            f"FrostByte — {self._run_title}  ·  {os.path.basename(path)} "
-            f"({self._idx + 1}/{n})")
+        # GIS needs a georeference, which only a written chart has: the sidecar
+        # is written beside the PNG. A live figure has no sidecar -- keep it
+        # first and the button lights up. A loop is a folder, not a map.
+        self.gis_btn.setEnabled(bool(s.path) and not s.is_anim
+                                and os.path.exists(str(s.path) + ".geo.json"))
+        # Explain needs a readable image, not a georeference, so it is live for
+        # a figure as well as a file -- a live figure gets rasterized to the
+        # scratch on the way in. It is the one AI feature the bundled local
+        # model cannot serve (text-only), hence the explicit "vision" kind.
+        self.explain_btn.setEnabled(
+            (s.live or (bool(s.path) and not s.is_anim
+                        and os.path.exists(s.path)))
+            and fb_ai is not None and fb_ai.available("vision"))
+        self.folder_btn.setEnabled(bool(s.path) and os.path.exists(s.path))
+        shown = s.title
+        self.jump.setToolTip(f"{shown}\n\nJump to any product in this window")
+        self.setWindowTitle(f"FrostByte — {self._run_title}  ·  {shown} "
+                            f"({self._idx + 1}/{n})")
 
+    def _unkept(self):
+        """Which of the stack are still unkept previews."""
+        return self.owner._preview_paths([s.path for s in self._slides
+                                          if s.path])
+
+    def _sync_save_buttons(self):
+        """Say what the buttons will actually DO with this stack.
+
+        Off the CURRENT slide, because with figures, files and loops in the
+        same window the answer genuinely differs per slide and a stack-wide
+        label would be wrong for most of it."""
+        s = self._current()
+        n = len(self._slides)
+        if s is None:
+            self.save_one_btn.setEnabled(False)
+            self.save_btn.setEnabled(False)
+            return
+        if s.live:
+            self.save_one_btn.setText("💾 Keep this")
+            self.save_one_btn.setToolTip(
+                "Keep the chart on screen — your zoom and any sketch on it "
+                "included — in your output folder, beside this product's other "
+                "charts. Saved as “…_view”, because this is the working view "
+                "and not the printed deliverable: the banner plate, emblem and "
+                "stamp are off in here.")
+            self.save_btn.setText("💾 Keep all")
+            self.save_btn.setToolTip(
+                f"Keep all {n} product(s) in this window in your output "
+                "folder, each as it currently stands on screen.")
+        elif self._unkept():
+            self.save_one_btn.setText("💾 Save this")
+            self.save_one_btn.setToolTip(
+                "Keep this product: copy it into your output folder before "
+                f"the preview sweep takes it in {PREVIEW_KEEP_DAYS} days")
+            self.save_btn.setText("💾 Save all")
+            self.save_btn.setToolTip(
+                f"Keep all {len(self._unkept())} unsaved product(s) in this "
+                "window: copy them into your output folder")
+        else:
+            self.save_one_btn.setText("💾 Save as…")
+            self.save_one_btn.setToolTip(
+                "Write a copy of this product wherever you choose. It is "
+                "already in your output folder; this is for sending it on.")
+            self.save_btn.setText("💾 Save all…")
+            self.save_btn.setToolTip(
+                f"Write copies of all {n} product(s) into a folder you "
+                "choose. They are already in your output folder; this is for "
+                "sending them on.")
+        self.save_one_btn.setEnabled(True)
+        self.save_btn.setEnabled(True)
     # -- actions -------------------------------------------------------------
     def _gis(self):
-        self.owner._run_gis_export(self._current())
+        s = self._current()
+        if s is not None and s.path:
+            self.owner._run_gis_export(s.path)
 
     def _explain(self):
-        path = self._current()
-        self.owner.explain_image(path, f"{self._run_title} — "
-                                       f"{os.path.basename(path)}" if path else "")
+        s = self._current()
+        if s is None or s.is_anim:
+            return
+        path = s.path
+        if s.live and not path:
+            # Rasterize to the scratch so Explain works on a live figure too.
+            # This is a look, not a keep, so it does NOT go to the output tree.
+            try:
+                path = self._scratch_png(self._idx)
+            except Exception as e:                       # noqa: BLE001
+                self.owner._error(f"Could not render that chart to explain:\n{e}")
+                return
+        if path:
+            self.owner.explain_image(
+                path, f"{self._run_title} — {os.path.basename(path)}")
 
     def _folder(self):
-        path = self._current()
-        if path and os.path.exists(path):
-            self.owner._reveal_in_file_browser(path)
+        s = self._current()
+        if s is not None and s.path and os.path.exists(s.path):
+            self.owner._reveal_in_file_browser(s.path)
 
-    def _save_all(self):
-        """Keep this run's whole stack. The window then works off the kept
-        copies, so Folder and GIS land in the output tree from here on."""
-        kept = []
-        for i, path in enumerate(self._paths):
-            if not self.owner._is_preview_path(path):
-                continue
+    # -- saving --------------------------------------------------------------
+    # What a live keep writes is the figure AS IT STANDS: the axes carry the
+    # zoom, and the freehand strokes are real Line2D artists on them, so
+    # savefig picks up both without any special casing. That is the point --
+    # what you save is what you were looking at.
+    def _product_slug(self):
+        """The output-tree folder for a live keep. The explicit `product` the
+        launcher passed, else the first word of the run title ('weather_maps ·
+        wwaadv'), which is the same script stem. 'interactive' only if neither
+        is there, so a keep never lands loose in the root of the tree.
+
+        Off the STORED run title, never off windowTitle(): that carries the
+        'FrostByte — ' prefix and the current slide's name, so parsing it would
+        put a keep somewhere different depending on which page you were on."""
+        for cand in (self._product, self._run_title):
+            stem = str(cand or "").split("·")[0].strip()
+            stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")
+            if stem and stem not in ("Products", "Figure"):
+                return stem
+        return "interactive"
+
+    @staticmethod
+    def _stamp():
+        return datetime.now().strftime("%Y%m%d_%H%M")
+
+    def _slug(self, i):
+        """A filename for slide `i` from its title, e.g. 'CONUS Advisories' ->
+        'conus_advisories'. Titles come from the engine's own chart header, so
+        they are the words the forecaster already knows the chart by."""
+        try:
+            title = self._slides[i].title or f"page{i + 1}"
+        except Exception:
+            title = f"page{i + 1}"
+        stem = re.sub(r"[^A-Za-z0-9]+", "_", str(title)).strip("_").lower()
+        return stem or f"page{i + 1}"
+
+    def _write_figure(self, i, dest):
+        """Rasterize slide `i`'s figure to `dest`. Facecolor is taken from the
+        figure so the dark chart background survives -- savefig otherwise
+        defaults to white and hands back a chart nobody can read."""
+        fig = self._slides[i].fig
+        if fig is None:
+            raise OSError("that page has no figure to save")
+        fig.savefig(dest, dpi=150, facecolor=fig.get_facecolor(),
+                    edgecolor="none")
+        return dest
+
+    def _scratch_png(self, i):
+        """Slide `i` rendered into the preview scratch -- for Explain, which
+        needs a file to read but is not a request to keep anything."""
+        d = os.path.join(PREVIEW_ROOT, "_interactive")
+        os.makedirs(d, exist_ok=True)
+        return self._write_figure(
+            i, os.path.join(d, f"{self._slug(i)}_{self._stamp()}.png"))
+
+    def _keep_dest(self, i, stamp):
+        """Where a live slide is kept.
+
+        `_view` is in the name on purpose. A viewer keep is NOT the printed
+        deliverable: fb_figcapture renders these with fb_banner.LITE and
+        fb_watermark.LITE on, so the chart carries no banner plate, emblem,
+        stamp or byline -- and it may carry a freehand sketch that no product
+        run would ever produce. Dropping that into the product folder under a
+        name indistinguishable from the real thing is how a briefing goes out
+        with a chart that cannot be sourced.
+
+        The timestamp is wall clock, not a model run: successive keeps of the
+        same chart while you annotate it are different artifacts, and silently
+        overwriting the last one is the wrong answer."""
+        d = fb_paths.output_dir(self._product_slug())
+        base = f"{self._slug(i)}_view_{stamp}"
+        dest = os.path.join(d, base + ".png")
+        n = 2
+        while os.path.exists(dest):              # two keeps inside one minute
+            dest = os.path.join(d, f"{base}-{n}.png")
+            n += 1
+        return dest
+
+    def _keep_live(self, i, stamp):
+        dest = self._write_figure(i, self._keep_dest(i, stamp))
+        # The slide now HAS a file, so Folder (and GIS, if a sidecar ever
+        # turns up beside it) work on it like any other product.
+        self._slides[i].path = dest
+        return dest
+
+    def _save_one(self):
+        """Save the chart on screen. Keep a live view, keep an unkept preview,
+        export anything already in the output tree."""
+        s = self._current()
+        if s is None:
+            return
+        if s.live:
             try:
-                self._paths[i] = self.owner._keep_preview(path)
-                kept.append(self._paths[i])
+                dest = self._keep_live(self._idx, self._stamp())
+            except Exception as e:                       # noqa: BLE001
+                self.owner._error(
+                    f"Could not keep that chart in your output folder:\n{e}")
+                return
+            self.owner._flash_status(f"💾 Kept {os.path.basename(dest)} in "
+                                     f"{os.path.dirname(dest)}")
+            self._sync()
+            return
+        path = s.path
+        if not path or not os.path.exists(path):
+            return
+        if self.owner._is_preview_path(path):
+            try:
+                s.path = self.owner._keep_preview(path)
             except OSError as e:
                 self.owner._error(f"Could not save to your output folder:\n{e}")
-                break
-        if kept:
-            self.owner._last_product_batch = (self._run_title, list(self._paths))
-            self.save_btn.setText("✓ Saved")
-            self.save_btn.setEnabled(False)
-            self.owner._flash_status(
-                f"💾 Saved {len(kept)} product(s) to "
-                f"{os.path.dirname(kept[0])}")
-            self._render()
+                return
+            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._flash_status(f"💾 Saved to {os.path.dirname(s.path)}")
+            self._sync()
+            return
+        if os.path.isdir(path):
+            # A loop: there is no single file to name, so ask for the folder
+            # to drop the whole frame set into.
+            folder = QFileDialog.getExistingDirectory(
+                self, "Save this loop into…", os.path.expanduser("~"))
+            if not folder:
+                return
+            dest = os.path.join(folder,
+                                os.path.basename(str(path).rstrip(os.sep)))
+            try:
+                shutil.copytree(path, dest, dirs_exist_ok=True)
+            except OSError as e:
+                self.owner._error(f"Could not write that folder:\n{e}")
+                return
+            self.owner._flash_status(f"💾 Saved {os.path.basename(dest)}")
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "Save this chart", os.path.join(
+                os.path.expanduser("~"), os.path.basename(path)),
+            "Images (*.png *.jpg *.gif);;All files (*)")
+        if not dest:
+            return
+        try:
+            shutil.copy2(path, dest)
+        except OSError as e:
+            self.owner._error(f"Could not write that file:\n{e}")
+            return
+        self.owner._flash_status(f"💾 Saved {os.path.basename(dest)}")
 
-    def _on_map_click(self, fx, fy):
-        ll = self.owner._latlon_from_sidecar(self._current(), fx, fy)
+    def _export_all(self):
+        """Write a copy of every chart into a folder the user picks."""
+        folder = QFileDialog.getExistingDirectory(
+            self, "Save all charts into…", os.path.expanduser("~"))
+        if not folder:
+            return
+        done, failed = 0, None
+        for s in self._slides:
+            if not s.path or not os.path.exists(s.path):
+                continue
+            dest = os.path.join(folder,
+                                os.path.basename(str(s.path).rstrip(os.sep)))
+            try:
+                # A loop is a FOLDER of frames (plus its MP4), so it comes
+                # across as a tree; copy2 would just raise IsADirectoryError.
+                if os.path.isdir(s.path):
+                    shutil.copytree(s.path, dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(s.path, dest)
+                done += 1
+            except OSError as e:
+                failed = e
+                break
+        if failed is not None:
+            self.owner._error(f"Could not write into that folder:\n{failed}")
+        if done:
+            self.owner._flash_status(f"💾 Saved {done} chart(s) to {folder}")
+
+    def _save_all(self):
+        """Keep everything in this window that can be kept -- one decision for
+        the whole deck, because paging through twelve products pressing Save
+        twelve times is not a choice anyone wants to make.
+
+        A deck that ACCUMULATES is mixed by nature: live figures, unkept
+        previews and things already in the output tree, all at once. The old
+        version short-circuited on "are there live slides?" and kept only
+        those, which was right while a window held exactly one run and is
+        wrong now. Each slide is handled by what it actually is."""
+        stamp = self._stamp()                    # one stamp for the whole run
+        kept, where, failed = 0, "", None
+        for i, s in enumerate(self._slides):
+            try:
+                if s.live:
+                    where = os.path.dirname(self._keep_live(i, stamp))
+                    kept += 1
+                elif s.path and self.owner._is_preview_path(s.path):
+                    s.path = self.owner._keep_preview(s.path)
+                    where = os.path.dirname(s.path)
+                    kept += 1
+            except Exception as e:               # noqa: BLE001
+                failed = e
+                break
+        if failed is not None:
+            self.owner._error(
+                f"Saved {kept} product(s) before this stopped it:\n{failed}")
+        elif not kept:
+            # Nothing left to keep -- these already live in the output tree,
+            # so the only thing "save all" can mean is a copy somewhere else.
+            self._export_all()
+            return
+        if kept:
+            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._flash_status(f"💾 Saved {kept} product(s) to {where}")
+        # Not "✓ Saved" and disabled any more: the stack is now IN the output
+        # tree, which is exactly when the buttons become an export. Leaving
+        # them dead there was what made an already-kept stack unsaveable.
+        self._sync()
+
+    def paths(self):
+        """The files this window is backed by, for the launcher's "reopen the
+        last batch" handle. Live slides that have not been kept have no file
+        and are simply not in it."""
+        return [s.path for s in self._slides if s.path]
+
+    # -- clicking the map ----------------------------------------------------
+    # Both kinds of slide can hand back a lat/lon, by different routes: a PNG
+    # through its .geo.json sidecar, a live cartopy axes through the canvas
+    # itself. They meet here, so the point-forecast menu is one behaviour.
+    def _on_map_click(self, s, fx, fy):
+        # The SLIDE, not its index: the deck drops from the front as it fills,
+        # so an index captured when the widget was built goes stale.
+        if s is None or not s.path or s.is_anim:
+            return
+        ll = self.owner._latlon_from_sidecar(s.path, fx, fy)
         if ll is not None:
             self.owner._show_point_inspect_menu(*ll)
+
+    def _on_pick(self, lon, lat):
+        self.owner._show_point_inspect_menu(lat, lon)
 
     def keyPressEvent(self, ev):
         k = ev.key()
@@ -4079,9 +6683,9 @@ class WeatherLauncherApp(QMainWindow):
         self._ai_workers = set()       # keep in-flight AiWorker threads alive
         self._explain_dlg = None       # the one reusable ExplainDialog
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
-        self._skewt_windows = []       # keep skew-T dialogs alive
-        self._viewer = None            # the one reusable InteractiveViewer
+        self._deck_web_page = None     # interactive copy of the slide on screen
         self._interactive_switches = []   # every switch onto the same mode
+        self._saved_look_combos = []   # every combo onto the Saved-look choice
 
         # EUMETSAT bring-your-own-key credentials.
         self.eumetsat_key = ""
@@ -4171,14 +6775,25 @@ class WeatherLauncherApp(QMainWindow):
         # minimum height exceeds the screen makes the window manager drop the
         # native maximize button entirely (measured: unwrapped pushed the
         # window minimum to 1079x1093 vs 835x681).
+        # No "Regional Maps" here any more: the launcher merged into the
+        # Mesoanalysis tab as its Products sub-tab (setup_mesoanalysis_tab
+        # builds the sub-tab scaffolding, and still registers the launcher's
+        # content under _tab_pages["Regional Maps"] — that key names the
+        # saved-picker state file's widgets, so it survives the merge).
         self._tab_pages = {}
-        for name in ("State Maps", "Regional Maps", "Satellite & Radar",
-                     "Specialty Plots",
+        for name in ("State Maps", "Mesoanalysis",
+                     "Satellite & Radar", "Specialty Plots",
                      "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
             host_lay.setContentsMargins(0, 0, 0, 0)
-            if name == "Preview":
+            if name in ("Preview", "Mesoanalysis"):
+                # Not wrapped, for the same reason: both want every pixel.
+                # Preview's animation refit measures the live pane, and
+                # Mesoanalysis's Browse view IS a big map -- a scroll viewport
+                # would cap the chart at the viewport height and put a
+                # scrollbar beside it. Its Products sub-page carries its OWN
+                # scroll area instead (see setup_mesoanalysis_tab).
                 host_lay.setContentsMargins(8, 8, 8, 8)
                 content = host                     # used directly, no scroll
             else:
@@ -4194,40 +6809,23 @@ class WeatherLauncherApp(QMainWindow):
             self.tabs.addTab(host, name.replace("&", "&&"))
             self._tab_pages[name] = content
 
-        # --- Animation player state ---
-        self._anim_frames = []      # display-scaled frames for the current box
-        self._anim_paths = []       # source PNGs (full res) for refits
-        self._anim_box = QSize(0, 0)
-        self._anim_idx = 0
-        self._anim_playing = False
-        self._anim_fps = 5
-        self._anim_mp4 = ""
-        self._anim_mp4_note = ""
-        self._anim_dir = ""
-
-        # --- Result deck --------------------------------------------------
-        # Every finished job result (static image, animation, or text) becomes
-        # a slide instead of overwriting the pane, so concurrent jobs (e.g. a
-        # satellite loop + a TC product) no longer clobber each other. The
-        # top-of-preview ‹ › bar pages through them.
+        # --- Preview tab result deck ---
+        # What is LEFT on the tab after the product window took the products:
+        # text results, and the point-locator map you click to pick a spot.
+        # Both are things you read or click, not things you save.
         self._results = []          # list of result descriptors (dicts)
         self._result_idx = -1       # index of the slide currently on screen
         self._deck_max = 12         # keep the newest N; oldest ages out
 
-        # Static image products pop out into their own per-run window(s) rather
-        # than the tab deck. Keep live refs so they aren't GC'd, plus the last
-        # batch so "⧉ Products" can reopen it after it's been closed.
+        # Every product a run makes goes to the product window: stills, live
+        # figures and loops alike. ONE window, kept across closes; the list
+        # holds the live ref so it isn't GC'd, and the last batch lets
+        # "⧉ Products" put it back after it's been closed.
         self._product_popups = []
+        self._product_win = None           # the one ProductWindow
         self._last_product_batch = None    # (title, [paths])
 
-        self._anim_timer = QTimer(self)
-        self._anim_timer.timeout.connect(self._anim_advance)
-        # Debounced refit: rescale a loaded loop to the preview pane whenever
-        # the pane's size changes (maximize, tab first shown, drag-resize).
-        self._anim_refit_token = 0
-        self._anim_refit_timer = QTimer(self)
-        self._anim_refit_timer.setSingleShot(True)
-        self._anim_refit_timer.timeout.connect(self._anim_refit)
+
 
         self._build_preview_tab()
 
@@ -4241,11 +6839,22 @@ class WeatherLauncherApp(QMainWindow):
         jobs_header.addStretch(1)
         # The Interactive toggle lives in the Storm Tracker row (built later in
         # setup_specialty_plots_tab); it's created there and stored on self.
-        # "Open output folder" gives users a one-click path to their saved maps and
-        # a-deck .dat files, wherever fb_paths put them (in-tree in dev, a visible
-        # ~/Documents/FrostByte folder when installed) — no hunting through the OS.
-        jobs_header.addWidget(_btn("📁 Open output folder", self._open_output_folder,
-                                   width=170, kind="outline"))
+        # One level up from the file: the product's own folder, holding every
+        # dated run of it. This used to open the ROOT of the output tree and be
+        # called "Open output folder", which is what people pressed when they
+        # wanted their map — and the root is a hundred product folders none of
+        # which is obviously theirs. The map itself is 📁 Find my map on the
+        # Preview deck; this is the browse-around button, and says so.
+        parent_btn = _btn("📁 Parent product folder",
+                          self._open_parent_product_folder,
+                          width=196, kind="outline")
+        parent_btn.setToolTip(
+            "Open the product folder for the result on screen — one level up "
+            "from the map, so you see every dated run of that product. Nothing "
+            "on screen: the product of your most recent saved result.\n"
+            "For the map itself, use 📁 Find my map on the Preview deck; for the "
+            "whole tree, Settings → Output folder → Open folder.")
+        jobs_header.addWidget(parent_btn)
         jobs_header.addWidget(_btn("Clear finished", self._clear_finished_jobs,
                                    width=120, kind="outline"))
         # Bundled documentation — always one click away on every tab.
@@ -4288,7 +6897,14 @@ class WeatherLauncherApp(QMainWindow):
         self.setStyleSheet(build_stylesheet())
         self._init_tab_text_colors()
 
+        # Before the tabs: the Generate buttons built below bind the handler
+        # they find now, so the "used it" wrappers have to be in place first.
+        self._install_recent_tracking()
         self.setup_state_maps_tab()
+        # Mesoanalysis FIRST: it builds the Browse/Products sub-tab scaffolding
+        # and registers the Products page as _tab_pages["Regional Maps"], which
+        # setup_regional_maps_tab then fills.
+        self.setup_mesoanalysis_tab()
         self.setup_regional_maps_tab()
         self.setup_sat_radar_tab()
         self.setup_specialty_plots_tab()
@@ -4377,13 +6993,23 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_explain_btn.setEnabled(False)
         # Opens the file browser at the exact per-product/date subfolder holding
         # THIS slide's file (…/output/<product>/<YYYYMMDD>/), selecting the file
-        # itself where the OS supports it — no more hunting from the root.
-        self.deck_folder_btn = _btn("📁 Folder", self._open_current_result_folder,
-                                    width=84, kind="outline")
+        # itself where the OS supports it — no more hunting from the root. Named
+        # for the question people were actually asking when they pressed the
+        # bottom bar's folder button and got a wall of product folders.
+        self.deck_folder_btn = _btn("📁 Find my map", self._find_my_output,
+                                    width=140, kind="outline")
         self.deck_folder_btn.setToolTip("Open the folder for this result — the "
                                         "specific product/date subfolder, with "
                                         "the file selected")
         self.deck_folder_btn.setEnabled(False)
+        # The browser-side copy of the result on screen, for the products that
+        # write one (the Skew-T, the meteograms, the plume and track pages).
+        # It belongs here rather than beside the button that PLOTS the product:
+        # this bar is where you act on the thing you are looking at, and the
+        # interactive copy is the same sounding, not a second run.
+        self.deck_web_btn = _btn("🌐 Interactive", self._open_deck_web,
+                                 width=118, kind="outline")
+        self.deck_web_btn.setVisible(False)
         # Renders land in the preview scratch; this is what puts one in the
         # output folder. Hidden entirely when preview-first is off — then a
         # render is already saved and a Save button would be a lie.
@@ -4410,6 +7036,7 @@ class WeatherLauncherApp(QMainWindow):
         dbl.addWidget(self.deck_title, 1)
         dbl.addWidget(self.deck_explain_btn)
         dbl.addWidget(self.deck_gis_btn)
+        dbl.addWidget(self.deck_web_btn)
         dbl.addWidget(self.deck_save_btn)
         dbl.addWidget(self.deck_folder_btn)
         dbl.addWidget(self.deck_close_btn)
@@ -4417,45 +7044,34 @@ class WeatherLauncherApp(QMainWindow):
         self._deck_bar = deck_bar
         fl.addWidget(deck_bar)
 
-        self.preview_label = PreviewLabel(("Map preview will appear here.\n\n"
-                            "Runs that make several products (e.g. a hurricane stack) "
-                            "open in their own pop-out window;\n"
-                            "⧉ Products reopens the last one."))
-        self.preview_label.on_resized = self._anim_schedule_refit
+        self.preview_label = PreviewLabel(
+            "Text results and the point picker appear here.\n\n"
+            "Every chart a run makes — stills, live figures and loops —\n"
+            "goes to the product window; ⧉ Products reopens it.")
         self.preview_label.on_map_click = self._on_preview_map_click
-        fl.addWidget(self.preview_label, 1)
 
-        # Animation control bar (hidden until a loop loads).
-        self.anim_controls = QFrame()
-        self.anim_controls.setObjectName("Inset")
-        acl = QHBoxLayout(self.anim_controls)
-        acl.setContentsMargins(6, 4, 6, 4)
-        self.play_btn = _btn("▶ Play", self._anim_toggle, width=84)
-        acl.addWidget(self.play_btn)
-        self.frame_count_label = QLabel("0/0")
-        self.frame_count_label.setFixedWidth(46)
-        acl.addWidget(self.frame_count_label)
-        self.scrub = QSlider(Qt.Orientation.Horizontal)
-        self.scrub.setRange(0, 1)
-        self.scrub.valueChanged.connect(self._anim_scrub)
-        acl.addWidget(self.scrub, 1)
-        self.loop_check = _switch("Loop")
-        self.loop_check.setChecked(True)
-        acl.addWidget(self.loop_check)
-        acl.addWidget(QLabel("Speed"))
-        self.fps_slider = QSlider(Qt.Orientation.Horizontal)
-        self.fps_slider.setRange(1, 30)
-        self.fps_slider.setValue(5)
-        self.fps_slider.setFixedWidth(92)
-        self.fps_slider.valueChanged.connect(self._anim_set_fps)
-        acl.addWidget(self.fps_slider)
-        self.fps_label = QLabel("5 fps")
-        self.fps_label.setFixedWidth(52)
-        acl.addWidget(self.fps_label)
-        self.mp4_btn = _btn("Open MP4", self._anim_open_mp4, width=90, kind="outline")
-        acl.addWidget(self.mp4_btn)
-        fl.addWidget(self.anim_controls)
-        self.anim_controls.setVisible(False)
+        # Text products (alerts, discussions, METAR/TAF …) get their own pane:
+        # a QLabel just clips everything past the frame, so a long alert list
+        # was unreadable below the fold. Read-only, so it scrolls and the text
+        # can still be selected and copied.
+        self.preview_text = QPlainTextEdit()
+        self.preview_text.setReadOnly(True)
+        self.preview_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        _pf = QFont("DejaVu Sans Mono")
+        _pf.setStyleHint(QFont.StyleHint.Monospace)
+        _pf.setPointSize(10)
+        self.preview_text.setFont(_pf)
+        self.preview_text.setStyleSheet(
+            f"QPlainTextEdit {{ background:{C('surface')}; color:{C('text')}; "
+            f"border:none; }}")
+
+        # One pane visible at a time: the image/animation label, or the text
+        # view. Stacked (not shown/hidden in place) so the label keeps its full
+        # geometry for the animation refit math.
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.addWidget(self.preview_label)
+        self.preview_stack.addWidget(self.preview_text)
+        fl.addWidget(self.preview_stack, 1)
 
         # (The product reading guides used to float here on the preview frame;
         # they now have their own buttons on the Guides tab — see setup_guides_tab.)
@@ -4472,6 +7088,7 @@ class WeatherLauncherApp(QMainWindow):
             # user-guide style; make_styled_guides.py rebuilds both and
             # installs the PDF + page PNGs into GUIDES/ itself.
             builder = ("make_styled_guides.py" if base in ("radiowx", "bathy")
+                       else "make_band_guides.py" if base.startswith("band")
                        else "make_rgb_guides.py")
             self._info("Guide not built yet",
                        "The guide images are missing.\n\nBuild them once with:\n"
@@ -4507,7 +7124,8 @@ class WeatherLauncherApp(QMainWindow):
             if win is None:
                 win = wins[key] = HtmlWindow(title, path, self)
             else:
-                win.reload_page()
+                win.setWindowTitle(title)
+                win.set_path(path)
             win.show()
             # show() on an already-minimized window leaves it minimized, so
             # re-clicking the card would look like nothing happened. Clear only
@@ -4529,8 +7147,9 @@ class WeatherLauncherApp(QMainWindow):
 
     def _open_weather_school(self):
         """Weather School course page — in-app when QtWebEngine is present,
-        default browser otherwise. Single self-contained HTML file, works
-        offline from the installed app tree."""
+        default browser otherwise. Works offline from the installed app tree:
+        one HTML file plus the JPEGs in GUIDES/school-img/ beside it. (The
+        Save-a-copy button folds those in, for a copy that travels alone.)"""
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
 
@@ -4551,50 +7170,44 @@ class WeatherLauncherApp(QMainWindow):
             pass
         return 1200, 650
 
-    def _anim_target_box(self):
-        """Box animation frames should fill: the preview label itself. When the
-        Preview tab isn't laid out yet (job finished while another tab was
-        current) fall back to the current page's geometry — the refit pass
-        snaps frames to the exact size the moment the tab first shows."""
-        ctrl_h = 0
-        if not self.anim_controls.isVisible():
-            ctrl_h = self.anim_controls.sizeHint().height() + 6
-        lab = self.preview_label
-        if lab.isVisible() and lab.width() > 80 and lab.height() > 80:
-            return QSize(lab.width(), max(lab.height() - ctrl_h, 200))
-        cur = self.tabs.currentWidget()
-        if cur is not None and cur.width() > 300 and cur.height() > 300:
-            # page margins (2+2) + frame border (2+2) + frame margins (4+4)
-            return QSize(max(cur.width() - 16, 300),
-                         max(cur.height() - 16 - ctrl_h, 300))
-        aw, ah = self._preview_avail()
-        return QSize(aw, max(ah - ctrl_h, 300))
-
     def _preview_reset(self):
         # A new job STARTING must not wipe results already in the deck — that
         # was the old single-pane clobber. Only show the placeholder when the
         # deck is genuinely empty (first run, or after Clear all).
         if self._results:
             return
-        self._anim_reset()
+        self._preview_show_label()
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.clear_source(("Map preview will appear here.\n\n"
-                            "Runs that make several products (e.g. a hurricane stack) "
-                            "open in their own pop-out window;\n"
-                            "⧉ Products reopens the last one."))
+        self.preview_label.clear_source(
+                "Text results and the point picker appear here.\n\n"
+                "Every chart a run makes — stills, live figures and loops —\n"
+                "goes to the product window; ⧉ Products reopens it.")
         self._update_deck_nav()
 
+    def _preview_show_label(self):
+        """Bring the image/animation pane forward (the text pane covers it)."""
+        try:
+            self.preview_stack.setCurrentWidget(self.preview_label)
+        except (AttributeError, RuntimeError):
+            pass
+
     # -- result deck: one slide per finished job, arrow-navigable ------------
-    def _on_image_result(self, path, title=""):
-        self._push_result({"kind": "image", "path": path, "title": title})
+    def _on_image_result(self, path, title="", tag=None):
+        self._push_result({"kind": "image", "path": path, "title": title, "tag": tag})
 
     def _on_text_result(self, text, title=""):
         self._push_result({"kind": "text", "text": text, "title": title})
 
-    def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title=""):
-        self._push_result({"kind": "anim", "dir": frames_dir, "count": count,
-                           "fps": fps, "mp4": mp4_path, "note": mp4_note,
-                           "title": title})
+    def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title="",
+                        tag=None):
+        """An --animate run's loop. It goes to the product window with the
+        stills from the same run, rather than to a player wired into the
+        Preview tab -- see AnimPlayer for why that player came out."""
+        self._last_product_batch = (title, [frames_dir])
+        win = self._product_window()
+        win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title)
+        win.show_window()
+        self._update_deck_nav()
 
     def _push_result(self, desc):
         """Append a new result as a slide. First result (or one landing on an
@@ -4627,29 +7240,25 @@ class WeatherLauncherApp(QMainWindow):
     def _render_current(self, flash=False):
         """Paint whatever slide _result_idx points at (placeholder if empty)."""
         if not (0 <= self._result_idx < len(self._results)):
-            self._anim_reset()
+            self._preview_show_label()
             self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview_label.clear_source(("Map preview will appear here.\n\n"
-                            "Runs that make several products (e.g. a hurricane stack) "
-                            "open in their own pop-out window;\n"
-                            "⧉ Products reopens the last one."))
+            self.preview_label.clear_source(
+                "Text results and the point picker appear here.\n\n"
+                "Every chart a run makes — stills, live figures and loops —\n"
+                "goes to the product window; ⧉ Products reopens it.")
             self._update_deck_nav()
             return
         desc = self._results[self._result_idx]
-        kind = desc.get("kind")
-        if kind == "anim":
-            self._render_anim(desc)
-        elif kind == "image":
-            self._anim_reset()
+        if desc.get("kind") == "image":
             self._render_image(desc)
         else:
-            self._anim_reset()
             self._render_text(desc)
         if flash:
             self.flash_preview_tab()
         self._update_deck_nav()
 
     def _render_image(self, desc):
+        self._preview_show_label()
         path = desc.get("path", "")
         pix = _load_pixmap(path)
         if pix is None:
@@ -5078,6 +7687,38 @@ class WeatherLauncherApp(QMainWindow):
         a_gauge = m.addAction("\U0001F30A  River gauge here")
         a_brief = m.addAction("\U0001F4CB  Weather briefing here")
         m.addSeparator()
+        # Two ways to get a Skew-T here, and they are genuinely different
+        # instruments rather than one being a lesser copy of the other:
+        #
+        #   AT THIS POINT reads the gridded model column at the coordinate
+        #   (fb_point_sounding). Exactly where you clicked, and the only route
+        #   to a sounding outside CONUS -- but isobaric levels are 25 hPa
+        #   apart, so the boundary layer is coarse even with the surface level
+        #   spliced on.
+        #
+        #   NEAREST SITE fetches that site's BUFKIT profile, written on the
+        #   model's NATIVE levels. Better resolved where it matters for a
+        #   parcel, at the cost of being somewhere else -- up to 250 km away,
+        #   and nowhere at all overseas.
+        #
+        # Both offer "analysis" (let the engine pick the model) plus explicit
+        # models, for when the automatic walk didn't land on the one you
+        # wanted to read.
+        sub_snd = m.addMenu("\U0001F321  Create sounding")
+        sub_pt = sub_snd.addMenu(f"At this point — {hemi}")
+        a_pt_auto = sub_pt.addAction("Analysis (RAP inside CONUS, else GFS)")
+        sub_pt.addSeparator()
+        pt_model_actions = {}
+        for label, key in (("RAP 13 km", "rap"), ("GFS 0.25°", "gfs")):
+            pt_model_actions[sub_pt.addAction(label)] = key
+
+        sub_site = sub_snd.addMenu("At the nearest BUFKIT site")
+        a_snd_auto = sub_site.addAction("Analysis (auto model)")
+        sub_site.addSeparator()
+        snd_model_actions = {}
+        for model_label in ("GFS", "HRRR", "NAM", "NAMM", "RAP"):
+            snd_model_actions[sub_site.addAction(model_label)] = model_label.lower()
+        m.addSeparator()
         a_watch = m.addAction("\U0001F514  Watch this location…")
         a_copy = m.addAction("\U0001F4CD  Copy lat, lon")
         chosen = m.exec(QCursor.pos())
@@ -5096,10 +7737,83 @@ class WeatherLauncherApp(QMainWindow):
         elif chosen == a_brief:
             self._spawn_job([sys.executable, SCRIPT_FILES["auto_briefing"], loc],
                             "DYNAMIC_CONUS")
+        elif chosen == a_pt_auto:
+            self._create_point_sounding_at(lat, lon)
+        elif chosen in pt_model_actions:
+            self._create_point_sounding_at(lat, lon,
+                                           model=pt_model_actions[chosen])
+        elif chosen == a_snd_auto:
+            self._create_sounding_at(lat, lon)
+        elif chosen in snd_model_actions:
+            self._create_sounding_at(lat, lon, model=snd_model_actions[chosen])
         elif chosen == a_watch:
             AddWatchDialog(lat, lon, self).exec()
         elif chosen == a_copy:
             QApplication.clipboard().setText(f"{lat:.4f}, {lon:.4f}")
+
+    def _create_point_sounding_at(self, lat, lon, model=None):
+        """Skew-T from the gridded model column at the clicked coordinate.
+
+        skewt.py takes a lat,lon anywhere it takes a station code, so this is
+        the same product run with a different first argument. The coverage
+        check happens HERE rather than in the subprocess: asking RAP for a
+        column over the Norwegian Sea is a mistake worth reporting in a dialog
+        the moment it is made, not sixty seconds later as a failed job card.
+        """
+        try:
+            import fb_point_sounding
+        except Exception as e:                                # noqa: BLE001
+            self._error(f"Point soundings unavailable: {e}")
+            return
+        try:
+            mdl = fb_point_sounding.model_for(lat, lon, model)
+        except ValueError as e:
+            self._error(str(e))
+            return
+        args = [f"{lat:.4f},{lon:.4f}"]
+        args += ["analysis"] if model is None else [mdl, "0"]
+        self._flash_status(
+            f"🌡 {fb_point_sounding.MODELS[mdl]['title']} column at "
+            f"{fb_point_sounding.format_point(lat, lon)}")
+        self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
+
+    def _create_sounding_at(self, lat, lon, model=None):
+        """Skew-T at the nearest BUFKIT site to a clicked point.
+
+        `model` None asks skewt.py for the 0-hour ANALYSIS, which walks its
+        own model order until one answers; a named model instead pins that
+        model at f00.
+
+        The site lookup is filtered by model only when a model was NAMED. A
+        site can be in the catalog and still not be written for the model you
+        want -- RMG carries GFS/NAM/RAP/HRRR but not the NAM nest -- so pinning
+        NAMM there has to fail over to FTY rather than fetch nothing. The
+        analysis path deliberately does NOT filter: skewt.py chooses the model
+        itself and searches around the site on its own, and pre-filtering on
+        HRRR would strand every click outside its domain.
+        """
+        try:
+            import fb_sounding
+        except Exception as e:                                # noqa: BLE001
+            self._error(f"Sounding lookup unavailable: {e}")
+            return
+        sites = fb_sounding.nearest_sites(lat, lon, model, count=1)
+        if not sites:
+            self._error(
+                f"No {model.upper()} sounding site within 250 km of that point."
+                if model else
+                "No BUFKIT sounding site within 250 km of that point.")
+            return
+        code, dist, name, icao = sites[0]
+        args = [code, model, "0"] if model else [code, "analysis"]
+        # Which site, and how far off the click it is: a point in a data-sparse
+        # stretch can land on a profile 90 km away, and that is a thing to know
+        # BEFORE reading a sounding as if it were over the cursor.
+        self._flash_status(f"🌡 Sounding at {code} ({name}) — "
+                           f"{dist:.0f} km from the click")
+        self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
 
     def _pick_locator_region(self):
         """Dropdown for the 'Pick a point' button: CONUS, World, or an SPC
@@ -5181,9 +7895,11 @@ class WeatherLauncherApp(QMainWindow):
         self._goto_tab("Preview")
 
     def _render_text(self, desc):
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.preview_label.setWordWrap(True)
-        self.preview_label.clear_source(desc.get("text", ""))
+        """Text slide: into the scrollable pane, parked at the top."""
+        self.preview_text.setPlainText(desc.get("text", ""))
+        self.preview_text.moveCursor(QTextCursor.MoveOperation.Start)
+        self.preview_text.verticalScrollBar().setValue(0)
+        self.preview_stack.setCurrentWidget(self.preview_text)
 
     def _result_prev(self):
         if self._result_idx > 0:
@@ -5209,32 +7925,44 @@ class WeatherLauncherApp(QMainWindow):
         self._render_current(flash=False)   # falls through to the placeholder
 
     # -- preview routing: multi-product pops out, single stays inline --------
-    def _route_preview_batch(self, paths, title=""):
-        """A finished run reported its product(s). A run that made SEVERAL
-        products (2+) pops out into its own cyclable window; a single-product
-        run renders inline on the Preview tab, exactly as before."""
+    def _route_preview_batch(self, paths, title="", tag=None):
+        """A finished run reported its product(s): they go to the product
+        window.
+
+        A single-product run used to render inline on the Preview tab instead,
+        which is how a chart ended up with THREE different Save buttons
+        depending on how many siblings its run happened to make. One chart or
+        five, it is the same kind of thing and it belongs in the same place --
+        and since the window accumulates, a one-chart run no longer throws away
+        the run before it."""
         paths = [p for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
             return
-        if len(paths) >= 2:
-            self._open_product_popup(paths, title)
-        else:
-            self._on_image_result(paths[0], title)   # inline Preview-tab slide
+        self._open_product_popup(paths, title)
 
-    # -- pop-out product windows: one per script run -------------------------
+    # -- the pop-out product window: ONE, restocked per run ------------------
+    def _product_window(self):
+        """The single product window, made on first use and kept after it is
+        closed (closing it is "put it away", not "throw it out" — the next run
+        wants the same window back, in the same place)."""
+        win = getattr(self, "_product_win", None)
+        if win is None:
+            win = self._product_win = ProductWindow(self, "", [])
+            self._product_popups.append(win)
+        return win
+
     def _open_product_popup(self, paths, title=""):
-        """Open a fresh standalone window listing the products of ONE run, so you
-        can page through every map the script made (cone, spaghetti, shear,
-        closeup…) with GIS + Folder handy — instead of a single tab slide."""
+        """Show the products of ONE run in the product window, so you can page
+        through every map the script made (cone, spaghetti, shear, closeup…)
+        with Save + GIS + Folder handy — instead of a single tab slide, and
+        instead of another window on the pile."""
         paths = [p for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
             return
         self._last_product_batch = (title, list(paths))
-        win = ProductPreviewWindow(self, title, paths)
-        self._product_popups.append(win)
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        win = self._product_window()
+        win.set_stack(title, paths)
+        win.show_window()
         self._update_deck_nav()          # light up the ⧉ Products reopen button
 
     def _reopen_last_products(self):
@@ -5246,7 +7974,12 @@ class WeatherLauncherApp(QMainWindow):
         self._open_product_popup(paths, title)
 
     def _forget_popup(self, win):
-        """Drop the app's reference to a closed pop-out window so it can be GC'd."""
+        """Drop the app's reference to a closed pop-out window so it can be GC'd.
+
+        The one product window is exempt: it is kept and restocked, so closing
+        it must not discard the object the next run is going to reuse."""
+        if win is getattr(self, "_product_win", None):
+            return
         try:
             self._product_popups.remove(win)
         except ValueError:
@@ -5268,6 +8001,7 @@ class WeatherLauncherApp(QMainWindow):
                       self.deck_save_btn):
                 b.setEnabled(False)
             self._refresh_save_btn(None)
+            self._refresh_web_btn(None)
             self._update_explain_tip()
             self._set_deck_badge(False)
             return
@@ -5278,7 +8012,10 @@ class WeatherLauncherApp(QMainWindow):
         self.deck_clear_btn.setEnabled(True)
         # Folder button is live whenever the slide on screen is backed by a
         # real file (images + animations; text results have none).
-        self.deck_folder_btn.setEnabled(bool(self._current_result_path()))
+        cur_path = self._current_result_path()
+        self.deck_folder_btn.setEnabled(bool(cur_path))
+        # …and the interactive copy, if this product wrote one, sits beside it.
+        self._refresh_web_btn(cur_path)
         # Explain reads a still image, so it is offered for image slides only
         # (an animation's frames and a text card have nothing to look at), and
         # only when an engine that can actually see an image is configured —
@@ -5314,14 +8051,54 @@ class WeatherLauncherApp(QMainWindow):
         unkept = bool(src and self._is_preview_path(src) and os.path.exists(src))
         btn.setText("💾 Save")
         btn.setEnabled(unkept)
-        # Say where Folder actually lands while a result is still a preview —
-        # it opens the scratch, which is a surprise if the strip claims it is
-        # the output folder.
+        # Say what Find my map will do while a result is still a preview: there
+        # is no folder in the output tree to open yet, so it says so and offers
+        # the Save that makes one, rather than opening the scratch unannounced.
         self.deck_folder_btn.setToolTip(
-            "Open this result where it currently lives — the preview scratch. "
-            "Press 💾 Save first to put it in your output folder." if unkept else
+            "This result hasn't been saved yet, so it isn't in your output "
+            "folder — pressing this says so and offers to 💾 Save it first."
+            if unkept else
             "Open the folder for this result — the specific product/date "
             "subfolder, with the file selected")
+
+    @staticmethod
+    def _interactive_copy_for(path):
+        """The browser-side viewer belonging to a result, or None.
+
+        A product that writes one puts it beside the image under the same stem
+        — the same convention _keep_preview carries across when a preview is
+        saved, so the pair stays together into the output tree and this keeps
+        finding it after 💾 Save."""
+        if not path:
+            return None
+        side = os.path.splitext(path)[0] + ".html"
+        return side if side != path and os.path.isfile(side) else None
+
+    def _refresh_web_btn(self, path):
+        """🌐 Interactive is offered only for a result that HAS an interactive
+        copy. Hidden rather than disabled: most products never write one, and a
+        permanently dead button on this bar is furniture nobody can use."""
+        btn = getattr(self, "deck_web_btn", None)
+        if btn is None:
+            return
+        page = self._interactive_copy_for(path)
+        self._deck_web_page = page
+        btn.setVisible(page is not None)
+        if page:
+            btn.setToolTip(
+                "Open the interactive copy of this product in a browser pane. "
+                "On a sounding: click a level to lift a parcel from it, drag to "
+                "measure a layer's shear, SRH and lapse rate.\n    "
+                f"{os.path.splitext(os.path.basename(page))[0]}")
+
+    def _open_deck_web(self):
+        """One pane, repopulated as you page the deck — keyed by kind rather
+        than by file, so stepping through a run's slides doesn't leave a window
+        open per product."""
+        page = getattr(self, "_deck_web_page", None)
+        if page and os.path.exists(page):
+            self._show_html(page, os.path.splitext(os.path.basename(page))[0],
+                            key="preview-interactive")
 
     def _set_deck_badge(self, on):
         col = C("cyan") if on else C("text_muted")
@@ -5382,6 +8159,17 @@ class WeatherLauncherApp(QMainWindow):
         return sub.tabText(i).replace("&&", "&")
 
     def _goto_tab(self, name):
+        # "Regional Maps" is no longer a top-level tab: the launcher merged
+        # into Mesoanalysis as its Products sub-tab. The alias keeps every
+        # reveal closure, palette jump and polar shortcut working unchanged —
+        # they all still say where the PRODUCT lives, and this is the one
+        # place that knows where that is on screen.
+        if name == "Regional Maps":
+            name = "Mesoanalysis"
+            sub = getattr(self, "meso_subtabs", None)
+            page = getattr(self, "_meso_products_page", None)
+            if sub is not None and page is not None:
+                sub.setCurrentWidget(page)
         for i in range(self.tabs.count()):
             if self._tab_name(i) == name:
                 self.tabs.setCurrentIndex(i)
@@ -5417,7 +8205,8 @@ class WeatherLauncherApp(QMainWindow):
         _tick(pulses)
 
     def _mk_region_reveal(self, gcb, pcb, cat, label, handler):
-        """Reveal closure for a two-stage-picker product: go to Regional Maps,
+        """Reveal closure for a two-stage-picker product: go to the launcher
+        (Mesoanalysis › Products, via the "Regional Maps" alias in _goto_tab),
         arm the category (repopulates products) then the product, flash it, and
         optionally launch. Handlers read the combo we just set, so nothing in
         their signatures changes."""
@@ -5460,7 +8249,9 @@ class WeatherLauncherApp(QMainWindow):
         """Switch every enclosing QTabWidget (Specialty's sub-tab strip, the
         Satellite & Radar child tabs) to the page holding `w`, so a palette
         reveal actually puts the anchor on screen instead of flashing a widget
-        on a hidden sub-tab."""
+        on a hidden sub-tab. A folded rail section counts as hidden too, so
+        open that as well -- raising the right tab is only half of on screen."""
+        self._unfold_sections(w)
         p = w.parentWidget() if w is not None else None
         while p is not None:
             if isinstance(p, QTabWidget):
@@ -5496,7 +8287,7 @@ class WeatherLauncherApp(QMainWindow):
             for cat, labels in self._analysis_groups("CONUS").items():
                 for label in labels:
                     idx.append(self._mk_entry(
-                        label, f"Regional Maps › Analysis (now) › {cat}",
+                        label, f"Mesoanalysis › Products › Analysis (now) › {cat}",
                         "Regional Maps",
                         self._mk_region_reveal(gcb, pcb, cat, label,
                                                self.on_run_conus),
@@ -5507,7 +8298,7 @@ class WeatherLauncherApp(QMainWindow):
             for cat, labels in self._fcst_groups("CONUS").items():
                 for label in labels:
                     idx.append(self._mk_entry(
-                        label, f"Regional Maps › Forecast (future) › {cat}",
+                        label, f"Mesoanalysis › Products › Forecast (future) › {cat}",
                         "Regional Maps", self._mk_fcst_reveal(cat, label),
                         extra_kw=("forecast", "future", "model", "gfs", "tomorrow")))
 
@@ -5531,6 +8322,14 @@ class WeatherLauncherApp(QMainWindow):
             code = self.combo_states.currentText().split()[-1].strip("()").lower()
             self.on_generate_state_wwa(code)
 
+        def _run_state_vis():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_vis(code)
+
+        def _run_state_ceil():
+            code = self.combo_states.currentText().split()[-1].strip("()").lower()
+            self.on_generate_state_ceil(code)
+
         def _mk_run_state_ero(day):
             def _run():
                 code = self.combo_states.currentText().split()[-1].strip("()").lower()
@@ -5549,6 +8348,8 @@ class WeatherLauncherApp(QMainWindow):
             ("State Warnings & Alerts (WWA)", "State Maps", "combo_states", _run_state_wwa),
             ("State Non-Convective W/W", "State Maps", "combo_states", _run_state_wwanc),
             ("State Advisories", "State Maps", "combo_states", _run_state_wwaadv),
+            ("State Visibility & Fog", "State Maps", "combo_states", _run_state_vis),
+            ("State Ceiling", "State Maps", "combo_states", _run_state_ceil),
             ("State Excessive Rain (WPC Day 1)", "State Maps", "combo_states", _mk_run_state_ero(1)),
             ("State Excessive Rain (WPC Day 2)", "State Maps", "combo_states", _mk_run_state_ero(2)),
             ("State Excessive Rain (WPC Day 3)", "State Maps", "combo_states", _mk_run_state_ero(3)),
@@ -5573,16 +8374,21 @@ class WeatherLauncherApp(QMainWindow):
             ("AIRMET / SIGMET (Aviation)", "Specialty Plots", "airsig_region", "on_run_airsigmet"),
             ("Climate Indices (MJO/ENSO)", "Specialty Plots", "climate_product", "on_run_climate"),
             ("Anomaly Maps", "Specialty Plots", "anomaly_product", "on_run_anomaly"),
+            ("CFS Seasonal Outlook", "Specialty Plots", "cfs_product", "on_run_cfs_maps"),
+            ("CFS ENSO / Point Outlook", "Specialty Plots", "cfs_plume_product", "on_run_cfs_plume"),
             ("Hydrology / Rivers", "Specialty Plots", "hydro_product", "on_run_hydro"),
             ("Single River Gauge", "Specialty Plots", "hydro_gauge_loc", "on_run_hydro_gauge"),
             ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
             ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
+            ("Live Sky (animated dome)", "Specialty Plots", "astro_loc", "on_run_live_sky"),
             ("Sun / Day-Night World Map", "Specialty Plots", "astro_loc", "on_run_sun_map"),
             ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
             ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
             ("HF Radio Propagation", "Specialty Plots", "radiohf_product", "on_run_radio_hf"),
-            ("Polar Chart (Antarctic)", "Regional Maps", "polar_product", "on_run_antarctica_polar"),
-            ("Polar Chart (Arctic)", "Regional Maps", "arc_polar_product", "on_run_arctic_polar"),
+            # Anchored on the Products view; _reveal_subtabs raises the inner
+            # Mesoanalysis sub-tab holding the anchor, so plain tab names work.
+            ("Polar Chart (Antarctic)", "Mesoanalysis", "polar_product", "on_run_antarctica_polar"),
+            ("Polar Chart (Arctic)", "Mesoanalysis", "arc_polar_product", "on_run_arctic_polar"),
             ("Mesoscale (W. Pacific)", "Specialty Plots", "meso_product", "on_run_meso"),
             ("Ocean Waves (GFS-Wave)", "Specialty Plots", "wave_product", "on_run_gfswave"),
             ("Bathymetry (Seabed Depth)", "Specialty Plots", "bathy_product", "on_run_bathy"),
@@ -5593,6 +8399,27 @@ class WeatherLauncherApp(QMainWindow):
             ("Point Forecast", "Utilities", None, "on_run_forecast"),
             ("World Times / Clock", "Utilities", None, "on_run_utc"),
             ("Unit Converter", "Utilities", None, "on_run_convert"),
+            ("Pilot Reports (PIREP)", "Utilities", "pirep_icao", "on_run_pirep"),
+            ("Forecast Discussion (AFD) & NWS Text", "Utilities",
+             "nwstext_type", "on_run_nws_text"),
+            ("Buoy Observations", "Utilities", "buoy_station", "on_run_buoy"),
+            ("Ship Observations", "Utilities", "ship_near", "on_run_ship"),
+            ("Marine Forecast (Coastal / Offshore / High Seas)", "Utilities",
+             "marine_type", "on_run_marine"),
+            ("Sounding Availability (RAOB)", "Utilities", "raob_cycle",
+             "on_run_raob"),
+            ("Data Status — is the run up yet?", "Utilities", "status_filter",
+             "on_run_datastatus"),
+            ("Weather Calculator (heat index, density altitude)", "Utilities",
+             "calc_temp", "on_calc_weather"),
+            ("Wind Components (head / cross)", "Utilities", "windc_heading",
+             "on_calc_wind"),
+            ("Range & Bearing", "Utilities", "nav_from", "on_calc_nav"),
+            ("Coordinate Converter (DD / DMS / MGRS)", "Utilities",
+             "coord_in", "on_calc_coords"),
+            ("Time & DTG Converter", "Utilities", "dtg_in", "on_calc_time"),
+            ("Cache & Output Housekeeping", "Utilities", None, "on_cache_scan"),
+            ("Location Watches", "Utilities", "watch_name", "on_watch_list"),
         ]
         for title, tab, anchor_attr, handler in STATIC:
             anchor = getattr(self, anchor_attr, None) if anchor_attr else None
@@ -5617,7 +8444,9 @@ class WeatherLauncherApp(QMainWindow):
         "Meteogram (Observations)": "meteogram_icao",
         "Meteogram (Forecast)": "fcst_meteo_loc",
         "Ensemble Plume (GEFS)": "gefs_plume_loc",
+        "CFS ENSO / Point Outlook": "cfs_meteo_loc",
         "Astronomy (Sun & Moon)": "astro_loc",
+        "Live Sky (animated dome)": "astro_loc",
         "Sun / Day-Night World Map": "astro_loc",
         "Single River Gauge": "hydro_gauge_loc",
         "Bathymetry (Seabed Depth)": "bathy_loc",
@@ -5652,7 +8481,148 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:                       # noqa: BLE001
             self._error(f"Could not open that product:\n{e}")
 
+    # Which product each run handler files under "Recent". Recents used to be
+    # written by the palette alone, so a regular who works straight off the
+    # tabs -- the normal way to use this app -- never saw their own products in
+    # the chip strip or the palette's empty state; it showed the curated
+    # starter set forever. A plain string is the product's index title; a
+    # callable is handed (self, *the handler's own arguments) and returns it,
+    # because a whole region row shares ONE handler and the product is whatever
+    # its picker holds at the moment of the run. Every title here has to match
+    # one _build_product_index() emits (test_recent_products.py pins that).
+    _RECENT_PRODUCT_TITLES = {
+        # Regional launcher (Mesoanalysis › Products) — the picker names the
+        # product.
+        "on_run_conus":      lambda s, *a, **k: s.conus_map_type.currentText(),
+        "on_run_conus_past": lambda s, *a, **k: s.conus_past_type.currentText(),
+        "on_run_fcst":       lambda s, *a, **k: s.fcst_map_type.currentText(),
+        "on_run_atl":        lambda s, *a, **k: s.atl_map_type.currentText(),
+        "on_run_au":         lambda s, *a, **k: s.au_map_type.currentText(),
+        "on_run_antarctica": lambda s, *a, **k: s.ant_map_type.currentText(),
+        "on_run_arctic":     lambda s, *a, **k: s.arc_map_type.currentText(),
+        "on_run_wpac":       lambda s, *a, **k: s.wpac_map_type.currentText(),
+        "on_run_epac":       lambda s, *a, **k: s.epac_map_type.currentText(),
+        "on_run_cpac":       lambda s, *a, **k: s.cpac_map_type.currentText(),
+        "on_run_eu":         lambda s, *a, **k: s.eu_map_type.currentText(),
+        "on_run_mideast":    lambda s, *a, **k: s.mideast_map_type.currentText(),
+        "on_run_antarctica_polar": "Polar Chart (Antarctic)",
+        "on_run_arctic_polar":     "Polar Chart (Arctic)",
+        # State Maps — the day-per-button suites carry the day in their args.
+        "on_generate_state_map":      "State Weather Map",
+        "on_generate_ndfd_map":       "State NDFD Forecast",
+        "on_generate_city7day":       "City 7-Day Forecast Poster",
+        "on_generate_climate_report": "Daily Climate Report (Gauges)",
+        "on_generate_state_wwa":      "State Warnings & Alerts (WWA)",
+        "on_generate_state_wwanc":    "State Non-Convective W/W",
+        "on_generate_state_wwaadv":   "State Advisories",
+        "on_generate_state_vis":      "State Visibility & Fog",
+        "on_generate_state_ceil":     "State Ceiling",
+        "on_generate_state_spc":
+            lambda s, code=None, day=1, *a, **k:
+                f"State Severe Outlook (SPC Day {day})",
+        "on_generate_state_ero":
+            lambda s, code=None, day=1, *a, **k:
+                f"State Excessive Rain (WPC Day {day})",
+        # Satellite & Radar
+        "on_run_radar": "Radar (Rain & Storms)",
+        "on_run_sat":   "Satellite Imagery",
+        # Specialty Plots
+        "on_run_tropical":      "Storm Tracker / Hurricanes",
+        "on_run_7day_outlook":  "Tropical Outlook (7-Day)",
+        "on_run_atl_shear":     "Tropical Wind Shear",
+        "on_run_sst_currents":  "Ocean Temps & Currents (SST)",
+        "on_run_tc_diag":       "Hurricane Diagnostics",
+        "on_run_tc_ace":        "Cumulative ACE (Season)",
+        "on_run_recon":         "Hurricane Hunter Recon",
+        "on_run_meso":          "Mesoscale (W. Pacific)",
+        "on_run_skewt":         "Skew-T Sounding",
+        "on_run_cross_section": "Cross-Section",
+        "on_run_windrose":      "Wind Rose",
+        "on_run_meteogram":     "Meteogram (Observations)",
+        "on_run_fcst_meteogram": "Meteogram (Forecast)",
+        "on_run_gefs_plume":    "Ensemble Plume (GEFS)",
+        "on_run_airsigmet":     "AIRMET / SIGMET (Aviation)",
+        "on_run_climate":       "Climate Indices (MJO/ENSO)",
+        "on_run_anomaly":       "Anomaly Maps",
+        "on_run_cfs_maps":      "CFS Seasonal Outlook",
+        "on_run_cfs_plume":     "CFS ENSO / Point Outlook",
+        "on_run_hydro":         "Hydrology / Rivers",
+        "on_run_hydro_gauge":   "Single River Gauge",
+        "on_run_snow":          "Snow (Depth & Water)",
+        "on_run_astro":         "Astronomy (Sun & Moon)",
+        "on_run_live_sky":      "Live Sky (animated dome)",
+        "on_run_sun_map":       "Sun / Day-Night World Map",
+        "on_run_space_wx":      "Space Weather / Aurora",
+        "on_run_space_wx_chart": "Space Weather Dashboard",
+        "on_run_radio_hf":      "HF Radio Propagation",
+        "on_run_gfswave":       "Ocean Waves (GFS-Wave)",
+        "on_run_bathy":         "Bathymetry (Seabed Depth)",
+        # Utilities
+        "on_run_metar":    "Airport Weather (METAR)",
+        "on_run_taf":      "Airport Forecast (TAF)",
+        "on_run_alerts":   "State Alerts List",
+        "on_run_forecast": "Point Forecast",
+        "on_run_utc":      "World Times / Clock",
+        "on_run_convert":  "Unit Converter",
+        "on_run_pirep":    "Pilot Reports (PIREP)",
+        "on_run_nws_text": "Forecast Discussion (AFD) & NWS Text",
+        "on_run_buoy":     "Buoy Observations",
+        "on_run_ship":     "Ship Observations",
+        "on_run_marine":   "Marine Forecast (Coastal / Offshore / High Seas)",
+        "on_run_raob":     "Sounding Availability (RAOB)",
+        "on_run_datastatus": "Data Status — is the run up yet?",
+    }
+
+    def _install_recent_tracking(self):
+        """Wrap every product handler so a run started from the product's own
+        tab counts as use, exactly as a pick from the palette does.
+
+        Runs BEFORE the tabs are built, and that ordering is the whole trick: a
+        Generate button wired with `_btn("Generate", self.on_run_sat)` keeps a
+        reference to the method it found at that moment, so a wrapper installed
+        afterwards would only ever be seen by the palette."""
+        self._recent_pending = None
+        for attr, title in self._RECENT_PRODUCT_TITLES.items():
+            fn = getattr(self, attr, None)
+            if callable(fn):
+                setattr(self, attr, self._recording_handler(fn, title))
+
+    def _recording_handler(self, fn, title):
+        """`fn` with the used-it bookkeeping around it. The title is resolved
+        BEFORE the run (the handler is free to move a picker) but filed only
+        AFTER it, so a handler that bailed to _error() files nothing.
+
+        The wrapper takes *args and Qt reads that as "this slot wants the
+        signal's arguments", so a plain Generate button starts handing its
+        `clicked(bool)` to handlers that take nothing. Trim the call back to
+        the arity of the method actually being wrapped."""
+        take = _accepted_arg_count(fn)
+
+        def _run(*a, **kw):
+            if take is not None:
+                a = a[:take]
+            try:
+                self._recent_pending = (title(self, *a, **kw)
+                                        if callable(title) else title)
+            except Exception:                            # noqa: BLE001
+                self._recent_pending = None              # never block a run
+            try:
+                return fn(*a, **kw)
+            finally:
+                used, self._recent_pending = self._recent_pending, None
+                if used:
+                    self._push_recent(used)
+        return _run
+
     def _push_recent(self, title):
+        """File a product as just-used: newest first, capped at eight, saved.
+        A title the index doesn't know is dropped rather than stored — the
+        region rows carry products the CONUS-based index doesn't list (MIDEAST's
+        "Dust / Shamal Potential"), and a recent nothing can look up is a chip
+        that can't be drawn and a palette row that can't be opened."""
+        idx = getattr(self, "_product_index", None)
+        if not title or (idx and not any(e["title"] == title for e in idx)):
+            return
         rp = [t for t in getattr(self, "_recent_products", []) if t != title]
         rp.insert(0, title)
         self._recent_products = rp[:8]
@@ -5780,10 +8750,10 @@ class WeatherLauncherApp(QMainWindow):
         """Wire the always-on plain-English helper strip to every product
         combo, and seed it with the default CONUS product.
 
-        The combos it describes ALL live on the Regional Maps tab, so the strip
-        also has to follow tab changes -- otherwise it keeps showing the last
-        regional product while you're on, say, Specialty Plots, captioning a
-        tab it has nothing to do with."""
+        The combos it describes ALL live on the Mesoanalysis tab's Products
+        view, so the strip also has to follow tab changes -- otherwise it
+        keeps showing the last regional product while you're on, say,
+        Specialty Plots, captioning a tab it has nothing to do with."""
         for name in ("conus_map_type", "atl_map_type", "au_map_type",
                      "wpac_map_type", "eu_map_type", "mideast_map_type",
                      "ant_map_type", "arc_map_type", "conus_past_type",
@@ -5795,7 +8765,7 @@ class WeatherLauncherApp(QMainWindow):
         if cb is not None:
             self._update_product_helper(cb.currentText())
         self.tabs.currentChanged.connect(lambda *_: self._refresh_product_helper())
-        for sub_attr in ("specialty_subtabs", "satrad_subtabs"):
+        for sub_attr in ("specialty_subtabs", "satrad_subtabs", "meso_subtabs"):
             sub = getattr(self, sub_attr, None)
             if sub is not None:
                 sub.currentChanged.connect(
@@ -5804,7 +8774,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _update_product_helper(self, text):
         """A product picker changed. Remember it, then repaint -- the repaint
-        only actually shows it while the Regional Maps tab is up."""
+        only actually shows it while the Products view is up."""
         if not text:
             return
         self._pe_helper_product = text
@@ -5812,20 +8782,23 @@ class WeatherLauncherApp(QMainWindow):
 
     def _refresh_product_helper(self):
         """Paint the strip for whatever is on screen right now: the selected
-        product on Regional Maps, the active sub-tab on Specialty Plots, a
-        one-line description everywhere else."""
+        product on Mesoanalysis › Products, the active sub-tab on Specialty
+        Plots, a one-line description everywhere else."""
         try:
             tab = self._tab_name(self.tabs.currentIndex())
         except Exception:
             return
-        if tab == "Regional Maps":
+        if (tab == "Mesoanalysis"
+                and self._sub_tab_name(getattr(self, "meso_subtabs", None))
+                == "Products"):
             text = getattr(self, "_pe_helper_product", "")
             if text:
                 gloss = PLAIN_ENGLISH.get(text, "")
                 self._pe_helper.setText(f"{text}  —  {gloss}" if gloss else text)
                 return
-            msg = ("Regional Maps — analysis and forecast charts for CONUS and every "
-                   "overseas region. Pick a category, then a product.")
+            msg = ("Products — analysis and forecast charts for CONUS and every "
+                   "overseas region, saved as files. Pick a category, then a "
+                   "product.")
         elif tab == "Specialty Plots":
             sub = getattr(self, "specialty_subtabs", None)
             name = self._sub_tab_name(sub)
@@ -6008,8 +8981,36 @@ class WeatherLauncherApp(QMainWindow):
                   avail.y() + (avail.height() - h) // 2)
 
     def closeEvent(self, ev):
+        # A folder move is the one background job that is touching files the
+        # user already has. It runs on a daemon thread, so quitting stops it
+        # where it stands — ask first, and say what stopping it leaves behind.
+        if getattr(self, "_output_move_running", False):
+            if QMessageBox.question(
+                    self, "Still moving your maps",
+                    "FrostByte is still moving files to your new output "
+                    "folder.\n\nClosing now stops it partway: what has already "
+                    "moved is in the new folder and the rest stays in the old "
+                    "one. Nothing is lost either way.\n\nClose anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                ev.ignore()
+                return
         self._save_ui_state()
         self._kill_all_jobs()
+        # Capture the pop-out state while the windows are still open -- the
+        # put-back below would otherwise save every map as parked on its tab.
+        self._save_map_popouts()
+        self._map_popout_freeze = True   # ...and the put-back must not undo it
+        # A popped-out sector map is a VISIBLE TOP-LEVEL WINDOW of its own, so
+        # quitOnLastWindowClosed does not fire while one is up: quitting the app
+        # left the map on screen with nothing behind it. Put it back on its tab
+        # first -- it is a child of this window and goes down with it from
+        # there. Same reasoning as the bathymetry server below: a child window
+        # is not guaranteed a closeEvent when the main window goes down.
+        for attr in ("sat_map_panel", "radar_map_panel"):
+            panel = getattr(self, attr, None)
+            if panel is not None and getattr(panel, "popped_out", False):
+                panel.set_popped_out(False)
         # The bathymetry map server is not a job, so _kill_all_jobs never sees
         # it. Its window would normally stop it, but a child dialog is not
         # guaranteed a closeEvent when the main window goes down — and a
@@ -6017,6 +9018,70 @@ class WeatherLauncherApp(QMainWindow):
         win = getattr(self, "_bathy_map_win", None)
         if win is not None:
             win.stop_server()
+        # The globe auto-refresh subprocess dies with the app: a build left
+        # running would finish into the preview scratch nobody is watching.
+        # Teardown must be QUIET and COMPLETE: disconnect finished first, or
+        # the kill's own emission runs _globe_auto_done against a window
+        # that is being destroyed; and wait for the OS child, or Qt tears
+        # the QProcess down mid-run ("Destroyed while process is still
+        # running") and the late signal lands on a dead wrapper
+        # (RuntimeError on proc.deleteLater, closing mid-fronto700 build).
+        gproc = getattr(self, "_globe_auto_proc", None)
+        if gproc is not None:
+            self._globe_auto_proc = None
+            try:
+                gproc.finished.disconnect()
+            except Exception:                             # noqa: BLE001
+                pass
+            try:
+                gproc.kill()
+                gproc.waitForFinished(3000)
+            except Exception:                             # noqa: BLE001
+                pass
+        # The tropical auto-build's subprocess, torn down the same way and for
+        # the same three reasons. Its ledger entry is already banked as a
+        # failed attempt (see _trop_auto_tick), so a build killed here is
+        # retried on the short leash rather than immediately at next launch.
+        tproc = getattr(self, "_trop_auto_proc", None)
+        if tproc is not None:
+            self._trop_auto_proc = None
+            self._trop_auto_job = None
+            try:
+                tproc.finished.disconnect()
+            except Exception:                             # noqa: BLE001
+                pass
+            try:
+                tproc.kill()
+                tproc.waitForFinished(3000)
+            except Exception:                             # noqa: BLE001
+                pass
+        # In-flight AiWorker THREADS, same lesson from the other direction.
+        # A QThread destroyed while it is still running aborts the process,
+        # and these are parented to this window, so closing takes them with
+        # it. That was survivable while every one of them was started by a
+        # deliberate click; the Specialty hub now kicks a storm-feed fetch
+        # off by itself the moment the tropical tab is shown, so a close a
+        # second later lands squarely on a running thread.
+        #
+        # Short wait, then ORPHAN rather than block: an AI call can run for
+        # a minute and nobody closing a window wants to watch it finish.
+        # Reparenting to None takes them out of the window's destruction,
+        # and the module-level list keeps Python from collecting them; they
+        # go down with the process a moment later.
+        workers = [w for w in getattr(self, "_ai_workers", ()) or ()]
+        for wkr in workers:
+            try:
+                if wkr.isRunning():
+                    wkr.wait(300)
+            except RuntimeError:
+                pass                       # already gone; nothing to wait on
+        for wkr in workers:
+            try:
+                if wkr.isRunning():
+                    wkr.setParent(None)
+                    _ORPHANED_WORKERS.append(wkr)
+            except RuntimeError:
+                pass
         proc = getattr(self, "_bathy_map_proc", None)   # browser-fallback path
         if proc is not None and proc.poll() is None:
             try:
@@ -6055,17 +9120,178 @@ class WeatherLauncherApp(QMainWindow):
 
     def _open_output_folder(self):
         """Open the folder where maps + a-deck .dat files are saved, in the OS file
-        browser. Same cross-platform idiom the guide/anim openers use."""
+        browser. Same cross-platform idiom the guide/anim openers use.
+
+        Reads fb_paths at call time, not the module constant, so it follows the
+        folder the user picked in Settings without a restart."""
+        out = fb_paths.OUTPUT_DIR
         try:
-            os.makedirs(OUTPUT_DIR, exist_ok=True)
+            os.makedirs(out, exist_ok=True)
             if sys.platform.startswith("darwin"):
-                subprocess.run(["open", OUTPUT_DIR])
+                subprocess.run(["open", out])
             elif os.name == "nt":
-                os.startfile(OUTPUT_DIR)  # type: ignore[attr-defined]
+                os.startfile(out)  # type: ignore[attr-defined]
             else:
-                subprocess.run(["xdg-open", OUTPUT_DIR])
+                subprocess.run(["xdg-open", out])
         except Exception as e:
-            print(f"[GUI] could not open output folder {OUTPUT_DIR}: {e}")
+            print(f"[GUI] could not open output folder {out}: {e}")
+
+    # --- "where is my map?" -------------------------------------------------
+    # The root of the output tree is a bad answer to that question. It holds one
+    # folder per product and a dated folder inside each of those, so a hundred
+    # folders open and none of them is obviously yours — and with preview-first
+    # on, the render still on screen is not in the tree AT ALL until 💾 Save.
+    # People pressed the bottom-bar button, got the root, and concluded their
+    # product hadn't been made. So the bottom-bar button lands on the file
+    # itself; the plain root opener stays on the Settings and Utilities buttons,
+    # where the root is what was actually asked for.
+    def _find_my_output(self):
+        path = self._current_result_path()
+        if path and os.path.exists(path) and not self._is_preview_path(path):
+            self._reveal_in_file_browser(path)
+            self._flash_status(f"📁 Opened {os.path.dirname(os.path.abspath(path))}")
+            return
+
+        # On screen but never kept: say so, rather than opening a folder it
+        # isn't in and letting the empty listing do the explaining.
+        if 0 <= self._result_idx < len(self._results):
+            d = self._results[self._result_idx]
+            src = d.get("dir") if d.get("kind") == "anim" else d.get("path")
+            if src and self._is_preview_path(src) and os.path.exists(src):
+                self._offer_save_then_reveal()
+                return
+
+        # Nothing usable on screen: the most recent thing actually saved is the
+        # next best answer.
+        newest = self._newest_saved_path()
+        if newest:
+            self._reveal_in_file_browser(newest)
+            self._flash_status(f"📁 Opened your most recent saved result — "
+                               f"{os.path.dirname(newest)}")
+            return
+
+        self._open_output_folder()
+        self._info("Nothing saved yet",
+                   "Your output folder is empty:\n\n"
+                   f"{fb_paths.OUTPUT_DIR}\n\n"
+                   "Renders show up in the Preview deck first and land here only "
+                   "when you press 💾 Save. Once you do, they are filed as\n"
+                   "output/<product>/<date>/ — one folder per product, one per "
+                   "day inside it.\n\n"
+                   "Turn this off under Settings → Preview before saving if you "
+                   "would rather every render went straight to the folder.")
+
+    def _open_parent_product_folder(self):
+        """📁 Parent product folder: one level up from the map — the product's
+        own folder, holding every dated run of it. The answer to "what else have
+        I made of this?", where Find my map answers "where is this one?".
+
+        A preview that was never saved names a product with no folder in the
+        output tree yet; that falls back to the root and says why, rather than
+        opening a folder that isn't there."""
+        path = self._current_result_path() or self._newest_saved_path()
+        folder = self._product_folder_for(path)
+        if folder:
+            self._reveal_in_file_browser(folder)
+            self._flash_status(f"📁 Opened {folder} — every dated run of that "
+                               f"product.")
+            return
+        self._open_output_folder()
+        if path and self._is_preview_path(path):
+            self._flash_status("Nothing saved for that product yet — opened your "
+                               "output folder instead. 💾 Save puts the result on "
+                               "screen into a folder of its own.")
+
+    @staticmethod
+    def _product_folder_for(path):
+        """``<OUTPUT_DIR>/<product>/`` for a result path, or None.
+
+        The product is the first component of the path relative to whichever root
+        it sits under; the scratch mirrors the output tree's <product>/<date>/
+        shape exactly, so an unkept preview names its product just as well as a
+        kept file does. The folder still has to exist to be worth opening."""
+        if not path:
+            return None
+        path = os.path.abspath(path)
+        for root in (fb_paths.OUTPUT_DIR, PREVIEW_ROOT):
+            try:
+                rel = os.path.relpath(path, root)
+            except ValueError:            # different drive on Windows
+                continue
+            if rel.startswith(os.pardir) or rel == os.curdir:
+                continue
+            folder = os.path.join(fb_paths.OUTPUT_DIR, rel.split(os.sep)[0])
+            if os.path.isdir(folder):
+                return folder
+        return None
+
+    def _newest_saved_path(self):
+        """Most recent result that is actually in the output tree: this session's
+        slides first, then the tree itself. None when nothing has been saved."""
+        for d in reversed(self._results):
+            kept = d.get("saved")
+            if kept and os.path.exists(kept):
+                return os.path.abspath(kept)
+        return self._newest_output_file()
+
+    def _offer_save_then_reveal(self):
+        """The on-screen result is still an unkept preview. Explain that in the
+        one place the user will read it, and offer the press that fixes it."""
+        resp = QMessageBox.question(
+            self, "Not saved yet",
+            "The result on screen hasn't been saved, so it isn't in your output "
+            "folder yet — that's why it isn't there.\n\n"
+            "Renders wait in the preview scratch while you look at them; 💾 Save "
+            "is what copies one into output/<product>/<date>/.\n\n"
+            "Save it now and open its folder?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if resp != QMessageBox.StandardButton.Yes:
+            self._open_output_folder()
+            return
+        self._save_current_result()
+        path = self._current_result_path()
+        if path and os.path.exists(path) and not self._is_preview_path(path):
+            self._reveal_in_file_browser(path)
+        else:                                 # save failed and already said so
+            self._open_output_folder()
+
+    @staticmethod
+    def _newest_output_file():
+        """Newest file in the output tree, found by walking the two levels the
+        tree actually has (<product>/<YYYYMMDD>/) rather than the whole thing —
+        a season's worth of animation frames is not something to walk to answer
+        a button press. Returns None for an empty or unreadable tree.
+
+        Empty dated folders are stepped over rather than opened: a run that made
+        its folder and then wrote nothing is the most recent thing in the tree by
+        mtime, and landing someone in it is the very confusion this is here to
+        end."""
+        root = fb_paths.OUTPUT_DIR
+        days = []
+        try:
+            for product in os.scandir(root):
+                if not product.is_dir() or product.name.startswith("_"):
+                    continue              # _attic and friends aren't products
+                try:
+                    days += [(d.stat().st_mtime, d.path)
+                             for d in os.scandir(product.path) if d.is_dir()]
+                except OSError:
+                    continue
+        except OSError:
+            return None
+        for _, day in sorted(days, reverse=True)[:_NEWEST_OUTPUT_TRIES]:
+            newest, newest_m = None, -1.0
+            try:
+                for entry in os.scandir(day):
+                    m = entry.stat().st_mtime
+                    if m > newest_m:
+                        newest, newest_m = entry.path, m
+            except OSError:
+                continue
+            if newest:
+                return newest
+        return None
 
     # --- preview scratch: look first, keep on purpose -----------------------
     # A render used to land in the output tree whether or not it was any good,
@@ -6128,20 +9354,333 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _keep_preview(path):
         """Copy one previewed file (or an animation's whole frames folder) into
-        the output tree at the matching path. Returns the kept path.
+        the output tree at the matching path, along with the rest of what that
+        run wrote. Returns the kept path — the file that was asked for, not the
+        companions (see _run_companions for what else rides along).
 
         The relative path is what carries <product>/<YYYYMMDD>/<name> across, so
         a kept file is indistinguishable from one a pre-preview build wrote —
-        same folder, same name, and the Folder button lands on it."""
+        same folder, same name, and the Folder button lands on it.
+
+        The browser-side viewer rides along. A product that writes one (the
+        interactive Skew-T, meteogram, plume and track pages) puts it beside the
+        image under the same stem, and keeping only the image left it in the
+        scratch for the sweep to delete three days later — half of a saved
+        product quietly expiring, with the button that opens it still on screen.
+        Carrying it is best-effort and deliberately silent on failure: the
+        return value is still the file the caller asked to keep, which is what
+        ✓ Saved and the Folder button key off, and a sidecar that will not copy
+        must not turn a successful save into an error dialog."""
         src = os.path.abspath(path)
         rel = os.path.relpath(src, PREVIEW_ROOT)
-        dst = os.path.join(OUTPUT_DIR, rel)
+        # fb_paths at call time, not the module constant: a preview kept after
+        # the output folder was changed in Settings belongs in the NEW folder.
+        dst = os.path.join(fb_paths.OUTPUT_DIR, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if os.path.isdir(src):
+            # An animation: the whole frames folder (MP4 included) comes across
+            # as one tree, and there is no sidecar to look for beside it.
             shutil.copytree(src, dst, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, dst)
+            return dst
+        shutil.copy2(src, dst)
+        side = os.path.splitext(src)[0] + ".html"
+        # `side != src` matters: keeping the viewer itself would otherwise copy
+        # the file onto its own destination.
+        if side != src and os.path.isfile(side):
+            try:
+                shutil.copy2(side, os.path.splitext(dst)[0] + ".html")
+            except OSError as e:
+                print(f"[GUI] could not keep the interactive copy {side}: {e}")
+        # The rest of what this run wrote. Same best-effort rule as the viewer
+        # above: a companion that will not copy must not turn a good save into
+        # an error, because the file the caller asked to keep is already kept.
+        for c_src, c_rel in WeatherLauncherApp._run_companions(src):
+            c_dst = os.path.join(fb_paths.OUTPUT_DIR, c_rel)
+            try:
+                if os.path.exists(c_dst):
+                    a, b = os.stat(c_src), os.stat(c_dst)
+                    if a.st_size == b.st_size and \
+                            int(a.st_mtime) == int(b.st_mtime):
+                        continue          # already carried by a sibling slide
+                os.makedirs(os.path.dirname(c_dst), exist_ok=True)
+                shutil.copy2(c_src, c_dst)
+            except OSError as e:
+                print(f"[GUI] could not keep {c_src}: {e}")
         return dst
+
+    def _mesoanalysis_scratch_path(self, label, ext=".png"):
+        """Where a live mesoanalysis save lands in the preview scratch:
+        the same <product>/<YYYYMMDD>/<name> layout the scratch sweep and
+        💾 Save already understand, so the deck cannot tell one of these
+        slides from one a subprocess wrote."""
+        stamp = datetime.now().strftime("%Y%m%d")
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "chart"
+        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp)
+        os.makedirs(out_dir, exist_ok=True)
+        return os.path.join(out_dir, f"{slug}_{ts}{ext}")
+
+    def _keep_mesoanalysis_globe(self, pixmap, label, where):
+        """The GLOBE pane, captured, into the preview scratch and onto the
+        deck — _keep_mesoanalysis_preview's globe-shaped twin.
+
+        The globe is a web view, and the deck holds image/text/anim
+        slides, so what goes on the deck is the picture: the capture
+        carries the canvas AND the page's own chrome (title card, jet
+        key, colorbar), which is the whole read. The interactive HTML is
+        NOT what this keeps — the pane's own 'Save to output folder'
+        button is that, and it files the page itself.
+
+        Same road as every other product: scratch first, deck second, and
+        the deck's own 💾 Save is what puts it in the output tree.
+        Returns the path saved, or None if the write failed."""
+        try:
+            path = self._mesoanalysis_scratch_path(label)
+            if not pixmap.save(path):
+                raise OSError("Qt could not encode the capture")
+        except OSError as e:
+            self._flash_status(f"⚠ Could not save preview: {e}")
+            return None
+        self._route_preview_batch([path], f"{label} — {where}")
+        return path
+
+    def _keep_mesoanalysis_preview(self, fig, label, where):
+        """Write a live mesoanalysis figure into the preview scratch and push
+        it onto the result deck, as if a launcher run had just finished.
+
+        Mesoanalysis draws in-process and writes no file of its own (see
+        fb_mapwin's module docstring for why that split exists), so this IS
+        its save path: same <product>/<YYYYMMDD>/<name> layout the scratch
+        sweep and 💾 Save already understand, so the deck cannot tell this
+        slide apart from one a subprocess wrote. Returns the path saved, or
+        None if the write failed."""
+        stamp = datetime.now().strftime("%Y%m%d")
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "chart"
+        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, f"{slug}_{ts}.png")
+            fig.savefig(path, facecolor=fig.get_facecolor())
+        except OSError as e:
+            self._flash_status(f"⚠ Could not save preview: {e}")
+            return None
+        self._route_preview_batch([path], f"{label} — {where}")
+        return path
+
+    def _keep_mesoanalysis_loop(self, figs, label, where, fps, progress=None):
+        """Write a live mesoanalysis hour fan into the preview scratch as an
+        animation and push it onto the result deck, as if an --animate
+        launcher run had just finished.
+
+        _keep_mesoanalysis_preview's loop-shaped twin, with the same division
+        of labor: the panel knows the figures, this knows the scratch and the
+        deck. The whole frames folder lives under one dated dir, so the
+        deck's 💾 Save carries it (MP4 included) into the output tree as one
+        tree — the anim path _keep_preview already walks.
+
+        Frames are written ONE PER EVENT-LOOP TURN rather than in a blocking
+        for-loop: two dozen savefig calls are ten-plus seconds, and the pane
+        must keep painting (and the render queue keep pumping) while they
+        happen. The MP4 encode then runs on a worker thread; ffmpeg is a
+        subprocess and the GUI thread has no business waiting on it.
+
+        Returns True when the save STARTED (the deck slide arrives when the
+        encode finishes), False when it could not. `progress` is called as
+        progress(frames_done, frames_total) after each frame, and once more
+        at (total, total) when the slide has been pushed or the save died —
+        the panel re-arms its button off that final call, so every exit path
+        below must reach it."""
+        figs = list(figs)
+        n = len(figs)
+        notify = progress if callable(progress) else (lambda done, total: None)
+        if n < 2:
+            return False
+        if getattr(self, "_meso_loop_busy", False):
+            self._flash_status("A loop save is already running — one at a time.")
+            return False
+        stamp = datetime.now().strftime("%Y%m%d")
+        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "loop"
+        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp,
+                               f"{slug}_{ts}")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            self._flash_status(f"⚠ Could not save the loop: {e}")
+            return False
+        self._meso_loop_busy = True
+        title = f"{label} — {where}"
+        frames = []
+
+        def _finish(mp4, note):
+            self._meso_loop_busy = False
+            if len(frames) >= 2:
+                self._on_anim_result(out_dir, len(frames), fps, mp4, note,
+                                     title=title)
+            else:
+                self._flash_status("⚠ The loop save failed — its frames "
+                                   "could not be written.")
+            notify(n, n)
+
+        def _encode():
+            if len(frames) < 2:
+                _finish("", "")
+                return
+            # Frame geometry is read HERE, on the GUI thread; the worker only
+            # needs the finished filter string.
+            vf = _anim_pad_filter(frames[0])
+
+            def _worker():
+                mp4, note = _encode_anim_mp4(out_dir, frames, fps, vf)
+                self.sig_invoke.emit(lambda: _finish(mp4, note))
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _step(i):
+            if i >= n:
+                _encode()
+                return
+            # Named by frames WRITTEN, not by index: ffmpeg reads frame_%03d
+            # and stops at the first hole, so a figure that fails to save is
+            # skipped rather than truncating the loop behind it.
+            path = os.path.join(out_dir, f"frame_{len(frames):03d}.png")
+            try:
+                figs[i].savefig(path, facecolor=figs[i].get_facecolor())
+                frames.append(path)
+            except Exception as e:
+                print(f"[GUI] loop frame {i} failed: {e}")
+            notify(i + 1, n)
+            QTimer.singleShot(0, lambda: _step(i + 1))
+
+        QTimer.singleShot(0, lambda: _step(0))
+        return True
+
+    @staticmethod
+    def _run_companions(src):
+        """The other files THIS run wrote beside `src` in the scratch, as
+        [(source, path relative to the output root)].
+
+        Two shapes, both of them older than the preview scratch:
+
+        * THE DATED TWIN. A product saves its picture twice -- a stable
+          `<product>/<stem>.png` that every run overwrites, and a timestamped
+          `<product>/<YYYYMMDD>/<stem>_<ts>.png` that is the copy you go back to
+          weeks later. The stable path is the one the run prints, so it is the
+          only one the deck ever knew about, and keeping a preview carried the
+          overwritable half while the archive copy stayed in the scratch for the
+          sweep to delete three days on. Every state map saves this way (the WWA
+          slices, the SPC outlooks, the flagship and forecast maps), so the
+          whole family quietly stopped keeping history.
+        * THE STAMPED SET. city_discussion writes one run under a single stamp:
+          the two cards, the editable text, the draft JSON, the post pack. Only
+          the cards are slides, so the text half was being lost the same way --
+          and the draft JSON is what re-renders a card without paying for
+          another model run.
+        * THE GEOREF SIDECAR. A georeferenced map carries `<png>.geo.json` --
+          appended to the whole filename, not the stem, so the .html rule above
+          walked straight past it. Losing it is not cosmetic: click-to-inspect
+          and GIS export both gate on the sidecar being there (see
+          _latlon_from_sidecar and _run_gis_export), so a kept map went dead to
+          both. _run_gis_export already kept it by hand on its way out; every
+          other save did not.
+
+        Best-effort throughout: anything that cannot be worked out is simply not
+        carried, and the file the caller asked for is unaffected."""
+        out = []
+        try:
+            rel = os.path.relpath(src, PREVIEW_ROOT)
+            src_mtime = os.path.getmtime(src)
+        except (ValueError, OSError):
+            return out
+        parts = rel.split(os.sep)
+        name = parts[-1]
+        stem, ext = os.path.splitext(name)
+
+        # -- the dated twin of a stable copy ---------------------------------
+        # Only a file sitting at the product's top level has one; the dated copy
+        # is already where it belongs.
+        #
+        # By name where the names agree, by content where they do not. Most
+        # products stamp the same stem (ga_wwa_alerts -> ga_wwa_alerts_<ts>),
+        # but the flagship state maps do not: the dated copy is
+        # <st>_hrrr_weather_<ts>.png and the stable one <st>_detailed_weather
+        # .png. Both halves come out of one buffer, so identical bytes written
+        # in the same moment identify the twin even when the stem changed --
+        # and that spelling is the archive's, going back years, so it is the
+        # matching that gives and not the filenames.
+        if len(parts) == 2:
+            product = parts[0]
+            prod_dir = os.path.join(PREVIEW_ROOT, product)
+            try:
+                src_size = os.path.getsize(src)
+            except OSError:
+                src_size = -1
+            by_name, by_content = [], []
+            try:
+                days = sorted(d for d in os.listdir(prod_dir)
+                              if len(d) == 8 and d.isdigit())
+            except OSError:
+                days = []
+            for day in days:
+                day_dir = os.path.join(prod_dir, day)
+                try:
+                    entries = os.listdir(day_dir)
+                except OSError:
+                    continue
+                for fn in entries:
+                    f_stem, f_ext = os.path.splitext(fn)
+                    if f_ext != ext or not PREVIEW_RUN_STAMP.search(f_stem):
+                        continue
+                    p = os.path.join(day_dir, fn)
+                    try:
+                        st = os.stat(p)
+                    except OSError:
+                        continue
+                    if abs(st.st_mtime - src_mtime) > PREVIEW_TWIN_WINDOW:
+                        continue
+                    hit = (st.st_mtime, os.path.join(product, day, fn), p)
+                    if f_stem.startswith(stem + "_") and \
+                            PREVIEW_RUN_STAMP.fullmatch(f_stem[len(stem):]):
+                        by_name.append(hit)
+                    elif st.st_size == src_size:
+                        by_content.append(hit)
+            twin = max(by_name) if by_name else None
+            while twin is None and by_content:
+                cand = max(by_content)
+                by_content.remove(cand)
+                try:
+                    if filecmp.cmp(src, cand[2], shallow=False):
+                        twin = cand
+                except OSError:
+                    pass
+            if twin is not None:
+                out.append((twin[2], twin[1]))
+                if os.path.isfile(twin[2] + ".geo.json"):
+                    out.append((twin[2] + ".geo.json", twin[1] + ".geo.json"))
+
+        # -- the georef sidecar ----------------------------------------------
+        if os.path.isfile(src + ".geo.json"):
+            out.append((src + ".geo.json", rel + ".geo.json"))
+
+        # -- the rest of a stamped set ---------------------------------------
+        m = PREVIEW_RUN_STAMP.search(stem)
+        if m:
+            stamp = m.group(1)
+            src_dir = os.path.dirname(src)
+            rel_dir = os.path.dirname(rel)
+            try:
+                entries = sorted(os.listdir(src_dir))
+            except OSError:
+                entries = []
+            for fn in entries:
+                if fn == name or stamp not in fn:
+                    continue
+                p = os.path.join(src_dir, fn)
+                if os.path.isfile(p):
+                    out.append((p, os.path.join(rel_dir, fn)))
+        # A georef sidecar carrying its image's run stamp answers to both of
+        # the last two rules; the caller should hear about it once.
+        return list(dict.fromkeys(out))
 
     def _sweep_preview_scratch(self):
         """Drop unsaved renders older than PREVIEW_KEEP_DAYS. Runs in a daemon
@@ -6178,6 +9717,126 @@ class WeatherLauncherApp(QMainWindow):
         except (OSError, FileNotFoundError):
             pass                          # no scratch yet, or one we can't read
 
+    @staticmethod
+    def _empty_scratch():
+        """Delete everything inside PREVIEW_ROOT. Returns how many top-level
+        entries resisted.
+
+        The folder itself stays: a run about to start expects to find it (and
+        _job_out_root makes it again if not) — what matters is that it is empty.
+        Symlinks are unlinked rather than followed, so a scratch someone has
+        pointed at their own folder can't take that folder's contents with it."""
+        failed = 0
+        try:
+            entries = os.listdir(PREVIEW_ROOT)
+        except OSError:
+            return 0                      # no scratch yet, or one we can't read
+        for name in entries:
+            path = os.path.join(PREVIEW_ROOT, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+            except OSError:
+                failed += 1
+        return failed
+
+    def _refresh_scratch_status(self):
+        """Say how much is sitting in the scratch, so Clear is a decision and
+        not a guess.
+
+        Counted on a worker thread: an animation leaves a few thousand frames
+        behind, and opening Settings must not wait on a walk of them."""
+        lbl = getattr(self, "scratch_status_label", None)
+        if lbl is None:
+            return
+
+        def _show(files, total, complete):
+            if not files:
+                lbl.setText("Nothing waiting in the scratch right now.")
+                return
+            count = f"{files:,}" if complete else f"at least {files:,}"
+            size = ("" if not total else
+                    f", {self._fmt_bytes(total)}{'' if complete else '+'}")
+            lbl.setText(f"{count} unsaved file{'' if files == 1 else 's'}{size} "
+                        f"in {PREVIEW_ROOT}")
+
+        def _thread():
+            try:
+                files, total, complete = self._scan_tree(PREVIEW_ROOT)
+            except OSError:
+                files, total, complete = 0, 0, True
+            self.sig_invoke.emit(lambda: _show(files, total, complete))
+
+        threading.Thread(target=_thread, daemon=True).start()
+
+    def _clear_preview_scratch(self):
+        """Empty the preview scratch now rather than waiting for the sweep.
+
+        Everything in there is by definition a render nobody pressed Save on, so
+        the output tree is untouched — but it is still a delete of files someone
+        might still want, so it happens on a Yes and on nothing else."""
+        # A render in flight is writing into the scratch this second; pulling the
+        # folder out from under it would destroy the result it is halfway through.
+        if [c for c in getattr(self, "_job_cards", [])
+                if not getattr(c, "done", True) and not getattr(c, "cancelled", False)]:
+            self._info("Renders are still running",
+                       "The preview scratch is where a running render writes, so "
+                       "it can't be cleared right now. Try again once the jobs in "
+                       "the panel have finished.")
+            return
+        files, total, complete = self._scan_tree(PREVIEW_ROOT)
+        if not files:
+            self._flash_status("The preview scratch is already empty.")
+            self._refresh_scratch_status()
+            return
+        # The slides on the deck are the ones a user can still see and save, so
+        # they get counted by name rather than folded into the file total.
+        unkept = sum(
+            1 for d in self._results if not d.get("saved") and self._is_preview_path(
+                d.get("dir") if d.get("kind") == "anim" else d.get("path")))
+        count = f"{files:,}" if complete else f"at least {files:,}"
+        size = ("" if not total else
+                f" ({self._fmt_bytes(total)}{'' if complete else '+'})")
+        warn = ("" if not unkept else
+                f"\n\n{unkept} result{'' if unkept == 1 else 's'} on the Preview "
+                f"deck {'has' if unkept == 1 else 'have'} not been saved yet — "
+                "press 💾 Save on the ones you want first, because this deletes "
+                "the files behind them.")
+        if QMessageBox.question(
+                self, "Clear the preview scratch?",
+                f"{count} unsaved file{'' if files == 1 else 's'}{size} are in "
+                f"FrostByte's preview scratch:\n{PREVIEW_ROOT}\n\nDelete them?\n\n"
+                "Charts you already saved live in your output folder and are not "
+                "touched." + warn,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        self._scratch_clear_btn.setEnabled(False)
+        self.scratch_status_label.setText("Clearing the scratch…")
+
+        def _done(failed):
+            self._scratch_clear_btn.setEnabled(True)
+            # A slide whose file just went away loses its 💾 Save button rather
+            # than offering a copy that would fail.
+            self._update_deck_nav()
+            self._refresh_scratch_status()
+            if failed:
+                self._error(f"{failed:,} item{'' if failed == 1 else 's'} could "
+                            f"not be deleted and are still in:\n{PREVIEW_ROOT}",
+                            title="Preview scratch")
+                return
+            freed = ("" if not total else
+                     f" — {self._fmt_bytes(total)}{'' if complete else '+'} freed")
+            self._flash_status(f"Preview scratch cleared{freed}.")
+
+        def _thread():
+            failed = self._empty_scratch()
+            self.sig_invoke.emit(lambda: _done(failed))
+
+        threading.Thread(target=_thread, daemon=True).start()
+
     def _save_current_result(self):
         """💾 Save: keep the slide on screen. Animations keep their whole frames
         folder (the MP4 lives inside it), so the deck's player still works off
@@ -6196,6 +9855,28 @@ class WeatherLauncherApp(QMainWindow):
         d["saved"] = kept
         self._update_deck_nav()
         self._flash_status(f"💾 Saved to {kept}")
+
+    def _find_last_result(self, tag):
+        """Newest deck slide carrying `tag` (set by _spawn_job(..., tag=...)
+        at generate time), or None. Lets a row-local control find its own
+        latest result without hunting through every other product's slides."""
+        for i in range(len(self._results) - 1, -1, -1):
+            if self._results[i].get("tag") == tag:
+                return i
+        return None
+
+    def _jump_to_tagged_result(self, tag, no_result_msg):
+        """Bring the newest slide carrying `tag` on screen (Preview tab) and
+        return it, or flash `no_result_msg` and return None if nothing with
+        that tag has been generated yet this session."""
+        i = self._find_last_result(tag)
+        if i is None:
+            self._flash_status(no_result_msg)
+            return None
+        self._result_idx = i
+        self._render_current(flash=True)
+        self._goto_tab("Preview")
+        return self._results[i]
 
     def _flash_status(self, msg, seconds=6):
         """Say something on the always-on helper strip, then hand the strip
@@ -6225,16 +9906,6 @@ class WeatherLauncherApp(QMainWindow):
         if kind == "anim":
             return d.get("mp4") or d.get("dir") or None
         return None
-
-    def _open_current_result_folder(self):
-        """Reveal the on-screen result's file in the OS browser — i.e. its
-        specific …/output/<product>/<YYYYMMDD>/ subfolder, not the root. Falls
-        back to the output root for a text slide or a missing file."""
-        path = self._current_result_path()
-        if path and os.path.exists(path):
-            self._reveal_in_file_browser(path)
-        else:
-            self._open_output_folder()
 
     def _reveal_in_file_browser(self, path):
         """Open the OS file browser at `path`'s containing folder, selecting the
@@ -6316,18 +9987,31 @@ class WeatherLauncherApp(QMainWindow):
                 break
             self._remove_job_card(victim)
 
-    def _spawn_job(self, command, output_image_name=None, want_anim=False):
+    def _spawn_job(self, command, output_image_name=None, want_anim=False,
+                   interactive=None, tag=None):
         """Create a fresh Job card and run `command` against ITS widgets. When
         Interactive mode is on (and this isn't an animation), route to the
-        in-process live-figure renderer; otherwise run the static subprocess."""
+        in-process live-figure renderer; otherwise run the static subprocess.
+
+        `interactive=True` forces the live-figure route for THIS run whatever the
+        global preference says — for a product that carries its own Interactive
+        switch on its row (Astro) rather than the shared one.
+
+        `tag` marks the result(s) this run produces so a row-local control
+        (e.g. the CONUS/mesoanalysis Save + Find buttons) can find its own
+        latest slide in the shared deck without guessing from the title."""
         card = self._make_job_card(self._job_title(command), closable=True)
-        self._dispatch_to_card(card, command, output_image_name, want_anim)
+        self._dispatch_to_card(card, command, output_image_name, want_anim,
+                               interactive, tag)
         return card
 
-    def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False):
+    def _dispatch_to_card(self, card, command, output_image_name=None, want_anim=False,
+                          interactive=None, tag=None):
         """Route an already-created card to the interactive or static renderer.
         Split out of _spawn_job so a pre-flight step can create the card, report its
-        own progress on it, and then hand the real run to the SAME card."""
+        own progress on it, and then hand the real run to the SAME card.
+
+        `interactive` is a per-run override: None follows the global preference."""
         # Timing starts at dispatch (post-pre-flight) so the banked duration is
         # the render itself; the estimate from past runs shows immediately.
         card._dur_key = self._job_title(command)
@@ -6342,10 +10026,18 @@ class WeatherLauncherApp(QMainWindow):
         # what a batch replays is exactly what the app just ran.
         self._last_run_command = [str(a) for a in command]
         self._last_run_title = card._dur_key
-        if getattr(self, "_interactive_pref", False) and not want_anim:
+        # Cross this product off the auto-build's list if it is one the
+        # schedule covers. Here for the same reason _last_run_command is
+        # here: it is the one point every run passes through, pre-flighted
+        # or not, hand-clicked or replayed from a batch, so nothing that
+        # actually got built can be built again behind your back.
+        self._trop_auto_credit_command(command, card)
+        if interactive is None:
+            interactive = getattr(self, "_interactive_pref", False)
+        if interactive and not want_anim:
             self._run_interactive(card, command, output_image_name, want_anim)
         else:
-            self._attach_runner(card, command, output_image_name, want_anim)
+            self._attach_runner(card, command, output_image_name, want_anim, tag)
 
     def _preflight_then_spaghetti(self, storm_id, command):
         """Fast pre-flight before the ~60s spaghetti run: is ANYTHING posted for this
@@ -6434,10 +10126,11 @@ class WeatherLauncherApp(QMainWindow):
             QMessageBox.StandardButton.No)
         return resp == QMessageBox.StandardButton.Yes
 
-    def _attach_runner(self, card, command, output_image_name, want_anim):
+    def _attach_runner(self, card, command, output_image_name, want_anim, tag=None):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
-                              out_root=self._job_out_root())
+                              out_root=self._job_out_root(),
+                              extra_env=self._saved_look_env(command))
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -6448,13 +10141,23 @@ class WeatherLauncherApp(QMainWindow):
         title = self._job_title(command)
         runner.sig_preview_reset.connect(self._preview_reset)
         runner.sig_preview_batch.connect(
-            lambda paths, t=title: self._route_preview_batch(paths, t))
+            lambda paths, t=title, g=tag: self._route_preview_batch(paths, t, g))
         runner.sig_preview_text.connect(lambda s, t=title: self._on_text_result(s, t))
         runner.sig_anim.connect(
-            lambda d, c, f, m, n, t=title: self._on_anim_result(d, c, f, m, n, t))
+            lambda d, c, f, m, n, t=title, g=tag: self._on_anim_result(d, c, f, m, n, t, g))
         runner.sig_error_box.connect(self._job_error)
+        runner.sig_interactive.connect(
+            lambda paths, c=card: c.add_interactive(paths, self._open_interactive))
         runner.sig_done.connect(lambda _ok, r=runner: self._runners.discard(r))
         runner.start()
+
+    def _open_interactive(self, path):
+        """Open an emitted viewer in the in-app browser pane, one window per
+        file. Falls back to the system browser where QtWebEngine is missing —
+        the pages are ordinary self-contained HTML, so that is a real fallback
+        and not a degraded one."""
+        self._show_html(path, os.path.splitext(os.path.basename(path))[0],
+                        key=path)
 
     # --- live-figure mode ---------------------------------------------------
     # One mode, more than one switch. It started as a single toggle in the
@@ -6487,10 +10190,1067 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:
             pass
 
-    def _interactive_viewer(self):
-        if self._viewer is None:
-            self._viewer = InteractiveViewer(self)
-        return self._viewer
+    # --- the Saved-look choice ---------------------------------------------
+    # One setting, more than one combo — the same pattern as the Interactive
+    # switches above, and for the same reason: the choice governs saves from
+    # BOTH Mesoanalysis views (Browse's 💾 and Products' Generate buttons),
+    # so a control that lived on only one of them would be a mode whose
+    # switch is on another page. What's on screen in Browse is always the
+    # minimal look; this only decides how a SAVED file is styled.
+    def _make_saved_look_combo(self):
+        cb = QComboBox()
+        for label, val in SAVED_LOOKS:
+            cb.addItem(label, val)
+        i = cb.findData(self.saved_look())
+        if i >= 0:
+            cb.setCurrentIndex(i)
+        cb.setToolTip(
+            "How saved files from this tab are styled.\n"
+            "Broadcast (TV) — the full broadcast banner, emblem, byline and "
+            "watermark every saved product historically carried.\n"
+            "Minimal — the slim in-app header instead: title, valid time, a "
+            "hairline, no plate or watermark (FB_LITE=1 on the render).\n"
+            "Applies to the regional engines this tab launches; state maps "
+            "and specialty products keep their own look. The in-app Browse "
+            "view is always minimal regardless.")
+        cb.currentIndexChanged.connect(
+            lambda _i, w=cb: self.set_saved_look(w.currentData()))
+        self._saved_look_combos.append(cb)
+        return cb
+
+    def saved_look(self):
+        """The Saved-look choice: "tv" (broadcast, the default) or "minimal"."""
+        return getattr(self, "_saved_look_pref", "tv")
+
+    def set_saved_look(self, value):
+        """Set the choice everywhere at once: state, every registered combo
+        (matched by item DATA, so fb_mapwin's twin labels can't drift it),
+        and settings.json."""
+        value = "minimal" if value == "minimal" else "tv"
+        self._saved_look_pref = value
+        for cb in self._saved_look_combos:
+            i = cb.findData(value)
+            if i >= 0 and cb.currentIndex() != i:
+                cb.blockSignals(True)
+                cb.setCurrentIndex(i)
+                cb.blockSignals(False)
+        try:
+            self._update_config(saved_look=value)
+        except Exception:
+            pass
+
+    def _saved_look_env(self, command):
+        """Extra child env for a static run, or None: FB_LITE=1 when the
+        Saved look is Minimal AND the command is one of the regional engines
+        the dropdown governs (see _MINIMAL_LOOK_SCRIPTS). Gated here — the
+        one place every static run passes through — rather than in a dozen
+        on_run_* handlers, so palette launches and reveal-and-run take the
+        same styling as a Generate click."""
+        if self.saved_look() != "minimal":
+            return None
+        script = command[1] if len(command) > 1 else ""
+        if os.path.basename(str(script)) in _MINIMAL_LOOK_SCRIPTS:
+            return {"FB_LITE": "1"}
+        return None
+
+    # --- the map window -----------------------------------------------
+    # A second surface onto the same engines. The launcher cards produce files;
+    # this produces a look. It owns no rendering of its own -- it hands argv
+    # back here and gets figures, so there is exactly one in-process renderer in
+    # the app and fb_mapwin never imports this module (which would be a cycle).
+    def setup_mesoanalysis_tab(self):
+        """One tab for the whole regional workflow, in two sub-views.
+
+        BROWSE is the SPC-style browser (fb_mapwin.MesoPanel) — always the
+        minimal in-app look, because the furniture a saved file wants is an
+        inch of the window spent restating what the app already says. PRODUCTS
+        is the launcher that used to be the Regional Maps tab: pickers,
+        Generate, files. The two were separate tabs making two different-
+        looking products; now the LOOK of a saved file is the Saved-look
+        dropdown (Broadcast (TV) / Minimal) both views share, and the tab
+        split it used to encode is gone.
+
+        A first-class TAB rather than a button that opens a window, because a
+        button on another tab's toolbar is a feature nobody finds. The Browse
+        panel still pops out into a window on demand (its own ⧉ Pop out
+        button); this is where it lives when it is not.
+
+        The Products page registers under _tab_pages["Regional Maps"]: that
+        key names the saved-picker state file's widgets (_UI_STATE_TABS) and
+        is what setup_regional_maps_tab fills, so keeping it is what lets the
+        launcher move house without orphaning either."""
+        page = self._tab_pages["Mesoanalysis"]
+        lay = page.layout()
+        self.meso_subtabs = QTabWidget()
+        lay.addWidget(self.meso_subtabs, 1)
+
+        # -- Browse: the panel wants every pixel, so no scroll wrap ----------
+        browse = QWidget()
+        blay = QVBoxLayout(browse)
+        blay.setContentsMargins(0, 0, 0, 0)
+        self.meso_subtabs.addTab(browse, "Browse")
+        self.meso_subtabs.setTabToolTip(
+            0, "Look at the fields SPC-style — every parameter one click "
+               "away, always the minimal look. 💾 Save files a copy styled "
+               "per the Saved-look dropdown; the Forecast tab's ▶ plays the "
+               "hour fan as a loop and 🎞 Save loop sends it to the Preview "
+               "deck.")
+        try:
+            import fb_mapwin
+        except Exception as e:
+            lab = QLabel(f"Mesoanalysis unavailable: {e}")
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setObjectName("Muted")
+            blay.addWidget(lab, 1)
+        else:
+            self._meso = fb_mapwin.MesoPanel(self, self._mapwin_script,
+                                             self._mapwin_render)
+            blay.addWidget(self._meso, 1)
+            # The strip's Saved-look combo joins the shared registry so it and
+            # the Products page's twin can never disagree (see set_saved_look).
+            self._saved_look_combos.append(self._meso.saved_look)
+
+        # -- Products: the launcher, scroll-wrapped like a normal tab page --
+        # (Its content can run past a short window; the Browse map cannot be
+        # capped by a viewport, which is why the wrap is per-sub-tab now
+        # rather than a property of the whole tab.)
+        # Laid out the way the specialty tabs are: controls in a column on
+        # the left, the region map beside them with the whole height.
+        #
+        # NOT the 268px rail those use, though. These rows are wider than a
+        # specialty row -- 460px for EU, 776px for CONUS with its sector
+        # picker and Find/Save -- so a narrow column would wrap every one of
+        # them into a stack. Sized to the widest row instead, they each stay
+        # on one line and the whole catalogue reads down the page, which is
+        # what a rail is for in the first place. The map still comes out
+        # ahead: 1840x330 letterboxed becomes about 1050x830, half the width
+        # for two and a half times the height, and a world map wants height.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        QVBoxLayout(content).setContentsMargins(8, 8, 8, 8)
+        scroll.setWidget(content)
+        # The SCROLLER is the controls column, whose width the map toggle
+        # changes; the PAGE is what the sub-tab strip holds. They used to be
+        # the same widget and the split made them different — and
+        # _goto_tab("Regional Maps"), the alias every reveal closure and
+        # polar shortcut still calls, does setCurrentWidget(page). Handed the
+        # scroller it matches no tab and silently does nothing.
+        self._meso_products_scroll = scroll
+        products = QWidget()
+        pv = QHBoxLayout(products)
+        pv.setContentsMargins(0, 0, 0, 0)
+        pv.setSpacing(8)
+        # FIXED, not just capped: setWidgetResizable(True) makes the scroller
+        # size its child to the viewport, so its own sizeHint says nothing
+        # about how wide the rows are and the layout hands it far less than
+        # they need.
+        scroll.setFixedWidth(self._MESO_RAIL_W)
+        pv.addWidget(scroll, 0)
+        maphost = QWidget()
+        QVBoxLayout(maphost).setContentsMargins(0, 0, 0, 0)
+        pv.addWidget(maphost, 1)
+        self._meso_map_host = maphost
+        self._meso_products_split = pv
+        self._meso_products_page = products
+        self.meso_subtabs.addTab(products, "Products")
+        self.meso_subtabs.setTabToolTip(
+            1, "Make files: the regional analysis/forecast launcher (formerly "
+               "the Regional Maps tab). Generate writes each product styled "
+               "per the Saved-look dropdown.")
+        self._tab_pages["Regional Maps"] = content
+
+    def on_open_map_window(self):
+        """Bring the browser up wherever it currently is -- in its tab, or in
+        the window it was popped out into."""
+        panel = getattr(self, "_meso", None)
+        if panel is None:
+            self._goto_meso_browse()
+            return
+        if panel.popped_out:
+            panel.show()
+            panel.raise_()
+            panel.activateWindow()
+        else:
+            self._goto_meso_browse()
+
+    def _goto_meso_browse(self):
+        """The Mesoanalysis tab with its Browse view frontmost — what every
+        'open the map browser' entry point means, whichever sub-tab was up."""
+        sub = getattr(self, "meso_subtabs", None)
+        if sub is not None and sub.count():
+            sub.setCurrentIndex(0)
+        self._goto_tab("Mesoanalysis")
+
+    def _mapwin_globe(self, level_pa, subcommand, done, progress=None):
+        """Stitch THIS SUITE'S regional products at `level_pa` into one map.
+
+        Not one global field. The regions are not slices of a single analysis
+        -- CONUS is RAP with the NAM 3 km nest, Europe is GFS with ICON-EU,
+        each basin its own adapter -- and a global GFS field would replace all
+        of that with the one model that happens to cover everything. What goes
+        on the map is what FrostByte actually draws for each part of the world.
+
+        Runs OFF the UI thread and STRICTLY SERIALLY, one region at a time:
+        the adapters re-point weather_maps by mutating its module globals, so
+        two at once would stomp each other's EXTENT and fetchers (the panel
+        holds its own chart queue meanwhile -- see MesoPanel._build_globe).
+
+        A region whose upstream is down is SKIPPED, not fatal. A partial map
+        is the normal case, and the viewer leaves un-built ground bare rather
+        than inventing a field over it.
+
+        `done(path, err)` fires on the UI thread with exactly one set;
+        `progress(label, i, n)` is optional and fires per region.
+        """
+        from PyQt6.QtCore import pyqtSignal, QObject
+
+        class _StitchWorker(QObject):
+            finished = pyqtSignal(str, str)
+            step = pyqtSignal(str, int, int)
+
+            def run(self):
+                path = err = ""
+                try:
+                    import importlib
+                    import weather_maps as wm
+                    import fb_figcapture
+                    import fb_mapwin
+                    import fb_meso_web
+                    from interactive_viewer import _iter_geoaxes
+                    tiles, failed = [], []
+                    jobs = fb_mapwin.stitch_jobs()
+                    sub = subcommand
+                    for i, (label, modname, domain) in enumerate(jobs, 1):
+                        self.step.emit(label, i, len(jobs))
+                        try:
+                            # reset_engine before every tile: an adapter only
+                            # sets the hooks IT cares about, so whatever the
+                            # last one changed and this one does not mention
+                            # would otherwise survive into it.
+                            wm.reset_engine()
+                            mod = importlib.import_module(modname)
+                            argv = [sub] + (["--domain", domain] if domain
+                                            else [])
+                            # The engine's OWN main(), through the capture
+                            # seam -- the same functions in the same order the
+                            # command line runs, handing back live figures
+                            # instead of saving PNGs. This is what makes the
+                            # tile the real chart rather than a picture of the
+                            # same numbers.
+                            pages = fb_figcapture.run(mod.main, argv)
+                            tile = None
+                            for pg in pages or []:
+                                for gax in _iter_geoaxes(pg):
+                                    try:
+                                        tile = fb_meso_web.map_tile(
+                                            pg.fig, gax, name=label,
+                                            source=getattr(
+                                                wm, "_UA_SOURCE_TAG", ""))
+                                    except Exception:
+                                        continue
+                                    break
+                                if tile is not None:
+                                    break
+                            if tile is None:
+                                raise RuntimeError(
+                                    "the run drew no PlateCarree map axes")
+                            tiles.append(tile)
+                            logging.info("stitch: %s ok", label)
+                        except BaseException as e:        # noqa: BLE001
+                            # BaseException for ProductRenderWorker's reason:
+                            # an engine's main() can raise SystemExit (argparse
+                            # on a bad flag, a product bailing out), and
+                            # SystemExit is not an Exception. Uncaught here it
+                            # would fly past the outer handler too, skip the
+                            # finished emit, and strand the panel globe-busy
+                            # with the queue held forever.
+                            failed.append(label)
+                            logging.warning("stitch: %s skipped (%s)",
+                                            label, e)
+                        finally:
+                            try:
+                                import matplotlib.pyplot as _plt
+                                _plt.close("all")   # captured figs are LIVE
+                            except Exception:
+                                pass
+                            wm.reset_engine()
+                    if not tiles:
+                        raise RuntimeError(
+                            "no region produced a field (upstream models "
+                            "unavailable)")
+                    mb = level_pa // 100
+                    # Dated like every other preview, because _keep_preview
+                    # carries the RELATIVE path across: globe/<YYYYMMDD>/ in
+                    # the scratch becomes output/globe/<YYYYMMDD>/ when the
+                    # Save button keeps it. The old undated globe/ layout had
+                    # no legal place in the output tree, which is why a stitch
+                    # could only ever expire with the 3-day sweep.
+                    out_dir = os.path.join(
+                        PREVIEW_ROOT, "globe",
+                        datetime.now(timezone.utc).strftime("%Y%m%d"))
+                    os.makedirs(out_dir, exist_ok=True)
+                    note = f"{len(tiles)} FrostByte product" \
+                           f"{'s' if len(tiles) != 1 else ''}"
+                    if failed:
+                        note += f"  \u00b7  {len(failed)} unavailable"
+                    path = fb_meso_web.emit(
+                        out_dir, f"stitched_{mb}mb", tiles,
+                        meta={"title": f"Stitched {mb} mb Wind",
+                              "source": note,
+                              "valid": datetime.now(timezone.utc)
+                                       .strftime("%d %b %Y %HZ")})
+                except BaseException as e:                      # noqa: BLE001
+                    # BaseException: every exit path must reach the finished
+                    # emit below. Whatever went wrong, someone is waiting to
+                    # be told it is over (see ProductRenderWorker).
+                    err = str(e) or type(e).__name__
+                finally:
+                    try:
+                        import weather_maps as wm2
+                        wm2.reset_engine()
+                    except Exception:
+                        pass
+                self.finished.emit(path, err)
+
+        worker = _StitchWorker()
+        if progress is not None:
+            worker.step.connect(progress)
+
+        def _landed(path, err):
+            if path and not err:
+                try:
+                    self._open_globe_window(path)
+                except Exception as e:                          # noqa: BLE001
+                    err = f"built it, but could not open it: {e}"
+            done(path, err)
+
+        worker.finished.connect(_landed)
+        # Held on self: a worker whose only reference is a local can be
+        # collected the moment this returns, with the build thread still
+        # emitting on it.
+        self._globe_worker = worker
+        # A DAEMON thread, not a QThread — the same start ProductRenderWorker
+        # makes, and for the same shutdown reason: this thread blocks in model
+        # fetches for minutes at a stretch and nothing can interrupt that from
+        # outside. The QThread this used to be was parented to the window, so
+        # closing the app mid-stitch destroyed the QThread object under its
+        # running OS thread ("QThread: Destroyed while thread is still
+        # running") — and the orphaned thread then kept the interpreter from
+        # finalizing: tile logs went on landing in a terminal that never got
+        # its prompt back. A daemon thread is the documented trade instead:
+        # interpreter exit ends it where it stands, the partial stitch simply
+        # never emits, and the process actually exits. The worker QObject
+        # stays ON the UI thread, which is what keeps both signals crossing
+        # queued exactly as ProductRenderWorker's do.
+        threading.Thread(target=worker.run, daemon=True,
+                         name="fb-stitch").start()
+
+    def _mapwin_global(self, subcommand, done, progress=None, log=None):
+        """The whole world for ONE product as a data tile: the blend without
+        the chart. fb_meso_global runs the same tier ladder the drawn world
+        chart uses (GFS + ICON 13 km + ICON-EU + the NAM nest), derives the
+        product with the chart's own engine functions, and hands the grid to
+        the browser-side viewer — no per-region engine runs, no rasterizing.
+        `subcommand` is the panel button's own name (wind300, vort500,
+        rh700, ...); fb_meso_global.supports says which ones ride.
+
+        Holds the same one engine the stitch and the chart queue hold
+        (fb_meso_global re-points weather_maps' globals), so callers
+        serialize it exactly as they do _mapwin_globe. Same daemon-thread
+        start, same reason: the blend blocks in model fetches, and closing
+        the app must end the process, not orphan a thread into the terminal.
+
+        `done(path, err)` fires on the UI thread with exactly one set;
+        `progress(label)` is optional and names the phase; `log(line)` carries
+        the engine's own narration, one line at a time.
+        """
+        from PyQt6.QtCore import pyqtSignal, QObject
+
+        class _GlobalWorker(QObject):
+            finished = pyqtSignal(str, str)
+            step = pyqtSignal(str)
+            log = pyqtSignal(str)
+
+            def run(self):
+                path = err = ""
+                # THE ENGINE'S NARRATION, into the app.
+                #
+                # fb_meso_global says what it is doing through `logging` --
+                # twenty-odd lines naming each field, inset and jet-core count
+                # as they land. All of it went to the terminal FrostByte was
+                # launched from and nowhere else, so the panel's Engine log sat
+                # empty through the one operation long enough to want watching,
+                # and a globe build was indistinguishable from a hang.
+                #
+                # A handler on the root logger for the life of the build is the
+                # narrowest way to get it: no engine-side change, nothing left
+                # behind, and it picks up whatever the blend's dependencies say
+                # too. Removed in `finally`, or a failed build would leave a
+                # handler emitting into a dead signal.
+                emit = self.log.emit
+
+                class _Relay(logging.Handler):
+                    def emit(self, rec):
+                        try:
+                            emit(rec.getMessage())
+                        except Exception:              # noqa: BLE001
+                            pass                       # never break a build
+
+                relay = _Relay(level=logging.INFO)
+                logging.getLogger().addHandler(relay)
+                try:
+                    import fb_meso_global
+                    self.step.emit("blending the global field")
+                    out_dir = os.path.join(
+                        PREVIEW_ROOT, "globe",
+                        datetime.now(timezone.utc).strftime("%Y%m%d"))
+                    os.makedirs(out_dir, exist_ok=True)
+                    path = fb_meso_global.emit_for(out_dir, subcommand)
+                except BaseException as e:                      # noqa: BLE001
+                    # BaseException: every exit path must reach the emit —
+                    # see _StitchWorker and ProductRenderWorker.
+                    err = str(e) or type(e).__name__
+                finally:
+                    logging.getLogger().removeHandler(relay)
+                self.finished.emit(path, err)
+
+        worker = _GlobalWorker()
+        if progress is not None:
+            worker.step.connect(progress)
+        if log is not None:
+            worker.log.connect(log)
+
+        def _landed(path, err):
+            if path and not err:
+                try:
+                    self._open_globe_window(path)
+                except Exception as e:                          # noqa: BLE001
+                    err = f"built it, but could not open it: {e}"
+            done(path, err)
+
+        worker.finished.connect(_landed)
+        self._global_worker = worker
+        threading.Thread(target=worker.run, daemon=True,
+                         name="fb-global").start()
+
+    def _mapwin_web_view(self):
+        """A ready QWebEngineView for the meso panel's embedded globe, on the
+        shared persistent profile — or None without WebEngine, and the panel
+        falls back to the separate globe window."""
+        if not HAVE_WEBENGINE:
+            return None
+        view = QWebEngineView()
+        prof = _fb_web_profile()
+        if prof is not None and QWebEnginePage is not None:
+            page = QWebEnginePage(prof, view)
+            view.setPage(page)
+            view._fb_page = page       # held: a page only C++ references
+        # A QWebEngineView paints WHITE until the document it was given has
+        # a background of its own — so every navigation flashes a white
+        # rectangle the size of the map, and a page still loading IS that
+        # rectangle. The viewer's own background is the theme's terminal_bg
+        # (fb_meso_web.theme maps it to `bg`), so painting the same color
+        # underneath makes the load invisible instead of blinding.
+        try:
+            view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                     # noqa: BLE001
+            pass                       # a Qt without it still loads the page
+        return view                    # is collected under the view
+
+    def _open_globe_window(self, path):
+        """Show a built globe — IN the Mesoanalysis panel, which is where the
+        main view lives now. The separate window survives as the fallback for
+        a missing panel or a Qt without WebEngine; a second copy of the field
+        in a second web process is otherwise a megabyte spent twice."""
+        panel = getattr(self, "_meso", None)
+        if panel is not None and getattr(panel, "show_globe", None) \
+                and panel.show_globe(path):
+            if panel.popped_out:
+                panel.show()
+                panel.raise_()
+                panel.activateWindow()
+            else:
+                self._goto_meso_browse()
+            return
+        if not HAVE_WEBENGINE:
+            import webbrowser
+            webbrowser.open("file://" + os.path.abspath(path))
+            return
+        win = getattr(self, "_globe_win", None)
+        if win is None:
+            # _keep_preview and not a globe-shaped wrapper: the stitch emits
+            # into globe/<YYYYMMDD>/ precisely so the ordinary keep — relative
+            # path carried into the output tree — files it like any product.
+            win = HtmlWindow("FrostByte — Globe", path, self,
+                             on_keep=self._keep_preview)
+            self._globe_win = win
+        else:
+            # set_path, not a poke at _path: it forces the load when the
+            # document changed and keeps the reader's place when it did not,
+            # which is exactly the 300-mb-then-500-mb case here.
+            win.set_path(path)
+        # A stitch reopened out of the output tree is already kept; one still
+        # in the preview scratch is three days from the sweep until saved.
+        win.set_keep_saved(not self._is_preview_path(path))
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _mapwin_globe_newest(self):
+        """The newest GLOBAL data build on disk — falling back to the newest
+        stitched picture page only when no global build exists — or None.
+        Previews (dated, and the older undated layout builds before the
+        scheme change left behind) and kept copies all count; newest mtime
+        wins WITHIN a family, because "the one I just built" and "the one I
+        kept yesterday" arrive on the same ask.
+
+        The stitched pages lost the head of the line when the globe became
+        the panel's main view: a picture stitch cannot cover the poles or
+        answer the hover, and one template rebake that touched every file
+        in the same second left the stitch LOOKING newest — the pane landed
+        on the paste-up showing a donut hole where the polar data belongs
+        (Evan: "polar charts are not being used")."""
+        import glob
+
+        def newest(stem):
+            pats = [os.path.join(root, *mid, f"{stem}_*.html")
+                    for root, mid in ((PREVIEW_ROOT, ("globe",)),
+                                      (PREVIEW_ROOT, ("globe", "*")),
+                                      (fb_paths.OUTPUT_DIR, ("globe", "*")))]
+            cands = [p for pat in pats for p in glob.glob(pat)]
+            return max(cands, key=os.path.getmtime) if cands else None
+        built = newest("global") or newest("stitched")
+        if built:
+            return built
+        # Nothing of any product built yet. Whatever was shipped stands in --
+        # glob rather than a fixed name, so adding a second seeded product is
+        # dropping a file in seed/globe/ and nothing else.
+        seeded = sorted(glob.glob(os.path.join(SEED_GLOBE_DIR, "global_*.html")))
+        return seeded[0] if seeded else None
+
+    def _globe_auto_tick(self):
+        """One step of the CONSTANT globe refresh: find the stalest product
+        (the checked one jumps the rota when stale), rebuild it in a
+        SUBPROCESS — its own interpreter, its own engine, so the GUI's chart
+        renders never contend — and, when it lands, redraw the pane in place
+        if that product is what the user is looking at."""
+        import time
+        panel = getattr(self, "_meso", None)
+        auto = getattr(panel, "globe_auto", None) if panel else None
+        if auto is None or not auto.isChecked():
+            return
+        if getattr(self, "_globe_auto_proc", None) is not None:
+            return                                   # one build at a time
+        try:
+            import fb_meso_global as g
+        except Exception:                            # noqa: BLE001
+            return
+        rota = (list(g.JET_PRODUCTS) + [g.SFC_PRODUCT, g.WV_PRODUCT]
+                + list(g.UA_PRODUCTS) + list(g.THERMO_PRODUCTS)
+                + list(g.COMPOSITE_PRODUCTS) + list(g.SFC_EXTRA_PRODUCTS)
+                + list(g.MISC_PRODUCTS))
+        now = time.time()
+
+        def age(sub):
+            pth = self._mapwin_globe_product_path(sub)
+            try:
+                return now - os.path.getmtime(pth) if pth else 1e12
+            except OSError:
+                return 1e12
+
+        order = sorted(rota, key=lambda s: -age(s))
+        btn = panel._checked() if hasattr(panel, "_checked") else None
+        cur = getattr(btn, "subcommand", None)
+        if cur in rota and age(cur) > GLOBE_REFRESH_S:
+            order.insert(0, cur)                     # what you watch, first
+        sub = next((s for s in order if age(s) > GLOBE_REFRESH_S), None)
+        if sub is None:
+            return                                   # everything is fresh
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(out_dir, exist_ok=True)
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(
+            __import__("fb_meso_global").__file__)
+        proc = QProcess(self)
+        proc.finished.connect(
+            lambda code, _st, s=sub: self._globe_auto_done(s, code))
+        self._globe_auto_proc = proc
+        proc.start(sys.executable, [script, sub, out_dir])
+        logging.info("globe auto-refresh: building %s "
+                     "(stalest, %.0f min old)", sub,
+                     min(age(sub), 1e12) / 60)
+
+    def _globe_auto_done(self, sub, code):
+        proc = getattr(self, "_globe_auto_proc", None)
+        self._globe_auto_proc = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass    # the C++ half died first (app-teardown race)
+        if code != 0:
+            logging.warning("globe auto-refresh: %s failed (exit %s)",
+                            sub, code)
+            return
+        logging.info("globe auto-refresh: %s ready", sub)
+        panel = getattr(self, "_meso", None)
+        path = self._mapwin_globe_product_path(sub)
+        if panel is None or not path:
+            return
+        # Constantly DRAWN, not just built: if the pane is showing this
+        # product, the fresh build replaces it in place.
+        cur = os.path.basename(getattr(panel, "_globe_path", "") or "")
+        if cur and cur == os.path.basename(path):
+            try:
+                panel.show_globe(path)
+            except Exception:                        # noqa: BLE001
+                pass
+
+    # --- the Tropical tab's constant build ---------------------------------
+    # The same idea as the globe refresh above, aimed at the products people
+    # actually wait on. A cone or a spaghetti plot is a minute of fetching for
+    # a storm that moves on a six-hour advisory cycle, so the honest schedule
+    # is "in the background, always" rather than "when you click Generate".
+    # fb_trop_auto decides WHAT (every live cyclone worldwide plus every
+    # basin's environment, minus whatever is already fresh); these four
+    # methods are only the running of it.
+
+    def _trop_auto_toggled(self, on):
+        """The 🔁 Auto switch. On starts the queue draining immediately; off
+        stops offering work and kills the build in flight, because a switch
+        that leaves a subprocess running has not turned anything off."""
+        if on:
+            QTimer.singleShot(0, self._trop_auto_tick)
+            return
+        self._trop_auto_say("")
+        proc = getattr(self, "_trop_auto_proc", None)
+        if proc is not None:
+            self._trop_auto_proc = None
+            self._trop_auto_job = None
+            try:
+                proc.finished.disconnect()
+            except Exception:                        # noqa: BLE001
+                pass
+            try:
+                proc.kill()
+            except Exception:                        # noqa: BLE001
+                pass
+
+    def _trop_auto_say(self, text):
+        lbl = getattr(self, "trop_auto_status", None)
+        if lbl is not None:
+            try:
+                lbl.setText(text)
+            except RuntimeError:
+                pass                                 # window going down
+
+    @staticmethod
+    def _trop_auto_log(msg, warn=False):
+        """Narrate to the TERMINAL, and to the log for anyone collecting it.
+
+        The print is not redundant. Nothing in this app calls
+        logging.basicConfig, so the root logger has no handler and Python's
+        last-resort one drops everything below WARNING — which meant this
+        feature reported its failures and nothing else, and a background
+        build that only ever speaks up when it breaks looks broken when it is
+        working. flush because stdout is block-buffered whenever it is a pipe
+        rather than a terminal, and a progress line that arrives ten minutes
+        late is not a progress line.
+        """
+        print(f"[trop-auto] {msg}", flush=True)
+        (logging.warning if warn else logging.info)("tropical auto-build: %s",
+                                                    msg)
+
+    def _trop_auto_credit_command(self, command, card=None):
+        """Bank a run made BY HAND against the auto-build's ledger.
+
+        The output tree already catches most of this — a cone is a cone
+        whoever rendered it — but not all of it, and the misses are the ones
+        that hurt. An Interactive run draws live figures instead of writing
+        the product's usual file; a recon plot for a storm no aircraft flew
+        writes nothing at all; a run that lands somewhere the freshness glob
+        does not look writes nothing the planner can see. All three read as
+        "never built", so the schedule would turn round and build them again
+        while you were still looking at yours.
+
+        Two stages, the same as an automatic build. The attempt is banked at
+        LAUNCH, which stops the schedule starting a second copy of what you
+        are already waiting on; success promotes it to the product's full
+        window, and failure leaves the short leash so a run that broke gets
+        picked up by the schedule instead of being suppressed for half a day.
+        """
+        try:
+            key = fb_trop_auto.key_for_command(command)
+        except Exception:                            # noqa: BLE001
+            return
+        if not key:
+            return                        # not a product the schedule covers
+        self._trop_auto_credit(key, None)
+        if card is not None:
+            try:
+                card.sig_finished.connect(
+                    lambda ok, k=key: self._trop_auto_credit(k, bool(ok)))
+            except (AttributeError, RuntimeError):
+                pass                      # a card without the signal, or gone
+
+    def _trop_auto_credit(self, key, ok):
+        """Record one hand-made run. `ok=None` is the launch."""
+        try:
+            self._trop_auto_ledger().record(key, ok=bool(ok))
+        except Exception:                            # noqa: BLE001
+            return
+        # Only narrate when the schedule is actually running: with the switch
+        # off there is no list to be crossed off, and saying so would be
+        # describing a feature that is not on.
+        sw = getattr(self, "trop_auto", None)
+        if sw is None or not sw.isChecked():
+            return
+        if ok is None:
+            self._trop_auto_log(f"{key} — you are building it here, so the "
+                                f"schedule will leave it alone")
+        elif ok:
+            held = fb_trop_auto.describe_hold(fb_trop_auto.hold_for(key))
+            self._trop_auto_log(f"{key} — crossed off for {held}, "
+                                f"you just made it")
+        else:
+            held = fb_trop_auto.describe_hold(
+                fb_trop_auto.hold_for(key, False))
+            self._trop_auto_log(f"{key} — that run failed, so the schedule "
+                                f"picks it up again in {held}")
+
+    def _trop_auto_output(self, key):
+        """Echo the running build's own narration, line by line.
+
+        The products already narrate themselves ("PROGRESS 0.35 Best track…",
+        "Success: … -> <path>"); reading that is the difference between a
+        terminal that shows the work and one that sits silent for the four
+        minutes a spaghetti plot takes. Line-buffered because a read can land
+        mid-line, prefixed with the job key because several products look
+        alike in the middle of a run.
+        """
+        proc = getattr(self, "_trop_auto_proc", None)
+        if proc is None:
+            return
+        try:
+            self._trop_auto_buf += bytes(
+                proc.readAllStandardOutput()).decode("utf-8", "replace")
+        except Exception:                            # noqa: BLE001
+            return
+        while "\n" in self._trop_auto_buf:
+            line, self._trop_auto_buf = self._trop_auto_buf.split("\n", 1)
+            line = line.strip()
+            if line:
+                print(f"[trop-auto]   {key} | {line}", flush=True)
+
+    def _trop_auto_start(self):
+        """Boot entry: start the heartbeat and go find out what is alive."""
+        if fb_trop_auto is None or not hasattr(self, "trop_auto"):
+            return
+        if getattr(self, "_trop_auto_timer", None) is None:
+            self._trop_auto_timer = QTimer(self)
+            self._trop_auto_timer.timeout.connect(self._trop_auto_tick)
+            self._trop_auto_timer.start(60_000)
+        self._trop_auto_fetch_storms()
+
+    def _trop_auto_fetch_storms(self):
+        """Ask the feeds what is alive, off the GUI thread.
+
+        Repeated, not once per launch. A cyclone that forms an hour into a
+        session has to join the schedule by itself — otherwise leaving the app
+        open all day quietly means building this morning's storms — and a feed
+        that was down at launch must not cost the whole session.
+        """
+        if getattr(self, "_trop_auto_fetching", False):
+            return
+        self._trop_auto_fetching = True
+        if not getattr(self, "_trop_auto_storms_at", 0):
+            self._trop_auto_say("looking for live storms…")
+
+        def _work():
+            # ONE definition of "alive", shared with the globe. Both used to
+            # ask the feeds separately, and the schedule inherited exactly
+            # the fault the map had: AL042026 DOLLY, whose final advisory
+            # and 30% regeneration area were both gone, was still queued for
+            # a tracker, a shear trend, a recon plot that could only ever be
+            # a no-op, and a PAID AI discussion. fb_storm_globe.is_advised
+            # is the test; invests are dropped here (they are a genesis
+            # candidate, not a product set) which is what this path always
+            # did.
+            try:
+                if fb_storm_globe is not None:
+                    return [s for s in (fb_storm_globe.active_systems() or [])
+                            if not s.get("invest")]
+                import tc_discussion
+                # No globe module: the advised test is unavailable, so this
+                # falls back to the raw worldwide list and may briefly carry
+                # a system nobody is warning on.
+                return tc_discussion.list_active_storms_worldwide()
+            except Exception as e:                   # noqa: BLE001
+                return e
+
+        self._run_ai(_work, self._trop_auto_storms_ready)
+
+    def _trop_auto_storms_ready(self, result):
+        """The worldwide list came back. Aim the rows, then start building."""
+        self._trop_auto_fetching = False
+        if isinstance(result, Exception):
+            self._trop_auto_log(f"storm feed unreachable ({result}) — "
+                                f"retrying shortly", warn=True)
+            self._trop_auto_say("storm feed unreachable — retrying")
+            # Leave the previous list (and its build queue) in place, and come
+            # back sooner than the normal refresh. A dropped connection is not
+            # news that every storm dissipated.
+            self._trop_auto_storms_at = (time.time()
+                                         - fb_trop_auto.STORMS_REFRESH_S
+                                         + fb_trop_auto.STORMS_RETRY_S)
+            return
+        storms = fb_trop_auto.normalize_storms(result)
+        first = not getattr(self, "_trop_auto_storms_at", 0)
+        known = {s[0] for s in getattr(self, "_trop_auto_storms", [])}
+        self._trop_auto_storms = storms
+        self._trop_auto_storms_at = time.time()
+        new = [s[0] for s in storms if s[0] not in known]
+        if first or new:
+            named = ", ".join(f"{n or i} ({i})" for i, n, _v in storms)
+            self._trop_auto_log(f"{len(storms)} live system(s): "
+                                f"{named or 'none'}")
+            if new and not first:
+                self._trop_auto_log(f"new since last check: {', '.join(new)}")
+            try:
+                self._trop_auto_log(
+                    fb_trop_auto.summarize(self._trop_auto_plan())
+                    or "everything is current")
+            except Exception:                        # noqa: BLE001
+                pass
+
+        # Aim the tab at something, so it opens on a storm instead of on empty
+        # boxes. Only when the tracker box is empty or holds a storm that is
+        # no longer alive: a storm typed by hand (or restored from the last
+        # session) is a deliberate choice and outranks the strongest-storm
+        # default, and re-aiming under someone mid-read is worse than useless.
+        pick = fb_trop_auto.strongest(storms)
+        if pick is not None:
+            cur, _b = self._normalize_storm_id(self.trop_storm_id.text())
+            if not cur or cur not in {s[0] for s in storms}:
+                self._apply_active_storm(pick[0], pick[1])
+            elif first:
+                self._refresh_storm_products_btn(cur)
+
+        if first:
+            # Forget last season, keep this one. Once per launch, here, where
+            # the live list is in hand.
+            try:
+                led = self._trop_auto_ledger()
+                led.prune(j.key for j in self._trop_auto_plan(include_fresh=True))
+            except Exception as e:                   # noqa: BLE001
+                logging.debug("tropical auto-build: prune skipped (%s)", e)
+            self._trop_auto_log("watching — one product at a time, skipping "
+                                "whatever is already fresh")
+
+        QTimer.singleShot(1_500, self._trop_auto_tick)
+
+    def _trop_auto_ledger(self):
+        """The attempt record, read once and kept. It is the half of the
+        freshness test that mtimes cannot cover — see fb_trop_auto."""
+        led = getattr(self, "_trop_auto_led", None)
+        if led is None:
+            led = self._trop_auto_led = fb_trop_auto.Ledger()
+        return led
+
+    def _trop_auto_plan(self, include_fresh=False):
+        """What is worth building right now, most valuable first."""
+        return fb_trop_auto.plan(
+            getattr(self, "_trop_auto_storms", []),
+            SCRIPT_FILES.get,
+            ai_ok=self._tc_discussion_ready()[0],
+            ledger=self._trop_auto_ledger(),
+            include_fresh=include_fresh)
+
+    def _trop_auto_tick(self):
+        """One step: take the most valuable overdue product and render it in a
+        SUBPROCESS — its own interpreter, so a background cone never contends
+        with a chart the user asked for — then let its completion pull the
+        next one.
+
+        The attempt is banked BEFORE the run, marked failed. That looks odd
+        until you close the app during a four-minute spaghetti build: with the
+        record written only on success, that job is unfinished business at
+        every launch forever, and in a tree that gets relaunched twenty times
+        an hour it never gets past the first storm. Recording up front costs a
+        45-minute hold on a build that was interrupted; recording only at the
+        end costs the feature.
+        """
+        if fb_trop_auto is None:
+            return
+        auto = getattr(self, "trop_auto", None)
+        if auto is None or not auto.isChecked():
+            return
+        # Keep the storm list current. Cheap (two small JSON reads, off the
+        # GUI thread) and self-throttling, so the heartbeat can just ask.
+        if (time.time() - getattr(self, "_trop_auto_storms_at", 0)
+                > fb_trop_auto.STORMS_REFRESH_S):
+            self._trop_auto_fetch_storms()
+        if getattr(self, "_trop_auto_proc", None) is not None:
+            return                                   # one build at a time
+        try:
+            jobs = self._trop_auto_plan()
+        except Exception as e:                       # noqa: BLE001
+            self._trop_auto_log(f"planning failed ({e})", warn=True)
+            return
+        if not jobs:
+            self._trop_auto_say("all current")
+            if not getattr(self, "_trop_auto_idle", False):
+                self._trop_auto_idle = True          # say it once, not hourly
+                self._trop_auto_log("everything is current — nothing to build")
+            return
+        self._trop_auto_idle = False
+        job = jobs[0]
+        job.prepare()                # make its output folder, now that it runs
+        self._trop_auto_ledger().record(job.key, ok=False)
+        from PyQt6.QtCore import QProcess
+        proc = QProcess(self)
+        proc.setWorkingDirectory(fb_paths.BASE_DIR)
+        # Read the child's narration instead of discarding it — see
+        # _trop_auto_output. Merged, because the products write progress to
+        # both channels and interleaving them is what a person reading a
+        # terminal actually wants.
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._trop_auto_buf = ""
+        proc.readyReadStandardOutput.connect(
+            lambda k=job.key: self._trop_auto_output(k))
+        proc.finished.connect(
+            lambda code, _st, k=job.key: self._trop_auto_done(k, code))
+        self._trop_auto_proc = proc
+        self._trop_auto_job = job
+        # No out_root override, deliberately: the child inherits the real
+        # output tree rather than the preview scratch. Nobody is at the
+        # keyboard to press Keep on these, the scratch is swept on a timer,
+        # and writing them where saved products live is what lets the next
+        # launch SEE them and skip the work.
+        proc.start(job.argv[0], [str(a) for a in job.argv[1:]])
+        self._trop_auto_say(f"building {job.label} · {len(jobs) - 1} to go")
+        self._trop_auto_log(f"building {job.label}  [{job.key}] "
+                            f"· {len(jobs) - 1} still queued")
+
+    def _trop_auto_done(self, key, code):
+        proc = getattr(self, "_trop_auto_proc", None)
+        job = getattr(self, "_trop_auto_job", None)
+        self._trop_auto_proc = None
+        self._trop_auto_job = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass          # the C++ half died first (app-teardown race)
+        ok = (code == 0)
+        try:
+            self._trop_auto_ledger().record(key, ok=ok)
+        except Exception:                            # noqa: BLE001
+            pass
+        label = job.label if job is not None else key
+        if ok:
+            self._trop_auto_log(f"✔ {label}")
+        else:
+            self._trop_auto_log(f"✘ {label} failed (exit {code})", warn=True)
+        # The visible payoff: "Open N made" counts what this just added, for
+        # the storm the tab is aimed at.
+        sid, name = "", ""
+        try:
+            sid, _b = self._normalize_storm_id(self.trop_storm_id.text())
+            name = getattr(self, "_storm_made", ("", "", []))[1]
+        except Exception:                            # noqa: BLE001
+            pass
+        if sid:
+            try:
+                self._refresh_storm_products_btn(sid, name)
+            except Exception:                        # noqa: BLE001
+                pass
+        self._trop_auto_say(("built " if ok else "failed ") + label)
+        # Straight on to the next one rather than waiting out the heartbeat:
+        # the queue is long on the first launch of a busy season.
+        QTimer.singleShot(2_000, self._trop_auto_tick)
+
+    def is_seed_globe(self, path):
+        """Is the page on screen the one that SHIPPED, rather than one built
+        here? The panel asks through the owner because fb_mapwin must not
+        import this module -- that is the cycle the whole owner-hook layout
+        exists to avoid."""
+        return is_seed_globe(path)
+
+    def _mapwin_globe_product_path(self, subcommand):
+        """The newest built globe page for ONE product, or None. What a
+        parameter click shows instantly; 🌐 Global is the rebuild."""
+        import glob
+        try:
+            import fb_meso_global as g
+        except Exception:                                     # noqa: BLE001
+            return None
+        if subcommand in g.JET_PRODUCTS:
+            stem = f"global_{g.JET_PRODUCTS[subcommand] // 100}mb"
+        elif g.supports(subcommand):
+            stem = f"global_{subcommand}"
+        else:
+            return None
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", stem + ".html"),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
+                             stem + ".html")]
+        cands = [p for pat in pats for p in glob.glob(pat)]
+        if cands:
+            return max(cands, key=os.path.getmtime)
+        # Nothing built for this product yet -- a first launch. The shipped
+        # page is a real map of the right product, which is the difference
+        # between opening on the jet and opening on an empty pane.
+        return seed_globe(stem + ".html")
+
+    def _mapwin_globe_reopen(self):
+        """The newest built map, reopened without a rebuild — the panel's
+        embedded pane by way of _open_globe_window's routing. Returns the
+        opened path, or None when nothing has ever been built."""
+        path = self._mapwin_globe_newest()
+        if not path:
+            return None
+        self._open_globe_window(path)
+        return path
+
+    @staticmethod
+    def _mapwin_script(key):
+        """Resolve a fb_mapwin script key against SCRIPT_FILES, or None if the
+        file isn't there — the window reports that on its own status line
+        rather than through a modal, since it is not a fatal app condition."""
+        name = SCRIPT_FILES.get(key)
+        return name if (name and os.path.exists(name)) else None
+
+    def _mapwin_render(self, cmd, on_pages, on_log, on_error):
+        """Run one map-window chart in-process and hand back its live figures.
+
+        Same ProductRenderWorker every Interactive run uses, and the same
+        _runners set holds it — a worker that only the window referenced would
+        be collected mid-render, and the emit would land on a freed signal.
+
+        sig_unsupported is routed to on_pages([]) rather than to on_error: a
+        product with no render_interactive hook is not a failure, it is a
+        product that fetches a finished PNG, and the window says so in those
+        words instead of showing a traceback."""
+        worker = ProductRenderWorker(cmd[0], cmd[1:], self._job_title(
+            [sys.executable] + list(cmd)))
+        self._runners.add(worker)
+
+        def _done(pages, _title=""):
+            self._runners.discard(worker)
+            on_pages(pages)
+
+        worker.sig_pages.connect(_done)
+        worker.sig_unsupported.connect(lambda: _done([]))
+        worker.sig_error.connect(
+            lambda m: (self._runners.discard(worker), on_error(m)))
+        worker.sig_log.connect(on_log)
+        worker.start()
+
 
     def _run_interactive(self, card, command, output_image_name, want_anim):
         """Render the product in-process and show its live figures in the shared
@@ -6517,7 +11277,15 @@ class WeatherLauncherApp(QMainWindow):
                                 "running static.\n")
                 self._attach_runner(card, command, output_image_name, want_anim)
                 return
-            self._interactive_viewer().show_pages(pages, title)
+            # The script stem is the product folder a keep from the viewer
+            # lands in — `weather_maps.py` -> output/weather_maps/<date>/,
+            # which is exactly where a STATIC run of the same command writes,
+            # because fb_paths.output_dir() defaults to __main__'s stem and
+            # that run's __main__ is this script. The viewer cannot work it
+            # out for itself: under capture the engine's OUTPUT_DIR has
+            # already been repointed at the scratch.
+            product = os.path.splitext(os.path.basename(command[1]))[0]
+            self._product_window().show_pages(pages, title, product=product)
             card.set_status(f"Interactive: {n} figure(s) — see viewer.")
             card.append_log(f"Opened {n} figure(s) in the interactive viewer.\n")
             card.mark_done(True)
@@ -6536,6 +11304,8 @@ class WeatherLauncherApp(QMainWindow):
             card.append_log(f"Interactive render error:\n{msg}\n")
             card.mark_done(False)
 
+        worker.sig_interactive.connect(
+            lambda paths, c=card: c.add_interactive(paths, self._open_interactive))
         worker.sig_pages.connect(on_pages)
         worker.sig_unsupported.connect(on_unsupported)
         worker.sig_error.connect(on_err)
@@ -6555,6 +11325,9 @@ class WeatherLauncherApp(QMainWindow):
 
     # --- small dialogs ---
     def _error(self, msg, title="Error"):
+        # As far as Recents are concerned, a run that ends in this dialog never
+        # happened: a bad ICAO or a missing script is not a product you used.
+        self._recent_pending = None
         QMessageBox.critical(self, title, str(msg))
 
     def _info(self, title, msg):
@@ -6582,15 +11355,17 @@ class WeatherLauncherApp(QMainWindow):
     # State Maps tab
     # ----------------------------------------------------------------------
     def _build_state_picker_panel(self, lay):
-        """Clickable state map (gui_web/state_picker.html) atop the State Maps
-        tab. Bright states are the ported full-suite nine; clicking one aims
-        the States + NDFD combos (and the nationwide climate-report state).
-        Any other state is dimmed but still clickable — it aims only the
-        Daily Climate Report card. Amber dots are the City 7-Day poster
-        sites. Skipped cleanly when WebEngine is missing."""
-        path = os.path.join(GUI_WEB_DIR, "state_picker.html")
-        if not (HAVE_WEBENGINE and QWebChannel is not None
-                and os.path.exists(path)):
+        """Clickable state map atop the State Maps tab. Bright states are the
+        ported full-suite ones; clicking one aims the States + NDFD combos
+        (and the nationwide climate-report state). Any other state is dimmed
+        but still clickable — it aims only the Daily Climate Report card.
+        Amber dots are the City 7-Day poster sites.
+
+        Which states are bright comes from _SPECIALTY_STATES, the same set
+        _on_state_action decides from. The old canvas page kept its own copy
+        and had to be told the real one on load; a state could go bright there
+        while the click did nothing here."""
+        if fb_pickmap is None:
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
@@ -6606,33 +11381,132 @@ class WeatherLauncherApp(QMainWindow):
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
-        view = QWebEngineView()
-        view.setFixedHeight(330)
-        view.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        self._state_bridge = RegionPickerBridge(self)
-        self._state_bridge.acted.connect(self._on_state_action)
-        self._state_channel = QWebChannel(view.page())
-        self._state_channel.registerObject("frostbyte", self._state_bridge)
-        view.page().setWebChannel(self._state_channel)
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
-        v.addWidget(view)
+        D = fb_pickmap_data
+        panel = fb_pickmap.PickMapPanel(
+            D.CONUS_EXTENT, idle_text=D.STATE_IDLE, coast=False)
+        panel.setFixedHeight(330)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                            QSizePolicy.Policy.Fixed)
+
+        active = {c.upper() for c in self._SPECIALTY_STATES}
+        states = []
+        for code in sorted(fb_pickmap_geo.STATES):
+            st = fb_pickmap_geo.STATES[code]
+            on = code in active
+            states.append(fb_pickmap.Poly(
+                f"st:{code}", f"{st['name']} ({code})", st["rings"],
+                D.STATE_TIP_ACTIVE if on else D.STATE_TIP_DIM,
+                payload={"kind": "state", "code": code, "active": on},
+                active=on))
+        # Dim first, bright over them, dots last: a small bright state has to
+        # stay reachable where a large dim one overlaps it.
+        states.sort(key=lambda f: f.active)
+        states += [fb_pickmap.Dot(f"ct:{city}", city, lon, lat, D.CITY_TIP,
+                                  payload={"kind": "city", "city": city})
+                   for city, lon, lat in D.POSTER_CITIES]
+        panel.map.set_features(states)
+        panel.map.picked.connect(lambda f: self._on_state_action(f.payload))
+        panel.map.detailRequested.connect(self._on_state_detail)
+        self._state_map = panel.map
+        armed = getattr(self, "_armed_state", None)
+        if armed:
+            panel.map.set_armed(armed)
+        v.addWidget(panel)
 
         def _toggle():
-            show = not view.isVisible()
-            view.setVisible(show)
+            # isHidden, not isVisible: the latter is the EFFECTIVE state and
+            # is False for everything on a tab that is not current, so the
+            # toggle could only ever open.
+            show = panel.isHidden()
+            panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
 
-    def _on_state_action(self, payload):
+    def _on_state_detail(self, feature):
+        """A right-click on the state picker.
+
+        A state is not a product, so what it "explains" is what the NWS has
+        out over it right now — the thing worth knowing BEFORE opening any
+        map of it, and the one question the picker could never answer. A
+        poster city is a place, so it answers with the weather actually
+        being reported there.
+        """
+        d = feature.payload if isinstance(feature.payload, dict) else {}
+        kind = d.get("kind")
+        if kind == "state":
+            self._show_state_alerts(d.get("code", ""), feature.label)
+        elif kind == "city":
+            self._show_city_obs(d.get("city", ""))
+
+    def _show_state_alerts(self, code, label):
+        if not code:
+            return
+        win = self._map_point_window()
+        head = label or code
+        sub = "Active NWS watches, warnings and advisories"
+        win.show_sections(head, sub, [("ASKING…", ["api.weather.gov"])])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        if fb_alerts_live is None:
+            return
+
+        def _work():
+            return fb_alerts_live.active_alerts(code)
+
+        def _done(alerts):
+            # None is the feed failing; [] is the state being quiet. Two
+            # different answers, and an empty window would say neither.
+            if alerts is None:
+                body = ["could not reach api.weather.gov just now — this is "
+                        "the fetch failing, not the state being quiet"]
+                title = "NOTHING TO SHOW"
+            elif not alerts:
+                body = ["nothing active"]
+                title = "ACTIVE NOW"
+            else:
+                title = "ACTIVE NOW  (%d)" % len(alerts)
+                body = fb_alerts_live.summarize(alerts)
+            win.show_sections(head, sub, [(title, body)])
+
+        self._run_ai(_work, _done)
+
+    def _show_city_obs(self, city):
+        """The poster city's own weather, from the nearest reporting
+        station — the poster is a forecast, and this is what it is starting
+        from."""
+        pt = next(((lo, la) for c, lo, la in fb_pickmap_data.POSTER_CITIES
+                   if c == city), None)
+        if pt is None or fb_station_report is None:
+            return
+        lon, lat = pt
+        win = self._map_point_window()
+        sub = "Nearest reporting station"
+        win.show_sections(city, sub, [("ASKING…", ["the AWC"])])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            return fb_station_report.nearest_metar(lat, lon)
+
+        def _done(st):
+            if not isinstance(st, dict):
+                body = ["no station near this city reported recently"]
+            else:
+                body = ["%s%s · %.0f km away" % (
+                    st.get("id") or "?",
+                    "  " + st["name"] if st.get("name") else "", st["km"]),
+                    "", st["raw"]]
+            win.show_sections(city, sub, [("CURRENTLY", body)])
+
+        self._run_ai(_work, _done)
+
+    def _on_state_action(self, d):
         """State-picker click: {"kind":"state","code":..} | {"kind":"city",..}.
         Which cards a state aims is decided HERE from _SPECIALTY_STATES, not
-        from the page's active flag."""
-        try:
-            d = json.loads(payload)
-        except Exception:
-            return
+        from the feature's own `active` flag."""
         cards = getattr(self, "_state_cards", {})
         kind = d.get("kind")
         if kind == "state":
@@ -6653,11 +11527,15 @@ class WeatherLauncherApp(QMainWindow):
                     if name in cards:
                         self._flash_row(cards[name])
                 self.combo_states.setFocus(Qt.FocusReason.OtherFocusReason)
+                self._arm_state(f"st:{code}")
             elif i >= 0:
                 if "climrep" in cards:
                     self._flash_row(cards["climrep"])
                 self.combo_climrep_state.setFocus(
                     Qt.FocusReason.OtherFocusReason)
+                # A dim state still aims the nationwide climate report, so it
+                # is a real aim and the map should say so.
+                self._arm_state(f"st:{code}")
         elif kind == "city":
             # The city list is now per-state, so the state combo has to move
             # first or findText looks in the wrong state's cities.
@@ -6676,6 +11554,7 @@ class WeatherLauncherApp(QMainWindow):
                 if "city7" in cards:
                     self._flash_row(cards["city7"])
                 self.combo_city7day.setFocus(Qt.FocusReason.OtherFocusReason)
+                self._arm_state(f"ct:{city}")
 
     def setup_state_maps_tab(self):
         page = self._tab_pages["State Maps"]
@@ -6778,14 +11657,30 @@ class WeatherLauncherApp(QMainWindow):
                          self.on_generate_state_md)
         md_b.setToolTip("SPC Mesoscale Discussions + WPC MPDs, framed on the state — "
                         "pick any state in the menu")
+        vis_b = _menu_btn("Visibility / Fog  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_vis)
+        cig_b = _menu_btn("Ceiling  ▾", self._SPECIALTY_STATE_ITEMS,
+                          self.on_generate_state_ceil)
+        cig_b.setToolTip("Cloud ceiling on the flight-category ladder "
+                         "(LIFR / IFR / MVFR / VFR) — the other half of what "
+                         "makes conditions IFR. HRRR's ceiling reduced to feet "
+                         "above ground and corrected onto the state's METAR "
+                         "ceilometers. Pick any state in the menu.")
+        vis_b.setToolTip("Surface visibility on the flight-category ladder "
+                         "(LIFR / IFR / MVFR / VFR) — the RTMA analysis nudged "
+                         "onto the state's METAR visibility reports. The state "
+                         "frame is where a valley fog bank and the ridge above "
+                         "it are separate features. Pick any state in the menu.")
         for _b in spc_btns:
             c2.addWidget(_b)
         c2.addWidget(wwa_b)
         c2.addWidget(ncv_b)
         c2.addWidget(adv_b)
         c2.addWidget(md_b)
+        c2.addWidget(vis_b)
+        c2.addWidget(cig_b)
         # WPC Excessive Rainfall: one button PER DAY, so the day is chosen the
-        # same way the Regional Maps tab does it (a distinct entry per day)
+        # same way the regional launcher does it (a distinct entry per day)
         # rather than by a separate combo. Each button's menu picks the state,
         # exactly like its neighbours.
         for _d in (1, 2, 3):
@@ -6980,6 +11875,25 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._error(f"No Mesoscale Discussions map is configured for {code.upper()} yet.")
 
+    def on_generate_state_vis(self, code):
+        """State surface visibility / flight category (the fog chart). One
+        script per state over the shared state_vis implementation, the same
+        shape as the MD wrapper."""
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_vis", "DYNAMIC_CONUS")
+        else:
+            self._error(f"No visibility map is configured for {code.upper()} yet.")
+
+    def on_generate_state_ceil(self, code):
+        """State cloud ceiling / flight category. Shares state_flightcat with
+        the visibility chart; one script per state, same shape as its twin."""
+        code = code.lower()
+        if code in self._SPECIALTY_STATES:
+            self.run_simple_script(f"{code}_ceil", "DYNAMIC_CONUS")
+        else:
+            self._error(f"No ceiling map is configured for {code.upper()} yet.")
+
     def on_generate_state_ero(self, code, day=1):
         """State WPC Excessive Rainfall Outlook. One script per state with the
         forecast day passed through as --day, so Day 1/2/3 stay separate
@@ -7080,9 +11994,22 @@ class WeatherLauncherApp(QMainWindow):
             lambda: CD.gather_standalone(city),
             lambda payload: CD.llm_discussion(payload, model_id=model_id,
                                               backend=engine),
-            CD.revise,
+            # The engine pin has to reach the REVISION too. This was bare
+            # `CD.revise`, called with three positional args, so model_id stayed
+            # None and the backend was never passed at all — pinning Claude
+            # pinned the draft and let every follow-up fall to AUTO, which
+            # resolves to the local model whenever one is installed.
+            lambda payload, draft, note: CD.revise(
+                payload, draft, note, model_id=model_id, backend=engine),
             lambda payload, draft: self._spawn_from_draft(
-                "city_discussion", payload, draft, ["--card", "both"]))
+                "city_discussion", payload, draft, ["--card", "both"]),
+            # The direct-edit pair: the review pane becomes the same labelled
+            # text file the CLI writes, and what you type renders verbatim.
+            # Asking the model to make a change is a different act from making
+            # it yourself, and a 7-day discussion is exactly the product a
+            # forecaster wants the last word on (same rule as TC Discussion).
+            text_fn=CD.render_discussion_text,
+            parse_fn=CD.parse_discussion_text)
 
     def _climrep_state_code(self):
         return self.combo_climrep_state.currentText().split()[-1].strip("()")
@@ -7113,18 +12040,62 @@ class WeatherLauncherApp(QMainWindow):
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
     # ----------------------------------------------------------------------
-    # Regional Maps tab (analysis/forecast cards + satellite catalog)
+    # The regional launcher (analysis/forecast cards), now the Mesoanalysis
+    # tab's Products view. Still registered — and persisted — under the
+    # "Regional Maps" key it had when it was a tab of its own.
     # ----------------------------------------------------------------------
+    def _meso_grid_columns(self, cols):
+        """Re-lay the region grid in `cols` columns, keeping its order.
+
+        A post-pass rather than a rewrite of the twelve region rows: they are
+        placed by hand at (row, col) all through setup_regional_maps_tab, and
+        threading a column count through every one of those calls would be a
+        much larger edit than reading the placement back and replaying it.
+
+        Two-up is right across a whole tab and wrong in an 812px column,
+        where the second column would be off the edge; one-up is right in the
+        column and wastes half a tab when the map is hidden. So it moves.
+        """
+        grid = getattr(self, "_meso_region_grid", None)
+        if grid is None or cols not in (1, 2):
+            return
+        if getattr(self, "_meso_grid_cols", 2) == cols:
+            return
+        items = []
+        for i in range(grid.count()):
+            it = grid.itemAt(i)
+            w = it.widget()
+            if w is None:
+                continue
+            r, c, rs, cs = grid.getItemPosition(i)
+            items.append((r, c, rs, cs, w))
+        # Reading order, so a section header still introduces its own regions.
+        items.sort(key=lambda t: (t[0], t[1]))
+        while grid.count():
+            grid.takeAt(0)
+        row, col = 0, 0
+        for _r, _c, _rs, cspan, w in items:
+            if cspan >= 2:                  # a section divider
+                if col:                     # close a half-filled row first
+                    row += 1
+                    col = 0
+                grid.addWidget(w, row, 0, 1, cols)
+                row += 1
+                continue
+            grid.addWidget(w, row, col)
+            col += 1
+            if col >= cols:
+                row += 1
+                col = 0
+        self._meso_grid_cols = cols
+
     def _build_region_picker_panel(self, lay):
-        """Clickable world-map region picker (gui_web/region_picker.html) in an
-        embedded QWebEngineView at the top of the Regional Maps tab. Hover a
-        region box for a one-line readout of what it carries; click to scroll
-        its product row into view, flash it, and focus its picker. Pure
-        navigation aid — launch state still lives in the Qt rows, so when
-        WebEngine (or the page) is missing we simply skip the panel."""
-        path = os.path.join(GUI_WEB_DIR, "region_picker.html")
-        if not (HAVE_WEBENGINE and QWebChannel is not None
-                and os.path.exists(path)):
+        """Clickable world-map region picker at the top of the Products
+        view. Hover a region box for a one-line readout of what it carries;
+        click to scroll its product row into view, flash it, and focus its
+        picker. Pure navigation aid — launch state lives in the Qt rows, so a
+        missing fb_pickmap costs the shortcut and nothing else."""
+        if fb_pickmap is None:
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
@@ -7135,33 +12106,79 @@ class WeatherLauncherApp(QMainWindow):
             "Hover a box to see what that region carries — click it to jump "
             "to the matching product row below. Scroll to zoom, drag to pan, "
             "double-click to reset."), 1)
-        # _toggle is defined below the view; the lambda late-binds it.
+        # _toggle is defined below the panel; the lambda late-binds it.
         tog = _btn("Hide map", lambda _=False: _toggle(), width=92,
                    kind="outline")
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
-        view = QWebEngineView()
-        view.setFixedHeight(330)
-        view.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        # Bridge + channel BEFORE the page loads, so the page's QWebChannel
-        # handshake finds the `frostbyte` object on first paint. Keep refs on
-        # self — the channel dies (and clicks go nowhere) if it's collected.
-        self._region_bridge = RegionPickerBridge(self)
-        self._region_bridge.picked.connect(self._on_region_picked)
-        self._region_channel = QWebChannel(view.page())
-        self._region_channel.registerObject("frostbyte", self._region_bridge)
-        view.page().setWebChannel(self._region_channel)
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
-        v.addWidget(view)
+        D = fb_pickmap_data
+        panel = fb_pickmap.PickMapPanel(
+            D.WORLD_EXTENT, idle_text=D.REGION_IDLE)
+        # Beside the controls it owns its column, so it takes the height.
+        # Pinned to 330 only when it has to share the page top-to-bottom.
+        if getattr(self, "_meso_map_host", None) is None:
+            panel.setFixedHeight(330)
+            panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Fixed)
+        else:
+            panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Expanding)
+        features = [fb_pickmap.Box(key, label, b[0], b[1], b[2], b[3], tip)
+                    for key, label, b, tip, _disc in D.REGIONS]
+        features += [fb_pickmap.Disc(key, label, lat, tip)
+                     for key, label, lat, tip in D.region_discs()]
+        panel.map.set_features(features)
+        panel.map.picked.connect(lambda f: self._on_region_picked(f.key))
+        self._region_map = panel.map
+        v.addWidget(panel)
 
         def _toggle():
-            show = not view.isVisible()
-            view.setVisible(show)
+            show = panel.isHidden()
+            panel.setVisible(show)
+            # isHidden, not isVisible: the latter is False for everything on
+            # a sub-tab that is not current, so the toggle would only ever
+            # open. Same trap as the specialty rail's section folds.
+            host = getattr(self, "_meso_map_host", None)
+            if host is not None:
+                host.setVisible(show)
+                sc = getattr(self, "_meso_products_scroll", None)
+                if sc is not None:
+                    if show:
+                        sc.setFixedWidth(self._MESO_RAIL_W)
+                    else:
+                        sc.setMinimumWidth(0)
+                        sc.setMaximumWidth(self._QT_MAX_W)
+                split = getattr(self, "_meso_products_split", None)
+                if split is not None:
+                    split.setStretch(0, 0 if show else 1)
+                    split.setStretch(1, 1 if show else 0)
+                # Hidden map means a full-width page, which is what the
+                # two-up grid was written for.
+                self._meso_grid_columns(2 if not show else 1)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
+
+    # ---------------------------------------------------------------- #
+    # Launcher -> picker maps.
+    #
+    # The pickers used to talk one way: a click crossed the QWebChannel and
+    # the tab below reacted, but nothing came back, so the map went quiet the
+    # moment its 550 ms click flash decayed — you could not tell by looking
+    # which region the rows underneath were actually aimed at.
+    #
+    # These push the launcher's standing aim back in. As widgets that is a
+    # method call on an object that exists; the web panels needed a
+    # loadFinished gate first, and a push that arrived early hit a page whose
+    # script had not run and died on the console.
+    # ---------------------------------------------------------------- #
+    def _arm_state(self, key):
+        """Mark the state map as aimed at `key` ("st:GA" / "ct:Rome, GA")."""
+        self._armed_state = key
+        m = getattr(self, "_state_map", None)
+        if m is not None:
+            m.set_armed(key)
 
     def _on_region_picked(self, key):
         """Region-picker click: scroll the row into view, flash it, focus its
@@ -7177,8 +12194,17 @@ class WeatherLauncherApp(QMainWindow):
         if focus is not None:
             focus.setFocus(Qt.FocusReason.OtherFocusReason)
         self._flash_row(w)
+        # Armed only once the row was found — a key with no row jumps nowhere,
+        # and marking the map as aimed at it would be a lie.
+        self._armed_region = key
+        m = getattr(self, "_region_map", None)
+        if m is not None:
+            m.set_armed(key)
 
     def setup_regional_maps_tab(self):
+        """Fill the Products view (see setup_mesoanalysis_tab, which builds
+        and registers the page this reads back). The name survives the merge
+        because everything in here still is the regional-maps launcher."""
         page = self._tab_pages["Regional Maps"]
         lay = page.layout()
 
@@ -7186,15 +12212,30 @@ class WeatherLauncherApp(QMainWindow):
         # widget to flash/scroll, first picker widget to focus). Populated as
         # the rows are built below.
         self._region_rows = {}
-        # Every engine on this tab renders live figures now, so the switch for
-        # it belongs here rather than only on the Specialty tab.
+        # Every engine on this view renders live figures now, so the switch
+        # for it belongs here rather than only on the Specialty tab. The
+        # Saved-look combo sits beside it: the two together answer "what does
+        # Generate do" — show it live or save it, and saved in which style.
+        # (New widgets APPEND after the switch: the saved-picker state file
+        # keys widgets by layout index, so the switch keeps its slot.)
         modes = QHBoxLayout()
         modes.setContentsMargins(2, 0, 2, 0)
         modes.addWidget(self._make_interactive_switch(
             "Live figures — view the chart in the app instead of saving a PNG"))
+        modes.addSpacing(18)
+        _sl_lab = QLabel("Saved look")
+        _sl_lab.setToolTip("How saved files from this tab are styled — see "
+                           "the dropdown beside this label.")
+        modes.addWidget(_sl_lab)
+        modes.addWidget(self._make_saved_look_combo())
         modes.addStretch(1)
         lay.addLayout(modes)
-        self._build_region_picker_panel(lay)
+        # Beside the controls now rather than above them (see
+        # setup_mesoanalysis_tab). Falls back to the top of this page if the
+        # host is missing, which is what a fb_pickmap-less install gets.
+        host = getattr(self, "_meso_map_host", None)
+        self._build_region_picker_panel(
+            host.layout() if host is not None else lay)
 
         # --- Grouped product catalogs (drive the two-stage pickers) -------
         # Labels are exactly the strings _ANALYSIS_CMD / the forecast
@@ -7315,7 +12356,9 @@ class WeatherLauncherApp(QMainWindow):
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
-                            "Column Smoke (HRRR)"]
+                            "Column Smoke (HRRR)",
+                            "Surface Visibility & Fog",
+                            "Cloud Ceiling & Flight Category"]
                 groups["Outlooks"] = list(OUTLOOK_ITEMS)
                 # NWS Watches/Warnings/Advisories + SPC watches (weather_maps.py
                 # wwa) and the dedicated Mesoscale Discussions chart -- SPC MCDs +
@@ -7353,7 +12396,9 @@ class WeatherLauncherApp(QMainWindow):
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
-                            "Column Smoke (HRRR)"]
+                            "Column Smoke (HRRR)",
+                            "Surface Visibility & Fog",
+                            "Cloud Ceiling & Flight Category"]
                 groups["Precip & Clouds"] = list(PRECIP_ITEMS)
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
@@ -7375,10 +12420,15 @@ class WeatherLauncherApp(QMainWindow):
         # ---- Card 1: Analysis & Regional Maps ----
         _, av = _card("Analysis & Regional Maps",
                       "Current-conditions weather maps for any world region — "
-                      "pick a category, then a product, then Generate.")
+                      "pick a category, then a product, then Generate. To "
+                      "LOOK rather than save, the Browse view beside this one "
+                      "walks these same engines.")
         grid_w = QWidget(); grid = QGridLayout(grid_w)
         grid.setContentsMargins(0, 0, 0, 0)
         av.addWidget(grid_w)
+        # Kept so the two-up grid can be restacked into one column when the
+        # controls move into their own pane — see _meso_grid_columns.
+        self._meso_region_grid = grid
 
         def _tag(row_layout, text):
             lab = _bold(text); lab.setFixedWidth(54)
@@ -7459,6 +12509,22 @@ class WeatherLauncherApp(QMainWindow):
         cell.addWidget(self.conus_map_group); cell.addWidget(self.conus_map_type)
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
+        # Save + Find act on the last SPC mesoscale sector map this row (or
+        # the Archive row below it) produced — the shared result deck stays
+        # put on whatever slide is on screen when a new one lands, so these
+        # jump straight to it instead of making you page through every other
+        # product that ran in between.
+        conus_find_b = _btn("📁 Find", self.on_conus_find_result, width=68,
+                            kind="outline")
+        conus_find_b.setToolTip(
+            "Jump to the last mesoanalysis sector map you generated (Preview tab)")
+        cell.addWidget(conus_find_b)
+        conus_save_b = _btn("💾 Save", self.on_conus_save_result, width=72,
+                            kind="outline")
+        conus_save_b.setToolTip(
+            "Jump to the last mesoanalysis sector map you generated and keep "
+            "it — copies it into your output folder")
+        cell.addWidget(conus_save_b)
         cw = QWidget(); cw.setLayout(cell); grid.addWidget(cw, 1, 0)
         self._region_rows["conus"] = (cw, self.conus_sector)
         # Capture the style-default cell margins AND inter-widget spacing so
@@ -7790,7 +12856,7 @@ class WeatherLauncherApp(QMainWindow):
         # Off appends --no-roads. State maps carry their own roads and are
         # deliberately NOT governed by this.
         self.regional_roads = _switch("Roads")
-        self.regional_roads.setChecked(True)
+        self.regional_roads.setChecked(False)
         self.regional_roads.setToolTip("Draw the road overlay on regional "
                                        "charts: US Interstates on CONUS and "
                                        "the SPC sub-sectors, the Natural Earth "
@@ -7800,6 +12866,21 @@ class WeatherLauncherApp(QMainWindow):
                                        "State maps always draw their own roads "
                                        "and ignore this.")
         overlayrow.addWidget(self.regional_roads)
+        # Thickness charts only, every region: crosshatch the geostrophic
+        # warm/cold thermal advection read off where the isobars cross the
+        # thickness lines -- the "boxology" technique of counting how tight
+        # the two contour families cross. Off by default; on appends
+        # --boxology. See fb_boxology.py for the derivation.
+        self.regional_boxology = _switch("Boxology (thermal advection)")
+        self.regional_boxology.setToolTip(
+            "1000-500 mb Thickness charts only, every region: fill the boxes "
+            "the isobars and the thickness lines cut the map into — red where "
+            "the crossing means warm advection, blue where it means cold, and "
+            "deeper the tighter the box. This is the classic hand-analysis "
+            "'boxology' technique, computed exactly rather than eyeballed — "
+            "see the Theory guide for the derivation. Ignored by every other "
+            "product.")
+        overlayrow.addWidget(self.regional_boxology)
         overlayrow.addStretch(1)
         # Hatching only affects SPC/WPC outlook charts — gray the toggle out
         # until one is the current CONUS selection. The group combo repopulates
@@ -7848,7 +12929,8 @@ class WeatherLauncherApp(QMainWindow):
             ["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=60)
         self.fcst_ant_domain.setToolTip(
             "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use Regional Maps → POLAR (S-POLAR row; analysis + F-hr forecasts).")
+            "use the POLAR section above (S-POLAR row; analysis + F-hr "
+            "forecasts).")
         self.fcst_ant_domain.setVisible(False)
         top.addWidget(self.fcst_ant_domain)
         self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
@@ -7862,7 +12944,8 @@ class WeatherLauncherApp(QMainWindow):
             ["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=60)
         self.fcst_arc_domain.setToolTip(
             "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use Regional Maps → POLAR (N-POLAR row; analysis + F-hr forecasts).")
+            "use the POLAR section above (N-POLAR row; analysis + F-hr "
+            "forecasts).")
         self.fcst_arc_domain.setVisible(False)
         top.addWidget(self.fcst_arc_domain)
         self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
@@ -7881,8 +12964,15 @@ class WeatherLauncherApp(QMainWindow):
         # ⟳ asks forecast_maps.py `runs --model X` for what's actually up and
         # fills the combo; picking one adds --run YYYYMMDDHH to the job.
         self.fcst_run = _combo(["Latest"], "Latest", width=112)
-        self.fcst_run.setToolTip("Model cycle: Latest, or a specific posted "
-                                 "run (hit ⟳ to list them — hourly for HRRR)")
+        self.fcst_run.setToolTip(
+            "Model cycle: Latest, or a specific posted run (hit ⟳ to list "
+            "them — hourly for HRRR).\n"
+            "A cycle marked 'imagery/precip only' is posted at NCEP but "
+            "hasn't reached UCAR's feed yet, which lags about an hour: "
+            "simulated radar/satellite, smoke and the precip totals can "
+            "draw it, upper-air and parcel charts can't.\n"
+            "On Latest, each product picks the newest cycle its own feed "
+            "carries.")
         self._fcst_run_stamps = {}
         top.addWidget(self.fcst_run)
         self.fcst_run_btn = _btn("⟳", self.on_refresh_runs, width=30)
@@ -7956,12 +13046,100 @@ class WeatherLauncherApp(QMainWindow):
         self._on_fcst_mode()                   # gray the inactive output cluster
 
         lay.addStretch(1)
+        # Every region row exists now, so the two-up grid can be stacked into
+        # the column it lives in. Only when the map actually took the other
+        # half — without fb_pickmap there is no split and the page is the
+        # full-width one it always was.
+        if getattr(self, "_meso_map_host", None) is not None:
+            self._meso_grid_columns(1)
+
+    # The rail is COD's. Their satrad page is #navigation at a fixed 250px on
+    # the left and #display taking the whole remaining ~80%, with the imagery
+    # filling 100% of that width. Ours was the opposite shape -- a full-width
+    # card stacked ON TOP of the map, so the picture lost ~150px of height to
+    # controls before it started, and a full disk (square, height-bound) came
+    # out about 455px wide in a 1900px window. Same controls, moved 90 degrees:
+    # the card and the sector list share one narrow column and the map gets
+    # everything else, in both axes.
+    _RAIL_W = 268           # COD's 250 + room for our combos' text
+    # The Products view's column. Wider than _RAIL_W on purpose: its widest
+    # row (CONUS -- sector combo, archive button, group, product, Generate +
+    # Find + Save) needs 776px to stay on one line, and a row that wraps is
+    # the thing this layout exists to avoid.
+    # 776 for the row itself, plus the page margins, the card's own padding
+    # and room for the vertical scrollbar. Short of this the CONUS row's
+    # Generate / Find / Save fall off the edge of a pane whose horizontal
+    # scrollbar is deliberately off, which is a button you cannot reach.
+    _MESO_RAIL_W = 860
+
+    def _make_rail(self):
+        """The left column: a fixed-width scroller that a card can be built
+        into. Scrolls because the satellite card is four rows of controls and
+        the sector list under it can run to 30 entries — taller than a 1080p
+        tab, and neither half may push the other off."""
+        rail = QScrollArea()
+        rail.setWidgetResizable(True)
+        rail.setFixedWidth(self._RAIL_W)
+        rail.setFrameShape(QFrame.Shape.NoFrame)
+        rail.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail.setStyleSheet("QScrollArea { background: transparent; }"
+                           "QScrollArea > QWidget > QWidget "
+                           "{ background: transparent; }")
+        inner = QWidget()
+        box = QVBoxLayout(inner)
+        box.setContentsMargins(0, 0, 4, 0)
+        box.setSpacing(6)
+        rail.setWidget(inner)
+        return rail, box
+
+    @staticmethod
+    def _fit_to_rail(root, usable):
+        """Let controls written for a full-width card fit a narrow column.
+
+        The rows were sized for the whole width of a tab — the product combo
+        alone is pinned to 260px, wider than COD's entire rail — and a fixed
+        width that large drags the rail's scroll area out past its own frame.
+        None of those numbers mean anything in a column, so everything is
+        relaxed to at most the rail's width and left to elide its own text.
+        """
+        for w in [root] + root.findChildren(QWidget):
+            if w.minimumWidth() > usable:
+                w.setMinimumWidth(0)
+            if w.maximumWidth() > usable:
+                w.setMaximumWidth(usable)
+        # A SECTION label claims its whole line, which is what turns a
+        # horizontal strip into COD's stacked menu: "Bird" over its combo,
+        # "Floater" over its cluster. Left to flow, it tucks in beside whatever
+        # preceded it -- "0.0°, 75.2°W geostationary  Sector" came out as one
+        # line, and the word Sector had nothing to do with the position it was
+        # sitting next to.
+        #
+        # Only the bold ones. "Frames" and "FPS" caption a 50px entry each and
+        # belong on one line together; giving every label a line of its own
+        # made the card taller than the rail and pushed the sector list, which
+        # is the actual navigation, below the fold.
+        for lab in root.findChildren(QLabel):
+            par = lab.parentWidget()
+            if par is None or not isinstance(par.layout(), FlowLayout):
+                continue
+            lab.setWordWrap(True)       # or a long note runs off the rail
+            full = usable - 12
+            # A section head, or a note too long for one line either way, takes
+            # the whole line. A short caption only has to START one -- pinning
+            # "Frames" and "FPS" to full width as well made the card taller
+            # than the rail and pushed the sector list below the fold.
+            if ("bold" in lab.styleSheet().lower()
+                    or lab.fontMetrics().horizontalAdvance(lab.text()) > full):
+                lab.setMinimumWidth(full)
+            else:
+                par.layout().set_break_before(lab)
 
     def setup_sat_radar_tab(self):
         """Satellite & Radar: a dedicated main tab with a child tab per
-        instrument. Each page is its product card on top of an always-on
-        clickable sector map (the old 🗺 Map popup, embedded as a side panel)
-        whose live pane previews the SELECTED sector — not just the full
+        instrument. Each page is COD's two-column shape — every control in a
+        fixed rail on the left, and an always-on clickable sector map (the old
+        🗺 Map popup, embedded as a panel) taking the whole rest of the page.
+        The map's live pane previews the SELECTED sector — not just the full
         disk / full CONUS mosaic."""
         page = self._tab_pages["Satellite & Radar"]
         lay = page.layout()
@@ -7970,18 +13148,25 @@ class WeatherLauncherApp(QMainWindow):
         lay.addWidget(sub, 1)
 
         sat_page = QWidget()
-        sv = QVBoxLayout(sat_page)
+        sv = QHBoxLayout(sat_page)
         sv.setContentsMargins(6, 6, 6, 6)
-        sv.setSpacing(6)
+        sv.setSpacing(8)
         sub.addTab(sat_page, "Satellite")
         rad_page = QWidget()
-        rv = QVBoxLayout(rad_page)
+        rv = QHBoxLayout(rad_page)
         rv.setContentsMargins(6, 6, 6, 6)
-        rv.setSpacing(6)
+        rv.setSpacing(8)
         sub.addTab(rad_page, "Radar")
 
-        self._build_satellite_card(sv)
-        self._build_radar_card(rv)
+        self.sat_rail, sat_rail = self._make_rail()
+        self.radar_rail, radar_rail = self._make_rail()
+        sv.addWidget(self.sat_rail)
+        rv.addWidget(self.radar_rail)
+        self._build_satellite_card(sat_rail)
+        self._build_radar_card(radar_rail)
+        usable = self._RAIL_W - 28      # margins + room for the rail's scrollbar
+        self._fit_to_rail(self.sat_card, usable)
+        self._fit_to_rail(self.radar_card, usable)
 
         # Embedded map panels (sector_map.py). Built AFTER the cards so the
         # combos they mirror exist; their live fetches wait for first show.
@@ -7992,6 +13177,78 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_map_panel = RadarMapPanel(
             self, on_picked=self._on_radar_panel_pick)
         rv.addWidget(self.radar_map_panel, 1)
+
+        # ...and the second half of each rail is that panel's own sector list,
+        # moved out from beside the map. The panel still owns it — only the
+        # widget moves, and popping the map out takes it back (rehome_side_list).
+        # The stretch goes in FIRST so the list has a fixed slot above it to
+        # return to when the map comes back from a window.
+        elide = self._RAIL_W - 28       # rail minus its margins and scrollbar
+        for panel, box in ((self.sat_map_panel, sat_rail),
+                           (self.radar_map_panel, radar_rail)):
+            box.addStretch(1)
+            panel.rehome_side_list(box, box.count() - 1, elide)
+
+        # ⧉ Pop out: the same panel as its own window — the map is wider than
+        # any tab, and this is the only thing that gives it both axes and a
+        # second screen. Independent per instrument: you pop out the one you
+        # are working, and the other sub-tab is untouched.
+        self.sat_map_panel.enable_popout("Satellite sector map",
+                                         self._on_map_popout)
+        self.radar_map_panel.enable_popout("Radar sector map",
+                                           self._on_map_popout)
+        # Reopen the window the last session left open, at the size and place
+        # it was left. Deferred one pass: this runs inside __init__, before the
+        # main window is on screen, and a child window that opens before its
+        # parent lands wherever the window manager feels like.
+        QTimer.singleShot(0, self._restore_map_popouts)
+
+    _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
+
+    def _restore_map_popouts(self):
+        # prewarm_imagery() (called between construction and win.show()) pumps
+        # its own QEventLoop while it waits on the boot window -- enough to
+        # fire this singleShot(0) before the main window is ever shown. Popping
+        # a saved map out here would open it over the splash box instead of
+        # after the launcher, so re-arm for the next tick until we are
+        # actually on screen.
+        if not self.isVisible():
+            QTimer.singleShot(0, self._restore_map_popouts)
+            return
+        saved = getattr(self, "_map_popout", None) or {}
+        for attr, key in self._MAP_POPOUT_KEYS.items():
+            panel = getattr(self, attr, None)
+            if panel is not None:
+                panel.restore_popout(saved.get(key))
+
+    def _save_map_popouts(self):
+        """Whether each map is in a window, and where that window is. Kept
+        because it is how someone works, not a per-session look: having to
+        re-pop the map every relaunch is the same annoyance the Jobs dock had
+        before its state was saved."""
+        state = {}
+        for attr, key in self._MAP_POPOUT_KEYS.items():
+            panel = getattr(self, attr, None)
+            got = panel.popout_state() if panel is not None else None
+            if got is not None:
+                state[key] = got
+        self._map_popout = state
+        try:
+            self._update_config(map_popout=state)
+        except Exception:
+            pass                        # persistence is best-effort
+
+    def _on_map_popout(self, on):
+        """A map entered or left its window — save straight away, so a crash or
+        a kill still leaves the setting where the user last put it.
+
+        Except on the way out. Quitting puts every popped-out map back on its
+        tab (see closeEvent), and that put-back comes through here: without the
+        freeze it overwrote the state closeEvent had just saved, and every
+        session ended by recording the maps as parked whatever the user did."""
+        if getattr(self, "_map_popout_freeze", False):
+            return
+        self._save_map_popouts()
 
         # Seed the panels with the cards' current selections so the live
         # preview shows the right sector from the very first tab open.
@@ -8034,46 +13291,308 @@ class WeatherLauncherApp(QMainWindow):
         launcher by at most the seconds below and never blocks it. Whatever
         hasn't landed by then finishes behind the open window exactly as before.
         """
-        # (status line, panel attribute, own cap, bar milestone). The caps are
-        # measured cold, over the whole bird menu: RainViewer's mosaic lands in
-        # ~2 s and every SLIDER bird in ~5 s, so the leashes are set where a
-        # normal launch never reaches them. What they exist for is the
+        # (status line, panel attribute, own cap, bar milestone, detail
+        # line — the last names the upstream and the exact selection being
+        # fetched, built at wait time off the live combos). What each
+        # wait is waiting for is the FIRST FRAME, not the finished loop: the
+        # satellite panel paints the newest still and then fills the animation
+        # in behind it (sector_map's _refresh_imagery), so a launch spends
+        # about five seconds here instead of the half-minute a dozen tile
+        # blocks take. The caps are measured cold, over the whole bird menu:
+        # RainViewer's mosaic lands in ~2 s and every SLIDER bird in ~5, so the
+        # leashes are set where a normal launch never reaches them. What they
+        # exist for is the
         # EUMETView birds (19 s to well past two minutes, erratic) — the app no
         # longer OPENS on one (_reset_slow_startup_bird), but it can still be
         # the live selection on a relaunch, and a bad day upstream must not be
         # able to hold the launcher shut.
-        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0, 0.80),
-                  ("Fetching live radar echoes…", "radar_map_panel", 6.0, 0.97)]
-        live = [(text, getattr(self, attr, None), cap, upto)
-                for text, attr, cap, upto in stages]
+        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0,
+                   0.80, self._sat_boot_detail),
+                  ("Fetching live radar echoes…", "radar_map_panel", 6.0,
+                   0.97, self._radar_boot_detail)]
+        live = [(text, getattr(self, attr, None), cap, upto, detail)
+                for text, attr, cap, upto, detail in stages]
         # Warm both first so the two fetches overlap; the waits below are just
         # collecting results that are already in flight.
-        for _text, panel, _cap, _upto in live:
+        for _text, panel, _cap, _upto, _detail in live:
             if panel is not None:
                 try:
                     panel.warm()
                 except Exception:
                     pass                    # a dead panel is not a dead launch
+
+        # The Mesoanalysis tab starts BOTH of its openings here, with the
+        # imagery, rather than after it — they run in the same event loop the
+        # waits below spin, so starting them first is free.
+        #
+        #   warm_start — the opening CHART, started and deliberately NOT
+        #     waited on. It used to be a real boot.wait with a 240 s cap, on
+        #     the argument that a finished tab beats a tab that says
+        #     "Drawing…" at someone who has just arrived. That argument was
+        #     wrong about where the waiting hurts: the work is a live RAP/NAM
+        #     fetch plus a full contour render — 90-120 s measured, and the
+        #     cap existed because it can be worse — and spending it on a
+        #     SPLASH SCREEN holds the whole application shut for a chart on
+        #     one tab. Every other tab was ready and unreachable. Started-
+        #     and-moved-on puts that wait inside the app instead, where the
+        #     panel has the right instrument for it: _build_progress draws a
+        #     full-width bar across the top of the chart and feeds it the
+        #     engine's own PROGRESS lines.
+        #
+        #   land_on_globe — the LANDING VIEW, a built page off local disk in
+        #     about a second. That one IS waited on (bottom of this method),
+        #     and starting it here is what usually makes the wait free.
+        # BEFORE either globe is warmed: a web view with no geometry hands
+        # its page no size — and worse, never finishes loading at all. The
+        # pass makes each web tab current for a moment and builds the storm
+        # globe while its own tab is up. See _layout_web_tabs.
+        self._layout_web_tabs()
+
+        meso = getattr(self, "_meso", None)
+        if meso is not None:
+            try:
+                meso.warm_start()
+            except Exception as e:
+                logging.warning(f"Mesoanalysis warm start skipped: {e}")
+            try:
+                meso.land_on_globe()
+            except Exception as e:
+                logging.warning(f"Globe landing skipped: {e}")
+
         deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
-        for text, panel, cap, upto in live:
+        for text, panel, cap, upto, detail in live:
             if panel is None:
                 continue
             left = min(cap, deadline - time.monotonic())
+            try:
+                line = detail()
+            except Exception:
+                line = ""       # a detail line is never worth failing a launch
             boot.wait(panel.imagery_landed, timeout=max(0.0, left), text=text,
-                      upto=upto,
-                      detail="Loading it here means the map is ready when the "
-                             "window opens.")
+                      upto=upto, detail=line)
+
+        # The landing view is WAITED on. Evan: "the 300 mb wind chart should
+        # be loaded when the splash screen of the app closes and the main app
+        # opens, aka ready to browse. not be white."
+        #
+        # A page handed to a QWebEngineView that has not finished loading is
+        # a blank rectangle the size of the map, and the splash closing over
+        # one is exactly the white pane. This is a local file that started
+        # loading back with the imagery, so the wait is usually already
+        # satisfied when it is reached; the leash is short because a page
+        # that has not landed in eight seconds is not going to be the reason
+        # someone keeps waiting at a splash screen.
+        if meso is not None and hasattr(meso, "globe_ready"):
+            try:
+                boot.wait(meso.globe_ready, timeout=8.0,
+                          text="Opening the mesoanalysis…", upto=0.99,
+                          detail=self._meso_boot_detail())
+            except Exception as e:
+                logging.warning(f"Globe landing wait skipped: {e}")
+
+        if meso is not None:
+            # The constant refresh: one stale product rebuilt at a time in
+            # its own process, forever. First look shortly after boot, then
+            # once a minute (the tick itself decides whether anything is
+            # stale enough to rebuild).
+            self._globe_auto_timer = QTimer(self)
+            self._globe_auto_timer.timeout.connect(self._globe_auto_tick)
+            self._globe_auto_timer.start(60_000)
+            QTimer.singleShot(20_000, self._globe_auto_tick)
+
+        # The Tropical tab's equivalent, started from the same place and for
+        # the same reason. Evan: the tropical tab should have every product it
+        # can make already made by the time the splash closes. It cannot all
+        # be ready AT that instant -- a full worldwide set is an hour of
+        # fetching, not a wait anyone should sit through -- so the tab opens
+        # aimed at the strongest live storm, shows whatever is already on
+        # disk, and fills in behind you from there.
+        #
+        # Kicked off just after the window is up rather than inside the boot
+        # wait: this is the one warm-up whose value does not depend on being
+        # finished before the user sees the app.
+        QTimer.singleShot(2_000, self._trop_auto_start)
+
+        # THE STORM GLOBE, warmed and waited on the same way the
+        # mesoanalysis one is. Evan asked for both to be built during the
+        # splash, and for the same reason the 300 mb chart is: the Tropical
+        # tab's map IS this page now, so a splash that closes before it has
+        # painted opens the tab on a blank rectangle with "building the SST
+        # field" over it.
+        #
+        # Affordable because it is almost never a real build: rebuild()
+        # opens whatever is cached off local disk and only refreshes behind
+        # the page when that has gone stale. The leash is short for the same
+        # reason the meso one is — a page that has not landed in eight
+        # seconds is not worth holding the whole application shut for, and
+        # it goes on loading behind the launcher either way.
+        globe = getattr(self, "_storm_globe_win", None)
+        if globe is not None:
+            # KEPT current, the way the mesoanalysis globe is. It is the
+            # Tropical tab's map now, so a stale page is a stale map — and
+            # the rebuild also refreshes the GFS environment subset, which
+            # is the difference between the ENVIRONMENT selections being
+            # there when you open the tab and waiting on a 15 MB NOMADS
+            # fetch. That fetch is cached per six-hourly cycle, so without
+            # this the first look after each new cycle pays for it.
+            self._storm_globe_timer = QTimer(self)
+            self._storm_globe_timer.timeout.connect(
+                self._storm_globe_auto_tick)
+            self._storm_globe_timer.start(STORM_GLOBE_FRESH_S * 1000)
+        if globe is not None and hasattr(globe, "globe_ready"):
+            try:
+                boot.wait(globe.globe_ready, timeout=8.0,
+                          text="Opening the storm globe…", upto=0.995,
+                          detail=self._storm_globe_boot_detail())
+            except Exception as e:                       # noqa: BLE001
+                logging.warning(f"Storm globe wait skipped: {e}")
+
+    def _layout_web_tabs(self):
+        """Give the tabs that carry a web view real geometry, briefly.
+
+        The last piece of the black-globe bug. main() shows the window with
+        WA_DontShowOnScreen so everything lays out without appearing — but
+        Qt only lays out the VISIBLE path, and a QTabWidget page that is not
+        current gets a stub 640x480 that never reaches its children. The
+        globes sat at 100x30, handed their pages no size, and the canvas came
+        out one pixel square exactly as before.
+
+        So each web tab is made current for a moment. Measured: with the tab
+        current the storm globe's view is 1592x813 and its canvas comes back
+        [1592, 813]; without it, 100x30 and nothing drawn. Nothing is on the
+        desktop while this happens, and whatever tab the session restored is
+        put back before the splash closes.
+        """
+        tabs = getattr(self, "tabs", None)
+        if tabs is None:
+            return
+        was_main = tabs.currentIndex()
+        was_sub = {}
+        for attr in ("specialty_subtabs", "meso_subtabs"):
+            sub = getattr(self, attr, None)
+            if sub is not None:
+                was_sub[attr] = sub.currentIndex()
+        try:
+            for tab_name, sub_attr, sub_name in (
+                    ("Specialty Plots", "specialty_subtabs", "Tropical"),
+                    ("Mesoanalysis", "meso_subtabs", "Browse")):
+                for i in range(tabs.count()):
+                    if self._tab_name(i) != tab_name:
+                        continue
+                    tabs.setCurrentIndex(i)
+                    sub = getattr(self, sub_attr, None)
+                    if sub is not None:
+                        for j in range(sub.count()):
+                            if self._sub_tab_name(sub, j) == sub_name:
+                                sub.setCurrentIndex(j)
+                                break
+                    QApplication.processEvents()
+                    if tab_name == "Specialty Plots":
+                        # Here, not before: this is the only moment the
+                        # Tropical page has real geometry to give the globe.
+                        self._enable_tropical_globe()
+                        QApplication.processEvents()
+                    break
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("web-tab layout pass skipped: %s", e)
+        finally:
+            for attr, idx in was_sub.items():
+                sub = getattr(self, attr, None)
+                if sub is not None:
+                    try:
+                        sub.setCurrentIndex(idx)
+                    except RuntimeError:
+                        pass
+            try:
+                tabs.setCurrentIndex(was_main)
+            except RuntimeError:
+                pass
+            QApplication.processEvents()
+
+    def _storm_globe_auto_tick(self):
+        """Rebuild the storm globe when it has gone stale.
+
+        rebuild() is a no-op on a page still inside its freshness window, so
+        this is cheap on every tick that has nothing to do. Gated on the
+        Tropical tab's own Auto switch: someone who turned that off is
+        asking for no background work on this tab, and this is background
+        work on this tab.
+        """
+        win = getattr(self, "_storm_globe_win", None)
+        auto = getattr(self, "trop_auto", None)
+        if win is None or (auto is not None and not auto.isChecked()):
+            return
+        try:
+            win.rebuild()
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("storm globe refresh skipped: %s", e)
+
+    def _storm_globe_boot_detail(self):
+        """The globe being opened, named: how fresh the build is, so the
+        boot line describes the page actually loading rather than a generic
+        one. Same idea as _meso_boot_detail."""
+        win = getattr(self, "_storm_globe_win", None)
+        try:
+            path = win.existing() if win is not None else None
+            if not path:
+                return "worldwide systems · first build"
+            built = time.strftime("%H:%M", time.localtime(
+                os.path.getmtime(path)))
+            return f"worldwide systems · tracks, cones, guidance · built {built}"
+        except (OSError, AttributeError, TypeError):
+            return "worldwide systems · tracks, cones, guidance"
+
+    def _meso_boot_detail(self):
+        """The landing view, named: the checked parameter and how fresh the
+        build being opened is. Read off the panel, so the boot line describes
+        the page actually loading rather than a generic one."""
+        panel = getattr(self, "_meso", None)
+        btn = panel._checked() if hasattr(panel, "_checked") else None
+        label = (btn.text() if btn is not None else "") or "the landing view"
+        try:
+            path = self._mapwin_globe_product_path(
+                getattr(btn, "subcommand", None))
+            built = time.strftime("%H:%M", time.localtime(
+                os.path.getmtime(path))) if path else None
+        except (OSError, TypeError):
+            built = None
+        return f"{label} · built {built}" if built else label
+
+    def _sat_boot_detail(self):
+        """The satellite fetch, named: who is being asked, for which bird,
+        product and sector. Read off the live combos, so the boot line describes
+        the request actually in flight rather than a generic one."""
+        # The Product combo's own text ("13 - Clean IR"), not the bare code:
+        # the label is the half that means something at a glance.
+        return " · ".join(("NOAA SLIDER", self.sat_bird.currentText(),
+                           self.sat_product.currentText(),
+                           self.sat_sector.currentText()))
+
+    def _radar_boot_detail(self):
+        """Same for radar, including which of the two renderers the selected
+        region routes to — MRMS inside the US mosaics, RainViewer outside."""
+        key = self._radar_region_key()
+        src = ("RainViewer worldwide composite" if self._radar_is_world(key)
+               else "NOAA MRMS mosaic")
+        return f"{src} · {self.radar_region.currentText()} · tiles + legend"
 
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
         """Card combos -> satellite panel: follow the bird, drape the map in the
-        picked product (IR, WV, an RGB…) and preview the selected sector."""
+        picked product (IR, WV, an RGB…), carry the GLM/Radar overlays onto the
+        live imagery, and preview the selected sector.
+
+        The overlays used to reach only the RENDERED product — you flipped a
+        switch and the map under it went on showing bare imagery until you paid
+        for a Generate to find out what you had asked for."""
         p = getattr(self, "sat_map_panel", None)
         if p is None:
             return
         p.sync(bird=self.sat_bird.currentText(),
                product=self._current_product_code(),
-               key=self._current_region(), label=self.sat_sector.currentText())
+               key=self._current_region(), label=self.sat_sector.currentText(),
+               glm=self.glm_switch.isChecked() and self.glm_switch.isEnabled(),
+               radar=self.radar_switch.isChecked())
 
     def _sync_radar_panel(self):
         """Card combos -> radar panel: preview the selected region (custom
@@ -8133,6 +13652,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _build_satellite_card(self, lay):
         card = QFrame(); card.setObjectName("Card")
+        self.sat_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Satellite"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
@@ -8470,7 +13990,7 @@ class WeatherLauncherApp(QMainWindow):
         self._GOES_FLOATER_REGIONS = {"goes_east_floater", "goes_west_floater"}
 
         # Row 1: bird / pos / sector / product / Generate
-        f1 = _hrow(v)
+        f1 = _hrow(v, flow=True)
         # Not width-pinned to the 74px gutter the rows below share: row 1 is the
         # widest row in the card, and padding its label just to line up with
         # "Floater" would spend 49px of the scarcest space here on cosmetics.
@@ -8517,7 +14037,7 @@ class WeatherLauncherApp(QMainWindow):
             "goes_east_floater": "Atlantic", "goes_west_floater": "E. Pacific",
             "meteosat_0_floater": "Atlantic", "meteosat_iodc_floater": "N. Indian",
         }
-        f2 = _hrow(v)
+        f2 = _hrow(v, flow=True)
         # Same 74px label gutter as the Microwave and Animation rows, so the card's
         # rows start on one vertical line.
         flab = _bold("Floater"); flab.setFixedWidth(74); f2.addWidget(flab)
@@ -8579,7 +14099,7 @@ class WeatherLauncherApp(QMainWindow):
         # the card and the readout, being last and unfixed, was the first thing to
         # clip. They also apply to exactly one bird, so the whole row hides itself
         # off the tcweb floater and costs the GOES sectors no vertical space.
-        f2b = _hrow(v)
+        f2b = _hrow(v, flow=True)
         self.sat_mw_row = f2b.parentWidget()
         self.sat_mw_row.setVisible(False)
         mwlab = _bold("Microwave"); mwlab.setFixedWidth(74); f2b.addWidget(mwlab)
@@ -8625,7 +14145,7 @@ class WeatherLauncherApp(QMainWindow):
         f2b.addStretch(1)
 
         # Row 3: animation controls
-        af = _hrow(v)
+        af = _hrow(v, flow=True)
         lab = _bold("Animation"); lab.setFixedWidth(74); af.addWidget(lab)
         self.sat_animate_switch = _switch("Animate"); af.addWidget(self.sat_animate_switch)
         af.addWidget(QLabel("Frames"))
@@ -8645,6 +14165,12 @@ class WeatherLauncherApp(QMainWindow):
         # carry GLM, so re-evaluate the toggle when either changes.
         self.sat_source.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_glm_enabled())
+        # The two overlay switches drive the live map as well as the render.
+        # Debounced inside the panel like a product change: a switch is one
+        # deliberate act, but _sync_glm_enabled can clear GLM as a side effect
+        # of a region change, and that must not queue a second fetch.
+        self.glm_switch.toggled.connect(lambda _on: self._sync_sat_panel())
+        self.radar_switch.toggled.connect(lambda _on: self._sync_sat_panel())
         # A new storm means a different set of microwave passes -> re-probe which
         # tcweb products actually exist and re-gate the menu. Debounced: the storm
         # box is editable, so typing "09W" would otherwise fire three probes.
@@ -8679,11 +14205,12 @@ class WeatherLauncherApp(QMainWindow):
         warnings), everything else radar_mrms.py; a map-drawn custom box goes
         to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
+        self.radar_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
         # Row 1: continent → sublocation cascade / product / Generate
-        r1 = _hrow(v)
+        r1 = _hrow(v, flow=True)
         r1.addWidget(_bold("Region"))
         self.radar_continent = _combo(
             [name for name, _ in self.RADAR_CONTINENTS], "CONUS", width=104)
@@ -8723,7 +14250,7 @@ class WeatherLauncherApp(QMainWindow):
         r1.addWidget(_btn("Generate", self.on_run_radar, width=90))
 
         # Row 2: animation controls (same layout as the satellite card)
-        r2 = _hrow(v)
+        r2 = _hrow(v, flow=True)
         albl = _bold("Animation"); albl.setFixedWidth(74); r2.addWidget(albl)
         self.radar_animate = _switch("Animate"); r2.addWidget(self.radar_animate)
         r2.addWidget(QLabel("Frames"))
@@ -8741,7 +14268,7 @@ class WeatherLauncherApp(QMainWindow):
     # render stack, same pattern as the product alias maps).
     WORLD_RADAR_REGIONS = (
         "world", "europe", "uk", "centeuro", "iberia", "italy", "balkans",
-        "nordics", "japan", "korea", "taiwan",
+        "nordics", "japan", "okinawa", "korea", "taiwan",
         "china", "nechina", "nchina", "echina", "schina", "swchina",
         "sea", "india", "mideast",
         "australia", "seaus", "nz", "canada", "mexico", "samerica", "safrica")
@@ -8801,6 +14328,7 @@ class WeatherLauncherApp(QMainWindow):
             ("schina",   "South China"),
             ("swchina",  "Southwest China"),
             ("japan",    "Japan"),
+            ("okinawa",  "Okinawa & Ryukyus"),
             ("korea",    "Korean Peninsula"),
             ("taiwan",   "Taiwan"),
             ("sea",      "SE Asia"),
@@ -9687,6 +15215,16 @@ class WeatherLauncherApp(QMainWindow):
         "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
         # HRRR-Smoke pair (NOMADS MASSDEN/COLMD; analysis = cycle F00).
         "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
+        # Surface visibility / flight category -- the fog chart. Analysis is
+        # the RTMA>HRRR>RAP blend nudged onto the METAR vis network; the
+        # forecast is the model's own diagnostic (every model but ECMWF,
+        # whose open-data set carries no visibility parameter).
+        "Surface Visibility & Fog": "vis",
+        # The other half of the flight category. Analysis leads with RTMA's
+        # analyzed ceiling (off NOMADS, not the relay); the forecast side runs
+        # hrrr/nam3k/gfs at their full range. NAM 12 km and ECMWF publish no
+        # ceiling field at all.
+        "Cloud Ceiling & Flight Category": "ceil",
         # CONUS-only product (weather_maps.py): HRRR>RAP>GFS tiered blend
         # corrected against GOES-19 L2 clear-sky TPW. On the OCONUS adapters
         # the same 'pwat' task serves the GFS column PWAT instead.
@@ -9774,7 +15312,7 @@ class WeatherLauncherApp(QMainWindow):
             cmd.append("--itcz")
 
     def _maybe_roads(self, cmd):
-        """Append --no-roads when the Regional Maps road toggle is OFF.
+        """Append --no-roads when the Products view's road toggle is OFF.
 
         Unlike the other overlay switches this one is ON by default and appends
         on the NEGATIVE, so an untouched install renders exactly what it always
@@ -9784,6 +15322,16 @@ class WeatherLauncherApp(QMainWindow):
         if getattr(self, "regional_roads", None) is not None \
                 and not self.regional_roads.isChecked():
             cmd.append("--no-roads")
+
+    def _maybe_boxology(self, cmd, subcommand):
+        """Append --boxology to a Thickness command when the shared Boxology
+        toggle is on. No-op for any non-thickness product -- the flag is
+        harmless there too (see weather_maps.DRAW_BOXOLOGY), but there is
+        nothing for it to draw."""
+        if (subcommand == "thickness"
+                and getattr(self, "regional_boxology", None) is not None
+                and self.regional_boxology.isChecked()):
+            cmd.append("--boxology")
 
     def _maybe_metar_plots(self, cmd, subcommand):
         """Append --metar-plots to a surface-analysis command (CONUS or any
@@ -9887,6 +15435,7 @@ class WeatherLauncherApp(QMainWindow):
         if script_name and os.path.exists(script_name):
             cmd = [sys.executable, script_name, subcommand]
             self._maybe_itcz(cmd, subcommand)
+            self._maybe_boxology(cmd, subcommand)
             self._maybe_roads(cmd)
             self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
         else:
@@ -9919,7 +15468,7 @@ class WeatherLauncherApp(QMainWindow):
             # Read EVERY widget this branch needs before returning — the
             # sector pick was once silently dropped for exactly this reason.
             self._maybe_calibrated(cmd)
-            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+            self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -9940,8 +15489,9 @@ class WeatherLauncherApp(QMainWindow):
                 and self.conus_wwa_radar.isChecked()):
             cmd += ["--radar"]
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
-        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
+        self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS", tag="conus_meso")
 
     def on_run_conus_past(self):
         """Archive row: animate the selected product over the past-hour
@@ -9963,8 +15513,7 @@ class WeatherLauncherApp(QMainWindow):
             if sector:
                 cmd += ["--sector", sector]
             self._maybe_calibrated(cmd)
-            self._anim_reset()
-            self._spawn_job(cmd, want_anim=True)
+            self._spawn_job(cmd, want_anim=True, tag="conus_meso")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
         subcommand = cmd_map.get(label, "mslp")
@@ -9984,9 +15533,27 @@ class WeatherLauncherApp(QMainWindow):
         step = self.conus_step.currentText() or "1"
         fps = self._read_fps(self.conus_fps, 8)
         cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
-        self._anim_reset()
-        self._spawn_job(cmd, want_anim=True)
+        self._spawn_job(cmd, want_anim=True, tag="conus_meso")
+
+    def on_conus_find_result(self):
+        """CONUS/mesoanalysis row: jump the deck to the last SPC mesoscale
+        sector map generated from this row or the Archive row below it,
+        without paging through whatever else has run since."""
+        self._jump_to_tagged_result(
+            "conus_meso",
+            "No mesoanalysis map generated yet — press Generate first.")
+
+    def on_conus_save_result(self):
+        """CONUS/mesoanalysis row: jump to the last sector map from this row
+        (same as Find) and keep it — copies the preview into the output
+        folder, same as the deck's own 💾 Save."""
+        desc = self._jump_to_tagged_result(
+            "conus_meso",
+            "No mesoanalysis map generated yet — press Generate first.")
+        if desc is not None:
+            self._save_current_result()
 
     def on_run_au(self):
         # Analysis only (0-hr latest run). AU forecasts run from the Forecast card.
@@ -10000,6 +15567,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10016,6 +15584,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10032,6 +15601,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand, "--domain", domain]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10046,6 +15616,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10060,6 +15631,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10074,6 +15646,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10087,6 +15660,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10101,6 +15675,7 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script_name, subcommand]
         self._maybe_itcz(cmd, subcommand)
         self._maybe_metar_plots(cmd, subcommand)
+        self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
@@ -10337,6 +15912,8 @@ class WeatherLauncherApp(QMainWindow):
             "200 mb Wind Speed": "wind200", "Dust / Shamal Potential": "dust",
             "Dust / Blowing Dust": "dust", "Haboob Potential": "haboob",
             "Near-Surface Smoke (HRRR)": "smoke", "Column Smoke (HRRR)": "smokecol",
+            "Surface Visibility & Fog": "vis",
+            "Cloud Ceiling & Flight Category": "ceil",
             "Precipitable Water (PWAT)": "pwat",
             "Surface 2 m Relative Humidity": "surfrh",
             "Surface 2 m Dewpoint": "surfdew",
@@ -10391,7 +15968,6 @@ class WeatherLauncherApp(QMainWindow):
                 extra += ["--domain", self.fcst_arc_domain.currentText()]
             return extra
 
-        self._anim_reset()
         if self.fcst_anim.isChecked():
             a, b = self.fcst_rng.get()
             if b <= a:
@@ -10403,6 +15979,7 @@ class WeatherLauncherApp(QMainWindow):
                 "--fhr", f"{a}-{b}/{step}", "--animate", "--fps", fps]
             if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
                 command.append("--fronts")
+            self._maybe_boxology(command, subcommand)
             self._maybe_roads(command)
             self._spawn_job(command, want_anim=True)
             return
@@ -10413,6 +15990,7 @@ class WeatherLauncherApp(QMainWindow):
         command = [sys.executable, script_name, subcommand] + _region_args() + ["--fhr", fhr]
         if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
             command.append("--fronts")
+        self._maybe_boxology(command, subcommand)
         self._maybe_roads(command)
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
@@ -10515,7 +16093,6 @@ class WeatherLauncherApp(QMainWindow):
             plat = self._selected_mw_platform()
             if plat:
                 mw_args += ["--mw-platform", plat]
-        self._anim_reset()
 
         if self.sat_animate_switch.isChecked():
             try:
@@ -10599,211 +16176,6 @@ class WeatherLauncherApp(QMainWindow):
         self._spawn_job(cmd, output_file)
 
     # ----------------------------------------------------------------------
-    # Animation flip-player
-    # ----------------------------------------------------------------------
-    def _anim_reset(self):
-        self._anim_timer.stop()
-        self._anim_refit_timer.stop()
-        self._anim_refit_token += 1     # invalidate any in-flight refit worker
-        self._anim_playing = False
-        self._anim_frames = []
-        self._anim_paths = []
-        self._anim_box = QSize(0, 0)
-        self._anim_idx = 0
-        self.play_btn.setText("▶ Play")
-        self.anim_controls.setVisible(False)
-
-    def _render_anim(self, desc):
-        """Load (or reload, on navigation) the animation slide `desc` into the
-        player. Frames are re-globbed from the run's own timestamped folder, so
-        two concurrent loops never share frames. Tab-flash is handled by the
-        deck (_push_result / _render_current), not here."""
-        frames_dir = desc.get("dir", "")
-        self._anim_reset()
-        self._anim_fps = max(1, int(desc.get("fps", 10)))
-        self._anim_mp4 = desc.get("mp4", "") or ""
-        self._anim_mp4_note = desc.get("note", "") or ""
-        self._anim_dir = frames_dir
-
-        try:
-            names = sorted(n for n in os.listdir(frames_dir)
-                           if n.lower().endswith(".png") and not n.startswith("_"))
-        except OSError:
-            names = []
-        paths = [os.path.join(frames_dir, n) for n in names]
-        if len(paths) < 2:
-            self.preview_label.clear_source("Animation load failed (frames missing).")
-            return
-
-        # Show the control bar before measuring so the label is already at its
-        # final height (while the tab is hidden the bar stays isVisible()=False
-        # and _anim_target_box budgets its height into the estimate instead).
-        self.anim_controls.setVisible(True)
-        self.preview_area.layout().activate()
-        box = self._anim_target_box()
-        frames, kept = [], []
-        for p in paths:
-            pix = QPixmap(p)
-            if pix.isNull():
-                continue
-            kept.append(p)
-            frames.append(pix.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                     Qt.TransformationMode.SmoothTransformation))
-        if len(frames) < 2:
-            self._anim_reset()      # hide the bar again
-            self.preview_label.clear_source("Animation load failed (frames unreadable).")
-            return
-        self._anim_frames = frames
-        self._anim_paths = kept
-        self._anim_box = box
-
-        self._anim_idx = 0
-        self.fps_slider.blockSignals(True)
-        self.fps_slider.setValue(self._anim_fps)
-        self.fps_slider.blockSignals(False)
-        self.fps_label.setText(f"{self._anim_fps} fps")
-        self.scrub.blockSignals(True)
-        self.scrub.setRange(0, len(self._anim_frames) - 1)
-        self.scrub.setValue(0)
-        self.scrub.blockSignals(False)
-        self.mp4_btn.setEnabled(True)
-        self._anim_show(0)
-        self._anim_play()
-
-    def _anim_show(self, i):
-        if not self._anim_frames:
-            return
-        i = max(0, min(len(self._anim_frames) - 1, int(round(i))))
-        self._anim_idx = i
-        pix = self._anim_frames[i]
-        lab = self.preview_label
-        # Never clip: if the cached scale outsizes the pane (load-time estimate
-        # was generous, or the window shrank), squeeze the displayed copy while
-        # the debounced refit rebuilds the cache at the proper size.
-        if pix.width() > lab.width() or pix.height() > lab.height():
-            pix = pix.scaled(lab.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                             Qt.TransformationMode.FastTransformation)
-        lab.set_frame(pix)
-        self.frame_count_label.setText(f"{i+1}/{len(self._anim_frames)}")
-
-    def _anim_advance(self):
-        if not self._anim_playing or not self._anim_frames:
-            self._anim_pause()
-            return
-        nxt = self._anim_idx + 1
-        if nxt >= len(self._anim_frames):
-            if self.loop_check.isChecked():
-                nxt = 0
-            else:
-                self._anim_pause()
-                return
-        self._anim_show(nxt)
-        self.scrub.blockSignals(True)
-        self.scrub.setValue(nxt)
-        self.scrub.blockSignals(False)
-
-    def _anim_play(self):
-        if not self._anim_frames or self._anim_playing:
-            return
-        self._anim_playing = True
-        self.play_btn.setText("⏸ Pause")
-        self._anim_timer.start(int(1000 / max(1, self._anim_fps)))
-
-    def _anim_pause(self):
-        self._anim_playing = False
-        self.play_btn.setText("▶ Play")
-        self._anim_timer.stop()
-
-    def _anim_toggle(self):
-        if self._anim_playing:
-            self._anim_pause()
-        else:
-            self._anim_play()
-
-    def _anim_scrub(self, val):
-        if not self._anim_frames:
-            return
-        self._anim_pause()
-        self._anim_show(val)
-
-    def _anim_set_fps(self, val):
-        self._anim_fps = max(1, int(round(float(val))))
-        self.fps_label.setText(f"{self._anim_fps} fps")
-        if self._anim_playing:
-            self._anim_timer.start(int(1000 / max(1, self._anim_fps)))
-
-    # -- refit: keep a loaded loop scaled to the live pane size --------------
-    def _anim_schedule_refit(self):
-        """Preview label resized (maximize, tab shown, drag). Debounce so a
-        drag-resize triggers one rebuild at the end, not dozens."""
-        if not self._anim_paths:
-            return
-        self._anim_refit_timer.start(200)
-
-    def _anim_refit(self):
-        if not self._anim_paths:
-            return
-        box = self._anim_target_box()
-        if box.width() < 80 or box.height() < 80:
-            return
-        # Rebuild when frames overhang the pane (else _anim_show squeezes a
-        # copy every tick) or when there's meaningfully more room to fill;
-        # ignore couple-pixel growth so resize wiggles don't churn rebuilds.
-        f0 = self._anim_frames[0] if self._anim_frames else None
-        overhang = f0 is not None and (f0.width() > box.width() or
-                                       f0.height() > box.height())
-        grown = (box.width() > self._anim_box.width() + 11 or
-                 box.height() > self._anim_box.height() + 11)
-        if not (overhang or grown):
-            return
-        self._anim_refit_token += 1
-        token = self._anim_refit_token
-        paths = list(self._anim_paths)
-
-        def _work():
-            # QImage (unlike QPixmap) is safe off the GUI thread; playback
-            # keeps flipping the old frames until the new set swaps in.
-            imgs = []
-            for p in paths:
-                if token != self._anim_refit_token:
-                    return              # superseded by a newer resize/load
-                im = QImage(p)
-                imgs.append(None if im.isNull() else
-                            im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation))
-            self.sig_invoke.emit(lambda: self._anim_refit_apply(token, box, imgs))
-
-        threading.Thread(target=_work, daemon=True).start()
-
-    def _anim_refit_apply(self, token, box, imgs):
-        if token != self._anim_refit_token or len(imgs) != len(self._anim_frames):
-            return
-        self._anim_frames = [old if im is None else QPixmap.fromImage(im)
-                             for old, im in zip(self._anim_frames, imgs)]
-        self._anim_box = box
-        self._anim_show(self._anim_idx)
-
-    def _anim_open_mp4(self):
-        if self._anim_mp4 and os.path.exists(self._anim_mp4):
-            try:
-                if sys.platform.startswith("darwin"):
-                    subprocess.run(["open", self._anim_mp4])
-                elif os.name == "nt":
-                    os.startfile(self._anim_mp4)  # type: ignore[attr-defined]
-                else:
-                    subprocess.run(["xdg-open", self._anim_mp4])
-            except Exception:
-                self._info("MP4 saved", f"Saved at:\n{self._anim_mp4}")
-        else:
-            note = self._anim_mp4_note or "No MP4 was created for this animation."
-            frames_dir = self._anim_dir or "the animation folder"
-            self._info("MP4 not available",
-                       f"{note}\n\nThe PNG frames are still here:\n{frames_dir}\n\n"
-                       f"To enable MP4 export, do ONE of:\n"
-                       f"  - Install ffmpeg and make sure it's on your PATH, or\n"
-                       f"  - pip install imageio-ffmpeg\nthen run the animation again.")
-
-    # ----------------------------------------------------------------------
     # Settings + EUMETSAT credentials
     # ----------------------------------------------------------------------
     def _config_path(self):
@@ -10858,6 +16230,12 @@ class WeatherLauncherApp(QMainWindow):
         self.anthropic_key = str(data.get("anthropic_key", "") or "")
         self.briefing_model = str(data.get("briefing_model", "") or "claude-opus-5")
         self.goes_prefetch_enabled = bool(data.get("goes_prefetch_enabled", False))
+        # Where finished maps are filed. "" means "wherever fb_paths would put
+        # them" — the in-tree output/ on a dev checkout, Documents/FrostByte on
+        # an installed app. fb_paths reads this same key itself, so it is
+        # already reflected in fb_paths.OUTPUT_DIR by the time we get here; what
+        # is kept here is only what the Settings field shows and writes back.
+        self.output_dir_pref = str(data.get("output_dir", "") or "")
         # Look before you keep. On by default: a render is worth seeing before
         # it is worth filing, and the old behavior filled the output tree with
         # every attempt. Off sends runs straight to the output tree, exactly as
@@ -10869,6 +16247,12 @@ class WeatherLauncherApp(QMainWindow):
         # fb_llm.LOCAL_MODELS key, or "" to let fb_llm pick the largest.
         self.local_model_name = str(data.get("local_model_name", "") or "")
         self._jobs_collapsed = bool(data.get("jobs_collapsed", False))
+        # Which Satellite & Radar maps were left in a window of their own, and
+        # where those windows were. See _save_map_popouts. (This replaced a
+        # map_full_pane flag; an old config still carrying that key is simply
+        # ignored.)
+        raw = data.get("map_popout")
+        self._map_popout = raw if isinstance(raw, dict) else {}
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and
@@ -10878,6 +16262,12 @@ class WeatherLauncherApp(QMainWindow):
         # silently reverts to static every restart, which reads as "the popup
         # maps lost their interactivity" now that static runs pop windows too.
         self._interactive_pref = bool(data.get("interactive_mode", False))
+        # Saved-look dropdown (Mesoanalysis tab): how saved regional products
+        # are styled. "tv" (broadcast banner) is the historical output, so an
+        # absent or unrecognized key renders exactly what it always did.
+        self._saved_look_pref = ("minimal"
+                                 if data.get("saved_look") == "minimal"
+                                 else "tv")
         # Recently launched products (titles), newest first — powers the
         # command palette's empty-state "Recent" list. Merge-written on launch.
         rp = data.get("recent_products", [])
@@ -10913,13 +16303,46 @@ class WeatherLauncherApp(QMainWindow):
 
     # --- picker-state persistence ------------------------------------------
     # Every combo / switch / station field on the four product tabs is saved on
-    # close and re-applied on launch, keyed by tab + widget class + creation
-    # order. A per-tab widget-count fingerprint guards against a layout change
-    # between versions: counts differ -> that tab's saved state is discarded
-    # wholesale rather than restored one slot off. Settings/Preview/Guides are
-    # deliberately excluded (credentials live there).
-    _UI_STATE_TABS = ("State Maps", "Regional Maps", "Satellite & Radar",
-                      "Specialty Plots", "Utilities")
+    # close and re-applied on launch, keyed by tab + where the widget SITS in
+    # that tab's layout tree. Settings/Preview/Guides are deliberately excluded
+    # (credentials live there).
+    #
+    # WHY A PATH AND NOT A POSITION. This used to save one flat list per tab and
+    # replay it by index, on the assumption that findChildren() hands back the
+    # same order every time. It does not. A QTabWidget raises its current page,
+    # and raise() moves that page to the END of its parent's children list --
+    # so on Satellite & Radar, whose two sub-pages are Satellite and Radar, the
+    # capture order flipped with whichever sub-tab happened to be open. Park on
+    # Satellite and the snapshot began with the RADAR pickers; switch sub-tabs
+    # and the same call returned the satellite ones. Written in one order and
+    # replayed in the other, radar's values landed on satellite's widgets: the
+    # floater field came back empty, switches flipped, and nothing about it
+    # looked like a bug in the tab the user was actually on.
+    #
+    # Layout item order is not affected by raise(), and neither is a page's
+    # index inside a QTabWidget, so the path built from those is the same no
+    # matter which sub-tab is showing. Order now decides only the SEQUENCE
+    # values are applied in (cascaded combos still need creation order); the
+    # key alone decides where each one lands.
+    # Mesoanalysis is deliberately NOT in here. It is a browser, not a
+    # launcher: it opens on the CONUS 300 mb jet every time, which is where a
+    # synoptic look starts, rather than resuming wherever the last session was
+    # left. Persisting it also meant the boot-time warm start drew whatever was
+    # last selected instead of the chart the tab promises.
+    #
+    # It is also what made the Roads toggle sticky. Saved state keys a widget
+    # by its layout INDEX, the buggy build wrote a file with Roads and Prefetch
+    # swapped, and every later launch restored that swap back onto whichever
+    # widget now held the slot -- so fixing the ordering could not fix a state
+    # file already written against the broken one. Not restoring the tab ends
+    # that for good.
+    # "Regional Maps" is a _tab_pages KEY now rather than a top-level tab (the
+    # launcher lives on as the Mesoanalysis tab's Products view), and it stays
+    # in this tuple under its old name on purpose: the saved state file keys
+    # every one of that page's widgets under it, and renaming would orphan the
+    # lot on the next launch.
+    _UI_STATE_TABS = ("State Maps", "Regional Maps",
+                      "Satellite & Radar", "Specialty Plots", "Utilities")
 
     def _ui_state_widgets(self, tab):
         page = self._tab_pages.get(tab)
@@ -10932,30 +16355,221 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _ui_state_kind(w):
         """Which of the three saved kinds a widget is. Shared by capture and
-        restore so the two can't disagree about what a position holds."""
+        restore so the two can't disagree about what a slot holds."""
         if isinstance(w, QComboBox):
             return "combo"
         return "check" if isinstance(w, QCheckBox) else "line"
 
+    @staticmethod
+    def _ui_state_layout_slot(layout, child):
+        """Where `child` sits in a layout tree, as a dotted item path ("1.0.3"),
+        or None when the layout doesn't hold it. Breadth-first, no recursion:
+        a widget belongs to at most one layout item, so the first hit is it."""
+        queue = [(layout, "")] if layout is not None else []
+        while queue:
+            lay, prefix = queue.pop(0)
+            for i in range(lay.count()):
+                item = lay.itemAt(i)
+                if item is None:
+                    continue
+                if item.widget() is child:
+                    return f"{prefix}{i}"
+                sub = item.layout()
+                if sub is not None:
+                    queue.append((sub, f"{prefix}{i}."))
+        return None
+
+    @classmethod
+    def _ui_state_step(cls, parent, child):
+        """One rung of the path: how `child` is identified within `parent`."""
+        tag = type(child).__name__
+        # A QTabWidget's pages live in a QStackedWidget, and the stack keeps its
+        # own item list -- indexOf() is the order the pages were ADDED, which is
+        # exactly the thing raise() leaves alone. Name it by tab label where we
+        # can: it survives a tab being reordered, and it reads in settings.json.
+        if isinstance(parent, QStackedWidget):
+            idx = parent.indexOf(child)
+            grand = parent.parentWidget()
+            if idx >= 0 and isinstance(grand, QTabWidget):
+                return f"{tag}@tab:{grand.tabText(idx)}"
+            if idx >= 0:
+                return f"{tag}@page:{idx}"
+        slot = cls._ui_state_layout_slot(parent.layout(), child)
+        if slot is not None:
+            return f"{tag}@{slot}"
+        # Parented but not laid out -- a QTabWidget's own stack, a scroll area's
+        # viewport. Nothing raises these, so their order among same-class
+        # siblings is stable, and there is usually exactly one of them.
+        sibs = [c for c in parent.children() if type(c) is type(child)]
+        return f"{tag}@sib:{sibs.index(child) if child in sibs else -1}"
+
+    @classmethod
+    def _ui_state_path(cls, w, page):
+        """`w`'s identity within `page`, or None if it isn't under it."""
+        parts = []
+        node = w
+        while node is not page:
+            parent = node.parentWidget()
+            if parent is None or len(parts) > 64:
+                return None                   # detached, or a parent loop
+            parts.append(cls._ui_state_step(parent, node))
+            node = parent
+        parts.reverse()
+        return "/".join(parts)
+
+    def _ui_state_attr_names(self):
+        """widget id -> the attribute it is bound to on this window.
+
+        Built once and cached. This is the key saved picker state SHOULD have
+        been using all along: `self.conus_sector` is the same name whatever
+        layout the combo is sitting in, whereas the positional path it used
+        before changed the moment a widget gained a parent — which is exactly
+        what the specialty rail and the Products column did to it, and would
+        have cost a whole session's pickers on both tabs.
+
+        Measured on this build: 229 of 245 tracked widgets are bound to an
+        attribute, and none is bound to two. The other 16 keep the old path.
+        """
+        cached = getattr(self, "_ui_attr_names", None)
+        if cached is not None:
+            return cached
+        rev = {}
+        for name, val in vars(self).items():
+            if name.startswith("_ui_attr"):
+                continue
+            if isinstance(val, (QComboBox, QCheckBox, QLineEdit)):
+                rev.setdefault(id(val), name)
+        self._ui_attr_names = rev
+        return rev
+
+    def _ui_state_slots(self, tab):
+        """[(widget, key), ...] for one tab, in traversal order.
+
+        The single source of both keys and apply order, so capture and restore
+        cannot disagree about either. Keys are unique by construction; the
+        counter suffix is a belt-and-braces guard against a future layout that
+        somehow produces two identical paths, so a collision costs one widget's
+        state instead of silently overwriting another's.
+        """
+        page = self._tab_pages.get(tab)
+        if page is None:
+            return []
+        slots, seen = [], {}
+        names = self._ui_state_attr_names()
+        for w in self._ui_state_widgets(tab):
+            # "@name" cannot collide with a path, which is always a chain of
+            # "Class@slot" steps and never starts with the marker.
+            key = names.get(id(w))
+            key = f"@{key}" if key else self._ui_state_path(w, page)
+            if key is None:
+                continue
+            n = seen.get(key, 0) + 1
+            seen[key] = n
+            slots.append((w, key if n == 1 else f"{key}~{n}"))
+        return slots
+
     def _capture_ui_state(self):
         state = {}
         for tab in self._UI_STATE_TABS:
-            widgets = self._ui_state_widgets(tab)
-            entries = []
-            for w in widgets:
+            entries = {}
+            for w, key in self._ui_state_slots(tab):
                 kind = self._ui_state_kind(w)
                 if kind == "combo":
-                    entries.append([kind, w.currentText()])
+                    entries[key] = [kind, w.currentText()]
                 elif kind == "check":
-                    entries.append([kind, bool(w.isChecked())])
+                    entries[key] = [kind, bool(w.isChecked())]
                 else:
-                    entries.append([kind, w.text()])
+                    entries[key] = [kind, w.text()]
             state[tab] = entries
         return state
 
     def _restore_ui_state(self):
         """Re-apply last session's pickers, saved on close."""
         self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
+
+    @staticmethod
+    def _ui_state_subtab_of(path):
+        """Which sub-tab a positional path is under, or "" for none. The path
+        format names sub-tabs by label ("QWidget@tab:Snow"), which is the one
+        part of it that never moved."""
+        m = re.search(r"@tab:([^/]*)", path or "")
+        return m.group(1) if m else ""
+
+    def _ui_state_migrate_paths(self, tab, entries, slots):
+        """Rescue a snapshot whose keys are paths into a layout that is gone.
+
+        The paths cannot be matched — they describe where widgets USED to
+        sit. What survives is the order they were written in, because both
+        then and now the list comes from _ui_state_widgets walking
+        findChildren, and a layout change moves widgets deeper without
+        reordering them.
+
+        Replayed PER SUB-TAB rather than per tab. A whole-tab replay has to
+        decline if anything anywhere on the tab gained or lost a widget, and
+        on Specialty Plots something had: the Aviation rows picked up a
+        control after this snapshot was written, which under a single replay
+        would have cost the seven innocent sub-tabs their pickers too. The
+        sub-tab is the one thing the old key still tells us reliably, so each
+        is checked and replayed on its own — Aviation declines, Tropical and
+        Snow and the rest come back.
+        """
+        page = self._tab_pages.get(tab)
+        if page is None:
+            return {}
+        saved = {}
+        for key, ent in entries.items():
+            saved.setdefault(self._ui_state_subtab_of(key), []).append(ent)
+        current = {}
+        for w, key in slots:
+            path = self._ui_state_path(w, page) or ""
+            current.setdefault(self._ui_state_subtab_of(path), []).append(
+                (w, key))
+        out = {}
+        for bucket, want in current.items():
+            have = saved.get(bucket)
+            if not have or len(have) != len(want):
+                continue                      # this sub-tab changed shape
+            pairs = []
+            for (w, key), ent in zip(want, have):
+                if (not isinstance(ent, (list, tuple)) or len(ent) < 2
+                        or ent[0] != self._ui_state_kind(w)):
+                    pairs = None
+                    break
+                pairs.append((key, list(ent)))
+            if pairs:
+                out.update(pairs)
+        return out
+
+    def _ui_state_from_positional(self, tab, entries, slots):
+        """Read a pre-path snapshot — one flat list per tab, replayed by index.
+
+        Old settings.json files and old presets are full of these. Where the
+        order they were written in is trustworthy we honour them, under the
+        guards that format shipped with: the count has to match, and so does
+        the kind sequence, since moving one checkbox past two others leaves the
+        length identical while every value lands one slot off.
+
+        Where it is NOT trustworthy we drop the tab. A tab holding sub-tabs is
+        the case this whole rewrite exists for: the list was written in
+        whichever order the open sub-tab produced, we cannot tell which that
+        was, and a coin-flip between "restored" and "radar's settings pushed
+        onto the satellite pickers" is not a coin worth flipping. One launch on
+        defaults, then the tab is saved in the new format and it never comes up
+        again.
+        """
+        page = self._tab_pages.get(tab)
+        if page is None or page.findChildren(QTabWidget):
+            return {}
+        if len(entries) != len(slots):
+            return {}                         # layout changed since last save
+        out = {}
+        for (w, key), ent in zip(slots, entries):
+            if not isinstance(ent, (list, tuple)) or len(ent) < 2:
+                return {}
+            if ent[0] != self._ui_state_kind(w):
+                return {}
+            out[key] = list(ent)
+        return out
 
     def _apply_ui_state(self, saved):
         """Push a captured picker snapshot back onto the widgets.
@@ -10966,30 +16580,47 @@ class WeatherLauncherApp(QMainWindow):
         """
         saved = saved or {}
         for tab in self._UI_STATE_TABS:
+            slots = self._ui_state_slots(tab)
             entries = saved.get(tab)
-            widgets = self._ui_state_widgets(tab)
-            if not isinstance(entries, list) or len(entries) != len(widgets):
-                continue                      # layout changed since last save
-            # Entries are positional, and the count alone is a weak guard: moving
-            # one checkbox past two others leaves the length identical while every
-            # value lands on the wrong widget (a real hazard -- shifting the
-            # microwave controls onto their own row did exactly that, handing GLM
-            # the freshness gate's state). So the kind sequence has to match too,
-            # and a mismatch drops the whole tab to defaults for one launch rather
-            # than restoring it wrong.
-            def _saved_kind(ent):
-                return ent[0] if isinstance(ent, (list, tuple)) and ent else None
-            if any(_saved_kind(ent) != self._ui_state_kind(w)
-                   for w, ent in zip(widgets, entries)):
+            if isinstance(entries, list):     # snapshot from before the keys
+                entries = self._ui_state_from_positional(tab, entries, slots)
+            elif isinstance(entries, dict) and not any(
+                    k.startswith("@") for k in entries):
+                # A snapshot from before the keys were attribute names: every
+                # key is a positional path, and those paths described a layout
+                # that no longer exists. They cannot be matched, but the ORDER
+                # they were written in is still the order the widgets come
+                # back in -- _ui_state_widgets walks findChildren, and neither
+                # the specialty rail nor the Products restack changed the
+                # sequence tracked widgets appear in, only their depth. So
+                # replay by position, under the same two guards the old
+                # list-format migration used: the count has to match and so
+                # does the kind sequence, since a single added checkbox would
+                # otherwise land every value one slot off.
+                #
+                # Worst case this declines and the tab opens on defaults,
+                # which is what would have happened anyway. Best case a whole
+                # session's pickers survive a layout change.
+                entries = self._ui_state_migrate_paths(tab, entries, slots)
+            if not isinstance(entries, dict):
                 continue
-            for w, ent in zip(widgets, entries):
+            # Keyed, so a widget that has moved, been added or been removed
+            # since the save costs only its own entry — the rest of the tab
+            # still restores. What the key can't rule out is a slot that now
+            # holds a different class of widget, hence the kind check.
+            for w, key in slots:
+                ent = entries.get(key)
+                if not isinstance(ent, (list, tuple)) or len(ent) < 2:
+                    continue
+                kind, val = ent[0], ent[1]
+                if kind != self._ui_state_kind(w):
+                    continue
                 try:
-                    kind, val = ent[0], ent[1]
                     if kind == "combo" and isinstance(w, QComboBox):
                         # Only restore values still in the menu — cascaded
-                        # combos repopulate as earlier ones are set, so
-                        # ordering (creation order) matters and stale labels
-                        # are skipped instead of forced.
+                        # combos repopulate as earlier ones are set, so the
+                        # order slots come back in (creation order) matters
+                        # and stale labels are skipped instead of forced.
                         if val and w.findText(str(val)) >= 0:
                             w.setCurrentText(str(val))
                     elif kind == "check" and isinstance(w, QCheckBox):
@@ -11212,6 +16843,20 @@ class WeatherLauncherApp(QMainWindow):
                       "opens in your default web browser.")
         wb.setMinimumHeight(38)
         wv.addWidget(wb)
+
+        # The course reads its satellite imagery out of GUIDES/school-img/, so
+        # the .html alone is not portable. This folds the JPEGs in as data URIs
+        # and hands back one file that opens on a machine with no FrostByte on
+        # it — a tablet, a phone, a thumb drive.
+        sb = _btn("📦  Save a copy to read anywhere",
+                  lambda _=False: self._export_weather_school(),
+                  kind="outline")
+        sb.setToolTip("Write a single self-contained HTML file — every image "
+                      "inlined, no folder needed. Opens in any browser, labs "
+                      "and all. Print / PDF works from inside it too.")
+        sb.setMinimumHeight(38)
+        sb.setEnabled(fb_school_export is not None)
+        wv.addWidget(sb)
         lay.addWidget(wcard)
 
         card = QFrame(); card.setObjectName("Card")
@@ -11246,6 +16891,40 @@ class WeatherLauncherApp(QMainWindow):
         grid.setColumnStretch(1, 1)
 
         lay.addWidget(card)
+
+        # --- Single-band reading guides (make_band_guides.py) ---------------
+        # Sixteen guides is too many for the two-column RGB layout, so these
+        # get a compact four-column grid keyed by channel number -- it reads
+        # as a band picker, which is how you actually reach for one.
+        bcard = QFrame(); bcard.setObjectName("Card")
+        bv = QVBoxLayout(bcard)
+        bv.setContentsMargins(10, 8, 10, 8)
+        bv.addWidget(_section_header(
+            "Single-Band Reading Guides (ABI 1-16)",
+            "One guide per raw ABI channel — what the band measures, the ramp "
+            "FrostByte paints it with, and where it feeds the RGB composites. "
+            "Every guide renders the same synthetic scene in its own units, so "
+            "flipping between two of them compares the BANDS, not the scenes."))
+
+        bgrid_w = QWidget()
+        bgrid = QGridLayout(bgrid_w)
+        bgrid.setContentsMargins(0, 6, 0, 0)
+        bgrid.setHorizontalSpacing(8)
+        bgrid.setVerticalSpacing(6)
+        bv.addWidget(bgrid_w)
+
+        for i, (num, short, tip) in enumerate(BAND_GUIDES):
+            base = f"band{num:02d}"
+            title = f"ABI Band {num} — {short}"
+            bb = _btn(f"{num:02d}  {short}",
+                      lambda _=False, base=base, title=title: self._show_guide(base, title),
+                      kind="outline")
+            bb.setToolTip(tip)
+            bb.setMinimumHeight(34)
+            bgrid.addWidget(bb, i // 4, i % 4)
+        for c in range(4):
+            bgrid.setColumnStretch(c, 1)
+        lay.addWidget(bcard)
 
         # --- Skew-T field guide (standalone PDF, opens in the OS viewer) ---
         scard = QFrame(); scard.setObjectName("Card")
@@ -11507,6 +17186,62 @@ class WeatherLauncherApp(QMainWindow):
             lambda _i: self._save_local_model_name())
         self._refresh_local_ai_status()
 
+        # --- Output folder ---------------------------------------------------
+        oframe = QFrame(); oframe.setObjectName("Surface")
+        oframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
+                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
+        ov = QVBoxLayout(oframe); ov.setContentsMargins(12, 12, 12, 12)
+        otitle = QLabel("Output folder  —  where your finished maps are filed")
+        otitle.setStyleSheet("font-size:15px; font-weight:bold;")
+        ov.addWidget(otitle)
+        odesc = QLabel(
+            "Every rendered map, animation and data file lands here, sorted into "
+            "one folder per product and per day.\n"
+            "  •  With Preview before saving on (below), a render arrives here "
+            "when you press 💾 Save — the Preview deck's 📁 Find my map then "
+            "goes straight to it\n"
+            "  •  Point it at a big drive, a network share, or a folder your "
+            "other software already watches\n"
+            "  •  Applies to everything from the next run on — products launched "
+            "here, scheduled batches, and command-line runs alike\n"
+            "  •  Change it and FrostByte offers to bring the maps already in "
+            "the old folder along, keeping every folder and filename as it is\n"
+            "  •  Leave it empty for the default folder")
+        odesc.setObjectName("Muted")
+        ov.addWidget(odesc)
+
+        orow = _hrow(ov)
+        olab = QLabel("Save maps to"); olab.setFixedWidth(120); orow.addWidget(olab)
+        self.settings_output_entry = _entry(width=420,
+                                            text=getattr(self, "output_dir_pref", ""))
+        self.settings_output_entry.setPlaceholderText(fb_paths.OUTPUT_DIR)
+        orow.addWidget(self.settings_output_entry, 1)
+        obrowse = _btn("Browse…", self._browse_output_dir, width=110, kind="outline")
+        orow.addWidget(obrowse)
+
+        obtns = _hrow(ov)
+        osave = _btn("Save", self._save_output_dir, width=90)
+        obtns.addWidget(osave)
+        odef = _btn("Use default", self._reset_output_dir, width=120)
+        odef.setStyleSheet(f"background:{C('surface_high')};")
+        obtns.addWidget(odef)
+        obtns.addStretch(1)
+        obtns.addWidget(_btn("Open folder", self._open_output_folder, width=130,
+                             kind="outline"))
+        # Held so a move in progress can lock the panel: changing the folder
+        # again halfway through one would leave files in three places.
+        self._output_btns = [obrowse, osave, odef]
+
+        self.output_status_label = QLabel("")
+        ov.addWidget(self.output_status_label)
+        ofooter = QLabel("A folder that stops being reachable — an unplugged drive, "
+                         "a share that isn't mounted — falls back to the default "
+                         "folder for that run, so a render is never lost.")
+        ofooter.setObjectName("Faint")
+        ov.addWidget(ofooter)
+        lay.addWidget(oframe)
+        self._refresh_output_status()
+
         # --- Preview before saving ------------------------------------------
         vframe = QFrame(); vframe.setObjectName("Surface")
         vframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
@@ -11532,9 +17267,34 @@ class WeatherLauncherApp(QMainWindow):
             "Show renders in the app first, save the ones I want")
         self.preview_first_switch.setChecked(self.preview_first)
         vv.addWidget(self.preview_first_switch)
+
+        # Emptying the scratch by hand. The automatic sweep only takes what is
+        # already older than PREVIEW_KEEP_DAYS, which is no help to someone who
+        # just built forty animations this afternoon and wants the disk back.
+        self.scratch_status_label = QLabel("")
+        self.scratch_status_label.setObjectName("Muted")
+        vv.addWidget(self.scratch_status_label)
+        srow = _hrow(vv)
+        self._scratch_clear_btn = _btn("Clear scratch now",
+                                       self._clear_preview_scratch, width=160,
+                                       kind="outline")
+        srow.addWidget(self._scratch_clear_btn)
+        srow.addStretch(1)
+        sfooter = QLabel("Clearing deletes only what you never saved. Charts you "
+                         "pressed 💾 Save on are copies in your output folder and "
+                         "stay exactly where they are.")
+        sfooter.setObjectName("Faint")
+        vv.addWidget(sfooter)
+
         lay.addWidget(vframe)
         # Connected after setChecked so restoring the saved value can't fire a save.
         self.preview_first_switch.toggled.connect(self._save_preview_pref)
+        self._refresh_scratch_status()
+        # Re-count whenever Settings comes to the front: the number goes stale
+        # the moment the next render lands in the scratch.
+        self.tabs.currentChanged.connect(
+            lambda i: self._refresh_scratch_status()
+            if self._tab_name(i) == "Settings" else None)
 
         # --- Satellite pre-fetch (background cache warming) -----------------
         pframe = QFrame(); pframe.setObjectName("Surface")
@@ -11933,6 +17693,294 @@ class WeatherLauncherApp(QMainWindow):
             if on else
             "Renders will go straight to your output folder.")
 
+    # --- output folder (Settings) ------------------------------------------
+    # The setting itself lives in settings.json and is read by fb_paths, not by
+    # the GUI, so it reaches every product the same way however it was started.
+    # What these do is validate the pick, persist it, and re-resolve the root so
+    # the change lands on the next run instead of the next launch.
+    def _browse_output_dir(self):
+        start = self.settings_output_entry.text().strip() or fb_paths.OUTPUT_DIR
+        picked = QFileDialog.getExistingDirectory(
+            self, "Choose where to save your maps", start)
+        if picked:
+            self.settings_output_entry.setText(picked)
+            self._save_output_dir()
+
+    def _save_output_dir(self):
+        """File finished maps under the folder in the field (empty = default).
+
+        The folder is checked HERE, where there is someone to tell, rather than
+        at the end of a ten-minute animation with nowhere to put the result."""
+        raw = self.settings_output_entry.text().strip()
+        picked = os.path.abspath(os.path.expanduser(raw)) if raw else ""
+        if picked:
+            try:
+                os.makedirs(picked, exist_ok=True)
+            except OSError as e:                          # noqa: BLE001
+                self._error(f"Could not use that folder:\n{picked}\n\n{e}",
+                            title="Output folder")
+                return
+            if not os.access(picked, os.W_OK):
+                self._error(f"FrostByte can't write to:\n{picked}\n\n"
+                            "Pick a folder you own, or fix its permissions.",
+                            title="Output folder")
+                return
+            if self._is_preview_path(picked):
+                self._error(
+                    "That's FrostByte's preview scratch, which is swept "
+                    f"automatically — maps filed there would be deleted after "
+                    f"{PREVIEW_KEEP_DAYS} days. Pick another folder.",
+                    title="Output folder")
+                return
+        try:
+            self._update_config(output_dir=picked)
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not save the setting: {e}")
+            return
+        was = fb_paths.OUTPUT_DIR
+        self.output_dir_pref = picked
+        now = fb_paths.refresh_output_dir()
+        self.settings_output_entry.setPlaceholderText(now)
+        self._refresh_output_status()
+        self._flash_status(f"Maps will be saved to {now}")
+        # Normally the folder we might move FROM is the one we just left. When
+        # an earlier change could not offer the move yet (a render was running),
+        # that folder is remembered instead, so pressing Save again once the
+        # jobs finish still brings the maps over — which is exactly what that
+        # message told the user to do.
+        src = getattr(self, "_pending_move_from", "") or was
+        self._pending_move_from = ""
+        if os.path.abspath(src) != os.path.abspath(now):
+            self._offer_output_migration(src, now)
+
+    def _reset_output_dir(self):
+        """Back to the folder FrostByte picks on its own."""
+        self.settings_output_entry.clear()
+        self._save_output_dir()
+
+    # --- moving what the old folder already holds ---------------------------
+    # Changing the folder only redirects what comes NEXT, which leaves a user's
+    # maps split across two places. So the change offers to bring the old ones
+    # along. It is an offer and never a default: a move is the one thing here
+    # that touches files someone already has, so it happens on a Yes and on
+    # nothing else.
+    _MIGRATE_SCAN_SECONDS = 2.0     # cap on the "how much is there" walk
+
+    @staticmethod
+    def _fmt_bytes(n):
+        for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+            if n >= size:
+                return f"{n / size:.1f} {unit}"
+        return f"{n} bytes"
+
+    @classmethod
+    def _scan_tree(cls, root):
+        """(files, bytes, complete) for everything under `root`.
+
+        Time-capped: a folder on a slow network share must not freeze the
+        window while it is counted. `complete` False means the dialog says
+        "at least" rather than a number it did not finish earning."""
+        files = total = 0
+        deadline = time.time() + cls._MIGRATE_SCAN_SECONDS
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                files += 1
+                try:
+                    total += os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    pass
+            if time.time() > deadline:
+                return files, total, False
+        return files, total, True
+
+    @staticmethod
+    def _nested(a, b):
+        """True if either path contains the other (or they are the same)."""
+        a, b = os.path.abspath(a), os.path.abspath(b)
+        try:
+            return os.path.commonpath([a, b]) in (a, b)
+        except ValueError:                   # different drive on Windows
+            return False
+
+    def _offer_output_migration(self, old_root, new_root):
+        """Ask whether to bring the maps in `old_root` over to `new_root`."""
+        if not os.path.isdir(old_root) or self._nested(old_root, new_root):
+            # Nested roots have no sane move: the destination is inside the
+            # source (it would swallow itself) or the reverse.
+            return
+        # A folder full of the user's own things is not FrostByte's to empty.
+        # Reachable only by typing one of these in by hand — the default output
+        # folder is Documents/FrostByte, never Documents itself — but one Yes
+        # would rearrange somebody's whole home directory, so it is not offered.
+        home = os.path.expanduser("~")
+        personal = {os.path.abspath(home)}
+        for sub in ("Documents", "Desktop", "Downloads", "Pictures"):
+            personal.add(os.path.abspath(os.path.join(home, sub)))
+        try:
+            from platformdirs import user_documents_dir
+            personal.add(os.path.abspath(user_documents_dir()))
+        except Exception:                                 # noqa: BLE001
+            pass
+        if os.path.abspath(old_root) in personal:
+            self._flash_status(
+                f"Maps will be saved to {new_root} — what's already in "
+                f"{old_root} was left alone.")
+            return
+        # A render in flight is still writing into the old folder; moving it out
+        # from under the job would land half a product in each place.
+        if [c for c in getattr(self, "_job_cards", [])
+                if not getattr(c, "done", True) and not getattr(c, "cancelled", False)]:
+            self._pending_move_from = old_root        # so Save can pick it up later
+            self._info("Maps stay put for now",
+                       f"New maps will go to:\n{new_root}\n\nThere are jobs "
+                       f"running, so the maps already in:\n{old_root}\nwere "
+                       "left where they are. Save the folder again once the "
+                       "jobs finish to move them over.")
+            return
+        files, total, complete = self._scan_tree(old_root)
+        if not files:
+            return                            # nothing there to bring along
+        count = f"{files:,}" if complete else f"at least {files:,}"
+        size = ("" if not total else
+                f" ({self._fmt_bytes(total)}{'' if complete else '+'})")
+        if QMessageBox.question(
+                self, "Move your existing maps?",
+                f"{count} file{'' if files == 1 else 's'}{size} are in your old "
+                f"output folder:\n{old_root}\n\nMove them to the new one?\n"
+                f"{new_root}\n\nFolders and filenames are kept exactly as they "
+                "are. Anything already in the new folder under the same name is "
+                "left alone — nothing is overwritten.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            self._flash_status(f"Left them in {old_root}. New maps go to {new_root}.")
+            return
+        self._start_output_migration(old_root, new_root, files)
+
+    def _start_output_migration(self, old_root, new_root, expected):
+        """Move the old folder's contents on a worker thread, with progress."""
+        self._output_move_running = True      # closeEvent asks before killing it
+        for b in getattr(self, "_output_btns", []):
+            b.setEnabled(False)
+        self.output_status_label.setText(f"Moving 0 of {expected:,} files…")
+
+        def _progress(done):
+            self.sig_invoke.emit(lambda: self.output_status_label.setText(
+                f"Moving {done:,} of {expected:,} files…"))
+
+        def _work():
+            try:
+                return self._move_tree(old_root, new_root, progress=_progress)
+            except Exception as e:                        # noqa: BLE001
+                return e
+
+        def _done(result):
+            self._output_move_running = False
+            for b in getattr(self, "_output_btns", []):
+                b.setEnabled(True)
+            self._refresh_output_status()
+            if isinstance(result, Exception):
+                self._error(f"Could not move your maps:\n{result}\n\nThey are "
+                            f"still in {old_root}.", title="Output folder")
+                return
+            moved, skipped, failed = result
+            note = f"Moved {moved:,} file{'' if moved == 1 else 's'} to {new_root}."
+            if skipped:
+                note += (f"  {skipped:,} were already there under the same name "
+                         "and were left as they were.")
+            if failed:
+                note += (f"  {failed:,} could not be moved and are still in "
+                         f"{old_root}.")
+            self._flash_status(note)
+            # A clean move speaks for itself on the status strip. One that left
+            # something behind gets a dialog, because "some of your maps are
+            # still in the old folder" is not a line to miss.
+            if skipped or failed:
+                self._info("Maps moved", note)
+
+        def _thread():
+            result = _work()
+            self.sig_invoke.emit(lambda: _done(result))
+
+        threading.Thread(target=_thread, daemon=True).start()
+
+    @staticmethod
+    def _move_tree(src_root, dst_root, progress=None):
+        """Move everything under `src_root` into the matching place under
+        `dst_root`. Returns (moved, skipped, failed).
+
+        File by file rather than one shutil.move per top-level folder, because
+        the destination usually already holds some of the same
+        <product>/<YYYYMMDD>/ folders and shutil.move refuses a directory that
+        exists. A name already taken at the destination is SKIPPED, never
+        overwritten — the file someone already has in the new folder is the one
+        they kept, and a move must not be able to destroy it.
+
+        Interrupting this loses nothing. Within a filesystem each file is a
+        rename, which either happened or did not; across filesystems shutil.move
+        is copy-then-unlink, so a hard kill mid-file can leave the same file in
+        both folders — a duplicate to delete, never a hole. That is the right
+        way round for the failure, and it is why closeEvent asks before ending a
+        move rather than just letting the daemon thread die."""
+        moved = skipped = failed = 0
+        last = 0.0
+        for dirpath, dirnames, filenames in os.walk(src_root):
+            rel = os.path.relpath(dirpath, src_root)
+            dst_dir = dst_root if rel == os.curdir else os.path.join(dst_root, rel)
+            try:
+                os.makedirs(dst_dir, exist_ok=True)
+            except OSError:
+                failed += len(filenames)
+                dirnames[:] = []              # its children are unreachable too
+                continue
+            for name in filenames:
+                src = os.path.join(dirpath, name)
+                dst = os.path.join(dst_dir, name)
+                if os.path.exists(dst):
+                    skipped += 1
+                    continue
+                try:
+                    shutil.move(src, dst)
+                    moved += 1
+                except (OSError, shutil.Error):
+                    failed += 1
+            if progress and time.time() - last > 0.3:
+                last = time.time()
+                progress(moved)
+        # Sweep up the folders the files left behind, deepest first. The root
+        # itself stays: other things expect an output folder to exist, and
+        # deleting a directory the user pointed us at is not ours to do.
+        for dirpath, _dirnames, _filenames in os.walk(src_root, topdown=False):
+            if os.path.abspath(dirpath) == os.path.abspath(src_root):
+                continue
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass                          # not empty, or not ours to remove
+        if progress:
+            progress(moved)
+        return moved, skipped, failed
+
+    def _refresh_output_status(self):
+        """Say where maps are actually going — which is not always what the
+        field says, so the label reports the resolved root, not the wish."""
+        lbl = getattr(self, "output_status_label", None)
+        if lbl is None:
+            return
+        now = fb_paths.OUTPUT_DIR
+        picked = getattr(self, "output_dir_pref", "")
+        if not picked:
+            lbl.setText(f"Using the default folder:  {now}")
+        elif os.path.abspath(picked) == os.path.abspath(now):
+            lbl.setText(f"Maps are being saved to  {now}")
+        elif getattr(fb_paths, "_ENV_OUTPUT", ""):
+            # Someone set FROSTBYTE_OUTPUT in a shell or a launcher on purpose;
+            # an explicit env override outranks the stored preference.
+            lbl.setText(f"FROSTBYTE_OUTPUT is set in this session's environment, "
+                        f"so it wins — maps are going to {now}, not {picked}.")
+        else:
+            lbl.setText(f"{picked} can't be reached right now, so maps are going "
+                        f"to the default folder ({now}) until it comes back.")
+
     # --- scheduled batches (Settings) --------------------------------------
     def _open_batches_dialog(self):
         if fb_recipes is None:
@@ -12077,6 +18125,31 @@ class WeatherLauncherApp(QMainWindow):
             f"log(s). Nothing was sent anywhere — open it and look before you "
             f"pass it on.")
 
+    def _export_weather_school(self):
+        """Write the one-file copy of the course wherever the user wants it."""
+        if fb_school_export is None:
+            return
+        default = os.path.join(os.path.expanduser("~"),
+                               fb_school_export.default_filename())
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the Weather School", default, "Web page (*.html)")
+        if not path:
+            return
+        if not path.lower().endswith((".html", ".htm")):
+            path += ".html"
+        try:
+            written = fb_school_export.write_portable(path)
+        except Exception as e:                        # noqa: BLE001
+            self._error(f"Could not write the course file:\n{e}")
+            return
+        mb = os.path.getsize(written) / 1e6
+        self._info(
+            "Weather School saved",
+            f"Saved to:\n{written}\n\n{mb:.1f} MB, and that is the whole "
+            f"course — every lesson, every lab, every image inside the one "
+            f"file. Copy it anywhere and open it in a browser; nothing else "
+            f"needs to come with it, and it never touches the network.")
+
     def _refresh_prefetch_status(self):
         lbl = getattr(self, "prefetch_status", None)
         if lbl is None:
@@ -12118,7 +18191,6 @@ class WeatherLauncherApp(QMainWindow):
         self._prefetch_stop.clear()
 
         def _work():
-            import logging as _lg
             while not self._prefetch_stop.is_set():
                 try:
                     from goes_prefetch import prefetch_once
@@ -12130,7 +18202,7 @@ class WeatherLauncherApp(QMainWindow):
                     # Never let a warm failure surface as a dialog or kill the
                     # thread -- the cache is an optimization, and the render
                     # path falls back to live S3 on every miss.
-                    _lg.warning(f"satellite pre-fetch sweep skipped: {e}")
+                    logging.warning(f"satellite pre-fetch sweep skipped: {e}")
                 # Interruptible sleep: Event.wait returns as soon as the user
                 # unticks the box, so shutdown is immediate, not up to 10 min.
                 self._prefetch_stop.wait(600)
@@ -12248,16 +18320,17 @@ class WeatherLauncherApp(QMainWindow):
     # Specialty Plots tab (sub-tabs)
     # ----------------------------------------------------------------------
     def _build_specialty_picker_panel(self, lay):
-        """Specialty hub panel (gui_web/specialty_picker.html) atop the
-        Specialty Plots tab: tropical basin boxes that switch to the Tropical
-        sub-tab AND set the basin combos (Outlook / Shear / SST / Waves),
-        amber aurora discs that set the hemisphere on Space & Astro, and a
-        console chip per sub-tab with a hover readout of what lives inside.
-        Skipped cleanly when WebEngine is missing — the sub-tabs are
-        untouched either way."""
-        path = os.path.join(GUI_WEB_DIR, "specialty_picker.html")
-        if not (HAVE_WEBENGINE and QWebChannel is not None
-                and os.path.exists(path)):
+        """Specialty hub atop the Specialty Plots tab: tropical basin boxes
+        that switch to the Tropical sub-tab AND set the basin combos (Outlook
+        / Shear / SST / Waves), amber aurora discs that set the hemisphere on
+        Space & Astro, and a chip per sub-tab with a hover readout of what
+        lives inside.
+
+        The map follows the active sub-tab — each one gets its own target set
+        (see fb_pickmap_data.SPECIALTY_MODES) — and each keeps its own aim, so
+        a basin picked on Tropical is still ringed when you come back to it
+        rather than bleeding onto Aviation."""
+        if fb_pickmap is None:
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
@@ -12273,37 +18346,722 @@ class WeatherLauncherApp(QMainWindow):
         head.addWidget(tog, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(head)
 
-        view = QWebEngineView()
-        view.setFixedHeight(330)
-        view.setSizePolicy(QSizePolicy.Policy.Expanding,
-                           QSizePolicy.Policy.Fixed)
-        self._specialty_bridge = RegionPickerBridge(self)
-        self._specialty_bridge.acted.connect(self._on_specialty_action)
-        self._specialty_channel = QWebChannel(view.page())
-        self._specialty_channel.registerObject("frostbyte",
-                                               self._specialty_bridge)
-        view.page().setWebChannel(self._specialty_channel)
-        # The hub follows the active sub-tab (mode-aware map): push the tab
-        # name into the page on load and on every sub-tab change (the
-        # currentChanged hookup lives in setup_specialty_plots_tab, right
-        # after the sub-tab widget is created).
-        self._specialty_view = view
-        view.loadFinished.connect(
-            lambda ok: ok and self._push_specialty_mode())
-        view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
-        v.addWidget(view)
+        D = fb_pickmap_data
+        panel = fb_pickmap.PickMapPanel(
+            D.SPECIALTY_EXTENT, chips=list(D.SPECIALTY_MODES),
+            zoomable=False, grat=30)
+        panel.setFixedHeight(330)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                            QSizePolicy.Policy.Fixed)
+        panel.set_chip_tips(D.CHIP_TIPS)
+        # A chip click round-trips through the sub-tab strip (chip -> setCurrent
+        # -> currentChanged -> _apply_specialty_mode), so the chips and the
+        # real tab state cannot disagree.
+        panel.chipClicked.connect(self._specialty_goto)
+        panel.map.picked.connect(self._on_specialty_picked)
+        panel.map.pointPicked.connect(self._on_specialty_point)
+        panel.map.detailRequested.connect(self._on_specialty_detail)
+        self._specialty_panel = panel
+        self._specialty_armed = {}
+        self._specialty_mode = None
+        # The hub's live systems, filled off-thread by
+        # _specialty_storms_refresh and read by _specialty_storm_dots.
+        self._specialty_storms = []
+        self._specialty_storms_at = 0.0
+        self._specialty_storms_busy = False
+        # The Aviation map's live AIR/SIGMETs, same shape: filled off-thread
+        # by _airsig_refresh and read by _specialty_airsig_hazards.
+        self._airsig_feats = []
+        self._airsig_at = 0.0
+        self._airsig_busy = False
+        v.addWidget(panel)
+        # Kept so a rail-style sub-tab can borrow the panel and give it back
+        # (see _rehome_specialty_map): the card is what gets hidden while the
+        # map is living beside a rail instead of above the tabs.
+        self._specialty_card = card
+        self._specialty_card_box = v
+        # The panel is built before the sub-tab strip it follows, so the first
+        # aim has to wait for the strip to exist. Adding the first tab fires
+        # currentChanged (-1 -> 0) into _apply_specialty_mode already; this is
+        # the belt to that suspenders, and costs one no-op if the signal did
+        # its job.
+        QTimer.singleShot(0, self._apply_specialty_mode)
 
         def _toggle():
-            show = not view.isVisible()
-            view.setVisible(show)
+            # isHidden, not isVisible: the latter is the EFFECTIVE state and
+            # is False for everything on a tab that is not current, so the
+            # toggle could only ever open.
+            show = panel.isHidden()
+            panel.setVisible(show)
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
+
+    def _apply_specialty_mode(self, _index=None):
+        """Point the hub at the sub-tab that is current now. Safe before the
+        panel exists (session restore selects a sub-tab while the launcher is
+        still being built) and safe for a sub-tab with no entry in the mode
+        table — that map is simply empty."""
+        panel = getattr(self, "_specialty_panel", None)
+        sub = getattr(self, "specialty_subtabs", None)
+        if panel is None or sub is None:
+            return
+        self._rehome_specialty_map()
+        name = self._sub_tab_name(sub)
+        mode = fb_pickmap_data.SPECIALTY_MODES.get(name)
+        self._specialty_mode = name if mode else None
+        panel.set_active_chip(name)
+        if not mode:
+            panel.map.set_features([])
+            panel.map.set_legend([])
+            panel.map.set_context_lines(())
+            panel.map.set_projection("flat")
+            panel.map.set_point_mode(None)
+            panel.map.set_idle_text("")
+            return
+        panel.map.set_projection(mode.get("projection", "flat"),
+                                 mode.get("center"))
+        panel.map.set_extent(mode["view"], mode["grat"])
+        features = [fb_pickmap.Box(b.get("key", b["label"]), b["label"],
+                                   *b["box"], tip=b["tip"],
+                                   payload=b["payload"],
+                                   glyph=b.get("glyph"))
+                    for b in mode["boxes"]]
+        features += [fb_pickmap.Disc(d["label"], d["label"], d["lat"],
+                                     tip=d["tip"], payload=d["payload"],
+                                     spokes=False)
+                     for d in mode["discs"]]
+        features += [fb_pickmap.Badge(b["label"], b["label"], tip=b["tip"],
+                                      payload=b["payload"])
+                     for b in mode["badges"]]
+        # THE LIVE HALF. The hub used to be a static picture: you clicked
+        # "ATL basin" without knowing whether anything was in it. The same
+        # feed the storm globe flies puts every live system on it as a
+        # pickable dot at its own intensity, so the map answers "what is
+        # alive and where" before you open anything. Clicking one aims the
+        # Active Storm rows; clicking a basin still aims the Basin
+        # Environment rows, which is a different question and stays a
+        # different gesture.
+        features += self._specialty_storm_dots(name)
+        # THE AVIATION HALF OF THE SAME IDEA. The AWC site's global chart
+        # answers "what hazards are up right now"; this map answers it in
+        # place — every active AIRMET/SIGMET as a polygon in its hazard
+        # color, over the same region boxes that aim the chart row.
+        features += self._specialty_skewt_dots(name)
+        features += self._specialty_airsig_hazards(name)
+        panel.map.set_features(features)
+        panel.map.set_legend(self._specialty_airsig_legend(name))
+        panel.map.set_context_lines(self._specialty_fir_lines(name))
+        panel.map.set_idle_text(mode["idle"])
+        panel.map.set_point_mode(mode["point"]["tip"] if mode["point"] else None)
+        panel.map.set_armed(self._specialty_armed.get(name))
+
+    # -- the hub's live systems ------------------------------------------
+    def _specialty_storm_dots(self, mode_name):
+        """Pickable dots for every system alive right now, or [].
+
+        Read from a CACHE that a background pass fills. The hub is rebuilt
+        on every sub-tab change and every mode re-apply, and two feeds
+        fetched on the GUI thread at each of those would stall the tab for
+        seconds and hammer NHC besides.
+        """
+        if mode_name != "Tropical":
+            return []
+        self._specialty_storms_refresh()
+        out = []
+        for st in (self._specialty_storms or []):
+            if st.get("lat") is None or st.get("lon") is None:
+                continue
+            sid = st.get("id") or ""
+            name = (st.get("name") or "").strip()
+            shown = name if name and name != "INVEST" else sid
+            vmax = st.get("vmax")
+            # The SUITE's own Saffir-Simpson fill, so a dot here is the
+            # colour the drawn map and the globe give the same storm.
+            try:
+                import fb_track_web
+                color, cat = fb_track_web.category(vmax)
+            except Exception:                                 # noqa: BLE001
+                color, cat = None, None
+            rgb = None
+            if color:
+                h = color.lstrip("#")
+                rgb = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+            bits = [shown]
+            if vmax:
+                bits.append(f"{vmax:.0f} kt" + (f" {cat}" if cat else ""))
+            if st.get("mslp"):
+                bits.append(f"{st['mslp']:.0f} mb")
+            bits.append(st.get("agency") or "")
+            who = st.get("agency") or "the warning agency"
+            tip = " · ".join(b for b in bits if b) + \
+                " — click aims every Active Storm row · right-click for " \
+                "what %s wrote" % who
+            out.append(fb_pickmap.Dot(
+                "storm:" + sid, shown, float(st["lon"]), float(st["lat"]),
+                tip=tip, color=rgb,
+                # The whole record rides along: official_text reads the
+                # basin off it to decide which agency to ask, and an id
+                # alone would send a Caribbean system to JTWC.
+                payload={"kind": "storm", "id": sid, "name": name,
+                         "detail": st}))
+        return out
+
+    def _specialty_storms_refresh(self, force=False):
+        """Keep the hub's storm cache warm, off the GUI thread.
+
+        The advisory cycle is six-hourly, so a list a few minutes old is the
+        same list -- this only decides whether opening the tab costs the
+        feeds a request or none."""
+        import time
+        if getattr(self, "_specialty_storms_busy", False):
+            return
+        age = time.time() - getattr(self, "_specialty_storms_at", 0.0)
+        if not force and age < SPECIALTY_STORMS_FRESH_S:
+            return
+        if fb_storm_globe is None:
+            return
+        self._specialty_storms_busy = True
+
+        def _work():
+            return fb_storm_globe.active_systems()
+
+        def _done(result):
+            self._specialty_storms_busy = False
+            self._specialty_storms_at = time.time()
+            if not isinstance(result, list):
+                return                     # the feeds are down; keep the old
+            self._specialty_storms = result
+            # Redraw only if the hub is still showing the tropical mode --
+            # the answer arrives seconds late and the user may have moved on.
+            if self._specialty_mode == "Tropical":
+                self._apply_specialty_mode()
+
+        self._run_ai(_work, _done)
+
+    # -- the Aviation map's sounding network -------------------------------
+    # Zoom to reveal, the meso globe's rule for its station models: 131
+    # radiosonde sites are readable once a region fills the disc, and the
+    # ~1350 BUFKIT sites are the NWS BUFR list -- an airport apiece, soup at
+    # any scale wider than a state. Both stay off the world view, which is
+    # about the hazards.
+    _RAOB_ZOOM = 1.8
+    _BUFKIT_ZOOM = 4.0
+
+    def _specialty_skewt_dots(self, mode_name):
+        """Every sounding site as a pickable dot, or [].
+
+        Evan: "i'd also like to have skewT's selectable from the globe as
+        well. regular NWS stations/airports and forecast soundings as
+        well." Two networks, and the difference between them is not
+        cosmetic: a radiosonde site launches a balloon and can answer for an
+        OBSERVED profile, while a BUFKIT site is an airport NCEP writes
+        model profiles for and can only ever answer for a FORECAST one.
+        Asking either for the other's product comes back empty, so the dot
+        carries which it is and the click sets the type to match.
+
+        Built once and kept: these are two static tables, and rebuilding
+        1,485 features on every hazard refresh would be a stutter for
+        nothing.
+        """
+        if mode_name != "Aviation" or fb_pickmap is None:
+            return []
+        dots = getattr(self, "_skewt_dots", None)
+        if dots is not None:
+            return dots
+        dots = []
+        try:
+            import skewt_raob_sites as raob
+            src = [(raob.RAOB_SITES, "Observed", self._RAOB_ZOOM,
+                    (120, 200, 255), "radiosonde")]
+        except Exception:                                     # noqa: BLE001
+            src = []
+        try:
+            import skewt_fcst_sites as fcst
+            src.append((fcst.FORECAST_SITES, "Forecast", self._BUFKIT_ZOOM,
+                        (150, 165, 185), "BUFKIT model site"))
+        except Exception:                                     # noqa: BLE001
+            pass
+        seen = set()
+        for table, kind, zoom, rgb, what in src:
+            for code, row in (table or {}).items():
+                if code in seen:
+                    continue          # a RAOB site also in the BUFKIT list
+                seen.add(code)        # keeps its balloon
+                try:
+                    lat, lon, place = float(row[0]), float(row[1]), row[2]
+                except (TypeError, ValueError, IndexError):
+                    continue
+                dots.append(fb_pickmap.Dot(
+                    "sk:" + code, code, lon, lat, color=rgb, min_zoom=zoom,
+                    tip="%s · %s — click for a %s sounding · right-click "
+                        "for the current obs" % (place, what, kind.lower()),
+                    payload={"kind": "skewt", "code": code, "type": kind,
+                             "icao": (row[3] if len(row) > 3 else "") or code,
+                             "lat": lat, "lon": lon, "place": place}))
+        self._skewt_dots = dots
+        return dots
+
+    # -- the Aviation map's live AIR/SIGMETs ------------------------------
+    def _specialty_airsig_hazards(self, mode_name):
+        """Every active AIRMET/SIGMET as a pickable hazard polygon, or [].
+
+        The AWC site's global chart made the case: a world map with the
+        hazards already ON it answers "what is up right now" before anything
+        is generated. Same cache discipline as the storm dots — a background
+        pass fills it, this only reads, so re-applying the mode never costs
+        the GUI thread a fetch."""
+        if mode_name != "Aviation" or fb_airsig_live is None \
+                or fb_pickmap is None:
+            return []
+        self._airsig_refresh()
+        # The region boxes double as the address book: a hazard's click aims
+        # the AIR/SIGMET row at the smallest region box holding its center,
+        # global when none does — so one click sets up exactly the chart
+        # that shows the thing clicked.
+        regions = []
+        for b in fb_pickmap_data.SPECIALTY_MODES["Aviation"]["boxes"]:
+            lon0, lon1, lat0, lat1 = b["box"]
+            regions.append(((lon1 - lon0) * (lat1 - lat0), b["box"],
+                            b["payload"]["value"], b.get("key", b["label"])))
+        regions.sort(key=lambda t: t[0])
+        out = []
+        for i, f in enumerate(self._airsig_feats or []):
+            ring = fb_airsig_live.unwrap_lonlat(f.get("lonlat") or [])
+            if len(ring) < 3:
+                continue
+            clon = sum(p[0] for p in ring) / len(ring)
+            clon = ((clon + 180.0) % 360.0) - 180.0
+            clat = sum(p[1] for p in ring) / len(ring)
+            value, key = "global", "GLOBAL"
+            for _area, (lon0, lon1, lat0, lat1), v, k in regions:
+                # ±360 aliases: a dateline ring's folded centroid sits at
+                # ±180 and still belongs to the box that touches the seam.
+                if lat0 <= clat <= lat1 and any(
+                        lon0 <= c <= lon1
+                        for c in (clon, clon + 360, clon - 360)):
+                    value, key = v, k
+                    break
+            cat = f.get("cat", "other")
+            label = "%s · %s" % (f.get("kind") or "SIGMET",
+                                 fb_airsig_live.cat_label(cat))
+            bits = []
+            sev = f.get("severity")
+            if isinstance(sev, str) and sev.strip():
+                bits.append(sev.strip())
+            alt = fb_airsig_live.fmt_altitudes(f.get("alt_lo"),
+                                               f.get("alt_hi"))
+            if alt:
+                bits.append(alt)
+            if f.get("fir"):
+                bits.append("%s FIR" % f["fir"])
+            to = fb_airsig_live.fmt_valid(f.get("valid_to"))
+            if to:
+                bits.append("valid to " + to)
+            bits.append("click aims the row (%s / %s) · right-click for "
+                        "the bulletin" % (value, cat))
+            out.append(fb_pickmap.Hazard(
+                "asig:%d" % i, label, ring, fb_airsig_live.cat_rgb(cat),
+                tip=" · ".join(bits), solid=f.get("kind") == "SIGMET",
+                # The whole record rides along so a right-click can show
+                # the bulletin without going back to the feed -- it is
+                # already in hand, and a hazard the AWC has since amended
+                # should still read as what was on the map when clicked.
+                payload={"kind": "airsig", "region": value,
+                         "region_key": key, "hazard": cat, "detail": f}))
+        return out
+
+    def _specialty_airsig_legend(self, mode_name):
+        """The hazard color key for the Aviation map, from the categories
+        actually on it — the AWC chart's legend, in the picker's corner."""
+        if mode_name != "Aviation" or fb_airsig_live is None:
+            return []
+        counts = {}
+        for f in self._airsig_feats or []:
+            cat = f.get("cat", "other")
+            counts[cat] = counts.get(cat, 0) + 1
+        return [(fb_airsig_live.cat_rgb(cat),
+                 "%s  (%d)" % (fb_airsig_live.cat_label(cat), counts[cat]))
+                for cat in list(fb_airsig_live.HAZARD_CATEGORIES) + ["other"]
+                if cat in counts]
+
+    def _specialty_fir_lines(self, mode_name):
+        """The FIR boundary furniture for the Aviation map, () elsewhere —
+        the boundaries the AWC global chart draws, baked in gis_data (see
+        fb_pickmap_geo.fir_lines). A missing bake is an empty tuple and the
+        map is simply the plain picker it always was."""
+        if mode_name != "Aviation" or fb_pickmap_geo is None:
+            return ()
+        try:
+            return fb_pickmap_geo.fir_lines()
+        except Exception:                                     # noqa: BLE001
+            return ()
+
+    def _airsig_refresh(self, force=False):
+        """Keep the Aviation map's AIR/SIGMET cache warm, off the GUI thread.
+
+        Amendments land continuously, but two JSON fetches per look at the
+        tab would hammer AWC for polygons that mostly have hours to run --
+        this only decides whether opening the tab costs the feeds a request
+        or none."""
+        import time
+        if getattr(self, "_airsig_busy", False):
+            return
+        age = time.time() - getattr(self, "_airsig_at", 0.0)
+        if not force and age < AIRSIG_FRESH_S:
+            return
+        self._airsig_busy = True
+
+        def _work():
+            return fb_airsig_live.fetch_features(("airsigmet", "isigmet"))
+
+        def _done(result):
+            self._airsig_busy = False
+            self._airsig_at = time.time()
+            if not isinstance(result, list):
+                return                     # the feeds are down; keep the old
+            self._airsig_feats = result
+            # Redraw only if the hub is still showing Aviation -- the answer
+            # arrives seconds late and the user may have moved on.
+            if self._specialty_mode == "Aviation":
+                self._apply_specialty_mode()
+
+        self._run_ai(_work, _done)
+
+    def _on_specialty_picked(self, feature):
+        """A hub target was clicked. The ring is armed here rather than pushed
+        back from the action handler: the payloads carry a combo name and a
+        value, not the label the ring is keyed on, and deriving one from the
+        other would be a mapping to keep in step forever."""
+        key = feature.key
+        if isinstance(feature.payload, dict) \
+                and feature.payload.get("kind") == "airsig":
+            # A hazard is transient (the next refresh renumbers it) and what
+            # its click aims is a REGION -- so the standing ring lands on the
+            # region box the click resolved to, not on the polygon itself.
+            key = feature.payload.get("region_key") or key
+        if self._specialty_mode:
+            self._specialty_armed[self._specialty_mode] = key
+            self._specialty_panel.map.set_armed(key)
+        self._on_specialty_action(feature.payload)
+
+    def _on_specialty_detail(self, feature):
+        """A hub target was right-clicked: show what it has to say for
+        itself, if anything.
+
+        Two kinds carry a document: a hazard has the bulletin its agency
+        issued, and a live system has what NHC or JTWC wrote about it. A
+        basin box has nothing the readout strip did not already say, and a
+        window that only repeats the strip is a window that teaches people
+        the gesture does nothing."""
+        payload = feature.payload if isinstance(feature.payload, dict) else {}
+        detail = payload.get("detail")
+        kind = payload.get("kind")
+        if kind == "skewt":
+            # A site is a PLACE, not a record: everything needed to ask
+            # about it is in the payload itself, so there is no carried
+            # document to check for.
+            self._show_site_obs(payload)
+            return
+        if not isinstance(detail, dict):
+            return                    # the record never arrived
+        if kind == "airsig":
+            win = self._airsig_window()
+            win.show_hazard(feature.label, detail)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+        elif kind == "storm":
+            self._storm_text_request(detail)
+
+    def _show_site_obs(self, d):
+        """A sounding site's own weather: asked by its ICAO first, because a
+        site that reports has its own observation and the nearest-station
+        search would find it anyway at a worse price. A BUFR site with no
+        METAR falls back to whatever IS reporting near it — which is the
+        honest answer for a profile location that is not itself a station."""
+        if fb_station_report is None:
+            return
+        code = str(d.get("icao") or d.get("code") or "")
+        place = d.get("place") or code
+        lat, lon = d.get("lat"), d.get("lon")
+        win = self._map_point_window()
+        head = "%s — %s" % (d.get("code", code), place)
+        sub = "Current surface observation at the sounding site"
+        win.show_sections(head, sub, [("ASKING…", ["the AWC"])])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            text, why = fb_station_report.station_report(code, "metar")
+            if text:
+                return ("own", code, text)
+            st = fb_station_report.nearest_metar(lat, lon)
+            return ("near", why, st)
+
+        def _done(result):
+            if not isinstance(result, tuple):
+                win.show_sections(head, sub, [("NOTHING BACK", [
+                    "could not reach the observation network just now"])])
+                return
+            how, why, payload = result
+            if how == "own":
+                win.show_sections(head, sub, [("REPORTING", [payload])])
+                return
+            if not isinstance(payload, dict):
+                win.show_sections(head, sub, [("NOT REPORTING", [
+                    why or "this site has no current observation, and "
+                           "nothing near it does either"])])
+                return
+            win.show_sections(head, sub, [("NOT REPORTING ITSELF", [
+                why or "no METAR under this site's own id",
+                "", "%s%s · %.0f km away" % (
+                    payload.get("id") or "?",
+                    "  " + payload["name"] if payload.get("name") else "",
+                    payload["km"]),
+                "", payload["raw"]])])
+
+        self._run_ai(_work, _done)
+
+    def _airsig_window(self):
+        """The one AIR/SIGMET window, kept: read a bulletin beside the map,
+        then right-click the next hazard."""
+        win = getattr(self, "_airsigwin", None)
+        if win is None:
+            win = AirSigmetWindow(self)
+            self._airsigwin = win
+        return win
+
+    def _meso_point_window(self):
+        """The one point window, kept: right-click, read, right-click the
+        next spot."""
+        win = getattr(self, "_mesoptwin", None)
+        if win is None:
+            win = PointWindow(self)
+            self._mesoptwin = win
+        return win
+
+    def _on_map_point(self, lon, lat, sectors=(), which=""):
+        """A right-click on the satellite or radar map asked what is at a
+        spot.
+
+        These maps are PICTURES — imagery sectors and echo mosaics — so
+        unlike a SIGMET or a cyclone there is no document behind the thing
+        under the cursor. What the question really means here is the one a
+        picture raises and cannot answer: that is a cloud top / an echo, so
+        what is it doing on the ground underneath? The nearest reporting
+        station answers that, verbatim.
+
+        The sector list rides along because it is the other thing only the
+        map knows: which of the boxes stacked on that spot actually cover
+        it.
+        """
+        win = self._map_point_window()
+        head = PointWindow.place(lat, lon)
+        sub = which or "Map point"
+        boxes = [("", s) for s in (sectors or [])] or [("", "(none here)")]
+        sections = [("SECTORS COVERING THIS POINT", [s for _b, s in boxes]),
+                    ("NEAREST REPORTING STATION", ["asking the AWC…"])]
+        win.show_sections(head, sub, sections)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        if fb_station_report is None:
+            return
+
+        def _work():
+            return fb_station_report.nearest_metar(lat, lon)
+
+        def _done(st):
+            if not isinstance(st, dict):
+                body = ["no station within about a degree of here reported "
+                        "recently — open ocean, or the network is down"]
+            else:
+                where = "%s%s · %.0f km away" % (
+                    st.get("id") or "?",
+                    "  " + st["name"] if st.get("name") else "", st["km"])
+                body = [where, "", st["raw"]]
+                if st.get("time"):
+                    body.insert(1, "reported %s (its own clock, not the "
+                                   "picture's)" % st["time"])
+            win.show_sections(head, sub,
+                              [("SECTORS COVERING THIS POINT",
+                                [s for _b, s in boxes]),
+                               ("NEAREST REPORTING STATION", body)])
+
+        self._run_ai(_work, _done)
+
+    def _map_point_window(self):
+        """The one map-point window, kept and restocked."""
+        win = getattr(self, "_mappointwin", None)
+        if win is None:
+            win = PointWindow(self)
+            self._mappointwin = win
+        return win
+
+    def _on_meso_detail(self, det):
+        """A right-click on the Mesoanalysis globe asked a point to explain
+        itself. The page has already answered for the FIELD (it holds the
+        arrays); only a station's own report needs going out for.
+
+        Shown immediately with what the page sent, then filled in when the
+        report lands — a network round trip must not hold up numbers that
+        are already in hand.
+        """
+        if not isinstance(det, dict):
+            return
+        win = self._meso_point_window()
+        win.show_point(det)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        obs = det.get("obs") if isinstance(det.get("obs"), dict) else None
+        sid = (obs or {}).get("id")
+        if not obs or not sid or fb_station_report is None:
+            if obs:
+                win.show_point(det, why="the globe has no id for this "
+                                        "station, so there is nothing to "
+                                        "look its report up by")
+            return
+        kind = obs.get("k")
+
+        def _work():
+            return fb_station_report.station_report(sid, kind)
+
+        def _done(result):
+            # The worker hands back None when the call died; the fetch's own
+            # "nothing posted" is a (None, why) pair. Different answers.
+            if not isinstance(result, tuple) or len(result) != 2:
+                win.show_point(det, why="could not reach the observation "
+                                        "network just now")
+                return
+            text, src = result
+            if text:
+                win.show_point(det, report=(text, src))
+            else:
+                win.show_point(det, why=src)
+
+        self._run_ai(_work, _done)
+
+    def _storm_text_window(self):
+        """The one storm-discussion window, kept, for the same reason its
+        sibling on the storm globe is."""
+        win = getattr(self, "_stormtextwin", None)
+        if win is None:
+            win = StormTextWindow(self)
+            self._stormtextwin = win
+        return win
+
+    def _storm_text_request(self, storm):
+        """A right-click landed on a live system: go and get what the
+        warning agency wrote about it.
+
+        The same ask [StormGlobeWindow._got_text_request] makes, and
+        deliberately the same three shared pieces underneath —
+        `fb_storm_globe.official_text` for the fetch and StormTextWindow
+        for the display — so a discussion read from the hub is the same
+        product, verbatim and attributed, as one read from the globe.
+
+        Fetched HERE rather than carried on the dot: these roll on the
+        six-hourly warning cycle while the hub's storm cache may be five
+        minutes old, and a discussion baked into the payload would
+        routinely be a cycle behind the dot drawn beside it.
+        """
+        if not isinstance(storm, dict) or not storm.get("id"):
+            return
+        if getattr(self, "_storm_text_busy", False):
+            # Right-clicking a second system while the first is in flight
+            # must not DROP the second -- the globe's copy of this learned
+            # that the hard way. Hold the latest ask and run it after.
+            self._storm_text_queued = storm
+            return
+        self._storm_text_busy = True
+        sid = str(storm.get("id"))
+        name = str(storm.get("name") or sid)
+        who = storm.get("agency") or "the warning agency"
+        win = self._storm_text_window()
+        win.set_busy(who, f"{name}  ({sid})")
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            import fb_storm_globe as g
+            return g.official_text(storm)
+
+        def _done(result):
+            self._storm_text_busy = False
+            queued = getattr(self, "_storm_text_queued", None)
+            self._storm_text_queued = None
+            # The worker delivers None when the call died; it never hands
+            # back the exception. "The fetch failed" and "the agency has
+            # published nothing" are different answers and must not both
+            # come out as an empty window.
+            if result is None or isinstance(result, BaseException):
+                win.show_fetch_failed(storm, who)
+            else:
+                win.show_products(storm, result)
+            if queued is not None:
+                self._storm_text_request(queued)
+
+        self._run_ai(_work, _done)
+
+    def _on_globe_point(self, lat, lon):
+        """A click on open water on the storm globe.
+
+        The picker this globe replaced answered two questions with two
+        gestures: click a BASIN BOX to aim the genesis outlook, shear map,
+        SST and waves rows, and click open ocean to aim waves + bathymetry
+        at a point. The globe draws no boxes, so one click answers both —
+        the basin is read off the latitude and longitude, and the point is
+        passed through unchanged.
+
+        Better than the boxes it replaces, as it happens: you no longer have
+        to find a rectangle's edge to aim a row at the Atlantic.
+        """
+        basin = fb_pickmap_data.basin_at(lat, lon)
+        if basin is not None:
+            try:
+                self._on_specialty_action(dict(basin["payload"]))
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("globe basin aim skipped: %s", e)
+        try:
+            self._on_specialty_point(lat, lon)
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("globe point aim skipped: %s", e)
+
+    def _on_specialty_point(self, lat, lon):
+        """A click on bare map in a mode that takes one."""
+        mode = fb_pickmap_data.SPECIALTY_MODES.get(self._specialty_mode or "")
+        point = (mode or {}).get("point")
+        if not point:
+            return
+        self._on_specialty_action({"kind": "point", "lat": lat, "lon": lon,
+                                   "targets": point["targets"],
+                                   "rows": point["rows"]})
+
+    def _scroll_row_into_view(self, w):
+        """Bring a row into view inside whatever scroll area holds it.
+
+        Same walk _on_region_picked makes: the launcher's rows sit several
+        widgets deep inside one QScrollArea per tab, so the row itself
+        cannot be asked to scroll -- the ancestor has to be found first.
+        """
+        if w is None:
+            return
+        self._unfold_sections(w)
+        sc = w.parentWidget()
+        while sc is not None and not isinstance(sc, QScrollArea):
+            sc = sc.parentWidget()
+        if sc is not None:
+            sc.ensureWidgetVisible(w, 50, 60)
 
     def _flash_row(self, w):
         """Brief cyan flash on a row/container widget (shared by the picker
         panels). Plain QWidget containers ignore background styles unless
         WA_StyledBackground is set."""
+        self._unfold_sections(w)
         w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         w.setStyleSheet("background:rgba(0,191,255,50); "
                         "border:1px solid #00BFFF; border-radius:6px;")
@@ -12319,37 +19077,20 @@ class WeatherLauncherApp(QMainWindow):
                 sub.setCurrentIndex(i)
                 return
 
-    def _push_specialty_mode(self, _index=None):
-        """Tell the hub page which sub-tab is active so the map swaps its
-        click targets (basins for Tropical, AIR/SIGMET regions for Aviation,
-        snow regions for Snow, ...). Safe no-op before the panel exists."""
-        view = getattr(self, "_specialty_view", None)
-        sub = getattr(self, "specialty_subtabs", None)
-        if view is None or sub is None:
-            return
-        name = self._sub_tab_name(sub)
-        view.page().runJavaScript(f"setMode({json.dumps(name)})")
-
     # Combos the hub's "set" payloads may aim, and line-edits its "point"
     # payloads may fill — explicit whitelists, never a raw getattr on
     # page-supplied names.
     _SPECIALTY_SET_COMBOS = ("airsig_region", "anomaly_region",
-                             "hydro_region", "snow_region")
+                             "hydro_region", "snow_region", "cfs_region")
     _SPECIALTY_POINT_TARGETS = ("fcst_meteo_loc", "gefs_plume_loc",
                                 "astro_loc", "hydro_gauge_loc",
-                                "wave_pt", "bathy_loc")
+                                "wave_pt", "bathy_loc", "cfs_meteo_loc")
 
-    def _on_specialty_action(self, payload):
+    def _on_specialty_action(self, d):
         """Specialty-hub click:
-        {"kind":"tab"|"basin"|"aurora"|"set"|"point", ...}."""
-        try:
-            d = json.loads(payload)
-        except Exception:
-            return
+        {"kind":"basin"|"aurora"|"set"|"point", ...}."""
         kind = d.get("kind")
-        if kind == "tab":
-            self._specialty_goto(d.get("tab", ""))
-        elif kind == "set":
+        if kind == "set":
             name = d.get("combo", "")
             if name not in self._SPECIALTY_SET_COMBOS:
                 return
@@ -12384,6 +19125,43 @@ class WeatherLauncherApp(QMainWindow):
                 w = getattr(self, "_specialty_named_rows", {}).get(row)
                 if w is not None:
                     self._flash_row(w)
+        elif kind == "airsig":
+            # A live hazard polygon on the Aviation map. One click sets up
+            # the chart that shows the thing clicked: the region combo to
+            # the box holding it, the hazard combo to its category (or back
+            # to 'all' for a category the filter does not carry).
+            combo = getattr(self, "airsig_region", None)
+            value = d.get("region", "")
+            if combo is not None and value and combo.findText(value) >= 0:
+                combo.setCurrentText(value)
+            hz = getattr(self, "airsig_hazard", None)
+            cat = d.get("hazard", "")
+            if hz is not None:
+                hz.setCurrentText(cat if hz.findText(cat) >= 0 else "all")
+            row = getattr(self, "_specialty_named_rows", {}).get("airsig")
+            if row is not None:
+                self._flash_row(row)
+        elif kind == "skewt":
+            # A site answers for one KIND of profile, so the type combo is
+            # set with the code rather than left on whatever it was: a
+            # BUFKIT airport asked for an observed sounding comes back
+            # empty, and that empty looks like a broken app rather than a
+            # question the network cannot answer.
+            entry = getattr(self, "skewt_icao", None)
+            if entry is not None:
+                entry.setText(str(d.get("code", "")))
+            combo = getattr(self, "skewt_type", None)
+            want = d.get("type", "")
+            if combo is not None and combo.findText(want) >= 0:
+                combo.setCurrentText(want)
+            row = getattr(self, "_specialty_named_rows", {}).get("skewt")
+            if row is not None:
+                self._flash_row(row)
+        elif kind == "storm":
+            # The same road the dropdown picker and the globe take, so no
+            # matter which of the three you used, the rows end up the same.
+            self._specialty_goto("Tropical")
+            self._apply_active_storm(d.get("id", ""), d.get("name", ""))
         elif kind == "basin":
             basin = d.get("basin", "")
             self._specialty_goto("Tropical")
@@ -12398,11 +19176,39 @@ class WeatherLauncherApp(QMainWindow):
                           getattr(self, "recon_basin", None)):
                 if combo is not None and combo.findText(basin) >= 0:
                     combo.setCurrentText(basin)
-            for w in getattr(self, "_specialty_basin_rows", []):
-                self._flash_row(w)
-            focus = getattr(self, "trop_outlook_basin", None)
+            # Cumulative ACE takes basins the environment products do not
+            # (WP, IO, SH), which is the whole reason JTWC's own regions can
+            # be boxed at all -- see fb_pickmap_data._BASINS.
+            ace = d.get("ace")
+            if ace and getattr(self, "tcace_target", None) is not None:
+                self.tcace_target.setText(ace)
+                combo = getattr(self, "tcace_product", None)
+                if combo is not None and combo.findText("Season ACE (Basin)") >= 0:
+                    combo.setCurrentText("Season ACE (Basin)")
+            # Flash only what actually MOVED. A JTWC-region box aims the ACE
+            # row and nothing else -- flashing the environment rows for it
+            # would say four products had been aimed at a basin they cannot
+            # draw, which is the opposite of what the box's tooltip promises.
+            if basin:
+                for w in getattr(self, "_specialty_basin_rows", []):
+                    self._flash_row(w)
+            if ace:
+                row = getattr(self, "_specialty_ace_row", None)
+                if row is not None:
+                    self._flash_row(row)
+            # Jump to whatever this box actually aimed. An environment
+            # basin lands on the Outlook row; a JTWC region has only ever
+            # touched Cumulative ACE, so that is where it takes you --
+            # otherwise the click moves a row three screens down and leaves
+            # you looking at the one it did not touch.
+            focus = (getattr(self, "trop_outlook_basin", None) if basin
+                     else getattr(self, "tcace_target", None))
             if focus is not None:
                 focus.setFocus(Qt.FocusReason.OtherFocusReason)
+                row = (getattr(self, "_specialty_ace_row", None) if not basin
+                       else None)
+                if row is not None:
+                    self._scroll_row_into_view(row)
         elif kind == "aurora":
             hemi = d.get("hemi", "north")
             self._specialty_goto("Space & Astro")
@@ -12414,6 +19220,451 @@ class WeatherLauncherApp(QMainWindow):
             if row is not None:
                 self._flash_row(row)
 
+    def _tropical_globe(self, start=True):
+        """The storm globe widget, built and already loading. One, ever.
+
+        Deliberately NOT tied to the Tropical tab being current: the splash
+        warms it (see prewarm_imagery) whatever sub-tab was restored, so the
+        tab is not a blank rectangle the first time it is opened. Hosting is
+        a separate step — _tropical_globe_host puts it in the tab when the
+        tab is looked at.
+        """
+        if fb_storm_globe is None or not HAVE_WEBENGINE:
+            return None
+        win = getattr(self, "_storm_globe_win", None)
+        if win is None:
+            win = StormGlobeWindow(self)
+            win.picked.connect(self._apply_active_storm)
+            win.pointPicked.connect(self._on_globe_point)
+            self._storm_globe_win = win
+            # `start` off means "made, but do not load yet". Chromium does
+            # not FINISH a load for a view with no geometry — loadStarted
+            # fires, loadFinished never does — so the page must not be
+            # handed over until the widget is in a laid-out tab. See
+            # _enable_tropical_globe.
+            if start:
+                self._start_globe_page(win)
+        return win
+
+    @staticmethod
+    def _start_globe_page(win):
+        """Hand the globe its page: a cached build opens off local disk in
+        about a second, which is what makes waiting on it at the splash
+        affordable. A stale one refreshes itself behind the page."""
+        try:
+            win.rebuild()
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("storm globe build skipped: %s", e)
+
+    def _enable_tropical_globe(self):
+        """Let the Tropical tab have its globe, now the window is up.
+
+        Two steps because the map is a web view: nothing may build one while
+        the launcher is still being constructed, and the tab may already BE
+        on Tropical by the time it is (the sub-tab is restored from last
+        session), so the first rehome has to be asked for rather than waited
+        for.
+        """
+        if getattr(self, "_globe_tab_ready", False):
+            return
+        self._globe_tab_ready = True
+        try:
+            # MADE, HOSTED, LAID OUT, and only then handed its page — in
+            # that order, because Chromium will not finish a load for a view
+            # with no geometry. Building and loading in one step started the
+            # page at 100x30 and it never landed at all.
+            win = self._tropical_globe(start=False)
+            host = self._specialty_rail_hosts.get("Tropical")
+            if (win is not None and host is not None and not win.popped_out
+                    and win.parentWidget() is not host):
+                host.layout().addWidget(win, 1)
+                win.show()
+            self._rehome_specialty_map()
+            QApplication.processEvents()    # the geometry lands here
+            if win is not None:
+                self._start_globe_page(win)
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("tropical globe not hosted: %s", e)
+
+    def _tropical_globe_host(self, name):
+        """Put the storm globe in the Tropical tab, built on first arrival.
+
+        Tropical is the one sub-tab whose map wants to BE the storm globe —
+        the picker's basin boxes and dots answer "where", and the globe
+        answers it with the tracks, cones, guidance and ocean underneath.
+        The other seven keep the picker, which is why the panel is hosted
+        per-tab rather than swapped globally.
+
+        Lazily: the globe is a 13 MB page a subprocess builds in two stages,
+        and paying for it on every launch whether or not the tab is opened
+        is the reason it used to be a window you asked for.
+
+        Returns True when the globe owns this tab's map host, so the caller
+        knows not to send the shared picker into it as well.
+        """
+        if name != "Tropical" or fb_storm_globe is None or not HAVE_WEBENGINE:
+            return False
+        if not getattr(self, "_globe_tab_ready", False):
+            # NOT during construction. _apply_specialty_mode fires while
+            # setup_specialty_plots_tab is still adding sub-tabs, and building
+            # a QWebEngineView there aborts the process outright — and would
+            # make every GUI test that constructs a launcher pay for a 13 MB
+            # page and a web process it never looks at. The flag is set once
+            # the window is up (see prewarm_imagery).
+            return False
+        host = self._specialty_rail_hosts.get("Tropical")
+        if host is None:
+            return False
+        win = self._tropical_globe()
+        if win is None:
+            return False
+        if win.popped_out:
+            # In its own window. The host keeps the stub pop_out left behind,
+            # so the picker must still stay out of it.
+            return True
+        if win.parentWidget() is not host:
+            host.layout().addWidget(win, 1)
+            win.show()
+        return True
+
+    def _rehome_specialty_map(self):
+        """Put the hub map where the current sub-tab wants it.
+
+        One panel serves all eight sub-tabs, so a rail-style tab BORROWS it
+        rather than owning a second copy: two would mean two of every live
+        fetch and two sets of storm dots to keep in step. Moving it is cheap
+        because fb_pickmap draws with QPainter — the panel it replaced was a
+        QWebEngineView, and reparenting one of those is what would have made
+        this idea expensive.
+
+        Above the tabs the map is a fixed 330px strip because it shares the
+        page with the rows; beside a rail it has the column to itself, so the
+        fixed height comes off and it expands.
+        """
+        panel = getattr(self, "_specialty_panel", None)
+        card = getattr(self, "_specialty_card", None)
+        if panel is None or card is None:
+            return
+        name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
+        globe = self._tropical_globe_host(name)
+        host = self._specialty_rail_hosts.get(name)
+        if globe:
+            # Tropical's map IS the storm globe now. Sending the picker into
+            # the same host would stack two world maps in one column, so it
+            # is PARKED — back in the strip above the tabs, which stays
+            # hidden. Handing it back the way a non-rail tab would also
+            # un-hides that strip, which put a second world map on screen
+            # above the globe.
+            try:
+                if panel.parentWidget() is not card:
+                    self._specialty_card_box.addWidget(panel)
+                card.setVisible(False)
+            except RuntimeError:
+                pass
+            return
+        try:
+            if host is not None:
+                if panel.parentWidget() is not host:
+                    host.layout().addWidget(panel)
+                panel.setMinimumHeight(0)
+                panel.setMaximumHeight(16777215)
+                panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                    QSizePolicy.Policy.Expanding)
+                card.setVisible(False)
+            else:
+                if panel.parentWidget() is not card:
+                    self._specialty_card_box.addWidget(panel)
+                panel.setFixedHeight(330)
+                panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                    QSizePolicy.Policy.Fixed)
+                card.setVisible(True)
+        except RuntimeError:
+            pass                      # the tab is going down under us
+
+    def _build_specialty_rail(self, page, name):
+        """Lay one specialty sub-page out as [rail | map] and return the
+        layout its rows should be built into.
+
+        The rows themselves are not rewritten: they are the same _hrow calls
+        as every other sub-tab, and _fit_to_rail (below, after they exist)
+        relaxes the widths they were given for a full-width page. That is the
+        whole trick — the same machinery the satellite rail already uses to
+        wear controls written for a whole tab in a 268px column.
+        """
+        outer = QHBoxLayout(page)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(8)
+        rail, box = self._make_rail()
+        # The rail and, under it, the map toggle. Outside the scroller on
+        # purpose: it is the one control here that is about the PAGE rather
+        # than about a product, and a button that scrolls away with thirteen
+        # tropical rows is a button nobody finds. It used to live in the hub
+        # strip's header, which a rail-style tab hides.
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(4)
+        left.addWidget(rail, 1)
+        outer.addLayout(left, 0)
+        self._specialty_rail_scrolls[name] = rail
+        self._specialty_rail_outers[name] = outer
+        card = QWidget()
+        col = QVBoxLayout(card)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(4)
+        # NO AlignTop here, unlike the full-width sub-pages. An aligned
+        # QVBoxLayout hands each child its sizeHint instead of asking
+        # heightForWidth, and a wrapping row's sizeHint is its FIRST line —
+        # so the Astro row rendered five lines tall, drew six, and put Live
+        # Sky and Sun Map through the section header underneath it. The
+        # stretch below does the same job without lying about the height.
+        box.addWidget(card)
+        box.addStretch(1)
+        # Where the shared hub map is rehomed while this tab is current. It
+        # is one panel for all eight sub-tabs, so it MOVES rather than being
+        # duplicated -- fb_pickmap is a QPainter widget (it left QWebEngine
+        # deliberately), so reparenting it costs nothing and reloads nothing.
+        host = QWidget()
+        hv = QVBoxLayout(host)
+        hv.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(host, 1)
+        # The button has to exist before the handler can rename it and the
+        # handler before _btn can bind it, so the handler reaches its own
+        # button through a holder filled in on the next line.
+        _held = {}
+
+        def _toggle(_=False, n=name, h=host):
+            show = h.isHidden()
+            self._specialty_set_wide(n, wide=not show)
+            b = _held.get("b")
+            if b is not None:
+                b.setText("Hide map" if show else "Show map")
+        tog = _btn("Hide map", _toggle, width=92, kind="outline")
+        _held["b"] = tog
+        tog.setToolTip("Hide the map and give the whole tab to the controls")
+        left.addWidget(tog, 0)
+        self._specialty_rail_hosts[name] = host
+        self._specialty_rail_cards[name] = card
+        return col
+
+    _QT_MAX_W = 16777215        # QWIDGETSIZE_MAX — Qt's "no maximum"
+
+    @staticmethod
+    def _snapshot_rail(card):
+        """Record every width the rail is about to overwrite.
+
+        _fit_to_rail is a one-way squeeze: it drops minimums it considers too
+        big, caps every maximum at the column width, turns word-wrap on and
+        pins section labels to their own line. All of that is right for a
+        268px column and wrong the moment the map is hidden and the same rows
+        are handed the whole tab — so the numbers it replaces are kept here
+        rather than guessed at afterwards.
+        """
+        snap = []
+        for w in [card] + card.findChildren(QWidget):
+            snap.append((w, w.minimumWidth(), w.maximumWidth(),
+                         w.wordWrap() if isinstance(w, QLabel) else None))
+        card._fb_rail_snap = snap
+
+    def _restore_rail_widths(self, card):
+        """Undo _fit_to_rail — the widths, the wrapping and the line breaks."""
+        for w, mn, mx, wrap in getattr(card, "_fb_rail_snap", ()):
+            try:
+                w.setMinimumWidth(mn)
+                w.setMaximumWidth(mx)
+                if wrap is not None:
+                    w.setWordWrap(wrap)
+            except RuntimeError:
+                pass                          # widget already destroyed
+        for row in card.findChildren(QWidget):
+            lay = row.layout()
+            if isinstance(lay, FlowLayout):
+                lay.clear_breaks()
+
+    def _specialty_set_wide(self, name, wide):
+        """Hiding the map gives the tab back its ORIGINAL shape.
+
+        Evan: "since I'm still able to hide the map, when I hide it make all
+        this appear like it used to." Without this, hiding the map left a
+        268px column of stacked controls marooned in a 1900px tab — every
+        compromise the narrow column asks for, and nothing it buys.
+
+        The rows are the same FlowLayout rows either way. Handed the whole
+        width with their original sizes back and their forced breaks
+        cleared, they flow horizontally again, which is what they did before
+        the rail existed. Folded sections are opened too: the point of
+        folding was that thirteen wrapped rows do not fit a column, and
+        across the full width they do.
+        """
+        card = self._specialty_rail_cards.get(name)
+        rail = self._specialty_rail_scrolls.get(name)
+        host = self._specialty_rail_hosts.get(name)
+        outer = self._specialty_rail_outers.get(name)
+        if card is None or rail is None or host is None:
+            return
+        if wide:
+            self._restore_rail_widths(card)
+            rail.setMinimumWidth(0)
+            rail.setMaximumWidth(self._QT_MAX_W)
+            for hdr, body in self._rail_sections(card):
+                body.setVisible(True)
+                self._set_section_chevron(hdr, True)
+        else:
+            rail.setFixedWidth(self._RAIL_W)
+            self._fit_to_rail(card, self._RAIL_W - 28)
+            rows = len(getattr(card, "_fb_rail_rows", ()) or ())
+            for i, (hdr, body) in enumerate(self._rail_sections(card)):
+                open_ = not (rows > 6 and i > 0)
+                body.setVisible(open_)
+                self._set_section_chevron(hdr, open_)
+        host.setVisible(not wide)
+        if outer is not None:
+            # Whichever half is on screen gets the slack.
+            outer.setStretch(0, 1 if wide else 0)
+            outer.setStretch(1, 0 if wide else 1)
+
+    def _rail_sections(self, card):
+        """[(header, body)] in layout order — _collapsify_rail puts each
+        group directly after the header that introduces it."""
+        lay = card.layout()
+        out, pending = [], None
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if w is None:
+                continue
+            if self._is_section_header(w):
+                pending = w
+            elif pending is not None:
+                out.append((pending, w))
+                pending = None
+        return out
+
+    def _unfold_sections(self, w):
+        """Open any folded rail section that HOLDS `w`.
+
+        _collapsify_rail closes every section but the first on a dense rail
+        (Tropical), and a closed section's body is HIDDEN. Everything that
+        points at a row -- a palette reveal, a hub click aiming a row, a
+        scroll-into-view -- was therefore able to arm a control nobody could
+        see: the tab changed, the field filled, the flash played on a hidden
+        widget, and the screen did not move. That is exactly what "I searched
+        for it, it took me to the tab, and it is not there" looks like.
+
+        Cheap and idempotent, so the callers just call it. A widget on no
+        rail (State Maps cards, Utilities) matches nothing and falls through.
+        """
+        if w is None:
+            return
+        for card in (getattr(self, "_specialty_rail_cards", None) or {}).values():
+            try:
+                if not card.isAncestorOf(w):
+                    continue
+                for hdr, body in self._rail_sections(card):
+                    if body.isHidden() and (body is w or body.isAncestorOf(w)):
+                        body.setVisible(True)
+                        self._set_section_chevron(hdr, True)
+            except RuntimeError:
+                continue                      # card destroyed mid-teardown
+
+    @staticmethod
+    def _is_section_header(w):
+        """A _section_header widget, told apart by the two things only it
+        has: a Header label behind an AccentTick."""
+        return (w.findChild(QLabel, "Header") is not None
+                and w.findChild(QFrame, "AccentTick") is not None)
+
+    def _set_section_chevron(self, hdr, open_):
+        lab = hdr.findChild(QLabel, "Header")
+        if lab is None:
+            return
+        base = getattr(lab, "_fb_base", None)
+        if base is None:
+            base = lab._fb_base = lab.text()
+        lab.setText(("\u25be " if open_ else "\u25b8 ") + base)
+
+    def _collapsify_rail(self, card, fold_extra=False):
+        """Make a rail's section headers fold the rows beneath them.
+
+        A post-pass, like _fit_to_rail, so the rows themselves stay ordinary
+        _hrow calls that know nothing about this. It walks the column, groups
+        each run of rows under the header that introduced it, and hangs the
+        group off a click on that header.
+
+        WHY IT IS NOT OPTIONAL ON TROPICAL. Thirteen rows wrapped into a
+        268px column is 2218px of rail -- about three screens, against the
+        450px the same rows take across a full-width page. Without folding,
+        moving Tropical to a rail trades a readable width for a scroll that
+        buries eleven of its thirteen products. `fold_extra` closes every
+        section but the first, which is what makes the trade worth taking;
+        the sparse tabs (one or two sections, four rows at most) are left
+        open because they have nothing to hide.
+        """
+        lay = card.layout()
+        widgets = []
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                widgets.append(w)
+        groups, cur = [], None
+        for w in widgets:
+            if self._is_section_header(w):
+                cur = (w, [])
+                groups.append(cur)
+            else:
+                if cur is None:                  # rows before any header
+                    cur = (None, [])
+                    groups.append(cur)
+                cur[1].append(w)
+        for i, (hdr, kids) in enumerate(groups):
+            if hdr is not None:
+                lay.addWidget(hdr)
+            body = QWidget()
+            bv = QVBoxLayout(body)
+            bv.setContentsMargins(0, 0, 0, 0)
+            bv.setSpacing(4)
+            for k in kids:
+                bv.addWidget(k)
+            lay.addWidget(body)
+            if hdr is None:
+                continue
+            hdr.setCursor(Qt.CursorShape.PointingHandCursor)
+            hdr.setToolTip("Click to fold this section")
+
+            def _click(_e, b=body, h=hdr):
+                # isHidden, not isVisible. isVisible() is the EFFECTIVE state
+                # — False for every widget on a sub-tab that is not current,
+                # and False for the whole window until it is shown — so
+                # `not b.isVisible()` reads "closed" for a section that is
+                # merely off-screen and the toggle could only ever open. What
+                # is wanted is the explicit state, which is isHidden().
+                show = b.isHidden()
+                b.setVisible(show)
+                self._set_section_chevron(h, show)
+            hdr.mousePressEvent = _click
+            open_ = not (fold_extra and i > 0)
+            body.setVisible(open_)
+            self._set_section_chevron(hdr, open_)
+
+    def _fit_specialty_rails(self):
+        """Shrink the rail tabs' rows to the column, once their rows exist."""
+        usable = self._RAIL_W - 28
+        for name, card in self._specialty_rail_cards.items():
+            try:
+                self._snapshot_rail(card)
+                self._fit_to_rail(card, usable)
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("specialty rail fit skipped: %s", e)
+            try:
+                # Fold all but the first section on the tabs dense enough to
+                # need it. Six rows is where a wrapped rail stops fitting the
+                # column it is in; only Tropical (thirteen) is over it.
+                rows = [w for w in card.findChildren(QWidget)
+                        if w.parentWidget() is card]
+                card._fb_rail_rows = rows
+                self._collapsify_rail(card, fold_extra=len(rows) > 6)
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("specialty rail fold skipped: %s", e)
+
     def setup_specialty_plots_tab(self):
         page = self._tab_pages["Specialty Plots"]
         lay = page.layout()
@@ -12424,11 +19675,37 @@ class WeatherLauncherApp(QMainWindow):
         # Rows the hub's "set"/"point" payloads flash, by name (filled in as
         # the rows are built below); keep the hub map in step with the tabs.
         self._specialty_named_rows = {}
-        sub.currentChanged.connect(self._push_specialty_mode)
+        sub.currentChanged.connect(self._apply_specialty_mode)
         sub_pages = {}
+        # Rail-style sub-tabs: controls in a narrow left column, the hub map
+        # beside them taking the whole height, the way Mesoanalysis and
+        # Satellite & Radar are laid out.
+        #
+        # WHY THIS SHAPE. Seven of the eight sub-tabs are four rows or fewer
+        # (Space & Astro is four, Windrose and Snow are one), so a full-width
+        # page spends most of its height on nothing while the shared map is
+        # letterboxed into a 330px strip above it. A rail puts each row at a
+        # readable width, drops Generate directly under the controls it runs
+        # instead of a screen's width away, and hands the map the space it
+        # was always short of.
+        #
+        # Space & Astro first because it is the worst offender for wasted
+        # height and small enough to prove the reflow. Tropical is thirteen
+        # rows and several of them are wide; it wants its own pass.
+        self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
+                                     "Windrose", "Space & Astro", "Climate",
+                                     "Hydrology", "Snow")
+        self._specialty_rail_hosts = {}
+        self._specialty_rail_cards = {}
+        self._specialty_rail_scrolls = {}
+        self._specialty_rail_outers = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
+            if name in self._specialty_rail_tabs:
+                sub_pages[name] = self._build_specialty_rail(sp, name)
+                sub.addTab(sp, name.replace("&", "&&"))
+                continue
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
             spl.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -12442,7 +19719,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Aviation: Skew-T + Cross-section ---
         avn = sub_pages["Aviation"]
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         r.addWidget(_bold("Skew-T"))
         # Analysis leads and is the default: it plots forecast hour 0 of the
         # freshest run at the nearest BUFKIT site, which is the same profile
@@ -12475,24 +19752,27 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Plot", self.on_run_skewt, width=50))
         self.skewt_type.currentTextChanged.connect(self.toggle_skewt_fields)
+        # Named so a site picked off the Aviation globe can flash the row it
+        # just aimed, the way a hazard flashes the AIR/SIGMET row.
+        self._specialty_named_rows["skewt"] = r.parentWidget()
 
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         r.addWidget(_bold("Cross-Sect"))
-        self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start, 1)
-        _LazyCompleter(self.cross_start, _airport_items, self)
+        self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start)
+        _LazyCompleter(self.cross_start, _route_airport_items, self)
         self.cross_via = _entry("Via waypoint(s), space-separated (opt)")
         self.cross_via.setToolTip("Optional intermediate waypoints (ICAO or lat,lon), separated "
                                   "by spaces, e.g. 'KMEM 32.9,-97.0'. Legs follow great circles.")
-        r.addWidget(self.cross_via, 1)
-        self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end, 1)
-        _LazyCompleter(self.cross_end, _airport_items, self)
+        r.addWidget(self.cross_via)
+        self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end)
+        _LazyCompleter(self.cross_end, _route_airport_items, self)
         self.cross_steps = _entry("Steps", width=60); r.addWidget(self.cross_steps)
         route_b = _btn("🗺 Route", self.on_cross_route_map, width=76, kind="outline")
         route_b.setToolTip("Draw the route on a map — click waypoints in order "
                            "(snaps to airports), then ✓ Use route")
         r.addWidget(route_b)
 
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         self.cross_model = _combo(["GFS", "RAP", "HRRR"], "GFS", width=80)
         self.cross_model.setToolTip("GFS: global, ~1 week archive, 16-day forecast. RAP 13km: CONUS, "
                                     "~1 month archive. HRRR 2.5km: CONUS, ~4 days; its feed only has "
@@ -12531,7 +19811,7 @@ class WeatherLauncherApp(QMainWindow):
         # AIR/SIGMET hazard map (airsigmet_map.py) — active AIRMET/SIGMET polygons
         # from the NWS AWC (ADDS) feed, color-coded by hazard. Area product, so it
         # lives here as a map; the per-station text view is `mets` under Utilities.
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         r.addWidget(_bold("AIR/SIGMET Map"))
         self.airsig_region = _combo(
             ["conus", "global", "atlantic", "pacific", "epac"], "conus", width=100)
@@ -12560,7 +19840,7 @@ class WeatherLauncherApp(QMainWindow):
         # (NHC advisories + the NRL/JTWC worldwide feed) and aim every
         # per-storm row below at the chosen system in one click. Fields stay
         # hand-editable — this fills, it doesn't gate.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         self.storm_pick_btn = _btn("🌀 Pick active storm…",
                                    self.on_pick_active_storm, width=170,
                                    kind="outline")
@@ -12571,13 +19851,71 @@ class WeatherLauncherApp(QMainWindow):
             "this section. TC Discussion covers NHC + JTWC storms but not "
             "invests; Aircraft Recon is NHC-only.")
         r.addWidget(self.storm_pick_btn)
+        # The same pick, as a MAP. The dropdown answers "what is alive";
+        # this answers "what is alive AND where, and which of them matters
+        # to me" -- which is the question a list cannot be asked. Both aim
+        # the same rows through _apply_active_storm, so neither is the
+        # authority and using one never rules out the other.
+        self.storm_globe_btn = _btn("\U0001f30e Storm globe…",
+                                    self.on_storm_globe, width=150,
+                                    kind="outline")
+        self.storm_globe_btn.setToolTip(
+            "Every live system worldwide on the spinnable globe: position, "
+            "best track, official forecast and cone, the guidance plume, "
+            "the 34/50/64 kt wind field, and NHC's genesis areas — over SST "
+            "or deep-layer shear, each layer switchable on the map. Click a "
+            "system to aim every row in this section at it.")
+        if fb_storm_globe is None or not HAVE_WEBENGINE:
+            self.storm_globe_btn.setEnabled(False)
+            self.storm_globe_btn.setToolTip(
+                "The storm globe needs QtWebEngine and fb_storm_globe; this "
+                "install has neither reaching it. The picker beside it works "
+                "regardless.")
+        r.addWidget(self.storm_globe_btn)
+        # What is ALREADY on disk for the picked storm. The tropical
+        # products are rendered on their own schedule, so by the time you
+        # pick a cyclone the cone, the spaghetti, the SST and the marine
+        # messages are usually sitting in the output tree already -- this
+        # opens them instead of making you generate them again and wait.
+        self.storm_made_btn = _btn("\U0001f5bc No products yet",
+                                   self.on_open_storm_products, width=160,
+                                   kind="outline")
+        self.storm_made_btn.setEnabled(False)
+        self.storm_made_btn.setToolTip("Pick a storm first.")
+        r.addWidget(self.storm_made_btn)
         self.storm_pick_status = QLabel("")
         self.storm_pick_status.setObjectName("Muted")
         r.addWidget(self.storm_pick_status)
         r.addStretch(1)
+        # The constant build. Everything below this header is rendered in the
+        # background for every live system worldwide, so the tab is FULL when
+        # you open it rather than a set of buttons to start waiting at. Same
+        # shape as the mesoanalysis globe's 🔁 Auto: one subprocess at a time,
+        # skipping whatever is already fresh on disk.
+        self.trop_auto = QCheckBox("🔁 Auto")
+        self.trop_auto.setChecked(True)
+        self.trop_auto.setToolTip(
+            "Build the tropical products by themselves, starting when the "
+            "splash screen closes.\n"
+            "Covers every live cyclone worldwide (NHC and JTWC both) — "
+            "tracker, shear trend, AI discussion, recon — plus each basin's "
+            "genesis outlook, shear map, SST and wave field.\n"
+            "One at a time, in its own process, so nothing here competes with "
+            "a chart you asked for. Anything already rendered recently — by "
+            "this, by the watch scripts or by hand — is skipped, and what it "
+            "tries is remembered across restarts, so relaunching does not "
+            "start the whole set over.\n"
+            "Meso Model is left out: a GRIB download per storm is too heavy "
+            "to run unasked. (Bathymetry is not a tropical product at all "
+            "any more — it is on the Hydrology tab.)")
+        self.trop_auto.toggled.connect(self._trop_auto_toggled)
+        r.addWidget(self.trop_auto)
+        self.trop_auto_status = QLabel("")
+        self.trop_auto_status.setObjectName("Muted")
+        r.addWidget(self.trop_auto_status)
         self._active_storm_rows = []
 
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Storm Tracker"))
         self.trop_storm_id = _entry("Storm ID (e.g. AL08 or WP95)", width=150)
         r.addWidget(self.trop_storm_id)
@@ -12596,7 +19934,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # Tropical meso models (HAFS/HWRF/HMON) — per-storm, so it lives with
         # the tracker rather than at the bottom of the tab.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Meso Model"))
         self.meso_storm = _entry("TC (09W, WP092026)", width=130); r.addWidget(self.meso_storm)
         self.meso_model = _combo(["HAFS-A", "HAFS-B", "HWRF", "HMON",
@@ -12618,7 +19956,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         self._active_storm_rows.append(r.parentWidget())
 
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         ind = QLabel(""); ind.setFixedWidth(44); r.addWidget(ind)
         r.addWidget(QLabel("FHR"))
         self.meso_fhr = _combo([str(h) for h in range(0, 127, 6)], "0", width=68, editable=True)
@@ -12632,7 +19970,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # TC diagnostics: CIMSS-style shear trend + satellite intensity consensus,
         # in the FrostByte theme (tc_diagnostics.py). See sat_tcweb / NRL notes.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Diagnostics"))
         self.tcdiag_storm = _entry("TC (09W, WP092026)", width=140)
         r.addWidget(self.tcdiag_storm)
@@ -12653,8 +19991,11 @@ class WeatherLauncherApp(QMainWindow):
         # Cumulative ACE: season-to-date basin ACE or a single storm's running
         # ACE from the best track (tc_ace.py). Not an active-storm row -- the
         # season chart is useful even with nothing on the map.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Cumulative ACE"))
+        # Kept as its own handle: the hub's JTWC-region boxes aim THIS row
+        # and nothing else, so it is the only thing that may flash for them.
+        self._specialty_ace_row = r.parentWidget()
         self.tcace_target = _entry("Basin (WP) or TC (12W)", width=140)
         r.addWidget(self.tcace_target)
         self.tcace_product = _combo(["Season ACE (Basin)", "Storm ACE"],
@@ -12672,7 +20013,7 @@ class WeatherLauncherApp(QMainWindow):
         # model spread by tau, who's left/right of the official track, what the
         # intensity aids support. Needs an Anthropic key, so the Generate button
         # is gated on one being configured.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Discussion"))
         self.tcdisc_storm = _entry("storm (Erin, AL05, WP12) — blank = pick",
                                    width=210)
@@ -12739,9 +20080,12 @@ class WeatherLauncherApp(QMainWindow):
         self._active_storm_rows.append(r.parentWidget())
 
         # Hurricane Hunter recon (tc_recon.py): HDOB flight-track map + time
-        # series for the newest NOAA/USAF mission (NHC recon archive is
-        # near-real-time; --date/--year in the CLI reach archived flights).
-        r = _hrow(trop)
+        # series for one NOAA/USAF mission (NHC recon archive is near-real-time;
+        # --date/--year in the CLI reach archived flights). A well-covered storm
+        # has three or four aircraft in the same 4-day window — hence the ⟳
+        # mission picker, so Generate plots the flight you meant rather than
+        # whichever one transmitted last.
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Aircraft Recon"))
         self.recon_basin = _combo(["Both basins", "Atlantic", "E. Pacific"],
                                   "Both basins", width=120)
@@ -12753,7 +20097,7 @@ class WeatherLauncherApp(QMainWindow):
                                      "Drop Composite Sheet", "Everything"],
                                     "Track Map + Time Series", width=180)
         self.recon_product.setToolTip(
-            "Newest Hurricane Hunter mission in the last 4 days (HDOB via NHC):\n"
+            "What to draw for the mission the picker holds (HDOB via NHC):\n"
             "Track map — flight path, FL wind barbs + SFMR dots on the "
             "Saffir-Simpson scale, vortex fixes, dropsonde splash points.\n"
             "Time series — FL/peak/SFMR winds, extrap pressure/D-value + height, "
@@ -12764,6 +20108,38 @@ class WeatherLauncherApp(QMainWindow):
             "Storm filter accepts a name (ERIN), ATCF id (AL05/EP052026) or "
             "callsign (AF308, NOAA2).")
         r.addWidget(self.recon_product)
+        # Which FLIGHT. Storms under real coverage get a fix pass, a
+        # surveillance leg and the next tasking all inside the scan window, so
+        # "the newest mission" is a coin toss between aircraft doing entirely
+        # different jobs. ⟳ inventories them; the menu carries each mission's
+        # CALLSIGN-MISSIONID as item data.
+        self.recon_mission = _combo(width=215)
+        self.recon_mission.view().setMinimumWidth(560)
+        self.recon_mission.setToolTip(
+            "Which flight to plot.\n"
+            "Newest mission — whichever aircraft transmitted last (the old "
+            "behavior). Fine for one plane on one storm; a coin toss when "
+            "several are working it.\n"
+            "All missions — renders every flight in the window in one run, so a "
+            "whole day of coverage lands in the result deck together.\n"
+            "⟳ — scan the archive and list the missions by name: aircraft, "
+            "storm, times, pass type, and ob/fix/drop counts. Pick the P-3 "
+            "eyewall pass or the G-IV surveillance leg deliberately. Honors the "
+            "basin + storm filters, and changing either clears the list.")
+        self._fill_recon_missions()
+        r.addWidget(self.recon_mission)
+        self.recon_find_btn = _btn("⟳", self.on_recon_find_missions, width=28,
+                                   kind="outline")
+        self.recon_find_btn.setToolTip("List the recon missions flown in the "
+                                       "last 4 days (one archive scan).")
+        r.addWidget(self.recon_find_btn)
+        # A filter change invalidates the inventory: a mission id from the other
+        # basin (or another storm) can't be plotted under the new filter, so drop
+        # back to the standing choices instead of holding a stale pick.
+        self.recon_basin.currentTextChanged.connect(
+            lambda *_: self._fill_recon_missions())
+        self.recon_storm.textChanged.connect(
+            lambda *_: self._fill_recon_missions())
         r.addStretch(1)
         self.recon_planned_btn = _btn("Planned", self.on_planned_recon,
                                       width=75, kind="outline")
@@ -12795,7 +20171,7 @@ class WeatherLauncherApp(QMainWindow):
             "Basin Environment",
             "Basin-wide genesis + environment — a hub basin box aims all of "
             "these at once."))
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Trop Outlook"))
         self.trop_outlook_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
                                          "Atlantic", width=130)
@@ -12810,7 +20186,7 @@ class WeatherLauncherApp(QMainWindow):
         # Deep-layer shear favorability map (companion to the basin outlook;
         # ATL shares the outlook's composite-IR grid cache, WPac the SLIDER
         # GeoColor fetch, so running outlook+shear costs one background fetch).
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Wind Shear"))
         self.shear_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"], "Atlantic", width=130)
         r.addWidget(self.shear_basin)
@@ -12822,12 +20198,12 @@ class WeatherLauncherApp(QMainWindow):
 
         trop.addWidget(_section_header(
             "Ocean & Marine",
-            "The sea itself — surface temperature and currents, waves and "
-            "swell, seabed depth."))
+            "The sea itself — surface temperature and currents, waves "
+            "and swell. (Seabed depth is on the Hydrology tab.)"))
 
         # SST + surface currents (split out of the ATL outlook 2026-07;
         # the RTOFS cache file is global, so both basins share one download).
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Ocean / SST"))
         self.sst_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"], "Atlantic", width=130)
         r.addWidget(self.sst_basin)
@@ -12840,7 +20216,7 @@ class WeatherLauncherApp(QMainWindow):
         # download serves every region (cached like RTOFS). fhr=0 is the analysis
         # nowcast; a forecast hour steps the same file. "Point forecast" uses the
         # lat/lon box and ignores the region.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Waves / Swell"))
         self.wave_product = _combo(
             ["Sig wave height", "Primary swell", "Wind-sea", "Swell trains",
@@ -12860,58 +20236,11 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_basin_rows.append(r.parentWidget())
         self._specialty_named_rows["waves"] = r.parentWidget()
 
-        # Bathymetry — how deep the water is, from NOAA NCEI's multi-resolution
-        # DEM mosaic. It sits with the ocean products rather than in its own tab
-        # because it answers the same kind of question as SST and waves; it is
-        # NOT basin-scoped, so it stays out of _specialty_basin_rows. The
-        # interactive browser tool in bathy/ is the other half of this product —
-        # that one is for exploring, this one renders a briefing image.
-        r = _hrow(trop)
-        r.addWidget(_bold("Bathymetry"))
-        self.bathy_product = _combo(
-            ["Depth map", "Slope", "Ruggedness", "Profile (route)", "Spot depth"],
-            "Depth map", width=130)
-        self.bathy_product.setToolTip(
-            "Depth map — seabed elevation, shaded and contoured\n"
-            "Slope / Ruggedness — terrain derivatives, water only\n"
-            "Profile (route) — depth cross-section along a track\n"
-            "Spot depth — one location, with a GMRT cross-check")
-        r.addWidget(self.bathy_product)
-        self.bathy_loc = _entry("place, coords, bbox:, utm:, @file.gpx", width=260)
-        self.bathy_loc.setToolTip(
-            "Anything the location parser understands:\n"
-            "  Monterey Bay · Mariana Trench        (marine place names)\n"
-            "  36.75, -122.0 · 36 45N 122 00W       (decimal / DDM / DMS)\n"
-            "  bbox:-122.2,36.55,-121.75,36.95      (an explicit box)\n"
-            "  utm:11S 385745 3768365 · 849VCWC8+R9 (UTM / plus code)\n"
-            "  @track.gpx · @area.geojson           (a file)\n"
-            "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
-            "Ambiguous input is reported on the map, never silently guessed.")
-        r.addWidget(self.bathy_loc, 1)
-        self.bathy_span = _entry("span °", width=64)
-        self.bathy_span.setToolTip("Box size in degrees when the location is a "
-                                   "single point (default 0.5, or 0.2 for a spot "
-                                   "depth). Ignored for a bbox or a file.")
-        r.addWidget(self.bathy_span)
-        bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
-        r.addStretch(1)
-        # The other half of the product: a live map you click, rather than a
-        # rendered image. Own window, own local server (see on_open_bathy_map).
-        map_b = _btn("🗺  Map", self.on_open_bathy_map, width=78, kind="outline")
-        map_b.setToolTip(
-            "Open the interactive bathymetry map — click any point for a spot "
-            "depth, click a route for a profile, shift-drag a box for area\n"
-            "statistics, and hover anywhere for a live readout. Use this to "
-            "explore; use Generate for a briefing image of what you found.")
-        r.addWidget(map_b)
-        r.addWidget(_btn("Generate", self.on_run_bathy, width=60))
-        self._specialty_named_rows["bathy"] = r.parentWidget()
-
         # --- Meteograms ---
         met = sub_pages["Meteograms"]
-        r = _hrow(met)
+        r = _hrow(met, flow=True)
         r.addWidget(_bold("Meteogram"))
-        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao, 1)
+        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao)
         _LazyCompleter(self.meteogram_icao, _airport_items, self)
         met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
         met_map_b.setToolTip("Pick the station on a map — nearest site to the "
@@ -12921,10 +20250,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_meteogram, width=60))
 
-        r = _hrow(met)
+        r = _hrow(met, flow=True)
         r.addWidget(_bold("Fcst Meteo"))
         self.fcst_meteo_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.fcst_meteo_loc, 1)
+        r.addWidget(self.fcst_meteo_loc)
         _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
         self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
         r.addStretch(1)
@@ -12934,10 +20263,10 @@ class WeatherLauncherApp(QMainWindow):
         # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
         # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
         # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
-        r = _hrow(met)
+        r = _hrow(met, flow=True)
         r.addWidget(_bold("Ens Plume"))
         self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.gefs_plume_loc, 1)
+        r.addWidget(self.gefs_plume_loc)
         _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
         self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
         r.addWidget(self.gefs_plume_hours)
@@ -12948,7 +20277,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Windrose ---
         wind = sub_pages["Windrose"]
-        r = _hrow(wind)
+        r = _hrow(wind, flow=True)
         r.addWidget(_bold("Windrose"))
         self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
         _LazyCompleter(self.windrose_icao, _airport_items, self)
@@ -12969,9 +20298,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_windrose, width=60))
 
         # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
-        # arctic_polar.py) moved to Regional Maps → POLAR section, where they sit
-        # beneath their ANTARCTICA / ARCTIC sector counterparts. Their widgets
-        # (self.polar_* / self.arc_polar_*) and handlers live there now.
+        # arctic_polar.py) moved to the regional launcher's POLAR section
+        # (Mesoanalysis › Products), where they sit beneath their ANTARCTICA /
+        # ARCTIC sector counterparts. Their widgets (self.polar_* /
+        # self.arc_polar_*) and handlers live there now.
 
         # --- Space & Astro: sun/moon/twilight (astro.py) + SWPC aurora disc
         #     + space-weather charts + HF propagation maps -------------------
@@ -12984,9 +20314,9 @@ class WeatherLauncherApp(QMainWindow):
             "twilight."))
 
         # Row 0 — Astro: sun/moon rise-set, twilight, moon phase (astro.py).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Astro"))
-        self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc, 1)
+        self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc)
         _LazyCompleter(self.astro_loc, _world_airport_items, self)
         self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
@@ -12994,13 +20324,35 @@ class WeatherLauncherApp(QMainWindow):
         self.astro_time = _entry("Time HH:MM (opt)", width=120); r.addWidget(self.astro_time)
         self._wire_time_entry(self.astro_time, colon=True)
         self.astro_light = _switch("Light"); r.addWidget(self.astro_light)
-        self.astro_interactive = _switch("Interactive"); r.addWidget(self.astro_interactive)
+        self.astro_interactive = _switch("Interactive")
+        self.astro_interactive.setToolTip(
+            "Render the poster as a live figure in the app — pan, zoom and hover "
+            "the Sun, Moon, planets, stars and deep-sky objects for their az/alt, "
+            "phase, magnitude and distance — instead of writing a PNG. Nothing is "
+            "saved: press 💾 in the viewer, or turn this off, to get a file.")
+        r.addWidget(self.astro_interactive)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_astro, width=60))
+        # The same sky, running: one dome panel on a clock instead of a poster
+        # of one instant. Ignores the Date/Time boxes — it opens on now, and the
+        # window's own transport is what moves it.
+        live_b = _btn("🌌 Live Sky", self.on_run_live_sky, width=104,
+                      kind="outline")
+        live_b.setToolTip(
+            "Open the sky over this location as a live panel: the Sun, Moon, "
+            "planets and stars moving as time passes. Real time, or compressed "
+            "up to a day every ten seconds; scrub ±24 h and come back to now.")
+        r.addWidget(live_b)
         # Global daylight/twilight world map — ignores the location field; the
         # Date/Time boxes above are reused as UTC when set.
-        r.addWidget(_btn("🌍 Sun Map", self.on_run_sun_map, width=96,
-                         kind="outline"))
+        sunmap_b = _btn("🌍 Sun Map", self.on_run_sun_map, width=96,
+                        kind="outline")
+        sunmap_b.setToolTip(
+            "Whole-globe daylight and twilight: where the Sun is up, with the "
+            "civil / nautical / astronomical tiers on the night side. It covers "
+            "the world, so it IGNORES the Location box — and the Date/Time "
+            "boxes are read as UTC, not local.")
+        r.addWidget(sunmap_b)
         self._specialty_named_rows["astro"] = r.parentWidget()
 
         spacewx.addWidget(_section_header(
@@ -13009,7 +20361,7 @@ class WeatherLauncherApp(QMainWindow):
             "propagation."))
 
         # Row 1 — OVATION polar aurora disc (space_wx.py aurora).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Aurora (polar disc)"))
         self.spacewx_product = _combo(["aurora"], "aurora", width=96)
         r.addWidget(self.spacewx_product)
@@ -13024,7 +20376,7 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_aurora_row = r.parentWidget()
 
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Space Weather"))
         self.spacewx_chart = _combo(["swx", "bands"], "swx", width=96)
         r.addWidget(self.spacewx_chart)
@@ -13034,7 +20386,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_space_wx_chart, width=60))
 
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("HF Propagation"))
         self.radiohf_product = _combo(["muf", "fof2", "drap", "grayline"],
                                       "muf", width=110)
@@ -13046,7 +20398,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Climate & Teleconnections (the slow modes that steer weeks-seasons)
         clim = sub_pages["Climate"]
-        r = _hrow(clim)
+        r = _hrow(clim, flow=True)
         r.addWidget(_bold("Climate / Teleconnections"))
         self.climate_product = _combo(
             ["MJO phase diagram", "ENSO monitor", "Teleconnections (AO/NAO/PNA)"],
@@ -13060,7 +20412,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_climate, width=60))
 
         # Departure-from-normal maps: GFS analysis − NCEP 1991-2020 daily LTM.
-        r = _hrow(clim)
+        r = _hrow(clim, flow=True)
         r.addWidget(_bold("Anomaly maps"))
         self.anomaly_product = _combo(
             ["500-hPa height", "2-m temperature", "MSLP"],
@@ -13076,9 +20428,60 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_anomaly, width=60))
         self._specialty_named_rows["anomaly"] = r.parentWidget()
 
+        # CFSv2 seasonal outlooks — the same departure-from-normal idea as the
+        # row above, but for next month/season instead of today, and against the
+        # MODEL's own hindcast climatology so its seasonal drift cancels.
+        r = _hrow(clim, flow=True)
+        r.addWidget(_bold("CFS Seasonal"))
+        self.cfs_product = _combo(
+            ["2-m temperature", "Precipitation", "Sea-surface temp",
+             "500-hPa height", "Hovmöller (monthly)",
+             "Hovmöller (weekly, big DL)"],
+            "2-m temperature", width=210)
+        r.addWidget(self.cfs_product)
+        self.cfs_region = _combo(
+            ["Global", "N. Hemisphere", "S. Hemisphere", "CONUS",
+             "North America", "Europe", "Tropical Pacific", "Atlantic"],
+            "Global", width=150)
+        r.addWidget(self.cfs_region)
+        r.addWidget(QLabel("lead:"))
+        self.cfs_lead = _combo([f"+{k} mo" for k in range(0, 9)], "+1 mo",
+                               width=78)
+        r.addWidget(self.cfs_lead)
+        self.cfs_span = _combo(["1 month", "3-month season"], "1 month",
+                               width=132)
+        r.addWidget(self.cfs_span)
+        self.cfs_members = _entry("members (dflt 16)", width=132)
+        r.addWidget(self.cfs_members)
+        gl = QLabel("CFSv2 vs its own 1992–2019 hindcast normal · first run "
+                    "fetches (~1 min)")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_cfs_maps, width=60))
+        self._specialty_named_rows["cfs"] = r.parentWidget()
+
+        # The time-series half: the ENSO plume everyone watches, and a
+        # month-by-month outlook for one point.
+        r = _hrow(clim, flow=True)
+        r.addWidget(_bold("CFS ENSO / Point"))
+        self.cfs_plume_product = _combo(
+            ["Niño-3.4 plume", "Niño-3 plume", "Niño-4 plume",
+             "Niño-1+2 plume", "Point seasonal outlook"],
+            "Niño-3.4 plume", width=185)
+        r.addWidget(self.cfs_plume_product)
+        self.cfs_meteo_loc = _entry("point outlook: ICAO or lat/lon "
+                                    "(e.g. KATL or 34.1/-84.8)")
+        r.addWidget(self.cfs_meteo_loc)
+        _LazyCompleter(self.cfs_meteo_loc, _airport_items, self)
+        gl = QLabel("plume = 9-month ENSO tracks · point = monthly T/precip bars")
+        gl.setObjectName("Muted"); r.addWidget(gl)
+        r.addStretch(1)
+        r.addWidget(_btn("Generate", self.on_run_cfs_plume, width=60))
+        self._specialty_named_rows["cfs_plume"] = r.parentWidget()
+
         # --- Hydrology: NOAA National Water Model / NWPS river flood & flow ---
         hyd = sub_pages["Hydrology"]
-        r = _hrow(hyd)
+        r = _hrow(hyd, flow=True)
         r.addWidget(_bold("River Flood / Streamflow"))
         self.hydro_product = _combo(
             ["Flood status (observed)", "Flood outlook (forecast)", "Streamflow"],
@@ -13098,10 +20501,10 @@ class WeatherLauncherApp(QMainWindow):
         # click 🗺 to pick a gauge on a map) and get its stage trace +
         # flood-category bands (the same 'gauge' product the click-to-inspect
         # "River gauge here" menu produces).
-        r = _hrow(hyd)
+        r = _hrow(hyd, flow=True)
         r.addWidget(_bold("Single River Gauge"))
         self.hydro_gauge_loc = _entry("UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon")
-        r.addWidget(self.hydro_gauge_loc, 1)
+        r.addWidget(self.hydro_gauge_loc)
         gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
@@ -13109,9 +20512,62 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
         self._specialty_named_rows["hydro_gauge"] = r.parentWidget()
 
+        # --- Seabed: bathymetry (NOAA NCEI multi-resolution DEM) ---
+        #
+        # Water depth is the same question the river rows ask, pointed
+        # the other way: how much water is there, and where does the bed
+        # sit under it. It lived on Tropical (beside SST and waves) until
+        # 2026-09; there it was the last row of a folded 'Ocean & Marine'
+        # section on the densest tab in the app, which is a place you find
+        # only if you already know it is there. Evan searched for it, was
+        # taken to Tropical, and still could not see it.
+        #
+        # NOT basin-scoped, so it stays out of _specialty_basin_rows -- the
+        # Tropical hub's ocean click still fills bathy_loc from over here.
+        r = _hrow(hyd, flow=True)
+        r.addWidget(_bold("Bathymetry"))
+        self.bathy_product = _combo(
+            ["Depth map", "Slope", "Ruggedness", "Profile (route)", "Spot depth"],
+            "Depth map", width=130)
+        self.bathy_product.setToolTip(
+            "Depth map — seabed elevation, shaded and contoured\n"
+            "Slope / Ruggedness — terrain derivatives, water only\n"
+            "Profile (route) — depth cross-section along a track\n"
+            "Spot depth — one location, with a GMRT cross-check")
+        r.addWidget(self.bathy_product)
+        self.bathy_loc = _entry("place, coords, bbox:, utm:, @file.gpx", width=260)
+        self.bathy_loc.setToolTip(
+            "Anything the location parser understands:\n"
+            "  Monterey Bay · Mariana Trench        (marine place names)\n"
+            "  36.75, -122.0 · 36 45N 122 00W       (decimal / DDM / DMS)\n"
+            "  bbox:-122.2,36.55,-121.75,36.95      (an explicit box)\n"
+            "  utm:11S 385745 3768365 · 849VCWC8+R9 (UTM / plus code)\n"
+            "  @track.gpx · @area.geojson           (a file)\n"
+            "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
+            "Ambiguous input is reported on the map, never silently guessed.")
+        r.addWidget(self.bathy_loc)
+        self.bathy_span = _entry("span °", width=64)
+        self.bathy_span.setToolTip("Box size in degrees when the location is a "
+                                   "single point (default 0.5, or 0.2 for a spot "
+                                   "depth). Ignored for a bbox or a file.")
+        r.addWidget(self.bathy_span)
+        bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
+        r.addStretch(1)
+        # The other half of the product: a live map you click, rather than a
+        # rendered image. Own window, own local server (see on_open_bathy_map).
+        map_b = _btn("🗺  Map", self.on_open_bathy_map, width=78, kind="outline")
+        map_b.setToolTip(
+            "Open the interactive bathymetry map — click any point for a spot "
+            "depth, click a route for a profile, shift-drag a box for area\n"
+            "statistics, and hover anywhere for a live readout. Use this to "
+            "explore; use Generate for a briefing image of what you found.")
+        r.addWidget(map_b)
+        r.addWidget(_btn("Generate", self.on_run_bathy, width=60))
+        self._specialty_named_rows["bathy"] = r.parentWidget()
+
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
         snow = sub_pages["Snow"]
-        r = _hrow(snow)
+        r = _hrow(snow, flow=True)
         r.addWidget(_bold("Snow Depth / SWE / Snowfall"))
         self.snow_product = _combo(
             ["Snow depth (SNODAS)", "Snow water equiv (SNODAS)",
@@ -13135,6 +20591,9 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_snow, width=60))
         self._specialty_named_rows["snow"] = r.parentWidget()
+
+        # Every row now exists, so the rail tabs can be shrunk to their column.
+        self._fit_specialty_rails()
 
     def on_run_space_wx(self):
         # Standalone SWPC polar renderer (OVATION aurora; keyless JSON feed).
@@ -13233,9 +20692,10 @@ class WeatherLauncherApp(QMainWindow):
                 self.on_run_au()
 
     def _goto_polar_tab(self, arctic=False):
-        """Navigate to Regional Maps → POLAR section (the round circumpolar
-        charts). `arctic` picks which counterpart row to scroll to / flash:
-        the Arctic (N-POLAR) or Antarctic (S-POLAR) circumpolar overview."""
+        """Navigate to the Products view's POLAR section (the round
+        circumpolar charts). `arctic` picks which counterpart row to scroll
+        to / flash: the Arctic (N-POLAR) or Antarctic (S-POLAR) circumpolar
+        overview."""
         self._goto_tab("Regional Maps")
         w = getattr(self, "arc_polar_product" if arctic else "polar_product", None)
         if w is not None:
@@ -13245,15 +20705,16 @@ class WeatherLauncherApp(QMainWindow):
     def on_ant_domain_map(self, fcst=False):
         """Antarctica rows (analysis + forecast): pick the sector on a map.
         A full-width POLAR pseudo-box sits behind the sector boxes — clicking
-        it jumps to Regional Maps → POLAR (the S-POLAR row), where the round
-        whole-continent charts live (this is THE discoverable path)."""
+        it jumps to the Products view's POLAR section (the S-POLAR row), where
+        the round whole-continent charts live (this is THE discoverable
+        path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_ant_domains().items()}
         # Big background box: clickable anywhere the sectors aren't (most of
         # the interior). SectorBoxItem z-orders by 1/area, so it never covers
         # the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole continent, round South-Polar charts "
-                          "(Regional Maps → POLAR)", [-180.0, 180.0, -90.0, -50.0])
+                          "(Products → POLAR)", [-180.0, 180.0, -90.0, -50.0])
         dlg = SimpleBoxMapDialog(self, "Select Antarctic domain",
                                  boxes=boxes,
                                  note="Sectors → antarctica charts · POLAR box "
@@ -13269,14 +20730,14 @@ class WeatherLauncherApp(QMainWindow):
     def on_arc_domain_map(self, fcst=False):
         """Arctic rows (analysis + forecast): pick the sector on a map. A
         full-width POLAR pseudo-box sits behind the sector boxes — clicking it
-        jumps to Regional Maps → POLAR (the N-POLAR row), where the round
+        jumps to the Products view's POLAR section (the N-POLAR row), where the round
         whole-Arctic charts live (this is THE discoverable path)."""
         boxes = {code: (name, list(ext))
                  for code, (name, ext) in load_arc_domains().items()}
         # Big background box: clickable anywhere the sectors aren't. SectorBoxItem
         # z-orders by 1/area, so it never covers the sector boxes' click targets.
         boxes["POLAR"] = ("POLAR — whole Arctic, round North-Polar charts "
-                          "(Regional Maps → POLAR)", [-180.0, 180.0, 50.0, 90.0])
+                          "(Products → POLAR)", [-180.0, 180.0, 50.0, 90.0])
         dlg = SimpleBoxMapDialog(self, "Select Arctic domain",
                                  boxes=boxes,
                                  note="Sectors → arctic charts · POLAR box "
@@ -13367,6 +20828,8 @@ class WeatherLauncherApp(QMainWindow):
         a_ncv = menu.addAction(f"Non-Convective — {code.upper()}")
         a_adv = menu.addAction(f"Advisories — {code.upper()}")
         a_md = menu.addAction(f"Mesoscale Disc — {code.upper()}")
+        a_vis = menu.addAction(f"Visibility / Fog — {code.upper()}")
+        a_cig = menu.addAction(f"Ceiling — {code.upper()}")
         a_ero = {d: menu.addAction(f"Excessive Rain D{d} — {code.upper()}")
                  for d in (1, 2, 3)}
         chosen = menu.exec(QCursor.pos())
@@ -13386,6 +20849,10 @@ class WeatherLauncherApp(QMainWindow):
             self.on_generate_state_wwaadv(code)
         elif chosen is a_md:
             self.on_generate_state_md(code)
+        elif chosen is a_vis:
+            self.on_generate_state_vis(code)
+        elif chosen is a_cig:
+            self.on_generate_state_ceil(code)
 
     def toggle_skewt_fields(self, choice):
         if choice == "Observed":
@@ -13407,7 +20874,15 @@ class WeatherLauncherApp(QMainWindow):
             self.skewt_fhr.setEnabled(True)
 
     # ----------------------------------------------------------------------
-    # Skew-T (in-process Figure -> scrollable Qt canvas popup)
+    # Skew-T — an ordinary product run: the PNG lands on the Preview tab like
+    # every other map, and the browser-side copy is a button away.
+    #
+    # It used to render in-process and throw its Figure into a scrollable
+    # dialog of its own, which meant the sounding was the one product that
+    # never appeared where the user looks for products, and left two
+    # interactive paths side by side: matplotlib's pan/zoom in the popup, and
+    # the real one in the viewer. The popup is gone; the viewer is the
+    # interactive Skew-T.
     # ----------------------------------------------------------------------
     @staticmethod
     def _skewt_station_code(icao):
@@ -13437,80 +20912,8 @@ class WeatherLauncherApp(QMainWindow):
                 return
             args = [self._skewt_station_code(icao), model, fhr]
 
-        card = self._make_job_card(f"skewt · {icao.upper()}", closable=True)
-        card.set_status(f"Generating {obs_type} Skew-T…")
-        card.append_log(f"Generating {obs_type} Skew-T for {icao.upper()}...\n")
-        card.set_progress(0.3)
-
-        worker = SkewtWorker(args)
-        self._runners.add(worker)
-
-        def build_gui(fig):
-            self._runners.discard(worker)
-            card.set_progress(1.0)
-            if fig is None:
-                card.set_status("Failed.")
-                card.append_log("Error: Failed to fetch data or generate plot.\n")
-                card.mark_done(False)
-                return
-            self._open_skewt_window(fig, icao, obs_type)
-            card.set_status("Plot displayed.")
-            card.append_log("Skew-T plot displayed (scrollable, native layout).\n")
-            card.mark_done(True)
-
-        def handle_error(msg):
-            self._runners.discard(worker)
-            card.set_progress(0.0)
-            card.set_status("Failed.")
-            card.append_log(f"Skew-T Error: {msg}\n")
-            card.mark_done(False)
-
-        worker.sig_fig.connect(build_gui)
-        worker.sig_error.connect(handle_error)
-        worker.start()
-
-    def _open_skewt_window(self, fig, icao, obs_type):
-        """Embed the 30x15" figure at its native aspect ratio inside a scrollable
-        dialog (Qt equivalent of the scrollable Tk window): freeze the layout,
-        pick a DPI that fits screen width, and let it scroll — so the on-screen
-        layout matches the saved PNG instead of being squashed."""
-        from matplotlib.backends.backend_qtagg import (FigureCanvasQTAgg,
-                                                        NavigationToolbar2QT)
-        screen = self.screen() or QApplication.primaryScreen()
-        geo = screen.availableGeometry()
-        sw, sh = geo.width(), geo.height()
-
-        try:
-            fig.set_constrained_layout(False)
-        except Exception:
-            pass
-        fig_w_in = max(fig.get_figwidth(), 1.0)
-        fig_h_in = max(fig.get_figheight(), 1.0)
-        dpi = max(40.0, min(140.0, (sw * 0.90) / fig_w_in))
-        fig.set_dpi(dpi)
-        fig_w_px = int(fig_w_in * dpi)
-        fig_h_px = int(fig_h_in * dpi)
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"Skew-T for {icao.upper()} ({obs_type})")
-        dlg.resize(min(fig_w_px + 40, int(sw * 0.95)), min(fig_h_px + 90, int(sh * 0.92)))
-        v = QVBoxLayout(dlg)
-        v.setContentsMargins(4, 4, 4, 4)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(False)
-        canvas = FigureCanvasQTAgg(fig)
-        canvas.setFixedSize(fig_w_px, fig_h_px)
-        scroll.setWidget(canvas)
-        v.addWidget(scroll, 1)
-
-        toolbar = NavigationToolbar2QT(canvas, dlg)
-        v.addWidget(toolbar)
-
-        self._skewt_windows.append(dlg)
-        dlg.finished.connect(lambda _r, d=dlg: self._skewt_windows.remove(d)
-                             if d in self._skewt_windows else None)
-        dlg.show()
+        self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
 
     # ----------------------------------------------------------------------
     # Remaining specialty handlers
@@ -13807,6 +21210,188 @@ class WeatherLauncherApp(QMainWindow):
 
         self._run_ai(_work, _done)
 
+    def on_storm_globe(self):
+        """Open (or re-raise) the worldwide storm globe.
+
+        One window, kept: it is meant to stay up beside the rows and be
+        picked from more than once, and a second copy would be a second web
+        process holding a second copy of the same 13 MB page.
+        """
+        if fb_storm_globe is None or not HAVE_WEBENGINE:
+            self._error("The storm globe needs QtWebEngine and "
+                        "fb_storm_globe.py. Use 'Pick active storm…' "
+                        "instead — it reads the same two feeds.")
+            return
+        win = self._tropical_globe()
+        if win is None:
+            return
+        # It already lives in the Tropical tab, so this ENLARGES it rather
+        # than opening a second copy. pop_out falls back to showing itself as
+        # a plain window when it was never embedded.
+        win.pop_out()
+        # After it is on screen, so the feeds answer into a visible map
+        # rather than the map appearing when they do.
+        win.rebuild()
+
+    # What a rendered storm product is called, read off the END of its
+    # filename. Every tropical product writes
+    # <ATCF id>_[<classification>_<name>_]<kind>_<stamp>.<ext>, and the
+    # middle is the storm's own name, which changes as it intensifies
+    # ("tropical_depression_invest" becomes "typhoon_dolphin"). Only the
+    # tail is stable, so only the tail is matched -- longest first, so
+    # landfall_impacts_locations is not read as landfall_impacts.
+    _STORM_PRODUCT_KINDS = (
+        ("model_intensity_guidance_intensity", "Intensity guidance"),
+        ("deepmind_fgn_ensemble_tracks", "DeepMind FGN tracks"),
+        ("landfall_impacts_locations", "Impacts · locations"),
+        ("navgem_ensemble_tracks", "NAVGEM tracks"),
+        ("gencast_ensemble_tracks", "GenCast tracks"),
+        ("multi-model_consensus_cone", "Consensus cone"),
+        ("fbyt_ensemble_tracks", "FrostByte ensemble"),
+        ("sst_and_ocean_currents", "SST & currents"),
+        ("model_track_guidance", "Track guidance"),
+        ("jtwc_cone_forecast", "JTWC cone"),
+        ("nhc_cone_forecast", "NHC cone"),
+        ("landfall_impacts", "Landfall impacts"),
+        ("shear_closeup", "Shear closeup"),
+        ("geps_tracks", "GEPS tracks"),
+        ("gefs_tracks", "GEFS tracks"),
+        ("eps_tracks", "ECMWF EPS tracks"),
+        ("discussion", "AI discussion"),
+        ("recon", "Aircraft recon"),
+        ("surge", "Storm surge"),
+        # The TC-diagnostics family writes the id LAST (tc_shear_<id>), so
+        # after the id is removed the whole tail is the kind.
+        ("tc_consensus_mslp", "Intensity consensus · MSLP"),
+        ("tc_consensus", "Intensity consensus"),
+        ("tc_dvorak", "Dvorak trend"),
+        ("tc_shear", "Shear trend"),
+        ("tc_ace", "Cumulative ACE"),
+        ("ace", "Cumulative ACE"),
+    )
+    _STORM_PRODUCT_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".mp4", ".webp")
+
+    @classmethod
+    def _storm_product_kind(cls, stem, sid):
+        """A readable product name for one rendered file, or None.
+
+        The id is removed from WHEREVER it sits, not just off the front:
+        most tropical products lead with it, but the marine key messages
+        write `marine_<id>_<stamp>` and a front-anchored strip missed them
+        entirely -- which quietly hid one of the products this whole
+        feature exists to surface.
+        """
+        tail = re.sub(r"(?:^|_)" + re.escape(sid) + r"(?=_|$)", "_", stem,
+                      flags=re.I)
+        tail = PREVIEW_RUN_STAMP.sub("", tail)
+        # a couple of products stamp Zulu instead: _2026_08_22_1506Z
+        tail = re.sub(r"_\d{4}_\d{2}_\d{2}_\d{4}Z$", "", tail)
+        # A bare trailing date, which the handwritten discussions carry
+        # instead of a full run stamp.
+        tail = re.sub(r"_\d{8}$", "", tail)
+        tail = re.sub(r"_{2,}", "_", tail).strip("_")
+        low = tail.lower()
+        for suffix, label in cls._STORM_PRODUCT_KINDS:
+            if low.endswith(suffix):
+                return label
+        if low.startswith("marine"):
+            return "Marine key messages"
+        # Something new this table has not met. Show it rather than hide it:
+        # a product the launcher cannot name is still a product the user
+        # made, and a silently dropped file is worse than an ugly label.
+        pretty = tail.replace("_", " ").strip()
+        return pretty[:40].title() if pretty else None
+
+    def storm_products(self, sid):
+        """Every product already RENDERED for this storm, newest of each kind.
+
+        The whole point is not waiting. These are made on their own schedule
+        -- the watch scripts keep them current -- so by the time a storm is
+        picked the cone, the spaghetti, the SST and the marine messages are
+        usually already sitting in the output tree. Finding them is a glob,
+        because every tropical product prefixes its filename with the ATCF
+        id.
+
+        Returns [(label, mtime, path)], newest first, one entry per kind.
+        Previews are deliberately NOT searched: an unkept preview is three
+        days from the sweep, and offering one as a finished product would
+        hand the user a file that quietly disappears.
+        """
+        import glob
+        sid = (sid or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}\d{6}", sid):
+            return []
+        root = fb_paths.OUTPUT_DIR
+        # `*<id>*`, not `<id>_*`: the marine products put the id in the
+        # MIDDLE of the name. The id is a two-letter basin and six digits,
+        # so a substring match cannot collide with anything else, and the
+        # kind reader below requires it to sit on a token boundary.
+        pats = [os.path.join(root, "*", "*" + sid + "*"),
+                os.path.join(root, "*", "*", "*" + sid + "*")]
+        best = {}
+        for pat in pats:
+            for path in glob.glob(pat):
+                stem, ext = os.path.splitext(os.path.basename(path))
+                if ext.lower() not in self._STORM_PRODUCT_EXTS:
+                    continue
+                if not re.search(r"(?:^|_)" + re.escape(sid) + r"(?=_|$)",
+                                 stem, re.I):
+                    continue          # the id has to be a token, not a slice
+                kind = self._storm_product_kind(stem, sid)
+                if not kind:
+                    continue
+                try:
+                    mt = os.path.getmtime(path)
+                except OSError:
+                    continue
+                if kind not in best or mt > best[kind][0]:
+                    best[kind] = (mt, path)
+        return sorted(((k, v[0], v[1]) for k, v in best.items()),
+                      key=lambda r: -r[1])
+
+    def _refresh_storm_products_btn(self, sid, name=""):
+        """Point the 'already made' button at whatever exists for `sid`."""
+        btn = getattr(self, "storm_made_btn", None)
+        if btn is None:
+            return
+        made = self.storm_products(sid)
+        self._storm_made = (sid, name, made)
+        if not made:
+            btn.setEnabled(False)
+            btn.setText("\U0001f5bc No products yet")
+            btn.setToolTip(
+                "Nothing has been rendered for this storm yet. Generate any "
+                "row above and it will show up here." if sid else
+                "Pick a storm first.")
+            return
+        newest = max(r[1] for r in made)
+        btn.setEnabled(True)
+        btn.setText(f"\U0001f5bc Open {len(made)} made")
+        btn.setToolTip(
+            f"{len(made)} product(s) already rendered for "
+            f"{name or sid}, newest {self._ago(newest)} — opens them all "
+            "without regenerating anything:\n  "
+            + "\n  ".join(f"{k} · {self._ago(m)}" for k, m, _ in made[:12]))
+
+    @staticmethod
+    def _ago(mtime):
+        """'12 min ago' / '3 h ago' / '2 d ago' for a file's mtime."""
+        import time
+        s = max(0.0, time.time() - mtime)
+        if s < 5400:
+            return f"{int(s // 60)} min ago"
+        if s < 172800:
+            return f"{int(s // 3600)} h ago"
+        return f"{int(s // 86400)} d ago"
+
+    def on_open_storm_products(self):
+        """Show every product already made for the picked storm."""
+        sid, name, made = getattr(self, "_storm_made", ("", "", []))
+        if not made:
+            return
+        pretty = f"{name} ({sid})" if name and name != sid else sid
+        self._open_product_popup([r[2] for r in made], f"{pretty} — already made")
+
     def _apply_active_storm(self, sid, name=""):
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""
         for entry in (self.trop_storm_id, self.meso_storm, self.tcdiag_storm):
@@ -13831,6 +21416,10 @@ class WeatherLauncherApp(QMainWindow):
                 "Atlantic" if basin == "AL" else "E. Pacific")
         pretty = f"{name} ({sid})" if name and name != sid else sid
         self.storm_pick_status.setText(f"→ {pretty}")
+        # Whatever has ALREADY been rendered for this storm, offered without
+        # a wait. All three pick routes land here, so the button follows the
+        # dropdown, the globe and the hub alike.
+        self._refresh_storm_products_btn(sid, name)
         for w in getattr(self, "_active_storm_rows", []):
             self._flash_row(w)
 
@@ -14076,13 +21665,25 @@ class WeatherLauncherApp(QMainWindow):
         btn.setText("checking…")
 
         def _work():
-            body, err = "", None
+            body, err, found = "", None, []
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True,
                                       timeout=timeout)
-                # Drop the machine-readable STATUS line from the human readout.
-                lines = [ln for ln in (proc.stdout or "").splitlines()
-                         if not ln.startswith("STATUS ")]
+                # Drop the machine-readable lines from the human readout — and
+                # keep the MISSION ones, which fill the picker for free: status
+                # already decoded these flights, so Check Active leaves you able
+                # to plot what it just found without a second scan.
+                lines = []
+                for ln in (proc.stdout or "").splitlines():
+                    if ln.startswith("STATUS "):
+                        continue
+                    if ln.startswith("MISSION "):
+                        key, _sep, label = ln[len("MISSION "):].partition("|")
+                        if key.strip():
+                            found.append((key.strip(),
+                                          label.strip() or key.strip()))
+                        continue
+                    lines.append(ln)
                 body = "\n".join(lines).strip()
                 if not body:
                     tail = (proc.stderr or "").strip().splitlines()
@@ -14097,12 +21698,16 @@ class WeatherLauncherApp(QMainWindow):
             def _apply():
                 btn.setEnabled(True)
                 btn.setText(btn_label)
+                if found and (self.recon_basin.currentText(),
+                              self.recon_storm.text().strip()) == scanned_under:
+                    self._fill_recon_missions(found)
                 if err:
                     self._error(err, title="Aircraft Recon")
                 else:
                     self._show_report(title, body)
             self.sig_invoke.emit(_apply)
 
+        scanned_under = (self.recon_basin.currentText(), storm)
         threading.Thread(target=_work, daemon=True).start()
 
     def on_check_recon(self):
@@ -14116,6 +21721,105 @@ class WeatherLauncherApp(QMainWindow):
         self._run_recon_query(["tcpod"],
                               "Aircraft Recon — planned sorties (TCPOD)",
                               self.recon_planned_btn, "Planned", timeout=60)
+
+    # The two standing entries of the mission menu. Data "" = let tc_recon take
+    # the newest flight (its default); "all" = render every one in the window.
+    _RECON_NEWEST = "Newest mission"
+    _RECON_ALL = "All missions · last 4 days"
+
+    def _fill_recon_missions(self, found=()):
+        """Rebuild the mission menu: the two standing choices, then one entry
+        per flight the scan turned up (newest first), each carrying its
+        CALLSIGN-MISSIONID as item data. Called with no missions to reset.
+
+        The current pick survives a rebuild when the same mission is still in
+        the new list — a rescan mid-storm shouldn't move the aircraft you were
+        working under your cursor."""
+        cur = self.recon_mission.currentData()
+        self.recon_mission.blockSignals(True)
+        self.recon_mission.clear()
+        self.recon_mission.addItem(self._RECON_NEWEST, "")
+        self.recon_mission.addItem(self._RECON_ALL, "all")
+        for key, label in found:
+            self.recon_mission.addItem(label, key)
+            # The closed box is narrow; the popup is wide and the tooltip wider
+            # still, so a long label reads in full either way.
+            self.recon_mission.setItemData(self.recon_mission.count() - 1,
+                                           label, Qt.ItemDataRole.ToolTipRole)
+        if not found:
+            # Say so, in the menu. Two entries and no aircraft reads like the
+            # picker is broken rather than unloaded — which is exactly how it
+            # looks when you open it before scanning anything.
+            self.recon_mission.addItem("— ⟳ or Check Active to list flights —",
+                                       "")
+            item = self.recon_mission.model().item(
+                self.recon_mission.count() - 1)
+            if item is not None:
+                item.setEnabled(False)
+        idx = self.recon_mission.findData(cur) if cur else 0
+        self.recon_mission.setCurrentIndex(max(idx, 0))
+        self.recon_mission.blockSignals(False)
+
+    def on_recon_find_missions(self):
+        """Inventory the recon missions in the window and load them into the
+        picker (tc_recon 'list' prints one MISSION key|label line per flight).
+        Same archive scan the plot does, so it is not instant."""
+        script = SCRIPT_FILES.get("tc_recon")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        basin = {"Atlantic": "atl", "E. Pacific": "epac"}.get(
+            self.recon_basin.currentText(), "both")
+        cmd = [sys.executable, script, "list", "--basin", basin]
+        storm = self.recon_storm.text().strip()
+        if storm:
+            cmd += ["--storm", storm]
+        scanned_under = (self.recon_basin.currentText(), storm)
+        self.recon_mission.blockSignals(True)
+        self.recon_mission.clear()
+        self.recon_mission.addItem("scanning the archive…", "")
+        self.recon_mission.blockSignals(False)
+        self.recon_find_btn.setEnabled(False)
+
+        def _probe():
+            found, why = [], None
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=300)
+                for ln in (proc.stdout or "").splitlines():
+                    if ln.startswith("MISSION "):
+                        key, _sep, label = ln[len("MISSION "):].partition("|")
+                        key = key.strip()
+                        if key:
+                            found.append((key, label.strip() or key))
+                if not found:
+                    said = [ln for ln in (proc.stdout or "").splitlines()
+                            if ln.startswith(("No recon missions",
+                                              "SCRIPT FAILED"))]
+                    tail = (proc.stderr or "").strip().splitlines()
+                    why = (said[0] if said else
+                           (tail[-1] if tail else f"exit {proc.returncode}"))
+            except subprocess.TimeoutExpired:
+                why = ("The mission scan timed out (5 min) — the NHC recon "
+                       "archive may be slow right now. Try again, or narrow it "
+                       "with a basin and a storm filter.")
+            except Exception as e:
+                why = f"Mission scan failed: {e}"
+
+            def _apply():
+                self.recon_find_btn.setEnabled(True)
+                # The scan takes a minute or two of archive reads; if the
+                # filters moved while it ran, its answer is about a different
+                # question. The reset the filter change already did stands.
+                if (self.recon_basin.currentText(),
+                        self.recon_storm.text().strip()) != scanned_under:
+                    return
+                self._fill_recon_missions(found)
+                if not found:
+                    self._info("Aircraft Recon", why)
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_probe, daemon=True).start()
 
     def on_run_recon(self):
         script = SCRIPT_FILES.get("tc_recon")
@@ -14133,8 +21837,14 @@ class WeatherLauncherApp(QMainWindow):
         storm = self.recon_storm.text().strip()
         if storm:
             cmd += ["--storm", storm]
+        # Empty = tc_recon's own newest-flight default, so the command line
+        # stays exactly what it was before the picker existed.
+        mission = (self.recon_mission.currentData() or "").strip()
+        if mission:
+            cmd += ["--mission", mission]
         # DYNAMIC_CONUS: the runner scrapes '✅ Generated <path>' lines, so the
-        # map and the time series both land in the result deck.
+        # map and the time series both land in the result deck — and with 'All
+        # missions', every flight's products do too.
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     _MESO_PRODUCT_KEYS = {
@@ -14216,7 +21926,6 @@ class WeatherLauncherApp(QMainWindow):
         if m_cyc:
             cyc = m_cyc.group(1) + m_cyc.group(2)
         fps = self._read_fps(self.meso_fps, 8)
-        self._anim_reset()
         if self.meso_anim.isChecked():
             a, b = self.meso_rng.get()
             command = [sys.executable, script, "anim", storm_id, model, product, cyc,
@@ -14393,7 +22102,7 @@ class WeatherLauncherApp(QMainWindow):
         # product — see _on_bathy_map_action.
         bridge = None
         if QWebChannel is not None:
-            bridge = RegionPickerBridge()
+            bridge = WebPageBridge()
             bridge.acted.connect(self._on_bathy_map_action)
             self._bathy_map_bridge = bridge          # keep it alive with us
         self._bathy_map_win = ServedPageWindow(
@@ -14425,7 +22134,7 @@ class WeatherLauncherApp(QMainWindow):
         self.bathy_loc.setText(loc)
         # Show the user where their click landed: the job appears in the Jobs
         # panel behind the map window, which is otherwise invisible from there.
-        self._specialty_goto("Tropical")
+        self._specialty_goto("Hydrology")
         row = getattr(self, "_specialty_named_rows", {}).get("bathy")
         if row is not None:
             self._flash_row(row)
@@ -14529,6 +22238,77 @@ class WeatherLauncherApp(QMainWindow):
         cmd = [sys.executable, script, prod, out, "--region", region]
         self._spawn_job(cmd, "DYNAMIC_CONUS")
 
+    def on_run_cfs_maps(self):
+        prod = {"2-m temperature": "t2m", "Precipitation": "prate",
+                "Sea-surface temp": "sst", "500-hPa height": "z500",
+                "Hovmöller (monthly)": "hovmoller",
+                "Hovmöller (weekly, big DL)": "hovmoller_weekly"}[
+                    self.cfs_product.currentText()]
+        region = {"Global": "global", "N. Hemisphere": "nhem",
+                  "S. Hemisphere": "shem", "CONUS": "conus",
+                  "North America": "namer", "Europe": "europe",
+                  "Tropical Pacific": "tropical_pacific",
+                  "Atlantic": "atlantic"}[self.cfs_region.currentText()]
+        script = SCRIPT_FILES.get("cfs_maps")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        lead = int(self.cfs_lead.currentText().strip("+ mo"))
+        span = 3 if self.cfs_span.currentText().startswith("3") else 1
+        if lead + span - 1 > 8:
+            self._error("CFS runs 8 months past the initialization month — "
+                        f"lead +{lead} with a 3-month season runs past its end.")
+            return
+        if prod.startswith("hovmoller"):
+            # A Hovmoller is a longitude/time panel, so the region combo picks
+            # its latitude BAND rather than a map extent — the tropical choices
+            # give the equatorial ENSO strip, the northern ones the mid-latitude
+            # storm track. SST over the equator, 2-m T over land.
+            cadence = "weekly" if prod.endswith("weekly") else "monthly"
+            band = {"N. Hemisphere": "midlat_n", "CONUS": "midlat_n",
+                    "North America": "midlat_n", "Europe": "midlat_n",
+                    "Atlantic": "tropics"}.get(
+                        self.cfs_region.currentText(), "equator")
+            hov_field = "t2m" if band == "midlat_n" else "sst"
+            out = os.path.join(
+                self._out_dir("cfs_maps"),
+                f"cfs_hovmoller_{hov_field}_{band}_{cadence}.png")
+            cmd = [sys.executable, script, "hovmoller", out,
+                   "--hov-field", hov_field, "--band", band,
+                   "--cadence", cadence]
+        else:
+            out = os.path.join(self._out_dir("cfs_maps"),
+                               f"cfs_{prod}_{region}_lead{lead}.png")
+            cmd = [sys.executable, script, prod, out, "--region", region,
+                   "--lead", str(lead), "--span", str(span)]
+        mem = self.cfs_members.text().strip()
+        if mem.isdigit():
+            cmd.extend(["--members", mem])
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
+    def on_run_cfs_plume(self):
+        choice = self.cfs_plume_product.currentText()
+        script = SCRIPT_FILES.get("cfs_plume")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        if choice.startswith("Point"):
+            loc = self.cfs_meteo_loc.text().strip()
+            if not loc:
+                self._error("Valid ICAO or lat/lon required "
+                            "(e.g., KATL or 34.1/-84.8).")
+                return
+            tag = loc.replace('/', '_')
+            out = os.path.join(self._out_dir("cfs_plume"),
+                               f"cfs_seasonal_{tag}.png")
+            cmd = [sys.executable, script, "meteogram", out, "--location", loc]
+        else:
+            box = choice.split()[0].replace("Niño-", "")
+            out = os.path.join(self._out_dir("cfs_plume"),
+                               f"cfs_nino{box.replace('.', '')}.png")
+            cmd = [sys.executable, script, "nino", out, "--box", box]
+        self._spawn_job(cmd, "DYNAMIC_CONUS")
+
     def on_run_hydro(self):
         prod = {"Flood status (observed)": "floodstatus",
                 "Flood outlook (forecast)": "floodoutlook",
@@ -14621,15 +22401,50 @@ class WeatherLauncherApp(QMainWindow):
                 self._error("Time must be HH:MM.")
                 return
             cmd.append(time_str)
-        if self.astro_interactive.isChecked():
-            cmd.append("--interactive")
         if self.astro_light.isChecked():
             cmd.append("--light")
         # astro.py writes to a dated dir (output/astro/<YYYYMMDD>/) and logs the
         # real path via "✅ Generated <path>". Scrape THAT from the log rather
         # than a bare "astro_plot.png" basename, which resolves against the CWD
         # and silently previews a stale root-level file (the old KVPC default).
-        self._spawn_job(cmd, "DYNAMIC_CONUS")
+        #
+        # The Interactive switch used to append --interactive, which had the
+        # subprocess stand up its own Tk window beside the app. astro.py now
+        # implements render_interactive, so the switch takes the same in-process
+        # route every other product's does and the poster lands in the shared
+        # viewer — pan, zoom and the same hover readouts, no second toolkit.
+        self._spawn_job(cmd, "DYNAMIC_CONUS",
+                        interactive=True if self.astro_interactive.isChecked() else None)
+
+    def on_run_live_sky(self):
+        """Open the Live Sky window on the Astro row's location.
+
+        Not a job: nothing is rendered to a file and there is nothing to queue,
+        so this opens a window directly rather than going through a job card.
+        The window is a singleton the app keeps and re-points, the same way the
+        interactive viewer is — asking for a second location moves the one
+        window instead of stacking another render thread behind it.
+        """
+        loc = self.astro_loc.text().strip()
+        if not loc:
+            self._error("Location required.")
+            return
+        parts = re.split(r'[,\s]+', loc)
+        if len(parts) >= 2:
+            try:
+                loc = f"{float(parts[0])}/{float(parts[1])}"
+            except ValueError:
+                pass
+        try:
+            import fb_live_sky
+        except Exception as e:
+            self._error(f"Live Sky unavailable: {e}")
+            return
+        try:
+            self._live_sky = fb_live_sky.show_live_sky(
+                loc, parent=self, window=getattr(self, "_live_sky", None))
+        except Exception as e:
+            self._error(f"Live Sky failed to open: {e}")
 
     def on_run_sun_map(self):
         # Global daylight/twilight PlateCarree world map (astro.py sunmap):
@@ -14702,61 +22517,370 @@ class WeatherLauncherApp(QMainWindow):
     # Utilities tab
     # ----------------------------------------------------------------------
     def setup_utilities_tab(self):
+        """Text products, observations, desk calculators and housekeeping.
+
+        This was a two-column grid of seven one-line cells, all of them network
+        fetches, and the tab's own description promised housekeeping tools it
+        did not have. It is now grouped into cards by what you are actually
+        doing — flying, forecasting, going to sea, checking whether the data is
+        even there, working out a number, or cleaning up after the app.
+
+        The calculators do NOT spawn jobs. Everything else here shells out to a
+        script and lands in the preview deck, but a heat index is four
+        milliseconds of arithmetic and waiting four seconds for a Python
+        interpreter to answer it would be absurd, so those compute inline and
+        write their answer into the card."""
         page = self._tab_pages["Utilities"]
         lay = page.layout()
-        grid_w = QWidget()
-        g = QGridLayout(grid_w)
-        lay.addWidget(grid_w)
-        lay.addStretch(1)
 
-        def _cell(row, col):
-            cw = QWidget()
-            h = QHBoxLayout(cw)
-            h.setContentsMargins(5, 5, 5, 5)
-            g.addWidget(cw, row, col)
+        def _card(title, hint=None):
+            card = QFrame(); card.setObjectName("Card")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(10, 8, 10, 8)
+            v.addWidget(_section_header(title, hint))
+            lay.addWidget(card)
+            return v
+
+        def _row(parent, tag=None, tag_width=118):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 3, 0, 3)
+            h.setSpacing(6)
+            if tag is not None:
+                lab = _bold(tag); lab.setFixedWidth(tag_width)
+                h.addWidget(lab)
+            parent.addWidget(w)
             return h
 
-        h = _cell(0, 0)
-        h.addWidget(_bold("METAR"))
-        self.metar_icao = _entry("ICAO"); h.addWidget(self.metar_icao, 1)
-        self.metar_hours = _entry("Hours", width=80); h.addWidget(self.metar_hours)
+        def _readout(parent, lines=3, hint=""):
+            """The answer panel on a calculator card: monospace, read-only,
+            selectable — a number you cannot copy is half a tool."""
+            box = QPlainTextEdit()
+            box.setReadOnly(True)
+            box.setObjectName("Terminal")
+            box.setFixedHeight(18 * lines + 12)
+            if hint:
+                box.setPlaceholderText(hint)
+            parent.addWidget(box)
+            return box
+
+        # ==================================================================
+        # Aviation
+        # ==================================================================
+        av = _card("Aviation",
+                   "Observations and forecasts for a field. PIREPs are the "
+                   "observational leg — voluntary, so an empty answer is a "
+                   "real answer, not a broken feed.")
+
+        h = _row(av, "METAR")
+        self.metar_icao = _entry("ICAO", width=150); h.addWidget(self.metar_icao)
+        self.metar_hours = _entry("Hours back", width=90); h.addWidget(self.metar_hours)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_metar, width=60))
 
-        h = _cell(1, 0)
-        h.addWidget(_bold("TAF"))
-        self.taf_icao = _entry("ICAO"); h.addWidget(self.taf_icao, 1)
+        h = _row(av, "TAF")
+        self.taf_icao = _entry("ICAO", width=150); h.addWidget(self.taf_icao)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_taf, width=60))
 
-        h = _cell(2, 0)
-        h.addWidget(_bold("AIRMET/SIGMET"))
-        self.mets_icao = _entry("ICAO"); h.addWidget(self.mets_icao, 1)
+        h = _row(av, "AIRMET/SIGMET")
+        self.mets_icao = _entry("ICAO", width=150); h.addWidget(self.mets_icao)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_mets, width=60))
 
-        # (Radar moved to the Regional Maps tab, under the Satellite card.)
+        h = _row(av, "PIREP")
+        self.pirep_icao = _entry("ICAO", width=150); h.addWidget(self.pirep_icao)
+        self.pirep_radius = _entry("nm", width=70, text="200"); h.addWidget(self.pirep_radius)
+        self.pirep_age = _entry("hours", width=70, text="3"); h.addWidget(self.pirep_age)
+        self.pirep_decode = _switch("Decode")
+        self.pirep_decode.setChecked(True)
+        self.pirep_decode.setToolTip("Add a plain-language line under each "
+                                     "report: level, aircraft, turbulence, "
+                                     "icing, sky")
+        h.addWidget(self.pirep_decode)
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_pirep, width=60))
 
-        h = _cell(0, 1)
-        h.addWidget(_bold("NWS Alerts"))
-        self.alerts_state = _entry("State (GA)"); h.addWidget(self.alerts_state, 1)
+        # ==================================================================
+        # NWS text
+        # ==================================================================
+        nt = _card("National Weather Service text",
+                   "The worded products, including the discussion the forecast "
+                   "came out of. Any three-letter PIL works — the menu is the "
+                   "common ones, not the limit.")
+
+        h = _row(nt, "Alerts")
+        self.alerts_state = _entry("State (GA)", width=150); h.addWidget(self.alerts_state)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_alerts, width=60))
 
-        h = _cell(1, 1)
-        h.addWidget(_bold("NWS Forecast"))
-        self.forecast_loc = _entry("City, ZIP, ICAO, lat/lon"); h.addWidget(self.forecast_loc, 1)
+        h = _row(nt, "Point forecast")
+        self.forecast_loc = _entry("City, ZIP, ICAO, lat/lon", width=320)
+        h.addWidget(self.forecast_loc)
         h.addStretch(1); h.addWidget(_btn("Run", self.on_run_forecast, width=60))
 
-        h = _cell(2, 1)
-        h.addWidget(_bold("World Times"))
+        h = _row(nt, "Office product")
+        self.nwstext_type = _combo(
+            [f"{code} — {blurb.split(' — ')[0]}" for code, blurb in _NWS_PILS],
+            width=300, editable=True)
+        self.nwstext_type.setToolTip("Product type (PIL). Editable — type any "
+                                     "three-letter PIL the NWS issues.")
+        h.addWidget(self.nwstext_type)
+        self.nwstext_office = _entry("Office (FFC)", width=110)
+        self.nwstext_office.setToolTip("Issuing office, e.g. FFC for Peachtree "
+                                       "City. Leave blank for the newest from "
+                                       "any office.")
+        h.addWidget(self.nwstext_office)
+        self.nwstext_count = _entry("#", width=48, text="1")
+        self.nwstext_count.setToolTip("How many of the most recent to fetch")
+        h.addWidget(self.nwstext_count)
+        h.addStretch(1)
+        h.addWidget(_btn("Offices…", self.on_list_nws_offices, width=88,
+                         kind="outline"))
+        h.addWidget(_btn("Run", self.on_run_nws_text, width=60))
+
+        # ==================================================================
+        # Marine
+        # ==================================================================
+        mr = _card("Marine",
+                   "Surface truth at sea. Buoys were only ever plotted on maps "
+                   "and ship reports were not in the app at all — offshore they "
+                   "are often the only observation between the coast and the "
+                   "satellite.")
+
+        h = _row(mr, "Buoy obs")
+        self.buoy_station = _entry("Station (41008)", width=140)
+        h.addWidget(self.buoy_station)
+        h.addWidget(QLabel("or near"))
+        self.buoy_near = _entry("lat,lon · DMS · MGRS", width=280)
+        h.addWidget(self.buoy_near)
+        self.buoy_radius = _entry("nm", width=64, text="200"); h.addWidget(self.buoy_radius)
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_buoy, width=60))
+
+        h = _row(mr, "Ship obs")
+        self.ship_near = _entry("lat,lon · DMS · MGRS (blank = worldwide)", width=320)
+        h.addWidget(self.ship_near)
+        self.ship_radius = _entry("nm", width=64, text="300"); h.addWidget(self.ship_radius)
+        self.ship_hours = _entry("hours", width=64, text="2"); h.addWidget(self.ship_hours)
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_ship, width=60))
+
+        h = _row(mr, "Marine forecast")
+        self.marine_type = _combo(
+            [f"{code} — {blurb.split(' — ')[0]}" for code, blurb in _MARINE_PILS],
+            width=300)
+        h.addWidget(self.marine_type)
+        self.marine_office = _entry("Office (AT2)", width=110)
+        self.marine_office.setToolTip("High seas: AT1/AT2 Atlantic, EP1/EP2 "
+                                      "Pacific, NP north Pacific. Coastal and "
+                                      "nearshore: the coastal WFO.")
+        h.addWidget(self.marine_office)
+        h.addStretch(1)
+        h.addWidget(_btn("Offices…", self.on_list_marine_offices, width=88,
+                         kind="outline"))
+        h.addWidget(_btn("Run", self.on_run_marine, width=60))
+
+        # ==================================================================
+        # Upper air and feed status
+        # ==================================================================
+        du = _card("Upper air & data feeds",
+                   "What is actually on the wire. The whole radiosonde network "
+                   "no longer flies 00Z and 12Z, and a cycle rolling over on "
+                   "the clock is not the same event as its data landing.")
+
+        h = _row(du, "Soundings")
+        h.addWidget(QLabel("Cycle"))
+        self.raob_cycle = _combo(["auto", "00Z", "06Z", "12Z", "18Z"], width=90)
+        self.raob_cycle.setToolTip("auto picks the last main cycle that has "
+                                   "had time to post")
+        h.addWidget(self.raob_cycle)
+        h.addWidget(QLabel("— which sites have a sounding at this cycle"))
+        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_raob, width=60))
+
+        h = _row(du, "Data status")
+        self.status_filter = _entry("Filter (gfs,goes…) — blank for everything", width=320)
+        h.addWidget(self.status_filter)
+        h.addStretch(1)
+        h.addWidget(_btn("Check feeds", self.on_run_datastatus, width=104))
+
+        # ==================================================================
+        # Calculators — inline, no job spawned
+        # ==================================================================
+        wc = _card("Weather calculator",
+                   "Derived quantities, computed here as you ask for them. "
+                   "Fill in what you have; anything computable from it comes "
+                   "back, and anything that needs a field you left blank says "
+                   "so.")
+        h = _row(wc, "Observation")
+        self.calc_temp = _entry("Temp", width=76); h.addWidget(self.calc_temp)
+        self.calc_temp_unit = _combo(["°F", "°C"], width=62)
+        h.addWidget(self.calc_temp_unit)
+        self.calc_rh = _entry("RH %", width=70); h.addWidget(self.calc_rh)
+        h.addWidget(QLabel("or Td"))
+        self.calc_dewp = _entry("Dewpoint", width=86); h.addWidget(self.calc_dewp)
+        self.calc_wind = _entry("Wind", width=70); h.addWidget(self.calc_wind)
+        self.calc_wind_unit = _combo(["kt", "mph", "m/s"], width=66)
+        h.addWidget(self.calc_wind_unit)
+        h.addStretch(1)
+
+        h = _row(wc, "Pressure")
+        self.calc_alt = _entry("Altimeter", width=92)
+        self.calc_alt.setToolTip("Altimeter setting — inHg (29.92) or hPa "
+                                 "(1013); the units are told apart by size")
+        h.addWidget(self.calc_alt)
+        self.calc_elev = _entry("Elevation", width=92); h.addWidget(self.calc_elev)
+        self.calc_elev_unit = _combo(["ft", "m"], width=58)
+        h.addWidget(self.calc_elev_unit)
+        h.addStretch(1)
+        h.addWidget(_btn("Compute", self.on_calc_weather, width=88))
+        self.calc_out = _readout(wc, lines=8,
+                                 hint="Heat index, wind chill, wet bulb, dew "
+                                      "point / RH, station pressure, sea level "
+                                      "pressure, pressure and density altitude.")
+
+        wnd = _card("Wind components",
+                    "Head, tail and crosswind on a heading — runway, ship's "
+                    "course, or a firing line.")
+        h = _row(wnd, "Wind on")
+        h.addWidget(QLabel("Heading"))
+        self.windc_heading = _entry("090 or 09", width=84)
+        self.windc_heading.setToolTip("Runway designator (09, 27L) or a true "
+                                      "heading in degrees")
+        h.addWidget(self.windc_heading)
+        h.addWidget(QLabel("Wind"))
+        self.windc_dir = _entry("from °", width=80); h.addWidget(self.windc_dir)
+        h.addWidget(QLabel("at"))
+        self.windc_speed = _entry("speed", width=80); h.addWidget(self.windc_speed)
+        h.addStretch(1)
+        h.addWidget(_btn("Compute", self.on_calc_wind, width=88))
+        self.windc_out = _readout(wnd, lines=3,
+                                  hint="Component along the heading and across "
+                                       "it, with the side the crosswind is on.")
+
+        nav = _card("Position & navigation",
+                    "Range and bearing on the WGS84 ellipsoid, a position "
+                    "written every way anyone writes it, and MGRS.")
+        h = _row(nav, "Range/bearing")
+        self.nav_from = _entry("From: lat,lon · DMS · MGRS", width=300)
+        h.addWidget(self.nav_from)
+        self.nav_to = _entry("To: lat,lon · DMS · MGRS", width=300); h.addWidget(self.nav_to)
+        h.addStretch(1); h.addWidget(_btn("Compute", self.on_calc_nav, width=88))
+
+        h = _row(nav, "Point from")
+        self.dest_from = _entry("Start: lat,lon · DMS · MGRS", width=300)
+        h.addWidget(self.dest_from)
+        h.addWidget(QLabel("bearing"))
+        self.dest_bearing = _entry("°T", width=70); h.addWidget(self.dest_bearing)
+        h.addWidget(QLabel("range"))
+        self.dest_range = _entry("nm", width=80); h.addWidget(self.dest_range)
+        h.addStretch(1); h.addWidget(_btn("Compute", self.on_calc_dest, width=88))
+
+        h = _row(nav, "Convert a position")
+        self.coord_in = _entry("Any format — 33.75,-84.39 · 3345N08423W · "
+                               "18S UJ 234 064", width=420)
+        h.addWidget(self.coord_in)
+        h.addStretch(1); h.addWidget(_btn("Convert", self.on_calc_coords, width=88))
+        self.nav_out = _readout(nav, lines=6,
+                                hint="Decimal degrees, degrees-minutes, "
+                                     "degrees-minutes-seconds and MGRS, plus "
+                                     "range and bearing when you give two "
+                                     "points.")
+
+        tm = _card("Time & date-time groups",
+                   "World Times shows now. This converts an arbitrary time, "
+                   "reads and writes a DTG, and says which synoptic cycle a "
+                   "moment belongs to.")
+        h = _row(tm, "World times")
+        h.addWidget(QLabel("Current time in every zone the clock carries"))
         h.addStretch(1); h.addWidget(_btn("Show", self.on_run_utc, width=60))
 
-        h = _cell(3, 1)
-        h.addWidget(_bold("Convert"))
-        self.convert_val = _entry("Value", width=80); h.addWidget(self.convert_val)
-        self.convert_from = _entry("From", width=80); h.addWidget(self.convert_from)
-        self.convert_to = _entry("To", width=80); h.addWidget(self.convert_to)
-        h.addStretch(1); h.addWidget(_btn("Run", self.on_run_convert, width=60))
+        h = _row(tm, "DTG / time")
+        self.dtg_in = _entry("131200ZAUG26 · 2026-08-13 12:00 · now", width=340)
+        h.addWidget(self.dtg_in)
+        h.addWidget(QLabel("in"))
+        self.dtg_zone = _combo(_TIMEZONE_CHOICES, default="local", width=190,
+                               editable=True)
+        self.dtg_zone.setToolTip("Zone to show alongside Zulu. Editable — any "
+                                 "IANA name works (Asia/Manila).")
+        h.addWidget(self.dtg_zone)
+        h.addStretch(1)
+        h.addWidget(_btn("Now", self.on_calc_time_now, width=62, kind="outline"))
+        h.addWidget(_btn("Convert", self.on_calc_time, width=88))
+        self.dtg_out = _readout(tm, lines=5,
+                                hint="Zulu, the zone you picked, the date-time "
+                                     "group, and the synoptic cycle it falls "
+                                     "in.")
 
-        g.setColumnStretch(0, 1)
-        g.setColumnStretch(1, 1)
+        cv = _card("Unit converter",
+                   "Every pair inside a category, both directions. The old "
+                   "three blank boxes could not tell you which units existed, "
+                   "and half the table only converted one way.")
+        h = _row(cv, "Convert")
+        self.convert_val = _entry("Value", width=110); h.addWidget(self.convert_val)
+        self.convert_cat = _combo(list(_UNIT_CATEGORIES), width=126,
+                                  on_change=self._on_convert_category)
+        h.addWidget(self.convert_cat)
+        self.convert_from = _combo(width=190); h.addWidget(self.convert_from)
+        h.addWidget(QLabel("→"))
+        self.convert_to = _combo(width=190); h.addWidget(self.convert_to)
+        h.addStretch(1)
+        h.addWidget(_btn("Swap", self.on_convert_swap, width=68, kind="outline"))
+        h.addWidget(_btn("Convert", self.on_run_convert, width=88))
+        self.convert_out = _readout(cv, lines=2,
+                                    hint="Pick a category and the two units "
+                                         "fill in with what that category has.")
+        self._on_convert_category(self.convert_cat.currentText())
+
+        # ==================================================================
+        # Housekeeping
+        # ==================================================================
+        hk = _card("Housekeeping",
+                   "This tab has always described itself as housekeeping and "
+                   "had none. Sizes are measured on demand — walking the trees "
+                   "takes a moment and is done off the UI thread.")
+        h = _row(hk, "Cache")
+        self.cache_out = QLabel("Not measured yet.")
+        self.cache_out.setStyleSheet(f"color:{C('text_muted')};")
+        h.addWidget(self.cache_out, 1)
+        h.addStretch(1)
+        h.addWidget(_btn("Measure", self.on_cache_scan, width=88, kind="outline"))
+        h.addWidget(_btn("Prune now", self.on_cache_prune, width=92))
+        h.addWidget(_btn("Open", self.on_open_cache_folder, width=64, kind="outline"))
+
+        h = _row(hk, "Output")
+        self.output_out = QLabel("Not measured yet.")
+        self.output_out.setStyleSheet(f"color:{C('text_muted')};")
+        h.addWidget(self.output_out, 1)
+        h.addStretch(1)
+        h.addWidget(_btn("Measure", self.on_output_scan, width=88, kind="outline"))
+        h.addWidget(_btn("Older than…", self.on_output_prune, width=104))
+        h.addWidget(_btn("Open", self._open_output_folder, width=64, kind="outline"))
+        self.house_out = _readout(hk, lines=6,
+                                  hint="Per-product breakdown lands here after "
+                                       "a measure.")
+
+        # ==================================================================
+        # Watches
+        # ==================================================================
+        wt = _card("Watches",
+                   "The threshold watchers, which until now could only be "
+                   "driven from a shell. These are cron entry points, not "
+                   "daemons — Check runs one pass right now.")
+        h = _row(wt, "Locations")
+        self.watch_name = _entry("Name", width=130); h.addWidget(self.watch_name)
+        self.watch_loc = _entry("lat,lon", width=170); h.addWidget(self.watch_loc)
+        self.watch_rule = _entry("Rule (high_temp>95)", width=190)
+        self.watch_rule.setToolTip("Threshold rule, e.g. high_temp>95, "
+                                   "wind_speed>25, pop>60. Vars lists them all.")
+        h.addWidget(self.watch_rule)
+        h.addStretch(1)
+        h.addWidget(_btn("Add", self.on_watch_add, width=60, kind="outline"))
+        h.addWidget(_btn("Vars", self.on_watch_vars, width=60, kind="outline"))
+        h.addWidget(_btn("List", self.on_watch_list, width=60, kind="outline"))
+        h.addWidget(_btn("Check now", self.on_watch_check, width=96))
+
+        h = _row(wt, "A-deck guidance")
+        self.adeck_storm = _entry("Storm ID (al062026)", width=170)
+        h.addWidget(self.adeck_storm)
+        h.addWidget(QLabel("— has this cycle's model guidance actually landed?"))
+        h.addStretch(1)
+        h.addWidget(_btn("Check", self.on_adeck_check, width=76))
+
+        lay.addStretch(1)
 
     def on_run_metar(self):
         icao = self.metar_icao.text().strip()
@@ -14821,7 +22945,6 @@ class WeatherLauncherApp(QMainWindow):
         if not (getattr(self, "radar_wwa", None) and self.radar_wwa.isChecked()):
             extra += ["--no-wwa"]
         if self.radar_animate.isChecked():
-            self._anim_reset()
             try:
                 n = int(self.radar_frames.text())
             except (ValueError, TypeError):
@@ -14856,7 +22979,6 @@ class WeatherLauncherApp(QMainWindow):
                          (label or "custom")).strip('_').lower() or "custom"
             extra = ["--extent", *[f"{v:.2f}" for v in extent], "--label", tag]
         if self.radar_animate.isChecked():
-            self._anim_reset()
             try:
                 n = int(self.radar_frames.text())
             except (ValueError, TypeError):
@@ -14895,15 +23017,675 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_utc(self):
         self._spawn_job([sys.executable, SCRIPT_FILES["main_cli"], "utc"])
 
-    def on_run_convert(self):
-        val = self.convert_val.text().strip()
-        from_unit = self.convert_from.text().strip()
-        to_unit = self.convert_to.text().strip()
-        if not val or not from_unit or not to_unit:
-            self._error("Value, from, and to units required.")
+    # ------------------------------------------------------------------
+    # Utilities: shared plumbing for the text tools
+    # ------------------------------------------------------------------
+    def _wx_text_job(self, *args):
+        """Run a wx_text.py subcommand as a job; stdout lands in the preview."""
+        script = SCRIPT_FILES.get("wx_text")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return None
+        return self._spawn_job([sys.executable, script,
+                                *[str(a) for a in args if a not in (None, "")]])
+
+    @staticmethod
+    def _pil_code(combo):
+        """'AFD — Area Forecast Discussion' -> 'AFD'. The combo is editable, so
+        a bare PIL typed in by hand has to survive this too."""
+        text = (combo.currentText() if hasattr(combo, "currentText")
+                else str(combo)).strip()
+        return (text.split("—")[0].strip() or text).upper()
+
+    def _field_num(self, entry, label, default=None, required=False):
+        """A number out of a text box, or None. Raises ValueError with the field
+        NAMED — 'enter a number for Elevation' beats 'invalid literal'."""
+        raw = entry.text().strip() if hasattr(entry, "text") else str(entry)
+        if not raw:
+            if required:
+                raise ValueError(f"{label} is required")
+            return default
+        try:
+            return float(raw)
+        except ValueError:
+            raise ValueError(f"{label}: {raw!r} is not a number") from None
+
+    # ------------------------------------------------------------------
+    # Utilities: aviation / NWS text / marine / feeds
+    # ------------------------------------------------------------------
+    def on_run_pirep(self):
+        icao = self.pirep_icao.text().strip().upper()
+        if not icao or not self.validate_icao(icao):
+            self._error("Valid ICAO required, e.g. KATL.")
             return
-        cmd = [sys.executable, SCRIPT_FILES["main_cli"], "convert", val, from_unit, to_unit]
-        self._spawn_job(cmd)
+        try:
+            radius = self._field_num(self.pirep_radius, "Radius", 200.0)
+            age = self._field_num(self.pirep_age, "Hours", 3.0)
+        except ValueError as e:
+            self._error(str(e))
+            return
+        args = ["pirep", icao, "--radius", f"{radius:g}", "--age", f"{age:g}"]
+        if self.pirep_decode.isChecked():
+            args.append("--decode")
+        self._wx_text_job(*args)
+
+    def on_run_nws_text(self):
+        pil = self._pil_code(self.nwstext_type)
+        if not re.match(r'^[A-Z]{3}$', pil):
+            self._error("A product type is a three-letter PIL, e.g. AFD.")
+            return
+        try:
+            count = int(self._field_num(self.nwstext_count, "Count", 1.0))
+        except ValueError as e:
+            self._error(str(e))
+            return
+        office = self.nwstext_office.text().strip().upper()
+        self._wx_text_job("product", pil, *(["--office", office] if office else []),
+                          "--count", max(1, count))
+
+    def on_list_nws_offices(self):
+        pil = self._pil_code(self.nwstext_type)
+        if not re.match(r'^[A-Z]{3}$', pil):
+            self._error("Pick or type a product type first, e.g. AFD.")
+            return
+        self._wx_text_job("product", pil, "--list-offices")
+
+    def on_run_buoy(self):
+        station = self.buoy_station.text().strip().upper()
+        near = self.buoy_near.text().strip()
+        if not station and not near:
+            self._error("Give a buoy station (41008) or a position to search "
+                        "near.\n\nA station is five characters; the position "
+                        "takes lat/lon, DMS or MGRS.")
+            return
+        if station:
+            self._wx_text_job("buoy", "--station", station, "--count", 30)
+            return
+        try:
+            radius = self._field_num(self.buoy_radius, "Radius", 200.0)
+        except ValueError as e:
+            self._error(str(e))
+            return
+        self._wx_text_job("buoy", "--near", near, "--radius", f"{radius:g}")
+
+    def on_run_ship(self):
+        try:
+            radius = self._field_num(self.ship_radius, "Radius", 300.0)
+            hours = int(self._field_num(self.ship_hours, "Hours", 2.0))
+        except ValueError as e:
+            self._error(str(e))
+            return
+        near = self.ship_near.text().strip()
+        args = ["ship", "--hours", max(1, min(24, hours))]
+        if near:
+            args += ["--near", near, "--radius", f"{radius:g}"]
+        self._wx_text_job(*args)
+
+    def on_run_marine(self):
+        pil = self._pil_code(self.marine_type)
+        office = self.marine_office.text().strip().upper()
+        self._wx_text_job("marine", "--type", pil,
+                          *(["--office", office] if office else []))
+
+    def on_list_marine_offices(self):
+        self._wx_text_job("marine", "--type", self._pil_code(self.marine_type),
+                          "--list-offices")
+
+    def on_run_raob(self):
+        cycle = self.raob_cycle.currentText().strip()
+        args = ["raob"]
+        if cycle and cycle.lower() != "auto":
+            args += ["--cycle", cycle.rstrip("Zz")]
+        self._wx_text_job(*args)
+
+    def on_run_datastatus(self):
+        only = self.status_filter.text().strip()
+        self._wx_text_job("status", *(["--only", only] if only else []))
+
+    # ------------------------------------------------------------------
+    # Utilities: calculators. These do their own arithmetic and write into
+    # the card — no job, no subprocess, no preview slide.
+    # ------------------------------------------------------------------
+    def _calc_guard(self):
+        if fb_wxmath is None:
+            self._error("fb_wxmath.py is missing, so the calculators can't "
+                        "run. Everything else on this tab still works.")
+            return False
+        return True
+
+    def on_calc_weather(self):
+        """Everything derivable from what was filled in, and nothing more.
+
+        The design point: partial input is the normal case. A METAR gives you
+        temperature, dew point and altimeter but not elevation; a forecast
+        gives temperature and RH and no pressure at all. So each block is
+        attempted independently and the ones that lack a field say which field
+        they lack, rather than the whole card refusing."""
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        out = []
+        try:
+            temp = self._field_num(self.calc_temp, "Temperature")
+            rh = self._field_num(self.calc_rh, "RH")
+            dewp = self._field_num(self.calc_dewp, "Dew point")
+            wind = self._field_num(self.calc_wind, "Wind")
+            alt = self._field_num(self.calc_alt, "Altimeter")
+            elev = self._field_num(self.calc_elev, "Elevation")
+        except ValueError as e:
+            self.calc_out.setPlainText(str(e))
+            return
+
+        in_f = self.calc_temp_unit.currentText().endswith("F")
+        temp_c = temp_f = None
+        if temp is not None:
+            temp_c = W.f_to_c(temp) if in_f else temp
+            temp_f = temp if in_f else W.c_to_f(temp)
+
+        # Humidity: RH and dew point are two ways of saying the same thing, so
+        # whichever one you gave produces the other.
+        if temp_c is not None and rh is None and dewp is not None:
+            dewp_c = W.f_to_c(dewp) if in_f else dewp
+            rh = W.rh_from_dewpoint(temp_c, dewp_c)
+            out.append(f"Relative humidity   {rh:.0f} %   (from T and Td)")
+        elif temp_c is not None and rh is not None:
+            dewp_c = W.dewpoint_c(temp_c, rh)
+            out.append(f"Dew point           {W.c_to_f(dewp_c):.1f} °F / "
+                       f"{dewp_c:.1f} °C")
+
+        if temp_f is not None and rh is not None:
+            wind_mph = None
+            if wind is not None:
+                unit = self.calc_wind_unit.currentText()
+                wind_mph = (wind * 1.15078 if unit == "kt"
+                            else wind * 2.23694 if unit == "m/s" else wind)
+            feels, which, note = W.apparent_temp(temp_f, rh, wind_mph or 0.0)
+            tail = f"   ({note})" if note else ""
+            out.append(f"Feels like          {feels:.1f} °F / "
+                       f"{W.f_to_c(feels):.1f} °C   [{which}]{tail}")
+            if wind_mph is None and temp_f <= 50:
+                out.append("                    (wind chill needs a wind speed)")
+            tw, tw_note = W.wet_bulb_c(temp_c, rh)
+            tail = f"   ({tw_note})" if tw_note else ""
+            out.append(f"Wet bulb            {W.c_to_f(tw):.1f} °F / "
+                       f"{tw:.1f} °C{tail}")
+        elif temp is not None:
+            out.append("Humidity            give RH or a dew point for heat "
+                       "index and wet bulb")
+
+        # Pressure block. The altimeter box takes inHg or hPa and tells them
+        # apart by size: nothing is 29 hPa and nothing is 1013 inHg.
+        if alt is not None:
+            alt_hpa = alt if alt > 200 else W.inhg_to_hpa(alt)
+            alt_inhg = W.hpa_to_inhg(alt_hpa)
+            out.append(f"Altimeter           {alt_inhg:.2f} inHg / "
+                       f"{alt_hpa:.1f} hPa")
+            if elev is not None:
+                elev_m = (W.ft_to_m(elev)
+                          if self.calc_elev_unit.currentText() == "ft" else elev)
+                elev_ft = elev if self.calc_elev_unit.currentText() == "ft" \
+                    else W.m_to_ft(elev)
+                stn_hpa = W.altimeter_to_station(alt_hpa, elev_m)
+                out.append(f"Station pressure    {W.hpa_to_inhg(stn_hpa):.2f} "
+                           f"inHg / {stn_hpa:.1f} hPa")
+                pa = W.pressure_altitude_ft(alt_inhg, elev_ft)
+                out.append(f"Pressure altitude   {pa:,.0f} ft")
+                if temp_f is not None:
+                    da = W.density_altitude_ft(W.hpa_to_inhg(stn_hpa), temp_f)
+                    out.append(f"Density altitude    {da:,.0f} ft"
+                               f"   ({da - elev_ft:+,.0f} ft on the field)")
+                    slp = W.sea_level_pressure(stn_hpa, elev_m, temp_c)
+                    out.append(f"Sea level pressure  {slp:.1f} hPa   "
+                               f"(current-temperature reduction, not the "
+                               f"12-hour mean the METAR uses)")
+                else:
+                    out.append("Density altitude    needs a temperature")
+            else:
+                out.append("Station pressure    needs a field elevation")
+        if not out:
+            out = ["Fill in what you have — a temperature alone gets you a dew "
+                   "point,\nadd RH for heat index and wet bulb, add altimeter "
+                   "and elevation for\npressure and density altitude."]
+        self.calc_out.setPlainText("\n".join(out))
+
+    def on_calc_wind(self):
+        if not self._calc_guard():
+            return
+        raw = self.windc_heading.text().strip().upper()
+        # A runway designator is its heading in tens of degrees: 09 is 090,
+        # 27L is 270. Anything three digits or more is already a heading.
+        m = re.match(r'^(\d{1,2})[LRC]?$', raw)
+        heading = float(m.group(1)) * 10.0 if m else None
+        if heading is None:
+            try:
+                heading = self._field_num(self.windc_heading, "Heading",
+                                          required=True)
+            except ValueError as e:
+                self.windc_out.setPlainText(str(e))
+                return
+        try:
+            wdir = self._field_num(self.windc_dir, "Wind direction", required=True)
+            wspd = self._field_num(self.windc_speed, "Wind speed", required=True)
+        except ValueError as e:
+            self.windc_out.setPlainText(str(e))
+            return
+        r = fb_wxmath.wind_components(heading, wdir, wspd)
+        self.windc_out.setPlainText(
+            f"Heading {heading:03.0f}°, wind {wdir:03.0f}° at {wspd:g}\n"
+            f"{r['along_label'].capitalize():<10} {r['along_mag']:6.1f}\n"
+            f"Crosswind  {r['cross_mag']:6.1f}   {r['cross_label']}")
+
+    def on_calc_nav(self):
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        try:
+            lat1, lon1 = W.parse_latlon(self.nav_from.text())
+            lat2, lon2 = W.parse_latlon(self.nav_to.text())
+        except ValueError as e:
+            self.nav_out.setPlainText(str(e))
+            return
+        r = W.great_circle(lat1, lon1, lat2, lon2)
+        self.nav_out.setPlainText(
+            f"From  {W.format_dd(lat1, lon1)}   ({W.format_dms(lat1, lon1)})\n"
+            f"To    {W.format_dd(lat2, lon2)}   ({W.format_dms(lat2, lon2)})\n"
+            f"Range   {r['nm']:,.1f} nm   {r['km']:,.1f} km   {r['sm']:,.1f} sm\n"
+            f"Bearing {r['initial_bearing']:05.1f}°T leaving, "
+            f"{r['final_bearing']:05.1f}°T arriving\n"
+            f"({r['method']})")
+
+    def on_calc_dest(self):
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        try:
+            lat, lon = W.parse_latlon(self.dest_from.text())
+            brg = self._field_num(self.dest_bearing, "Bearing", required=True)
+            rng = self._field_num(self.dest_range, "Range", required=True)
+        except ValueError as e:
+            self.nav_out.setPlainText(str(e))
+            return
+        dlat, dlon = W.destination_point(lat, lon, brg, rng)
+        mgrs = self._safe_mgrs(dlat, dlon)
+        self.nav_out.setPlainText(
+            f"From    {W.format_dd(lat, lon)}\n"
+            f"Along   {brg:05.1f}°T for {rng:g} nm\n"
+            f"Arrive  {W.format_dd(dlat, dlon)}\n"
+            f"        {W.format_dms(dlat, dlon)}\n"
+            f"        {W.format_ddm(dlat, dlon)}\n"
+            f"        {mgrs}")
+
+    def on_calc_coords(self):
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        try:
+            lat, lon = W.parse_latlon(self.coord_in.text())
+        except ValueError as e:
+            self.nav_out.setPlainText(str(e))
+            return
+        self.nav_out.setPlainText(
+            f"Decimal degrees   {W.format_dd(lat, lon)}\n"
+            f"Deg-min           {W.format_ddm(lat, lon)}\n"
+            f"Deg-min-sec       {W.format_dms(lat, lon)}\n"
+            f"MGRS              {self._safe_mgrs(lat, lon)}\n"
+            f"UTM zone          {W.utm_zone(lat, lon)}")
+
+    @staticmethod
+    def _safe_mgrs(lat, lon):
+        """MGRS or the reason there isn't one — the polar caps use UPS, which
+        this does not implement, and saying so beats an empty field."""
+        try:
+            return fb_wxmath.to_mgrs(lat, lon)
+        except Exception as e:                               # noqa: BLE001
+            return f"(no MGRS: {e})"
+
+    def on_calc_time_now(self):
+        self.dtg_in.setText("now")
+        self.on_calc_time()
+
+    def on_calc_time(self):
+        """Read a time in any of the forms it gets written and show them all."""
+        if not self._calc_guard():
+            return
+        W = fb_wxmath
+        raw = self.dtg_in.text().strip()
+        now = datetime.now(timezone.utc)
+        when = None
+        if not raw or raw.lower() in ("now", "n"):
+            when = now
+        else:
+            try:
+                when = W.parse_dtg(raw)
+            except ValueError:
+                for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H%M",
+                            "%Y%m%d%H%M", "%Y%m%d %H%M", "%H:%M", "%H%M"):
+                    try:
+                        parsed = datetime.strptime(raw, fmt)
+                        if fmt in ("%H:%M", "%H%M"):
+                            parsed = parsed.replace(year=now.year,
+                                                    month=now.month, day=now.day)
+                        when = parsed.replace(tzinfo=timezone.utc)
+                        break
+                    except ValueError:
+                        continue
+        if when is None:
+            self.dtg_out.setPlainText(
+                f"Couldn't read {raw!r}.\nTry a DTG (131200ZAUG26), a "
+                f"timestamp (2026-08-13 12:00), a bare time (1200), or 'now'.")
+            return
+
+        zone_name = self.dtg_zone.currentText().strip() or "local"
+        try:
+            if zone_name.lower() == "local":
+                local = when.astimezone()
+                zone_label = local.tzname() or "local"
+            else:
+                from zoneinfo import ZoneInfo
+                local = when.astimezone(ZoneInfo(zone_name))
+                zone_label = zone_name
+        except Exception:                                    # noqa: BLE001
+            self.dtg_out.setPlainText(
+                f"{zone_name!r} is not a time zone this system knows.\n"
+                f"Use an IANA name like Asia/Manila, or 'local'.")
+            return
+        cycle6 = W.synoptic_cycle(when, every_hours=6)
+        cycle12 = W.synoptic_cycle(when, every_hours=12)
+        self.dtg_out.setPlainText(
+            f"Zulu        {when:%Y-%m-%d %H:%M}Z   ({when:%A})\n"
+            f"{zone_label[:11]:<11} {local:%Y-%m-%d %H:%M} "
+            f"{local:%Z} (UTC{local:%z})\n"
+            f"DTG         {W.format_dtg(when)}\n"
+            f"Cycle       {cycle6:%H}Z 6-hourly · {cycle12:%H}Z 12-hourly\n"
+            f"Age         {W.cycle_age_hours(when, now):+.1f} h from now")
+
+    # --- unit converter -------------------------------------------------
+    def _on_convert_category(self, category):
+        """Repopulate the two unit menus for the chosen category. This is the
+        whole point of the rebuild: the old card was three blank boxes with no
+        way to discover that the app knew what a fathom was."""
+        units = _UNIT_CATEGORIES.get(category, [])
+        for combo in (self.convert_from, self.convert_to):
+            combo.blockSignals(True)
+            combo.clear()
+            for u in units:
+                combo.addItem(f"{u} — {fb_units.label(u)}" if fb_units else u, u)
+            combo.blockSignals(False)
+        if len(units) > 1:
+            self.convert_to.setCurrentIndex(1)
+
+    def _convert_unit(self, combo):
+        return combo.currentData() or combo.currentText().split("—")[0].strip()
+
+    def on_convert_swap(self):
+        a, b = self.convert_from.currentIndex(), self.convert_to.currentIndex()
+        self.convert_from.setCurrentIndex(b)
+        self.convert_to.setCurrentIndex(a)
+        if self.convert_val.text().strip():
+            self.on_run_convert()
+
+    def on_run_convert(self):
+        if fb_units is None:
+            self._error("fb_units.py is missing, so the converter can't run.")
+            return
+        try:
+            value = self._field_num(self.convert_val, "Value", required=True)
+        except ValueError as e:
+            self.convert_out.setPlainText(str(e))
+            return
+        frm, to = (self._convert_unit(self.convert_from),
+                   self._convert_unit(self.convert_to))
+        try:
+            result = fb_units.convert(value, frm, to)
+        except ValueError as e:
+            self.convert_out.setPlainText(str(e))
+            return
+        self.convert_out.setPlainText(
+            f"{value:g} {frm} ({fb_units.label(frm)})\n"
+            f"= {result:,.4f} {to} ({fb_units.label(to)})")
+
+    # ------------------------------------------------------------------
+    # Utilities: housekeeping
+    # ------------------------------------------------------------------
+    def _tree_size(self, root):
+        """(bytes, files, {top-level child: bytes}). Walks; call it off the UI
+        thread — the output tree can be tens of thousands of files."""
+        total = files = 0
+        by_child = {}
+        for dirpath, _dirs, names in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            child = "." if rel == "." else rel.split(os.sep)[0]
+            for name in names:
+                try:
+                    size = os.path.getsize(os.path.join(dirpath, name))
+                except OSError:
+                    continue
+                total += size
+                files += 1
+                by_child[child] = by_child.get(child, 0) + size
+        return total, files, by_child
+
+    @staticmethod
+    def _mb(n):
+        gb = n / 1073741824.0
+        return f"{gb:.2f} GB" if gb >= 1 else f"{n / 1048576.0:.0f} MB"
+
+    def _scan_tree_async(self, root, label_widget, title):
+        """Measure a tree in a worker and write the result back on the UI thread."""
+        if not os.path.isdir(root):
+            label_widget.setText(f"{root} does not exist yet.")
+            return
+        label_widget.setText(f"Measuring {title}…")
+
+        def _work():
+            total, files, by_child = self._tree_size(root)
+
+            def _apply():
+                label_widget.setText(
+                    f"{self._mb(total)} in {files:,} files — {root}")
+                top = sorted(by_child.items(), key=lambda kv: kv[1], reverse=True)
+                lines = [f"{title}: {self._mb(total)} in {files:,} files",
+                         f"  {root}", ""]
+                for name, size in top[:12]:
+                    lines.append(f"  {self._mb(size):>10}   {name}")
+                if len(top) > 12:
+                    lines.append(f"  … and {len(top) - 12} more")
+                self.house_out.setPlainText("\n".join(lines))
+            self.sig_invoke.emit(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def on_cache_scan(self):
+        self._scan_tree_async(fb_paths.CACHE_DIR, self.cache_out, "Cache")
+
+    def on_output_scan(self):
+        self._scan_tree_async(fb_paths.OUTPUT_DIR, self.output_out, "Output")
+
+    def on_open_cache_folder(self):
+        self._reveal_in_file_browser(fb_paths.CACHE_DIR)
+
+    def on_cache_prune(self):
+        """Sweep stale cache files now, instead of waiting for the next boot.
+
+        The policy is fb_cache_prune's own — 7 days, 30 for the basemaps and
+        bathymetry, never anything written in the last hour. What is different
+        here is that a hand-run sweep must not be gated on the boot marker, and
+        must say what it is about to delete BEFORE it does it: these are
+        regenerable downloads, but some of them are a 785 MB refetch."""
+        try:
+            import fb_cache_prune as CP
+        except Exception as e:                               # noqa: BLE001
+            self._error(f"fb_cache_prune isn't importable: {e}")
+            return
+        root = fb_paths.CACHE_DIR
+        if not os.path.isdir(root):
+            self._info("Nothing to prune", f"No cache directory at {root}.")
+            return
+        now = time.time()
+        doomed, freed = [], 0
+        for dirpath, _dirs, names in os.walk(root):
+            parts = os.path.relpath(dirpath, root).split(os.sep)
+            ttl = (CP.SECTOR_MAX_AGE_DAYS
+                   if ("sector_maps" in parts or "bathy" in parts)
+                   else CP.MAX_AGE_DAYS) * 86400.0
+            for name in names:
+                if name.startswith(".") or name in CP.KEEP_NAMES:
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if (now - st.st_mtime) < max(ttl, CP.MIN_QUIET_SECS):
+                    continue
+                doomed.append(path)
+                freed += st.st_size
+        if not doomed:
+            self._info("Nothing stale",
+                       "Every cached file is either recent or on the keep "
+                       "list. Nothing to remove.")
+            return
+        sample = "\n".join(f"  {os.path.relpath(p, root)}" for p in doomed[:8])
+        more = f"\n  … and {len(doomed) - 8} more" if len(doomed) > 8 else ""
+        resp = QMessageBox.question(
+            self, "Prune the cache?",
+            f"Delete {len(doomed)} stale cached file(s), freeing "
+            f"{self._mb(freed)}?\n\n{sample}{more}\n\n"
+            f"These are downloads the products refetch on demand. Nothing "
+            f"written in the last hour is touched.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        removed = 0
+        for path in doomed:
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                continue
+        self.house_out.setPlainText(
+            f"Pruned {removed} of {len(doomed)} stale cache file(s), "
+            f"{self._mb(freed)} freed.")
+        self._flash_status(f"Cache pruned: {removed} files, {self._mb(freed)}.")
+        self.on_cache_scan()
+
+    def on_output_prune(self):
+        """Delete whole dated output folders older than N days, on confirmation.
+
+        Deliberately coarser and more cautious than the cache sweep. These are
+        products someone chose to keep, so this asks for the age, shows the
+        exact folders and the total, and only then removes them."""
+        root = fb_paths.OUTPUT_DIR
+        if not os.path.isdir(root):
+            self._info("Nothing to clean", f"No output directory at {root}.")
+            return
+        days, ok = QInputDialog.getInt(
+            self, "Clean the output tree",
+            "Remove dated product folders older than how many days?\n\n"
+            "Only whole <product>/<YYYYMMDD>/ folders are considered, and "
+            "nothing is deleted until you confirm the list.",
+            90, 1, 3650, 1)
+        if not ok:
+            return
+        cutoff = datetime.now() - timedelta(days=days)
+        victims, total = [], 0
+        for product in sorted(os.listdir(root)):
+            pdir = os.path.join(root, product)
+            if not os.path.isdir(pdir) or product.startswith("_"):
+                continue
+            for stamp in sorted(os.listdir(pdir)):
+                if not re.match(r'^\d{8}$', stamp):
+                    continue
+                try:
+                    when = datetime.strptime(stamp, "%Y%m%d")
+                except ValueError:
+                    continue
+                if when >= cutoff:
+                    continue
+                path = os.path.join(pdir, stamp)
+                size, _files, _ = self._tree_size(path)
+                victims.append((path, size))
+                total += size
+        if not victims:
+            self._info("Nothing that old",
+                       f"No dated product folder in the output tree is older "
+                       f"than {days} days.")
+            return
+        sample = "\n".join(f"  {os.path.relpath(p, root)}   {self._mb(s)}"
+                           for p, s in victims[:10])
+        more = f"\n  … and {len(victims) - 10} more" if len(victims) > 10 else ""
+        resp = QMessageBox.warning(
+            self, "Delete these output folders?",
+            f"{len(victims)} folder(s) older than {days} days, "
+            f"{self._mb(total)} total.\n\n{sample}{more}\n\n"
+            f"These are finished products you saved. This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if resp != QMessageBox.StandardButton.Yes:
+            return
+        removed = 0
+        for path, _size in victims:
+            try:
+                shutil.rmtree(path)
+                removed += 1
+            except OSError as e:
+                print(f"[GUI] could not remove {path}: {e}")
+        self.house_out.setPlainText(
+            f"Removed {removed} of {len(victims)} dated folder(s) older than "
+            f"{days} days, {self._mb(total)} freed.")
+        self._flash_status(f"Output cleaned: {removed} folders, {self._mb(total)}.")
+        self.on_output_scan()
+
+    # ------------------------------------------------------------------
+    # Utilities: watches
+    # ------------------------------------------------------------------
+    def _watch_job(self, *args):
+        script = SCRIPT_FILES.get("location_watch")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        self._spawn_job([sys.executable, script, *[str(a) for a in args]])
+
+    def on_watch_list(self):
+        self._watch_job("list")
+
+    def on_watch_vars(self):
+        self._watch_job("vars")
+
+    def on_watch_check(self):
+        self._watch_job("check", "--notify")
+
+    def on_watch_add(self):
+        name = self.watch_name.text().strip()
+        loc = self.watch_loc.text().strip()
+        rule = self.watch_rule.text().strip()
+        if not (name and loc and rule):
+            self._error("A watch needs a name, a location and at least one "
+                        "rule.\n\nExample: name 'Home', location "
+                        "'33.64,-84.43', rule 'high_temp>95'.\n\nVars lists "
+                        "every variable a rule can test.")
+            return
+        if fb_wxmath is not None:
+            try:
+                lat, lon = fb_wxmath.parse_latlon(loc)
+                loc = f"{lat}/{lon}"        # location_watch wants lat/lon
+            except ValueError as e:
+                self._error(str(e))
+                return
+        self._watch_job("add", name, loc, "--rule", rule)
+
+    def on_adeck_check(self):
+        storm = self.adeck_storm.text().strip().lower()
+        if not re.match(r'^[a-z]{2}\d{6}$', storm):
+            self._error("A storm ID looks like al062026 — basin, number, "
+                        "year.")
+            return
+        script = SCRIPT_FILES.get("adeck_watch")
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        self._spawn_job([sys.executable, script, "check", storm, "--list"])
 
 
 if __name__ == "__main__":
@@ -14938,17 +23720,44 @@ if __name__ == "__main__":
     app.setWindowIcon(_app_icon())
     if _BOOT:
         _BOOT.step("Building the workspace…", 0.38,
-                   "tabs · product catalog · your last session")
+                   "WeatherLauncherApp · tab widgets · product catalog · "
+                   "saved settings + last session")
     win = WeatherLauncherApp()
     win.setWindowIcon(_app_icon())
     if _BOOT:
+        # LAID OUT FIRST, and this is not cosmetic.
+        #
+        # The warm-up loads two globes into QWebEngineViews, and a view that
+        # has never been laid out has no size to give the page: measured on
+        # xcb, the page loads, loadFinished fires, and its canvas comes out
+        # ONE PIXEL SQUARE. Both globes therefore reported "ready" to the
+        # boot window over a map that had drawn nothing, and the tab opened
+        # black and filled in seconds later once the widget finally had
+        # geometry -- which is exactly what Evan saw on both tabs.
+        #
+        # WA_DontShowOnScreen is the fix: the window is shown, so every child
+        # gets real geometry and the pages lay out at full size, but it is
+        # never mapped onto the desktop, so nothing appears in front of the
+        # splash. Cleared below, and the hide/show is what re-maps it for
+        # real -- toggling the attribute on a window already shown does not.
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        win.show()
         # Everything that used to load in front of the user happens here, with
-        # the launcher window still hidden behind the boot box.
+        # the launcher window still invisible behind the boot box.
         win.prewarm_imagery(_BOOT)
+        win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+        win.hide()
         win.show()
         _BOOT.finish()
     else:
         win.show()
+        # The cold start with no boot window never runs prewarm_imagery, which
+        # is where the tropical auto-build and the Tropical tab's globe are
+        # normally kicked off. Start both here too, so a broken fb_splash
+        # costs the splash screen and not the Tropical tab as well. Both are
+        # idempotent — the splash path calling them as well is harmless.
+        QTimer.singleShot(2_000, win._trop_auto_start)
+        QTimer.singleShot(0, win._enable_tropical_globe)
     # Fired after show() and off the GUI thread, so a slow or unreachable
     # GitHub can never delay the window appearing. Reports only when there is
     # actually a newer release; silent otherwise, including on failure.

@@ -64,6 +64,34 @@ jobs:
       - name: Build the .deb
         run: bash packaging/linux/build_deb.sh fb-env.tar.gz stage dist
 
+      # VERSION is the one place the number is written, and both publish steps
+      # below derive from it -- see fb_version.py.
+      - name: Read the version
+        id: ver
+        run: echo "v=$(tr -d '[:space:]' < VERSION)" >> "$GITHUB_OUTPUT"
+
+      # THE RELEASE THE UPDATE CHECK READS. fb_updates compares the running
+      # version against release tags, so the tag has to parse as
+      # MAJOR.MINOR.PATCH -- "installer-latest-linux" does not, which is why the
+      # check stayed silent even when a newer build was published.
+      #
+      # Both platform workflows publish to this same tag, so one v0.3.6 release
+      # ends up carrying the .exe and the .deb together. That is also what
+      # README.md's /releases/latest link resolves to; before this it resolved
+      # to whichever platform happened to build last, so half the visitors
+      # landed on a page without their installer.
+      #
+      # No `body:` on purpose: this run would clobber whatever the windows run
+      # wrote. Release notes are written by hand on the release itself.
+      - name: Publish the .deb to the versioned release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: FrostByte ${{ steps.ver.outputs.v }}
+          files: dist/frostbyte_*_amd64.deb
+          fail_on_unmatched_files: true
+          make_latest: true
+
       # Keep the rolling release holding ONLY the current build: delete any
       # older installers before publishing the new one. No-op on the first run
       # (release doesn't exist yet -> empty list). contents:write covers this.
@@ -76,10 +104,16 @@ jobs:
             gh release delete-asset installer-latest-linux "$a" --yes || true
           done
 
-      # Publish to a rolling GitHub Release instead of an Actions artifact.
-      # Releases have separate, generous storage, so this never hits the
-      # Actions artifact-storage quota. fail_on_unmatched_files keeps the old
-      # "error if the installer wasn't built" safety.
+      # A second, rolling release so there is a fixed page URL for "whatever the
+      # newest build is", independent of the version. Releases have separate,
+      # generous storage, so this never hits the Actions artifact-storage quota.
+      # fail_on_unmatched_files keeps the old "error if the installer wasn't
+      # built" safety.
+      #
+      # prerelease: true is load-bearing, not cosmetic. GitHub resolves
+      # /releases/latest to the newest non-draft, non-prerelease release; while
+      # this one qualified it won that race and handed fb_updates a tag no
+      # version parser can read. Flagging it keeps it out of the running.
       - name: Publish the .deb to the rolling installer release
         uses: softprops/action-gh-release@v2
         with:
@@ -88,3 +122,4 @@ jobs:
           body: Linux .deb built from ${{ github.ref_name }} by a manual build-linux run.
           files: dist/frostbyte_*_amd64.deb
           fail_on_unmatched_files: true
+          prerelease: true

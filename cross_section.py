@@ -38,6 +38,7 @@ from siphon.ncss import NCSS
 from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
 from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.transforms import blended_transform_factory
 from pyproj import Geod, Transformer
 import requests
 import scipy.ndimage as ndimage
@@ -90,6 +91,41 @@ RH_CMAP = LinearSegmentedColormap.from_list('fb_moisture', [
     (0.80, '#3FB2DA'),
     (1.00, '#A9EDFF'),
 ])
+
+# --- Where the hazard key sits ---
+# The key rides in the right margin, beside the section. This figure is saved
+# with bbox_inches='tight', so an artist hanging past the figure's right edge
+# GROWS the saved canvas -- and nothing the suite paints can reach that new
+# strip: the anti-tamper texture is an axes across [0, 1] in figure coords and
+# the banner bleeds to the same edges. Hanging the key off the panel
+# (bbox_to_anchor=(1.02, 1)) put its right edge at x=1.03, which printed a flat
+# 66 px band of bare facecolor -- no texture, no micro-text, no banner -- down
+# the side of every chart, and clipped the same 14% off the key on the
+# fixed-canvas animation frames. So the key's right edge is pinned INSIDE the
+# canvas and the panel column gives up whatever width the key needs; it grows a
+# row per hazard present in the section, so that width is measured, not assumed.
+KEY_RIGHT = 0.985       # figure fraction the key's right edge is pinned to
+KEY_GAP = 0.012         # clear air between the panel column and the key
+PANEL_RIGHT = 0.86      # nominal right edge of the panel column
+
+# --- The vertical budget, in inches ---
+# Every band between the panels is chrome of a KNOWN height: the run line over
+# the section, three-line nm/lat/lon tick labels under each panel, the colorbar
+# and its label, the credit line at the foot. Left to the 4x4 grid's row ratios
+# and hspace, that arithmetic came out as 1.7 in of dead background between the
+# colorbar and the shear panel -- and a run line with no allowance at all above
+# the section, so the banner painted straight over it. The panels are seated on
+# this budget instead, and the canvas is only as tall as the budget needs.
+FIG_SIZE = (16.0, 11.0)
+TITLE_IN = 0.30         # the model-run line above the section
+BANNER_GAP_IN = 0.16    # clear air under the house banner
+TICKLABELS_IN = 0.68    # the three-line nm/lat/lon labels under a panel
+CBAR_IN = 0.20          # the RH colorbar's own thickness
+CBAR_LABEL_IN = 0.52    # its ticks and 'Relative Humidity (%)'
+AXIS_LABEL_IN = 0.34    # 'Along-Track Distance (nm)'
+FOOTER_IN = 0.36        # the FrostByte credit line at the foot
+SHEAR_IN = 1.70         # the shear panel
+INSET_TITLE_IN = 0.30   # 'Flight Track Orientation' over the track inset
 
 LEVELS_HPA = [1000, 850, 700, 500, 300, 250, 200, 150, 100]
 
@@ -334,6 +370,78 @@ def estimate_tropopause(TMP, HGT, isobaric_pa):
     trop_hpa = np.interp(idx, idx[good], trop_hpa[good])
     return ndimage.gaussian_filter1d(trop_hpa, sigma=5.0)
 
+def fit_panels_to_key(fig, ax, leg, colorbar=None):
+    """Pull the panel column in until it clears the key, and take the colorbar
+    with it.
+
+    The key is pinned in figure coordinates (see KEY_RIGHT), so it can never
+    hang off the canvas; what varies is how WIDE it comes out -- a section
+    carrying icing, CAT, shear and contrails runs eight rows longer than a
+    quiet one, and the CAT labels are the longest strings on the figure.
+    Measuring the drawn key and handing the panels the rest keeps both on the
+    textured background at any key size. Returns the key's box in figure
+    coordinates (the track inset is seated under it), or None if it could not
+    be measured. Never raises: an unfitted panel is cosmetic, an exception here
+    loses the chart."""
+    try:
+        try:
+            renderer = fig.canvas.get_renderer()   # measure without a full render
+        except AttributeError:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+        key = leg.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+        right = min(PANEL_RIGHT, max(key.x0 - KEY_GAP, 0.5))
+        if right < ax.get_position().x1 - 1e-4:
+            fig.subplots_adjust(right=right)
+        if colorbar is not None:
+            # fig.colorbar(ax=...) sizes itself off the axes box as it was at
+            # creation time; re-seat it under the panel's final width.
+            pos, cb = ax.get_position(), colorbar.ax.get_position()
+            colorbar.ax.set_position([pos.x0, cb.y0, pos.width, cb.height])
+        return key
+    except Exception as e:
+        logger.warning(f"Key fit skipped ({e}); panel keeps its nominal width.")
+        return None
+
+def stack_panels(fig, ax1, colorbar, ax2, ax_inset, key=None):
+    """Seat the panels on the inch budget above, bottom-up.
+
+    The two panels share the along-track axis, so they are seated on the same
+    x-box as well: the grid's 3-of-4 shear panel drew the same distances at a
+    different scale from the section right above it, and left the margin under
+    the key empty. Full width for the shear trace, and the track inset moves
+    into that margin, under the key.
+
+    Horizontal placement is whatever fit_panels_to_key settled on; only the
+    y-boxes are set here. Never raises -- a chart with the old spacing beats no
+    chart at all."""
+    try:
+        fh = fig.get_size_inches()[1]
+        head = (fb_banner.default_h_in(fig) if fb_banner.banner_enabled()
+                else 0.11 * fh)                  # legacy gel bar + its byline
+        section_top = fh - (head + BANNER_GAP_IN + TITLE_IN)
+        shear_y = FOOTER_IN + AXIS_LABEL_IN + TICKLABELS_IN
+        cbar_y = shear_y + SHEAR_IN + CBAR_LABEL_IN
+        section_y = cbar_y + CBAR_IN + TICKLABELS_IN
+
+        panel = ax1.get_position()
+
+        def seat(ax, x0, width, y_in, h_in):
+            ax.set_position([x0, y_in / fh, width, max(h_in, 0.2) / fh])
+
+        seat(ax1, panel.x0, panel.width, section_y, section_top - section_y)
+        if colorbar is not None:
+            seat(colorbar.ax, panel.x0, panel.width, cbar_y, CBAR_IN)
+        seat(ax2, panel.x0, panel.width, shear_y, SHEAR_IN)
+        if ax_inset is not None:
+            # Under the key, in the margin the shear panel just gave back. The
+            # inset is fixed-aspect, so this is the box it centers itself in.
+            x0 = key.x0 if key is not None else panel.x1 + KEY_GAP
+            width = (key.width if key is not None else KEY_RIGHT - x0)
+            seat(ax_inset, x0, width, shear_y, SHEAR_IN - INSET_TITLE_IN)
+    except Exception as e:
+        logger.warning(f"Panel stack skipped ({e}); falling back to grid spacing.")
+
 def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='cross_section.png',
                   requested_time=None, frame_path=None):
     logger.info("Processing cross-section interpolation vectors...")
@@ -422,7 +530,7 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     X, Y = np.meshgrid(dist_nm, isobaric_pa / 100.0)
 
     # --- SET UP THE PRIMARY PLOT FIGURE ---
-    fig = plt.figure(figsize=(16, 12))
+    fig = plt.figure(figsize=FIG_SIZE)
     ax1 = plt.subplot2grid((4, 4), (0, 0), rowspan=3, colspan=4)
     ax1.set_facecolor(AXES_BG_COLOR)
 
@@ -652,7 +760,7 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     ax1.grid(True, color='#555555', linestyle=':', alpha=0.35)
     ax1.xaxis.set_minor_locator(ticker.AutoMinorLocator(4))
 
-    ax2 = plt.subplot2grid((4, 4), (3, 0), rowspan=1, colspan=3, sharex=ax1)
+    ax2 = plt.subplot2grid((4, 4), (3, 0), rowspan=1, colspan=4, sharex=ax1)
     ax2.set_facecolor(AXES_BG_COLOR)
 
     ax2.fill_between(dist_nm, 0, shear_mag, color='#FF6B6B', alpha=0.18, zorder=1)
@@ -703,7 +811,8 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     ax_inset.set_title('Flight Track Orientation', weight='bold', fontsize=11, path_effects=TEXT_OUTLINE)
 
     rh_colorbar = fig.colorbar(rh_contour, ax=ax1, orientation='horizontal', pad=0.12, aspect=60, shrink=1.0, extend='both')
-    rh_colorbar.set_label('Relative Humidity (%)', weight='bold', path_effects=TEXT_OUTLINE)
+    rh_colorbar.set_label('Relative Humidity (%)', color='#00BFFF', weight='bold',
+                          path_effects=TEXT_OUTLINE)
     rh_colorbar.ax.tick_params(labelcolor='white')
     for label in rh_colorbar.ax.get_xticklabels():
         label.set_path_effects(TEXT_OUTLINE)
@@ -741,14 +850,22 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     if np.max(contrail_mask) > 0:
         legend_handles.append(Patch(facecolor='none', edgecolor='#00FFFF', hatch='**', label='Persistent Contrails'))
 
-    ice_leg = ax1.legend(handles=legend_handles, loc='upper left', bbox_to_anchor=(1.02, 1.0),
+    plt.subplots_adjust(right=PANEL_RIGHT)   # columns only; stack_panels seats the rows
+
+    # Right edge in FIGURE coords (the key stays on the canvas), top edge in
+    # ax1's coords (the key stays level with the section, even when the banner
+    # later buys height off the panel's top).
+    key_anchor = blended_transform_factory(fig.transFigure, ax1.transAxes)
+    ice_leg = ax1.legend(handles=legend_handles, loc='upper right',
+                         bbox_to_anchor=(KEY_RIGHT, 1.0), bbox_transform=key_anchor,
                          framealpha=0.9, facecolor='#2B2B2B', edgecolor='white', fontsize=9, prop={'weight':'bold'})
 
     for text in ice_leg.get_texts():
         text.set_color('white')
         text.set_path_effects(TEXT_OUTLINE)
 
-    plt.subplots_adjust(hspace=0.5, right=0.86, top=0.885)
+    key_box = fit_panels_to_key(fig, ax1, ice_leg, rh_colorbar)
+    stack_panels(fig, ax1, rh_colorbar, ax2, ax_inset, key_box)
 
     glass_done = False
     if HAVE_GLASS:
@@ -787,8 +904,51 @@ def generate_plot(ds, waypoints, calc_lons, model_key, steps=500, output_file='c
     plt.savefig(final_output_path, bbox_inches='tight', pad_inches=(0 if fb_banner.banner_enabled() else 0.1), dpi=150, facecolor=fig.get_facecolor())
     logger.info(f"✅ Cross-section plot saved to: {final_output_path}")
     print(f"✅ Generated {final_output_path}", flush=True)
+
+    # Interactive copy: the same figure with the grid behind it, so the chart
+    # can answer "what is the RH at FL240 over that ridge" instead of only
+    # raising the question. Non-fatal — a failure costs the interactive copy
+    # and nothing else, exactly like the Skew-T export.
+    try:
+        _emit_interactive(fig, ax1, final_output_path, dist_nm,
+                          isobaric_pa / 100.0, RH, TMP_C, WIND_SPEED_KT, HGT,
+                          waypoints, wp_dists, model, valid_time)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("Interactive cross-section export skipped (%s): %s",
+                       type(e).__name__, e)
+
     plt.close(fig)
     return final_output_path
+
+
+def _emit_interactive(fig, ax1, png_path, dist_nm, levels_hpa, RH, TMP_C,
+                      WIND_KT, HGT, waypoints, wp_dists, model, valid_time):
+    """Hand the finished section to fb_field_web.
+
+    Everything passed here was already computed for the figure — nothing is
+    recalculated, so the readout cannot disagree with the picture it sits on."""
+    import fb_field_web
+
+    fields = [
+        fb_field_web.field("rh", "Relative humidity", RH, "%", digits=0),
+        fb_field_web.field("t", "Temperature", TMP_C, "°C", digits=1),
+        fb_field_web.field("wind", "Wind speed", WIND_KT, "kt", digits=0),
+        fb_field_web.field("hgt", "Geopotential height", HGT, "m", digits=0),
+    ]
+    marks = [{"x": float(d), "label": wp.get("name") or f"{wp['lat']:.2f}, {wp['lon']:.2f}"}
+             for wp, d in zip(waypoints, wp_dists)]
+
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return fb_field_web.emit(
+        os.path.dirname(png_path), base, fig=fig, ax=ax1,
+        x=dist_nm, y=levels_hpa, fields=fields, marks=marks,
+        meta={"title": "Cross-Section",
+              "subtitle": " → ".join(
+                  (wp.get("name") or f"{wp['lat']:.2f}/{wp['lon']:.2f}")
+                  for wp in waypoints),
+              "stamp": f"{model['title']} · valid {valid_time:%Y-%m-%d %H%MZ}",
+              "xunit": "nm", "yunit": "hPa"},
+        png_name=os.path.basename(png_path))
 
 def parse_location(loc_string):
     loc_string = loc_string.strip()

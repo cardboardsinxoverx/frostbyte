@@ -385,11 +385,16 @@ def render_interactive(argv):
 COAST_RES = '10m'
 
 
-def _draw_base_features(ax):
+def _draw_base_features(ax, ocean_alpha=1.0):
     """Styled dark base map for when there's no satellite/imagery underlay:
     navy sea, cool-slate land, filled lakes, and a soft steel land rim. The cyan
-    coastline (added later, over this) provides the crisp outline on top."""
-    ax.add_feature(cfeature.OCEAN.with_scale(COAST_RES), facecolor=OCEAN_COLOR, zorder=1.0)
+    coastline (added later, over this) provides the crisp outline on top.
+
+    `ocean_alpha` lets the ocean product punch through to the SST fill beneath
+    (zorder 0.5) exactly like the satellite fallback does (same 0.82), so a
+    failed satellite fetch doesn't leave the fill fully opaque-covered while a
+    successful one shows it translucently."""
+    ax.add_feature(cfeature.OCEAN.with_scale(COAST_RES), facecolor=OCEAN_COLOR, alpha=ocean_alpha, zorder=1.0)
     ax.add_feature(cfeature.LAND.with_scale(COAST_RES),
                    facecolor=LAND_COLOR, edgecolor=LAND_EDGE, linewidth=0.4, zorder=1.05)
     try:
@@ -573,6 +578,53 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
         except Exception:
             fences = []
 
+    # --- what actually DECIDES: the drawn label's own box --------------------------------
+    # The separation test below compares ANCHOR POINTS. A place name is wide and short --
+    # 'W. Palm Beach' runs about a tenth of the frame -- so two anchors a legal 0.048 apart
+    # still put one name straight through the other, and a country label (spaced caps, a
+    # third of the frame wide) counts for no more than its centre dot. That is 'W. Palm
+    # Beach' over 'Great Abaco', and 'Birmingham' over UNITED STATES.
+    #
+    # The radius stays, as a cheap pre-filter. What decides is the label as drawn: measured,
+    # compared against everything already down, and against the FRAME -- an anchor a legal
+    # 0.012 inside the right edge still hangs its name over the edge to be clipped, which
+    # is what truncated 'Great Abaco'.
+    from matplotlib.transforms import Bbox as _Bbox
+    try:
+        _rendg = ax.figure.canvas.get_renderer()
+        _axpx = ax.get_window_extent(_rendg)
+    except Exception:
+        _rendg, _axpx = None, None
+    _boxes = []
+    if _rendg is not None and fence:
+        for _t in list(ax.texts):
+            if not _t.get_visible() or not str(_t.get_text()).strip():
+                continue
+            try:
+                _boxes.append(_t.get_window_extent(renderer=_rendg))
+            except Exception:
+                pass
+
+    def _keep(_t):
+        """Keep a just-drawn label only if it stays inside the frame and clear of every
+        label already placed; otherwise take it straight back off the axes."""
+        if _rendg is None:
+            return True
+        try:
+            _b = _t.get_window_extent(renderer=_rendg)
+        except Exception:
+            return True
+        _b = _Bbox.from_extents(_b.x0 - 2.0, _b.y0 - 1.5, _b.x1 + 2.0, _b.y1 + 1.5)
+        _bad = any(_b.overlaps(_o) for _o in _boxes)
+        if not _bad and _axpx is not None:
+            _bad = (_b.x0 < _axpx.x0 or _b.x1 > _axpx.x1
+                    or _b.y0 < _axpx.y0 or _b.y1 > _axpx.y1)
+        if _bad:
+            _t.remove()
+            return False
+        _boxes.append(_b)
+        return True
+
     def _fenced(fx, fy, name):
         # probe the anchor plus the estimated middle/end of the label's own extent, so a
         # name can't START clear of a stamp and still run into it.
@@ -594,31 +646,36 @@ def draw_geo_labels(ax, zorder=6.2, fence=True):
             continue
         if _fenced(fx, fy, name):
             continue          # would sit under a forecast stamp/callout -> skip this name
-        placed.append((fx, fy))
         if kind == 'country':
-            ax.text(lo, la, ' '.join(name.upper()), transform=ccrs.PlateCarree(),
+            if not _keep(ax.text(lo, la, ' '.join(name.upper()), transform=ccrs.PlateCarree(),
                     color=GLASS_ACCENT, fontsize=12, fontweight='bold', alpha=0.9,
-                    ha='center', va='center', zorder=zorder, path_effects=thin, clip_on=True)
+                    ha='center', va='center', zorder=zorder, path_effects=thin, clip_on=True)):
+                continue
         elif kind == 'region':
             # major landmass/region names (Luzon, Mindanao, Palawan, Hainan, Kyushu...):
             # kept THIN and italic with no marker, just recolored to the accent cyan.
-            ax.text(lo, la, name, transform=ccrs.PlateCarree(), color=GLASS_ACCENT,
+            if not _keep(ax.text(lo, la, name, transform=ccrs.PlateCarree(), color=GLASS_ACCENT,
                     fontsize=8.5, style='italic', alpha=0.85, ha='center', va='center',
-                    zorder=zorder, path_effects=thin, clip_on=True)
+                    zorder=zorder, path_effects=thin, clip_on=True)):
+                continue
         else:
             _city = (kind == 'city')
-            ax.scatter([lo], [la], s=(11 if _city else 8),
-                       facecolors=('#FFD966' if _city else GLASS_ACCENT),
-                       edgecolors='black', linewidths=0.5,
-                       transform=ccrs.PlateCarree(), zorder=zorder, clip_on=True)
-            ax.text(lo + 0.006 * spanx, la + 0.004 * spany, name,
+            # Name FIRST, then its dot: a name that loses the collision test takes its
+            # marker off with it, instead of leaving a naked dot on the map.
+            if not _keep(ax.text(lo + 0.006 * spanx, la + 0.004 * spany, name,
                     transform=ccrs.PlateCarree(),
                     color=GLASS_ACCENT,
                     fontsize=(9.0 if _city else 8.2),
                     fontweight='bold',
                     style=('normal' if _city else 'italic'),
                     ha='left', va='bottom', zorder=zorder,
-                    path_effects=thin, clip_on=True)
+                    path_effects=thin, clip_on=True)):
+                continue
+            ax.scatter([lo], [la], s=(11 if _city else 8),
+                       facecolors=('#FFD966' if _city else GLASS_ACCENT),
+                       edgecolors='black', linewidths=0.5,
+                       transform=ccrs.PlateCarree(), zorder=zorder, clip_on=True)
+        placed.append((fx, fy))
 
 # --- PROJECTION SETUP (Himawari-9) ---
 map_proj = ccrs.PlateCarree()
@@ -738,23 +795,82 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
         for t in ax.texts:
             try:
                 bb = t.get_window_extent(renderer)
+                # A framed label (the consensus note) fences off its FRAME, not just its
+                # glyphs: Text.get_window_extent stops at the text, so a callout was free
+                # to tuck under the note's rim and padding.
+                _fp = t.get_bbox_patch()
+                if _fp is not None:
+                    try:
+                        bb = Bbox.union([bb, _fp.get_window_extent(renderer)])
+                    except Exception:
+                        pass
                 if bb.width > 1 and bb.height > 1:
                     occupied.append(_pad(bb))
             except Exception:
                 pass
     tr = ccrs.PlateCarree()._as_mpl_transform(ax)
 
-    def _cands(sign, base):
+    # KEEP EVERY LABEL ON THE MAP.
+    #
+    # The candidate ladder below reaches 250 pt -- three and a half inches -- and a
+    # placement past the frame was never rejected: the axes CLIPS the text, but
+    # get_window_extent still reports the full, unclipped box. So the placer booked
+    # space the reader never sees, the visible half of the label was free to sit on
+    # top of the next callout, and the ones that ran off the top edge were sliced in
+    # two. Bounding the search to the frame's inside is what makes the overlap test
+    # mean what it says.
+    try:
+        _ax_bb = ax.get_window_extent(renderer) if renderer is not None else None
+    except Exception:
+        _ax_bb = None
+    if _ax_bb is not None:
+        _in = 3.0                       # hold the label off the frame's own rim
+        _ax_bb = Bbox.from_extents(_ax_bb.x0 + _in, _ax_bb.y0 + _in,
+                                   _ax_bb.x1 - _in, _ax_bb.y1 - _in)
+
+    def _inside(bb):
+        return _ax_bb is None or (bb.x0 >= _ax_bb.x0 and bb.x1 <= _ax_bb.x1
+                                  and bb.y0 >= _ax_bb.y0 and bb.y1 <= _ax_bb.y1)
+
+    def _overlap_area(bb):
+        """Total area `bb` shares with what is already down -- the tie-break when no
+        placement is completely clear, so the least-bad one wins instead of the
+        first one tried."""
+        _tot = 0.0
+        for o in occupied:
+            _w = min(bb.x1, o.x1) - max(bb.x0, o.x0)
+            _h = min(bb.y1, o.y1) - max(bb.y0, o.y0)
+            if _w > 0 and _h > 0:
+                _tot += _w * _h
+        return _tot
+
+    def _lengths(base):
+        """Leader lengths to try, nearest-the-preferred first: the requested length,
+        then alternately longer and SHORTER.
+
+        The old ladder only ever grew -- `range(b, b + 250)`. `base` reaches 150 pt so
+        the long-range points fan out, and on a map barely twice that tall EVERY
+        candidate for a mid-track point was a throw clean past the frame. It had
+        nowhere legal to go, so it went off the top edge and the axes sliced it in
+        half. Being allowed to pull IN is what gives it somewhere to land."""
         b = int(base)
+        out = [b]
+        for d in range(20, 252, 20):
+            out.append(b + d)
+            if b - d >= 12:                 # never let the label sit on its own marker
+                out.append(b - d)
+        return out
+
+    def _cands(sign, base):
         c = []
-        # vertical, preferred side then the other, growing far before giving up
-        for L in range(b, b + 250, 20):
+        # vertical, preferred side then the other
+        for L in _lengths(base):
             c.append((0, sign * L, 'center'))
             c.append((0, -sign * L, 'center'))
-        # diagonals at widening horizontal offsets, each growing outward
+        # diagonals at widening horizontal offsets
         for dx in (28, -28, 52, -52, 84, -84, 120, -120):
             ha = 'left' if dx > 0 else 'right'
-            for L in range(b, b + 210, 28):
+            for L in _lengths(base):
                 c.append((dx, sign * L, ha))
                 c.append((dx, -sign * L, ha))
         return c
@@ -777,6 +893,7 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
         final = (0, sign * base)
         if renderer is not None:
             placed = False
+            best = None      # (overlap_area, (dx, dy, ha), bb) -- least-bad on-map spot
             for (dx, dy, ha) in _cands(sign, base):
                 ann.set_position((dx, dy))
                 ann.set_ha(ha)
@@ -787,20 +904,37 @@ def declutter_leader_labels(ax, fig, requests, pad_px=2.0, text_pe=None):
                     placed = True
                     final = (dx, dy)
                     break
-                if not any(bb.overlaps(o) for o in occupied):
+                if not _inside(bb):
+                    continue          # off the map: it would only be clipped
+                _ov = _overlap_area(bb)
+                if _ov <= 0.0:
                     occupied.append(bb)
                     placed = True
                     final = (dx, dy)
                     break
-            if not placed:   # everything collided -> farthest preferred-side vertical anyway
-                final = (0, sign * (base + 250))
-                ann.set_position(final)
-                ann.set_ha('center')
-                ann.set_va('bottom' if final[1] > 0 else 'top')
-                try:
-                    occupied.append(_pad(ann.get_window_extent(renderer)))
-                except Exception:
-                    pass
+                if best is None or _ov < best[0]:
+                    best = (_ov, (dx, dy, ha), bb)
+            if not placed:
+                # Nothing was completely clear. Take the least-overlapping spot that is
+                # still ON the map. The old fallback shoved the label a flat 250 pt to the
+                # preferred side, which on a crowded map put it through the frame -- a
+                # collision AND a truncation, which is what the top-edge callouts were.
+                if best is not None:
+                    _ov, (dx, dy, ha), bb = best
+                    final = (dx, dy)
+                    ann.set_position(final)
+                    ann.set_ha(ha)
+                    ann.set_va('bottom' if dy > 0 else 'top')
+                    occupied.append(bb)
+                else:
+                    final = (0, sign * base)      # label taller than the frame: leave it home
+                    ann.set_position(final)
+                    ann.set_ha('center')
+                    ann.set_va('bottom' if final[1] > 0 else 'top')
+                    try:
+                        occupied.append(_pad(ann.get_window_extent(renderer)))
+                    except Exception:
+                        pass
         # draw the leader from the data point to wherever the label ended up
         if leader:
             if r.get('leader_dashed_blue'):
@@ -3171,11 +3305,34 @@ async def fetch_jtwc_atcf(storm_id, session, aids=True):
         df_a = df_a[(df_a['lat'].notna()) & (df_a['lon'].notna())]
         df_a = df_a[(df_a['lat'] != 0.0) | (df_a['lon'] != 0.0)]
         
+        # STORMNAME -- but only from the cycles that belong to the system being plotted.
+        # RAL's aggregated a<basin><num><year>.dat holds EVERY system that wore an invest
+        # number this season in ONE file (90-99 recycle all season), so scanning the whole
+        # frame and taking the first hit returns the OLDEST system's name. That is how the
+        # August 97W came out titled HAISHEN: a single UKM row at 2026071312, left behind
+        # by the July 97W that went on to be named, still sits at the top of a wp972026.dat.
+        # Walk back from the newest cycle, at most NAME_WINDOW_H hours, newest cycle wins,
+        # and reject the ATCF placeholders -- including the bare number+basin form ('97W',
+        # '12L'), which some aids write into the field and which is not a name.
         if 'stormname' in df_a.columns and storm_name == 'INVEST':
-            valid_names = df_a['stormname'].dropna().astype(str).str.strip().unique()
-            for n in valid_names:
-                if n.upper() not in ['INVEST', 'NONAME', 'NN', '']:
+            NAME_WINDOW_H = 48
+            _cyc = pd.to_datetime(
+                pd.to_numeric(df_a['date'], errors='coerce').astype('Int64').astype(str),
+                format='%Y%m%d%H', errors='coerce')
+            _newest = _cyc.max()
+            if pd.notna(_newest):
+                _cand = pd.DataFrame({'cyc': _cyc, 'name': df_a['stormname']})
+                _cand = _cand[_cand['cyc'] >= _newest - pd.Timedelta(hours=NAME_WINDOW_H)]
+                _cand = _cand.sort_values('cyc', ascending=False, kind='mergesort')
+                valid_names = _cand['name'].dropna().astype(str).str.strip().unique()
+                for n in valid_names:
+                    if n.upper() in ('INVEST', 'NONAME', 'NN', '', 'NAN'):
+                        continue
+                    if re.fullmatch(r'\d+[A-Z]?', n.upper()):
+                        continue
                     storm_name = n.upper()
+                    print(f"[DEBUG] A-deck STORMNAME within {NAME_WINDOW_H}h of "
+                          f"{_newest:%Y%m%d%H}Z: {storm_name}", flush=True)
                     break
 
         jtwc_df = df_a[(df_a['model'].isin(['JTWC', 'OFCL'])) & (df_a['fhr'] >= 0)]
@@ -4162,8 +4319,17 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         all_lons_unwrapped = _unwrap_lons_to_ref(np.asarray(all_lons, dtype=float), _ens_ref_lon)
         
         # The cone product already folds the full cone envelope into all_lons/all_lats,
-        # so it only needs a small breathing margin; the spaghetti maps keep the wider pad.
-        pad = 2.5 if show_cone_and_forecast else 8.0
+        # so it only needs a small breathing margin. The spaghetti maps pad more --
+        # but PROPORTIONALLY, not eight fixed degrees. A flat 8 was set for a plume
+        # that spans a basin; on a tight one it was most of the picture. AL972026's
+        # GEFS spread measured 8.5 x 9.0 deg and the pad alone added sixteen, so the
+        # members drew as a knot near Houston inside a map reaching Baja. Scaled to
+        # the spread, a tight plume gets a tight frame and a basin-wide one keeps the
+        # margin it always had.
+        _raw_w = float(max(all_lons_unwrapped) - min(all_lons_unwrapped))
+        _raw_h = float(max(all_lats) - min(all_lats))
+        pad = (2.5 if show_cone_and_forecast
+               else min(8.0, max(2.0, 0.35 * max(_raw_w, _raw_h))))
         min_lon, max_lon = min(all_lons_unwrapped) - pad, max(all_lons_unwrapped) + pad
         min_lat, max_lat = min(all_lats) - pad, max(all_lats) + pad
         
@@ -4240,13 +4406,18 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     # leaves an uncovered strip. We estimate the swath bbox from the cone points + their 34-kt
     # radius + track error + buffer -- the same envelope the cone draws -- and keep it slightly
     # generous so the accurate refit below always lands inside the imagery we fetched.
-    if show_cone_and_forecast and official_forecast and _forecast_has_track(official_forecast):
+    # `_extent_fc`, not `official_forecast`: an INVEST has no official forecast at
+    # all -- the cone is the multi-model consensus, which _extent_fc already falls
+    # back to just above. Testing the official one here meant every consensus cone
+    # skipped the swath fit and kept the basin-wide default.
+    _prefit_fc = _extent_fc if show_cone_and_forecast else None
+    if _prefit_fc is not None and _forecast_has_track(_prefit_fc):
         try:
-            _pl = np.asarray(official_forecast['lon'], dtype=float)
-            _pa = np.asarray(official_forecast['lat'], dtype=float)
-            _pf = np.asarray(official_forecast['fhr'], dtype=float)
+            _pl = np.asarray(_prefit_fc['lon'], dtype=float)
+            _pa = np.asarray(_prefit_fc['lat'], dtype=float)
+            _pf = np.asarray(_prefit_fc['fhr'], dtype=float)
             _tek = sorted(TRACK_ERROR_NM); _tev = [TRACK_ERROR_NM[k] for k in _tek]
-            _rd_of = (official_forecast.get('radii', {}) or {}).get(34, radii_34) or radii_34
+            _rd_of = (_prefit_fc.get('radii', {}) or {}).get(34, radii_34) or radii_34
             _x0 = _x1 = _y0 = _y1 = None
             for _j in range(len(_pf)):
                 if not (np.isfinite(_pl[_j]) and np.isfinite(_pa[_j])):
@@ -4378,9 +4549,9 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                       alpha=(0.82 if _sst_drawn else 1.0), regrid_shape=1600)
         except Exception as e:
             print(f"[DEBUG] Failed to plot Himawari GeoColor: {e}")
-            _draw_base_features(ax)
+            _draw_base_features(ax, ocean_alpha=(0.82 if _sst_drawn else 1.0))
     else:
-        _draw_base_features(ax)
+        _draw_base_features(ax, ocean_alpha=(0.82 if _sst_drawn else 1.0))
 
     if product_kind == 'ocean' and lats_oc is not None and w_temp is not None:
         try:
@@ -4915,13 +5086,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                                         'leader': True, 'leader_dashed_blue': True,
                                         'zorder': 7.0})
 
-            # Place all cone callouts at once with the collision-aware leader placer. Process the
-            # crowded near-storm points (east) first so they claim the close-in slots and the
-            # sparse long-range points fan outward around them.
-            if cone_label_reqs:
-                cone_label_reqs.sort(key=lambda r: -r['xy'][0])
-                declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline)
-
+        # The consensus note is drawn BEFORE the callouts, not after. The placer fences
+        # off every text artist already on the axes, so a note added afterwards is
+        # invisible to it -- which is how the bottom-left note ended up underneath a
+        # forecast callout. Nothing about the note itself changes; it just goes down
+        # first, so the callouts have to route around it.
         if cone_is_consensus:
             _note = ('Cone = JTWC official (advisory KMZ)\nCenterline = multi-model consensus'
                      if drew_cone_from_kmz else
@@ -4931,6 +5100,13 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                     ha='left', va='bottom', path_effects=text_outline,
                     bbox=dict(facecolor=AX_COLOR, alpha=0.85, edgecolor='#00E5FF', pad=4),
                     zorder=13, clip_on=True)
+
+        # Place all cone callouts at once with the collision-aware leader placer. Process the
+        # crowded near-storm points (east) first so they claim the close-in slots and the
+        # sparse long-range points fan outward around them.
+        if cone_label_reqs:
+            cone_label_reqs.sort(key=lambda r: -r['xy'][0])
+            declutter_leader_labels(ax, fig, cone_label_reqs, text_pe=text_outline)
 
     if 0 in radii_64: plot_wind_field(ax, lon, lat, radii_64[0], 'red', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.9)
     if 0 in radii_34: plot_wind_field(ax, lon, lat, radii_34[0], 'yellow', alpha=0.55, transform=ccrs.PlateCarree(), zorder=4.8)
@@ -5611,6 +5787,23 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         plt.close()
     print(f"[DEBUG] {title_suffix} plot successfully generated. Saved to: {map_image_path}")
     print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes: one slide per product
+
+    # Interactive copy next to the PNG: the same tracks with a legend you can
+    # switch models out of. Non-fatal — the figure is already saved and
+    # reported, so a failure costs only the browser-side map.
+    try:
+        import fb_track_web
+        fb_track_web.emit_from_product(
+            tracks, colors, map_image_path, storm_id, storm_name, title_suffix,
+            official_forecast=official_forecast, obs_lats=obs_lats,
+            obs_lons=obs_lons, obs_vmax=obs_vmax, is_ensemble=is_ensemble,
+            ensemble_name=ensemble_name,
+            cone_lons=locals().get('cone_lons'),
+            cone_lats=locals().get('cone_lats'),
+            stamp=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ"))
+    except Exception as _e:                                   # noqa: BLE001
+        print(f"[DEBUG] interactive track export skipped ({type(_e).__name__}): {_e}")
+
 
 # ---- Model-intensity chart styling -------------------------------------------------------
 # Declutter the spaghetti by grouping it: each ensemble FAMILY gets a hue and its raw members are
@@ -6914,10 +7107,14 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             # --- Derived marine quantities for the key messages ---------------------------
             # All optional: every one of these degrades to "not available" rather than
             # inventing a number, because this product is read by mariners.
-            # Drawn window: FRAME ON THE STORM PATH rather than always drawing the whole
-            # ~60x35-deg AOR box (a weak, near-stationary system used to render as a lone dot
-            # in an ocean of empty water). Bound every observed + official-forecast track
-            # point, pad for the wind-radii / seas hazards, hold a floor so a stalled storm
+            # Drawn window: FRAME ON THE CURRENT FIX + FORECAST TRACK rather than always
+            # drawing the whole ~60x35-deg AOR box (a weak, near-stationary system used to
+            # render as a lone dot in an ocean of empty water) -- and rather than on the full
+            # observed history: DOLPHIN (WP122026) tracked in from ~172E, which bound the box
+            # to the entire AOR and shrank the fix + forecast to the left quarter of the chart.
+            # Bound the forecast track plus a ~24-h observed tail (the older track still draws,
+            # it just runs off the edge), pad for the wind-radii / seas hazards,
+            # hold a floor so a stalled storm
             # keeps context, and stretch to the AOR box's aspect so the figure + right-hand
             # panel geometry is unchanged. The WPac AOR runs 95E->dateline; the box is SLID --
             # never squashed -- inside that footprint since the wave field is a plain lon/lat
@@ -7101,14 +7298,6 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
                                      levels=_wave_levels, colors=_wave_colors, extend='max',
                                      transform=ccrs.PlateCarree(), alpha=0.72, zorder=1.5)
 
-            # Reference geography (same thin base layer as the track maps; filters itself
-            # to this extent and declutters).
-            if SHOW_GEO_LABELS:
-                try:
-                    draw_geo_labels(ax_map, zorder=6.2)
-                except Exception as _e:
-                    print(f"[DEBUG] Marine geo labels skipped: {_e}")
-
             _handles, _labels = [], []
             _ot = draw_observed_track(ax_map, obs_lons, obs_lats, pe_stroke)
             if _ot is not None:
@@ -7168,6 +7357,17 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
                 _handles.append(Line2D([0], [0], marker='*', color='none', markerfacecolor='yellow',
                                        markeredgecolor='black', markersize=12, linestyle='None'))
                 _labels.append(f'{int(fc_fhrs[idx_120])}-h Forecast Position')
+
+            # Reference geography LAST, the way the track products order it. draw_geo_labels
+            # fences against the text already on the axes, so anything drawn AFTER it is
+            # invisible to it. Placed first, as it was here, the place names had no idea the
+            # storm label and the forecast-hour stamp were still coming, and were free to sit
+            # exactly where those would land.
+            if SHOW_GEO_LABELS:
+                try:
+                    draw_geo_labels(ax_map, zorder=6.2)
+                except Exception as _e:
+                    print(f"[DEBUG] Marine geo labels skipped: {_e}")
 
             # --- Seas colorbar: a real axes under the map (was 9 Rectangles drawn in map
             #     data coords, which pinned the scale to a hard-coded lon/lat and put it on

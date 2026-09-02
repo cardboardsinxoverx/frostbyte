@@ -1397,9 +1397,19 @@ def style_glass_legend(leg, fontsize=None):
 # Radar vs a plain fix -- that comes from the TCPOD ('Planned' view).
 def mission_profile(mi):
     """Classify a flown mission's KIND from airframe + median flight level.
-    Returns {kind, ft, hpa, is_giv}."""
+    Returns {kind, ft, hpa, is_giv}.
+
+    The median is taken over the ON-STATION obs where they can be identified: a
+    C-130 that ferries to Hawaii at FL270 and then works the storm at 10,000 ft
+    is an 850/700-mb fix mission, and a median over the whole flight calls it
+    synoptic surveillance -- exactly the distinction you pick a mission by."""
     a = mi.arrays()
-    p = a["p_stat"][np.isfinite(a["p_stat"])]
+    p = a["p_stat"]
+    onstn = _onstation_mask(mi, np.where(a["pos_ok"], a["lat"], np.nan),
+                            np.where(a["pos_ok"], a["lon"], np.nan))
+    if onstn is not None and np.isfinite(p[onstn]).sum() >= 10:
+        p = p[onstn]
+    p = p[np.isfinite(p)]
     air = aircraft_label(mi.callsign)
     is_giv = "G-IV" in air or "Gulfstream" in air
     pmed = float(np.median(p)) if p.size else float("nan")
@@ -1459,6 +1469,26 @@ def _mission_subtitle(mi):
     return "  ·  ".join(bits)
 
 
+def mission_pick_label(mi):
+    """One line describing a mission well enough to CHOOSE it: who flew, into
+    what, when, what kind of pass, and how much there is to plot. On a busy day
+    three or four aircraft are up at once, so `list` emits these as
+    'MISSION <key>|<label>' for the GUI's mission dropdown -- edit here and the
+    dropdown follows."""
+    st = mi.stats()
+    where = " ".join(x for x in (_atcf_id(mi), mi.storm)
+                     if x and x != "UNKNOWN") or "no storm named"
+    span = (f"{mi.t0:%d %b %H:%M}–{mi.t1:%H:%M}Z" if mi.t0.date() == mi.t1.date()
+            else f"{mi.t0:%d %b %H:%M}–{mi.t1:%d %b %H:%M}Z")
+    bits = [mi.key, where, BASIN_PRODUCTS[mi.basin]["label"], span,
+            _profile_short(mi), f"{st['n']} obs"]
+    if mi.vdms:
+        bits.append(f"{len(mi.vdms)} fixes")
+    if mi.drops:
+        bits.append(f"{len(mi.drops)} drops")
+    return " · ".join(bits)
+
+
 def _fmt_latlon(lat, lon):
     return f"{abs(lat):.1f}°{'N' if lat >= 0 else 'S'} {abs(lon):.1f}°{'W' if lon < 0 else 'E'}"
 
@@ -1508,13 +1538,57 @@ def _unwrap_lon(lon, ref):
     return ref + ((np.asarray(lon, dtype=float) - ref + 180.0) % 360.0) - 180.0
 
 
-def _map_extent(lats, lons):
-    """([x0, x1, y0, y1], lon_unwrapped, ref) with lon unwrapped around the
-    track median; padded, near-square-ish, clamped to sane spans."""
-    ref = float(np.nanmedian(lons))
+def _onstation_mask(mi, lats, lons, keep_floor=0.92):
+    """Boolean mask over the obs marking the ON-STATION part of the flight.
+
+    The deployment leg dwarfs the pattern: a WC-130J out of Travis to a Central
+    Pacific storm burns 2,000 km getting there, and a window drawn around every
+    ob squeezes the eyewall passes -- the reason you opened the map -- into one
+    corner. The tasked work is where the sondes went in and where the center got
+    fixed, so take the envelope of those points, keep the obs inside it, and let
+    the transit run off the frame.
+
+    None when there is nothing to trim: too few work points to define an
+    envelope (a fix-and-go, a training sortie), or a flight already spent almost
+    entirely on station -- in which case the caller frames on everything, as it
+    always did."""
+    wl, wo = [], []
+    for pt in list(mi.vdms) + list(mi.drops):
+        lat, lon = pt.get("lat"), pt.get("lon")
+        if lat is not None and lon is not None:
+            wl.append(float(lat)); wo.append(float(lon))
+    if len(wl) < 2:
+        return None
+    ref = float(np.median(wo))
+    wo_u = _unwrap_lon(np.asarray(wo, dtype=float), ref)
     lon_u = _unwrap_lon(lons, ref)
-    x0, x1 = float(np.nanmin(lon_u)), float(np.nanmax(lon_u))
-    y0, y1 = float(np.nanmin(lats)), float(np.nanmax(lats))
+    y0, y1 = float(np.min(wl)), float(np.max(wl))
+    x0, x1 = float(np.min(wo_u)), float(np.max(wo_u))
+    # Margin holds the turns off each end of a pattern leg; the floor covers the
+    # fix mission whose sondes all splash within a few miles of each other.
+    my = max(0.85, 0.20 * (y1 - y0))
+    mx = max(0.85, 0.20 * (x1 - x0))
+    inside = ((lats >= y0 - my) & (lats <= y1 + my)
+              & (lon_u >= x0 - mx) & (lon_u <= x1 + mx))
+    if inside.sum() < 2 or inside.sum() >= keep_floor * len(lats):
+        return None
+    return inside
+
+
+def _map_extent(lats, lons, frame=None):
+    """([x0, x1, y0, y1], lon_unwrapped, ref) with lon unwrapped around the
+    track median; padded, near-square-ish, clamped to sane spans.
+
+    `frame` is an optional boolean mask choosing the obs the WINDOW is drawn
+    around. The unwrapped longitudes come back for every ob either way, so the
+    full track still plots -- it just runs off the edge."""
+    sel = np.ones(np.shape(lons), bool) if frame is None else np.asarray(frame, bool)
+    if sel.sum() < 2:
+        sel = np.ones(np.shape(lons), bool)
+    ref = float(np.nanmedian(np.asarray(lons)[sel]))
+    lon_u = _unwrap_lon(lons, ref)
+    x0, x1 = float(np.nanmin(lon_u[sel])), float(np.nanmax(lon_u[sel]))
+    y0, y1 = float(np.nanmin(lats[sel])), float(np.nanmax(lats[sel]))
     pad_x = max(0.55, 0.10 * (x1 - x0))
     pad_y = max(0.55, 0.10 * (y1 - y0))
     x0 -= pad_x; x1 += pad_x; y0 -= pad_y; y1 += pad_y
@@ -1531,9 +1605,13 @@ def _map_extent(lats, lons):
             lon_u, ref)
 
 
-def plot_recon_map(mi, out_dir=OUTPUT_DIR):
+def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
     """Storm-centered flight-track map: ghost track + FL wind barbs + SFMR dots
-    on the Saffir-Simpson scale, VDM 'L' fixes, glass header/legend/stats."""
+    on the Saffir-Simpson scale, VDM 'L' fixes, glass header/legend/stats.
+
+    The window is drawn around the tasked pattern, not the whole flight, so a
+    long deployment leg doesn't shrink the storm to a corner; full_track=True
+    frames every ob instead."""
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
 
@@ -1547,7 +1625,13 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
     sfmr = a["sfmr"][ok]
     times = [t for t, k in zip(a["t"], ok) if k]
 
-    extent, lon_u, lon_ref = _map_extent(lats, lons)
+    onstn = None if full_track else _onstation_mask(mi, lats, lons)
+    if onstn is not None:
+        w = np.where(onstn)[0]
+        i0, i1 = int(w[0]), int(w[-1])
+        _dbg(f"{mi.key}: framing on the tasked pattern — {onstn.sum()} of "
+             f"{len(lats)} obs, on station {times[i0]:%H:%M}Z–{times[i1]:%H:%M}Z")
+    extent, lon_u, lon_ref = _map_extent(lats, lons, frame=onstn)
     cross_dateline = extent[0] < -180.0 or extent[1] > 180.0
     proj = ccrs.PlateCarree(central_longitude=(180.0 if cross_dateline else 0.0))
     data_crs = ccrs.PlateCarree()
@@ -1603,15 +1687,41 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
             alpha=0.75, zorder=4.4, path_effects=LINE_OUTLINE)
     close_ends = (abs(lon_plot[0] - lon_plot[-1]) < 0.6
                   and abs(lats[0] - lats[-1]) < 0.6)
-    ax.text(lon_plot[0], lats[0], f"  start {times[0]:%H:%M}Z", transform=data_crs,
-            color="#C8D2DC", fontsize=8, fontweight="bold",
-            va="bottom" if close_ends else "center",
-            zorder=6.5, path_effects=TEXT_OUTLINE)
-    ax.text(lon_plot[-1], lats[-1] - (0.12 if close_ends else 0.0),
-            f"  end {times[-1]:%H:%M}Z", transform=data_crs,
-            color="#C8D2DC", fontsize=8, fontweight="bold",
-            va="top" if close_ends else "center",
-            zorder=6.5, path_effects=TEXT_OUTLINE)
+
+    def _framed(i):
+        """Is ob `i` inside the map window? Text isn't clipped to the axes, so an
+        off-frame label would otherwise be drawn out in the figure margin."""
+        if cross_dateline:            # extent is shifted, lon_plot is not
+            return True
+        return (extent[0] <= lon_plot[i] <= extent[1]
+                and extent[2] <= lats[i] <= extent[3])
+
+    if _framed(0):
+        ax.text(lon_plot[0], lats[0], f"  start {times[0]:%H:%M}Z", transform=data_crs,
+                color="#C8D2DC", fontsize=8, fontweight="bold",
+                va="bottom" if close_ends else "center",
+                zorder=6.5, path_effects=TEXT_OUTLINE)
+    if _framed(len(lats) - 1):
+        ax.text(lon_plot[-1], lats[-1] - (0.12 if close_ends else 0.0),
+                f"  end {times[-1]:%H:%M}Z", transform=data_crs,
+                color="#C8D2DC", fontsize=8, fontweight="bold",
+                va="top" if close_ends else "center",
+                zorder=6.5, path_effects=TEXT_OUTLINE)
+    # Take-off and recovery sit off the frame on a deployed sortie, and their
+    # labels go with them. Time the pattern instead — when the aircraft reached
+    # the work area and when it left is the useful pair, and it accounts for the
+    # track running off the edge.
+    if onstn is not None:
+        if i0 > 0:
+            ax.text(lon_plot[i0], lats[i0], f"  on station {times[i0]:%H:%M}Z",
+                    transform=data_crs, color="#C8D2DC", fontsize=8,
+                    fontweight="bold", va="center", zorder=6.5,
+                    path_effects=TEXT_OUTLINE)
+        if i1 < len(lats) - 1:
+            ax.text(lon_plot[i1], lats[i1], f"  off station {times[i1]:%H:%M}Z",
+                    transform=data_crs, color="#C8D2DC", fontsize=8,
+                    fontweight="bold", va="center", zorder=6.5,
+                    path_effects=TEXT_OUTLINE)
 
     # Home base (take-off/recovery reference) -- gold airfield star, only when it
     # falls inside the current map window (a distant-Atlantic storm frames well
@@ -1722,7 +1832,11 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
         pass
 
     # Legend under the badge -- only what this mission actually drew.
-    handles = [Line2D([0], [0], color="#C8D2DC", lw=1.1, label="Flight track")]
+    # The track label carries the framing: on a deployed sortie the grey line
+    # leaves the frame, and the legend is where a reader asks what it is.
+    handles = [Line2D([0], [0], color="#C8D2DC", lw=1.1,
+                      label=("Flight track (transit runs off-frame)"
+                             if onstn is not None else "Flight track"))]
     if n_barbs:
         handles.append(Line2D([0], [0], color="#00FA9A", lw=1.6, marker=(2, 0, -55),
                               markersize=9, markeredgewidth=1.6,
@@ -1814,7 +1928,7 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR):
 # =============================================================================
 #  Product 2: time-series dashboard
 # =============================================================================
-def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
+def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR, full_track=False):
     a = mi.arrays()
     t = a["t"]
     if len(t) < 3:
@@ -1822,8 +1936,35 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
         return None
     x = mdates.date2num(t)
 
+    # Window the axes on the tasked pattern, by the same rule as the track map:
+    # a deployment leg otherwise squeezes the eyewall passes into the last third
+    # of the x-axis. The traces are drawn in FULL and only the window moves, but
+    # every panel's y-range and every either/or decision below is measured
+    # inside it -- a climb-out temperature or a ferry rain shower must not set
+    # the scale for what happened on station.
+    onstn = None if full_track else _onstation_mask(
+        mi, np.where(a["pos_ok"], a["lat"], np.nan),
+        np.where(a["pos_ok"], a["lon"], np.nan))
+    vis = np.ones(len(t), bool) if onstn is None else onstn
+    xv = x[vis]
+    xpad = 0.02 * max(float(xv.max()) - float(xv.min()), 1e-9)
+    xlim = (float(xv.min()) - xpad, float(xv.max()) + xpad)
+    x_left = xlim[0] if onstn is not None else x[0]
+
+    def _vis_max(key, floor=np.nan):
+        """Largest finite value of a series inside the window."""
+        arr = np.asarray(a[key])[vis]
+        return float(np.nanmax(arr)) if np.isfinite(arr).any() else floor
+
+    def _vis_frac(key):
+        arr = np.asarray(a[key])[vis]
+        return float(np.isfinite(arr).mean()) if arr.size else 0.0
+
     fig = plt.figure(figsize=(14, 10.2), facecolor=FIG_BG_COLOR)
-    gs = fig.add_gridspec(3, 1, left=0.075, right=0.925, top=0.905, bottom=0.075,
+    # Every panel's legend sits UNDER its panel, in the gap below it -- nothing
+    # covers a trace. The bottom panel's gap has to hold its tick labels and the
+    # time axis label as well, hence the roomier bottom margin.
+    gs = fig.add_gridspec(3, 1, left=0.075, right=0.925, top=0.905, bottom=0.145,
                           hspace=0.16, height_ratios=[1.35, 1.0, 1.0])
     ax_w = fig.add_subplot(gs[0])
     ax_p = fig.add_subplot(gs[1], sharex=ax_w)
@@ -1835,42 +1976,47 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
             sp.set_color(GLASS_ACCENT); sp.set_linewidth(1.8)
 
     # --- Panel 1: winds ---
+    # Coverage, not existence: a G-IV can transmit ONE finite FL wind in 600 obs,
+    # and a lone point draws no line at all -- an empty panel under a legend
+    # promising two traces. Mark the points when they are too sparse to connect,
+    # and say so outright when there is next to nothing.
     have_wind = np.isfinite(a["wspd"]).any()
+    wcov, scov = _vis_frac("wspd"), _vis_frac("sfmr")
+    w_dots = {"marker": ".", "markersize": 5} if 0 < wcov < 0.05 else {}
+    s_dots = {"marker": ".", "markersize": 5} if 0 < scov < 0.05 else {}
     if np.isfinite(a["peak"]).any():
         ax_w.plot(x, a["peak"], color="white", lw=1.0, alpha=0.75, zorder=3,
-                  label="Peak 10-s FL wind")
+                  label="Peak 10-s FL wind", **w_dots)
     if have_wind:
         ax_w.plot(x, a["wspd"], color=GLASS_ACCENT, lw=2.3, zorder=4,
-                  label="Flight-level wind")
+                  label="Flight-level wind", **w_dots)
         # Reduced-to-surface estimate: the TS/Hurricane/Major reference lines
         # are SURFACE thresholds, so give the trace they should be read against.
         est = a["wspd"] * _sfc_reduction(a["p_stat"])
         if np.isfinite(est).any():
             ax_w.plot(x, est, color="#A9E8FF", lw=1.8, ls=(0, (4, 2)),
-                      zorder=4.5, label="Est. sfc wind (FL × 0.75–0.90)")
+                      zorder=4.5, label="Est. sfc wind (FL × 0.75–0.90)", **w_dots)
     if np.isfinite(a["sfmr"]).any():
         ax_w.plot(x, a["sfmr"], color="#FFA500", lw=2.3, zorder=5,
-                  label="SFMR surface wind")
-    top = np.nanmax([np.nanmax(a["wspd"]) if have_wind else np.nan,
-                     np.nanmax(a["sfmr"]) if np.isfinite(a["sfmr"]).any() else np.nan,
-                     np.nanmax(a["peak"]) if np.isfinite(a["peak"]).any() else np.nan, 40.0])
+                  label="SFMR surface wind", **s_dots)
+    top = np.nanmax([_vis_max("wspd"), _vis_max("sfmr"), _vis_max("peak"), 40.0])
     ax_w.set_ylim(0, top * 1.22)
     for thr, lab in ((34, "TS"), (64, "Hurricane"), (96, "Major")):
         if top * 1.22 > thr:
             ax_w.axhline(thr, color=WIND_COLORS[{34: 2, 64: 3, 96: 5}[thr]], lw=0.9,
                          ls=(0, (5, 4)), alpha=0.75, zorder=2)
-            ax_w.text(x[0], thr, f" {lab}", color=WIND_COLORS[{34: 2, 64: 3, 96: 5}[thr]],
+            ax_w.text(x_left, thr, f" {lab}", color=WIND_COLORS[{34: 2, 64: 3, 96: 5}[thr]],
                       fontsize=7.5, fontweight="bold", va="bottom", ha="left",
                       zorder=2.5, path_effects=LINE_OUTLINE)
     ax_w.set_ylabel("Wind (kt)", weight="bold")
-    if not have_wind and not np.isfinite(a["sfmr"]).any():
+    if wcov < 0.01 and scov < 0.01:
         ax_w.text(0.5, 0.5, "flight-level winds not transmitted on this mission",
                   transform=ax_w.transAxes, ha="center", va="center", fontsize=11,
                   color=BYLINE_GRAY, fontweight="bold")
-    leg_w = None
     if ax_w.get_legend_handles_labels()[0]:
-        leg_w = ax_w.legend(loc="upper left", fontsize=8.5, ncol=4)
-        style_glass_legend(leg_w)
+        style_glass_legend(ax_w.legend(loc="upper center",
+                                       bbox_to_anchor=(0.5, -0.06), ncol=4,
+                                       fontsize=8.5, borderaxespad=0.0))
 
     # Vortex-fix vlines across all panels.
     for v in mi.vdms:
@@ -1880,9 +2026,9 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
         for ax in (ax_w, ax_p, ax_t):
             ax.axvline(vx, color="#D0D0D0", lw=1.0, ls=(0, (2, 3)), alpha=0.8, zorder=1.8)
         lab = f"fix {v['t']:%H:%M}Z" + (f"\n{v['mslp']:.0f} hPa" if v.get("mslp") else "")
-        # Fixes under the (now one-row, wider) upper-left legend drop lower.
-        xfrac = (vx - x[0]) / max(x[-1] - x[0], 1e-9)
-        ytop = ax_w.get_ylim()[1] * (0.83 if xfrac < 0.58 else 0.985)
+        # All at the top now: the legend that used to sit in the panel's
+        # upper-left (and pushed early fixes down to clear it) is below the panel.
+        ytop = ax_w.get_ylim()[1] * 0.985
         ax_w.text(vx, ytop, lab, rotation=0, fontsize=7,
                   color="#D0D0D0", fontweight="bold", ha="center", va="top",
                   zorder=6, path_effects=LINE_OUTLINE)
@@ -1892,14 +2038,21 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
     # missions; a high-level G-IV only emits it during climb/descent, where it
     # would draw two stubs at the panel edges while the D-value that covers the
     # WHOLE cruise goes unshown. Pick the series with real coverage.
+    # Measured inside the window on purpose: a G-IV's extrapolated pressure comes
+    # from the climb and descent, which are exactly what the window trims, so
+    # judging coverage over the whole flight would pick a series that has nothing
+    # to show in the part you are looking at.
     ax_p2 = ax_p.twinx()
-    frac_psfc = float(np.isfinite(a["p_sfc"]).mean()) if len(a["p_sfc"]) else 0.0
-    have_dval = np.isfinite(a["d_val"]).any()
+    frac_psfc = _vis_frac("p_sfc")
+    have_dval = np.isfinite(np.asarray(a["d_val"])[vis]).any()
+    p_series = None                       # which series panel 2 actually drew
     if frac_psfc >= 0.25 or (frac_psfc > 0 and not have_dval):
+        p_series = "p_sfc"
         ax_p.plot(x, a["p_sfc"], color="#7CFC00", lw=2.3, zorder=4,
                   label="Extrapolated sfc pressure")
         ax_p.set_ylabel("Extrap sfc pressure (hPa)", weight="bold")
     elif have_dval:
+        p_series = "d_val"
         ax_p.plot(x, a["d_val"], color="#7CFC00", lw=2.3, zorder=4,
                   label="D-value (obs − std height)")
         ax_p.set_ylabel("D-value (m)", weight="bold")
@@ -1926,25 +2079,61 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
     if np.isfinite(a["dewp"]).any():
         ax_t.plot(x, a["dewp"], color="#32CD32", lw=1.8, zorder=3.8, label="Dew point")
     ax_t.set_ylabel("Flight-level T / Td (°C)", weight="bold")
-    if np.isfinite(a["rain"]).any() and np.nanmax(a["rain"]) > 0:
+    rain_top = _vis_max("rain", floor=0.0)
+    if rain_top > 0:
         ax_t2.bar(x, np.where(np.isfinite(a["rain"]), a["rain"], 0.0),
                   width=(x[1] - x[0]) if len(x) > 1 else 0.0003, color="#4A90D9",
                   alpha=0.55, zorder=2, label="SFMR rain rate")
-        ax_t2.set_ylim(0, max(np.nanmax(a["rain"]) * 1.5, 5))
+        ax_t2.set_ylim(0, max(rain_top * 1.5, 5))
         ax_t2.set_ylabel("SFMR rain rate (mm h⁻¹)", weight="bold", color="white")
         ax_t2.tick_params(colors="white")
     else:
         ax_t2.set_yticks([])
     h_t, l_t = ax_t.get_legend_handles_labels()
     h_t2, l_t2 = ax_t2.get_legend_handles_labels()
-    leg_t = ax_t.legend(h_t + h_t2, l_t + l_t2, loc="best", fontsize=8.5)
+    # Bottom panel: legend straight under the tick labels like the other two,
+    # with the time-axis label below it (set_label_coords further down puts it
+    # there). Figure coordinates because the panel's own footer is in the way and
+    # its height changes with the window.
+    leg_t = ax_t.legend(h_t + h_t2, l_t + l_t2, loc="lower center",
+                        bbox_to_anchor=(0.5, 0.093), bbox_transform=fig.transFigure,
+                        ncol=3, fontsize=8.5, borderaxespad=0.0)
     style_glass_legend(leg_t)
+
+    # Apply the window last: the panels have finished autoscaling, and the y-range
+    # of a shared-x panel would otherwise still be set by the trimmed transit.
+    if onstn is not None:
+        w = np.where(vis)[0]
+        i0, i1 = int(w[0]), int(w[-1])
+        _dbg(f"{mi.key}: series windowed on the tasked pattern — "
+             f"{vis.sum()} of {len(t)} obs, on station "
+             f"{t[i0]:%H:%M}Z–{t[i1]:%H:%M}Z")
+        # Scale panel 2 by the series it DREW: hPa and metres share the axis
+        # name but nothing else, and pooling them flattens the trace.
+        for ax, keys in ((ax_p, (p_series,) if p_series else ()),
+                         (ax_p2, ("ght",)), (ax_t, ("temp", "dewp"))):
+            if not keys:
+                continue
+            vals = np.concatenate([np.asarray(a[k])[vis] for k in keys])
+            vals = vals[np.isfinite(vals)]
+            if vals.size:
+                lo, hi = float(vals.min()), float(vals.max())
+                pad = max(0.08 * (hi - lo), 0.5)
+                ax.set_ylim(lo - pad, hi + pad)
+        ax_w.set_xlim(*xlim)                      # shared -> moves all three
 
     # Shared x formatting; hide upper-panel tick labels.
     ax_t.xaxis.set_major_formatter(mdates.DateFormatter("%H:%MZ"))
     xdate = (f"{mi.t0:%d %b %Y}" if mi.t1.date() == mi.t0.date()
              else f"{mi.t0:%d %b} – {mi.t1:%d %b %Y}")
-    ax_t.set_xlabel(f"Time (UTC), {xdate}", weight="bold")
+    xnote = ""
+    if onstn is not None:
+        xnote = (f"  ·  on station {t[i0]:%H:%M}–{t[i1]:%H:%M}Z "
+                 f"(transit off-axis)")
+    ax_t.set_xlabel(f"Time (UTC), {xdate}{xnote}", weight="bold")
+    # Pinned under the legend, in figure coords: the default sits it right below
+    # the tick labels, which is where the legend now goes.
+    ax_t.xaxis.set_label_coords(0.5, 0.058, transform=fig.transFigure)
     for ax in (ax_w, ax_p):
         plt.setp(ax.get_xticklabels(), visible=False)
     for ax in (ax_w, ax_p, ax_p2, ax_t, ax_t2):
@@ -1985,7 +2174,110 @@ def plot_recon_timeseries(mi, out_dir=OUTPUT_DIR):
     fig.savefig(out, dpi=170, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Generated {out}")
+
+    # Interactive copy. A recon trace is the product where "what exactly was
+    # the SFMR wind at 1843Z" is the question, and a 170-dpi PNG of a
+    # ten-hour pattern cannot answer it. Non-fatal, like every other export.
+    try:
+        _emit_interactive_ts(mi, a, vis, p_series, out)
+    except Exception as e:                                      # noqa: BLE001
+        _dbg(f"{mi.key}: interactive time series skipped ({type(e).__name__}: {e})")
     return out
+
+
+def _emit_interactive_ts(mi, a, vis, p_series, png_path):
+    """Hand the recon time series to fb_meteogram_web.
+
+    The figure stacks three panels and hangs a twin axis off two of them;
+    stacked panels each own their y-axis here, so the twins (geopotential
+    height, SFMR rain rate) become panels of their own. That is not a
+    compromise — a twin axis is how you fit two units on one panel when
+    vertical space is scarce, and scrolling space is not.
+
+    Only the WINDOWED samples travel, so the page opens on the same stretch of
+    the flight the figure shows. Everything is already computed; the estimated
+    surface wind is the one derived series, and it uses the figure's own
+    _sfc_reduction so the two cannot disagree."""
+    import fb_meteogram_web as W
+
+    def col(key):
+        arr = np.asarray(a[key], dtype=float)[vis]
+        return [None if not np.isfinite(v) else float(v) for v in arr]
+
+    times = [t for t, keep in zip(a["t"], vis) if keep]
+
+    est = np.asarray(a["wspd"], dtype=float) * _sfc_reduction(a["p_stat"])
+    est = [None if not np.isfinite(v) else float(v) for v in est[vis]]
+
+    def keep(*ss):
+        return [x for x in ss if x is not None]
+
+    def line(key, label, name, color, width=2.0, dash=None, emphasis=False,
+             mode="line", values=None):
+        vals = values if values is not None else col(name)
+        if not any(v is not None for v in vals):
+            return None
+        return W.series(key, label, vals, color, width, dash,
+                        emphasis=emphasis, mode=mode)
+
+    panels = [
+        W.panel("wind", "Wind (kt)", unit="kt", color="#00BFFF", digits=0,
+                floor=0,
+                series_=keep(
+                    line("wspd", "Flight-level wind", "wspd", "#00BFFF", 2.3,
+                         emphasis=True),
+                    line("sfmr", "SFMR surface wind", "sfmr", "#FFA500", 2.3),
+                    line("est", "Est. sfc wind", None, "#A9E8FF", 1.8, [4, 2],
+                         values=est),
+                    line("peak", "Peak 10-s FL wind", "peak", "#FFFFFF", 1.0))),
+    ]
+
+    if p_series == "p_sfc":
+        panels.append(W.panel("psfc", "Extrap sfc pressure (hPa)", unit="hPa",
+                              color="#7CFC00", digits=1,
+                              series_=keep(line("psfc", "Extrapolated sfc pressure",
+                                                "p_sfc", "#7CFC00", 2.3,
+                                                emphasis=True))))
+    elif p_series == "d_val":
+        panels.append(W.panel("dval", "D-value (m)", unit="m", color="#7CFC00",
+                              digits=0,
+                              series_=keep(line("dval", "D-value (obs − std height)",
+                                                "d_val", "#7CFC00", 2.3,
+                                                emphasis=True))))
+
+    panels += [
+        W.panel("ght", "Flight geopot. height (m)", unit="m", color="#9C9C9C",
+                digits=0,
+                series_=keep(line("ght", "Geopotential height", "ght",
+                                  "#9C9C9C", 1.6, [5, 3], emphasis=True))),
+        W.panel("thermo", "Flight-level T / Td (°C)", unit="°C",
+                color="#FF6347", digits=1,
+                series_=keep(
+                    line("t", "Temperature", "temp", "#FF6347", 2.0,
+                         emphasis=True),
+                    line("td", "Dew point", "dewp", "#32CD32", 1.8))),
+        # Rain rate is a bucket amount, not a value sampled at an instant —
+        # bars on the figure, bars here.
+        W.panel("rain", "SFMR rain rate (mm/h)", unit="mm/h", color="#4A90D9",
+                digits=1, floor=0,
+                series_=keep(line("rain", "SFMR rain rate", "rain", "#4A90D9",
+                                  2.0, mode="bars", emphasis=True))),
+    ]
+
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return W.emit(
+        os.path.dirname(png_path), base,
+        # The subtitle already opens with the aircraft label, so naming the
+        # airframe in the title too says it twice and identifies the FLIGHT
+        # not at all — the callsign and the storm are what tell two sorties
+        # apart on a day with four aircraft up.
+        meta={"title": " — ".join(x for x in (
+                  "Recon", mi.callsign.replace("-", " "),
+                  (mi.storm if mi.storm and mi.storm != "UNKNOWN" else "")) if x),
+              "subtitle": _mission_subtitle(mi),
+              "stamp": f"{mi.t1:%Y-%m-%d %H%MZ}",
+              "slug": mi.slug},
+        times=times, panels=panels, png_name=os.path.basename(png_path))
 
 
 # =============================================================================
@@ -2592,6 +2884,11 @@ def cmd_status(args):
     top = active + recent
     top_key = (f"{top[0][0].callsign}-{top[0][0].mission_id}" if top else "-")
     print(f"STATUS active={n_a} recent={n_r} top={top_key}")
+    # Same picker menu `list` emits, for the flights this scan decoded — the
+    # GUI's mission dropdown fills itself off the Check Active button too, so
+    # you don't have to scan the archive twice to plot what it just found.
+    for mi, _age in active + recent:
+        print(f"MISSION {mi.key}|{mission_pick_label(mi)}")
 
     # Scheduled sorties from the Tropical Cyclone Plan of the Day (what's coming,
     # not just what's up now). Non-fatal -- a plan-fetch hiccup must not sink the
@@ -2658,8 +2955,48 @@ def cmd_list(args):
               f"{mi.t1:%m-%d %H:%M} {st['n']:>4} {fl:>6} {sf:>7} {mp:>7} "
               f"{len(mi.vdms):>5} {len(mi.drops):>5}")
     print(f"\n(plot one with: tc_recon.py plot --mission <aircraft>-<mission> "
-          f"[--date YYYYMMDD]; default = newest)")
+          f"[--date YYYYMMDD]; --mission all does every one; default = newest)")
+    # Machine-readable picker menu, newest first -- the GUI's mission dropdown
+    # reads these and nothing else off this command.
+    for mi in reversed(missions):
+        print(f"MISSION {mi.key}|{mission_pick_label(mi)}")
     return 0
+
+
+def _render_mission(mi, args):
+    """Render the requested product(s) for ONE mission.
+
+    Returns (paths, why): `why` explains an empty list -- a fix-only flight has
+    no sondes to draw, which is a fact about the sortie rather than a failure,
+    and matters when we're walking every mission in the window and must not let
+    one dry flight sink the run."""
+    made, why = [], None
+    if args.product in ("both", "map", "all"):
+        p = plot_recon_map(mi, out_dir=args.outdir,
+                           full_track=getattr(args, "full_track", False))
+        if p:
+            made.append(p)
+    if args.product in ("both", "ts", "all"):
+        p = plot_recon_timeseries(mi, out_dir=args.outdir,
+                                  full_track=getattr(args, "full_track", False))
+        if p:
+            made.append(p)
+    if args.product in ("drops", "all"):
+        drops = plot_recon_drops(mi, out_dir=args.outdir,
+                                 max_drops=args.max_drops)
+        made += drops
+        if args.product == "drops" and not drops:
+            why = "transmitted no decodable dropsondes"
+    if args.product in ("sheet", "all"):
+        p = plot_recon_dropsheet(mi, out_dir=args.outdir)
+        if p:
+            made.append(p)
+        elif args.product == "sheet":
+            why = "transmitted no decodable dropsondes to compose a sheet from"
+    if not made and why is None:
+        why = (f"decoded ({mi.stats()['n']} obs) but no product could be "
+               f"rendered")
+    return made, why
 
 
 def cmd_plot(args):
@@ -2667,10 +3004,14 @@ def cmd_plot(args):
     basins = ["atl", "epac"] if args.basin == "both" else [args.basin]
     missions = collect_missions(basins, year, t0, t1, with_vdms=not args.no_vdm)
     missions = [m for m in missions if storm_matches(m, args.storm)]
-    if args.mission:
-        want = args.mission.strip().upper().replace("_", "-")
-        missions = [m for m in missions if m.key == want
-                    or f"{m.callsign}-{m.mission_id}" == want]
+    # --mission: a key picks one flight, 'all' takes every flight in the window
+    # (three or four aircraft are commonly up at once, and "the newest" is a
+    # coin toss between them), and nothing keeps the old newest-only default.
+    want = (args.mission or "").strip().upper().replace("_", "-")
+    plot_all = want in ("ALL", "*", "EVERY")
+    named = bool(want) and not plot_all and want not in ("NEWEST", "LATEST")
+    if named:
+        missions = [m for m in missions if m.key == want]
         if not missions:
             print(f"SCRIPT FAILED: mission '{args.mission}' not found in the "
                   f"scan window ({t0:%Y-%m-%d} → {t1:%Y-%m-%d}). "
@@ -2684,42 +3025,43 @@ def cmd_plot(args):
                 "--date YYYYMMDD for an archived flight, or 'list' mode.")
         return 1
 
-    mi = missions[-1]                                    # newest by last ob
-    st = mi.stats()
-    _dbg(f"selected {mi.key} into {mi.storm} — {st['n']} obs, "
-         f"{mi.t0:%Y-%m-%d %H:%M}Z → {mi.t1:%H:%M}Z, {len(mi.vdms)} fixes, "
-         f"{mi.n_files} HDOB file(s)")
-    made = []
-    if args.product in ("both", "map", "all"):
-        p = plot_recon_map(mi, out_dir=args.outdir)
-        if p:
-            made.append(p)
-    if args.product in ("both", "ts", "all"):
-        p = plot_recon_timeseries(mi, out_dir=args.outdir)
-        if p:
-            made.append(p)
-    if args.product in ("drops", "all"):
-        made += plot_recon_drops(mi, out_dir=args.outdir,
-                                 max_drops=args.max_drops)
-        if args.product == "drops" and not made:
-            print(f"SCRIPT FAILED: mission {mi.key} transmitted no decodable "
-                  f"dropsondes in this window.")
-            return 1
-    if args.product in ("sheet", "all"):
-        p = plot_recon_dropsheet(mi, out_dir=args.outdir)
-        if p:
-            made.append(p)
-        elif args.product == "sheet":
-            print(f"SCRIPT FAILED: mission {mi.key} transmitted no decodable "
-                  f"dropsondes to compose a sheet from.")
-            return 1
-    if not made:
-        print(f"SCRIPT FAILED: mission {mi.key} decoded ({st['n']} obs) but no "
-              f"product could be rendered.")
+    # 'all', or a named id whose legs got split at a >6 h gap (training ids like
+    # WXWXE come back flight after flight), gives several targets; bare default
+    # is the newest by last ob, as before.
+    targets = list(missions) if (plot_all or named) else [missions[-1]]
+    if len(targets) > 1:
+        print(f"Rendering {len(targets)} recon mission(s): "
+              + ", ".join(m.key for m in targets))
+    made_all, skipped = [], []
+    for mi in targets:
+        st = mi.stats()
+        _dbg(f"selected {mi.key} into {mi.storm} — {st['n']} obs, "
+             f"{mi.t0:%Y-%m-%d %H:%M}Z → {mi.t1:%H:%M}Z, {len(mi.vdms)} fixes, "
+             f"{mi.n_files} HDOB file(s)")
+        made, why = _render_mission(mi, args)
+        if not made:
+            if len(targets) == 1:               # one flight asked for, one told
+                print(f"SCRIPT FAILED: mission {mi.key} {why}.")
+                return 1
+            skipped.append((mi, why))
+            continue
+        made_all += made
+        if len(targets) > 1:
+            print(f"— {mi.key} ({mi.storm}): {len(made)} product(s).")
+    for mi, why in skipped:
+        print(f"Note: {mi.key} ({mi.storm}) skipped — {why}.")
+    if not made_all:
+        print(f"SCRIPT FAILED: none of the {len(targets)} mission(s) in the "
+              f"window produced a '{args.product}' product.")
         return 1
-    print(f"Success: recon {mi.callsign} {mi.mission_id} ({mi.storm}) — "
-          f"{len(made)} product(s).")
-    for p in made:
+    if len(targets) == 1:
+        mi = targets[0]
+        print(f"Success: recon {mi.callsign} {mi.mission_id} ({mi.storm}) — "
+              f"{len(made_all)} product(s).")
+    else:
+        print(f"Success: recon {len(targets) - len(skipped)} of "
+              f"{len(targets)} mission(s) — {len(made_all)} product(s).")
+    for p in made_all:
         print(f"Saved: {os.path.abspath(p)}")
     return 0
 
@@ -2754,9 +3096,12 @@ def _main(argv=None):
                    help="scheduled recon sorties only (Tropical Cyclone Plan "
                         "of the Day; no HDOB decode, near-instant)")
     p_plot = sub.add_parser("plot", parents=[common],
-                            help="render products for one mission (default newest)")
+                            help="render products for one mission, or all of "
+                                 "them (default newest)")
     p_plot.add_argument("--mission", default=None,
-                        help="CALLSIGN-MISSIONID, e.g. NOAA2-0805A")
+                        help="CALLSIGN-MISSIONID, e.g. NOAA2-0805A; 'all' for "
+                             "every mission in the window, 'newest' (default) "
+                             "for the last one to transmit")
     p_plot.add_argument("--product",
                         choices=["both", "map", "ts", "drops", "sheet", "all"],
                         default="both",
@@ -2765,6 +3110,10 @@ def _main(argv=None):
     p_plot.add_argument("--max-drops", type=int, default=8,
                         help="max dropsonde skew-Ts to render, newest first "
                              "(0 = all; default 8)")
+    p_plot.add_argument("--full-track", action="store_true",
+                        help="frame the map + time series on the whole flight "
+                             "including the transit legs (default frames the "
+                             "tasked pattern)")
     p_plot.add_argument("--outdir", default=OUTPUT_DIR)
     args = ap.parse_args(argv)
     try:

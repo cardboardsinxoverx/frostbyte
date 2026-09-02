@@ -48,8 +48,10 @@ fi
 "$PY" fb_cache_prune.py >> "$LOG" 2>&1 || true
 
 STAMP="$(date -u '+%Y-%m-%d %H:%MZ')"
-# current synoptic cycle (floor to 6h) → dedup key: replot on fresh guidance, not every 30 min
-H=$(date -u +%H); CYC=$(printf '%s%02d' "$(date -u +%Y%m%d)" $(( 10#$H / 6 * 6 )))
+# Wall-clock synoptic cycle. NO LONGER the dedup key -- see the per-storm CYC below --
+# but still needed as the fallback for a warned storm whose guidance never touches the
+# a-deck at all, and it's worth logging next to the real cycle to make a lag visible.
+H=$(date -u +%H); WALLCYC=$(printf '%s%02d' "$(date -u +%Y%m%d)" $(( 10#$H / 6 * 6 )))
 
 # --- where the plot suite actually lands -------------------------------------
 # b26806a nested product output under <root>/<tool>/<YYYYMMDD>/, so tropical_wpac.py
@@ -61,7 +63,7 @@ PLOTROOT="$("$PY" -c 'import fb_paths; print(fb_paths.OUTPUT_DIR)' 2>/dev/null)"
 [ -n "$PLOTROOT" ] || PLOTROOT="$OUT"
 PLOTDIR="$PLOTROOT/tropical_wpac"
 
-echo "==== $STAMP  cycle=$CYC  watch=[${WATCH[*]}] ====" >> "$LOG"
+echo "==== $STAMP  wall-clock cycle=$WALLCYC  watch=[${WATCH[*]}] ====" >> "$LOG"
 
 # --- kernel-enforced resource ceiling for the heavy render (cgroup v2 scope) ---
 # Cap the whole plot-suite job tree at a hard MemoryMax with swap disabled so an
@@ -99,6 +101,34 @@ for SID in "${WATCH[@]}"; do
     if ! "$PY" preflight_wpac.py "$SID" >> "$LOG" 2>&1; then
         echo "  $SID: not plottable — waiting or discontinued (see preflight above)" >> "$LOG"
         continue
+    fi
+
+    # --- dedup key: the cycle whose GUIDANCE EXISTS, not the one on the clock --------
+    # This used to be the wall-clock cycle, which meant the suite regenerated the instant
+    # the clock rolled to 06z — against a deck that, for the first ~5-8 h after a cycle,
+    # still holds the PREVIOUS run's ensemble members plus the interpolated aids (AVNI/
+    # UKXI/CMCI/AEMI carry the prior cycle's data by construction). That produced a
+    # 06z-stamped plot suite backed entirely by 00z members.
+    #
+    # adeck_watch.py answers the real question: the newest cycle at which an ensemble's
+    # MEMBERS have actually landed. ANY watched group counts, deliberately — GEPS and
+    # NAVGEM are 12-hourly (verified on WP122026: 21 members at 00z/12z, none at 06z/18z),
+    # so requiring all of them would drop every off-cycle replot, and the WPac deck carries
+    # no EPS/FGN/GenCast members at all (those are spliced from ECMWF open data and Weather
+    # Lab), so requiring those would freeze the cycle permanently. GEFS is the heartbeat:
+    # 31 members, every cycle.
+    CYC="$("$PY" adeck_watch.py cycle "$SID" 2>>"$LOG")" || CYC=""
+    if [ -z "$CYC" ]; then
+        # No ensemble members in this storm's deck. NOT an error, and NOT a reason to skip:
+        # preflight already cleared this storm, which for a warned system can mean the
+        # b-deck/JTWC-warning route with a 0-row a-deck (TY DOLPHIN, 2026-08-04, rendered
+        # the full suite that way). The spliced feeds that drive those products aren't
+        # visible in the deck, so the clock is the only signal left — fall back to it and
+        # say so, rather than silently never plotting.
+        CYC="$WALLCYC"
+        echo "  $SID: no ensemble members in a-deck — falling back to wall-clock cycle $CYC" >> "$LOG"
+    else
+        echo "  $SID: guidance cycle $CYC (wall clock reads $WALLCYC)" >> "$LOG"
     fi
 
     MARK="$STATE/${SID}_${CYC}.done"

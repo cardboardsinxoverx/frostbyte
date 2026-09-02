@@ -10,15 +10,89 @@ intensity model.
 \textbf{Find it:} \menu{Specialty Plots} tab \; $\rightarrow$ \; \menu{Tropical} sub-tab.
 \end{findbox}
 
+\section{The storm globe: the tab's map}
+\label{sec:stormglobe}
+
+The \menu{Tropical} sub-tab's map \emph{is} the storm globe---the same spinnable,
+zoomable world the \menu{Mesoanalysis} tab flies (Section~\ref{sec:globe}), carrying every
+live system on the planet at once: the tracks, the forecast cones, the guidance plume, and
+the ocean and atmosphere fields underneath them. The \menu{Storm globe} button does not
+open a second window; it \textbf{enlarges} the one already on the tab into a window you can
+maximize or park on a second screen. Closing that window puts the map back on the tab with
+your camera position intact.
+
+It also \textbf{builds itself}. By the time the loading window closes, the globe has
+already opened whatever is on disk and started refreshing anything stale behind it, so the
+tab opens on a drawn map rather than on a progress message. Your own clicks always win: a
+build in flight never overrides where you have aimed the tab.
+
+\shot[0.9]{stormglobe.png}{The storm globe on the \menu{Tropical} sub-tab, with sea-surface
+temperature as the environment layer and four live East-Pacific and Atlantic systems on it.
+The right-hand rail switches the field underneath (\menu{SST}, \menu{Shear},
+\menu{Steering}, \menu{TPW}, \menu{Dry air}, \menu{Vorticity}, \menu{Outflow},
+\menu{MSLP}) and what is drawn on top of it---best track, official forecast, cone, and the
+$34$-kt envelope. \protect\uikey{Enlarge} is the button that gives this map its own window.}{fig:stormglobe}
+
+\subsection{Picking a storm by pointing at it}
+
+A dropdown of ATCF identifiers cannot tell you which system is bearing down on Luzon, which
+one is a fish, and which two are close enough to be interacting. So the globe \emph{is} the
+picker:
+
+\begin{itemize}\itemsep2pt
+  \item \textbf{Click a storm} and every tropical row on the tab aims at it.
+  \item \textbf{Right-click a storm} for what the National Hurricane Center or the Joint
+        Typhoon Warning Center actually wrote about it---verbatim and attributed, not a
+        paraphrase.
+  \item \textbf{Click open water} and the point reports its latitude and longitude; the
+        basin is read from that, which is what aims the genesis-outlook, shear, SST and
+        waves rows. One gesture does what used to take two, and you no longer have to find
+        the edge of a basin rectangle to aim a row at the Atlantic.
+\end{itemize}
+
+The older \menu{Pick active storm} dropdown still works---both routes set the same storm,
+so neither is the authority.
+
+\begin{optbox}[Environment layers on the globe]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\emph{Ocean} & Sea-surface temperature with $2\degree$C isotherms and the $26\degree$C threshold flagged---the line below which a tropical cyclone has little to work with.\\
+\emph{Shear} & Deep-layer and mid-level shear, on the favorability ladder the intensity diagnostics use.\\
+\emph{Steering} & The deep-layer steering flow.\\
+\emph{Moisture} & Total precipitable water and 700\,mb relative humidity.\\
+\emph{Spin and outflow} & 850\,mb vorticity and the 200\,mb outflow layer.\\
+\emph{Pressure} & MSLP, drawn with the same 4\,mb isobars the charts use.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The wind-radii ladder is drawn as a filled envelope rather than three thin rings---$34$\,kt
+in yellow, $50$\,kt in orange, $64$\,kt in red---so the asymmetry reads at a glance instead
+of having to be traced quadrant by quadrant.
+
 \section{Storm tracker}
 
-The \menu{Storm Tracker} is the front door. Enter a storm ID (or pick an active one),
-choose an \textbf{action}, and \uikey{Run}. It draws the forecast cone with the track,
-intensity, and asymmetric wind-radii swath, over your choice of satellite backdrop. Ticking
-\emph{interactive mode} opens a live, zoomable figure instead of a static image.
+The \menu{Storm Tracker} is the front door for the \emph{drawn} products. Pick a storm---on
+the globe or from the list---choose an \textbf{action}, and \uikey{Run}. It draws the
+forecast cone with the track, intensity, and asymmetric wind-radii swath, over your choice
+of satellite backdrop. Ticking \emph{Interactive} opens a live, zoomable figure instead of a
+static image (Chapter~\ref{ch:interactive}).
 
 \shot[0.62]{tc_cone.png}{An NHC-style forecast cone with the track, intensity labels, and
 the $34$-kt danger swath. The cone geometry is derived in the theory reference.}{fig:cone}
+
+\begin{optbox}[Tracker actions]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Spaghetti Tracks} & Every model's track for the storm on one chart, against the official forecast---the spread at a glance.\\
+\menu{Marine Key Messages} & The mariner's one-sheet: the official forecast track with its fix dots colored by Saffir--Simpson category, the $34/50/64$-kt wind radii at every tau, the seas envelope, and the hazard messages, over a key that now spells the intensity scale out rather than assuming you know the palette.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The marine sheet frames itself on \emph{where the storm is going}---the official forecast
+track plus about a day of observed tail---so a long-lived system no longer pushes the
+forecast into one corner of the chart to keep a week of old track on it. Its forecast,
+radii, and gusts are read from the warning the agency actually issued, so the sheet is
+populated even on a day when the model deck behind the cone is unavailable.
 
 \section{Landfall wind impacts}
 
@@ -57,7 +131,6 @@ Several cards diagnose \emph{why} a storm will strengthen or weaken:
 \menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines.\\
 \menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
 \menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
-\menu{Bathymetry}     & Seabed depth, slope, and terrain charts for any coast or route (below).\\
 \menu{Meso Model}     & High-resolution hurricane-model (HAFS) fields for a chosen storm.\\
 \end{tabularx}
 \end{optbox}
@@ -67,6 +140,14 @@ favorable for intensification, reds hostile.}{fig:shear}
 
 \shot[0.62]{tc_sst.png}{Sea-surface temperature and currents around a storm---warm water
 (reds/oranges) sustains a cyclone; the cool wake it leaves behind can weaken it.}{fig:sst}
+
+\begin{tipbox}
+\textbf{Seabed depth is one tab over.} Bathymetry is not basin-scoped, so it lives with
+the other water-depth products on \menu{Specialty Plots} $\rightarrow$ \menu{Hydrology}
+(Section~\ref{sec:bathy}). Clicking open ocean on the hub globe still fills its location
+box for you---this is the right map to pick an ocean point on, and the Hydrology hub is a
+CONUS river frame.
+\end{tipbox}
 
 \section{Cumulative ACE}
 
@@ -97,27 +178,6 @@ leaving it out of the total.
 ACE in its own color, the basin total as the white staircase, and the on-chart note naming
 the one storm whose best track the public mirror has lost.}{fig:tcace}
 
-\section{Bathymetry}
-
-The \menu{Bathymetry} card (under \menu{Ocean \& Marine}) charts the seabed itself:
-\menu{Depth} renders depth-shaded terrain with contours and area statistics for a named
-place or a lat/lon box; \menu{Slope} and \menu{Ruggedness} derive seafloor steepness and
-texture; \menu{Profile} draws the depth cross-section along a typed route; and
-\menu{Point} looks up a spot depth with an independent GMRT cross-check. Data come from
-NOAA NCEI's multi-resolution global mosaic---roughly 10\,m cells in US coastal waters,
-GEBCO-class resolution elsewhere---and every chart names the source tier and cell size it
-was answered from. Depths are referenced to mean sea level, \emph{not} chart datum, and
-the maps say so: this is briefing imagery, not a navigation product.
-
-The \uikey{Map} button beside \uikey{Generate} opens the \textbf{interactive bathymetry
-map} in-app: click any point for a spot depth, click out a route for an instant profile,
-shift-drag a box for area statistics, and hover for a live depth readout. Explore on the
-map, then \uikey{Generate} the poster of what you found.
-
-\shot[0.62]{bathy_depth.png}{A seabed-depth chart of Monterey Bay---the submarine canyon
-plunges from the beach to abyssal depths. The plate lists depth range, area, water
-volume, and mean slope for the framed window.}{fig:bathy}
-
 \section{Aircraft reconnaissance}
 
 The \menu{Aircraft Recon} card decodes Hurricane Hunter data. Choose a basin and storm,
@@ -127,6 +187,61 @@ dropsondes into skew-$T$ profiles.
 
 \shot[0.9]{recon.png}{Decoded dropsonde soundings from a reconnaissance mission---the
 vertical temperature, moisture, and wind structure through the storm.}{fig:recon}
+
+\subsection{Which flight you get}
+
+A storm under real coverage has several aircraft in the air across the four-day scan
+window---a C-130 on the $850$\,mb fix, a P-3 at $700$, a G-IV flying synoptic surveillance
+above them all---and they are not interchangeable. The mission box is how you say which
+one. Press the refresh button beside it to inventory the window: each entry names the
+aircraft and mission id, the storm, the times flown, the kind of pass, and how many
+observations, center fixes, and sondes came back, so you can pick the eyewall pass or the
+surveillance leg deliberately. \uikey{Check Active} fills the same list as a side effect of
+its scan, so the ordinary look-then-plot pass costs one trip to the archive rather than
+two. Until one of the two has run, the menu says so---there is nothing to choose from
+before something has been scanned.
+
+\begin{optbox}[Mission selection]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Newest mission} & Whichever aircraft transmitted last. Right for one plane on one storm; a coin toss when several are working it---and the last aircraft up may have flown only a short leg so far.\\
+\uikey{All missions}   & Render every flight in the window in one run. A whole day of coverage lands in the result deck together, ready to page through.\\
+\uikey{A named flight} & Exactly that mission, e.g.\ \texttt{NOAA2-0901C}. Survives a rescan, so the aircraft you were working stays selected.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The list honors the basin and storm filters, and changing either clears it---a mission id
+from another basin cannot be plotted under the new filter. \uikey{All missions} runs the
+chosen product for each flight in turn; a fix-only sortie with no sondes is noted and
+skipped rather than failing the run.
+
+\subsection{Both products frame the pattern, not the ferry}
+
+A deployed sortie spends most of its track getting there. A WC-130J out of Travis to a
+Central Pacific storm burns two thousand kilometers on transit, and a window drawn around
+every observation shrinks the eyewall passes---the reason you opened the map---into one
+corner of it. So the track map frames the \emph{tasked pattern}: the envelope of the
+dropsonde splash points and center fixes, plus the observations inside it. The transit legs
+still draw, they simply run off the edge, which the legend says outright. In place of
+take-off and recovery times you get \textbf{on station} and \textbf{off station}---when the
+aircraft reached the work area and when it left.
+
+The time series takes the same window on its $x$-axis, and the difference is the same: a
+deployment leg squeezes the center passes into the last third of the chart. Every trace is
+still drawn in full---only the window moves---but each panel's scale is measured
+\emph{inside} it, so a climb-out temperature or a ferry rain shower cannot flatten what
+happened on station. The time span on the axis label names the on-station hours alongside
+the flight's dates.
+
+A flight already spent almost entirely on station is framed as before, and so is one with
+too few sondes and fixes to define an envelope. Pass \texttt{-{}-full-track} on the command
+line to frame every observation including the ferry.
+
+\begin{optbox}[Why a mission's pass type can change]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\uikey{Profile} & The pass type in the header, the picker, and the inventory is read from the median flight level \emph{on station}. A C-130 that ferries at FL270 and then works the storm at $10{,}000$\,ft is an $850$/$700$-mb fix mission, not synoptic surveillance---which is exactly the distinction you choose an aircraft by. A G-IV works at altitude, so it still reads as surveillance.\\
+\end{tabularx}
+\end{optbox}
 
 \section{Basin outlook}
 
@@ -143,10 +258,20 @@ aids support, and how the core is actually behaving. Type a storm (\texttt{Erin}
 under an active warning---NHC for the Atlantic and East/Central Pacific, JTWC for the West
 Pacific, Indian Ocean, and Southern Hemisphere.
 
+The guidance tally gets a \textbf{Model Discussion} section of its own, so the track and
+intensity paragraphs argue the atmosphere rather than arguing the atmosphere and the aids
+at once. That paragraph has to name which guidance it believes and why, from the
+environmental fields on the same card. The intensity range is read off the aids the
+assembled deck actually carries---the HAFS pair, COAMPS-TC, GraphCast, and FrostByte's own
+house family---with the coarse globals included and labeled as such, because a range
+narrowed by quietly dropping them reads as agreement where there is none. GenCast is left
+out on the intensity side, exactly as the intensity chart leaves it out: it is a
+track-only aid, and the two products must not quote different suites for the same storm.
+
 \begin{optbox}[Discussion controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \uikey{Engine}     & Who drafts it. \emph{Automatic} follows \menu{Settings\,$\rightarrow$\,AI engine}, which is local-first: with the local model installed it uses that even when an API key is configured. Pin a Claude entry to override for this product.\\
-\uikey{Review first} & Read the draft as text and ask for changes before the image is made. Off goes straight to the image.\\
+\uikey{Review first} & Read the draft as text before the image is made---ask the model for changes, or type your own (below). Off goes straight to the image.\\
 \uikey{Microwave}  & Read the newest $89/37$\,GHz overpass for eyewall structure---how many eyewalls, whether there is a moat, the eye's shape. The only thing that sees the core through cirrus, and the only way to confirm an eyewall replacement cycle.\\
 \uikey{Infrared}   & Read two geostationary IR frames a few hours apart for cloud-top structure and the convective trend---whether convection is deepening or eroding right now.\\
 \end{tabularx}
@@ -157,7 +282,43 @@ Both satellite reads default on and cost an image fetch and a vision call each. 
 \uikey{Microwave} off for a weak or disorganized system---with no eyewall to find it spends
 the call to learn nothing---but \uikey{Infrared} is worth keeping on regardless, since
 pattern and trend still read fine on a storm with no core. Both require an API key: vision
-is Claude-only, and no local model can read an image.
+is Claude-only, and no local model can read an image. The microwave read counts the
+sounder passes as well as the conical imagers, so a recent NOAA-20/21 ATMS $89$\,GHz swath
+is used rather than passed over in favor of a composite half a day older---at that
+footprint it can say whether a secondary ring is there, not measure the moat.
+
+\subsection{The words are yours to change}
+
+The card is a picture, so changing one sentence used to mean paying for another run. It
+does not any more.
+
+\begin{stepbox}[Editing a discussion]
+\begin{enumerate}[leftmargin=1.5em]
+\item Tick \uikey{Review first} and \uikey{Generate}. The draft opens as text, in labeled
+      sections.
+\item Ask the model for a change---which it may decline, if the guidance will not carry
+      the claim---\emph{or} type straight into the pane and press \uikey{Use my text}.
+      That renders exactly what is written there: no model turn, nothing to approve it.
+\item Approve, and the card is drawn from the words in front of you. An edited draft
+      keeps its edits.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+Every run also writes the discussion as an editable text file beside the card, sections
+labeled, with the post pack. Come back to it a day later, edit it in any text editor, and
+re-render the card straight from it:
+
+\begin{center}\small\ttfamily
+python3 tc\_discussion.py -{}-from-text <stem>.txt
+\end{center}
+
+\noindent
+No fetch, no AI call, no cost---the same labeled layout the review pane showed you. And
+whichever route you take, the card is stamped: its footer reads
+\texttt{<engine>~$\cdot$~EDITED BY HUMAN} once a person has touched the words. The card is
+the thing that gets screenshotted and passed on, so it should never credit the model for a
+forecaster's judgment---or hide that a forecaster signed off on it.
 
 \begin{tipbox}
 \textbf{Basins.} Tropical products default to the Atlantic but carry a basin selector for

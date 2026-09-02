@@ -3246,7 +3246,10 @@ def llm_discussion(data, model_id=None, backend=None):
         schema=_SCHEMA, max_tokens=32000, task="text", model_id=model_id,
         backend=backend)
     if res is None:
-        P.warn("the write failed — see the log above")
+        # fb_llm keeps the reason, because "see the log above" is a dead end on
+        # the GUI's in-process path -- there is no log on screen there at all.
+        P.warn("the write failed — " + ((fb_llm.last_error() if fb_llm else "")
+                                        or "see the log above"))
         return None
     out = res["data"]
     P.note(f"{res['engine']} returned the draft in {time.time() - _t0:.0f} s")
@@ -3431,10 +3434,10 @@ def _unwrap(block):
 def read_discussion_text(path):
     """Parse a file written by write_discussion_text back into a discussion."""
     with open(path, encoding="utf-8") as f:
-        return parse_discussion_text(f.read())
+        return parse_discussion_text(f.read(), path)
 
 
-def parse_discussion_text(text):
+def parse_discussion_text(text, path="this text"):
     """Parse the labelled discussion text back into a discussion.
 
     Returns {key: text} for whichever labeled sections are present, so the
@@ -3444,6 +3447,12 @@ def parse_discussion_text(text):
     a section with nothing in it. Raises ValueError when no label is found at
     all, because that means the file is not one of ours and silently rendering
     an empty card would be worse.
+
+    `path` only names the file in that error. It is a parameter because the
+    message already used one and there was none in scope: pointing --from-text
+    at a file that is not ours raised NameError instead, which main() does not
+    catch (it catches ValueError) and the review dialog reported verbatim as
+    "name 'path' is not defined".
     """
     raw = (text or "").splitlines()
 
@@ -3582,9 +3591,19 @@ def write_x_pack(data, disc, output):
 
 
 def _wrap(text, width):
+    """Wrap for reading, in a way that survives being read back.
+
+    `break_on_hyphens` off is not cosmetic. This wraps the editable text file as
+    well as the card, and _unwrap rejoins wrapped lines with a space — so the
+    default, which breaks "mid-afternoon" at the hyphen, hands back "mid-
+    afternoon" as a word the forecaster never wrote. Long words are left to
+    overrun the margin for the same reason: the text file is a round trip, and
+    nothing may change on the way through it.
+    """
     lines = []
     for para in str(text).split("\n"):
-        lines.extend(textwrap.wrap(para, width=width) or [""])
+        lines.extend(textwrap.wrap(para, width=width, break_on_hyphens=False,
+                                   break_long_words=False) or [""])
     return lines
 
 

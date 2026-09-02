@@ -23,10 +23,14 @@ bias −2 dBZ, bin medians land in-bin. Estimated intensity, honest labeling.
 
 TOS note: the RainViewer public API is free for personal/educational use with
 attribution (rendered into every frame's byline); commercial use requires a
-RainViewer license. Rate limit ~500 tile requests/min — the fetcher watches
-the x-ratelimit headers, backs off on 429, and slot-caches every tile on disk
-(tile URLs are immutable per 10-min frame), so re-renders and animation reruns
-are nearly network-free.
+RainViewer license. Rate limit 100 tile requests/IP/min and zoom capped at 7
+since the 2026-01-01 API cut-back (which also removed nowcast frames, the
+satellite IR layer, and every color scheme but Universal Blue — the palette
+decode below targets what is actually served, so it was unaffected). The
+fetcher watches the x-ratelimit headers, backs off on 429, paces itself
+against the ceiling, and slot-caches every tile on disk (tile URLs are
+immutable per 10-min frame), so re-renders and animation reruns are nearly
+network-free.
 
 Usage:
     .venv-1/bin/python radar_world.py europe
@@ -44,6 +48,7 @@ import tempfile
 import logging
 import argparse
 import threading
+from collections import deque
 import subprocess
 import multiprocessing
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
@@ -103,6 +108,10 @@ WORLD_REGIONS = {
     "balkans":   (13.0, 30.0, 34.5, 48.5),
     "nordics":   (2.0, 32.0, 54.0, 71.5),
     "japan":     (127.0, 148.0, 29.0, 46.5),
+    # The Ryukyus sit south of the japan box's 29N floor. Their own frame runs
+    # Yonaguni to Amami on the JMA sites in the composite (Itokazu, Nago,
+    # Miyako, Ishigaki), with Okinawa itself mid-box.
+    "okinawa":   (122.5, 132.0, 23.5, 29.5),
     "korea":     (123.0, 132.5, 32.0, 40.0),
     "taiwan":    (117.0, 124.5, 20.5, 26.5),
     # China: national overview + SPC-style subsectors. The CMA network is real
@@ -130,7 +139,8 @@ REGION_TITLE = {
     "world": "Global Composite", "europe": "Europe", "uk": "UK & Ireland",
     "centeuro": "Central Europe", "iberia": "Iberia", "italy": "Italy",
     "balkans": "Balkans & Greece", "nordics": "Nordics & Baltics",
-    "japan": "Japan", "korea": "Korean Peninsula", "taiwan": "Taiwan",
+    "japan": "Japan", "okinawa": "Okinawa & Ryukyus",
+    "korea": "Korean Peninsula", "taiwan": "Taiwan",
     "china": "China", "nechina": "Northeast China", "nchina": "North China",
     "echina": "East China", "schina": "South China", "swchina": "Southwest China",
     "sea": "SE Asia", "india": "India", "mideast": "Middle East",
@@ -139,12 +149,28 @@ REGION_TITLE = {
     "safrica": "Southern Africa",
 }
 
-# Per-frame tile budget: 26 keeps a 13-frame loop near ~340 requests (inside
-# the ~500/min window with headroom); the global overview gets a bigger byte
-# budget at a coarser zoom instead.
-MAX_TILES_PER_FRAME = 26
+# RainViewer's published ceiling since the 2026-01-01 cut-back. It was ~500/min
+# before, and the tile budget below was sized against that: 26 tiles a frame,
+# which put a 13-frame loop at ~340 requests in a burst — over the new window by
+# three times, and paid for in 429 backoff.
+RV_RATE_LIMIT = 100          # requests / IP / minute
+RV_RATE_BUDGET = 90          # what we'll actually spend of it, leaving headroom
+# A STILL can have the whole window; only a loop has to share it. Keeping these
+# separate is the point: dropping every render to a loop-sized budget would
+# have cost the single-frame products a zoom level for a ceiling they were
+# never near.
+SINGLE_FRAME_TILES = 40
+MIN_TILES_PER_FRAME = 8      # floor: below this the frame is too coarse to read
 ZOOM_OVERRIDE = {"world": 3}
-WORLD_MAX_TILES = 40
+
+
+def _tiles_per_frame(n_frames=1):
+    """Tile budget for one frame of an `n_frames` render, against the rate
+    ceiling. A 13-frame loop lands near the window; a still gets the lot."""
+    n = max(1, int(n_frames))
+    if n == 1:
+        return SINGLE_FRAME_TILES
+    return max(MIN_TILES_PER_FRAME, min(SINGLE_FRAME_TILES, RV_RATE_BUDGET // n))
 
 
 def _region_extent(region):
@@ -256,26 +282,86 @@ def _tile_xy(lon, lat, z):
     return x, y
 
 
-def _pick_zoom(extent, region=None):
-    """Highest zoom (3..7) whose tile count fits the per-frame budget."""
+def tile_count(extent, z):
+    """Tiles one frame of `extent` takes at zoom `z`."""
+    lon0, lon1, lat0, lat1 = extent
+    x0, _ = _tile_xy(lon0, lat0, z); x1, _ = _tile_xy(lon1, lat0, z)
+    _, y0 = _tile_xy(lon0, lat1, z); _, y1 = _tile_xy(lon0, lat0, z)
+    return (int(x1) - int(x0) + 1) * (int(y1) - int(y0) + 1)
+
+
+def _pick_zoom(extent, region=None, n_frames=1):
+    """Highest zoom (3..7) whose tile count fits the per-frame budget.
+
+    7 is also RainViewer's own ceiling since the 2026-01-01 cut-back, so the
+    range doubles as the served limit.
+    """
     if region in ZOOM_OVERRIDE:
         return ZOOM_OVERRIDE[region]
-    lon0, lon1, lat0, lat1 = extent
+    budget = _tiles_per_frame(n_frames)
     best = 3
     for z in range(3, 8):
-        x0, _ = _tile_xy(lon0, lat0, z); x1, _ = _tile_xy(lon1, lat0, z)
-        _, y0 = _tile_xy(lon0, lat1, z); _, y1 = _tile_xy(lon0, lat0, z)
-        n = (int(x1) - int(x0) + 1) * (int(y1) - int(y0) + 1)
-        if n <= MAX_TILES_PER_FRAME:
+        if tile_count(extent, z) <= budget:
             best = z
     return best
 
 
+def loop_budget(extent, zoom, n_frames):
+    """(zoom, n_frames) for a loop over `extent` that fits the rate window.
+
+    FRAMES give way before RESOLUTION, which is the opposite of what the
+    rendered products do and right for the caller this exists for: the GUI's
+    picker map, where the imagery is the thing you aim at. A globe at zoom 3 is
+    ~32 tiles, so 12 frames of it is 384 requests against a 100/min ceiling --
+    four minutes of paced fetching for a map that refetches itself every five.
+    Trimming to what the window holds gives a short loop now instead of a long
+    one after the next refresh has already started.
+
+    It also self-corrects in the direction people actually work: drilling into
+    a box shrinks the frame, which cuts the tiles per frame, which buys the
+    frames back. A drilled-in sector runs the full loop.
+    """
+    z = max(3, min(7, int(zoom)))
+    # Step down only if even a STILL would be extravagant at this zoom.
+    while z > 3 and tile_count(extent, z) > SINGLE_FRAME_TILES:
+        z -= 1
+    per = max(1, tile_count(extent, z))
+    return z, max(1, min(int(n_frames), RV_RATE_BUDGET // per))
+
+
+# Request pacing. The budget above is what a render PLANS to spend; this is
+# what stops it spending faster than the window refills. A 13-frame loop is
+# ~104 requests, so without pacing the tail of it lands past the ceiling and
+# takes a 15 s backoff to learn that. The bucket is per process and shared by
+# the tile ThreadPoolExecutors, which is where every request actually comes
+# from -- animate() fetches all its grids in the parent before the render pool
+# forks.
+_rv_calls = deque()
+_rv_pace_lock = threading.Lock()
+
+
+def _rv_pace():
+    """Block until another request fits inside the trailing 60 s window."""
+    while True:
+        with _rv_pace_lock:
+            now = time.monotonic()
+            while _rv_calls and now - _rv_calls[0] >= 60.0:
+                _rv_calls.popleft()
+            if len(_rv_calls) < RV_RATE_BUDGET:
+                _rv_calls.append(now)
+                return
+            wait = 60.0 - (now - _rv_calls[0])
+        log.info("Pacing against RainViewer's %d/min ceiling; %.0fs...",
+                 RV_RATE_LIMIT, wait)
+        time.sleep(max(0.1, min(wait, 60.0)))
+
+
 def _rv_get(url):
-    """GET a tile with 429 backoff + soft self-throttle near the rate ceiling.
+    """GET a tile, paced under the rate ceiling, with 429 backoff on top.
     Returns response bytes."""
     s = _session()
     for attempt in range(4):
+        _rv_pace()
         r = s.get(url, timeout=30)
         if r.status_code == 429:
             wait = 15 * (attempt + 1)
@@ -285,8 +371,8 @@ def _rv_get(url):
         r.raise_for_status()
         try:
             used = int(r.headers.get("x-ratelimit-used", "0"))
-            limit = int(r.headers.get("x-ratelimit-limit", "500"))
-            if used > limit - 60:
+            limit = int(r.headers.get("x-ratelimit-limit", "100"))
+            if used > limit - 12:
                 log.info("Nearing RainViewer rate ceiling (%d/%d); easing off 20s.",
                          used, limit)
                 time.sleep(20)
@@ -540,7 +626,7 @@ def animate(region, out_dir, n_frames=12, fps=5, make_mp4=True,
     frames = man["radar"]["past"][-n_frames:]
     if len(frames) < 2:
         raise RuntimeError("RainViewer manifest returned <2 past frames.")
-    z = _pick_zoom(extent, region)
+    z = _pick_zoom(extent, region, n_frames=len(frames))
     if int(n_frames) != len(frames):
         log.info("RainViewer keeps %d past frames; using %d.", RV_FRAME_COUNT, len(frames))
 

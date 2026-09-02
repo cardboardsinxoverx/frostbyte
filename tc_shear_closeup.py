@@ -482,7 +482,21 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
     fb_banner.replace_legacy_header(fig, title_main.split('\n')[0], '   ·   '.join([l for l in title_main.split('\n')[1:]] + [valid_str]),
                                     marker=_hdr_mark, byline=None)
 
-    # --- LEGEND (storm symbology; shear favorability lives on the colorbar) ---
+    # --- STORM SYMBOLOGY KEY (bottom strip, flush right against the map) ---
+    # The key used to sit inside the map's upper-right corner, over the flow it
+    # was there to explain -- and that corner is open ocean in this basin, so
+    # what it covered was streamlines rather than coastline. The bottom margin
+    # already carries one piece of plate furniture, the favorability colorbar,
+    # so the key joins it there instead: over the canvas background, flush with
+    # the map's right edge, and centred on the bar's own line so the strip reads
+    # as one band rather than two things that happen to be down there.
+    #
+    # The colorbar's geometry is declared here rather than beside the colorbar
+    # because the key hangs off it; the bar itself is still drawn further down.
+    cb_x_in, cb_w_in = left_margin_in, 5.8
+    cb_y_in, cb_h_in = 0.52, 0.18
+    key_mid_in = cb_y_in + cb_h_in / 2.0
+
     legend_outline = [patheffects.Stroke(linewidth=1.2, foreground='black'), patheffects.Normal()]
     td_h = plt.Line2D([0], [0], marker='none', linestyle='none',
                       label=os.path.join(icon_dir, 'tropical_depression.png'))
@@ -508,9 +522,9 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
     # corner sits at the plate top, so the whole header band tops out on one line.
     leg = ax.legend(handles=legend_elements,
                     labels=[legend_labels.get(h, h.get_label()) for h in legend_elements],
-                    handler_map=handler_map, loc=('upper right' if fb_banner.banner_enabled() else 'upper right'),
-                    bbox_to_anchor=((0.995, 0.995) if fb_banner.banner_enabled() else (badge_left - 0.012, plate_top)),
-                    bbox_transform=(ax.transAxes if fb_banner.banner_enabled() else fig.transFigure), fontsize=7.5, facecolor=GLASS_FILL,
+                    handler_map=handler_map, loc='center right', ncol=2,
+                    bbox_to_anchor=(ax_x0 + ax_w, key_mid_in / fig_height),
+                    bbox_transform=fig.transFigure, fontsize=7.5, facecolor=GLASS_FILL,
                     framealpha=0.82, edgecolor=GLASS_ACCENT, fancybox=True,
                     labelspacing=0.25, borderpad=0.6, handletextpad=0.4, handlelength=1.0)
     leg.get_frame().set_linewidth(1.6)
@@ -519,8 +533,6 @@ async def render_storm_shear_closeup(*, basin, storm_id, storm_name, storm_type,
         text.set_path_effects(legend_outline)
 
     # --- FAVORABILITY COLORBAR (bottom margin, glass-styled) ---
-    cb_x_in, cb_w_in = left_margin_in, 5.8
-    cb_y_in, cb_h_in = 0.52, 0.18
     cax = fig.add_axes([cb_x_in / fig_width, cb_y_in / fig_height,
                         cb_w_in / fig_width, cb_h_in / fig_height])
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)

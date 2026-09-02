@@ -139,7 +139,9 @@ from cartopy.mpl.path import shapely_to_path
 import pickle
 import time
 from xarray.backends import NetCDF4DataStore
-from fb_legend import attach_legend   # single-draw legend attach
+from fb_pressure_centers import (mark_pressure_centers_from_da,
+                                 artist_snapshot, added_in_frame)
+import fb_statekey                    # the key band under the map
 
 # --- SCRIPT CONFIGURATION ---
 logging.basicConfig(
@@ -2127,14 +2129,19 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     
     # landscape canvas sized to hug the drawn map (CA extent is wide —
     # on the old square canvas ~1/3 of the width was dead #333 background).
-    fig = plt.figure(figsize=(15.0, 15.35), facecolor=FIG_BG_COLOR)
+    # The canvas buys the key band up front: the keys live UNDER the map now
+    # (see fb_statekey), and their room is paid for in figure height so the map
+    # keeps every inch it had.
+    _fig_in, _map_rect = fb_statekey.plate((15.0, 15.35), (0.095, 0.06, 0.83, 0.74),
+                                           fb_statekey.FCST_ROWS, extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_fig_in, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
     model_src = nam_overlays.get('source', 'Model') if nam_overlays else "Model"
     
     draw_broadcast_header(fig, title.upper(), f"VALID: {radar_time_str} | SOURCE: {model_src}", "FORECAST")
     
     # Slot sized so the equal-aspect drawn map fills it exactly — see ca_wx.py.
-    map_x = 0.095; map_y = 0.06; map_w = 0.83; map_h = 0.74  
+    map_x, map_y, map_w, map_h = _map_rect
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -2245,7 +2252,16 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     draw_interstate_shields(ax)
     
     wpc_day_offset = determine_wpc_day_offset(target_dt)
+    _hl_before = artist_snapshot(ax)
     fetch_and_plot_forecast_pressure(ax, model_data=nam_overlays, day_offset=wpc_day_offset)
+    # Same national-product problem as the analysis charts, and worse here:
+    # WPC's forecast centres are day-resolution, so a state frame on day 2 or 3
+    # very often has none of its own -- and the ones it does stamp are clamped
+    # to the frame edge from up to 15 degrees away. Ask whether one landed ON
+    # THIS MAP, not whether the fetch drew anything.
+    if not added_in_frame(ax, _hl_before, MAP_EXTENT) and nam_overlays:
+        mark_pressure_centers_from_da(ax, nam_overlays.get('mslp'),
+                                      extent=MAP_EXTENT)
     fetch_and_plot_forecast_fronts(ax, day_offset=wpc_day_offset)
 
     pos = ax.get_position()
@@ -2314,14 +2330,12 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
         
         # Deterministic sat.py-style card slots: a pure function of the
         # static city geometry and the frame, so each card lands in the
-        # same place on every run. The legend corners are reserved so no
-        # card hides under them.
+        # same place on every run. No corner is reserved any more -- the keys
+        # moved off the map into the band beneath it (fb_statekey).
         _card_slots = plan_card_slots(
             {c: tuple(ld['pos']) for c, ld in CITIES.items()},
             MAP_EXTENT, ax=ax, card_pt=(135.0, 80.0), gap_pt=12.0,
             priority=GLOW_CITIES,
-            reserved_axes_fracs=[(0.0, 0.86, 0.32, 1.0),   # main legend (upper left)
-                                 (0.78, 0.0, 1.0, 0.18)],  # flight rules (lower right)
         )
 
         for city, layout_data in CITIES.items():
@@ -2415,31 +2429,30 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
                                            _card_slots.get(city), zorder=26)
             ax.add_artist(grid_ab)
 
-    # --- LEGENDS: mirror ca_wx.py's layout -- main key flush in the top-left
-    #     corner of the map frame, Station Flight Rules flush bottom-right
-    #     (watermark moves to 'tr' to match).  The legend corners are
-    #     pre-reserved in plan_card_slots, so no card sits under them.
+    # --- KEYS: mirror ca_wx.py's layout -- both keys ride in the band
+    #     under the map (fb_statekey) rather than on it, so no card can
+    #     ever sit under one.
     legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
-    leg = ax.legend(handles=legend_handles, loc='upper left', fontsize=8, bbox_to_anchor=(0.0, 1.0), facecolor='white', framealpha=0.85, edgecolor=HEADER_ACCENT, fancybox=True, ncol=2, columnspacing=0.7, handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
-    leg.set_zorder(100)
-    for t in leg.get_texts(): t.set_color(HEADER_ACCENT); t.set_fontweight('bold'); t.set_path_effects([pe.withStroke(linewidth=2.0, foreground='black'), pe.Normal()])
-    attach_legend(ax, leg)
-
-
     flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=10, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
+
     flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=10, mec='black', mfc='black', label='Wind Direction'))
-    leg_flight = ax.legend(handles=flight_handles, loc='lower right', fontsize=8, title="Station Flight Rules", bbox_to_anchor=(1.0, 0.0), facecolor='white', framealpha=0.9, edgecolor=HEADER_ACCENT, fancybox=True, handletextpad=0.4, borderpad=0.3, labelspacing=0.35)
-    leg_flight.set_zorder(100)
-    leg_flight.get_title().set_color(HEADER_ACCENT)
-    leg_flight.get_title().set_fontweight('bold')
-    leg_flight.get_title().set_path_effects(text_outline)
-    for text in leg_flight.get_texts(): text.set_color(HEADER_ACCENT); text.set_path_effects([pe.withStroke(linewidth=1.0, foreground='black'), pe.Normal()])
-    attach_legend(ax, leg_flight)
+
+    # Both keys are PLATE furniture now, not map furniture: a strip under the
+    # frame, map-wide, entries laid across it (see fb_statekey). The room was
+    # bought from the canvas at figure creation, so the map lost nothing.
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(legend_handles, title="Map Key",
+                            rows=fb_statekey.FCST_ROWS[0], fontsize=10.5,
+                            labelcolor=HEADER_ACCENT),
+        fb_statekey.KeySpec(flight_handles, title="Station Flight Rules",
+                            rows=fb_statekey.FCST_ROWS[1], fontsize=10,
+                            labelcolor=HEADER_ACCENT),
+    ], accent=HEADER_ACCENT)
 
 
 
-    # FrostByte watermark: top-right (same as ca_wx.py) -- the Station Flight
-    # Rules legend owns this map's bottom-right corner now.
+    # FrostByte watermark: top-right (same as ca_wx.py) -- the keys moved off the
+    # map into the band beneath it, so both bottom corners are free.
     if draw_map_watermark:
         draw_map_watermark(ax, corner='tr')
     # Quiet creator credit, bottom-right corner (same as the other GA maps).

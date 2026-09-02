@@ -10,16 +10,60 @@ reading guides, credentials, and the built-in documentation.
 \textbf{Find it:} \menu{Utilities} tab.
 \end{findbox}
 
-The \menu{Utilities} tab is a grid of small, instant text tools---no map rendering, just an
-answer. Type an identifier and press \uikey{Run} or \uikey{Show}:
+The \menu{Utilities} tab holds the tools that answer a question instead of drawing a
+map---text products, observations, the desk arithmetic, and the app's own housekeeping.
+It is grouped into cards by what you are doing. Everything that fetches lands in the
+preview pane, which scrolls, so a long alert list or a full forecast discussion reads
+end to end.
 
-\begin{optbox}[Utilities]
+\begin{optbox}[Aviation]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \menu{METAR} / \menu{TAF} & Raw and decoded station observations and terminal forecasts.\\
 \menu{AIRMET/SIGMET}      & Text of the active aviation advisories.\\
-\menu{NWS Alerts} / \menu{NWS Forecast} & Watches, warnings, and the point forecast for a location.\\
-\menu{World Times}        & Current time across time zones.\\
-\menu{Convert}            & Meteorological unit conversions.\\
+\menu{PIREP}              & Pilot reports within a radius of a field, newest first, with an optional plain-language line under each: level, aircraft, turbulence, icing, sky. PIREPs are voluntary---an empty answer is a real answer, not a broken feed.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[National Weather Service text]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Alerts} / \menu{Point forecast} & Watches, warnings, and the point forecast for a location.\\
+\menu{Office product} & Any NWS text product by its \textsc{pil} and issuing office: the \textsc{afd} the forecast came out of, the hazardous weather outlook, storm reports, climate reports, the tropical discussions and advisories. The menu lists the common ones and the box is editable, so any three-letter \textsc{pil} works. \uikey{Offices\ldots} lists who issues the type you picked.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Marine]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Buoy obs}   & A single \textsc{ndbc} station's recent history, or every station within a radius of a point, sorted by range. Winds in knots, seas in feet, pressure in hPa, temperatures in $^\circ$C.\\
+\menu{Ship obs}   & Voluntary Observing Ship reports, worldwide or near a point. Past the buoy line and short of a satellite pass these are frequently the only surface truth there is; they are posted for a couple of hours and not archived.\\
+\menu{Marine forecast} & Coastal waters, nearshore, offshore and high seas forecasts. High seas comes from the basin offices (\textsc{at1}/\textsc{at2} Atlantic, \textsc{ep1}/\textsc{ep2} Pacific, \textsc{np} north Pacific); coastal and nearshore come from the coastal \textsc{wfo}.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Upper air and data feeds]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Soundings} & Which radiosonde sites actually have a sounding at a cycle, with each site's surveyed launch schedule beside it. The whole network no longer flies 00Z and 12Z---sites fly 06/18, 00/18, 12/18, and a few fly once a day---so a missing site is not necessarily a missing balloon.\\
+\menu{Data status} & The latest cycle or frame each source actually has: \textsc{gfs}, \textsc{hrrr}, \textsc{nam}, \textsc{ecmwf}, both \textsc{goes} birds, \textsc{mrms}, active \textsc{nhc} systems, and the two text \textsc{api}s. A cycle rolling over on the clock is not the same event as its data landing, so this answers ``is 12Z up yet'' \emph{before} you queue a batch instead of after a job fails.\\
+\end{tabularx}
+\end{optbox}
+
+The calculator cards do their arithmetic in the app and answer immediately---no job, no
+render, no waiting.
+
+\begin{optbox}[Calculators]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Weather calculator} & Heat index, wind chill, wet bulb, dew point and relative humidity from each other, station pressure, sea level pressure, pressure altitude and density altitude. Fill in what you have; anything computable comes back, and anything needing a field you left blank says which field.\\
+\menu{Wind components} & Head, tail and crosswind on a heading---a runway designator (09, 27L) or a true heading works.\\
+\menu{Position \& navigation} & Range and bearing between two points on the \textsc{wgs84} ellipsoid, the point a bearing and range puts you at, and a position converted between decimal degrees, degrees-minutes, degrees-minutes-seconds and \textsc{mgrs}. Every position box on the tab accepts all of those formats.\\
+\menu{Time \& \textsc{dtg}} & An arbitrary time between Zulu and any zone, date-time groups read and written, and the synoptic cycle a moment belongs to. \menu{World Times} still shows the current time everywhere.\\
+\menu{Unit converter}  & Every pair inside a category, both directions, with the units in menus rather than blank boxes.\\
+\end{tabularx}
+\end{optbox}
+
+\begin{optbox}[Housekeeping and watches]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Cache}  & Size and file count on demand, a per-folder breakdown, and \uikey{Prune now}, which sweeps stale downloads without waiting for the next reboot. It lists what it is about to remove and asks first; nothing written in the last hour is ever touched.\\
+\menu{Output} & The same measurement for the output tree, and \uikey{Older than\ldots}, which removes whole dated product folders past an age you choose---after showing you the exact list and the total. These are products you chose to keep, so it asks plainly.\\
+\menu{Watches} & The threshold watchers: add a location watch with a rule, list them, and run a check now. \menu{A-deck guidance} answers whether this cycle's model guidance has actually landed for a storm.\\
 \end{tabularx}
 \end{optbox}
 
@@ -38,6 +82,7 @@ references. Each button opens a four-page guide in a scrollable in-app view, wit
 \begin{optbox}[Available guides]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Satellite RGBs} & One guide per recipe---Day Cloud Phase, Nighttime Microphysics, Fire, Sandwich, Airmass, Dust (SAL), and Day Convection: the recipe, what every color means, and the common gotchas.\\
+\textbf{Single ABI bands} & One guide per raw channel, all sixteen: what the band measures, the ramp FrostByte paints it with, and where it feeds the RGB composites above. They sit in their own four-column grid keyed by channel number, which reads as a band picker---because that is how you actually reach for one. Every band guide renders \emph{the same synthetic scene} in its own units, so flipping between two of them compares the \emph{bands} rather than two different days.\\
 \textbf{Radio Wx charts} & How to read and apply the radio-weather products---MUF/foF2 ceilings, D-RAP blackouts, gray line, the space-weather dashboard and band conditions, the aurora disc, and VHF/UHF tropo ducting.\\
 \textbf{Bathymetry} & Reading the seabed charts---the three modes, every accepted location format, and why the reported grid cell size decides whether a depth is a survey or an average.\\
 \textbf{Skew-$T$ sounding} & A $20$-page reference illustrated with a real sounding: the traces and parcels, CAPE/CIN, level markers and the effective inflow bar, the hodograph and its kinematics, all three index tables, and the precipitation-type and storm-hazard logic with its actual thresholds. Ends with ordered severe, winter, and aviation checklists.\\
@@ -52,17 +97,17 @@ in-app. Where the reading guides explain one chart, the School teaches the under
 meteorology, built against the same pipeline the products use---so the soundings, imagery,
 and charts in the lessons are the real ones, not textbook redraws.
 
-It is organized into tracks you can take in any order:
+Seventy-eight lessons are organized into fourteen tracks you can take in any order:
 
 \begin{optbox}[Course tracks]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\textbf{Synoptic Dynamics} & The three heights that run the show, why forecasters skew the axes, the four ways heat moves, and the daily rhythm.\\
-\textbf{Tropical}          & Cyclone structure and the forecast problem.\\
-\textbf{Remote Sensing}    & What the satellite and radar products are actually measuring.\\
-\textbf{Aviation \& Marine}& Flight hazards and obstructions, and the sounding read end to end.\\
-\textbf{Analysis \& Charts}& Models and the forecast process.\\
-\textbf{Radio}             & Propagation from the ionosphere down.\\
-\textbf{Applied \& Human}  & Values and impact---turning a forecast into a decision.\\
+\textbf{Foundations} & The core skills, in order: what air is made of, heat and moisture, pressure and the forces, stability and the skew-$T$, clouds, fronts, severe weather, local circulations, and the scales of motion.\\
+\textbf{Synoptic} \; \textbf{Analysis} \; \textbf{Models} & The three heights that run the show, the analysis charts, the forecast process, and what the guidance is and is not telling you.\\
+\textbf{Tropical} \; \textbf{Hazards} & Cyclone structure, extratropical transition, and the hazard side of the forecast.\\
+\textbf{Remote sensing} & What the satellite and radar products are actually measuring---including the scatterometer and passive-microwave lesson.\\
+\textbf{Sounding} \; \textbf{Aviation} \; \textbf{Marine} & The profile read end to end, flight hazards and obstructions, and the sea state.\\
+\textbf{Radio} \; \textbf{Sun, moon \& sea} & Propagation from the ionosphere down, the gray line, and the astronomical drivers.\\
+\textbf{Applied \& human} \; \textbf{Values \& impact} & Turning a forecast into a decision---and what altitude does to the people acting on it.\\
 \end{tabularx}
 \end{optbox}
 
@@ -71,24 +116,165 @@ Several lessons are hands-on: an icing lab, for instance, walks a slider up a re
 and classifies the hazard at each level, so you watch the classification change as the
 profile does.
 
+\begin{tipbox}
+\textbf{It remembers where you got to.} Each lesson has a mark-complete control; finished
+lessons show a check on the hub, every track carries a progress meter, the top bar keeps a
+running count, and a resume banner puts you back where you stopped. That progress survives
+closing the app. Every lesson also has its own address, so the browser \uikey{Back} button
+works its way back through the ones you visited.
+\end{tipbox}
+
+\noindent
+\uikey{Save a copy to read anywhere} writes the whole course out as a \textbf{single
+self-contained HTML file}. The course reads its satellite, radar and NWS imagery out of a
+folder beside it, so the page on its own is not portable; the export folds those images in
+and hands back one file that opens on a machine with no FrostByte on it---a tablet, a
+phone, a thumb drive. The interactive labs come with it, and printing to PDF works from
+inside it.
+
 \section{Settings}
 
 \begin{findbox}
 \textbf{Find it:} \menu{Settings} tab.
 \end{findbox}
 
-Two credential panels unlock the features that need an account. Everything else in FrostByte
-works without any setup.
+The \menu{Settings} tab is one column of panels. The first two hold credentials, and they
+are the only setup FrostByte ever asks for---everything else in the app works without an
+account. The rest decide where your maps are filed, whether a render waits for you to keep
+it, how much FrostByte fetches ahead of time, what your machine renders on a schedule, and
+which AI engine writes the prose. Switches take effect the moment you flip them; the
+panels with a text field carry their own \uikey{Save}. There is no global \uikey{Apply}.
 
 \begin{optbox}[Credentials]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{EUMETSAT Data Store} & A free Consumer Key and Secret that unlock the Meteosat SEVIRI raw-imagery products. Paste both and \uikey{Save}.\\
-\textbf{Anthropic API key}   & An \texttt{sk-ant-\dots} key that turns the map-click weather briefings into AI-written forecaster prose. Paste the key, choose the briefing model (Claude Opus 4.8, Sonnet 5, or Haiku 4.5), and \uikey{Save}.\\
+\textbf{Anthropic API key}   & An \texttt{sk-ant-\dots} key that turns the map-click weather briefings into AI-written forecaster prose. Paste the key, choose the briefing model (Claude Opus 5, Opus 4.8, Sonnet 5, or Haiku 4.5), and \uikey{Save}.\\
 \end{tabularx}
 \end{optbox}
 
 \shot[0.86]{settings.png}{The \menu{Settings} tab. Keys are stored locally in your user
 config and never leave your machine except to their own service.}{fig:settings}
+
+\subsection{Where your maps are filed}
+
+Everything FrostByte renders---maps, animations, and the data files that come with them---is
+filed under one output folder, sorted into a folder per product and a folder per day. The
+\menu{Output folder} panel decides where that is. Type a path or press \uikey{Browse\dots},
+and \uikey{Save}; \uikey{Use default} hands the choice back to FrostByte, which files
+in-app-folder \texttt{output/} on a development checkout and \texttt{Documents/FrostByte} on
+an installed copy.
+
+\begin{optbox}[What changing it does---and does not do]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Takes effect} & On the next run. Jobs already underway finish where they started.\\
+\textbf{Applies to}   & Everything: products launched from the app, scheduled batches, and
+command-line runs. They all read the same setting.\\
+\textbf{Offers to move} & The maps already in the old folder. Answer \uikey{Yes} and they
+are moved across with their folders and filenames unchanged; answer \uikey{No} and they stay
+exactly where they are.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The move never overwrites. A file whose name is already taken in the new folder is left
+where it is and reported afterwards, so the copy you already had is always the one that
+survives. Nothing is deleted either---an interrupted move can leave a file in both folders,
+but never in neither. FrostByte skips the offer while a render is running (it would be
+moving the folder out from under the job) and never offers to empty a folder like
+\texttt{Documents} or your home directory, which hold far more than maps.
+
+\begin{tipbox}
+\textbf{A folder that goes away is not a lost render.} If the drive is unplugged or the
+share is not mounted when a product runs, that run falls back to the default folder rather
+than failing. The Settings panel says so plainly whenever the folder in the field is not the
+one actually in use.
+\end{tipbox}
+
+\subsection{Preview before saving}
+
+The \menu{Preview before saving} panel governs whether a render goes into your output
+folder automatically or waits for you to keep it (Section~\ref{sec:previewfirst}). Leave
+the switch on---the default---and every chart is drawn into a \textbf{scratch area},
+shown in the app, and copied into \texttt{output/\emph{product}/\emph{date}/} only when
+you press \uikey{Save}. Turn it off and every render goes straight to the output folder
+the way older builds did, and the \uikey{Save} button disappears, since there is nothing
+left to decide.
+
+\begin{optbox}[Clearing the scratch]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{On its own} & Anything you never saved is swept three days after it was made, at launch. The scratch cannot quietly become a second output folder.\\
+\textbf{By hand} & The panel says how many unsaved files are sitting there and how much space they take. \uikey{Clear scratch now} empties it---useful after an afternoon of animations, which the three-day sweep will not touch yet.\\
+\textbf{What it never touches} & Anything you saved. A kept chart is a copy in your output folder; clearing the scratch removes the original it was copied from and nothing else.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+Clearing asks first, naming the file count and the size, and says how many results
+currently on screen have not been saved yet---so a chart still in the product window and
+still worth keeping is never deleted out from under you without a word. It refuses
+outright while a render is running, since that job is writing into the scratch as you
+read this.
+
+\subsection{Satellite pre-fetch}
+
+A satellite animation downloads one file per frame from NOAA's public archive, and that
+download is most of the wait. \menu{Satellite pre-fetch} keeps the newest scans on disk
+ahead of time, which is what makes a loop build in seconds instead of minutes. It runs
+only while FrostByte is open, roughly every ten minutes, and covers the CONUS view from
+both GOES satellites in water vapor and clean infrared; other sectors and bands still
+download as you render them. Budget about $70$\,MB to fill it and around $150$\,MB an hour
+to keep it current, with anything older than six hours deleted automatically.
+
+\begin{tipbox}
+\textbf{Leave this off on a metered connection.} Mobile, satellite, or capped
+broadband---the whole point of the setting is that it spends data you have not asked it to
+spend. Turning it off stops the next sweep and never deletes anything you have already
+rendered.
+\end{tipbox}
+
+\subsection{Scheduled batches}
+
+A \textbf{batch} is a set of products your machine renders in order, unattended, on a
+daily schedule---the morning routine that is otherwise a dozen products set up and
+launched by hand before you can look at any of them. Press \uikey{Manage batches\dots}
+to build one.
+
+\begin{stepbox}[Building a batch]
+\begin{enumerate}[leftmargin=1.5em]
+\item Run a product the way you want it, from its normal card.
+\item In \menu{Manage batches\dots}, make a \uikey{New batch\dots} and press
+      \uikey{Add last run}. The batch records that exact run.
+\item Repeat for each product in the routine.
+\item \uikey{Schedule\dots} gives the batch a time of day, and your machine renders it
+      daily and posts a notification when it is done. \uikey{Run now} fires it
+      immediately.
+\end{enumerate}
+\end{stepbox}
+
+\noindent
+A step can only get in by running the product first. That is deliberate: what is recorded
+is the command the app actually spawned, so every step in a batch is something you have
+already watched work. Results go to your normal output folder, and a step that fails does
+not cancel the ones after it.
+
+\begin{tipbox}
+\textbf{The machine has to be awake.} A scheduled batch is an entry in your operating
+system's own scheduler---cron on Linux, Task Scheduler on Windows---so a run the computer
+sleeps through is skipped, not deferred. If neither is available, the batch still runs
+fine from \uikey{Run now}. A batch remembers a \emph{run}; a preset remembers a
+\emph{setup} (Chapter~\ref{ch:interface}).
+\end{tipbox}
+
+\subsection{About, updates, and diagnostics}
+
+The last panel names the version you are running and holds two housekeeping tools.
+
+\begin{optbox}[Version, updates, diagnostics]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Update check} & This beta is not code-signed, so no app store or updater will ever tell you a new build landed. FrostByte can read its own releases page instead---at startup, if you leave the switch on, or on demand with \uikey{Check now}---and link you to it. It never downloads or installs anything on its own, and it stays silent rather than claiming you are up to date on a check it could not complete.\\
+\textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, and the logs of the jobs open in the app---into one zip file. API keys are replaced with a note that a key was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
+\end{tabularx}
+\end{optbox}
 
 \subsection{The local AI model}
 
@@ -118,9 +304,10 @@ picture, so those switches are unavailable without one.
 \noindent
 Settings are saved to a small \texttt{settings.json} in your user config directory
 (on Linux, \texttt{\textasciitilde/.config/frostbyte/}) and are loaded automatically
-each time you start the app. The app also remembers its own state between
-launches---your picker selections, overlay switches, and the Storm Tracker's
-\emph{interactive mode} toggle---so it reopens the way you left it.
+each time you start the app---as are your saved presets and batches, which live
+alongside it. The app also remembers its own state between launches---your picker
+selections, overlay switches, the \emph{Live figures} toggle, and whether you left a
+sector map in full pane---so it reopens the way you left it.
 
 \section{Help and documents}
 
@@ -140,6 +327,7 @@ these PDFs in your system viewer:
 
 \begin{tipbox}
 \textbf{That's the tour.} You now know the whole app: pick a product, set its options,
-\uikey{Generate}, and read it in \menu{Preview}---then click the map for more, or export it to
-GIS. Everything else is just another product in the picker. Happy forecasting.
+\uikey{Generate}, and read it in the product window---then click the map for more,
+right-click it to ask what is already there, or export it to GIS. Everything else is just
+another product in the picker. Happy forecasting.
 \end{tipbox}

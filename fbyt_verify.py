@@ -107,6 +107,31 @@ HOUSE_TECHS = {'FBYT', 'FBY2', 'FBYE', 'FEMN'}
 # --tc-only gate. TY/ST cover JTWC WPac decks. DB/LO/EX/WV/MD stay out.
 TC_STATES = {'TD', 'TS', 'HU', 'SD', 'SS', 'TY', 'ST'}
 
+# Decks we build from NCEP_TCVITALS -- in practice every WPac/IO system, plus some
+# CPac -- carry 'XX' in col 11 for their whole life, typhoon fixes included. Taken
+# at face value that put Dolphin's 75-kt fixes in the same bucket as a 20-kt invest:
+# --tc-only dropped the entire WPac, and the by-init-phase block turned into a
+# basin split (Atlantic + EPac on one row, everything else on "genesis"). So when
+# the deck declines to classify, fall back to the one fact it does give us honestly
+# -- the wind -- at the standard ATCF thresholds. The floor stays at TS force: a
+# 25-kt fix could be a depression or an unclassified disturbance and nothing in an
+# XX deck distinguishes them, so it keeps XX and stays out of TC_STATES. That costs
+# us the genuine TD phase and cannot see EX at all, which is the conservative
+# direction -- it never promotes a disturbance into the TC sample.
+TY_BASINS = {'WP', 'IO', 'SH'}
+
+
+def _infer_state(raw, vmax, basin):
+    """BEST col 11, with 'XX'/missing resolved from vmax when the deck won't say."""
+    if raw and raw != 'XX':
+        return raw
+    if not np.isfinite(vmax) or vmax < 34.0:
+        return raw
+    if vmax >= 64.0:
+        return 'TY' if basin in TY_BASINS else 'HU'
+    return 'TS'
+
+
 # One verified (tech, init, tau) forecast. terr/ierr are the classic unsigned
 # scores; ibias/ate/xte are the signed decomposition (ibias + = too strong;
 # ate + = fast, ahead of the verifying position along observed motion;
@@ -261,7 +286,8 @@ def _coord(s):
 
 def parse_best(text):
     """BEST lines -> {datetime: (lat, lon, vmax, mslp, state)} (first row per time;
-    radii rows dup'd). state is ATCF col 11 (TD/TS/HU/DB/LO/EX/...), '' if absent."""
+    radii rows dup'd). state is ATCF col 11 (TD/TS/HU/DB/LO/EX/...), '' if absent,
+    with an 'XX' col 11 resolved from vmax -- see _infer_state."""
     rows = {}
     for ln in text.splitlines():
         p = [c.strip() for c in ln.split(',')]
@@ -283,7 +309,7 @@ def parse_best(text):
         except Exception:
             pp = np.nan
         st = p[10].upper() if len(p) > 10 else ''
-        rows[dt] = (la, lo, vv, pp, st)
+        rows[dt] = (la, lo, vv, pp, _infer_state(st, vv, p[0].upper()))
     return rows
 
 

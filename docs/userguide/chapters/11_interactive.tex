@@ -7,8 +7,9 @@ launchpad.
 
 \section{Click-to-inspect}
 
-In the \menu{Preview}, click anywhere on a georeferenced map. FrostByte reads the exact
-latitude and longitude under your cursor and pops a menu of point products for that spot.
+Click anywhere on a georeferenced map---a chart in the product window, or the
+point-locator map on \menu{Preview}. FrostByte reads the exact latitude and longitude under
+your cursor and pops a menu of point products for that spot.
 
 \begin{stepbox}[The map-click menu]
 \begin{enumerate}[leftmargin=1.5em]
@@ -26,10 +27,32 @@ This works on any map that was drawn with georeferencing---the analysis, forecas
 regional maps---because each one saves a small sidecar file recording how its pixels map to
 the Earth.
 
+\section{Right-click: what is here?}
+\label{sec:rightclick}
+
+A left-click asks \emph{what can I make for this spot?} A \textbf{right-click} asks a
+different question---\emph{what is already here?}---and the answer is whatever document or
+number stands behind the thing under your cursor. It works on the app's live maps, and what
+comes back depends on what kind of map it is.
+
+\begin{optbox}[What a right-click returns]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\menu{Aviation} & The \textbf{bulletin the agency actually issued} for that hazard---the AIRMET or SIGMET text, verbatim and attributed, rather than a paraphrase of the polygon you clicked (Chapter~\ref{ch:aviation}).\\
+\menu{Tropical} & \textbf{What the Hurricane Center or the Joint Typhoon Warning Center wrote} about that storm, verbatim and attributed (Chapter~\ref{ch:tropical}).\\
+\menu{Mesoanalysis} & The \textbf{value of the field} under the point, which model answered there, and the nearby pressure center---plus that station's own METAR or buoy report if you clicked a plotted station (Section~\ref{sec:globeask}).\\
+\menu{Satellite \& Radar} & \textbf{What is under the point}: the sectors that overlap it, and what the imagery and the live hazard layers say is there (Chapter~\ref{ch:satradar}).\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+The common thread is that none of it is re-derived. Where an agency published prose, you
+get the prose; where the answer is a number, you get the number in its own units, with the
+source and the time it belongs to.
+
 \subsection{Pick a point without making a map first}
 
 You do not need a rendered product just to click a location. The \uikey{Pick a point}
-button on the Preview deck bar drops a plain, clickable \textbf{locator basemap} onto the
+button on the Preview bar drops a plain, clickable \textbf{locator basemap} onto the
 deck---choose \menu{CONUS}, \menu{World}, one of the SPC mesoscale sectors, or an
 individual US state or territory (a tight zoom with county lines, ideal for picking an
 exact town)---and then click it exactly as you would any other map. The locator is georeferenced like every other
@@ -67,14 +90,47 @@ FrostByte keeping an eye on the places you care about.
 
 \section{GIS export}
 
-Any map in the \menu{Preview} can leave the app and enter a GIS. Press the \uikey{GIS} button
-on the Preview deck bar and FrostByte writes the current map as a \textbf{GeoTIFF}, a
+Any georeferenced map can leave the app and enter a GIS. Press the \uikey{GIS} button
+on the Preview bar---or in the product window---and FrostByte writes the current map as a \textbf{GeoTIFF}, a
 \textbf{KMZ} (for Google Earth), and a \textbf{world file}---all correctly georeferenced in
 WGS84---into a \texttt{gis/} folder beside the image.
+
+\section{Live figures}
+\label{sec:livefigures}
+
+A finished PNG is the right thing to hand someone. It is the wrong thing to \emph{explore}
+---you cannot zoom into the gradient you noticed, or hover a contour to read its value.
+\textbf{Live figures} mode fixes that: with it on, \uikey{Generate} draws the chart inside
+the app as a real figure. Pan it, zoom it, hover it, and nothing is written anywhere until
+you save it from the viewer.
+
+\begin{findbox}
+\textbf{Find it:} the \menu{Live figures} switch at the top of the \menu{Mesoanalysis}
+tab, or the \menu{Interactive} switch on the \menu{Storm Tracker} row
+(Chapter~\ref{ch:tropical}). It is one mode with two switches---either one shows and sets
+it---and FrostByte remembers it between launches.
+\end{findbox}
+
+\noindent
+Every regional engine has it now: the CONUS analysis and forecast maps and all nine of the
+overseas adapters, alongside the tropical products that had it first. A product that draws
+no chart of its own---the SPC and WPC outlooks fetch someone else's finished image---quietly
+falls back to a normal run rather than failing.
+
+\begin{tipbox}
+\textbf{Nothing is saved until you say so.} That is the trade: an in-app figure costs a
+little more time up front (the render happens in the app, satellite underlays and all) and
+leaves no file behind. Use the save button on the figure's own toolbar---which also
+carries the pan and zoom tools---for a PNG, or turn the switch off for the ordinary
+render-to-file path with the product window and its \uikey{Save this}
+(Section~\ref{sec:previewfirst}).
+\end{tipbox}
 
 \section{Clickable picker maps}
 
 Throughout the app, controls that choose a place carry a small \textbf{map-picker button}.
 Instead of guessing a sector name or ICAO code, click the button to open a locator map and
 pick the sector, domain, state, station, or route visually. The satellite, radar, CONUS,
-polar, skew-T, cross-section, and meteogram cards all have one.
+polar, skew-T, cross-section, and meteogram cards all have one. The world-region and state
+picker maps zoom, pan, and reset with the scroll wheel, a drag, and a double-click, so a
+crowded corner of the map can be opened up instead of aimed at.

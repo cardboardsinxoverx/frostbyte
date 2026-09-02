@@ -33,7 +33,7 @@ import cartopy.crs as ccrs
 from shapely.geometry import Polygon as ShpPolygon
 
 import wwa_overlay as _wwa
-from fb_legend import attach_legend   # single-draw legend attach
+import fb_statekey                    # the key band under the map
 
 # state code -> (base module, base-map builder, state-polygon getter, full name)
 _STATES = {
@@ -196,7 +196,7 @@ def generate_state_md(state):
     fig, ax, clip_patch = build_base(
         f"{full_name} · Mesoscale Discussions",
         f"SPC MCDs · WPC MPDs · Generated: {now}",
-        right_badge="MD")
+        right_badge="MD", key_rows=fb_statekey.MD_ROWS)
     extent = ax.get_extent(crs=ccrs.PlateCarree())   # (lonmin, lonmax, latmin, latmax)
 
     # Live radar context (same winterized MRMS stack the state _wwa maps carry).
@@ -253,34 +253,35 @@ def generate_state_md(state):
     except Exception as e:
         logging.warning(f"discussion summary skipped: {e}")
 
-    # --- Legend (or an all-clear banner) ---
-    if handles:
-        leg = ax.legend(handles=list(handles.values()), loc="upper left",
-                        bbox_to_anchor=(0.0, 1.0), title="Mesoscale Discussions",
-                        fontsize=8.5, facecolor="white", framealpha=0.9,
-                        edgecolor="#B026FF", fancybox=True)
-        leg.set_zorder(101)
-        leg.get_title().set_color("#7A00CC")
-        leg.get_title().set_fontweight("bold")
-        leg.get_title().set_fontsize(11)
-        for t in leg.get_texts():
-            t.set_color("black")
-            t.set_fontweight("bold")
-        if outline_legend:
-            outline_legend(leg, accent="#B026FF")
-        attach_legend(ax, leg)
-    else:
+    # --- All-clear banner (the message, not a key -- it stays on the map) ---
+    if not handles:
         ax.text(0.5, 0.5, "No Active Mesoscale\nDiscussions", transform=ax.transAxes,
                 ha="center", va="center", fontsize=20, fontweight="bold", color="white",
                 zorder=100, bbox=dict(boxstyle="round,pad=0.6", facecolor="#006400",
                                       edgecolor="white", linewidth=2, alpha=0.92),
                 path_effects=[pe.withStroke(linewidth=3, foreground="black")])
 
-    # Base-layer key on its own plate; getattr-guarded like the other
-    # optional base hooks so an un-ported state module can't break the map.
-    _urban_legend = getattr(base, "add_urban_area_legend", None)
-    if _urban_legend:
-        _urban_legend(ax)
+    # --- Key band under the map ---
+    # The key used to sit in the map's upper-LEFT corner and the base-layer
+    # swatch on its own plate in another one, so a two-entry key cost this chart
+    # two corners of the state. Both go under the frame now (bca9b40), in the
+    # band the canvas bought at build_base above.
+    #
+    # The swatch rides in the band whether or not there are discussions above
+    # it: on a quiet day the band carries just the one entry, which still beats
+    # a plate parked on the state. The title follows suit, because "Mesoscale
+    # Discussions" over a lone Urban Area swatch would be naming the wrong thing.
+    key_handles = list(handles.values())
+    key_handles.append(mpatches.Patch(facecolor="#111111", edgecolor="#555555",
+                                      lw=0.6, alpha=0.55, label="Urban Area"))
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(key_handles,
+                            title="Mesoscale Discussions" if handles else "Map Key",
+                            rows=fb_statekey.MD_ROWS[0], fontsize=8.5,
+                            labelcolor="black", title_color="#7A00CC",
+                            edgecolor="#B026FF", stroke=None),
+    ], accent="#B026FF",
+        outline=(lambda l: outline_legend(l, accent="#B026FF")) if outline_legend else None)
 
     print("• Saving...", flush=True)
     save_fig(fig, f"{state}_md", panel=md_panel)

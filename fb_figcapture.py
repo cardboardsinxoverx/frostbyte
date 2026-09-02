@@ -103,7 +103,31 @@ def run(main_fn, argv, scratch_dir=None):
     figs = []                     # capture order == the order the CLI saves in
     titles = {}                   # id(fig) -> the header title it was given
 
+    # Strip the print furniture for the duration. A saved PNG is a deliverable
+    # and wants its banner plate, emblem, stamp, byline and tamper-evident
+    # background; the same chart being read inside the app for ten seconds
+    # wants the map. The title is already on the status line above it.
+    #
+    # Set HERE rather than in each engine because this is the one seam every
+    # interactive render passes through -- every product gets it, including the
+    # ones written after this, and no engine has to remember anything. Restored
+    # in the finally below so a CLI run in the same process is unaffected.
+    try:
+        import fb_banner
+    except Exception:
+        fb_banner = None
+    try:
+        import fb_watermark
+    except Exception:
+        fb_watermark = None
+    _lite_was = (getattr(fb_banner, "LITE", False),
+                 getattr(fb_watermark, "LITE", False))
+
     with _lock:
+        if fb_banner is not None:
+            fb_banner.LITE = True
+        if fb_watermark is not None:
+            fb_watermark.LITE = True
         # Figures that were already open belong to someone else (a Skew-T
         # pop-up the user left up); the leftover sweep below must not take them.
         before = {id(m.canvas.figure)
@@ -204,6 +228,15 @@ def run(main_fn, argv, scratch_dir=None):
                 ns[name] = fn
             for ns, val in outs:
                 ns["OUTPUT_DIR"] = val
+            # Put LITE back. Without this it leaks past the capture, and the
+            # next chart SAVED from this process comes out stripped of the
+            # banner, emblem and watermark it is supposed to carry -- a
+            # deliverable quietly missing its identity, which is exactly the
+            # thing the still-product theme exists to provide.
+            if fb_banner is not None:
+                fb_banner.LITE = _lite_was[0]
+            if fb_watermark is not None:
+                fb_watermark.LITE = _lite_was[1]
 
         # A figure the run drew but never closed is still a finished chart, so
         # sweep whatever this run left open (and only this run's — see
@@ -228,7 +261,68 @@ def run(main_fn, argv, scratch_dir=None):
     if charts:
         figs = charts
 
+    for f in figs:
+        _reclaim_header_space(f)
+
     return [Page(f, title=_title_for(f, titles, i)) for i, f in enumerate(figs)]
+
+
+def _reclaim_header_space(fig):
+    """Grow the map into the strip the banner would have occupied.
+
+    Products reserve the top of the figure for the header at layout time -- the
+    map rect is a fixed fraction like (0.085, 0.16, 0.855, 0.75), chosen so the
+    banner has somewhere to go. With the banner suppressed (see fb_banner.LITE)
+    that reservation becomes a bald strip, and the whole point of dropping the
+    furniture was to spend those pixels on the map instead.
+
+    Deliberately conservative, because these layouts are hand-tuned per product
+    and a wrong guess is a broken chart rather than a slightly worse one:
+
+      * only the largest axes on the figure moves -- the colorbar, the legend
+        strip and any inset stay exactly where the product put them;
+      * it only grows UP, never sideways, so an equal-aspect map keeps its
+        framing and cartopy just re-centers it in a taller box;
+      * it refuses if ANYTHING else on the figure sits in that strip, which is
+        what protects a product that puts its legend or a second panel on top;
+      * it refuses if there is less than 3% of the figure to reclaim, so a
+        product that already fills the frame is left alone.
+
+    Any failure leaves the figure untouched. A chart with a bald strip is a
+    cosmetic problem; a chart with its map moved on top of its colorbar is not.
+    """
+    try:
+        axes = [a for a in fig.axes if a.get_visible()]
+        if not axes:
+            return
+        def _area(a):
+            p = a.get_position()
+            return p.width * p.height
+        main = max(axes, key=_area)
+        pos = main.get_position()
+        free = 1.0 - pos.y1
+        if free < 0.03:
+            return
+        top_band = pos.y1 + 0.005
+        for other in axes:
+            if other is main:
+                continue
+            if other.get_position().y1 > top_band:
+                return                     # something lives up there
+        # Leave room for the slim lite header (title + valid time + hairline).
+        # fb_banner owns that number, so the two cannot drift apart and put the
+        # title on top of the data.
+        try:
+            import fb_banner
+            band = float(fb_banner.LITE_BAND)
+        except Exception:
+            band = 0.055
+        top = 1.0 - band - 0.008
+        if top <= pos.y1:
+            return                         # nothing left to reclaim
+        main.set_position([pos.x0, pos.y0, pos.width, top - pos.y0])
+    except Exception:
+        pass
 
 
 def _fb_paths():

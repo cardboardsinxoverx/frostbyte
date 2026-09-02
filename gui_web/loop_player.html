@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrostByte — Loop</title>
+<style>
+__FB_CORE_CSS__
+/* ---------- loop-specific ---------- */
+#stage{
+  flex:1 1 auto; min-height:0; position:relative; background:var(--axes-bg);
+  display:flex; align-items:center; justify-content:center; overflow:hidden;
+}
+#stage img{
+  max-width:100%; max-height:100%; object-fit:contain; display:block;
+  image-rendering:auto; user-select:none; -webkit-user-drag:none;
+}
+/* Every frame is stacked and hidden rather than swapping one src: a browser
+   decodes on first paint, so a src swap on a 13-frame loop stutters through
+   the first cycle and then runs clean. Stacking pre-decodes them all. */
+#stage img{position:absolute; opacity:0}
+#stage img.on{opacity:1}
+#bar{
+  flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:6px 14px;
+  background:#262d38; border-top:1px solid var(--rule);
+}
+#scrub{flex:1 1 auto; accent-color:var(--accent)}
+#count{font-variant-numeric:tabular-nums; min-width:58px; text-align:center;
+  color:var(--dim); font-size:12px}
+#stamp{
+  position:absolute; left:10px; top:10px; z-index:5;
+  background:rgba(15,19,25,.82); border:1px solid var(--accent);
+  border-radius:4px; padding:3px 10px; font-size:12px; font-weight:700;
+  color:var(--accent); font-variant-numeric:tabular-nums; pointer-events:none;
+}
+.ab{color:var(--gold); font-weight:700}
+#blinkbar{display:none; align-items:center; gap:6px}
+#blinkbar.on{display:flex}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="h-title">Loop</h1>
+    <div class="sub" id="h-sub"></div>
+    <div class="stamp" id="h-stamp"></div>
+  </header>
+
+  <div id="tools">
+    <button class="btn" id="btn-play">▶ Play</button>
+    <span class="sep"></span>
+    <span class="lbl">Mode</span>
+    <button class="btn on" data-mode="loop">Loop</button>
+    <button class="btn" data-mode="rock">Rock</button>
+    <button class="btn" data-mode="once">Once</button>
+    <span class="sep"></span>
+    <span class="lbl">Speed</span>
+    <button class="btn" data-fps="-1">−</button>
+    <span id="fps-lab" style="min-width:52px;text-align:center">10 fps</span>
+    <button class="btn" data-fps="1">+</button>
+    <span class="sep"></span>
+    <button class="btn" id="btn-ab">A / B blink</button>
+    <span id="blinkbar">
+      <button class="btn" id="set-a">Set A</button>
+      <span class="ab" id="ab-lab">A — · B —</span>
+      <button class="btn" id="set-b">Set B</button>
+    </span>
+    <span class="sep"></span>
+    <button class="btn" id="btn-help">? Keys</button>
+  </div>
+
+  <div id="stage">
+    <div id="stamp"></div>
+    <div class="help" id="help">
+      <div class="box">
+        <h3>Loop — controls</h3>
+        <dl>
+          <dt>Space</dt><dd>Play / pause.</dd>
+          <dt>← →</dt><dd>Step one frame (pauses first).</dd>
+          <dt>Home / End</dt><dd>First / last frame.</dd>
+          <dt>↑ ↓</dt><dd>Faster / slower.</dd>
+          <dt>L</dt><dd>Cycle loop → rock → once.</dd>
+          <dt>A / B</dt><dd>Mark this frame as A or B.</dd>
+          <dt>K</dt><dd>Blink between A and B — how you see what moved.</dd>
+          <dt>H</dt><dd>This panel.</dd>
+        </dl>
+      </div>
+    </div>
+  </div>
+
+  <div id="bar">
+    <button class="btn" id="btn-prev">‹</button>
+    <span id="count">0 / 0</span>
+    <input type="range" id="scrub" min="0" max="0" value="0">
+    <button class="btn" id="btn-next">›</button>
+  </div>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span style="flex:1"></span>
+    <span id="size-note"></span>
+    <span>FrostByte</span>
+  </footer>
+</div>
+
+<script id="fb-loop" type="application/json">__FB_LOOP_DATA__</script>
+<script>
+__FB_CORE_JS__
+</script>
+<script>
+"use strict";
+/* =====================================================================
+ * FrostByte loop player
+ *
+ * The Preview tab's flip-player, as a file you can send someone. The
+ * frames are baked in as data URIs, so this works with no server, no
+ * network and no folder of PNGs beside it.
+ * ===================================================================== */
+var D = FB.payload("fb-loop");
+if (!D || !D.frames || D.frames.length < 2) {
+  document.body.innerHTML = '<div id="err">This loop has no frames baked into it.</div>';
+} else { (function () {
+
+var N = D.frames.length;
+var stage = document.getElementById("stage");
+var imgs = [];
+for (var i = 0; i < N; i++) {
+  var im = document.createElement("img");
+  im.src = "data:" + D.mime + ";base64," + D.frames[i];
+  im.alt = D.labels[i] || ("frame " + (i + 1));
+  if (i === 0) im.className = "on";
+  stage.appendChild(im);
+  imgs.push(im);
+}
+
+var idx = 0, playing = false, fps = D.fps || 10, mode = "loop", dir = 1;
+var timer = null;
+var A = null, B = null, blinking = false, blinkOnA = true;
+
+var scrub = document.getElementById("scrub");
+var count = document.getElementById("count");
+var stampEl = document.getElementById("stamp");
+var fpsLab = document.getElementById("fps-lab");
+var abLab = document.getElementById("ab-lab");
+var status = document.getElementById("status");
+scrub.max = N - 1;
+
+function show(i) {
+  i = Math.max(0, Math.min(N - 1, i));
+  imgs[idx].classList.remove("on");
+  idx = i;
+  imgs[idx].classList.add("on");
+  scrub.value = idx;
+  count.textContent = (idx + 1) + " / " + N;
+  stampEl.textContent = D.labels[idx] || "";
+}
+
+/* One tick of the animation. `rock` reverses at the ends instead of
+   snapping back to the start — on a radar loop that reads as the storm
+   backing up rather than teleporting, which is easier to follow. */
+function tick() {
+  if (blinking) {
+    blinkOnA = !blinkOnA;
+    show(blinkOnA ? A : B);
+    return;
+  }
+  var n = idx + dir;
+  if (n >= N) {
+    if (mode === "loop") n = 0;
+    else if (mode === "rock") { dir = -1; n = N - 2; }
+    else { pause(); return; }
+  } else if (n < 0) {
+    if (mode === "rock") { dir = 1; n = 1; }
+    else n = N - 1;
+  }
+  show(n);
+}
+
+function play() {
+  if (playing) return;
+  playing = true;
+  document.getElementById("btn-play").textContent = "❚❚ Pause";
+  restart();
+}
+function pause() {
+  playing = false;
+  document.getElementById("btn-play").textContent = "▶ Play";
+  if (timer) { clearInterval(timer); timer = null; }
+}
+function restart() {
+  if (timer) clearInterval(timer);
+  // A/B blink runs at a fixed readable rate, not the loop's fps: the
+  // point is to see one thing change, and 30 fps blinking is a strobe.
+  timer = setInterval(tick, blinking ? 380 : Math.max(20, 1000 / fps));
+}
+function setFps(v) {
+  fps = Math.max(1, Math.min(30, v));
+  fpsLab.textContent = fps + " fps";
+  if (playing) restart();
+}
+function setMode(m) {
+  mode = m; dir = 1;
+  Array.prototype.forEach.call(document.querySelectorAll("[data-mode]"), function (b) {
+    b.classList.toggle("on", b.dataset.mode === m);
+  });
+}
+function abText() {
+  abLab.textContent = "A " + (A == null ? "—" : (A + 1))
+                    + " · B " + (B == null ? "—" : (B + 1));
+}
+function toggleBlink() {
+  if (A == null || B == null) {
+    status.textContent = "Mark two frames first — Set A, then Set B (or press A and B).";
+    return;
+  }
+  blinking = !blinking;
+  document.getElementById("btn-ab").classList.toggle("on", blinking);
+  status.textContent = blinking
+    ? "Blinking " + (A + 1) + " against " + (B + 1) + " — what moves is what changed."
+    : "Ready.";
+  if (blinking) { show(A); blinkOnA = true; play(); }
+  else restart();
+}
+
+/* ------------------------------------------------------------ controls */
+document.getElementById("btn-play").addEventListener("click", function () {
+  playing ? pause() : play();
+});
+document.getElementById("btn-prev").addEventListener("click", function () {
+  pause(); show(idx - 1);
+});
+document.getElementById("btn-next").addEventListener("click", function () {
+  pause(); show(idx + 1);
+});
+scrub.addEventListener("input", function () { pause(); show(+scrub.value); });
+Array.prototype.forEach.call(document.querySelectorAll("[data-mode]"), function (b) {
+  b.addEventListener("click", function () { setMode(b.dataset.mode); });
+});
+Array.prototype.forEach.call(document.querySelectorAll("[data-fps]"), function (b) {
+  b.addEventListener("click", function () { setFps(fps + (+b.dataset.fps)); });
+});
+document.getElementById("btn-ab").addEventListener("click", toggleBlink);
+document.getElementById("set-a").addEventListener("click", function () { A = idx; abText(); });
+document.getElementById("set-b").addEventListener("click", function () { B = idx; abText(); });
+document.getElementById("btn-help").addEventListener("click", function () {
+  document.getElementById("help").classList.toggle("show");
+});
+document.getElementById("help").addEventListener("click", function () {
+  this.classList.remove("show");
+});
+
+window.addEventListener("keydown", function (ev) {
+  var k = ev.key;
+  if (k === " ") { ev.preventDefault(); playing ? pause() : play(); }
+  else if (k === "ArrowLeft") { pause(); show(idx - 1); }
+  else if (k === "ArrowRight") { pause(); show(idx + 1); }
+  else if (k === "Home") { pause(); show(0); }
+  else if (k === "End") { pause(); show(N - 1); }
+  else if (k === "ArrowUp") setFps(fps + 1);
+  else if (k === "ArrowDown") setFps(fps - 1);
+  else if (k === "l" || k === "L")
+    setMode(mode === "loop" ? "rock" : mode === "rock" ? "once" : "loop");
+  else if (k === "a" || k === "A") { A = idx; abText(); }
+  else if (k === "b" || k === "B") { B = idx; abText(); }
+  else if (k === "k" || k === "K") toggleBlink();
+  else if (k === "h" || k === "H")
+    document.getElementById("help").classList.toggle("show");
+});
+
+/* ------------------------------------------------------------- startup */
+var m = D.meta || {};
+document.getElementById("h-title").textContent = m.title || "Loop";
+document.getElementById("h-sub").textContent = m.subtitle || "";
+document.getElementById("h-stamp").textContent = m.stamp || "";
+document.getElementById("size-note").textContent = m.note || "";
+setFps(fps);
+setMode("loop");
+show(0);
+abText();
+status.textContent = N + " frames";
+play();
+})(); }
+</script>
+</body>
+</html>

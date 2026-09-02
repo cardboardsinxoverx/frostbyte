@@ -31,6 +31,7 @@ import tempfile
 import time
 import traceback
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 # Third-party libraries
 import aiohttp
@@ -62,7 +63,6 @@ from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
 import fb_banner        # broadcast banner (shared house header)
 import pandas as pd
-import pytz
 from timezonefinder import TimezoneFinder
 from geopy.geocoders import Nominatim
 from PIL import Image
@@ -275,11 +275,39 @@ def style_legend(legend):
 
 # Section 4: Locally Defined Commands
 
+# --- AWC fetch helper (shared by the METAR and TAF commands) ---
+# AWC's gateway drops the occasional 502/503 that clears on the next request:
+# a station with a perfectly good report on the ADDS page can fail one call and
+# fetch fine a second later. Ride out those transients instead of handing the
+# user a "no data" error for a station that has some.
+_AWC_RETRY_STATUS = {500, 502, 503, 504}
+_AWC_HEADERS = {'User-Agent': 'FrostbyteForecastTool/1.0'}
+
+def _awc_get(url, tries=3, timeout=15, pause=1.5):
+    """GET an AWC endpoint, retrying gateway errors and connection drops."""
+    for attempt in range(1, tries + 1):
+        last = attempt == tries
+        try:
+            response = requests.get(url, timeout=timeout, headers=_AWC_HEADERS)
+            # On the last try hand back whatever came, 5xx included, so the
+            # caller's raise_for_status still reports the real status.
+            if last or response.status_code not in _AWC_RETRY_STATUS:
+                return response
+            reason = f"HTTP {response.status_code}"
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            if last:
+                raise
+            reason = e.__class__.__name__
+        logging.debug(f"AWC request failed ({reason}); retrying "
+                      f"({attempt}/{tries - 1}) in {pause:.1f}s: {url}")
+        time.sleep(pause)
+
 # --- METAR Command ---
 def get_metar(icao, hoursback=0, format='json'):
     try:
         metar_url = f'https://aviationweather.gov/api/data/metar?ids={icao}&format={format}&hours={hoursback}'
-        response = requests.get(metar_url, timeout=15)
+        response = _awc_get(metar_url)
         response.raise_for_status()
         json_data = response.json()
 
@@ -297,7 +325,7 @@ def get_metar(icao, hoursback=0, format='json'):
 def run_metar(args):
     """Fetches and prints METAR data."""
     airport_code = args.airport_code.upper()
-    hoursback = args.hoursback
+    hoursback = args.hours if args.hours is not None else (args.hoursback or 0)
     try:
         raw_metars = get_metar(airport_code, hoursback)
         
@@ -333,7 +361,7 @@ def run_meteogram(args):
 def get_taf(icao):
     url = f"https://aviationweather.gov/api/data/taf?ids={icao}&format=json"
     try:
-        response = requests.get(url, timeout=15)
+        response = _awc_get(url)
         response.raise_for_status()
         # A station with no current TAF returns 204/empty body, not JSON.
         if response.status_code == 204 or not response.text.strip():
@@ -601,91 +629,106 @@ async def run_forecast(args):
         print(f"An error occurred: {str(e)}")
 
 # --- Time Command ---
-def run_worldtimes(args):
-    print(f"--- World Times ---")
-    utc_now = pytz.utc.localize(datetime.utcnow())
-    
-    us_timezones = {
-        "Hawaii": "Pacific/Honolulu", "Alaska": "America/Anchorage",
-        "Pacific": "America/Los_Angeles", "Mountain": "America/Denver",
-        "Central": "America/Chicago", "Eastern": "America/New_York"
-    }
-    international_timezones = {
-        "London": "Europe/London", "Berlin": "Europe/Berlin",
-        "Tokyo": "Asia/Tokyo", "Sydney": "Australia/Sydney",
-        "Tehran (Iran)": "Asia/Tehran", "Jerusalem (Israel)": "Asia/Jerusalem",
-        "Moscow": "Europe/Moscow", "Beijing": "Asia/Shanghai"
-    }
-    
-    all_times = {}
-    for region, timezone_str in us_timezones.items():
-        timezone = pytz.timezone(timezone_str)
-        local_time = utc_now.astimezone(timezone)
-        all_times[f"{region} (US)"] = local_time.strftime('%H:%M:%S')
-
-    for city, timezone_str in international_timezones.items():
-        timezone = pytz.timezone(timezone_str)
-        local_time = utc_now.astimezone(timezone)
-        all_times[city] = local_time.strftime('%H:%M:%S')
-    
-    for name, time_str in all_times.items():
-        print(f"{name:<20} {time_str}")
-
-# --- Convert Command ---
-conversion_factors = {
-    "C": {"F": lambda x: (9/5) * x + 32, "K": lambda x: x + 273.15},
-    "F": {"C": lambda x: (5/9) * (x - 32), "K": lambda x: (5/9) * (x - 32) + 273.15},
-    "K": {"C": lambda x: x - 273.15, "F": lambda x: (9/5) * (x - 273.15) + 32},
-    "M": {"KM": lambda x: x * 0.001, "FT": lambda x: x * 3.28084, "MI": lambda x: x * 0.000621371, "NM": lambda x: x * 0.000539957,
-          "CM": lambda x: x * 100, "MM": lambda x: x * 1000, "IN": lambda x: x * 39.3701},
-    "KM": {"M": lambda x: x * 1000, "FT": lambda x: x * 3280.84, "MI": lambda x: x * 0.621371, "NM": lambda x: x * 0.539957},
-    "FT": {"M": lambda x: x * 0.3048, "KM": lambda x: x * 0.0003048, "MI": lambda x: x * 0.000189394, "NM": lambda x: x * 0.000164579,
-          "CM": lambda x: x * 30.48, "MM": lambda x: x * 304.8, "IN": lambda x: x * 12},
-    "MI": {"M": lambda x: x * 1609.34, "KM": lambda x: x * 1.60934, "FT": lambda x: x * 5280, "NM": lambda x: x * 0.868976},
-    "NM": {"M": lambda x: x * 1852, "KM": lambda x: x * 1.852, "FT": lambda x: x * 6076.12, "MI": lambda x: x * 1.15078},
-    "AU": {"KM": lambda x: x * 149597870.7, "M": lambda x: x * 149597870700},
-    "LY": {"KM": lambda x: x * 9.461e+12, "M": lambda x: x * 9.461e+15},
-    "PC": {"LY": lambda x: x * 3.26156, "AU": lambda x: x * 206264.806},
-    "CM": {"M": lambda x: x / 100, "IN": lambda x: x / 2.54, "MM": lambda x: x * 10},
-    "MM": {"M": lambda x: x / 1000, "IN": lambda x: x / 25.4, "CM": lambda x: x / 10},
-    "IN": {"M": lambda x: x / 39.3701, "CM": lambda x: x * 2.54, "MM": lambda x: x * 25.4},
-    "ACRE": {"M^2": lambda x: x * 4046.86, "KM^2": lambda x: x * 0.00404686, "HA": lambda x: x * 0.404686},
-    "MI^2": {"KM^2": lambda x: x * 2.58999},
-    "GAL_US": {"L": lambda x: x * 3.78541}, "GAL_IMP": {"L": lambda x: x * 4.54609},
-    "FT^3": {"M^3": lambda x: x * 0.0283168}, "BBL": {"L": lambda x: x * 158.987, "GAL_US": lambda x: x * 42},
-    "LB": {"KG": lambda x: x * 0.453592}, "OZ": {"G": lambda x: x * 28.3495},
-    "TON_US": {"KG": lambda x: x * 907.185}, "TONNE": {"KG": lambda x: x * 1000},
-    "N": {"LBF": lambda x: x * 0.224809}, "W": {"HP": lambda x: x * 0.00134102}, "HP": {"W": lambda x: x / 0.00134102},
-    "N_M": {"LB_FT": lambda x: x * 0.737562}, "LB_FT": {"N_M": lambda x: x / 0.737562},
-    "HP_TO_TORQUE": lambda hp, rpm: (hp * 5252) / rpm,
-    "TORQUE_TO_HP": lambda torque, rpm: (torque * rpm) / 5252,
-    "KT": {"MPH": lambda x: x * 1.15078, "KPH": lambda x: x * 1.852, "M/S": lambda x: x * 0.514444},
-    "MPH": {"KT": lambda x: x / 1.15078, "KPH": lambda x: x * 1.609344, "M/S": lambda x: x * 0.44704},
-    "KPH": {"MPH": lambda x: x / 1.609344, "KT": lambda x: x / 1.852, "M/S": lambda x: x * 0.277778},
-    "M/S": {"MPH": lambda x: x / 0.44704, "KPH": lambda x: x / 0.277778, "KT": lambda x: x / 0.514444},
-    "ATM": {"PA": lambda x: x * 101325, "KPA": lambda x: x * 101.325, "BAR": lambda x: x * 1.01325, "MB": lambda x: x * 1013.25, "INHG": lambda x: x * 29.92126},
-    "INHG": {"MMHG": lambda x: x * 25.4, "PA": lambda x: x * 3386.38816, "ATM": lambda x: x / 29.92126, "MB": lambda x: x * 33.863886666667},
-    "PSI": {"PA": lambda x: x * 6894.76, "KPA": lambda x: x * 6.89476},
-    "MB": {"INHG": lambda x: x / 33.863886666667},
-    "J": {"CAL": lambda x: x * 0.239006, "KCAL": lambda x: x * 0.000239006, "BTU": lambda x: x * 0.000947817},
-    "EV": {"J": lambda x: x * 1.60218e-19},
-    "DEG": {"RAD": lambda x: math.radians(x)}, "RAD": {"DEG": lambda x: math.degrees(x)},
-    "SIN_DEG": {"": lambda x: math.sin(math.radians(x))},
-    "COS_DEG": {"": lambda x: math.cos(math.radians(x))},
-    "TAN_DEG": {"": lambda x: math.tan(math.radians(x))},
-    "DERIVATIVE_AT": {"": lambda coeffs, point: sum(c * i * point**(i-1) for i, c in enumerate(coeffs) if i > 0)}
+US_TIMEZONES = {
+    "Hawaii": "Pacific/Honolulu", "Alaska": "America/Anchorage",
+    "Pacific": "America/Los_Angeles", "Mountain": "America/Denver",
+    "Central": "America/Chicago", "Eastern": "America/New_York"
+}
+INTERNATIONAL_TIMEZONES = {
+    "London": "Europe/London", "Berlin": "Europe/Berlin",
+    "Tokyo": "Asia/Tokyo", "Sydney": "Australia/Sydney",
+    "Tehran (Iran)": "Asia/Tehran", "Jerusalem (Israel)": "Asia/Jerusalem",
+    "Moscow": "Europe/Moscow", "Beijing": "Asia/Shanghai"
 }
 
-def run_convert(args_list):
+
+def _utc_offset_str(dt):
+    """'UTC', 'UTC-4', 'UTC+3:30' for a tz-aware datetime. Minutes only when
+    non-zero, because several zones (Tehran, Kabul, Chatham) are not on the hour."""
+    total = int((dt.utcoffset() or timedelta(0)).total_seconds())
+    if total == 0:
+        return "UTC"
+    h, m = divmod(abs(total) // 60, 60)
+    return f"UTC{'+' if total > 0 else '-'}{h}" + (f":{m:02d}" if m else "")
+
+
+def run_worldtimes(args):
+    print("--- World Times ---")
+    utc_now = datetime.now(timezone.utc)
+
+    # --- ZULU ---------------------------------------------------------------------
+    # Zulu is UTC and has no seasonal shift, ever. That is worth stating on the face
+    # of the tool rather than leaving implied, because the usual way to get it wrong
+    # is to read a London clock as the reference: the UK is on GMT (= UTC) only from
+    # late October to late March and on BST (UTC+1) the rest of the year. Every zone
+    # below therefore carries its CURRENT offset, and any zone actually sitting on
+    # 00:00 right now is marked -- so London earns the mark in winter and loses it in
+    # summer, which is the whole point.
+    cycle = utc_now.replace(minute=0, second=0, microsecond=0)
+    cycle = cycle.replace(hour=(cycle.hour // 6) * 6)
+    nxt = cycle + timedelta(hours=6)
+    to_next = int((nxt - utc_now).total_seconds())
+
+    # Derive the label column from the longest label actually present, so adding a
+    # city to either dict above can't quietly break the alignment.
+    w = max(len(n) for n in (*US_TIMEZONES, *INTERNATIONAL_TIMEZONES, "Synoptic cycle"))
+
+    zulu_dtg = f"{utc_now:%d/%H%MZ}"
+    cycle_txt = f"{cycle:%d/%H}Z"
+    next_txt = (f"next {nxt:%d/%H}Z in "
+                f"{to_next // 3600:02d}:{to_next % 3600 // 60:02d}")
+
+    print()
+    print("ZULU / UTC")
+    print(f"  {'Zulu':<{w}} {zulu_dtg:<12}"
+          f"({utc_now:%a %d %b %Y}, {utc_now:%H:%M:%S}Z)")
+    print(f"  {'DTG':<{w}} {utc_now:%Y%m%d%H}")
+    print(f"  {'Synoptic cycle':<{w}} {cycle_txt:<12}{next_txt}")
+
+    for heading, zones in (("US", US_TIMEZONES),
+                           ("INTERNATIONAL", INTERNATIONAL_TIMEZONES)):
+        print()
+        print(heading)
+        for name, tz_name in zones.items():
+            local = utc_now.astimezone(ZoneInfo(tz_name))
+            off = _utc_offset_str(local)
+            print(f"  {name:<{w}} {local:%H:%M:%S}  {local.tzname():<5} {off:<8}"
+                  .rstrip() + ("  = Zulu" if off == "UTC" else ""))
+
+# --- Convert Command ---
+# The table moved to fb_units.py so the GUI can read the unit list without
+# importing this module (and with it cartopy, geopandas and matplotlib) just to
+# populate two combo boxes. Rebuilt from per-unit factors there, so every pair
+# inside a category now works -- `convert 1013 mb pa` used to answer
+# "Unsupported conversion" for a conversion that plainly is supported.
+from fb_units import conversion_factors
+
+
+def _is_number(tok):
     try:
-        if len(args_list) == 3 and args_list[0] == '1':
+        float(tok)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def run_convert(args_list):
+    # The horsepower/torque modes are selected by a leading '1' or '2', which
+    # collided with every conversion whose VALUE is 1: `convert 1 nm ft` read
+    # the 1 as "mode 1" and then died trying to parse 'nm' as horsepower. The
+    # modes now require their remaining two arguments to be numbers, so a mode
+    # selector and a value of 1 can be told apart.
+    mode = (args_list[0] if len(args_list) == 3
+            and _is_number(args_list[1]) and _is_number(args_list[2]) else None)
+    try:
+        if mode == '1':
             hp, rpm = float(args_list[1]), float(args_list[2])
             torque = conversion_factors["HP_TO_TORQUE"](hp, rpm)
             print("--- Conversion Result ---")
             print(f"Horsepower: {hp} HP")
             print(f"RPM: {rpm} RPM")
             print(f"Torque: {torque:.4f} lb-ft")
-        elif len(args_list) == 3 and args_list[0] == '2':
+        elif mode == '2':
             torque, rpm = float(args_list[1]), float(args_list[2])
             hp = conversion_factors["TORQUE_TO_HP"](torque, rpm)
             print("--- Conversion Result ---")
@@ -693,17 +736,21 @@ def run_convert(args_list):
             print(f"RPM: {rpm} RPM")
             print(f"Horsepower: {hp:.4f} HP")
         elif len(args_list) == 3:
+            import fb_units
             value, from_unit, to_unit = args_list
-            value = float(value)
-            from_unit = from_unit.upper()
-            to_unit = to_unit.upper()
-            if from_unit in conversion_factors and to_unit in conversion_factors[from_unit]:
-                converted_value = conversion_factors[from_unit][to_unit](value)
-                print("--- Conversion Result ---")
-                print(f"Original Value: {value} {from_unit}")
-                print(f"Converted Value: {converted_value:.4f} {to_unit}")
-            else:
-                print("Unsupported conversion or units. Please check your input.")
+            try:
+                # fb_units.convert says WHICH unit it did not recognize and
+                # what else lives in that category; the old branch answered
+                # "Unsupported conversion or units" for every failure, which
+                # never told you which half was wrong.
+                converted_value = fb_units.convert(value, from_unit, to_unit)
+            except ValueError as e:
+                print(f"{e}")
+                return
+            frm, to = fb_units._norm(from_unit), fb_units._norm(to_unit)
+            print("--- Conversion Result ---")
+            print(f"Original Value: {float(value)} {frm} ({fb_units.label(frm)})")
+            print(f"Converted Value: {converted_value:.4f} {to} ({fb_units.label(to)})")
         else:
             print("Invalid conversion format. Use: <value> <from_unit> <to_unit> OR 1 <hp> <rpm> OR 2 <torque> <rpm>")
     except Exception as e:
@@ -720,7 +767,13 @@ def main():
 
     metar_parser = subparsers.add_parser('metar', help='Fetches METAR for an airport.')
     metar_parser.add_argument('airport_code', type=str, help='ICAO airport code (e.g., KATL).')
-    metar_parser.add_argument('--hoursback', type=int, default=0, help='Hours of previous METARs (default: 0 for latest).')
+    # History reads either way: positionally, matching `meteogram ICAO HOURS`,
+    # or as --hoursback, which the GUI and older scripts already pass. The
+    # positional wins if somebody supplies both.
+    metar_parser.add_argument('hours', type=int, nargs='?', default=None,
+                              help='Hours of previous METARs (default: 0 for latest).')
+    metar_parser.add_argument('--hoursback', type=int, default=None,
+                              help='Same as HOURS; kept for existing scripts.')
 
     meteo_parser = subparsers.add_parser('meteogram', help='Generates a meteogram for an airport.')
     meteo_parser.add_argument('icao', type=str, help='ICAO airport code (e.g., KFFC).')

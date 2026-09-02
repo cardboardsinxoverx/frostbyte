@@ -1,0 +1,329 @@
+"use strict";
+/* =====================================================================
+ * fb_headless.js — a DOM and canvas stub just big enough to RUN an emitted
+ * FrostByte viewer under node and record what it drew.
+ *
+ * Why this is not a browser test
+ * ------------------------------
+ * The viewers are canvas products: the only thing on screen is pixels, so a
+ * DOM assertion proves nothing and a screenshot diff proves too much. What
+ * matters is that the drawing math put the traces inside the plot box, that
+ * gaps broke the line, and that the layer toggles actually change what gets
+ * drawn. Recording the 2D context calls answers all three exactly, with no
+ * display server and no headless-Chrome dependency — the same reasoning
+ * test_skewt_web.py already uses to check the ported thermodynamics under
+ * plain node.
+ *
+ * It also pins the bug that motivated it: a viewer whose first and only draw
+ * happens before the flex layout has settled sizes its canvas to a 1-pixel
+ * column. `run()` reports the canvas size it ended at, so a regression there
+ * is a failing number rather than an invisible one.
+ *
+ * Usage:
+ *     const H = require('./fb_headless.js');
+ *     const r = H.run(htmlString, {width: 1280, height: 800});
+ *     r.ops, r.canvas('bg').size, r.click('[data-layer="members"]'), ...
+ * ===================================================================== */
+
+/* ------------------------------------------------------------ recorder */
+function Ctx(canvas) {
+  this.canvas = canvas;
+  this.ops = [];
+  this._state = {};
+  // Properties the viewers set; kept as plain fields so assignments work and
+  // are visible to assertions about color/width at the time of a draw.
+  this.fillStyle = "#000";
+  this.strokeStyle = "#000";
+  this.lineWidth = 1;
+  this.globalAlpha = 1;
+  this.font = "";
+  this.textAlign = "start";
+  this.textBaseline = "alphabetic";
+}
+["save", "restore", "beginPath", "closePath", "clip", "stroke", "fill",
+ "setTransform", "clearRect", "fillRect", "strokeRect", "rect", "moveTo",
+ "lineTo", "arc", "fillText", "strokeText", "setLineDash", "translate",
+ "rotate", "drawImage", "createLinearGradient", "measureText"
+].forEach(function (name) {
+  Ctx.prototype[name] = function () {
+    var rec = {op: name, args: Array.prototype.slice.call(arguments),
+               fill: this.fillStyle, stroke: this.strokeStyle,
+               lw: this.lineWidth, alpha: this.globalAlpha};
+    this.ops.push(rec);
+    if (name === "measureText") return {width: (arguments[0] || "").length * 6};
+    if (name === "createLinearGradient") {
+      return {addColorStop: function () {}};
+    }
+  };
+});
+Ctx.prototype.getImageData = function (x, y, w, h) {
+  return {data: new Uint8ClampedArray(Math.max(0, w * h * 4)),
+          width: w, height: h};
+};
+// The globe viewers paint their scalar fill through ImageData rather than
+// through path ops. Recording it as one op keeps the vector census (the
+// thing these tests actually assert on) readable, while letting the field
+// path run to completion instead of dying on a missing method.
+Ctx.prototype.createImageData = function (w, h) {
+  return {width: w, height: h,
+          data: new Uint8ClampedArray(Math.max(0, w * h * 4))};
+};
+Ctx.prototype.putImageData = function () {
+  this.ops.push({op: "putImageData", args: [], fill: this.fillStyle,
+                 stroke: this.strokeStyle, lw: this.lineWidth,
+                 alpha: this.globalAlpha});
+};
+
+/* ------------------------------------------------------------- element */
+function El(tag, doc) {
+  this.tagName = (tag || "div").toUpperCase();
+  this._doc = doc;
+  this.children = [];
+  this.dataset = {};
+  this.style = {};
+  this._text = "";
+  this._html = "";
+  this._handlers = {};
+  this._classes = {};
+  this.width = 0;
+  this.height = 0;
+  this.box = {x: 0, y: 0, width: 0, height: 0};
+  var self = this;
+  this.classList = {
+    add: function (c) { self._classes[c] = true; },
+    remove: function (c) { delete self._classes[c]; },
+    toggle: function (c, on) {
+      if (on === undefined) on = !self._classes[c];
+      if (on) self._classes[c] = true; else delete self._classes[c];
+      return on;
+    },
+    contains: function (c) { return !!self._classes[c]; }
+  };
+}
+Object.defineProperty(El.prototype, "textContent", {
+  get: function () { return this._text; },
+  set: function (v) { this._text = String(v); this.children = []; }
+});
+Object.defineProperty(El.prototype, "innerHTML", {
+  get: function () { return this._html; },
+  set: function (v) { this._html = String(v); this.children = []; }
+});
+Object.defineProperty(El.prototype, "className", {
+  get: function () { return Object.keys(this._classes).join(" "); },
+  set: function (v) {
+    this._classes = {};
+    var self = this;
+    String(v).split(/\s+/).forEach(function (c) { if (c) self._classes[c] = true; });
+  }
+});
+El.prototype.appendChild = function (c) { this.children.push(c); return c; };
+El.prototype.addEventListener = function (ev, fn) {
+  (this._handlers[ev] = this._handlers[ev] || []).push(fn);
+};
+El.prototype.removeEventListener = function () {};
+El.prototype.dispatch = function (ev, obj) {
+  (this._handlers[ev] || []).forEach(function (fn) { fn.call(this, obj || {}); }, this);
+};
+El.prototype.getBoundingClientRect = function () {
+  return {left: this.box.x, top: this.box.y, width: this.box.width,
+          height: this.box.height, right: this.box.x + this.box.width,
+          bottom: this.box.y + this.box.height};
+};
+El.prototype.getContext = function () {
+  if (!this._ctx) this._ctx = new Ctx(this);
+  return this._ctx;
+};
+El.prototype.toDataURL = function () { return "data:image/png;base64,"; };
+El.prototype.click = function () { this.dispatch("click", {}); };
+El.prototype.querySelectorAll = function (sel) { return this._doc.querySelectorAll(sel); };
+
+/* ------------------------------------------------------------ document */
+/* Elements are discovered by scanning the page's HTML for id=, data-layer=
+ * and data-span= rather than parsing it — the viewers only ever reach for
+ * their own known ids, so a real parser buys nothing here. Anything asked
+ * for and not found is created on demand, which keeps the stub from having
+ * to track markup edits. */
+function Doc(html) {
+  this._by = {};
+  this._all = [];
+  var self = this;
+  var m, re = /id="([^"]+)"/g;
+  while ((m = re.exec(html))) self.get(m[1]);
+
+  this._attr = [];
+  re = /<button[^>]*\bdata-(layer|span)="([^"]+)"[^>]*>/g;
+  while ((m = re.exec(html))) {
+    var el = new El("button", self);
+    el.dataset[m[1]] = m[2];
+    var idm = /id="([^"]+)"/.exec(m[0]);
+    if (idm) { self._by[idm[1]] = el; }
+    var txt = /<button[^>]*>([^<]*)/.exec(html.slice(m.index));
+    el.textContent = txt ? txt[1] : "";
+    self._attr.push({sel: "[data-" + m[1] + "]", el: el,
+                     key: "data-" + m[1], val: m[2]});
+    self._all.push(el);
+  }
+  this.body = this.get("__body__");
+  this.documentElement = this.get("__root__");
+}
+Doc.prototype.get = function (id) {
+  if (!this._by[id]) {
+    var el = new El("div", this);
+    el.id = id;
+    this._by[id] = el;
+    this._all.push(el);
+  }
+  return this._by[id];
+};
+Doc.prototype.getElementById = function (id) { return this._by[id] || null; };
+Doc.prototype.createElement = function (tag) { return new El(tag, this); };
+Doc.prototype.querySelectorAll = function (sel) {
+  var out = [];
+  this._attr.forEach(function (a) {
+    if (a.sel === sel || sel === '[' + a.key + '="' + a.val + '"]') out.push(a.el);
+  });
+  return out;
+};
+Doc.prototype.querySelector = function (sel) {
+  if (sel.charAt(0) === "#") return this.getElementById(sel.slice(1));
+  return this.querySelectorAll(sel)[0] || null;
+};
+Doc.prototype.addEventListener = function () {};
+
+/* ----------------------------------------------------------------- run */
+/**
+ * Execute an emitted viewer page under the stub.
+ *
+ * opts.width/height  size of the plot pane (and of every element's box)
+ * opts.settle        when false, the ResizeObserver never fires — used to
+ *                    reproduce the pre-layout draw the observer exists to fix
+ */
+function run(html, opts) {
+  opts = opts || {};
+  var W = opts.width || 1280, H = opts.height || 800;
+
+  var doc = new Doc(html);
+  // Give every element a box; the pane is the one that matters for sizing.
+  doc._all.forEach(function (el) { el.box = {x: 0, y: 0, width: W, height: H}; });
+  var pane = doc.getElementById("plot-pane");
+  if (pane) pane.box = {x: 0, y: 0, width: W, height: H};
+
+  var raf = [];
+  var observers = [];
+  var timers = [];
+  // Timers are queued, not real. FB.observe debounces its redraw through
+  // setTimeout, so a real one would leave the assertions racing the clock.
+  function setT(fn) { timers.push(fn); return timers.length; }
+  function clearT(id) { if (id >= 1 && id <= timers.length) timers[id - 1] = null; }
+
+  // Window-level listeners are RECORDED, not dropped. The viewers put real
+  // behaviour there -- mouseup ends a drag, keydown opens the polar discs --
+  // and a stub that swallows the registration makes a drag impossible to
+  // release under test: every later mousemove keeps panning, the hover
+  // readout never runs, and the test measures a camera that is still
+  // sliding. Dispatch them with r.fire(type, event).
+  var winHandlers = {};
+  var win = {
+    innerWidth: W, innerHeight: H, devicePixelRatio: opts.dpr || 1,
+    addEventListener: function (ev, fn) {
+      (winHandlers[ev] || (winHandlers[ev] = [])).push(fn);
+    },
+    removeEventListener: function (ev, fn) {
+      var a = winHandlers[ev] || [];
+      var i = a.indexOf(fn);
+      if (i >= 0) a.splice(i, 1);
+    },
+    dispatchEvent: function (e) {
+      (winHandlers[(e && e.type) || ""] || []).forEach(function (fn) {
+        fn.call(win, e);
+      });
+      return true;
+    },
+    requestAnimationFrame: function (fn) { raf.push(fn); return raf.length; },
+    setTimeout: setT, clearTimeout: clearT,
+    ResizeObserver: function (fn) {
+      this.observe = function (el) { observers.push({fn: fn, el: el}); };
+    }
+  };
+
+  // The page is three <script> blocks: the JSON payload, the inlined core,
+  // and the viewer. Concatenating the two code blocks is exactly what the
+  // browser does with them.
+  var blocks = [];
+  var sre = /<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g, sm;
+  while ((sm = sre.exec(html))) {
+    var tag = sm[0].slice(0, sm[0].indexOf(">"));
+    if (/application\/json/.test(tag)) {
+      // The payload rides in the page as element text; FB.payload() reads it
+      // back through getElementById, so the stub element has to carry it or
+      // every viewer boots straight into its "no data baked in" branch.
+      var idm = /id="([^"]+)"/.exec(tag);
+      if (idm) doc.get(idm[1]).textContent = sm[1];
+      continue;
+    }
+    blocks.push(sm[1]);
+  }
+  var code = blocks.join("\n;\n");
+
+  var fn = new Function(
+    "window", "document", "requestAnimationFrame", "ResizeObserver",
+    "devicePixelRatio", "console", "setTimeout", "clearTimeout",
+    "var globalThis = window;\n" + code + "\nreturn typeof FB !== 'undefined' ? FB : null;");
+
+  var FB = fn(win, doc, win.requestAnimationFrame, win.ResizeObserver,
+              win.devicePixelRatio, console, setT, clearT);
+
+  function settle() {
+    // Deliver the observer callback, then drain animation frames and queued
+    // timers until nothing new is scheduled — the browser's layout-settled
+    // moment. Draining in a loop matters because a debounced redraw schedules
+    // from inside a frame callback.
+    if (opts.settle !== false) observers.forEach(function (o) { o.fn(); });
+    var guard = 0;
+    while ((raf.length || timers.length) && guard++ < 200) {
+      var frames = raf.splice(0, raf.length);
+      frames.forEach(function (f) { f(); });
+      var due = timers.splice(0, timers.length);
+      due.forEach(function (f) { if (f) f(); });
+    }
+  }
+  settle();
+
+  return {
+    FB: FB,
+    doc: doc,
+    // The page's own window. Viewers put their outside-the-page API here
+    // (FB_LOAD, FB_LAYER, FB_TAKE_PICK...) -- the same entry points the Qt
+    // panel drives -- and a test that can only reach the DOM cannot touch
+    // any of it. innerHTML is stored, not parsed, by design (see El), so
+    // for a control rack built as markup this is the ONLY road in.
+    window: win,
+    // Fire a window-level event (mouseup, keydown, resize...) at whatever
+    // the page registered for it.
+    fire: function (type, ev) {
+      var e = ev || {};
+      e.type = type;
+      if (!e.preventDefault) e.preventDefault = function () {};
+      (winHandlers[type] || []).forEach(function (fn) { fn.call(win, e); });
+      return (winHandlers[type] || []).length;
+    },
+    settle: settle,
+    canvas: function (id) {
+      var el = doc.getElementById(id);
+      return {size: [el.width, el.height], ops: (el._ctx || {ops: []}).ops};
+    },
+    ops: function (id) {
+      var el = doc.getElementById(id);
+      return (el._ctx || {ops: []}).ops;
+    },
+    click: function (sel) {
+      var el = doc.querySelector(sel);
+      if (!el) throw new Error("no element for " + sel);
+      el.dispatch("click", {});
+      return el;
+    },
+    el: function (id) { return doc.getElementById(id); }
+  };
+}
+
+module.exports = {run: run, Ctx: Ctx, El: El, Doc: Doc};

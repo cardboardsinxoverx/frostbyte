@@ -478,9 +478,7 @@ def draw_epac_cities(ax):
             continue
         ax.plot(lon, lat, marker='o', color=wm.GLASS_ACCENT, markeredgecolor='black',
                 markersize=5, transform=ccrs.PlateCarree(), zorder=wm.Z_CITY_DOT)
-        wm.place_map_label(ax, lon, lat, c['name'], color=wm.GLASS_ACCENT,
-                           extent=EPAC_EXTENT, fontsize=10,
-                           zorder=wm.Z_CITY_LABEL)
+        wm.place_city_label(ax, lon, lat, c['name'], EPAC_EXTENT)
 
 
 def _no_op(*args, **kwargs):
@@ -792,6 +790,14 @@ def _apply_region_patches():
     also captured the original list object as a default argument at import time.
     Mutating the same list updates both the global reads and that captured
     default, so the glass tray/header stay aligned to the EPac aspect ratio."""
+    # Start from the engine as it shipped, not from whatever region ran last
+    # in this process. The map window renders every tab in-process, so a
+    # session goes Atlantic -> CONUS -> Hawaii through this one weather_maps
+    # module, and each adapter only ever set the hooks IT cares about -- so an
+    # overlay or a color the previous region changed and this one does not
+    # mention used to survive into this chart. See weather_maps.reset_engine.
+    wm.reset_engine()
+
     wm.EXTENT[:] = EPAC_EXTENT
 
     # Major-highway overlay (the international equivalent of US Interstates),
@@ -1031,10 +1037,17 @@ def run_mslp():
     # plots. Guarded to F000: the obs are valid NOW, not at a forecast hour;
     # no-op too where obs coverage is thin. See weather_maps.ingest_surface_obs.
     if FHR <= 0:
-        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p, extent=EPAC_EXTENT)
+        # Both lists come back QC'd; the temperature stamps read the
+        # METARs from here rather than pulling the global cache again.
+        _buoys, _metars = wm.ingest_surface_obs(
+            grid_y, grid_x, g_temp, g_dp, g_p, extent=EPAC_EXTENT)
 
-    fig = plt.figure(figsize=(18, 11), facecolor=wm.FIG_BG_COLOR)
-    ax = fig.add_axes([0.085, 0.16, 0.855, 0.75], projection=ccrs.PlateCarree())
+    # Band under the map for the surface key (wm.key_plate) -- the strip the
+    # CONUS plate reserves, so every basin reads the same way.
+    _fig_size, _map_rect = wm.key_plate(EPAC_EXTENT, rect=(0.085, 0.16, 0.855, 0.75),
+                                        figsize=(18.0, 11.0))
+    fig = plt.figure(figsize=_fig_size, facecolor=wm.FIG_BG_COLOR)
+    ax = fig.add_axes(_map_rect, projection=ccrs.PlateCarree())
     ax.set_extent(EPAC_EXTENT, crs=ccrs.PlateCarree())
 
     # Base geography: shared 10m dotted-boundary theme, forced black (reads best
@@ -1061,6 +1074,10 @@ def run_mslp():
     if g_p is not None:
         # Tropical MSLP is a tight band; 2 mb isobars from ~996-1016 read well.
         wm.draw_isobars(ax, grid_x, grid_y, g_p, np.arange(980, 1040, 2), fmt='%d mb')
+        # The WPC pressure-centre overlay is CONUS-only and this product
+        # deliberately omits it, so the centres come out of the same field
+        # the isobars were just drawn from.
+        wm.mark_pressure_centers(ax, grid_x, grid_y, g_p, extent=EPAC_EXTENT)
 
     if g_temp is not None:
         wm.draw_labeled_isotherms(ax, grid_x, grid_y, g_temp, temp_cmap,
@@ -1098,20 +1115,38 @@ def run_mslp():
     surf_handles = [isobar_line]
     if itcz_n:
         surf_handles.append(wm.itcz_legend_handle())
-    leg = ax.legend(handles=surf_handles,
-                    loc='lower right', facecolor=wm.LAND_COLOR, edgecolor='black',
-                    labelcolor='white', fontsize=10, title="Surface Analysis", fancybox=True)
-    leg.get_title().set_color('white')
-    leg.get_title().set_fontweight('bold')
-    wm.outline_legend(leg)
-    attach_legend(ax, leg)
+
+    # Gridded temperature values over the fill, opt-in (--temp-stamps / the
+    # GUI's Temps switch). LAST of the in-map furniture, and that is the whole
+    # contract: a stamp drops itself where a label, a dot or an H/L already is,
+    # so everything it has to miss has to be on the axes before it runs.
+    if wm.DRAW_TEMP_STAMPS and g_temp is not None:
+        # MEASURED first, model second. The METAR numbers claim their slots,
+        # then the lattice fills whatever is left -- which over land is the
+        # gaps between stations and over water is everything. Guarded to F000
+        # for the same reason the assimilation is: an ob is valid NOW, and
+        # stamping this hour's temperature on a chart valid in two days would
+        # be a lie told in the most convincing possible place.
+        # The ramp comes off the FILL ITSELF rather than being rebuilt here:
+        # every number is coloured by its own value, and reading cf_temp's own
+        # cmap/norm is the only way that cannot drift from what was drawn.
+        _ink = dict(cmap=getattr(cf_temp, 'cmap', None),
+                    norm=getattr(cf_temp, 'norm', None))
+        if FHR <= 0:
+            wm.stamp_metar_temperatures(ax, extent=EPAC_EXTENT, obs=_metars,
+                                        **_ink)
+        wm.stamp_temperatures(ax, grid_x, grid_y, g_temp, extent=EPAC_EXTENT, **_ink)
 
     wm.draw_glass_map_header(
         fig, ("East Pacific Surface Analysis — MSLP, Temperature & Winds (GFS)"
               if FHR <= 0 else
               f"East Pacific Surface F{FHR:03d} Forecast — MSLP, Temperature & Winds (GFS)"),
-        run_date.strftime('%d %B %Y %H:%MZ'), x0=0.085, width=0.855,
+        run_date.strftime('%d %B %Y %H:%MZ'), x0=_map_rect[0],
+        width=_map_rect[2],
         tray=_tray, badge_text="FROSTBYTE", ax=ax)
+    # The key goes in the band under the map -- after the header, which is
+    # the last thing that can move the map's bottom edge.
+    wm.draw_key_band(fig, ax, surf_handles, "Surface Analysis", fontsize=10)
 
     wm.add_clean_colorbar(fig, ax, cf_temp, 'Surface Temperature (°F)')
 
@@ -1389,8 +1424,21 @@ def main(argv=None):
 
     # --fhr must live on each SUBparser (the GUI passes it after the subcommand).
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--roads', action='store_true',
+                        help='draw the major-highway overlay (OFF by '
+                             'default on every map and region)')
     common.add_argument('--no-roads', action='store_true',
                        help='skip the major-highway overlay')
+    common.add_argument('--boxology', action='store_true',
+                        help='thickness chart only: shade the boxes the '
+                             'isobars and thickness lines cut the map into '
+                             '-- red warm, blue cold, deeper as a box '
+                             'tightens (OFF by default; ignored elsewhere)')
+    common.add_argument('--temp-stamps', action='store_true',
+                        help='temperature products only (surface analysis, '
+                             '850/700/500 hPa temperature): print the value on '
+                             'a lat/lon lattice over the fill (OFF by default; '
+                             'ignored by every other product)')
     common.add_argument('--metar-plots', action='store_true',
                         help="surface analysis: also draw AWC-style station "
                              "plots (flight-category sky cover, T/Td, vis, "
@@ -1465,12 +1513,17 @@ def main(argv=None):
     if getattr(args, 'metar_plots', False):
         wm._METAR_PLOTS = True
 
-    if getattr(args, 'no_roads', False):
-        wm.SHOW_ROADS = False
     DRAW_ITCZ = bool(getattr(args, 'itcz', False))
 
     # Point the engine at the East Pacific before any pipeline runs.
     _apply_region_patches()
+    # AFTER the region patch, not before: its first act is
+    # wm.reset_engine(), which restores SHOW_ROADS to the module
+    # default and silently undid this when it was set above.
+    wm.SHOW_ROADS = (bool(getattr(args, 'roads', False))
+                     and not getattr(args, 'no_roads', False))
+    wm.DRAW_BOXOLOGY = bool(getattr(args, 'boxology', False))
+    wm.DRAW_TEMP_STAMPS = bool(getattr(args, 'temp_stamps', False))
 
     hours = _parse_fhr_spec(getattr(args, 'fhr', '0'))
     if any(h > 0 for h in hours):
@@ -1514,39 +1567,51 @@ def main(argv=None):
         os.makedirs(stage_dir, exist_ok=True)
         wm.OUTPUT_DIR = stage_dir
 
-    for i, h in enumerate(hours):
+    def _set_hour(h):
+        """Per-frame state, installed by the renderer in whichever process
+        draws the frame (this one, or a forked worker)."""
+        global FHR, VALID_DT
         FHR = h
+        # The ICON high-res tier is an ANALYSIS blend; a forecast frame
+        # stays single-model, or a chart titled 'GFS Fxxx Forecast'
+        # would be showing someone else's forecast.
+        wm.FORECAST_HOUR = h
         VALID_DT = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
         wm._ICON_VALID_DT = VALID_DT   # ICON tier matches the chart valid time
-        if len(hours) > 1:
-            print(f"PROGRESS {0.02 + 0.90 * i / max(len(hours) - 1, 1):.3f} "
-                  f"Rendering F{h:03d}...", flush=True)
-            print(f"\n===== F{h:03d}"
-                  + (f"  (valid {VALID_DT:%a %d %b %HZ})" if VALID_DT else "")
-                  + " =====", flush=True)
-        os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
-        try:
-            _dispatch()
-        except Exception as e:
-            logging.error(f"F{h:03d} failed: {e}")
-            continue
-        if animate:
-            # Everything in staging is OURS -- no shared-dir diff needed.
-            # Frame it, then park the still in the real output dir (same
-            # keep-the-stills behavior as before the staging guard).
-            for fn in sorted(fn for fn in os.listdir(stage_dir)
-                             if fn.lower().endswith('.png')):
+
+    def _out_for(i):
+        # Frames render CONCURRENTLY, so each needs its own staging dir --
+        # one shared dir and the collector cannot tell whose PNG is whose.
+        return os.path.join(frames_dir, f".stage-{i:03d}") if animate \
+            else wm.OUTPUT_DIR
+
+    def _valid_label(h):
+        v = (RUN_DT + timedelta(hours=h)) if (h > 0 and RUN_DT) else None
+        return f"valid {v:%a %d %b %HZ}" if v else None
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+
+    if animate:
+        # Assemble in HOUR order, never completion order. Frame it, then park
+        # the still in the real output dir (same keep-the-stills behavior as
+        # before the staging guard).
+        for i, h in enumerate(hours):
+            sdir = _out_for(i)
+            for fn in made.get(i, []):
                 dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
-                shutil.copy2(os.path.join(stage_dir, fn), dst)
-                os.replace(os.path.join(stage_dir, fn),
-                           os.path.join(real_out, fn))
+                shutil.copy2(os.path.join(sdir, fn), dst)
+                os.replace(os.path.join(sdir, fn), os.path.join(real_out, fn))
                 frames.append(dst)
             # Sidecars (e.g. .geo.json click-inspect georefs) follow their
             # parked stills into the real output dir.
-            for fn in os.listdir(stage_dir):
-                src = os.path.join(stage_dir, fn)
-                if os.path.isfile(src):
-                    os.replace(src, os.path.join(real_out, fn))
+            try:
+                for fn in os.listdir(sdir):
+                    src = os.path.join(sdir, fn)
+                    if os.path.isfile(src):
+                        os.replace(src, os.path.join(real_out, fn))
+                os.rmdir(sdir)
+            except OSError:
+                pass
 
     if animate:
         wm.OUTPUT_DIR = real_out

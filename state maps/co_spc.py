@@ -23,7 +23,7 @@ from co_wx import (build_co_base_map, fetch_and_plot_spc_outlooks,
 import matplotlib.patches as mpatches
 import matplotlib.colors as mcolors
 from datetime import datetime
-from fb_legend import attach_legend   # single-draw legend attach
+import fb_statekey                    # the key band under the map
 
 # SPC category -> (legend label, edge color, line width). Mirrors the SPC_COLORS
 # used inside fetch_and_plot_spc_outlooks so the legend swatches match the map.
@@ -64,7 +64,7 @@ def generate_co_spc_map(day=1):
     fig, ax, clip_patch = build_co_base_map(
         "Colorado · SPC Outlook",
         f"Day {day} Convective & Fire Weather · Generated: {now}",
-        right_badge="SPC")
+        right_badge="SPC", key_rows=fb_statekey.SPC_ROWS)
 
     print("• Fetching + plotting SPC outlooks...", flush=True)
     try:
@@ -85,21 +85,20 @@ def generate_co_spc_map(day=1):
                                       edgecolor='gray', linewidth=1.5,
                                       label='No active SPC outlooks'))
 
-    leg = ax.legend(handles=handles, loc='lower right', bbox_to_anchor=(1.0, 0.0),
-                    title=f"SPC Risk Categories · Day {day}", fontsize=8.5, facecolor='white',
-                    framealpha=0.92, edgecolor=HEADER_ACCENT, fancybox=True, ncol=1,
-                    handletextpad=0.4, borderpad=0.35, labelspacing=0.4)
-    leg.set_zorder(100)
-    leg.get_title().set_fontweight('bold')
-    leg.get_title().set_color(HEADER_ACCENT)
-    leg.get_title().set_fontsize(11)
-    for t in leg.get_texts():
-        t.set_fontweight('bold')
-    outline_legend(leg)
-    attach_legend(ax, leg)
+    # The base-layer swatch rides in the SAME band rather than on its own plate
+    # in a corner (see add_urban_area_legend, which the corner-plate maps still
+    # use): once the key is a strip under the map, a second plate on the map is
+    # the very thing the strip exists to get rid of. Last entry, after the risk
+    # categories, so it reads as base geography and not as another risk tier.
+    handles.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
+                                  lw=0.6, alpha=0.55, label='Urban Area'))
 
-    # Base-layer key on its own plate (see add_urban_area_legend).
-    base.add_urban_area_legend(ax, loc='upper right', bbox_to_anchor=(0.995, 0.98))
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(handles, title=f"SPC Risk Categories · Day {day}",
+                            rows=fb_statekey.SPC_ROWS[0], fontsize=11,
+                            labelcolor='black', title_color=HEADER_ACCENT,
+                            stroke=None),
+    ], accent=HEADER_ACCENT, outline=outline_legend)
     # ^ upper-right, NOT the helper's lower-right default: this map's own
     #   legend already owns the lower-right corner and the watermark owns the
     #   lower-left. Upper-right is veiled neighbour / open water on this frame;

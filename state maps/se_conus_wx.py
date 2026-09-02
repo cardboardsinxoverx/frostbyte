@@ -92,6 +92,9 @@ import time
 import zipfile
 from scipy.interpolate import NearestNDInterpolator
 from fb_legend import attach_legend   # single-draw legend attach
+from fb_pressure_centers import (mark_pressure_centers,
+                                 artist_snapshot, added_in_frame)
+import fb_statekey                    # the key band under the map
 # Deterministic sat.py-style card slots: a pure function of the static
 # station geometry and the frame, never of the day's data or the drawn
 # card sizes -- so every run puts every card in the same place.
@@ -3278,7 +3281,12 @@ def generate_georgia_weather_map():
     # ==========================================
     logging.info("Beginning map generation...")
     
-    fig = plt.figure(figsize=(16, 16), facecolor=FIG_BG_COLOR)
+    # The canvas buys the key band up front: the keys live UNDER the map now
+    # (see fb_statekey), and their room is paid for in figure height so the map
+    # keeps every inch it had.
+    _fig_in, _map_rect = fb_statekey.plate((16, 16), (0.09, 0.12, 0.83, 0.73),
+                                           fb_statekey.WX_ROWS, extent=MAP_EXTENT)
+    fig = plt.figure(figsize=_fig_in, facecolor=FIG_BG_COLOR)
     text_outline = [pe.withStroke(linewidth=2.5, foreground='black'), pe.Normal()]
     current_time = datetime.now().strftime('%Y-%m-%d %I:%M %p') 
     
@@ -3290,7 +3298,7 @@ def generate_georgia_weather_map():
     draw_broadcast_header(fig, head_title, f"Generated: {current_time}", 
                           title_bg_color=head_bg, title_text_color=head_text)
 
-    map_x = 0.09; map_y = 0.12; map_w = 0.83; map_h = 0.73
+    map_x, map_y, map_w, map_h = _map_rect
     ax = fig.add_axes([map_x, map_y, map_w, map_h], projection=ccrs.PlateCarree())
     ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
 
@@ -3418,10 +3426,19 @@ def generate_georgia_weather_map():
 
     # (RAP MSLP isobar contours removed -- grid_p still feeds the H/L pressure centers.)
 
+    _hl_before = artist_snapshot(ax)
     try: 
         rap_pack = (rap_lat, rap_lon, rap_p)
         fetch_and_plot_wpc_pressure_centers(ax, rap_data=rap_pack)
     except: fetch_and_plot_wpc_pressure_centers(ax)
+    # WPC is a NATIONAL product, queried over a 15-degree buffer and CLAMPED to
+    # the frame edge -- so on a state-scale frame it nearly always stamps
+    # SOMETHING, and that something is usually a system hundreds of miles away
+    # pinned to the border. "It drew nothing" was therefore the wrong test: it
+    # made this fallback dead code on the charts that needed it most. The
+    # question is whether WPC put a centre ON THIS MAP.
+    if not added_in_frame(ax, _hl_before, MAP_EXTENT):
+        mark_pressure_centers(ax, rap_lon, rap_lat, rap_p, extent=MAP_EXTENT)
     try: fetch_and_plot_wpc_fronts(ax)
     except: pass
     active_spc_risks = set() 
@@ -3605,15 +3622,13 @@ def generate_georgia_weather_map():
 
     # Deterministic sat.py-style card slots: a pure function of the
     # static station geometry and the frame, so each card lands in the
-    # same place on every run. The lower-left legend stack and the
-    # upper-right Active Alerts corner are reserved.
+    # same place on every run. No corner is reserved any more --
+    # the keys moved off the map into the band beneath it (fb_statekey).
     _card_slots = plan_card_slots(
         {d["name"]: (d["lon"], d["lat"]) for d in all_station_data.values()
          if d.get("name") in CUSTOM_LAYOUTS},
         MAP_EXTENT, ax=ax, card_pt=(150.0 * _CARD_FS, 96.0 * _CARD_FS), gap_pt=12.0,
         priority=GLOW_CITIES,
-        reserved_axes_fracs=[(0.0, 0.0, 0.36, 0.30),
-                             (0.70, 0.88, 1.0, 1.0)],
     )
 
     for icao, data in all_station_data.items():
@@ -3780,13 +3795,6 @@ def generate_georgia_weather_map():
         if 'MDT' in active_spc_risks or 'CRIT' in active_spc_risks: add_spc_leg('SPC Mod/Crit', '#FF0000', 2.0)
         if 'HIGH' in active_spc_risks or 'EXT' in active_spc_risks: add_spc_leg('SPC High/Ext', '#FF00FF', 2.0)
 
-    leg = ax.legend(handles=legend_handles, loc='lower left', fontsize=7, 
-                    bbox_to_anchor=(0.0, 0.0), facecolor='white', framealpha=0.9, 
-                    edgecolor='lightgray', fancybox=True, ncol=2,
-                    handletextpad=0.5, borderpad=0.4, columnspacing=1.0)
-    leg.set_zorder(100)
-    for t in leg.get_texts(): t.set_path_effects(text_outline); t.set_color("#FFFFFF")
-
     flight_handles = [
         mpatches.Patch(color=FLIGHT_CATEGORY_COLORS["VFR"], label='VFR (Clear)'),
         mpatches.Patch(color=FLIGHT_CATEGORY_COLORS["MVFR"], label='MVFR (Marginal)'),
@@ -3795,27 +3803,20 @@ def generate_georgia_weather_map():
         mlines.Line2D([], [], color='black', marker='|', linestyle='None', markersize=10, label='Wind Barb (Knots)'),
     ]
 
-        # Both legends stack in the BOTTOM-LEFT so neither covers the state: the
-    # big data key on the bottom, Station Flight Rules directly above it. The
-    # offset is measured from the drawn key -- its height changes with the row
-    # count, so a hardcoded gap overlaps on some states and floats on others.
-    try:
-        _fl_y = ax.transAxes.inverted().transform(
-            leg.get_window_extent(renderer=fig.canvas.get_renderer()).p1)[1] + 0.012
-    except Exception:
-        _fl_y = 0.22
-    leg_flight = ax.legend(handles=flight_handles, loc='lower left', fontsize=7, title="Station Flight Rules",
-                        bbox_to_anchor=(0.0, _fl_y), facecolor='white', framealpha=0.9, edgecolor='black')
-    leg_flight.set_zorder(100)
-
-    white_stroke = [pe.withStroke(linewidth=3, foreground='white'), pe.Normal()]
-    leg_flight.get_title().set_color('black')
-    leg_flight.get_title().set_fontweight('bold')
-    leg_flight.get_title().set_path_effects(white_stroke)
-    for text in leg_flight.get_texts(): text.set_color('black'); text.set_path_effects(white_stroke)
-
-    attach_legend(ax, leg)
-    attach_legend(ax, leg_flight)
+    # Both keys are PLATE furniture now, not map furniture: a strip under the
+    # frame, map-wide, entries laid across it -- the data key on top, Station
+    # Flight Rules beneath it. The room was bought from the canvas at figure
+    # creation (fb_statekey.WX_ROWS above), so the map lost nothing for it.
+    # Drawn last, after the colorbars and the header, because every band is
+    # measured off the axes exactly as it ended up sitting.
+    fb_statekey.draw_key_bands(fig, ax, [
+        fb_statekey.KeySpec(legend_handles, title="Map Key",
+                            rows=fb_statekey.WX_ROWS[0], fontsize=12,
+                            labelcolor=HEADER_ACCENT),
+        fb_statekey.KeySpec(flight_handles, title="Station Flight Rules",
+                            rows=fb_statekey.WX_ROWS[1], fontsize=10,
+                            labelcolor=HEADER_ACCENT),
+    ], accent=HEADER_ACCENT)
 
     try: PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
     except: PROJECT_ROOT = os.getcwd()

@@ -25,6 +25,7 @@ import re
 import numpy as np
 import matplotlib.colors as mcolors
 import matplotlib.patheffects as pe
+import matplotlib.lines as _mlines
 from matplotlib.patches import FancyBboxPatch
 
 # House accent: FrostByte's GLASS_ACCENT deep-sky blue, NOT the state maps'
@@ -87,6 +88,162 @@ def load_emblem():
         arr = None
     _EMBLEM.append(arr)
     return arr
+
+
+# Lite mode: draw the slim one-row header instead of the broadcast plate.
+# Distinct from FB_BANNER_THEME=0, which selects the older flat gel bar --
+# this draws (almost) nothing.
+#
+# It exists for the in-app interactive charts. A saved PNG is a deliverable and
+# usually wants its plate, emblem, stamp and byline; the same chart inside the
+# Mesoanalysis tab is something you are reading on screen for ten seconds, and
+# the title is already on the status line right above it. There the furniture is
+# an inch of the window spent restating what the app has already told you.
+# fb_figcapture turns this on for the duration of an interactive render.
+#
+# FB_LITE=1 opts a WHOLE PROCESS in, which is how a subprocess save gets the
+# same minimal look the in-app charts have: the GUI's "Saved look" dropdown
+# (Mesoanalysis tab) sets it on the child env when Minimal is selected, and
+# never otherwise -- the broadcast plate stays the default for saved files.
+LITE = _os.environ.get('FB_LITE', '') in ('1', 'true', 'True')
+
+
+def lite():
+    return bool(LITE)
+
+
+# Figure-fraction the slim header occupies. fb_figcapture._reclaim_header_space
+# leaves this much when it grows the map upward, so the two agree about where
+# the top of the map is instead of the title landing on the data.
+LITE_BAND = 0.055
+
+
+def _fit_header_row(fig, t_title, t_right, x0, x1, gap_frac=0.02, floor=7.0,
+                    right_floor=6.5, title_share=0.34):
+    """Keep the title clear of the run stamp on the same row.
+
+    The two were placed left-aligned at x0 and right-aligned at x1 with nothing
+    measuring either, so a long title simply ran underneath the stamp -- e.g.
+    "United States Overview Surface Analysis - MSLP, Temperature & Winds
+    (GFS/ICON Blend)" printed straight through "RAP RUN 07Z - ICON RUN 06Z -
+    NDBC BUOY - METAR". The longer the product name and the more sources the
+    chart earned, the worse it got: the charts doing the most work were the
+    ones that came out unreadable.
+
+    Shrinks the TITLE first -- the stamp is short, factual and already smaller,
+    and shrinking a run time is how you get a run time nobody can read. Below
+    the floor it ellipsizes instead, because past a point a smaller font stops
+    being legible and the honest move is to admit the row is full.
+
+    But the stamp is not allowed to take the WHOLE row either. It grew when the
+    valid time started carrying the weekday, the year and the local clock as
+    well as the Z time (see fb_valid_time), and on a narrow figure -- an inset
+    map, a squarer regional box -- that string plus a six-source run stamp can
+    be wider than the span on its own. That used to leave nothing to fit the
+    title into, and the function gave up and let the two print through each
+    other. So the stamp yields down to `right_floor` until the title has
+    `title_share` of the row to live in, and only then does the title shrink.
+
+    Silent no-op if the backend has no renderer to measure with (the header
+    then behaves exactly as it did before this existed)."""
+    try:
+        r = fig.canvas.get_renderer()
+    except Exception:
+        return
+    inv = fig.transFigure.inverted()
+
+    def _w(t):
+        bb = t.get_window_extent(renderer=r)
+        return abs(inv.transform((bb.x1, 0))[0] - inv.transform((bb.x0, 0))[0])
+
+    try:
+        span = float(x1) - float(x0)
+        # Cap the stamp first, so `avail` below is a real number of inches the
+        # title can be fitted into rather than a negative one.
+        if t_right is not None:
+            cap = (1.0 - title_share - gap_frac) * span
+            for _ in range(8):
+                if _w(t_right) <= cap or t_right.get_fontsize() <= right_floor:
+                    break
+                t_right.set_fontsize(max(
+                    right_floor,
+                    t_right.get_fontsize() * max(0.6, cap / max(_w(t_right),
+                                                                1e-6))))
+        avail = span - (_w(t_right) if t_right is not None else 0.0) \
+            - gap_frac * span
+        if avail <= 0:
+            return
+        w = _w(t_title)
+        for _ in range(8):
+            if w <= avail:
+                return
+            fs = t_title.get_fontsize() * max(0.55, avail / max(w, 1e-6))
+            if fs <= floor:
+                t_title.set_fontsize(floor)
+                break
+            t_title.set_fontsize(fs)
+            w = _w(t_title)
+        # Still over at the floor: trim, with an ellipsis so it reads as
+        # trimmed rather than as a title someone forgot to finish.
+        txt = t_title.get_text()
+        while len(txt) > 6 and _w(t_title) > avail:
+            txt = txt[:-2]
+            t_title.set_text(txt.rstrip() + "\u2026")
+    except Exception:
+        return
+
+
+def draw_lite_banner(fig, title, sub_text, left, right, *, stamp=None,
+                     accent=BANNER_ACCENT, top=0.995):
+    """The on-screen header: a title, a valid time, and a hairline.
+
+    The broadcast plate is right for a file that leaves the app -- it is what
+    identifies the product as ours on someone else's screen. It is wrong for a
+    chart being read INSIDE the app, where it spends the better part of an inch
+    on gloss, an emblem and a byline that the window has already established.
+
+    But "no header" was wrong too: a chart with no title is a chart you cannot
+    screenshot, cannot describe, and cannot tell apart from the one you looked
+    at thirty seconds ago. So this is the middle: one row of text, flat, no
+    plate, no emblem, no byline -- title left, valid time right, a hairline
+    under it for structure.
+
+    Aligned to the MAP's edges rather than the figure's where it can be, so the
+    title starts where the data starts. A title flush to the figure edge while
+    the map is inset by 6% reads as a mistake even when nobody can say why.
+    """
+    fw = float(fig.get_figwidth()) or 1.0
+    # One size that holds across an 18-inch product and a 6-inch inset, capped
+    # so a wide figure does not turn the title back into a headline.
+    fs = max(8.0, min(13.0, 0.72 * fw))
+    x0, x1 = float(left), float(right)
+    try:
+        boxes = [a.get_position() for a in fig.axes if a.get_visible()]
+        if boxes:
+            main = max(boxes, key=lambda p: p.width * p.height)
+            if main.width > 0.4:            # a real map, not a colorbar
+                x0, x1 = main.x0, main.x1
+    except Exception:
+        pass
+
+    y = top - LITE_BAND * 0.62
+    t_title = fig.text(x0, y, (title or "").strip(), color='white', fontsize=fs,
+                       fontweight='bold', ha='left', va='center', zorder=40)
+    right_bits = [b for b in ((stamp or '').strip(), (sub_text or '').strip()) if b]
+    t_right = None
+    if right_bits:
+        t_right = fig.text(x1, y, '   ·   '.join(right_bits), color=accent,
+                           fontsize=fs * 0.86, ha='right', va='center',
+                           zorder=40)
+    # Both are placed; now make sure they do not occupy the same inch.
+    _fit_header_row(fig, t_title, t_right, x0, x1)
+    # Hairline. Low alpha on purpose: it is there to separate the title from
+    # the map, not to draw attention to itself.
+    line = fig.add_artist(_mlines.Line2D(
+        [x0, x1], [y - LITE_BAND * 0.42, y - LITE_BAND * 0.42],
+        transform=fig.transFigure, color=accent, alpha=0.45, lw=0.9,
+        zorder=40))
+    return line
 
 
 def banner_enabled():
@@ -202,6 +359,9 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     Two clamps keep the port honest on figures the state maps never see: the
     bezel shrinks the banner rather than running off the figure's left edge,
     and the banner shrinks rather than overrunning `map_top`."""
+    if lite():
+        return draw_lite_banner(fig, title, sub_text, left, right,
+                                stamp=stamp, accent=accent, top=top)
     fw, fh = fig.get_size_inches()
     if h_in is None:
         h_in = default_h_in(fig)
@@ -293,13 +453,25 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     #     than the list being truncated: a six-source chip is wide and small, a
     #     one-source chip looks exactly as it always did. ---
     byline_x = in_r - gap_x
+    sub = (sub_text or '').upper()
     if stamp:
         chip = str(stamp).upper()
         cs = max(8, min(ss, int(round(0.29 * 0.38 * full_pt))))
         pad_w = (0.16 * h_in) / fw
         # A long source list may eat at most this much of the safe box; the
-        # sub-bar's own time text and the byline own the rest.
-        chip_max_w = 0.62 * max(in_r - text_x, 0.10)
+        # sub-bar's own time text and the byline own the rest. That share used
+        # to be a flat 0.62, which on a small canvas (a 6-inch inset) left the
+        # valid time less room than it needs now that it carries the weekday,
+        # the year and the local clock as well as Z -- and the time was what
+        # got ellipsized. So the chip is also held to what the time leaves
+        # over. It degrades WELL under that: it drops whole sources off the
+        # end (below) and the run behind the field survives, which is a better
+        # thing to lose than the end of the time. Never below 0.22 of the box,
+        # or a chart with a busy source list would show no chip at all.
+        box_w = max(in_r - text_x, 0.10)
+        chip_max_w = min(0.62 * box_w,
+                         max(box_w - text_frac_w(fig, sub, 8) - 2 * gap_x,
+                             0.22 * box_w))
         while cs > 5 and text_frac_w(fig, chip, cs) + pad_w > chip_max_w:
             cs -= 1
         # Floor reached and still too wide (a narrow product with a long list):
@@ -320,12 +492,21 @@ def draw_banner(fig, title, sub_text, left, right, *, stamp=None, icon=None,
     sub_limit = byline_x - gap_x
     if byline:
         bys = max(7, min(int(round(ss * 0.7)), int(round(0.22 * 0.38 * full_pt))))
-        fig.text(byline_x, sub_cy, byline, color='#9AA0A6', fontsize=bys,
-                 ha='right', va='center', zorder=34)
-        sub_limit = byline_x - text_frac_w(fig, byline, bys, weight='normal') - gap_x
+        by_w = text_frac_w(fig, byline, bys, weight='normal')
+        # The byline is a credit; the valid time is information. Since the time
+        # grew to carry the weekday, the year and the local clock as well as Z
+        # (see fb_valid_time), the two can want the same inch on a narrow
+        # product -- and what used to give was the END OF THE TIME, ellipsized
+        # by the loop below. Wrong way round: the emblem in the bezel already
+        # says whose chart this is, and a truncated valid time is one you have
+        # to guess at. So the credit stands down when the time needs its room,
+        # which on the wide products is never.
+        if text_frac_w(fig, sub, 8) <= (byline_x - by_w - gap_x) - text_x:
+            fig.text(byline_x, sub_cy, byline, color='#9AA0A6', fontsize=bys,
+                     ha='right', va='center', zorder=34)
+            sub_limit = byline_x - by_w - gap_x
 
     # --- Sub-bar text, fitted into whatever the chip and byline left ---
-    sub = (sub_text or '').upper()
     avail_sub = max(sub_limit - text_x, 0.05)
     while ss > 8 and text_frac_w(fig, sub, ss) > avail_sub:
         ss -= 1
@@ -422,6 +603,8 @@ def draw_top_banner(fig, title, sub=None, stamp=None, icon=None,
     `sub` defaults to the tail of a separator-style title (see
     split_legacy_title), then to the generation time — the same thing the map
     family's sub-bar carries."""
+    if lite():
+        return None
     from datetime import datetime, timezone
     if split and not sub:
         title, sub = split_legacy_title(title)
@@ -454,6 +637,8 @@ def mark(fig):
     code uses (badge_left, credit_cy, ...). Letting that code run untouched and
     then removing only what it DREW keeps every downstream calculation valid and
     keeps FB_BANNER_THEME=0 rendering exactly as before."""
+    if lite():
+        return None
     if not banner_enabled():
         return None
     return (len(fig.texts), len(fig.artists), len(fig.patches),
@@ -468,6 +653,8 @@ def replace_legacy_header(fig, title, sub=None, marker=None, stamp=None,
     Pass byline=None for the families that stamp their credit at the BOTTOM of
     the chart (the tropical tracks, shear and outlook products): the banner
     would otherwise put a second one in the sub-bar."""
+    if lite():
+        return None
     if not banner_enabled():
         return
     if marker:

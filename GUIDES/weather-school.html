@@ -318,13 +318,13 @@
   .emerg b{color:var(--warm)}
 
   /* ---------- instructor view ---------- */
-  .instr-toggle{
+  .instr-toggle, .print-btn{
     display:flex;align-items:center;gap:8px;
     font-family:var(--font-mono);font-size:11px;letter-spacing:0.12em;text-transform:uppercase;
     color:var(--ink-faint);background:none;border:1px solid var(--line);border-radius:999px;
     padding:6px 12px;cursor:pointer;transition:color .18s,border-color .18s,background .18s;
   }
-  .instr-toggle:hover{color:var(--ink-dim);border-color:var(--line-strong)}
+  .instr-toggle:hover, .print-btn:hover{color:var(--ink-dim);border-color:var(--line-strong)}
   .instr-toggle .led{
     width:7px;height:7px;border-radius:50%;background:var(--ink-faint);
     box-shadow:none;transition:background .18s,box-shadow .18s;
@@ -514,6 +514,100 @@
   @media (prefers-reduced-motion: reduce){
     *{animation-duration:0.001ms !important;scroll-behavior:auto}
   }
+
+  /* ---------- print / save-as-PDF ----------
+     This is a dark, screen-first document and paper is the opposite. What
+     follows re-points the same tokens at ink-on-white, so every rule that
+     already says var(--ink) or var(--line) follows along on its own. The one
+     thing that stays dark is the inside of a lab canvas, whose strokes are
+     drawn for a dark ground -- and it carries that ground in its own pixels
+     rather than in CSS, so nothing on the page depends on the reader having
+     background graphics turned on. See .lab below, and paintCanvasGround().
+
+     Ctrl-P prints the lesson on screen. The topbar's Print / PDF button sets
+     body.printing first, which reveals every view so the whole course comes
+     out in one pass -- see preparePrint() for the canvas redraw that has to
+     go with it, since a canvas that was display:none has no pixels yet. */
+  @page{ size: letter; margin: 0.55in 0.6in; }
+  @media print{
+    :root{
+      /* the canvas behind the page follows color-scheme, not body's
+         background: left on dark it prints a black gutter around every sheet */
+      color-scheme: light;
+      --ground:#ffffff; --ground-2:#ffffff; --ground-3:#f4f7fa;
+      --panel:#ffffff; --panel-solid:#ffffff; --panel-2:#f4f7fa;
+      --line:#c3d0db; --line-strong:#93a6b5;
+      --ink:#101c26; --ink-dim:#31414e; --ink-faint:#63737f;
+      --accent:#00587f; --accent-2:#004a6e; --accent-ink:#ffffff;
+      --warm:#a8381a; --warm-soft:#fbeee9;
+      --green:#12674a; --green-soft:#e9f4ef;
+      --cold:#1a4795; --cold-soft:#eaf0fb;
+      --amber:#7d5300; --grid:#e2e9ef;
+      --read:64ch;
+    }
+    html{ background:#fff !important }
+    body{
+      background:#fff !important; color:var(--ink);
+      font-size:10.5pt; line-height:1.5; min-height:0; overflow:visible;
+    }
+    *{ animation:none !important; transition:none !important;
+       box-shadow:none !important; text-shadow:none !important }
+
+    /* screen chrome that means nothing on paper */
+    .topbar, #heroCanvas, .hero-cta, .backlink, .donebar, .resume,
+    .progchip, .instr-toggle, .print-btn, .tmeter, .mod .enter,
+    .prose .seg, .prose .btn, .imgswap .bar,
+    input[type=range]{ display:none !important }
+
+    .wrap{ max-width:none; padding:0 }
+    .printing .view{ display:block !important; break-before:page }
+    .printing #view-hub{ break-before:auto }
+
+    .hero{ border-bottom:1px solid var(--line) }
+    .hero-inner{ padding:0 0 16pt }
+    .hero h1{ font-size:30pt }
+    .hero .lede{ font-size:11pt }
+    .lesson-hero{ padding:0 0 12pt }
+    .lesson-hero h1{ font-size:22pt; max-width:none }
+    .lesson-hero .sub{ font-size:11.5pt }
+    .sec-head h2, .prose h2{ font-size:14pt }
+    .prose h3{ font-size:11.5pt }
+    .prose{ padding:12pt 0; gap:10pt }
+    .prose .lead{ font-size:11.5pt }
+    .map-grid{ grid-template-columns:1fr 1fr }
+
+    h1,h2,h3{ break-after:avoid }
+    p,li{ orphans:3; widows:3 }
+    .defn,.fieldnote,.eqn,.verdict,.mednote,.emerg,.note,
+    .realfig,.tiein,.mod,.ro{ break-inside:avoid }
+
+    /* A lab prints as a figure: a light panel wrapped around a dark canvas.
+       The canvas keeps its dark ground because its strokes are drawn for one
+       -- but that ground is painted INTO the bitmap by preparePrint, not left
+       to CSS. Chrome's print dialog ships with "Background graphics" off, and
+       anything that leaned on a CSS background would reach paper as pale
+       strokes on white. Bitmap pixels and borders always print; background
+       colors are the reader's option. Nothing here depends on them. */
+    .lab{ background:none !important; border:1px solid var(--line);
+          break-inside:avoid; margin:10pt 0 }
+    .lab-head{ padding:8px 12px }
+    .lab-head .dot{ display:none }
+    .lab-body{ grid-template-columns:1fr }
+    .lab-canvas-wrap{ border-right:0; padding:10px }
+    canvas.lab-canvas{ background:none }
+    .lab-side{ padding:10px 12px 14px }
+    .readouts{ grid-template-columns:repeat(4,1fr) }
+    .ro{ border:1px solid var(--line) }
+    /* the slider is gone, but its label still names the value it was left at */
+    .ctl label{ font-size:10px }
+    /* state a tint alone carries on screen, said in ink instead */
+    .seg button[aria-pressed=true]{ border-width:2px; font-weight:700 }
+    .verdict{ border-left-width:4px }
+
+    .realfig img{ background:#fff }
+    .xw-wrap{ overflow:visible }
+    .xw{ font-size:8pt }
+  }
 </style>
 </head>
 <body>
@@ -531,6 +625,9 @@
     <span class="track" aria-hidden="true"><i></i></span>
     <span><b id="progN">0</b> / <span id="progT">0</span></span>
   </div>
+  <button class="print-btn" id="printBtn" title="Print the whole course &#8212; or save it as a PDF to read anywhere">
+    <span aria-hidden="true">&#9113;</span><span>Print / PDF</span>
+  </button>
   <button class="instr-toggle" id="instrBtn" aria-pressed="false" title="Reveal the METOC T&amp;R event codes, performance standards, and references behind each lesson">
     <span class="led" aria-hidden="true"></span><span>Instructor view</span>
   </button>
@@ -8679,7 +8776,7 @@
     box.querySelector(".bar").addEventListener("click", function(e){
       var b=e.target.closest("button[data-img]"); if(!b) return;
       var f=b.getAttribute("data-img");
-      img.src=f;
+      img.src=(window.FBWS_IMG && window.FBWS_IMG[f]) || f;
       if(CAP[f]) cap.innerHTML=CAP[f]+SRC;
       var bs=this.querySelectorAll("button");
       for(var i=0;i<bs.length;i++) bs[i].setAttribute("aria-pressed", bs[i]===b?"true":"false");
@@ -8723,10 +8820,11 @@
     if(name!=="hub") Progress.setLast(name);   // the hub is not a resume point
     setHash(name);
     refreshProgress();
-    if(LABS[name]){
+    if(LABS && LABS[name]){          // undefined during the boot-from-hash pass
       // let layout settle before measuring canvases
       requestAnimationFrame(function(){ requestAnimationFrame(function(){
         LABS[name]();
+        paintCanvasGround();          // hoisted; see the print section below
         shownOnce[name]=true;
       });});
     }
@@ -21164,13 +21262,126 @@
     var rt; window.addEventListener("resize",function(){ clearTimeout(rt); rt=setTimeout(size,180); });
   })();
 
+
+  /* ---------------- first paint of whatever is showing ----------------
+     A deep link (#stability) is routed by bootFromHash near the top of this
+     script, thousands of lines before LABS is assigned -- so showView finds
+     nothing to draw and the lesson arrives with a row of empty instrument
+     panels. It tolerates that; this is the draw it could not do then. */
+  (function firstPaint(){
+    var act=document.querySelector(".view.active");
+    var n=act ? act.id.replace("view-","") : "";
+    if(LABS[n]) requestAnimationFrame(function(){
+      requestAnimationFrame(function(){ LABS[n](); paintCanvasGround(); });
+    });
+  })();
+
+  /* ---------------- one-file copies ----------------
+     fb_school_export.py folds this course into a single portable file by
+     carrying the five JPEGs as data URIs in window.FBWS_IMG, keyed by the
+     path they have here, and swapping each img's src for a data-src naming
+     the same path -- so a copy with no school-img/ folder beside it never
+     requests a file that is not there. In the working copy the map is absent,
+     no img carries data-src, and this does nothing. */
+  if(window.FBWS_IMG){
+    var pend=document.querySelectorAll("img[data-src]");
+    for(var pi=0; pi<pend.length; pi++){
+      var pu=window.FBWS_IMG[pend[pi].getAttribute("data-src")];
+      if(pu) pend[pi].src=pu;
+    }
+  }
+
+  /* ---------------- print / save-as-PDF ----------------
+     Ctrl-P prints what is on screen -- the lesson being read, or the course
+     map. The topbar button prints the whole course instead, by revealing
+     every view first.
+
+     Either way the labs have to be redrawn before the page is composed. A
+     canvas that has been display:none has clientWidth 0 and holds no pixels,
+     and even a visible one was sized for the screen, not for a 6.5in column.
+     A closed <details> renders nothing at all, so the optional math is opened
+     for the print and closed again afterwards -- the reader gets the page
+     back exactly as they left it. */
+  var printAll=false, printOpened=[], printReady=false;
+  function preparePrint(){
+    if(printReady) return;                          // beforeprint can double up
+    printReady=true;
+    if(printAll) document.body.classList.add("printing");
+    printOpened=[];
+    var ds=document.querySelectorAll("details"), i;
+    for(i=0;i<ds.length;i++) if(!ds[i].open){ ds[i].open=true; printOpened.push(ds[i]); }
+    void document.body.offsetWidth;                 // settle layout before measuring
+    var names;
+    if(printAll){ names=Object.keys(LABS); }
+    else{
+      var act=document.querySelector(".view.active");
+      names=[act ? act.id.replace("view-","") : "hub"];
+    }
+    names.forEach(function(n){ if(LABS[n]){ try{ LABS[n](); }catch(e){} } });
+    paintCanvasGround();
+  }
+
+  /* Every lab draws for a dark ground it does not paint -- the ground is the
+     canvas element's CSS background, which a browser will not print unless the
+     reader turns background graphics on. Putting it behind the pixels that are
+     already there (destination-over) makes each figure carry its own ground,
+     no checkbox involved. The color matches .lab-canvas exactly, so on screen
+     this changes nothing at all. */
+  function paintCanvasGround(){
+    var cvs=document.querySelectorAll("canvas.lab-canvas");
+    for(var i=0;i<cvs.length;i++){
+      var c=cvs[i]; if(!c.width || !c.height) continue;
+      try{
+        var x=c.getContext("2d"); x.save();
+        x.setTransform(1,0,0,1,0,0);
+        x.globalCompositeOperation="destination-over";
+        x.fillStyle="#061019"; x.fillRect(0,0,c.width,c.height);
+        x.restore();
+      }catch(e){}
+    }
+  }
+  function restorePrint(){
+    if(!printReady) return;
+    printReady=false;
+    document.body.classList.remove("printing");
+    for(var i=0;i<printOpened.length;i++) printOpened[i].open=false;
+    printOpened=[]; printAll=false;
+    // Drawing all 90-odd labs at once leaves a few hundred MB of canvas
+    // backing store behind. Anything off-screen gets it released; showView()
+    // redraws a lab whenever its lesson is opened again.
+    var act=document.querySelector(".view.active");
+    var cvs=document.querySelectorAll("canvas.lab-canvas");
+    for(i=0;i<cvs.length;i++)
+      if(!act || !act.contains(cvs[i])){ cvs[i].width=0; cvs[i].height=0; }
+    void document.body.offsetWidth;
+    var n=act ? act.id.replace("view-","") : "";
+    if(LABS[n]){ try{ LABS[n](); paintCanvasGround(); }catch(e){} }
+  }
+  window.addEventListener("beforeprint", preparePrint);
+  window.addEventListener("afterprint", restorePrint);
+  var printBtn=document.getElementById("printBtn");
+  if(printBtn) printBtn.addEventListener("click", function(){
+    printAll=true; window.FBWS_PRINT.wantAll=true; window.print();
+  });
+
+  /* An embedder drives the same two steps by hand. QtWebEngine does not print
+     on window.print() -- it emits printRequested and hands the job back to the
+     app -- and by the time the app renders, afterprint has already fired and
+     put the page back the way it was. So the GUI prepares, prints to PDF, and
+     restores, on its own clock. */
+  window.FBWS_PRINT = {
+    wantAll: false,     // the button sets it; the embedder reads, then clears
+    prepare: function(all){ printAll=!!all; preparePrint(); },
+    restore: function(){ restorePrint(); window.FBWS_PRINT.wantAll=false; }
+  };
+
   /* ---------------- resize: redraw active labs ---------------- */
   var rz;
   window.addEventListener("resize",function(){ clearTimeout(rz); rz=setTimeout(function(){
     var active=document.querySelector(".view.active");
     if(!active) return;
     var name=active.id.replace("view-","");
-    if(LABS[name]) LABS[name]();
+    if(LABS[name]){ LABS[name](); paintCanvasGround(); }
   },200); });
 
 })();

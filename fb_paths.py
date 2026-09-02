@@ -106,21 +106,69 @@ def _writable_root():
 DATA_ROOT = _writable_root()
 
 
+# The environment override, captured ONCE at import — before refresh_output_dir()
+# can export our own resolved value into os.environ for child processes. Reading
+# the live var instead would mean the first refresh permanently masked the
+# Settings folder with whatever we had just exported.
+_ENV_OUTPUT = os.environ.get("FROSTBYTE_OUTPUT")
+
+
+def _settings_output():
+    """The output folder the user picked in the GUI's Settings tab, or "".
+
+    Read from settings.json here, at the path layer, rather than being passed
+    down from the GUI: that way the choice reaches EVERY way a product runs —
+    spawned from the GUI, `python weather_maps.py` in a shell, or a scheduled
+    batch — without a single product knowing the setting exists.
+
+    The location matches fb_recipes.config_dir(); it is inlined read-only (no
+    makedirs) because importing a path module must never create a config dir as
+    a side effect, and because fb_paths is imported by everything and stays
+    dependency-free.
+    """
+    if sys.platform.startswith("win"):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or \
+            os.path.join(os.path.expanduser("~"), ".config")
+    try:
+        import json
+        with open(os.path.join(base, "frostbyte", "settings.json"),
+                  encoding="utf-8") as f:
+            picked = json.load(f).get("output_dir", "")
+        return os.path.expanduser(str(picked).strip()) if picked else ""
+    except Exception:
+        return ""      # no settings file yet, unreadable, or not the JSON we expect
+
+
 def _output_root():
     """Where rendered maps + data files (a-decks, KMZ) go.
 
     Unlike cache/runtime data, these are the files a USER opens, so on an installed app
     they must land somewhere a non-technical person can actually find — never a hidden
     per-user data dir like ~/.local/share or %APPDATA%.
-      1. $FROSTBYTE_OUTPUT wins (explicit override).
-      2. Dev checkout (app dir writable AND no FROSTBYTE_HOME from an installer launcher):
+      1. $FROSTBYTE_OUTPUT wins (explicit override; also how the GUI diverts a run
+         into its preview scratch).
+      2. The folder picked in Settings → Output folder, if it is usable. A pick that
+         has since gone away (unplugged drive, unmounted share, revoked permission)
+         falls through to the default rather than losing the render.
+      3. Dev checkout (app dir writable AND no FROSTBYTE_HOME from an installer launcher):
          keep them in-tree at <app>/output, exactly as before.
-      3. Installed app: a visible "FrostByte" folder in the user's Documents (or the home
+      4. Installed app: a visible "FrostByte" folder in the user's Documents (or the home
          dir if there's no Documents) — obvious and easy to point a friend to.
     """
-    env = os.environ.get("FROSTBYTE_OUTPUT")
-    if env:
-        return env
+    if _ENV_OUTPUT:
+        return _ENV_OUTPUT
+    picked = _settings_output()
+    if picked:
+        try:
+            os.makedirs(picked, exist_ok=True)
+            if os.access(picked, os.W_OK):
+                return picked
+        except OSError:
+            pass
     _installed = bool(os.environ.get("FROSTBYTE_HOME")) or not os.access(BASE_DIR, os.W_OK)
     if not _installed:
         return os.path.join(BASE_DIR, "output")
@@ -139,6 +187,25 @@ def _output_root():
 OUTPUT_DIR = _output_root()
 CACHE_DIR = os.environ.get("FROSTBYTE_CACHE") or os.path.join(DATA_ROOT, "cache")
 DATA_DIR = os.path.join(DATA_ROOT, "data")
+
+
+def refresh_output_dir():
+    """Re-resolve OUTPUT_DIR after Settings changed the folder, and return the
+    root now in effect.
+
+    Called by the GUI when the user saves a new output folder, so the change
+    takes hold without a restart: everything that reads the module attribute at
+    call time (``output_dir()``, the GUI's save-a-preview copy, the Open output
+    folder button) sees the new root immediately, and exporting it carries it
+    into every product spawned from here on. The return value is the root that
+    actually took — an unusable pick resolves back to the default, and the
+    caller can say so instead of claiming a save that would go nowhere.
+    """
+    global OUTPUT_DIR
+    OUTPUT_DIR = _output_root()
+    os.environ["FROSTBYTE_OUTPUT"] = OUTPUT_DIR
+    ensure_dirs()
+    return OUTPUT_DIR
 
 
 def output_dir(product=None, when=None):

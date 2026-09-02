@@ -4,6 +4,17 @@
 This chapter is the one worth reading in full. Once the layout and the product picker
 make sense, everything else in the app is a variation on the same pattern.
 
+\section{Starting up}
+
+Launching FrostByte opens a small \textbf{loading window} with a progress bar before the
+main window appears. It is doing real work: importing the plotting stack, building the
+tabs, and fetching the live satellite and radar imagery the sector maps are drawn on---so
+the launcher opens already warm instead of assembling itself in front of you. Each step
+is named as it runs. The imagery fetches are on a short leash, so a slow or unresponsive
+provider delays the launch by seconds rather than minutes; anything that misses the leash
+keeps loading quietly behind the open window. Closing the loading window cancels the
+launch.
+
 \section{The window at a glance}
 
 The window is a row of tabs with a persistent \menu{Jobs} bar beneath them. The tabs
@@ -22,11 +33,11 @@ and the \menu{Preview} tab shows \emph{what came out}.
   \node[anchor=east, text=frostslate, font=\sffamily\scriptsize] at (15.25,7.35)
         {Ctrl+K};
   % --- tab bar ---
-  \foreach \x/\t in {0/State Maps,1.95/Regional Maps,4.35/Satellite \& Radar,7.05/Specialty Plots,9.6/Preview,11.05/Utilities,12.6/Guides,13.9/Settings}{
+  \foreach \x/\t in {0/State Maps,1.95/Mesoanalysis,4.35/Satellite \& Radar,7.05/Specialty Plots,9.6/Preview,11.05/Utilities,12.6/Guides,13.9/Settings}{
     \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt,
           minimum height=6mm, inner sep=3pt, anchor=west] at (\x,6.3) {\t};}
   \node[draw=frostrule, fill=frostblue, text=white, rounded corners=2pt,
-        minimum height=6mm, inner sep=3pt, anchor=west] at (1.95,6.3) {Regional Maps};
+        minimum height=6mm, inner sep=3pt, anchor=west] at (1.95,6.3) {Mesoanalysis};
   % --- product card ---
   \node[draw=frostblue, fill=frostmist!55, rounded corners=3pt, minimum width=15.4cm,
         minimum height=2.5cm, anchor=north west] at (0,5.75) {};
@@ -42,7 +53,7 @@ and the \menu{Preview} tab shows \emph{what came out}.
         minimum height=1.0cm, anchor=north west] at (0,2.7) {};
   \node[anchor=west, text=frostice, font=\sffamily\bfseries] at (0.25,2.2) {Jobs};
   \node[draw=frostrule, fill=frostmist, text=frostslate, rounded corners=2pt, inner sep=3pt,
-        minimum height=5.5mm, anchor=west] at (1.35,2.2) {Open output folder};
+        minimum height=5.5mm, anchor=west] at (1.35,2.2) {Parent product folder};
   \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
         minimum height=5.5mm, anchor=west] at (5.55,2.2) {User Guide};
   \node[draw=frostcyan, fill=frostmist, text=frostdeep, rounded corners=2pt, inner sep=3pt,
@@ -52,7 +63,8 @@ and the \menu{Preview} tab shows \emph{what came out}.
 \end{tikzpicture}}
 \caption{The anatomy of the window: the global search bar, the tab bar, the active
 product card, and the always-visible \menu{Jobs} bar with the two documentation
-buttons.}
+buttons. The \menu{Mesoanalysis} tab was called \menu{Regional Maps} until that
+launcher moved in as a sub-tab; see Chapter~\ref{ch:maps}.}
 \label{fig:window}
 \end{figure}
 
@@ -70,6 +82,26 @@ search understands synonyms, so \emph{``alerts''} finds the hazards maps and
 Beneath the search bar sits a row of \textbf{launch chips}---one-click shortcuts that
 re-run your most recent products (padded with a few curated starters until you have a
 history). A chip takes you straight to its product with everything pre-selected.
+
+\subsection{Presets: your setup, under a name}
+
+A chip remembers a product. A \textbf{preset} remembers \emph{everything}---how every
+picker on the product tabs is set right now: station, level, model, region, and the
+overlay switches---under a name you choose. The \uikey{$\star$ Presets} button sits beside
+the search bar, because a preset is something you reach for while setting a product up.
+
+\begin{optbox}[Working with presets]
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\textbf{Save} & Set the app up the way you want it, then \menu{Presets\,$\rightarrow$\,Save current setup as a preset\dots} and name it. Saving under a name that already exists replaces it.\\
+\textbf{Apply} & Pick the preset from the menu. Every picker goes back to where it was, and the app lands you on the tab and card the preset was saved from.\\
+\textbf{Manage} & \menu{Manage presets\dots} lists what you have saved and removes the ones you are done with.\\
+\end{tabularx}
+\end{optbox}
+
+\noindent
+This is the answer to a shift routine that involves the same eight products with the same
+options every time. If you would rather the machine \emph{render} that routine instead of
+just arming it, see the scheduled batches in Chapter~\ref{ch:settings}.
 
 \section{Picking a product}
 
@@ -90,6 +122,15 @@ region carries, click it to jump to the matching product row below.
 
 \shot[0.9]{worldpicker.png}{The World Region Picker. Each outlined box is a product
 region; clicking one scrolls to its row.}{fig:worldpicker}
+
+\begin{tipbox}
+\textbf{The picker maps zoom.} On both the world picker and the state picker, the scroll
+wheel zooms around the cursor (up to $8\times$), dragging pans, and a double-click snaps
+back to the full frame. The graticule tightens from $10\degree$ to $1\degree$ as you go
+in, and boxes stay pixel-accurate to click at any depth---so crowded regions can be
+separated by zooming rather than by aiming carefully. A drag is never mistaken for a
+pick.
+\end{tipbox}
 
 \begin{stepbox}[The universal workflow]
 \begin{enumerate}[leftmargin=1.5em]
@@ -120,44 +161,89 @@ are:
 
 \begin{optbox}[Jobs-bar controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{Open output folder} & Opens the folder where every finished PNG (and MP4) is saved.\\
+\uikey{Parent product folder} & Opens the \emph{product} folder for the result on screen---one
+level up from the map, so you see every dated run of that product rather than the root of the
+output tree. With nothing on screen it uses the product of your most recent saved result. For
+the map itself use \uikey{Find my map} on the Preview bar; to browse the whole tree, or to put
+it somewhere else, use \menu{Settings $\rightarrow$ Output folder} (Chapter~\ref{ch:settings}).\\
 \uikey{Clear finished}     & Removes completed job cards from the bar.\\
 \uikey{User Guide} \; \uikey{Theory \& Math} & Open this guide and the mathematical reference (Chapter~\ref{ch:settings}).\\
 \end{tabularx}
 \end{optbox}
 
-\section{Reading results: the Preview deck}
+\section{Reading results: the product window}
+\label{sec:productwindow}
 
-When a job finishes, its image lands in the \menu{Preview} tab. Preview is a
-\textbf{deck}: each result is a slide, and the bar at the top lets you move between them.
+When a job finishes, whatever it drew opens in the \textbf{product window}---one
+window, kept for the whole session, that holds everything your runs have made.
+Stills, live figures and animated loops all land in the same place with the same
+set of tools, so which \uikey{Save} button you get no longer depends on how many
+charts a run happened to produce.
 
-\begin{optbox}[Preview controls]
+It is a \textbf{deck}: each chart is a slide, the newest is shown, and results
+\emph{accumulate} rather than replacing each other. A capture you took five minutes
+ago is a couple of \uikey{‹} presses away. The deck keeps the last twelve; older
+slides age out.
+
+\begin{optbox}[Product window controls]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
-\uikey{‹} \; \uikey{›} & Page to the previous / next result; the counter shows \emph{i\,/\,n}.\\
-\uikey{GIS}          & Export the current map as GeoTIFF + KMZ + world file (Chapter~\ref{ch:interactive}).\\
-\uikey{$\times$ this} \; \uikey{Clear all} & Remove the current slide, or empty the deck.\\
+\uikey{‹} \; \uikey{›} & Page to the previous / next chart; the counter shows \emph{i\,/\,n}.\\
+\uikey{Save this} \; \uikey{Save all} & Keep the chart on screen, or the whole batch, in your output folder (Section~\ref{sec:previewfirst}).\\
+\uikey{Keep this} \; \uikey{Keep all} & The same button for a \emph{live} figure---one that was captured rather than written to a file. What lands in the output folder is the view as it stands, zoom and any freehand strokes included. These files carry \texttt{\_view} in the name, because they are drawn without the banner plate, emblem and byline a product run puts on: a chart you annotated should not be indistinguishable from the one the engine made.\\
+\uikey{GIS}        & Export the current map as GeoTIFF + KMZ + world file (Chapter~\ref{ch:interactive}).\\
+\uikey{Folder}    & Open the folder holding this result, with the file selected.\\
+\uikey{Explain}    & Have Claude read the chart on screen and describe what is on it in plain language. Needs an API key---reading an image is Claude-only (Chapter~\ref{ch:settings}).\\
+\uikey{$\times$} \; \uikey{Clear} & Drop the slide on screen, or empty the deck.\\
 \end{tabularx}
 \end{optbox}
 
+It is a real window: minimize it while you work, maximize it to read a chart
+properly, or park it on a second screen. Closing it does not throw the deck
+away---\uikey{Products} on the \menu{Preview} bar brings it back with everything
+still in it.
+
+\subsection{What is left on the Preview tab}
+
+\menu{Preview} keeps the two things that were never products: \textbf{text
+results}---discussions, briefings, lookups---and the \textbf{point-locator map} you
+click to pick a spot for a point product (Chapter~\ref{ch:interactive}). Things you
+read or click, rather than things you save.
+
+\subsection{Look first, keep what you want}
+\label{sec:previewfirst}
+
+A \uikey{Generate} does not write to your output folder. The chart is rendered into a
+\textbf{scratch area} and shown to you first; pressing \uikey{Save this} in the product
+window is what files a copy under \texttt{output/\emph{product}/\emph{date}/}---the same
+folder and the same filename it would have had if it went there directly. The button reads
+\uikey{$\checkmark$ Saved} afterwards, and from then on \uikey{Folder} and \uikey{GIS}
+work off the copy you kept.
+
+The point is an output folder that holds the maps you meant to keep instead of every
+attempt on the way there. Anything you never save is swept after three days, and you can
+empty the scratch yourself at any time from \menu{Settings} (Chapter~\ref{ch:settings}).
+
+\begin{tipbox}
+\textbf{Three things that follow from this.} A run that produces several images gets one
+\uikey{Save all} rather than a press per chart. A \uikey{GIS} export keeps the map on
+the way out---exporting to a GIS is already a decision to keep it. And if you would rather
+have the old behavior, the \menu{Preview before saving} switch in \menu{Settings} sends
+every render straight to the output folder, in which case no \uikey{Save} button appears at
+all, because there is nothing left to decide.
+\end{tipbox}
+
 \noindent
-If a product is an \textbf{animation}, the Preview grows a playback bar---%
+If a product is an \textbf{animation}, the slide grows a playback bar---%
 \uikey{Play}, a scrubber, a loop toggle, an fps slider, and \uikey{Open MP4} to open
 the saved movie in your system player. Animations are produced by ticking the
 \emph{Animate} option on a card and setting a frame count or an hour range before you
 press \uikey{Generate}.
 
-\subsection{Pop-out product windows}
-
-When one run produces \emph{several} images---a storm tracker that draws the cone, the
-spaghetti, and the shear close-up, say---the whole batch opens in its own
-\textbf{pop-out window} instead of crowding the deck. Page through the run's products
-there with the same \uikey{‹}\,/\,\uikey{›} arrows, export with \uikey{GIS}, or jump to
-the files with \uikey{Folder}. Pop-outs are independent windows, so you can keep two
-runs side by side to compare. Closed one too soon? The \uikey{Products} button on the
-Preview bar reopens the most recent batch.
-
 \begin{tipbox}
-\textbf{Click the map.} In the \menu{Preview}, georeferenced maps are live: a click reads
-the exact latitude and longitude under your cursor and offers point products for that
-spot. That is the subject of Chapter~\ref{ch:interactive}.
+\textbf{Click the map.} Georeferenced maps are live: a click reads the exact latitude and
+longitude under your cursor and offers point products for that spot. A \textbf{right-click}
+asks a different question---\emph{what is here?}---and the answer depends on the map: the
+bulletin an agency actually issued, what the Hurricane Center wrote about that storm, or
+the value of the field under the point. Both gestures are the subject of
+Chapter~\ref{ch:interactive}.
 \end{tipbox}

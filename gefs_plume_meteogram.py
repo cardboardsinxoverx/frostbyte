@@ -340,26 +340,31 @@ def _panels(P):
 # ===========================================================================
 # FIGURE
 # ===========================================================================
+def plume_stats(data):
+    """Per-step (p10, p25, p50, p75, p90, mean) over the members present.
+
+    Split out of _plume_panel so the interactive export reads the SAME numbers
+    the figure drew rather than recomputing its own. A percentile is cheap; two
+    implementations of one that quietly disagree are not."""
+    finite = np.isfinite(data)
+    n = data.shape[1]
+    p10, p25, p50, p75, p90, mean = (np.full(n, np.nan) for _ in range(6))
+    for s in range(n):
+        col = data[finite[:, s], s]
+        if col.size:
+            p10[s], p25[s], p50[s], p75[s], p90[s] = \
+                np.percentile(col, [10, 25, 50, 75, 90])
+            mean[s] = col.mean()
+    return p10, p25, p50, p75, p90, mean
+
+
 def _plume_panel(ax, times, data, control_idx, color, fill_lo_hi=True,
                  show_median=False):
     """Draw one plume: member spaghetti + 10-90% envelope + mean + control.
     `show_median` adds a dotted per-step median — used on cumulative precip,
     where the mean alone overstates rain when only a wet minority of members
     fires (the mean of an accumulation can only ever climb)."""
-    finite = np.isfinite(data)
-    # Spread envelope (per step percentiles over members present).
-    p10 = np.full(data.shape[1], np.nan)
-    p90 = np.full(data.shape[1], np.nan)
-    p25 = np.full(data.shape[1], np.nan)
-    p75 = np.full(data.shape[1], np.nan)
-    p50 = np.full(data.shape[1], np.nan)
-    mean = np.full(data.shape[1], np.nan)
-    for s in range(data.shape[1]):
-        col = data[finite[:, s], s]
-        if col.size:
-            p10[s], p25[s], p50[s], p75[s], p90[s] = \
-                np.percentile(col, [10, 25, 50, 75, 90])
-            mean[s] = col.mean()
+    p10, p25, p50, p75, p90, mean = plume_stats(data)
     if fill_lo_hi:
         ax.fill_between(times, p10, p90, color=color, alpha=0.14, zorder=1,
                         linewidth=0)
@@ -381,6 +386,83 @@ def _plume_panel(ax, times, data, control_idx, color, fill_lo_hi=True,
                 linestyle=(0, (1, 1.4)), path_effects=TEXT_OUTLINE,
                 label='Ensemble median')
     return mean
+
+
+# ---------------------------------------------------------------------------
+# Interactive export — hands the finished plume to fb_meteogram_web, which
+# drops a browser-side copy next to the PNG. Everything here is what the
+# figure already drew; nothing is recomputed, so the two cannot disagree
+# about what the ensemble says.
+# ---------------------------------------------------------------------------
+def _emit_interactive(P, series, order, colors, climo, lat, lon, loc_label,
+                      png_path):
+    import fb_meteogram_web as W
+
+    members = list(P["members"])
+    control_idx = members.index("gec00") if "gec00" in members else None
+    # Display units and decimals per panel, matching how the figure labels
+    # them — CAPE to the joule reads wrong, precip to the tenth of an inch
+    # hides the difference between a trace and a quarter inch.
+    style = {
+        "Temperature (°F)":        ("°F",    1, None),
+        "Dewpoint (°F)":           ("°F",    1, None),
+        "Wind (mph)":              ("mph",   1, 0.0),
+        "Cumulative precip (in)":  ("in",    2, 0.0),
+        "MSLP (hPa)":              ("hPa",   1, None),
+        "CAPE (J/kg)":             ("J/kg",  0, 0.0),
+    }
+
+    panels = []
+    for key in order:
+        data = series[key]
+        color = colors[key]
+        unit, digits, floor = style.get(key, (None, 1, None))
+        p10, p25, p50, p75, p90, mean = plume_stats(data)
+
+        bands = []
+        # Precip gets no 10-90 fill on the figure (fill_lo_hi=False there),
+        # so it gets none here either.
+        if key != "Cumulative precip (in)":
+            bands.append(W.band("p1090", "10–90% spread", p10, p90, color, 0.14))
+        bands.append(W.band("p2575", "25–75% spread", p25, p75, color, 0.22))
+        if key == "Temperature (°F)" and climo is not None:
+            lo, hi, _mn = climo
+            bands.insert(0, W.band("climo", "Normal range (1991–2020)",
+                                   lo, hi, "#9aa7b8", 0.16))
+
+        lines = [W.series("mean", "Ensemble mean", mean, color, 2.8, emphasis=True)]
+        if key == "Cumulative precip (in)":
+            lines.append(W.series("median", "Ensemble median", p50, color, 2.0,
+                                  dash=[1, 2]))
+        if key == "Temperature (°F)" and climo is not None:
+            lines.append(W.series("normal", "Normal mean", climo[2], "#c8d2df",
+                                  1.2, dash=[1, 2]))
+        if control_idx is not None:
+            lines.append(W.series("ctrl", "Control (gec00)", data[control_idx],
+                                  "#ffffff", 1.1, dash=[5, 2]))
+
+        panels.append(W.panel(
+            key.split(" (")[0].lower().replace(" ", "_"), key,
+            unit=unit, color=color, digits=digits, floor=floor,
+            series_=lines,
+            members_=W.members(members, data, color),
+            bands=bands))
+
+    hemi_ns, hemi_ew = ('N' if lat >= 0 else 'S'), ('E' if lon >= 0 else 'W')
+    where = loc_label or f"{abs(lat):.2f}°{hemi_ns}, {abs(lon):.2f}°{hemi_ew}"
+    out_dir = os.path.dirname(png_path) or OUTPUT_DIR
+    base = os.path.splitext(os.path.basename(png_path))[0]
+    return W.emit(
+        out_dir, base,
+        meta={"title": f"GEFS Ensemble Plume — {where}",
+              "subtitle": (f"{abs(lat):.2f}°{hemi_ns}, {abs(lon):.2f}°{hemi_ew}"
+                           f" · {len(members)} members · 0.5° pgrb2a"),
+              "location": where,
+              "lat": float(lat), "lon": float(lon),
+              "stamp": f"{P['cycle']:%Y-%m-%d %HZ} cycle",
+              "slug": base},
+        times=P["valid"], panels=panels,
+        png_name=os.path.basename(png_path))
 
 
 def generate_plume(P, lat, lon, loc_label=None, output=None):
@@ -462,6 +544,17 @@ def generate_plume(P, lat, lon, loc_label=None, output=None):
     plt.savefig(final, dpi=140, facecolor=fig.get_facecolor())
     plt.close(fig)
     print(f"✅ Saved: {final}")
+
+    # Interactive copy, next to the PNG. Non-fatal by design: a failure here
+    # costs the browser-side plume and nothing else — the figure is already
+    # on disk and reported.
+    try:
+        _emit_interactive(P, series, order, colors, climo, lat, lon,
+                          loc_label, final)
+    except Exception as e:                                    # noqa: BLE001
+        log.warning("interactive plume export skipped (%s): %s",
+                    type(e).__name__, e)
+
     return final
 
 

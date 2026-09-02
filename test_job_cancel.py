@@ -1,7 +1,12 @@
 from PyQt6.QtWidgets import QApplication
 import frostbyte_gui
 
-app = QApplication.instance() or QApplication([])
+# The argv list must not be empty. QApplication([]) leaves QtWebEngine with no
+# program name ("Argument list is empty, the program name is not passed to
+# QCoreApplication") and the first QWebEngineView built afterwards SIGABRTs the
+# interpreter -- which, since this app is created at import, takes down whatever
+# else the suite is running. Cost of a name: nothing.
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
 
 def test_job_card_cancellation_safety():

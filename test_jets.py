@@ -1,40 +1,21 @@
 """Analytic sanity tests for the per-class jet logic in weather_maps.py
 (classify_jet_airmass, gradient_wind_speed_factor, select_jet_cores).
 Synthetic flows with known answers, both hemispheres, no network/plotting."""
-import re, io, logging, contextlib
+import io, logging, contextlib
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
 logging.disable(logging.CRITICAL)
 
-# --- Import just the jet math from weather_maps.py without heavy deps ---
-src = open('weather_maps.py').read()
-ns = {'np': np, 'logging': logging, 'gaussian_filter': gaussian_filter}
+# --- The jet math under test, running with weather_maps' REAL globals ---
+# This file used to regex-extract each function's source and exec it into a
+# hand-built namespace, so every new module-level constant the jet code grew
+# (PFJ_SEED_T500_MAX_C, then EXTENT / JET_GLOBAL_MAX_AXES) broke collection
+# with a NameError. Import the module instead; ns is its live __dict__, so
+# the ns['...'] lookups below always resolve against the real module state.
+import weather_maps
 
-def grab_const(name):
-    m = re.search(rf'^{name}\s*=.*$', src, re.M)
-    exec(m.group(0), ns)
-
-def grab_block(name):
-    m = re.search(rf'^{name} = \{{.*?\n\}}', src, re.M | re.S)
-    exec(m.group(0), ns)
-
-def grab_def(fn_name):
-    m = re.search(rf'^def {fn_name}\(.*?(?=^def |^[A-Z_]+, |^[A-Z_]+ =|\Z)', src, re.M | re.S)
-    exec(m.group(0), ns)
-
-# class codes first — the NAMES/COLORS dicts reference them
-exec(re.search(r'^JET_AJ, JET_PFJ, JET_STJ = .*$', src, re.M).group(0), ns)
-for c in ['G', 'OMEGA', 'EARTH_RADIUS', 'JET_CLASS_NAMES', 'JET_CLASS_COLORS',
-          'JET_SUP_COLOR', 'STJ_T500_MAX_C', 'AJ_T500_MAX_C',
-          'STJ_LAT_MAX_DEG', 'AJ_LAT_MIN_DEG',
-          'STJ_CYC_DEMOTE_RADIUS_M', 'AJ_ANT_DEMOTE_RADIUS_M',
-          'TC_CURV_RADIUS_M', 'JET_STAR_MIN_SEP_DEG']:
-    grab_const(c)
-grab_block('JET_CLASS_PARAMS')
-for f in ['compute_cyclonic_curvature', 'classify_jet_airmass', 'jet_streak_levels', 'jet_fill_levels',
-          'gradient_wind_speed_factor', 'select_jet_cores']:
-    grab_def(f)
+ns = weather_maps.__dict__
 
 AJ, PFJ, STJ = ns['JET_AJ'], ns['JET_PFJ'], ns['JET_STJ']
 PARAMS = ns['JET_CLASS_PARAMS']
@@ -395,4 +376,12 @@ check('fallback still refuses flow below the membership floor',
 
 print()
 print(f"{'ALL PASS' if fails == 0 else str(fails) + ' FAILURES'}")
-raise SystemExit(1 if fails else 0)
+
+
+def test_jets():
+    """The checks above ran at import; surface their verdict to pytest."""
+    assert fails == 0, f"{fails} jet check(s) failed — see captured stdout"
+
+
+if __name__ == '__main__':
+    raise SystemExit(1 if fails else 0)

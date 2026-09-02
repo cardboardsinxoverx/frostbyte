@@ -7,8 +7,10 @@ from PyQt6.QtWidgets import QApplication
 
 import sector_map
 
-# Ensure QApplication exists for QTimer / QObject tests
-app = QApplication.instance() or QApplication([])
+# Ensure QApplication exists for QTimer / QObject tests. Named, not QApplication([]):
+# an empty argv leaves QtWebEngine without a program name and aborts the first
+# QWebEngineView any later test builds -- see test_job_cancel.py.
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
 
 def test_bird_preview_is_slow():
@@ -47,6 +49,109 @@ def test_mostly_dark():
     bright_arr = np.full((100, 100, 4), 200, dtype=np.uint8)
     bright_arr[..., 3] = 255
     assert not sector_map._mostly_dark(bright_arr)
+
+
+def test_conus_sector_geometry():
+    """The 5-minute CONUS/PACUS pyramid is square on the scan's WIDTH, with the
+    scan centred in it — get this wrong and the drape slides off the coast."""
+    for sat in ("goes-19", "goes-18"):
+        view = sector_map._slider_view(sat, "conus")
+        x0, x1, yb, yt = view["clip"]
+        assert view["side"] == x1 - x0                  # square on the width
+        assert yt - yb < view["side"]                   # 2500 x 1500, not square
+        # the scan sits in the middle of the square, so the padding is even
+        assert abs((view["top"] - yt) - (yb - (view["top"] - view["side"]))) < 1.0
+        assert view["left"] == x0
+
+    # No sub-disk sector for the birds that don't scan one.
+    assert sector_map._slider_view("himawari", "conus") is None
+    # The full disk keeps its old geometry: the limb is the only edge.
+    fd = sector_map._slider_view("goes-19")
+    assert fd["clip"] is None and fd["side"] == -2 * fd["left"]
+
+
+def test_the_index_map_is_framed_to_the_whole_disk():
+    """A bird's index page frames the disk it can see, not a crop of it.
+
+    Framed to the sector boxes alone, Himawari-9 came out 85.5E-182.5E: a tall
+    slice through the middle of its own disk, with the western Pacific east of
+    182.5E off the map entirely. The frame edge has to land where the drawn
+    disk ends — at _LIMB_TRIM of the SCAN radius, which is nowhere near
+    _LIMB_TRIM of the ground. Geometry only, no tiles fetched."""
+    from pyproj import Proj
+
+    for sat in ("goes-19", "goes-18", "himawari", "meteosat-0deg", "meteosat-9"):
+        meta = sector_map._SLIDER_GEO[sat]
+        w, e, s, n = sector_map.geo_disk_extent(sat)
+        assert abs((w + e) / 2 - meta["lon"]) < 1e-6      # centred on the bird
+        assert abs(n + s) < 1e-6                          # and on the equator
+        # 71.5 deg of ground east-west, not the 8.7 deg of scan angle — and
+        # 1.2 deg taller than that, which is the ellipsoid, not a typo.
+        assert 71.0 < (e - w) / 2 < 72.0
+        assert 1.0 < (n - s) / 2 - (e - w) / 2 < 1.4
+
+        # Every edge midpoint sits on the trimmed limb the warp draws out to,
+        # so the disk meets the frame N/S/E/W with no dead ring and no clip.
+        p = Proj(proj="geos", h=sector_map._SLIDER_H, lon_0=meta["lon"],
+                 sweep=meta["sweep"], ellps="WGS84")
+        X = sector_map._SLIDER_H * meta["half"]
+        for lon, lat in ((e, 0.0), (w, 0.0), (meta["lon"], n), (meta["lon"], s)):
+            gx, gy = p(lon, lat)
+            r = (gx * gx + gy * gy) ** 0.5
+            assert r <= X                                  # inside the limb
+            assert abs(r - sector_map._LIMB_TRIM * X) < 0.001 * X
+
+
+def test_index_frame_keeps_a_sector_that_runs_past_the_limb():
+    """The disk sets the frame and the boxes ride on it — but a box reaching
+    over the horizon (GOES-East's Arctic sectors) grows the frame rather than
+    falling off the map. The composites keep their union: they are drawn from
+    two disks, and their sectors deliberately reach past either limb."""
+    D = sector_map.SatSectorMapDialog
+    ext = sector_map.load_sat_extents()
+
+    def geo_for(bird, sats):
+        return {key: (label, ext[key])
+                for label, key in sats[bird]["sectors"].items()
+                if ext.get(key) is not None and not sector_map._is_side_sector(key)}
+
+    sats = sector_map.load_gui_satellites()
+    geo = geo_for("GOES-East (GOES-19)", sats)
+    disk = sector_map.geo_disk_extent("goes-19")
+    frame = D._index_extent("GOES-East (GOES-19)", geo)
+    assert frame[0] == disk[0] and frame[1] == disk[1]
+    assert frame[3] > disk[3]                       # north to hold the Arctic
+    assert frame[3] == max(b[3] for _, b in geo.values()) + 2.5
+    for _key, (_label, box) in geo.items():         # nothing left off the map
+        assert frame[0] <= box[0] and box[1] <= frame[1]
+        assert frame[2] <= box[2] and box[3] <= frame[3]
+
+    comp = "GOES East + West (Composite)"
+    if comp in sats:
+        cgeo = geo_for(comp, sats)
+        assert D._index_extent(comp, cgeo) == D._auto_extent(cgeo)
+
+
+def test_conus_cover_and_sector_pick():
+    """A US map goes to the 5-minute scan; anything the scan doesn't reach
+    stays on the 10-minute full disk."""
+    us = [-129.0, -63.0, 20.0, 54.0]
+    assert sector_map._conus_cover("goes-19", us) > 0.8
+    assert sector_map._conus_cover("goes-19", [-90.0, -60.0, -30.0, -5.0]) < 0.1
+    assert sector_map._conus_cover("himawari", [120.0, 160.0, 5.0, 35.0]) == 0.0
+
+    # Pin the slot lists so the pick is decided offline.
+    key = ("goes-19", "geocolor", "conus")
+    sector_map._slider_times[key] = (time.monotonic(), [20260806105117])
+    assert sector_map._slider_pick_sector("goes-19", us)[0] == "conus"
+    assert sector_map._slider_pick_sector(
+        "goes-19", [-90.0, -60.0, -30.0, -5.0])[0] == "full_disk"
+
+    # A product the sector doesn't publish falls back rather than 404-ing a
+    # whole tile block per frame.
+    sector_map._slider_times[("goes-19", "band_99", "conus")] = (time.monotonic(), [])
+    assert sector_map._slider_pick_sector("goes-19", us, "band_99")[0] == "full_disk"
+    sector_map._slider_times.clear()
 
 
 class DummyImageryPanel(QObject, sector_map._MapImageryMixin):
@@ -136,3 +241,898 @@ def test_map_player_controls():
     assert strides == [1, 2, 4, 6, 12]
 
 
+# A bird carrying enough CONUS-area sectors to earn a region page, one
+# continental view too big for any region to claim (so it stays on the index),
+# and one sector with no box at all. Real sector keys — the boxes come from
+# sat.py — but a made-up bird, so the test doesn't move every time the menus do.
+_NAV_SATS = {"Test bird": {"pos": "", "prods": {2: "Red Visible"}, "sectors": {
+    "CONUS": "composite_conus",
+    "SPC: Southeast": "composite_se",
+    "SPC: Midwest": "composite_mw",
+    "SPC: Northeast": "composite_ne",
+    "North America (w/ Central America)": "composite_na",
+    "Full Disk": "goes_east_fd",
+}}}
+
+# Module-level, so the panel outlives the test. Building one starts a daemon
+# thread rendering its basemap; let the panel be collected while that thread is
+# still going and the emit lands on a freed _BasemapSignals, which surfaces as a
+# RuntimeError traceback from a thread nobody is watching.
+_nav_panels = []
+
+
+def test_sector_pick_walks_the_map_to_the_level_that_draws_it():
+    """Picking a sector in the card's combo has to land the map where that
+    sector's box IS. Both directions: into a region page for a sector the
+    region claims, and back OUT to the index for a continental view that no
+    region claims. The way out was missing — pick CONUS, then North America,
+    and the map stayed on the CONUS page with nothing lit, because the NA box
+    is not drawn there."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    assert list(panel._regions) == ["CONUS"]
+    assert "composite_na" in panel._loose        # too big for CONUS to claim
+    assert panel._region is None                 # opens on the index
+
+    panel.show_sector("composite_se", "SPC: Southeast")
+    assert panel._region == "CONUS"              # in, to the page that has it
+
+    panel.show_sector("composite_na", "North America (w/ Central America)")
+    assert panel._region is None                 # and back out again
+
+    panel.show_sector("composite_conus", "CONUS")
+    assert panel._region == "CONUS"
+
+    # No box on any page (full disks, floaters): stay where the user was and
+    # let the caption say so, rather than throwing away their region view.
+    panel.show_sector("goes_east_fd", "Full Disk")
+    assert panel._region == "CONUS"
+    assert "no fixed box" in panel._sel_note("goes_east_fd", "Full Disk")
+
+
+def test_the_drilled_in_frame_is_sharper_than_the_level_above_it():
+    """The framing arithmetic behind the drill-in, on its own.
+
+    The point of reframing on one box is RESOLUTION, not magnification: the
+    region views run at 24 px/deg while SLIDER's deepest CONUS tiles are the
+    2 km ABI grid (~55 px/deg) and RainViewer's are about 1 km, so a sector-sized
+    frame has to come out well above 24 or the drill-in bought nothing."""
+    box = [-88.0, -79.5, 24.0, 31.5]                # Florida, 8.5 x 7.5 deg
+    frame = sector_map.zoom_frame(box)
+    assert frame[0] < box[0] and frame[1] > box[1]   # padded on every side
+    assert frame[2] < box[2] and frame[3] > box[3]
+    assert sector_map._box_frac_inside(box, frame) == 1.0
+    ppd = sector_map.zoom_ppd(frame)
+    assert ppd > 24.0                                # sharper than the region
+    assert ppd <= sector_map._ZOOM_PPD_CEIL          # and capped
+
+    # Clamped off the poles and the dateline, like the region frames.
+    polar = sector_map.zoom_frame([170.0, 179.5, 78.0, 84.8])
+    assert polar[1] <= 179.9 and polar[3] <= 85.0
+
+    # A box that IS the frame is declined -- drilling in would spend a loop's
+    # worth of requests to hand back the picture already on screen.
+    assert not sector_map.zoom_is_worth_it([-100.0, -80.0, 30.0, 40.0],
+                                          [-101.0, -79.0, 29.5, 40.5])
+    assert sector_map.zoom_is_worth_it(box, [-126.0, -62.0, 21.0, 53.0])
+
+
+def test_an_unarmed_pick_drills_into_the_zone():
+    """Generate-on-pick OFF means the click was a look, not a render order, so
+    the map drills into the zone that was clicked: reframed on that sector's own
+    box, with the loop refetched there. Lighting a Florida-sized box inside a
+    CONUS-wide frame left the sector you asked about a couple hundred pixels
+    wide on a map that never moved. Armed, nothing moves -- that pick is on its
+    way out to a render.
+
+    Offline here: the rebuild and its framing are what this pins, and the fetch
+    it kicks off is deferred (the panel has never been shown)."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    # Stand in for the GUI: a pick goes out to the card's combos, which sync
+    # straight back into the panel. Wired here because the walk that sync does
+    # (and skips mid-pick) is part of what this pins.
+    panel._on_picked_cb = lambda info: panel.show_sector(info["key"],
+                                                         info["label"])
+    panel.show_sector("composite_conus", "CONUS")   # the page that draws them
+    region_ppd = panel._geo_panel.ppd
+    assert panel._zoom is None
+
+    panel.generate_chk.setChecked(True)
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._zoom is None                      # armed: the map holds still
+    assert panel._geo_panel.ppd == region_ppd
+
+    panel.generate_chk.setChecked(False)
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._zoom[0] == "composite_se"
+    box = panel.extents["composite_se"]
+    assert panel._geo_panel.extent == sector_map.zoom_frame(box)
+    assert panel._geo_panel.ppd > region_ppd        # the whole point
+    # The sector the frame IS is no longer a box on it: as a target it only ever
+    # lit the box you were standing in, and on a frame that is 86% one sector it
+    # swallowed the cursor everywhere. Its edge is still drawn — that is where
+    # Generate crops, inside the frame's padding — just not as a target.
+    assert panel._box_item("composite_se") is None
+    assert panel._frame_outline is not None
+    assert not isinstance(panel._frame_outline, sector_map.SectorBoxItem)
+    # It still counts as shown by this page, which is what keeps a sync from
+    # bouncing straight back out of the frame.
+    assert panel._drawn_keys == {"composite_se"}
+    assert panel._region == "CONUS"                 # the level above is intact
+    assert "drilled in" in panel.crumb.text()
+    assert panel.back_btn.text() == "← CONUS"
+    assert "drilled in" in panel.preview_cap.text()
+
+    # The combo moving to a sector this frame doesn't draw steps back out to the
+    # page that does, rather than lighting a box off screen.
+    panel.show_sector("composite_ne", "SPC: Northeast")
+    assert panel._zoom is None and panel._region == "CONUS"
+
+    # Back walks the levels: drilled-in frame -> region -> index.
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._zoom is not None
+    panel.go_back()
+    assert panel._zoom is None and panel._region == "CONUS"
+    panel.go_back()
+    assert panel._region is None
+
+    # No box to drill into (a full disk, a floater that isn't scanning): the
+    # map says so instead of reframing on a guess.
+    panel.show_sector("composite_conus", "CONUS")
+    panel.on_pick("goes_east_fd", "Full Disk")
+    assert panel._zoom is None
+    assert "no fixed box" in panel.preview_cap.text()
+
+
+def test_a_pick_with_no_frame_to_drill_into_magnifies_what_is_drawn():
+    """The fallback under the drill-in. A box that is most of the map already is
+    declined by enter_zoom -- refetching it would spend a whole loop to hand
+    back the same picture -- so the pick magnifies the frames already draped
+    instead: a view transform, no fetch, animation still stepping, Fit the way
+    back out."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    panel.generate_chk.setChecked(False)
+    panel.show_sector("composite_se", "SPC: Southeast")
+    panel.on_pick("composite_se", "SPC: Southeast")   # drill in
+    assert panel._zoom is not None
+    assert panel.view._fitted                         # the frame IS the sector
+
+    # Picking it AGAIN from inside its own frame: nothing to drill, and the box
+    # fills the frame, so this is the magnify path declining to do anything
+    # silly rather than refetching.
+    before = panel._geo_panel.extent
+    panel.on_pick("composite_se", "SPC: Southeast")
+    assert panel._geo_panel.extent == before
+
+    # And on a page where the pick has a box that is only part of the map, but
+    # no frame of its own to fetch (a live floater), the view magnifies.
+    panel.go_back()
+    rect = panel._box_item("composite_se").sceneBoundingRect()
+    assert panel.view.zoom_to_rect(rect)
+    assert not panel.view._fitted
+    seen = panel.view.mapToScene(panel.view.viewport().rect()).boundingRect()
+    assert seen.contains(rect.center())
+    assert seen.width() < panel.scene.itemsBoundingRect().width()
+
+
+def test_the_frame_on_screen_bridges_the_refetch():
+    """Reframing the map used to blank it for as long as the fetch took, which
+    for a click that means "show me that zone" reads as the click having broken
+    something. So the frame that was up is cropped into the new one and draped
+    immediately, and the caption owns up to being a stand-in.
+
+    Its identity is checked, not just its geometry: a bird or product switch
+    reframes too, and the old sky must not stand in for the new one."""
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    panel.show_sector("composite_conus", "CONUS")
+    src = panel._geo_panel
+    img = QImage(600, 300, QImage.Format.Format_RGBA8888)
+    img.fill(QColor(10, 200, 250))
+    panel._anim_frames = [([(src, img)], "GOES · GeoColor · 05:00 UTC",
+                           ("GOES · GeoColor", "05:00 UTC"))]
+    panel._anim_idx = 0
+
+    panel.generate_chk.setChecked(False)
+    panel.on_pick("composite_se", "SPC: Southeast")
+    drilled = panel._geo_panel
+    assert drilled is not src
+    assert drilled._img_qimg is not None            # weather, not a blank map
+    # Cropped to the ground the new frame covers, not stretched from the whole
+    # old one: the crop is as much narrower than 600 px as the frame is than the
+    # region it came out of.
+    want = round(600 * (drilled.extent[1] - drilled.extent[0])
+                 / (src.extent[1] - src.extent[0]))
+    assert abs(drilled._img_qimg.width() - want) <= 2
+    assert "refetching" in panel.preview_cap.text()
+
+    # A product switch between the capture and the drape retires the stand-in.
+    panel.go_back()
+    panel._anim_frames = [([(panel._geo_panel, img)], "cap", None)]
+    panel._anim_idx = 0
+    panel._capture_bridge()
+    panel.set_product("14", refresh=False)
+    assert not panel._drape_bridge(panel._geo_panel)
+
+
+def test_an_unarmed_radar_pick_drills_into_the_cell_that_was_clicked():
+    """Same rule on the radar side, where the smaller zone is usually a
+    sub-sector cell. Those route through the custom-extent path (picked_key is
+    '__custom__', the box rides picked_extent), so the drill-in has to work off
+    the extent rather than off a key with a box in the catalog."""
+    panel = sector_map.RadarMapPanel(None)
+    _nav_panels.append(panel)
+    panel.generate_chk.setChecked(False)
+    panel.grid_combo.setCurrentIndex(2)             # 3x3 cells on the SPC boxes
+    cells = len(panel._quads)
+    assert cells
+    key = next(iter(panel._quads))
+    quad = panel._quads[key]
+    index_ppd = panel._main.ppd
+
+    panel.on_pick(key, panel._quad_labels[key])
+    assert panel._zoom[0] == "__custom__"
+    assert panel._zoom[2] == [round(v, 2) for v in quad]
+    assert panel._main.extent == sector_map.zoom_frame(panel._zoom[2])
+    assert panel._main.ppd > index_ppd
+    assert "drilled in" in panel.crumb.text()
+    assert "drilled in" in panel.preview_cap.text()
+    # The cell's own bounds are drawn as an edge — a quadrant cell is in no
+    # catalog, so this is the only place --extent's box is shown — and it is not
+    # a target on the frame it defines.
+    assert panel._frame_outline is not None
+    assert panel._box_item(key) is None
+    # A 3x3 of a 3x3 cell is not a view anyone asked for.
+    assert not panel.grid_combo.isEnabled()
+
+    # Back out to the level it came from, cells and all -- changing level used
+    # to drop every one of them while the combo still read "3x3 grid".
+    panel.go_back()
+    assert panel._zoom is None and panel._scope == "us"
+    assert len(panel._quads) == cells
+    assert panel.grid_combo.isEnabled()
+
+    # A whole mosaic is most of the map already: declined, and the pick falls
+    # back to framing the mosaic itself, whole.
+    panel.on_pick("conus", "CONUS")
+    assert panel._zoom is None
+    seen = panel.view.mapToScene(panel.view.viewport().rect()).boundingRect()
+    assert seen.contains(panel._main.rect_for(panel._mrms_extents["conus"]))
+
+
+def test_a_box_that_runs_past_the_limb_still_gets_the_part_it_can_see():
+    """Partly off the disk is not off the disk. _geos_frac_box returning None
+    is the caller's "no imagery" signal, and the continental views all run past
+    one bird's limb — North America from GOES-East is over the horizon in the
+    northwest — so an all-or-nothing test reported "Live imagery unavailable"
+    for a view that is two thirds visible. Offline: the geometry decides this,
+    no tiles are fetched."""
+    conus = [-130.5, -62.5, 21.5, 58.5]
+    na = [-170.0, -52.0, 7.0, 75.0]
+    na_padded = [-182.5, -49.0, -2.5, 77.5]        # the index view's framing
+
+    for box in (conus, na, na_padded):
+        frac = sector_map._geos_frac_box("goes-19", box)
+        assert frac is not None, box
+        fx0, fx1, fy0, fy1 = frac
+        assert 0.0 <= fx0 < fx1 <= 1.0, box
+        assert 0.0 <= fy0 < fy1 <= 1.0, box
+
+    # The one past the limb asks for a WIDER slice of the disk than CONUS does,
+    # so it isn't quietly collapsing to some tiny visible corner.
+    c, n = (sector_map._geos_frac_box("goes-19", b) for b in (conus, na))
+    assert (n[1] - n[0]) > (c[1] - c[0])
+
+    # A box on the far side of the planet is still None — that one really is
+    # off this bird's disk, and the caller wants to hear so.
+    assert sector_map._geos_frac_box("goes-19", [100.0, 160.0, 5.0, 35.0]) is None
+
+
+def test_geography_lines_stay_out_of_the_boxes_voice():
+    """Two rules the over-imagery geography has to keep. Every line is cyan
+    WRAPPED IN BLACK, so it survives a white cloud top and a night ocean in the
+    same frame; and the ocean/land boundary is its own colour, separate from the
+    political lines. Neither may take cyan_hi — that is the sector boxes' hover
+    and selected colour, and geography is backdrop."""
+    pal = sector_map.PAL
+    assert pal["m_line_wrap"] == "#000000"
+    assert pal["m_coast_hi"] != pal["m_border_hi"]      # ocean/land vs political
+    for token in ("m_coast_hi", "m_border_hi", "m_state_hi"):
+        assert pal[token] != pal["cyan_hi"], token
+
+
+
+
+def test_composite_hands_each_pixel_to_the_nearer_bird():
+    """The disks are merged BY VIEW GEOMETRY, not by fetch order. Stacking them
+    — first bird keeps everything it has, the rest fill the remainder — drew the
+    seam on the primary's LIMB, which is the worst line on the map for it: the
+    western third of North America came from GOES-East at 72 deg off nadir,
+    smeared and parallax-shifted, while GOES-West sat directly over it. Offline:
+    the geometry decides this, no tiles are fetched."""
+    na = [-182.5, -49.0, -2.5, 77.5]               # the index view's framing
+    east = sector_map._view_radius("goes-19", na, 200, 120)
+    west = sector_map._view_radius("goes-18", na, 200, 120)
+    assert east is not None and west is not None
+
+    # 0 at nadir, 1 at the limb: each bird's own sub-point is its minimum, and
+    # they are minima in DIFFERENT columns.
+    assert east.min() < 0.05 and west.min() < 0.05
+    assert east.argmin() != west.argmin()
+    assert np.isinf(east).any()                    # past the limb, not a number
+
+    # Over the eastern Pacific, GOES-West wins outright; over Florida,
+    # GOES-East does. Column index for a longitude on the 200-px grid:
+    col = lambda lon: int(round((lon - na[0]) / (na[1] - na[0]) * 199))
+    row = lambda lat: int(round((na[3] - lat) / (na[3] - na[2]) * 119))
+    assert west[row(35.0), col(-150.0)] < east[row(35.0), col(-150.0)]
+    assert east[row(28.0), col(-81.0)] < west[row(28.0), col(-81.0)]
+
+    # The crossover sits near the meridian halfway between the two sub-points
+    # (75 W and 137 W), NOT on either limb.
+    mid = row(40.0)
+    flip = [c for c in range(199)
+            if (east[mid, c] < west[mid, c]) != (east[mid, c + 1] < west[mid, c + 1])]
+    assert len(flip) == 1
+    lon = na[0] + flip[0] / 199.0 * (na[1] - na[0])
+    assert -112.0 < lon < -100.0, lon
+
+
+def test_composite_blend_feathers_the_handoff():
+    """No step at the crossover, and either bird alone is taken whole where the
+    other cannot see at all — a smeared limb pixel still beats bare basemap."""
+    h, w = 4, 9
+    base = np.zeros((h, w, 4), np.uint8)           # bird A: black, everywhere
+    base[..., 3] = 255
+    fill = np.zeros((h, w, 4), np.uint8)           # bird B: white, everywhere
+    fill[..., :3] = 255
+    fill[..., 3] = 255
+    # A ramps from nadir to limb left to right; B does the opposite, so they
+    # cross in the middle column.
+    a = np.tile(np.linspace(0.0, 0.4, w), (h, 1))
+    b = a[:, ::-1].copy()
+
+    merged = base.copy()
+    assert sector_map._blend_view_pair(merged, a, fill, b)
+    row = merged[0, :, 0].astype(int)
+    assert (np.diff(row) >= 0).all()               # monotonic: no step
+    assert row[0] == 0 and row[-1] == 255          # each bird owns its own side
+    assert 100 < row[w // 2] < 155                 # even split at the crossover
+    assert (merged[..., 3] == 255).all()
+
+    # Where the base bird is blind, the fill goes in whole, angle regardless.
+    blind = base.copy()
+    blind[:, :3, 3] = 0
+    far = np.full((h, w), 0.97)                    # bird B, right at its limb
+    assert sector_map._blend_view_pair(blind, a, fill, far)
+    assert (blind[:, :3, :3] == 255).all()
+    assert (blind[:, :3, 3] == 255).all()
+
+
+def test_second_disk_is_not_fetched_when_it_cannot_help():
+    """The cost guard is geometry, decided BEFORE the fetch: a bird that can
+    only repeat what is on screen at a worse angle never costs a round trip."""
+    ne = [-89.75, -64.0, 36.5, 51.75]              # SPC Northeast
+    epac = [-180.0, -75.0, 0.0, 35.0]              # E. Pacific basin
+    rad = lambda sid, box: sector_map._view_radius(sid, box, 120, 80)
+
+    # GOES-West adds nothing over New England...
+    assert not sector_map._view_helps(rad("goes-19", ne), rad("goes-18", ne))
+    # ...and GOES-East is worth having over the eastern Pacific's east half.
+    assert sector_map._view_helps(rad("goes-18", epac), rad("goes-19", epac))
+    # No geometry to judge on (a bird with no known sub-point) -> just fetch.
+    assert sector_map._view_helps(None, rad("goes-18", ne))
+    assert rad("nobody-home", ne) is None
+
+
+def test_composite_frames_are_paired_on_the_clock():
+    """The birds run on their own slot clocks, and the blend band is ground BOTH
+    of them see well — which is exactly where two frames ten minutes apart would
+    draw the same storm twice."""
+    assert sector_map._slot_of("2026-08-06 22:20 UTC") == "20260806222000"
+    assert sector_map._slot_of("not a timestamp") is None
+
+    frames = [(None, "2026-08-06 21:50 UTC"), (None, "2026-08-06 22:00 UTC"),
+              (None, "2026-08-06 22:10 UTC")]
+    assert sector_map._nearest_frame(frames, "2026-08-06 21:58 UTC")[1] \
+        == "2026-08-06 22:00 UTC"
+    # Across an hour boundary: five minutes is five minutes, however the slot
+    # digits read (215500 vs 220000 is 4500 apart as an integer).
+    hour = [(None, "2026-08-06 21:55 UTC"), (None, "2026-08-06 22:10 UTC")]
+    assert sector_map._nearest_frame(hour, "2026-08-06 22:00 UTC")[1] \
+        == "2026-08-06 21:55 UTC"
+    # Unparseable stamps fall back to the newest rather than raising.
+    assert sector_map._nearest_frame(frames, "???")[1] == "2026-08-06 22:10 UTC"
+    assert sector_map._nearest_frame([], "2026-08-06 22:10 UTC") is None
+
+
+def test_composite_declines_a_raster_it_cannot_line_up():
+    """The services size their own output — fetch_slider_map clamps past ~2.4
+    Mpx — so the two disks can come back on different grids. Half a map painted
+    at the wrong scale is worse than one bird's honest coverage."""
+    base = np.zeros((4, 9, 4), np.uint8)
+    base[..., 3] = 255
+    other = np.full((3, 7, 4), 255, np.uint8)
+    rad = np.zeros((4, 9))
+    assert not sector_map._blend_view_pair(base, rad, other, np.zeros((3, 7)))
+    assert (base[..., :3] == 0).all()               # untouched
+
+    # Right rasters, geometry sized to something else -> the plain gap fill,
+    # which needs no geometry at all.
+    fill = np.full((4, 9, 4), 255, np.uint8)
+    base[:, :2, 3] = 0
+    assert sector_map._blend_view_pair(base, np.zeros((2, 2)), fill, rad)
+    assert (base[:, :2, :3] == 255).all()           # the gap took the fill
+    assert (base[:, 2:, :3] == 0).all()             # the rest kept the base
+
+
+def test_databar_keeps_microns_out_of_millimetres():
+    """str.upper() maps the micro sign to a Greek capital Mu, which sets as a
+    plain M — so a caps pass turns '10.3µm' into '10.3 MM' and relabels
+    micrometres as millimetres on the face of the product. Every IR and WV
+    channel on the menu carries one."""
+    import fb_databar
+    line = fb_databar.bar_text("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
+    assert "µm" in line, line
+    assert "MM" not in line, line
+    assert "CLEAN IR WINDOW" in line            # the rest still capitalises
+    assert "  |  " in line                      # COD's separator
+
+
+def test_databar_sits_inside_the_map_not_under_the_plate():
+    """The strip goes ON the imagery, at the foot of the map axes — not below
+    the finished product. The picture is the part that travels: cropped out of
+    the plate and pasted somewhere, it has to take the caption with it."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])     # a map with a colorbar band
+    h = fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
+    assert 0.0 < h < 0.5
+
+    # Both rectangles are on the AXES, in axes fractions.
+    assert len(ax.patches) == 2                     # the band and its cyan lid
+    band, rule = sorted(ax.patches, key=lambda r: r.get_height(), reverse=True)
+    # Flush with the axes' own bottom edge, spanning its full width...
+    assert band.get_xy() == (0.0, 0.0)
+    assert band.get_width() == 1.0
+    assert abs(band.get_height() - h) < 1e-9
+    # ...the lid on top of it, not a box around it.
+    assert rule.get_height() < band.get_height()
+    assert abs((rule.get_xy()[1] + rule.get_height()) - h) < 1e-9
+
+    # One centred line, and NOTHING at figure level — a figure-level band is
+    # exactly what a caption under the colorbar would have been.
+    assert len(ax.texts) == 1
+    assert ax.texts[0].get_ha() == "center"
+    assert abs(ax.texts[0].get_position()[0] - 0.5) < 1e-9
+    assert not fig.patches and not fig.texts
+    plt.close(fig)
+
+
+def test_databar_takes_its_band_out_of_the_view_not_the_picture():
+    """The strip is opaque, so on a full disk it was cutting the southern limb
+    off mid-arc. It makes its own room instead: the map's bottom edge goes down
+    by the strip's height, and the band that opens up is outside the boundary
+    cartopy clips the imagery to — empty canvas, not picture."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import fb_databar
+
+    fig = plt.figure(figsize=(15, 10))          # the sat family's canvas
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.Geostationary(
+        central_longitude=140.7, satellite_height=35785863.0))
+    fig.canvas.draw()
+    box_before = ax.get_position()
+    lo_before, hi_before = ax.get_ylim()
+
+    h = fb_databar.draw_on_axes(ax, "Himawari-9 - IR 11.2 µm", "2026-08-11 00:10 UTC")
+    fig.canvas.draw()
+    box_after = ax.get_position()
+    lo_after, hi_after = ax.get_ylim()
+
+    assert 0.0 < h < 0.5
+    # The view grew DOWNWARD by exactly the strip's band: what used to be the
+    # bottom of the picture now sits on the bar's top edge, so the whole disk
+    # is above the strip instead of behind it.
+    assert hi_after == hi_before
+    assert abs((lo_before - lo_after) / (hi_after - lo_after) - h) < 1e-3
+    # Paid for out of the settled box's WIDTH -- its height, which every
+    # colorbar and save bbox in the family is measured against, is untouched.
+    assert abs(box_after.height - box_before.height) < 1e-9
+    assert box_after.width < box_before.width
+
+    # Once per axes: an animation reusing its figure must not walk the bottom
+    # edge down a band per frame.
+    fb_databar.draw_on_axes(ax, "Himawari-9 - IR 11.2 µm", "2026-08-11 00:20 UTC")
+    assert ax.get_ylim() == (lo_after, hi_after)
+    plt.close(fig)
+
+
+def test_databar_leaves_a_plain_axes_alone():
+    """On a map the extra band is margin outside the boundary; on an ordinary
+    axes it would just be a longer AXIS -- the meso cross-sections' pressure
+    scale hung below the surface to make room for a caption. Those keep the
+    strip over the plot."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.25, 0.9, 0.65])
+    ax.set_ylim(1000, 150)                      # a cross-section's pressure axis
+    h = fb_databar.draw_on_axes(ax, "HAFS-A W-E cross section", "F012")
+    assert 0.0 < h < 0.5
+    assert ax.get_ylim() == (1000, 150)
+    plt.close(fig)
+
+
+def test_databar_lifts_a_legend_it_would_cover():
+    """The radar frames anchor their hazard key at the map's LOWER LEFT, which
+    is the band the bar takes — and because the line is centred, a tall key eats
+    the start of it. The bar makes room for itself."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.1, 0.9, 0.8])
+    ax.plot([0, 1], [0, 1], label="Tornado Warning")
+    ax.plot([0, 1], [1, 0], label="Flood Warning")
+    leg = ax.legend(loc="lower left", fontsize=8)
+
+    fig.canvas.draw()
+    before = leg.get_window_extent(fig.canvas.get_renderer()).transformed(
+        ax.transAxes.inverted()).y0
+    h = fb_databar.draw_on_axes(ax, "MRMS Base Reflectivity", "2026-08-06 22:30 UTC")
+    fig.canvas.draw()
+    after = leg.get_window_extent(fig.canvas.get_renderer()).transformed(
+        ax.transAxes.inverted()).y0
+
+    assert before < h                                # it was in the way
+    assert after >= h - 1e-6                         # and now it is clear
+    plt.close(fig)
+
+
+def test_databar_switches_off():
+    """FB_DATABAR=0 draws nothing at all, rather than an empty black band."""
+    import os
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(8, 6))
+    ax = fig.add_axes([0.1, 0.1, 0.8, 0.8])
+    old = os.environ.get("FB_DATABAR")
+    os.environ["FB_DATABAR"] = "0"
+    try:
+        assert fb_databar.draw_on_axes(ax, "GOES-East", "2026-08-06 22:30 UTC") == 0.0
+        assert not ax.patches and not ax.texts
+    finally:
+        if old is None:
+            del os.environ["FB_DATABAR"]
+        else:
+            os.environ["FB_DATABAR"] = old
+    # Nothing to say is also nothing to draw.
+    assert fb_databar.draw_on_axes(ax, "", "") == 0.0
+    assert not ax.patches and not ax.texts
+    plt.close(fig)
+
+
+def test_seviri_slot_time_steps_one_repeat_cycle_per_frame():
+    """Every frame of a loop gets its OWN SEVIRI slot, aged past EUMETSAT's
+    near-real-time license gate.
+
+    Regression: the composite pane used to ask for a raw `now - 15min*offset`.
+    The newest few frames landed inside the ~65 min gate, EUMETSAT 403'd them,
+    and fetch_seviri's fallback -- which ignored the requested time entirely --
+    dropped all of them onto one shared scene. The end of a 48-frame Atlantic
+    loop rendered bit-identical on both panes (the GOES side is time-matched to
+    whatever slot Meteosat lands on), so the loop simply stopped moving while
+    the caption's clock kept counting."""
+    import sat
+
+    anchor = dt.datetime(2026, 8, 11, 4, 46, 17, tzinfo=dt.timezone.utc)
+    slots = [sat._seviri_slot_time(k, anchor) for k in range(48)]
+
+    assert len(set(slots)) == len(slots)
+    assert all(a - b == dt.timedelta(minutes=sat.SEVIRI_SLOT_MIN)
+               for a, b in zip(slots, slots[1:]))
+    # Snapped to the :00/:15/:30/:45 repeat-cycle grid...
+    assert all(s.minute % sat.SEVIRI_SLOT_MIN == 0 and s.second == 0 for s in slots)
+    # ...and even the newest frame clears the license gate.
+    assert (anchor - slots[0]) >= dt.timedelta(minutes=sat._SEVIRI_NRT_LAG_MIN)
+
+
+def test_seviri_slot_time_ignores_the_wall_clock_when_anchored():
+    """A long render must not walk the loop forward underneath itself.
+
+    Frames used to each call dt.now() when resolving their own slot, so a render
+    outlasting one 15-min repeat cycle -- routine at 48 frames -- left neighbours
+    colliding on a slot or skipping one, and drifted them off the slots the
+    pre-fetch had warmed (pushing workers into live Data Tailor jobs that hit the
+    3-customisation ceiling). sat_animate now resolves one origin per run."""
+    import sat
+
+    anchor = dt.datetime(2026, 8, 11, 4, 46, 17, tzinfo=dt.timezone.utc)
+
+    class _NoClock:
+        @staticmethod
+        def now(*a, **k):
+            raise AssertionError("dt.now() consulted despite an explicit anchor")
+
+    real = sat.dt
+    sat.dt = _NoClock
+    try:
+        anchored = [sat._seviri_slot_time(k, anchor) for k in (0, 7, 47)]
+        # The pre-fetch plan must land on exactly the slots the frames ask for.
+        plan = sat._seviri_prefetch_plan("composite_atlantic", 14, 48, anchor=anchor)
+        assert [p["date"] for p in plan] == [sat._seviri_slot_time(k, anchor)
+                                             for k in range(48)]
+    finally:
+        sat.dt = real
+
+    # An anchor 20 min later is a DIFFERENT origin; within one run it is shared.
+    assert anchored[0] != sat._seviri_slot_time(0, anchor + dt.timedelta(minutes=20))
+    assert sat._seviri_prefetch_plan("conus", 14, 12, anchor=anchor) == []
+    assert all(p["is_iodc"] for p in
+               sat._seviri_prefetch_plan("east_africa_iodc", 14, 4, anchor=anchor))
+
+
+def _two_bird_pair(gain, h=200, w=300):
+    """A scene both birds see, rendered darker by one of them by `gain`."""
+    rng = np.random.default_rng(7)
+    scene = rng.integers(40, 210, size=(h, w), dtype=np.int16)
+    def rgba(g):
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., :3] = np.clip(scene * g, 0, 255).astype(np.uint8)[..., None]
+        a[..., 3] = 255
+        return a
+    return rgba(1.0), rgba(gain)
+
+
+def test_second_bird_is_levelled_to_the_first():
+    """The composite birds' two halves must not read as a bright half and a dark
+    half joined down the middle.
+
+    Their map imagery comes from two different services -- CIRA's GeoColor for
+    the GOES disk, EUMETView's GeoColour for Meteosat-0 -- which render the same
+    cloud at materially different brightness. Geometry decides which bird owns a
+    pixel; exposure has to be reconciled first or the join is a visible step."""
+    base, fill = _two_bird_pair(0.75)          # fill renders ~25% darker
+    both = np.ones(base.shape[:2], bool)
+
+    before = abs(float(np.median(fill[..., :3])) - float(np.median(base[..., :3])))
+    levelled = sector_map._level_to(base, fill, both)
+    after = abs(float(np.median(levelled[..., :3])) - float(np.median(base[..., :3])))
+    assert after < before / 4, f"still {after:.1f} counts apart (was {before:.1f})"
+    assert levelled is not fill, "must not mutate the caller's raster in place"
+    assert (fill[..., 3] == levelled[..., 3]).all(), "alpha must survive levelling"
+
+
+def test_levelling_declines_rather_than_guessing():
+    """It corrects exposure; it does not invent one."""
+    base, fill = _two_bird_pair(0.75)
+    full = np.ones(base.shape[:2], bool)
+
+    # Too little shared ground to measure a ratio on.
+    tiny = np.zeros(base.shape[:2], bool)
+    tiny[:2, :2] = True
+    assert sector_map._level_to(base, fill, tiny) is fill
+    assert sector_map._level_to(base, fill, None) is fill
+
+    # Deep night on both sides: a ratio between two near-blacks is noise.
+    night_b, night_f = (b // 40 for b in _two_bird_pair(0.75))
+    assert sector_map._level_to(night_b, night_f, full) is night_f
+
+    # Already matched -- leave the bytes alone.
+    assert sector_map._level_to(base, base.copy(), full).tolist() == base.tolist()
+
+    # A flat raster has no ramp to fit against.
+    flat = np.zeros_like(fill)
+    flat[..., :3] = 90
+    flat[..., 3] = 255
+    assert sector_map._level_to(base, flat, full) is flat
+
+    # A wildly different scene is clamped, never allowed to blow out the map.
+    _, very_dark = _two_bird_pair(0.05)
+    out = sector_map._level_to(base, very_dark, full)
+    _lo, hi = sector_map._LEVEL_SPREAD_LIMITS
+
+    def _spread(a):
+        lum = a[..., :3].astype(float).mean(axis=2).ravel()
+        return float(np.percentile(lum, 90) - np.percentile(lum, 10))
+
+    grew = _spread(out) / max(_spread(very_dark), 1e-6)
+    assert grew <= hi + 0.05, f"contrast grew {grew:.2f}x, past the {hi} ceiling"
+
+
+def test_levelling_matches_a_curve_not_just_a_brightness():
+    """The halves differ by an enhancement RAMP, so level alone won't join them.
+
+    Modelled on the live 10.3 um measurement (2026-08-11): over the same ground
+    CIRA's IR ramp spanned 73..164 counts where EUMETView's spanned 23..150 --
+    3.2x apart at the dark end, 1.1x at the bright end. Correcting brightness
+    alone moved the mean quantile gap 43 -> 39 counts, which changed how the map
+    looked without joining the halves."""
+    rng = np.random.default_rng(11)
+    h, w = 200, 300
+    scene = rng.uniform(0.0, 1.0, size=(h, w))
+
+    def rgba(lo, hi):
+        a = np.zeros((h, w, 4), np.uint8)
+        a[..., :3] = (lo + scene * (hi - lo)).round().astype(np.uint8)[..., None]
+        a[..., 3] = 255
+        return a
+
+    base, fill = rgba(73, 164), rgba(23, 150)      # same scene, different ramps
+    both = np.ones((h, w), bool)
+    qs = [10, 25, 50, 75, 90]
+
+    def gap(a):
+        lum = lambda x: x[..., :3].astype(float).mean(axis=2)[both]
+        return float(np.abs(np.percentile(lum(a), qs)
+                            - np.percentile(lum(base), qs)).mean())
+
+    # What a brightness-only correction would manage, for contrast.
+    ratio = float(np.median(fill[..., :3])) and (
+        float(np.median(base[..., :3])) / float(np.median(fill[..., :3])))
+    scaled = fill.copy()
+    scaled[..., :3] = np.clip(fill[..., :3].astype(float) * ratio,
+                              0, 255).round().astype(np.uint8)
+
+    before, gain_only, after = gap(fill), gap(scaled), gap(sector_map._level_to(
+        base, fill, both))
+    assert after < 3.0, f"ramps still {after:.1f} counts apart"
+    assert after < gain_only / 4, (
+        f"no better than brightness alone ({after:.1f} vs {gain_only:.1f})")
+    assert before > 20.0, "test scene no longer models the measured mismatch"
+
+
+def test_blend_view_pair_levels_before_apportioning():
+    """The whole-map gap-fill path gets a levelled fill too, not just the
+    feathered geometry crossover."""
+    base, fill = _two_bird_pair(0.75)
+    base[:, 150:, 3] = 0                       # base blind over the right half
+    dark_before = float(np.median(fill[:, 150:, :3]))
+    # radii unknown -> _fill_gap fallback
+    assert sector_map._blend_view_pair(base, None, fill, None)
+    painted = float(np.median(base[:, 150:, :3]))
+    assert painted > dark_before * 1.2, "gap fill painted the unlevelled raster"
+
+
+def _stub_eumetview(monkeypatch, publish_every=1, cadence=10, cov=0.9):
+    """Stand in for the WMS: a distinct raster per PUBLISHED slot, and -- as the
+    real service does -- the newest published raster for any slot after it."""
+    import datetime as _dt
+    anchor = _dt.datetime(2026, 8, 11, 5, 30)
+    served = []
+
+    def _raster(slot_ix):
+        a = np.zeros((40, 60, 4), np.uint8)
+        a[..., :3] = (slot_ix * 7) % 251
+        a[..., 3] = np.where(np.arange(60)[None, :] < 60 * cov, 255, 0)
+        return a
+
+    def _frame(cfg, extent, w, h, when):
+        served.append(when)
+        back = int((anchor - when).total_seconds() // 60) // cadence
+        return _raster((back // publish_every) * publish_every), "MTG-I GeoColour"
+
+    monkeypatch.setattr(sector_map, "_eumetview_frame", _frame)
+    monkeypatch.setattr(sector_map, "_eumetview_walk",
+                        lambda cfg, e, w, h, sid=None:
+                        (_raster(0), anchor, "MTG-I GeoColour"))
+    monkeypatch.setattr(sector_map, "_eumetview_cov", {})
+    return anchor, served
+
+
+def test_eumetview_bird_returns_a_real_loop(monkeypatch):
+    """The Meteosat half of a composite picker must animate.
+
+    Regression: this path had no loop -- it answered with the single newest
+    frame -- so _nearest_frame handed that one frame to every frame of the GOES
+    loop and half the map sat still while weather moved on the other side."""
+    _stub_eumetview(monkeypatch)
+    fr = sector_map.fetch_map_imagery_loop("meteosat-0deg", [-95, 20, 0, 60],
+                                           700, 370, num_frames=6)
+    assert len(fr) == 6, f"got {len(fr)} frames, not a full-length loop"
+    assert [f[1] for f in fr] == sorted(f[1] for f in fr), "not oldest -> newest"
+    shots = {hashlib_md5(f[0]) for f in fr}
+    assert len(shots) == 6, f"only {len(shots)} distinct frames in a 6-frame loop"
+
+
+def test_eumetview_loop_drops_repeats_and_keeps_the_earliest_slot(monkeypatch):
+    """A slot the WMS hasn't published yet comes back as the previous raster.
+    Those must not enter the loop as separate frames stamped with a time whose
+    imagery they aren't."""
+    anchor, _served = _stub_eumetview(monkeypatch, publish_every=2)   # 20-min mosaic
+    fr = sector_map.fetch_map_imagery_loop("meteosat-0deg", [-95, 20, 0, 60],
+                                           700, 370, num_frames=4)
+    assert len({hashlib_md5(f[0]) for f in fr}) == len(fr), "repeats survived"
+    stamps = [f[1] for f in fr]
+    assert len(fr) == 4, f"reach did not make the count up: {stamps}"
+    # Published every 20 min, so kept slots are 20 min apart -- and each is the
+    # EARLIER of the pair that served that raster.
+    mins = [int(s[11:13]) * 60 + int(s[14:16]) for s in stamps]
+    assert all(b - a == 20 for a, b in zip(mins, mins[1:])), stamps
+
+
+def test_eumetview_loop_survives_a_dead_service(monkeypatch):
+    """No newest frame at all -> empty list, and the caller falls back to the
+    other bird rather than raising into the picker rebuild."""
+    monkeypatch.setattr(sector_map, "_eumetview_walk",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("502")))
+    assert sector_map.fetch_map_imagery_loop(
+        "meteosat-0deg", [-95, 20, 0, 60], 700, 370, num_frames=6) == []
+    monkeypatch.setattr(sector_map, "_eumetview_walk", lambda *a, **k: None)
+    assert sector_map.fetch_map_imagery_loop(
+        "meteosat-0deg", [-95, 20, 0, 60], 700, 370, num_frames=6) == []
+
+
+def hashlib_md5(a):
+    import hashlib
+    return hashlib.md5(np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
+
+
+def test_meteosat_ir_asks_for_the_enhanced_style():
+    """Both halves of a composite bird must be the same KIND of IR.
+
+    GeoServer publishes three styles against mtg_fd:ir105_hrfi and defaults to
+    none of them, so the Meteosat half came back plain greyscale next to
+    SLIDER's rainbow-enhanced band_13 half. style_02 is the ramp that matches
+    (measured 2026-08-11: coloured pixels 5.19% against band_13's 5.54%, hue
+    histograms 80% overlapping); style_01 is a purple/magenta palette."""
+    for code in ("14", "114"):
+        cfg, missing = sector_map._eumetview_cfg_for("meteosat-0deg", code)
+        day = cfg[0]
+        assert isinstance(day, tuple), f"code {code} asks for no style: {day!r}"
+        layer, style = day
+        assert layer == "mtg_fd:ir105_hrfi"
+        assert style.endswith("style_02"), style
+        assert missing is None
+
+    # A code with no style stays a bare layer name.
+    cfg, _ = sector_map._eumetview_cfg_for("meteosat-0deg", "2")
+    assert cfg[0] == "mtg_fd:vis06_hrfi"
+    # And the default view is untouched -- GeoColour is already colour.
+    cfg, _ = sector_map._eumetview_cfg_for("meteosat-0deg", None)
+    assert cfg[0] == "mtg_fd:rgb_geocolour"
+
+
+def test_getmap_sends_the_style_it_was_given(monkeypatch):
+    """A (layer, style) pair has to reach the WMS as STYLES, or the enhancement
+    silently falls back to the plain grey default."""
+    import datetime as _dt
+    sent = {}
+
+    class _Resp:
+        headers = {"Content-Type": "image/png"}
+        content = None
+
+    def _fake_get(url, **kw):
+        sent.update(kw.get("params", {}))
+        raise RuntimeError("stop here -- params captured")
+
+    monkeypatch.setattr("requests.get", _fake_get)
+    when = _dt.datetime(2026, 8, 11, 5, 30)
+    for layer, want_layer, want_style in (
+            (("mtg_fd:ir105_hrfi", "sty"), "mtg_fd:ir105_hrfi", "sty"),
+            ("mtg_fd:vis06_hrfi", "mtg_fd:vis06_hrfi", "")):
+        sent.clear()
+        try:
+            sector_map._eumetview_getmap(layer, [-95, 20, 0, 60], 64, 64, when)
+        except RuntimeError:
+            pass
+        assert sent.get("layers") == want_layer, sent.get("layers")
+        assert sent.get("styles") == want_style, sent.get("styles")

@@ -29,9 +29,9 @@ bundled helper tools — ships **inside the installer**. Nothing else to install
 
 Prebuilt installers bundle the whole runtime. Grab the newest one from the
 [**Releases page**](../../releases/latest) — that link always points at the
-current build, so nothing here goes stale between releases. See
-**[FrostByte-Install-Guide.pdf](FrostByte-Install-Guide.pdf)** for the
-illustrated, step-by-step version.
+current build, so nothing here goes stale between releases. The
+**[User Guide](docs/userguide/frostbyte_userguide.pdf)** has the illustrated,
+step-by-step version in its *Installing* section.
 
 ### Windows 10/11 (64-bit)
 
@@ -116,8 +116,8 @@ file goes and who sees it.
 
 | Document | What's in it |
 | --- | --- |
-| **[FrostByte_User_Guide.pdf](FrostByte_User_Guide.pdf)** | The complete manual: install + getting started, the field-by-field interface tour, **and** a **Product Catalog** documenting every product — grouped by family, each with a GUI screenshot and a real example render. |
-| **[FrostByte-Install-Guide.pdf](FrostByte-Install-Guide.pdf)** | Just the install + first-launch steps (shareable one-pager). |
+| **[User Guide](docs/userguide/frostbyte_userguide.pdf)** | The complete manual: installing and getting started, the field-by-field interface tour, and a walkthrough of every product family with real screenshots. The app opens it from the Jobs bar on any tab. |
+| **[Theory & Math](docs/theory/frostbyte_theory.pdf)** | The physics and numerics behind the products — what each diagnostic actually computes. Also on the Jobs bar. |
 | **[README.txt](README.txt)** | Post-install essentials: internet requirement, first-render-is-slow, caching, disk use, troubleshooting. |
 
 ## System requirements

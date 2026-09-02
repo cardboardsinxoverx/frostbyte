@@ -1317,7 +1317,7 @@ def seed_spots(ax, extent, points, *, chars=9):
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF", label_statements=True,
                 tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10,
-                spots=None):
+                spots=None, legend_box=None):
     """Draw pre-fetched `alerts` onto PlateCarree axis `ax`: a translucent fill
     plus a bold outline (black-stroked so it reads over both dark bed and bright
     echoes), highest-severity last. Statements (SPS/MWS) draw DASHED at a lighter
@@ -1396,14 +1396,35 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
 
     if legend and seen:
         handles, extra = alert_legend_handles(alerts)
-        leg = ax.legend(handles=handles, loc="lower left", fontsize=8,
-                        title=f"Active Hazards{f'  (+{extra} more)' if extra > 0 else ''}",
-                        framealpha=0.82, facecolor="#0b1016", edgecolor=accent,
-                        labelcolor="white", borderpad=0.6)
+        title = f"Active Hazards{f'  (+{extra} more)' if extra > 0 else ''}"
+        if legend_box is None:
+            leg = ax.legend(handles=handles, loc="lower left", fontsize=8,
+                            title=title, framealpha=0.82, facecolor="#0b1016",
+                            edgecolor=accent, labelcolor="white", borderpad=0.6)
+            title_pt = 9
+        else:
+            # A STRIP UNDER THE MAP, the map's own width (figure coords). In the
+            # corner the key is a panel parked on Nevada: it covers the ground
+            # it is describing, it moves whenever the hazards do, and on a busy
+            # day it grows down over the frame. Out here it is plate furniture,
+            # a fixed band between the image and the colorbar, and the map keeps
+            # all of itself.
+            #
+            # One row, expanded to fill the box: `mode="expand"` is what makes
+            # the key exactly as wide as the map rather than as wide as its
+            # longest label.
+            leg = ax.figure.legend(
+                handles=handles, loc="upper left", bbox_to_anchor=legend_box,
+                bbox_transform=ax.figure.transFigure, mode="expand",
+                ncol=max(1, len(handles)), fontsize=7, title=title,
+                framealpha=0.82, facecolor="#0b1016", edgecolor=accent,
+                labelcolor="white", borderpad=0.45, columnspacing=1.0,
+                handletextpad=0.5, handlelength=1.6, borderaxespad=0.0)
+            title_pt = 8
         if leg:
             leg.set_zorder(50)                      # above roads/cities/shields
             leg.get_title().set_color("white")
-            leg.get_title().set_fontsize(9)
+            leg.get_title().set_fontsize(title_pt)
             leg.get_title().set_fontweight("bold")
     return len(alerts)
 
