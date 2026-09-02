@@ -276,3 +276,66 @@ def test_enabling_twice_is_harmless(win):
     win._enable_tropical_globe()
     QApplication.processEvents()
     assert win._storm_globe_win is globe, "a second globe was built"
+
+
+class _Boot:
+    """A boot window that records what it was asked to wait for."""
+
+    def __init__(self):
+        self.waits = []
+        self.steps = []
+
+    def step(self, text, upto=None, detail=""):
+        self.steps.append(text)
+
+    def wait(self, done, timeout=0.0, text="", upto=None, detail=""):
+        # The predicate is recorded, not run: a QWebEngineView never finishes
+        # loading under the offscreen platform, so waiting on it here would
+        # time out and prove nothing. What is worth asserting is that the
+        # splash asks at all, and with a leash.
+        self.waits.append({"text": text, "upto": upto, "timeout": timeout,
+                           "done": done})
+
+    def finish(self, text="Ready."):
+        pass
+
+
+def test_the_splash_waits_for_the_storm_globe(win):
+    """Evan: build the globe during the splash. The Tropical tab's map IS
+    this page now, so a splash that closes before it has painted opens the
+    tab on a blank rectangle with 'building the SST field' over it."""
+    saved = (win.sat_map_panel, win.radar_map_panel, win._meso)
+    # The imagery and mesoanalysis warm-ups are real network work; this test
+    # is about the globe, so they are stood down for it.
+    win.sat_map_panel = win.radar_map_panel = win._meso = None
+    boot = _Boot()
+    try:
+        win.prewarm_imagery(boot)
+    finally:
+        win.sat_map_panel, win.radar_map_panel, win._meso = saved
+    globe_waits = [w for w in boot.waits if "storm globe" in w["text"].lower()]
+    assert globe_waits, [w["text"] for w in boot.waits]
+    w = globe_waits[0]
+    assert w["done"] == win._storm_globe_win.globe_ready
+    assert 0 < w["timeout"] <= 15, "the leash must be short"
+    assert w["upto"] and w["upto"] <= 1.0
+
+
+def test_the_globe_exists_before_the_splash_closes(win):
+    """Warmed whatever sub-tab was restored — the point is that the page is
+    loading while the boot bar is still on screen, not that Tropical happens
+    to be the tab you left it on."""
+    _goto(win, "Snow")
+    win._globe_tab_ready = False
+    win._enable_tropical_globe()
+    QApplication.processEvents()
+    assert win._storm_globe_win is not None
+    assert win._sub_tab_name(win.specialty_subtabs) == "Snow"
+
+
+def test_the_boot_line_names_what_is_opening(win):
+    """A bare 'Opening the storm globe…' says nothing about whether it is a
+    cached page or a first build; _meso_boot_detail sets the precedent."""
+    detail = win._storm_globe_boot_detail()
+    assert isinstance(detail, str) and detail
+    assert "systems" in detail

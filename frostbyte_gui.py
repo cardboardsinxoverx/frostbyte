@@ -3926,6 +3926,15 @@ class StormGlobeWindow(QWidget):
         if ok:
             self._timer.start(self.POLL_MS)
 
+    def globe_ready(self):
+        """Has a page actually painted? What the boot window waits on.
+
+        A QWebEngineView handed a page that has not finished loading is a
+        blank rectangle the size of the map, and the splash closing over one
+        is exactly the empty pane the Tropical tab used to open on.
+        """
+        return bool(self._ready)
+
     # -- the pick ----------------------------------------------------------
     def _poll(self):
         """Collect whatever the map is holding for us.
@@ -13251,9 +13260,44 @@ class WeatherLauncherApp(QMainWindow):
         # wait: this is the one warm-up whose value does not depend on being
         # finished before the user sees the app.
         QTimer.singleShot(2_000, self._trop_auto_start)
-        # The Tropical tab's map is the storm globe; safe to build one now
-        # that the window exists and the event loop is running.
-        QTimer.singleShot(0, self._enable_tropical_globe)
+
+        # THE STORM GLOBE, warmed and waited on the same way the
+        # mesoanalysis one is. Evan asked for both to be built during the
+        # splash, and for the same reason the 300 mb chart is: the Tropical
+        # tab's map IS this page now, so a splash that closes before it has
+        # painted opens the tab on a blank rectangle with "building the SST
+        # field" over it.
+        #
+        # Affordable because it is almost never a real build: rebuild()
+        # opens whatever is cached off local disk and only refreshes behind
+        # the page when that has gone stale. The leash is short for the same
+        # reason the meso one is — a page that has not landed in eight
+        # seconds is not worth holding the whole application shut for, and
+        # it goes on loading behind the launcher either way.
+        self._enable_tropical_globe()
+        globe = getattr(self, "_storm_globe_win", None)
+        if globe is not None and hasattr(globe, "globe_ready"):
+            try:
+                boot.wait(globe.globe_ready, timeout=8.0,
+                          text="Opening the storm globe…", upto=0.995,
+                          detail=self._storm_globe_boot_detail())
+            except Exception as e:                       # noqa: BLE001
+                logging.warning(f"Storm globe wait skipped: {e}")
+
+    def _storm_globe_boot_detail(self):
+        """The globe being opened, named: how fresh the build is, so the
+        boot line describes the page actually loading rather than a generic
+        one. Same idea as _meso_boot_detail."""
+        win = getattr(self, "_storm_globe_win", None)
+        try:
+            path = win.existing() if win is not None else None
+            if not path:
+                return "worldwide systems · first build"
+            built = time.strftime("%H:%M", time.localtime(
+                os.path.getmtime(path)))
+            return f"worldwide systems · tracks, cones, guidance · built {built}"
+        except (OSError, AttributeError, TypeError):
+            return "worldwide systems · tracks, cones, guidance"
 
     def _meso_boot_detail(self):
         """The landing view, named: the checked parameter and how fresh the
@@ -18931,6 +18975,32 @@ class WeatherLauncherApp(QMainWindow):
             if row is not None:
                 self._flash_row(row)
 
+    def _tropical_globe(self):
+        """The storm globe widget, built and already loading. One, ever.
+
+        Deliberately NOT tied to the Tropical tab being current: the splash
+        warms it (see prewarm_imagery) whatever sub-tab was restored, so the
+        tab is not a blank rectangle the first time it is opened. Hosting is
+        a separate step — _tropical_globe_host puts it in the tab when the
+        tab is looked at.
+        """
+        if fb_storm_globe is None or not HAVE_WEBENGINE:
+            return None
+        win = getattr(self, "_storm_globe_win", None)
+        if win is None:
+            win = StormGlobeWindow(self)
+            win.picked.connect(self._apply_active_storm)
+            win.pointPicked.connect(self._on_globe_point)
+            self._storm_globe_win = win
+            # Starts the page: a cached build opens off local disk in about
+            # a second, which is what makes waiting on it at the splash
+            # affordable. A stale one refreshes itself behind the page.
+            try:
+                win.rebuild()
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("storm globe build skipped: %s", e)
+        return win
+
     def _enable_tropical_globe(self):
         """Let the Tropical tab have its globe, now the window is up.
 
@@ -18944,6 +19014,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._globe_tab_ready = True
         try:
+            self._tropical_globe()          # build + start loading now
             self._rehome_specialty_map()
         except Exception as e:                           # noqa: BLE001
             logging.warning("tropical globe not hosted: %s", e)
@@ -18977,12 +19048,9 @@ class WeatherLauncherApp(QMainWindow):
         host = self._specialty_rail_hosts.get("Tropical")
         if host is None:
             return False
-        win = getattr(self, "_storm_globe_win", None)
+        win = self._tropical_globe()
         if win is None:
-            win = StormGlobeWindow(self)
-            win.picked.connect(self._apply_active_storm)
-            win.pointPicked.connect(self._on_globe_point)
-            self._storm_globe_win = win
+            return False
         if win.popped_out:
             # In its own window. The host keeps the stub pop_out left behind,
             # so the picker must still stay out of it.
@@ -18990,7 +19058,6 @@ class WeatherLauncherApp(QMainWindow):
         if win.parentWidget() is not host:
             host.layout().addWidget(win, 1)
             win.show()
-            QTimer.singleShot(0, win.rebuild)
         return True
 
     def _rehome_specialty_map(self):
@@ -20855,12 +20922,9 @@ class WeatherLauncherApp(QMainWindow):
                         "fb_storm_globe.py. Use 'Pick active storm…' "
                         "instead — it reads the same two feeds.")
             return
-        win = getattr(self, "_storm_globe_win", None)
+        win = self._tropical_globe()
         if win is None:
-            win = StormGlobeWindow(self)
-            win.picked.connect(self._apply_active_storm)
-            win.pointPicked.connect(self._on_globe_point)
-            self._storm_globe_win = win
+            return
         # It already lives in the Tropical tab, so this ENLARGES it rather
         # than opening a second copy. pop_out falls back to showing itself as
         # a plain window when it was never embedded.
