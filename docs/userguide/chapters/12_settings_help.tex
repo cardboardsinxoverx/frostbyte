@@ -82,6 +82,7 @@ references. Each button opens a four-page guide in a scrollable in-app view, wit
 \begin{optbox}[Available guides]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Satellite RGBs} & One guide per recipe---Day Cloud Phase, Nighttime Microphysics, Fire, Sandwich, Airmass, Dust (SAL), and Day Convection: the recipe, what every color means, and the common gotchas.\\
+\textbf{Single ABI bands} & One guide per raw channel, all sixteen: what the band measures, the ramp FrostByte paints it with, and where it feeds the RGB composites above. They sit in their own four-column grid keyed by channel number, which reads as a band picker---because that is how you actually reach for one. Every band guide renders \emph{the same synthetic scene} in its own units, so flipping between two of them compares the \emph{bands} rather than two different days.\\
 \textbf{Radio Wx charts} & How to read and apply the radio-weather products---MUF/foF2 ceilings, D-RAP blackouts, gray line, the space-weather dashboard and band conditions, the aurora disc, and VHF/UHF tropo ducting.\\
 \textbf{Bathymetry} & Reading the seabed charts---the three modes, every accepted location format, and why the reported grid cell size decides whether a depth is a survey or an average.\\
 \textbf{Skew-$T$ sounding} & A $20$-page reference illustrated with a real sounding: the traces and parcels, CAPE/CIN, level markers and the effective inflow bar, the hodograph and its kinematics, all three index tables, and the precipitation-type and storm-hazard logic with its actual thresholds. Ends with ordered severe, winter, and aviation checklists.\\
@@ -122,6 +123,14 @@ running count, and a resume banner puts you back where you stopped. That progres
 closing the app. Every lesson also has its own address, so the browser \uikey{Back} button
 works its way back through the ones you visited.
 \end{tipbox}
+
+\noindent
+\uikey{Save a copy to read anywhere} writes the whole course out as a \textbf{single
+self-contained HTML file}. The course reads its satellite, radar and NWS imagery out of a
+folder beside it, so the page on its own is not portable; the export folds those images in
+and hands back one file that opens on a machine with no FrostByte on it---a tablet, a
+phone, a thumb drive. The interactive labs come with it, and printing to PDF works from
+inside it.
 
 \section{Settings}
 
@@ -318,6 +327,7 @@ these PDFs in your system viewer:
 
 \begin{tipbox}
 \textbf{That's the tour.} You now know the whole app: pick a product, set its options,
-\uikey{Generate}, and read it in \menu{Preview}---then click the map for more, or export it to
-GIS. Everything else is just another product in the picker. Happy forecasting.
+\uikey{Generate}, and read it in the product window---then click the map for more,
+right-click it to ask what is already there, or export it to GIS. Everything else is just
+another product in the picker. Happy forecasting.
 \end{tipbox}
