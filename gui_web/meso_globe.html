@@ -108,6 +108,7 @@
   var _pending = null;      /* what the launcher's poll will collect */
   var _pendingText = null;  /* a right-click asking for the agency's prose */
   var _pendingDetail = null; /* a right-click asking a POINT to explain itself */
+  var _pendingPoint = null;  /* a left-click on open water: basin + waves */
   var _dragged = false;     /* a spin ends in a click; that is not a pick */
   /* The environment field the READER asked for, or null while they have
      not asked. Distinct from LY.env, which is what the current payload can
@@ -2759,7 +2760,20 @@
     var py = (e.clientY - r.top) * (cv.height / r.height);
     if (_dragged) { _dragged = false; return; }
     var hit = stormAt(px, py);
-    if (!hit) return;
+    if (!hit) {
+      /* NOT a miss any more. The storm globe is the Tropical tab's map now,
+         and the picker it replaced answered two more questions: which BASIN
+         you meant (aims the genesis outlook, shear map, SST and waves rows)
+         and which POINT (aims waves + bathymetry). A click on open water is
+         how you ask both, and it needs no basin boxes drawn to hit -- the
+         Qt side reads the basin off the latitude and longitude. */
+      var pt = detailAt(px, py);
+      if (!pt) { hud.textContent = "off the disc — drag to spin"; return; }
+      _pendingPoint = {lat: pt.lat, lon: pt.lon};
+      hud.textContent = "picked  " + fmtLat(pt.lat) + " " + fmtLon(pt.lon) +
+                        "  —  the basin rows and waves now aim here";
+      return;
+    }
     _pending = {id: hit.id, name: hit.name || "",
                 invest: !!hit.invest};
     /* say so on the map: the launcher is a window away and the click has
@@ -2771,6 +2785,10 @@
      so a pick can never be applied twice. */
   window.FB_TAKE_PICK = function () {
     var p = _pending; _pending = null; return p;
+  };
+  /* The open-water click, on the same poll and the same hand-over-once rule. */
+  window.FB_TAKE_POINT = function () {
+    var p = _pendingPoint; _pendingPoint = null; return p;
   };
 
   /* RIGHT-CLICK: what the warning agency actually wrote about this system.

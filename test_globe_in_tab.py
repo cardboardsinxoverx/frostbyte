@@ -1,0 +1,278 @@
+"""The storm globe lives in the Tropical tab; the button enlarges it.
+
+Evan: "the pop up storm globe can be the one in the main GUI, and then the
+storm globe button can just enlarge it." What that costs is the picker it
+replaces, which answered two questions the globe did not — which basin, and
+which point — so those are tested here too.
+"""
+# Import order is load-bearing, and test_storm_globe_gui.py's header says
+# why: QtWebEngine has to be imported before a QApplication exists, so the
+# platform is set, the app module is imported, and only THEN is the
+# QApplication made — at module level, never from a fixture.
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest                                                  # noqa: E402
+
+import fb_pickmap_data as D                                    # noqa: E402
+import frostbyte_gui as G                                      # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel               # noqa: E402
+
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
+
+pytestmark = pytest.mark.skipif(
+    G.fb_storm_globe is None or not G.HAVE_WEBENGINE,
+    reason="the embedded globe needs QtWebEngine and fb_storm_globe")
+
+_win = None
+
+
+@pytest.fixture(scope="module")
+def win():
+    global _win
+    if _win is None:
+        _win = G.WeatherLauncherApp()
+        _win._update_config = lambda **kv: None   # never write real settings
+        # The launcher does this a beat after the window is up; nothing may
+        # build a web view while it is still constructing (see
+        # _enable_tropical_globe).
+        _win._enable_tropical_globe()
+        QApplication.processEvents()
+    return _win
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _close_launcher():
+    """Close the window when the module is done.
+
+    Not politeness: the hub kicks a storm-feed fetch off the moment the
+    Tropical tab is shown, and a QThread still running when the interpreter
+    tears down ABORTS the process — the whole file dies after passing every
+    assertion. test_storm_globe_gui.py learned this first.
+    """
+    yield
+    global _win
+    if _win is not None:
+        try:
+            _win.close()
+        except Exception:                                      # noqa: BLE001
+            pass
+        _win = None
+
+
+def _goto(win, name):
+    sub = win.specialty_subtabs
+    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
+    sub.setCurrentIndex(names.index(name))
+    QApplication.processEvents()
+
+
+# --------------------------------------------------------------------------
+# where it lives
+# --------------------------------------------------------------------------
+def test_the_globe_is_the_tropical_tabs_map(win):
+    _goto(win, "Tropical")
+    globe = win._storm_globe_win
+    assert globe is not None, "no globe built for the Tropical tab"
+    assert globe.parentWidget() is win._specialty_rail_hosts["Tropical"]
+
+
+def test_the_picker_is_parked_not_stacked(win):
+    """One column, one world map. Handing the picker to the same host would
+    put two of them in it, and handing it back the way a non-rail tab does
+    also un-hides the strip above the tabs — which was a second world map on
+    screen above the globe."""
+    _goto(win, "Tropical")
+    host = win._specialty_rail_hosts["Tropical"]
+    assert win._specialty_panel.parentWidget() is not host
+    assert win._specialty_card.isHidden()
+
+
+def test_the_other_tabs_still_get_the_picker(win):
+    """Only Tropical's map is the globe. Snow does not want a 13 MB page to
+    pick a region box off."""
+    for name in ("Climate", "Snow", "Aviation"):
+        _goto(win, name)
+        assert win._specialty_panel.parentWidget() is \
+            win._specialty_rail_hosts[name], name
+
+
+def test_the_globe_is_built_once_and_kept(win):
+    _goto(win, "Tropical")
+    first = win._storm_globe_win
+    _goto(win, "Climate")
+    _goto(win, "Tropical")
+    assert win._storm_globe_win is first, "a second 13 MB page was built"
+    assert first.parentWidget() is win._specialty_rail_hosts["Tropical"]
+
+
+# --------------------------------------------------------------------------
+# enlarging
+# --------------------------------------------------------------------------
+def test_the_button_enlarges_rather_than_opening_a_copy(win):
+    _goto(win, "Tropical")
+    globe = win._storm_globe_win
+    assert not globe.popped_out
+    win.on_storm_globe()
+    QApplication.processEvents()
+    try:
+        assert globe.popped_out
+        assert globe.isWindow()
+        assert win._storm_globe_win is globe, "opened a second globe"
+    finally:
+        globe.put_back()
+        QApplication.processEvents()
+
+
+def test_a_stub_holds_its_place_in_the_tab(win):
+    """Otherwise the Tropical tab is a rail beside a hole."""
+    _goto(win, "Tropical")
+    globe = win._storm_globe_win
+    host = win._specialty_rail_hosts["Tropical"]
+    win.on_storm_globe()
+    QApplication.processEvents()
+    try:
+        stubs = [w for w in host.findChildren(QLabel)
+                 if w.parentWidget() is host]
+        assert stubs, "nothing left in the tab where the globe was"
+    finally:
+        globe.put_back()
+        QApplication.processEvents()
+
+
+def test_closing_the_window_puts_it_back(win):
+    """A close means 'done with the big view', not 'throw away the page'.
+    The class already had a closeEvent further down, and Python keeps the
+    LAST definition — a put-back added above it never ran."""
+    _goto(win, "Tropical")
+    globe = win._storm_globe_win
+    win.on_storm_globe()
+    QApplication.processEvents()
+    globe.close()
+    QApplication.processEvents()
+    assert not globe.popped_out
+    assert globe.parentWidget() is win._specialty_rail_hosts["Tropical"]
+
+
+def test_the_round_trip_survives_repetition(win):
+    _goto(win, "Tropical")
+    globe = win._storm_globe_win
+    host = win._specialty_rail_hosts["Tropical"]
+    for _ in range(3):
+        globe.pop_out()
+        QApplication.processEvents()
+        assert globe.popped_out
+        globe.put_back()
+        QApplication.processEvents()
+        assert globe.parentWidget() is host
+
+
+# --------------------------------------------------------------------------
+# what the picker used to answer
+# --------------------------------------------------------------------------
+def test_a_point_resolves_to_its_basin():
+    for lat, lon, want in ((25, -70, "Atlantic"), (15, -120, "E. Pacific"),
+                           (20, 140, "W. Pacific")):
+        got = D.basin_at(lat, lon)
+        assert got is not None, (lat, lon)
+        assert got["payload"].get("basin") == want, (lat, lon, got["label"])
+
+
+def test_the_south_pacific_works_from_either_side_of_the_dateline():
+    """It runs 135E east to South America, so one lon0..lon1 box cannot hold
+    it — two boxes, one payload."""
+    west, east = D.basin_at(-20, 170), D.basin_at(-20, -120)
+    assert west is not None and east is not None
+    assert west["payload"] == east["payload"]
+
+
+def test_open_water_outside_every_basin_aims_nothing():
+    assert D.basin_at(60, -30) is None       # North Atlantic, above the box
+    assert D.basin_at(0, 0) is None          # the Gulf of Guinea
+
+
+def test_a_longitude_the_long_way_round_still_lands():
+    """The page reports whatever its projection produced; 200E is 160W."""
+    assert D.basin_at(20, 200) is D.basin_at(20, -160)
+
+
+def test_clicking_open_water_aims_the_basin_rows(win):
+    _goto(win, "Tropical")
+    win.trop_outlook_basin.setCurrentText("W. Pacific")
+    win.shear_basin.setCurrentText("W. Pacific")
+    win.sst_basin.setCurrentText("W. Pacific")
+    win._on_globe_point(25.0, -70.0)
+    QApplication.processEvents()
+    assert win.trop_outlook_basin.currentText() == "Atlantic"
+    assert win.shear_basin.currentText() == "Atlantic"
+    assert win.sst_basin.currentText() == "Atlantic"
+    assert win.tcace_target.text() == "AL"
+
+
+def test_the_same_click_aims_waves_and_bathymetry(win):
+    """One gesture, both answers — the picker needed two."""
+    _goto(win, "Tropical")
+    win._on_globe_point(15.0, -120.0)
+    QApplication.processEvents()
+    assert win.wave_pt.text() == "15/-120"
+    assert win.bathy_loc.text() == "15/-120"
+
+
+def test_a_click_outside_every_basin_leaves_the_basin_rows_alone(win):
+    _goto(win, "Tropical")
+    win.trop_outlook_basin.setCurrentText("Atlantic")
+    win._on_globe_point(60.0, -30.0)
+    QApplication.processEvents()
+    assert win.trop_outlook_basin.currentText() == "Atlantic"
+
+
+# --------------------------------------------------------------------------
+# the wire
+# --------------------------------------------------------------------------
+def test_an_older_cached_page_still_hands_over_a_pick(win):
+    """The build is cached and a stale page opens instantly by design, so a
+    globe built before FB_TAKE_POINT existed returns TWO entries. Requiring
+    three would have broken the storm pick on every one of them."""
+    globe = win._storm_globe_win
+    seen = []
+    globe.picked.connect(lambda sid, nm: seen.append(sid))
+    globe._got_action([{"id": "AL052026", "name": "FIVE"}, None])
+    QApplication.processEvents()
+    assert seen == ["AL052026"]
+
+
+def test_a_malformed_point_is_ignored(win):
+    globe = win._storm_globe_win
+    got = []
+    globe.pointPicked.connect(lambda a, b: got.append((a, b)))
+    for bad in (None, {}, {"lat": "x", "lon": 1}, {"lat": 1}, "nope"):
+        globe._got_point(bad)
+    QApplication.processEvents()
+    assert got == []
+    globe._got_point({"lat": 12.5, "lon": -80.25})
+    QApplication.processEvents()
+    assert got == [(12.5, -80.25)]
+
+
+def test_both_startup_paths_enable_the_globe():
+    """prewarm_imagery is the splash path. A broken fb_splash falls through
+    to a plain show(), and the tropical auto-build already had to be started
+    there separately — the globe has the same shape and the same gap: without
+    this the Tropical tab would silently have no map."""
+    import re
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "frostbyte_gui.py"), encoding="utf-8").read()
+    calls = re.findall(r"_enable_tropical_globe\b", src)
+    # one def, one call per startup path
+    assert len(calls) >= 3, f"only {len(calls)} references — a path is missing"
+
+
+def test_enabling_twice_is_harmless(win):
+    """Both paths may run; the splash one and the cold-start one are not
+    mutually exclusive on every platform."""
+    globe = win._storm_globe_win
+    win._enable_tropical_globe()
+    win._enable_tropical_globe()
+    QApplication.processEvents()
+    assert win._storm_globe_win is globe, "a second globe was built"

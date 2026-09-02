@@ -168,6 +168,35 @@ _BASINS = [
          payload={"kind": "basin", "ace": "SH"}),
 ]
 
+def basin_at(lat, lon):
+    """The tropical basin a point falls in, as its _BASINS payload, or None.
+
+    The storm globe is the Tropical tab's map now, and it draws no basin
+    boxes — so a click on open water asks which basin it landed in rather
+    than which rectangle it hit. Same boxes either way; only the question
+    is turned around, which also means you no longer have to find the box's
+    edge to aim a row at the Atlantic.
+
+    Boxes are (lon0, lon1, lat0, lat1). The South Pacific is two of them
+    because it crosses the antimeridian, and both carry the same payload,
+    so the first hit is the answer whichever half was clicked.
+    """
+    try:
+        lat = float(lat)
+        lon = float(lon)
+    except (TypeError, ValueError):
+        return None
+    while lon > 180.0:
+        lon -= 360.0
+    while lon < -180.0:
+        lon += 360.0
+    for b in _BASINS:
+        lon0, lon1, lat0, lat1 = b["box"]
+        if lat0 <= lat <= lat1 and lon0 <= lon <= lon1:
+            return b
+    return None
+
+
 SPECIALTY_MODES = {
     "Tropical": dict(
         view=WORLD_EXTENT, grat=30, boxes=_BASINS, discs=[], badges=[],

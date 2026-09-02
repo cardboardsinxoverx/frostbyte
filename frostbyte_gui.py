@@ -3557,7 +3557,7 @@ class AirSigmetWindow(QDialog):
             "missing."))
 
 
-class StormGlobeWindow(QDialog):
+class StormGlobeWindow(QWidget):
     """The tropical picker as a MAP.
 
     The launcher's other way to pick a storm is a dropdown of ATCF ids, and a
@@ -3591,6 +3591,11 @@ class StormGlobeWindow(QDialog):
     """
 
     picked = pyqtSignal(str, str)          # ATCF id, storm name
+    # A click on open water: the basin rows and the wave/bathymetry rows both
+    # aim at it. The picker this globe replaced answered these with basin
+    # boxes; here the point itself is the question — see fb_pickmap_data
+    # .basin_at.
+    pointPicked = pyqtSignal(float, float)     # lat, lon
 
     POLL_MS = 200
 
@@ -3600,14 +3605,15 @@ class StormGlobeWindow(QDialog):
         self._proc = None
         self._stage = ""
         self.setWindowTitle("FrostByte — Tropical Systems")
-        # A real top-level window with the full button set and its own
-        # taskbar entry, same reasoning as HtmlWindow: this is read beside
-        # the launcher for as long as the shift lasts, not dismissed.
-        self.setWindowFlags(Qt.WindowType.Window
-                            | Qt.WindowType.WindowMinimizeButtonHint
-                            | Qt.WindowType.WindowMaximizeButtonHint
-                            | Qt.WindowType.WindowCloseButtonHint)
-        self.resize(*size)
+        # Where it came from when it is popped out: (layout, index, stretch),
+        # or None while it is living in the tab. Same shape as MesoPanel's,
+        # and for the same reason — the page, the camera and the build in
+        # flight are state on THIS widget, so it is reparented, never rebuilt.
+        self._home = None
+        self._stub = None
+        self._geo = None
+        self._owner = parent
+        self._popsize = size
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -3626,6 +3632,13 @@ class StormGlobeWindow(QDialog):
             "click after a synoptic hour and rarely between them.")
         self._refresh_btn.clicked.connect(lambda: self.rebuild(force=True))
         bar.addWidget(self._refresh_btn)
+        self._pop_btn = QPushButton("\u29c9 Enlarge")
+        self._pop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pop_btn.setToolTip(
+            "Open the globe in its own window — bigger, and it stays up "
+            "beside the rows while you work. Close it to put it back.")
+        self._pop_btn.clicked.connect(self.toggle_popout)
+        bar.addWidget(self._pop_btn)
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -3654,6 +3667,84 @@ class StormGlobeWindow(QDialog):
         self._view.loadFinished.connect(self._load_done)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
+
+    # -- in the tab, or in a window ---------------------------------------
+    # The globe lives in the Tropical tab and the "Storm globe…" button
+    # enlarges it, rather than the globe being a window the button conjures.
+    # Evan: "the pop up storm globe can be the one in the main GUI, and then
+    # the storm globe button can just enlarge it."
+    #
+    # Reparented, never rebuilt — the page on screen, the camera the user
+    # spun it to, and any build in flight are all state on this widget, and
+    # a rebuild costs a subprocess and a 13 MB page. Straight from MesoPanel,
+    # which does the same trip for the mesoanalysis pane.
+    @property
+    def popped_out(self):
+        return self._home is not None
+
+    def toggle_popout(self):
+        self.put_back() if self.popped_out else self.pop_out()
+
+    def pop_out(self):
+        """Become a top-level window, leaving a placeholder in the tab."""
+        if self.popped_out:
+            self.raise_()
+            self.activateWindow()
+            return
+        lay = self.parentWidget().layout() if self.parentWidget() else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if lay is None or idx < 0:
+            # Never embedded (no rail host, or fb_pickmap missing). Show it
+            # as the standalone window it used to be and leave it at that.
+            self.setWindowFlags(Qt.WindowType.Window
+                                | Qt.WindowType.WindowMinimizeButtonHint
+                                | Qt.WindowType.WindowMaximizeButtonHint
+                                | Qt.WindowType.WindowCloseButtonHint)
+            self.resize(*self._popsize)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            return
+        self._home = (lay, idx, lay.stretch(idx))
+        stub = QLabel("The storm globe is open in its own window.\n"
+                      "Close it, or press \u29c9 Put back, to return it here.")
+        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        stub.setObjectName("Muted")
+        stub.setWordWrap(True)
+        self._stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._home[2])
+        self.setParent(self._owner, Qt.WindowType.Window)
+        # All three named explicitly: a plain Qt.Window gets a close button
+        # and nothing else on most window managers, which would leave a
+        # full-screen globe with no way onto the taskbar.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.setGeometry(self._geo) if self._geo is not None \
+            else self.resize(*self._popsize)
+        self._pop_btn.setText("\u29c9 Put back")
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def put_back(self):
+        """Return to the Tropical tab."""
+        if not self.popped_out:
+            return
+        lay, idx, stretch = self._home
+        self._geo = self.geometry()        # remembered for the next enlarge
+        self._home = None
+        stub, self._stub = self._stub, None
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._pop_btn.setText("\u29c9 Enlarge")
+        self.show()
 
     # -- the build ---------------------------------------------------------
     def out_dir(self):
@@ -3850,16 +3941,34 @@ class StormGlobeWindow(QDialog):
             return
         try:
             run("[window.FB_TAKE_PICK ? window.FB_TAKE_PICK() : null,"
-                " window.FB_TAKE_TEXT ? window.FB_TAKE_TEXT() : null]",
+                " window.FB_TAKE_TEXT ? window.FB_TAKE_TEXT() : null,"
+                " window.FB_TAKE_POINT ? window.FB_TAKE_POINT() : null]",
                 self._got_action)
         except Exception:                                     # noqa: BLE001
             pass
 
     def _got_action(self, got):
-        if not isinstance(got, list) or len(got) != 2:
+        # Length-tolerant: an OLD page on disk (the build is cached, and a
+        # stale one opens instantly by design) has no FB_TAKE_POINT and
+        # returns two entries, not three. Requiring three would break the
+        # storm pick on every globe built before this shipped.
+        if not isinstance(got, list) or len(got) < 2:
             return
         self._got_pick(got[0])
         self._got_text_request(got[1])
+        if len(got) > 2:
+            self._got_point(got[2])
+
+    def _got_point(self, got):
+        """A click on open water, handed over once."""
+        if not isinstance(got, dict):
+            return
+        try:
+            lat = float(got.get("lat"))
+            lon = float(got.get("lon"))
+        except (TypeError, ValueError):
+            return
+        self.pointPicked.emit(lat, lon)
 
     def _got_pick(self, got):
         if not isinstance(got, dict):
@@ -3954,6 +4063,15 @@ class StormGlobeWindow(QDialog):
         return win
 
     def closeEvent(self, ev):
+        # Closing the ENLARGED window returns the globe to the Tropical tab
+        # instead of tearing it down: the page, the camera and any build in
+        # flight live on this widget, and a close here means "done with the
+        # big view", not "throw away the 13 MB page and start again". Ahead
+        # of the teardown below, which is for the globe going away for good.
+        if self.popped_out:
+            ev.ignore()
+            self.put_back()
+            return
         self._timer.stop()
         proc, self._proc = self._proc, None
         if proc is not None:
@@ -13133,6 +13251,9 @@ class WeatherLauncherApp(QMainWindow):
         # wait: this is the one warm-up whose value does not depend on being
         # finished before the user sees the app.
         QTimer.singleShot(2_000, self._trop_auto_start)
+        # The Tropical tab's map is the storm globe; safe to build one now
+        # that the window exists and the event loop is running.
+        QTimer.singleShot(0, self._enable_tropical_globe)
 
     def _meso_boot_detail(self):
         """The landing view, named: the checked parameter and how fresh the
@@ -18599,6 +18720,30 @@ class WeatherLauncherApp(QMainWindow):
 
         self._run_ai(_work, _done)
 
+    def _on_globe_point(self, lat, lon):
+        """A click on open water on the storm globe.
+
+        The picker this globe replaced answered two questions with two
+        gestures: click a BASIN BOX to aim the genesis outlook, shear map,
+        SST and waves rows, and click open ocean to aim waves + bathymetry
+        at a point. The globe draws no boxes, so one click answers both —
+        the basin is read off the latitude and longitude, and the point is
+        passed through unchanged.
+
+        Better than the boxes it replaces, as it happens: you no longer have
+        to find a rectangle's edge to aim a row at the Atlantic.
+        """
+        basin = fb_pickmap_data.basin_at(lat, lon)
+        if basin is not None:
+            try:
+                self._on_specialty_action(dict(basin["payload"]))
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("globe basin aim skipped: %s", e)
+        try:
+            self._on_specialty_point(lat, lon)
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("globe point aim skipped: %s", e)
+
     def _on_specialty_point(self, lat, lon):
         """A click on bare map in a mode that takes one."""
         mode = fb_pickmap_data.SPECIALTY_MODES.get(self._specialty_mode or "")
@@ -18786,6 +18931,68 @@ class WeatherLauncherApp(QMainWindow):
             if row is not None:
                 self._flash_row(row)
 
+    def _enable_tropical_globe(self):
+        """Let the Tropical tab have its globe, now the window is up.
+
+        Two steps because the map is a web view: nothing may build one while
+        the launcher is still being constructed, and the tab may already BE
+        on Tropical by the time it is (the sub-tab is restored from last
+        session), so the first rehome has to be asked for rather than waited
+        for.
+        """
+        if getattr(self, "_globe_tab_ready", False):
+            return
+        self._globe_tab_ready = True
+        try:
+            self._rehome_specialty_map()
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("tropical globe not hosted: %s", e)
+
+    def _tropical_globe_host(self, name):
+        """Put the storm globe in the Tropical tab, built on first arrival.
+
+        Tropical is the one sub-tab whose map wants to BE the storm globe —
+        the picker's basin boxes and dots answer "where", and the globe
+        answers it with the tracks, cones, guidance and ocean underneath.
+        The other seven keep the picker, which is why the panel is hosted
+        per-tab rather than swapped globally.
+
+        Lazily: the globe is a 13 MB page a subprocess builds in two stages,
+        and paying for it on every launch whether or not the tab is opened
+        is the reason it used to be a window you asked for.
+
+        Returns True when the globe owns this tab's map host, so the caller
+        knows not to send the shared picker into it as well.
+        """
+        if name != "Tropical" or fb_storm_globe is None or not HAVE_WEBENGINE:
+            return False
+        if not getattr(self, "_globe_tab_ready", False):
+            # NOT during construction. _apply_specialty_mode fires while
+            # setup_specialty_plots_tab is still adding sub-tabs, and building
+            # a QWebEngineView there aborts the process outright — and would
+            # make every GUI test that constructs a launcher pay for a 13 MB
+            # page and a web process it never looks at. The flag is set once
+            # the window is up (see prewarm_imagery).
+            return False
+        host = self._specialty_rail_hosts.get("Tropical")
+        if host is None:
+            return False
+        win = getattr(self, "_storm_globe_win", None)
+        if win is None:
+            win = StormGlobeWindow(self)
+            win.picked.connect(self._apply_active_storm)
+            win.pointPicked.connect(self._on_globe_point)
+            self._storm_globe_win = win
+        if win.popped_out:
+            # In its own window. The host keeps the stub pop_out left behind,
+            # so the picker must still stay out of it.
+            return True
+        if win.parentWidget() is not host:
+            host.layout().addWidget(win, 1)
+            win.show()
+            QTimer.singleShot(0, win.rebuild)
+        return True
+
     def _rehome_specialty_map(self):
         """Put the hub map where the current sub-tab wants it.
 
@@ -18805,7 +19012,22 @@ class WeatherLauncherApp(QMainWindow):
         if panel is None or card is None:
             return
         name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
+        globe = self._tropical_globe_host(name)
         host = self._specialty_rail_hosts.get(name)
+        if globe:
+            # Tropical's map IS the storm globe now. Sending the picker into
+            # the same host would stack two world maps in one column, so it
+            # is PARKED — back in the strip above the tabs, which stays
+            # hidden. Handing it back the way a non-rail tab would also
+            # un-hides that strip, which put a second world map on screen
+            # above the globe.
+            try:
+                if panel.parentWidget() is not card:
+                    self._specialty_card_box.addWidget(panel)
+                card.setVisible(False)
+            except RuntimeError:
+                pass
+            return
         try:
             if host is not None:
                 if panel.parentWidget() is not host:
@@ -20637,12 +20859,14 @@ class WeatherLauncherApp(QMainWindow):
         if win is None:
             win = StormGlobeWindow(self)
             win.picked.connect(self._apply_active_storm)
+            win.pointPicked.connect(self._on_globe_point)
             self._storm_globe_win = win
-        win.show()
-        win.raise_()
-        win.activateWindow()
-        # After show(), so the window is on screen while the feeds answer
-        # rather than appearing when they do.
+        # It already lives in the Tropical tab, so this ENLARGES it rather
+        # than opening a second copy. pop_out falls back to showing itself as
+        # a plain window when it was never embedded.
+        win.pop_out()
+        # After it is on screen, so the feeds answer into a visible map
+        # rather than the map appearing when they do.
         win.rebuild()
 
     # What a rendered storm product is called, read off the END of its
@@ -23145,11 +23369,12 @@ if __name__ == "__main__":
     else:
         win.show()
         # The cold start with no boot window never runs prewarm_imagery, which
-        # is where the tropical auto-build is normally kicked off. Start it
-        # here too, so a broken fb_splash costs the splash screen and not the
-        # Tropical tab as well. Idempotent by design — the splash path calling
-        # it as well would be harmless.
+        # is where the tropical auto-build and the Tropical tab's globe are
+        # normally kicked off. Start both here too, so a broken fb_splash
+        # costs the splash screen and not the Tropical tab as well. Both are
+        # idempotent — the splash path calling them as well is harmless.
         QTimer.singleShot(2_000, win._trop_auto_start)
+        QTimer.singleShot(0, win._enable_tropical_globe)
     # Fired after show() and off the GUI thread, so a slow or unreachable
     # GitHub can never delay the window appearing. Reports only when there is
     # actually a newer release; silent otherwise, including on failure.
