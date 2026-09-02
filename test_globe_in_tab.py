@@ -406,3 +406,63 @@ def test_the_layout_pass_survives_a_missing_tab_strip(win):
         win._layout_web_tabs()          # must not raise
     finally:
         win.tabs = saved
+
+
+# --------------------------------------------------------------------------
+# keeping the environment layers warm
+# --------------------------------------------------------------------------
+def test_the_gfs_cache_is_not_in_tmp():
+    """It was tempfile.gettempdir(): a 15 MB npz per six-hourly cycle on the
+    small root SSD (82% full here) while the install lives on the M.2 — and
+    /tmp is cleared on reboot, so the first look at the tropical globe after
+    every restart paid the whole NOMADS fetch again and the ENVIRONMENT
+    selections took a minute to appear."""
+    import fb_paths
+    import fb_storm_globe as SG
+    d = SG._gfs_cache_dir()
+    assert d.startswith(fb_paths.CACHE_DIR), d
+    assert not d.startswith("/tmp"), d
+
+
+def test_the_gfs_cache_dir_survives_a_broken_cache_root(monkeypatch):
+    """It runs inside the build subprocess; a cache root it cannot make is
+    not a reason to fail the globe."""
+    import fb_storm_globe as SG
+    monkeypatch.setattr(SG.os, "makedirs",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("no")))
+    d = SG._gfs_cache_dir()
+    assert isinstance(d, str) and d
+
+
+def test_the_globe_refreshes_itself(win):
+    """A stale page is a stale map now that the globe IS the tab's map, and
+    the rebuild is also what keeps the environment subset warm."""
+    calls = []
+    globe = win._storm_globe_win
+    real = globe.rebuild
+    globe.rebuild = lambda *a, **k: calls.append(1)
+    was = win.trop_auto.isChecked()
+    try:
+        win.trop_auto.setChecked(True)
+        win._storm_globe_auto_tick()
+        assert calls, "the globe was never asked to refresh"
+    finally:
+        globe.rebuild = real
+        win.trop_auto.setChecked(was)
+
+
+def test_auto_off_means_no_background_globe_work(win):
+    """Someone who turned the Tropical tab's Auto off is asking for no
+    background work on this tab, and this is background work on this tab."""
+    calls = []
+    globe = win._storm_globe_win
+    real = globe.rebuild
+    globe.rebuild = lambda *a, **k: calls.append(1)
+    was = win.trop_auto.isChecked()
+    try:
+        win.trop_auto.setChecked(False)
+        win._storm_globe_auto_tick()
+        assert calls == []
+    finally:
+        globe.rebuild = real
+        win.trop_auto.setChecked(was)

@@ -1413,6 +1413,34 @@ GFS_LEVELS = (200, 500, 850)
 _GFS_CACHE_TAG = "fb_stormglobe_gfs"
 
 
+def _gfs_cache_dir():
+    """Where the GFS subset is kept between runs.
+
+    NOT tempfile.gettempdir(). That put a 15 MB npz per six-hourly cycle on
+    the root filesystem — which on this machine is the small SSD, 82% full,
+    while the whole install deliberately lives on the M.2 — and, worse,
+    /tmp is cleared on reboot. So the FIRST look at the tropical globe after
+    every restart paid the full NOMADS fetch again, and the environment
+    selections took a minute to appear that they did not need to take.
+
+    fb_paths.CACHE_DIR is where every other NOMADS pull already goes (RTOFS,
+    GFS-Wave, the topo tiles), which also means the once-per-boot cache
+    sweep can see it.
+    """
+    try:
+        import fb_paths
+        d = os.path.join(fb_paths.CACHE_DIR, "storm_globe")
+    except Exception:                                          # noqa: BLE001
+        import tempfile
+        return tempfile.gettempdir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        import tempfile
+        return tempfile.gettempdir()
+    return d
+
+
 def _gfs_fields(timeout=180):
     """One global GFS f000 subset carrying every environment layer's input.
 
@@ -1427,7 +1455,6 @@ def _gfs_fields(timeout=180):
     Cached per cycle beside the other NOMADS pulls; a cache hit makes the
     whole environment half of a rebuild free.
     """
-    import tempfile
     import requests
     now = datetime.now(timezone.utc)
     base = (now - timedelta(hours=3, minutes=30)).replace(
@@ -1437,7 +1464,7 @@ def _gfs_fields(timeout=180):
              + "&lev_mean_sea_level=on"
              + "&lev_entire_atmosphere_%5C%28considered_as_a_single_layer%5C%29=on")
     var_q = ("&var_UGRD=on&var_VGRD=on&var_RH=on&var_PWAT=on&var_PRMSL=on")
-    tmp = tempfile.gettempdir()
+    tmp = _gfs_cache_dir()
     for k in range(5):
         cyc = newest - timedelta(hours=6 * k)
         key = cyc.strftime("%Y%m%d%H")

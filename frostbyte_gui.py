@@ -13293,6 +13293,18 @@ class WeatherLauncherApp(QMainWindow):
         # seconds is not worth holding the whole application shut for, and
         # it goes on loading behind the launcher either way.
         globe = getattr(self, "_storm_globe_win", None)
+        if globe is not None:
+            # KEPT current, the way the mesoanalysis globe is. It is the
+            # Tropical tab's map now, so a stale page is a stale map — and
+            # the rebuild also refreshes the GFS environment subset, which
+            # is the difference between the ENVIRONMENT selections being
+            # there when you open the tab and waiting on a 15 MB NOMADS
+            # fetch. That fetch is cached per six-hourly cycle, so without
+            # this the first look after each new cycle pays for it.
+            self._storm_globe_timer = QTimer(self)
+            self._storm_globe_timer.timeout.connect(
+                self._storm_globe_auto_tick)
+            self._storm_globe_timer.start(STORM_GLOBE_FRESH_S * 1000)
         if globe is not None and hasattr(globe, "globe_ready"):
             try:
                 boot.wait(globe.globe_ready, timeout=8.0,
@@ -13362,6 +13374,24 @@ class WeatherLauncherApp(QMainWindow):
             except RuntimeError:
                 pass
             QApplication.processEvents()
+
+    def _storm_globe_auto_tick(self):
+        """Rebuild the storm globe when it has gone stale.
+
+        rebuild() is a no-op on a page still inside its freshness window, so
+        this is cheap on every tick that has nothing to do. Gated on the
+        Tropical tab's own Auto switch: someone who turned that off is
+        asking for no background work on this tab, and this is background
+        work on this tab.
+        """
+        win = getattr(self, "_storm_globe_win", None)
+        auto = getattr(self, "trop_auto", None)
+        if win is None or (auto is not None and not auto.isChecked()):
+            return
+        try:
+            win.rebuild()
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("storm globe refresh skipped: %s", e)
 
     def _storm_globe_boot_detail(self):
         """The globe being opened, named: how fresh the build is, so the
