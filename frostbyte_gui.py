@@ -160,6 +160,13 @@ try:
     import fb_station_report
 except Exception:
     fb_station_report = None
+# What the NWS has out over a state, for the state picker's right-click.
+# Guarded like the rest; wwa_overlay reads the same feed but imports a
+# plotting stack to draw it, which the launcher must not pay for to ask.
+try:
+    import fb_alerts_live
+except Exception:
+    fb_alerts_live = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -10738,6 +10745,7 @@ class WeatherLauncherApp(QMainWindow):
                    for city, lon, lat in D.POSTER_CITIES]
         panel.map.set_features(states)
         panel.map.picked.connect(lambda f: self._on_state_action(f.payload))
+        panel.map.detailRequested.connect(self._on_state_detail)
         self._state_map = panel.map
         armed = getattr(self, "_armed_state", None)
         if armed:
@@ -10753,6 +10761,86 @@ class WeatherLauncherApp(QMainWindow):
             tog.setText("Hide map" if show else "Show map")
 
         lay.addWidget(card)
+
+    def _on_state_detail(self, feature):
+        """A right-click on the state picker.
+
+        A state is not a product, so what it "explains" is what the NWS has
+        out over it right now — the thing worth knowing BEFORE opening any
+        map of it, and the one question the picker could never answer. A
+        poster city is a place, so it answers with the weather actually
+        being reported there.
+        """
+        d = feature.payload if isinstance(feature.payload, dict) else {}
+        kind = d.get("kind")
+        if kind == "state":
+            self._show_state_alerts(d.get("code", ""), feature.label)
+        elif kind == "city":
+            self._show_city_obs(d.get("city", ""))
+
+    def _show_state_alerts(self, code, label):
+        if not code:
+            return
+        win = self._map_point_window()
+        head = label or code
+        sub = "Active NWS watches, warnings and advisories"
+        win.show_sections(head, sub, [("ASKING…", ["api.weather.gov"])])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        if fb_alerts_live is None:
+            return
+
+        def _work():
+            return fb_alerts_live.active_alerts(code)
+
+        def _done(alerts):
+            # None is the feed failing; [] is the state being quiet. Two
+            # different answers, and an empty window would say neither.
+            if alerts is None:
+                body = ["could not reach api.weather.gov just now — this is "
+                        "the fetch failing, not the state being quiet"]
+                title = "NOTHING TO SHOW"
+            elif not alerts:
+                body = ["nothing active"]
+                title = "ACTIVE NOW"
+            else:
+                title = "ACTIVE NOW  (%d)" % len(alerts)
+                body = fb_alerts_live.summarize(alerts)
+            win.show_sections(head, sub, [(title, body)])
+
+        self._run_ai(_work, _done)
+
+    def _show_city_obs(self, city):
+        """The poster city's own weather, from the nearest reporting
+        station — the poster is a forecast, and this is what it is starting
+        from."""
+        pt = next(((lo, la) for c, lo, la in fb_pickmap_data.POSTER_CITIES
+                   if c == city), None)
+        if pt is None or fb_station_report is None:
+            return
+        lon, lat = pt
+        win = self._map_point_window()
+        sub = "Nearest reporting station"
+        win.show_sections(city, sub, [("ASKING…", ["the AWC"])])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            return fb_station_report.nearest_metar(lat, lon)
+
+        def _done(st):
+            if not isinstance(st, dict):
+                body = ["no station near this city reported recently"]
+            else:
+                body = ["%s%s · %.0f km away" % (
+                    st.get("id") or "?",
+                    "  " + st["name"] if st.get("name") else "", st["km"]),
+                    "", st["raw"]]
+            win.show_sections(city, sub, [("CURRENTLY", body)])
+
+        self._run_ai(_work, _done)
 
     def _on_state_action(self, d):
         """State-picker click: {"kind":"state","code":..} | {"kind":"city",..}.
@@ -17826,6 +17914,7 @@ class WeatherLauncherApp(QMainWindow):
         # answers "what hazards are up right now"; this map answers it in
         # place — every active AIRMET/SIGMET as a polygon in its hazard
         # color, over the same region boxes that aim the chart row.
+        features += self._specialty_skewt_dots(name)
         features += self._specialty_airsig_hazards(name)
         panel.map.set_features(features)
         panel.map.set_legend(self._specialty_airsig_legend(name))
@@ -17916,6 +18005,69 @@ class WeatherLauncherApp(QMainWindow):
                 self._apply_specialty_mode()
 
         self._run_ai(_work, _done)
+
+    # -- the Aviation map's sounding network -------------------------------
+    # Zoom to reveal, the meso globe's rule for its station models: 131
+    # radiosonde sites are readable once a region fills the disc, and the
+    # ~1350 BUFKIT sites are the NWS BUFR list -- an airport apiece, soup at
+    # any scale wider than a state. Both stay off the world view, which is
+    # about the hazards.
+    _RAOB_ZOOM = 1.8
+    _BUFKIT_ZOOM = 4.0
+
+    def _specialty_skewt_dots(self, mode_name):
+        """Every sounding site as a pickable dot, or [].
+
+        Evan: "i'd also like to have skewT's selectable from the globe as
+        well. regular NWS stations/airports and forecast soundings as
+        well." Two networks, and the difference between them is not
+        cosmetic: a radiosonde site launches a balloon and can answer for an
+        OBSERVED profile, while a BUFKIT site is an airport NCEP writes
+        model profiles for and can only ever answer for a FORECAST one.
+        Asking either for the other's product comes back empty, so the dot
+        carries which it is and the click sets the type to match.
+
+        Built once and kept: these are two static tables, and rebuilding
+        1,485 features on every hazard refresh would be a stutter for
+        nothing.
+        """
+        if mode_name != "Aviation" or fb_pickmap is None:
+            return []
+        dots = getattr(self, "_skewt_dots", None)
+        if dots is not None:
+            return dots
+        dots = []
+        try:
+            import skewt_raob_sites as raob
+            src = [(raob.RAOB_SITES, "Observed", self._RAOB_ZOOM,
+                    (120, 200, 255), "radiosonde")]
+        except Exception:                                     # noqa: BLE001
+            src = []
+        try:
+            import skewt_fcst_sites as fcst
+            src.append((fcst.FORECAST_SITES, "Forecast", self._BUFKIT_ZOOM,
+                        (150, 165, 185), "BUFKIT model site"))
+        except Exception:                                     # noqa: BLE001
+            pass
+        seen = set()
+        for table, kind, zoom, rgb, what in src:
+            for code, row in (table or {}).items():
+                if code in seen:
+                    continue          # a RAOB site also in the BUFKIT list
+                seen.add(code)        # keeps its balloon
+                try:
+                    lat, lon, place = float(row[0]), float(row[1]), row[2]
+                except (TypeError, ValueError, IndexError):
+                    continue
+                dots.append(fb_pickmap.Dot(
+                    "sk:" + code, code, lon, lat, color=rgb, min_zoom=zoom,
+                    tip="%s · %s — click for a %s sounding · right-click "
+                        "for the current obs" % (place, what, kind.lower()),
+                    payload={"kind": "skewt", "code": code, "type": kind,
+                             "icao": (row[3] if len(row) > 3 else "") or code,
+                             "lat": lat, "lon": lon, "place": place}))
+        self._skewt_dots = dots
+        return dots
 
     # -- the Aviation map's live AIR/SIGMETs ------------------------------
     def _specialty_airsig_hazards(self, mode_name):
@@ -18072,8 +18224,14 @@ class WeatherLauncherApp(QMainWindow):
         payload = feature.payload if isinstance(feature.payload, dict) else {}
         detail = payload.get("detail")
         kind = payload.get("kind")
-        if not isinstance(detail, dict):
+        if kind == "skewt":
+            # A site is a PLACE, not a record: everything needed to ask
+            # about it is in the payload itself, so there is no carried
+            # document to check for.
+            self._show_site_obs(payload)
             return
+        if not isinstance(detail, dict):
+            return                    # the record never arrived
         if kind == "airsig":
             win = self._airsig_window()
             win.show_hazard(feature.label, detail)
@@ -18082,6 +18240,56 @@ class WeatherLauncherApp(QMainWindow):
             win.activateWindow()
         elif kind == "storm":
             self._storm_text_request(detail)
+
+    def _show_site_obs(self, d):
+        """A sounding site's own weather: asked by its ICAO first, because a
+        site that reports has its own observation and the nearest-station
+        search would find it anyway at a worse price. A BUFR site with no
+        METAR falls back to whatever IS reporting near it — which is the
+        honest answer for a profile location that is not itself a station."""
+        if fb_station_report is None:
+            return
+        code = str(d.get("icao") or d.get("code") or "")
+        place = d.get("place") or code
+        lat, lon = d.get("lat"), d.get("lon")
+        win = self._map_point_window()
+        head = "%s — %s" % (d.get("code", code), place)
+        sub = "Current surface observation at the sounding site"
+        win.show_sections(head, sub, [("ASKING…", ["the AWC"])])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            text, why = fb_station_report.station_report(code, "metar")
+            if text:
+                return ("own", code, text)
+            st = fb_station_report.nearest_metar(lat, lon)
+            return ("near", why, st)
+
+        def _done(result):
+            if not isinstance(result, tuple):
+                win.show_sections(head, sub, [("NOTHING BACK", [
+                    "could not reach the observation network just now"])])
+                return
+            how, why, payload = result
+            if how == "own":
+                win.show_sections(head, sub, [("REPORTING", [payload])])
+                return
+            if not isinstance(payload, dict):
+                win.show_sections(head, sub, [("NOT REPORTING", [
+                    why or "this site has no current observation, and "
+                           "nothing near it does either"])])
+                return
+            win.show_sections(head, sub, [("NOT REPORTING ITSELF", [
+                why or "no METAR under this site's own id",
+                "", "%s%s · %.0f km away" % (
+                    payload.get("id") or "?",
+                    "  " + payload["name"] if payload.get("name") else "",
+                    payload["km"]),
+                "", payload["raw"]])])
+
+        self._run_ai(_work, _done)
 
     def _airsig_window(self):
         """The one AIR/SIGMET window, kept: read a bulletin beside the map,
@@ -18372,6 +18580,22 @@ class WeatherLauncherApp(QMainWindow):
             if hz is not None:
                 hz.setCurrentText(cat if hz.findText(cat) >= 0 else "all")
             row = getattr(self, "_specialty_named_rows", {}).get("airsig")
+            if row is not None:
+                self._flash_row(row)
+        elif kind == "skewt":
+            # A site answers for one KIND of profile, so the type combo is
+            # set with the code rather than left on whatever it was: a
+            # BUFKIT airport asked for an observed sounding comes back
+            # empty, and that empty looks like a broken app rather than a
+            # question the network cannot answer.
+            entry = getattr(self, "skewt_icao", None)
+            if entry is not None:
+                entry.setText(str(d.get("code", "")))
+            combo = getattr(self, "skewt_type", None)
+            want = d.get("type", "")
+            if combo is not None and combo.findText(want) >= 0:
+                combo.setCurrentText(want)
+            row = getattr(self, "_specialty_named_rows", {}).get("skewt")
             if row is not None:
                 self._flash_row(row)
         elif kind == "storm":
@@ -18820,6 +19044,9 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Plot", self.on_run_skewt, width=50))
         self.skewt_type.currentTextChanged.connect(self.toggle_skewt_fields)
+        # Named so a site picked off the Aviation globe can flash the row it
+        # just aimed, the way a hazard flashes the AIR/SIGMET row.
+        self._specialty_named_rows["skewt"] = r.parentWidget()
 
         r = _hrow(avn, flow=True)
         r.addWidget(_bold("Cross-Sect"))

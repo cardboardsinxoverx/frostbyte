@@ -104,12 +104,20 @@ class Feature:
 
     kind = "feature"
     amber = False          # readout tints amber for the polar/aurora kinds
+    # Below this zoom the feature is neither drawn nor pickable. A network
+    # of a thousand stations is soup on a whole globe and the instrument it
+    # belongs to once you are over a state, so density is revealed by
+    # zooming rather than by a switch nobody finds. 0 = always.
+    min_zoom = 0.0
 
     def __init__(self, key, label, tip="", payload=None):
         self.key = key
         self.label = label
         self.tip = tip
         self.payload = payload
+
+    def visible_at(self, zoom):
+        return zoom >= self.min_zoom
 
 
 class Box(Feature):
@@ -181,10 +189,11 @@ class Dot(Feature):
     amber = True
 
     def __init__(self, key, label, lon, lat, tip="", payload=None,
-                 color=None):
+                 color=None, min_zoom=0.0):
         super().__init__(key, label, tip, payload)
         self.lon, self.lat = lon, lat
         self.color = color
+        self.min_zoom = float(min_zoom)
 
 
 class Hazard(Feature):
@@ -609,8 +618,11 @@ class PickMap(QWidget):
                     d = self._disc_xy(f, r) - pos
                     if d.x() * d.x() + d.y() * d.y() <= (DISC_R + 4) ** 2:
                         return f
+        zoom = self._gzoom if self._proj == "globe" else self._zoom()
         for f in self._features:
             if f.kind == "dot":
+                if not f.visible_at(zoom):
+                    continue          # not drawn, so not pickable either
                 x, y, vis = self._feature_xy(f.lon, f.lat, r)
                 if not vis:
                     continue
@@ -1254,6 +1266,9 @@ class PickMap(QWidget):
         p.drawPath(path)
 
     def _paint_dot(self, p, r, f, hot, glow):
+        zoom = self._gzoom if self._proj == "globe" else self._zoom()
+        if not f.visible_at(zoom):
+            return
         x, y, vis = self._feature_xy(f.lon, f.lat, r)
         if not vis:                          # behind the globe
             return
