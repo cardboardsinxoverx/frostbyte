@@ -1,9 +1,10 @@
-"""The OISST slice cache.
+"""The OISST slice cache (fb_oisst_cache).
 
-fetch_oisst opened an OPeNDAP dataset over the network on EVERY call, and
-the answer changes once a day. The storm globe rebuilds its environment
-layers on a timer and this was 3.5 of the 3.8 seconds that took — the GFS
-half, fifteen megabytes of it, costs 0.2s off its own cache by comparison.
+fetch_oisst opened an OPeNDAP dataset on PSL's THREDDS server on EVERY call,
+and OISST v2.1 is a daily analysis posted once a day. On the storm globe,
+whose environment layers rebuild on a timer, that was 3.5 of the 3.8 seconds
+the whole build took — against 0.2s for the GFS half, which is fifteen
+megabytes and caches properly.
 
 Nothing here touches the network: the store and the read are exercised
 directly on a hand-built slice.
@@ -16,7 +17,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-import atl_sst_currents as A
+import fb_oisst_cache as C
 import fb_paths
 
 
@@ -42,23 +43,33 @@ def _isolate(tmp_path, monkeypatch):
 
 
 def test_the_cache_lives_with_the_other_pulls():
-    nc, side = A._oisst_cache_paths(EXT)
+    nc, side = C.paths("atl", EXT)
     assert nc.startswith(fb_paths.CACHE_DIR)
     assert nc.endswith(".nc") and side.endswith(".json")
 
 
 def test_a_different_window_is_a_different_file():
-    """The storm globe asks for very nearly the whole world and the basin
-    products ask for their own box. One key for both would serve the
-    Atlantic a global grid, or worse, the other way round."""
-    a, _ = A._oisst_cache_paths([-175.0, 175.0, -75.0, 75.0])
-    b, _ = A._oisst_cache_paths(EXT)
+    """The storm globe asks for very nearly the whole world; the basin
+    products ask for their own box."""
+    a, _ = C.paths("atl", [-175.0, 175.0, -75.0, 75.0])
+    b, _ = C.paths("atl", EXT)
     assert a != b
 
 
+def test_a_different_BASIN_is_a_different_file():
+    """THE ONE THAT MATTERS. The three scripts slice OISST's 0..360 axis
+    differently on purpose — Atlantic splices across Greenwich onto a
+    negative axis, E. Pacific folds one run to -180..-75, W. Pacific stays
+    in 0..360. Those are different arrays for the same window, and a key
+    that ignored the basin would hand one of them another's convention:
+    a map drawn across the wrong ocean, not an error anyone would see."""
+    seen = {C.paths(v, EXT)[0] for v in ("atl", "epac", "wpac")}
+    assert len(seen) == 3, seen
+
+
 def test_a_stored_slice_comes_back_unchanged(slice_da):
-    A._oisst_store(EXT, slice_da, "2026-08-31")
-    got = A._oisst_cached(EXT)
+    C.store("atl", EXT, slice_da, "2026-08-31")
+    got = C.read("atl", EXT)
     assert got is not None
     da, when = got
     assert when == "2026-08-31"
@@ -67,62 +78,97 @@ def test_a_stored_slice_comes_back_unchanged(slice_da):
     assert np.allclose(da.values, slice_da.values, equal_nan=True)
 
 
+def test_one_basins_slice_is_not_served_to_another(slice_da):
+    C.store("epac", EXT, slice_da, "2026-08-31")
+    assert C.read("atl", EXT) is None
+    assert C.read("wpac", EXT) is None
+    assert C.read("epac", EXT) is not None
+
+
 def test_nothing_cached_is_not_an_error():
-    assert A._oisst_cached(EXT) is None
+    assert C.read("atl", EXT) is None
 
 
 def test_a_stale_slice_is_refetched(slice_da):
-    """OISST is a daily analysis; six hours is conservative, but a cache
-    that never expired would serve yesterday's ocean forever."""
-    A._oisst_store(EXT, slice_da, "2026-08-31")
-    nc, _side = A._oisst_cache_paths(EXT)
-    old = time.time() - A._OISST_TTL_S - 60
+    """Six hours is conservative for a daily product, but a cache that never
+    expired would serve yesterday's ocean forever."""
+    C.store("atl", EXT, slice_da, "2026-08-31")
+    nc, _side = C.paths("atl", EXT)
+    old = time.time() - C.TTL_S - 60
     os.utime(nc, (old, old))
-    assert A._oisst_cached(EXT) is None
+    assert C.read("atl", EXT) is None
 
 
 def test_a_corrupt_cache_is_ignored_not_raised(slice_da):
-    """It runs inside the globe's build subprocess. A half-written file is
-    a reason to refetch, not to lose the SST layer."""
-    A._oisst_store(EXT, slice_da, "2026-08-31")
-    nc, _side = A._oisst_cache_paths(EXT)
+    """It runs inside a render subprocess. A half-written file is a reason to
+    refetch, not to lose the SST layer."""
+    C.store("atl", EXT, slice_da, "2026-08-31")
+    nc, _side = C.paths("atl", EXT)
     with open(nc, "wb") as fh:
         fh.write(b"not a netcdf")
-    assert A._oisst_cached(EXT) is None
+    assert C.read("atl", EXT) is None
 
 
 def test_a_missing_sidecar_is_ignored(slice_da):
-    A._oisst_store(EXT, slice_da, "2026-08-31")
-    _nc, side = A._oisst_cache_paths(EXT)
+    C.store("atl", EXT, slice_da, "2026-08-31")
+    _nc, side = C.paths("atl", EXT)
     os.remove(side)
-    assert A._oisst_cached(EXT) is None
+    assert C.read("atl", EXT) is None
 
 
 def test_a_cache_that_cannot_be_written_is_survivable(slice_da, monkeypatch):
-    """Best effort: a fetch that already succeeded must not fail because the
-    cache directory is read-only."""
-    monkeypatch.setattr(A.os, "replace",
+    """A fetch that already succeeded must not fail because the cache
+    directory is read-only."""
+    monkeypatch.setattr(C.os, "replace",
                         lambda *a, **k: (_ for _ in ()).throw(OSError("ro")))
-    A._oisst_store(EXT, slice_da, "2026-08-31")      # must not raise
-    assert A._oisst_cached(EXT) is None
+    C.store("atl", EXT, slice_da, "2026-08-31")      # must not raise
+    assert C.read("atl", EXT) is None
 
 
 def test_the_sidecar_carries_the_analysis_date(slice_da):
-    """The date is what the caller labels the chart with; losing it would
-    caption today's map with nothing."""
-    A._oisst_store(EXT, slice_da, "2026-08-31")
-    _nc, side = A._oisst_cache_paths(EXT)
+    """The date is what the caller captions the chart with."""
+    C.store("atl", EXT, slice_da, "2026-08-31")
+    _nc, side = C.paths("atl", EXT)
     with open(side, encoding="utf-8") as fh:
         assert json.load(fh)["analysis_date"] == "2026-08-31"
 
 
-def test_a_hit_short_circuits_the_network(slice_da, monkeypatch):
-    """The point of the whole thing: on a hit, xr.open_dataset is never
-    called and PSL is never asked."""
-    A._oisst_store(EXT, slice_da, "2026-08-31")
+# --------------------------------------------------------------------------
+# the three scripts that use it
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("mod,variant", [("atl_sst_currents", "atl"),
+                                         ("epac_sst_currents", "epac"),
+                                         ("wpac_sst_currents", "wpac")])
+def test_every_basin_script_is_wired_up(mod, variant, slice_da, monkeypatch):
+    """All three carry their own fetch_oisst — the Atlantic one was cached
+    first and the other two still paid the fetch."""
+    import importlib
+    m = importlib.import_module(mod)
+    assert m._OISST_VARIANT == variant
+    C.store(variant, EXT, slice_da, "2026-08-31")
+
     def _boom(*a, **k):
-        raise AssertionError("went to the network on a cache hit")
-    monkeypatch.setattr(A.xr, "open_dataset", _boom)
-    da, when = A.fetch_oisst(EXT)
+        raise AssertionError(f"{mod} went to the network on a cache hit")
+    monkeypatch.setattr(m.xr, "open_dataset", _boom)
+    da, when = m.fetch_oisst(EXT)
     assert when == "2026-08-31"
     assert np.allclose(da.values, slice_da.values, equal_nan=True)
+
+
+@pytest.mark.parametrize("mod", ["atl_sst_currents", "epac_sst_currents",
+                                 "wpac_sst_currents"])
+def test_a_broken_helper_costs_the_cache_and_nothing_else(mod, monkeypatch):
+    """These are render subprocesses; a missing fb_oisst_cache must degrade
+    to the old behaviour, not take the chart down."""
+    import builtins
+    import importlib
+    m = importlib.import_module(mod)
+    real = builtins.__import__
+
+    def _no_cache(name, *a, **k):
+        if name == "fb_oisst_cache":
+            raise ImportError("gone")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", _no_cache)
+    assert m._oisst_cache_read(EXT) is None
+    m._oisst_cache_store(EXT, None, "2026-08-31")     # must not raise

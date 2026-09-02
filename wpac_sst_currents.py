@@ -71,6 +71,27 @@ GLASS_FILL = '#222A35'
 LAND_FILL = '#1C1F28'
 
 
+# --- OISST slice cache (fb_oisst_cache) --------------------------------
+# Guarded: a missing helper module costs the cache and nothing else, which
+# matters because these run as render subprocesses.
+_OISST_VARIANT = "wpac"
+
+
+def _oisst_cache_read(extent):
+    try:
+        import fb_oisst_cache
+        return fb_oisst_cache.read(_OISST_VARIANT, extent)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def _oisst_cache_store(extent, sst, analysis_date):
+    try:
+        import fb_oisst_cache
+        fb_oisst_cache.store(_OISST_VARIANT, extent, sst, analysis_date)
+    except Exception:                                          # noqa: BLE001
+        pass
+
 def fetch_oisst(extent):
     """Latest OISST v2.1 daily analysis SST (°C) over `extent` via PSL THREDDS.
     Returns (sst_DataArray, analysis_date) or (None, None). WPac variant of the
@@ -78,6 +99,9 @@ def fetch_oisst(extent):
     single slice is monotonic — no meridian splice. The east edge is padded to
     exactly 180.0 (duplicate of the 179.875 column) so contourf reaches the
     map frame instead of stopping a native half-cell short of the dateline."""
+    hit = _oisst_cache_read(extent)
+    if hit is not None:
+        return hit
     year = datetime.now(timezone.utc).year
     for yr in (year, year - 1):     # Jan 1: current-year file may not exist yet
         sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{yr}.nc"
@@ -91,6 +115,7 @@ def fetch_oisst(extent):
                 if sst.lon.size and float(sst.lon[-1]) < 180.0:
                     edge = sst.isel(lon=slice(-1, None)).assign_coords(lon=[180.0])
                     sst = xr.concat([sst, edge], dim='lon')
+                _oisst_cache_store(extent, sst, analysis_date)
                 return sst, analysis_date
         except Exception as e:
             logging.warning(f"OISST fetch failed for {yr} ({e}).")
