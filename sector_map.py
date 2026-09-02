@@ -1865,6 +1865,14 @@ class _BaseMapDialog(QDialog):
         self.readout.setStyleSheet(
             f"color:{PAL['cyan_hi']}; font-weight:bold; font-size:13px;")
         self.readout.setMinimumHeight(22)
+        # ...but no minimum WIDTH. A QLabel with no word wrap reports its
+        # whole text as its minimum size hint, so the hint string became the
+        # panel's floor: adding "and what's under the point" to _HINT took
+        # that floor from 741 px to 920, which silently widened a saved
+        # 900-wide pop-out and pushed the tab past a 1366-wide screen. The
+        # bar is a status line -- it may be clipped; it may not be the thing
+        # that decides how narrow the map can get.
+        self.readout.setMinimumWidth(1)
         outer.addWidget(self.readout)
 
         mid = QHBoxLayout()
