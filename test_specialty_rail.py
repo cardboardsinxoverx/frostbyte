@@ -312,3 +312,68 @@ def test_the_toggle_round_trips_on_every_tab(win):
         QApplication.processEvents()
         assert not host.isHidden(), name
         assert tog.text() == "Hide map", name
+
+
+# --------------------------------------------------------------------------
+# findability: a product you can search for has to end up ON SCREEN
+# --------------------------------------------------------------------------
+def _card_holding(win, w):
+    for name, card in win._specialty_rail_cards.items():
+        if card.isAncestorOf(w):
+            return name
+    return None
+
+
+def test_bathymetry_is_on_the_hydrology_tab(win):
+    """Evan searched for bathymetry, was taken to Tropical, and could not
+    find it — it was the last row of a folded section on the densest tab in
+    the app. It sits with the other water-depth question now."""
+    assert _card_holding(win, win.bathy_product) == "Hydrology"
+    assert _card_holding(win, win.bathy_loc) == "Hydrology"
+
+
+def test_the_palette_lands_on_the_tab_that_holds_the_row(win):
+    """The reveal closure names 'Specialty Plots'; _reveal_subtabs is what
+    picks the sub-tab, off the anchor's own ancestry. Moving a row must not
+    need the index edited to match."""
+    _goto(win, "Tropical")
+    entry = next(e for e in win._build_product_index()
+                 if e["title"] == "Bathymetry (Seabed Depth)")
+    entry["reveal"](False)
+    QApplication.processEvents()
+    assert win._sub_tab_name(win.specialty_subtabs) == "Hydrology"
+
+
+def test_revealing_a_row_opens_the_section_it_is_folded_inside(win):
+    """A folded section's body is HIDDEN, so a reveal into one used to change
+    the tab, arm the control and flash a widget nobody could see. Ocean/SST
+    is the second section on Tropical, which _collapsify_rail closes."""
+    _goto(win, "Tropical")
+    card = win._specialty_rail_cards["Tropical"]
+    body = next(b for _h, b in _sections(card) if b.isAncestorOf(win.sst_basin))
+    body.setVisible(False)
+    win._set_section_chevron(
+        next(h for h, b in _sections(card) if b is body), False)
+    assert body.isHidden()
+
+    entry = next(e for e in win._build_product_index()
+                 if e["title"] == "Ocean Temps & Currents (SST)")
+    entry["reveal"](False)
+    QApplication.processEvents()
+    assert not body.isHidden(), "the section stayed folded over the anchor"
+    hdr = next(h for h, b in _sections(card) if b is body)
+    assert hdr.findChild(QLabel, "Header").text().startswith("▾ ")
+
+
+def test_a_hub_aim_opens_the_section_it_flashes_into(win):
+    """Same defect from the other direction: clicking a basin on the hub map
+    aims the Basin Environment rows, and flashing a hidden row is a click
+    that visibly does nothing."""
+    _goto(win, "Tropical")
+    card = win._specialty_rail_cards["Tropical"]
+    row = win._specialty_named_rows["waves"]
+    body = next(b for _h, b in _sections(card) if b.isAncestorOf(row))
+    body.setVisible(False)
+    assert body.isHidden()
+    win._flash_row(row)
+    assert not body.isHidden()

@@ -1041,8 +1041,8 @@ SPECIALTY_SUBTAB_HINTS = {
                      "disc, space weather and HF propagation.",
     "Climate": "Climate — teleconnection indices, anomaly maps against normals, "
                "and CFSv2 seasonal outlooks out to nine months.",
-    "Hydrology": "Hydrology — river flood and streamflow maps, plus single-gauge "
-                 "hydrographs.",
+    "Hydrology": "Hydrology — river flood and streamflow maps, single-gauge "
+                 "hydrographs, and bathymetry (how deep the water is).",
     "Snow": "Snow — snow depth, snow water equivalent and snowfall analyses.",
 }
 
@@ -8249,7 +8249,9 @@ class WeatherLauncherApp(QMainWindow):
         """Switch every enclosing QTabWidget (Specialty's sub-tab strip, the
         Satellite & Radar child tabs) to the page holding `w`, so a palette
         reveal actually puts the anchor on screen instead of flashing a widget
-        on a hidden sub-tab."""
+        on a hidden sub-tab. A folded rail section counts as hidden too, so
+        open that as well -- raising the right tab is only half of on screen."""
+        self._unfold_sections(w)
         p = w.parentWidget() if w is not None else None
         while p is not None:
             if isinstance(p, QTabWidget):
@@ -19048,6 +19050,7 @@ class WeatherLauncherApp(QMainWindow):
         """
         if w is None:
             return
+        self._unfold_sections(w)
         sc = w.parentWidget()
         while sc is not None and not isinstance(sc, QScrollArea):
             sc = sc.parentWidget()
@@ -19058,6 +19061,7 @@ class WeatherLauncherApp(QMainWindow):
         """Brief cyan flash on a row/container widget (shared by the picker
         panels). Plain QWidget containers ignore background styles unless
         WA_StyledBackground is set."""
+        self._unfold_sections(w)
         w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         w.setStyleSheet("background:rgba(0,191,255,50); "
                         "border:1px solid #00BFFF; border-radius:6px;")
@@ -19534,6 +19538,33 @@ class WeatherLauncherApp(QMainWindow):
                 pending = None
         return out
 
+    def _unfold_sections(self, w):
+        """Open any folded rail section that HOLDS `w`.
+
+        _collapsify_rail closes every section but the first on a dense rail
+        (Tropical), and a closed section's body is HIDDEN. Everything that
+        points at a row -- a palette reveal, a hub click aiming a row, a
+        scroll-into-view -- was therefore able to arm a control nobody could
+        see: the tab changed, the field filled, the flash played on a hidden
+        widget, and the screen did not move. That is exactly what "I searched
+        for it, it took me to the tab, and it is not there" looks like.
+
+        Cheap and idempotent, so the callers just call it. A widget on no
+        rail (State Maps cards, Utilities) matches nothing and falls through.
+        """
+        if w is None:
+            return
+        for card in (getattr(self, "_specialty_rail_cards", None) or {}).values():
+            try:
+                if not card.isAncestorOf(w):
+                    continue
+                for hdr, body in self._rail_sections(card):
+                    if body.isHidden() and (body is w or body.isAncestorOf(w)):
+                        body.setVisible(True)
+                        self._set_section_chevron(hdr, True)
+            except RuntimeError:
+                continue                      # card destroyed mid-teardown
+
     @staticmethod
     def _is_section_header(w):
         """A _section_header widget, told apart by the two things only it
@@ -19874,9 +19905,9 @@ class WeatherLauncherApp(QMainWindow):
             "this, by the watch scripts or by hand — is skipped, and what it "
             "tries is remembered across restarts, so relaunching does not "
             "start the whole set over.\n"
-            "Meso Model and Bathymetry are left out: a GRIB download per "
-            "storm is too heavy to run unasked, and bathymetry has no default "
-            "location to draw.")
+            "Meso Model is left out: a GRIB download per storm is too heavy "
+            "to run unasked. (Bathymetry is not a tropical product at all "
+            "any more — it is on the Hydrology tab.)")
         self.trop_auto.toggled.connect(self._trop_auto_toggled)
         r.addWidget(self.trop_auto)
         self.trop_auto_status = QLabel("")
@@ -20167,8 +20198,8 @@ class WeatherLauncherApp(QMainWindow):
 
         trop.addWidget(_section_header(
             "Ocean & Marine",
-            "The sea itself — surface temperature and currents, waves and "
-            "swell, seabed depth."))
+            "The sea itself — surface temperature and currents, waves "
+            "and swell. (Seabed depth is on the Hydrology tab.)"))
 
         # SST + surface currents (split out of the ATL outlook 2026-07;
         # the RTOFS cache file is global, so both basins share one download).
@@ -20204,53 +20235,6 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_gfswave, width=60))
         self._specialty_basin_rows.append(r.parentWidget())
         self._specialty_named_rows["waves"] = r.parentWidget()
-
-        # Bathymetry — how deep the water is, from NOAA NCEI's multi-resolution
-        # DEM mosaic. It sits with the ocean products rather than in its own tab
-        # because it answers the same kind of question as SST and waves; it is
-        # NOT basin-scoped, so it stays out of _specialty_basin_rows. The
-        # interactive browser tool in bathy/ is the other half of this product —
-        # that one is for exploring, this one renders a briefing image.
-        r = _hrow(trop, flow=True)
-        r.addWidget(_bold("Bathymetry"))
-        self.bathy_product = _combo(
-            ["Depth map", "Slope", "Ruggedness", "Profile (route)", "Spot depth"],
-            "Depth map", width=130)
-        self.bathy_product.setToolTip(
-            "Depth map — seabed elevation, shaded and contoured\n"
-            "Slope / Ruggedness — terrain derivatives, water only\n"
-            "Profile (route) — depth cross-section along a track\n"
-            "Spot depth — one location, with a GMRT cross-check")
-        r.addWidget(self.bathy_product)
-        self.bathy_loc = _entry("place, coords, bbox:, utm:, @file.gpx", width=260)
-        self.bathy_loc.setToolTip(
-            "Anything the location parser understands:\n"
-            "  Monterey Bay · Mariana Trench        (marine place names)\n"
-            "  36.75, -122.0 · 36 45N 122 00W       (decimal / DDM / DMS)\n"
-            "  bbox:-122.2,36.55,-121.75,36.95      (an explicit box)\n"
-            "  utm:11S 385745 3768365 · 849VCWC8+R9 (UTM / plus code)\n"
-            "  @track.gpx · @area.geojson           (a file)\n"
-            "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
-            "Ambiguous input is reported on the map, never silently guessed.")
-        r.addWidget(self.bathy_loc)
-        self.bathy_span = _entry("span °", width=64)
-        self.bathy_span.setToolTip("Box size in degrees when the location is a "
-                                   "single point (default 0.5, or 0.2 for a spot "
-                                   "depth). Ignored for a bbox or a file.")
-        r.addWidget(self.bathy_span)
-        bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
-        r.addStretch(1)
-        # The other half of the product: a live map you click, rather than a
-        # rendered image. Own window, own local server (see on_open_bathy_map).
-        map_b = _btn("🗺  Map", self.on_open_bathy_map, width=78, kind="outline")
-        map_b.setToolTip(
-            "Open the interactive bathymetry map — click any point for a spot "
-            "depth, click a route for a profile, shift-drag a box for area\n"
-            "statistics, and hover anywhere for a live readout. Use this to "
-            "explore; use Generate for a briefing image of what you found.")
-        r.addWidget(map_b)
-        r.addWidget(_btn("Generate", self.on_run_bathy, width=60))
-        self._specialty_named_rows["bathy"] = r.parentWidget()
 
         # --- Meteograms ---
         met = sub_pages["Meteograms"]
@@ -20527,6 +20511,59 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline"))
         r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
         self._specialty_named_rows["hydro_gauge"] = r.parentWidget()
+
+        # --- Seabed: bathymetry (NOAA NCEI multi-resolution DEM) ---
+        #
+        # Water depth is the same question the river rows ask, pointed
+        # the other way: how much water is there, and where does the bed
+        # sit under it. It lived on Tropical (beside SST and waves) until
+        # 2026-09; there it was the last row of a folded 'Ocean & Marine'
+        # section on the densest tab in the app, which is a place you find
+        # only if you already know it is there. Evan searched for it, was
+        # taken to Tropical, and still could not see it.
+        #
+        # NOT basin-scoped, so it stays out of _specialty_basin_rows -- the
+        # Tropical hub's ocean click still fills bathy_loc from over here.
+        r = _hrow(hyd, flow=True)
+        r.addWidget(_bold("Bathymetry"))
+        self.bathy_product = _combo(
+            ["Depth map", "Slope", "Ruggedness", "Profile (route)", "Spot depth"],
+            "Depth map", width=130)
+        self.bathy_product.setToolTip(
+            "Depth map — seabed elevation, shaded and contoured\n"
+            "Slope / Ruggedness — terrain derivatives, water only\n"
+            "Profile (route) — depth cross-section along a track\n"
+            "Spot depth — one location, with a GMRT cross-check")
+        r.addWidget(self.bathy_product)
+        self.bathy_loc = _entry("place, coords, bbox:, utm:, @file.gpx", width=260)
+        self.bathy_loc.setToolTip(
+            "Anything the location parser understands:\n"
+            "  Monterey Bay · Mariana Trench        (marine place names)\n"
+            "  36.75, -122.0 · 36 45N 122 00W       (decimal / DDM / DMS)\n"
+            "  bbox:-122.2,36.55,-121.75,36.95      (an explicit box)\n"
+            "  utm:11S 385745 3768365 · 849VCWC8+R9 (UTM / plus code)\n"
+            "  @track.gpx · @area.geojson           (a file)\n"
+            "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
+            "Ambiguous input is reported on the map, never silently guessed.")
+        r.addWidget(self.bathy_loc)
+        self.bathy_span = _entry("span °", width=64)
+        self.bathy_span.setToolTip("Box size in degrees when the location is a "
+                                   "single point (default 0.5, or 0.2 for a spot "
+                                   "depth). Ignored for a bbox or a file.")
+        r.addWidget(self.bathy_span)
+        bl = QLabel("NOAA NCEI DEM"); bl.setObjectName("Muted"); r.addWidget(bl)
+        r.addStretch(1)
+        # The other half of the product: a live map you click, rather than a
+        # rendered image. Own window, own local server (see on_open_bathy_map).
+        map_b = _btn("🗺  Map", self.on_open_bathy_map, width=78, kind="outline")
+        map_b.setToolTip(
+            "Open the interactive bathymetry map — click any point for a spot "
+            "depth, click a route for a profile, shift-drag a box for area\n"
+            "statistics, and hover anywhere for a live readout. Use this to "
+            "explore; use Generate for a briefing image of what you found.")
+        r.addWidget(map_b)
+        r.addWidget(_btn("Generate", self.on_run_bathy, width=60))
+        self._specialty_named_rows["bathy"] = r.parentWidget()
 
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
         snow = sub_pages["Snow"]
@@ -22097,7 +22134,7 @@ class WeatherLauncherApp(QMainWindow):
         self.bathy_loc.setText(loc)
         # Show the user where their click landed: the job appears in the Jobs
         # panel behind the map window, which is otherwise invisible from there.
-        self._specialty_goto("Tropical")
+        self._specialty_goto("Hydrology")
         row = getattr(self, "_specialty_named_rows", {}).get("bathy")
         if row is not None:
             self._flash_row(row)

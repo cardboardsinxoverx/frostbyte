@@ -131,7 +131,6 @@ Several cards diagnose \emph{why} a storm will strengthen or weaken:
 \menu{Wind Shear}     & The basin-wide $200$--$850$\,hPa deep-layer shear with favorability shading and streamlines.\\
 \menu{Ocean / SST}    & Sea-surface temperature and ocean currents---the fuel supply for intensification.\\
 \menu{Waves / Swell}  & WW3 / GFS-Wave significant wave height and swell.\\
-\menu{Bathymetry}     & Seabed depth, slope, and terrain charts for any coast or route (below).\\
 \menu{Meso Model}     & High-resolution hurricane-model (HAFS) fields for a chosen storm.\\
 \end{tabularx}
 \end{optbox}
@@ -141,6 +140,14 @@ favorable for intensification, reds hostile.}{fig:shear}
 
 \shot[0.62]{tc_sst.png}{Sea-surface temperature and currents around a storm---warm water
 (reds/oranges) sustains a cyclone; the cool wake it leaves behind can weaken it.}{fig:sst}
+
+\begin{tipbox}
+\textbf{Seabed depth is one tab over.} Bathymetry is not basin-scoped, so it lives with
+the other water-depth products on \menu{Specialty Plots} $\rightarrow$ \menu{Hydrology}
+(Section~\ref{sec:bathy}). Clicking open ocean on the hub globe still fills its location
+box for you---this is the right map to pick an ocean point on, and the Hydrology hub is a
+CONUS river frame.
+\end{tipbox}
 
 \section{Cumulative ACE}
 
@@ -170,27 +177,6 @@ leaving it out of the total.
 \shot[0.9]{tc_ace.png}{The season chart for the 2026 West Pacific: each storm's running
 ACE in its own color, the basin total as the white staircase, and the on-chart note naming
 the one storm whose best track the public mirror has lost.}{fig:tcace}
-
-\section{Bathymetry}
-
-The \menu{Bathymetry} card (under \menu{Ocean \& Marine}) charts the seabed itself:
-\menu{Depth} renders depth-shaded terrain with contours and area statistics for a named
-place or a lat/lon box; \menu{Slope} and \menu{Ruggedness} derive seafloor steepness and
-texture; \menu{Profile} draws the depth cross-section along a typed route; and
-\menu{Point} looks up a spot depth with an independent GMRT cross-check. Data come from
-NOAA NCEI's multi-resolution global mosaic---roughly 10\,m cells in US coastal waters,
-GEBCO-class resolution elsewhere---and every chart names the source tier and cell size it
-was answered from. Depths are referenced to mean sea level, \emph{not} chart datum, and
-the maps say so: this is briefing imagery, not a navigation product.
-
-The \uikey{Map} button beside \uikey{Generate} opens the \textbf{interactive bathymetry
-map} in-app: click any point for a spot depth, click out a route for an instant profile,
-shift-drag a box for area statistics, and hover for a live depth readout. Explore on the
-map, then \uikey{Generate} the poster of what you found.
-
-\shot[0.62]{bathy_depth.png}{A seabed-depth chart of Monterey Bay---the submarine canyon
-plunges from the beach to abyssal depths. The plate lists depth range, area, water
-volume, and mean slope for the framed window.}{fig:bathy}
 
 \section{Aircraft reconnaissance}
 

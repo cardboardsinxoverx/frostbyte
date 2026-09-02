@@ -42,6 +42,20 @@ jobs:
       # test results at all). Job-wide rather than per-step so the next GUI test
       # to land is covered without anyone remembering this.
       QT_QPA_PLATFORM: offscreen
+      # test_storm_globe runs the built globe page through node to assert what
+      # the viewer actually DRAWS, and that harness holds a lot at once: a
+      # 13 MB page parsed, plus a recorded canvas-op log for a whole-globe
+      # render. Measured on a dev box, it needs between 2 and 3 GB of heap --
+      # 2048 still dies, 3072 passes.
+      #
+      # Node picks its own default from the machine, so this was never pinned
+      # and the suite inherited whatever the runner felt like. That held until
+      # GitHub forced the runners off node 20 (deprecated 19 Sep 2025); six
+      # tests have been dying on "JavaScript heap out of memory" ever since,
+      # and the last green run on this workflow was 23 Aug. Pin the
+      # requirement rather than inherit it -- a runner has 16 GB, so 4 GB is
+      # headroom, not a gamble.
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
 

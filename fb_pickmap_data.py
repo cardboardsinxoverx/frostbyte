@@ -207,8 +207,12 @@ SPECIALTY_MODES = {
         # zoom back out with here, so double-click is the way home -- the
         # idle line says so.
         projection="globe", center=(12, -62),
+        # Bathymetry moved to the Hydrology tab, but this is still the map
+        # to pick an ocean point ON -- Hydrology's is a CONUS river frame.
+        # The click fills the box over there; the tip says where it went.
         point=dict(targets=["wave_pt", "bathy_loc"], rows=["waves", "bathy"],
-                   tip="drop a point → fills Waves point-forecast + Bathymetry"),
+                   tip="drop a point → Waves point-forecast + Bathymetry "
+                       "(Hydrology tab)"),
         # Orientation, not documentation: every feature's own tip says what
         # it aims when you hover it, and the strip has to FIT (see
         # PickMapPanel -- a long line used to push the tab sideways).
@@ -370,6 +374,6 @@ CHIP_TIPS = {
                      "propagation",
     "Climate": "MJO phase · ENSO monitor · AO/NAO/PNA · anomaly maps",
     "Hydrology": "NWM/NWPS river flood status · streamflow · single-gauge "
-                 "hydrographs",
+                 "hydrographs · seabed bathymetry",
     "Snow": "SNODAS depth / SWE analysis · GFS Kuchera & 10:1 snowfall",
 }
