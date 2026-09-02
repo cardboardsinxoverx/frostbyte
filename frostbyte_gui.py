@@ -3282,6 +3282,102 @@ class StormTextWindow(QDialog):
             self._tabs.addTab(body, label)
 
 
+class AirSigmetWindow(QDialog):
+    """What the AWC actually issued for one AIRMET or SIGMET.
+
+    The hub map can say where a hazard is, what class it is and how high it
+    reaches. It cannot say that the tops are to FL390 and the area is moving
+    200 at 20, that the ash is from Sabancaya and forecast to still be at
+    SFC/FL220 six hours out, or which FIR's office wrote it and why. That is
+    in the bulletin, and this is the bulletin — one right-click on the
+    polygon rather than the same hazard looked up again on another site.
+
+    VERBATIM AND ATTRIBUTED, for the reason [StormTextWindow] is: these are
+    US Government products carrying no copyright, so nothing here is a
+    permission question — it is a product-integrity one. A SIGMET is read
+    and flown on, and a paraphrase of one is a liability rather than a
+    convenience. So the text is shown exactly as issued, in the fixed-width
+    font its columns were laid out for. The decoded line above it is
+    FrostByte's own reading, and says so by sitting outside the text.
+
+    One window, restocked: a forecaster reads one hazard beside the map and
+    then right-clicks the next, and a window per SIGMET would bury the map
+    in a minute.
+    """
+
+    def __init__(self, parent=None, size=(760, 620)):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — AIRMET / SIGMET")
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
+        self._head = QLabel("")
+        self._head.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._head.setWordWrap(True)
+        lay.addWidget(self._head)
+        self._sub = QLabel("")
+        self._sub.setObjectName("Muted")
+        self._sub.setWordWrap(True)
+        lay.addWidget(self._sub)
+        self.body = QPlainTextEdit()
+        self.body.setReadOnly(True)
+        # No wrap, fixed width: a bulletin's position lines are columns of
+        # lat/lon pairs, and reflowing them turns a readable area into a
+        # paragraph nobody can check against a chart.
+        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        f = QFont("DejaVu Sans Mono")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPointSize(10)
+        self.body.setFont(f)
+        lay.addWidget(self.body, 1)
+
+    def decoded_line(self, d):
+        """FrostByte's reading of the record's coded fields — the facts a
+        pilot wants first and the raw text spells out in WMO shorthand.
+
+        Severity is skipped unless the feed sends words: it arrives as a
+        bare number most of the time, and a scale this app cannot name is
+        noise dressed as information."""
+        bits = []
+        alt = fb_airsig_live.fmt_altitudes(d.get("alt_lo"), d.get("alt_hi"))
+        if alt:
+            bits.append(alt)
+        sev = d.get("severity")
+        if isinstance(sev, str) and sev.strip():
+            bits.append(sev.strip())
+        frm = fb_airsig_live.fmt_valid(d.get("valid_from"))
+        to = fb_airsig_live.fmt_valid(d.get("valid_to"))
+        if frm and to:
+            bits.append(f"valid {frm} – {to}")
+        elif to:
+            bits.append(f"valid until {to}")
+        if d.get("fir"):
+            bits.append(f"{d['fir']} FIR")
+        return " · ".join(bits)
+
+    def show_hazard(self, label, d):
+        """Fill the window with one normalized AWC record."""
+        self._head.setText(label)
+        self.setWindowTitle(f"FrostByte — {label}")
+        decoded = self.decoded_line(d)
+        self._sub.setText(
+            (decoded + "  —  " if decoded else "")
+            + "issued by the NWS Aviation Weather Center (ADDS) and shown "
+              "verbatim below; the line above is FrostByte's reading of the "
+              "coded fields, not part of the bulletin.")
+        raw = (d.get("raw") or "").strip()
+        self.body.setPlainText(raw or (
+            "The feed carried this hazard's area and coding but no raw "
+            "bulletin text. Everything known about it is in the line "
+            "above — this is the feed being terse, not the product being "
+            "missing."))
+
+
 class StormGlobeWindow(QDialog):
     """The tropical picker as a MAP.
 
@@ -16880,6 +16976,7 @@ class WeatherLauncherApp(QMainWindow):
         panel.chipClicked.connect(self._specialty_goto)
         panel.map.picked.connect(self._on_specialty_picked)
         panel.map.pointPicked.connect(self._on_specialty_point)
+        panel.map.detailRequested.connect(self._on_specialty_detail)
         self._specialty_panel = panel
         self._specialty_armed = {}
         self._specialty_mode = None
@@ -17104,13 +17201,17 @@ class WeatherLauncherApp(QMainWindow):
             to = fb_airsig_live.fmt_valid(f.get("valid_to"))
             if to:
                 bits.append("valid to " + to)
-            bits.append("click aims the AIR/SIGMET row → %s / %s"
-                        % (value, cat))
+            bits.append("click aims the row (%s / %s) · right-click for "
+                        "the bulletin" % (value, cat))
             out.append(fb_pickmap.Hazard(
                 "asig:%d" % i, label, ring, fb_airsig_live.cat_rgb(cat),
                 tip=" · ".join(bits), solid=f.get("kind") == "SIGMET",
+                # The whole record rides along so a right-click can show
+                # the bulletin without going back to the feed -- it is
+                # already in hand, and a hazard the AWC has since amended
+                # should still read as what was on the map when clicked.
                 payload={"kind": "airsig", "region": value,
-                         "region_key": key, "hazard": cat}))
+                         "region_key": key, "hazard": cat, "detail": f}))
         return out
 
     def _specialty_airsig_legend(self, mode_name):
@@ -17186,6 +17287,33 @@ class WeatherLauncherApp(QMainWindow):
             self._specialty_armed[self._specialty_mode] = key
             self._specialty_panel.map.set_armed(key)
         self._on_specialty_action(feature.payload)
+
+    def _on_specialty_detail(self, feature):
+        """A hub target was right-clicked: show what it has to say for
+        itself, if anything.
+
+        Only the live hazards carry a document today. A basin box or a
+        storm dot has nothing the readout strip did not already say, and a
+        window that only repeats the strip is a window that teaches people
+        the gesture does nothing."""
+        payload = feature.payload if isinstance(feature.payload, dict) else {}
+        detail = payload.get("detail")
+        if payload.get("kind") != "airsig" or not isinstance(detail, dict):
+            return
+        win = self._airsig_window()
+        win.show_hazard(feature.label, detail)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _airsig_window(self):
+        """The one AIR/SIGMET window, kept: read a bulletin beside the map,
+        then right-click the next hazard."""
+        win = getattr(self, "_airsigwin", None)
+        if win is None:
+            win = AirSigmetWindow(self)
+            self._airsigwin = win
+        return win
 
     def _on_specialty_point(self, lat, lon):
         """A click on bare map in a mode that takes one."""

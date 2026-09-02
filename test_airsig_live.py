@@ -260,6 +260,135 @@ def test_the_readout_wears_the_hazard_color():
 
 
 # ---------------------------------------------------------------------------
+# right-click: the bulletin the agency issued
+# ---------------------------------------------------------------------------
+def _right_click(m, pos):
+    from PyQt6.QtGui import QContextMenuEvent
+    m.contextMenuEvent(QContextMenuEvent(
+        QContextMenuEvent.Reason.Mouse, pos.toPoint()))
+
+
+def test_right_clicking_a_hazard_asks_for_its_detail():
+    hz = _hz("asig:0", [(-95, 25), (-85, 25), (-90, 35)])
+    m = _globe_map([hz])
+    seen = []
+    m.detailRequested.connect(seen.append)
+    r = m._map_rect()
+    _right_click(m, QPointF(*m._project(-90, 28, r)[:2]))
+    assert [f.key for f in seen] == ["asig:0"]
+
+
+def test_right_clicking_bare_map_asks_nothing():
+    m = _globe_map()
+    seen = []
+    m.detailRequested.connect(seen.append)
+    _right_click(m, QPointF(m._map_rect().x() + 2, m._map_rect().y() + 2))
+    assert not seen
+
+
+def test_right_click_never_aims_anything(monkeypatch):
+    """Reading a SIGMET must not quietly re-point the rows underneath, and
+    must not move the camera either."""
+    _cut(monkeypatch)
+    hz = _hz("asig:0", [(-95, 25), (-85, 25), (-90, 35)])
+    m = _globe_map([hz])
+    m.set_armed("CONUS")
+    picked = []
+    m.picked.connect(picked.append)
+    was = (m._glat, m._glon, m._gzoom)
+    r = m._map_rect()
+    _right_click(m, QPointF(*m._project(-90, 28, r)[:2]))
+    assert not picked, "right-click fired the aiming signal"
+    assert m.armed() == "CONUS", "right-click moved the standing ring"
+    assert (m._glat, m._glon, m._gzoom) == was, "right-click moved the globe"
+
+
+def test_the_hazard_payload_carries_its_whole_record():
+    """The bulletin has to be in hand when the right-click lands — going
+    back to the feed would show a hazard the AWC may since have amended,
+    which is not the one that was clicked."""
+    G = _gui()
+    rec = {"kind": "SIGMET", "hazard": "CONVECTIVE", "cat": "convective",
+           "raw": "WSUS33 KKCI 020555\nCONVECTIVE SIGMET 17W",
+           "alt_hi": 39000, "valid_to": 1788332099,
+           "lonlat": [(-95, 30), (-90, 35), (-85, 30)]}
+    feats = G.WeatherLauncherApp._specialty_airsig_hazards(_Stub([rec]),
+                                                           "Aviation")
+    assert feats[0].payload["detail"] is rec
+    assert "right-click" in feats[0].tip
+
+
+def test_the_window_shows_the_bulletin_verbatim():
+    G = _gui()
+    raw = ("WSUS33 KKCI 020555\nSIGW \nCONVECTIVE SIGMET 17W\n"
+           "VALID UNTIL 0755Z\nMT WY ID\nAREA TS MOV FROM 20020KT. "
+           "TOPS TO FL390.")
+    win = G.AirSigmetWindow()
+    win.show_hazard("SIGMET · Convective / TS", {
+        "raw": raw, "alt_hi": 39000, "alt_lo": 0,
+        "valid_from": 1788328500, "valid_to": 1788332099,
+        "fir": "Anchorage", "severity": 5})
+    assert win.body.toPlainText() == raw, "the bulletin was not left alone"
+    assert win.body.lineWrapMode() == \
+        win.body.LineWrapMode.NoWrap, "column layout would be reflowed"
+    assert "verbatim" in win._sub.text(), "the text is not attributed"
+
+
+def test_the_decoded_line_reads_the_coded_fields():
+    G = _gui()
+    win = G.AirSigmetWindow()
+    assert win.decoded_line({
+        "alt_lo": 0, "alt_hi": 39000, "fir": "Anchorage", "severity": 5,
+        "valid_from": 1788328500, "valid_to": 1788332099}) == \
+        "SFC–FL390 · valid 02/0555Z – 02/0654Z · Anchorage FIR", \
+        "a bare severity number is a scale this app cannot name"
+    assert win.decoded_line({"severity": "SEV", "alt_hi": 39000}) == \
+        "to FL390 · SEV", "a worded severity is a reading and is kept"
+    assert win.decoded_line({}) == ""
+
+
+def test_a_record_with_no_raw_text_says_so_plainly():
+    G = _gui()
+    win = G.AirSigmetWindow()
+    win.show_hazard("AIRMET · Icing", {"cat": "ice", "alt_hi": 18000})
+    text = win.body.toPlainText()
+    assert "no raw bulletin" in text
+    assert "FL180" in win._sub.text(), "the coded fields still get decoded"
+
+
+def test_the_window_is_kept_and_restocked():
+    """A window per SIGMET would bury the map in a minute."""
+    from PyQt6.QtWidgets import QWidget
+    G = _gui()
+    host = QWidget()                     # the keeper parents the window
+    host._airsigwin = None
+    host._airsig_window = lambda: G.WeatherLauncherApp._airsig_window(host)
+    first = G.WeatherLauncherApp._airsig_window(host)
+    assert G.WeatherLauncherApp._airsig_window(host) is first
+    G.WeatherLauncherApp._on_specialty_detail(host, pm.Hazard(
+        "asig:0", "SIGMET · Icing", [(-95, 25), (-85, 25), (-90, 35)],
+        (77, 210, 255),
+        payload={"kind": "airsig", "detail": {"raw": "WSUS01 KKCI"}}))
+    assert host._airsigwin is first, "a second hazard made a second window"
+    assert first.body.toPlainText() == "WSUS01 KKCI", "it was not restocked"
+
+
+def test_only_hazards_open_a_window():
+    """A basin box or a storm dot has nothing the readout did not say, and
+    a window that repeats the strip teaches people the gesture is empty."""
+    G = _gui()
+    stub = _Stub([])
+    stub._airsigwin = "sentinel: must not be replaced or used"
+    for payload in ({"kind": "basin", "basin": "Atlantic"},
+                    {"kind": "storm", "id": "AL05"},
+                    {"kind": "airsig", "region": "conus"},   # no detail
+                    None):
+        feat = pm.Box("k", "L", -10, 10, -10, 10, payload=payload)
+        G.WeatherLauncherApp._on_specialty_detail(stub, feat)
+    assert stub._airsigwin == "sentinel: must not be replaced or used"
+
+
+# ---------------------------------------------------------------------------
 # the readout strip must not size the tab
 # ---------------------------------------------------------------------------
 def test_the_readout_never_widens_the_panel():
@@ -786,8 +915,9 @@ def test_a_hazard_click_carries_the_region_that_holds_it():
     ])
     conus, glob, paza = \
         G.WeatherLauncherApp._specialty_airsig_hazards(stub, "Aviation")
-    assert conus.payload == {"kind": "airsig", "region": "conus",
-                             "region_key": "CONUS", "hazard": "convective"}
+    assert {k: v for k, v in conus.payload.items() if k != "detail"} == \
+        {"kind": "airsig", "region": "conus", "region_key": "CONUS",
+         "hazard": "convective"}
     assert glob.payload["region"] == "global"
     assert glob.payload["region_key"] == "GLOBAL"
     # The folded centroid of the Anchorage ring is at 180±, inside PACIFIC.

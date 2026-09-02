@@ -213,8 +213,8 @@ SPECIALTY_MODES = {
                               "value": "global", "rows": ["airsig"]})],
         point=None,
         idle="AVIATION — live AIR/SIGMETs by hazard over FIR lines (AWC "
-             "feed): hover one to read it, click it to aim the map row, a "
-             "region to fly there (GLOBAL zooms out)"),
+             "feed): right-click one for its bulletin, click it to aim the "
+             "map row, a region to fly there"),
     "Meteograms": dict(
         view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[],
         point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],

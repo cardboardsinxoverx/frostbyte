@@ -236,12 +236,14 @@ class PickMap(QWidget):
     """Equirectangular map of `extent` [lon0, lon1, lat0, lat1].
 
     Signals: `picked(Feature)`, `pointPicked(lat, lon)` for a click on bare map
-    when point mode is on, and `readout(str)` carrying the rich-text line the
-    panel shows under the map.
+    when point mode is on, `detailRequested(Feature)` for a right-click on one,
+    and `readout(str)` carrying the rich-text line the panel shows under the
+    map.
     """
 
     picked = pyqtSignal(object)
     pointPicked = pyqtSignal(float, float)
+    detailRequested = pyqtSignal(object)
     readout = pyqtSignal(str)
 
     def __init__(self, extent, parent=None, grat=None, coast=True,
@@ -717,6 +719,28 @@ class PickMap(QWidget):
             self.readout.emit(
                 _line("#00bfff", "%s / %s" % (lat, lon), self._point_tip))
             self.pointPicked.emit(lat, lon)
+
+    def contextMenuEvent(self, e):
+        """Right-click asks a feature to explain itself.
+
+        The map does not know what "explain" means for any given feature --
+        it flashes what was hit and emits, and the launcher decides. Most
+        things have nothing more to say than the readout already says; a
+        live hazard has the bulletin its agency issued.
+
+        Right-click never aims anything: the standing ring stays where the
+        left button put it, so reading a SIGMET cannot quietly re-point the
+        rows underneath.
+        """
+        f = self.pick_at(QPointF(e.pos()))
+        if f is None:
+            return
+        self._flash = f.key
+        self._clock.restart()
+        self._flash_timer.start()
+        self.update()
+        self.detailRequested.emit(f)
+        e.accept()
 
     def mouseDoubleClickEvent(self, e):
         if self._proj == "globe":
