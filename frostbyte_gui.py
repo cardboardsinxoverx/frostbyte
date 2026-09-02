@@ -153,6 +153,13 @@ try:
     import fb_airsig_live
 except Exception:
     fb_airsig_live = None
+# The raw observation behind a plotted station, for the meso globe's
+# right-click. Guarded like the rest: without it the point window still
+# shows everything the page sent, minus the station's own report.
+try:
+    import fb_station_report
+except Exception:
+    fb_station_report = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -3280,6 +3287,150 @@ class StormTextWindow(QDialog):
             label = prod["title"] + (f"  ({age:.0f} h)" if age is not None
                                      else "")
             self._tabs.addTab(body, label)
+
+
+class MesoPointWindow(QDialog):
+    """Everything the meso globe is carrying at one point.
+
+    The hover strip answers the question in one line because it has to fit
+    in one line. This is the same question asked properly: the product's own
+    value in its own units, the wind as speed AND direction AND components,
+    which model actually answered, the pressure centre you are standing
+    near, and — when the right-click landed on a station — what that station
+    itself reported.
+
+    A field map has no drawn thing with a document behind it the way a
+    SIGMET or a cyclone does, so on this globe the POINT is the subject.
+    Two clocks are shown on purpose and never merged: the build's valid
+    time, which is when the grids were good for, and the report's own time,
+    which is when the observer took it. A station model plotted from a
+    45-minute-old build sitting beside a METAR issued ten minutes ago is a
+    normal, informative disagreement, and collapsing them into one "valid"
+    line would hide it.
+    """
+
+    def __init__(self, parent=None, size=(720, 620)):
+        super().__init__(parent)
+        self.setWindowTitle("FrostByte — Point")
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.resize(*size)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 12)
+        lay.setSpacing(6)
+        self._head = QLabel("")
+        self._head.setStyleSheet("font-size:15px; font-weight:bold;")
+        self._head.setWordWrap(True)
+        lay.addWidget(self._head)
+        self._sub = QLabel("")
+        self._sub.setObjectName("Muted")
+        self._sub.setWordWrap(True)
+        lay.addWidget(self._sub)
+        self.body = QPlainTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        f = QFont("DejaVu Sans Mono")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPointSize(10)
+        self.body.setFont(f)
+        lay.addWidget(self.body, 1)
+
+    # -- wording -----------------------------------------------------------
+    @staticmethod
+    def place(lat, lon):
+        return "%.2f%s  %.2f%s" % (abs(lat), "S" if lat < 0 else "N",
+                                   abs(lon), "W" if lon < 0 else "E")
+
+    def field_lines(self, d):
+        """The point's numbers, as aligned label/value rows."""
+        rows = []
+        fv, flabel = d.get("fv"), (d.get("flabel") or "").strip()
+        if isinstance(fv, (int, float)):
+            label = re.sub(r"\s*\(.*\)$", "", flabel) or "value"
+            units = re.search(r"\(([^)]*)\)\s*$", flabel)
+            rows.append((label, "%.1f %s" % (fv, units.group(1) if units
+                                             else "")))
+        kt, direction = d.get("kt"), d.get("dir")
+        if isinstance(kt, (int, float)):
+            rows.append(("wind", "%.0f kt" % kt))
+        if isinstance(direction, (int, float)):
+            rows.append(("direction", "%.0f°" % direction))
+        u, v = d.get("u_kt"), d.get("v_kt")
+        if isinstance(u, (int, float)) and isinstance(v, (int, float)):
+            # "-0 kt" is a rounding artifact, not a westerly component.
+            def _c(x):
+                s = "%.0f" % x
+                return "0" if s == "-0" else s
+            rows.append(("u / v", "%s / %s kt" % (_c(u), _c(v))))
+        c = d.get("center")
+        if isinstance(c, dict) and c.get("k"):
+            near = "%s%s, %.0f km away" % (
+                "high" if c["k"] == "H" else "low",
+                " %d mb" % c["mb"] if isinstance(c.get("mb"), (int, float))
+                else "", float(c.get("deg") or 0) * 111.0)
+            rows.append(("nearest centre", near))
+        return rows
+
+    @staticmethod
+    def _table(rows):
+        if not rows:
+            return []
+        w = max(len(a) for a, _b in rows)
+        return ["  %-*s   %s" % (w, a, b) for a, b in rows]
+
+    def show_point(self, d, report=None, why=None):
+        """Fill the window. `report` is (text, source) once a station's own
+        observation has come back; `why` says why it could not."""
+        lat, lon = float(d.get("lat", 0.0)), float(d.get("lon", 0.0))
+        obs = d.get("obs") if isinstance(d.get("obs"), dict) else None
+        sid = (obs or {}).get("id") or ""
+        head = self.place(lat, lon) + (("   ·   " + sid) if sid else "")
+        self._head.setText(head)
+        self.setWindowTitle("FrostByte — " + head)
+        answered = " · ".join(x for x in (d.get("name"), d.get("model")) if x)
+        self._sub.setText(
+            " · ".join(x for x in (d.get("title"), d.get("valid")) if x)
+            + (("      answered by " + answered) if answered else ""))
+
+        out = list(self._table(self.field_lines(d)))
+        if not out:
+            out = ["  (this product carries no value at that point — it is",
+                   "   off the grid, or the field is masked there)"]
+        out.insert(0, "THE FIELD, AS BUILT")
+        if obs:
+            out += ["", "THE STATION, AS PLOTTED"]
+            rows = [(k, v) for k, v in (
+                ("id", sid), ("kind", "buoy / C-MAN" if obs.get("k") == "buoy"
+                              else "METAR site"),
+                ("temperature", _fmt_u(obs.get("t"), "°F")),
+                ("dewpoint", _fmt_u(obs.get("d"), "°F")),
+                ("pressure", _fmt_u(obs.get("p"), "mb", 1)),
+                ("wind", _fmt_u(obs.get("ws"), "kt")),
+                ("direction", _fmt_u(obs.get("wd"), "°"))) if v]
+            out += self._table(rows)
+            out += ["", "THE STATION'S OWN REPORT"]
+            if report:
+                text, src = report
+                out += ["  (issued by %s, verbatim — its own time, not the "
+                        "build's)" % src, ""]
+                out += ["  " + ln for ln in text.splitlines()]
+            elif why:
+                out += ["  " + why]
+            else:
+                out += ["  asking…"]
+        self.body.setPlainText("\n".join(out))
+
+
+def _fmt_u(v, unit, nd=0):
+    """A plotted value with its unit, or "" when the station did not send
+    one — a station model's blanks are information and must not become
+    zeroes."""
+    if not isinstance(v, (int, float)):
+        return ""
+    # A degree sign rides against its number; every other unit takes a space.
+    return "%.*f%s%s" % (nd, v, "" if unit == "°" else " ", unit)
 
 
 class AirSigmetWindow(QDialog):
@@ -17614,6 +17765,59 @@ class WeatherLauncherApp(QMainWindow):
             win = AirSigmetWindow(self)
             self._airsigwin = win
         return win
+
+    def _meso_point_window(self):
+        """The one point window, kept: right-click, read, right-click the
+        next spot."""
+        win = getattr(self, "_mesoptwin", None)
+        if win is None:
+            win = MesoPointWindow(self)
+            self._mesoptwin = win
+        return win
+
+    def _on_meso_detail(self, det):
+        """A right-click on the Mesoanalysis globe asked a point to explain
+        itself. The page has already answered for the FIELD (it holds the
+        arrays); only a station's own report needs going out for.
+
+        Shown immediately with what the page sent, then filled in when the
+        report lands — a network round trip must not hold up numbers that
+        are already in hand.
+        """
+        if not isinstance(det, dict):
+            return
+        win = self._meso_point_window()
+        win.show_point(det)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        obs = det.get("obs") if isinstance(det.get("obs"), dict) else None
+        sid = (obs or {}).get("id")
+        if not obs or not sid or fb_station_report is None:
+            if obs:
+                win.show_point(det, why="the globe has no id for this "
+                                        "station, so there is nothing to "
+                                        "look its report up by")
+            return
+        kind = obs.get("k")
+
+        def _work():
+            return fb_station_report.station_report(sid, kind)
+
+        def _done(result):
+            # The worker hands back None when the call died; the fetch's own
+            # "nothing posted" is a (None, why) pair. Different answers.
+            if not isinstance(result, tuple) or len(result) != 2:
+                win.show_point(det, why="could not reach the observation "
+                                        "network just now")
+                return
+            text, src = result
+            if text:
+                win.show_point(det, report=(text, src))
+            else:
+                win.show_point(det, why=src)
+
+        self._run_ai(_work, _done)
 
     def _storm_text_window(self):
         """The one storm-discussion window, kept, for the same reason its

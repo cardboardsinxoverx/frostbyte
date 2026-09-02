@@ -107,6 +107,7 @@
   var _lblBoxes = [];       /* placed label boxes, for the declutter */
   var _pending = null;      /* what the launcher's poll will collect */
   var _pendingText = null;  /* a right-click asking for the agency's prose */
+  var _pendingDetail = null; /* a right-click asking a POINT to explain itself */
   var _dragged = false;     /* a spin ends in a click; that is not a pick */
   /* The environment field the READER asked for, or null while they have
      not asked. Distinct from LY.env, which is what the current payload can
@@ -1593,6 +1594,76 @@
     return best;
   }
 
+  /* The plotted station nearest a pixel, or null. Same shape of answer as
+     stormAt: a generous radius, because a station model is a dot with
+     numbers hung off it and people aim at the numbers. Only the stations
+     actually DRAWN can be hit -- the obs ride the surface builds and only
+     appear once the zoom has earned station models, and a right-click must
+     not find something the eye cannot see. */
+  function obsAt(px, py) {
+    var best = null, bd = 16 * 16;
+    for (var ti = 0; ti < T.length; ti++) {
+      var OB = T[ti].obs || [];
+      for (var oi = 0; oi < OB.length; oi++) {
+        var o = OB[oi], p = PT(o.lon, o.lat);
+        if (!p[2]) continue;                      /* behind the earth */
+        var dx = p[0] - px, dy = p[1] - py, d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = o; }
+      }
+    }
+    return best;
+  }
+
+  /* The nearest field-derived pressure centre, for the "what am I standing
+     in" half of a point readout. Degrees, not pixels: the answer should not
+     change because the globe is zoomed. */
+  function centerNear(lon, lat) {
+    var best = null, bd = 12 * 12;
+    for (var ti = 0; ti < T.length; ti++) {
+      var PC = T[ti].centers || [];
+      for (var ci = 0; ci < PC.length; ci++) {
+        var c = PC[ci];
+        var dy = c.lat - lat;
+        var dx = (c.lon - lon) * Math.cos(lat * DEG);
+        var d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = c; }
+      }
+    }
+    if (!best) return null;
+    return {k: best.k, mb: best.mb, lat: best.lat, lon: best.lon,
+            deg: Math.sqrt(bd)};
+  }
+
+  /* Everything the page can say about one pixel, as plain data for Python.
+     The window on the other side does the wording; this hands over facts.  */
+  function detailAt(px, py) {
+    var ll = invPT(px, py);
+    if (!ll) return null;
+    var lon = ll[0], lat = ll[1];
+    var out = {lat: lat, lon: lon,
+               title: (D.meta && D.meta.title) || "",
+               source: (D.meta && D.meta.source) || "",
+               valid: (D.meta && D.meta.valid) || ""};
+    var s = sample(lon, lat);
+    if (s) {
+      out.name = s.name || "";
+      out.model = s.source || "";
+      if (s.fv === s.fv) { out.fv = s.fv; out.flabel = s.flabel || ""; }
+      if (s.kt === s.kt) {
+        out.kt = s.kt;
+        var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
+        out.dir = dir < 0 ? dir + 360 : dir;
+        out.u_kt = s.u * 1.943844;
+        out.v_kt = s.v * 1.943844;
+      }
+    }
+    var c = centerNear(lon, lat);
+    if (c) out.center = c;
+    var o = obsAt(px, py);
+    if (o) out.obs = o;
+    return out;
+  }
+
   /* ---- the layer rack --------------------------------------------------
      Built from the payload, so a switch only appears where there is
      something for it to switch: no genesis areas today means no genesis
@@ -2714,10 +2785,22 @@
      menu on one platform or the other. */
   cv.addEventListener("contextmenu", function (e) {
     e.preventDefault();
-    if (!SG) return;
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    if (!SG) {
+      /* A FIELD map has no drawn thing with a document behind it the way a
+         storm or a SIGMET does -- so the point itself is the subject: every
+         number this page is carrying there, which product answered, and the
+         station's own report when the click landed on one. */
+      var det = detailAt(px, py);
+      if (!det) { hud.textContent = "off the disc — drag to spin"; return; }
+      _pendingDetail = det;
+      hud.textContent = det.obs
+        ? "reading " + (det.obs.id || "that station") + "…"
+        : "explaining " + fmtLat(det.lat) + " " + fmtLon(det.lon) + "…";
+      return;
+    }
     var hit = stormAt(px, py);
     if (!hit) {
       hud.textContent = "right-click a system for what " +
@@ -2734,6 +2817,9 @@
   /* Collected by the same poll the pick rides, handed over exactly once. */
   window.FB_TAKE_TEXT = function () {
     var t = _pendingText; _pendingText = null; return t;
+  };
+  window.FB_TAKE_DETAIL = function () {
+    var d = _pendingDetail; _pendingDetail = null; return d;
   };
   cv.addEventListener("dblclick", function () {
     if (GLOBAL_DATA) { mode = "ortho"; fitOrtho(); }

@@ -2377,6 +2377,43 @@ class MesoPanel(QWidget):
             run("typeof window.FB_LOAD === 'function'", _arm)
         except Exception:                                      # noqa: BLE001
             pass
+        self._start_detail_poll()
+
+    # -- a right-click asking a point to explain itself ---------------------
+    # The viewer holds the ask in window.FB_TAKE_DETAIL until someone comes
+    # for it, so nothing is lost between polls and nothing is applied twice
+    # (it hands over exactly once). Same road the storm globe's own
+    # right-click takes; this is the Mesoanalysis pane's end of it.
+    def _start_detail_poll(self):
+        t = getattr(self, "_detail_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setInterval(180)
+            t.timeout.connect(self._poll_detail)
+            self._detail_timer = t
+        t.start()
+
+    def _poll_detail(self):
+        web = self._globe_web
+        if web is None or not web.isVisible():
+            return                        # nothing on screen to right-click
+        page = getattr(web, "page", None)
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return
+        try:
+            run("window.FB_TAKE_DETAIL ? window.FB_TAKE_DETAIL() : null",
+                self._got_detail)
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _got_detail(self, det):
+        if not isinstance(det, dict):
+            return
+        fn = getattr(self._owner, "_on_meso_detail", None)
+        if fn is not None:
+            fn(det)
 
     def _push_globe_box(self):
         """Tell the loaded viewer whether to draw the boxology bands the
