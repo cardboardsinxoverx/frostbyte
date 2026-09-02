@@ -381,6 +381,7 @@ if _BOOT:
                "sector_map · cartopy coastlines · CONUS sector boxes · "
                "METAR/buoy/gauge catalogs")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
+from fb_flow import FlowLayout
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
@@ -388,7 +389,6 @@ from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         build_conus_sector_boxes, load_au_domains,
                         load_ant_domains, load_arc_domains)
 
-from fb_flow import FlowLayout
 
 # ============================================================================
 # Theme — same tokens/JSON contract as the CTk version, minus customtkinter
