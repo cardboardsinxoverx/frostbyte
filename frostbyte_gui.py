@@ -4409,6 +4409,27 @@ class ProductPreviewWindow(QWidget):
 
         self._render()
 
+    # -- restocking ----------------------------------------------------------
+    def set_stack(self, title, paths):
+        """Point this window at another run's products.
+
+        THE WINDOW IS A SINGLETON. It used to be one fresh window per run,
+        cascaded 30px so they didn't overlap exactly -- which is a tell: the
+        cascade existed because a multi-basin evening left a deck of near
+        identical windows on the taskbar, each with its own Save button, and
+        nothing said which one held the charts you had not kept yet. A run's
+        products go to the one product window, the way an interactive run's
+        figures go to the one viewer.
+
+        Replacing, not appending: the launcher only ever remembers the LAST
+        batch (`_last_product_batch`, what the ⧉ Products button reopens), so
+        a stack that accumulated would outlive the only handle back to it."""
+        self._paths = [p for p in (paths or []) if p]
+        self._idx = 0
+        self._run_title = title or "Products"
+        self._sync_save_buttons()
+        self._render()
+
     # -- paging --------------------------------------------------------------
     def _prev(self):
         if self._idx > 0:
@@ -5623,10 +5644,12 @@ class WeatherLauncherApp(QMainWindow):
         self._result_idx = -1       # index of the slide currently on screen
         self._deck_max = 12         # keep the newest N; oldest ages out
 
-        # Static image products pop out into their own per-run window(s) rather
-        # than the tab deck. Keep live refs so they aren't GC'd, plus the last
-        # batch so "⧉ Products" can reopen it after it's been closed.
+        # Static image products pop out into the product window rather than the
+        # tab deck. ONE window, restocked per run and kept across closes; the
+        # list holds the live ref so it isn't GC'd, and the last batch lets
+        # "⧉ Products" put it back after it's been closed.
         self._product_popups = []
+        self._product_win = None           # the one ProductPreviewWindow
         self._last_product_batch = None    # (title, [paths])
 
         self._anim_timer = QTimer(self)
@@ -6812,18 +6835,35 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._on_image_result(paths[0], title, tag)   # inline Preview-tab slide
 
-    # -- pop-out product windows: one per script run -------------------------
+    # -- the pop-out product window: ONE, restocked per run ------------------
+    def _product_window(self):
+        """The single product window, made on first use and kept after it is
+        closed (closing it is "put it away", not "throw it out" — the next run
+        wants the same window back, in the same place)."""
+        win = getattr(self, "_product_win", None)
+        if win is None:
+            win = self._product_win = ProductPreviewWindow(self, "", [])
+            self._product_popups.append(win)
+        return win
+
     def _open_product_popup(self, paths, title=""):
-        """Open a fresh standalone window listing the products of ONE run, so you
-        can page through every map the script made (cone, spaghetti, shear,
-        closeup…) with GIS + Folder handy — instead of a single tab slide."""
+        """Show the products of ONE run in the product window, so you can page
+        through every map the script made (cone, spaghetti, shear, closeup…)
+        with Save + GIS + Folder handy — instead of a single tab slide, and
+        instead of another window on the pile."""
         paths = [p for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
             return
         self._last_product_batch = (title, list(paths))
-        win = ProductPreviewWindow(self, title, paths)
-        self._product_popups.append(win)
-        win.show()
+        win = self._product_window()
+        win.set_stack(title, paths)
+        # showNormal, not show: a window left minimised stays minimised under
+        # a plain show() on X11, so the run would report products into a
+        # window the user never sees come back.
+        if win.isMinimized():
+            win.showNormal()
+        else:
+            win.show()
         win.raise_()
         win.activateWindow()
         self._update_deck_nav()          # light up the ⧉ Products reopen button
@@ -6837,7 +6877,12 @@ class WeatherLauncherApp(QMainWindow):
         self._open_product_popup(paths, title)
 
     def _forget_popup(self, win):
-        """Drop the app's reference to a closed pop-out window so it can be GC'd."""
+        """Drop the app's reference to a closed pop-out window so it can be GC'd.
+
+        The one product window is exempt: it is kept and restocked, so closing
+        it must not discard the object the next run is going to reuse."""
+        if win is getattr(self, "_product_win", None):
+            return
         try:
             self._product_popups.remove(win)
         except ValueError:
@@ -10051,7 +10096,15 @@ class WeatherLauncherApp(QMainWindow):
                                 "running static.\n")
                 self._attach_runner(card, command, output_image_name, want_anim)
                 return
-            self._interactive_viewer().show_pages(pages, title)
+            # The script stem is the product folder a keep from the viewer
+            # lands in — `weather_maps.py` -> output/weather_maps/<date>/,
+            # which is exactly where a STATIC run of the same command writes,
+            # because fb_paths.output_dir() defaults to __main__'s stem and
+            # that run's __main__ is this script. The viewer cannot work it
+            # out for itself: under capture the engine's OUTPUT_DIR has
+            # already been repointed at the scratch.
+            product = os.path.splitext(os.path.basename(command[1]))[0]
+            self._interactive_viewer().show_pages(pages, title, product=product)
             card.set_status(f"Interactive: {n} figure(s) — see viewer.")
             card.append_log(f"Opened {n} figure(s) in the interactive viewer.\n")
             card.mark_done(True)

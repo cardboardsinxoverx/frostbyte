@@ -777,3 +777,51 @@ def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
     assert "…" in win.save_btn.text()
     win.close()
 
+
+
+def test_a_second_run_restocks_the_one_product_window(launcher, tmp_path):
+    """THE PILE. It used to be a fresh ProductPreviewWindow per run, cascaded
+    30px so a multi-basin evening didn't stack them exactly -- which is the
+    tell: you ended up with a deck of near-identical windows on the taskbar,
+    each with its own Save button, and nothing saying which held the charts
+    you had not kept yet. One window, restocked, the way an interactive run's
+    figures go to the one viewer."""
+    a, b = [], []
+    for n in ("a1", "a2"):
+        p_ = tmp_path / f"{n}.png"
+        p_.write_bytes(b"x")
+        a.append(str(p_))
+    for n in ("b1", "b2"):
+        p_ = tmp_path / f"{n}.png"
+        p_.write_bytes(b"x")
+        b.append(str(p_))
+    launcher._product_win = None
+    launcher._product_popups = []
+    launcher._open_product_popup(a, "run A")
+    first = launcher._product_win
+    assert first is not None and first._paths == a
+    launcher._open_product_popup(b, "run B")
+    assert launcher._product_win is first, "a second run opened a second window"
+    assert first._paths == b, "the window still holds the previous run's stack"
+    assert first._idx == 0, "restocking left the pager on a page that is gone"
+    assert first._run_title == "run B"
+    assert len(launcher._product_popups) == 1
+    first.close()
+
+
+def test_closing_the_product_window_keeps_it_for_the_next_run(launcher,
+                                                              tmp_path):
+    """Closing it is 'put it away', not 'throw it out' -- _forget_popup drops
+    every OTHER pop-out so it can be GC'd, and used to drop this one too."""
+    img = tmp_path / "keep.png"
+    img.write_bytes(b"x")
+    launcher._product_win = None
+    launcher._product_popups = []
+    launcher._open_product_popup([str(img), str(img)], "run A")
+    win = launcher._product_win
+    win.close()
+    assert launcher._product_win is win, "the one product window was discarded"
+    launcher._open_product_popup([str(img), str(img)], "run B")
+    assert launcher._product_win is win
+    assert win.isVisible(), "the reused window never came back on screen"
+    win.close()

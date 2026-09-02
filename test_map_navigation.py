@@ -611,3 +611,176 @@ def test_jet_max_hatching_declines_rather_than_raising(levels):
     assert wm.hatch_jet_max(ax, x, y, field, -95.0, 42.0,
                             levels, "#00BFFF") is None
     plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# The viewer window itself: a real frame, and a way to keep what is on it
+# ---------------------------------------------------------------------------
+def _viewer_with_pages(n=2, product="weather_maps"):
+    v = IV.InteractiveViewer()
+    pages = []
+    for i in range(n):
+        fig = plt.figure(figsize=(4, 3))
+        fig.add_subplot().plot([0, 1], [0, 1])
+        pages.append(IV.Page(fig, title=f"CONUS Advisories {i + 1}"))
+    v.show_pages(pages, run_title="weather_maps · wwaadv", product=product)
+    app.processEvents()
+    return v, pages
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    """An output tree of our own, so a keep never touches the real one."""
+    import fb_paths
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path))
+    return tmp_path
+
+
+def test_the_viewer_is_a_window_and_not_a_dialog():
+    """THE BUG THIS PINS. Qt.Dialog IS Qt.Window | 0x2, so the old
+    `setWindowFlags(self.windowFlags() | Qt.Window | …Minimize | …Maximize)`
+    could never clear the Dialog bit -- the window type is a field under
+    WindowType_Mask, not a bag of bits you add to. The hints arrived and were
+    then ignored, because the window still told the WM it was
+    _NET_WM_WINDOW_TYPE_DIALOG and a dialog gets a close button and nothing
+    else. Checking the hints alone does NOT catch this; the type is the half
+    that was wrong."""
+    from PyQt6.QtCore import Qt
+    v = IV.InteractiveViewer()
+    f = v.windowFlags()
+    assert (f & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window, \
+        "the viewer is still a Dialog, so the WM will drop minimise/maximise"
+    assert f & Qt.WindowType.WindowMinimizeButtonHint
+    assert f & Qt.WindowType.WindowMaximizeButtonHint
+    assert f & Qt.WindowType.WindowCloseButtonHint
+    v.close()
+
+
+def test_keeping_lands_in_this_products_output_folder(tree):
+    """One click, no dialog: a keep goes to output/<product>/<YYYYMMDD>/, the
+    same folder a STATIC run of the same command writes into, so the kept
+    view sits with the charts it belongs to."""
+    from datetime import datetime
+    v, _pages = _viewer_with_pages(2)
+    v._save_one()
+    day = datetime.now().strftime("%Y%m%d")
+    folder = tree / "weather_maps" / day
+    kept = list(folder.iterdir())
+    assert len(kept) == 1, kept
+    assert kept[0].stat().st_size > 0
+    v.close()
+
+
+def test_a_kept_view_is_named_so_it_cannot_pass_as_the_deliverable(tree):
+    """fb_figcapture renders these with fb_banner.LITE and fb_watermark.LITE
+    on, so a viewer keep carries no banner plate, emblem, stamp or byline --
+    and it may carry a freehand sketch no product run would ever draw. In the
+    product folder under an ordinary name it would be indistinguishable from
+    the real chart."""
+    v, _pages = _viewer_with_pages(1)
+    v._save_one()
+    name = next(p.name for p in (tree / "weather_maps").rglob("*.png"))
+    assert name.startswith("conus_advisories_1_view_"), name
+    v.close()
+
+
+def test_keep_all_writes_every_page_under_one_stamp(tree):
+    v, _pages = _viewer_with_pages(3)
+    v._save_all()
+    kept = sorted(p.name for p in (tree / "weather_maps").rglob("*.png"))
+    assert len(kept) == 3, kept
+    assert [n.split("_view_")[0] for n in kept] == [
+        "conus_advisories_1", "conus_advisories_2", "conus_advisories_3"]
+    stamps = {n.split("_view_")[1] for n in kept}
+    assert len(stamps) == 1, f"one run should share one stamp, got {stamps}"
+    v.close()
+
+
+def test_a_second_keep_in_the_same_minute_does_not_overwrite_the_first(tree):
+    """Successive keeps while you annotate are different artifacts. Silently
+    overwriting the last one is the wrong answer."""
+    v, pages = _viewer_with_pages(1)
+    v._save_one()
+    pages[0].fig.axes[0].plot([0.2, 0.8], [0.8, 0.2], color="#FF3B30", lw=4)
+    v._save_one()
+    kept = sorted((tree / "weather_maps").rglob("*.png"))
+    assert len(kept) == 2, [p.name for p in kept]
+    assert kept[0].read_bytes() != kept[1].read_bytes()
+    v.close()
+
+
+def test_a_sketch_and_a_zoom_are_in_what_gets_kept(tree):
+    """The whole point of keeping from HERE rather than re-running the
+    product: the strokes are real artists on the axes and the zoom is the
+    axes' own limits, so what lands on disk is the view you were reading."""
+    v, pages = _viewer_with_pages(1)
+    ax = pages[0].fig.axes[0]
+    v._save_one()
+    ax.set_xlim(0.2, 0.4)
+    ax.plot([0.25, 0.35], [0.25, 0.35], color="#FF3B30", lw=4)
+    v._save_one()
+    a, b = sorted((tree / "weather_maps").rglob("*.png"))
+    assert a.read_bytes() != b.read_bytes(), \
+        "the zoom and sketch did not reach the kept file"
+    v.close()
+
+
+def test_the_product_folder_falls_back_to_the_run_title(tree):
+    """show_pages without an explicit product still has the script stem in
+    the run title -- a keep must never land loose in the root of the tree."""
+    v, _pages = _viewer_with_pages(1, product=None)
+    assert v._product_slug() == "weather_maps"
+    v._save_one()
+    assert list((tree / "weather_maps").rglob("*.png"))
+    v.close()
+
+
+def test_with_nothing_to_go_on_a_keep_still_lands_in_a_folder(tree):
+    v = IV.InteractiveViewer()
+    fig = plt.figure(figsize=(4, 3))
+    fig.add_subplot().plot([0, 1], [0, 1])
+    v.show_pages([IV.Page(fig, title="Chart")], run_title="")
+    assert v._product_slug() == "interactive"
+    v._save_one()
+    assert list((tree / "interactive").rglob("*.png"))
+    v.close()
+
+
+def test_nothing_to_keep_means_the_buttons_say_so():
+    v = IV.InteractiveViewer()
+    assert not v.save_one_btn.isEnabled()
+    assert not v.save_all_btn.isEnabled()
+    v.close()
+    v, _ = _viewer_with_pages(1)
+    assert v.save_one_btn.isEnabled() and v.save_all_btn.isEnabled()
+    v.close()
+
+
+def test_an_unwritable_output_folder_warns_instead_of_raising(tree,
+                                                              monkeypatch):
+    """A keep that cannot land must say so, not take the click silently and
+    not blow up the GUI thread."""
+    said = []
+    monkeypatch.setattr(IV.QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: said.append(a)))
+    v, _pages = _viewer_with_pages(1)
+    monkeypatch.setattr(v, "_keep_dir",
+                        lambda: (_ for _ in ()).throw(OSError("read-only")))
+    v._save_one()
+    v._save_all()
+    assert len(said) == 2, "a failed keep said nothing"
+    v.close()
+
+
+def test_two_keeps_in_a_row_do_not_compound_the_title(tree):
+    """The flash used to take windowTitle() as its base, so a second keep
+    inside the four seconds built its message on top of the first one's and
+    then restored to THAT."""
+    v, _pages = _viewer_with_pages(1)
+    v._save_one()
+    first = v.windowTitle()
+    v._save_one()
+    second = v.windowTitle()
+    assert first.count("💾") == 1 and second.count("💾") == 1, (first, second)
+    assert second.startswith("FrostByte — weather_maps · wwaadv")
+    v.close()
