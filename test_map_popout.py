@@ -9,7 +9,9 @@ deliberately zoomed; that rule is pinned here and in the SectorMapView tests.
 """
 import pytest
 from PyQt6.QtCore import QRect, QRectF, Qt
-from PyQt6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QVBoxLayout,
+                             QWidget)
 
 import sector_map
 
@@ -322,3 +324,105 @@ def test_quitting_records_the_map_as_popped_out_and_not_as_parked():
     finally:
         win.deleteLater()
         app.processEvents()
+
+
+# --- the sector column, once it has moved into the rail ---------------------
+# The list of sectors lives in the tab's left rail, not in a second column
+# beside the map (rehome_side_list). Only the ROWS move; side_scroll stays
+# behind as the container a popped-out window puts them back into -- and a
+# container that has been taken out of the layout has no geometry of its own
+# any more. Show it again and Qt hands it its default 230x480 in the panel's
+# top-left corner: transparent, empty, invisible -- and directly on top of the
+# breadcrumb row. It ate every click on ← Regions, so a drilled-in map could
+# not be backed out of at all.
+#
+# A rebuild is what re-showed it, and the panel rebuilds on every bird switch,
+# region and drill-in, which is why the button was dead by the time there was
+# anything to go back FROM.
+@pytest.fixture
+def railed():
+    """The tab as the GUI actually assembles it, IN THE ORDER IT DOES IT: the
+    panel is built, the rows are moved into the rail, and only then is any of it
+    shown. That order is the bug's other half -- a scroller rehomed before its
+    first layout has never had a geometry, so showing it again lands it on the
+    panel's top-left corner rather than wherever it used to sit.
+    """
+    panel = sector_map.SatSectorMapPanel(None, _SATS, "Test bird")
+    _kept.append(panel)
+    panel._live = True
+    panel._pend.clear()
+    panel._start_imagery = lambda *a, **k: None
+    panel._show_selected = lambda *a, **k: None
+
+    host = QWidget()
+    _kept.append(host)
+    lay = QHBoxLayout(host)
+    rail = QWidget()
+    rail_box = QVBoxLayout(rail)
+    lay.addWidget(rail)
+    lay.addWidget(panel, 1)
+    rail_box.addStretch(1)
+    panel.rehome_side_list(rail_box, rail_box.count() - 1, 202)
+    panel.enable_popout("Satellite sector map")
+    host.resize(1200, 760)
+    host.show()
+    app.processEvents()
+    return panel
+
+
+def _back_btn_center(panel):
+    b = panel.back_btn
+    return b.mapTo(panel, b.rect().center())
+
+
+def test_a_rebuild_does_not_put_the_empty_column_back_over_the_map(railed):
+    """side_scroll is only ever shown while the panel still owns it."""
+    railed._rebuild()
+    app.processEvents()
+    assert not railed.side_scroll.isVisible()
+
+
+def test_the_back_button_is_the_widget_under_its_own_pixels(railed):
+    """childAt is what Qt routes a click by. If it answers anything but the
+    button, the button cannot be pressed however solid it looks."""
+    railed.enter_region(None)
+    railed.enter_zoom("composite_se")
+    app.processEvents()
+    assert railed.back_btn.isVisible()
+    assert railed.childAt(_back_btn_center(railed)) is railed.back_btn
+
+
+def test_back_out_of_a_drilled_in_frame_after_a_rebuild(railed):
+    """The whole point of the button, end to end: the map is drilled in (which
+    rebuilt it) and a click landing on ← has to take it back out.
+
+    Clicked through childAt on purpose, not by calling back_btn.click(). The
+    button's own click() bypasses hit-testing entirely, so it went on passing
+    the whole time the button was buried -- the press has to be delivered to
+    whatever is actually under those pixels."""
+    railed.enter_region(None)
+    railed.enter_zoom("composite_se")
+    app.processEvents()
+    assert railed._zoom is not None
+
+    at = _back_btn_center(railed)
+    hit = railed.childAt(at)
+    QTest.mouseClick(hit, Qt.MouseButton.LeftButton, pos=hit.mapFrom(railed, at))
+    app.processEvents()
+    assert railed._zoom is None
+
+
+def test_a_popped_out_window_gets_its_column_back(railed):
+    """A window has no rail to borrow the list from, so side_scroll is a real
+    column again there -- and must be shown."""
+    railed.set_popped_out(True)
+    app.processEvents()
+    assert railed.side_scroll.isVisible()
+
+    railed._rebuild()
+    app.processEvents()
+    assert railed.side_scroll.isVisible()
+
+    railed.set_popped_out(False)
+    app.processEvents()
+    assert not railed.side_scroll.isVisible()
