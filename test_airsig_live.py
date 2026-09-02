@@ -17,6 +17,8 @@ THE PROBLEMS THESE PIN.
 """
 import os
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt            # noqa: E402
@@ -373,19 +375,133 @@ def test_the_window_is_kept_and_restocked():
     assert first.body.toPlainText() == "WSUS01 KKCI", "it was not restocked"
 
 
-def test_only_hazards_open_a_window():
-    """A basin box or a storm dot has nothing the readout did not say, and
-    a window that repeats the strip teaches people the gesture is empty."""
+def test_only_documented_features_open_a_window():
+    """A basin box has nothing the readout did not say, and a window that
+    repeats the strip teaches people the gesture is empty. Neither does a
+    payload whose record never arrived."""
     G = _gui()
     stub = _Stub([])
     stub._airsigwin = "sentinel: must not be replaced or used"
+    stub._storm_text_request = lambda d: pytest.fail("asked for a storm")
     for payload in ({"kind": "basin", "basin": "Atlantic"},
-                    {"kind": "storm", "id": "AL05"},
+                    {"kind": "storm", "id": "AL05"},         # no detail
                     {"kind": "airsig", "region": "conus"},   # no detail
                     None):
         feat = pm.Box("k", "L", -10, 10, -10, 10, payload=payload)
         G.WeatherLauncherApp._on_specialty_detail(stub, feat)
     assert stub._airsigwin == "sentinel: must not be replaced or used"
+
+
+# ---------------------------------------------------------------------------
+# right-click a storm dot: what NHC or JTWC wrote
+# ---------------------------------------------------------------------------
+_STORM = {"id": "AL052026", "name": "EDOUARD", "basin": "AL",
+          "agency": "NHC", "lat": 28.0, "lon": -60.0, "vmax": 55.0}
+
+
+class _TextStub:
+    """A launcher with the two things the ask needs: an inline runner, and
+    a window keeper handing back a real StormTextWindow."""
+
+    def __init__(self):
+        import frostbyte_gui as G
+        self.win = G.StormTextWindow()
+        self.calls = []
+
+    def _run_ai(self, work, done):
+        # AiWorker's contract, inline: it catches BaseException and hands
+        # `done` a None rather than letting the exception escape a slot. A
+        # stub that re-raises would test a path the app cannot reach.
+        try:
+            done(work())
+        except BaseException:                                  # noqa: BLE001
+            done(None)
+
+    def _storm_text_window(self):
+        return self.win
+
+    def _storm_text_request(self, storm):
+        import frostbyte_gui as G
+        self.calls.append(storm)
+        return G.WeatherLauncherApp._storm_text_request(self, storm)
+
+
+def _no_network(monkeypatch, result):
+    """Stand in for the agencies; `result` is what official_text returns
+    (or an exception class to raise)."""
+    import fb_storm_globe as g
+
+    def _fake(storm, timeout=20):
+        if isinstance(result, type) and issubclass(result, BaseException):
+            raise result("down")
+        return result
+
+    monkeypatch.setattr(g, "official_text", _fake)
+
+
+def test_a_storm_dot_carries_its_whole_record():
+    """official_text reads the BASIN off the record to choose an agency;
+    an id alone would ask JTWC about a Caribbean system."""
+    G = _gui()
+    stub = _Stub([])
+    stub._specialty_storms = [_STORM]
+    stub._specialty_storms_refresh = lambda force=False: None
+    dots = G.WeatherLauncherApp._specialty_storm_dots(stub, "Tropical")
+    assert len(dots) == 1
+    assert dots[0].payload["detail"] is _STORM
+    assert "right-click" in dots[0].tip and "NHC" in dots[0].tip
+
+
+def test_right_clicking_a_storm_shows_what_the_agency_wrote(monkeypatch):
+    G = _gui()
+    _no_network(monkeypatch, [
+        {"title": "Forecast Discussion", "source": "NHC", "age_h": 1.2,
+         "body": "ZCZC MIATCDAT5\nEDOUARD DISCUSSION NUMBER  9\n" + "x" * 60}])
+    stub = _TextStub()
+    dot = pm.Dot("storm:AL052026", "EDOUARD", -60.0, 28.0,
+                 payload={"kind": "storm", "id": "AL052026",
+                          "name": "EDOUARD", "detail": _STORM})
+    G.WeatherLauncherApp._on_specialty_detail(stub, dot)
+    assert stub.calls == [_STORM], "the right-click did not reach the ask"
+    assert "EDOUARD" in stub.win._head.text()
+    assert "DISCUSSION NUMBER" in \
+        stub.win._tabs.widget(0).toPlainText(), "not shown verbatim"
+
+
+def test_a_dead_fetch_is_not_an_empty_window(monkeypatch):
+    """"The fetch failed" and "the agency has published nothing" are
+    different answers and must not both come out blank."""
+    G = _gui()
+    _no_network(monkeypatch, OSError)
+    stub = _TextStub()
+    G.WeatherLauncherApp._storm_text_request(stub, _STORM)
+    assert "Could not reach" in stub.win._sub.text()
+    assert stub.win._tabs.count() == 0
+    # and the busy flag cleared, or every later right-click is swallowed
+    assert not stub._storm_text_busy
+
+
+def test_a_second_right_click_mid_flight_is_not_dropped(monkeypatch):
+    """The globe's copy of this learned it the hard way: the window said
+    "asking NHC…" and the second system never arrived."""
+    G = _gui()
+    stub = _TextStub()
+    second = dict(_STORM, id="AL062026", name="FRANKLIN")
+    seen = []
+
+    def _fake(storm, timeout=20):
+        seen.append(storm["id"])
+        if storm["id"] == _STORM["id"]:
+            # arrive while the first is still in flight
+            G.WeatherLauncherApp._storm_text_request(stub, second)
+            assert stub._storm_text_queued is second, "not held"
+        return []
+
+    import fb_storm_globe as g
+    monkeypatch.setattr(g, "official_text", _fake)
+    G.WeatherLauncherApp._storm_text_request(stub, _STORM)
+    assert seen == ["AL052026", "AL062026"], f"{seen}"
+    assert stub._storm_text_queued is None
 
 
 # ---------------------------------------------------------------------------

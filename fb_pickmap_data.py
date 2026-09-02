@@ -183,9 +183,12 @@ SPECIALTY_MODES = {
         # Orientation, not documentation: every feature's own tip says what
         # it aims when you hover it, and the strip has to FIT (see
         # PickMapPanel -- a long line used to push the tab sideways).
-        idle="TROPICAL — dots are live systems at their own intensity: "
-             "click one to aim the Active Storm rows, a basin to aim its "
-             "own, open ocean to drop a point"),
+        # Every gesture the tab has, and nothing else: what a dot's COLOR
+        # means is on the dot's own hover tip ("120 kt Cat 4"), and the
+        # strip has to fit -- see PickMapPanel.
+        idle="TROPICAL — click a system to aim the storm rows, right-click "
+             "it for the discussion; a basin to aim its own, open ocean to "
+             "drop a point"),
     "Aviation": dict(
         view=WORLD_EXTENT, grat=30,
         # The AWC-global-chart tab rides the house globe: orthographic,

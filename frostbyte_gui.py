@@ -17105,12 +17105,18 @@ class WeatherLauncherApp(QMainWindow):
             if st.get("mslp"):
                 bits.append(f"{st['mslp']:.0f} mb")
             bits.append(st.get("agency") or "")
+            who = st.get("agency") or "the warning agency"
             tip = " · ".join(b for b in bits if b) + \
-                " — click to aim every Active Storm row at it"
+                " — click aims every Active Storm row · right-click for " \
+                "what %s wrote" % who
             out.append(fb_pickmap.Dot(
                 "storm:" + sid, shown, float(st["lon"]), float(st["lat"]),
                 tip=tip, color=rgb,
-                payload={"kind": "storm", "id": sid, "name": name}))
+                # The whole record rides along: official_text reads the
+                # basin off it to decide which agency to ask, and an id
+                # alone would send a Caribbean system to JTWC.
+                payload={"kind": "storm", "id": sid, "name": name,
+                         "detail": st}))
         return out
 
     def _specialty_storms_refresh(self, force=False):
@@ -17292,19 +17298,24 @@ class WeatherLauncherApp(QMainWindow):
         """A hub target was right-clicked: show what it has to say for
         itself, if anything.
 
-        Only the live hazards carry a document today. A basin box or a
-        storm dot has nothing the readout strip did not already say, and a
+        Two kinds carry a document: a hazard has the bulletin its agency
+        issued, and a live system has what NHC or JTWC wrote about it. A
+        basin box has nothing the readout strip did not already say, and a
         window that only repeats the strip is a window that teaches people
         the gesture does nothing."""
         payload = feature.payload if isinstance(feature.payload, dict) else {}
         detail = payload.get("detail")
-        if payload.get("kind") != "airsig" or not isinstance(detail, dict):
+        kind = payload.get("kind")
+        if not isinstance(detail, dict):
             return
-        win = self._airsig_window()
-        win.show_hazard(feature.label, detail)
-        win.show()
-        win.raise_()
-        win.activateWindow()
+        if kind == "airsig":
+            win = self._airsig_window()
+            win.show_hazard(feature.label, detail)
+            win.show()
+            win.raise_()
+            win.activateWindow()
+        elif kind == "storm":
+            self._storm_text_request(detail)
 
     def _airsig_window(self):
         """The one AIR/SIGMET window, kept: read a bulletin beside the map,
@@ -17314,6 +17325,69 @@ class WeatherLauncherApp(QMainWindow):
             win = AirSigmetWindow(self)
             self._airsigwin = win
         return win
+
+    def _storm_text_window(self):
+        """The one storm-discussion window, kept, for the same reason its
+        sibling on the storm globe is."""
+        win = getattr(self, "_stormtextwin", None)
+        if win is None:
+            win = StormTextWindow(self)
+            self._stormtextwin = win
+        return win
+
+    def _storm_text_request(self, storm):
+        """A right-click landed on a live system: go and get what the
+        warning agency wrote about it.
+
+        The same ask [StormGlobeWindow._got_text_request] makes, and
+        deliberately the same three shared pieces underneath —
+        `fb_storm_globe.official_text` for the fetch and StormTextWindow
+        for the display — so a discussion read from the hub is the same
+        product, verbatim and attributed, as one read from the globe.
+
+        Fetched HERE rather than carried on the dot: these roll on the
+        six-hourly warning cycle while the hub's storm cache may be five
+        minutes old, and a discussion baked into the payload would
+        routinely be a cycle behind the dot drawn beside it.
+        """
+        if not isinstance(storm, dict) or not storm.get("id"):
+            return
+        if getattr(self, "_storm_text_busy", False):
+            # Right-clicking a second system while the first is in flight
+            # must not DROP the second -- the globe's copy of this learned
+            # that the hard way. Hold the latest ask and run it after.
+            self._storm_text_queued = storm
+            return
+        self._storm_text_busy = True
+        sid = str(storm.get("id"))
+        name = str(storm.get("name") or sid)
+        who = storm.get("agency") or "the warning agency"
+        win = self._storm_text_window()
+        win.set_busy(who, f"{name}  ({sid})")
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            import fb_storm_globe as g
+            return g.official_text(storm)
+
+        def _done(result):
+            self._storm_text_busy = False
+            queued = getattr(self, "_storm_text_queued", None)
+            self._storm_text_queued = None
+            # The worker delivers None when the call died; it never hands
+            # back the exception. "The fetch failed" and "the agency has
+            # published nothing" are different answers and must not both
+            # come out as an empty window.
+            if result is None or isinstance(result, BaseException):
+                win.show_fetch_failed(storm, who)
+            else:
+                win.show_products(storm, result)
+            if queued is not None:
+                self._storm_text_request(queued)
+
+        self._run_ai(_work, _done)
 
     def _on_specialty_point(self, lat, lon):
         """A click on bare map in a mode that takes one."""
