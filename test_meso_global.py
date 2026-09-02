@@ -799,9 +799,28 @@ def test_the_relief_travels_as_a_picture_under_the_fill():
     drawn chart -- 0.60 for thickness, 0.90 for the upper-air wind."""
     js = open("gui_web/meso_globe.html", encoding="utf-8").read()
     assert "function reliefAt(" in js and "D.meta.relief" in js
-    assert "col[0] * fa + grd[0] * (1 - fa)" in js, (
+    assert "col[0] * fa + ga" in js, (
         "the fill no longer composites over the terrain")
     assert "tt.topo" not in js, "the per-node overlay came back"
+
+
+def test_the_relief_is_sampled_bilinear():
+    """Nearest sampling is what made the ground read as plaid the moment the
+    flat sector view zoomed in -- one flat tile per relief pixel, whatever
+    resolution the picture is. The four taps and the lerp stay."""
+    js = open("gui_web/meso_globe.html", encoding="utf-8").read()
+    body = js.split("function reliefAt(", 1)[1].split("\n  }", 1)[0]
+    assert "Math.round(" not in body, "reliefAt went back to nearest sampling"
+    assert "(a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty" in body
+
+
+def test_the_relief_carries_more_ground_than_the_product_grid():
+    """The picture has to out-resolve the 0.25 deg field it sits under, or
+    the terrain is just a second blocky wash. Six km ground sample, shipped
+    as JPEG because it is a photograph blended at ~0.3 weight."""
+    assert fb_meso_global.RELIEF_PX[0] >= 4096
+    assert 360.0 / fb_meso_global.RELIEF_PX[0] <= 0.1
+    assert fb_meso_global.RELIEF_MIME == "image/jpeg"
 
 
 def test_a_missing_relief_raster_is_skipped_not_faked(monkeypatch, tmp_path):
@@ -809,7 +828,7 @@ def test_a_missing_relief_raster_is_skipped_not_faked(monkeypatch, tmp_path):
     the globe is a globe with no terrain -- never a wait, never a crash."""
     import fb_paths
     monkeypatch.setattr(fb_paths, "CACHE_DIR", str(tmp_path))
-    png, ext = fb_meso_global._relief_png()
+    png, ext = fb_meso_global._relief_image()
     assert png is None and ext is None
 
 

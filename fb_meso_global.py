@@ -441,12 +441,12 @@ def build_tile(level_pa):
 def _relief_meta(meta):
     """Add the state maps' relief base to a page's meta, once. Every globe
     emit goes through here so no product can ship without its terrain."""
-    png, ext = _relief_png()
-    if png:
+    pic, ext = _relief_image()
+    if pic:
         import base64
         meta = dict(meta or {})
-        meta["relief"] = ("data:image/png;base64,"
-                          + base64.b64encode(png).decode("ascii"))
+        meta["relief"] = ("data:%s;base64," % RELIEF_MIME
+                          + base64.b64encode(pic).decode("ascii"))
         meta["relief_extent"] = ext
     return meta
 
@@ -1122,11 +1122,49 @@ def _axis_index(src, want, wrap=None):
 # the grid is exactly what made the first attempt read as blocky noise the
 # moment Evan zoomed in.
 RELIEF_TIF = "NE1_HR_LC_SR_W_DR.tif"
-RELIEF_PX = (2048, 1024)          # 0.176 deg/px; ~1.0 MB of PNG for the world
+
+# How much of that raster the page carries, and in what.
+#
+# The relief is a picture and the page is self-contained (fb_web_assets: no
+# sidecars, no CDN), so resolution is paid in bytes on every globe emit. The
+# first cut shipped 2048x1024 -- 0.176 deg/px, ~19 km -- as a PNG, and the
+# viewer sampled it NEAREST: past about 6x zoom in the flat sector view the
+# ground went to plaid, one flat tile per relief pixel. That is the "blocky
+# stuff" Evan was looking at, and it was never the data grid.
+#
+# Two changes fix it and both are needed: the viewer samples BILINEAR now
+# (meso_globe.html, reliefAt), and the picture carries real detail:
+#
+#     2048x1024   0.176 deg/px   ~19 km    png 1.01 MB   jpg85 0.37 MB
+#     6144x3072   0.059 deg/px   ~6.5 km   png  8.9 MB   jpg85 3.2 MB
+#     8192x4096   0.044 deg/px   ~4.9 km   png 14.5 MB   jpg85 5.2 MB
+#
+# JPEG rather than PNG because this is a photograph of the ground composited
+# at ~0.3 weight UNDER the data fill: q85 ringing is invisible there, and the
+# same bytes buy three times the linear resolution. Dial it with
+# FB_RELIEF_PX=8192x4096. The raster itself is 21600x10800 (1/60 deg) and the
+# real ceiling is the browser: the viewer keeps one byte per pixel, so
+# 8192x4096 is a 33 MB array before the fill is drawn at all.
+RELIEF_PX = (6144, 3072)
+RELIEF_Q = 85
+RELIEF_MIME = "image/jpeg"
 
 
-def _relief_png():
-    """The world shaded-relief base map as (png_bytes, [w, e, s, n]), or
+def _relief_px():
+    """RELIEF_PX, or FB_RELIEF_PX=WxH from the environment."""
+    import os
+    spec = (os.environ.get("FB_RELIEF_PX") or "").lower().replace(" ", "")
+    try:
+        w, h = (int(v) for v in spec.split("x", 1))
+        if w > 0 and h > 0:
+            return w, h
+    except Exception:                                          # noqa: BLE001
+        pass
+    return RELIEF_PX
+
+
+def _relief_image():
+    """The world shaded-relief base map as (jpeg_bytes, [w, e, s, n]), or
     (None, None). Built once and cached beside the raster it came from: the
     read alone is a 700 MB GeoTIFF."""
     import logging
@@ -1135,7 +1173,9 @@ def _relief_png():
         import fb_paths
         cache = os.path.join(fb_paths.CACHE_DIR, "state_maps")
         src = os.path.join(cache, RELIEF_TIF)
-        out = os.path.join(cache, "relief_world_%dx%d.png" % RELIEF_PX)
+        w_px, h_px = _relief_px()
+        out = os.path.join(cache, "relief_world_%dx%d_q%d.jpg"
+                           % (w_px, h_px, RELIEF_Q))
         if os.path.exists(out):
             with open(out, "rb") as fh:
                 return fh.read(), [-180.0, 180.0, -90.0, 90.0]
@@ -1150,7 +1190,6 @@ def _relief_png():
         import matplotlib.pyplot as plt
         from matplotlib.colors import LightSource
         from PIL import Image
-        w_px, h_px = RELIEF_PX
         with rasterio.open(src) as ds:
             data = ds.read((1, 2, 3), out_shape=(3, h_px, w_px),
                            resampling=Resampling.average)
@@ -1164,14 +1203,18 @@ def _relief_png():
                           blend_mode="soft")
         lum = np.rint(shaded[..., 0] * 255).astype("uint8")   # gray: R=G=B
         buf = io.BytesIO()
-        Image.fromarray(lum, mode="L").save(buf, format="PNG", optimize=True)
-        png = buf.getvalue()
+        Image.fromarray(lum, mode="L").save(buf, format="JPEG",
+                                            quality=RELIEF_Q, optimize=True,
+                                            progressive=False)
+        pic = buf.getvalue()
         try:
             with open(out, "wb") as fh:
-                fh.write(png)
+                fh.write(pic)
         except OSError:
             pass                       # cache is a nicety, not a requirement
-        return png, [-180.0, 180.0, -90.0, 90.0]
+        logging.info("globe relief: %dx%d, %.1f MB of %s",
+                     w_px, h_px, len(pic) / 1e6, RELIEF_MIME)
+        return pic, [-180.0, 180.0, -90.0, 90.0]
     except Exception as e:                                     # noqa: BLE001
         logging.warning("globe relief unavailable (%s)", e)
         return None, None
