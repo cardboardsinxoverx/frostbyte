@@ -4501,48 +4501,411 @@ def _load_pixmap(path):
 # with nothing to say which held the charts you had not kept yet. Nothing about
 # reading a chart says those should be different windows.
 #
+# The Preview tab's result deck was the third of them, and the reason this
+# window ACCUMULATES rather than replacing: single-chart runs and mesoanalysis
+# captures land here one at a time, and the deck's whole value was that the
+# last one did not wipe the one before it. So this is a deck now -- capped,
+# oldest ages out, ‹ › walks the history, and the loop player came across with
+# the loops so an --animate run's output sits beside the stills from the same
+# run instead of in a different part of the app.
+#
 # tropical_atl.py & friends emit many maps per run (cone, spaghetti, shear,
-# closeup…), so a run's whole output is a stack you page with ‹ › or the jump
-# box, and clicking a georeferenced map offers point products either way: a PNG
-# through its .geo.json sidecar, a live figure through its cartopy axes.
+# closeup…), so a run's whole output arrives as a group, and clicking a
+# georeferenced map offers point products either way: a PNG through its
+# .geo.json sidecar, a live figure through its cartopy axes.
 # ============================================================================
-class _Slide:
-    """One thing the product window shows: a live matplotlib Figure, or a PNG
-    on disk.
+class AnimPlayer(QWidget):
+    """A frame loop with a player around it: play/pause, scrub, speed, loop,
+    the MP4 if one was encoded, and the shareable one-file web page.
 
-    These used to be two different WINDOWS -- the interactive viewer for
-    figures, the preview window for files -- which meant two nav bars, two save
-    stories, and a toolset that depended on which way the run happened to have
-    gone. Explain worked on a static chart and not on a live one; the point
-    forecast worked on both but through different code; the matplotlib toolbar
-    existed on one and not the other. Nothing about a forecaster's job says
-    those should be different windows. They are one window now, and this is the
-    seam: a slide knows which of the two it is, and the window turns on the
-    tools that make sense for it.
+    Lifted out of the Preview tab, where it was a dozen widgets and eight
+    pieces of state hanging off the main window and sharing that tab's single
+    preview label. It had to come out for loops to live in the product window
+    beside the stills from the same run -- but it is also just a better shape:
+    everything a loop needs is now in one object that can be created, paged
+    away from, and thrown away, instead of a mode the main window is in.
 
-    A slide can end up as BOTH. Keeping a live view writes a PNG, and from that
-    moment the slide has a path, so Folder works on it like any other product.
+    LOADING IS LAZY AND REVERSIBLE. `load()` decodes and scales every frame,
+    which for a 13-frame radar loop is tens of megabytes; `reset()` gives it
+    all back. The product window calls those as you page onto and off the
+    slide, so a deck of twelve results never holds more than one loop decoded.
     """
-    __slots__ = ("title", "fig", "panels", "path")
 
-    def __init__(self, title="", fig=None, panels=None, path=None):
-        self.title = title or (os.path.basename(path) if path else "Figure")
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self._frames = []          # display-scaled frames for the current box
+        self._paths = []           # source PNGs (full res) for refits
+        self._box = QSize(0, 0)
+        self._idx = 0
+        self._playing = False
+        self._fps = 5
+        self._dir = ""
+        self._mp4 = ""
+        self._mp4_note = ""
+        self._refit_token = 0
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        self.label = PreviewLabel("")
+        self.label.on_resized = self._schedule_refit
+        v.addWidget(self.label, 1)
+
+        self.controls = QFrame()
+        self.controls.setObjectName("Inset")
+        acl = QHBoxLayout(self.controls)
+        acl.setContentsMargins(6, 4, 6, 4)
+        self.play_btn = _btn("▶ Play", self.toggle, width=84)
+        acl.addWidget(self.play_btn)
+        self.frame_count_label = QLabel("0/0")
+        self.frame_count_label.setFixedWidth(46)
+        acl.addWidget(self.frame_count_label)
+        self.scrub = QSlider(Qt.Orientation.Horizontal)
+        self.scrub.setRange(0, 1)
+        self.scrub.valueChanged.connect(self._on_scrub)
+        acl.addWidget(self.scrub, 1)
+        self.loop_check = _switch("Loop")
+        self.loop_check.setChecked(True)
+        acl.addWidget(self.loop_check)
+        acl.addWidget(QLabel("Speed"))
+        self.fps_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fps_slider.setRange(1, 30)
+        self.fps_slider.setValue(5)
+        self.fps_slider.setFixedWidth(92)
+        self.fps_slider.valueChanged.connect(self._on_fps)
+        acl.addWidget(self.fps_slider)
+        self.fps_label = QLabel("5 fps")
+        self.fps_label.setFixedWidth(52)
+        acl.addWidget(self.fps_label)
+        self.mp4_btn = _btn("Open MP4", self.open_mp4, width=90, kind="outline")
+        acl.addWidget(self.mp4_btn)
+        # The loop as a file you can send someone. An MP4 loses per-frame
+        # control and a folder of PNGs loses the ordering and the timing;
+        # this keeps both, in one file, with no player to install.
+        self.loop_html_btn = _btn("🌐 Save loop", self.save_html, width=110,
+                                  kind="outline")
+        self.loop_html_btn.setToolTip(
+            "Save this loop as a single self-contained web page — scrub, step, "
+            "rock, and blink any two frames against each other. Works with no "
+            "network and nothing installed, so it can be emailed as-is.")
+        acl.addWidget(self.loop_html_btn)
+        v.addWidget(self.controls)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._advance)
+        self._refit_timer = QTimer(self)
+        self._refit_timer.setSingleShot(True)
+        self._refit_timer.timeout.connect(self._refit)
+
+    # -- loading / unloading -------------------------------------------------
+    def reset(self):
+        """Stop, and give the decoded frames back. Called when the product
+        window pages away from this slide."""
+        self._timer.stop()
+        self._refit_timer.stop()
+        self._refit_token += 1          # invalidate any in-flight refit worker
+        self._playing = False
+        self._frames = []
+        self._paths = []
+        self._box = QSize(0, 0)
+        self._idx = 0
+        self.play_btn.setText("▶ Play")
+
+    def load(self, frames_dir="", fps=10, mp4="", note="", autoplay=True):
+        """Decode this loop into the player. Frames are re-globbed from the
+        run's own timestamped folder, so two concurrent loops never share
+        frames."""
+        self.reset()
+        self._fps = max(1, int(fps or 10))
+        self._mp4 = mp4 or ""
+        self._mp4_note = note or ""
+        self._dir = frames_dir or ""
+        try:
+            names = sorted(n for n in os.listdir(frames_dir)
+                           if n.lower().endswith(".png") and not n.startswith("_"))
+        except OSError:
+            names = []
+        paths = [os.path.join(frames_dir, n) for n in names]
+        if len(paths) < 2:
+            self.label.clear_source("Animation load failed (frames missing).")
+            return False
+        box = self._target_box()
+        frames, kept = [], []
+        for p in paths:
+            pix = QPixmap(p)
+            if pix.isNull():
+                continue
+            kept.append(p)
+            frames.append(pix.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation))
+        if len(frames) < 2:
+            self.reset()
+            self.label.clear_source("Animation load failed (frames unreadable).")
+            return False
+        self._frames, self._paths, self._box = frames, kept, box
+        self._idx = 0
+        self.fps_slider.blockSignals(True)
+        self.fps_slider.setValue(self._fps)
+        self.fps_slider.blockSignals(False)
+        self.fps_label.setText(f"{self._fps} fps")
+        self.scrub.blockSignals(True)
+        self.scrub.setRange(0, len(self._frames) - 1)
+        self.scrub.setValue(0)
+        self.scrub.blockSignals(False)
+        self.mp4_btn.setEnabled(True)
+        self._show(0)
+        if autoplay:
+            self.play()
+        return True
+
+    def _target_box(self):
+        """Box the frames should fill: the player's own label. Falls back to
+        the widget's own size while the window has not been laid out yet (a
+        job can finish with the product window still hidden); the refit pass
+        snaps frames to the exact size the moment it does show."""
+        lab = self.label
+        if lab.isVisible() and lab.width() > 80 and lab.height() > 80:
+            return QSize(lab.width(), lab.height())
+        ctrl_h = self.controls.sizeHint().height() + 6
+        if self.width() > 300 and self.height() > 300:
+            return QSize(max(self.width(), 300),
+                         max(self.height() - ctrl_h, 300))
+        return QSize(1200, 650)
+
+    # -- transport -----------------------------------------------------------
+    def _show(self, i):
+        if not self._frames:
+            return
+        i = max(0, min(len(self._frames) - 1, int(round(i))))
+        self._idx = i
+        pix = self._frames[i]
+        lab = self.label
+        # Never clip: if the cached scale outsizes the pane (load-time estimate
+        # was generous, or the window shrank), squeeze the displayed copy while
+        # the debounced refit rebuilds the cache at the proper size.
+        if pix.width() > lab.width() or pix.height() > lab.height():
+            pix = pix.scaled(lab.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.FastTransformation)
+        lab.set_frame(pix)
+        self.frame_count_label.setText(f"{i + 1}/{len(self._frames)}")
+
+    def _advance(self):
+        if not self._playing or not self._frames:
+            self.pause()
+            return
+        nxt = self._idx + 1
+        if nxt >= len(self._frames):
+            if self.loop_check.isChecked():
+                nxt = 0
+            else:
+                self.pause()
+                return
+        self._show(nxt)
+        self.scrub.blockSignals(True)
+        self.scrub.setValue(nxt)
+        self.scrub.blockSignals(False)
+
+    def play(self):
+        if not self._frames or self._playing:
+            return
+        self._playing = True
+        self.play_btn.setText("⏸ Pause")
+        self._timer.start(int(1000 / max(1, self._fps)))
+
+    def pause(self):
+        self._playing = False
+        self.play_btn.setText("▶ Play")
+        self._timer.stop()
+
+    def toggle(self):
+        self.pause() if self._playing else self.play()
+
+    def _on_scrub(self, val):
+        if not self._frames:
+            return
+        self.pause()
+        self._show(val)
+
+    def _on_fps(self, val):
+        self._fps = max(1, int(round(float(val))))
+        self.fps_label.setText(f"{self._fps} fps")
+        if self._playing:
+            self._timer.start(int(1000 / max(1, self._fps)))
+
+    # -- refit: keep a loaded loop scaled to the live pane size --------------
+    def _schedule_refit(self):
+        """Label resized (maximize, window shown, drag). Debounce so a
+        drag-resize triggers one rebuild at the end, not dozens."""
+        if not self._paths:
+            return
+        self._refit_timer.start(200)
+
+    def _refit(self):
+        if not self._paths:
+            return
+        box = self._target_box()
+        if box.width() < 80 or box.height() < 80:
+            return
+        # Rebuild when frames overhang the pane (else _show squeezes a copy
+        # every tick) or when there's meaningfully more room to fill; ignore
+        # couple-pixel growth so resize wiggles don't churn rebuilds.
+        f0 = self._frames[0] if self._frames else None
+        overhang = f0 is not None and (f0.width() > box.width() or
+                                       f0.height() > box.height())
+        grown = (box.width() > self._box.width() + 11 or
+                 box.height() > self._box.height() + 11)
+        if not (overhang or grown):
+            return
+        self._refit_token += 1
+        token = self._refit_token
+        paths = list(self._paths)
+
+        def _work():
+            # QImage (unlike QPixmap) is safe off the GUI thread; playback
+            # keeps flipping the old frames until the new set swaps in.
+            imgs = []
+            for p in paths:
+                if token != self._refit_token:
+                    return              # superseded by a newer resize/load
+                im = QImage(p)
+                imgs.append(None if im.isNull() else
+                            im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation))
+            self.owner.sig_invoke.emit(
+                lambda: self._refit_apply(token, box, imgs))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _refit_apply(self, token, box, imgs):
+        if token != self._refit_token or len(imgs) != len(self._frames):
+            return
+        self._frames = [old if im is None else QPixmap.fromImage(im)
+                        for old, im in zip(self._frames, imgs)]
+        self._box = box
+        self._show(self._idx)
+
+    # -- the loop as a file --------------------------------------------------
+    def save_html(self):
+        """Bake the current loop into one shareable HTML page.
+
+        Off the UI thread: a 13-frame radar loop is ~35 MB of source PNG and
+        re-encoding it takes a few seconds, which on the UI thread reads as the
+        app having hung mid-loop."""
+        paths = list(self._paths)
+        if len(paths) < 2:
+            self.owner._info("No loop to save",
+                             "Load an animation into the preview first.")
+            return
+        out_dir = self._dir or os.path.dirname(paths[0])
+        out_path = os.path.join(out_dir, "loop.html")
+        title = os.path.basename(out_dir.rstrip(os.sep)) or "FrostByte loop"
+        self.loop_html_btn.setEnabled(False)
+        self.loop_html_btn.setText("Saving…")
+        fps = self._fps
+
+        def _work():
+            # sig_invoke is the app's existing way back onto the GUI thread;
+            # no new signals needed for a one-shot job like this.
+            try:
+                import fb_loop_web
+                info = fb_loop_web.emit(
+                    out_path, paths,
+                    meta={"title": title,
+                          "stamp": datetime.now().strftime("%Y-%m-%d %H:%MZ")},
+                    fps=fps)
+                self.owner.sig_invoke.emit(lambda: self._on_saved(info))
+            except Exception as e:                              # noqa: BLE001
+                msg = f"{type(e).__name__}: {e}"
+                self.owner.sig_invoke.emit(lambda: self._on_failed(msg))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _reset_loop_btn(self):
+        self.loop_html_btn.setEnabled(True)
+        self.loop_html_btn.setText("🌐 Save loop")
+
+    def _on_saved(self, info):
+        """Opening the page IS the confirmation, so there is no dialog to
+        dismiss; what the export actually did (re-encoded? scaled?) rides in
+        the page's own header rather than in a message the user loses."""
+        self._reset_loop_btn()
+        self.owner._show_html(info["path"], "FrostByte — Loop", key="fb-loop")
+
+    def _on_failed(self, msg):
+        self._reset_loop_btn()
+        self.owner._info("Could not save the loop", msg)
+
+    def open_mp4(self):
+        if self._mp4 and os.path.exists(self._mp4):
+            try:
+                if sys.platform.startswith("darwin"):
+                    subprocess.run(["open", self._mp4])
+                elif os.name == "nt":
+                    os.startfile(self._mp4)  # type: ignore[attr-defined]
+                else:
+                    subprocess.run(["xdg-open", self._mp4])
+            except Exception:
+                self.owner._info("MP4 saved", f"Saved at:\n{self._mp4}")
+            return
+        note = self._mp4_note or "No MP4 was created for this animation."
+        frames_dir = self._dir or "the animation folder"
+        self.owner._info(
+            "MP4 not available",
+            f"{note}\n\nThe PNG frames are still here:\n{frames_dir}\n\n"
+            f"To enable MP4 export, do ONE of:\n"
+            f"  - Install ffmpeg and make sure it's on your PATH, or\n"
+            f"  - pip install imageio-ffmpeg\nthen run the animation again.")
+
+
+class _Slide:
+    """One thing the product window shows. Three kinds, one pager:
+
+        a live matplotlib Figure   an in-process render handed back
+        a PNG on disk              the static subprocess wrote it
+        a folder of frames         an --animate run's loop
+
+    These used to be spread over two windows and a tab -- the interactive
+    viewer for figures, the preview window for files, the Preview tab's deck
+    for single results and loops -- so which tools you had, and what Save even
+    meant, depended on which way the run had happened to go. Nothing about
+    reading a chart says those should be different places. A slide knows which
+    kind it is, and the window turns on the tools that make sense for it.
+
+    A slide can end up as more than one. Keeping a live view writes a PNG, and
+    from that moment the slide has a path, so Folder works on it like any other
+    product.
+    """
+    __slots__ = ("title", "fig", "panels", "path", "anim")
+
+    def __init__(self, title="", fig=None, panels=None, path=None, anim=None):
+        self.title = title or (os.path.basename(str(path).rstrip(os.sep))
+                               if path else "Figure")
         self.fig = fig
         self.panels = list(panels or [])
         self.path = path
+        self.anim = dict(anim) if anim else None
 
     @property
     def live(self):
         return self.fig is not None
 
+    @property
+    def is_anim(self):
+        return self.anim is not None
+
 
 class ProductWindow(QWidget):
     """THE product window: one window for everything a run made.
 
-    Whatever a run hands back -- live figures from an in-process render, or
-    PNGs from the static subprocess -- lands here, in one pager, with one set
-    of tools. It is a singleton the launcher keeps and restocks.
+    Whatever a run hands back -- live figures, PNGs, or a loop -- lands here,
+    in one pager, with one set of tools. It is a singleton the launcher keeps,
+    and it ACCUMULATES: results append and the newest is shown, so a run does
+    not wipe the one before it and a chart you captured five minutes ago is
+    still a couple of ‹ presses away. Capped, oldest first, like any deck.
     """
+
+    DECK_MAX = 12
 
     def __init__(self, owner, title="", paths=()):
         # A REAL top-level window, not a bare Qt.Window: without the hints
@@ -4582,18 +4945,18 @@ class ProductWindow(QWidget):
         bl.setContentsMargins(8, 4, 8, 4)
         bl.setSpacing(6)
         self.prev_btn = _btn("‹", self._prev, width=34)
-        self.prev_btn.setToolTip("Previous product")
+        self.prev_btn.setToolTip("Previous product (older)")
         self.counter = QLabel("0 / 0")
         self.counter.setFixedWidth(66)
         self.counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.next_btn = _btn("›", self._next, width=34)
-        self.next_btn.setToolTip("Next product")
+        self.next_btn.setToolTip("Next product (newer)")
         # The jump box IS the name of the chart on screen -- there was a
         # separate label beside it saying the same thing, which cost the bar
         # two hundred pixels it did not have and clipped the save buttons off
         # the right edge at anything short of a maximised window.
         self.jump = QComboBox()
-        self.jump.setMinimumWidth(180)
+        self.jump.setMinimumWidth(140)
         self.jump.setSizePolicy(QSizePolicy.Policy.Expanding,
                                 QSizePolicy.Policy.Fixed)
         self.jump.currentIndexChanged.connect(self._on_jump)
@@ -4612,17 +4975,42 @@ class ProductWindow(QWidget):
         #
         #   a live figure      -> KEEP the view as it stands (zoom and sketch
         #                         included) into the output tree
-        #   an unkept preview  -> KEEP the file into the output tree before the
-        #                         sweep takes it
+        #   an unkept preview  -> KEEP the file (or the whole frames folder)
+        #                         into the output tree before the sweep takes it
         #   already in the tree-> EXPORT a copy where you ask
         #
         # Naming all three "Save" and letting the behaviour differ silently is
         # how you end up with a copy somewhere you did not expect, so the
         # button is relabelled per slide.
-        self.save_one_btn = _btn("💾 Save this", self._save_one, width=112,
+        # Min widths sized for the LONGEST label each button can wear, so
+        # relabelling per slide never clips one -- and the jump box, which is
+        # the only Expanding thing on the bar, absorbs the difference.
+        self.save_one_btn = _btn("💾 Save this", self._save_one, width=124,
                                  kind="outline")
-        self.save_btn = _btn("💾 Save all", self._save_all, width=104,
+        self.save_btn = _btn("💾 Save all", self._save_all, width=116,
                              kind="outline")
+        self.close_btn = _btn("✕", self._remove_current, width=34,
+                              kind="outline")
+        self.close_btn.setToolTip("Drop the product currently on screen")
+        self.clear_btn = _btn("Clear", self.clear_all, width=60, kind="outline")
+        self.clear_btn.setToolTip("Drop every product in this window")
+        # Size the two save buttons for the LONGEST label each can ever wear,
+        # MEASURED rather than guessed. Their text changes per slide, and a
+        # min width picked by eye clips the moment the theme's font or padding
+        # moves -- which is exactly what "Save all to…" did, rendering as
+        # "Save all" with the ellipsis chopped off.
+        for _b, _labels in ((self.save_one_btn,
+                             ("💾 Keep this", "💾 Save this", "💾 Save as…")),
+                            (self.save_btn,
+                             ("💾 Keep all", "💾 Save all", "💾 Save all…"))):
+            # fontMetrics, not sizeHint: the QSS padding is not folded into
+            # sizeHint until the widget is polished, and at construction time
+            # it reports a width narrower than the text -- which is how a
+            # button set to 124px still rendered "Save all to…" clipped.
+            _fm = _b.fontMetrics()
+            _b.setMinimumWidth(
+                max(_fm.horizontalAdvance(_t) for _t in _labels) + 34)
+
         bl.addWidget(self.prev_btn)
         bl.addWidget(self.counter)
         bl.addWidget(self.next_btn)
@@ -4633,14 +5021,21 @@ class ProductWindow(QWidget):
         bl.addWidget(self.save_one_btn)
         bl.addWidget(self.save_btn)
         bl.addWidget(self.folder_btn)
+        bl.addSpacing(6)
+        bl.addWidget(self.close_btn)
+        bl.addWidget(self.clear_btn)
         root.addWidget(bar)
 
         # --- the chart itself -------------------------------------------------
         # One widget per slide: a PageView (canvas + matplotlib toolbar + hover
-        # + wheel-zoom + Draw) for a live figure, a PreviewLabel for a PNG.
+        # + wheel-zoom + Draw) for a live figure, an AnimPlayer for a loop, a
+        # PreviewLabel for a PNG.
         self.stack = QStackedWidget()
         root.addWidget(self.stack, 1)
-        self._empty = PreviewLabel("No product on screen.")
+        self._empty = PreviewLabel(
+            "Products will appear here.\n\n"
+            "Every chart a run makes — live figures, saved PNGs and loops —\n"
+            "lands in this window, newest first.")
         self.stack.addWidget(self._empty)
 
         try:
@@ -4654,20 +5049,18 @@ class ProductWindow(QWidget):
         else:
             self._sync()
 
-    # -- restocking ----------------------------------------------------------
-    # Two doors into the same window. THE WINDOW IS A SINGLETON: it used to be
-    # one fresh window per static run (cascaded 30px so they didn't overlap
-    # exactly -- which is a tell) plus a separate viewer for interactive runs.
-    # Replacing, not appending: the launcher only ever remembers the LAST batch
-    # (`_last_product_batch`, what the ⧉ Products button reopens), so a stack
-    # that accumulated would outlive the only handle back to it.
+    # -- the doors in ---------------------------------------------------------
+    # Four ways a product reaches this window, all of them APPENDING. The
+    # window used to replace its whole stack per run, which was fine while it
+    # only ever held one run's static charts -- but the Preview tab's deck it
+    # replaces kept a history, and mesoanalysis captures arrive ONE AT A TIME,
+    # so replacing meant each capture wiped the one before it.
     def set_stack(self, title, paths):
-        """Show a static run's products: PNGs on disk."""
-        self._load([_Slide(path=p) for p in (paths or []) if p],
-                   title or "Products", None)
+        """A static run's products: PNGs on disk."""
+        self.add_slides([_Slide(path=p) for p in (paths or []) if p], title)
 
     def show_pages(self, pages, run_title="", product=None):
-        """Show an in-process run's live figures.
+        """An in-process run's live figures.
 
         `product` is the output-tree folder a keep from this window lands in --
         the engine's script stem (`weather_maps`), which is what
@@ -4675,40 +5068,89 @@ class ProductWindow(QWidget):
         for real. It has to be passed IN: under capture the engine's own
         OUTPUT_DIR is repointed at the scratch, so by the time the figures get
         here the product folder they would have used is gone."""
-        self._load([_Slide(title=p.title, fig=p.fig, panels=p.panels)
-                    for p in (pages or [])], run_title, product)
+        self.add_slides([_Slide(title=p.title, fig=p.fig, panels=p.panels)
+                         for p in (pages or [])], run_title, product)
         self.show_window()
 
-    def _load(self, slides, run_title, product):
-        self._clear()
-        self._slides = list(slides)
-        self._run_title = run_title or "Products"
-        self._product = product
-        self.jump.blockSignals(True)
-        self.jump.clear()
-        for i, s in enumerate(self._slides):
-            if s.live:
-                w = PageView(s, on_pick=self._on_pick)
-            else:
-                w = PreviewLabel("")
-                w.on_map_click = (lambda fx, fy, n=i: self._on_map_click(n, fx, fy))
-            self.stack.addWidget(w)
-            self.jump.addItem(f"{i + 1}. {s.title}")
-        self.jump.blockSignals(False)
+    def add_anim(self, frames_dir, count, fps, mp4, note, title=""):
+        """An --animate run's loop: a folder of frames, not a file."""
+        self.add_slides([_Slide(
+            title=title or os.path.basename(str(frames_dir).rstrip(os.sep)),
+            path=frames_dir,
+            anim={"dir": frames_dir, "count": count, "fps": fps,
+                  "mp4": mp4, "note": note})], title)
+
+    def add_slides(self, slides, run_title="", product=None):
+        slides = [s for s in (slides or []) if s is not None]
+        if not slides:
+            return
+        if run_title:
+            self._run_title = run_title
+        if product is not None:
+            self._product = product
+        first_new = len(self._slides)
+        for s in slides:
+            self._slides.append(s)
+            self.stack.addWidget(self._widget_for(s))
+        # Cap it, oldest first. Dropping from the front shifts every index, so
+        # the slide we mean to land on is tracked as an offset from the end.
+        from_end = len(self._slides) - first_new
+        while len(self._slides) > self.DECK_MAX:
+            self._drop(0)
+        self._rebuild_jump()
+        self._goto(len(self._slides) - from_end)
+
+    def _widget_for(self, s):
+        if s.live:
+            return PageView(s, on_pick=self._on_pick)
+        if s.is_anim:
+            return AnimPlayer(self.owner, self)
+        w = PreviewLabel("")
+        w.on_map_click = (lambda fx, fy, sl=s: self._on_map_click(sl, fx, fy))
+        return w
+
+    def _drop(self, i):
+        """Remove slide `i` and destroy its widget."""
+        if not (0 <= i < len(self._slides)):
+            return
+        w = self.stack.widget(i + 1)             # +1: index 0 is the empty page
+        if w is not None:
+            self.stack.removeWidget(w)
+            for release in ("reset", "canvas"):
+                try:
+                    if release == "reset":
+                        w.reset()                # AnimPlayer: give frames back
+                    else:
+                        w.canvas.close()         # PageView: release the canvas
+                except Exception:
+                    pass
+            w.setParent(None)
+            w.deleteLater()
+        self._slides.pop(i)
+
+    def clear_all(self):
+        while self._slides:
+            self._drop(0)
+        self._rebuild_jump()
         self._idx = 0
         self._goto(0)
 
-    def _clear(self):
-        while self.stack.count() > 1:            # index 0 is the empty label
-            w = self.stack.widget(1)
-            self.stack.removeWidget(w)
-            try:
-                w.canvas.close()                 # release the Agg/Qt canvas
-            except Exception:
-                pass
-            w.setParent(None)
-            w.deleteLater()
-        self._slides = []
+    def _remove_current(self):
+        if not self._slides:
+            return
+        i = self._idx
+        self._drop(i)
+        self._rebuild_jump()
+        self._goto(min(i, len(self._slides) - 1))
+
+    def _rebuild_jump(self):
+        """Renumber the jump box. Cheap at twelve items, and dropping from the
+        front renumbers everything, so rebuilding beats patching."""
+        self.jump.blockSignals(True)
+        self.jump.clear()
+        for i, s in enumerate(self._slides):
+            self.jump.addItem(f"{i + 1}. {s.title}")
+        self.jump.blockSignals(False)
 
     def show_window(self):
         """Put the window on screen, wherever the user last left it.
@@ -4746,21 +5188,19 @@ class ProductWindow(QWidget):
         return None
 
     def _goto(self, i):
+        # Let go of whatever the slide we are leaving was holding. Twelve
+        # results is a hundred megabytes of decoded pixmaps and several times
+        # that in loop frames if every one of them stays loaded; the old deck
+        # held exactly one and reloaded on navigation, and that is still right.
+        self._release(self.stack.currentWidget())
         if not self._slides:
             self._idx = 0
             self.stack.setCurrentIndex(0)
             self._sync()
             return
         i = max(0, min(len(self._slides) - 1, i))
-        # Free the pixmap of the static slide we are leaving. Paging a stack
-        # of eight full-res charts while holding every one of them decoded is
-        # a hundred megabytes for no reason -- the old window kept exactly one
-        # and reloaded on each page, and that is still the right trade.
-        old = self.stack.currentWidget()
-        if old is not None and isinstance(old, PreviewLabel) and old is not self._empty:
-            old.clear_source("")
         self._idx = i
-        self.stack.setCurrentIndex(i + 1)        # +1: index 0 is the empty label
+        self.stack.setCurrentIndex(i + 1)        # +1: index 0 is the empty page
         self._paint(i)
         if self.jump.currentIndex() != i:
             self.jump.blockSignals(True)
@@ -4768,14 +5208,26 @@ class ProductWindow(QWidget):
             self.jump.blockSignals(False)
         self._sync()
 
+    def _release(self, w):
+        if w is None or w is self._empty:
+            return
+        if isinstance(w, AnimPlayer):
+            w.reset()                            # stop the timer, drop frames
+        elif isinstance(w, PreviewLabel):
+            w.clear_source("")
+
     def _paint(self, i):
         """Put slide `i`'s picture on its widget. Live pages are already drawn
-        on their own canvas; a static page's pixmap is loaded here, on the way
-        in, so only the visible one is held."""
+        on their own canvas; a PNG's pixmap and a loop's frames are loaded
+        here, on the way in, so only the visible one is held."""
         s = self._slides[i]
         if s.live:
             return
         w = self.stack.widget(i + 1)
+        if s.is_anim:
+            w.load(s.anim.get("dir", ""), fps=s.anim.get("fps", 10),
+                   mp4=s.anim.get("mp4", ""), note=s.anim.get("note", ""))
+            return
         pix = _load_pixmap(s.path) if s.path else None
         if pix is None:
             w.clear_source(f"Preview failed: {s.path}")
@@ -4796,40 +5248,44 @@ class ProductWindow(QWidget):
         self.counter.setText(f"{self._idx + 1} / {n}" if n else "0 / 0")
         self.prev_btn.setEnabled(self._idx > 0)
         self.next_btn.setEnabled(self._idx < n - 1)
+        self.close_btn.setEnabled(bool(n))
+        self.clear_btn.setEnabled(bool(n))
         self._sync_save_buttons()
         if s is None:
             for b in (self.gis_btn, self.explain_btn, self.folder_btn):
                 b.setEnabled(False)
             self.setWindowTitle(f"FrostByte — {self._run_title}")
             return
-        # GIS needs a georeference, which only a written product has: the
-        # sidecar is written beside the PNG. A live figure has no sidecar --
-        # keep it first and the button lights up.
-        self.gis_btn.setEnabled(bool(s.path)
-                                and os.path.exists(s.path + ".geo.json"))
+        # GIS needs a georeference, which only a written chart has: the sidecar
+        # is written beside the PNG. A live figure has no sidecar -- keep it
+        # first and the button lights up. A loop is a folder, not a map.
+        self.gis_btn.setEnabled(bool(s.path) and not s.is_anim
+                                and os.path.exists(str(s.path) + ".geo.json"))
         # Explain needs a readable image, not a georeference, so it is live for
-        # every slide -- a live figure gets rasterized to the scratch on the
-        # way in. It is the one AI feature the bundled local model cannot serve
-        # (text-only), hence the explicit "vision" task kind.
+        # a figure as well as a file -- a live figure gets rasterized to the
+        # scratch on the way in. It is the one AI feature the bundled local
+        # model cannot serve (text-only), hence the explicit "vision" kind.
         self.explain_btn.setEnabled(
-            (s.live or (s.path and os.path.exists(s.path)))
+            (s.live or (bool(s.path) and not s.is_anim
+                        and os.path.exists(s.path)))
             and fb_ai is not None and fb_ai.available("vision"))
         self.folder_btn.setEnabled(bool(s.path) and os.path.exists(s.path))
-        shown = os.path.basename(s.path) if s.path else s.title
-        self.jump.setToolTip(f"{shown}\n\nJump to any chart in this run")
+        shown = s.title
+        self.jump.setToolTip(f"{shown}\n\nJump to any product in this window")
         self.setWindowTitle(f"FrostByte — {self._run_title}  ·  {shown} "
                             f"({self._idx + 1}/{n})")
 
     def _unkept(self):
         """Which of the stack are still unkept previews."""
-        return self.owner._preview_paths([s.path for s in self._slides if s.path])
+        return self.owner._preview_paths([s.path for s in self._slides
+                                          if s.path])
 
     def _sync_save_buttons(self):
         """Say what the buttons will actually DO with this stack.
 
-        Off the CURRENT slide, because with live figures and files in the same
-        window the answer genuinely differs per slide and a stack-wide label
-        would be wrong for half of it."""
+        Off the CURRENT slide, because with figures, files and loops in the
+        same window the answer genuinely differs per slide and a stack-wide
+        label would be wrong for most of it."""
         s = self._current()
         n = len(self._slides)
         if s is None:
@@ -4846,8 +5302,8 @@ class ProductWindow(QWidget):
                 "stamp are off in here.")
             self.save_btn.setText("💾 Keep all")
             self.save_btn.setToolTip(
-                f"Keep all {n} page(s) of this run in your output folder, each "
-                "as it currently stands on screen.")
+                f"Keep all {n} product(s) in this window in your output "
+                "folder, each as it currently stands on screen.")
         elif self._unkept():
             self.save_one_btn.setText("💾 Save this")
             self.save_one_btn.setToolTip(
@@ -4855,21 +5311,20 @@ class ProductWindow(QWidget):
                 f"the preview sweep takes it in {PREVIEW_KEEP_DAYS} days")
             self.save_btn.setText("💾 Save all")
             self.save_btn.setToolTip(
-                f"Keep all {len(self._unkept())} unsaved product(s) from this "
-                "run: copy them into your output folder")
+                f"Keep all {len(self._unkept())} unsaved product(s) in this "
+                "window: copy them into your output folder")
         else:
-            self.save_one_btn.setText("💾 Save this as…")
+            self.save_one_btn.setText("💾 Save as…")
             self.save_one_btn.setToolTip(
-                "Write a copy of this chart wherever you choose. It is "
+                "Write a copy of this product wherever you choose. It is "
                 "already in your output folder; this is for sending it on.")
-            self.save_btn.setText("💾 Save all to…")
+            self.save_btn.setText("💾 Save all…")
             self.save_btn.setToolTip(
-                f"Write copies of all {n} charts into a folder you choose. "
-                "They are already in your output folder; this is for sending "
-                "them on.")
+                f"Write copies of all {n} product(s) into a folder you "
+                "choose. They are already in your output folder; this is for "
+                "sending them on.")
         self.save_one_btn.setEnabled(True)
         self.save_btn.setEnabled(True)
-
     # -- actions -------------------------------------------------------------
     def _gis(self):
         s = self._current()
@@ -4878,7 +5333,7 @@ class ProductWindow(QWidget):
 
     def _explain(self):
         s = self._current()
-        if s is None:
+        if s is None or s.is_anim:
             return
         path = s.path
         if s.live and not path:
@@ -4915,7 +5370,7 @@ class ProductWindow(QWidget):
         for cand in (self._product, self._run_title):
             stem = str(cand or "").split("·")[0].strip()
             stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("_")
-            if stem and stem != "Products":
+            if stem and stem not in ("Products", "Figure"):
                 return stem
         return "interactive"
 
@@ -5013,6 +5468,22 @@ class ProductWindow(QWidget):
             self.owner._flash_status(f"💾 Saved to {os.path.dirname(s.path)}")
             self._sync()
             return
+        if os.path.isdir(path):
+            # A loop: there is no single file to name, so ask for the folder
+            # to drop the whole frame set into.
+            folder = QFileDialog.getExistingDirectory(
+                self, "Save this loop into…", os.path.expanduser("~"))
+            if not folder:
+                return
+            dest = os.path.join(folder,
+                                os.path.basename(str(path).rstrip(os.sep)))
+            try:
+                shutil.copytree(path, dest, dirs_exist_ok=True)
+            except OSError as e:
+                self.owner._error(f"Could not write that folder:\n{e}")
+                return
+            self.owner._flash_status(f"💾 Saved {os.path.basename(dest)}")
+            return
         dest, _ = QFileDialog.getSaveFileName(
             self, "Save this chart", os.path.join(
                 os.path.expanduser("~"), os.path.basename(path)),
@@ -5036,9 +5507,15 @@ class ProductWindow(QWidget):
         for s in self._slides:
             if not s.path or not os.path.exists(s.path):
                 continue
+            dest = os.path.join(folder,
+                                os.path.basename(str(s.path).rstrip(os.sep)))
             try:
-                shutil.copy2(s.path, os.path.join(folder,
-                                                  os.path.basename(s.path)))
+                # A loop is a FOLDER of frames (plus its MP4), so it comes
+                # across as a tree; copy2 would just raise IsADirectoryError.
+                if os.path.isdir(s.path):
+                    shutil.copytree(s.path, dest, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(s.path, dest)
                 done += 1
             except OSError as e:
                 failed = e
@@ -5049,54 +5526,44 @@ class ProductWindow(QWidget):
             self.owner._flash_status(f"💾 Saved {done} chart(s) to {folder}")
 
     def _save_all(self):
-        """Keep this run's whole stack -- one decision for the run, because
-        paging through four charts pressing Save four times is not a choice
-        anyone wants to make."""
-        live = [i for i, s in enumerate(self._slides) if s.live]
-        if live:
-            stamp = self._stamp()                # one stamp for the whole run
-            done, where, failed = 0, "", None
-            for i in live:
-                try:
-                    dest = self._keep_live(i, stamp)
-                    where = os.path.dirname(dest)
-                    done += 1
-                except Exception as e:           # noqa: BLE001
-                    failed = e
-                    break
-            if failed is not None:
-                self.owner._error(
-                    f"Kept {done} of {len(live)} before this stopped it:"
-                    f"\n{failed}")
-            if done:
-                self.owner._flash_status(f"💾 Kept {done} view(s) in {where}")
-            self._sync()
-            return
-        if not self._unkept():
-            # Nothing to keep -- these already live in the output tree, so
-            # the only thing "save all" can mean is a copy somewhere else.
+        """Keep everything in this window that can be kept -- one decision for
+        the whole deck, because paging through twelve products pressing Save
+        twelve times is not a choice anyone wants to make.
+
+        A deck that ACCUMULATES is mixed by nature: live figures, unkept
+        previews and things already in the output tree, all at once. The old
+        version short-circuited on "are there live slides?" and kept only
+        those, which was right while a window held exactly one run and is
+        wrong now. Each slide is handled by what it actually is."""
+        stamp = self._stamp()                    # one stamp for the whole run
+        kept, where, failed = 0, "", None
+        for i, s in enumerate(self._slides):
+            try:
+                if s.live:
+                    where = os.path.dirname(self._keep_live(i, stamp))
+                    kept += 1
+                elif s.path and self.owner._is_preview_path(s.path):
+                    s.path = self.owner._keep_preview(s.path)
+                    where = os.path.dirname(s.path)
+                    kept += 1
+            except Exception as e:               # noqa: BLE001
+                failed = e
+                break
+        if failed is not None:
+            self.owner._error(
+                f"Saved {kept} product(s) before this stopped it:\n{failed}")
+        elif not kept:
+            # Nothing left to keep -- these already live in the output tree,
+            # so the only thing "save all" can mean is a copy somewhere else.
             self._export_all()
             return
-        kept = []
-        for s in self._slides:
-            if not s.path or not self.owner._is_preview_path(s.path):
-                continue
-            try:
-                s.path = self.owner._keep_preview(s.path)
-                kept.append(s.path)
-            except OSError as e:
-                self.owner._error(f"Could not save to your output folder:\n{e}")
-                break
         if kept:
             self.owner._last_product_batch = (self._run_title, self.paths())
-            self.owner._flash_status(
-                f"💾 Saved {len(kept)} product(s) to "
-                f"{os.path.dirname(kept[0])}")
-            # Not "✓ Saved" and disabled any more: the stack is now IN the
-            # output tree, which is exactly when the buttons become an
-            # export. Leaving them dead there was what made an already-kept
-            # stack unsaveable.
-            self._sync()
+            self.owner._flash_status(f"💾 Saved {kept} product(s) to {where}")
+        # Not "✓ Saved" and disabled any more: the stack is now IN the output
+        # tree, which is exactly when the buttons become an export. Leaving
+        # them dead there was what made an already-kept stack unsaveable.
+        self._sync()
 
     def paths(self):
         """The files this window is backed by, for the launcher's "reopen the
@@ -5108,9 +5575,10 @@ class ProductWindow(QWidget):
     # Both kinds of slide can hand back a lat/lon, by different routes: a PNG
     # through its .geo.json sidecar, a live cartopy axes through the canvas
     # itself. They meet here, so the point-forecast menu is one behaviour.
-    def _on_map_click(self, i, fx, fy):
-        s = self._slides[i] if 0 <= i < len(self._slides) else None
-        if s is None or not s.path:
+    def _on_map_click(self, s, fx, fy):
+        # The SLIDE, not its index: the deck drops from the front as it fills,
+        # so an index captured when the widget was built goes stale.
+        if s is None or not s.path or s.is_anim:
             return
         ll = self.owner._latlon_from_sidecar(s.path, fx, fy)
         if ll is not None:
@@ -6120,42 +6588,23 @@ class WeatherLauncherApp(QMainWindow):
             self.tabs.addTab(host, name.replace("&", "&&"))
             self._tab_pages[name] = content
 
-        # --- Animation player state ---
-        self._anim_frames = []      # display-scaled frames for the current box
-        self._anim_paths = []       # source PNGs (full res) for refits
-        self._anim_box = QSize(0, 0)
-        self._anim_idx = 0
-        self._anim_playing = False
-        self._anim_fps = 5
-        self._anim_mp4 = ""
-        self._anim_mp4_note = ""
-        self._anim_dir = ""
-
-        # --- Result deck --------------------------------------------------
-        # Every finished job result (static image, animation, or text) becomes
-        # a slide instead of overwriting the pane, so concurrent jobs (e.g. a
-        # satellite loop + a TC product) no longer clobber each other. The
-        # top-of-preview ‹ › bar pages through them.
+        # --- Preview tab result deck ---
+        # What is LEFT on the tab after the product window took the products:
+        # text results, and the point-locator map you click to pick a spot.
+        # Both are things you read or click, not things you save.
         self._results = []          # list of result descriptors (dicts)
         self._result_idx = -1       # index of the slide currently on screen
         self._deck_max = 12         # keep the newest N; oldest ages out
 
-        # Static image products pop out into the product window rather than the
-        # tab deck. ONE window, restocked per run and kept across closes; the
-        # list holds the live ref so it isn't GC'd, and the last batch lets
+        # Every product a run makes goes to the product window: stills, live
+        # figures and loops alike. ONE window, kept across closes; the list
+        # holds the live ref so it isn't GC'd, and the last batch lets
         # "⧉ Products" put it back after it's been closed.
         self._product_popups = []
         self._product_win = None           # the one ProductWindow
         self._last_product_batch = None    # (title, [paths])
 
-        self._anim_timer = QTimer(self)
-        self._anim_timer.timeout.connect(self._anim_advance)
-        # Debounced refit: rescale a loaded loop to the preview pane whenever
-        # the pane's size changes (maximize, tab first shown, drag-resize).
-        self._anim_refit_token = 0
-        self._anim_refit_timer = QTimer(self)
-        self._anim_refit_timer.setSingleShot(True)
-        self._anim_refit_timer.timeout.connect(self._anim_refit)
+
 
         self._build_preview_tab()
 
@@ -6374,11 +6823,10 @@ class WeatherLauncherApp(QMainWindow):
         self._deck_bar = deck_bar
         fl.addWidget(deck_bar)
 
-        self.preview_label = PreviewLabel(("Map preview will appear here.\n\n"
-                            "Runs that make several products (e.g. a hurricane stack) "
-                            "open in their own pop-out window;\n"
-                            "⧉ Products reopens the last one."))
-        self.preview_label.on_resized = self._anim_schedule_refit
+        self.preview_label = PreviewLabel(
+            "Text results and the point picker appear here.\n\n"
+            "Every chart a run makes — stills, live figures and loops —\n"
+            "goes to the product window; ⧉ Products reopens it.")
         self.preview_label.on_map_click = self._on_preview_map_click
 
         # Text products (alerts, discussions, METAR/TAF …) get their own pane:
@@ -6403,48 +6851,6 @@ class WeatherLauncherApp(QMainWindow):
         self.preview_stack.addWidget(self.preview_label)
         self.preview_stack.addWidget(self.preview_text)
         fl.addWidget(self.preview_stack, 1)
-
-        # Animation control bar (hidden until a loop loads).
-        self.anim_controls = QFrame()
-        self.anim_controls.setObjectName("Inset")
-        acl = QHBoxLayout(self.anim_controls)
-        acl.setContentsMargins(6, 4, 6, 4)
-        self.play_btn = _btn("▶ Play", self._anim_toggle, width=84)
-        acl.addWidget(self.play_btn)
-        self.frame_count_label = QLabel("0/0")
-        self.frame_count_label.setFixedWidth(46)
-        acl.addWidget(self.frame_count_label)
-        self.scrub = QSlider(Qt.Orientation.Horizontal)
-        self.scrub.setRange(0, 1)
-        self.scrub.valueChanged.connect(self._anim_scrub)
-        acl.addWidget(self.scrub, 1)
-        self.loop_check = _switch("Loop")
-        self.loop_check.setChecked(True)
-        acl.addWidget(self.loop_check)
-        acl.addWidget(QLabel("Speed"))
-        self.fps_slider = QSlider(Qt.Orientation.Horizontal)
-        self.fps_slider.setRange(1, 30)
-        self.fps_slider.setValue(5)
-        self.fps_slider.setFixedWidth(92)
-        self.fps_slider.valueChanged.connect(self._anim_set_fps)
-        acl.addWidget(self.fps_slider)
-        self.fps_label = QLabel("5 fps")
-        self.fps_label.setFixedWidth(52)
-        acl.addWidget(self.fps_label)
-        self.mp4_btn = _btn("Open MP4", self._anim_open_mp4, width=90, kind="outline")
-        acl.addWidget(self.mp4_btn)
-        # The loop as a file you can send someone. An MP4 loses per-frame
-        # control and a folder of PNGs loses the ordering and the timing;
-        # this keeps both, in one file, with no player to install.
-        self.loop_html_btn = _btn("🌐 Save loop", self._anim_save_html,
-                                  width=110, kind="outline")
-        self.loop_html_btn.setToolTip(
-            "Save this loop as a single self-contained web page — scrub, step, "
-            "rock, and blink any two frames against each other. Works with no "
-            "network and nothing installed, so it can be emailed as-is.")
-        acl.addWidget(self.loop_html_btn)
-        fl.addWidget(self.anim_controls)
-        self.anim_controls.setVisible(False)
 
         # (The product reading guides used to float here on the preview frame;
         # they now have their own buttons on the Guides tab — see setup_guides_tab.)
@@ -6543,38 +6949,18 @@ class WeatherLauncherApp(QMainWindow):
             pass
         return 1200, 650
 
-    def _anim_target_box(self):
-        """Box animation frames should fill: the preview label itself. When the
-        Preview tab isn't laid out yet (job finished while another tab was
-        current) fall back to the current page's geometry — the refit pass
-        snaps frames to the exact size the moment the tab first shows."""
-        ctrl_h = 0
-        if not self.anim_controls.isVisible():
-            ctrl_h = self.anim_controls.sizeHint().height() + 6
-        lab = self.preview_label
-        if lab.isVisible() and lab.width() > 80 and lab.height() > 80:
-            return QSize(lab.width(), max(lab.height() - ctrl_h, 200))
-        cur = self.tabs.currentWidget()
-        if cur is not None and cur.width() > 300 and cur.height() > 300:
-            # page margins (2+2) + frame border (2+2) + frame margins (4+4)
-            return QSize(max(cur.width() - 16, 300),
-                         max(cur.height() - 16 - ctrl_h, 300))
-        aw, ah = self._preview_avail()
-        return QSize(aw, max(ah - ctrl_h, 300))
-
     def _preview_reset(self):
         # A new job STARTING must not wipe results already in the deck — that
         # was the old single-pane clobber. Only show the placeholder when the
         # deck is genuinely empty (first run, or after Clear all).
         if self._results:
             return
-        self._anim_reset()
         self._preview_show_label()
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.clear_source(("Map preview will appear here.\n\n"
-                            "Runs that make several products (e.g. a hurricane stack) "
-                            "open in their own pop-out window;\n"
-                            "⧉ Products reopens the last one."))
+        self.preview_label.clear_source(
+                "Text results and the point picker appear here.\n\n"
+                "Every chart a run makes — stills, live figures and loops —\n"
+                "goes to the product window; ⧉ Products reopens it.")
         self._update_deck_nav()
 
     def _preview_show_label(self):
@@ -6593,9 +6979,14 @@ class WeatherLauncherApp(QMainWindow):
 
     def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title="",
                         tag=None):
-        self._push_result({"kind": "anim", "dir": frames_dir, "count": count,
-                           "fps": fps, "mp4": mp4_path, "note": mp4_note,
-                           "title": title, "tag": tag})
+        """An --animate run's loop. It goes to the product window with the
+        stills from the same run, rather than to a player wired into the
+        Preview tab -- see AnimPlayer for why that player came out."""
+        self._last_product_batch = (title, [frames_dir])
+        win = self._product_window()
+        win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title)
+        win.show_window()
+        self._update_deck_nav()
 
     def _push_result(self, desc):
         """Append a new result as a slide. First result (or one landing on an
@@ -6628,24 +7019,18 @@ class WeatherLauncherApp(QMainWindow):
     def _render_current(self, flash=False):
         """Paint whatever slide _result_idx points at (placeholder if empty)."""
         if not (0 <= self._result_idx < len(self._results)):
-            self._anim_reset()
             self._preview_show_label()
             self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview_label.clear_source(("Map preview will appear here.\n\n"
-                            "Runs that make several products (e.g. a hurricane stack) "
-                            "open in their own pop-out window;\n"
-                            "⧉ Products reopens the last one."))
+            self.preview_label.clear_source(
+                "Text results and the point picker appear here.\n\n"
+                "Every chart a run makes — stills, live figures and loops —\n"
+                "goes to the product window; ⧉ Products reopens it.")
             self._update_deck_nav()
             return
         desc = self._results[self._result_idx]
-        kind = desc.get("kind")
-        if kind == "anim":
-            self._render_anim(desc)
-        elif kind == "image":
-            self._anim_reset()
+        if desc.get("kind") == "image":
             self._render_image(desc)
         else:
-            self._anim_reset()
             self._render_text(desc)
         if flash:
             self.flash_preview_tab()
@@ -7320,16 +7705,19 @@ class WeatherLauncherApp(QMainWindow):
 
     # -- preview routing: multi-product pops out, single stays inline --------
     def _route_preview_batch(self, paths, title="", tag=None):
-        """A finished run reported its product(s). A run that made SEVERAL
-        products (2+) pops out into its own cyclable window; a single-product
-        run renders inline on the Preview tab, exactly as before."""
+        """A finished run reported its product(s): they go to the product
+        window.
+
+        A single-product run used to render inline on the Preview tab instead,
+        which is how a chart ended up with THREE different Save buttons
+        depending on how many siblings its run happened to make. One chart or
+        five, it is the same kind of thing and it belongs in the same place --
+        and since the window accumulates, a one-chart run no longer throws away
+        the run before it."""
         paths = [p for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
             return
-        if len(paths) >= 2:
-            self._open_product_popup(paths, title)
-        else:
-            self._on_image_result(paths[0], title, tag)   # inline Preview-tab slide
+        self._open_product_popup(paths, title)
 
     # -- the pop-out product window: ONE, restocked per run ------------------
     def _product_window(self):
@@ -8830,7 +9218,7 @@ class WeatherLauncherApp(QMainWindow):
         except OSError as e:
             self._flash_status(f"⚠ Could not save preview: {e}")
             return None
-        self._on_image_result(path, title=f"{label} — {where}")
+        self._route_preview_batch([path], f"{label} — {where}")
         return path
 
     def _keep_mesoanalysis_preview(self, fig, label, where):
@@ -8854,7 +9242,7 @@ class WeatherLauncherApp(QMainWindow):
         except OSError as e:
             self._flash_status(f"⚠ Could not save preview: {e}")
             return None
-        self._on_image_result(path, title=f"{label} — {where}")
+        self._route_preview_batch([path], f"{label} — {where}")
         return path
 
     def _keep_mesoanalysis_loop(self, figs, label, where, fps, progress=None):
@@ -14717,7 +15105,6 @@ class WeatherLauncherApp(QMainWindow):
             if sector:
                 cmd += ["--sector", sector]
             self._maybe_calibrated(cmd)
-            self._anim_reset()
             self._spawn_job(cmd, want_anim=True, tag="conus_meso")
             return
         cmd_map = dict(self._ANALYSIS_CMD); cmd_map["Surface Analysis (MSLP)"] = "mslp"
@@ -14740,7 +15127,6 @@ class WeatherLauncherApp(QMainWindow):
         cmd += ["--past", f"{b}-{a}/{step}", "--animate", "--fps", fps]
         self._maybe_boxology(cmd, subcommand)
         self._maybe_roads(cmd)
-        self._anim_reset()
         self._spawn_job(cmd, want_anim=True, tag="conus_meso")
 
     def on_conus_find_result(self):
@@ -15174,7 +15560,6 @@ class WeatherLauncherApp(QMainWindow):
                 extra += ["--domain", self.fcst_arc_domain.currentText()]
             return extra
 
-        self._anim_reset()
         if self.fcst_anim.isChecked():
             a, b = self.fcst_rng.get()
             if b <= a:
@@ -15300,7 +15685,6 @@ class WeatherLauncherApp(QMainWindow):
             plat = self._selected_mw_platform()
             if plat:
                 mw_args += ["--mw-platform", plat]
-        self._anim_reset()
 
         if self.sat_animate_switch.isChecked():
             try:
@@ -15382,265 +15766,6 @@ class WeatherLauncherApp(QMainWindow):
             if region != "tcweb_floater":
                 cmd += ["--source", self._selected_source()]
         self._spawn_job(cmd, output_file)
-
-    # ----------------------------------------------------------------------
-    # Animation flip-player
-    # ----------------------------------------------------------------------
-    def _anim_reset(self):
-        self._anim_timer.stop()
-        self._anim_refit_timer.stop()
-        self._anim_refit_token += 1     # invalidate any in-flight refit worker
-        self._anim_playing = False
-        self._anim_frames = []
-        self._anim_paths = []
-        self._anim_box = QSize(0, 0)
-        self._anim_idx = 0
-        self.play_btn.setText("▶ Play")
-        self.anim_controls.setVisible(False)
-
-    def _render_anim(self, desc):
-        """Load (or reload, on navigation) the animation slide `desc` into the
-        player. Frames are re-globbed from the run's own timestamped folder, so
-        two concurrent loops never share frames. Tab-flash is handled by the
-        deck (_push_result / _render_current), not here."""
-        frames_dir = desc.get("dir", "")
-        self._anim_reset()
-        self._preview_show_label()
-        self._anim_fps = max(1, int(desc.get("fps", 10)))
-        self._anim_mp4 = desc.get("mp4", "") or ""
-        self._anim_mp4_note = desc.get("note", "") or ""
-        self._anim_dir = frames_dir
-
-        try:
-            names = sorted(n for n in os.listdir(frames_dir)
-                           if n.lower().endswith(".png") and not n.startswith("_"))
-        except OSError:
-            names = []
-        paths = [os.path.join(frames_dir, n) for n in names]
-        if len(paths) < 2:
-            self.preview_label.clear_source("Animation load failed (frames missing).")
-            return
-
-        # Show the control bar before measuring so the label is already at its
-        # final height (while the tab is hidden the bar stays isVisible()=False
-        # and _anim_target_box budgets its height into the estimate instead).
-        self.anim_controls.setVisible(True)
-        self.preview_area.layout().activate()
-        box = self._anim_target_box()
-        frames, kept = [], []
-        for p in paths:
-            pix = QPixmap(p)
-            if pix.isNull():
-                continue
-            kept.append(p)
-            frames.append(pix.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                     Qt.TransformationMode.SmoothTransformation))
-        if len(frames) < 2:
-            self._anim_reset()      # hide the bar again
-            self.preview_label.clear_source("Animation load failed (frames unreadable).")
-            return
-        self._anim_frames = frames
-        self._anim_paths = kept
-        self._anim_box = box
-
-        self._anim_idx = 0
-        self.fps_slider.blockSignals(True)
-        self.fps_slider.setValue(self._anim_fps)
-        self.fps_slider.blockSignals(False)
-        self.fps_label.setText(f"{self._anim_fps} fps")
-        self.scrub.blockSignals(True)
-        self.scrub.setRange(0, len(self._anim_frames) - 1)
-        self.scrub.setValue(0)
-        self.scrub.blockSignals(False)
-        self.mp4_btn.setEnabled(True)
-        self._anim_show(0)
-        self._anim_play()
-
-    def _anim_show(self, i):
-        if not self._anim_frames:
-            return
-        i = max(0, min(len(self._anim_frames) - 1, int(round(i))))
-        self._anim_idx = i
-        pix = self._anim_frames[i]
-        lab = self.preview_label
-        # Never clip: if the cached scale outsizes the pane (load-time estimate
-        # was generous, or the window shrank), squeeze the displayed copy while
-        # the debounced refit rebuilds the cache at the proper size.
-        if pix.width() > lab.width() or pix.height() > lab.height():
-            pix = pix.scaled(lab.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                             Qt.TransformationMode.FastTransformation)
-        lab.set_frame(pix)
-        self.frame_count_label.setText(f"{i+1}/{len(self._anim_frames)}")
-
-    def _anim_advance(self):
-        if not self._anim_playing or not self._anim_frames:
-            self._anim_pause()
-            return
-        nxt = self._anim_idx + 1
-        if nxt >= len(self._anim_frames):
-            if self.loop_check.isChecked():
-                nxt = 0
-            else:
-                self._anim_pause()
-                return
-        self._anim_show(nxt)
-        self.scrub.blockSignals(True)
-        self.scrub.setValue(nxt)
-        self.scrub.blockSignals(False)
-
-    def _anim_play(self):
-        if not self._anim_frames or self._anim_playing:
-            return
-        self._anim_playing = True
-        self.play_btn.setText("⏸ Pause")
-        self._anim_timer.start(int(1000 / max(1, self._anim_fps)))
-
-    def _anim_pause(self):
-        self._anim_playing = False
-        self.play_btn.setText("▶ Play")
-        self._anim_timer.stop()
-
-    def _anim_toggle(self):
-        if self._anim_playing:
-            self._anim_pause()
-        else:
-            self._anim_play()
-
-    def _anim_scrub(self, val):
-        if not self._anim_frames:
-            return
-        self._anim_pause()
-        self._anim_show(val)
-
-    def _anim_set_fps(self, val):
-        self._anim_fps = max(1, int(round(float(val))))
-        self.fps_label.setText(f"{self._anim_fps} fps")
-        if self._anim_playing:
-            self._anim_timer.start(int(1000 / max(1, self._anim_fps)))
-
-    # -- refit: keep a loaded loop scaled to the live pane size --------------
-    def _anim_schedule_refit(self):
-        """Preview label resized (maximize, tab shown, drag). Debounce so a
-        drag-resize triggers one rebuild at the end, not dozens."""
-        if not self._anim_paths:
-            return
-        self._anim_refit_timer.start(200)
-
-    def _anim_refit(self):
-        if not self._anim_paths:
-            return
-        box = self._anim_target_box()
-        if box.width() < 80 or box.height() < 80:
-            return
-        # Rebuild when frames overhang the pane (else _anim_show squeezes a
-        # copy every tick) or when there's meaningfully more room to fill;
-        # ignore couple-pixel growth so resize wiggles don't churn rebuilds.
-        f0 = self._anim_frames[0] if self._anim_frames else None
-        overhang = f0 is not None and (f0.width() > box.width() or
-                                       f0.height() > box.height())
-        grown = (box.width() > self._anim_box.width() + 11 or
-                 box.height() > self._anim_box.height() + 11)
-        if not (overhang or grown):
-            return
-        self._anim_refit_token += 1
-        token = self._anim_refit_token
-        paths = list(self._anim_paths)
-
-        def _work():
-            # QImage (unlike QPixmap) is safe off the GUI thread; playback
-            # keeps flipping the old frames until the new set swaps in.
-            imgs = []
-            for p in paths:
-                if token != self._anim_refit_token:
-                    return              # superseded by a newer resize/load
-                im = QImage(p)
-                imgs.append(None if im.isNull() else
-                            im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation))
-            self.sig_invoke.emit(lambda: self._anim_refit_apply(token, box, imgs))
-
-        threading.Thread(target=_work, daemon=True).start()
-
-    def _anim_refit_apply(self, token, box, imgs):
-        if token != self._anim_refit_token or len(imgs) != len(self._anim_frames):
-            return
-        self._anim_frames = [old if im is None else QPixmap.fromImage(im)
-                             for old, im in zip(self._anim_frames, imgs)]
-        self._anim_box = box
-        self._anim_show(self._anim_idx)
-
-    def _anim_save_html(self):
-        """Bake the current loop into one shareable HTML page.
-
-        Off the UI thread: a 13-frame radar loop is ~35 MB of source PNG and
-        re-encoding it takes a few seconds, which on the UI thread reads as the
-        app having hung mid-loop."""
-        paths = list(getattr(self, "_anim_paths", []))
-        if len(paths) < 2:
-            self._info("No loop to save",
-                       "Load an animation into the preview first.")
-            return
-
-        out_dir = getattr(self, "_anim_dir", "") or os.path.dirname(paths[0])
-        out_path = os.path.join(out_dir, "loop.html")
-        title = os.path.basename(out_dir.rstrip(os.sep)) or "FrostByte loop"
-
-        self.loop_html_btn.setEnabled(False)
-        self.loop_html_btn.setText("Saving…")
-
-        fps = getattr(self, "_anim_fps", 10)
-
-        def _work():
-            # sig_invoke is the class's existing way back onto the GUI thread;
-            # no new signals needed for a one-shot job like this.
-            try:
-                import fb_loop_web
-                info = fb_loop_web.emit(
-                    out_path, paths,
-                    meta={"title": title,
-                          "stamp": datetime.now().strftime("%Y-%m-%d %H:%MZ")},
-                    fps=fps)
-                self.sig_invoke.emit(lambda: self._on_loop_saved(info))
-            except Exception as e:                              # noqa: BLE001
-                msg = f"{type(e).__name__}: {e}"
-                self.sig_invoke.emit(lambda: self._on_loop_failed(msg))
-
-        threading.Thread(target=_work, daemon=True).start()
-
-    def _reset_loop_btn(self):
-        self.loop_html_btn.setEnabled(True)
-        self.loop_html_btn.setText("🌐 Save loop")
-
-    def _on_loop_saved(self, info):
-        """Opening the page IS the confirmation, so there is no dialog to
-        dismiss; what the export actually did (re-encoded? scaled?) rides in
-        the page's own header rather than in a message the user loses."""
-        self._reset_loop_btn()
-        self._show_html(info["path"], "FrostByte — Loop", key="fb-loop")
-
-    def _on_loop_failed(self, msg):
-        self._reset_loop_btn()
-        self._info("Could not save the loop", msg)
-
-    def _anim_open_mp4(self):
-        if self._anim_mp4 and os.path.exists(self._anim_mp4):
-            try:
-                if sys.platform.startswith("darwin"):
-                    subprocess.run(["open", self._anim_mp4])
-                elif os.name == "nt":
-                    os.startfile(self._anim_mp4)  # type: ignore[attr-defined]
-                else:
-                    subprocess.run(["xdg-open", self._anim_mp4])
-            except Exception:
-                self._info("MP4 saved", f"Saved at:\n{self._anim_mp4}")
-        else:
-            note = self._anim_mp4_note or "No MP4 was created for this animation."
-            frames_dir = self._anim_dir or "the animation folder"
-            self._info("MP4 not available",
-                       f"{note}\n\nThe PNG frames are still here:\n{frames_dir}\n\n"
-                       f"To enable MP4 export, do ONE of:\n"
-                       f"  - Install ffmpeg and make sure it's on your PATH, or\n"
-                       f"  - pip install imageio-ffmpeg\nthen run the animation again.")
 
     # ----------------------------------------------------------------------
     # Settings + EUMETSAT credentials
@@ -21213,7 +21338,6 @@ class WeatherLauncherApp(QMainWindow):
         if m_cyc:
             cyc = m_cyc.group(1) + m_cyc.group(2)
         fps = self._read_fps(self.meso_fps, 8)
-        self._anim_reset()
         if self.meso_anim.isChecked():
             a, b = self.meso_rng.get()
             command = [sys.executable, script, "anim", storm_id, model, product, cyc,
@@ -22233,7 +22357,6 @@ class WeatherLauncherApp(QMainWindow):
         if not (getattr(self, "radar_wwa", None) and self.radar_wwa.isChecked()):
             extra += ["--no-wwa"]
         if self.radar_animate.isChecked():
-            self._anim_reset()
             try:
                 n = int(self.radar_frames.text())
             except (ValueError, TypeError):
@@ -22268,7 +22391,6 @@ class WeatherLauncherApp(QMainWindow):
                          (label or "custom")).strip('_').lower() or "custom"
             extra = ["--extent", *[f"{v:.2f}" for v in extent], "--label", tag]
         if self.radar_animate.isChecked():
-            self._anim_reset()
             try:
                 n = int(self.radar_frames.text())
             except (ValueError, TypeError):

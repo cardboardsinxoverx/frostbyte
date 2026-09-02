@@ -2196,12 +2196,17 @@ def test_a_blank_capture_is_refused_rather_than_filed(save_win):
 
 
 def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
-    """The deck holds image/text/anim slides, so the globe reaches it as
-    a picture -- written into the SAME preview scratch layout a launcher
-    run writes, so the deck cannot tell this slide from any other and its
-    own 💾 Save carries it out unchanged."""
+    """The globe reaches the product window as a picture -- written into the
+    SAME preview scratch layout a launcher run writes, so the window cannot
+    tell this slide from any other and its 💾 Save carries it out unchanged.
+
+    It used to land on the Preview tab's deck; the deck's products moved to
+    the product window, and a capture is a product. This is also WHY that
+    window accumulates: captures arrive one at a time, and a window that
+    replaced its stack would erase each one with the next."""
     app_ = owner()
-    before = len(app_._results)
+    app_._product_win = None
+    app_._product_popups = []
     pm = QPixmap(24, 18)
     pm.fill(QColor("#1b3a5c"))
     path = app_._keep_mesoanalysis_globe(pm, "1000-500 mb Thickness",
@@ -2210,10 +2215,13 @@ def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
     norm = path.replace(os.sep, "/")
     assert "/cache/preview/mesoanalysis/" in norm, norm
     assert path.endswith(".png")
-    assert len(app_._results) == before + 1
-    slide = app_._results[-1]
-    assert slide["kind"] == "image" and slide["path"] == path
-    assert "1000-500 mb Thickness" in slide["title"]
+    win = app_._product_win
+    assert win is not None and win.paths() == [path]
+    # A static slide is named by its file (that is what the jump box shows);
+    # the human label rides on the run title, which the window bar carries.
+    assert "1000-500 mb Thickness" in win._run_title
+    assert win._slides[-1].title == os.path.basename(path)
+    win.close()
     os.remove(path)
 
 
@@ -2498,6 +2506,8 @@ def test_keep_mesoanalysis_loop_writes_frames_and_lands_on_the_deck(
     the deck's own 💾 Save files it in the output tree. The final progress
     call (total, total) is the panel's re-arm signal, so it must arrive."""
     w = owner()
+    w._product_win = None
+    w._product_popups = []
     monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(tmp_path))
     monkeypatch.setattr(frostbyte_gui, "_encode_anim_mp4",
                         lambda d, f, fps, vf: ("", "no ffmpeg in tests"))
@@ -2512,14 +2522,16 @@ def test_keep_mesoanalysis_loop_writes_frames_and_lands_on_the_deck(
         app.processEvents()
         time.sleep(0.01)
     assert seen[-1] == (3, 3)
-    d = w._results[-1]
-    assert d["kind"] == "anim" and d["count"] == 3 and d["fps"] == 4
-    assert d["title"].startswith("300 mb Jet loop — ")
-    rel = os.path.relpath(d["dir"], str(tmp_path))
+    win = w._product_win
+    assert win is not None
+    slide = win._slides[-1]
+    assert slide.is_anim and slide.anim["count"] == 3 and slide.anim["fps"] == 4
+    assert slide.title.startswith("300 mb Jet loop — ")
+    rel = os.path.relpath(slide.anim["dir"], str(tmp_path))
     assert rel.split(os.sep)[0] == "mesoanalysis"
-    assert sorted(os.listdir(d["dir"])) == \
+    assert sorted(os.listdir(slide.anim["dir"])) == \
         ["frame_000.png", "frame_001.png", "frame_002.png"]
-    w._anim_reset()                      # stop the deck player it started
+    win.close()                          # stops the player it started
 
 
 class _SwapWeb(_StubWeb):

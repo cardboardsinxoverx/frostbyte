@@ -779,13 +779,14 @@ def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
 
 
 
-def test_a_second_run_restocks_the_one_product_window(launcher, tmp_path):
-    """THE PILE. It used to be a fresh product window per run, cascaded
-    30px so a multi-basin evening didn't stack them exactly -- which is the
-    tell: you ended up with a deck of near-identical windows on the taskbar,
-    each with its own Save button, and nothing saying which held the charts
-    you had not kept yet. One window, restocked, the way an interactive run's
-    figures go to the one viewer."""
+def test_a_second_run_lands_in_the_same_window_and_keeps_the_first(launcher,
+                                                                    tmp_path):
+    """THE PILE, and then THE CLOBBER. It was a fresh product window per run
+    (cascaded 30px so a multi-basin evening did not stack them exactly --
+    which was the tell). Making it a singleton fixed the pile and introduced
+    the clobber: run B wiped run A, and mesoanalysis captures, which arrive
+    ONE AT A TIME, erased each other. So it accumulates, the way the Preview
+    tab's deck it replaced always did."""
     a, b = [], []
     for n in ("a1", "a2"):
         p_ = tmp_path / f"{n}.png"
@@ -802,11 +803,53 @@ def test_a_second_run_restocks_the_one_product_window(launcher, tmp_path):
     assert first is not None and first.paths() == a
     launcher._open_product_popup(b, "run B")
     assert launcher._product_win is first, "a second run opened a second window"
-    assert first.paths() == b, "the window still holds the previous run's stack"
-    assert first._idx == 0, "restocking left the pager on a page that is gone"
-    assert first._run_title == "run B"
+    assert first.paths() == a + b, "run B wiped run A"
+    assert first._idx == 2, "the window did not land on the new arrival"
     assert len(launcher._product_popups) == 1
     first.close()
+
+
+def test_the_deck_is_capped_and_drops_the_oldest(launcher, tmp_path):
+    """Twelve results is already a lot of decoded pixmaps; unbounded is a
+    leak. Dropping from the FRONT renumbers everything, which is why the jump
+    box is rebuilt rather than patched."""
+    launcher._product_win = None
+    launcher._product_popups = []
+    win = launcher._product_window()
+    paths = []
+    for i in range(win.DECK_MAX + 3):
+        p_ = tmp_path / f"chart{i:02d}.png"
+        p_.write_bytes(b"x")
+        paths.append(str(p_))
+        launcher._open_product_popup([str(p_)], f"run {i}")
+    assert len(win._slides) == win.DECK_MAX
+    assert win.paths() == paths[3:], "the wrong end of the deck aged out"
+    assert win.jump.count() == win.DECK_MAX
+    assert win.jump.itemText(0).startswith("1. "), "the jump box was not renumbered"
+    assert win._idx == win.DECK_MAX - 1, "not sitting on the newest arrival"
+    win.close()
+
+
+def test_dropping_one_and_clearing_the_lot(launcher, tmp_path):
+    """✕ and Clear came across from the deck bar with the deck."""
+    imgs = []
+    for n in ("a", "b", "c"):
+        p_ = tmp_path / f"{n}.png"
+        p_.write_bytes(b"x")
+        imgs.append(str(p_))
+    launcher._product_win = None
+    launcher._product_popups = []
+    launcher._open_product_popup(imgs, "run A")
+    win = launcher._product_win
+    win._goto(1)
+    win._remove_current()
+    assert [os.path.basename(p) for p in win.paths()] == ["a.png", "c.png"]
+    assert win.jump.count() == 2
+    win.clear_all()
+    assert win.paths() == [] and win._slides == []
+    assert win.stack.currentIndex() == 0, "the empty page is not on screen"
+    assert not win.save_one_btn.isEnabled()
+    win.close()
 
 
 def test_closing_the_product_window_keeps_it_for_the_next_run(launcher,
@@ -883,9 +926,11 @@ def test_live_figures_and_files_share_one_window(launcher, tmp_path):
     img.write_bytes(b"x")
     win = _live_window(launcher, 2)
     assert len(win._slides) == 2 and all(s.live for s in win._slides)
-    launcher._open_product_popup([str(img), str(img)], "tropical_atl · AL05")
+    launcher._open_product_popup([str(img)], "tropical_atl · AL05")
     assert launcher._product_win is win, "the static route opened a 2nd window"
-    assert len(win._slides) == 2 and not any(s.live for s in win._slides)
+    assert [s.live for s in win._slides] == [True, True, False], \
+        "figures and files are not sharing one pager"
+    assert win._idx == 2, "the window did not land on the new arrival"
     win.close()
 
 
@@ -997,7 +1042,7 @@ def test_the_save_button_is_relabelled_per_slide(launcher, tmp_path,
     assert win.save_one_btn.text() == "💾 Save this"
     monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
     win._sync_save_buttons()
-    assert win.save_one_btn.text() == "💾 Save this as…"
+    assert win.save_one_btn.text() == "💾 Save as…"
     win.close()
 
 
@@ -1055,4 +1100,192 @@ def test_paging_frees_the_pixmap_of_the_slide_you_left(launcher, tmp_path):
     win._goto(1)
     assert first._src is None, "the slide we left is still holding its pixmap"
     assert win.stack.widget(2)._src is not None
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# Loops: the Preview tab's player, now a slide in the same pager
+# ---------------------------------------------------------------------------
+# The animation player used to be a dozen widgets and eight pieces of state
+# hanging off the main window, sharing the Preview tab's single label, with no
+# test coverage at all. It came out as AnimPlayer so an --animate run's loop
+# could sit beside the stills from the same run. These pin the behaviour that
+# extraction had to preserve.
+def _frames(tmp_path, n=4, name="loop"):
+    d = tmp_path / name
+    d.mkdir()
+    for i in range(n):
+        _make_png(d / f"f{i:03d}.png", 60, 40)
+    return str(d)
+
+
+def test_a_loop_lands_in_the_product_window(launcher, tmp_path):
+    launcher._product_win = None
+    launcher._product_popups = []
+    d = _frames(tmp_path, 5)
+    launcher._on_anim_result(d, 5, 8, "", "no ffmpeg", "radar loop")
+    win = launcher._product_win
+    assert win is not None and len(win._slides) == 1
+    s = win._slides[0]
+    assert s.is_anim and s.path == d
+    player = win.stack.widget(1)
+    assert isinstance(player, frostbyte_gui.AnimPlayer)
+    assert len(player._frames) == 5, "the loop did not decode"
+    win.close()
+
+
+def test_a_loop_sits_beside_the_stills_from_the_same_run(launcher, tmp_path):
+    launcher._product_win = None
+    launcher._product_popups = []
+    still = tmp_path / "radar_0000.png"
+    _make_png(still)
+    launcher._route_preview_batch([str(still)], "radar_mrms · conus")
+    launcher._on_anim_result(_frames(tmp_path, 3), 3, 8, "", "", "radar loop")
+    win = launcher._product_win
+    assert [s.is_anim for s in win._slides] == [False, True]
+    win.close()
+
+
+def test_paging_off_a_loop_stops_it_and_gives_the_frames_back(launcher,
+                                                              tmp_path):
+    """A deck of twelve results must never hold twelve decoded loops. The old
+    single-player tab got this for free by having only one; here it is the
+    product window releasing the slide you leave."""
+    launcher._product_win = None
+    launcher._product_popups = []
+    still = tmp_path / "a.png"
+    _make_png(still)
+    launcher._on_anim_result(_frames(tmp_path, 4), 4, 8, "", "", "loop")
+    win = launcher._product_win
+    player = win.stack.widget(1)
+    assert player._frames and player._playing, "the loop did not start playing"
+    launcher._route_preview_batch([str(still)], "later run")
+    assert not player._playing, "the loop kept running off screen"
+    assert player._frames == [], "the loop kept its decoded frames"
+    win._goto(0)
+    assert len(player._frames) == 4, "paging back did not reload the loop"
+    win.close()
+
+
+def test_a_loop_that_will_not_decode_says_so(launcher, tmp_path):
+    """One frame is not a loop, and a folder of junk is not frames."""
+    launcher._product_win = None
+    launcher._product_popups = []
+    d = tmp_path / "thin"
+    d.mkdir()
+    _make_png(d / "only.png")
+    launcher._on_anim_result(str(d), 1, 8, "", "", "thin loop")
+    win = launcher._product_win
+    player = win.stack.widget(1)
+    assert player._frames == []
+    assert "failed" in player.label.text().lower()
+    win.close()
+
+
+def test_the_loop_transport_plays_pauses_and_scrubs(launcher, tmp_path):
+    launcher._product_win = None
+    launcher._product_popups = []
+    launcher._on_anim_result(_frames(tmp_path, 6), 6, 8, "", "", "loop")
+    win = launcher._product_win
+    player = win.stack.widget(1)
+    assert player._playing and player.play_btn.text().startswith("⏸")
+    player.toggle()
+    assert not player._playing and player.play_btn.text().startswith("▶")
+    player._advance()                     # paused: must not move
+    assert player._idx == 0
+    player.play()
+    player._advance()
+    assert player._idx == 1
+    assert player.frame_count_label.text() == "2/6"
+    player.scrub.setValue(4)              # scrubbing pauses, as it always did
+    assert player._idx == 4 and not player._playing
+    win.close()
+
+
+def test_a_loop_wraps_only_when_loop_is_ticked(launcher, tmp_path):
+    launcher._product_win = None
+    launcher._product_popups = []
+    launcher._on_anim_result(_frames(tmp_path, 3), 3, 8, "", "", "loop")
+    win = launcher._product_win
+    player = win.stack.widget(1)
+    player.loop_check.setChecked(False)
+    player._show(2)
+    player.play()
+    player._advance()
+    assert not player._playing, "a non-looping loop ran off the end"
+    player.loop_check.setChecked(True)
+    player.play()
+    player._show(2)
+    player._advance()
+    assert player._idx == 0, "ticking Loop did not wrap"
+    win.close()
+
+
+def test_keeping_a_loop_carries_the_whole_frame_folder(launcher, tmp_path,
+                                                       monkeypatch):
+    """A loop is a FOLDER, not a file: copy2 would raise IsADirectoryError.
+    _keep_preview already knew that; the window has to not get in its way."""
+    launcher._product_win = None
+    launcher._product_popups = []
+    d = _frames(tmp_path, 3, name="radar_loop")
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: True)
+    kept = {}
+    monkeypatch.setattr(launcher, "_keep_preview",
+                        lambda p: kept.setdefault("src", p) or p)
+    launcher._on_anim_result(d, 3, 8, "", "", "loop")
+    win = launcher._product_win
+    assert win.save_one_btn.text() == "💾 Save this"
+    win._save_one()
+    assert kept.get("src") == d, "the frames folder was not what got kept"
+    win.close()
+
+
+def test_exporting_an_already_kept_loop_copies_the_tree(launcher, tmp_path,
+                                                        monkeypatch):
+    launcher._product_win = None
+    launcher._product_popups = []
+    d = _frames(tmp_path, 3, name="kept_loop")
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    monkeypatch.setattr(frostbyte_gui.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(dest)))
+    launcher._on_anim_result(d, 3, 8, "", "", "loop")
+    win = launcher._product_win
+    win._save_one()
+    assert sorted(os.listdir(dest / "kept_loop")) == [
+        "f000.png", "f001.png", "f002.png"]
+    win.close()
+
+
+def test_gis_and_explain_stay_off_for_a_loop(launcher, tmp_path):
+    """A folder of frames is not a map you can georeference, and not one
+    image Claude can read."""
+    launcher._product_win = None
+    launcher._product_popups = []
+    launcher._on_anim_result(_frames(tmp_path, 3), 3, 8, "", "", "loop")
+    win = launcher._product_win
+    assert not win.gis_btn.isEnabled()
+    assert not win.explain_btn.isEnabled()
+    assert win.folder_btn.isEnabled(), "the frames folder is still reachable"
+    win.close()
+
+
+def test_save_all_handles_a_mixed_deck(launcher, tmp_path, monkeypatch):
+    """A deck that accumulates is mixed by nature. The old _save_all
+    short-circuited on 'are there live slides?' and kept only those."""
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(tmp_path / "out"))
+    (tmp_path / "out").mkdir()
+    prev = tmp_path / "preview.png"
+    _make_png(prev)
+    monkeypatch.setattr(launcher, "_is_preview_path", lambda p: p == str(prev))
+    kept = []
+    monkeypatch.setattr(launcher, "_keep_preview",
+                        lambda p: kept.append(p) or str(prev))
+    win = _live_window(launcher, 2)                 # 2 live figures
+    launcher._route_preview_batch([str(prev)], "static run")   # + 1 preview
+    win._save_all()
+    assert kept == [str(prev)], "the unkept preview was skipped"
+    assert len(list((tmp_path / "out").rglob("*_view_*.png"))) == 2, \
+        "the live figures were skipped"
     win.close()
