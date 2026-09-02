@@ -145,6 +145,14 @@ try:
     import fb_pickmap_geo
 except Exception:
     fb_pickmap = fb_pickmap_data = fb_pickmap_geo = None
+# The AWC AIR/SIGMET feed reader the Aviation picker paints live hazard
+# polygons from (shared with airsigmet_map.py, which draws the chart).
+# Guarded like the rest: without it the Aviation map is the plain region
+# picker it always was.
+try:
+    import fb_airsig_live
+except Exception:
+    fb_airsig_live = None
 # City catalog for the 7-day poster pickers. Guarded like the rest: the call
 # sites already read `if fb_cities else ...`, so a missing catalog degrades to
 # the Georgia default instead of taking the window down.
@@ -1623,6 +1631,12 @@ STORM_GLOBE_FRESH_S = 20 * 60
 # is two small text fetches rather than a build, and the dots are the first
 # thing the tab says.
 SPECIALTY_STORMS_FRESH_S = 5 * 60
+
+# How stale the Aviation picker's live AIR/SIGMET polygons may get before the
+# next look at the tab re-asks the AWC feeds. SIGMETs are issued and amended
+# continuously, so this sits on the storms' five-minute beat: two small JSON
+# fetches, and the polygons are what the tab exists to show.
+AIRSIG_FRESH_S = 5 * 60
 
 # Worker threads that were still running when the window closed. They are
 # reparented out of the window and parked here so Python does not collect
@@ -16874,7 +16888,17 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_storms = []
         self._specialty_storms_at = 0.0
         self._specialty_storms_busy = False
+        # The Aviation map's live AIR/SIGMETs, same shape: filled off-thread
+        # by _airsig_refresh and read by _specialty_airsig_hazards.
+        self._airsig_feats = []
+        self._airsig_at = 0.0
+        self._airsig_busy = False
         v.addWidget(panel)
+        # Kept so a rail-style sub-tab can borrow the panel and give it back
+        # (see _rehome_specialty_map): the card is what gets hidden while the
+        # map is living beside a rail instead of above the tabs.
+        self._specialty_card = card
+        self._specialty_card_box = v
         # The panel is built before the sub-tab strip it follows, so the first
         # aim has to wait for the strip to exist. Adding the first tab fires
         # currentChanged (-1 -> 0) into _apply_specialty_mode already; this is
@@ -16898,15 +16922,21 @@ class WeatherLauncherApp(QMainWindow):
         sub = getattr(self, "specialty_subtabs", None)
         if panel is None or sub is None:
             return
+        self._rehome_specialty_map()
         name = self._sub_tab_name(sub)
         mode = fb_pickmap_data.SPECIALTY_MODES.get(name)
         self._specialty_mode = name if mode else None
         panel.set_active_chip(name)
         if not mode:
             panel.map.set_features([])
+            panel.map.set_legend([])
+            panel.map.set_context_lines(())
+            panel.map.set_projection("flat")
             panel.map.set_point_mode(None)
             panel.map.set_idle_text("")
             return
+        panel.map.set_projection(mode.get("projection", "flat"),
+                                 mode.get("center"))
         panel.map.set_extent(mode["view"], mode["grat"])
         features = [fb_pickmap.Box(b.get("key", b["label"]), b["label"],
                                    *b["box"], tip=b["tip"],
@@ -16929,7 +16959,14 @@ class WeatherLauncherApp(QMainWindow):
         # Environment rows, which is a different question and stays a
         # different gesture.
         features += self._specialty_storm_dots(name)
+        # THE AVIATION HALF OF THE SAME IDEA. The AWC site's global chart
+        # answers "what hazards are up right now"; this map answers it in
+        # place — every active AIRMET/SIGMET as a polygon in its hazard
+        # color, over the same region boxes that aim the chart row.
+        features += self._specialty_airsig_hazards(name)
         panel.map.set_features(features)
+        panel.map.set_legend(self._specialty_airsig_legend(name))
+        panel.map.set_context_lines(self._specialty_fir_lines(name))
         panel.map.set_idle_text(mode["idle"])
         panel.map.set_point_mode(mode["point"]["tip"] if mode["point"] else None)
         panel.map.set_armed(self._specialty_armed.get(name))
@@ -17011,14 +17048,143 @@ class WeatherLauncherApp(QMainWindow):
 
         self._run_ai(_work, _done)
 
+    # -- the Aviation map's live AIR/SIGMETs ------------------------------
+    def _specialty_airsig_hazards(self, mode_name):
+        """Every active AIRMET/SIGMET as a pickable hazard polygon, or [].
+
+        The AWC site's global chart made the case: a world map with the
+        hazards already ON it answers "what is up right now" before anything
+        is generated. Same cache discipline as the storm dots — a background
+        pass fills it, this only reads, so re-applying the mode never costs
+        the GUI thread a fetch."""
+        if mode_name != "Aviation" or fb_airsig_live is None \
+                or fb_pickmap is None:
+            return []
+        self._airsig_refresh()
+        # The region boxes double as the address book: a hazard's click aims
+        # the AIR/SIGMET row at the smallest region box holding its center,
+        # global when none does — so one click sets up exactly the chart
+        # that shows the thing clicked.
+        regions = []
+        for b in fb_pickmap_data.SPECIALTY_MODES["Aviation"]["boxes"]:
+            lon0, lon1, lat0, lat1 = b["box"]
+            regions.append(((lon1 - lon0) * (lat1 - lat0), b["box"],
+                            b["payload"]["value"], b.get("key", b["label"])))
+        regions.sort(key=lambda t: t[0])
+        out = []
+        for i, f in enumerate(self._airsig_feats or []):
+            ring = fb_airsig_live.unwrap_lonlat(f.get("lonlat") or [])
+            if len(ring) < 3:
+                continue
+            clon = sum(p[0] for p in ring) / len(ring)
+            clon = ((clon + 180.0) % 360.0) - 180.0
+            clat = sum(p[1] for p in ring) / len(ring)
+            value, key = "global", "GLOBAL"
+            for _area, (lon0, lon1, lat0, lat1), v, k in regions:
+                # ±360 aliases: a dateline ring's folded centroid sits at
+                # ±180 and still belongs to the box that touches the seam.
+                if lat0 <= clat <= lat1 and any(
+                        lon0 <= c <= lon1
+                        for c in (clon, clon + 360, clon - 360)):
+                    value, key = v, k
+                    break
+            cat = f.get("cat", "other")
+            label = "%s · %s" % (f.get("kind") or "SIGMET",
+                                 fb_airsig_live.cat_label(cat))
+            bits = []
+            sev = f.get("severity")
+            if isinstance(sev, str) and sev.strip():
+                bits.append(sev.strip())
+            alt = fb_airsig_live.fmt_altitudes(f.get("alt_lo"),
+                                               f.get("alt_hi"))
+            if alt:
+                bits.append(alt)
+            if f.get("fir"):
+                bits.append("%s FIR" % f["fir"])
+            to = fb_airsig_live.fmt_valid(f.get("valid_to"))
+            if to:
+                bits.append("valid to " + to)
+            bits.append("click aims the AIR/SIGMET row → %s / %s"
+                        % (value, cat))
+            out.append(fb_pickmap.Hazard(
+                "asig:%d" % i, label, ring, fb_airsig_live.cat_rgb(cat),
+                tip=" · ".join(bits), solid=f.get("kind") == "SIGMET",
+                payload={"kind": "airsig", "region": value,
+                         "region_key": key, "hazard": cat}))
+        return out
+
+    def _specialty_airsig_legend(self, mode_name):
+        """The hazard color key for the Aviation map, from the categories
+        actually on it — the AWC chart's legend, in the picker's corner."""
+        if mode_name != "Aviation" or fb_airsig_live is None:
+            return []
+        counts = {}
+        for f in self._airsig_feats or []:
+            cat = f.get("cat", "other")
+            counts[cat] = counts.get(cat, 0) + 1
+        return [(fb_airsig_live.cat_rgb(cat),
+                 "%s  (%d)" % (fb_airsig_live.cat_label(cat), counts[cat]))
+                for cat in list(fb_airsig_live.HAZARD_CATEGORIES) + ["other"]
+                if cat in counts]
+
+    def _specialty_fir_lines(self, mode_name):
+        """The FIR boundary furniture for the Aviation map, () elsewhere —
+        the boundaries the AWC global chart draws, baked in gis_data (see
+        fb_pickmap_geo.fir_lines). A missing bake is an empty tuple and the
+        map is simply the plain picker it always was."""
+        if mode_name != "Aviation" or fb_pickmap_geo is None:
+            return ()
+        try:
+            return fb_pickmap_geo.fir_lines()
+        except Exception:                                     # noqa: BLE001
+            return ()
+
+    def _airsig_refresh(self, force=False):
+        """Keep the Aviation map's AIR/SIGMET cache warm, off the GUI thread.
+
+        Amendments land continuously, but two JSON fetches per look at the
+        tab would hammer AWC for polygons that mostly have hours to run --
+        this only decides whether opening the tab costs the feeds a request
+        or none."""
+        import time
+        if getattr(self, "_airsig_busy", False):
+            return
+        age = time.time() - getattr(self, "_airsig_at", 0.0)
+        if not force and age < AIRSIG_FRESH_S:
+            return
+        self._airsig_busy = True
+
+        def _work():
+            return fb_airsig_live.fetch_features(("airsigmet", "isigmet"))
+
+        def _done(result):
+            self._airsig_busy = False
+            self._airsig_at = time.time()
+            if not isinstance(result, list):
+                return                     # the feeds are down; keep the old
+            self._airsig_feats = result
+            # Redraw only if the hub is still showing Aviation -- the answer
+            # arrives seconds late and the user may have moved on.
+            if self._specialty_mode == "Aviation":
+                self._apply_specialty_mode()
+
+        self._run_ai(_work, _done)
+
     def _on_specialty_picked(self, feature):
         """A hub target was clicked. The ring is armed here rather than pushed
         back from the action handler: the payloads carry a combo name and a
         value, not the label the ring is keyed on, and deriving one from the
         other would be a mapping to keep in step forever."""
+        key = feature.key
+        if isinstance(feature.payload, dict) \
+                and feature.payload.get("kind") == "airsig":
+            # A hazard is transient (the next refresh renumbers it) and what
+            # its click aims is a REGION -- so the standing ring lands on the
+            # region box the click resolved to, not on the polygon itself.
+            key = feature.payload.get("region_key") or key
         if self._specialty_mode:
-            self._specialty_armed[self._specialty_mode] = feature.key
-            self._specialty_panel.map.set_armed(feature.key)
+            self._specialty_armed[self._specialty_mode] = key
+            self._specialty_panel.map.set_armed(key)
         self._on_specialty_action(feature.payload)
 
     def _on_specialty_point(self, lat, lon):
@@ -17113,6 +17279,22 @@ class WeatherLauncherApp(QMainWindow):
                 w = getattr(self, "_specialty_named_rows", {}).get(row)
                 if w is not None:
                     self._flash_row(w)
+        elif kind == "airsig":
+            # A live hazard polygon on the Aviation map. One click sets up
+            # the chart that shows the thing clicked: the region combo to
+            # the box holding it, the hazard combo to its category (or back
+            # to 'all' for a category the filter does not carry).
+            combo = getattr(self, "airsig_region", None)
+            value = d.get("region", "")
+            if combo is not None and value and combo.findText(value) >= 0:
+                combo.setCurrentText(value)
+            hz = getattr(self, "airsig_hazard", None)
+            cat = d.get("hazard", "")
+            if hz is not None:
+                hz.setCurrentText(cat if hz.findText(cat) >= 0 else "all")
+            row = getattr(self, "_specialty_named_rows", {}).get("airsig")
+            if row is not None:
+                self._flash_row(row)
         elif kind == "storm":
             # The same road the dropdown picker and the globe take, so no
             # matter which of the three you used, the rows end up the same.

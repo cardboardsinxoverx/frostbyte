@@ -25,7 +25,14 @@ THE PIECES.
 
     PickMap       the map canvas: projection, zoom/pan, hover, flash, armed
     PickMapPanel  a map with its readout strip, and optionally a chip row
-    Box/Disc/Badge/Poly/Dot   what can be drawn and picked
+    Box/Disc/Badge/Poly/Dot/Hazard   what can be drawn and picked
+
+Two projections. The default is the flat equirectangular frame every picker
+has always drawn. set_projection("globe") turns the same canvas into the
+orthographic drag-to-spin earth the Mesoanalysis pane made the house look —
+same features, same readout strip, same armed ring, just projected onto the
+front hemisphere with scroll-zoom anchored under the cursor. It is still
+QPainter all the way down: the globe is a projection function, not a browser.
 
 A Feature is what the caller gets back from `picked` -- the same object it
 handed in, `payload` and all -- so the launcher reads its own catalog entry
@@ -33,9 +40,10 @@ rather than re-deriving one from a key string.
 """
 import math
 
+import numpy as np
 from PyQt6.QtCore import Qt, QElapsedTimer, QPointF, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
-                         QPainterPath, QPen, QPolygonF)
+                         QPainterPath, QPen, QPolygonF, QRadialGradient)
 from PyQt6.QtWidgets import (QHBoxLayout, QLabel, QPushButton, QSizePolicy,
                              QVBoxLayout, QWidget)
 
@@ -53,6 +61,7 @@ LABEL_HOT = "#aee6ff"
 LABEL_AMBER_HOT = "#ffd894"
 
 FLASH_MS = 550          # how long a click stays lit
+GLOBE_FLY_MS = 420      # how long the globe takes to glide to a new framing
 DISC_R = 15
 DOT_R = 5
 DRAG_PX = 4             # movement before a click becomes a pan
@@ -178,6 +187,48 @@ class Dot(Feature):
         self.color = color
 
 
+class Hazard(Feature):
+    """A live hazard polygon — an AIRMET/SIGMET from the AWC feed, drawn the
+    way the AWC site's own global chart draws them: translucent fill in the
+    hazard's color, solid outline for a SIGMET, dashed for an AIRMET.
+
+    `lonlat` must be antimeridian-UNWRAPPED (fb_airsig_live.unwrap_lonlat):
+    successive longitudes within 180° of each other, the first in [-180, 180].
+    The map paints a ±360° copy for whatever runs past the frame, so the
+    Anchorage FIR is a shape and not a smear. `color` is an (r, g, b) triple —
+    the color IS the reading here, exactly like a storm dot's Saffir fill.
+    """
+
+    kind = "hazard"
+
+    def __init__(self, key, label, lonlat, color, tip="", payload=None,
+                 solid=True):
+        super().__init__(key, label, tip, payload)
+        self.lonlat = list(lonlat)
+        self.color = color
+        self.solid = solid
+
+    def area(self):
+        """Shoelace |area| in square degrees — overlapping hazards resolve
+        smallest-wins, the Box rule, so a tight SIGMET inside a sprawling
+        AIRMET stays reachable."""
+        a = 0.0
+        n = len(self.lonlat)
+        for i in range(n):
+            x0, y0 = self.lonlat[i]
+            x1, y1 = self.lonlat[(i + 1) % n]
+            a += x0 * y1 - x1 * y0
+        return abs(a) / 2.0
+
+    def contains(self, lon, lat):
+        """Point-in-ring against the unwrapped ring; the click is tested at
+        its own longitude and both ±360° aliases, so the copy the map painted
+        across the antimeridian is as clickable as the original."""
+        lons = [p[0] for p in self.lonlat]
+        lats = [p[1] for p in self.lonlat]
+        return any(_in_ring(lons, lats, lon + s, lat) for s in (0, 360, -360))
+
+
 # --------------------------------------------------------------------------
 # the map
 # --------------------------------------------------------------------------
@@ -203,6 +254,13 @@ class PickMap(QWidget):
         self._zoomable = zoomable
         self._idle = idle_text
         self._features = []
+        self._legend = []
+        self._context = ()
+        self._proj = "flat"
+        self._label_keys = None           # globe: which boxes may caption
+        self._gdefault = (30.0, -90.0)    # (lat, lon) the globe faces
+        self._glat, self._glon = self._gdefault
+        self._gzoom = 1.0
         self._hover = None
         self._flash = None
         self._armed = None
@@ -214,6 +272,11 @@ class PickMap(QWidget):
         self._flash_timer = QTimer(self)
         self._flash_timer.setInterval(33)
         self._flash_timer.timeout.connect(self._tick_flash)
+        self._fly = None
+        self._fly_clock = QElapsedTimer()
+        self._fly_timer = QTimer(self)
+        self._fly_timer.setInterval(16)
+        self._fly_timer.timeout.connect(self._tick_fly)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
@@ -254,10 +317,44 @@ class PickMap(QWidget):
         None turns it off."""
         self._point_tip = tip
 
+    def set_legend(self, entries):
+        """A key to the meaning-colored features, drawn bottom-left the way
+        the AWC global chart keys its hazards: [((r, g, b), label), ...],
+        or [] / None for no legend. Paint-only — nothing here is pickable."""
+        self._legend = list(entries or [])
+        self.update()
+
+    def set_context_lines(self, lines):
+        """Furniture polylines under the features — the FIR boundaries on
+        the Aviation hub. Same shape as the coast, ((lons, lats), ...); ()
+        clears. Fainter than the coastline so airspace reads as chart
+        furniture, never as geography. Paint-only, not pickable."""
+        self._context = tuple(lines or ())
+        self.update()
+
     def set_idle_text(self, text):
         self._idle = text
         if self._hover is None:
             self.readout.emit(self._idle_html())
+
+    def set_projection(self, proj, center=None):
+        """"flat" (the equirectangular frame every picker started with) or
+        "globe" — the orthographic drag-to-spin earth. `center` is the
+        (lat, lon) the globe faces on entry and on double-click reset.
+
+        Switching modes resets the framing; re-asserting the current mode
+        keeps it — the hub re-applies its mode table on every hazard
+        refresh, and a refresh must not yank the globe out from under a
+        spin. The globe ignores the `zoomable` construction flag: spin and
+        zoom are what a globe IS, not an option on it."""
+        if center is not None:
+            self._gdefault = (float(center[0]), float(center[1]))
+        if proj != self._proj:
+            self._stop_fly()
+            self._proj = proj
+            self._glat, self._glon = self._gdefault
+            self._gzoom = 1.0
+        self.update()
 
     # --- projection -------------------------------------------------------
     def _map_rect(self):
@@ -282,6 +379,177 @@ class PickMap(QWidget):
 
     def _y2lat(self, py, r):
         return self._view[3] - (py - r.y()) / r.height() * (self._view[3] - self._view[2])
+
+    # --- the globe (orthographic) ----------------------------------------
+    def _globe_geom(self, r):
+        """(cx, cy, R): disc center and radius in pixels. R grows with the
+        wheel; the disc centers in the same frame the flat map used."""
+        return (r.center().x(), r.center().y(),
+                0.49 * min(r.width(), r.height()) * self._gzoom)
+
+    def _project(self, lon, lat, r):
+        """(x, y, visible) — orthographic, centered on (_glat, _glon).
+        `visible` is the front-hemisphere test; the far side projects to
+        real pixels that must never be drawn or hit."""
+        cx, cy, R = self._globe_geom(r)
+        lam = math.radians(lon - self._glon)
+        phi = math.radians(lat)
+        phi0 = math.radians(self._glat)
+        cosc = (math.sin(phi0) * math.sin(phi)
+                + math.cos(phi0) * math.cos(phi) * math.cos(lam))
+        x = cx + R * math.cos(phi) * math.sin(lam)
+        y = cy - R * (math.cos(phi0) * math.sin(phi)
+                      - math.sin(phi0) * math.cos(phi) * math.cos(lam))
+        return x, y, cosc >= 0.0
+
+    def _project_arr(self, lons, lats, r):
+        """_project over numpy arrays — the polyline layers (coast, FIR,
+        graticule) are tens of thousands of points per repaint, and a
+        Python-loop projection there is a globe that lags under the drag."""
+        cx, cy, R = self._globe_geom(r)
+        lam = np.radians(np.asarray(lons, np.float64) - self._glon)
+        phi = np.radians(np.asarray(lats, np.float64))
+        sphi0 = math.sin(math.radians(self._glat))
+        cphi0 = math.cos(math.radians(self._glat))
+        cphi, sphi, clam = np.cos(phi), np.sin(phi), np.cos(lam)
+        cosc = sphi0 * sphi + cphi0 * cphi * clam
+        x = cx + R * cphi * np.sin(lam)
+        y = cy - R * (cphi0 * sphi - sphi0 * cphi * clam)
+        return x, y, cosc >= 0.0
+
+    def _unproject(self, px, py, r):
+        """(lon, lat) under a widget-space pixel, or None off the disc."""
+        cx, cy, R = self._globe_geom(r)
+        dx = (px - cx) / R
+        dy = (cy - py) / R
+        rho = math.hypot(dx, dy)
+        if rho > 1.0:
+            return None
+        if rho < 1e-9:
+            return self._glon, self._glat
+        c = math.asin(min(1.0, rho))
+        phi0 = math.radians(self._glat)
+        sinc, cosc = math.sin(c), math.cos(c)
+        lat = math.asin(max(-1.0, min(1.0, cosc * math.sin(phi0)
+                                      + dy * sinc * math.cos(phi0) / rho)))
+        lon = self._glon + math.degrees(math.atan2(
+            dx * sinc,
+            rho * math.cos(phi0) * cosc - dy * math.sin(phi0) * sinc))
+        return ((lon + 180.0) % 360.0) - 180.0, math.degrees(lat)
+
+    # --- flying the globe to a framing ------------------------------------
+    def fly_to(self, lat, lon, zoom, ms=None):
+        """Glide the globe to a framing rather than cutting to it.
+
+        The MOVE is what says where you went. A cut straight to a zoomed
+        disc of unfamiliar coastline is a puzzle to be re-solved; the same
+        arrival watched is an answer. `ms=0` cuts (what the tests use)."""
+        if self._proj != "globe":
+            return
+        ms = GLOBE_FLY_MS if ms is None else ms
+        lat = max(-88.0, min(88.0, float(lat)))
+        lon = ((float(lon) + 180.0) % 360.0) - 180.0
+        zoom = max(1.0, min(float(MAX_ZOOM), float(zoom)))
+        if ms <= 0:
+            self._stop_fly()
+            self._glat, self._glon, self._gzoom = lat, lon, zoom
+            self._emit_idle()
+            self.update()
+            return
+        # Spin the SHORT way round: a hop from Fiji to Hawaii crosses the
+        # dateline, it does not tour Africa to get there.
+        dlon = ((lon - self._glon + 180.0) % 360.0) - 180.0
+        self._fly = (self._glat, self._glon, self._gzoom,
+                     lat - self._glat, dlon, zoom - self._gzoom, float(ms))
+        self._fly_clock.restart()
+        self._fly_timer.start()
+
+    def _stop_fly(self):
+        """Drop any glide in progress — a hand on the globe outranks it."""
+        self._fly = None
+        self._fly_timer.stop()
+
+    def _tick_fly(self):
+        if self._fly is None:
+            self._fly_timer.stop()
+            return
+        lat0, lon0, z0, dlat, dlon, dz, ms = self._fly
+        t = min(1.0, self._fly_clock.elapsed() / ms)
+        e = 1.0 - (1.0 - t) ** 3            # ease out: fast away, soft arrival
+        self._glat = lat0 + dlat * e
+        self._glon = ((lon0 + dlon * e + 180.0) % 360.0) - 180.0
+        self._gzoom = z0 + dz * e
+        if t >= 1.0:
+            self._stop_fly()
+            self._emit_idle()
+        self.update()
+
+    def _emit_idle(self):
+        """Refresh the strip's zoom reading, unless it is busy naming what
+        the pointer is over."""
+        if self._hover is None:
+            self.readout.emit(self._idle_html())
+
+    def _globe_fit(self, lons, lats, r, pad=0.8):
+        """(lat, lon, zoom) that frames a geographic ring: centered on it,
+        zoomed until it fills `pad` of the shorter frame axis.
+
+        The zoom is solved in unit-sphere coordinates — project the ring
+        about its own center with R=1, and the radius that fits it is the
+        frame half-extent divided by the widest projected offset. Exact,
+        and it costs no trial renders."""
+        lat = (min(lats) + max(lats)) / 2.0
+        # Circular mean longitude, so a box straddling the antimeridian
+        # centers on itself instead of on Africa.
+        cx = sum(math.cos(math.radians(v)) for v in lons)
+        cy = sum(math.sin(math.radians(v)) for v in lons)
+        lon = math.degrees(math.atan2(cy, cx)) if (cx or cy) else lons[0]
+        phi0 = math.radians(lat)
+        mx = my = 1e-6
+        for lo, la in zip(lons, lats):
+            lam = math.radians(lo - lon)
+            phi = math.radians(la)
+            cosc = (math.sin(phi0) * math.sin(phi)
+                    + math.cos(phi0) * math.cos(phi) * math.cos(lam))
+            if cosc < 0.0:
+                # Wider than the hemisphere it would be seen on; nothing to
+                # zoom into, so this is a whole-globe view of it.
+                return lat, lon, 1.0
+            mx = max(mx, abs(math.cos(phi) * math.sin(lam)))
+            my = max(my, abs(math.cos(phi0) * math.sin(phi)
+                             - math.sin(phi0) * math.cos(phi) * math.cos(lam)))
+        radius = min(pad * r.width() / 2.0 / mx,
+                     pad * r.height() / 2.0 / my)
+        return lat, lon, radius / (0.49 * min(r.width(), r.height()))
+
+    def _frame_on(self, f, r):
+        """Fly to what was just picked, when it names a place.
+
+        A box on a globe is a region you go TO -- clicking CONUS and being
+        left looking at the whole earth is the click doing half its job.
+        Badges are the way back out: they are the values with no geography
+        (GLOBAL, N. HEMI), so they restore the opening framing. Everything
+        else -- hazards, storms, dropped points -- leaves the view alone,
+        because those answer a question about a place you are already
+        looking at."""
+        if f.kind == "box":
+            lons, lats = self._box_ring(f, step=6.0)
+            self.fly_to(*self._globe_fit(lons, lats, r))
+        elif f.kind == "badge":
+            self.fly_to(self._gdefault[0], self._gdefault[1], 1.0)
+
+    def _feature_xy(self, lon, lat, r):
+        """Where a geographic point lands on the widget, and whether it is
+        on the visible face — True always, on the flat map."""
+        if self._proj == "globe":
+            return self._project(lon, lat, r)
+        return self._lon2x(lon, r), self._lat2y(lat, r), True
+
+    def _cursor_lonlat(self, pos, r):
+        """(lon, lat) under the cursor, or None (off the globe's disc)."""
+        if self._proj == "globe":
+            return self._unproject(pos.x(), pos.y(), r)
+        return self._x2lon(pos.x(), r), self._y2lat(pos.y(), r)
 
     def _zoom(self):
         return (self._full[1] - self._full[0]) / (self._view[1] - self._view[0])
@@ -331,17 +599,36 @@ class PickMap(QWidget):
         for f in self._features:
             if f.kind == "badge" and self._badge_rect(f.index, r).contains(pos):
                 return f
-        for f in self._features:
-            if f.kind == "disc" and self._disc_visible(f, r):
-                d = self._disc_xy(f, r) - pos
-                if d.x() * d.x() + d.y() * d.y() <= (DISC_R + 4) ** 2:
-                    return f
+        if self._proj != "globe":
+            # The instrument-badge discs live on the flat frame's right
+            # edge; a globe has no edge to pin them to.
+            for f in self._features:
+                if f.kind == "disc" and self._disc_visible(f, r):
+                    d = self._disc_xy(f, r) - pos
+                    if d.x() * d.x() + d.y() * d.y() <= (DISC_R + 4) ** 2:
+                        return f
         for f in self._features:
             if f.kind == "dot":
-                d = QPointF(self._lon2x(f.lon, r), self._lat2y(f.lat, r)) - pos
+                x, y, vis = self._feature_xy(f.lon, f.lat, r)
+                if not vis:
+                    continue
+                d = QPointF(x, y) - pos
                 if d.x() * d.x() + d.y() * d.y() <= (DOT_R + 4) ** 2:
                     return f
-        lon, lat = self._x2lon(pos.x(), r), self._y2lat(pos.y(), r)
+        ll = self._cursor_lonlat(pos, r)
+        if ll is None:                       # off the globe's disc
+            return None
+        lon, lat = ll
+        # Hazards sit above the region boxes they overlap: the box is
+        # navigation, the hazard is the content the map exists to show.
+        # Among themselves they resolve smallest-wins like the boxes do.
+        best, best_area = None, float("inf")
+        for f in self._features:
+            if f.kind == "hazard" and f.area() < best_area \
+                    and f.contains(lon, lat):
+                best, best_area = f, f.area()
+        if best is not None:
+            return best
         for f in self._features:
             if f.kind == "poly":
                 for lons, lats in f.rings:
@@ -357,7 +644,21 @@ class PickMap(QWidget):
     # --- events -----------------------------------------------------------
     def mouseMoveEvent(self, e):
         r = self._map_rect()
-        if self._panning and self._zoomable and self._zoom() > 1.01:
+        if self._panning and self._proj == "globe":
+            d = e.position() - self._pan_at
+            if self._dragged or (d.x() * d.x() + d.y() * d.y()) > DRAG_PX ** 2:
+                self._dragged = True
+                self._stop_fly()          # a hand on the globe outranks it
+                _cx, _cy, R = self._globe_geom(r)
+                # One disc-width of drag is half a turn of the earth.
+                k = 90.0 / max(R, 1.0)
+                self._glon = ((self._glon - d.x() * k + 180.0) % 360.0) - 180.0
+                self._glat = max(-88.0, min(88.0, self._glat + d.y() * k))
+                self._pan_at = e.position()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+                return
+        elif self._panning and self._zoomable and self._zoom() > 1.01:
             d = e.position() - self._pan_at
             if self._dragged or (d.x() * d.x() + d.y() * d.y()) > DRAG_PX ** 2:
                 self._dragged = True
@@ -400,6 +701,8 @@ class PickMap(QWidget):
             self._flash = f.key
             self._clock.restart()
             self._flash_timer.start()
+            if self._proj == "globe":
+                self._frame_on(f, self._map_rect())
             self.update()
             self.picked.emit(f)
             return
@@ -407,13 +710,19 @@ class PickMap(QWidget):
             r = self._map_rect()
             if not r.contains(e.position()):
                 return
-            lat = round(self._y2lat(e.position().y(), r), 2)
-            lon = round(self._x2lon(e.position().x(), r), 2)
+            ll = self._cursor_lonlat(e.position(), r)
+            if ll is None:                   # off the globe's disc
+                return
+            lon, lat = round(ll[0], 2), round(ll[1], 2)
             self.readout.emit(
                 _line("#00bfff", "%s / %s" % (lat, lon), self._point_tip))
             self.pointPicked.emit(lat, lon)
 
     def mouseDoubleClickEvent(self, e):
+        if self._proj == "globe":
+            self._stop_fly()
+            self.fly_to(self._gdefault[0], self._gdefault[1], 1.0)
+            return
         if not self._zoomable:
             return
         self._view = list(self._full)
@@ -421,6 +730,31 @@ class PickMap(QWidget):
         self.update()
 
     def wheelEvent(self, e):
+        if self._proj == "globe":
+            step = e.angleDelta().y()
+            if not step:
+                return
+            self._stop_fly()
+            z = self._gzoom * (1.25 if step > 0 else 0.8)
+            z = max(1.0, min(float(MAX_ZOOM), z))
+            if abs(z - self._gzoom) < 1e-6:
+                return
+            r = self._map_rect()
+            # Anchor under the cursor, the Google-Earth gesture: whatever
+            # point the wheel turned over stays under the wheel.
+            before = self._unproject(e.position().x(), e.position().y(), r)
+            self._gzoom = z
+            if before is not None:
+                after = self._unproject(e.position().x(), e.position().y(), r)
+                if after is not None:
+                    dlon = ((before[0] - after[0] + 180.0) % 360.0) - 180.0
+                    self._glon = ((self._glon + dlon + 180.0) % 360.0) - 180.0
+                    self._glat = max(-88.0, min(
+                        88.0, self._glat + before[1] - after[1]))
+            self.readout.emit(self._idle_html())
+            self.update()
+            e.accept()
+            return
         if not self._zoomable:
             e.ignore()
             return
@@ -467,6 +801,19 @@ class PickMap(QWidget):
 
     # --- readout ----------------------------------------------------------
     def _idle_html(self):
+        if self._proj == "globe":
+            z = self._gzoom
+            if z <= 1.01:
+                # The gesture belongs to the instrument, not to each mode's
+                # catalog line -- a hint repeated in every entry is a hint
+                # to keep in step forever, and length here costs layout.
+                return (_esc(self._idle) +
+                        '<span style="color:#63798f"> &#183; drag to spin'
+                        '</span>')
+            zt = "%d" % round(z) if z >= 3 else "%.1f" % z
+            return ('<span style="color:#00bfff;font-weight:bold">'
+                    'zoom &#215;%s</span> &#8212; drag to spin, scroll to '
+                    'zoom, double-click for the whole globe' % zt)
         z = self._zoom()
         if not self._zoomable or z <= 1.01:
             return _esc(self._idle)
@@ -478,6 +825,8 @@ class PickMap(QWidget):
         color = "#ffb020" if f.amber else "#00bfff"
         if f.kind == "poly" and not f.active:
             color = "#63798f"
+        elif f.kind == "hazard":
+            color = "#%02x%02x%02x" % tuple(f.color)
         return _line(color, f.label, f.tip)
 
     # --- painting ---------------------------------------------------------
@@ -493,9 +842,16 @@ class PickMap(QWidget):
         p.fillRect(r, QBrush(g))
         p.save()
         p.setClipRect(r)
-        self._paint_graticule(p, r)
-        if self._coast:
-            self._paint_coast(p, r)
+        if self._proj == "globe":
+            self._label_keys = self._globe_label_keys(r)
+            self._paint_globe_base(p, r)
+        else:
+            self._label_keys = None
+            self._paint_graticule(p, r)
+            if self._coast:
+                self._paint_coast(p, r)
+            if self._context:
+                self._paint_context(p, r)
         glow = self._flash_glow()
         hot_keys = {self._hover, self._flash}
         for f in self._features:
@@ -508,6 +864,8 @@ class PickMap(QWidget):
                 self._paint_feature(p, r, f, True, glow)
         if self._armed:
             self._paint_armed(p, r)
+        if self._legend:
+            self._paint_legend(p, r)
         p.restore()
 
     def _paint_graticule(self, p, r):
@@ -551,6 +909,146 @@ class PickMap(QWidget):
                     path.lineTo(pt)
         p.strokePath(path, p.pen())
 
+    def _paint_context(self, p, r):
+        """The furniture polylines, coast-style but fainter. The FIR bake
+        keeps a dateline-crossing boundary continuous by running past 180,
+        so lines poking out of the frame are drawn again shifted ±360°
+        (clipped where they land off-map); the >180-jump stroke break stays
+        as a guard for lines that split instead."""
+        p.setPen(QPen(_c(FAINT, 0.4), 1))
+        path = QPainterPath()
+        for lons, lats in self._context:
+            shifts = [0]
+            if max(lons) > self._view[1]:
+                shifts.append(-360)
+            if min(lons) < self._view[0]:
+                shifts.append(360)
+            for s in shifts:
+                path.moveTo(self._lon2x(lons[0] + s, r),
+                            self._lat2y(lats[0], r))
+                for j in range(1, len(lons)):
+                    pt = QPointF(self._lon2x(lons[j] + s, r),
+                                 self._lat2y(lats[j], r))
+                    if abs(lons[j] - lons[j - 1]) > 180:
+                        path.moveTo(pt)
+                    else:
+                        path.lineTo(pt)
+        p.strokePath(path, p.pen())
+
+    def _arr_path(self, path, xs, ys, vis):
+        """Append projected polyline runs to `path`, lifting the pen over
+        back-hemisphere gaps."""
+        down = False
+        for x, y, v in zip(xs.tolist(), ys.tolist(), vis.tolist()):
+            if not v:
+                down = False
+                continue
+            if down:
+                path.lineTo(x, y)
+            else:
+                path.moveTo(x, y)
+                down = True
+
+    def _lines_path(self, lines, r):
+        """One QPainterPath for a stack of geographic polylines on the
+        globe, array-projected."""
+        path = QPainterPath()
+        for lons, lats in lines:
+            xs, ys, vis = self._project_arr(lons, lats, r)
+            self._arr_path(path, xs, ys, vis)
+        return path
+
+    def _globe_coast(self):
+        """The coastline for the current spin/zoom — the same scale rule the
+        flat map uses (coarse on a whole disc, finer as the wheel comes in),
+        with the cull box split at the antimeridian so a Pacific-facing spin
+        does not lose half its shore."""
+        span = 360.0 / self._gzoom
+        if span > 150.0:
+            return geo.coast_at("110m")
+        w, e = self._glon - span / 2.0, self._glon + span / 2.0
+        s = max(-90.0, self._glat - span / 3.0)
+        n = min(90.0, self._glat + span / 3.0)
+        if w < -180.0:
+            boxes = ((-180.0, e, s, n), (w + 360.0, 180.0, s, n))
+        elif e > 180.0:
+            boxes = ((w, 180.0, s, n), (-180.0, e - 360.0, s, n))
+        else:
+            boxes = ((w, e, s, n),)
+        out, seen = [], set()
+        for b in boxes:
+            for line in geo.coast_for_view(b)[0]:
+                if id(line) not in seen:
+                    seen.add(id(line))
+                    out.append(line)
+        return out
+
+    def _globe_label_keys(self, r):
+        """Which boxes may draw their label this frame.
+
+        Two boxes share a label wherever a region the flat frame had to cut
+        at the antimeridian is whole again on the sphere — the South
+        Pacific is two boxes and one basin. Both stay pickable; only the
+        one facing the viewer most squarely is named, so the globe does not
+        caption one region twice."""
+        best = {}
+        cx, cy, _R = self._globe_geom(r)
+        for f in self._features:
+            if f.kind != "box":
+                continue
+            x, y, vis = self._project((f.lon0 + f.lon1) / 2.0,
+                                      (f.lat0 + f.lat1) / 2.0, r)
+            if not vis:
+                continue
+            d = math.hypot(x - cx, y - cy)
+            if f.label not in best or d < best[f.label][0]:
+                best[f.label] = (d, f.key)
+        return {key for _d, key in best.values()}
+
+    def _paint_globe_base(self, p, r):
+        """The orthographic disc: rim, graticule, coastline and any context
+        lines, projected onto the front hemisphere. Everything on the sphere
+        clips to disc∩frame, so a zoomed globe never paints past either."""
+        cx, cy, R = self._globe_geom(r)
+        disc = QPainterPath()
+        disc.addEllipse(QPointF(cx, cy), R, R)
+        g = QRadialGradient(QPointF(cx - R * 0.25, cy - R * 0.25), R * 2.0)
+        g.setColorAt(0.0, QColor(GROUND_TOP))
+        g.setColorAt(1.0, QColor(GROUND_MID))
+        p.fillPath(disc, QBrush(g))
+        p.setPen(QPen(_c(CYAN, 0.35), 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), R, R)
+        p.save()
+        p.setClipPath(disc, Qt.ClipOperation.IntersectClip)
+        step = self._grat or 30
+        lat_run = np.arange(-88.0, 88.01, 2.0)
+        lon_run = np.arange(-180.0, 180.01, 2.0)
+        grat = QPainterPath()
+        for lon in range(-180, 180, step):
+            xs, ys, vis = self._project_arr(
+                np.full_like(lat_run, float(lon)), lat_run, r)
+            self._arr_path(grat, xs, ys, vis)
+        for lat in range(-90 + step, 90, step):
+            if lat == 0:
+                continue
+            xs, ys, vis = self._project_arr(
+                lon_run, np.full_like(lon_run, float(lat)), r)
+            self._arr_path(grat, xs, ys, vis)
+        p.strokePath(grat, QPen(_c(CYAN, 0.07), 1))
+        eq = QPainterPath()
+        xs, ys, vis = self._project_arr(
+            lon_run, np.zeros_like(lon_run), r)
+        self._arr_path(eq, xs, ys, vis)
+        p.strokePath(eq, QPen(_c(CYAN, 0.13), 1))
+        if self._coast:
+            p.strokePath(self._lines_path(self._globe_coast(), r),
+                         QPen(QColor(COAST_INK), 1))
+        if self._context:
+            p.strokePath(self._lines_path(self._context, r),
+                         QPen(_c(FAINT, 0.4), 1))
+        p.restore()
+
     def _glow(self, p, path, rgb, amount, width):
         """QPainter has no shadow blur, so a glow is the same outline stroked
         a few times, wider and fainter each pass."""
@@ -565,7 +1063,8 @@ class PickMap(QWidget):
         if f.kind == "box":
             self._paint_box(p, r, f, hot, glow)
         elif f.kind == "disc":
-            if self._disc_visible(f, r):
+            # Pinned to the flat frame's right edge; a globe has no edge.
+            if self._proj != "globe" and self._disc_visible(f, r):
                 self._paint_disc(p, r, f, hot, glow)
         elif f.kind == "badge":
             self._paint_badge(p, r, f, hot, glow)
@@ -573,20 +1072,88 @@ class PickMap(QWidget):
             self._paint_poly(p, r, f, hot, glow)
         elif f.kind == "dot":
             self._paint_dot(p, r, f, hot, glow)
+        elif f.kind == "hazard":
+            self._paint_hazard(p, r, f, hot, glow)
 
-    def _paint_box(self, p, r, f, hot, glow):
+    def _geo_ring_path(self, lons, lats, r):
+        """A projected polygon from a geographic ring — a ring wholly behind
+        the earth is an empty path.
+
+        A ring the limb cuts is closed per visible RUN, not across the
+        hidden gap: one polygon from all surviving vertices would chord a
+        half-hidden box straight across the disc (the Pacific box smeared a
+        band over the pole). Each run's own closing edge hugs the limb,
+        which flattens the shape a little there and nothing more."""
+        pts = [self._project(lon, lat, r)
+               for lon, lat in zip(lons, lats)]
+        runs, cur = [], []
+        for x, y, vis in pts:
+            if vis:
+                cur.append(QPointF(x, y))
+            elif cur:
+                runs.append(cur)
+                cur = []
+        if cur:
+            runs.append(cur)
+        # The ring wraps: a run ending on the last vertex continues into
+        # the one starting on the first.
+        if len(runs) > 1 and pts[0][2] and pts[-1][2]:
+            runs[0] = runs.pop() + runs[0]
+        path = QPainterPath()
+        for run in runs:
+            if len(run) >= 3:
+                path.addPolygon(QPolygonF(run))
+                path.closeSubpath()
+        return path
+
+    def _box_ring(self, f, step=3.0):
+        """A Box's outline densified for the sphere — straight lon/lat edges
+        sampled every few degrees so they project as the curves they are."""
+        lons, lats = [], []
+
+        def edge(a0, a1, fixed, meridian):
+            n = max(1, int(abs(a1 - a0) / step))
+            for i in range(n):
+                t = a0 + (a1 - a0) * i / n
+                lons.append(fixed if meridian else t)
+                lats.append(t if meridian else fixed)
+
+        edge(f.lon0, f.lon1, f.lat1, False)
+        edge(f.lat1, f.lat0, f.lon1, True)
+        edge(f.lon1, f.lon0, f.lat0, False)
+        edge(f.lat0, f.lat1, f.lon0, True)
+        return lons, lats
+
+    def _box_path(self, r, f):
+        if self._proj == "globe":
+            return self._geo_ring_path(*self._box_ring(f), r)
         x0, x1 = self._lon2x(f.lon0, r), self._lon2x(f.lon1, r)
         y0, y1 = self._lat2y(f.lat1, r), self._lat2y(f.lat0, r)
-        rect = QRectF(x0, y0, x1 - x0, y1 - y0)
         path = QPainterPath()
-        path.addRect(rect)
+        path.addRect(QRectF(x0, y0, x1 - x0, y1 - y0))
+        return path
+
+    def _paint_box(self, p, r, f, hot, glow):
+        path = self._box_path(r, f)
+        if path.isEmpty():                   # behind the globe
+            return
+        rect = path.boundingRect()
+        # The fill exists to make a SMALL box findable against the world.
+        # Once you have flown into one it is the frame, and a tint over the
+        # whole screen only washes out the hazards you came to read -- so it
+        # fades as the box takes over the view. The outline and the armed
+        # ring keep saying which region this is.
+        cover = min(1.0, (rect.width() * rect.height())
+                    / max(1.0, r.width() * r.height()))
+        fade = max(0.15, 1.0 - cover)
         self._glow(p, path, CYAN, glow, 1.6 if hot else 1.0)
-        p.fillPath(path, _c(CYAN, 0.16 if hot else 0.05))
+        p.fillPath(path, _c(CYAN, (0.16 if hot else 0.05) * fade))
         p.setPen(QPen(_c(CYAN, 0.95 if hot else 0.42), 1.6 if hot else 1.0))
         p.drawPath(path)
-        p.setFont(_mono(11))
-        p.setPen(QColor(LABEL_HOT) if hot else _c(DIM, 0.75))
-        p.drawText(QPointF(x0 + 5, y0 + 13), f.label)
+        if hot or self._label_keys is None or f.key in self._label_keys:
+            p.setFont(_mono(11))
+            p.setPen(QColor(LABEL_HOT) if hot else _c(DIM, 0.75))
+            p.drawText(QPointF(rect.x() + 5, rect.y() + 13), f.label)
         if f.glyph == "tc":
             self._paint_cyclone(p, rect.center(), hot)
 
@@ -638,6 +1205,10 @@ class PickMap(QWidget):
 
     def _poly_path(self, r, f):
         path = QPainterPath()
+        if self._proj == "globe":
+            for lons, lats in f.rings:
+                path.addPath(self._geo_ring_path(lons, lats, r))
+            return path
         for lons, lats in f.rings:
             poly = QPolygonF([QPointF(self._lon2x(lo, r), self._lat2y(la, r))
                               for lo, la in zip(lons, lats)])
@@ -659,7 +1230,10 @@ class PickMap(QWidget):
         p.drawPath(path)
 
     def _paint_dot(self, p, r, f, hot, glow):
-        c = QPointF(self._lon2x(f.lon, r), self._lat2y(f.lat, r))
+        x, y, vis = self._feature_xy(f.lon, f.lat, r)
+        if not vis:                          # behind the globe
+            return
+        c = QPointF(x, y)
         rad = DOT_R + 1 if hot else DOT_R - 1
         tint = getattr(f, "color", None) or AMBER
         path = QPainterPath()
@@ -680,6 +1254,64 @@ class PickMap(QWidget):
             p.setPen(QColor(LABEL_AMBER_HOT))
             p.drawText(QPointF(c.x() + 9, c.y() - 6), f.label)
 
+    def _hazard_path(self, r, f):
+        """The unwrapped ring as pixels, plus a ±360° copy for whatever part
+        of it runs past the frame — QPainter clips, so the copies cost nothing
+        where they land off-map. On the globe no copies exist to need: the
+        projection is 360°-periodic, so the unwrapped ring lands where the
+        wrapped one would."""
+        if self._proj == "globe":
+            return self._geo_ring_path([pt[0] for pt in f.lonlat],
+                                       [pt[1] for pt in f.lonlat], r)
+        lons = [pt[0] for pt in f.lonlat]
+        shifts = [0]
+        if max(lons) > self._view[1]:
+            shifts.append(-360)
+        if min(lons) < self._view[0]:
+            shifts.append(360)
+        path = QPainterPath()
+        for s in shifts:
+            poly = QPolygonF([QPointF(self._lon2x(lo + s, r),
+                                      self._lat2y(la, r))
+                              for lo, la in f.lonlat])
+            path.addPolygon(poly)
+            path.closeSubpath()
+        return path
+
+    def _paint_hazard(self, p, r, f, hot, glow):
+        path = self._hazard_path(r, f)
+        self._glow(p, path, f.color, glow, 1.6 if hot else 1.0)
+        p.fillPath(path, _c(f.color, 0.22 if hot else 0.09))
+        pen = QPen(_c(f.color, 0.95 if hot else 0.55), 1.6 if hot else 1.1)
+        if not f.solid:
+            pen.setDashPattern([5, 3])
+        p.setPen(pen)
+        p.drawPath(path)
+
+    def _paint_legend(self, p, r):
+        p.setFont(_mono(10))
+        fm = p.fontMetrics()
+        lh, pad, sw = 16, 7, 10
+        wide = max(fm.horizontalAdvance(t) for _rgb, t in self._legend)
+        plate = QRectF(r.x() + 8,
+                       r.bottom() - len(self._legend) * lh - 2 * pad - 8,
+                       wide + sw + 3 * pad, len(self._legend) * lh + 2 * pad)
+        path = QPainterPath()
+        path.addRoundedRect(plate, 5, 5)
+        ground = QColor(GROUND_MID)
+        ground.setAlphaF(0.78)
+        p.fillPath(path, ground)
+        p.setPen(QPen(_c(CYAN, 0.25), 1))
+        p.drawPath(path)
+        for i, (rgb, text) in enumerate(self._legend):
+            y = plate.y() + pad + i * lh
+            box = QRectF(plate.x() + pad, y + (lh - sw) / 2, sw, sw)
+            p.fillRect(box, _c(rgb, 0.8))
+            p.setPen(QPen(_c(rgb, 0.95), 1))
+            p.drawRect(box)
+            p.setPen(_c(DIM, 0.92))
+            p.drawText(QPointF(box.right() + pad, y + lh - 4.5), text)
+
     def _paint_armed(self, p, r):
         """A standing amber outline on whatever the launcher is aimed at.
         Amber because cyan already means hovered here (and, on the state map,
@@ -693,18 +1325,18 @@ class PickMap(QWidget):
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         if f.kind == "box":
-            x0, x1 = self._lon2x(f.lon0, r), self._lon2x(f.lon1, r)
-            y0, y1 = self._lat2y(f.lat1, r), self._lat2y(f.lat0, r)
-            p.drawRect(QRectF(x0, y0, x1 - x0, y1 - y0))
-        elif f.kind == "disc" and self._disc_visible(f, r):
+            p.drawPath(self._box_path(r, f))
+        elif f.kind == "disc" and self._proj != "globe" \
+                and self._disc_visible(f, r):
             p.drawEllipse(self._disc_xy(f, r), DISC_R + 3, DISC_R + 3)
         elif f.kind == "badge":
             p.drawRect(self._badge_rect(f.index, r).adjusted(-2, -2, 2, 2))
         elif f.kind == "poly":
             p.drawPath(self._poly_path(r, f))
         elif f.kind == "dot":
-            c = QPointF(self._lon2x(f.lon, r), self._lat2y(f.lat, r))
-            p.drawEllipse(c, DOT_R + 5, DOT_R + 5)
+            x, y, vis = self._feature_xy(f.lon, f.lat, r)
+            if vis:
+                p.drawEllipse(QPointF(x, y), DOT_R + 5, DOT_R + 5)
 
 
 def _in_ring(lons, lats, lon, lat):
@@ -766,6 +1398,18 @@ class PickMapPanel(QWidget):
             "font-size:12px; padding:4px 12px 6px 12px;"
             "border-top:1px solid rgba(0,191,255,64);")
         self.strip.setWordWrap(False)
+        # THE STRIP MUST NOT SIZE THE PANEL. A non-wrapping QLabel asks its
+        # layout for the full width of its text, and this one's text is
+        # whatever a catalog entry or a hovered feature says -- one long
+        # sentence and that demand propagates up through the panel and the
+        # tab to the page's scroller, which grows a horizontal scrollbar and
+        # shoves the whole tab sideways. Ignored means the layout reads 0 as
+        # the minimum: the strip takes the width it is given and clips, and
+        # the part it clips is the tail, because every line here leads with
+        # the name and follows with the explanation.
+        self.strip.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                 QSizePolicy.Policy.Preferred)
+        self.strip.setMinimumWidth(0)
         lay.addWidget(self.strip)
         self.map.readout.connect(self.strip.setText)
         self.strip.setText(self.map._idle_html())

@@ -171,21 +171,39 @@ _BASINS = [
 SPECIALTY_MODES = {
     "Tropical": dict(
         view=WORLD_EXTENT, grat=30, boxes=_BASINS, discs=[], badges=[],
+        # The basins are a belt around a sphere, and half of them straddle
+        # the antimeridian a flat frame has to cut. On the globe they are
+        # what they are; opening over the Atlantic puts the NHC basins
+        # under the cursor and the rest one drag away. There is no badge to
+        # zoom back out with here, so double-click is the way home -- the
+        # idle line says so.
+        projection="globe", center=(12, -62),
         point=dict(targets=["wave_pt", "bathy_loc"], rows=["waves", "bathy"],
                    tip="drop a point → fills Waves point-forecast + Bathymetry"),
-        idle="TROPICAL — live systems are dotted at their own intensity; "
-             "click one to aim every Active Storm row at it. Click a basin "
-             "for the Outlook / Shear / SST / Waves rows, or any open-ocean "
-             "point for Waves + Bathymetry"),
+        # Orientation, not documentation: every feature's own tip says what
+        # it aims when you hover it, and the strip has to FIT (see
+        # PickMapPanel -- a long line used to push the tab sideways).
+        idle="TROPICAL — dots are live systems at their own intensity: "
+             "click one to aim the Active Storm rows, a basin to aim its "
+             "own, open ocean to drop a point"),
     "Aviation": dict(
         view=WORLD_EXTENT, grat=30,
+        # The AWC-global-chart tab rides the house globe: orthographic,
+        # drag to spin, scroll to zoom, opening on the Americas the way the
+        # Mesoanalysis pane does. Every other sub-tab keeps the flat frame,
+        # and moving one over is this pair of keys.
+        projection="globe", center=(30, -90),
         boxes=[
             _set("CONUS", (-125, -66, 24, 50), "airsig_region", "conus",
                  ["airsig"], "AIR/SIGMET region → conus"),
             _set("ATLANTIC", (-70, 0, 8, 50), "airsig_region", "atlantic",
                  ["airsig"], "AIR/SIGMET region → atlantic"),
-            _set("PACIFIC", (-180, -115, 10, 60), "airsig_region", "pacific",
-                 ["airsig"], "AIR/SIGMET region → pacific"),
+            # The product's own frame (airsigmet_map REGIONS['pacific'] is
+            # the W Pacific, 100E–180). This box once sat over Alaska and
+            # the NE Pacific — a click there launched a chart of the other
+            # side of the ocean.
+            _set("PACIFIC", (100, 180, -20, 55), "airsig_region", "pacific",
+                 ["airsig"], "AIR/SIGMET region → pacific (W Pacific chart)"),
             _set("EPAC", (-140, -80, 0, 30), "airsig_region", "epac",
                  ["airsig"], "AIR/SIGMET region → epac"),
         ],
@@ -194,8 +212,9 @@ SPECIALTY_MODES = {
                      payload={"kind": "set", "combo": "airsig_region",
                               "value": "global", "rows": ["airsig"]})],
         point=None,
-        idle="AVIATION — click a region for the AIR/SIGMET map (Skew-T sites: "
-             "use the row's map button)"),
+        idle="AVIATION — live AIR/SIGMETs by hazard over FIR lines (AWC "
+             "feed): hover one to read it, click it to aim the map row, a "
+             "region to fly there (GLOBAL zooms out)"),
     "Meteograms": dict(
         view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[],
         point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],

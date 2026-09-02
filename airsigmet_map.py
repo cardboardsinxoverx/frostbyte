@@ -42,7 +42,6 @@ import traceback
 from datetime import datetime, timezone
 from io import BytesIO
 
-import requests
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
@@ -94,7 +93,12 @@ FROSTBYTE_ICON = os.path.join(EMBLEM_DIR, 'frostbyte_metoc_icon.svg')
 _ICON_FALLBACKS = [os.path.join('./icons', 'frostbyte_metoc_icon.svg')]
 _ICON_CACHE = {}
 
-AWC_BASE = "https://aviationweather.gov/api/data"
+# The fetch and the hazard taxonomy live in fb_airsig_live.py — the Specialty
+# hub's Aviation picker paints these same polygons live on its world map, and
+# the two must agree about what is a hazard and what color it wears.
+import fb_airsig_live
+
+AWC_BASE = fb_airsig_live.AWC_BASE
 
 # --- CONUS roads / cities overlay (ported from sat.py) ------------------------
 _PROJ_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -134,26 +138,10 @@ cities = [
     {'name': 'DC',          'lat': 38.9072,  'lon': -77.0369},
 ]
 
-# ====================================================================
-# Hazard styling. AWC 'hazard' values seen across the two feeds:
-#   airsigmet: CONVECTIVE, TURB, ICE, IFR, MTN OBSCN, ASH
-#   isigmet:   TS, TURB, ICE, MTW, TC, VA, ...
-# Each maps to a normalized category so the -hazard filter and the legend
-# stay tidy, and every category gets a distinct, readable color.
-# ====================================================================
-HAZARD_CATEGORIES = {
-    'convective': {'label': 'Convective / TS', 'color': '#FF4D4D',
-                   'keys': ('CONVECTIVE', 'TS', 'TSGR', 'TC')},
-    'turb':       {'label': 'Turbulence',       'color': '#FFB020',
-                   'keys': ('TURB', 'MTW')},
-    'ice':        {'label': 'Icing',            'color': '#4DD2FF',
-                   'keys': ('ICE', 'ICING')},
-    'ifr':        {'label': 'IFR / Mtn Obscn',  'color': '#5CE05C',
-                   'keys': ('IFR', 'MTN OBSCN', 'MT OBSC')},
-    'ash':        {'label': 'Volcanic Ash',     'color': '#C77DFF',
-                   'keys': ('ASH', 'VA')},
-}
-OTHER_CATEGORY = {'label': 'Other', 'color': '#B0B0B0'}
+# Hazard styling — the shared taxonomy (see fb_airsig_live.py). The old
+# names stay bound here so nothing downstream of this module has to move.
+HAZARD_CATEGORIES = fb_airsig_live.HAZARD_CATEGORIES
+OTHER_CATEGORY = fb_airsig_live.OTHER_CATEGORY
 
 # Map extents [lon_min, lon_max, lat_min, lat_max] and which feeds to pull.
 REGIONS = {
@@ -414,80 +402,12 @@ def style_legend(legend):
 # ====================================================================
 # DATA
 # ====================================================================
-def _hazard_category(hazard):
-    """Normalize an AWC hazard string to one of HAZARD_CATEGORIES (or 'other')."""
-    h = (hazard or '').upper().strip()
-    for cat, spec in HAZARD_CATEGORIES.items():
-        for k in spec['keys']:
-            if k in h:
-                return cat
-    return 'other'
-
-
-def _cat_color(cat):
-    return HAZARD_CATEGORIES.get(cat, OTHER_CATEGORY)['color'] if cat != 'other' \
-        else OTHER_CATEGORY['color']
-
-
-def _cat_label(cat):
-    return HAZARD_CATEGORIES[cat]['label'] if cat in HAZARD_CATEGORIES else OTHER_CATEGORY['label']
-
-
-def _coords_to_lonlat(coords):
-    """AWC coords are a list of {'lat','lon'} dicts. Return [(lon, lat), ...],
-    dropping any malformed points. Needs >=3 points to be a polygon."""
-    out = []
-    for p in coords or []:
-        try:
-            lon = float(p['lon'])
-            lat = float(p['lat'])
-        except (KeyError, TypeError, ValueError):
-            continue
-        out.append((lon, lat))
-    return out
-
-
-def _fmt_epoch(ts):
-    try:
-        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime('%d/%H%MZ')
-    except Exception:
-        return '—'
-
-
-def fetch_features(feeds):
-    """Pull the requested AWC feeds and return a flat list of normalized
-    feature dicts: {kind, hazard, cat, lonlat, valid_from, valid_to}."""
-    feats = []
-    for feed in feeds:
-        url = f"{AWC_BASE}/{feed}?format=json"
-        try:
-            r = requests.get(url, timeout=20)
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            print(f"[WARN] {feed}: fetch failed ({e}).")
-            continue
-        for rec in data or []:
-            lonlat = _coords_to_lonlat(rec.get('coords'))
-            if len(lonlat) < 3:
-                continue
-            if feed == 'airsigmet':
-                kind = rec.get('airSigmetType', 'AIRMET')
-                hazard = rec.get('hazard', '')
-                vf, vt = rec.get('validTimeFrom'), rec.get('validTimeTo')
-            else:  # isigmet
-                kind = 'SIGMET'
-                hazard = rec.get('hazard', '')
-                vf, vt = rec.get('validTimeFrom'), rec.get('validTimeTo')
-            feats.append({
-                'kind': kind,
-                'hazard': hazard,
-                'cat': _hazard_category(hazard),
-                'lonlat': lonlat,
-                'valid_from': vf,
-                'valid_to': vt,
-            })
-    return feats
+_hazard_category = fb_airsig_live.hazard_category
+_cat_color = fb_airsig_live.cat_color
+_cat_label = fb_airsig_live.cat_label
+_coords_to_lonlat = fb_airsig_live.coords_to_lonlat
+_fmt_epoch = fb_airsig_live.fmt_valid
+fetch_features = fb_airsig_live.fetch_features
 
 
 def _in_extent(lonlat, extent, pad=8.0):

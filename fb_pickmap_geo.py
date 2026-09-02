@@ -516,10 +516,17 @@ STATES = {
 # stays as COAST_110M and is the fallback: a missing or unreadable data file
 # means a coarse coastline, never a map with no geography at all.
 _COAST_FILES = {"50m": "ne_50m_coastline.npz", "10m": "ne_10m_coastline.npz"}
+# FIR boundary outlines, baked from the AWC site's own firpoly.topojson (the
+# file the aviationweather.gov global chart loads; NWS, public domain) by
+# scripts/bake_fir_outlines.py. Same npz layout as the coastlines. NOTE the
+# source keeps a dateline-crossing FIR continuous by running its longitudes
+# past 180 (to 240) -- the drawer paints a ±360° copy for what pokes out.
+_FIR_FILE = "awc_firpoly.npz"
 
 
-def _load_coast_npz(scale):
-    """((lons, lats), ...) from a baked npz, or None if it cannot be read."""
+def _load_lines_npz(fname):
+    """((lons, lats), ...) from a baked polyline npz, or None if it cannot
+    be read."""
     import logging
     import os
     try:
@@ -527,7 +534,7 @@ def _load_coast_npz(scale):
     except Exception:                                        # noqa: BLE001
         return None
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "gis_data", _COAST_FILES.get(scale, ""))
+                        "gis_data", fname or "")
     if not os.path.exists(path):
         return None
     try:
@@ -544,8 +551,27 @@ def _load_coast_npz(scale):
              tuple(lat[off[i]:off[i + 1]].tolist()))
             for i in range(len(off) - 1))
     except Exception as e:                                   # noqa: BLE001
-        logging.warning("%s coastline unreadable (%s); falling back", scale, e)
+        logging.warning("%s unreadable (%s); falling back", fname, e)
         return None
+
+
+def _load_coast_npz(scale):
+    """((lons, lats), ...) from a baked npz, or None if it cannot be read."""
+    return _load_lines_npz(_COAST_FILES.get(scale, ""))
+
+
+def fir_lines():
+    """The FIR boundary outlines ((lons, lats), ...), read once and kept.
+
+    These are the baked TopoJSON ARCS, not per-FIR rings: each shared
+    boundary appears exactly once, which is what a line drawer wants -- no
+    border ever stroked twice. A missing or unreadable bake is (), and the
+    Aviation picker simply draws no FIR furniture; there is no coarse
+    fallback because context lines have nothing to fall back to."""
+    cache = globals().setdefault("_FIR_CACHE", {})
+    if "fir" not in cache:
+        cache["fir"] = _load_lines_npz(_FIR_FILE) or ()
+    return cache["fir"]
 
 
 def coast_at(scale):
