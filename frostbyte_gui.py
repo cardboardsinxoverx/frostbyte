@@ -2509,6 +2509,49 @@ GUIDES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "GUIDES")
 # GUI chrome, not reference documents.
 GUI_WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui_web")
 
+# THE GLOBE PAGES THAT SHIP WITH THE INSTALLER.
+#
+# A globe is a page the app BUILDS, and a first launch has none -- a fresh
+# install's output tree has no globe/ folder at all -- so the Mesoanalysis tab
+# opened on an empty pane and the Tropical tab on a blank rectangle for the
+# several minutes the first blend takes. The app cannot build one during the
+# splash either: that is minutes of fetching, not seconds.
+#
+# So one of each is built at release time (packaging/make_seed_globes.py) and
+# shipped here. Both tabs open on a real map immediately, and the refresh
+# timers that already exist notice it is stale and replace it within the
+# minute -- which is the whole point: seen once, then never again.
+#
+# LAST RESORT, ALWAYS. Every lookup that can find one searches its real
+# locations first and only falls back here when they turn up nothing, so a
+# build the user actually made can never lose to the shipped sample -- and
+# the mtimes cannot decide it, because dpkg's are whatever the install wrote.
+SEED_GLOBE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "seed", "globe")
+
+
+def seed_globe(name):
+    """The shipped page called `name`, or None when none was shipped.
+
+    Callers treat a hit as "nothing of my own exists yet", never as a build,
+    which is why this is the last thing any lookup asks."""
+    p = os.path.join(SEED_GLOBE_DIR, name)
+    return p if os.path.exists(p) else None
+
+
+def is_seed_globe(path):
+    """True when `path` is a shipped page rather than something built here.
+
+    What the status line reads to say so: a seeded map is a picture of the
+    sky on the day the installer was cut, and it must never pass for current
+    weather just because it is on screen."""
+    try:
+        return bool(path) and (os.path.dirname(os.path.abspath(path))
+                               == os.path.abspath(SEED_GLOBE_DIR))
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
 # Bundled documentation PDFs, opened from the Jobs bar (see _open_user_guide /
 # _open_theory). Built with Tectonic from docs/userguide and docs/theory.
 DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
@@ -3769,9 +3812,13 @@ class StormGlobeWindow(QWidget):
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
                              "storm_globe.html")]
         found = [f for pat in pats for f in glob.glob(pat)]
-        if not found:
-            return None
-        return max(found, key=os.path.getmtime)
+        if found:
+            return max(found, key=os.path.getmtime)
+        # First launch: nothing has ever been built here. The shipped page
+        # carries its own build time in its header and the panel says on the
+        # status line that it is the sample, because stale storm positions
+        # must not read as live ones.
+        return seed_globe("storm_globe.html")
 
     def rebuild(self, force=False):
         """Start (or restart) the two-stage build.
@@ -3895,6 +3942,14 @@ class StormGlobeWindow(QWidget):
         if not path or not os.path.exists(path):
             return
         self._has_env = self._page_has_env(path)
+        if is_seed_globe(path):
+            # Storm positions above all: a seeded map shows where systems
+            # were on the day the installer was cut, and a forecaster
+            # glancing at a globe full of storms has every reason to read
+            # them as live. Say it plainly until the real build lands.
+            self._set_status(
+                "shipped sample — these are the systems from the day this "
+                "build was made, not live. Refreshing now.")
         if self._ready and self._swap_payload(path):
             self._path = path
             return
@@ -10492,7 +10547,7 @@ class WeatherLauncherApp(QMainWindow):
         threading.Thread(target=worker.run, daemon=True,
                          name="fb-stitch").start()
 
-    def _mapwin_global(self, subcommand, done, progress=None):
+    def _mapwin_global(self, subcommand, done, progress=None, log=None):
         """The whole world for ONE product as a data tile: the blend without
         the chart. fb_meso_global runs the same tier ladder the drawn world
         chart uses (GFS + ICON 13 km + ICON-EU + the NAM nest), derives the
@@ -10508,16 +10563,43 @@ class WeatherLauncherApp(QMainWindow):
         the app must end the process, not orphan a thread into the terminal.
 
         `done(path, err)` fires on the UI thread with exactly one set;
-        `progress(label)` is optional and names the phase.
+        `progress(label)` is optional and names the phase; `log(line)` carries
+        the engine's own narration, one line at a time.
         """
         from PyQt6.QtCore import pyqtSignal, QObject
 
         class _GlobalWorker(QObject):
             finished = pyqtSignal(str, str)
             step = pyqtSignal(str)
+            log = pyqtSignal(str)
 
             def run(self):
                 path = err = ""
+                # THE ENGINE'S NARRATION, into the app.
+                #
+                # fb_meso_global says what it is doing through `logging` --
+                # twenty-odd lines naming each field, inset and jet-core count
+                # as they land. All of it went to the terminal FrostByte was
+                # launched from and nowhere else, so the panel's Engine log sat
+                # empty through the one operation long enough to want watching,
+                # and a globe build was indistinguishable from a hang.
+                #
+                # A handler on the root logger for the life of the build is the
+                # narrowest way to get it: no engine-side change, nothing left
+                # behind, and it picks up whatever the blend's dependencies say
+                # too. Removed in `finally`, or a failed build would leave a
+                # handler emitting into a dead signal.
+                emit = self.log.emit
+
+                class _Relay(logging.Handler):
+                    def emit(self, rec):
+                        try:
+                            emit(rec.getMessage())
+                        except Exception:              # noqa: BLE001
+                            pass                       # never break a build
+
+                relay = _Relay(level=logging.INFO)
+                logging.getLogger().addHandler(relay)
                 try:
                     import fb_meso_global
                     self.step.emit("blending the global field")
@@ -10530,11 +10612,15 @@ class WeatherLauncherApp(QMainWindow):
                     # BaseException: every exit path must reach the emit —
                     # see _StitchWorker and ProductRenderWorker.
                     err = str(e) or type(e).__name__
+                finally:
+                    logging.getLogger().removeHandler(relay)
                 self.finished.emit(path, err)
 
         worker = _GlobalWorker()
         if progress is not None:
             worker.step.connect(progress)
+        if log is not None:
+            worker.log.connect(log)
 
         def _landed(path, err):
             if path and not err:
@@ -10635,7 +10721,14 @@ class WeatherLauncherApp(QMainWindow):
                                       (fb_paths.OUTPUT_DIR, ("globe", "*")))]
             cands = [p for pat in pats for p in glob.glob(pat)]
             return max(cands, key=os.path.getmtime) if cands else None
-        return newest("global") or newest("stitched")
+        built = newest("global") or newest("stitched")
+        if built:
+            return built
+        # Nothing of any product built yet. Whatever was shipped stands in --
+        # glob rather than a fixed name, so adding a second seeded product is
+        # dropping a file in seed/globe/ and nothing else.
+        seeded = sorted(glob.glob(os.path.join(SEED_GLOBE_DIR, "global_*.html")))
+        return seeded[0] if seeded else None
 
     def _globe_auto_tick(self):
         """One step of the CONSTANT globe refresh: find the stalest product
@@ -11080,6 +11173,13 @@ class WeatherLauncherApp(QMainWindow):
         # the queue is long on the first launch of a busy season.
         QTimer.singleShot(2_000, self._trop_auto_tick)
 
+    def is_seed_globe(self, path):
+        """Is the page on screen the one that SHIPPED, rather than one built
+        here? The panel asks through the owner because fb_mapwin must not
+        import this module -- that is the cycle the whole owner-hook layout
+        exists to avoid."""
+        return is_seed_globe(path)
+
     def _mapwin_globe_product_path(self, subcommand):
         """The newest built globe page for ONE product, or None. What a
         parameter click shows instantly; 🌐 Global is the rebuild."""
@@ -11098,7 +11198,12 @@ class WeatherLauncherApp(QMainWindow):
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
                              stem + ".html")]
         cands = [p for pat in pats for p in glob.glob(pat)]
-        return max(cands, key=os.path.getmtime) if cands else None
+        if cands:
+            return max(cands, key=os.path.getmtime)
+        # Nothing built for this product yet -- a first launch. The shipped
+        # page is a real map of the right product, which is the difference
+        # between opening on the jet and opening on an empty pane.
+        return seed_globe(stem + ".html")
 
     def _mapwin_globe_reopen(self):
         """The newest built map, reopened without a rebuild — the panel's

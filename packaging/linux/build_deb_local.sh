@@ -6,7 +6,9 @@
 #   1. create/reuse a conda env `fb` from environment.yml
 #   2. add the vendored wheels + conda-pack
 #   3. conda-pack the env -> fb-env.tar.gz
-#   4. git archive HEAD -> stage/
+#   4. git archive HEAD -> stage/   (this is what ships seed/globe/, the
+#      prebuilt globe pages a first launch opens on -- see
+#      packaging/make_seed_globes.py)
 #   5. packaging/linux/build_deb.sh -> dist/frostbyte_<version>_amd64.deb
 #
 # Requires micromamba (or conda/mamba). If none is found it prints the one-line

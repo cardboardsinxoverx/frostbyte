@@ -362,6 +362,62 @@ def test_a_view_with_no_geometry_is_not_ready(win):
         globe._ready, globe._up, globe._navigated = was
 
 
+def test_the_storm_globe_opens_on_the_shipped_page_when_nothing_is_built(
+        win, tmp_path, monkeypatch):
+    """A first launch has no storm globe either, and the Tropical tab's map IS
+    that page — so without a shipped one the tab opens on a blank rectangle
+    for as long as two advisory feeds and a grib take."""
+    seed = tmp_path / "seed" / "globe"
+    seed.mkdir(parents=True)
+    (seed / "storm_globe.html").write_text("<html></html>")
+    empty = tmp_path / "nothing"
+    (empty / "globe").mkdir(parents=True)
+    monkeypatch.setattr(G, "SEED_GLOBE_DIR", str(seed))
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(empty))
+    monkeypatch.setattr(G.fb_paths, "OUTPUT_DIR", str(empty))
+
+    globe = win._storm_globe_win
+    got = globe.existing()
+    assert got == str(seed / "storm_globe.html")
+    assert G.is_seed_globe(got)
+
+
+def test_a_built_storm_globe_beats_the_shipped_one(win, tmp_path, monkeypatch):
+    """Last resort means last: dpkg writes the seed's mtime, so ranking by
+    time could let the shipped sample outrank a map the user actually built."""
+    seed = tmp_path / "seed" / "globe"
+    seed.mkdir(parents=True)
+    (seed / "storm_globe.html").write_text("<html>seed</html>")
+    prev = tmp_path / "prev"
+    day = prev / "globe" / "20260902"
+    day.mkdir(parents=True)
+    real = day / "storm_globe.html"
+    real.write_text("<html>built</html>")
+    os.utime(real, (1, 1))                        # ancient, but real
+    monkeypatch.setattr(G, "SEED_GLOBE_DIR", str(seed))
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(prev))
+    monkeypatch.setattr(G.fb_paths, "OUTPUT_DIR", str(prev))
+
+    got = win._storm_globe_win.existing()
+    assert got == str(real), "the shipped sample outranked a real build"
+    assert not G.is_seed_globe(got)
+
+
+def test_the_shipped_storm_page_says_it_is_not_live(win, tmp_path, monkeypatch):
+    """Storm positions above all. A globe full of systems reads as live at a
+    glance, and a seeded one shows where they were on the day the installer
+    was cut."""
+    seed = tmp_path / "seed" / "globe"
+    seed.mkdir(parents=True)
+    f = seed / "storm_globe.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(G, "SEED_GLOBE_DIR", str(seed))
+    globe = win._storm_globe_win
+    globe.show_page(str(f))
+    txt = globe._status.text()
+    assert "sample" in txt.lower() and "not live" in txt.lower(), txt
+
+
 def test_a_globe_that_was_never_handed_a_page_is_not_waited_on(win):
     """First launch after an install: there is no cached build, so rebuild()
     starts its subprocess and navigates NOTHING. No load is in flight and

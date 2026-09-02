@@ -1584,11 +1584,26 @@ def test_the_queue_is_HELD_while_the_globe_runs_not_dropped(win):
 
 
 def test_two_globe_builds_cannot_overlap(win):
-    click(win, "300 mb Jet")
-    win._active = None
-    win._globe_busy = True
-    win._build_global()
-    assert "already" in win.status.text().lower()
+    """A second ask is refused while one blend holds the engine, and the line
+    says what is happening. NOT a warning: nothing is wrong here, and a ⚠ next
+    to a globe that is drawing perfectly well reads as a failure -- which is
+    exactly how a first launch looked, a warning triangle sitting over a map
+    that was fine."""
+    started = []
+    win._owner._mapwin_global = lambda *a, **k: started.append(a)
+    try:
+        click(win, "300 mb Jet")
+        win._active = None
+        win._globe_busy = True
+        win._build_global()
+        assert not started, "a second blend started over a running one"
+        text = win.status.text()
+        assert "building" in text.lower() and "waits" in text.lower(), text
+        assert "\u26a0" not in text, "a refusal that is not a problem wore a ⚠"
+    finally:
+        win._globe_busy = False
+        if hasattr(win._owner, "_mapwin_global"):
+            del win._owner._mapwin_global
 
 
 def test_the_stitch_is_built_from_THIS_SUITES_products():
@@ -1821,6 +1836,141 @@ def test_the_globe_first_boot_skips_the_warm_world_chart(tmp_path,
     assert w.warm_landed()
 
 
+def test_a_first_launch_draws_the_chart_when_no_globe_exists(monkeypatch):
+    """THE FIRST-LAUNCH BLANK PANE. Evan, on a fresh 0.4.0 install: "this
+    stuff should be loaded when the splash screen finishes."
+
+    With Global selected and NO built globe anywhere -- which is every first
+    launch, since a fresh install's output tree has no globe/ folder at all --
+    warm_start returned deferring to the globe and land_on_globe found nothing
+    to open. Neither half fell back to the other, so nothing drew and the
+    splash closed onto a static label over an empty pane for the several
+    minutes the first blend takes. When there is no page to defer TO, the
+    chart is what there is."""
+    monkeypatch.setattr(owner(), "_mapwin_globe_newest", lambda: None,
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda sub: None, raising=False)
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.region.setCurrentText("Global")
+    assert not w._have_globe_page()
+    drew = []
+    w._show = lambda btn: drew.append(getattr(btn, "subcommand", "?"))
+    w.warm_start()
+    assert drew, "nothing drew: the splash would close on an empty pane"
+
+
+def test_the_globe_build_narrates_into_the_engine_log(win, monkeypatch):
+    """The Engine log sat empty through the ONE operation long enough to want
+    watching. fb_meso_global says what it is doing through `logging` -- each
+    field, inset and jet-core count as it lands -- and all of it went to the
+    terminal FrostByte was launched from and nowhere else, so a build that was
+    working looked exactly like a build that had hung."""
+    seen = []
+    monkeypatch.setattr(win, "_log_write", lambda line: seen.append(line))
+
+    captured = {}
+
+    def fake_build(sub, done, progress=None, log=None):
+        captured["log"] = log
+        captured["progress"] = progress
+
+    win._owner._mapwin_global = fake_build
+    try:
+        click(win, "300 mb Jet")
+        win._active = None
+        win._build_global()
+    finally:
+        win._globe_busy = False
+        if hasattr(win._owner, "_mapwin_global"):
+            del win._owner._mapwin_global
+
+    assert captured.get("log") is not None, "the build was given no log sink"
+    captured["log"]("global field: wind at 300 mb ready, 4 jet core(s)")
+    assert any("jet core" in s for s in seen), seen
+    # and the noise the root-logger relay also picks up stays out of it
+    seen.clear()
+    captured["log"]("findfont: Font family 'X' not found.")
+    assert not seen, "font chatter reached the Engine log"
+
+
+# --- the globe pages that ship with the installer --------------------------
+def _seed_setup(tmp_path, monkeypatch, seeded=("global_300mb.html",), built=()):
+    """A fake install: a seed dir with `seeded` in it, and real output trees
+    holding `built`. Returns (seed_dir, preview_root)."""
+    seed = tmp_path / "seed" / "globe"
+    seed.mkdir(parents=True)
+    for n in seeded:
+        (seed / n).write_text("<html>seed</html>")
+    prev = tmp_path / "preview"
+    (prev / "globe" / "20260902").mkdir(parents=True)
+    out = tmp_path / "out"
+    (out / "globe" / "20260902").mkdir(parents=True)
+    for n in built:
+        (prev / "globe" / "20260902" / n).write_text("<html>built</html>")
+    monkeypatch.setattr(frostbyte_gui, "SEED_GLOBE_DIR", str(seed))
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(prev))
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(out))
+    return seed, prev
+
+
+def test_a_first_launch_finds_the_shipped_globe(tmp_path, monkeypatch):
+    """THE POINT OF SHIPPING ONE. With nothing ever built, the lookup the
+    landing uses has to come back with the page that shipped — otherwise the
+    tab opens on an empty pane for the several minutes the first blend takes,
+    which is the whole complaint."""
+    seed, _ = _seed_setup(tmp_path, monkeypatch)
+    got = owner()._mapwin_globe_product_path("wind300")
+    assert got == str(seed / "global_300mb.html")
+    assert frostbyte_gui.is_seed_globe(got)
+    # and the any-product fallback finds it too
+    assert owner()._mapwin_globe_newest() == str(seed / "global_300mb.html")
+
+
+def test_a_real_build_always_beats_the_shipped_one(tmp_path, monkeypatch):
+    """LAST RESORT MEANS LAST. The seed is a file dpkg wrote, so its mtime is
+    whatever the install happened to give it — newer than a build the user
+    made yesterday, quite possibly. If the lookup ranked by time the shipped
+    sample could win, and the tab would keep showing the sky from release day
+    over the map you actually built. So it is not ranked at all: it is only
+    consulted when nothing else answered."""
+    seed, prev = _seed_setup(tmp_path, monkeypatch,
+                             built=("global_300mb.html",))
+    real = prev / "globe" / "20260902" / "global_300mb.html"
+    os.utime(real, (1, 1))                       # the build is ANCIENT
+    seeded = seed / "global_300mb.html"
+    assert os.path.getmtime(seeded) > os.path.getmtime(real)
+
+    got = owner()._mapwin_globe_product_path("wind300")
+    assert got == str(real), "the shipped sample outranked a real build"
+    assert not frostbyte_gui.is_seed_globe(got)
+
+
+def test_a_product_with_no_seed_still_answers_nothing(tmp_path, monkeypatch):
+    """Only the landing product is shipped. Asking for one that was neither
+    built nor seeded must come back None, not somebody else's page."""
+    _seed_setup(tmp_path, monkeypatch)
+    assert owner()._mapwin_globe_product_path("vort500") is None
+
+
+def test_the_panel_says_when_it_is_showing_the_shipped_sample(
+        win, tmp_path, monkeypatch):
+    """A seeded map is a real map of the right product — which is what makes
+    a first launch open on something — but it is the sky from the day the
+    build was cut. On screen, with no note, that is indistinguishable from
+    current weather."""
+    seed = tmp_path / "seed" / "globe"
+    seed.mkdir(parents=True)
+    f = seed / "global_300mb.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(frostbyte_gui, "SEED_GLOBE_DIR", str(seed))
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
+                        raising=False)
+    win.show_globe(str(f))
+    assert "sample" in win.status.text().lower(), win.status.text()
+    assert "not live" in win.status.text().lower()
+
+
 def test_every_tropical_section_reaches_the_equator():
     """A tropical basin whose frame stops short of latitude 0 hides the ITCZ
     and the genesis belt it exists to watch. NH basins put their SOUTH edge
@@ -1852,7 +2002,7 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
     hold, so it refuses under exactly the same conditions — busy globe,
     chart in flight, or a parameter that names no level."""
     calls = []
-    win._owner._mapwin_global = lambda lvl, done, progress=None: \
+    win._owner._mapwin_global = lambda lvl, done, progress=None, log=None: \
         calls.append(lvl)
     try:
         win._globe_busy = True
@@ -1883,7 +2033,7 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
 
 def test_the_global_build_releases_the_queue_when_it_lands(win):
     done_cb = {}
-    win._owner._mapwin_global = lambda lvl, done, progress=None: \
+    win._owner._mapwin_global = lambda lvl, done, progress=None, log=None: \
         done_cb.update(done=done)
     try:
         click(win, "300 mb Jet")
@@ -1981,12 +2131,21 @@ def test_the_reopen_finds_previews_and_kept_copies(tmp_path, monkeypatch):
     glb.write_text("<html></html>")
     os.utime(glb, (500, 500))                             # oldest of all
     assert owner()._mapwin_globe_newest() == str(glb)
-    # and with nothing anywhere, None — the panel's status line handles it
+    # With nothing built anywhere, the SHIPPED page stands in -- the same
+    # last resort the landing takes, and for the same reason: 🧵 Last
+    # answering "no globe to reopen" while a perfectly good one sits in the
+    # install is a worse answer than opening it. The panel says on its status
+    # line that it is the sample.
     monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT",
                         str(tmp_path / "nowhere"))
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "nowhere2"))
+    got = owner()._mapwin_globe_reopen()
+    assert got and frostbyte_gui.is_seed_globe(got)
+    # and with no seed either, None -- the panel's status line handles it
+    monkeypatch.setattr(frostbyte_gui, "SEED_GLOBE_DIR",
+                        str(tmp_path / "no-seed"))
     assert owner()._mapwin_globe_reopen() is None
-    assert shown == [str(dated)], "an empty scan still opened a window"
+    assert shown == [str(dated), got], "an empty scan still opened a window"
 
 
 # ---------------------------------------------------------------------------

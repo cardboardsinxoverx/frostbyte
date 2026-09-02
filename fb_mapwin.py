@@ -1408,7 +1408,13 @@ class MesoPanel(QWidget):
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Policy.Expanding,
                                  QSizePolicy.Policy.Expanding)
-        hint = QLabel("Drawing the CONUS 300 mb jet…")
+        # Not "Drawing …": this label is what shows when nothing has been
+        # drawn YET, and on a first launch it sat here unchanged for minutes
+        # while the first blend ran -- a progress message for work that was
+        # not visibly happening, naming CONUS on a tab set to Global. It
+        # says what the pane is instead, and the status bar and Engine log
+        # above it say what is running.
+        hint = QLabel("Pick a parameter, or wait for the opening chart.")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setObjectName("Muted")
         self.stack.addWidget(hint)
@@ -2254,7 +2260,14 @@ class MesoPanel(QWidget):
         while it runs.
         """
         if getattr(self, "_globe_busy", False):
-            self.status.setText("⚠ A globe is already building.")
+            # Not a ⚠. Nothing is wrong -- one blend holds the engine and the
+            # second ask simply has to wait -- but a warning triangle beside a
+            # globe that is drawing fine reads as a failure, which is exactly
+            # how this looked on a first launch. Say what is happening and
+            # what to do.
+            self.status.setText(
+                "\U0001f310 Still building the last globe — the blend holds "
+                "the engine, so this one waits. Watch it in ▸ Engine log.")
             return
         if self._active is not None:
             self.status.setText(
@@ -2290,6 +2303,19 @@ class MesoPanel(QWidget):
 
         def step(label):
             self.status.setText(f"\U0001f310 {label}…")
+            self._log_write(f"— {label}")
+
+        def engine_log(line):
+            # The blend's own narration -- each field, inset and jet-core
+            # count as it lands. Without this the Engine log sat empty
+            # through the one operation long enough to want watching, and a
+            # build that was working looked exactly like a build that had
+            # hung. Filtered to the engine's own lines: a root-logger relay
+            # also picks up whatever the dependencies feel like saying, and
+            # a wall of matplotlib font chatter is not narration.
+            line = (line or "").strip()
+            if line and not line.startswith(("findfont", "STREAM", "Loaded ")):
+                self._log_write(line)
 
         def done(path, err):
             self._globe_busy = False
@@ -2304,7 +2330,7 @@ class MesoPanel(QWidget):
                     f"the readout answers anywhere.")
             self._pump()          # the queue was held while this ran
 
-        build(sub, done, progress=step)
+        build(sub, done, progress=step, log=engine_log)
 
     def show_globe(self, path):
         """Show a built globe INSIDE the panel — the browser pane is this
@@ -2364,6 +2390,17 @@ class MesoPanel(QWidget):
             self._globe_web.reload()
         is_prev = getattr(owner, "_is_preview_path", None)
         self._set_globe_saved(not is_prev(path) if is_prev else False)
+        # A SHIPPED page must never pass for current weather. It is a real
+        # map of the right product -- which is what makes a first launch open
+        # on something rather than nothing -- but it is the sky on the day
+        # the installer was cut, and the only person who can tell is the one
+        # reading the header. Say it outright for as long as it is up; the
+        # refresh replaces it within the minute and the line goes with it.
+        if getattr(owner, "is_seed_globe", lambda p: False)(path):
+            self.status.setText(
+                "\U0001f310 Shipped sample — this is the sky from the day "
+                "this build was made, not live weather. A current one is "
+                "building now and will replace it.")
         self.stack.setCurrentWidget(self._globe_pane)
         self._globe_hold = True
         return True
@@ -2483,6 +2520,20 @@ class MesoPanel(QWidget):
         except Exception:                                      # noqa: BLE001
             return False
         return True
+
+    def _have_globe_page(self):
+        """Is there a built globe page for the checked product -- or any at
+        all -- already on disk? The same two lookups land_on_globe makes, so
+        the two cannot disagree about whether there is anything to open."""
+        owner = self._owner
+        if owner is None:
+            return False
+        btn = self._checked()
+        own = getattr(owner, "_mapwin_globe_product_path", lambda s: None)(
+            getattr(btn, "subcommand", None))
+        if own:
+            return True
+        return bool(getattr(owner, "_mapwin_globe_newest", lambda: None)())
 
     def land_on_globe(self):
         """The main view, at the door: the newest globe on disk, shown when
@@ -3045,7 +3096,16 @@ class MesoPanel(QWidget):
         # behind the splash, and again on first show); this only declines to
         # draw a chart nobody asked for. Landing from HERE as well was a
         # second navigation racing the first, and the pane came up white.
-        if self._region() == "Global":
+        #
+        # ONLY IF THERE IS A GLOBE TO DEFER TO. On a first launch there is no
+        # built page anywhere -- a fresh install's output tree has no globe/
+        # folder at all -- so this returned, land_on_globe found nothing to
+        # open, and NEITHER path drew anything: the splash closed onto a
+        # static "Drawing the CONUS 300 mb jet…" label over an empty pane,
+        # for the several minutes the first blend takes. Neither half fell
+        # back to the other, which is the whole bug. When no page exists the
+        # chart is what there is, so draw it.
+        if self._region() == "Global" and self._have_globe_page():
             self._warm_done = True
             return
         self._warm_key = self.key_for(btn.subcommand)
