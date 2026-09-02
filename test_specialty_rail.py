@@ -1,0 +1,314 @@
+"""The specialty hub's rail layout: controls in a left column, the shared
+map beside them, sections that fold.
+
+The map is ONE panel for eight sub-tabs, so each tab borrows it in turn —
+most of these tests are about that hand-off, because a map left behind in
+the wrong host is a tab with a blank right half.
+"""
+import os
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import frostbyte_gui as G                                      # noqa: E402
+from PyQt6.QtCore import QEvent, QPointF, Qt                   # noqa: E402
+from PyQt6.QtGui import QMouseEvent                            # noqa: E402
+from PyQt6.QtWidgets import (QApplication, QFrame, QLabel,     # noqa: E402
+                             QPushButton, QWidget)
+
+ALL = ("Tropical", "Aviation", "Meteograms", "Windrose", "Space & Astro",
+       "Climate", "Hydrology", "Snow")
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(scope="module")
+def win(app):
+    w = G.WeatherLauncherApp()
+    yield w
+    w.close()
+
+
+def _goto(win, name):
+    sub = win.specialty_subtabs
+    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
+    sub.setCurrentIndex(names.index(name))
+    QApplication.processEvents()
+
+
+def _is_hdr(w):
+    return (w.findChild(QLabel, "Header") is not None
+            and w.findChild(QFrame, "AccentTick") is not None)
+
+
+def _sections(card):
+    """[(header, body)] in layout order — _collapsify_rail puts each group
+    directly after the header that introduces it."""
+    lay = card.layout()
+    out, pending = [], None
+    for i in range(lay.count()):
+        w = lay.itemAt(i).widget()
+        if w is None:
+            continue
+        if _is_hdr(w):
+            pending = w
+        elif pending is not None:
+            out.append((pending, w))
+            pending = None
+    return out
+
+
+def _click(hdr):
+    hdr.mousePressEvent(QMouseEvent(
+        QEvent.Type.MouseButtonPress, QPointF(4, 4),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier))
+
+
+# --------------------------------------------------------------------------
+# the layout
+# --------------------------------------------------------------------------
+def test_every_sub_tab_is_rail_style(win):
+    for name in ALL:
+        assert name in win._specialty_rail_tabs, name
+        assert name in win._specialty_rail_hosts, name
+        assert name in win._specialty_rail_cards, name
+
+
+def test_the_map_reaches_every_tab(win):
+    """One panel, eight tabs. It must land in the right host each time, not
+    only on the tab it was first written for."""
+    for name in ALL:
+        _goto(win, name)
+        assert win._specialty_panel.parentWidget() is \
+            win._specialty_rail_hosts[name], name
+
+
+def test_the_map_expands_beside_the_rail(win):
+    """Above the tabs it was pinned to 330 because it shared the page with
+    the rows. Beside a rail it has the column to itself, and a fixed height
+    that survived the move would waste the rest."""
+    _goto(win, "Tropical")
+    assert win._specialty_panel.maximumHeight() > 330
+
+
+def test_the_hand_off_survives_repetition(win):
+    """Reparenting is the kind of thing that works once and leaks on the
+    fourth pass."""
+    for _ in range(4):
+        for name in ("Tropical", "Climate", "Snow"):
+            _goto(win, name)
+            assert win._specialty_panel.parentWidget() is \
+                win._specialty_rail_hosts[name]
+
+
+def test_the_top_hub_card_is_out_of_the_way(win):
+    """With every tab rail-style the old strip above the tabs has nothing to
+    show. It stays built (it is the fallback for a tab not in the rail list)
+    but must not take space."""
+    _goto(win, "Tropical")
+    assert win._specialty_card.isHidden()
+
+
+def test_the_rail_rows_fit_the_column(win):
+    """_fit_to_rail relaxes the widths the rows were given for a full-width
+    page. A control still demanding 260px drags the scroller past its frame."""
+    usable = win._RAIL_W - 28
+    for name in ALL:
+        card = win._specialty_rail_cards[name]
+        wide = [w for w in card.findChildren(QLabel)
+                if w.minimumWidth() > usable]
+        assert not wide, f"{name}: {len(wide)} control(s) wider than the rail"
+
+
+# --------------------------------------------------------------------------
+# folding
+# --------------------------------------------------------------------------
+def test_the_dense_tab_folds_all_but_its_first_section(win):
+    """Thirteen rows wrapped into 268px is 2218px of rail — three screens,
+    with eleven of the thirteen products below the fold. Folding the rest is
+    what makes the column worth having on Tropical."""
+    secs = _sections(win._specialty_rail_cards["Tropical"])
+    assert len(secs) >= 3, "Tropical has three sections"
+    assert not secs[0][1].isHidden(), "the first section stays open"
+    assert all(b.isHidden() for _h, b in secs[1:]), "the rest start folded"
+
+
+def test_a_sparse_tab_is_left_open(win):
+    """Four rows fit the column with room over; folding them would hide
+    something for no reason."""
+    for name in ("Space & Astro", "Climate", "Aviation"):
+        for _h, b in _sections(win._specialty_rail_cards[name]):
+            assert not b.isHidden(), name
+
+
+def test_a_section_folds_and_unfolds_on_click(win):
+    secs = _sections(win._specialty_rail_cards["Tropical"])
+    hdr, body = secs[0]
+    was = body.isHidden()
+    _click(hdr)
+    assert body.isHidden() is not was, "a click toggles it"
+    _click(hdr)
+    assert body.isHidden() is was, "and toggles it back"
+
+
+def test_the_header_says_which_way_it_is(win):
+    """A folded section with no marker is a section that looks missing."""
+    for hdr, body in _sections(win._specialty_rail_cards["Tropical"]):
+        text = hdr.findChild(QLabel, "Header").text()
+        want = "▸ " if body.isHidden() else "▾ "
+        assert text.startswith(want), f"{text!r} vs hidden={body.isHidden()}"
+
+
+def test_folding_does_not_destroy_the_controls(win):
+    """The rows are moved into a group widget, not rebuilt. If the regroup
+    dropped one, the Generate handlers would fail at run time — long after
+    anything here would have caught it."""
+    for attr in ("trop_storm_id", "meso_storm", "tcdiag_storm", "tcace_target",
+                 "tcdisc_storm", "recon_storm", "trop_outlook_basin",
+                 "shear_basin", "sst_basin", "wave_product", "bathy_loc",
+                 "astro_loc", "spacewx_product", "radiohf_product",
+                 "snow_product", "hydro_gauge_loc", "windrose_icao"):
+        assert hasattr(win, attr), attr
+
+
+def test_the_auto_switch_survived_the_move(win):
+    """It lives in the Active Storm section, which is now inside a foldable
+    group — and it is what the whole tropical build schedule hangs off."""
+    assert hasattr(win, "trop_auto")
+    assert win.trop_auto.isChecked()
+
+
+def test_the_map_can_still_be_hidden(win):
+    """The hub strip carried a Hide map button and every rail tab hides that
+    strip. Losing a control to a layout change is the kind of regression
+    nobody reports — they just stop being able to do the thing."""
+    _goto(win, "Tropical")
+    page = win.specialty_subtabs.currentWidget()
+    btns = [b for b in page.findChildren(QPushButton)
+            if b.text() in ("Hide map", "Show map")]
+    assert btns, "no map toggle on a rail tab"
+    tog, host = btns[0], win._specialty_rail_hosts["Tropical"]
+    assert not host.isHidden()
+    tog.click()
+    assert host.isHidden(), "Hide map did not hide the map"
+    assert tog.text() == "Show map"
+    tog.click()
+    assert not host.isHidden()
+    assert tog.text() == "Hide map"
+
+
+def test_every_tab_has_its_own_toggle(win):
+    """One shared button would hide the map on the tab you left."""
+    seen = set()
+    for name in ALL:
+        _goto(win, name)
+        page = win.specialty_subtabs.currentWidget()
+        btns = [b for b in page.findChildren(QPushButton)
+                if b.text() in ("Hide map", "Show map")]
+        assert len(btns) == 1, f"{name}: {len(btns)} toggles"
+        assert id(btns[0]) not in seen, f"{name} shares its toggle"
+        seen.add(id(btns[0]))
+
+
+# --------------------------------------------------------------------------
+# hiding the map gives the tab its original shape back
+# --------------------------------------------------------------------------
+def _toggle_btn(win, name):
+    """The tab's map toggle, with the map put back on first.
+
+    The win fixture is module-scoped, so a test that fails half way through a
+    toggle would otherwise hand the next one a hidden map and a second,
+    unrelated failure.
+    """
+    _goto(win, name)
+    page = win.specialty_subtabs.currentWidget()
+    btn = [b for b in page.findChildren(QPushButton)
+           if b.text() in ("Hide map", "Show map")][0]
+    if win._specialty_rail_hosts[name].isHidden():
+        btn.click()
+        QApplication.processEvents()
+    return btn
+
+
+def test_hiding_the_map_widens_the_controls(win):
+    """Evan: "when I hide it make all this appear like it used to." Hiding
+    the map used to leave a 268px column marooned in a 1900px tab — every
+    compromise the narrow column asks for and nothing it buys."""
+    tog = _toggle_btn(win, "Tropical")
+    rail = win._specialty_rail_scrolls["Tropical"]
+    assert rail.maximumWidth() == win._RAIL_W
+    tog.click()
+    QApplication.processEvents()
+    assert rail.maximumWidth() > win._RAIL_W, "the rail stayed a column"
+    tog.click()
+    QApplication.processEvents()
+    assert rail.maximumWidth() == win._RAIL_W, "and narrows again"
+
+
+def test_the_wide_layout_opens_every_section(win):
+    """Folding exists because thirteen wrapped rows do not fit a column.
+    Across the full width they do, so hiding a section would be hiding it
+    for no reason."""
+    tog = _toggle_btn(win, "Tropical")
+    card = win._specialty_rail_cards["Tropical"]
+    secs = win._rail_sections(card)
+    assert any(b.isHidden() for _h, b in secs), "starts partly folded"
+    tog.click()
+    QApplication.processEvents()
+    assert all(not b.isHidden() for _h, b in win._rail_sections(card))
+    tog.click()
+    QApplication.processEvents()
+    assert any(b.isHidden() for _h, b in win._rail_sections(card)), \
+        "the fold comes back with the column"
+
+
+def test_the_original_widths_come_back(win):
+    """_fit_to_rail caps every maximum at the column width. Left capped, the
+    rows would still stack in single file across a 1900px tab."""
+    tog = _toggle_btn(win, "Tropical")
+    card = win._specialty_rail_cards["Tropical"]
+    usable = win._RAIL_W - 28
+    tog.click()
+    QApplication.processEvents()
+    capped = [w for w, _mn, mx, _wrap in card._fb_rail_snap
+              if mx > usable and w.maximumWidth() <= usable]
+    assert not capped, f"{len(capped)} control(s) still pinned to the column"
+    tog.click()
+    QApplication.processEvents()
+
+
+def test_the_forced_line_breaks_are_cleared_and_restored(win):
+    """A caption pinned to the start of a line cannot flow horizontally."""
+    from fb_flow import FlowLayout
+    tog = _toggle_btn(win, "Tropical")
+    card = win._specialty_rail_cards["Tropical"]
+
+    def _breaks():
+        return sum(len(r.layout()._breaks) for r in card.findChildren(QWidget)
+                   if isinstance(r.layout(), FlowLayout))
+    tog.click()
+    QApplication.processEvents()
+    assert _breaks() == 0, "breaks survived into the wide layout"
+    tog.click()
+    QApplication.processEvents()
+    assert _breaks() > 0, "the column needs them back"
+
+
+def test_the_toggle_round_trips_on_every_tab(win):
+    for name in ALL:
+        tog = _toggle_btn(win, name)
+        host = win._specialty_rail_hosts[name]
+        assert not host.isHidden(), name
+        tog.click()
+        QApplication.processEvents()
+        assert host.isHidden(), name
+        assert tog.text() == "Show map", name
+        tog.click()
+        QApplication.processEvents()
+        assert not host.isHidden(), name
+        assert tog.text() == "Hide map", name

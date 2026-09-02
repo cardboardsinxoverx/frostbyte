@@ -43,6 +43,17 @@ class FlowLayout(QLayout):
         """
         self._breaks.add(w)
 
+    def clear_breaks(self):
+        """Forget every forced line break.
+
+        The specialty rail sets these to stack a narrow column; when the map
+        is hidden the same rows are handed the whole tab and want to flow
+        horizontally again, which they cannot do while a caption is still
+        pinned to the start of a line.
+        """
+        self._breaks.clear()
+        self.invalidate()
+
     def addItem(self, item):
         # A spacer in a row that wraps has nothing to stretch against; keeping
         # it would just leave a phantom gap mid-line.

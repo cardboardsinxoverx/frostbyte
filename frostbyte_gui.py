@@ -17486,6 +17486,302 @@ class WeatherLauncherApp(QMainWindow):
             if row is not None:
                 self._flash_row(row)
 
+    def _rehome_specialty_map(self):
+        """Put the hub map where the current sub-tab wants it.
+
+        One panel serves all eight sub-tabs, so a rail-style tab BORROWS it
+        rather than owning a second copy: two would mean two of every live
+        fetch and two sets of storm dots to keep in step. Moving it is cheap
+        because fb_pickmap draws with QPainter — the panel it replaced was a
+        QWebEngineView, and reparenting one of those is what would have made
+        this idea expensive.
+
+        Above the tabs the map is a fixed 330px strip because it shares the
+        page with the rows; beside a rail it has the column to itself, so the
+        fixed height comes off and it expands.
+        """
+        panel = getattr(self, "_specialty_panel", None)
+        card = getattr(self, "_specialty_card", None)
+        if panel is None or card is None:
+            return
+        name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
+        host = self._specialty_rail_hosts.get(name)
+        try:
+            if host is not None:
+                if panel.parentWidget() is not host:
+                    host.layout().addWidget(panel)
+                panel.setMinimumHeight(0)
+                panel.setMaximumHeight(16777215)
+                panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                    QSizePolicy.Policy.Expanding)
+                card.setVisible(False)
+            else:
+                if panel.parentWidget() is not card:
+                    self._specialty_card_box.addWidget(panel)
+                panel.setFixedHeight(330)
+                panel.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                    QSizePolicy.Policy.Fixed)
+                card.setVisible(True)
+        except RuntimeError:
+            pass                      # the tab is going down under us
+
+    def _build_specialty_rail(self, page, name):
+        """Lay one specialty sub-page out as [rail | map] and return the
+        layout its rows should be built into.
+
+        The rows themselves are not rewritten: they are the same _hrow calls
+        as every other sub-tab, and _fit_to_rail (below, after they exist)
+        relaxes the widths they were given for a full-width page. That is the
+        whole trick — the same machinery the satellite rail already uses to
+        wear controls written for a whole tab in a 268px column.
+        """
+        outer = QHBoxLayout(page)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(8)
+        rail, box = self._make_rail()
+        # The rail and, under it, the map toggle. Outside the scroller on
+        # purpose: it is the one control here that is about the PAGE rather
+        # than about a product, and a button that scrolls away with thirteen
+        # tropical rows is a button nobody finds. It used to live in the hub
+        # strip's header, which a rail-style tab hides.
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(4)
+        left.addWidget(rail, 1)
+        outer.addLayout(left, 0)
+        self._specialty_rail_scrolls[name] = rail
+        self._specialty_rail_outers[name] = outer
+        card = QWidget()
+        col = QVBoxLayout(card)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(4)
+        # NO AlignTop here, unlike the full-width sub-pages. An aligned
+        # QVBoxLayout hands each child its sizeHint instead of asking
+        # heightForWidth, and a wrapping row's sizeHint is its FIRST line —
+        # so the Astro row rendered five lines tall, drew six, and put Live
+        # Sky and Sun Map through the section header underneath it. The
+        # stretch below does the same job without lying about the height.
+        box.addWidget(card)
+        box.addStretch(1)
+        # Where the shared hub map is rehomed while this tab is current. It
+        # is one panel for all eight sub-tabs, so it MOVES rather than being
+        # duplicated -- fb_pickmap is a QPainter widget (it left QWebEngine
+        # deliberately), so reparenting it costs nothing and reloads nothing.
+        host = QWidget()
+        hv = QVBoxLayout(host)
+        hv.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(host, 1)
+        # The button has to exist before the handler can rename it and the
+        # handler before _btn can bind it, so the handler reaches its own
+        # button through a holder filled in on the next line.
+        _held = {}
+
+        def _toggle(_=False, n=name, h=host):
+            show = h.isHidden()
+            self._specialty_set_wide(n, wide=not show)
+            b = _held.get("b")
+            if b is not None:
+                b.setText("Hide map" if show else "Show map")
+        tog = _btn("Hide map", _toggle, width=92, kind="outline")
+        _held["b"] = tog
+        tog.setToolTip("Hide the map and give the whole tab to the controls")
+        left.addWidget(tog, 0)
+        self._specialty_rail_hosts[name] = host
+        self._specialty_rail_cards[name] = card
+        return col
+
+    _QT_MAX_W = 16777215        # QWIDGETSIZE_MAX — Qt's "no maximum"
+
+    @staticmethod
+    def _snapshot_rail(card):
+        """Record every width the rail is about to overwrite.
+
+        _fit_to_rail is a one-way squeeze: it drops minimums it considers too
+        big, caps every maximum at the column width, turns word-wrap on and
+        pins section labels to their own line. All of that is right for a
+        268px column and wrong the moment the map is hidden and the same rows
+        are handed the whole tab — so the numbers it replaces are kept here
+        rather than guessed at afterwards.
+        """
+        snap = []
+        for w in [card] + card.findChildren(QWidget):
+            snap.append((w, w.minimumWidth(), w.maximumWidth(),
+                         w.wordWrap() if isinstance(w, QLabel) else None))
+        card._fb_rail_snap = snap
+
+    def _restore_rail_widths(self, card):
+        """Undo _fit_to_rail — the widths, the wrapping and the line breaks."""
+        for w, mn, mx, wrap in getattr(card, "_fb_rail_snap", ()):
+            try:
+                w.setMinimumWidth(mn)
+                w.setMaximumWidth(mx)
+                if wrap is not None:
+                    w.setWordWrap(wrap)
+            except RuntimeError:
+                pass                          # widget already destroyed
+        for row in card.findChildren(QWidget):
+            lay = row.layout()
+            if isinstance(lay, FlowLayout):
+                lay.clear_breaks()
+
+    def _specialty_set_wide(self, name, wide):
+        """Hiding the map gives the tab back its ORIGINAL shape.
+
+        Evan: "since I'm still able to hide the map, when I hide it make all
+        this appear like it used to." Without this, hiding the map left a
+        268px column of stacked controls marooned in a 1900px tab — every
+        compromise the narrow column asks for, and nothing it buys.
+
+        The rows are the same FlowLayout rows either way. Handed the whole
+        width with their original sizes back and their forced breaks
+        cleared, they flow horizontally again, which is what they did before
+        the rail existed. Folded sections are opened too: the point of
+        folding was that thirteen wrapped rows do not fit a column, and
+        across the full width they do.
+        """
+        card = self._specialty_rail_cards.get(name)
+        rail = self._specialty_rail_scrolls.get(name)
+        host = self._specialty_rail_hosts.get(name)
+        outer = self._specialty_rail_outers.get(name)
+        if card is None or rail is None or host is None:
+            return
+        if wide:
+            self._restore_rail_widths(card)
+            rail.setMinimumWidth(0)
+            rail.setMaximumWidth(self._QT_MAX_W)
+            for hdr, body in self._rail_sections(card):
+                body.setVisible(True)
+                self._set_section_chevron(hdr, True)
+        else:
+            rail.setFixedWidth(self._RAIL_W)
+            self._fit_to_rail(card, self._RAIL_W - 28)
+            rows = len(getattr(card, "_fb_rail_rows", ()) or ())
+            for i, (hdr, body) in enumerate(self._rail_sections(card)):
+                open_ = not (rows > 6 and i > 0)
+                body.setVisible(open_)
+                self._set_section_chevron(hdr, open_)
+        host.setVisible(not wide)
+        if outer is not None:
+            # Whichever half is on screen gets the slack.
+            outer.setStretch(0, 1 if wide else 0)
+            outer.setStretch(1, 0 if wide else 1)
+
+    def _rail_sections(self, card):
+        """[(header, body)] in layout order — _collapsify_rail puts each
+        group directly after the header that introduces it."""
+        lay = card.layout()
+        out, pending = [], None
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if w is None:
+                continue
+            if self._is_section_header(w):
+                pending = w
+            elif pending is not None:
+                out.append((pending, w))
+                pending = None
+        return out
+
+    @staticmethod
+    def _is_section_header(w):
+        """A _section_header widget, told apart by the two things only it
+        has: a Header label behind an AccentTick."""
+        return (w.findChild(QLabel, "Header") is not None
+                and w.findChild(QFrame, "AccentTick") is not None)
+
+    def _set_section_chevron(self, hdr, open_):
+        lab = hdr.findChild(QLabel, "Header")
+        if lab is None:
+            return
+        base = getattr(lab, "_fb_base", None)
+        if base is None:
+            base = lab._fb_base = lab.text()
+        lab.setText(("\u25be " if open_ else "\u25b8 ") + base)
+
+    def _collapsify_rail(self, card, fold_extra=False):
+        """Make a rail's section headers fold the rows beneath them.
+
+        A post-pass, like _fit_to_rail, so the rows themselves stay ordinary
+        _hrow calls that know nothing about this. It walks the column, groups
+        each run of rows under the header that introduced it, and hangs the
+        group off a click on that header.
+
+        WHY IT IS NOT OPTIONAL ON TROPICAL. Thirteen rows wrapped into a
+        268px column is 2218px of rail -- about three screens, against the
+        450px the same rows take across a full-width page. Without folding,
+        moving Tropical to a rail trades a readable width for a scroll that
+        buries eleven of its thirteen products. `fold_extra` closes every
+        section but the first, which is what makes the trade worth taking;
+        the sparse tabs (one or two sections, four rows at most) are left
+        open because they have nothing to hide.
+        """
+        lay = card.layout()
+        widgets = []
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                widgets.append(w)
+        groups, cur = [], None
+        for w in widgets:
+            if self._is_section_header(w):
+                cur = (w, [])
+                groups.append(cur)
+            else:
+                if cur is None:                  # rows before any header
+                    cur = (None, [])
+                    groups.append(cur)
+                cur[1].append(w)
+        for i, (hdr, kids) in enumerate(groups):
+            if hdr is not None:
+                lay.addWidget(hdr)
+            body = QWidget()
+            bv = QVBoxLayout(body)
+            bv.setContentsMargins(0, 0, 0, 0)
+            bv.setSpacing(4)
+            for k in kids:
+                bv.addWidget(k)
+            lay.addWidget(body)
+            if hdr is None:
+                continue
+            hdr.setCursor(Qt.CursorShape.PointingHandCursor)
+            hdr.setToolTip("Click to fold this section")
+
+            def _click(_e, b=body, h=hdr):
+                # isHidden, not isVisible. isVisible() is the EFFECTIVE state
+                # — False for every widget on a sub-tab that is not current,
+                # and False for the whole window until it is shown — so
+                # `not b.isVisible()` reads "closed" for a section that is
+                # merely off-screen and the toggle could only ever open. What
+                # is wanted is the explicit state, which is isHidden().
+                show = b.isHidden()
+                b.setVisible(show)
+                self._set_section_chevron(h, show)
+            hdr.mousePressEvent = _click
+            open_ = not (fold_extra and i > 0)
+            body.setVisible(open_)
+            self._set_section_chevron(hdr, open_)
+
+    def _fit_specialty_rails(self):
+        """Shrink the rail tabs' rows to the column, once their rows exist."""
+        usable = self._RAIL_W - 28
+        for name, card in self._specialty_rail_cards.items():
+            try:
+                self._snapshot_rail(card)
+                self._fit_to_rail(card, usable)
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("specialty rail fit skipped: %s", e)
+            try:
+                # Fold all but the first section on the tabs dense enough to
+                # need it. Six rows is where a wrapped rail stops fitting the
+                # column it is in; only Tropical (thirteen) is over it.
+                rows = [w for w in card.findChildren(QWidget)
+                        if w.parentWidget() is card]
+                card._fb_rail_rows = rows
+                self._collapsify_rail(card, fold_extra=len(rows) > 6)
+            except Exception as e:                       # noqa: BLE001
+                logging.warning("specialty rail fold skipped: %s", e)
+
     def setup_specialty_plots_tab(self):
         page = self._tab_pages["Specialty Plots"]
         lay = page.layout()
@@ -17498,9 +17794,35 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_named_rows = {}
         sub.currentChanged.connect(self._apply_specialty_mode)
         sub_pages = {}
+        # Rail-style sub-tabs: controls in a narrow left column, the hub map
+        # beside them taking the whole height, the way Mesoanalysis and
+        # Satellite & Radar are laid out.
+        #
+        # WHY THIS SHAPE. Seven of the eight sub-tabs are four rows or fewer
+        # (Space & Astro is four, Windrose and Snow are one), so a full-width
+        # page spends most of its height on nothing while the shared map is
+        # letterboxed into a 330px strip above it. A rail puts each row at a
+        # readable width, drops Generate directly under the controls it runs
+        # instead of a screen's width away, and hands the map the space it
+        # was always short of.
+        #
+        # Space & Astro first because it is the worst offender for wasted
+        # height and small enough to prove the reflow. Tropical is thirteen
+        # rows and several of them are wide; it wants its own pass.
+        self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
+                                     "Windrose", "Space & Astro", "Climate",
+                                     "Hydrology", "Snow")
+        self._specialty_rail_hosts = {}
+        self._specialty_rail_cards = {}
+        self._specialty_rail_scrolls = {}
+        self._specialty_rail_outers = {}
         for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
+            if name in self._specialty_rail_tabs:
+                sub_pages[name] = self._build_specialty_rail(sp, name)
+                sub.addTab(sp, name.replace("&", "&&"))
+                continue
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
             spl.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -17514,7 +17836,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Aviation: Skew-T + Cross-section ---
         avn = sub_pages["Aviation"]
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         r.addWidget(_bold("Skew-T"))
         # Analysis leads and is the default: it plots forecast hour 0 of the
         # freshest run at the nearest BUFKIT site, which is the same profile
@@ -17548,15 +17870,15 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Plot", self.on_run_skewt, width=50))
         self.skewt_type.currentTextChanged.connect(self.toggle_skewt_fields)
 
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         r.addWidget(_bold("Cross-Sect"))
-        self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start, 1)
+        self.cross_start = _entry("Start ICAO or lat,lon"); r.addWidget(self.cross_start)
         _LazyCompleter(self.cross_start, _route_airport_items, self)
         self.cross_via = _entry("Via waypoint(s), space-separated (opt)")
         self.cross_via.setToolTip("Optional intermediate waypoints (ICAO or lat,lon), separated "
                                   "by spaces, e.g. 'KMEM 32.9,-97.0'. Legs follow great circles.")
-        r.addWidget(self.cross_via, 1)
-        self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end, 1)
+        r.addWidget(self.cross_via)
+        self.cross_end = _entry("End ICAO or lat,lon"); r.addWidget(self.cross_end)
         _LazyCompleter(self.cross_end, _route_airport_items, self)
         self.cross_steps = _entry("Steps", width=60); r.addWidget(self.cross_steps)
         route_b = _btn("🗺 Route", self.on_cross_route_map, width=76, kind="outline")
@@ -17564,7 +17886,7 @@ class WeatherLauncherApp(QMainWindow):
                            "(snaps to airports), then ✓ Use route")
         r.addWidget(route_b)
 
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         self.cross_model = _combo(["GFS", "RAP", "HRRR"], "GFS", width=80)
         self.cross_model.setToolTip("GFS: global, ~1 week archive, 16-day forecast. RAP 13km: CONUS, "
                                     "~1 month archive. HRRR 2.5km: CONUS, ~4 days; its feed only has "
@@ -17603,7 +17925,7 @@ class WeatherLauncherApp(QMainWindow):
         # AIR/SIGMET hazard map (airsigmet_map.py) — active AIRMET/SIGMET polygons
         # from the NWS AWC (ADDS) feed, color-coded by hazard. Area product, so it
         # lives here as a map; the per-station text view is `mets` under Utilities.
-        r = _hrow(avn)
+        r = _hrow(avn, flow=True)
         r.addWidget(_bold("AIR/SIGMET Map"))
         self.airsig_region = _combo(
             ["conus", "global", "atlantic", "pacific", "epac"], "conus", width=100)
@@ -17632,7 +17954,7 @@ class WeatherLauncherApp(QMainWindow):
         # (NHC advisories + the NRL/JTWC worldwide feed) and aim every
         # per-storm row below at the chosen system in one click. Fields stay
         # hand-editable — this fills, it doesn't gate.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         self.storm_pick_btn = _btn("🌀 Pick active storm…",
                                    self.on_pick_active_storm, width=170,
                                    kind="outline")
@@ -17707,7 +18029,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.trop_auto_status)
         self._active_storm_rows = []
 
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Storm Tracker"))
         self.trop_storm_id = _entry("Storm ID (e.g. AL08 or WP95)", width=150)
         r.addWidget(self.trop_storm_id)
@@ -17726,7 +18048,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # Tropical meso models (HAFS/HWRF/HMON) — per-storm, so it lives with
         # the tracker rather than at the bottom of the tab.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Meso Model"))
         self.meso_storm = _entry("TC (09W, WP092026)", width=130); r.addWidget(self.meso_storm)
         self.meso_model = _combo(["HAFS-A", "HAFS-B", "HWRF", "HMON",
@@ -17748,7 +18070,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         self._active_storm_rows.append(r.parentWidget())
 
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         ind = QLabel(""); ind.setFixedWidth(44); r.addWidget(ind)
         r.addWidget(QLabel("FHR"))
         self.meso_fhr = _combo([str(h) for h in range(0, 127, 6)], "0", width=68, editable=True)
@@ -17762,7 +18084,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # TC diagnostics: CIMSS-style shear trend + satellite intensity consensus,
         # in the FrostByte theme (tc_diagnostics.py). See sat_tcweb / NRL notes.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Diagnostics"))
         self.tcdiag_storm = _entry("TC (09W, WP092026)", width=140)
         r.addWidget(self.tcdiag_storm)
@@ -17783,7 +18105,7 @@ class WeatherLauncherApp(QMainWindow):
         # Cumulative ACE: season-to-date basin ACE or a single storm's running
         # ACE from the best track (tc_ace.py). Not an active-storm row -- the
         # season chart is useful even with nothing on the map.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Cumulative ACE"))
         # Kept as its own handle: the hub's JTWC-region boxes aim THIS row
         # and nothing else, so it is the only thing that may flash for them.
@@ -17805,7 +18127,7 @@ class WeatherLauncherApp(QMainWindow):
         # model spread by tau, who's left/right of the official track, what the
         # intensity aids support. Needs an Anthropic key, so the Generate button
         # is gated on one being configured.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("TC Discussion"))
         self.tcdisc_storm = _entry("storm (Erin, AL05, WP12) — blank = pick",
                                    width=210)
@@ -17877,7 +18199,7 @@ class WeatherLauncherApp(QMainWindow):
         # has three or four aircraft in the same 4-day window — hence the ⟳
         # mission picker, so Generate plots the flight you meant rather than
         # whichever one transmitted last.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Aircraft Recon"))
         self.recon_basin = _combo(["Both basins", "Atlantic", "E. Pacific"],
                                   "Both basins", width=120)
@@ -17963,7 +18285,7 @@ class WeatherLauncherApp(QMainWindow):
             "Basin Environment",
             "Basin-wide genesis + environment — a hub basin box aims all of "
             "these at once."))
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Trop Outlook"))
         self.trop_outlook_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"],
                                          "Atlantic", width=130)
@@ -17978,7 +18300,7 @@ class WeatherLauncherApp(QMainWindow):
         # Deep-layer shear favorability map (companion to the basin outlook;
         # ATL shares the outlook's composite-IR grid cache, WPac the SLIDER
         # GeoColor fetch, so running outlook+shear costs one background fetch).
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Wind Shear"))
         self.shear_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"], "Atlantic", width=130)
         r.addWidget(self.shear_basin)
@@ -17995,7 +18317,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # SST + surface currents (split out of the ATL outlook 2026-07;
         # the RTOFS cache file is global, so both basins share one download).
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Ocean / SST"))
         self.sst_basin = _combo(["Atlantic", "E. Pacific", "W. Pacific"], "Atlantic", width=130)
         r.addWidget(self.sst_basin)
@@ -18008,7 +18330,7 @@ class WeatherLauncherApp(QMainWindow):
         # download serves every region (cached like RTOFS). fhr=0 is the analysis
         # nowcast; a forecast hour steps the same file. "Point forecast" uses the
         # lat/lon box and ignores the region.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Waves / Swell"))
         self.wave_product = _combo(
             ["Sig wave height", "Primary swell", "Wind-sea", "Swell trains",
@@ -18034,7 +18356,7 @@ class WeatherLauncherApp(QMainWindow):
         # NOT basin-scoped, so it stays out of _specialty_basin_rows. The
         # interactive browser tool in bathy/ is the other half of this product —
         # that one is for exploring, this one renders a briefing image.
-        r = _hrow(trop)
+        r = _hrow(trop, flow=True)
         r.addWidget(_bold("Bathymetry"))
         self.bathy_product = _combo(
             ["Depth map", "Slope", "Ruggedness", "Profile (route)", "Spot depth"],
@@ -18055,7 +18377,7 @@ class WeatherLauncherApp(QMainWindow):
             "  @track.gpx · @area.geojson           (a file)\n"
             "For a profile you can also type waypoints: 36.8,-121.8 36.7,-122.2\n"
             "Ambiguous input is reported on the map, never silently guessed.")
-        r.addWidget(self.bathy_loc, 1)
+        r.addWidget(self.bathy_loc)
         self.bathy_span = _entry("span °", width=64)
         self.bathy_span.setToolTip("Box size in degrees when the location is a "
                                    "single point (default 0.5, or 0.2 for a spot "
@@ -18077,9 +18399,9 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Meteograms ---
         met = sub_pages["Meteograms"]
-        r = _hrow(met)
+        r = _hrow(met, flow=True)
         r.addWidget(_bold("Meteogram"))
-        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao, 1)
+        self.meteogram_icao = _entry("ICAO"); r.addWidget(self.meteogram_icao)
         _LazyCompleter(self.meteogram_icao, _airport_items, self)
         met_map_b = _btn("🗺", self.on_meteogram_map, width=32, kind="outline")
         met_map_b.setToolTip("Pick the station on a map — nearest site to the "
@@ -18089,10 +18411,10 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_meteogram, width=60))
 
-        r = _hrow(met)
+        r = _hrow(met, flow=True)
         r.addWidget(_bold("Fcst Meteo"))
         self.fcst_meteo_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.fcst_meteo_loc, 1)
+        r.addWidget(self.fcst_meteo_loc)
         _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
         self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
         r.addStretch(1)
@@ -18102,10 +18424,10 @@ class WeatherLauncherApp(QMainWindow):
         # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
         # wind/precip/MSLP/CAPE), the confidence companion to the deterministic
         # meteogram above. Any lat/lon worldwide; long fetch, emits PROGRESS.
-        r = _hrow(met)
+        r = _hrow(met, flow=True)
         r.addWidget(_bold("Ens Plume"))
         self.gefs_plume_loc = _entry("ICAO or lat/lon (e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.gefs_plume_loc, 1)
+        r.addWidget(self.gefs_plume_loc)
         _LazyCompleter(self.gefs_plume_loc, _airport_items, self)
         self.gefs_plume_hours = _entry("horizon 120 or 0-240/6", width=140)
         r.addWidget(self.gefs_plume_hours)
@@ -18116,7 +18438,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Windrose ---
         wind = sub_pages["Windrose"]
-        r = _hrow(wind)
+        r = _hrow(wind, flow=True)
         r.addWidget(_bold("Windrose"))
         self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
         _LazyCompleter(self.windrose_icao, _airport_items, self)
@@ -18153,9 +18475,9 @@ class WeatherLauncherApp(QMainWindow):
             "twilight."))
 
         # Row 0 — Astro: sun/moon rise-set, twilight, moon phase (astro.py).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Astro"))
-        self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc, 1)
+        self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc)
         _LazyCompleter(self.astro_loc, _world_airport_items, self)
         self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
@@ -18200,7 +18522,7 @@ class WeatherLauncherApp(QMainWindow):
             "propagation."))
 
         # Row 1 — OVATION polar aurora disc (space_wx.py aurora).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Aurora (polar disc)"))
         self.spacewx_product = _combo(["aurora"], "aurora", width=96)
         r.addWidget(self.spacewx_product)
@@ -18215,7 +18537,7 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_aurora_row = r.parentWidget()
 
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("Space Weather"))
         self.spacewx_chart = _combo(["swx", "bands"], "swx", width=96)
         r.addWidget(self.spacewx_chart)
@@ -18225,7 +18547,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_space_wx_chart, width=60))
 
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
-        r = _hrow(spacewx)
+        r = _hrow(spacewx, flow=True)
         r.addWidget(_bold("HF Propagation"))
         self.radiohf_product = _combo(["muf", "fof2", "drap", "grayline"],
                                       "muf", width=110)
@@ -18237,7 +18559,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Climate & Teleconnections (the slow modes that steer weeks-seasons)
         clim = sub_pages["Climate"]
-        r = _hrow(clim)
+        r = _hrow(clim, flow=True)
         r.addWidget(_bold("Climate / Teleconnections"))
         self.climate_product = _combo(
             ["MJO phase diagram", "ENSO monitor", "Teleconnections (AO/NAO/PNA)"],
@@ -18251,7 +18573,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_btn("Generate", self.on_run_climate, width=60))
 
         # Departure-from-normal maps: GFS analysis − NCEP 1991-2020 daily LTM.
-        r = _hrow(clim)
+        r = _hrow(clim, flow=True)
         r.addWidget(_bold("Anomaly maps"))
         self.anomaly_product = _combo(
             ["500-hPa height", "2-m temperature", "MSLP"],
@@ -18270,7 +18592,7 @@ class WeatherLauncherApp(QMainWindow):
         # CFSv2 seasonal outlooks — the same departure-from-normal idea as the
         # row above, but for next month/season instead of today, and against the
         # MODEL's own hindcast climatology so its seasonal drift cancels.
-        r = _hrow(clim)
+        r = _hrow(clim, flow=True)
         r.addWidget(_bold("CFS Seasonal"))
         self.cfs_product = _combo(
             ["2-m temperature", "Precipitation", "Sea-surface temp",
@@ -18301,7 +18623,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # The time-series half: the ENSO plume everyone watches, and a
         # month-by-month outlook for one point.
-        r = _hrow(clim)
+        r = _hrow(clim, flow=True)
         r.addWidget(_bold("CFS ENSO / Point"))
         self.cfs_plume_product = _combo(
             ["Niño-3.4 plume", "Niño-3 plume", "Niño-4 plume",
@@ -18310,7 +18632,7 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.cfs_plume_product)
         self.cfs_meteo_loc = _entry("point outlook: ICAO or lat/lon "
                                     "(e.g. KATL or 34.1/-84.8)")
-        r.addWidget(self.cfs_meteo_loc, 1)
+        r.addWidget(self.cfs_meteo_loc)
         _LazyCompleter(self.cfs_meteo_loc, _airport_items, self)
         gl = QLabel("plume = 9-month ENSO tracks · point = monthly T/precip bars")
         gl.setObjectName("Muted"); r.addWidget(gl)
@@ -18320,7 +18642,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Hydrology: NOAA National Water Model / NWPS river flood & flow ---
         hyd = sub_pages["Hydrology"]
-        r = _hrow(hyd)
+        r = _hrow(hyd, flow=True)
         r.addWidget(_bold("River Flood / Streamflow"))
         self.hydro_product = _combo(
             ["Flood status (observed)", "Flood outlook (forecast)", "Streamflow"],
@@ -18340,10 +18662,10 @@ class WeatherLauncherApp(QMainWindow):
         # click 🗺 to pick a gauge on a map) and get its stage trace +
         # flood-category bands (the same 'gauge' product the click-to-inspect
         # "River gauge here" menu produces).
-        r = _hrow(hyd)
+        r = _hrow(hyd, flow=True)
         r.addWidget(_bold("Single River Gauge"))
         self.hydro_gauge_loc = _entry("UGC (GAC117), gauge id (LWRG1), ICAO, or lat/lon")
-        r.addWidget(self.hydro_gauge_loc, 1)
+        r.addWidget(self.hydro_gauge_loc)
         gl = QLabel("UGC/gauge-id → that gauge · ICAO/lat-lon → nearest gauge")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
@@ -18353,7 +18675,7 @@ class WeatherLauncherApp(QMainWindow):
 
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
         snow = sub_pages["Snow"]
-        r = _hrow(snow)
+        r = _hrow(snow, flow=True)
         r.addWidget(_bold("Snow Depth / SWE / Snowfall"))
         self.snow_product = _combo(
             ["Snow depth (SNODAS)", "Snow water equiv (SNODAS)",
@@ -18377,6 +18699,9 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_snow, width=60))
         self._specialty_named_rows["snow"] = r.parentWidget()
+
+        # Every row now exists, so the rail tabs can be shrunk to their column.
+        self._fit_specialty_rails()
 
     def on_run_space_wx(self):
         # Standalone SWPC polar renderer (OVATION aurora; keyless JSON feed).
