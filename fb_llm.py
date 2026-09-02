@@ -76,6 +76,7 @@ import atexit
 import shutil
 import signal
 import logging
+import threading
 import subprocess
 import urllib.error
 import urllib.request
@@ -415,6 +416,40 @@ def unavailable_reason(task="text"):
     return ("No AI engine is set up yet. Either download the built-in local "
             "model from Settings, or add an Anthropic API key — both work, and "
             "everything else in FrostByte runs fine without either.")
+
+
+# The most recent reason `complete()` gave up, PER THREAD. See last_error().
+#
+# Thread-local and not a plain global because AI runs overlap: the GUI's
+# _run_ai keeps its workers in a set and starts each one immediately, so a
+# city discussion and a TC discussion can be inside complete() at the same
+# moment. On a module global, the second call's entry would blank the first
+# call's reason and the first would narrate "" -- back to the dead end this
+# exists to remove -- or, worse, narrate the other product's failure. Each
+# caller reads the reason on the same thread that ran the call (llm_discussion
+# warns inline, right after complete() returns), so per-thread is exactly the
+# scope that matches.
+_ERR = threading.local()
+
+
+def last_error():
+    """Plain-English reason THIS THREAD's most recent `complete()` returned None.
+
+    `complete()` never raises and says nothing in its return value about why,
+    which is the right contract for a caller that falls back -- but it left the
+    only account of the failure in a log record, and the GUI's in-process paths
+    have no visible log. A narration line that says "see the log above" is then
+    pointing at nothing. So the reason is kept here too, for that line to read.
+    Empty when this thread's last call succeeded, or when none has run yet.
+    """
+    return getattr(_ERR, "msg", "")
+
+
+def _fail(msg, *args):
+    """Log a failure, remember it for `last_error()`, and return None."""
+    _ERR.msg = (msg % args) if args else msg
+    log.warning("%s", _ERR.msg)
+    return None
 
 
 def engine_label_local():
@@ -892,8 +927,8 @@ def _local_complete(system, user, schema, max_tokens, timeout):
     try:
         resp = _post_json("/v1/chat/completions", payload, timeout)
     except Exception as e:                                 # noqa: BLE001
-        log.warning("local completion failed (%s: %s)", type(e).__name__, e)
-        return None
+        return _fail("the local model did not answer (%s: %s)",
+                     type(e).__name__, e)
 
     try:
         choice = resp["choices"][0]
@@ -902,35 +937,42 @@ def _local_complete(system, user, schema, max_tokens, timeout):
             log.warning("local completion hit max_tokens (%d) — output is "
                         "truncated; raise max_tokens", max_tokens)
     except Exception:                                      # noqa: BLE001
-        log.warning("local completion returned an unexpected shape")
-        return None
+        return _fail("the local model returned an unexpected response shape")
 
     text = _strip_think(text)
     if not text:
         # Almost always the budget being eaten by reasoning the caller never
         # sees. Say so, rather than returning a bare None.
         if think:
-            log.warning("local completion was empty — thinking consumed the "
-                        "%d-token budget before an answer; raise max_tokens or "
-                        "unset FROSTBYTE_LLM_THINK", max_tokens)
-        return None
+            return _fail("the local model returned nothing — thinking ate "
+                         "the %d-token budget before it reached an answer; "
+                         "raise max_tokens or unset FROSTBYTE_LLM_THINK",
+                         max_tokens)
+        return _fail("the local model returned an empty response")
     if schema is None:
         return text
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
-        log.warning("local completion was not valid JSON (%s)", e)
-        return None
+        return _fail("the local model's response was not valid JSON (%s)", e)
 
 
 def _claude_complete(system, user, schema, max_tokens, effort, images, model_id,
                      timeout, cache_system=False):
+    # Checked here and not only in resolve_backend(), because an explicit
+    # backend="claude" bypasses resolution entirely: a keyless install with the
+    # engine pinned to Claude used to build the whole request, ship it, and get
+    # back an SDK TypeError about authentication methods. Say the plain thing
+    # instead, before spending the round trip.
+    if not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        return _fail("no Anthropic API key is set — add one in Settings, or "
+                     "switch the AI engine to the local model")
     try:
         import anthropic
         client = anthropic.Anthropic()
     except Exception as e:                                 # noqa: BLE001
-        log.warning("anthropic init failed (%s: %s)", type(e).__name__, e)
-        return None
+        return _fail("the Anthropic client would not start (%s: %s)",
+                     type(e).__name__, e)
 
     mid = model_id or claude_model()
     kw = tuning(mid, effort=effort)
@@ -962,14 +1004,24 @@ def _claude_complete(system, user, schema, max_tokens, effort, images, model_id,
                                                "content": content}]) as s:
             resp = s.get_final_message()
     except Exception as e:                                 # noqa: BLE001
-        log.warning("claude completion failed (%s: %s)", type(e).__name__, e)
-        return None
+        # A rejected key is the one failure here a user can actually fix, and
+        # in a bare exception line it reads like any other network trouble.
+        # Name it, and say where the fix lives. getattr, because the class is
+        # not guaranteed on an old SDK -- isinstance(e, ()) is simply False.
+        if isinstance(e, getattr(anthropic, "AuthenticationError", ())):
+            return _fail("Anthropic rejected the API key (401) — it has most "
+                         "likely been revoked or rotated. Paste a current key "
+                         "into Settings, or switch the AI engine to the local "
+                         "model")
+        if isinstance(e, getattr(anthropic, "RateLimitError", ())):
+            return _fail("Anthropic rate-limited the request (429) — wait and "
+                         "run it again")
+        return _fail("the Claude call failed (%s: %s)", type(e).__name__, e)
 
     # Always check stop_reason BEFORE reading content: on a refusal `content`
     # is empty or partial, so indexing it blows up.
     if getattr(resp, "stop_reason", None) == "refusal":
-        log.warning("claude declined the request")
-        return None
+        return _fail("Claude declined to answer this request")
     if getattr(resp, "stop_reason", None) == "max_tokens":
         log.warning("claude hit max_tokens (%d) — output may be truncated",
                     max_tokens)
@@ -977,14 +1029,14 @@ def _claude_complete(system, user, schema, max_tokens, effort, images, model_id,
     # indexing content[0].
     text = next((b.text for b in resp.content if b.type == "text"), None)
     if not text:
-        return None
+        return _fail("Claude returned no text (stop_reason: %s)",
+                     getattr(resp, "stop_reason", "?"))
     if schema is None:
         return text
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
-        log.warning("claude response was not valid JSON (%s)", e)
-        return None
+        return _fail("Claude's response was not valid JSON (%s)", e)
 
 
 # House style for every product this app renders. It lives here rather than in
@@ -1021,12 +1073,16 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
     raises. A local attempt that fails falls through to Claude when Claude is
     configured, so a crashed server degrades instead of going dark.
     """
+    # This call gets its own account of itself, not the previous call's --
+    # and not a concurrent call's either, which is why _ERR is thread-local.
+    _ERR.msg = ""
     task = task or ("vision" if images else "text")
     system = (system or "") + HOUSE_STYLE
     tmo = timeout or REQUEST_TIMEOUT_S
     chosen = backend or resolve_backend(task)
     if chosen is None:
-        return None
+        return _fail("%s", unavailable_reason(task) or
+                     "no AI engine is available for this task")
 
     order = [chosen]
     # Fallback only makes sense in auto mode: an explicit backend choice is an
@@ -1053,6 +1109,14 @@ def complete(system, user, schema=None, max_tokens=4096, effort=None,
             if data is not None:
                 return {"data": data,
                         "engine": "Claude ({})".format(model_id or claude_model())}
+    if not last_error():
+        # Every road out of that loop has already recorded its own reason and
+        # must keep it -- except one, which says nothing at all: a text-only
+        # backend `continue`d past a request carrying images. Leaving that
+        # silent hands the caller the exact dead end this mechanism removes,
+        # a narration line pointing at a log that has nothing in it.
+        _fail("%s", unavailable_reason(task) or
+              "no AI engine could serve this request")
     return None
 
 

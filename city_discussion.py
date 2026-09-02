@@ -1451,7 +1451,10 @@ def llm_discussion(payload, model_id=None, backend=None):
         schema=_SCHEMA, max_tokens=24000, task="text", model_id=model_id,
         backend=backend)
     if res is None:
-        P.warn("the write failed — see the log above")
+        # fb_llm keeps the reason, because "see the log above" is a dead end on
+        # the GUI's in-process path -- there is no log on screen there at all.
+        P.warn("the write failed — " + ((fb_llm.last_error() if fb_llm else "")
+                                        or "see the log above"))
         return None
     out = normalize(res["data"])
     P.note(f"{res['engine']} returned the draft in {_time.time() - t0:.0f} s")
