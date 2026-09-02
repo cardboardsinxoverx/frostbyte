@@ -541,6 +541,16 @@ class MesoPanel(QWidget):
         # window.FB_LOAD — from then on, product switches are payload swaps
         # into the live page (camera survives, no flash), never navigations.
         self._globe_web_ready = False
+        # True once a page has finished LOADING in the pane, whatever vintage
+        # it is. Separate from _globe_web_ready on purpose: that one also
+        # demands FB_LOAD, which a globe baked before the one-viewer refactor
+        # does not answer, and the boot window must not sit on the splash
+        # waiting for an answer that is never coming. See globe_ready.
+        self._globe_up = False
+        # Whether the pane's web view can TELL us it finished loading. A view
+        # without the signal (a Qt build without it, a stub) is never going
+        # to report, so nothing may wait on it. See globe_ready.
+        self._globe_watches_load = False
         # The forecast model the user actually chose, parked while a
         # GFS-only domain forces the combo to GFS (see _sync_buttons).
         self._model_parked = None
@@ -2333,6 +2343,7 @@ class MesoPanel(QWidget):
             sig = getattr(web, "loadFinished", None)
             if hasattr(sig, "connect"):
                 sig.connect(self._globe_load_done)
+                self._globe_watches_load = True
             self.stack.addWidget(pane)
         if self._swap_payload(path):
             # The viewer is live: hand it the new payload in place. Every
@@ -2343,11 +2354,13 @@ class MesoPanel(QWidget):
         elif os.path.abspath(path) != os.path.abspath(self._globe_path or "-"):
             self._globe_path = path
             self._globe_web_ready = False
+            self._globe_up = False
             self._globe_web.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         else:
             # Same file rebuilt in place (same level, same day): the URL is
             # unchanged, so only a reload shows the fresh field.
             self._globe_web_ready = False
+            self._globe_up = False
             self._globe_web.reload()
         is_prev = getattr(owner, "_is_preview_path", None)
         self._set_globe_saved(not is_prev(path) if is_prev else False)
@@ -2361,6 +2374,11 @@ class MesoPanel(QWidget):
         baked before the one-viewer refactor doesn't, and 'swapping' into it
         would run a harmless no-op while the screen kept the old product."""
         self._globe_web_ready = False
+        # A load that FINISHED, however it went: the boot window is waiting
+        # to stop waiting, and a page that failed is not going to get better
+        # for being sat on. Only the FB_LOAD road below cares whether it
+        # actually worked.
+        self._globe_up = True
         if not ok or self._globe_web is None:
             return
         page = getattr(self._globe_web, "page", None)
@@ -2488,6 +2506,39 @@ class MesoPanel(QWidget):
         newest = getattr(self._owner, "_mapwin_globe_newest", lambda: None)()
         if newest and self.show_globe(newest):
             self._globe_landed = True
+
+    def globe_ready(self):
+        """True when the landing pane has a page up AT A SIZE — the boot
+        window's wait condition, and why the tab is browsable the moment the
+        splash goes.
+
+        Both halves matter, and for the reasons StormGlobeWindow.globe_ready
+        spells out. A QWebEngineView handed a URL and nothing else is a WHITE
+        pane wearing the panel's chrome -- but a finished load is not enough
+        either: a view that has never been laid out hands its page no size,
+        the canvas comes out ONE PIXEL SQUARE, and loadFinished fires over
+        that quite happily. Reasoning that "the payload is baked in, so a
+        finished load IS a drawn map" is true of the document and false of
+        the pixels, and it is how the splash used to close on a black globe.
+        _layout_web_tabs gives this tab real geometry before the warm-up, so
+        the width test is satisfied honestly rather than waited out -- but it
+        is tested here too, because if that pass ever misses a tab (it matches
+        on tab NAMES) this must not be able to claim it drew something.
+
+        A panel that never landed — no WebEngine, nothing built yet — is
+        ready by definition, and so is one whose view cannot report a load,
+        or cannot say how wide it is: a boot must not wait on a page that
+        will never come, or on an answer nothing will ever give."""
+        if self._globe_pane is None or self._globe_web is None:
+            return True
+        if not self._globe_watches_load:
+            return True
+        try:
+            if self._globe_web.width() <= 1:
+                return False
+        except (RuntimeError, AttributeError):
+            return True              # cannot say; never stall a boot on that
+        return bool(self._globe_up)
 
     def showEvent(self, ev):
         super().showEvent(ev)

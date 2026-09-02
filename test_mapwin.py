@@ -48,7 +48,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt                          # noqa: E402
 import pytest                                            # noqa: E402
 from PyQt6.QtCore import (Qt, QBuffer,                   # noqa: E402
-                          QIODevice)
+                          QIODevice, pyqtSignal)
 from PyQt6.QtGui import QColor, QPixmap                  # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QComboBox,    # noqa: E402
                              QPushButton, QWidget)
@@ -2680,3 +2680,111 @@ def test_only_one_thing_lands_the_globe(win, monkeypatch):
     win.region.setCurrentText("Global")
     win.warm_start()
     assert calls == [], "warm_start navigated the globe pane"
+
+
+class _StubLoadingWeb(_StubWeb):
+    """A stub web view that can REPORT, the way a QWebEngineView does: the
+    boot window's wait is on loadFinished, so a stub without it would make
+    every landing look like it never came up."""
+    loadFinished = pyqtSignal(bool)
+
+    def setUrl(self, url):
+        super().setUrl(url)             # the load is now in flight, not done
+
+
+def test_the_landing_is_not_ready_until_its_page_has_loaded(
+        win, tmp_path, monkeypatch):
+    """Evan: "the 300 mb wind chart should be loaded when the splash screen
+    of the app closes ... not be white." A QWebEngineView handed a URL and
+    nothing else paints a blank rectangle the size of the map, so the boot
+    window waits on THIS: True only once the page it navigated to has
+    finished loading."""
+    f = tmp_path / "global_300mb.html"
+    f.write_text("<html></html>")
+    web = _StubLoadingWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda sub: str(f), raising=False)
+    assert win.globe_ready(), "a panel that never landed is not something to wait on"
+    win.land_on_globe()
+    assert not win.globe_ready(), "the boot would close the splash over a loading page"
+    web.loadFinished.emit(True)
+    assert win.globe_ready()
+    # and a navigation away puts it back in flight
+    g = tmp_path / "global_500mb.html"
+    g.write_text("<html></html>")
+    win.show_globe(str(g))
+    assert not win.globe_ready()
+    # a load that FAILED still ends the wait: a broken page does not get
+    # better for being sat on, and the splash is not the place to find out
+    web.loadFinished.emit(False)
+    assert win.globe_ready()
+
+
+def test_a_web_view_that_cannot_report_is_never_waited_on(
+        win, tmp_path, monkeypatch):
+    """A view with no loadFinished (an older Qt, a stub) will never say it
+    landed. Waiting on that would spend the boot window's whole leash on
+    silence, so it reads as ready."""
+    f = tmp_path / "global_300mb.html"
+    f.write_text("<html></html>")
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda sub: str(f), raising=False)
+    win.land_on_globe()
+    assert win.globe_ready()
+
+
+def test_a_sizeless_view_cannot_claim_the_landing_is_ready(
+        win, tmp_path, monkeypatch):
+    """The OTHER half of the wait -- the half 4cd80dc fixed on the storm
+    globe and left off this one.
+
+    A QWebEngineView that has never been laid out hands its page no size and
+    the canvas comes out one pixel square. loadFinished fires over that quite
+    happily, so "the page finished loading" alone reported ready over a map
+    that had drawn nothing, and the tab opened black. _layout_web_tabs is
+    what normally keeps it from happening; this is what catches it when that
+    pass misses -- it matches on tab NAMES, so a rename is all it takes."""
+    f = tmp_path / "global_300mb.html"
+    f.write_text("<html></html>")
+    web = _StubLoadingWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    monkeypatch.setattr(owner(), "_mapwin_globe_product_path",
+                        lambda sub: str(f), raising=False)
+    win.land_on_globe()
+    web.loadFinished.emit(True)
+    assert win.globe_ready(), "a laid-out view that finished loading is ready"
+
+    web.resize(1, web.height())
+    assert not win.globe_ready(), (
+        "a one-pixel view claimed it had a drawn map on it")
+
+
+def test_the_boot_starts_the_landing_before_it_waits_on_it():
+    """The two halves of "ready to browse when the splash closes": the
+    landing is started with the imagery fetches, and the wait for it comes
+    after them -- so the page loads THROUGH those seconds instead of after
+    them. Started later than the wait would mean waiting the full leash on
+    every launch."""
+    import inspect
+    src = inspect.getsource(
+        frostbyte_gui.WeatherLauncherApp.prewarm_imagery)
+    start = src.index("meso.land_on_globe()")
+    wait = src.index("boot.wait(meso.globe_ready")
+    assert start < wait, "the boot waits on a landing it has not started"
+    assert src.index("panel.warm()") < start, (
+        "the landing no longer overlaps the imagery fetches")
+
+
+def test_the_embedded_pane_is_dark_before_its_page_paints():
+    """Qt paints a web view WHITE until the document has a background of its
+    own, which is the white pane itself while a page loads. The pane is
+    given the viewer's own background instead."""
+    import inspect
+    src = inspect.getsource(
+        frostbyte_gui.WeatherLauncherApp._mapwin_web_view)
+    assert "setBackgroundColor" in src and 'C("terminal_bg")' in src

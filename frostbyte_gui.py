@@ -3661,6 +3661,15 @@ class StormGlobeWindow(QWidget):
         # one platform or the other.
         self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._ready = False
+        # A load that FINISHED, however it went, and whether one was ever
+        # STARTED. Both separate from _ready, which means "a page loaded
+        # successfully and will answer FB_LOAD" and is what the payload-swap
+        # road tests. The boot wait needs the other question -- is there still
+        # something coming? -- and answering it with _ready made a failed load
+        # and a globe that was never handed a page both look like a load still
+        # in flight, and spent the wait's whole leash on each. See globe_ready.
+        self._up = False
+        self._navigated = False
         self._has_env = False       # does the page on screen carry fields?
         self._text_busy = False
         self._text_queued = None
@@ -3891,6 +3900,8 @@ class StormGlobeWindow(QWidget):
             return
         self._path = path
         self._ready = False
+        self._up = False
+        self._navigated = True
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
 
     def _swap_payload(self, path):
@@ -3922,6 +3933,10 @@ class StormGlobeWindow(QWidget):
         return True
 
     def _load_done(self, ok):
+        # Whatever the outcome: the load is OVER, and a page that failed is
+        # not going to get better for being sat on at a splash screen. Only
+        # _ready -- the payload-swap road -- cares whether it worked.
+        self._up = True
         self._ready = bool(ok)
         if ok:
             self._timer.start(self.POLL_MS)
@@ -3929,23 +3944,35 @@ class StormGlobeWindow(QWidget):
     def globe_ready(self):
         """Has a page actually landed AT A SIZE? What the boot window waits on.
 
-        Both halves matter. A QWebEngineView handed a page that has not
-        finished loading is a blank rectangle the size of the map — but a
-        finished load is not enough either, because a view that has never
-        been laid out hands the page no size to work with and its canvas
-        comes out one pixel square. loadFinished fires over that quite
-        happily, which is how the splash used to close on a black globe.
+        Three questions, in the order that keeps the boot honest AND short.
 
-        The width check is the cheap synchronous half of that: no geometry,
-        no page. main() lays the window out before the warm-up so this is
-        satisfied honestly rather than waited out.
+        SIZE first. A view that has never been laid out hands its page no
+        size and the canvas comes out one pixel square; loadFinished fires
+        over that quite happily, which is how the splash used to close on a
+        black globe. main() lays the window out before the warm-up, so this
+        is satisfied honestly rather than waited out.
+
+        Then: was a page ever HANDED to the view? On a first launch there is
+        no cached build, so rebuild() starts its subprocess and navigates
+        nothing — there is no load in flight and none coming within the
+        leash. Waiting cost eight seconds of dead splash on exactly the
+        launch that can least afford it, the first one after an install.
+
+        Then: is the load OVER? Over, not successful — a page that failed is
+        not going to get better for being sat on, and the splash is not the
+        place to find out. This is the same reading MesoPanel takes, and the
+        reason both are now `_up` rather than the success flag: `_ready` says
+        a page loaded and will answer FB_LOAD, which is the payload-swap
+        road's question, not the boot's.
         """
-        if not self._ready:
-            return False
         try:
-            return self._view.width() > 1
+            if self._view.width() <= 1:
+                return False
         except RuntimeError:
             return True                  # the view is gone; do not stall boot
+        if not self._navigated:
+            return True
+        return bool(self._up)
 
     # -- the pick ----------------------------------------------------------
     def _poll(self):

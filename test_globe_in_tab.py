@@ -351,13 +351,47 @@ def test_a_view_with_no_geometry_is_not_ready(win):
     'ready' over a map that had drawn nothing, and both tabs opened black and
     filled in seconds later."""
     globe = win._storm_globe_win
-    was = globe._ready
+    was = (globe._ready, globe._up, globe._navigated)
     try:
-        globe._ready = True
+        # Everything EXCEPT the geometry says the page is up and done, so
+        # the width is the only thing left that can veto it.
+        globe._ready = globe._up = globe._navigated = True
         real = globe._view.width()
         assert globe.globe_ready() == (real > 1)
     finally:
-        globe._ready = was
+        globe._ready, globe._up, globe._navigated = was
+
+
+def test_a_globe_that_was_never_handed_a_page_is_not_waited_on(win):
+    """First launch after an install: there is no cached build, so rebuild()
+    starts its subprocess and navigates NOTHING. No load is in flight and
+    none is coming inside the leash, so the wait was eight seconds of dead
+    splash on the one launch that can least afford it."""
+    globe = win._storm_globe_win
+    was = (globe._ready, globe._up, globe._navigated)
+    try:
+        globe._ready = globe._up = globe._navigated = False
+        assert globe._view.width() > 1, "fixture precondition: laid out"
+        assert globe.globe_ready(), "the boot waited on a page nobody asked for"
+    finally:
+        globe._ready, globe._up, globe._navigated = was
+
+
+def test_a_load_that_failed_still_ends_the_wait(win):
+    """A page that failed is not going to get better for being sat on, and a
+    splash screen is not the place to find out it broke. The same reading
+    MesoPanel._globe_load_done takes."""
+    globe = win._storm_globe_win
+    was = (globe._ready, globe._up, globe._navigated)
+    try:
+        globe._navigated = True
+        globe._up = globe._ready = False
+        assert not globe.globe_ready(), "a load in flight is still a wait"
+        globe._load_done(False)                    # Chromium: it did not load
+        assert not globe._ready, "a failed load must not arm the swap road"
+        assert globe.globe_ready(), "the boot sat on a page that had failed"
+    finally:
+        globe._ready, globe._up, globe._navigated = was
 
 
 def test_the_page_is_not_handed_over_before_the_widget_is_laid_out(win):
