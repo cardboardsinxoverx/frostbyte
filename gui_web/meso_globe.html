@@ -58,7 +58,10 @@
 <script type="application/json" id="fb-data">__FB_MESO_DATA__</script>
 <script>__FB_CORE_JS__</script>
 <script>__FB_COAST_JS__</script>
+<script>__FB_LAKES_JS__</script>
+<script>__FB_RIVERS_JS__</script>
 <script>__FB_BORDERS_JS__</script>
+<script>__FB_COUNTIES_JS__</script>
 <script>
 /* FrostByte global mesoanalysis — the field is DATA in this page, not a
    picture of data. Pan and zoom are canvas transforms over an array that is
@@ -1987,15 +1990,35 @@
       ctx.lineWidth = 1;
     }
 
-    /* political borders — countries always, states/provinces once the
-       zoom makes them geography instead of noise, drawn UNDER the country
-       lines. Same Natural Earth cache the charts draw borders from. */
+    /* lakes and rivers — Natural Earth 10m physical layers, the same tier
+       COAST is drawn from. Gated by zoom like the political tiers below: a
+       world view showing every mapped creek is ink, not information. Rivers
+       get the tighter gate — a river network is thousands of thin lines
+       where lakes are a few hundred closed shapes, so it earns the same
+       zoom weather_maps._draw_us_counties needed before a county mesh
+       stopped reading as texture. */
     function strokeLines(L, style, lw) {
       ctx.strokeStyle = style; ctx.lineWidth = lw;
       ctx.beginPath();
       for (var s2 = 0; s2 < L.length; s2++) strokePair(L[s2][0], L[s2][1]);
       ctx.stroke();
     }
+    if (typeof LAKES !== "undefined" && LAKES.length && vspan < 70)
+      strokeLines(LAKES,
+                  TH ? hexA(TH.accent, 0.40) : "rgba(140,180,215,.38)", 0.8);
+    if (typeof RIVERS !== "undefined" && RIVERS.length && vspan < 26)
+      strokeLines(RIVERS,
+                  TH ? hexA(TH.accent, 0.32) : "rgba(140,180,215,.30)", 0.6);
+
+    /* political borders — countries always, states/provinces once the zoom
+       makes them geography instead of noise, counties (US only) once
+       they're the tightest thing on screen and not texture over it. Each
+       tier drawn UNDER the one coarser than it. Same Natural Earth cache
+       (and, for counties, the same Census/metpy one) the charts draw
+       borders from. */
+    if (typeof COUNTIES !== "undefined" && COUNTIES.length && vspan < 11)
+      strokeLines(COUNTIES,
+                  TH ? hexA(TH.accent, 0.16) : "rgba(140,180,215,.16)", 0.5);
     if (typeof BORDERS1 !== "undefined" && BORDERS1.length && vspan < 70)
       strokeLines(BORDERS1,
                   TH ? hexA(TH.accent, 0.30) : "rgba(140,180,215,.28)", 0.7);

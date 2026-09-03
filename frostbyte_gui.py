@@ -3728,7 +3728,7 @@ class StormGlobeWindow(QWidget):
     #
     # Reparented, never rebuilt — the page on screen, the camera the user
     # spun it to, and any build in flight are all state on this widget, and
-    # a rebuild costs a subprocess and a 13 MB page. Straight from MesoPanel,
+    # a rebuild costs a subprocess and a 18 MB page. Straight from MesoPanel,
     # which does the same trip for the mesoanalysis pane.
     @property
     def popped_out(self):
@@ -4169,7 +4169,7 @@ class StormGlobeWindow(QWidget):
         # Closing the ENLARGED window returns the globe to the Tropical tab
         # instead of tearing it down: the page, the camera and any build in
         # flight live on this widget, and a close here means "done with the
-        # big view", not "throw away the 13 MB page and start again". Ahead
+        # big view", not "throw away the 18 MB page and start again". Ahead
         # of the teardown below, which is for the globe going away for good.
         if self.popped_out:
             ev.ignore()
@@ -19331,7 +19331,7 @@ class WeatherLauncherApp(QMainWindow):
         The other seven keep the picker, which is why the panel is hosted
         per-tab rather than swapped globally.
 
-        Lazily: the globe is a 13 MB page a subprocess builds in two stages,
+        Lazily: the globe is a 18 MB page a subprocess builds in two stages,
         and paying for it on every launch whether or not the tab is opened
         is the reason it used to be a window you asked for.
 
@@ -19344,7 +19344,7 @@ class WeatherLauncherApp(QMainWindow):
             # NOT during construction. _apply_specialty_mode fires while
             # setup_specialty_plots_tab is still adding sub-tabs, and building
             # a QWebEngineView there aborts the process outright — and would
-            # make every GUI test that constructs a launcher pay for a 13 MB
+            # make every GUI test that constructs a launcher pay for a 18 MB
             # page and a web process it never looks at. The flag is set once
             # the window is up (see prewarm_imagery).
             return False
@@ -21251,7 +21251,7 @@ class WeatherLauncherApp(QMainWindow):
 
         One window, kept: it is meant to stay up beside the rows and be
         picked from more than once, and a second copy would be a second web
-        process holding a second copy of the same 13 MB page.
+        process holding a second copy of the same 18 MB page.
         """
         if fb_storm_globe is None or not HAVE_WEBENGINE:
             self._error("The storm globe needs QtWebEngine and "

@@ -90,7 +90,7 @@ def test_the_picker_is_parked_not_stacked(win):
 
 
 def test_the_other_tabs_still_get_the_picker(win):
-    """Only Tropical's map is the globe. Snow does not want a 13 MB page to
+    """Only Tropical's map is the globe. Snow does not want a 18 MB page to
     pick a region box off."""
     for name in ("Climate", "Snow", "Aviation"):
         _goto(win, name)
@@ -103,7 +103,7 @@ def test_the_globe_is_built_once_and_kept(win):
     first = win._storm_globe_win
     _goto(win, "Climate")
     _goto(win, "Tropical")
-    assert win._storm_globe_win is first, "a second 13 MB page was built"
+    assert win._storm_globe_win is first, "a second 18 MB page was built"
     assert first.parentWidget() is win._specialty_rail_hosts["Tropical"]
 
 

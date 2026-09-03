@@ -454,7 +454,10 @@ def write_viewer(data, out_path, template=None):
     return fb_web_assets.bake(
         template or TEMPLATE, out_path, data, PLACEHOLDER,
         assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
-                "__FB_BORDERS_JS__": fb_web_assets.borders_js()})
+                "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
+                "__FB_LAKES_JS__": fb_web_assets.lakes_js(),
+                "__FB_RIVERS_JS__": fb_web_assets.rivers_js(),
+                "__FB_COUNTIES_JS__": fb_web_assets.counties_js()})
 
 
 def emit(out_dir, basename, tiles, meta=None):

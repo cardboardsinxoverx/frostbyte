@@ -72,6 +72,37 @@ def core_js():
     return _read("fb_core.js")
 
 
+def _lines_from_geoms(geoms, tol, nd):
+    """Polylines out of an iterable of shapely geometries, simplified and
+    rounded for the wire — the one ring-extraction rule every Natural
+    Earth / metpy layer this module bakes shares: a polygon contributes its
+    exterior ring, a line contributes itself, anything else (rare on these
+    datasets) is skipped. `tol` is a Douglas-Peucker tolerance in degrees,
+    `nd` the decimal places coordinates round to afterward."""
+    out = []
+    for geom in geoms:
+        g = geom.simplify(tol, preserve_topology=False) if tol else geom
+        for p in getattr(g, "geoms", [g]):
+            if p.geom_type == "Polygon":
+                rings = [p.exterior]
+            elif p.geom_type == "LineString":
+                rings = [p]
+            else:
+                continue
+            for r in rings:
+                xs, ys = r.xy
+                if len(xs) >= 2:
+                    out.append([[round(x, nd) for x in xs],
+                                [round(y, nd) for y in ys]])
+    return out
+
+
+def _ne_geoms(category, name):
+    import cartopy.io.shapereader as shpreader
+    path = shpreader.natural_earth(resolution="10m", category=category, name=name)
+    return shpreader.Reader(path).geometries()
+
+
 _borders_memo = None
 
 
@@ -81,11 +112,15 @@ def borders_js():
 
     Serialized from the SAME cartopy Natural Earth cache the charts draw
     their borders from — 10m admin-0 boundary lines and 10m admin-1
-    polygons — simplified for the wire: countries at 0.02° with 2-decimal
-    points (~330 KB), states at 0.1° with 1-decimal points, because the
-    viewer only shows them zoomed in past the point that tolerance matters.
-    The admin-1 rings retrace coastlines the way the charts' STATES feature
-    does; drawn under the coastline stroke, that reads as one line.
+    polygons — at COAST's own fidelity policy (fb_pickmap_geo: "10m
+    EVERYWHERE", rounded to 0.01°) rather than the coarser simplification
+    this used to carry: states were 0.1°/1-decimal, blocky enough at a
+    zoomed-in sector to read as noise instead of the state line it was.
+    Countries ~410 KB, states ~4.6 MB — states cost more because there are
+    thousands of admin-1 regions worldwide, not because either tier is
+    simplified less carefully than the other. The admin-1 rings retrace
+    coastlines the way the charts' STATES feature does; drawn under the
+    coastline stroke, that reads as one line.
 
     Never fatal: a missing shapefile cache yields empty arrays and a logged
     warning, and the viewer draws a map with no borders rather than no map
@@ -95,31 +130,12 @@ def borders_js():
         return _borders_memo
     import logging
 
-    def lines_from(name, tol, nd):
-        import cartopy.io.shapereader as shpreader
-        path = shpreader.natural_earth(resolution="10m",
-                                       category="cultural", name=name)
-        out = []
-        for geom in shpreader.Reader(path).geometries():
-            g = geom.simplify(tol, preserve_topology=False)
-            for p in getattr(g, "geoms", [g]):
-                if p.geom_type == "Polygon":
-                    rings = [p.exterior]
-                elif p.geom_type == "LineString":
-                    rings = [p]
-                else:
-                    continue
-                for r in rings:
-                    xs, ys = r.xy
-                    if len(xs) >= 2:
-                        out.append([[round(x, nd) for x in xs],
-                                    [round(y, nd) for y in ys]])
-        return out
-
     b0, b1 = [], []
     try:
-        b0 = lines_from("admin_0_boundary_lines_land", 0.02, 2)
-        b1 = lines_from("admin_1_states_provinces", 0.1, 1)
+        b0 = _lines_from_geoms(
+            _ne_geoms("cultural", "admin_0_boundary_lines_land"), 0.01, 2)
+        b1 = _lines_from_geoms(
+            _ne_geoms("cultural", "admin_1_states_provinces"), 0.01, 2)
     except Exception as e:                                     # noqa: BLE001
         logging.warning("borders_js: no political borders for the viewer "
                         "(%s) — the map ships without them", e)
@@ -128,6 +144,97 @@ def borders_js():
                      + "var BORDERS1 = "
                      + json.dumps(b1, separators=(",", ":")) + ";")
     return _borders_memo
+
+
+_lakes_memo = None
+
+
+def lakes_js():
+    """Lake shorelines as JS `var LAKES = [...]`, same [[lons],[lats]] shape
+    as COAST — Natural Earth 10m physical `lakes`, at COAST's own fidelity
+    (0.01°, see borders_js). Left un-filtered by size or rank at bake time;
+    the viewer's own zoom gate (meso_globe.html) is what keeps farm ponds
+    off the world view, the same way it gates the political tiers.
+
+    Never fatal: a missing shapefile cache yields an empty array and a
+    logged warning, same degrade rule as borders_js."""
+    global _lakes_memo
+    if _lakes_memo is not None:
+        return _lakes_memo
+    import logging
+    lakes = []
+    try:
+        lakes = _lines_from_geoms(_ne_geoms("physical", "lakes"), 0.01, 2)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("lakes_js: no lake geometry for the viewer "
+                        "(%s) — the map ships without them", e)
+    _lakes_memo = "var LAKES = " + json.dumps(lakes, separators=(",", ":")) + ";"
+    return _lakes_memo
+
+
+_rivers_memo = None
+
+
+def rivers_js():
+    """River centerlines as JS `var RIVERS = [...]` — Natural Earth 10m
+    physical `rivers_lake_centerlines`, same shape, tier and un-filtered
+    treatment as lakes_js. The viewer gates these to a tighter zoom than
+    lakes: a river network is thousands of thin lines rather than a few
+    hundred closed shapes, and weather_maps._draw_us_counties already
+    learned that lesson for county meshes at continental scale ("even a
+    promoted mesh turned the eastern US into texture") — same risk here.
+
+    Never fatal: a missing shapefile cache yields an empty array and a
+    logged warning, same degrade rule as borders_js."""
+    global _rivers_memo
+    if _rivers_memo is not None:
+        return _rivers_memo
+    import logging
+    rivers = []
+    try:
+        rivers = _lines_from_geoms(
+            _ne_geoms("physical", "rivers_lake_centerlines"), 0.01, 2)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("rivers_js: no river geometry for the viewer "
+                        "(%s) — the map ships without them", e)
+    _rivers_memo = "var RIVERS = " + json.dumps(rivers, separators=(",", ":")) + ";"
+    return _rivers_memo
+
+
+_counties_memo = None
+
+
+def counties_js():
+    """US county lines as JS `var COUNTIES = [...]` — the same Census
+    shapefile (metpy's USCOUNTIES) weather_maps._draw_us_counties draws on
+    the static charts, read at its finest '500k' tier. The globe has no
+    span-tiered rescale the way the matplotlib charts do (coarser scale as
+    the view widens); it ships one set and leans on the viewer's single
+    zoom gate to hold it off until counties are "the subject" rather than
+    texture — so the shipped set has to be the one that looks right at the
+    tight zoom that earns it, not the one that looks right at every zoom.
+
+    US-only, unlike every other layer here: Natural Earth has no worldwide
+    admin-2 (county-equivalent) set, and the suite has never asked for one.
+
+    Never fatal: no metpy, or a missing shapefile cache, is a viewer with
+    no county layer rather than a failed bake — same degrade rule as
+    borders_js."""
+    global _counties_memo
+    if _counties_memo is not None:
+        return _counties_memo
+    import logging
+    counties = []
+    try:
+        from metpy.plots import USCOUNTIES
+        counties = _lines_from_geoms(
+            USCOUNTIES.with_scale("500k").geometries(), 0.01, 2)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("counties_js: no county geometry for the viewer "
+                        "(%s) — the map ships without them", e)
+    _counties_memo = ("var COUNTIES = "
+                      + json.dumps(counties, separators=(",", ":")) + ";")
+    return _counties_memo
 
 
 def coastline_js():

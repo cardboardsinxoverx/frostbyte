@@ -1661,9 +1661,15 @@ def test_zooming_in_never_grows_the_render_buffer_past_the_screen(page):
       };
       const seen = [];
       for (var n = 0; n < 7; n++) {
-        for (var i = 0; i < 3; i++)
+        for (var i = 0; i < 3; i++) {
+          // the ops recorder retains every moveTo/lineTo it sees; with the
+          // full political/hydro layer stack that is real memory across
+          // seven un-cleared repaints, and this test only ever reads
+          // `sizes`, so the geography census is dead weight here.
+          r.el('cv')._ctx.ops.length = 0;
           cv.dispatch('wheel', {deltaY: -120, clientX: 700, clientY: 400,
                                 preventDefault: function () {}});
+        }
         sizes = [];
         r.settle();                        // the full-quality repaint
         var mx = 0;
@@ -1686,9 +1692,14 @@ def test_the_fill_still_answers_after_zooming_in(page):
     its fill and still report the product under the cursor."""
     got = _run(page, """
       const cv = r.el('cv');
-      for (var i = 0; i < 24; i++)
+      for (var i = 0; i < 24; i++) {
+        // same dead-weight-ops issue as the buffer-size test above: only
+        // the LAST frame's ops matter here (the blit count after settling),
+        // so clear between ticks rather than retain all 24 coarse repaints.
+        r.el('cv')._ctx.ops.length = 0;
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+      }
       r.settle();
       cv.dispatch('mousemove', {clientX: 640, clientY: 400});
       const hud = r.el('hud').textContent;
