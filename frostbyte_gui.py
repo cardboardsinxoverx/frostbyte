@@ -3422,7 +3422,7 @@ class PointWindow(QDialog):
                 "high" if c["k"] == "H" else "low",
                 " %d mb" % c["mb"] if isinstance(c.get("mb"), (int, float))
                 else "", float(c.get("deg") or 0) * 111.0)
-            rows.append(("nearest centre", near))
+            rows.append(("nearest center", near))
         return rows
 
     @staticmethod
@@ -3472,14 +3472,21 @@ class PointWindow(QDialog):
         out.insert(0, "THE FIELD, AS BUILT")
         if obs:
             out += ["", "THE STATION, AS PLOTTED"]
+            ceil = obs.get("c")
+            ceil_ft = ceil * 100.0 if isinstance(ceil, (int, float)) else None
             rows = [(k, v) for k, v in (
                 ("id", sid), ("kind", "buoy / C-MAN" if obs.get("k") == "buoy"
                               else "METAR site"),
                 ("temperature", _fmt_u(obs.get("t"), "°F")),
                 ("dewpoint", _fmt_u(obs.get("d"), "°F")),
                 ("pressure", _fmt_u(obs.get("p"), "mb", 1)),
+                ("altimeter", _fmt_u(obs.get("a"), "inHg", 2)),
                 ("wind", _fmt_u(obs.get("ws"), "kt")),
-                ("direction", _fmt_u(obs.get("wd"), "°"))) if v]
+                ("direction", _fmt_u(obs.get("wd"), "°")),
+                ("ceiling", _fmt_u(ceil_ft, "ft AGL")),
+                ("visibility", _fmt_u(obs.get("v"), "mi")),
+                ("flight category", obs.get("fltcat") or ""),
+                ("weather", obs.get("wx") or "")) if v]
             out += self._table(rows)
             out += ["", "THE STATION'S OWN REPORT"]
             if report:

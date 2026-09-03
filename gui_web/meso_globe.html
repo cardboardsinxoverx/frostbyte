@@ -2390,12 +2390,16 @@
           if (taken[cell]) continue;
           taken[cell] = 1;
           var o2 = OB[oi];
-          ctx.beginPath();
-          ctx.arc(op[0], op[1], 3, 0, 6.2832);
-          ctx.fillStyle = o2.k === "buoy"
-            ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF") : "#f2f6fb";
-          ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
-          ctx.fill(); ctx.stroke();
+          if (o2.fltcat !== undefined || o2.sky !== undefined) {
+            drawSkyCover(op[0], op[1], o2.sky, o2.fltcat);
+          } else {
+            ctx.beginPath();
+            ctx.arc(op[0], op[1], 3, 0, 6.2832);
+            ctx.fillStyle = o2.k === "buoy"
+              ? (TH ? TH.accent_bright || "#41E4FF" : "#41E4FF") : "#f2f6fb";
+            ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
+            ctx.fill(); ctx.stroke();
+          }
           if (o2.ws !== undefined && o2.wd !== undefined && o2.ws >= 3) {
             var wdr = o2.wd * DEG;
             var pn2 = PT(o2.lon, Math.min(89.5, o2.lat + 0.8));
@@ -2420,10 +2424,42 @@
             ctx.fillStyle = "#5fd08a";
             ctx.fillText(o2.d.toFixed(0), op[0] - 18, op[1] + 12);
           }
-          if (o2.p !== undefined && vspan < 25) {
+          if (o2.a !== undefined && vspan < 25) {
+            /* the AWC corner: a METAR's own altimeter, not the blended
+               MSLP -- station data, not the field it sits on */
+            var altTxt = fmtAltim(o2.a);
+            ctx.strokeText(altTxt, op[0] + 7, op[1] - 6);
+            ctx.fillStyle = "#e0e0e0";
+            ctx.fillText(altTxt, op[0] + 7, op[1] - 6);
+          } else if (o2.p !== undefined && vspan < 25) {
+            /* buoys carry no altimeter -- MSLP stays their NE number */
             ctx.strokeText(o2.p.toFixed(1), op[0] + 7, op[1] - 6);
             ctx.fillStyle = "#dfe9f5";
             ctx.fillText(o2.p.toFixed(1), op[0] + 7, op[1] - 6);
+          }
+          if (o2.id) {
+            ctx.strokeText(o2.id, op[0] + 7, op[1] + 12);
+            ctx.fillStyle = "#9fb3c8";
+            ctx.fillText(o2.id, op[0] + 7, op[1] + 12);
+          }
+          if (o2.v !== undefined) {
+            /* right-aligned: "0.25" must grow away from the ceiling
+               column at +7, not into it the way a fixed left edge would */
+            var visTxt = fmtVis(o2.v);
+            ctx.textAlign = "right";
+            ctx.strokeText(visTxt, op[0] - 8, op[1] + 28);
+            ctx.fillStyle = "#d7b8ff";
+            ctx.fillText(visTxt, op[0] - 8, op[1] + 28);
+            ctx.textAlign = "left";
+          }
+          if (o2.c !== undefined) {
+            var ceilTxt = fmtCeil(o2.c);
+            ctx.strokeText(ceilTxt, op[0] + 7, op[1] + 28);
+            ctx.fillStyle = "#8fd6ff";
+            ctx.fillText(ceilTxt, op[0] + 7, op[1] + 28);
+          }
+          if (o2.wx) {
+            drawWx(op[0] - 30, op[1], o2.wx);
           }
         }
       }
@@ -2639,6 +2675,125 @@
     }
   }
 
+  /* ---- AWC-style station glyphs: flight category + present weather ---- */
+  /* Same four colors weather_maps.draw_metar_obs uses for the flat charts'
+     METAR plots (_FLTCAT_COLORS) -- one color table, so a station reads the
+     same category on the globe as it does on a CONUS chart. */
+  var FLTCAT_COLOR = {VFR: "#00d26a", MVFR: "#35a7ff",
+                      IFR: "#ff4d4d", LIFR: "#d65cff"};
+
+  /* The sky-cover disc at station centre: a pie fill from 12 o'clock,
+     sized to `sky` (the oktas bucket fetch_metar_obs already reduced the
+     cloud layers to -- 0 clear .. 8 overcast, 9 obscured) and colored by
+     flight category. An empty pie (sky 0 or unreported) still gets the
+     category-colored ring, so VFR/MVFR/IFR/LIFR is never lost to a clear
+     sky. Obscured (fog hides the layers, not 8 oktas of cloud) gets an X
+     through the full disc so it never reads as a plain overcast. */
+  function drawSkyCover(px, py, sky, fltcat) {
+    var r = 5.5, col = FLTCAT_COLOR[fltcat] || "#f2f6fb";
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, 6.2832);
+    ctx.fillStyle = "rgba(10,14,20,.92)";
+    ctx.fill();
+    if (sky !== undefined && sky > 0) {
+      var frac = Math.min(sky, 8) / 8;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.arc(px, py, r, -1.5708, -1.5708 + frac * 6.2832);
+      ctx.closePath();
+      ctx.fillStyle = col;
+      ctx.fill();
+      if (sky >= 9) {
+        ctx.strokeStyle = "rgba(10,14,20,.92)"; ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(px - r * 0.7, py - r * 0.7); ctx.lineTo(px + r * 0.7, py + r * 0.7);
+        ctx.moveTo(px - r * 0.7, py + r * 0.7); ctx.lineTo(px + r * 0.7, py - r * 0.7);
+        ctx.stroke();
+      }
+    }
+    ctx.lineWidth = 1.3; ctx.strokeStyle = "rgba(0,0,0,.9)"; ctx.stroke();
+    ctx.lineWidth = 0.7; ctx.strokeStyle = col; ctx.stroke();
+  }
+
+  /* Present weather -> a rough family, from the raw METAR group's own
+     letters (no WMO 4677 numeric table needed -- the wire already carries
+     the token AWC decoded, e.g. "-RA", "BR", "+TSRA"). Coarser than
+     metpy's ~100-glyph font on the flat charts, but the families below
+     cover the overwhelming majority of real reports; anything else falls
+     back to the raw code itself rather than guessing wrong. */
+  function wxFamily(wx) {
+    var s = wx.toUpperCase();
+    if (s.indexOf("TS") >= 0) return "ts";
+    if (s.indexOf("FZ") >= 0) return "fz";
+    if (s.indexOf("GR") >= 0 || s.indexOf("GS") >= 0 || s.indexOf("PL") >= 0) return "ip";
+    if (s.indexOf("SN") >= 0 || s.indexOf("SG") >= 0 || s.indexOf("IC") >= 0) return "sn";
+    if (s.indexOf("RA") >= 0 || s.indexOf("DZ") >= 0 || s.indexOf("SH") >= 0) return "ra";
+    if (s.indexOf("FG") >= 0 || s.indexOf("BR") >= 0 || s.indexOf("HZ") >= 0
+        || s.indexOf("FU") >= 0 || s.indexOf("VA") >= 0) return "fg";
+    if (s.indexOf("DU") >= 0 || s.indexOf("SA") >= 0 || s.indexOf("SS") >= 0
+        || s.indexOf("DS") >= 0 || s.indexOf("PO") >= 0) return "du";
+    return "other";
+  }
+
+  function drawWx(px, py, wx) {
+    var fam = wxFamily(wx), col = "#ffd166", heavy = wx.charAt(0) === "+";
+    ctx.save();
+    if (fam === "ts") {
+      ctx.beginPath();
+      ctx.moveTo(px + 2, py - 5); ctx.lineTo(px - 2, py); ctx.lineTo(px + 1, py);
+      ctx.lineTo(px - 2, py + 5);
+      ctx.strokeStyle = "rgba(0,0,0,.85)"; ctx.lineWidth = 2.2; ctx.stroke();
+      ctx.strokeStyle = col; ctx.lineWidth = 1.1; ctx.stroke();
+    } else if (fam === "sn") {
+      ctx.font = "bold 12px 'DejaVu Sans Mono',monospace";
+      ctx.lineWidth = 2.5; ctx.strokeStyle = "rgba(0,0,0,.85)";
+      ctx.strokeText("*", px - 3, py + 4);
+      ctx.fillStyle = col;
+      ctx.fillText("*", px - 3, py + 4);
+    } else if (fam === "ra") {
+      var n = heavy ? 3 : 2;
+      for (var i = 0; i < n; i++) {
+        var dx = (i - (n - 1) / 2) * 3.2;
+        ctx.beginPath();
+        ctx.arc(px + dx, py + 3, 1.1, 0, 6.2832);
+        ctx.fillStyle = col; ctx.fill();
+      }
+    } else if (fam === "fz") {
+      ctx.beginPath();
+      ctx.arc(px, py + 2, 1.1, 0, 6.2832);
+      ctx.fillStyle = col; ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(px - 4, py + 5); ctx.lineTo(px + 4, py + 5);
+      ctx.strokeStyle = col; ctx.lineWidth = 1.0; ctx.stroke();
+    } else if (fam === "ip") {
+      ctx.beginPath();
+      ctx.moveTo(px, py - 4); ctx.lineTo(px + 3, py + 3); ctx.lineTo(px - 3, py + 3);
+      ctx.closePath();
+      ctx.strokeStyle = col; ctx.lineWidth = 1.1; ctx.stroke();
+    } else if (fam === "fg") {
+      for (var j = -1; j <= 1; j++) {
+        ctx.beginPath();
+        ctx.moveTo(px - 5, py + j * 3); ctx.lineTo(px + 5, py + j * 3);
+        ctx.strokeStyle = col; ctx.lineWidth = 1.1; ctx.stroke();
+      }
+    } else if (fam === "du") {
+      ctx.setLineDash([2, 2]);
+      for (var k = -1; k <= 1; k += 2) {
+        ctx.beginPath();
+        ctx.moveTo(px - 5, py + k * 2.5); ctx.lineTo(px + 5, py + k * 2.5);
+        ctx.strokeStyle = col; ctx.lineWidth = 1.1; ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    } else {
+      ctx.font = "bold 9px 'DejaVu Sans Mono',monospace";
+      ctx.lineWidth = 2.5; ctx.strokeStyle = "rgba(0,0,0,.85)";
+      ctx.strokeText(wx, px - 12, py + 3);
+      ctx.fillStyle = col;
+      ctx.fillText(wx, px - 12, py + 3);
+    }
+    ctx.restore();
+  }
+
   /* ---- readout: the numbers come from the ARRAY, not from pixels ------ */
   function sample(lon, lat) {
     /* Walk the tiles SMALLEST first, so a point inside CONUS is answered by
@@ -2669,6 +2824,21 @@
   }
   function fmtLat(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "S" : "N"); }
   function fmtLon(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "W" : "E"); }
+  /* ceiling, AWC-style: hundreds of feet AGL, zero-padded to 3 digits
+     (BKN008 -> "008"), matching the raw METAR group's own width. */
+  function fmtCeil(c) { return ("00" + Math.round(c)).slice(-3); }
+  /* visibility in statute miles, AWC-style: "10+" once unlimited (the
+     METAR cache collapses "10+"/"6+" to a bare 10/6 -- see fetch_metar_obs
+     -- so >=10 is the only signal left that it was reported unlimited),
+     otherwise the plain value with no trailing zeros. */
+  function fmtVis(v) {
+    if (v >= 10) return "10+";
+    return v.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  }
+  /* altimeter, AWC-style: the setting's last three digits (30.06" -> "006",
+     29.92" -> "992") -- the same _alt3 truncation weather_maps.draw_metar_obs
+     uses for the flat charts' NE corner. */
+  function fmtAltim(a) { return ("00" + (Math.round(a * 100) % 1000)).slice(-3); }
   /* Grid marks read as whole degrees — the readout is where tenths belong,
      and "30.0N" on a gridline is a decimal nobody asked for. The two lines
      everyone navigates from get their names instead of their numbers. */

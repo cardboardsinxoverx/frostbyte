@@ -631,7 +631,9 @@ def _sfc_obs(buoy_obs, metar_obs):
                 continue
             for wk, key, nd in (("t", "atmp_f", 0), ("d", "dewp_f", 0),
                                 ("p", "pres", 1), ("wd", "wdir", 0),
-                                ("ws", "wspd_kt", 0)):
+                                ("ws", "wspd_kt", 0), ("c", "ceil_hft", 0),
+                                ("v", "vis_mi", 2), ("sky", "sky", 0),
+                                ("a", "altim_inhg", 2)):
                 v = o.get(key)
                 try:
                     if v is not None and np.isfinite(float(v)):
@@ -641,6 +643,12 @@ def _sfc_obs(buoy_obs, metar_obs):
             sid = o.get("id") or o.get("station_id")
             if sid:
                 rec["id"] = str(sid)[:8]
+            fltcat = o.get("fltcat")
+            if fltcat:
+                rec["fltcat"] = str(fltcat)
+            wx = o.get("wx")
+            if wx:
+                rec["wx"] = str(wx)[:12]
             out.append(rec)
     return out
 
