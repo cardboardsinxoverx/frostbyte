@@ -159,11 +159,24 @@ def _caps(s):
     return "".join(out)
 
 
-def bar_text(ident, valid):
+def bar_text(ident, valid, res=None):
     """The one line the bar carries: what it is, then when it is good for,
     upper-cased and pipe-separated the way COD's reads. Either half may be
-    empty."""
-    parts = [p for p in ((ident or "").strip(), (valid or "").strip()) if p]
+    empty.
+
+    `res` is the sampling of the picture ("2.0 km"), and it rides the IDENTITY
+    half, which is where COD sets theirs -- their band-13 frames read
+    '... ("CLEAN" LONGWAVE INFRARED WINDOW) 2.0 KM | VALID ...'. It belongs
+    with what the picture IS rather than with when: two frames of the same
+    channel at the same minute can be different pictures if one was blended
+    onto a coarser grid, and on a composite that is exactly what varies."""
+    ident = (ident or "").strip()
+    res = (res or "").strip()
+    if ident and res:
+        ident = f"{ident}  \u00b7  {res}"
+    elif res:
+        ident = res
+    parts = [p for p in (ident, (valid or "").strip()) if p]
     return _caps(_SEP.join(parts))
 
 
@@ -235,7 +248,7 @@ def _fit(fig, text, span_frac, start_pt, floor_pt=3.5):
         return start_pt
 
 
-def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
+def draw_on_axes(ax, ident, valid, *, res=None, h_in=None, accent=BANNER_ACCENT,
                  face="#000000"):
     """Lay the data bar along the bottom edge of `ax` -- inside the map frame,
     which is where COD's sits and what makes it survive a crop down to the
@@ -248,6 +261,7 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
 
     ident -- what this is: bird, sector, channel.
     valid -- when it is good for.
+    res   -- how finely it is sampled ("2.0 km"); joins the identity half.
 
     The two are joined into ONE line and centred, which is how COD's reads and
     what keeps the strip legible when the map is narrow: split left and right, a
@@ -258,7 +272,7 @@ def draw_on_axes(ax, ident, valid, *, h_in=None, accent=BANNER_ACCENT,
     switched off or there is nothing to put in it."""
     if not enabled():
         return 0.0
-    line = bar_text(ident, valid)
+    line = bar_text(ident, valid, res)
     if not line:
         return 0.0
 

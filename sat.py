@@ -381,7 +381,48 @@ def frost_header_top_in(fig):
     return fb_banner.default_h_in(fig) + FROST_BANNER_GAP_IN
 
 
-def frost_databar(ax, title_top, title_bottom, enabled=True):
+KM_PER_DEG = 111.32          # a degree of latitude, near enough for a label
+
+
+def grid_res_km(span, ncols, degrees=False):
+    """The sampling of a drawn image, in km: the ground one column covers.
+
+    `span` is the width the image was blitted at -- projection metres on the
+    satellite grids, degrees of longitude when `degrees` -- and `ncols` the
+    columns it was blitted with.
+
+    Measured off what reached the canvas rather than looked up in a spec sheet,
+    because what a product SHOWS is not the instrument's number: the regional
+    crops stride the 2 km fixed grid before they plot it, and a composite lands
+    on whatever grid its span asked for. Read this way the strip cannot claim
+    detail the picture does not carry. On a geostationary grid it is the nadir
+    figure, the same one COD prints."""
+    try:
+        span = abs(float(span))
+        ncols = int(ncols)
+        if ncols < 2 or not (span > 0):
+            return None
+        per = span / ncols
+        km = per * KM_PER_DEG if degrees else per / 1000.0
+        return km if 0.0 < km < 1000.0 else None
+    except Exception:
+        return None
+
+
+def res_note(km):
+    """'2.0 km' for the data bar, or None when there is no honest number."""
+    if km is None:
+        return None
+    try:
+        km = float(km)
+    except Exception:
+        return None
+    if not (km > 0) or km != km:
+        return None
+    return f"{km:.1f} km" if km < 10 else f"{km:.0f} km"
+
+
+def frost_databar(ax, title_top, title_bottom, enabled=True, res=None):
     """COD-style data bar along the bottom edge of the map itself: what this is
     on the left of a pipe, when it is good for on the right, centred, monospace
     caps, cyan on black (see fb_databar).
@@ -411,7 +452,7 @@ def frost_databar(ax, title_top, title_bottom, enabled=True):
     if not enabled:
         return 0.0
     try:
-        return fb_databar.draw_on_axes(ax, title_top, title_bottom)
+        return fb_databar.draw_on_axes(ax, title_top, title_bottom, res=res)
     except Exception as e:
         logging.warning(f"Data bar skipped: {e}")
         return 0.0
@@ -729,7 +770,8 @@ def _bare_rgb_key(ax, floor=0.0):
         return 0.0
 
 
-def save_bare_image(ax, title_top, title_bottom, out_path, required=False):
+def save_bare_image(ax, title_top, title_bottom, out_path, required=False,
+                    res=None):
     """The picture on its own -- imagery, its graticule, a slim scale (or an RGB
     recipe's swatch key), and the COD-style data bar along the foot. No banner,
     no colorbar hung off the bottom, no margins: the thing you print, or paste
@@ -771,7 +813,7 @@ def save_bare_image(ax, title_top, title_bottom, out_path, required=False):
         return None
     try:
         fig = ax.figure
-        h = fb_databar.draw_on_axes(ax, title_top, title_bottom)
+        h = fb_databar.draw_on_axes(ax, title_top, title_bottom, res=res)
         wm = getattr(ax, "_fb_watermark", None)
         if wm is not None and h:
             try:
@@ -804,7 +846,7 @@ def save_bare_image(ax, title_top, title_bottom, out_path, required=False):
 
 
 def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
-                 bbox=None):
+                 bbox=None, res=None):
     """Write this render out in the style the run asked for.
 
     TV (the default): the plate at `preview` -- what the engines have always
@@ -828,7 +870,7 @@ def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
     wrote = None
     if simple_style():
         wrote = save_bare_image(ax, title_top, title_bottom, preview,
-                                required=True)
+                                required=True, res=res)
         if wrote is None:
             logging.warning("Plain picture unavailable; writing the plate.")
     if wrote is None:
@@ -837,7 +879,7 @@ def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
         wrote = preview
         if not simple_style():
             save_bare_image(ax, title_top, title_bottom,
-                            bare_image_path(preview))
+                            bare_image_path(preview), res=res)
     if archive:
         logging.info(f"Saving archive image to: {archive}")
         try:
@@ -901,7 +943,8 @@ def frost_image_box(ax):
 
 
 def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
-                        stamp=None, box=None, attribution=None, databar=True):
+                        stamp=None, box=None, attribution=None, databar=True,
+                        res=None):
     """FrostByte glass header in the top margin. A compact frosted title bar is
     pinned to the LEFT edge of the map (auto-fit to its text), the FrostByte
     emblem sits at the top-RIGHT with a small byline to its left, and the bar's
@@ -932,7 +975,7 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     # site each. AFTER the settle: the strip is sized in inches off the map's
     # own box, and cartopy has not finished deciding what that box is until the
     # draw above has run.
-    _bar_h = frost_databar(ax, title_top, title_bottom, enabled=databar)
+    _bar_h = frost_databar(ax, title_top, title_bottom, enabled=databar, res=res)
     # The strip reserves its band by pushing the map's bottom edge DOWN rather
     # than covering the picture, and cartopy pays for the taller view out of the
     # settled box's width. So the map is a few percent narrower than it was one
@@ -3613,6 +3656,10 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
                           and _y_coord[0] < _y_coord[-1]) else 'upper'
     mesh = ax.imshow(arr_plot, origin=_origin, extent=img_extent,
                      transform=proj, cmap=cmap, norm=norm, interpolation='none')
+    # What the strip will say this is sampled at -- read off the blit, so a
+    # Data Tailor crop that came back coarser than SEVIRI's 3 km says so.
+    _res = res_note(grid_res_km(img_extent[1] - img_extent[0],
+                                np.asarray(arr_plot).shape[1]))
 
     _add_frost_map_features(ax, res='50m', wv=is_wv_channel)
     
@@ -3731,7 +3778,7 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
     )
 
     save_product(fig, ax, title_top, title_bottom, output_path_preview,
-                 archive=output_path_archive, bbox=custom_bbox)
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 # --- GOES/Himawari Utility Functions ---
@@ -4992,9 +5039,15 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         mesh = ax.imshow(arr_plot, origin=origin, extent=img_extent,
                          transform=proj, cmap=cmap, norm=norm,
                          interpolation='nearest', **warp_kw)
+        _res_span = img_extent[1] - img_extent[0]
     else:
         mesh = ax.pcolormesh(x_vals, y_vals, arr_plot,
                              cmap=cmap, norm=norm, transform=proj, rasterized=True)
+        _res_span = float(np.asarray(x_vals)[-1] - np.asarray(x_vals)[0])
+    # The sampling the strip reports: measured after the stride, so a decimated
+    # regional crop says 4 km rather than the fixed grid's 2.
+    _res = res_note(grid_res_km(_res_span, np.asarray(arr_plot).shape[1],
+                                degrees=coords_are_lonlat))
 
     # Coastline / border resolution. 110m on a full disk, 50m for a regional
     # view -- but 10m on a TIGHT crop: the 50m Natural Earth coast drops small
@@ -5288,7 +5341,7 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 
     progress(0.90, "Saving image...")
     save_product(fig, ax, title_top, title_bottom, output_path_preview,
-                 archive=output_path_archive, bbox=custom_bbox)
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 
@@ -5304,6 +5357,53 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
 # are still well-resolved and the ABI IR/WV bands are cross-calibrated.
 COMPOSITE_FEATHER_DEG = 4.0                # half-width of the linear blend band
 
+# --- how finely a composite is blended ---------------------------------------
+# Two knobs used to be set by hand, per sector, and they fought each other: a
+# 0.02 deg grid was being fed from a source strided to 4 km, so half the detail
+# the sector asked for could not arrive. They are one decision, so they are made
+# in one place now, off the extent actually being rendered -- which is also what
+# makes a drilled-in box sharper than the basin it came out of, without a table
+# entry per zoom.
+#
+# THE FLOOR is the data: ABI samples 2 km at nadir (0.5 km on C02, 1 km on C05)
+# and coarser off it, so a grid finer than that interpolates rather than
+# resolves. THE CEILING is the picture: the saved plate carries about 2325 px of
+# map, so a grid much past ~2600 columns spends seconds on detail that no viewer
+# will ever be shown. Between the two, the grid follows the span.
+COMPOSITE_NATIVE_KM = {2: 0.5, 5: 1.0}     # ABI channel -> km at nadir
+COMPOSITE_NATIVE_KM_DEFAULT = 2.0          # every other channel, and MCMIP
+COMPOSITE_TARGET_COLS = 2600
+
+
+def composite_native_deg(product_code=None):
+    """The source's own spacing in degrees, at nadir."""
+    km = COMPOSITE_NATIVE_KM.get(product_code, COMPOSITE_NATIVE_KM_DEFAULT)
+    return km / KM_PER_DEG
+
+
+def composite_res_for(extent, product_code=None):
+    """Grid spacing (degrees) for blending `extent`. Finer for a smaller box,
+    never finer than the data underneath it."""
+    try:
+        span = abs(float(extent[1]) - float(extent[0]))
+    except Exception:
+        span = 60.0
+    if not (span > 0):
+        span = 60.0
+    return max(composite_native_deg(product_code), span / COMPOSITE_TARGET_COLS)
+
+
+def composite_skip_for(res, product_code=None):
+    """How far to stride the source rows/columns for a grid of `res`.
+
+    The stride is what the grid can actually use: keep the source spacing at or
+    below the target and nothing is thrown away that the blend would have kept,
+    while a coarse continental grid still gets to skip most of the disk. This
+    replaced a pair of constants (2 on the CONUS scan, 3 or 8 on the full disk)
+    that had no relationship to the grid they were feeding."""
+    native = composite_native_deg(product_code)
+    return max(1, int(res / native)) if native > 0 else 1
+
 # Per-sector composite framing. `scan` picks which ABI product feeds the mosaic:
 #   CONUS    -- ABI-L2-CMIPC (~14.5-53.5N only, 5-min cadence, small files).
 #   FullDisk -- ABI-L2-CMIPF, index-cropped to the sector box in geostationary
@@ -5314,13 +5414,13 @@ COMPOSITE_FEATHER_DEG = 4.0                # half-width of the linear blend band
 # the output lon/lat grid step (coarser for the wider views).
 COMPOSITE_SECTORS = {
     'composite_conus':  {'label': 'CONUS',         'extent': [-125, -66, 23, 50.5],
-                         'scan': 'CONUS',    'seam': -100.0, 'res': 0.03},
+                         'scan': 'CONUS',    'seam': -100.0},
     'composite_mexico': {'label': 'Mexico',        'extent': [-118, -85, 13, 33.5],
-                         'scan': 'FullDisk', 'seam': -103.0, 'res': 0.03},
+                         'scan': 'FullDisk', 'seam': -103.0},
     'composite_canada': {'label': 'Canada',        'extent': [-141, -52, 41, 71],
-                         'scan': 'FullDisk', 'seam': -95.0,  'res': 0.05},
+                         'scan': 'FullDisk', 'seam': -95.0},
     'composite_na':     {'label': 'North America', 'extent': [-170, -52, 7, 75],
-                         'scan': 'FullDisk', 'seam': -100.0, 'res': 0.06},
+                         'scan': 'FullDisk', 'seam': -100.0},
 
     # --- Canada regional sub-sectors (national view = composite_canada above).
     # Environment-Canada-style groupings. All ride the FULL DISK (they reach past
@@ -5331,17 +5431,17 @@ COMPOSITE_SECTORS = {
     # (minus the 4° feather) renders pure GOES-West, east of it pure GOES-East;
     # the two straddling boxes (Prairies, North) blend across it. ---
     'composite_ca_bc':       {'label': 'British Columbia',    'extent': [-139.0, -113.5, 48.0, 60.5],
-                              'scan': 'FullDisk', 'seam': -108.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam': -108.0},
     'composite_ca_prairies': {'label': 'Prairies',            'extent': [-120.5,  -94.5, 48.5, 60.5],
-                              'scan': 'FullDisk', 'seam': -105.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam': -105.0},
     'composite_ca_on':       {'label': 'Ontario',             'extent': [ -96.0,  -73.5, 41.5, 57.0],
-                              'scan': 'FullDisk', 'seam': -100.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam': -100.0},
     'composite_ca_qc':       {'label': 'Quebec',              'extent': [ -80.0,  -56.5, 44.5, 63.0],
-                              'scan': 'FullDisk', 'seam':  -86.0, 'res': 0.03},
+                              'scan': 'FullDisk', 'seam':  -86.0},
     'composite_ca_atl':      {'label': 'Atlantic Canada',     'extent': [ -70.0,  -51.5, 43.0, 52.5],
-                              'scan': 'FullDisk', 'seam':  -78.0, 'res': 0.025},
+                              'scan': 'FullDisk', 'seam':  -78.0},
     'composite_ca_north':    {'label': 'Northern Canada / Territories', 'extent': [-141.0, -61.0, 59.5, 74.0],
-                              'scan': 'FullDisk', 'seam': -100.0, 'res': 0.05},
+                              'scan': 'FullDisk', 'seam': -100.0},
 
     # NHC's Pacific Tropical Weather Outlook domain -- "the eastern and central
     # North Pacific east of 180 longitude" -- so the box spans the dateline to the
@@ -5354,7 +5454,7 @@ COMPOSITE_SECTORS = {
     # degradation the SPC sectors rely on). No bt_match: both are ABI Ch14 and are
     # cross-calibrated bird-to-bird, unlike the ABI/SEVIRI pairs below.
     'composite_epac':   {'label': 'E. Pacific',    'extent': [-180, -75, 0, 35],
-                         'scan': 'FullDisk', 'seam': -106.0, 'res': 0.05},
+                         'scan': 'FullDisk', 'seam': -106.0},
 
     # Cross-agency: GOES-East (75.2°W) + Meteosat-0° (SEVIRI). Seam at the sub-lon
     # midpoint (-37.6°) = mid-Atlantic, where both birds are ~equally off-nadir --
@@ -5363,14 +5463,11 @@ COMPOSITE_SECTORS = {
     # 10.8/6.25 µm aren't the same bands, so BTs differ systematically -- offset-
     # matched at the seam before blending.
     'composite_atlantic': {'label': 'Atlantic', 'extent': [-95, 20, 0, 60],
-                           'scan': 'FullDisk', 'seam': -37.5, 'res': 0.06,
-                           'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
+                           'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
     'composite_tropatl':  {'label': 'Tropical Atlantic', 'extent': [-100, 5, 0, 32],
-                           'scan': 'FullDisk', 'seam': -37.5, 'res': 0.05,
-                           'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
+                           'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
     'composite_natl':     {'label': 'North Atlantic', 'extent': [-82, 12, 33, 66],
-                           'scan': 'FullDisk', 'seam': -37.5, 'res': 0.06,
-                           'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
+                           'scan': 'FullDisk', 'seam': -37.5, 'birds': ('goes_east', 'meteosat_0'), 'bt_match': True},
 
     # --- SPC mesoanalysis sectors (match weather_maps.py SPC_SECTORS; keys are
     # 'composite_' + the --sector key). All ride the East+West CONUS-scan blend:
@@ -5381,27 +5478,27 @@ COMPOSITE_SECTORS = {
     # composite_conus's eastern third). res 0.02: ~half the CONUS box span at
     # the same output pixel count. ---
     'composite_nw':      {'label': 'Pacific Northwest', 'extent': [-129.00, -100.75, 36.75, 52.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_sw':      {'label': 'Southwest',         'extent': [-126.75, -100.50, 27.75, 43.75],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_gb':      {'label': 'Great Basin',       'extent': [-121.75,  -99.50, 33.75, 47.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_nplains': {'label': 'Northern Plains',   'extent': [-110.50,  -83.50, 38.00, 51.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_cplains': {'label': 'Central Plains',    'extent': [-108.50,  -86.00, 31.75, 44.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_splains': {'label': 'Southern Plains',   'extent': [-110.00,  -85.00, 25.25, 39.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_mw':      {'label': 'Midwest',           'extent': [-102.50,  -79.50, 32.75, 46.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_gl':      {'label': 'Great Lakes',       'extent': [ -96.75,  -74.00, 38.25, 50.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_ne':      {'label': 'Northeast',         'extent': [ -89.75,  -64.00, 36.50, 51.75],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_ec':      {'label': 'East Central',      'extent': [ -92.75,  -71.00, 30.00, 44.00],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
     'composite_se':      {'label': 'Southeast',         'extent': [ -97.25,  -76.50, 24.25, 38.50],
-                          'scan': 'CONUS', 'seam': -100.0, 'res': 0.02},
+                          'scan': 'CONUS', 'seam': -100.0},
 }
 
 # Bird registry for the composite. Each entry's fetcher must return the SAME
@@ -6194,12 +6291,11 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     scan = cfg['scan']
     ext = list(extent) if extent is not None else list(cfg['extent'])
     lon0, lon1, lat0, lat1 = ext
-    res = cfg['res']
+    res = composite_res_for(ext, product_code)
     seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
-    # CONUS scan strides 2 everywhere (0.5-2 km native -> ~1-4 km). Full-disk
-    # crops stride per native resolution (C02 0.5 km, C05 1 km, rest 2 km) since
-    # the output grid is coarse anyway.
-    skip = 2 if scan == 'CONUS' else {2: 8, 5: 4}.get(product_code, 3)
+    skip = composite_skip_for(res, product_code)
+    logging.info(f"Composite grid: {res:.4f}deg (~{res * KM_PER_DEG:.1f} km), "
+                 f"source stride {skip}")
 
     # Fetch the sector's bird pair (default: the original GOES West+East). Bird 1
     # covers the WEST side of the seam, bird 2 the EAST side.
@@ -6347,9 +6443,13 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
                          "support the single-band products only).")
     scan = cfg['scan']
     ext = list(extent) if extent is not None else list(cfg['extent'])
-    res = cfg['res']
+    # MCMIP carries every band on the one 2 km grid, so the recipe's channels
+    # do not change the floor -- ask for the default rather than a band's.
+    res = composite_res_for(ext)
     seam, fw_ = cfg['seam'], COMPOSITE_FEATHER_DEG
-    skip = 2 if scan == 'CONUS' else 3          # MCMIP is all-2 km
+    skip = composite_skip_for(res)
+    logging.info(f"Composite RGB grid: {res:.4f}deg "
+                 f"(~{res * KM_PER_DEG:.1f} km), source stride {skip}")
     chans = tuple(recipe['channels'])
 
     progress(0.08, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} multi-band data...")
@@ -6492,6 +6592,9 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
     mesh = ax.imshow(arr_plot, origin='lower', extent=[lon0, lon1, lat0, lat1],
                      transform=ccrs.PlateCarree(), cmap=cmap, norm=norm,
                      interpolation='nearest', zorder=1)
+    # The blend grid this sector asked for (composite_res_for), in km.
+    _res = res_note(grid_res_km(lon1 - lon0, np.asarray(arr_plot).shape[1],
+                                degrees=True))
 
     _add_frost_map_features(ax, res='50m', wv=is_wv)
     if GLOBAL_ROAD_GEOMS:
@@ -6638,7 +6741,7 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
                                     (pos.y1 * fh) + frost_header_top_in(fig))
     progress(0.90, "Saving image...")
     save_product(fig, ax, title_top, title_bottom, output_path_preview,
-                 archive=output_path_archive, bbox=custom_bbox)
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 
@@ -7287,6 +7390,9 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
     # GeoColor RGB is a straight blit in the native geostationary frame (no warp).
     ax.imshow(sat_img, origin='upper', extent=(_dx0, _dx1, _dy0, _dy1),
               transform=proj, zorder=1, interpolation='bilinear')
+    # SLIDER serves GeoColor as tiles at a zoom level, so the sampling is
+    # whatever the mosaic came back at rather than a fixed AHI number.
+    _res = res_note(grid_res_km(_dx1 - _dx0, np.asarray(sat_img).shape[1]))
 
     # Cyan coastlines/borders over GeoColor (matches the meso_wpac / tropical_wpac maps).
     ax.add_feature(cfeature.COASTLINE.with_scale('10m'), edgecolor=GLASS_ACCENT,
@@ -7361,7 +7467,7 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
                                     (pos.y1 * fh) + frost_header_top_in(fig))
 
     save_product(fig, ax, title_top, title_bottom, output_path_preview,
-                 archive=output_path_archive, bbox=custom_bbox)
+                 archive=output_path_archive, bbox=custom_bbox, res=_res)
     plt.close(fig)
 
 

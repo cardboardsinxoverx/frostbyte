@@ -690,6 +690,101 @@ def test_databar_line_matches_the_products_bar():
             == fb_databar.bar_text(ident, valid), (ident, valid)
 
 
+def test_databar_line_matches_the_products_bar_with_a_resolution():
+    """The two copies of the wording rule must stay in sync on the resolution
+    field too, not just identity and valid time -- it joins the IDENTITY half,
+    which is where COD sets theirs."""
+    import fb_databar
+    for ident, valid, res in (
+            ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC", "2.0 km"),
+            ("GOES East + West (Composite) · GeoColor", "", "4.5 km"),
+            ("", "2026-08-06 22:30 UTC", "2.0 km"),
+            ("GOES-East", "2026-08-06 22:30 UTC", None),
+            ("", "", "")):
+        assert sector_map._databar_line(ident, valid, res) \
+            == fb_databar.bar_text(ident, valid, res), (ident, valid, res)
+
+
+def test_databar_resolution_joins_the_identity_not_the_time():
+    """'2.0 KM' sits with WHAT the picture is, between the identity and the
+    pipe, not with WHEN it is good for -- two frames of the same channel at the
+    same minute can be different pictures if one landed on a coarser grid,
+    which is exactly what varies on a composite."""
+    import fb_databar
+    line = fb_databar.bar_text("GOES-East Clean IR", "2026-08-06 22:30 UTC", "2.0 km")
+    assert line == "GOES-EAST CLEAN IR  \u00b7  2.0 KM  |  2026-08-06 22:30 UTC"
+    # Resolution alone (no identity) still reads, and stays out of the time half.
+    assert fb_databar.bar_text("", "2026-08-06 22:30 UTC", "2.0 km") \
+        == "2.0 KM  |  2026-08-06 22:30 UTC"
+    # No resolution at all -> the line is exactly what it always was.
+    assert fb_databar.bar_text("GOES-East Clean IR", "2026-08-06 22:30 UTC") \
+        == "GOES-EAST CLEAN IR  |  2026-08-06 22:30 UTC"
+
+
+def test_grid_res_km_reads_what_was_actually_drawn():
+    """The number comes off the image that was blitted -- span and column
+    count -- not an instrument spec sheet. A regional crop that strided the
+    fixed 2 km grid down to 4 km must say 4, not repeat ABI's nadir number."""
+    import sat
+    # 2000 km across, 1000 columns -> 2 km/px, the ABI nadir figure.
+    assert sat.grid_res_km(2_000_000, 1000) == 2.0
+    # The same span at half the columns (a strided crop) reads coarser.
+    assert sat.grid_res_km(2_000_000, 500) == 4.0
+    # Degrees of longitude convert through KM_PER_DEG.
+    got = sat.grid_res_km(10.0, 100, degrees=True)
+    assert abs(got - 11.132) < 0.01
+    # Degenerate input answers None rather than raising or dividing by zero.
+    assert sat.grid_res_km(0, 100) is None
+    assert sat.grid_res_km(100, 1) is None
+    assert sat.grid_res_km(100, 0) is None
+
+
+def test_res_note_formats_for_the_strip():
+    import sat
+    assert sat.res_note(2.0) == "2.0 km"
+    assert sat.res_note(0.5) == "0.5 km"
+    assert sat.res_note(11.132) == "11 km"          # >= 10 km drops the decimal
+    assert sat.res_note(None) is None
+    assert sat.res_note(0) is None
+    assert sat.res_note(-3) is None
+    assert sat.res_note(float("nan")) is None
+
+
+def test_composite_resolution_follows_the_span_not_a_hand_set_table():
+    """A drilled-in box gets a finer grid than the basin it came out of, with no
+    per-sector table entry -- the grid follows the extent actually being
+    rendered. Never finer than the source: ABI's own 2 km (0.5 km on the
+    visible channel) is the floor no span can push past."""
+    import sat
+    wide = sat.composite_res_for([-170, -52, 7, 75], 14)      # North America
+    narrow = sat.composite_res_for([-84.5, -80.0, 26.0, 30.0], 14)  # a drilled-in box
+    assert narrow < wide
+    # The floor holds regardless of how small the box gets.
+    tiny = sat.composite_res_for([-80.1, -80.0, 26.0, 26.1], 14)
+    assert tiny >= sat.composite_native_deg(14) - 1e-9
+    # The visible channel's floor is finer (0.5 km native vs 2 km).
+    assert sat.composite_native_deg(2) < sat.composite_native_deg(14)
+
+
+def test_composite_skip_never_throws_away_more_than_the_grid_can_use():
+    """The stride keeps the source at or below the grid's own spacing -- nothing
+    is discarded that the blend would have kept, and a coarse continental view
+    still gets to skip most of the disk."""
+    import sat
+    native = sat.composite_native_deg(14)
+    assert sat.composite_skip_for(native, 14) == 1        # as fine as the source
+    assert sat.composite_skip_for(native * 4, 14) == 4     # 4x coarser -> stride 4
+    assert sat.composite_skip_for(0.0, 14) >= 1            # never zero or negative
+
+
+def test_panel_resolution_note_matches_the_products():
+    """sector_map's own res note reads the same units the same way."""
+    import sector_map
+    assert sector_map._res_note([-125, -66], 1967) is not None
+    assert sector_map._res_note([-125, -66], 0) is None
+    assert sector_map._res_note(None, 1967) is None
+
+
 def test_databar_keeps_microns_out_of_millimetres():
     """str.upper() maps the micro sign to a Greek capital Mu, which sets as a
     plain M — so a caps pass turns '10.3µm' into '10.3 MM' and relabels

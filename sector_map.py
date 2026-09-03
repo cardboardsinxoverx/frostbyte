@@ -1017,9 +1017,19 @@ _DATABAR_SEP = "  |  "
 _DATABAR_KEEP = ("µm", "μm")
 
 
-def _databar_line(ident, valid):
-    """'GOES-EAST · CLEAN IR WINDOW (10.3 µm)  |  2026-08-06 22:30 UTC'."""
-    parts = [p for p in ((ident or "").strip(), (valid or "").strip()) if p]
+def _databar_line(ident, valid, res=None):
+    """'GOES-EAST · CLEAN IR WINDOW (10.3 µm)  ·  2.0 KM  |  2026-08-06 22:30 UTC'.
+
+    `res` joins the IDENTITY half, where COD sets theirs and where fb_databar
+    puts it -- the panel and the rendered products must read the same or the
+    copy has drifted, which is what test_sat_preview pins."""
+    ident = (ident or "").strip()
+    res = (res or "").strip()
+    if ident and res:
+        ident = f"{ident}  \u00b7  {res}"
+    elif res:
+        ident = res
+    parts = [p for p in (ident, (valid or "").strip()) if p]
     s, out, i = _DATABAR_SEP.join(parts), [], 0
     while i < len(s):
         for tok in _DATABAR_KEEP:
@@ -1031,6 +1041,24 @@ def _databar_line(ident, valid):
             out.append(s[i].upper())
             i += 1
     return "".join(out)
+
+
+def _res_note(extent, cols):
+    """'2.0 km' for a panel drape, or None.
+
+    The fetches resample to the panel's own pixel grid (out_w x out_h for the
+    extent), so this is what the drape actually samples at -- not the bird's
+    spec, which the panel never sees at full rate anyway. A degree of latitude
+    is 111.32 km, near enough for a label."""
+    try:
+        span = abs(float(extent[1]) - float(extent[0]))
+        cols = int(cols)
+        if cols < 2 or not (span > 0):
+            return None
+        km = span / cols * 111.32
+        return f"{km:.1f} km" if km < 10 else f"{km:.0f} km"
+    except Exception:
+        return None
 
 
 class MapPanel:
@@ -1267,10 +1295,10 @@ class MapPanel:
     _BAR_PT = 8.5           # the size the strip wants to be
     _BAR_PT_MIN = 6.0       # ...and the smallest it may be set to fit
 
-    def set_databar(self, ident, valid):
+    def set_databar(self, ident, valid, res=None):
         """Put (or update) the data bar along this panel's bottom edge. Either
         string may be empty; both empty clears it."""
-        line = _databar_line(ident, valid)
+        line = _databar_line(ident, valid, res)
         if not line:
             self.clear_databar()
             return
@@ -5134,7 +5162,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         "  \u00b7  no GLM flashes in this window")
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
-            return ([(panel, img)], cap, (f"{bird} \u00b7 {source}", ts))
+            return ([(panel, img)], cap,
+                    (f"{bird} \u00b7 {source}", ts, _res_note(ext, out_w)))
 
         def _overlays(loop):
             """The overlay sets for a loop, fetched ONCE and handed to every
@@ -5836,7 +5865,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                     cap = (f"RainViewer composite \u00b7 {ts}{short} \u2014 live echoes "
                            f"under the sector boxes.{tail}")
                     frames_loop.append(([(main, _qimage_from_array(arr))], cap,
-                                        ("RainViewer Composite", ts)))
+                                        ("RainViewer Composite", ts,
+                                         _res_note(ext, out_w))))
             if not frames_loop:
                 return ([], "Live echoes unavailable right now.")
             return frames_loop
@@ -5896,7 +5926,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             # tail ("live echoes under the sector boxes", the hazard note) is
             # instruction, not what the picture is.
             return ([(main, _qimage_from_array(arr))], cap,
-                    (f"NOAA MRMS {dom_name} · {label}", ts))
+                    (f"NOAA MRMS {dom_name} · {label}", ts,
+                     _res_note(ext, out_w)))
 
         def _still(lon_c, lat_c, rgba, ts):
             """The newest scan, painted the moment it decodes -- the loop
