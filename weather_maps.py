@@ -9338,11 +9338,27 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
 
         if cloud_dp is cloud_t and cloud_p is cloud_t:
             # Usual case — identical point sets: ONE 3-column evaluation.
+            # sigma=4.0 on every field, not just pressure: RAP/HRRR/RTMA ride
+            # ONE shared triangulation (add_to_blend folds all three into the
+            # same point cloud), and Delaunay connects points ACROSS sources
+            # wherever they interleave. A triangle spanning a RAP vertex to
+            # an HRRR vertex to an RTMA vertex linearly blends whatever those
+            # three models simply disagree on — routine inter-model bias, not
+            # real structure — into a small facet, and those facets tile the
+            # whole domain in a lattice matching the grids' relative spacing.
+            # sigma=1.0 barely touched it: a synthetic RAP/HRRR/RTMA blend
+            # (same small constant bias offsets, zero noise otherwise) still
+            # showed a repeating +/-0.3-0.5 deg lattice at sigma=1.0 and was
+            # clean at sigma=4.0. Pressure was already here for the identical
+            # reason — MSLP's isobars turn the same lattice into visibly
+            # jagged contours — temperature and dewpoint just never had a
+            # renderer smooth enough to make it visible before the meso
+            # globe's per-pixel fill did.
             g_temp, g_dp, g_p = interp_group(cloud_t, [
-                (vals_t, 1.0, False), (vals_dp, 1.0, True), (vals_p, 4.0, True)])
+                (vals_t, 4.0, False), (vals_dp, 4.0, True), (vals_p, 4.0, True)])
         else:
-            g_temp, = interp_group(cloud_t, [(vals_t, 1.0, False)])
-            g_dp, = interp_group(cloud_dp, [(vals_dp, 1.0, True)])
+            g_temp, = interp_group(cloud_t, [(vals_t, 4.0, False)])
+            g_dp, = interp_group(cloud_dp, [(vals_dp, 4.0, True)])
             g_p, = interp_group(cloud_p, [(vals_p, 4.0, True)])
 
         g_u, g_v = None, None
