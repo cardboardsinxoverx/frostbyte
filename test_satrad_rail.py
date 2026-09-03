@@ -112,6 +112,43 @@ def _flow(width, *widths):
     return host, lay
 
 
+def test_the_style_picker_reaches_the_render():
+    """The rail's Style dropdown is the whole switch: TV renders the plate the
+    tab has always written, Simple renders the plain picture as the product.
+    It has to arrive at sat.py as --style, on a still AND on an animation —
+    a loop of banners flashing past is exactly what picking Simple is meant to
+    stop."""
+    win = window()
+    assert [win.sat_style.itemText(i) for i in range(win.sat_style.count())] \
+        == ["Broadcast (TV)", "Simple"]
+
+    launched = []
+    real_spawn = win._spawn_job
+    win._spawn_job = lambda cmd, *a, **k: launched.append([str(c) for c in cmd])
+    try:
+        win.sat_style.setCurrentText("Broadcast (TV)")
+        win.on_run_sat()
+        assert "--style" not in launched[-1]     # the default says nothing
+
+        win.sat_style.setCurrentText("Simple")
+        win.on_run_sat()
+        cmd = launched[-1]
+        assert cmd[cmd.index("--style") + 1] == "simple"
+
+        # ...and on the animation path, which builds its own argv.
+        win.sat_animate_switch.setChecked(True)
+        try:
+            win.on_run_sat()
+            cmd = launched[-1]
+            assert cmd[cmd.index("--style") + 1] == "simple"
+            assert "--frames" in cmd             # this really was the loop path
+        finally:
+            win.sat_animate_switch.setChecked(False)
+    finally:
+        win._spawn_job = real_spawn
+        win.sat_style.setCurrentText("Broadcast (TV)")
+
+
 def test_a_row_that_does_not_fit_wraps_instead_of_squeezing():
     _, lay = _flow(100, 60, 60)
     one_line, two_lines = 20, 20 + 4 + 20

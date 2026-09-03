@@ -60,7 +60,7 @@ from io import BytesIO
 from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
                           pyqtSignal)
 from PyQt6.QtGui import (QBrush, QColor, QPainter, QPen, QPixmap, QFont,
-                        QCursor, QPainterPath, QPolygonF)
+                        QFontMetricsF, QCursor, QPainterPath, QPolygonF)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
     QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
@@ -1004,6 +1004,35 @@ def fmt_extent(e):
     return f"{lon(e[0])}–{lon(e[1])}, {lat(e[2])}–{lat(e[3])}"
 
 
+# The data bar's one line, in the products' own words. Deliberately a COPY of
+# fb_databar.bar_text rather than an import: fb_databar pulls matplotlib in at
+# module scope, and the GUI must not pay a matplotlib import to open a window.
+# test_sat_preview pins the two to the same answer so the copy cannot drift.
+_DATABAR_SEP = "  |  "
+# str.upper() maps the MICRO SIGN to a Greek capital Mu, which sets as a plain
+# M -- so "(10.3µm)" came out of the caps pass reading "(10.3 MM)", relabelling
+# micrometres as millimetres under every IR and WV channel on the menu. The
+# whole unit is held, not just the sign: "µM" keeps the prefix but is
+# micromolar, and a wavelength is not a concentration.
+_DATABAR_KEEP = ("µm", "μm")
+
+
+def _databar_line(ident, valid):
+    """'GOES-EAST · CLEAN IR WINDOW (10.3 µm)  |  2026-08-06 22:30 UTC'."""
+    parts = [p for p in ((ident or "").strip(), (valid or "").strip()) if p]
+    s, out, i = _DATABAR_SEP.join(parts), [], 0
+    while i < len(s):
+        for tok in _DATABAR_KEEP:
+            if s.startswith(tok, i):
+                out.append(tok)
+                i += len(tok)
+                break
+        else:
+            out.append(s[i].upper())
+            i += 1
+    return "".join(out)
+
+
 class MapPanel:
     """One basemap pixmap + its sector boxes placed in the shared scene.
     Owns the linear lon/lat -> scene-pixel transform for its extent."""
@@ -1022,6 +1051,9 @@ class MapPanel:
         self._img_item = None
         self._lines_item = None
         self._lines_loader = None
+        # data bar (set_databar): the strip along the map's foot
+        self._bar_items = None
+        self._bar_line = ""
         # Set True when a rebuild supersedes this panel: an in-flight async
         # basemap render then no-ops instead of painting a stale-extent pixmap
         # or touching scene items that scene.clear() has already deleted.
@@ -1209,6 +1241,109 @@ class MapPanel:
                 return
         self._img_item.setPos(self.x0, self.y0)
         self._ensure_lines()
+
+    # -- data bar ----------------------------------------------------------
+    # The strip COD sets along the foot of every frame, in FrostByte's cyan:
+    # black band across the map's bottom edge, one centred line of monospace
+    # capitals saying what this is and when it is good for.
+    #
+    # THE PANEL DRAWS ITS OWN. The rendered plates get theirs from fb_databar,
+    # but they also carry the banner overhead, so there the strip would be the
+    # title twice and the engines opt out (sat.frost_databar). Here there is no
+    # banner: the drape is bare imagery under the sector boxes, and without the
+    # strip a screenshot of this panel says nothing about which bird, which
+    # channel, or which minute.
+    #
+    # Scene items, not pixels burned into the imagery: the type stays vector
+    # crisp at any zoom, the bar is not baked into the frames the animation
+    # scrubs, and switching product or stepping a frame rewrites the text
+    # without touching the drape.
+    #
+    # Qt's StyleHint.Monospace is what makes the family request a real
+    # fixed-pitch face rather than whatever the desktop aliases "monospace" to.
+    _BAR_H = 24.0          # scene px; the map is drawn at a fixed ppd
+    _BAR_PAD = 10.0
+    _BAR_RULE = 1.6
+    _BAR_PT = 8.5           # the size the strip wants to be
+    _BAR_PT_MIN = 6.0       # ...and the smallest it may be set to fit
+
+    def set_databar(self, ident, valid):
+        """Put (or update) the data bar along this panel's bottom edge. Either
+        string may be empty; both empty clears it."""
+        line = _databar_line(ident, valid)
+        if not line:
+            self.clear_databar()
+            return
+        if self._cancelled:
+            return
+        try:
+            if self._bar_items is None:
+                self._build_databar()
+            # Kept unabridged: _place_databar may elide what it SETS, and
+            # re-fitting an already-elided string would eat it a word at a time
+            # every time the panel is re-laid out.
+            self._bar_line = line
+            self._place_databar()
+        except RuntimeError:                    # scene.clear() got there first
+            self._bar_items = None
+
+    def clear_databar(self):
+        items, self._bar_items = self._bar_items, None
+        for it in (items or ()):
+            try:
+                self.scene.removeItem(it)
+            except RuntimeError:
+                pass
+
+    def _build_databar(self):
+        f = QFont("DejaVu Sans Mono")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPointSizeF(self._BAR_PT)
+        rect = self.scene.addRect(
+            QRectF(0, 0, self.width, self._BAR_H),
+            QPen(Qt.PenStyle.NoPen), QBrush(QColor("#000000")))
+        rule = self.scene.addRect(
+            QRectF(0, 0, self.width, self._BAR_RULE),
+            QPen(Qt.PenStyle.NoPen), QBrush(QColor(PAL["cyan"])))
+        text = self.scene.addSimpleText("", f)
+        text.setBrush(QBrush(QColor(PAL["cyan"])))
+        # Above the imagery and the geography, below the sector boxes -- the
+        # boxes are what the user is aiming with and nothing may cover them.
+        for it, z in ((rect, -9.0e7), (rule, -8.9e7), (text, -8.8e7)):
+            it.setZValue(z)
+        self._bar_items = (rect, rule, text)
+
+    def _place_databar(self):
+        rect, rule, text = self._bar_items
+        top = self.y0 + self.height - self._BAR_H
+        rect.setRect(QRectF(self.x0, top, self.width, self._BAR_H))
+        rule.setRect(QRectF(self.x0, top, self.width, self._BAR_RULE))
+
+        # Fit in two moves, not a search. A centred line has nowhere to overflow
+        # to, so it is SET SMALLER first -- and because the face is monospace,
+        # width scales with point size, so one measurement gives the size that
+        # fits instead of a loop creeping down to it. Below _BAR_PT_MIN the
+        # answer stops being "smaller" and starts being unreadable, so what is
+        # left is ELIDED: the region tiles and the smallest sub-panels are only
+        # a couple of hundred pixels wide, and the caption line under the map
+        # still carries the whole string either way.
+        avail = max(1.0, self.width - 2 * self._BAR_PAD)
+        f = text.font()
+        f.setPointSizeF(self._BAR_PT)
+        text.setFont(f)
+        full = self._bar_line
+        text.setText(full)
+        w = text.boundingRect().width()
+        if w > avail:
+            f.setPointSizeF(max(self._BAR_PT_MIN, self._BAR_PT * avail / w))
+            text.setFont(f)
+            metrics = QFontMetricsF(f)
+            if metrics.horizontalAdvance(full) > avail:
+                text.setText(metrics.elidedText(
+                    full, Qt.TextElideMode.ElideRight, int(avail)))
+        br = text.boundingRect()
+        text.setPos(self.x0 + (self.width - br.width()) / 2.0,
+                    top + (self._BAR_H - br.height()) / 2.0)
 
     def _ensure_lines(self):
         """Put the coastlines back ON TOP of the imagery (cached transparent
@@ -4149,7 +4284,7 @@ class _MapImageryMixin:
         self._refresh_imagery(force=True)
 
     # -- already-fetched frames --------------------------------------------
-    def _cache_frame(self, key, qimg, caption):
+    def _cache_frame(self, key, qimg, caption, bar=None):
         """Remember a landed frame. Called ON THE FETCH THREAD (QImage is safe
         to build and hold off the GUI thread; only QPixmap is not) — so it
         never runs _imagery_init, whose QTimers belong to the GUI thread. The
@@ -4162,14 +4297,18 @@ class _MapImageryMixin:
         except Exception:
             return                       # can't budget it, don't hold it
         with self._img_cache_lock:
-            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes)
+            self._img_cache[key] = (qimg, caption, time.monotonic(), nbytes,
+                                    bar)
             self._img_cache.move_to_end(key)
             total = sum(e[3] for e in self._img_cache.values())
             while total > self._IMG_CACHE_BYTES and len(self._img_cache) > 1:
                 total -= self._img_cache.popitem(last=False)[1][3]
 
     def _cached_frame(self, key):
-        """(QImage, caption) for `key` if one landed recently, else None."""
+        """(QImage, caption, data bar) for `key` if one landed recently, else
+        None. The bar rides the cache so the bridge frame -- the still put up
+        while the loop refetches -- keeps naming what it is, rather than
+        flashing a bare map foot on every product change."""
         if key is None:
             return None
         self._imagery_init()       # the first _refresh_imagery beats the init
@@ -4181,9 +4320,9 @@ class _MapImageryMixin:
                 del self._img_cache[key]
                 return None
             self._img_cache.move_to_end(key)
-            return hit[0], hit[1]
+            return hit[0], hit[1], (hit[4] if len(hit) > 4 else None)
 
-    def _drape_cached(self, pairs, caption):
+    def _drape_cached(self, pairs, caption, bar=None):
         """Put a cached frame up now, superseding anything still in flight.
         Routed through _gate like a fetch, so a hidden panel still queues it
         (latest wins) rather than painting behind the user's back."""
@@ -4192,7 +4331,7 @@ class _MapImageryMixin:
 
         def _go():
             self._img_token += 1
-            self._on_imagery_ready([(pairs, caption)], "",
+            self._on_imagery_ready([(pairs, caption, bar)], "",
                                    self._img_token)
         self._gate("imagery", _go)
 
@@ -4216,11 +4355,12 @@ class _MapImageryMixin:
         if not isinstance(frame, tuple) or not frame:
             return
         cap = frame[1] if len(frame) > 1 else ""
+        strip = frame[2] if len(frame) > 2 else None
         host = getattr(self, "_geo_panel", None) or getattr(self, "_main", None)
         for panel, qimg in (frame[0] or []):
             if panel is host and qimg is not None:
                 self._bridge = (self._bridge_identity(), list(panel.extent),
-                                qimg, cap)
+                                qimg, cap, strip)
                 return
 
     def _bridge_identity(self):
@@ -4239,7 +4379,7 @@ class _MapImageryMixin:
         # that drape is the real thing at full resolution, not a stand-in.
         if getattr(panel, "_img_qimg", None) is not None:
             return False
-        ident, src, qimg, cap = b
+        ident, src, qimg, cap, strip = b
         if ident != self._bridge_identity():
             return False
         e = list(panel.extent)
@@ -4260,6 +4400,8 @@ class _MapImageryMixin:
         # that is now a third of the pixels the frame wants is soft rather than
         # blocky -- which is the right way for a stand-in to look.
         panel.set_imagery(crop)
+        if strip:
+            panel.set_databar(*strip)
         if cap:
             self._set_caption(base=f"{cap}  ·  refetching at this zoom…")
         return True
@@ -4340,11 +4482,17 @@ class _MapImageryMixin:
         frame = frames[idx]
         if isinstance(frame, tuple) and len(frame) >= 2:
             pairs, caption = frame[0], frame[1]
+            # (ident, valid) for the data bar when the producer supplied one.
+            # A cached still and the radar insets hand back plain 2-tuples and
+            # simply get no strip, rather than one parsed out of a caption.
+            strip = frame[2] if len(frame) > 2 else None
             for panel, qimg in (pairs or []):
                 if panel is None or getattr(panel, "_cancelled", False):
                     continue
                 try:
                     panel.set_imagery(qimg)
+                    if strip:
+                        panel.set_databar(*strip)
                 except RuntimeError:
                     pass
             if caption:
@@ -4953,17 +5101,22 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         loading = (f"Loading {bird} · "
                    f"{preview_product_label(ids[0], product)}…")
         if hit is not None:
-            self._drape_cached([(panel, hit[0])], hit[1])
+            self._drape_cached([(panel, hit[0])], hit[1], hit[2])
             loading = f"{hit[1]}  ·  loading the loop…"
         ext = list(panel.extent)
         out_w, out_h = panel.width, panel.height
 
         def _frame(arr, ts, source, no_prod, radar=(), glm=None):
-            """One fetched frame -> ([(panel, QImage)], caption).
+            """One fetched frame -> ([(panel, QImage)], caption, data bar).
 
             `radar` and `glm` are the overlay sets for the whole loop; each
             frame takes the radar sweep nearest ITS time and the flashes that
-            fell in the window ending at it (see the overlay helpers)."""
+            fell in the window ending at it (see the overlay helpers).
+
+            The bar is built here rather than parsed back out of the caption:
+            the caption grows notes ("night side", "+ 12 GLM flashes", "loading
+            the loop") and a second line for the EUMETSAT credit, and none of
+            that belongs on a strip whose whole job is what and when."""
             cap = f"{bird} \u00b7 {source} \u00b7 {ts}{_frame_age_note(ts)}"
             if no_prod:
                 cap += f"  \u00b7  no live {no_prod} on {ids[0]}"
@@ -4981,7 +5134,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         "  \u00b7  no GLM flashes in this window")
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
-            return ([(panel, img)], cap)
+            return ([(panel, img)], cap, (f"{bird} \u00b7 {source}", ts))
 
         def _overlays(loop):
             """The overlay sets for a loop, fetched ONCE and handed to every
@@ -5023,12 +5176,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     # screen inside the boot window's ten seconds, and an MRMS
                     # decode plus a GLM pull in front of it would spend that
                     # budget on a frame the loop replaces moments later.
-                    pairs, cap = _frame(*first)
+                    pairs, cap, strip = _frame(*first)
                     # Say the animation is still coming. Play works off the
                     # frames that have landed, so pressing it on the still
                     # looks like a dead button unless the caption owns up.
                     self._emit_imagery(
-                        [(pairs, f"{cap}  ·  loading the loop…")], "", token)
+                        [(pairs, f"{cap}  ·  loading the loop…", strip)],
+                        "", token)
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
                                                     product, num_frames=n_frames)
             if not raw_loop:
@@ -5041,7 +5195,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             frames_out = [_frame(*f, **ov) for f in raw_loop]
             if frames_out:
                 last = frames_out[-1]
-                self._cache_frame(want, last[0][0][1], last[1])
+                self._cache_frame(want, last[0][0][1], last[1], last[2])
             return frames_out
 
         # Name the channel while it loads, not just the bird: with the product
@@ -5681,7 +5835,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                 if arr is not None:
                     cap = (f"RainViewer composite \u00b7 {ts}{short} \u2014 live echoes "
                            f"under the sector boxes.{tail}")
-                    frames_loop.append(([(main, _qimage_from_array(arr))], cap))
+                    frames_loop.append(([(main, _qimage_from_array(arr))], cap,
+                                        ("RainViewer Composite", ts)))
             if not frames_loop:
                 return ([], "Live echoes unavailable right now.")
             return frames_loop
@@ -5737,7 +5892,11 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                 return None
             cap = (f"NOAA MRMS {dom_name} · {label} · {ts} — live echoes "
                    f"under the sector boxes.{tail}")
-            return ([(main, _qimage_from_array(arr))], cap)
+            # The strip takes the identity and the scan time only; the caption's
+            # tail ("live echoes under the sector boxes", the hazard note) is
+            # instruction, not what the picture is.
+            return ([(main, _qimage_from_array(arr))], cap,
+                    (f"NOAA MRMS {dom_name} · {label}", ts))
 
         def _still(lon_c, lat_c, rgba, ts):
             """The newest scan, painted the moment it decodes -- the loop
@@ -5745,7 +5904,11 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             window is waiting on (see _on_imagery_ready)."""
             got = _frame(lon_c, lat_c, rgba, ts)
             if got is not None and _alive():
-                self._emit_imagery(got[0], got[1], token)
+                # Emitted as a ONE-FRAME LOOP rather than as bare pairs: that
+                # is the shape that carries a data bar (see _on_imagery_ready),
+                # and the still is on screen for the several seconds the rest
+                # of the loop takes to decode.
+                self._emit_imagery([got], "", token)
 
         try:
             grids = _rm.panel_frames(ext, n_frames=n_frames, product=product,

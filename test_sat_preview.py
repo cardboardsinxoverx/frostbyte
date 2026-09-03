@@ -174,13 +174,21 @@ def test_imagery_cache():
     qimg.fill(QColor(255, 0, 0))
 
     key = ("goes-19", (-100, -50, 20, 50), "13")
-    panel._cache_frame(key, qimg, "GOES-East · IR 13")
+    panel._cache_frame(key, qimg, "GOES-East · IR 13",
+                       ("GOES-East · Clean IR", "2026-08-06 22:30 UTC"))
 
     cached = panel._cached_frame(key)
     assert cached is not None
-    img, cap = cached
+    img, cap, bar = cached
     assert cap == "GOES-East · IR 13"
     assert img.width() == 100
+    # The data bar rides the cache, so the bridge still put up while the loop
+    # refetches carries the same strip the loop will.
+    assert bar == ("GOES-East · Clean IR", "2026-08-06 22:30 UTC")
+
+    # A frame cached without one is still a hit; it just has no strip.
+    panel._cache_frame("bare", qimg, "cap")
+    assert panel._cached_frame("bare")[2] is None
 
     # Non-existent key
     assert panel._cached_frame("invalid_key") is None
@@ -668,17 +676,120 @@ def test_composite_declines_a_raster_it_cannot_line_up():
     assert (base[:, 2:, :3] == 0).all()             # the rest kept the base
 
 
+def test_databar_line_matches_the_products_bar():
+    """The panel's strip and the rendered product's strip say the SAME thing.
+    sector_map keeps its own copy of the wording rule so the GUI doesn't import
+    matplotlib to open a window; this is what stops the copy drifting."""
+    import fb_databar
+    for ident, valid in (
+            ("GOES-East · Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC"),
+            ("GOES East + West (Composite) · GeoColor", ""),
+            ("", "2026-08-06 22:30 UTC"),
+            ("", "")):
+        assert sector_map._databar_line(ident, valid) \
+            == fb_databar.bar_text(ident, valid), (ident, valid)
+
+
 def test_databar_keeps_microns_out_of_millimetres():
     """str.upper() maps the micro sign to a Greek capital Mu, which sets as a
     plain M — so a caps pass turns '10.3µm' into '10.3 MM' and relabels
     micrometres as millimetres on the face of the product. Every IR and WV
     channel on the menu carries one."""
     import fb_databar
-    line = fb_databar.bar_text("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
-    assert "µm" in line, line
-    assert "MM" not in line, line
-    assert "CLEAN IR WINDOW" in line            # the rest still capitalises
-    assert "  |  " in line                      # COD's separator
+    for fn in (sector_map._databar_line, fb_databar.bar_text):
+        line = fn("Clean IR Window (10.3 µm)", "2026-08-06 22:30 UTC")
+        assert "µm" in line, line
+        assert "MM" not in line, line
+        assert "CLEAN IR WINDOW" in line            # the rest still capitalises
+        assert "  |  " in line                      # COD's separator
+
+
+def test_databar_is_one_centred_line_on_the_panel():
+    """COD's strip is ONE centred line, not a left/right split: a centred line
+    has nowhere to overflow to, so a long one just sets smaller instead of the
+    identity and the stamp colliding in the middle."""
+    from PyQt6.QtWidgets import QGraphicsScene
+
+    class _Owner:                       # MapPanel pins itself to its owner
+        _live_map_panels = []
+
+    scene = QGraphicsScene()
+    # 960 x 720 — a real embedded-panel size, wide enough that a normal line
+    # fits at full size and only a silly one has to be cut down.
+    panel = sector_map.MapPanel(scene, _Owner(), [-100, -60, 20, 50], {}, 24.0)
+
+    panel.set_databar("GOES-East · Clean IR Window (10.3 µm)",
+                      "2026-08-06 22:30 UTC")
+    assert panel._bar_items is not None
+    rect, rule, text = panel._bar_items
+    # The band spans the panel's full width and sits on its foot.
+    assert abs(rect.rect().width() - panel.width) < 0.5
+    assert abs(rect.rect().bottom() - (panel.y0 + panel.height)) < 0.5
+    assert rule.rect().top() == rect.rect().top()          # a lid, not a box
+
+    # Centred, and inside the bar's own padding.
+    br = text.boundingRect()
+    centre = text.pos().x() + br.width() / 2.0
+    assert abs(centre - (panel.x0 + panel.width / 2.0)) < 1.0
+    assert br.width() <= panel.width - 2 * panel._BAR_PAD
+
+    # A very long line sets smaller, then elides — but never runs off the ends,
+    # and never past the floor where it would stop being readable at all.
+    before = text.font().pointSizeF()
+    panel.set_databar("GOES East + West (Composite) · " + "X" * 200,
+                      "2026-08-06 22:30 UTC")
+    assert text.font().pointSizeF() < before
+    assert text.font().pointSizeF() >= panel._BAR_PT_MIN
+    assert text.boundingRect().width() <= panel.width - 2 * panel._BAR_PAD
+
+    # Eliding is applied to what is DRAWN, never folded back into the source —
+    # re-laying the panel out must not eat the string a word at a time.
+    long_line = panel._bar_line
+    for _ in range(5):
+        panel._place_databar()
+    assert panel._bar_line == long_line
+
+    # Nothing to say -> no strip at all, not an empty black band.
+    panel.set_databar("", "")
+    assert panel._bar_items is None
+
+
+def test_the_strip_rides_the_frame_through_the_player():
+    """What the panel shows and what its strip says step together. The fetch
+    hands each frame its own (identity, valid) alongside the QImage, so
+    scrubbing the loop rewrites the line instead of leaving the first frame's
+    time under the twelfth frame's weather.
+
+    Frames that carry no strip — a cached still, the radar insets — leave the
+    foot of the map alone rather than getting a line parsed out of a caption.
+    """
+    panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(panel)
+    panel.show_sector("composite_conus", "CONUS")
+    geo = panel._geo_panel
+    img = QImage(600, 300, QImage.Format.Format_RGBA8888)
+    img.fill(QColor(10, 200, 250))
+
+    panel._anim_frames = [
+        ([(geo, img)], "cap one", ("GOES-East · Clean IR Window (10.3 µm)",
+                                   "2026-08-06 22:30 UTC")),
+        ([(geo, img)], "cap two", ("GOES-East · Clean IR Window (10.3 µm)",
+                                   "2026-08-06 22:40 UTC")),
+    ]
+    panel._show_anim_frame(0)
+    assert geo._bar_items is not None
+    assert "22:30 UTC" in geo._bar_items[2].text()
+
+    panel._show_anim_frame(1)                       # the strip follows the step
+    assert "22:40 UTC" in geo._bar_items[2].text()
+
+    # A 2-tuple frame is the insets' shape: no strip asked for, none invented.
+    bare = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
+    _nav_panels.append(bare)
+    bare.show_sector("composite_conus", "CONUS")
+    bare._anim_frames = [([(bare._geo_panel, img)], "cap")]
+    bare._show_anim_frame(0)
+    assert bare._geo_panel._bar_items is None
 
 
 def test_databar_sits_inside_the_map_not_under_the_plate():
@@ -800,6 +911,337 @@ def test_databar_lifts_a_legend_it_would_cover():
 
     assert before < h                                # it was in the way
     assert after >= h - 1e-6                         # and now it is clear
+    plt.close(fig)
+
+
+def test_databar_fits_at_the_dpi_the_file_is_written_at():
+    """The fit has to hold in the FILE, not on the canvas.
+
+    Glyph advances are hinted to whole pixels at the resolution being drawn, so
+    a line measured on the 100-dpi canvas renders a different width when
+    savefig writes it at 200 — 8% wider on the North America composite's
+    182-character line, which ran a fitted strip off both ends of the picture
+    and cut the G off GOES. It does not even move one way: that line measured
+    0.728 of the figure at 100 dpi, 0.809 at 150, 0.789 at 200.
+
+    So the strip is pinned at every dpi the family saves at: 200 for the
+    satellite plates and plain pictures, 140 for radar and meso."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    long_line = ("GOES East + West Composite (North America) - Ch 14 Brightness "
+                 "Temperature", "WEST 2026-09-03 12:25:06 UTC  |  EAST "
+                 "2026-09-03 12:25:06 UTC  |  GLM Flashes (300s window, 5s age bins)")
+    fig = plt.figure(figsize=(15, 10))
+    ax = fig.add_axes([0.125, 0.10, 0.775, 0.80])
+    fig.canvas.draw()
+    fb_databar.draw_on_axes(ax, *long_line)
+
+    bar = [t for t in ax.texts if "COMPOSITE" in t.get_text()]
+    assert len(bar) == 1
+    t = bar[0]
+    avail = ax.get_position().width
+    for dpi in (140, 200, 100):
+        frac = fb_databar._text_frac(fig, t, dpi)
+        assert frac <= avail, (dpi, round(frac, 4), round(avail, 4))
+    plt.close(fig)
+
+
+def test_databar_lifts_the_corner_stamps_as_one_stack():
+    """Corner stamps land in the band the bar takes — meso_wpac's headline
+    number sits 1.4% up the axes — and they come in stacks: sat.py writes three
+    GLM strike-time rows 3% apart, where the order IS the reading (earliest at
+    the top, latest at the foot). So the whole corner goes up by one band, not
+    just the rows that were covered; lifting only those would shuffle the middle
+    row above the first and leave three unrelated timestamps."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.2, 0.9, 0.7])
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    ys = [0.072, 0.042, 0.012]              # earliest, mid, latest — top to foot
+    rows = [ax.text(0.012, y, f"20260806: 22:3{i}:00:000", transform=ax.transAxes)
+            for i, y in enumerate(ys)]
+    # A label in DATA coordinates is pinned to the ground and must not move.
+    pinned = ax.text(0.5, 0.02, "Havana")
+
+    h = fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
+    after = [t.get_position()[1] for t in rows]
+
+    assert all(y >= h - 1e-9 for y in after)            # the stack cleared the band
+    assert all(abs((a - b) - h) < 1e-9                  # ...by ONE band, all of it
+               for a, b in zip(after, ys))
+    assert after == sorted(after, reverse=True)         # and kept its order
+    assert pinned.get_position() == (0.5, 0.02)         # the ground label stayed put
+    # The bar's own line is not one of the stamps: it stays centred on the strip.
+    bar = [t for t in ax.texts if "GOES-EAST" in t.get_text()]
+    assert len(bar) == 1 and abs(bar[0].get_position()[1] - h / 2.0) < 1e-9
+    plt.close(fig)
+
+
+def test_databar_leaves_a_clear_corner_alone():
+    """Nothing under the strip, nothing moves — the lift is for stamps the bar
+    would bury, not a standing offset applied to every corner."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import fb_databar
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_axes([0.05, 0.2, 0.9, 0.7])
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    t = ax.text(0.012, 0.30, "well clear", transform=ax.transAxes)
+    fb_databar.draw_on_axes(ax, "GOES-East CONUS - Ch 14", "2026-08-06 22:30 UTC")
+    assert t.get_position() == (0.012, 0.30)
+    plt.close(fig)
+
+
+def test_the_plain_image_lands_beside_the_plate():
+    """The print-out is named off the product it came from, so the two sit
+    together in the product folder and it is obvious which plate a plain
+    picture belongs to."""
+    import sat
+    assert sat.bare_image_path("/out/sat/20260903/conus_14.png") \
+        == "/out/sat/20260903/conus_14_plain.png"
+    assert sat.bare_image_path("frame.jpg") == "frame_plain.jpg"
+    assert sat.bare_image_path("noext") == "noext_plain.png"
+    assert sat.bare_image_path("") is None
+    assert sat.bare_image_path(None) is None
+
+
+def test_the_plain_image_is_off_for_animation_frames(monkeypatch):
+    """A frame is not a print-out. The frames render into the directory the
+    encoder then reads, and a second PNG beside each one would either land in
+    the loop or read as a frame that failed to number itself — so sat_animate
+    and the pool worker switch the plain save off around each frame, the way
+    they already do the progress chatter.
+
+    FB_BARE_IMAGE=0 is the standing opt-out, for a run that wants the plate
+    and nothing else."""
+    import sat
+    assert sat.bare_image_enabled()
+
+    monkeypatch.setattr(sat, "_BARE_IMAGE_ENABLED", False)
+    assert not sat.bare_image_enabled()          # a frame render, mid-loop
+    monkeypatch.setattr(sat, "_BARE_IMAGE_ENABLED", True)
+
+    for off in ("0", "false", "no", "off", "OFF"):
+        monkeypatch.setenv("FB_BARE_IMAGE", off)
+        assert not sat.bare_image_enabled(), off
+    monkeypatch.setenv("FB_BARE_IMAGE", "1")
+    assert sat.bare_image_enabled()
+
+
+def test_the_plain_image_is_the_map_and_everything_drawn_on_it():
+    """What the crop takes: the map axes — the picture, the strip, the
+    graticule and the slim scale that were just drawn on it. The banner sits
+    above that box and the plate's own colorbar below, so neither rides
+    along."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import numpy as np
+    import sat, os, tempfile
+
+    fig = plt.figure(figsize=(18, 11))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50])
+    mesh = ax.pcolormesh(np.linspace(-125, -66, 12), np.linspace(23, 50, 8),
+                         np.random.rand(7, 11), transform=ccrs.PlateCarree())
+    ax.gridlines(draw_labels=True)          # the plate's, labels outside
+    # The plate's furniture: a colorbar below the map, which is what the plain
+    # picture copies its scale from.
+    cax = fig.add_axes([0.2, 0.03, 0.6, 0.02])
+    cb = fig.colorbar(mesh, cax=cax, orientation="horizontal")
+    cb.set_label("Temp (°C)")
+    fig.canvas.draw()
+
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "conus_14_plain.png")
+        got = sat.save_bare_image(ax, "GOES-East CONUS · Ch 14",
+                                  "2026-09-03 08:11 UTC", out)
+        assert got == out and os.path.exists(out)
+
+        # The strip is on the map, and the labels are ours: axes-fraction text
+        # on the picture, not cartopy's margin labels outside the crop.
+        assert any(t.get_text().startswith("GOES-EAST CONUS") for t in ax.texts)
+        edge = [t.get_text() for t in ax.texts
+                if "°" in t.get_text() and t.get_transform() is ax.transAxes]
+        assert edge, "no graticule labels on the picture"
+        assert any(t.endswith("N") for t in edge) and any(t.endswith("W")
+                                                          for t in edge)
+        # The lines are still there — an unlabelled gridliner of our own.
+        assert [c for c in ax.get_children()
+                if type(c).__name__ == "Gridliner"]
+
+        # The scale is INSIDE the map — an inset, so it lives on the axes as a
+        # child rather than in fig.axes.
+        scales = [a for a in ax.child_axes if a is not ax]
+        assert scales, "no slim scale on the plain picture"
+        inset = scales[-1]
+        p_ax, p_in = ax.get_position(), inset.get_position()
+        assert p_ax.x0 <= p_in.x0 and p_in.x1 <= p_ax.x1
+        assert p_ax.y0 <= p_in.y0 and p_in.y1 <= p_ax.y1
+        assert p_in.width / p_ax.width < 0.03      # thin: ~1% of the picture
+
+        # The crop is the map's box: as wide as the axes, not as the figure.
+        from PIL import Image
+        w, h = Image.open(out).size
+        fw, fh = fig.get_size_inches()
+        assert abs(w - p_ax.width * fw * 200) < 3, (w, p_ax.width * fw * 200)
+        assert abs(h - p_ax.height * fh * 200) < 3
+    plt.close(fig)
+
+
+def test_the_plain_scale_is_the_plate_s_own():
+    """It is copied off the colorbar the product already drew, not passed in:
+    the engines keep those numbers in branch-local variables that a product
+    taking another path never binds. RGB recipes build no colorbar (their key
+    is swatches), so they get no scale and need no test for it. Where a product
+    built two — the Sandwich, a grayscale visible bar with an IR bar over it —
+    the IR one is the one a reader is putting a number to."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import sat
+
+    fig, ax = plt.subplots()
+    assert sat._plate_colorbar(fig) is None         # nothing drawn one yet
+
+    first = fig.colorbar(ax.pcolormesh(np.random.rand(4, 4)),
+                         cax=fig.add_axes([0.2, 0.10, 0.6, 0.02]),
+                         orientation="horizontal")
+    last = fig.colorbar(ax.pcolormesh(np.random.rand(4, 4)),
+                        cax=fig.add_axes([0.2, 0.03, 0.6, 0.02]),
+                        orientation="horizontal")
+    assert sat._plate_colorbar(fig) is last is not first
+    plt.close(fig)
+
+
+def test_the_style_decides_which_picture_is_the_product(monkeypatch):
+    """TV writes the plate and keeps the plain picture beside it; Simple writes
+    the plain picture AS the product and no plate at all. Either way the
+    archive is a copy of whatever was written, not a second render."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import sat, os, tempfile
+
+    def _fig():
+        f = plt.figure(figsize=(12, 8))
+        a = f.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+        a.set_extent([-125, -66, 23, 50])
+        f.canvas.draw()
+        return f, a
+
+    with tempfile.TemporaryDirectory() as d:
+        # --- TV: plate at the path, plain picture beside it
+        fig, ax = _fig()
+        out = os.path.join(d, "tv.png")
+        arch = os.path.join(d, "tv_archive.png")
+        assert sat.save_product(fig, ax, "GOES-East CONUS", "08:11 UTC",
+                                out, archive=arch) == out
+        assert os.path.exists(out) and os.path.exists(arch)
+        assert os.path.exists(sat.bare_image_path(out))
+        assert os.path.getsize(out) == os.path.getsize(arch)   # a copy
+        plt.close(fig)
+
+        # --- Simple: the plain picture IS the product, and stands alone
+        monkeypatch.setattr(sat, "_PRODUCT_STYLE", "simple")
+        fig, ax = _fig()
+        out2 = os.path.join(d, "simple.png")
+        assert sat.save_product(fig, ax, "GOES-East CONUS", "08:11 UTC",
+                                out2) == out2
+        assert os.path.exists(out2)
+        assert not os.path.exists(sat.bare_image_path(out2)), \
+            "simple style wrote a sibling as well as the product"
+        plt.close(fig)
+
+
+def test_simple_style_survives_the_switches_that_suppress_the_extra_file(monkeypatch):
+    """The animation suppression and FB_BARE_IMAGE exist to stop an EXTRA file
+    appearing beside the plate. Neither may cancel the plain picture when it is
+    the product itself — a Generate that returns no file is a failed job, and
+    an animation in Simple style is a plain loop by definition."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import sat, os, tempfile
+
+    monkeypatch.setattr(sat, "_PRODUCT_STYLE", "simple")
+    monkeypatch.setattr(sat, "_BARE_IMAGE_ENABLED", False)      # mid-animation
+    monkeypatch.setenv("FB_BARE_IMAGE", "0")
+    assert not sat.bare_image_enabled()
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50])
+    fig.canvas.draw()
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "frame_000.png")
+        assert sat.save_product(fig, ax, "GOES-East CONUS", "08:11 UTC",
+                                out) == out
+        assert os.path.exists(out)
+    plt.close(fig)
+
+
+def test_the_rgb_key_rides_the_plain_picture():
+    """An RGB composite has no colour scale — what a colour means is a scene
+    type — so the plate answers it with a swatch key hung under the map, and
+    the plain crop was leaving with nothing. The chips come along, laid over
+    the imagery just above the data bar, from the same recipe the plate drew
+    (left on the figure by _draw_rgb_scale)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    import sat
+
+    fig = plt.figure(figsize=(12, 8))
+    ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+    ax.set_extent([-125, -66, 23, 50])
+    fig.canvas.draw()
+
+    # Nothing stashed -> nothing drawn, and no complaint: that is every
+    # single-channel product.
+    assert sat._bare_rgb_key(ax, floor=0.05) == 0.0
+    assert not ax.patches
+
+    fig._fb_rgb_key = ({"legend": sat._LEGEND_NTM}, None)
+    took = sat._bare_rgb_key(ax, floor=0.05)
+    assert took > 0.0
+    labels = [t.get_text() for t in ax.texts]
+    assert "fog / low stratus" in labels
+    assert any(t.startswith("convection") for t in labels)   # the ramp chip
+    # Every chip sits ABOVE the bar's band and inside the picture.
+    for pch in ax.patches:
+        box = pch.get_bbox()
+        assert box.y0 >= 0.05 - 1e-9 and box.y1 <= 1.0
+    plt.close(fig)
+
+
+def test_the_plain_image_never_loses_the_product():
+    """A second picture is a bonus; the product is not. Anything that goes
+    wrong in here is logged and swallowed — the plate is already on disk by the
+    time this runs."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import sat
+
+    fig = plt.figure(figsize=(6, 4))
+    ax = fig.add_subplot(1, 1, 1)
+    # An unwritable path: savefig raises inside, and the caller sees None.
+    assert sat.save_bare_image(ax, "X", "Y", "/proc/nope/deeper/x.png") is None
     plt.close(fig)
 
 

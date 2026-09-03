@@ -399,8 +399,11 @@ def frost_databar(ax, title_top, title_bottom, enabled=True):
     with them.
 
     `enabled=False` skips the strip entirely (no band reserved) -- for products
-    that borrow this header but don't want the bar, e.g. the rendered-satellite
-    imagery call sites below.
+    whose header already says what the strip would. The rendered-satellite plates
+    below opt out on exactly that ground: banner and bar carry the SAME two
+    strings there, so the bar is the title twice on one picture. Where the GUI
+    shows that imagery with no banner over it, the strip is drawn by the panel
+    itself (sector_map.MapPanel.set_databar).
 
     Returns its height as a fraction of the axes (0.0 when it drew nothing), so
     what else lives in that corner -- the provider attribution -- can sit clear
@@ -412,6 +415,440 @@ def frost_databar(ax, title_top, title_bottom, enabled=True):
     except Exception as e:
         logging.warning(f"Data bar skipped: {e}")
         return 0.0
+
+
+# --- which picture IS the product -------------------------------------------
+# TV: the broadcast plate -- banner over the map, scale under it -- with the
+# plain picture written beside it as <name>_plain. SIMPLE: the plain picture is
+# the product and takes the output path, and no plate is written; an animation
+# rendered this way encodes a plain loop, frame for frame.
+#
+# A module global, set by sat() from its `style=` argument, because the four
+# engines are called through a long chain that has no business carrying a
+# presentation flag -- the same reason _PROGRESS_ENABLED is one.
+_PRODUCT_STYLE = "tv"
+PRODUCT_STYLES = ("tv", "simple")
+
+
+def simple_style():
+    """Is this run drawing the plain picture as the product?"""
+    return _PRODUCT_STYLE == "simple"
+
+
+# --- the plain picture, saved beside the plate -------------------------------
+# Off during animation: the frame renders write into the run directory that the
+# encoder then globs, and a second PNG per frame would either land in the MP4 or
+# be mistaken for a frame that failed to number itself. A print-out is a still.
+# _render_frame_task and sat_animate's sequential loop switch it off around each
+# frame, the way they already do _PROGRESS_ENABLED.
+_BARE_IMAGE_ENABLED = True
+
+BARE_SUFFIX = "_plain"
+
+
+def bare_image_path(preview_path):
+    """Where the plain picture goes: beside the plate, same name + _plain."""
+    root, ext = os.path.splitext(preview_path or "")
+    return f"{root}{BARE_SUFFIX}{ext or '.png'}" if root else None
+
+
+def bare_image_enabled():
+    """Is the plain save on? (FB_BARE_IMAGE=0 opts out; animation frames off.)"""
+    return _BARE_IMAGE_ENABLED and str(
+        os.environ.get("FB_BARE_IMAGE", "1")).strip().lower() not in (
+            "0", "false", "no", "off")
+
+
+def _bare_graticule(ax):
+    """Put a fresh graticule on the plain picture and return its label ticks.
+
+    The plate's gridliner is REPLACED rather than reused. Its labels are set
+    outside the axes, and on a geostationary crop -- boundary an arc, axes box a
+    rectangle -- "outside the axes" is the corner between the two, which is
+    inside the box the plain save crops: half a "50°N" hanging in the black.
+    Turning its labels off does not survive savefig's own redraw (the Gridliner
+    rebuilds them on every draw; see _dedupe_gridliner_labels), so it goes and
+    an unlabelled one takes its place, thinner and dotted where the plate's is
+    dashed -- the labels are drawn by _bare_edge_labels, on the picture's own
+    edges.
+
+    Spacing is picked for the view rather than fixed at the plate's 10°: that is
+    five lines across a CONUS sector and none at all across a 6°-wide storm
+    floater, so the step comes down with the span."""
+    for gl in [c for c in ax.get_children() if type(c).__name__ == "Gridliner"]:
+        try:
+            gl.remove()
+        except Exception:
+            pass
+    lon0, lon1, lat0, lat1 = ax.get_extent(ccrs.PlateCarree())
+    span = max(abs(lon1 - lon0), abs(lat1 - lat0))
+    step = next((d for d in (1, 2, 5, 10, 20, 30) if span / d <= 8), 30)
+    xlocs = list(np.arange(-180, 181, step))
+    ylocs = list(np.arange(-90, 91, step))
+    ax.gridlines(draw_labels=False, xlocs=xlocs, ylocs=ylocs,
+                 color=GRIDLINE_COLOR, linestyle=':', linewidth=0.6,
+                 alpha=0.55, zorder=9)
+    return xlocs, ylocs
+
+
+def _bare_edge_labels(ax, xlocs, ylocs, floor):
+    """Small thin lat/lon labels, set along the picture's own left and bottom
+    edges.
+
+    Cartopy will place these inline (x_inline/y_inline) instead, and that
+    scatters them through the middle of the scene -- a 40°N sitting on the
+    imagery is exactly what a plain picture is trying not to have. It will also
+    place them outside the axes, where this save's crop cuts them in half.
+
+    So the edge is found in AXES space and the labels are hung on it: a grid of
+    candidate points is tested against the map's drawn boundary, the first hit
+    in each row is the left edge and the first in each column is the bottom,
+    and each of those points is converted back to a longitude and latitude. A
+    tick is then labelled at the edge point closest to it. On a disk they step
+    up the limb; on a rectangular sector they sit flush.
+
+    Doing it in axes space is not fussiness. Walking in from lon0 instead breaks
+    on any view that crosses the antimeridian -- cartopy reports the extent of
+    the Himawari western Pacific as a full -180..180, so "start at the left" put
+    every latitude on the RIGHT-hand limb, measured.
+
+    `floor` keeps the bottom row clear of the data bar."""
+    pc = ccrs.PlateCarree()
+    try:
+        boundary = ax.patch.get_transform().transform_path(ax.patch.get_path())
+        xs = np.linspace(0.014, 0.986, 140)
+        ys = np.linspace(min(floor + 0.012, 0.9), 0.986, 110)
+        gx, gy = np.meshgrid(xs, ys)
+        disp = ax.transAxes.transform(np.column_stack([gx.ravel(), gy.ravel()]))
+        on_map = boundary.contains_points(disp).reshape(gx.shape)
+        data = ax.transData.inverted().transform(disp)
+        ll = pc.transform_points(ax.projection, data[:, 0], data[:, 1])
+        lon = ll[:, 0].reshape(gx.shape)
+        lat = ll[:, 1].reshape(gx.shape)
+        on_map &= np.isfinite(lon) & np.isfinite(lat)
+    except Exception as e:
+        logging.warning(f"Plain-image graticule labels skipped: {e}")
+        return
+
+    def _first(axis):
+        """(row/col index of the first on-map cell, or -1 where there is none)"""
+        any_hit = on_map.any(axis=axis)
+        idx = on_map.argmax(axis=axis)
+        return np.where(any_hit, idx, -1)
+
+    left = _first(1)                    # per row: first column on the map
+    bottom = _first(0)                  # per column: first row on the map
+
+    step = (abs(ylocs[1] - ylocs[0]) if len(ylocs) > 1 else 10.0)
+    tol = 0.45 * step                   # a tick with no edge near it is not drawn
+    style = dict(fontsize=6.5, color='#DCEBF5', zorder=30,
+                 transform=ax.transAxes, clip_on=True,
+                 path_effects=[pe.withStroke(linewidth=1.2, foreground='black',
+                                             alpha=0.85)])
+
+    # WHAT IS ALREADY IN THE CORNER. The GLM frames stack three strike-time rows
+    # in the lower left, and the licence attribution sits under them -- the same
+    # corner a graticule label walks into. A degree label landed on top of a
+    # strike time reads as neither, so a label that would collide is DROPPED:
+    # one missing parallel is a small loss, and the line it names is still drawn.
+    # Placed labels join the list, so they do not stack on each other either.
+    def _boxes():
+        try:
+            rend = ax.figure.canvas.get_renderer()
+        except Exception:
+            return None, []
+        inv = ax.transAxes.inverted()
+        out = []
+        for t in ax.texts:
+            if t.get_transform() is not ax.transAxes:
+                continue            # data-coordinate labels are the map's own
+            try:
+                out.append(t.get_window_extent(rend).transformed(inv))
+            except Exception:
+                pass
+        return rend, out
+
+    rend, taken = _boxes()
+    pad = 0.004
+
+    def _place(x, y, txt, **kw):
+        """Draw it, then take it back if it landed on something."""
+        t = ax.text(x, y, txt, **kw)
+        if rend is None:
+            return
+        try:
+            bb = t.get_window_extent(rend).transformed(ax.transAxes.inverted())
+        except Exception:
+            return
+        grown = bb.expanded(1.0 + pad, 1.0 + pad)
+        if any(grown.overlaps(b) for b in taken):
+            t.remove()
+            return
+        taken.append(bb)
+
+    for tick in ylocs:
+        rows = [(abs(lat[j, i] - tick), j, i)
+                for j, i in enumerate(left) if i >= 0]
+        if not rows:
+            break
+        d, j, i = min(rows)
+        if d > tol:
+            continue
+        _place(xs[i] + 0.004, ys[j], f"{abs(tick):g}°{'N' if tick >= 0 else 'S'}",
+               ha='left', va='center', **style)
+
+    for tick in xlocs:
+        cols = [(abs(((lon[j, i] - tick + 180.0) % 360.0) - 180.0), j, i)
+                for i, j in enumerate(bottom) if j >= 0]
+        if not cols:
+            break
+        d, j, i = min(cols)
+        if d > tol:
+            continue
+        _t = tick if tick <= 180 else tick - 360
+        _place(xs[i], ys[j] + 0.004, f"{abs(_t):g}°{'W' if _t < 0 else 'E'}",
+               ha='center', va='bottom', **style)
+
+
+def _plate_colorbar(fig, skip=()):
+    """The colorbar the plate already built, or None.
+
+    Found by asking the figure rather than the engine: matplotlib parks the
+    Colorbar on the axes it was drawn into, and every scalar product here has
+    made one by the time the plain save runs. That is also what makes RGB come
+    out right with no test for it -- GeoColor blits an image and never builds
+    one, and the swatch keys the RGB recipes draw are patches on a bare axes.
+
+    The LAST one wins where a product built two: that is the Sandwich, whose
+    pair is a grayscale visible bar and an IR bar drawn over it, and the colour
+    a reader is trying to put a number to is the IR."""
+    found = [getattr(a, "_colorbar", None) for a in fig.axes if a not in skip]
+    found = [c for c in found if c is not None]
+    return found[-1] if found else None
+
+
+def _bare_scale(ax, floor=0.0):
+    """A slim colour scale up the inside of the picture's right edge.
+
+    The plate hangs its colorbar off the bottom of the map, outside the box the
+    plain save crops -- so a plain picture of a brightness-temperature field had
+    colours and no way to read them. This is the plate's own scale, moved inside
+    and made narrow enough to cost the imagery about one percent of its width:
+    the strip is 1.2% of the axes, its numbers are set on the map with a thin
+    black outline to carry them over bright cloud tops, and the whole thing
+    clears the data bar.
+
+    Same mappable, same ticks, same wording as the plate -- copied off it (see
+    _plate_colorbar), so the two pictures can never disagree about what a colour
+    means. Products with no colorbar get no scale."""
+    src = _plate_colorbar(ax.figure)
+    if src is None:
+        return None
+    try:
+        fig = ax.figure
+        label = src.ax.get_xlabel() or src.ax.get_ylabel()
+        ticks = list(src.get_ticks())
+        ticklabels = [t.get_text() for t in
+                      (src.ax.get_xticklabels() if src.orientation == "horizontal"
+                       else src.ax.get_yticklabels())]
+        cax = ax.inset_axes([0.955, max(floor + 0.04, 0.10), 0.012, 0.40],
+                            zorder=30)
+        cb = fig.colorbar(src.mappable, cax=cax, orientation='vertical',
+                          extend=getattr(src, "extend", "both"))
+        if ticks:
+            cb.set_ticks(ticks)
+            if any(ticklabels):
+                cb.set_ticklabels(ticklabels)
+        # Numbers on the INSIDE of the strip: to its right is the edge of the
+        # picture, and half a number falling off it is worse than none.
+        cax.yaxis.set_ticks_position('left')
+        cax.tick_params(labelsize=5.5, length=1.8, width=0.5, pad=1.4,
+                        colors='white')
+        for t in cax.get_yticklabels():
+            t.set_path_effects([pe.withStroke(linewidth=1.2, foreground='black',
+                                              alpha=0.85)])
+        cb.outline.set_edgecolor(GLASS_ACCENT)
+        cb.outline.set_linewidth(0.7)
+        if label:
+            cax.set_title(label, fontsize=5.5, color='#DCEBF5', pad=2.5,
+                          path_effects=[pe.withStroke(linewidth=1.2,
+                                                      foreground='black',
+                                                      alpha=0.85)])
+        return cb
+    except Exception as e:
+        logging.warning(f"Plain-image scale skipped: {e}")
+        return None
+
+
+def _bare_rgb_key(ax, floor=0.0):
+    """The RGB interpretation key, laid across the picture just above the data
+    bar. Returns the height it took, in axes fractions.
+
+    An RGB composite has no colour SCALE -- what a colour means is a scene type,
+    not a number -- so the plate answers it with a swatch key hung under the
+    map, and the plain crop was leaving with nothing at all. A Nighttime
+    Microphysics frame is unreadable without it: mint is fog, red is deep
+    convection, and neither is guessable from the picture.
+
+    On the imagery rather than under it, and small: one row of chips at 4.4% of
+    the axes, two at 3.6% each when the recipe carries six or more. The chips
+    are opaque with the house cyan edge, so their labels sit on a solid ground
+    and need no backing plate over the scene.
+
+    The recipe comes off the figure, where _draw_rgb_scale left it."""
+    key = getattr(ax.figure, "_fb_rgb_key", None)
+    if not key:
+        return 0.0
+    try:
+        recipe, _caption = key
+        chips = (recipe or {}).get('legend') or []
+        if not chips:
+            return 0.0
+        pad = 0.012                       # clear of the picture's own edges
+        if len(chips) >= 6:
+            rows, band, fs = 2, 0.036, 5.0
+        else:
+            rows, band, fs = 1, 0.044, 5.8
+        y = floor + 0.010
+        if rows == 1:
+            rgb_chip_row(ax, chips, y, y + band, fs, TEXT_OUTLINE,
+                         gap=0.006, x0=pad, x1=1.0 - pad, clip=True, lw=0.9,
+                         zorder=41)
+        else:
+            split = (len(chips) + 1) // 2
+            rgb_chip_row(ax, chips[split:], y, y + band, fs, TEXT_OUTLINE,
+                         gap=0.006, x0=pad, x1=1.0 - pad, clip=True, lw=0.9,
+                         zorder=41)
+            rgb_chip_row(ax, chips[:split], y + band + 0.006,
+                         y + 2 * band + 0.006, fs, TEXT_OUTLINE,
+                         gap=0.006, x0=pad, x1=1.0 - pad, clip=True, lw=0.9,
+                         zorder=41)
+        return (band * rows + 0.006 * (rows - 1)) + 0.010
+    except Exception as e:
+        logging.warning(f"Plain-image RGB key skipped: {e}")
+        return 0.0
+
+
+def save_bare_image(ax, title_top, title_bottom, out_path, required=False):
+    """The picture on its own -- imagery, its graticule, a slim scale (or an RGB
+    recipe's swatch key), and the COD-style data bar along the foot. No banner,
+    no colorbar hung off the bottom, no margins: the thing you print, or paste
+    into a chat, where the strip is the only caption there is.
+
+    Everything it keeps is INSIDE the frame and sized to stay out of the way:
+    a dotted graticule with 6.5pt labels walked in from the picture's own edges
+    (_bare_graticule, _bare_edge_labels) and a colour scale 1.2% of the axes
+    wide up the right side (_bare_scale). The scale is COPIED off the plate's
+    own colorbar, which is already built by the time this runs -- same mappable,
+    same ticks, same wording -- rather than passed in: the engines hold those in
+    branch-local variables that a product taking another path never binds, and
+    reading one at this call site would raise an UnboundLocalError out of a
+    function whose whole contract is that it cannot lose the product.
+
+    THE PLATE IS NOT THIS. The rendered product carries the banner overhead and
+    the scale underneath, and there the strip would be the title twice -- which
+    is why the engines pass databar=False to the header. This is the other half
+    of that decision: the information the banner was holding has to go somewhere
+    when the banner is cropped off, and the strip is where.
+
+    CALLED LAST, and this is not a preference. Drawing the bar takes its band
+    out of the map's view, which cartopy pays for by narrowing the settled box
+    -- so every layout measured off ax.get_position(), the plate's save bbox
+    included, must already be measured and written. The figure is closed
+    immediately after, so nothing is put back.
+
+    The corner furniture comes along: the licence attribution and the GLM
+    strike-time stamps are axes-fraction text in the band the strip takes, and
+    fb_databar lifts that corner clear as it draws (see _lift_texts). The
+    watermark is an image rather than text, so it is lifted here.
+
+    `required=True` when this picture IS the product (simple style): the
+    animation suppression and FB_BARE_IMAGE, which exist to keep an EXTRA file
+    from appearing, have no business cancelling the thing that was asked for.
+
+    Never raises: an extra picture must not be what loses the product."""
+    if not out_path or not (required or bare_image_enabled()):
+        return None
+    try:
+        fig = ax.figure
+        h = fb_databar.draw_on_axes(ax, title_top, title_bottom)
+        wm = getattr(ax, "_fb_watermark", None)
+        if wm is not None and h:
+            try:
+                wx, wy = wm.xy
+                wm.xy = (wx, wy + h)
+            except Exception:
+                pass
+        # The RGB key sits on the strip's shoulders, and the graticule labels
+        # and the scale both start above whatever it took.
+        key_h = _bare_rgb_key(ax, floor=h)
+        xlocs, ylocs = _bare_graticule(ax)
+        _bare_edge_labels(ax, xlocs, ylocs, floor=h + key_h + 0.02)
+        _bare_scale(ax, floor=h + key_h)
+        fig.canvas.draw()               # settle the narrowed box before cropping
+        from matplotlib.transforms import Bbox
+        fw, fh = fig.get_size_inches()
+        pos = ax.get_position()
+        # Exactly the map axes: the banner sits above it and the plate's own
+        # colorbar below, so cropping to the box is what leaves the picture and
+        # everything drawn ON it and drops the rest.
+        crop = Bbox.from_extents(pos.x0 * fw, pos.y0 * fh,
+                                 pos.x1 * fw, pos.y1 * fh)
+        logging.info(f"Saving plain image to: {out_path}")
+        fig.savefig(out_path, facecolor=fig.get_facecolor(),
+                    bbox_inches=crop, dpi=200)
+        return out_path
+    except Exception as e:
+        logging.warning(f"Plain image skipped: {e}")
+        return None
+
+
+def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
+                 bbox=None):
+    """Write this render out in the style the run asked for.
+
+    TV (the default): the plate at `preview` -- what the engines have always
+    written, cropped to `bbox` -- and the plain picture beside it as
+    <name>_plain, so a print-out is always there without being asked for.
+
+    SIMPLE: the plain picture IS the product and takes `preview`; no plate is
+    written. If the plain save fails for any reason the plate is written in its
+    place -- the caller is a GUI job or a rota waiting on that exact path, and
+    an empty path is a failed product no matter how good the reason.
+
+    `archive` gets a copy of whatever was written, rather than a second render:
+    the two are the same picture, and a re-encode of a 5 MB plate is seconds.
+
+    One function for all four engines so the style rule lives in one place --
+    they wrote near-identical tails before this, which is how the archive copy
+    ended up as a copy in three of them and a re-render in the fourth."""
+    kw = dict(facecolor=fig.get_facecolor(), dpi=200)
+    if bbox is not None:
+        kw["bbox_inches"] = bbox
+    wrote = None
+    if simple_style():
+        wrote = save_bare_image(ax, title_top, title_bottom, preview,
+                                required=True)
+        if wrote is None:
+            logging.warning("Plain picture unavailable; writing the plate.")
+    if wrote is None:
+        logging.info(f"Saving preview image to: {preview}")
+        fig.savefig(preview, **kw)
+        wrote = preview
+        if not simple_style():
+            save_bare_image(ax, title_top, title_bottom,
+                            bare_image_path(preview))
+    if archive:
+        logging.info(f"Saving archive image to: {archive}")
+        try:
+            shutil.copyfile(preview, archive)
+        except Exception as e:
+            logging.warning(f"Archive copy failed ({e}); re-rendering instead.")
+            try:
+                fig.savefig(archive, **kw)
+            except Exception as e2:
+                logging.warning(f"Archive save failed: {e2}")
+    return wrote
 
 
 def _frost_banner_header(ax, title_top, title_bottom, stamp=None, box=None):
@@ -478,8 +915,10 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
 
     `databar`: set False to skip the bottom data-bar strip (see frost_databar).
     Defaults on since radar_mrms, radar_world, sat_tcweb and meso_wpac all
-    borrow this header and still want it; the rendered-satellite call sites in
-    this file opt out explicitly."""
+    borrow this header and still want it -- their strip carries what the banner
+    does not (the MRMS variable, the source, the live hazard count). The
+    rendered-satellite call sites in this file opt out explicitly: on those the
+    two lines are word for word the same."""
     fig = ax.figure
     try:
         fig.canvas.draw()          # settle cartopy layout so get_position() is final
@@ -517,8 +956,10 @@ def _frost_title_header(ax, title_top, title_bottom, badge="FROSTBYTE",
     try:
         from fb_watermark import draw_map_watermark
         _wm_frac = 0.10
-        draw_map_watermark(ax, frac=_wm_frac,
-                           pad_frac=0.25 + _bar_h / _wm_frac)
+        # Kept on the axes: save_bare_image draws the strip after this and has
+        # to lift the emblem off it, and by then this is the only handle on it.
+        ax._fb_watermark = draw_map_watermark(
+            ax, frac=_wm_frac, pad_frac=0.25 + _bar_h / _wm_frac)
     except Exception:
         pass
 
@@ -3289,13 +3730,8 @@ def plot_seviri(ds, var, output_path_preview, central_lon=0, custom_extent=None,
         (pos.y1 * fh) + frost_header_top_in(fig)
     )
 
-    logging.info(f"Saving preview image to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-    
-    if output_path_archive:
-        logging.info(f"Saving archive image to: {output_path_archive}")
-        fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox)
     plt.close(fig)
 
 # --- GOES/Himawari Utility Functions ---
@@ -4851,19 +5287,8 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
     )
 
     progress(0.90, "Saving image...")
-    logging.info(f"Saving preview image to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-
-    # Archive is identical to the preview -> copy the file instead of paying for
-    # a second full render + JPEG encode.
-    if output_path_archive:
-        logging.info(f"Saving archive image to: {output_path_archive}")
-        try:
-            shutil.copyfile(output_path_preview, output_path_archive)
-        except Exception as e:
-            logging.warning(f"Archive copy failed ({e}); re-rendering instead.")
-            fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox)
     plt.close(fig)
 
 
@@ -5265,6 +5690,55 @@ def _sandwich_tint_cmap(cold_start_c=-20.0, feather_c=15.0, bt_min=-110.0, bt_ma
     return ListedColormap(cols), Normalize(vmin=bt_min, vmax=bt_max)
 
 
+def rgb_chip_row(axes, row_chips, y0, y1, fs, text_outline, gap=0.012,
+                 x0=0.0, x1=1.0, clip=False, lw=1.4, zorder=2):
+    """One row of RGB interpretation swatches, in `axes` fractions.
+
+    Shared by the plate's colorbar strip (_draw_rgb_scale) and the plain
+    picture's key over the imagery (_bare_rgb_key) so the two can never end up
+    describing the same composite differently. Rows below a band pass negative
+    y and clip=False; a key drawn inside a map passes clip=True, since there the
+    axes edge is the edge of the picture.
+
+    A chip whose color is a LIST renders as a smooth gradient (e.g. the NT-Micro
+    convection ramp) and gets extra width for its longer label."""
+    from matplotlib.patches import Rectangle
+    h = y1 - y0
+    weights = [1.9 if isinstance(col, (list,)) else 1.0 for _, col in row_chips]
+    wsum = sum(weights) or 1.0
+    avail = (x1 - x0) - gap * (len(row_chips) - 1)
+    x = x0
+    for (label, col), wt in zip(row_chips, weights):
+        w = avail * (wt / wsum)
+        if isinstance(col, list):
+            # Interpolate the color stops into thin slivers, then outline the
+            # whole chip so it reads as ONE swatch with a ramp inside it.
+            steps = 48
+            for si in range(steps):
+                f = si / (steps - 1.0) * (len(col) - 1)
+                i0 = min(int(f), len(col) - 2)
+                t = f - i0
+                c = tuple((1 - t) * a + t * b for a, b in zip(col[i0], col[i0 + 1]))
+                axes.add_patch(Rectangle((x + w * si / steps, y0),
+                                         w / steps * 1.06, h,
+                                         transform=axes.transAxes, facecolor=c,
+                                         edgecolor='none', clip_on=clip,
+                                         zorder=zorder))
+            axes.add_patch(Rectangle((x, y0), w, h, transform=axes.transAxes,
+                                     facecolor='none', edgecolor=GLASS_ACCENT,
+                                     linewidth=lw, clip_on=clip,
+                                     zorder=zorder + 0.5))
+        else:
+            axes.add_patch(Rectangle((x, y0), w, h, transform=axes.transAxes,
+                                     facecolor=col, edgecolor=GLASS_ACCENT,
+                                     linewidth=lw, clip_on=clip, zorder=zorder))
+        axes.text(x + w / 2.0, (y0 + y1) / 2.0, label,
+                  transform=axes.transAxes, ha='center', va='center',
+                  color='white', fontsize=fs, weight='bold',
+                  path_effects=text_outline, zorder=zorder + 1, clip_on=clip)
+        x += w + gap
+
+
 def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
     """Fill the colorbar strip for an RGB product.
 
@@ -5318,6 +5792,14 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
         return 0.0
 
     chips = recipe.get('legend')
+    # Left on the figure for the plain save, which has the map axes but not the
+    # engine's locals -- same route _plate_colorbar takes to the scale. Set even
+    # when there are no chips, so a product with a caption-only key is known to
+    # have nothing to draw rather than looking un-asked.
+    try:
+        fig._fb_rgb_key = (recipe, caption) if chips else None
+    except Exception:
+        pass
     if not chips:
         # No swatch key defined: keep the plain two-line caption behavior.
         if caption:
@@ -5330,40 +5812,8 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
     gap = 0.012
 
     def _chip_row(row_chips, y0, y1, fs):
-        """One row of chips across the full cax width, y0..y1 in cax.transAxes
-        (rows below the band use negative y; everything draws clip_on=False)."""
-        h = y1 - y0
-        # A chip whose color is a LIST renders as a smooth gradient (e.g. the
-        # NT-Micro convection ramp) and gets extra width for its longer label.
-        weights = [1.9 if isinstance(col, (list,)) else 1.0 for _, col in row_chips]
-        wsum = sum(weights)
-        avail = 1.0 - gap * (len(row_chips) - 1)
-        x0 = 0.0
-        for (label, col), wt in zip(row_chips, weights):
-            w = avail * (wt / wsum)
-            if isinstance(col, list):
-                # Interpolate the color stops into thin slivers, then outline the
-                # whole chip so it reads as ONE swatch with a ramp inside it.
-                steps = 48
-                for s in range(steps):
-                    f = s / (steps - 1.0) * (len(col) - 1)
-                    i0 = min(int(f), len(col) - 2)
-                    t = f - i0
-                    c = tuple((1 - t) * a + t * b for a, b in zip(col[i0], col[i0 + 1]))
-                    cax.add_patch(Rectangle((x0 + w * s / steps, y0), w / steps * 1.06, h,
-                                            transform=cax.transAxes, facecolor=c,
-                                            edgecolor='none', clip_on=False, zorder=2))
-                cax.add_patch(Rectangle((x0, y0), w, h, transform=cax.transAxes,
-                                        facecolor='none', edgecolor=GLASS_ACCENT,
-                                        linewidth=1.4, clip_on=False, zorder=2.5))
-            else:
-                cax.add_patch(Rectangle((x0, y0), w, h, transform=cax.transAxes,
-                                        facecolor=col, edgecolor=GLASS_ACCENT,
-                                        linewidth=1.4, clip_on=False, zorder=2))
-            cax.text(x0 + w / 2.0, (y0 + y1) / 2.0, label, transform=cax.transAxes,
-                     ha='center', va='center', color='white', fontsize=fs,
-                     weight='bold', path_effects=text_outline, zorder=3)
-            x0 += w + gap
+        rgb_chip_row(cax, row_chips, y0, y1, fs, text_outline, gap=gap,
+                     clip=False)
 
     if n >= 6:
         # Crowded key -> two rows (top row keeps the cax band, second row hangs
@@ -6187,13 +6637,8 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
                                     (pos.x1 * fw) + FROST_PAD_R_IN,
                                     (pos.y1 * fh) + frost_header_top_in(fig))
     progress(0.90, "Saving image...")
-    logging.info(f"Saving composite preview to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-    if output_path_archive:
-        try:
-            shutil.copyfile(output_path_preview, output_path_archive)
-        except Exception:
-            fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox)
     plt.close(fig)
 
 
@@ -6915,13 +7360,8 @@ def plot_himawari_geocolor(sat_img, extent, output_path_preview, output_path_arc
                                     (pos.x1 * fw) + FROST_PAD_R_IN,
                                     (pos.y1 * fh) + frost_header_top_in(fig))
 
-    logging.info(f"Saving preview image to: {output_path_preview}")
-    fig.savefig(output_path_preview, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
-    if output_path_archive:
-        try:
-            shutil.copyfile(output_path_preview, output_path_archive)
-        except Exception:
-            fig.savefig(output_path_archive, facecolor=fig.get_facecolor(), bbox_inches=custom_bbox, dpi=200)
+    save_product(fig, ax, title_top, title_bottom, output_path_preview,
+                 archive=output_path_archive, bbox=custom_bbox)
     plt.close(fig)
 
 
@@ -7027,9 +7467,16 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         source: str = 'auto', rt_product: str = TC_RT_PRODUCT,
         slider_product: str = None, mw_product: str = None, mw_platform: str = None,
         radar_overlay: bool = False, announce: bool = True,
-        anchor_time=None):
+        anchor_time=None, style: str = "tv"):
+    global _PRODUCT_STYLE
+    # Which picture this run writes: the broadcast plate or the plain one (see
+    # _PRODUCT_STYLE). Set here rather than threaded through the engines, and
+    # normalised loosely -- it arrives from a GUI switch and a CLI flag, and
+    # anything that is not the plain style is the plate.
+    _PRODUCT_STYLE = "simple" if str(style).strip().lower() in (
+        "simple", "plain", "s") else "tv"
     logging.info("=== SAT.PY START ===")
-    logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}")
+    logging.info(f"Region: {region}, Product: {product_code}, Output: {output_path}, GLM Overlay: {overlay_glm}, Frame offset: {frame_offset}, Style: {_PRODUCT_STYLE}")
     region = region.lower()
     orig_region = region
     region, sat_override = _remap_forced_floater(region, sat_override, product_code)
@@ -8005,8 +8452,11 @@ def _render_frame_task(payload):
     Launched via a 'spawn' pool, so each worker is a fresh interpreter with its
     own s3fs client and matplotlib Agg state -- no shared globals, no forked
     async loops. Returns (offset, path_or_None, error_or_None)."""
-    global _PROGRESS_ENABLED
+    global _PROGRESS_ENABLED, _BARE_IMAGE_ENABLED
     _PROGRESS_ENABLED = False          # silence the inner per-frame PROGRESS chatter
+    # A frame is not a print-out, and the plain PNGs would land in the run
+    # directory the encoder globs (see _BARE_IMAGE_ENABLED).
+    _BARE_IMAGE_ENABLED = False
     k = payload["k"]
     try:
         sat(payload["region"], payload["product_code"], payload["tmp_path"],
@@ -8020,7 +8470,8 @@ def _render_frame_task(payload):
             slider_product=payload.get("slider_product"),
             mw_product=payload.get("mw_product"), mw_platform=payload.get("mw_platform"),
             radar_overlay=payload.get("radar_overlay", False),
-            anchor_time=payload.get("anchor_time"))
+            anchor_time=payload.get("anchor_time"),
+            style=payload.get("style", "tv"))
         ok = os.path.exists(payload["tmp_path"])
         return (k, payload["tmp_path"] if ok else None, None if ok else "no output file")
     except Exception as e:
@@ -8159,7 +8610,8 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                 storm_id=None, storm_lat=None, storm_lon=None, geo_zoom=None, box_deg=FLOATER_HALF_DEG,
                 basin='wpac', sat_override=None,
                 source='auto', rt_product=TC_RT_PRODUCT, slider_product=None,
-                mw_product=None, mw_platform=None, radar_overlay=False):
+                mw_product=None, mw_platform=None, radar_overlay=False,
+                style="tv"):
     """
     Render an N-frame loop for a region/product and (optionally) encode an MP4.
 
@@ -8180,7 +8632,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
         ANIM_FPS <int>
         ANIM_MP4 <abs path | NONE>
     """
-    global _PROGRESS_ENABLED
+    global _PROGRESS_ENABLED, _BARE_IMAGE_ENABLED
     region = region.lower()
     orig_region = region
     region, sat_override = _remap_forced_floater(region, sat_override, product_code)
@@ -8236,7 +8688,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                      sat_override=sat_override, storm_obj=storm_obj,
                      source=source, rt_product=rt_product, slider_product=slider_product,
                      mw_product=mw_product, mw_platform=mw_platform,
-                     radar_overlay=radar_overlay)
+                     radar_overlay=radar_overlay, style=style)
                 for k in range(n_frames)]
 
     # Pre-warm the EUMETSAT SEVIRI slot cache before fanning out the render pool.
@@ -8303,6 +8755,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
             # Per-frame bar: spread frames across 0.02..0.90 of the run.
             _emit_progress(0.02 + 0.88 * (k / n_frames), f"Rendering frame {k+1}/{n_frames}...")
             _PROGRESS_ENABLED = False
+            _BARE_IMAGE_ENABLED = False
             try:
                 sat(region, product_code, tmp_path, overlay_glm=overlay_glm,
                     frame_offset=k, archive=False, announce=False,
@@ -8311,7 +8764,8 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                     basin=basin, sat_override=sat_override, storm_obj=storm_obj,
                     source=source, rt_product=rt_product, slider_product=slider_product,
                     mw_product=mw_product, mw_platform=mw_platform,
-                    radar_overlay=radar_overlay, anchor_time=anchor_time)
+                    radar_overlay=radar_overlay, anchor_time=anchor_time,
+                    style=style)
                 if os.path.exists(tmp_path):
                     rendered.append((k, tmp_path))
                 else:
@@ -8323,6 +8777,7 @@ def sat_animate(region, product_code, out_dir, n_frames=12, fps=10, make_mp4=Tru
                 break
             finally:
                 _PROGRESS_ENABLED = True
+                _BARE_IMAGE_ENABLED = True
 
     if len(rendered) < 2:
         raise RuntimeError(f"Animation needs at least 2 frames; only rendered {len(rendered)}.")
@@ -8415,6 +8870,13 @@ if __name__ == "__main__":
     parser.add_argument("--frames", type=int, default=0, help="render an N-frame animation instead of one image")
     parser.add_argument("--fps", type=int, default=10, help="animation playback / MP4 frame rate")
     parser.add_argument("--no-mp4", action="store_true", help="skip MP4 encoding (frames only)")
+    parser.add_argument("--style", choices=PRODUCT_STYLES, default="tv",
+                        help="tv (default): the broadcast plate -- banner over "
+                             "the map, scale under it -- with the plain picture "
+                             "saved beside it as <name>_plain. simple: the plain "
+                             "picture IS the product (imagery, graticule, slim "
+                             "scale, data bar along the foot) and no plate is "
+                             "written; an animation encodes a plain loop.")
     parser.add_argument("--radar", action="store_true",
                         help="blend NOAA MRMS base reflectivity over US GOES regions "
                              "(conus, meso sectors, and the regional crops: southeast, "
@@ -8573,7 +9035,7 @@ if __name__ == "__main__":
                         source=args.source, rt_product=args.rt_product,
                         slider_product=args.slider_product,
                         mw_product=args.mw_product, mw_platform=args.mw_platform,
-                        radar_overlay=args.radar)
+                        radar_overlay=args.radar, style=args.style)
         else:
             result = sat(region, product_code, output_path, overlay_glm,
                          archive=not args.no_archive,
@@ -8583,7 +9045,7 @@ if __name__ == "__main__":
                          source=args.source, rt_product=args.rt_product,
                          slider_product=args.slider_product,
                          mw_product=args.mw_product, mw_platform=args.mw_platform,
-                         radar_overlay=args.radar)
+                         radar_overlay=args.radar, style=args.style)
             if result:
                 print(result)
         sys.exit(0)

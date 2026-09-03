@@ -14072,6 +14072,7 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_overpass_btn.setEnabled(False)
         self.sat_overpass_btn.setToolTip("Predicted next microwave satellite overpasses of the selected storm")
         f2.addWidget(self.sat_overpass_btn)
+        self._SAT_STYLE_LABELS = {"Broadcast (TV)": "tv", "Simple": "simple"}
         self._SAT_SOURCE_LABELS = {"Auto": "auto", "TC Real-Time": "rt", "FrostByte": "slider"}
         f2.addWidget(QLabel("Source"))
         self.sat_source = _combo(list(self._SAT_SOURCE_LABELS.keys()), "Auto", width=120)
@@ -14091,6 +14092,31 @@ class WeatherLauncherApp(QMainWindow):
             "CONUS, meso sectors, and the regional crops — Southeast, Florida, "
             "Texas, etc.). Time-matched per frame in animations.")
         f2.addWidget(self.radar_switch)
+        # Which picture Generate writes. Borrows the Mesoanalysis tab's wording
+        # for the same distinction (SAVED_LOOKS' "Broadcast (TV)"), because a
+        # forecaster who has met one of these dropdowns has met both: the
+        # broadcast plate, or the picture on its own.
+        #
+        # Added at the END of the row. Saved picker state keys an
+        # attribute-bound widget by its NAME (@sat_style), so this one is safe
+        # wherever it sits -- but the handful that are bound to no attribute
+        # still fall back to a positional path, and inserting mid-row would
+        # renumber their neighbours out from under last session's snapshot.
+        f2.addWidget(QLabel("Style"))
+        self.sat_style = _combo(list(self._SAT_STYLE_LABELS.keys()),
+                                "Broadcast (TV)", width=140)
+        self.sat_style.setToolTip(
+            "How the saved satellite product is drawn.\n"
+            "Broadcast (TV) — the full plate: banner and emblem over the map, "
+            "colour scale under it. The plain picture is saved beside it as "
+            "<name>_plain either way.\n"
+            "Simple — the plain picture IS the product: imagery, a thin "
+            "graticule, a slim scale up the right edge and the data bar along "
+            "the foot, the way a COD/NEXLAB frame reads. An animation saved "
+            "this way encodes a plain loop.\n"
+            "Microwave (tcweb) and RAMMB passthrough frames keep the plate — "
+            "there is no plain version of a borrowed picture.")
+        f2.addWidget(self.sat_style)
         f2.addStretch(1)
 
         # Row 2b: microwave-only controls. These used to ride along on row 2, which
@@ -15105,6 +15131,10 @@ class WeatherLauncherApp(QMainWindow):
         dlg.setDetailedText(txt)
         dlg.setStyleSheet("QLabel,QTextEdit{font-family:'DejaVu Sans Mono',monospace;}")
         dlg.exec()
+
+    def _selected_sat_style(self):
+        """The Style dropdown as sat.py's --style value ("tv" | "simple")."""
+        return self._SAT_STYLE_LABELS.get(self.sat_style.currentText(), "tv")
 
     def _sync_floater_basins(self, region):
         """Repopulate the basin picker with only the basins the floater's satellite
@@ -16134,6 +16164,10 @@ class WeatherLauncherApp(QMainWindow):
                    "--frames", str(n), "--fps", str(fps)] + slider_args + mw_args
             if self.radar_switch.isChecked():
                 cmd.append("--radar")
+            # Simple style rides into every frame, so the loop and its MP4 come
+            # out plain rather than a dozen banners flashing past.
+            if self._selected_sat_style() != "tv":
+                cmd += ["--style", self._selected_sat_style()]
             if region in self.storm_floater_regions:
                 sid = self._selected_storm_arg()
                 if not sid:
@@ -16163,6 +16197,8 @@ class WeatherLauncherApp(QMainWindow):
         cmd += slider_args + mw_args
         if self.radar_switch.isChecked():
             cmd.append("--radar")
+        if self._selected_sat_style() != "tv":
+            cmd += ["--style", self._selected_sat_style()]
         if region in self.storm_floater_regions:
             sid = self._selected_storm_arg()
             if not sid:
