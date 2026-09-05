@@ -40,6 +40,7 @@ import json
 import math
 import os
 import re
+from html import escape as html_escape
 
 try:
     import fb_paths
@@ -325,6 +326,37 @@ def payload_json(payload):
     return json.dumps(clean(payload), allow_nan=False).replace("</", "<\\/")
 
 
+_TITLE_RE = re.compile(r"<title>.*?</title>", re.I | re.S)
+
+
+def _stamp_title(html, payload):
+    """Bake the payload's own title into the <title> tag.
+
+    Every viewer template ships the same generic title for its whole family
+    ("FrostByte — Interactive Track Map"), and the pages then set the real
+    one at RUNTIME from meta.title. That is fine for a browser tab and no
+    use at all to anything reading the FILE: the GUI's job card offers one
+    button per emitted viewer, and with seventeen of them off a basin run —
+    every storm times every product — a row of identical buttons is a row of
+    identical buttons. The identity is already in the payload; this puts it
+    somewhere the first 8 KB of the file can answer for.
+
+    Best-effort by design. A template with no <title> is left alone, and so
+    is a payload with no meta.title, because a viewer that cannot be named
+    is still a viewer worth writing."""
+    try:
+        title = ((payload or {}).get("meta") or {}).get("title")
+    except AttributeError:
+        return html
+    if not title or "<title>" not in html.lower():
+        return html
+    safe = html_escape(str(title), quote=False)
+    # A replacement string is not a literal to re.sub: a storm name carrying a
+    # backslash would otherwise be read as a group reference.
+    return _TITLE_RE.sub(
+        lambda _m: "<title>FrostByte — " + safe + "</title>", html, count=1)
+
+
 def bake(template_path, out_path, payload, placeholder, assets=None):
     """Write `template_path` to `out_path` with the core assets and `payload`
     substituted in. `assets` is an optional {token: text} of extra inlines
@@ -345,6 +377,7 @@ def bake(template_path, out_path, payload, placeholder, assets=None):
     if placeholder not in html:
         raise ValueError(f"{template_path} has no {placeholder} placeholder")
     html = html.replace(placeholder, payload_json(payload))
+    html = _stamp_title(html, payload)
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:

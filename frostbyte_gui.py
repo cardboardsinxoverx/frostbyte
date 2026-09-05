@@ -1736,6 +1736,69 @@ def _encode_anim_mp4(frames_dir, frames, fps, vf):
     return mp4, ""
 
 
+_VIEWER_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+# "KROVANH (WP222026) — Tropical Storm KROVANH GEPS Tracks": the tropical
+# products' title convention, and the only part of this that knows anything
+# about a product family. A title that does not match is used whole.
+_VIEWER_NAMED_RE = re.compile(r"^\s*(.+?)\s+\(([A-Za-z]{2}\d{6})\)\s*[—-]\s*(.+)$")
+
+
+def _viewer_label(path, cap=30):
+    """A short human name for one emitted viewer, for the button that opens it.
+
+    Read off the page's own <title>, which fb_web_assets.bake stamps from the
+    payload's meta.title — so the label is whatever the PRODUCT calls itself
+    rather than the file's 62-character slug. Only the head of the file is
+    read: these pages run to megabytes, a card can offer a dozen and a half of
+    them, and the tag is in <head>.
+
+    WHAT IS KEPT IS THE TAIL. Every viewer off one basin run shares a long
+    head — the storm's name, then its type, then its name again — and differs
+    only at the end, in the two words that say GEPS from EPS from GenCast.
+    Truncating a long title front-first keeps the half that is identical on
+    every button, which is how seventeen buttons stay indistinguishable even
+    after they are named. So a titled tropical page becomes "WP22 · GEPS
+    Tracks": the storm cut to its ATCF number, and everything after the last
+    time the title says the storm's name.
+
+    Falls back to the slug for a page written before the title was stamped, or
+    one still wearing its template's family name — elided from the FRONT, for
+    the same reason.
+    """
+    slug = os.path.splitext(os.path.basename(path))[0]
+    title = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            m = _VIEWER_TITLE_RE.search(fh.read(8192))
+        if m:
+            title = re.sub(r"\s+", " ", m.group(1)).strip()
+            title = re.sub(r"^FrostByte\s*[—-]\s*", "", title)
+            # The bare family title names the TEMPLATE, not this product, so
+            # it is on every viewer of that kind and no better than the slug.
+            if title.lower().startswith("interactive ") or title in (
+                    "Loop", "Global Mesoanalysis", "Track Map"):
+                title = ""
+    except OSError:
+        title = ""
+
+    if title:
+        m = _VIEWER_NAMED_RE.match(title)
+        if m:
+            name, sid, rest = m.group(1), m.group(2), m.group(3)
+            # The suffix usually restates the storm ("Tropical Storm KROVANH
+            # GEPS Tracks"); what is left after the last mention is the
+            # product. A suffix that never names the storm (JTWC Cone
+            # Forecast) has nothing to cut and is kept whole.
+            cut = rest.upper().rfind(name.upper())
+            if cut >= 0:
+                rest = rest[cut + len(name):].strip(" -—·") or rest
+            title = f"{sid[:4]} · {rest}"
+        return title if len(title) <= cap else title[:cap - 1].rstrip(" ·-—") + "…"
+
+    slug = re.sub(r"_\d{8}_\d{6}$", "", slug).replace("_", " ").strip()
+    return slug if len(slug) <= cap else "…" + slug[-(cap - 1):].lstrip(" ·-—")
+
+
 def _resolve_interactive_pages(log_text):
     """Every interactive viewer a run reported, in save order, deduped and
     filtered to files that actually exist — a product that announced an export
@@ -2226,10 +2289,14 @@ class JobCard(QFrame):
                     continue
                 self._web_pages.append(p)
                 name = os.path.splitext(os.path.basename(p))[0]
-                # The basename is the product's full slug (storm, cycle, tau);
-                # a card is narrow, so lead with the verb and let the tooltip
-                # carry the identity.
-                btn = QPushButton("🌐 Interactive")
+                # NAME the button, do not just verb it. A basin run emits one
+                # viewer per storm per product -- seventeen off a single EPac
+                # pass -- and every one of them used to read "🌐 Interactive",
+                # with the identity parked in a tooltip. Seventeen identical
+                # buttons is not a list of products, it is a hover hunt. The
+                # page's own title is what it calls itself (fb_web_assets
+                # bakes meta.title into <title>), so that is the label.
+                btn = QPushButton("🌐 " + _viewer_label(p))
                 btn.setToolTip(f"Open the interactive version of this product\n"
                                f"in a browser pane:\n    {name}")
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)

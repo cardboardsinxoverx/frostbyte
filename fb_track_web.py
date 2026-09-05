@@ -253,6 +253,62 @@ def emit(out_dir, basename, **kwargs):
 # moment one basin's legend or cone changed — the thing that already happened
 # to those modules once (see the .pre_epac_port backups).
 # ---------------------------------------------------------------------------
+def _official_track(fc):
+    """The official forecast, in the {'lat','lon','fhr','vmax','mslp'} shape
+    build_payload's `_line` reads. None when there is nothing drawable.
+
+    TWO SHAPES, and getting this wrong is silent. What every basin actually
+    hands over is a DICT OF PARALLEL SEQUENCES —
+
+        {'lat': ndarray, 'lon': ndarray, 'fhr': ndarray, ...}
+
+    which is what create_plot itself indexes (`cone_fc['lat']`) and what
+    build_consensus_forecast returns. This used to read it as a LIST OF
+    PER-TAU DICTS and filter with `isinstance(f, dict)`; iterating a dict
+    yields its KEYS, no key is a dict, so the filter came back empty and
+    `official` was None on every viewer this module has ever written — in
+    every basin, including the JTWC cone product, whose whole subject is
+    the official track. Nothing raised: the toolbar just had an Official
+    button lit over an overlay that was never in the payload.
+
+    The list-of-dicts branch stays, because it costs three lines and the
+    next caller may well be shaped that way. Key names are forgiven on both
+    roads (fhr/tau, vmax/wind, mslp/pres) — that part was always right.
+    """
+    if not fc:
+        return None
+
+    def _pick(get, *names):
+        for n in names:
+            v = get(n)
+            if v is not None:
+                return v
+        return None
+
+    try:
+        if isinstance(fc, dict):
+            got = {"lat": fc.get("lat"), "lon": fc.get("lon"),
+                   "fhr": _pick(fc.get, "fhr", "tau"),
+                   "vmax": _pick(fc.get, "vmax", "wind"),
+                   "mslp": _pick(fc.get, "mslp", "pres")}
+            return got if got["lat"] is not None and got["lon"] is not None \
+                else None
+        rows = [f for f in fc if isinstance(f, dict)]
+        if not rows:
+            return None
+        return {
+            "lat": [f.get("lat") for f in rows],
+            "lon": [f.get("lon") for f in rows],
+            "fhr": [_pick(f.get, "fhr", "tau") for f in rows],
+            "vmax": [_pick(f.get, "vmax", "wind") for f in rows],
+            "mslp": [_pick(f.get, "mslp", "pres") for f in rows],
+        }
+    except Exception:                                         # noqa: BLE001
+        # A shape neither road understands costs the overlay, never the
+        # export: the PNG is already saved and reported by the time this runs.
+        return None
+
+
 def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
                       title_suffix, official_forecast=None, obs_lats=None,
                       obs_lons=None, obs_vmax=None, is_ensemble=False,
@@ -292,23 +348,7 @@ def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
     if obs_lats is not None and obs_lons is not None and len(obs_lats):
         history = {"lat": obs_lats, "lon": obs_lons, "vmax": obs_vmax}
 
-    official = None
-    if official_forecast:
-        # A list of per-tau dicts. Be forgiving about key names: the WPac port
-        # and the consensus builder each shape this slightly differently, and
-        # a missing forecast track is not worth losing the whole export over.
-        try:
-            fo = [f for f in official_forecast if isinstance(f, dict)]
-            if fo:
-                official = {
-                    "lat": [f.get("lat") for f in fo],
-                    "lon": [f.get("lon") for f in fo],
-                    "fhr": [f.get("fhr", f.get("tau")) for f in fo],
-                    "vmax": [f.get("vmax", f.get("wind")) for f in fo],
-                    "mslp": [f.get("mslp", f.get("pres")) for f in fo],
-                }
-        except Exception:                                     # noqa: BLE001
-            official = None
+    official = _official_track(official_forecast)
 
     cone = None
     if cone_lons is not None and cone_lats is not None:

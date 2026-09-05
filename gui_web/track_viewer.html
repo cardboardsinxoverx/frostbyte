@@ -296,6 +296,27 @@ function graticule(c) {
   }
 }
 
+/* COAST is Natural Earth's 10m COASTLINE — polylines, one entry per strand,
+ * not land polygons. Most strands happen to be closed rings (an island's
+ * outline returns to where it started) and those fill correctly. Fifty-odd
+ * do not: a continental strand runs from wherever the source tile cut it to
+ * wherever it cut it again, and mainland Asia's is one line from the South
+ * China coast to the Sea of Okhotsk.
+ *
+ * This used to closePath() + fill() every strand alike, which drew a
+ * straight chord from each open strand's end back to its start. On a West
+ * Pacific track map that chord is a grey line from Hong Kong to Kamchatka,
+ * straight across the storm — the diagonal that had no business on the map
+ * — plus a filled wedge under it. So the ring test decides: a strand that
+ * closes on itself is land and is filled; one that does not is a line and
+ * is only stroked. The globe viewer strokes ALL of them for this same
+ * reason (meso_globe's strokePair) and never fills any. */
+function isRing(lons, lats) {
+  var n = lons.length;
+  return n > 2 && Math.abs(lons[0] - lons[n - 1]) < 1e-9
+                && Math.abs(lats[0] - lats[n - 1]) < 1e-9;
+}
+
 function coast(c) {
   c.strokeStyle = "#5b7c96";
   c.lineWidth = 1;
@@ -317,8 +338,10 @@ function coast(c) {
         var x = view.x2p(lons[j] + off), y = view.y2p(lats[j]);
         if (j === 0) c.moveTo(x, y); else c.lineTo(x, y);
       }
-      c.closePath();
-      c.fill();
+      if (isRing(lons, lats)) {
+        c.closePath();
+        c.fill();
+      }
       c.stroke();
     }
   }
@@ -511,11 +534,42 @@ document.getElementById("btn-none").addEventListener("click", function () {
   status("All guidance hidden.");
 });
 
+/* A layer button is only offered when this product HAS that layer.
+ *
+ * They all used to light up from LAYER's defaults, which are all-on — so a
+ * spaghetti page with no cone in its payload showed a lit "Cone" button that
+ * did nothing when clicked, twice over, in both directions. That reads as a
+ * broken viewer, and it is indistinguishable from one: an overlay that is
+ * switched on and not drawn is exactly what a bug looks like from the
+ * outside. A button with nothing behind it now goes dim and inert, and says
+ * why on hover, so "not in this product" and "switched off" stop looking
+ * alike. Dots and Tau labels are properties of whatever IS drawn, so they
+ * ride on the same test as the lines they annotate. */
+var HAS = {
+  tracks: !!(TRACKS && TRACKS.length),
+  official: !!(D.official && (D.official.lat || []).length),
+  cone: !!(D.cone && D.cone.length),
+  history: !!(D.history && (D.history.lat || []).length)
+};
+HAS.dots = HAS.tracks || HAS.official || HAS.history;
+HAS.labels = HAS.dots;
+
 Array.prototype.forEach.call(document.querySelectorAll("[data-layer]"), function (b) {
-  b.classList.toggle("on", !!LAYER[b.dataset.layer]);
+  var k = b.dataset.layer;
+  if (!HAS[k]) {
+    LAYER[k] = false;
+    b.classList.remove("on");
+    b.disabled = true;
+    b.style.opacity = 0.35;
+    b.style.cursor = "default";
+    b.title = "This product carries no " + b.textContent.toLowerCase()
+            + " — nothing to show or hide.";
+    return;
+  }
+  b.classList.toggle("on", !!LAYER[k]);
   b.addEventListener("click", function () {
-    LAYER[b.dataset.layer] = !LAYER[b.dataset.layer];
-    b.classList.toggle("on", LAYER[b.dataset.layer]);
+    LAYER[k] = !LAYER[k];
+    b.classList.toggle("on", LAYER[k]);
     redraw();
   });
 });
