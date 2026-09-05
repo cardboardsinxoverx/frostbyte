@@ -1152,23 +1152,70 @@ def test_a_drag_is_not_a_click(live):
     _settle(400)
 
 
+# The instant the hit-test below runs at, and why it is pinned rather than now.
+#
+# The probe lands 11 px off the Moon, and at the widest zoom the panel squeezes
+# the whole dome into the 360 px its view declares as a minimum -- call it a
+# degree to the pixel -- so 11 px reaches some five degrees into real sky. On
+# the live sky that makes the answer a question about conjunctions: on
+# 2026-09-04 the Moon was in Taurus beside Elnath, the probe landed on the star,
+# and the test failed for astronomical reasons rather than code ones. It would
+# have recurred on every close pass.
+#
+# So the sky is a fixture like any other. This instant has the Moon 34 degrees
+# up over KATL with the nearest catalogued anything -- Sadalsuud, then the
+# GOES-East bird on the geostationary arc -- two and a half times further from
+# the probe than the Moon is. Everything `readouts` plots is either fixed
+# (STAR_DATA, DEEP_SKY, GEOSTATIONARY_SATS) or comes out of ephem, so it is the
+# same sky on every box and in every year.
+PINNED_SKY = datetime(2026, 9, 22, 2, 30, tzinfo=pytz.UTC)
+
+
+def _pin_sky(win, when):
+    """Hold a window's sky at a fixed instant.
+
+    SkyClock's public moves are all relative to the wall clock -- `scrub` is an
+    offset from the real now -- so pinning is pausing it and planting the
+    anchor, which is exactly what paused means: `now()` returns `_anchor` and
+    nothing moves it. `win._on_now()` puts the window back on real time.
+    """
+    win.clock.reset_to_now()          # drop a scrub some earlier test left set
+    win.clock.set_paused(True)
+    win.clock._anchor = when
+
+
 def test_the_target_is_a_target_at_any_zoom(live):
     """Hit-testing is in pixels, not dome units. The dome is squashed and then
     zoomed, so a fixed radius in its own coordinates would be a different-sized
-    target depending on where you were and how far in you had scrolled."""
-    live.on_reset_view()
-    _settle(700)
-    moon = next(b for b in live.bodies_now() if b["title"] == "Moon")
-    for zoom in (1.0, 0.45, 0.15):
-        live.viewstate.view = L.LIVE_DOME_VIEW_MAX * zoom
-        live.viewstate.cx, live.viewstate.cy = moon["x"], moon["y"]
-        _settle(120)
-        at = live._view._to_px((moon["x"], moon["y"]))
-        from PyQt6.QtCore import QPointF
-        hit = live._view._hit(QPointF(at[0] + 8, at[1] + 8))
-        assert hit is not None and hit["title"] == "Moon", f"missed at zoom {zoom}"
-    live.on_reset_view()
-    _settle(400)
+    target depending on where you were and how far in you had scrolled.
+
+    On the pinned sky, for the reason PINNED_SKY gives. Pausing also stops the
+    Moon moving between the position read here and the one `_hit` recomputes
+    from the clock a moment later, which at these scales is a fraction of a
+    pixel -- but it is a fraction that need not be there.
+    """
+    from PyQt6.QtCore import QPointF
+
+    _pin_sky(live, PINNED_SKY)
+    try:
+        live.on_reset_view()
+        _settle(700)
+        moon = next(b for b in live.bodies_now() if b["title"] == "Moon")
+        for zoom in (1.0, 0.45, 0.15):
+            live.viewstate.view = L.LIVE_DOME_VIEW_MAX * zoom
+            live.viewstate.cx, live.viewstate.cy = moon["x"], moon["y"]
+            _settle(120)
+            at = live._view._to_px((moon["x"], moon["y"]))
+            hit = live._view._hit(QPointF(at[0] + 8, at[1] + 8))
+            assert hit is not None and hit["title"] == "Moon", (
+                f"missed at zoom {zoom}: {hit and hit['title']}. PINNED_SKY is "
+                f"chosen to leave the Moon alone under the probe -- if the "
+                f"catalogue has grown a neighbour there, re-pin it rather than "
+                f"widening what counts as a hit.")
+    finally:
+        live._on_now()
+        live.on_reset_view()
+        _settle(400)
 
 
 def test_the_card_says_more_than_the_dot_does(live):
