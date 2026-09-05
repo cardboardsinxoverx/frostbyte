@@ -339,6 +339,67 @@ def _tds_subset(latest_xml_url):
     return ds.subset()
 
 
+# The coordinate arrays add_lonlat(True) appends, resolved by NAME and not by
+# a scan for the first variable CONTAINING 'lat'.
+#
+# That scan is a trap, because NCSS returns the data variables FIRST and the
+# lat/lon arrays last: 'Relative_humidity_height_above_ground' contains "lat"
+# (re-LAT-ive) and wins, so latitude comes back as relative humidity —
+# 5..100 "degrees", a quarter of it past the pole. Nothing downstream trips
+# on it either, since RH arrives shaped (1, 1, ny, nx) and flattens to exactly
+# as many points as the (ny, nx) longitudes it is paired with. A blend then
+# scatters that model across latitudes it never observed, and a priority-tiered
+# one lets it outrank the global model there (see blend_pwat_tiered) — which
+# is how RAP came to own a wedge of Arctic Canada on the global PWAT field at
+# 2.3 inches, roughly seven times the real September value.
+#
+# 'lon' has the same shape of hazard waiting in any longwave-radiation field.
+_LAT_NAMES = ('lat', 'latitude', 'Latitude', 'nav_lat', 'XLAT')
+_LON_NAMES = ('lon', 'longitude', 'Longitude', 'nav_lon', 'XLONG')
+
+
+def _coord_name(data, exact, token, requested):
+    """Name of the coordinate array in `data`: an exact match first, and only
+    then a substring scan — with everything we ASKED for excluded, since a
+    requested field is by definition not a coordinate."""
+    for n in exact:
+        if n in data.variables:
+            return n
+    skip = {str(r) for r in requested if r}
+    for v in data.variables:
+        if token in v.lower() and v not in skip:
+            return v
+    return None
+
+
+def _latlon_arrays(data, requested=(), field_shape=None):
+    """(lat, lon) from an NCSS response: squeezed, float, and VETTED.
+
+    The vetting is the point. A coordinate array that is not a coordinate has
+    no honest failure mode downstream — it silently relocates a model — so a
+    latitude off the planet raises here and the caller's except-block drops
+    that tier, the same as any other failed fetch. A tier that goes missing
+    is visible; a tier drawn in the wrong hemisphere is not."""
+    lat_var = _coord_name(data, _LAT_NAMES, 'lat', requested)
+    lon_var = _coord_name(data, _LON_NAMES, 'lon', requested)
+    if lat_var is None or lon_var is None:
+        raise ValueError("the feed carries no latitude/longitude arrays")
+    lat = np.ma.filled(np.squeeze(data.variables[lat_var][:]), np.nan).astype('float64')
+    lon = np.ma.filled(np.squeeze(data.variables[lon_var][:]), np.nan).astype('float64')
+    for nm, arr, lim in ((lat_var, lat, 90.0), (lon_var, lon, 360.0)):
+        if arr.ndim not in (1, 2):
+            raise ValueError(f"{nm!r} is {arr.ndim}-D; not a coordinate array")
+        finite = arr[np.isfinite(arr)]
+        if finite.size and np.abs(finite).max() > lim:
+            raise ValueError(f"{nm!r} reaches {np.abs(finite).max():.1f}, "
+                             f"past the {lim:.0f} a coordinate can hold — "
+                             f"the feed's coordinate arrays are not what they "
+                             f"are named")
+    if field_shape is not None and lat.ndim == 2 and tuple(lat.shape) != tuple(field_shape):
+        raise ValueError(f"{lat_var!r} is {lat.shape}, the field {tuple(field_shape)}")
+    return lat, lon
+
+
 def latest_dataset(catalog_url):
     """datasets[0] of a THREDDS latest.xml, noting the model + cycle for the
     broadcast banner's chip on the way past. Use this instead of a bare
@@ -7802,10 +7863,11 @@ def fetch_rap_full(extent):
         query.variables(*vars_to_fetch)
         _apply_analysis_time(query)
         data = ncss.get_data(query)
-        
-        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
-        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
-        
+
+        # This feed carries no 2 m dewpoint, so rap_rh_var is ALWAYS in the
+        # request — which is exactly the case _latlon_arrays exists for.
+        lat, lon = _latlon_arrays(data, vars_to_fetch)
+
         def get_val(v_name):
             val = data.variables[v_name][:].squeeze()
             if val.ndim == 3: val = val[0]
@@ -7824,7 +7886,7 @@ def fetch_rap_full(extent):
         calculated_mslp = (p_sfc / 100.0) if sfc_press_var else np.zeros_like(t_k)
 
         return {
-            'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
+            'lat': lat, 'lon': lon,
             'temp': (t_k - 273.15) * 9/5 + 32,
             'dewpoint': dp_f,
             'u': get_val(u_var) * 1.94384, 'v': get_val(v_var) * 1.94384,
@@ -8177,11 +8239,10 @@ def fetch_hrrr_sfc(extent):
         _apply_analysis_time(query)
         data = ncss.get_data(query)
         
-        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
-        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
-        
+        lat, lon = _latlon_arrays(data, valid_vars)
+
         def get(name):
-            if not name: return np.zeros_like(data.variables[lat_var][:])
+            if not name: return np.zeros_like(lat)
             val = data.variables[name][:].squeeze()
             if val.ndim == 3: val = val[0]
             return val
@@ -8194,7 +8255,7 @@ def fetch_hrrr_sfc(extent):
         calculated_mslp = p_sfc / 100.0
 
         return {
-            'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
+            'lat': lat, 'lon': lon,
             'temp': (t_k - 273.15) * 9/5 + 32,
             'dewpoint': (dp_k - 273.15) * 9/5 + 32,
             'u': get(u_var) * 1.94384, 'v': get(v_var) * 1.94384,
@@ -8242,11 +8303,10 @@ def fetch_rtma_sfc(extent):
         _apply_analysis_time(query)
         data = ncss.get_data(query)
         
-        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
-        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
-        
+        lat, lon = _latlon_arrays(data, valid_vars)
+
         def get(name):
-            if not name: return np.zeros_like(data.variables[lat_var][:])
+            if not name: return np.zeros_like(lat)
             val = data.variables[name][:].squeeze()
             if val.ndim == 3: val = val[0]
             return val
@@ -8259,7 +8319,7 @@ def fetch_rtma_sfc(extent):
         calculated_mslp = p_sfc / 100.0
 
         return {
-            'lat': data.variables[lat_var][:], 'lon': data.variables[lon_var][:],
+            'lat': lat, 'lon': lon,
             'temp': (t_k - 273.15) * 9/5 + 32,
             'dewpoint': (dp_k - 273.15) * 9/5 + 32,
             'u': get(u_var) * 1.94384, 'v': get(v_var) * 1.94384,
@@ -8347,10 +8407,10 @@ def fetch_gfs_sfc(extent, buffer=8.0):
                 v = v[0]
             return np.asarray(v, dtype='float64')
 
-        lat = data.variables[next(v for v in data.variables if 'lat' in v.lower())][:]
-        lon = data.variables[next(v for v in data.variables if 'lon' in v.lower())][:]
-        lat = np.ma.filled(np.squeeze(lat), np.nan).astype('float64')
-        lon = np.ma.filled(np.squeeze(lon), np.nan).astype('float64')
+        # rh_var is requested whenever the feed has no 2 m dewpoint, and
+        # "Re-LAT-ive_humidity" outranks 'lat' on a substring scan — see
+        # _latlon_arrays.
+        lat, lon = _latlon_arrays(data, (t_var, dp_var, rh_var, u_var, v_var, p_var))
         if lat.ndim == 1:
             lon, lat = np.meshgrid(lon, lat)
         # GFS serves 0-360; the CONUS blend mesh is -180..180. Skipping this
@@ -8424,10 +8484,10 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
                 query.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
         data = ncss.get_data(query)
 
-        lat = data.variables[next(v for v in data.variables if 'lat' in v.lower())][:]
-        lon = data.variables[next(v for v in data.variables if 'lon' in v.lower())][:]
         pw = data.variables['Precipitable_water_entire_atmosphere_single_layer'][:].squeeze()
         if pw.ndim == 3: pw = pw[0]
+        lat, lon = _latlon_arrays(
+            data, ('Precipitable_water_entire_atmosphere_single_layer',))
         if lat.ndim == 1:
             lon, lat = np.meshgrid(lon, lat)
         # GFS serves 0-360 longitudes; normalize to -180..180 ONLY for
@@ -9372,16 +9432,31 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
         logging.error(f"Blending failed: {e}")
         return None, None, None, None, None, None, None
 
+def _native_spacing(tree, pts, fallback):
+    """Median distance between neighbouring native points, in degrees.
+
+    Measured from the cloud itself rather than hardcoded per model, so it
+    follows whatever `step` a tier was thinned by and needs no table to go
+    stale. A subsample is plenty — the answer is a grid spacing, not a
+    statistic — and it keeps this O(1) against the size of the source."""
+    if pts.shape[0] < 200:
+        return float(fallback)
+    d = tree.query(pts[::97], k=2)[0][:, 1]
+    d = d[np.isfinite(d) & (d > 0)]
+    return float(np.median(d)) if d.size else float(fallback)
+
+
 def blend_pwat_tiered(hrrr_data, rap_data, gfs_data, extent):
     """Priority-tiered PWAT blend: HRRR is authoritative wherever its domain
     reaches, RAP fills the ring beyond HRRR, and GFS only feathers in at the
     outer fringe past both CONUS models (it never touches the interior).
 
     Each source is gridded separately onto the shared 0.1 deg grid, then
-    combined with weights that ramp from 1 to 0 over ~1.5 deg beyond each
-    source's actual data coverage (cKDTree distance to nearest native point),
-    so the handoffs are seamless instead of hard seams. Missing sources just
-    drop out of the weighting. Returns (grid_y, grid_x, pwat_mm) or Nones."""
+    combined with weights that ramp from 1 to 0 over the last ~1.5 deg INSIDE
+    each source's real coverage — the region griddata could actually
+    interpolate — so a handoff is seamless and is made entirely out of data
+    the models produced. Missing sources just drop out of the weighting.
+    Returns (grid_y, grid_x, pwat_mm) or Nones."""
     from scipy.spatial import cKDTree
     logging.info("Blending Tiered PWAT (HRRR > RAP > GFS-fringe)...")
 
@@ -9392,31 +9467,120 @@ def blend_pwat_tiered(hrrr_data, rap_data, gfs_data, extent):
     grid_points_flat = np.column_stack((grid_x.ravel(), grid_y.ravel()))
 
     def grid_source(data_dict, step):
-        """-> (gridded_field, dist_to_nearest_native_point) or None."""
+        """-> (gridded_field, real_coverage_mask) or None."""
         if not data_dict or data_dict.get('pwat') is None:
             return None
-        lon = np.ma.filled(data_dict['lon'][::step, ::step].astype(np.float64), np.nan).flatten()
-        lat = np.ma.filled(data_dict['lat'][::step, ::step].astype(np.float64), np.nan).flatten()
+        # SQUEEZE first, and insist the coordinates match the field. A tier's
+        # coverage is decided by where its native points sit, so a mis-shaped
+        # coordinate array does not fail here — it relocates the model, and a
+        # HIGHER tier then outranks the global one over ground it never saw.
+        # (RAP once arrived with "Re-LAT-ive_humidity" as its latitude: 5..100
+        # "degrees", which handed it a wedge of Arctic Canada at a subtropical
+        # 2.3 in. The shapes even agreed after .flatten() — (1, 1, ny, nx) has
+        # exactly as many points as (ny, nx) — so only this check catches it.)
+        lon2 = np.squeeze(np.asarray(data_dict['lon']))
+        lat2 = np.squeeze(np.asarray(data_dict['lat']))
+        pw2 = np.squeeze(np.asarray(data_dict['pwat']))
+        if lat2.ndim == 1 and lon2.ndim == 1:
+            lon2, lat2 = np.meshgrid(lon2, lat2)
+        if lat2.shape != pw2.shape or lon2.shape != pw2.shape:
+            logging.error("PWAT blend: coordinates %s/%s do not match the "
+                          "field %s; tier dropped rather than misplaced.",
+                          lat2.shape, lon2.shape, pw2.shape)
+            return None
+        # ...and it has to LOOK like a grid. Every mesh these tiers arrive on
+        # — regular lat/lon (GFS) or Lambert (HRRR, RAP) — walks its latitude
+        # monotonically down the rows, so the steps all share one sign. A
+        # field that wandered in wearing the latitude's name does not, and
+        # the shape check above cannot see it: (1, 1, ny, nx) squeezes to
+        # exactly the grid's shape. This is the check that catches it.
+        d = np.diff(lat2, axis=0)
+        d = d[np.isfinite(d) & (d != 0)]
+        if d.size and max((d > 0).mean(), (d < 0).mean()) < 0.9:
+            logging.error("PWAT blend: the latitude array does not march down "
+                          "the grid (only %.0f%% of its steps agree in sign); "
+                          "tier dropped rather than misplaced.",
+                          100 * max((d > 0).mean(), (d < 0).mean()))
+            return None
+        lon = np.ma.filled(lon2[::step, ::step].astype(np.float64), np.nan).flatten()
+        lat = np.ma.filled(lat2[::step, ::step].astype(np.float64), np.nan).flatten()
         lon = np.where(lon > 180, lon - 360, lon)
-        pw = np.ma.filled(data_dict['pwat'][::step, ::step], np.nan).flatten()
-        valid = np.isfinite(lon) & np.isfinite(lat) & np.isfinite(pw) & (pw >= 0) & (pw <= 120)
+        pw = np.ma.filled(pw2[::step, ::step], np.nan).flatten()
+        valid = (np.isfinite(lon) & np.isfinite(lat) & np.isfinite(pw)
+                 & (pw >= 0) & (pw <= 120) & (np.abs(lat) <= 90.0))
         if valid.sum() < 100:
             return None
         pts = np.column_stack((lon[valid], lat[valid]))
         vals = pw[valid]
-        res = griddata(pts, vals, (grid_x, grid_y), method='linear')
-        # ONE tree query serves both the coverage distance AND the nearest
-        # fill (index lookup) — griddata(method='nearest') would build and
-        # query a second identical tree.
-        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
-        nan_mask = np.isnan(res)
-        if np.any(nan_mask):
-            res[nan_mask] = vals[idx.reshape(grid_x.shape)[nan_mask]]
-        return res, dists.reshape(grid_x.shape)
+        # Longitude is a CIRCLE, and the grid is padded half a degree past
+        # each end (see grid_lon). A triangulation does not know that: it
+        # stops at the source's easternmost point, so the padding lands
+        # outside the hull. That used to be papered over by the nearest-fill
+        # taking full weight — the very thing coverage_weight now refuses —
+        # which would leave the wrap seam with no tier at all. So hand the
+        # triangulation the seam columns a full turn round, on both sides.
+        # A regional source contributes none of these: shift RAP's -140..-57
+        # by a turn and it lands at 220..303, nowhere near the frame.
+        extra_p, extra_v = [pts], [vals]
+        for shift in (-360.0, 360.0):
+            s = pts[:, 0] + shift
+            m = (s >= grid_lon[0]) & (s <= grid_lon[-1])
+            if m.any():
+                extra_p.append(np.column_stack((s[m], pts[m, 1])))
+                extra_v.append(vals[m])
+        if len(extra_p) > 1:
+            pts = np.vstack(extra_p)
+            vals = np.concatenate(extra_v)
+        tree = cKDTree(pts)
+        spacing = _native_spacing(tree, pts, res)
+        fld = griddata(pts, vals, (grid_x, grid_y), method='linear')
+        dists, idx = tree.query(grid_points_flat, workers=-1)
+        # Real coverage is the hull MINUS the parts of it that bridge nothing.
+        # griddata fills the CONVEX hull, and a limited-area model's lat/lon
+        # footprint is not convex: a Lambert domain has curved edges, and the
+        # triangulation spans each concavity with long thin triangles. Linear
+        # interpolation across one of those draws a straight line through open
+        # water the model never saw — HRRR's hull reached 3.1 deg past its own
+        # data, out into the eastern Pacific and down over the Caribbean. The
+        # hull test alone cannot see it, because a bridged cell holds a finite
+        # interpolated value like any other. Distance can: a cell more than a
+        # couple of native grid steps from every native point is on a bridge,
+        # whatever the hull says.
+        real = np.isfinite(fld) & (dists.reshape(grid_x.shape) <= 2.0 * spacing)
+        # Off the real coverage the nearest-neighbour fill keeps the array
+        # defined so the arithmetic downstream stays simple; coverage_weight
+        # is what keeps those fabricated values out of the blend.
+        if not real.all():
+            fld = np.where(real, fld, vals[idx.reshape(grid_x.shape)])
+        return fld, real
 
-    def coverage_weight(dist):
-        """1.0 on native coverage, feathering to 0 by ~1.65 deg beyond it."""
-        return np.clip(1.0 - (dist - 0.15) / 1.5, 0.0, 1.0)
+    def coverage_weight(real):
+        """1.0 well inside a source's own reach, feathering to 0 AT its edge.
+
+        The feather runs INWARD, over data the model actually produced, rather
+        than outward over the nearest-neighbour fill — and that is the whole
+        point. Distance to the nearest native POINT cannot do this job: a cell
+        just past the domain edge is still only half a grid step from the
+        outermost native point, so it scored FULL weight while holding a
+        fabricated value. Since that fill is piecewise constant — a Voronoi
+        plateau, and Voronoi cells have straight edges — the thin ring of it
+        just outside each limited-area model drew that model's domain boundary
+        across the map as a faint straight line. Two of them, HRRR's western
+        edge and RAP's, ran down the eastern Pacific on the global PWAT field.
+
+        Measuring inward from the edge of real coverage is the same 1.5 deg
+        feather, moved to the side of the boundary that has data. Smoothstep
+        rather than a linear ramp so the handoff has no slope discontinuity
+        at either end either.
+        """
+        if real.all():
+            return np.ones_like(grid_x)     # covers the frame; nothing to feather
+        # The mesh is equally spaced, so pixels * res == degrees, and
+        # distance_transform_edt measures each covered cell's distance to the
+        # nearest UNcovered one — exactly the distance in from the edge.
+        inside = ndimage.distance_transform_edt(real) * res
+        t = np.clip(inside / 1.5, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
 
     tiers = []   # highest priority first
     for name, data, step in [('HRRR', hrrr_data, 3), ('RAP', rap_data, 1), ('GFS', gfs_data, 1)]:
@@ -11336,8 +11500,7 @@ def _fetch_vis_field(extent, catalog, var_names, label, buffer=8.0):
         _apply_analysis_time(query)
         data = ncss.get_data(query)
 
-        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
-        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
+        lat, lon = _latlon_arrays(data, (var,))
         vis_m = np.ma.filled(np.squeeze(data.variables[var][:]), np.nan)
         while np.ndim(vis_m) > 2:
             vis_m = vis_m[0]
@@ -11345,8 +11508,6 @@ def _fetch_vis_field(extent, catalog, var_names, label, buffer=8.0):
         # Coded-missing and the odd negative both mean 'no retrieval'.
         vis_m[~np.isfinite(vis_m) | (vis_m < 0.0) | (vis_m > 1e6)] = np.nan
         vis_sm = np.clip(vis_m * _VIS_SM_PER_M, 0.0, _VIS_MAX_SM)
-        lat = np.ma.filled(np.squeeze(data.variables[lat_var][:]), np.nan)
-        lon = np.ma.filled(np.squeeze(data.variables[lon_var][:]), np.nan)
         if np.ndim(lat) == 1:
             lon, lat = np.meshgrid(lon, lat)
         logging.info(f"✅ {label} visibility fetched ({vis_sm.shape}).")
@@ -11409,7 +11570,7 @@ def blend_vis_tiered(rtma_data, hrrr_data, rap_data, extent, res=None):
     vis_floor = 0.03125
 
     def grid_source(data_dict, step):
-        """-> (gridded log10(vis), dist to nearest native point) or None."""
+        """-> (gridded log10(vis), real_coverage_mask) or None."""
         if not data_dict or data_dict.get('vis_sm') is None:
             return None
         lon = np.ma.filled(data_dict['lon'][::step, ::step].astype(np.float64), np.nan).flatten()
@@ -11422,16 +11583,32 @@ def blend_vis_tiered(rtma_data, hrrr_data, rap_data, extent, res=None):
             return None
         pts = np.column_stack((lon[valid], lat[valid]))
         vals = np.log10(np.maximum(vs[valid], vis_floor))
+        tree = cKDTree(pts)
+        spacing = _native_spacing(tree, pts, res)
         out = griddata(pts, vals, (grid_x, grid_y), method='linear')
-        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
-        nan_mask = np.isnan(out)
-        if np.any(nan_mask):
-            out[nan_mask] = vals[idx.reshape(grid_x.shape)[nan_mask]]
-        return out, dists.reshape(grid_x.shape)
+        dists, idx = tree.query(grid_points_flat, workers=-1)
+        # The convex hull bridges a Lambert footprint's concave edges — see
+        # blend_pwat_tiered's grid_source.
+        real = np.isfinite(out) & (dists.reshape(grid_x.shape) <= 2.0 * spacing)
+        if not real.all():
+            out = np.where(real, out, vals[idx.reshape(grid_x.shape)])
+        return out, real
 
-    def coverage_weight(dist):
-        """1.0 on native coverage, feathering to 0 by ~1.65 deg beyond it."""
-        return np.clip(1.0 - (dist - 0.15) / 1.5, 0.0, 1.0)
+    def coverage_weight(real):
+        """1.0 well inside a source's own reach, feathering to 0 AT its edge.
+
+        The twin of blend_pwat_tiered's, for the same reason: distance to the
+        nearest native POINT gives a cell just past the domain edge nearly full
+        weight, and what it holds there is the nearest-neighbour fill below --
+        fabricated, and piecewise constant, so its straight Voronoi edges draw
+        each limited-area model's domain boundary onto the map. Feathering
+        inward over real coverage keeps the handoff made of data.
+        """
+        if real.all():
+            return np.ones_like(grid_x)
+        inside = ndimage.distance_transform_edt(real) * res
+        t = np.clip(inside / 1.5, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
 
     tiers = []
     for name, data, step in [('RTMA', rtma_data, 3), ('HRRR', hrrr_data, 3),
@@ -11955,10 +12132,7 @@ def _fetch_ceil_field(extent, catalog, label, buffer=8.0):
             return np.asarray(v, dtype='float64')
 
         ceil_msl_m, terrain_m = get(c_var), get(g_var)
-        lat_var = next((v for v in data.variables if 'lat' in v.lower()), None)
-        lon_var = next((v for v in data.variables if 'lon' in v.lower()), None)
-        lat = np.ma.filled(np.squeeze(data.variables[lat_var][:]), np.nan)
-        lon = np.ma.filled(np.squeeze(data.variables[lon_var][:]), np.nan)
+        lat, lon = _latlon_arrays(data, (c_var, g_var))
         if np.ndim(lat) == 1:
             lon, lat = np.meshgrid(lon, lat)
         if extent[0] < 0:
@@ -12127,15 +12301,24 @@ def blend_ceil_tiered(rtma_data, hrrr_data, gfs_data, extent, res=None):
             return None
         pts = np.column_stack((lon[valid], lat[valid]))
         vals = np.log10(np.maximum(cv[valid], floor_hft))
+        tree = cKDTree(pts)
+        spacing = _native_spacing(tree, pts, res)
         out = griddata(pts, vals, (grid_x, grid_y), method='linear')
-        dists, idx = cKDTree(pts).query(grid_points_flat, workers=-1)
-        nan_mask = np.isnan(out)
-        if np.any(nan_mask):
-            out[nan_mask] = vals[idx.reshape(grid_x.shape)[nan_mask]]
-        return out, dists.reshape(grid_x.shape)
+        dists, idx = tree.query(grid_points_flat, workers=-1)
+        # The convex hull bridges a Lambert footprint's concave edges — see
+        # blend_pwat_tiered's grid_source.
+        real = np.isfinite(out) & (dists.reshape(grid_x.shape) <= 2.0 * spacing)
+        if not real.all():
+            out = np.where(real, out, vals[idx.reshape(grid_x.shape)])
+        return out, real
 
-    def coverage_weight(dist):
-        return np.clip(1.0 - (dist - 0.15) / 1.5, 0.0, 1.0)
+    def coverage_weight(real):
+        """Feathered inward over real coverage — see blend_pwat_tiered."""
+        if real.all():
+            return np.ones_like(grid_x)
+        inside = ndimage.distance_transform_edt(real) * res
+        t = np.clip(inside / 1.5, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
 
     tiers = []
     for name, data, step in [('RTMA', rtma_data, 3), ('HRRR', hrrr_data, 3),
