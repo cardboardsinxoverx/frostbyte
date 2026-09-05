@@ -3496,11 +3496,17 @@ class PointWindow(QDialog):
         return rows
 
     @staticmethod
-    def _table(rows):
+    def _rows(rows):
+        """Label/value pairs as aligned lines, unindented — the callers that
+        assemble a section body add their own indent."""
         if not rows:
             return []
         w = max(len(a) for a, _b in rows)
-        return ["  %-*s   %s" % (w, a, b) for a, b in rows]
+        return ["%-*s   %s" % (w, a, b) for a, b in rows]
+
+    @staticmethod
+    def _table(rows):
+        return ["  " + ln for ln in PointWindow._rows(rows)]
 
     def show_sections(self, head, sub, sections):
         """Fill the window from [(HEADING, body), ...], where a body is
@@ -3511,19 +3517,32 @@ class PointWindow(QDialog):
         self._sub.setText(sub)
         out = []
         for title, body in sections:
-            if out:
+            if not body:
+                continue          # a heading with nothing under it teaches
+            if out:               # people the section is broken
                 out.append("")
             out.append(title)
             rows = list(body or [])
             if rows and isinstance(rows[0], (tuple, list)):
                 out += self._table([(str(a), str(b)) for a, b in rows])
             else:
-                out += ["  " + str(ln) for ln in rows]
+                out += [("  " + str(ln)).rstrip() for ln in rows]
         self.body.setPlainText("\n".join(out))
 
-    def show_point(self, d, report=None, why=None):
+    def show_point(self, d, report=None, why=None, history=None,
+                   taf=None, taf_why=None, remarks=None):
         """Fill the window. `report` is (text, source) once a station's own
-        observation has come back; `why` says why it could not."""
+        observation has come back; `why` says why it could not. `remarks`
+        is that report's RMK group read into rows; `history` is the older
+        reports from the same station, newest first; `taf` is (text, source,
+        note) when the field issues a terminal forecast and `taf_why` says
+        why there is none.
+
+        Now, then how it got here, then where it is going — the order a
+        forecaster reads a station in, which is why the trend sits between
+        the two products rather than after both. The remarks sit directly
+        under the report they were read out of, so the two can be checked
+        against each other without scrolling."""
         lat, lon = float(d.get("lat", 0.0)), float(d.get("lon", 0.0))
         obs = d.get("obs") if isinstance(d.get("obs"), dict) else None
         sid = (obs or {}).get("id") or ""
@@ -3568,7 +3587,79 @@ class PointWindow(QDialog):
                 out += ["  " + why]
             else:
                 out += ["  asking…"]
+            for title, lines in (self.remarks_section(remarks),
+                                 self.history_section(history),
+                                 self.taf_section(taf, taf_why)):
+                if lines:
+                    out += ["", title] + [("  " + ln).rstrip()
+                                          for ln in lines]
         self.body.setPlainText("\n".join(out))
+
+    @staticmethod
+    def remarks_section(remarks):
+        """(heading, lines) for the RMK group of the report above.
+
+        Sits directly under the report it was read out of, so the two can be
+        checked against each other without scrolling — which matters more
+        here than anywhere else in this window, because this is the one
+        section that is entirely FrostByte's reading rather than a product.
+        Nothing here reaches the station model: the engine assimilates a
+        temperature and a pressure, and the tail of the report — the peak
+        wind, the three-hour tendency, which sensor is out — is dropped on
+        the floor by every map that plots it."""
+        if not remarks:
+            return "THE REMARKS, DECODED", []
+        return "THE REMARKS, DECODED", [
+            "(FrostByte's reading of the RMK group above — none of this "
+            "reaches the station model)", ""] + PointWindow._rows(
+                [(str(a), str(b)) for a, b in remarks])
+
+    @staticmethod
+    def history_section(history):
+        """(heading, lines) for the reports behind the current one.
+
+        Empty when the station has only the one report: printing the same
+        METAR twice under a heading promising a trend is worse than no
+        heading at all."""
+        if not history:
+            return "THE HOURS BEFORE IT", []
+        return "THE HOURS BEFORE IT", [
+            "(the same station, newest first — the tendency a single "
+            "report cannot show)", ""] + [ln.rstrip() for ln in history]
+
+    @staticmethod
+    def taf_section(taf=None, why=None):
+        """(heading, lines) for a station's terminal forecast.
+
+        Shared by the three maps that ask about a station, so one TAF is
+        worded one way wherever it is read. `taf` is (text, source, note);
+        `why` is shown instead when the field issues none, because a missing
+        heading reads as a broken feature and "this is not a TAF site" is
+        itself an answer about the station."""
+        head = "THE TERMINAL FORECAST"
+        if not taf:
+            return head, ([str(why)] if why else [])
+        text, src, note = (list(taf) + [None, None])[:3]
+        lines = ["(issued by %s, verbatim)" % (src or "the AWC")]
+        if note:
+            # FrostByte's reading, kept outside the product: a TAF that aged
+            # out overnight looks exactly like one issued twenty minutes ago.
+            lines.append("FrostByte reads the header as: " + note)
+        return head, lines + [""] + [ln.rstrip() for ln in text.splitlines()]
+
+
+def _read_remarks(raw):
+    """The RMK rows of a report the nearest-station search brought back.
+
+    [fb_station_report.station_dossier] does this for a station asked for by
+    id; these two paths found their station by SEARCHING, so the decode has
+    to happen where the search result lands. Same module either way."""
+    try:
+        import fb_metar_rmk
+        return fb_metar_rmk.decode(raw)
+    except Exception as e:                                    # noqa: BLE001
+        print(f"[WARN] point window: remarks unread ({e}).")
+        return []
 
 
 def _fmt_u(v, unit, nd=0):
@@ -19054,11 +19145,20 @@ class WeatherLauncherApp(QMainWindow):
         win.activateWindow()
 
         def _work():
-            text, why = fb_station_report.station_report(code, "metar")
-            if text:
-                return ("own", code, text)
+            d = fb_station_report.station_dossier(code, "metar")
+            if d.get("report"):
+                return ("own", code, d)
             st = fb_station_report.nearest_metar(lat, lon)
-            return ("near", why, st)
+            if isinstance(st, dict) and st.get("id"):
+                # The site does not report, but whatever answered for it
+                # may still be a terminal — and its TAF is the forecast for
+                # this spot as much as its METAR was the observation.
+                taf = fb_station_report.taf_report(st["id"])
+                st = dict(st, taf=(taf, "NWS AWC (ADDS)",
+                                   fb_station_report.taf_window(taf))
+                          if taf else None,
+                          remarks=_read_remarks(st.get("raw")))
+            return ("near", d.get("why"), st)
 
         def _done(result):
             if not isinstance(result, tuple):
@@ -19067,20 +19167,29 @@ class WeatherLauncherApp(QMainWindow):
                 return
             how, why, payload = result
             if how == "own":
-                win.show_sections(head, sub, [("REPORTING", [payload])])
+                text, _src = payload["report"]
+                win.show_sections(head, sub, [
+                    ("REPORTING", [text]),
+                    win.remarks_section(payload.get("remarks")),
+                    win.history_section(payload.get("history")),
+                    win.taf_section(payload.get("taf"),
+                                    payload.get("taf_why"))])
                 return
             if not isinstance(payload, dict):
                 win.show_sections(head, sub, [("NOT REPORTING", [
                     why or "this site has no current observation, and "
                            "nothing near it does either"])])
                 return
-            win.show_sections(head, sub, [("NOT REPORTING ITSELF", [
-                why or "no METAR under this site's own id",
-                "", "%s%s · %.0f km away" % (
-                    payload.get("id") or "?",
-                    "  " + payload["name"] if payload.get("name") else "",
-                    payload["km"]),
-                "", payload["raw"]])])
+            win.show_sections(head, sub, [
+                ("NOT REPORTING ITSELF", [
+                    why or "no METAR under this site's own id",
+                    "", "%s%s · %.0f km away" % (
+                        payload.get("id") or "?",
+                        "  " + payload["name"] if payload.get("name") else "",
+                        payload["km"]),
+                    "", payload["raw"]]),
+                win.remarks_section(payload.get("remarks")),
+                win.taf_section(payload.get("taf"))])
 
         self._run_ai(_work, _done)
 
@@ -19131,13 +19240,25 @@ class WeatherLauncherApp(QMainWindow):
             return
 
         def _work():
-            return fb_station_report.nearest_metar(lat, lon)
+            st = fb_station_report.nearest_metar(lat, lon)
+            if isinstance(st, dict) and st.get("id"):
+                # Same trip, one more ask: a picture raises "what is it
+                # doing underneath", and the next question after that is
+                # always "and for how much longer".
+                taf = fb_station_report.taf_report(st["id"])
+                st = dict(st, taf=(taf, "NWS AWC (ADDS)",
+                                   fb_station_report.taf_window(taf))
+                          if taf else None,
+                          remarks=_read_remarks(st.get("raw")))
+            return st
 
         def _done(st):
+            taf = None
             if not isinstance(st, dict):
                 body = ["no station within about a degree of here reported "
                         "recently — open ocean, or the network is down"]
             else:
+                taf = st.get("taf")
                 where = "%s%s · %.0f km away" % (
                     st.get("id") or "?",
                     "  " + st["name"] if st.get("name") else "", st["km"])
@@ -19148,7 +19269,11 @@ class WeatherLauncherApp(QMainWindow):
             win.show_sections(head, sub,
                               [("SECTORS COVERING THIS POINT",
                                 [s for _b, s in boxes]),
-                               ("NEAREST REPORTING STATION", body)])
+                               ("NEAREST REPORTING STATION", body),
+                               win.remarks_section(
+                                   st.get("remarks")
+                                   if isinstance(st, dict) else None),
+                               win.taf_section(taf)])
 
         self._run_ai(_work, _done)
 
@@ -19187,20 +19312,24 @@ class WeatherLauncherApp(QMainWindow):
         kind = obs.get("k")
 
         def _work():
-            return fb_station_report.station_report(sid, kind)
+            # One hop for all three products. Asking the report, the trend
+            # and the TAF as separate round trips would put the window
+            # through three redraws for one right-click.
+            return fb_station_report.station_dossier(sid, kind)
 
         def _done(result):
             # The worker hands back None when the call died; the fetch's own
-            # "nothing posted" is a (None, why) pair. Different answers.
-            if not isinstance(result, tuple) or len(result) != 2:
+            # "nothing posted" rides inside the dossier. Different answers.
+            if not isinstance(result, dict):
                 win.show_point(det, why="could not reach the observation "
                                         "network just now")
                 return
-            text, src = result
-            if text:
-                win.show_point(det, report=(text, src))
-            else:
-                win.show_point(det, why=src)
+            win.show_point(det, report=result.get("report"),
+                           why=result.get("why"),
+                           remarks=result.get("remarks"),
+                           history=result.get("history"),
+                           taf=result.get("taf"),
+                           taf_why=result.get("taf_why"))
 
         self._run_ai(_work, _done)
 

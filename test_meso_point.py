@@ -12,6 +12,14 @@ Two clocks are the thing to keep honest here. The build's valid time says
 when the grids were good for; a METAR's own group says when the observer
 took it. They routinely disagree by half an hour and that disagreement is
 information, so the window must never merge them.
+
+THREE PRODUCTS, ONE ASK. A current report says what the station is doing.
+It cannot say how it got there — that is read down a column of the reports
+behind it — and it cannot say what happens next, which is the TAF if the
+field issues one. All three are fetched on one hop and shown verbatim; the
+only computed thing is the one-line reading of the TAF's header, which sits
+outside the quoted product because an expired TAF looks exactly like a
+current one.
 """
 import json
 import os
@@ -94,6 +102,93 @@ def test_a_station_with_no_id_is_answered_without_a_request(monkeypatch):
     assert text is None and "no id" in why
 
 
+def test_a_taf_is_asked_of_the_awc_in_raw(monkeypatch):
+    seen = _served(monkeypatch, "TAF KATL 021120Z 0212/0318 18008KT P6SM SKC")
+    assert SR.taf_report("katl").startswith("TAF KATL")
+    assert seen["params"]["ids"] == "KATL"
+    assert seen["params"]["format"] == "raw", "the TAF is the primary product"
+
+
+def test_a_field_that_issues_no_taf_is_not_an_error(monkeypatch):
+    """Most stations that report are not terminal forecast sites, so an
+    empty answer here is the ordinary case and must read as one."""
+    _served(monkeypatch, "")
+    d = SR.station_dossier("KLZU", "metar")
+    assert d["taf"] is None
+    assert "KLZU" in d["taf_why"]
+    assert "not terminal forecast sites" in d["taf_why"]
+
+
+def test_the_taf_header_is_read_for_how_much_of_it_is_left():
+    from datetime import datetime, timezone
+    raw = "TAF KATL 041000Z 0410/0512 10004KT P6SM FEW250"
+    note = SR.taf_window(raw, now=datetime(2026, 9, 4, 13, 0,
+                                           tzinfo=timezone.utc))
+    assert "issued 04/1000Z" in note
+    assert "covers 04/10Z to 05/12Z" in note
+    assert "3 h in" in note and "23 h still to run" in note
+
+
+def test_a_taf_that_aged_out_says_so_loudly():
+    """A stale TAF still being served looks exactly like a current one in
+    the raw text; the reading is the only place that can say otherwise."""
+    from datetime import datetime, timezone
+    note = SR.taf_window("TAF KATL 041000Z 0410/0512 10004KT P6SM FEW250",
+                         now=datetime(2026, 9, 6, 0, 0, tzinfo=timezone.utc))
+    assert "EXPIRED" in note
+
+
+def test_an_unreadable_taf_header_gives_no_reading_rather_than_raising():
+    assert SR.taf_window("TAF KATL SOMETHING WENT WRONG") is None
+    assert SR.taf_window("") is None
+
+
+def test_the_history_drops_the_report_already_shown_above_it(monkeypatch):
+    _served(monkeypatch, "\n".join([
+        "METAR KATL 041052Z 18003KT 10SM FEW200 24/22 A3005",
+        "METAR KATL 040952Z 19003KT 10SM CLR 24/22 A3004",
+        "METAR KATL 040852Z 18004KT 10SM CLR 25/21 A3004"]))
+    hist = SR.metar_history("KATL")
+    assert len(hist) == 2 and hist[0].startswith("METAR KATL 040952Z")
+
+
+def test_the_history_is_capped_so_a_speci_storm_cannot_bury_the_window(
+        monkeypatch):
+    _served(monkeypatch, "\n".join("SPECI KATL %04dZ" % i
+                                   for i in range(40)))
+    assert len(SR.metar_history("KATL", cap=8)) == 8
+
+
+def test_the_dossier_reads_the_remarks_of_the_report_it_fetched(monkeypatch):
+    """Decoded at the fetch, not in the window: the window's job is layout
+    and it is handed everything already read."""
+    monkeypatch.setattr(SR, "station_report", lambda sid, kind: (
+        "METAR KATL 041152Z 18003KT A3005 RMK AO2 SLP162 58009", "NWS AWC"))
+    monkeypatch.setattr(SR, "metar_history", lambda *a, **k: [])
+    monkeypatch.setattr(SR, "taf_report", lambda sid: None)
+    rows = dict(SR.station_dossier("KATL", "metar")["remarks"])
+    assert rows["sea level pressure"] == "1016.2 mb"
+    assert rows["3 h pressure change"] == "-0.9 mb"
+
+
+def test_a_buoy_is_asked_for_neither_a_taf_nor_a_column(monkeypatch):
+    """NDBC stations issue no terminal forecast, and a heading explaining
+    that a buoy has no TAF would be noise rather than information."""
+    calls = []
+    monkeypatch.setattr(SR, "station_report",
+                        lambda sid, kind: ("Station 41009", "NDBC"))
+    monkeypatch.setattr(SR, "taf_report",
+                        lambda sid: calls.append(sid) or "TAF 41009")
+    monkeypatch.setattr(SR, "metar_history",
+                        lambda *a, **k: calls.append("hist") or ["x"])
+    d = SR.station_dossier("41009", "buoy")
+    assert calls == [], "a buoy was asked for aviation products"
+    assert d["taf"] is None and d["taf_why"] is None and d["history"] == []
+    # NDBC posts a labelled block, not a coded one -- there is nothing to
+    # decode and a "not decoded" row of the whole thing would be nonsense.
+    assert d["remarks"] == []
+
+
 # ---------------------------------------------------------------------------
 # the window
 # ---------------------------------------------------------------------------
@@ -166,6 +261,89 @@ def test_a_report_that_could_not_be_had_says_why():
     assert "NDBC has no current report" in w.body.toPlainText()
 
 
+_TAF = ("TAF KATL 021120Z 0212/0318 18008KT P6SM FEW250\n"
+        "  FM021600 10010KT P6SM SCT050", "NWS AWC (ADDS)",
+        "issued 02/1120Z · covers 02/12Z to 03/18Z · 1 h in, 29 h to run")
+
+
+def test_a_station_shows_the_column_behind_it_and_the_forecast_ahead():
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS),
+                 report=("METAR KATL 021552Z 18008KT", "NWS AWC (ADDS)"),
+                 history=["METAR KATL 021452Z 17006KT A2998",
+                          "METAR KATL 021352Z 16005KT A3000"],
+                 taf=_TAF)
+    body = w.body.toPlainText()
+    # Now, then how it got here, then where it is going -- the order a
+    # forecaster reads a station in.
+    order = [body.index(x) for x in ("THE STATION'S OWN REPORT",
+                                     "THE HOURS BEFORE IT",
+                                     "THE TERMINAL FORECAST")]
+    assert order == sorted(order)
+    assert "METAR KATL 021452Z 17006KT A2998" in body, "not verbatim"
+    assert "FM021600 10010KT P6SM SCT050" in body, "the TAF is not verbatim"
+    # The reading of the header is FrostByte's, and says so by sitting
+    # outside the product it describes.
+    assert "FrostByte reads the header as" in body
+    assert body.index("FrostByte reads") < body.index("TAF KATL 021120Z")
+
+
+def test_the_remarks_are_read_under_the_report_they_came_out_of():
+    """The decoded rows are FrostByte's reading, so they must sit where the
+    product they were read from can be checked against them -- and the
+    heading must say whose reading it is."""
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS),
+                 report=("METAR KATL 041152Z 18003KT A3005 RMK AO2 SLP162 "
+                         "58009", "NWS AWC (ADDS)"),
+                 remarks=[("sea level pressure", "1016.2 mb"),
+                          ("3 h pressure change", "-0.9 mb")])
+    body = w.body.toPlainText()
+    assert "THE REMARKS, DECODED" in body
+    assert "FrostByte's reading" in body
+    assert body.index("THE STATION'S OWN REPORT") < body.index("THE REMARKS")
+    assert "1016.2 mb" in body and "-0.9 mb" in body
+    # Aligned like the plotted rows above it -- these are the same kind of
+    # thing and reading them as one column is the point.
+    assert "  sea level pressure    1016.2 mb" in body
+    assert "  3 h pressure change   -0.9 mb" in body
+
+
+def test_a_report_with_no_remarks_gets_no_heading():
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS), remarks=[],
+                 report=("METAR KATL 041152Z 18003KT A3005", "NWS AWC"))
+    assert "REMARKS" not in w.body.toPlainText()
+
+
+def test_a_station_with_only_one_report_gets_no_trend_heading():
+    """A heading promising a tendency, over the same METAR printed twice,
+    is worse than no heading."""
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS), history=[],
+                 report=("METAR KATL 021552Z 18008KT", "NWS AWC"))
+    assert "THE HOURS BEFORE IT" not in w.body.toPlainText()
+
+
+def test_a_station_that_issues_no_taf_still_gets_the_heading():
+    """The absence is an answer about the station -- silence would read as
+    a broken gesture."""
+    w = _win()
+    w.show_point(dict(_DET, obs=_OBS),
+                 report=("METAR KLZU 021556Z 00000KT", "NWS AWC"),
+                 taf_why="no current TAF under KLZU")
+    body = w.body.toPlainText()
+    assert "THE TERMINAL FORECAST" in body
+    assert "no current TAF under KLZU" in body
+
+
+def test_a_buoy_is_not_offered_a_terminal_forecast_at_all():
+    w = _win()
+    w.show_point(dict(_DET, obs={"id": "41009", "k": "buoy", "t": 81.0}),
+                 report=("Station 41009", "NDBC"))
+    assert "TERMINAL FORECAST" not in w.body.toPlainText()
+
+
 # ---------------------------------------------------------------------------
 # the launcher's half
 # ---------------------------------------------------------------------------
@@ -188,20 +366,31 @@ class _Host(QWidget):
         return G.WeatherLauncherApp._meso_point_window(self)
 
 
+def _dossier(report=None, why=None, history=(), taf=None, taf_why=None,
+             remarks=()):
+    return {"report": report, "why": why, "history": list(history),
+            "taf": taf, "taf_why": taf_why, "remarks": list(remarks)}
+
+
 def _detail(host, det, monkeypatch=None, result=None):
+    """`result` is the dossier the network hands back — ONE call, because a
+    right-click that fetched the report, the column and the TAF separately
+    would put the window through three redraws."""
     import frostbyte_gui as G
     if monkeypatch is not None:
         import fb_station_report as sr
         monkeypatch.setattr(
-            sr, "station_report",
+            sr, "station_dossier",
             lambda sid, kind: host.asked.append((sid, kind)) or result)
+        monkeypatch.setattr(sr, "station_report",
+                            lambda *a: pytest.fail("asked piecemeal"))
     G.WeatherLauncherApp._on_meso_detail(host, det)
     return host._mesoptwin
 
 
 def test_a_point_with_no_station_never_touches_the_network(monkeypatch):
     import fb_station_report as sr
-    monkeypatch.setattr(sr, "station_report",
+    monkeypatch.setattr(sr, "station_dossier",
                         lambda *a: pytest.fail("went out for a report"))
     host = _Host()          # held: it parents the window, and a collected
     win = _detail(host, _DET)   # parent takes the dialog down with it
@@ -211,9 +400,15 @@ def test_a_point_with_no_station_never_touches_the_network(monkeypatch):
 def test_a_station_click_goes_and_gets_the_report(monkeypatch):
     host = _Host()
     win = _detail(host, dict(_DET, obs=_OBS), monkeypatch,
-                  ("KATL 021552Z 18008KT", "NWS AWC (ADDS)"))
+                  _dossier(report=("KATL 021552Z 18008KT", "NWS AWC (ADDS)"),
+                           history=["KATL 021452Z 17006KT"], taf=_TAF,
+                           remarks=[("sea level pressure", "1016.2 mb")]))
     assert host.asked == [("KATL", "metar")]
-    assert "KATL 021552Z 18008KT" in win.body.toPlainText()
+    body = win.body.toPlainText()
+    assert "KATL 021552Z 18008KT" in body
+    assert "KATL 021452Z 17006KT" in body
+    assert "TAF KATL 021120Z" in body
+    assert "1016.2 mb" in body
 
 
 def test_a_failed_lookup_leaves_the_numbers_on_screen(monkeypatch):
@@ -221,7 +416,7 @@ def test_a_failed_lookup_leaves_the_numbers_on_screen(monkeypatch):
     must not take them off the screen with it."""
     host = _Host()
     win = _detail(host, dict(_DET, obs=_OBS), monkeypatch,
-                  (None, "the AWC returned no current METAR for KATL"))
+                  _dossier(why="the AWC returned no current METAR for KATL"))
     body = win.body.toPlainText()
     assert "96.4 kt" in body
     assert "no current METAR for KATL" in body

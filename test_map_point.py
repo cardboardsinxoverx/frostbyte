@@ -218,10 +218,13 @@ class _Host(QWidget):
         return G.WeatherLauncherApp._map_point_window(self)
 
 
-def _point(host, monkeypatch, station, sectors=("CONUS",)):
+def _point(host, monkeypatch, station, sectors=("CONUS",), taf=None):
     import frostbyte_gui as G
     import fb_station_report as sr
     monkeypatch.setattr(sr, "nearest_metar", lambda la, lo: station)
+    monkeypatch.setattr(sr, "taf_report", lambda sid: taf)
+    monkeypatch.setattr(sr, "taf_window",
+                        lambda raw, now=None: "covers 02/12Z")
     G.WeatherLauncherApp._on_map_point(host, -84.43, 33.64, list(sectors),
                                        "Select satellite sector on map")
     return host._mappointwin
@@ -248,6 +251,40 @@ def test_open_ocean_says_so_rather_than_showing_an_empty_heading(monkeypatch):
     host = _Host()
     win = _point(host, monkeypatch, None)
     assert "no station within" in win.body.toPlainText()
+
+
+def test_the_nearest_station_brings_its_terminal_forecast_with_it(monkeypatch):
+    """A picture raises "what is it doing underneath"; the next question is
+    always "and for how much longer"."""
+    host = _Host()
+    win = _point(host, monkeypatch, _ST,
+                 taf="TAF KATL 021120Z 0212/0318 18008KT P6SM SKC")
+    body = win.body.toPlainText()
+    assert "THE TERMINAL FORECAST" in body
+    assert "TAF KATL 021120Z 0212/0318 18008KT P6SM SKC" in body
+    assert "covers 02/12Z" in body
+
+
+def test_a_station_with_no_taf_leaves_no_empty_heading(monkeypatch):
+    """Here the subject is the POINT, not the station -- the station is
+    incidental, so "this one is not a terminal" is a distraction rather
+    than an answer. (On the meso globe, where the station IS what was
+    clicked, the same absence is worth saying.)"""
+    host = _Host()
+    win = _point(host, monkeypatch, _ST)
+    assert "TERMINAL FORECAST" not in win.body.toPlainText()
+
+
+def test_open_ocean_never_asks_for_a_forecast_it_has_no_station_for(
+        monkeypatch):
+    import fb_station_report as sr
+    host = _Host()
+    monkeypatch.setattr(sr, "nearest_metar", lambda la, lo: None)
+    monkeypatch.setattr(sr, "taf_report",
+                        lambda sid: pytest.fail("asked with no station"))
+    import frostbyte_gui as G
+    G.WeatherLauncherApp._on_map_point(host, -40.0, 30.0, ["Atlantic"], "x")
+    assert "no station within" in host._mappointwin.body.toPlainText()
 
 
 def test_a_click_on_no_sector_still_answers(monkeypatch):
