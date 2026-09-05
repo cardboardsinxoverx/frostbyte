@@ -2590,6 +2590,34 @@ _SLIDER_CONUS_MAX_ZOOM = 2
 _SLIDER_CONUS_MIN_COVER = 0.55
 _SLIDER_UA = {"User-Agent": "Mozilla/5.0 Frostbyte/1.0"}
 _SLIDER_DEFAULT_PRODUCT = "geocolor"
+# The Sandwich (card code 204) is not a SLIDER product -- CIRA doesn't publish
+# one -- so the map used to answer the pick with plain GeoColor and an apology
+# in the caption. It is BLENDED HERE instead, out of two pyramids that do
+# exist. This id stands in for it everywhere a product id goes:
+# _slider_latest_ts hands back the IR band's slots for it, _slider_warp routes
+# it to _sandwich_warp, and the sector picking, the loop and the caption never
+# learn the difference.
+_SLIDER_SANDWICH = "fb_sandwich"
+# Its two ingredients per bird: the luminance base, and the window channel that
+# tints it.
+#
+# GeoColor for the base rather than the raw red visible. The RENDERED product
+# is vis x IR and goes black at night, which is correct for a day product and
+# useless for aiming a floater at 03Z -- and GeoColor's day side is that same
+# visible, so by daylight this is the same picture with true-color land and
+# ocean under it. After dark the base becomes GeoColor's own IR cloud
+# rendering, and the tint still lands on the tops that are cold.
+#
+# Both birds' window channel is band_13 (10.3 µm on ABI, 10.4 on AHI), and
+# SLIDER renders every one of them through CIRA's ircimss2 count scale, which
+# is what makes _ir_bt_from_counts a single formula. Meteosat is absent on
+# purpose: those birds come off EUMETView here (CIRA's Meteosat feeds are
+# frozen), and that WMS serves finished pictures with no counts to read.
+_SANDWICH_PARTS = {
+    "goes-19":  ("geocolor", "band_13"),
+    "goes-18":  ("geocolor", "band_13"),
+    "himawari": ("geocolor", "band_13"),
+}
 _SLIDER_TIMES_TTL = 240.0     # re-check latest_times.json at most this often
 # Slots kept per product. The player offers loops of up to 96 frames and a
 # stride on top of that, so this is what bounds how far back a loop can reach:
@@ -2631,6 +2659,15 @@ def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12,
     rendered on their own schedules, and a band's newest slot is regularly one
     behind GeoColor's. Per sector too -- the same product is scanned on
     different cadences per sector (full disk 10 min, CONUS 5)."""
+    if product == _SLIDER_SANDWICH:
+        # The blend is paired to the IR band's clock -- the base is aged onto
+        # whichever IR slot answered (see _sandwich_warp) -- so the IR band's
+        # slots ARE the Sandwich's, and every caller that walks them (the loop,
+        # the sector pick, the CONUS/full-disk pairing) walks the right list.
+        parts = _SANDWICH_PARTS.get(sat_id)
+        if parts is None:
+            return None
+        product = parts[1]
     now = time.monotonic()
     key = (sat_id, product, sector)
     with _slider_lock:
@@ -2655,10 +2692,17 @@ def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12,
 
 
 def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
-                        timeout=12, sector="full_disk"):
+                        timeout=12, sector="full_disk", raw=False):
     """Stitch tiles [ty0..ty1]x[tx0..tx1] of the `zoom` grid into one RGB
     array. ALL tiles must exist (a partial timeslot shows black wedges --
-    caller falls back to an older slot). Returns (canvas, tile_px) or None."""
+    caller falls back to an older slot). Returns (canvas, tile_px) or None.
+
+    `raw` stitches the PALETTE INDEX plane instead ((H, W) uint8, no color).
+    SLIDER ships its band imagery as palette PNGs with the enhancement in the
+    palette, so the index is still the 8-bit brightness count the channel was
+    scaled to -- which is DATA, and the only reason the Sandwich can be blended
+    from a tile service. A tile that isn't paletted has no counts to read and
+    comes back as a miss."""
     import numpy as _np
     import requests
     from PIL import Image as _PILImage
@@ -2672,7 +2716,7 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
     # scanned again) then costs nothing and never spins up a pool.
     missing = []
     for ty, tx in want:
-        key = (sat_id, product, sector, ts, zoom, ty, tx)
+        key = (sat_id, product, sector, ts, zoom, ty, tx, raw)
         with _slider_lock:
             arr = _slider_tiles.get(key)
             if arr is not None:
@@ -2698,8 +2742,14 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                 not r.headers.get("Content-Type", "").startswith("image")):
             return cell, None
         try:
-            return cell, _np.asarray(
-                _PILImage.open(BytesIO(r.content)).convert("RGB"))
+            im = _PILImage.open(BytesIO(r.content))
+            if not raw:
+                return cell, _np.asarray(im.convert("RGB"))
+            # convert() would throw the counts away, and the color it leaves
+            # behind is not invertible: ircimss2 hands the same black to a
+            # +57 C surface and a -80 C overshoot.
+            arr = _np.asarray(im) if im.mode == "P" else None
+            return cell, (arr if arr is not None and arr.ndim == 2 else None)
         except Exception:
             return cell, None
 
@@ -2710,7 +2760,7 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                 if arr is None:
                     return None         # incomplete slot; the rest is wasted
                 tiles[cell] = arr
-                key = (sat_id, product, sector, ts, zoom, cell[0], cell[1])
+                key = (sat_id, product, sector, ts, zoom, cell[0], cell[1], raw)
                 with _slider_lock:
                     _slider_tiles[key] = arr
                     while len(_slider_tiles) > _SLIDER_TILE_CAP:
@@ -2720,10 +2770,12 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
     if tile_px is None or len(tiles) != len(want):
         return None
     canvas = _np.zeros(((ty1 - ty0 + 1) * tile_px,
-                        (tx1 - tx0 + 1) * tile_px, 3), _np.uint8)
+                        (tx1 - tx0 + 1) * tile_px) + (() if raw else (3,)),
+                       _np.uint8)
     for (ty, tx), a in tiles.items():
         canvas[(ty - ty0) * tile_px:(ty - ty0 + 1) * tile_px,
-               (tx - tx0) * tile_px:(tx - tx0 + 1) * tile_px] = a[:tile_px, :tile_px, :3]
+               (tx - tx0) * tile_px:(tx - tx0 + 1) * tile_px] = (
+            a[:tile_px, :tile_px] if raw else a[:tile_px, :tile_px, :3])
     return canvas, tile_px
 
 
@@ -2814,14 +2866,15 @@ def _geos_frac_box(sat_id, extent, pad=0.02, sector="full_disk"):
 
 def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
                   product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                  sector="full_disk"):
+                  sector="full_disk", raw=False):
     """Fetch the smallest tile block covering `frac` (None -> the whole disk) at
     a zoom that renders it near `target_px` wide, walking back through the last
     few timeslots if the newest one is still uploading.
 
-    Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None. Tile count is
-    capped: SLIDER is a shared public service, and zoom 3 over a wide sector
-    would be dozens of requests."""
+    Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None; `raw` makes the
+    canvas the 8-bit count plane instead of RGB (see _slider_fetch_tiles). Tile
+    count is capped: SLIDER is a shared public service, and zoom 3 over a wide
+    sector would be dozens of requests."""
     conus = sector == "conus"
     if ts_override is not None:
         tslist = [ts_override]
@@ -2857,7 +2910,7 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
         ty1 = min(n - 1, max(0, int(frac[3] * n)))
     for ts in tslist[:3]:
         got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
-                                  sector=sector)
+                                  sector=sector, raw=raw)
         if got is not None:
             canvas, T = got
             _slider_tile_px[(sat_id, sector)] = T
@@ -2881,9 +2934,10 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
 # channels through FrostByte's own colorbars. Close enough to aim with, which
 # is what the map is for.
 #
-# Codes with no SLIDER equivalent (Dvorak BD, Sandwich) map to the nearest
-# honest stand-in or to None, and the caption says which — see
-# _slider_product_for.
+# Codes with no SLIDER equivalent map to the nearest honest stand-in (Dvorak BD
+# -> the plain window) or to None, and the caption says which — see
+# _slider_product_for. The Sandwich is the one that gets BUILT instead of stood
+# in for: _SLIDER_SANDWICH is not a SLIDER id, it is the blend below.
 _SLIDER_BY_CODE = {          # GOES/ABI numbering
     "2":   ("band_02", "Red Visible (0.64 µm)"),
     "4":   ("band_04", "Cirrus (1.37 µm)"),
@@ -2899,7 +2953,9 @@ _SLIDER_BY_CODE = {          # GOES/ABI numbering
     "201": ("jma_day_cloud_phase_distinction_rgb", "Day Cloud Phase RGB"),
     "202": ("eumetsat_nighttime_microphysics", "Nighttime Microphysics RGB"),
     "203": ("cira_natural_fire_color", "Day Fire RGB"),
-    "204": (None, "Sandwich (Vis + IR)"),     # no SLIDER equivalent
+    # No SLIDER equivalent, so this one is blended here out of two that exist
+    # -- the label says which, the way 114's does (see _SANDWICH_PARTS).
+    "204": (_SLIDER_SANDWICH, "Sandwich (GeoColor + Clean IR)"),
     "205": ("rgb_air_mass", "Airmass RGB"),
     "206": ("awips_dust", "Dust RGB"),
     "207": ("eumetsat_severe_storms_rgb", "Day Convection RGB"),
@@ -2944,6 +3000,8 @@ def _slider_product_for(sat_id, code):
         # GeoColor without an apology, since there is nothing to compare to.
         return _SLIDER_DEFAULT_PRODUCT, "GeoColor", None
     pid, label = hit
+    if pid == _SLIDER_SANDWICH and sat_id not in _SANDWICH_PARTS:
+        pid = None                      # nothing here to blend one out of
     if pid is None:
         return _SLIDER_DEFAULT_PRODUCT, "GeoColor", label
     return pid, label, None
@@ -2991,18 +3049,17 @@ def geo_disk_extent(sat_id, trim=_LIMB_TRIM):
     return [meta["lon"] - lon_r, meta["lon"] + lon_r, -lat_r, lat_r]
 
 
-def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=12,
-                 product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                 sector="full_disk"):
-    """One sector's imagery for `extent`, WARPED out of the geostationary plane
-    onto the plate-carrée grid a MapPanel draws on — this is what lets the
-    embedded panels use the imagery as the map itself instead of showing it
-    beside one.
+def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=12,
+                   product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
+                   sector="full_disk", raw=False):
+    """Where each output pixel of `extent` lands in a fetched tile block:
+    (canvas, pyi, pxi, ok, ts_str) or None, with `ok` False past the limb,
+    outside a sub-disk sector's scan, or outside the block.
 
-    Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None. Pixels past the
-    limb, outside a sub-disk sector's scan, or outside the fetched tile block
-    come back fully transparent, so the themed basemap keeps the corners of a
-    wide sector map."""
+    The geometry half of _slider_warp, split out so the count plane the
+    Sandwich blends from is sampled through exactly the same projection as the
+    picture it is blended into -- two warps written twice would eventually
+    disagree by a pixel, and the tint would sit off the tops it belongs to."""
     view = _slider_view(sat_id, sector)
     if view is None or extent is None:
         return None
@@ -3010,7 +3067,8 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=12,
     if frac is None:
         return None                     # extent doesn't touch this bird's disk
     got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles,
-                        product=product, ts_override=ts_override, sector=sector)
+                        product=product, ts_override=ts_override, sector=sector,
+                        raw=raw)
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
@@ -3047,12 +3105,191 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=12,
         pyi = _np.where(ok, py, 0).astype(_np.int64)
         ok &= ((pxi >= 0) & (pxi < canvas.shape[1])
                & (pyi >= 0) & (pyi < canvas.shape[0]))
-        out = _np.zeros((out_h, out_w, 4), _np.uint8)
+        return canvas, pyi, pxi, ok, ts_str
+    except Exception:
+        return None
+
+
+def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=12,
+                 product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
+                 sector="full_disk"):
+    """One sector's imagery for `extent`, WARPED out of the geostationary plane
+    onto the plate-carrée grid a MapPanel draws on — this is what lets the
+    embedded panels use the imagery as the map itself instead of showing it
+    beside one.
+
+    Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None. Pixels past the
+    limb, outside a sub-disk sector's scan, or outside the fetched tile block
+    come back fully transparent, so the themed basemap keeps the corners of a
+    wide sector map."""
+    if product == _SLIDER_SANDWICH:
+        return _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                              ts_override=ts_override, sector=sector)
+    got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                         product=product, ts_override=ts_override,
+                         sector=sector)
+    if got is None:
+        return None
+    canvas, pyi, pxi, ok, ts_str = got
+    try:
+        import numpy as _np
+        out = _np.zeros((int(out_h), int(out_w), 4), _np.uint8)
         out[ok, :3] = canvas[pyi[ok], pxi[ok], :3]
         out[ok, 3] = 255
         return out, ts_str
     except Exception:
         return None
+
+
+def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=12,
+                        product="band_13", ts_override=None,
+                        sector="full_disk"):
+    """The same warp, carrying the channel's 8-bit COUNTS instead of a picture:
+    ((out_h, out_w) uint8, (out_h, out_w) bool valid, ts_str) or None."""
+    got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                         product=product, ts_override=ts_override,
+                         sector=sector, raw=True)
+    if got is None:
+        return None
+    canvas, pyi, pxi, ok, ts_str = got
+    try:
+        import numpy as _np
+        out = _np.zeros((int(out_h), int(out_w)), _np.uint8)
+        out[ok] = canvas[pyi[ok], pxi[ok]]
+        return out, ok, ts_str
+    except Exception:
+        return None
+
+
+# --- the Sandwich, blended here ---------------------------------------------
+# SLIDER has no sandwich product, so the map builds one: GeoColor with the
+# house IR enhancement laid over the tops that are cold enough to have a height
+# worth reading. See _SANDWICH_PARTS for which two pyramids that takes.
+
+# How far the base may sit from the IR slot it is tinted onto. The two
+# pyramids publish on their own clocks and the band lists routinely run a slot
+# ahead of GeoColor's -- sometimes hours ahead, for a scan GeoColor has not
+# rendered at all. Nearest-slot alone would pair that one with a two-hour-old
+# base and draw the tint over cloud that has since crossed the map. Wide
+# enough to ride out a missed slot, narrow enough that nothing else gets
+# through.
+_SANDWICH_PAIR_MAX_S = 900.0
+
+
+def _slots_pair(ir_ts, base_ts, max_s=_SANDWICH_PAIR_MAX_S):
+    """Are these two SLIDER slots close enough in REAL time to blend? Real
+    time, not the digits: 175021 and 180021 are ten minutes apart and their
+    slot numbers are five thousand."""
+    import datetime as _dt
+    try:
+        a = _dt.datetime.strptime(str(ir_ts)[:14], "%Y%m%d%H%M%S")
+        b = _dt.datetime.strptime(str(base_ts)[:14], "%Y%m%d%H%M%S")
+    except Exception:
+        return False
+    return abs((a - b).total_seconds()) <= max_s
+
+
+def _ir_bt_from_counts(counts):
+    """Brightness temperature (K) from SLIDER's 8-bit IR counts.
+
+    The band pyramids are palette PNGs with CIRA's enhancement in the palette,
+    so the index behind the color is still the McIDAS brightness count the
+    channel was scaled to -- the classic GVAR curve, half a kelvin a count down
+    to 242 K and a whole one below it.
+
+    Read back off the bird's own color table rather than assumed: under this
+    curve, ircimss2's breaks land on -30, -41, -51, -71, -80 and -92 C, which
+    is the CIMSS enhancement's published anchor set. Its two reserved ends land
+    harmlessly -- count 0 comes out at +57 C and count 255 at -110 C, one too
+    warm to tint and one already past the color table's cold end."""
+    import numpy as _np
+    c = _np.asarray(counts, dtype=_np.float32)
+    return _np.where(c > 176.0, 418.0 - c, 330.0 - c / 2.0)
+
+
+def _sandwich_blend(base_rgba, counts, ok):
+    """GeoColor tinted by the IR window over cold tops -- the Sandwich, in the
+    preview's own terms. Returns a new RGBA array, or None if sat.py (which
+    owns the tint) can't be reached.
+
+    THE TINT IS THE PRODUCT'S. The color table and both feather constants are
+    imported from sat.py rather than restated here, so what the map calls a
+    -60 C top and what Generate renders as one cannot drift apart.
+
+    What differs is the luminance underneath: the rendered product multiplies
+    the visible, this multiplies GeoColor (see _SANDWICH_PARTS). Where the tint
+    is strong the base is pulled toward its own luminance first, so the color
+    the eye reads is cloud-top temperature and not temperature times whatever
+    GeoColor was painting there -- thin cirrus over green land, or the blue it
+    gives low cloud after dark."""
+    try:
+        import numpy as _np
+        import sat as _sat
+        cmap, norm = _sat._goes_ir_wv_cmap('ch 14')[:2]
+        bt_c = _ir_bt_from_counts(counts) - 273.15
+        w = _np.clip((_sat.SANDWICH_COLD_START_C - bt_c)
+                     / max(_sat.SANDWICH_FEATHER_C, 1e-6), 0.0, 1.0)
+        # No counts for this pixel -> no tint, so a hole in the IR block leaves
+        # plain GeoColor rather than a cold-looking bruise.
+        w = _np.where(ok, w, 0.0).astype(_np.float32)[..., None]
+        col = cmap(norm(bt_c))[..., :3].astype(_np.float32)
+        base = base_rgba[..., :3].astype(_np.float32) / 255.0
+        lum = (base * _np.array([0.299, 0.587, 0.114], _np.float32)
+               ).sum(axis=2)[..., None]
+        rgb = ((1.0 - w) * base + w * lum) * ((1.0 - w) + w * col)
+        out = _np.empty_like(base_rgba)
+        out[..., :3] = _np.clip(rgb * 255.0 + 0.5, 0, 255).astype(_np.uint8)
+        out[..., 3] = base_rgba[..., 3]
+        return out
+    except Exception as e:
+        print(f"[sector_map] sandwich blend unavailable "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        return None
+
+
+def _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=12, ts_override=None,
+                   sector="full_disk"):
+    """The Sandwich for `extent`, on the same grid and with the same
+    ((out_h, out_w, 4) uint8, ts_str) contract every other product's warp
+    returns -- which is the whole point of doing it here: fetch_slider_map's
+    sector pick, its CONUS-to-full-disk gap fill and the loop all keep working
+    without knowing this one is two fetches.
+
+    The IR leads and the base is AGED ONTO IT (_slider_nearest_ts): the two
+    pyramids are rendered on their own schedules, and a slot of drift would put
+    the tint on cloud that has already moved out from under it."""
+    parts = _SANDWICH_PARTS.get(sat_id)
+    if parts is None:
+        return None
+    base_pid, ir_pid = parts
+    if ts_override is not None:
+        cands = [int(ts_override)]
+    else:
+        cands = (_slider_latest_ts(sat_id, ir_pid, sector=sector) or [])[:3]
+    for ts in cands:
+        # Settled off the (cached) slot lists BEFORE either block is fetched: a
+        # scan the base hasn't been rendered for is not going to become
+        # blendable once its IR tiles are in hand, and that is a whole tile
+        # block spent to learn it.
+        base_ts = _slider_nearest_ts(sat_id, base_pid, ts, sector=sector)
+        if not _slots_pair(ts, base_ts):
+            continue                    # no base near this scan: try an older one
+        got = _slider_warp_counts(sat_id, extent, out_w, out_h,
+                                  max_tiles=max_tiles, product=ir_pid,
+                                  ts_override=ts, sector=sector)
+        if got is None:
+            continue                    # slot still uploading; try an older one
+        counts, ok, ts_str = got
+        base = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
+                            product=base_pid, ts_override=base_ts,
+                            sector=sector)
+        if base is None:
+            continue
+        blended = _sandwich_blend(base[0], counts, ok)
+        if blended is None:
+            return None                 # no tint to be had: fall back to plain
+        return blended, ts_str
+    return None
 
 
 def _conus_cover(sat_id, extent, out_w=120, out_h=60):

@@ -1673,3 +1673,156 @@ def test_getmap_sends_the_style_it_was_given(monkeypatch):
             pass
         assert sent.get("layers") == want_layer, sent.get("layers")
         assert sent.get("styles") == want_style, sent.get("styles")
+
+
+# --- the Sandwich, blended out of two SLIDER pyramids ------------------------
+
+
+def test_the_sandwich_is_blended_where_both_ingredients_exist():
+    """CIRA publishes no sandwich, so the map builds one -- but only for a bird
+    whose GeoColor and clean-window pyramids are both there. Everywhere else
+    the old apology still has to reach the caption."""
+    for sat in ("goes-19", "goes-18", "himawari"):
+        pid, label, missing = sector_map._slider_product_for(sat, "204")
+        assert pid == sector_map._SLIDER_SANDWICH
+        assert missing is None                  # nothing to apologise for now
+        assert "Sandwich" in label
+
+    # Meteosat comes off EUMETView here: no counts to read, no blend.
+    pid, label, missing = sector_map._slider_product_for("meteosat-0deg", "204")
+    assert pid == sector_map._SLIDER_DEFAULT_PRODUCT
+    assert label == "GeoColor"
+    assert "Sandwich" in missing                # ... and the caption says so
+
+
+def test_the_sandwich_runs_on_the_ir_bands_clock():
+    """Its slots are the window channel's, so the loop, the sector pick and the
+    CONUS/full-disk pairing all walk a list that exists."""
+    key = ("goes-18", "band_13", "full_disk")
+    sector_map._slider_times[key] = (time.monotonic(), [20260905175021,
+                                                        20260905174021])
+    try:
+        got = sector_map._slider_latest_ts("goes-18", sector_map._SLIDER_SANDWICH)
+        assert got == [20260905175021, 20260905174021]
+        # A bird with nothing to blend from doesn't invent a clock either.
+        assert sector_map._slider_latest_ts(
+            "meteosat-9", sector_map._SLIDER_SANDWICH) is None
+    finally:
+        sector_map._slider_times.clear()
+
+
+def test_ir_counts_read_back_as_the_color_tables_own_anchors():
+    """The blend's whole footing: SLIDER's band tiles are palette PNGs, so the
+    index behind the color is still the brightness count. Under the McIDAS
+    curve, ircimss2's breaks land on the temperatures CIMSS published them at
+    -- which is what says we are reading the scale it was drawn on."""
+    anchors = {174: -30.0, 186: -41.0, 196: -51.0, 216: -71.0,
+               225: -80.0, 237: -92.0}
+    for count, want_c in anchors.items():
+        got = float(sector_map._ir_bt_from_counts(np.array([count]))[0]) - 273.0
+        assert abs(got - want_c) < 0.51, (count, got, want_c)
+
+    # Continuous across the break, and colder every count of the way up.
+    bt = sector_map._ir_bt_from_counts(np.arange(256))
+    assert abs(bt[176] - bt[177] - 1.0) < 1e-4
+    assert (np.diff(bt) < 0).all()
+    assert abs(bt[0] - 330.0) < 1e-4 and abs(bt[255] - 163.0) < 1e-4
+
+
+def test_the_previews_tint_is_the_products_tint():
+    """Over a white base the blend must BE sat._sandwich_rgb -- same color
+    table, same feather. A preview that starts tinting at its own temperature
+    is a map that disagrees with the product it is previewing."""
+    import sat
+    counts = np.arange(256, dtype=np.uint8).reshape(1, -1)
+    white = np.full(counts.shape + (4,), 255, np.uint8)
+    mine = sector_map._sandwich_blend(
+        white, counts, np.ones(counts.shape, bool))[..., :3] / 255.0
+    theirs = sat._sandwich_rgb(np.ones(counts.shape, dtype=float),
+                               sector_map._ir_bt_from_counts(counts))
+    assert np.abs(mine - theirs).max() <= 1.0 / 255      # 8-bit rounding only
+
+
+def test_the_sandwich_only_tints_what_the_ir_actually_covered():
+    """A hole in the window channel's block leaves plain GeoColor there. The
+    alternative is count 0 read as a temperature and a cold-looking bruise
+    across ground the IR never reached."""
+    base = np.zeros((4, 4, 4), np.uint8)
+    base[..., :3] = 180
+    base[..., 3] = 255
+    counts = np.full((4, 4), 210, np.uint8)      # about -65 C: full tint
+    ok = np.ones((4, 4), bool)
+    ok[0, :] = False
+    out = sector_map._sandwich_blend(base, counts, ok)
+    assert (out[0, :, :3] == 180).all()          # untouched where uncovered
+    assert not (out[1:, :, :3] == 180).all()     # tinted where it was
+    assert (out[..., 3] == 255).all()            # alpha stays the base's
+
+
+def test_the_sandwiches_base_is_aged_onto_the_ir_slot(monkeypatch):
+    """The two pyramids render on their own schedules. Pair them wrong and the
+    tint sits on cloud that has already moved out from under it."""
+    asked = {}
+    ir_slot = 20260905175021
+    sector_map._slider_times[("goes-18", "band_13", "full_disk")] = (
+        time.monotonic(), [ir_slot])
+    sector_map._slider_times[("goes-18", "geocolor", "full_disk")] = (
+        time.monotonic(), [20260905180021, 20260905175030, 20260905174030])
+
+    def fake_counts(sat_id, extent, out_w, out_h, **kw):
+        asked["ir"] = kw.get("ts_override")
+        return (np.full((3, 3), 210, np.uint8), np.ones((3, 3), bool),
+                "2026-09-05 17:50 UTC")
+
+    def fake_warp(sat_id, extent, out_w, out_h, **kw):
+        asked["base"] = kw.get("ts_override")
+        rgba = np.zeros((3, 3, 4), np.uint8)
+        rgba[..., :3], rgba[..., 3] = 200, 255
+        return rgba, "2026-09-05 17:50 UTC"
+
+    monkeypatch.setattr(sector_map, "_slider_warp_counts", fake_counts)
+    monkeypatch.setattr(sector_map, "_slider_warp", fake_warp)
+    try:
+        got = sector_map._sandwich_warp("goes-18", [-171, -155, 7, 20], 3, 3)
+    finally:
+        sector_map._slider_times.clear()
+    assert got is not None
+    assert asked["ir"] == ir_slot
+    # The nearest GeoColor slot to the IR's -- not the newest one going.
+    assert asked["base"] == 20260905175030
+    assert got[1] == "2026-09-05 17:50 UTC"      # the IR's slot names the frame
+
+
+def test_an_unpairable_base_is_not_blended_at_all(monkeypatch):
+    """The band pyramids run ahead of GeoColor's -- sometimes by a scan CIRA
+    never rendered in color. Nearest-slot alone would tint that one with a
+    two-hour-old base; the pairing window sends it to an older IR slot
+    instead, and failing that, back to the plain frame and its apology."""
+    tried = []
+    sector_map._slider_times[("goes-18", "band_13", "full_disk")] = (
+        time.monotonic(), [20260905200021, 20260905175021])
+    sector_map._slider_times[("goes-18", "geocolor", "full_disk")] = (
+        time.monotonic(), [20260905175021])
+
+    def fake_counts(sat_id, extent, out_w, out_h, **kw):
+        tried.append(kw.get("ts_override"))
+        return (np.full((2, 2), 210, np.uint8), np.ones((2, 2), bool),
+                "2026-09-05 17:50 UTC")
+
+    def fake_warp(sat_id, extent, out_w, out_h, **kw):
+        rgba = np.zeros((2, 2, 4), np.uint8)
+        rgba[..., :3], rgba[..., 3] = 200, 255
+        return rgba, "2026-09-05 17:50 UTC"
+
+    monkeypatch.setattr(sector_map, "_slider_warp_counts", fake_counts)
+    monkeypatch.setattr(sector_map, "_slider_warp", fake_warp)
+    try:
+        got = sector_map._sandwich_warp("goes-18", [-171, -155, 7, 20], 2, 2)
+    finally:
+        sector_map._slider_times.clear()
+    assert got is not None                       # the 17:50 pair still lands
+    assert tried == [20260905175021]             # ... and the 20:00Z cost no fetch
+
+    # And the window is real time, not the digits either side of an hour.
+    assert sector_map._slots_pair(20260905175021, 20260905180021)
+    assert not sector_map._slots_pair(20260905200021, 20260905175021)

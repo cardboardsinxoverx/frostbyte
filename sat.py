@@ -5744,7 +5744,18 @@ def _compose_rgb(recipe, data):
     return np.dstack(comps)
 
 
-def _sandwich_rgb(vis_refl, bt_k, cold_start_c=-20.0, feather_c=15.0):
+# Where the Sandwich's IR tint starts feathering in over the visible, and how
+# far below that it takes to reach full strength. Module constants because the
+# blend is rendered in two places now -- here, from radiance, and in
+# sector_map's live map preview, from SLIDER's 8-bit counts -- and a tint that
+# starts at a different temperature in the preview than in the product is a map
+# that lies about which tops are cold.
+SANDWICH_COLD_START_C = -20.0
+SANDWICH_FEATHER_C = 15.0
+
+
+def _sandwich_rgb(vis_refl, bt_k, cold_start_c=SANDWICH_COLD_START_C,
+                  feather_c=SANDWICH_FEATHER_C):
     """Vis/IR 'sandwich': visible luminance multiplied by the house IR enhancement
     (the plot_goes Ch14 palette) over cold cloud tops. Warm/clear scene stays pure
     grayscale visible; the tint feathers in from cold_start_c down over feather_c
@@ -5775,7 +5786,9 @@ def _wrap_rgb_caption(caption):
     return caption
 
 
-def _sandwich_tint_cmap(cold_start_c=-20.0, feather_c=15.0, bt_min=-110.0, bt_max=-5.0):
+def _sandwich_tint_cmap(cold_start_c=SANDWICH_COLD_START_C,
+                        feather_c=SANDWICH_FEATHER_C,
+                        bt_min=-110.0, bt_max=-5.0):
     """(cmap, norm) reproducing the Sandwich IR tint exactly as blended over a
     white (vis=1) pixel: full house-IR color for cold tops, feathering to pure
     gray as BT warms through cold_start_c."""
