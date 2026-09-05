@@ -30,6 +30,25 @@ a permanent background load and (for the discussion row) a permanent bill.
 So every ATTEMPT is recorded too, and a key that was tried recently is not
 tried again, file or no file.
 
+AND WHY NOT JUST MTIMES EITHER. An mtime answers "when was this rendered",
+never "what is in it", and the difference is not academic. Hurricane Lowell
+spent four days quoting advisory 11 — a bulletin NHC had replaced eighteen
+times — while this planner rebuilt its tracker on schedule every three hours
+and the tab reported "all current" at every tick. Every word of that was true
+about the FILE. So the cone now leaves a stamp naming the advisory it actually
+drew (tropical_*.write_advisory_stamp), and a stamp behind the advisory the
+office currently has out retires the product however new it is. The tracker and
+the AI discussion both answer to this — they are the two rows that quote the
+bulletin rather than the data underneath it. The shear, recon and basin rows do
+not: they read the best track, the model fields and the HDOB feed, none of which
+an advisory roll invalidates.
+
+The discussion row is the one that costs money per run, so its arithmetic is
+worth stating. Its own clock is twelve hours (two runs a day per storm); tied to
+the advisory it follows the full six-hourly cycle instead, so four a day per
+storm at the busiest, and fewer whenever the offices are not issuing. Majors are
+compared, so the intermediate advisories do not double that again.
+
 Nothing here imports Qt or touches a widget: it is a pure function of the
 storm list, the clock and the output tree, which is what makes it testable.
 """
@@ -104,14 +123,20 @@ class Job:
     """One thing to build: what to run, and what proves it is already done."""
 
     __slots__ = ("key", "label", "row", "argv", "globs", "refresh_s",
-                 "priority")
+                 "priority", "sid", "stamp_globs")
 
-    def __init__(self, key, label, row, argv, globs, refresh_s, priority):
+    def __init__(self, key, label, row, argv, globs, refresh_s, priority,
+                 sid=None, stamp_globs=None):
         self.key = key
         self.label = label
         self.row = row
         self.argv = list(argv)
         self.globs = list(globs)
+        # Which storm this job speaks for, and where that storm's products leave
+        # their advisory stamp. Both None for the basin rows, which answer to a
+        # synoptic cycle rather than to any one storm's advisory.
+        self.sid = sid
+        self.stamp_globs = list(stamp_globs or ())
         self.refresh_s = refresh_s
         self.priority = priority
 
@@ -190,12 +215,18 @@ class Ledger:
                              "ok": bool(ok)}
         return self.save()
 
-    def held_until(self, job, now):
+    def held_until(self, job, now, superseded=False):
         """When `job` may next be attempted, from the attempt record alone.
 
         A successful attempt holds the key for the product's own refresh
         window; a failed one for the shorter fail leash. Returns 0.0 for a key
         that has never been tried.
+
+        `superseded` says the product on disk quotes a replaced advisory. A run
+        that "succeeded" into a stale cone has not really succeeded, so it may not
+        claim the full refresh window — but it still holds the fail leash, which is
+        what keeps a product that cannot reach the new advisory (a feed outage, a
+        bulletin NHC has not posted yet) retrying hourly instead of continuously.
         """
         ent = self.entries.get(job.key)
         if not isinstance(ent, dict):
@@ -209,6 +240,8 @@ class Ledger:
             # machine) would otherwise hold a key for years. Distrust it.
             return 0.0
         hold = job.refresh_s if ent.get("ok") else RETRY_FAIL_S
+        if superseded:
+            hold = min(hold, RETRY_FAIL_S)
         return when + hold
 
     def forget(self, keys=None):
@@ -268,8 +301,144 @@ def track_globs(slug, sid):
     fam = (f"*{sid}*consensus_cone*.png",
            f"*{sid}*_tracks_*.png",
            f"*{sid}*track_guidance*.png")
-    return [os.path.join(f"tropical_{slug}", d, pat)
-            for d in ("*", os.path.join("*", "*")) for pat in fam]
+    return [g for pat in fam for g in under(f"tropical_{slug}", pat)]
+
+
+# The output tree is NOT uniform. The basin scripts write into
+# tropical_<slug>/<YYYYMMDD>/, tc_discussion writes flat into tc_discussion/, and a glob
+# that assumes the wrong one matches nothing at all -- which is not a theoretical cost:
+# the discussion row's freshness glob asked for tc_discussion/*/<sid>_discussion_*.png
+# against a flat folder, matched zero files forever, and so ran with its file brake
+# silently disabled. A PAID product was held only by the attempt ledger, meaning a cleared
+# or corrupt ledger re-ran every live storm's discussion with nothing on disk to say it
+# already existed. Ask for every layout instead of guessing one.
+_LAYOUTS = ("", "*", os.path.join("*", "*"))
+
+
+def under(subdir, pattern):
+    """`pattern` under `subdir`, flat or one or two dated levels down."""
+    return [os.path.join(subdir, d, pattern) for d in _LAYOUTS]
+
+
+# Which advisory a finished product was built from, written beside it by the renderer and
+# read back here. The format lives in this module because this is what consumes it; the
+# producers (tropical_atl/epac's cone, tc_discussion's card) call write_advisory_stamp.
+ADVISORY_STAMP_SUFFIX = "_built_advisory.json"
+
+
+def stamp_globs(subdir, sid):
+    """Where a product under `subdir` leaves its advisory stamp."""
+    return under(subdir, f"{sid}{ADVISORY_STAMP_SUFFIX}")
+
+
+def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None):
+    """Record the advisory a product was built from, beside the product.
+
+    Returns the path written, or None. NEVER raises: the picture is saved and announced
+    before this runs, and a rota that finds no stamp simply falls back to the mtime rule
+    it used before stamps existed. One file per storm per folder, overwritten each run --
+    the only question ever asked of it is "what does the newest one say".
+    """
+    try:
+        if not (output_dir and storm_id and adv_nr):
+            return None
+        path = os.path.join(output_dir,
+                            f"{str(storm_id).upper()}{ADVISORY_STAMP_SUFFIX}")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"sid": str(storm_id).upper(),
+                       "advisory": str(adv_nr),
+                       "office": office or "",
+                       "advisory_time": (adv_time.isoformat()
+                                         if adv_time is not None else ""),
+                       "built": datetime.now(timezone.utc).isoformat()},
+                      fh, indent=1, sort_keys=True)
+        return path
+    except (OSError, TypeError, ValueError, AttributeError) as e:
+        log.debug("advisory stamp not written (%s: %s)", type(e).__name__, e)
+        return None
+
+
+def adv_major(x):
+    """The advisory NUMBER as an int, ignoring an intermediate letter and any padding.
+
+    '029' -> 29, '11A' -> 11, '' -> None. Majors are compared because an INTERMEDIATE
+    advisory (5A) republishes the position and watches but not the forecast track -- the
+    cone is still the last full advisory's, so 5A must not read as newer than 5 and send
+    the tracker round again every three hours for nothing.
+    """
+    m = re.match(r"\s*0*(\d+)", str(x or ""))
+    return int(m.group(1)) if m else None
+
+
+def advisory_numbers(storms):
+    """{SID: advisory number} from whatever the feeds returned.
+
+    fb_storm_globe.active_systems spells it 'adv',
+    tc_discussion.list_active_storms_worldwide spells it 'advisory', and the JTWC-basin
+    entries in both carry neither -- those simply stay out of the mapping, which is what
+    leaves the West Pacific on the plain mtime rule (JTWC numbers warnings, not advisories,
+    and nothing downstream stamps one).
+    """
+    out = {}
+    for s in storms or ():
+        if not isinstance(s, dict):
+            continue
+        m = re.match(r"^([A-Za-z]{2})(\d{2})(\d{4})", str(s.get("id") or "").strip())
+        if not m:
+            continue
+        nr = adv_major(s.get("adv", s.get("advisory")))
+        if nr is not None:
+            out["".join(m.groups()).upper()] = nr
+    return out
+
+
+def built_advisory(job, root=None):
+    """The advisory number this job's newest output was built from, or None.
+
+    None means "no stamp to read" -- a product rendered before stamps existed, a basin
+    row, or a JTWC storm -- and every caller treats that as "cannot tell", falling back to
+    the mtime rule rather than guessing the product is stale.
+    """
+    if not job.stamp_globs:
+        return None
+    root = root or output_root()
+    best_t, best_nr = 0.0, None
+    for pat in job.stamp_globs:
+        for path in glob.iglob(os.path.join(root, pat)):
+            try:
+                mt = os.path.getmtime(path)
+                if mt <= best_t:
+                    continue
+                with open(path, "r", encoding="utf-8") as fh:
+                    nr = adv_major((json.load(fh) or {}).get("advisory"))
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            if nr is not None:
+                best_t, best_nr = mt, nr
+    return best_nr
+
+
+def superseded(job, advisories, root=None):
+    """Is this job's newest product built from an advisory that has since been replaced?
+
+    THE POINT. Freshness by mtime cannot see content, and that is not a hypothetical gap:
+    Lowell (EP122026) spent four days quoting advisory 11 while the tracker was rebuilt on
+    schedule every three hours and the panel said "all current" at every tick -- true about
+    the file, blind to what was in it. A stamp naming the advisory the cone actually drew
+    turns that into something answerable: NHC has 29 out, this product says 11, rebuild it
+    whatever its mtime says.
+
+    Conservative in both directions. No stamp, no storm, or no advisory in the feed and the
+    answer is False -- the old rule stands rather than a guess sending everything round
+    again on first launch.
+    """
+    if not (job.sid and job.stamp_globs and advisories):
+        return False
+    current = advisories.get(job.sid)
+    if current is None:
+        return False
+    built = built_advisory(job, root)
+    return built is not None and built < current
 
 
 def newest_match(globs, root=None):
@@ -288,17 +457,26 @@ def newest_match(globs, root=None):
     return best
 
 
-def due(job, now, ledger=None, root=None):
+def due(job, now, ledger=None, root=None, advisories=None):
     """Should `job` run right now?
 
     Two independent brakes, and either one holds it: a fresh enough file on
     disk, or a recent attempt. The file is checked first because it is the
     stronger claim — it does not matter who rendered the cone, only that a
     current one exists.
+
+    Unless the cone that exists is quoting a bulletin NHC has already replaced.
+    `superseded` reads the advisory stamp the product left beside itself, and when
+    that advisory is behind the one the feed reports, RELEASES the file brake: a
+    current-looking file is exactly what a frozen product looks like. The attempt
+    brake is not released, only shortened to the fail leash — so a product that
+    genuinely cannot reach the new advisory retries on the 45-minute cadence a
+    failure gets, instead of spinning.
     """
-    if newest_match(job.globs, root) > now - job.refresh_s:
+    stale_adv = superseded(job, advisories, root)
+    if not stale_adv and newest_match(job.globs, root) > now - job.refresh_s:
         return False
-    if ledger is not None and ledger.held_until(job, now) > now:
+    if ledger is not None and ledger.held_until(job, now, superseded=stale_adv) > now:
         return False
     return True
 
@@ -379,7 +557,8 @@ def strongest(storms):
 # the plan
 # --------------------------------------------------------------------------
 def plan(storms, script_for, *, python=None, ai_ok=False,
-         rows=None, now=None, ledger=None, root=None, include_fresh=False):
+         rows=None, now=None, ledger=None, root=None, include_fresh=False,
+         advisories=None):
     """Every job worth running right now, most valuable first.
 
     `storms`     what the feeds returned (any of the shapes normalize_storms
@@ -392,17 +571,27 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
     `rows`       restrict to these row names; default is everything covered.
     `include_fresh` skip the due() filter and return the full rota — what the
                  'build everything now' button wants.
+    `advisories` {SID: advisory number} the offices currently have out, from
+                 advisory_numbers(). Lets due() retire a tracker whose own stamp
+                 says it drew an older bulletin, however new its file is. Omitted
+                 (or empty) leaves every job on the plain mtime rule.
     """
     now = time.time() if now is None else now
     python = python or sys.executable
     rows = set(rows) if rows is not None else set(STORM_ROWS) | set(BASIN_ROWS)
     if storms and isinstance(storms[0], dict):
+        # The advisory numbers live on the raw feed dicts, which normalize_storms
+        # throws away — so read them here, before that happens, unless the caller
+        # already did it (the GUI keeps normalized tuples between ticks).
+        if advisories is None:
+            advisories = advisory_numbers(storms)
         storms = normalize_storms(storms)
     storms = list(storms or ())
 
     jobs = []
 
-    def _add(key, label, row, script_key, args, globs, refresh_s, priority):
+    def _add(key, label, row, script_key, args, globs, refresh_s, priority,
+             sid=None, stamps=None):
         if row not in rows:
             return
         script = script_for(script_key)
@@ -410,7 +599,7 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
             log.debug("auto-build: no script for %s (%s)", key, script_key)
             return
         jobs.append(Job(key, label, row, [python, script] + list(args),
-                        globs, refresh_s, priority))
+                        globs, refresh_s, priority, sid=sid, stamp_globs=stamps))
 
     # --- per storm, strongest first ------------------------------------
     for rank, (sid, name, _vmax) in enumerate(build_order(storms)):
@@ -426,7 +615,13 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
               "wpac": "trop_wpac"}[slug],
              [f"spaghetti_{slug}", sid, "false"],
              track_globs(slug, sid),
-             REFRESH_TRACK_S, band + 1)
+             REFRESH_TRACK_S, band + 1,
+             # The tracker is the row that QUOTES the advisory — its cone, title and
+             # valid time are the bulletin. The other rows read the best track, the
+             # model fields or the HDOB feed, none of which an advisory roll
+             # invalidates, and the discussion row is billed per run and stays on its
+             # deliberate twice-a-day clock.
+             sid=sid, stamps=stamp_globs(f"tropical_{slug}", sid))
 
         _add(f"diag:{sid}", f"Shear trend · {pretty}", "diag",
              "tc_diag", ["shear", sid],
@@ -438,8 +633,15 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
         if ai_ok and not is_invest(sid):
             _add(f"discussion:{sid}", f"AI discussion · {pretty}", "discussion",
                  "tc_discussion", [sid],
-                 [os.path.join("tc_discussion", "*", f"{sid}_discussion_*.png")],
-                 REFRESH_DISCUSSION_S, band + 4)
+                 under("tc_discussion", f"{sid}_discussion_*.png"),
+                 REFRESH_DISCUSSION_S, band + 4,
+                 # The discussion reasons ABOUT the advisory -- its current-conditions
+                 # block, its intensity argument and its forecast reasoning are all that
+                 # bulletin -- so one written from a superseded advisory describes a storm
+                 # that no longer exists, and no mtime can tell you that. This is the one
+                 # row that costs money per run, so the shortened leash matters here more
+                 # than anywhere: it is the fail leash, not a free-running loop.
+                 sid=sid, stamps=stamp_globs("tc_discussion", sid))
 
         # Recon is NHC-only — the HDOB feed does not cover the JTWC basins.
         # Its freshness is carried by the ledger rather than a glob: the
@@ -515,7 +717,7 @@ def plan(storms, script_for, *, python=None, ai_ok=False,
              REFRESH_BASIN_S, band + 4)
 
     if not include_fresh:
-        jobs = [j for j in jobs if due(j, now, ledger, root)]
+        jobs = [j for j in jobs if due(j, now, ledger, root, advisories)]
     jobs.sort(key=lambda j: (j.priority, -age_of(j, now, root)))
     return jobs
 

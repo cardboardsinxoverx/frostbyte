@@ -884,8 +884,13 @@ def _ofcl_radii(adeck_rows, cycle, rad=34):
     and is read as "no 34 kt wind that way" -- zero reach, not zero radius.
     """
     out = {}
+    # Same OFCL-over-OFCI rule the track uses (tc_discussion.official_forecast):
+    # the interpolated aid is a six-hour-old wind field, and which one landed here
+    # was previously decided by a dict overwrite in a-deck file order.
+    _techs = ("OFCL",) if any(r["tech"] == "OFCL" and r["cycle"] == cycle
+                              for r in adeck_rows) else ("OFCL", "OFCI")
     for r in adeck_rows:
-        if r["tech"] not in ("OFCL", "OFCI") or r["cycle"] != cycle:
+        if r["tech"] not in _techs or r["cycle"] != cycle:
             continue
         if r.get("rad") != rad:
             continue

@@ -675,9 +675,28 @@ def core_structure(bdeck_rows, hours=36):
 
 
 def official_forecast(adeck_rows, cycle):
-    """The OFCL track at this cycle, tau -> position/intensity."""
-    ofcl = [r for r in adeck_rows
+    """The OFCL track at this cycle, tau -> position/intensity.
+
+    OFCL and OFCI are NOT interchangeable. OFCL is the forecast the office just
+    published -- the one in the advisory, on the cone, in the TCM. OFCI is that
+    forecast INTERPOLATED: the PREVIOUS cycle's OFCL shifted onto this synoptic
+    hour and nudged to the current intensity, carried so the consensus aids have
+    an official member to average. It is machinery, never a published forecast.
+
+    Pooling the two and keeping whichever row the a-deck listed first handed OFCI
+    every tau past 12 h -- NHC writes it above OFCL in the file, and a sort on tau
+    alone is stable, so file order decided it. The globe drew a six-hour-old
+    forecast under the current advisory's name: Lowell's day-5 point came out
+    93 kt at 21.4N (a Cat 2) where advisory 29 said 100 kt at 22.7N (a Cat 3).
+
+    So OFCL wins outright wherever the cycle carries it, and the whole track comes
+    from one tech rather than splicing two forecasts tau by tau. OFCI remains the
+    fallback for the gap just after a synoptic hour, when the aids have landed and
+    the official forecast has not -- there it is the best official line there is.
+    """
+    rows = [r for r in adeck_rows
             if r['tech'] in ('OFCL', 'OFCI') and r['cycle'] == cycle]
+    ofcl = [r for r in rows if r['tech'] == 'OFCL'] or rows
     seen, out = set(), []
     for r in sorted(ofcl, key=lambda r: r['tau']):
         if r['tau'] in seen or r['tau'] > max(TAUS):
@@ -3730,6 +3749,23 @@ def _emit_all(data, disc, out):
     _emit_text(data, disc, out)
     P.step(0.96, "Writing the X post pack")
     _emit_x_pack(data, disc, out)
+    # Which advisory this discussion actually reasoned from. The whole product is an
+    # argument ABOUT that bulletin -- current conditions, intensity case, forecast
+    # reasoning -- so one written from a superseded advisory is describing a storm that
+    # has moved on, and its file mtime cannot say so. fb_trop_auto reads this to decide
+    # whether the background rota owes this storm a fresh discussion. Never fatal: the
+    # card is rendered and about to be announced.
+    try:
+        import fb_trop_auto
+        _st = (data or {}).get('storm') or {}
+        if fb_trop_auto.write_advisory_stamp(os.path.dirname(os.path.abspath(out)),
+                                             _st.get('id'),
+                                             _st.get('advisory_number'),
+                                             office=_st.get('agency')):
+            log.info("advisory stamp: %s written from advisory %s",
+                     _st.get('id'), _st.get('advisory_number'))
+    except Exception as e:                             # noqa: BLE001
+        log.debug("advisory stamp skipped (%s: %s)", type(e).__name__, e)
     P.step(1.0, "Done")
     # The ✅ marker is what the GUI's product harvester looks for, and the card
     # is announced last so it is the line the eye lands on.

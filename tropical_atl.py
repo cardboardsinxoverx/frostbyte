@@ -1328,19 +1328,57 @@ def synoptic_floor(dt):
 _ADVISORY_TZ = {'AL': 'America/New_York', 'EP': 'America/Los_Angeles',
                 'CP': 'Pacific/Honolulu'}
 
+# ...but the ATCF prefix is only a GUESS at the region, and a wrong one for any storm that
+# crosses 140W: the id stays 'EP' for life while the advisory itself moves to Hawaii time
+# (Lowell, EP122026, went from '200 AM PDT' to '500 AM HST' at the CPHC handoff). So when
+# the bulletin stamped its own zone, that abbreviation wins -- and it is used with the fixed
+# offset in _TCP_TZ_TO_UTC rather than looked up as a zone NAME, because re-deriving DST
+# would contradict the very bulletin being quoted: NHC stamps a storm off western Mexico
+# 'MST' year-round (Mexico dropped DST in 2022), which America/Denver would relabel 'MDT'.
 
-def _advisory_valid_str(disp_utc, storm_id):
+# The same 140W blind spot in the BYLINE: CPHC Honolulu takes over issuing for a storm that
+# crosses into its area, but the storm keeps its 'EP' id, so a prefix test credits Miami for
+# a Honolulu bulletin. Read the office off the advisory's own header line instead. When
+# CPHC's office is down NHC issues FOR them and a second 'Issued by NWS National Hurricane
+# Center' line appears, so the FIRST match is the responsible office, not the typist.
+_OFFICE_RE = re.compile(r'NWS\s+(CENTRAL PACIFIC|NATIONAL)\s+HURRICANE CENTER', re.I)
+_OFFICE_NAME = {'CPHC': 'Central Pacific Hurricane Center  Honolulu, HI',
+                'NHC': 'National Hurricane Center  Miami, FL'}
+_OFFICE_AGENCY = {'CPHC': 'NWS CPHC HONOLULU', 'NHC': 'NWS NHC MIAMI'}
+
+
+def _advisory_office(storm_id, pub_adv=None):
+    """'CPHC' or 'NHC' -- who is responsible for this storm's advisories RIGHT NOW.
+
+    Prefers what the bulletin said about itself (parse_nhc_tcp -> 'office'); falls back to
+    the ATCF prefix, which is right for every storm that never changes hands."""
+    off = (pub_adv or {}).get('office')
+    return off if off in _OFFICE_NAME else ('CPHC' if str(storm_id)[:2].upper() == 'CP' else 'NHC')
+
+
+def _advisory_valid_str(disp_utc, storm_id, tz_abbr=None):
     """The advisory's OWN valid time as a display string, for the cone title/footer -- NOT
-    the render wall-clock. NHC/CPHC basins get the storm's regional local time + UTC, with
-    zoneinfo doing the DST + abbreviation (EDT/EST, PDT/PST, HST-no-DST) correctly for that
-    date; JTWC (WPac) stays UTC/Zulu. `disp_utc` is the parsed advisory DTG (UTC datetime);
-    '' if None. e.g. 0300Z -> '8:00 PM PDT Fri Jul 17 2026 (0300 UTC)' for an E-Pac storm."""
+    the render wall-clock. `tz_abbr` is the zone the bulletin stamped itself with (from
+    parse_nhc_tcp); given one, the time is shown in exactly that zone. Without one the
+    storm's basin picks the zone and zoneinfo supplies the DST abbreviation (EDT/EST,
+    PDT/PST, HST-no-DST) for that date; JTWC (WPac) stays UTC/Zulu. `disp_utc` is the parsed
+    advisory DTG (UTC datetime); '' if None.
+    e.g. 0300Z -> '8:00 PM PDT Fri Jul 17 2026 (0300 UTC)' for an E-Pac storm."""
     if disp_utc is None:
         return ''
     if disp_utc.tzinfo is None:
         disp_utc = disp_utc.replace(tzinfo=timezone.utc)
     _utc = disp_utc.strftime('%H%M UTC %a %b %d %Y')
-    _zone = _ADVISORY_TZ.get(str(storm_id)[:2].upper())
+    _abbr = str(tz_abbr or '').upper()
+    _off = _TCP_TZ_TO_UTC.get(_abbr)
+    if _off:                                                 # the advisory's own zone
+        _loc = disp_utc - timedelta(hours=_off)
+        _h = _loc.strftime('%I').lstrip('0') or '12'
+        return (f"{_h}:{_loc.strftime('%M %p')} {_abbr} {_loc.strftime('%a %b %d %Y')} "
+                f"({disp_utc.strftime('%H%M UTC')})")
+    if _off == 0:                                            # advisory stamped in UTC/Zulu
+        return _utc
+    _zone = _ADVISORY_TZ.get(str(storm_id)[:2].upper())       # no stamp -> fall back to basin
     if not _zone:
         return _utc                                          # JTWC / WPac -> Zulu only
     try:
@@ -1350,6 +1388,39 @@ def _advisory_valid_str(disp_utc, storm_id):
         return f"{_h}:{loc.strftime('%M %p %Z %a %b %d %Y')} ({disp_utc.strftime('%H%M UTC')})"
     except Exception:
         return _utc                                          # zoneinfo/tzdata missing -> UTC
+
+
+# Which advisory a finished product was actually BUILT from, recorded beside it.
+#
+# The background rota (fb_trop_auto) judges freshness by file mtime, and an mtime cannot
+# see content. While Lowell was frozen on advisory 11 the tracker was faithfully rebuilt
+# every three hours and the Tropical panel reported "all current" every time -- truthfully,
+# about the FILE. A product quoting a superseded bulletin is stale however new its mtime
+# is, so the cone drops a one-line stamp naming the advisory it drew and the rota compares
+# that against the advisory NHC/CPHC currently has out.
+#
+# Written next to the image so it travels with the product and a wiped output tree takes
+# its stamps with it. One file per storm per basin folder, overwritten each run: the
+# question is only ever "what does the newest one say". Never fatal -- the picture is saved
+# and reported before this runs, and a rota that cannot read a stamp simply falls back to
+# the mtime rule it used before.
+def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None):
+    """Record the advisory this product was built from. Returns the path, or None.
+
+    The format belongs to fb_trop_auto, which is what reads it back -- one definition,
+    so a stamp this writes and a stamp the planner expects cannot drift apart. A tree
+    without that module still renders; it just gets no stamp, which is the same
+    fall-back-to-mtime the planner already handles."""
+    try:
+        import fb_trop_auto
+    except ImportError:
+        return None
+    path = fb_trop_auto.write_advisory_stamp(output_dir, storm_id, adv_nr,
+                                             office=office, adv_time=adv_time)
+    print(f"[DEBUG] Advisory stamp: {storm_id} built from advisory {adv_nr}"
+          f"{' (' + office + ')' if office else ''}." if path
+          else f"[DEBUG] Advisory stamp not written for {storm_id}.")
+    return path
 
 
 def _dtg_to_dt(ddhhmm, ref=None):
@@ -1374,64 +1445,113 @@ def _dtg_to_dt(ddhhmm, ref=None):
     return best
 
 
-def fetch_nhc_tcm(storm_id, timeout=10):
-    """Fetch the latest NHC Forecast/Advisory (TCM) TEXT for this storm, or None.
+# NHC/CPHC rotate each basin's advisory text through five fixed product slots, and a slot
+# KEEPS serving its last bulletin until a new storm claims it -- so a storm's DEAD page can
+# sit in one slot for weeks while its live advisory is issued from another. Two rules follow:
+#
+#   * SCAN EVERY SLOT AND TAKE THE FRESHEST. Returning the first slot whose body carried the
+#     storm id froze Lowell (EP122026) on advisory 11 -- MIATCPEP2, 30 Aug, the last bulletin
+#     NHC issued before handing the storm off -- while advisory 29 sat live in slot 4. Four
+#     days of every title, cone gate and freshness oracle quoting a dead bulletin.
+#   * SCAN BOTH PACIFIC OFFICES' PREFIXES. A storm keeps its ATCF id when it crosses 140W,
+#     but CPHC (HFO...CP...) takes over issuing for it -- so an 'EP' id is served from the CP
+#     slots for the rest of its life, and a CP id can appear in the EP slots.
+#
+# Freshness = the advisory number, which only ever climbs for a given storm; an intermediate
+# advisory's letter ('11A') sorts after its parent ('11'). A matching page whose number won't
+# parse sorts last, but is still returned if nothing better matched.
+# The intermediate/special letter is written flush against the number ('ADVISORY NUMBER
+# 11A'); allowing space between them would swallow the 'N' of the 'NWS ...' line that
+# follows a plain number, and sort a real '11A' BEHIND its own parent advisory.
+_ADV_NR_RE = re.compile(r'ADVISORY\s+NUMBER\s+(\d+)([A-Z]?)\b')
 
-    NHC rotates each basin's TCMs through five fixed product slots
-    (MIATCMAT1..5 for the Atlantic, MIATCMEP1..5 for the East Pacific,
-    {MIA|HFO}TCMCP1..5 for the Central Pacific), slot = storm number mod 5.
-    Rather than compute the slot, scan all five and accept the page whose body
-    carries this storm's full ATCF id (e.g. 'AL052026') -- the id is printed on
-    the advisory's header line, so a slot still serving an OLD storm can't match
-    a different system (an old page for THIS id is caught by the staleness gate
-    at the call site)."""
+# Both fetchers below are called several times per plot (reconcile oracle, TCM->OFCL
+# synthesis, header stamp, current-conditions stamp) and each call now sweeps up to ten
+# slots. Memoize the sweep for far less than one advisory cycle so the extra breadth costs
+# one scan per run, not one per call site.
+_NHC_TEXT_MEMO = {}          # (kind, storm_id) -> (fetched_utc, text|None)
+_NHC_TEXT_TTL = 180.0        # seconds; the advisory cycle is 6 h (3 h with intermediates)
+
+
+def _adv_sort_key(text):
+    """(number, letter) of the advisory a product page is serving, for picking the freshest.
+
+    (-1, '') when the number can't be read, so any page we CAN date beats one we can't."""
+    m = _ADV_NR_RE.search((text or '').upper())
+    return (int(m.group(1)), m.group(2)) if m else (-1, '')
+
+
+def _fetch_nhc_product(storm_id, kind, timeout=10):
+    """Freshest NHC/CPHC text product of `kind` ('TCM' or 'TCP') for this storm, or None.
+
+    Slots are named {office}TC{M|P}{basin}{1..5}; a page counts as this storm's only if its
+    body carries the full ATCF id (e.g. 'EP122026'), which is printed on the bulletin's
+    header line. See the block comment above for why every slot is swept."""
     b = storm_id[:2].upper()
-    prefixes = {'AL': ('MIATCMAT',), 'EP': ('MIATCMEP',), 'CP': ('MIATCMCP', 'HFOTCMCP')}.get(b)
-    if not prefixes:
+    offices = {
+        'AL': (('MIA', 'AT'),),
+        'EP': (('MIA', 'EP'), ('HFO', 'CP')),
+        'CP': (('MIA', 'CP'), ('HFO', 'CP'), ('MIA', 'EP')),
+    }.get(b)
+    if not offices:
         return None
+
+    memo_key = (kind, storm_id.upper())
+    _now = datetime.now(timezone.utc)
+    _hit = _NHC_TEXT_MEMO.get(memo_key)
+    if _hit and (_now - _hit[0]).total_seconds() < _NHC_TEXT_TTL:
+        return _hit[1]
+
     sess = requests.Session()
     sess.headers.update({'User-Agent': 'Mozilla/5.0 FrostByte/1.0'})
-    cb = int(datetime.now(timezone.utc).timestamp())   # cache-buster (NHC pages cache hard)
-    for pref in prefixes:
+    cb = int(_now.timestamp())   # cache-buster (NHC pages cache hard)
+    want = storm_id.upper()
+    best = best_key = best_slot = None
+    seen = []
+    for office, basin in offices:
         for i in range(1, 6):
-            url = f"https://www.nhc.noaa.gov/text/{pref}{i}.shtml?v={cb}"
+            slot = f"{office}{kind}{basin}{i}"
             try:
-                r = sess.get(url, timeout=timeout)
-                if r.status_code == 200 and storm_id.upper() in r.text.upper():
-                    print(f"[DEBUG] NHC TCM found in slot {pref}{i} for {storm_id}.")
-                    return r.text
+                r = sess.get(f"https://www.nhc.noaa.gov/text/{slot}.shtml?v={cb}", timeout=timeout)
             except Exception:
                 continue
-    return None
+            if r.status_code != 200 or want not in r.text.upper():
+                continue
+            key = _adv_sort_key(r.text)
+            seen.append((slot, key))
+            if best_key is None or key > best_key:
+                best, best_key, best_slot = r.text, key, slot
+
+    label = 'TCM (forecast/advisory)' if kind == 'TCM' else 'TCP (public advisory)'
+    if best is None:
+        print(f"[DEBUG] No NHC/CPHC {label} slot is serving {storm_id}.")
+    else:
+        # Name the slots left holding an OLDER bulletin -- the exact trap this scan exists to
+        # clear. A slot repeating the WINNING number is just the other office's copy, not stale.
+        stale = [f"{s}#{k[0]}{k[1]}" for s, k in seen if k < best_key]
+        note = f" (older copies still posted in {', '.join(stale)})" if stale else ""
+        print(f"[DEBUG] NHC/CPHC {label} for {storm_id}: slot {best_slot}, "
+              f"advisory #{best_key[0]}{best_key[1]}{note}.")
+    _NHC_TEXT_MEMO[memo_key] = (_now, best)
+    return best
+
+
+def fetch_nhc_tcm(storm_id, timeout=10):
+    """Fetch the latest NHC/CPHC Forecast/Advisory (TCM) TEXT for this storm, or None.
+
+    The TCM is the 6-hourly product the cone track is built from; it only ever updates on
+    the 0300/0900/1500/2100 UTC synoptic cycle."""
+    return _fetch_nhc_product(storm_id, 'TCM', timeout=timeout)
 
 
 def fetch_nhc_tcp(storm_id, timeout=10):
-    """Fetch the latest NHC Public Advisory (TCP) TEXT for this storm, or None.
+    """Fetch the latest NHC/CPHC Public Advisory (TCP) TEXT for this storm, or None.
 
     The TCP is the product that carries INTERMEDIATE and SPECIAL advisories -- the
     2 AM / 8 AM (etc.) bulletins issued between the 6-hourly Forecast/Advisories when
     watches/warnings are in effect. Its number carries a letter ('5A') and its issuance
-    time is the intermediate time, whereas the Forecast/Advisory (TCM -> the cone track)
-    only ever updates on the 0300/0900/1500/2100 UTC synoptic cycle. Same five-slot scan
-    as fetch_nhc_tcm (MIATCPAT1..5 / MIATCPEP1..5 / {MIA,HFO}TCPCP1..5)."""
-    b = storm_id[:2].upper()
-    prefixes = {'AL': ('MIATCPAT',), 'EP': ('MIATCPEP',), 'CP': ('MIATCPCP', 'HFOTCPCP')}.get(b)
-    if not prefixes:
-        return None
-    sess = requests.Session()
-    sess.headers.update({'User-Agent': 'Mozilla/5.0 FrostByte/1.0'})
-    cb = int(datetime.now(timezone.utc).timestamp())   # cache-buster (NHC pages cache hard)
-    for pref in prefixes:
-        for i in range(1, 6):
-            url = f"https://www.nhc.noaa.gov/text/{pref}{i}.shtml?v={cb}"
-            try:
-                r = sess.get(url, timeout=timeout)
-                if r.status_code == 200 and storm_id.upper() in r.text.upper():
-                    print(f"[DEBUG] NHC TCP (public advisory) found in slot {pref}{i} for {storm_id}.")
-                    return r.text
-            except Exception:
-                continue
-    return None
+    time is the intermediate time, so it is the freshest official statement available."""
+    return _fetch_nhc_product(storm_id, 'TCP', timeout=timeout)
 
 
 # Local-time -> UTC offsets for the timezones NHC/CPHC stamp on public advisories. The
@@ -1509,9 +1629,14 @@ def parse_nhc_tcp(text):
         mv_kt = int(round(int(mmv.group(3)) / 1.15078))
     elif re.search(r'PRESENT MOVEMENT[.\s]+STATIONARY', up):
         mv_dir, mv_deg, mv_kt = 'STATIONARY', None, 0
+    # The office and zone this bulletin was issued under -- both follow the storm across
+    # 140W while its ATCF id does not, so the byline/valid-time read them, not the prefix.
+    _mo = _OFFICE_RE.search(text)
+    office = ('CPHC' if _mo.group(1).upper().startswith('CENTRAL') else 'NHC') if _mo else None
     return {'adv_nr': adv_nr, 'time': diss, 'intermediate': intermediate,
             'cls': cls, 'vmax_kt': vmax_kt, 'lat': clat, 'lon': clon,
-            'mslp': cmslp, 'move_dir': mv_dir, 'move_deg': mv_deg, 'move_kt': mv_kt}
+            'mslp': cmslp, 'move_dir': mv_dir, 'move_deg': mv_deg, 'move_kt': mv_kt,
+            'tz': mt.group(3) if mt else None, 'office': office}
 
 
 # --- HELPER FUNCTIONS ---
@@ -6082,7 +6207,13 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
 
     _adv_disp = ((_pub_time or official_forecast.get('disseminated'))
                  if (show_cone_and_forecast and isinstance(official_forecast, dict)) else None)
-    time_str = (_advisory_valid_str(_adv_disp, storm_id) if _adv_disp is not None
+    # Zone comes from the advisory itself: NHC stamps an Atlantic bulletin in the zone of
+    # the area of interest (AST for a Caribbean system, EDT further north), which the
+    # basin-wide _ADVISORY_TZ guess cannot know. Reuses the TCP parsed upstream -- no
+    # extra fetch. The OFFICE is not in question here: the Atlantic never changes hands.
+    _pa = (official_forecast.get('pub_adv') or {}) if isinstance(official_forecast, dict) else {}
+    time_str = (_advisory_valid_str(_adv_disp, storm_id, tz_abbr=_pa.get('tz'))
+                if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
     title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nNational Hurricane Center Miami, FL\nValid: {time_str}'
 
@@ -6547,6 +6678,14 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         plt.close()
     print(f"[DEBUG] {title_suffix} plot successfully generated. Saved to: {map_image_path}")
     print(f"✅ Generated {map_image_path}")   # house line the GUI scrapes: one slide per product
+
+    # Stamp the advisory this cone drew, for the rota's staleness test (see
+    # write_advisory_stamp). Cone product only: the guidance and ensemble panels plot
+    # models, carry no advisory of their own, and must not speak for one.
+    if show_cone_and_forecast:
+        write_advisory_stamp(output_dir, storm_id,
+                             _pub_nr or (official_forecast or {}).get('adv_nr'),
+                             office=_advisory_office(storm_id, _pa), adv_time=_pub_time)
 
     # Interactive copy next to the PNG: the same tracks with a legend you can
     # switch models out of. Non-fatal — the figure is already saved and
