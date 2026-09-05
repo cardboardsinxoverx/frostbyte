@@ -86,7 +86,7 @@ os.environ.setdefault("QT_API", "pyqt6")
 
 from PyQt6.QtCore import (Qt, QTimer, QObject, QSize, QRectF, QPointF,
                           QEvent, QThread, QProcess, pyqtSignal, pyqtSlot,
-                          QUrl, QDate)
+                          QUrl, QDate, QByteArray)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QColor, QPen, QBrush, QFont,
                          QTextCursor, QIcon, QCursor, QShortcut, QKeySequence)
 from PyQt6.QtWidgets import (
@@ -1031,7 +1031,10 @@ SATRAD_SUBTAB_HINTS = {
 # a different family of plots, so the strip follows the sub-tab selection.
 SPECIALTY_SUBTAB_HINTS = {
     "Tropical": "Tropical — storm tracks and cones, spaghetti models, and TC "
-                "diagnostics per basin.",
+                "diagnostics per basin. \U0001f4f8 Screenshot on the globe "
+                "keeps the view as it stands — a picture of what's on screen, "
+                "not a re-rendered product — and sends it to the product "
+                "window, where \U0001f4be Save files it.",
     "Aviation": "Aviation — Skew-T soundings (0-hour analysis, observed or "
                 "model forecast) and model cross-sections along a route.",
     "Meteograms": "Meteograms — time series for one point: observed history, model "
@@ -3607,6 +3610,28 @@ class AirSigmetWindow(QDialog):
             "missing."))
 
 
+def _blank_capture(pixmap):
+    """Is this capture featureless? A compositor that declined to draw hands
+    back a perfectly good pixmap full of one color, which would otherwise be
+    saved and filed as a product.
+
+    A DELIBERATE TWIN of fb_mapwin.MesoPanel._blank, for the same reason
+    SAVED_LOOKS is twinned: this module has to build with fb_mapwin missing
+    (see setup_mesoanalysis_tab's fallback), so it cannot reach into it for
+    a guard that runs on the tropical globe's save path. Twelve lines and no
+    state — if one of the two changes, change both."""
+    img = pixmap.toImage()
+    if img.isNull():
+        return True
+    seen = set()
+    for px in range(0, max(img.width(), 1), 29):
+        for py in range(0, max(img.height(), 1), 29):
+            seen.add(img.pixel(px, py))
+            if len(seen) > 2:
+                return False
+    return True
+
+
 class StormGlobeWindow(QWidget):
     """The tropical picker as a MAP.
 
@@ -3624,6 +3649,12 @@ class StormGlobeWindow(QWidget):
     Its own top-level window on purpose: you leave it open beside the rows
     and pick from it more than once, which a modal cannot do and the
     Mesoanalysis pane would cost you the tab you are working in.
+
+    📸 SCREENSHOT is the mesoanalysis globe's capture on this one:
+    the view as it stands, as a picture, onto the product window, where
+    💾 Save files it. It is a screenshot and nothing else -- see the
+    note above `screenshot` for why the Saved-look dropdown that sits beside
+    the mesoanalysis twin has no meaning here.
 
     THE BUILD is a subprocess (fb_storm_globe), for the reason the globe
     auto-refresher is one: its own interpreter and its own engine, so a
@@ -3674,6 +3705,25 @@ class StormGlobeWindow(QWidget):
         self._status.setObjectName("Muted")
         bar.addWidget(self._status)
         bar.addStretch(1)
+        # The mesoanalysis globe's capture, on the tropical one. Leftmost of
+        # the three because it acts on WHAT IS ON SCREEN NOW, which Refresh
+        # is about to replace.
+        self._shot_btn = QPushButton("\U0001f4f8 Screenshot")
+        self._shot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._shot_btn.setToolTip(
+            "Keep the globe exactly as it stands \u2014 this camera angle, these "
+            "layers, these systems \u2014 as a picture, and send it to the "
+            "product window, where \U0001f4be Save files it in your output "
+            "folder.\n"
+            "A SCREENSHOT, not a rendered product: the pixels already in "
+            "front of you, plus the page's own title card and category key. "
+            "Instant, and it asks no feed for anything. The Mesoanalysis "
+            "Saved-look dropdown (Broadcast / Minimal) restyles files an "
+            "ENGINE draws and has no say over this.\n"
+            "The interactive page itself is a different keep \u2014 it is already "
+            "filed under globe/ by the build.")
+        self._shot_btn.clicked.connect(self.screenshot)
+        bar.addWidget(self._shot_btn)
         self._refresh_btn = QPushButton("\u21bb Refresh")
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_btn.setToolTip(
@@ -3993,6 +4043,92 @@ class StormGlobeWindow(QWidget):
         except Exception:                                     # noqa: BLE001
             return False
         return True
+
+    # -- the screenshot ----------------------------------------------------
+    # The mesoanalysis pane's globe capture, brought over whole: same page
+    # exporter, same blankness guard, same preview-scratch-then-product-
+    # window road (WeatherLauncherApp._keep_globe_capture is the one keeper
+    # both use). What it deliberately does NOT bring is the Saved-look
+    # dropdown beside it there. That dropdown chooses between saving the
+    # picture and RE-RENDERING the chart as a broadcast launcher job, and a
+    # live storm globe has no engine to re-run — its build is an HTML page,
+    # not a plate. So this is the one thing the button can honestly be, and
+    # it says so on its face: a screenshot.
+
+    def screenshot(self):
+        """Capture the globe on screen and send it to the product window.
+
+        The pixels come from the PAGE (fbExportPNG), not from grabbing the
+        widget: a QWebEngineView renders through its own compositor, and a
+        nested one grabs back blank white on at least one platform here
+        (fb_mapwin's _keep_globe_preview carries the long version). The
+        page also knows its own title, which is the caption — asked for in
+        the same trip, because a second round trip to the page for two
+        strings is a second chance to race a reload.
+
+        A seeded or older page on disk may have no exporter in it, so the
+        widget grab stays as the fallback, checked for blankness."""
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if not callable(run):
+            self._shot_captured(None, None)
+            return
+        self._set_status("capturing the globe…")
+        run("JSON.stringify({"
+            "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
+            "title: ((document.getElementById('title')||{}).textContent||''),"
+            "sub: ((document.getElementById('sub')||{}).textContent||'')})",
+            self._shot_reply)
+
+    def _shot_reply(self, blob):
+        """Unpack what the page sent back. A page that answered with
+        anything but our JSON still gets a capture — off the widget grab —
+        so a viewer too old to carry the exporter is not a dead button."""
+        got = {}
+        if isinstance(blob, str) and blob.startswith("{"):
+            try:
+                got = json.loads(blob) or {}
+            except ValueError:
+                got = {}
+        self._shot_captured(got.get("png"),
+                            (got.get("title"), got.get("sub")))
+
+    def _shot_captured(self, data_url, caption):
+        """The page handed its pixels back (or did not, and the widget grab
+        gets its turn). Runs from runJavaScript's callback, so every way out
+        of here has to report — there is no caller left to."""
+        pm = None
+        if isinstance(data_url, str) and "," in data_url:
+            raw = QByteArray.fromBase64(
+                data_url.split(",", 1)[1].encode("ascii"))
+            got = QPixmap()
+            if got.loadFromData(raw, "PNG") and not got.isNull():
+                pm = got
+        if pm is None:
+            got = self._view.grab()
+            if got is not None and not got.isNull() and not _blank_capture(got):
+                pm = got
+        if pm is None:
+            self._set_status("could not capture the globe — nothing was saved")
+            return
+        title, sub = caption if caption else (None, None)
+        label = (title or "Tropical Systems").strip()
+        # The page's subtitle is the caption -- it carries the advisory time,
+        # which is what dates the picture. A page that had none is captioned
+        # with the moment it was taken instead, NOT with the status line: by
+        # here that reads "capturing the globe…", which is not a where.
+        where = ((sub or "").strip()
+                 or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
+        keep = getattr(self._owner, "_keep_globe_capture", None)
+        if not callable(keep):
+            self._set_status("no product window to save into")
+            return
+        # product="globe": the interactive page this is a picture OF is
+        # already filed under globe/<YYYYMMDD>/, and the capture belongs
+        # beside it rather than in the mesoanalysis tree.
+        path = keep(pm, label, where, product="globe")
+        self._set_status(f"📸 sent to the product window — {label}"
+                         if path else "could not save the screenshot")
 
     def _load_done(self, ok):
         # Whatever the outcome: the load is OVER, and a page that failed is
@@ -9415,34 +9551,44 @@ class WeatherLauncherApp(QMainWindow):
                 print(f"[GUI] could not keep {c_src}: {e}")
         return dst
 
-    def _mesoanalysis_scratch_path(self, label, ext=".png"):
-        """Where a live mesoanalysis save lands in the preview scratch:
-        the same <product>/<YYYYMMDD>/<name> layout the scratch sweep and
-        💾 Save already understand, so the deck cannot tell one of these
-        slides from one a subprocess wrote."""
+    def _capture_scratch_path(self, label, ext=".png", product="mesoanalysis"):
+        """Where a live in-app save lands in the preview scratch: the same
+        <product>/<YYYYMMDD>/<name> layout the scratch sweep and 💾 Save
+        already understand, so the deck cannot tell one of these slides
+        from one a subprocess wrote.
+
+        `product` is the tree the capture belongs beside — "mesoanalysis"
+        for a chart or the field globe, "globe" for the tropical one, whose
+        interactive page is already filed there."""
         stamp = datetime.now().strftime("%Y%m%d")
         ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
         slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "chart"
-        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp)
+        out_dir = os.path.join(PREVIEW_ROOT, product, stamp)
         os.makedirs(out_dir, exist_ok=True)
         return os.path.join(out_dir, f"{slug}_{ts}{ext}")
 
-    def _keep_mesoanalysis_globe(self, pixmap, label, where):
-        """The GLOBE pane, captured, into the preview scratch and onto the
-        deck — _keep_mesoanalysis_preview's globe-shaped twin.
+    def _keep_globe_capture(self, pixmap, label, where,
+                            product="mesoanalysis"):
+        """A GLOBE PANE, captured, into the preview scratch and onto the
+        deck — _keep_mesoanalysis_preview's globe-shaped twin, and the one
+        road BOTH globes take: the mesoanalysis field pane (fb_mapwin's
+        💾 Save on Minimal) and the Tropical tab's 📸 Screenshot.
 
-        The globe is a web view, and the deck holds image/text/anim
-        slides, so what goes on the deck is the picture: the capture
-        carries the canvas AND the page's own chrome (title card, jet
-        key, colorbar), which is the whole read. The interactive HTML is
-        NOT what this keeps — the pane's own 'Save to output folder'
-        button is that, and it files the page itself.
+        A globe is a web view, and the deck holds image/text/anim slides,
+        so what goes on the deck is the PICTURE: the capture carries the
+        canvas AND the page's own chrome (title card, key, colorbar),
+        which is the whole read. The interactive HTML is NOT what this
+        keeps — the mesoanalysis pane's 'Save to output folder' button is
+        that, and it files the page itself.
 
-        Same road as every other product: scratch first, deck second, and
-        the deck's own 💾 Save is what puts it in the output tree.
-        Returns the path saved, or None if the write failed."""
+        This is also NOT the Saved-look/Minimal road: nothing here
+        re-renders anything. Minimal restyles a file an ENGINE draws; this
+        is the pixels that are already on screen. Same road as every other
+        product from there on — scratch first, deck second, and the deck's
+        own 💾 Save is what puts it in the output tree. Returns the path
+        saved, or None if the write failed."""
         try:
-            path = self._mesoanalysis_scratch_path(label)
+            path = self._capture_scratch_path(label, product=product)
             if not pixmap.save(path):
                 raise OSError("Qt could not encode the capture")
         except OSError as e:
@@ -10219,7 +10365,11 @@ class WeatherLauncherApp(QMainWindow):
             "hairline, no plate or watermark (FB_LITE=1 on the render).\n"
             "Applies to the regional engines this tab launches; state maps "
             "and specialty products keep their own look. The in-app Browse "
-            "view is always minimal regardless.")
+            "view is always minimal regardless.\n"
+            "It governs RE-RENDERS, so it has no say over a capture of the "
+            "view itself — the Tropical tab's \U0001f4f8 Screenshot, and "
+            "this tab's own \U0001f4be Save on Minimal, keep the pixels "
+            "already on screen and never re-run an engine.")
         cb.currentIndexChanged.connect(
             lambda _i, w=cb: self.set_saved_look(w.currentData()))
         self._saved_look_combos.append(cb)

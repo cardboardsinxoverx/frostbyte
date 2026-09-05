@@ -42,7 +42,7 @@ function Ctx(canvas) {
 }
 ["save", "restore", "beginPath", "closePath", "clip", "stroke", "fill",
  "setTransform", "clearRect", "fillRect", "strokeRect", "rect", "moveTo",
- "lineTo", "arc", "fillText", "strokeText", "setLineDash", "translate",
+ "lineTo", "arc", "arcTo", "fillText", "strokeText", "setLineDash", "translate",
  "rotate", "drawImage", "createLinearGradient", "measureText"
 ].forEach(function (name) {
   Ctx.prototype[name] = function () {

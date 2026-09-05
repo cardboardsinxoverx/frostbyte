@@ -3209,25 +3209,51 @@
         x.font = f2; x.fillStyle = muted;
         x.fillText(t2, 12 * s + pad, top + padY + 17 * s);
       }
-      /* the jet key, right -- the meteorological half of #keys */
-      var keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
-                  ["superposed", JETC.SUP]];
+      /* the key -- the meteorological half of #keys, whichever one this
+         page is wearing.
+
+         A STORM page's legend is the Saffir-Simpson ladder, and setKeys
+         parks it under the title on the left because the layer rack owns
+         the top right. A FIELD page carries the jet key, top right. The
+         export knew only the second, so every tropical capture came back
+         captioned with a jet key it had never drawn -- and without the one
+         thing that says what the dots mean. Each branch is drawn where its
+         own plate sits on screen, so the picture matches the view it was
+         taken from. The interaction hint that shares #keys stays OUT
+         either way, for the reason in this block's header. */
+      var swW, swH, swGap = 6 * s, itemGap = 12 * s, run = 0, i;
+      var keys = [], cased = false, kx, ky;
+      if (SG) {
+        for (i = 0; i < CAT.length; i++) { keys.push([CAT[i][2], CAT[i][1]]); }
+        swW = 14 * s; swH = 9 * s; cased = true;
+      } else {
+        keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
+                ["superposed", JETC.SUP]];
+        swW = 22 * s; swH = Math.max(1, 3 * s);
+      }
       x.font = f2;
-      var swW = 22 * s, swGap = 6 * s, itemGap = 12 * s, run = 0, i;
       for (i = 0; i < keys.length; i++) {
         run += swW + swGap + x.measureText(keys[i][0]).width;
         if (i < keys.length - 1) { run += itemGap; }
       }
       var kw = run + pad * 2, kh = padY * 2 + 13 * s;
-      var kx = w - 12 * s - kw;
-      plate(kx, top, kw, kh);
-      var cx = kx + pad;
+      if (SG) { kx = 12 * s; ky = top + bh + 6 * s; }
+      else { kx = w - 12 * s - kw; ky = top; }
+      plate(kx, ky, kw, kh);
+      var cx = kx + pad, sy = ky + padY + (13 * s - swH) / 2;
       for (i = 0; i < keys.length; i++) {
         x.fillStyle = keys[i][1];
-        x.fillRect(cx, top + padY + 5 * s, swW, Math.max(1, 3 * s));
+        x.fillRect(cx, sy, swW, swH);
+        if (cased && isDark(keys[i][1])) {
+          /* Cat 5 is black on a dark ocean: the DOM swatch takes a light
+             outline to survive that, and so must the capture */
+          x.strokeStyle = "rgba(230,240,250,.65)";
+          x.lineWidth = Math.max(1, s);
+          x.strokeRect(cx + .5, sy + .5, swW - 1, swH - 1);
+        }
         cx += swW + swGap;
         x.fillStyle = muted;
-        x.fillText(keys[i][0], cx, top + padY);
+        x.fillText(keys[i][0], cx, ky + padY);
         cx += x.measureText(keys[i][0]).width + itemGap;
       }
       return out.toDataURL("image/png");

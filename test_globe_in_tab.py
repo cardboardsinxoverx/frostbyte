@@ -455,7 +455,15 @@ def test_the_page_is_not_handed_over_before_the_widget_is_laid_out(win):
     the page at 100x30 and it never landed at all. `start=False` makes it,
     hosting and layout give it a size, and only then does it get the page."""
     calls = []
-    real = G.WeatherLauncherApp._start_globe_page
+    # The DESCRIPTOR, not what the attribute lookup unwraps to. Reading it
+    # as `G.WeatherLauncherApp._start_globe_page` hands back the plain
+    # function -- that is what the staticmethod protocol is for -- and
+    # putting THAT back in the finally below silently turns the staticmethod
+    # into an instance method for the rest of the pytest session. Every later
+    # `self._start_globe_page(win)` then passes two arguments to a one-
+    # argument function, which is a TypeError in a file this one never
+    # touches (test_storm_globe_gui) and only when the two run together.
+    real = G.WeatherLauncherApp.__dict__["_start_globe_page"]
     G.WeatherLauncherApp._start_globe_page = staticmethod(
         lambda w: calls.append(w))
     saved = win._storm_globe_win

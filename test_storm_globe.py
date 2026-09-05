@@ -1954,3 +1954,81 @@ def test_an_nhc_basin_is_judged_on_the_advisory_not_the_class():
     settles it in NHC's basins is whether NHC is still writing about it."""
     assert G.is_advised({"basin": "AL", "feed": "NHC", "cls": "DB"})
     assert not G.is_advised({"basin": "AL", "feed": "NRL", "cls": "TS"})
+
+
+# ---------------------------------------------------------------------------
+# fbExportPNG — the pixels the GUI's capture buttons actually keep
+#
+# The Mesoanalysis pane's 💾 Save (Minimal) and the Tropical tab's
+# 📸 Screenshot both ask the PAGE for its picture rather than grabbing the
+# widget, so what this function draws IS the saved product. It re-draws the
+# two DOM plates onto the canvas, and it knew only the field page's: every
+# tropical capture came back wearing a jet key it had never drawn, and
+# without the ladder that says what the dots mean.
+# ---------------------------------------------------------------------------
+def _export(html_path, width=1280, height=800):
+    """Run fbExportPNG and census the canvas it composed onto.
+
+    The out-canvas is made with document.createElement and never enters the
+    document, so it cannot be reached with r.el() -- the factory is wrapped
+    to catch it on the way past."""
+    return _run(html_path, """
+      const made = [];
+      const orig = r.doc.createElement.bind(r.doc);
+      r.doc.createElement = function (tag) {
+        const e = orig(tag);
+        if (String(tag).toLowerCase() === 'canvas') made.push(e);
+        return e;
+      };
+      const url = r.window.fbExportPNG();
+      const ops = made.length ? made[made.length - 1].getContext('2d').ops : [];
+      console.log(JSON.stringify({
+        url: typeof url,
+        canvases: made.length,
+        text: ops.filter(o => o.op === 'fillText').map(o => String(o.args[0])),
+        swatches: ops.filter(o => o.op === 'fillRect').map(o => String(o.fill)),
+        cases: ops.filter(o => o.op === 'strokeRect').map(o => String(o.stroke)),
+        copied: ops.filter(o => o.op === 'drawImage').length,
+      }));
+    """, width, height)
+
+
+def test_the_export_carries_the_map_and_its_title(page):
+    got = _export(page)
+    assert got["url"] == "string", "the export handed back nothing to save"
+    assert got["canvases"] == 1, "the export did not compose onto a canvas"
+    assert got["copied"] == 1, "the map itself was never drawn into the export"
+    assert any("Tropical" in t or "Global" in t for t in got["text"]), got["text"]
+
+
+def test_a_storm_export_carries_the_category_ladder_not_the_jet_key(page):
+    """THE BUG. A tropical capture is read for what its dots mean, and the
+    ladder is the only thing on the page that says so. The jet key it used
+    to get instead is not merely the wrong legend -- it is a legend for
+    three lines the storm page does not draw."""
+    got = _export(page)
+    for cat in ("TD", "TS", "Cat 1", "Cat 3", "Cat 5"):
+        assert cat in got["text"], f"{cat} missing from the saved key"
+    for jet in ("AJ", "PFJ", "STJ", "superposed"):
+        assert jet not in got["text"], f"the storm capture wears the {jet} key"
+    assert "#000000" in got["swatches"], "no Cat 5 swatch in the ladder"
+    assert any("230,240,250" in c for c in got["cases"]), \
+        "the black Cat 5 swatch lost the light casing that survives a dark map"
+
+
+def test_a_field_export_still_carries_the_jet_key(field_page):
+    """The other half of the branch: nothing about the storm page may cost
+    the mesoanalysis capture the legend it has always had."""
+    got = _export(field_page)
+    for jet in ("AJ", "PFJ", "STJ", "superposed"):
+        assert jet in got["text"], f"the field capture lost the {jet} key"
+    assert "Cat 1" not in got["text"], "a field page grew a hurricane ladder"
+
+
+def test_the_export_leaves_the_interaction_hints_out(page):
+    """"drag to spin" shares #keys with the ladder on screen. It is how you
+    drive the view, not part of what the view says, and it has no business
+    in a filed picture."""
+    joined = " ".join(_export(page)["text"]).lower()
+    for hint in ("drag to spin", "scroll in for", "right-click", "click a system"):
+        assert hint not in joined, f"the saved picture tells the reader to {hint!r}"

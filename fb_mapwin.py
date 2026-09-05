@@ -2631,7 +2631,7 @@ class MesoPanel(QWidget):
         no exporter, so the widget grab stays as the fallback -- checked
         for blankness, because a blank grab is not null, it is white."""
         web = self._globe_web
-        keep = getattr(self._owner, "_keep_mesoanalysis_globe", None)
+        keep = getattr(self._owner, "_keep_globe_capture", None)
         if web is None or not callable(keep):
             self.status.setText("⚠ No globe on screen to save.")
             return
@@ -2649,7 +2649,12 @@ class MesoPanel(QWidget):
     def _blank(pixmap):
         """Is this capture featureless? A compositor that declined to draw
         hands back a perfectly good pixmap full of one color, which would
-        otherwise be saved and filed as a chart."""
+        otherwise be saved and filed as a chart.
+
+        Twinned as frostbyte_gui._blank_capture, which guards the Tropical
+        tab's 📸 Screenshot: that module must build with this one missing,
+        so neither can own the guard for both. Change one, change the
+        other."""
         img = pixmap.toImage()
         if img.isNull():
             return True
@@ -2680,7 +2685,7 @@ class MesoPanel(QWidget):
             self.status.setText("⚠ Could not capture the globe — nothing "
                                 "was saved.")
             return
-        keep = getattr(self._owner, "_keep_mesoanalysis_globe", None)
+        keep = getattr(self._owner, "_keep_globe_capture", None)
         path = keep(pm, label, self._where()) if callable(keep) else None
         if path:
             self.status.setText(f"\U0001f4be Sent to Preview — {label}")

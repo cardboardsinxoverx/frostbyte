@@ -2306,7 +2306,7 @@ def test_save_on_the_globe_lands_on_the_preview_deck(save_win):
     _globe_up(w)
     w._globe_web = _FakeWeb(_png_data_url())
     got = []
-    host._keep_mesoanalysis_globe = lambda pm, label, where: (
+    host._keep_globe_capture = lambda pm, label, where: (
         got.append((pm.width(), pm.height(), label)) or "/dev/null")
     host._keep_preview = lambda path: pytest.fail(
         "the strip save filed the globe straight to the output tree")
@@ -2331,7 +2331,7 @@ def test_the_globe_capture_comes_from_the_page_not_the_widget(save_win):
     white.fill(QColor("white"))
     w._globe_web = _FakeWeb(_png_data_url(9, 9, "#204060"), grabbed=white)
     got = []
-    host._keep_mesoanalysis_globe = lambda pm, label, where: (
+    host._keep_globe_capture = lambda pm, label, where: (
         got.append((pm.width(), pm.height())) or "/dev/null")
     w._save_current()
     assert got and got[0] == (9, 9), "the widget grab won over the page"
@@ -2348,7 +2348,7 @@ def test_a_blank_capture_is_refused_rather_than_filed(save_win):
     white = QPixmap(60, 40)
     white.fill(QColor("white"))
     w._globe_web = _FakeWeb(None, grabbed=white)      # no exporter, blank grab
-    host._keep_mesoanalysis_globe = lambda *a: pytest.fail(
+    host._keep_globe_capture = lambda *a: pytest.fail(
         "a blank capture was filed")
     w._save_current()
     assert "Could not capture" in w.status.text()
@@ -2368,7 +2368,7 @@ def test_the_owner_files_the_globe_in_the_preview_cache_as_an_image():
     app_._product_popups = []
     pm = QPixmap(24, 18)
     pm.fill(QColor("#1b3a5c"))
-    path = app_._keep_mesoanalysis_globe(pm, "1000-500 mb Thickness",
+    path = app_._keep_globe_capture(pm, "1000-500 mb Thickness",
                                          "Global · analysis")
     assert path and os.path.exists(path)
     norm = path.replace(os.sep, "/")

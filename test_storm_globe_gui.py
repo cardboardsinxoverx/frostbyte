@@ -1289,3 +1289,212 @@ def test_save_all_handles_a_mixed_deck(launcher, tmp_path, monkeypatch):
     assert len(list((tmp_path / "out").rglob("*_view_*.png"))) == 2, \
         "the live figures were skipped"
     win.close()
+
+
+# ---------------------------------------------------------------------------
+# 📸 Screenshot — the mesoanalysis globe's capture, on the tropical globe
+#
+# What these pin is the DIFFERENCE as much as the feature. There are three
+# saves in this app that all put a globe somewhere, and they are not each
+# other:
+#
+#   * the Mesoanalysis Products page's Saved look (Broadcast / Minimal) —
+#     restyles a file an ENGINE re-renders. Nothing on this tab.
+#   * the mesoanalysis pane's "Save to output folder" — files the
+#     interactive HTML. The storm build already does that itself.
+#   * 📸 Screenshot — the pixels on screen, into the preview scratch and
+#     onto the product window, where 💾 Save keeps them. This.
+# ---------------------------------------------------------------------------
+def _shot_win(**kw):
+    """A StormGlobeWindow with just the state the capture road reads."""
+    win = frostbyte_gui.StormGlobeWindow.__new__(
+        frostbyte_gui.StormGlobeWindow)
+    win._status = type("L", (), {"setText": lambda s, t: None,
+                                 "text": lambda s: "up to date"})()
+    win._said = []
+    win._set_status = lambda t: win._said.append(t)
+    for k, v in kw.items():
+        setattr(win, k, v)
+    return win
+
+
+def _data_url(w=8, h=6, color="#123456"):
+    from PyQt6.QtCore import QBuffer, QIODevice
+    from PyQt6.QtGui import QColor, QPixmap
+    import base64
+    pm = QPixmap(w, h)
+    pm.fill(QColor(color))
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pm.save(buf, "PNG")
+    return ("data:image/png;base64,"
+            + base64.b64encode(bytes(buf.data())).decode("ascii"))
+
+
+class _FakeView:
+    """A web view that answers the export call, and grabs something."""
+
+    def __init__(self, reply, grabbed=None):
+        self._reply = reply
+        self._grabbed = grabbed
+        self.asked = []
+
+    def page(self):
+        view = self
+
+        class _P:
+            def runJavaScript(self, js, cb):
+                view.asked.append(js)
+                cb(view._reply)
+        return _P()
+
+    def grab(self):
+        from PyQt6.QtGui import QPixmap
+        return self._grabbed if self._grabbed is not None else QPixmap()
+
+
+def _drawn_on(w=240, h=180):
+    """A pixmap with real content on it, at a size the blankness guard can
+    actually see. That guard censuses on a 29 px stride (it is looking for a
+    compositor that painted one flat colour over a whole globe), so a
+    thumbnail-sized fixture reads as blank no matter what is on it."""
+    from PyQt6.QtGui import QColor, QPainter, QPixmap
+    pm = QPixmap(w, h)
+    pm.fill(QColor("#0b1a2a"))
+    p = QPainter(pm)
+    for i, c in enumerate(("#ff8800", "#66ffaa", "#e0f0ff", "#c04070")):
+        p.fillRect(i * 55, i * 35, 50, 60, QColor(c))
+    p.end()
+    return pm
+
+
+class _Owner:
+    def __init__(self):
+        self.kept = []
+
+    def _keep_globe_capture(self, pm, label, where, product="mesoanalysis"):
+        self.kept.append((pm.width(), pm.height(), label, where, product))
+        return "/dev/null/shot.png"
+
+
+def _reply(png, title="Tropical Systems — Worldwide", sub="NHC · 05 Sep 06Z"):
+    import json as _json
+    return _json.dumps({"png": png, "title": title, "sub": sub})
+
+
+def test_the_screenshot_comes_from_the_page_not_the_widget():
+    """A QWebEngineView renders through its own compositor and a NESTED one
+    grabs back blank white here, which is why the mesoanalysis pane asks the
+    PAGE for its pixels. The tropical globe is the same nested view in the
+    same tab, so it takes the same road — the widget grab is the fallback,
+    not the plan."""
+    from PyQt6.QtGui import QColor, QPixmap
+    white = QPixmap(40, 40)
+    white.fill(QColor("white"))
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(_data_url(9, 9, "#204060")), white),
+                    _owner=owner)
+    win.screenshot()
+    assert owner.kept, "the capture never reached the keeper"
+    assert owner.kept[0][:2] == (9, 9), "the widget grab won over the page"
+    assert "fbExportPNG" in win._view.asked[0]
+
+
+def test_the_screenshot_falls_back_to_the_widget_grab():
+    """A seeded page, or an older build on disk, may carry no exporter. That
+    is a page worth capturing, not a dead button."""
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(None), _drawn_on()), _owner=owner)
+    win.screenshot()
+    assert owner.kept and owner.kept[0][:2] == (240, 180)
+
+
+def test_a_blank_screenshot_is_refused_rather_than_filed():
+    """A compositor that declined to draw hands back a perfectly good pixmap
+    full of one colour. Filing that looks like a product and carries
+    nothing, which is worse than not saving."""
+    from PyQt6.QtGui import QColor, QPixmap
+    white = QPixmap(60, 40)
+    white.fill(QColor("white"))
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(None), white), _owner=owner)
+    win.screenshot()
+    assert not owner.kept, "a blank capture was filed"
+    assert any("could not capture" in t for t in win._said), win._said
+
+
+def test_the_screenshot_lands_beside_the_page_it_is_a_picture_of():
+    """The storm build already files its interactive page under
+    globe/<YYYYMMDD>/. A picture of that page belongs in the same tree, not
+    in the mesoanalysis one — which is what the `product` argument carries,
+    and which is the whole reason the keeper takes one."""
+    owner = _Owner()
+    win = _shot_win(_view=_FakeView(_reply(_data_url())), _owner=owner)
+    win.screenshot()
+    assert owner.kept and owner.kept[0][4] == "globe"
+
+
+def test_the_screenshot_is_captioned_off_the_page_itself():
+    """The caption is the page's own title card — asked for in the SAME
+    round trip as the pixels, because a second trip for two strings is a
+    second chance to race a reload."""
+    owner = _Owner()
+    win = _shot_win(
+        _view=_FakeView(_reply(_data_url(), "Tropical Systems — Worldwide",
+                               "NHC advisories · 05 Sep 2026 0612Z")),
+        _owner=owner)
+    win.screenshot()
+    _, _, label, where, _ = owner.kept[0]
+    assert label == "Tropical Systems — Worldwide"
+    assert "0612Z" in where
+
+
+def test_a_page_that_answers_with_junk_still_gets_a_capture():
+    """runJavaScript can come back None (a page mid-navigation) or with
+    something that is not our JSON. Neither is a reason to lose the view."""
+    pm = _drawn_on()
+    for junk in (None, "", "undefined", "[1,2]"):
+        owner = _Owner()
+        win = _shot_win(_view=_FakeView(junk, pm), _owner=owner)
+        win.screenshot()
+        assert owner.kept, f"{junk!r} lost the capture"
+        label, where = owner.kept[0][2], owner.kept[0][3]
+        assert label == "Tropical Systems", "no fallback caption"
+        # NOT the status line, which by then reads "capturing the globe…"
+        assert "capturing" not in where.lower() and where.endswith("Z"), where
+
+
+def test_the_tropical_globe_carries_no_saved_look_dropdown(launcher,
+                                                           monkeypatch):
+    """Evan's note when he asked for this: the screenshot is NOT the Minimal
+    product the Mesoanalysis Products page makes.
+
+    That dropdown chooses between saving the on-screen picture and
+    RE-RENDERING the chart as a broadcast launcher job. A live storm globe
+    has no engine to re-run — its build is an HTML page, not a plate — so
+    there is nothing for a second look to mean here, and offering one would
+    be a switch with a dead position on it. One button, and it says
+    'Screenshot' so it cannot be read as the other thing."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    for name in ("show", "raise_", "activateWindow"):
+        monkeypatch.setattr(frostbyte_gui.StormGlobeWindow, name,
+                            lambda self: None)
+    monkeypatch.setattr(frostbyte_gui.StormGlobeWindow, "rebuild",
+                        lambda self, force=False: None)
+    launcher._storm_globe_win = None
+    launcher.on_storm_globe()
+    win = launcher._storm_globe_win
+    assert hasattr(win, "_shot_btn"), "the tropical globe grew no capture"
+    assert "Screenshot" in win._shot_btn.text()
+    assert win._shot_btn not in (win._refresh_btn, win._pop_btn)
+    from PyQt6.QtWidgets import QComboBox
+    assert not win.findChildren(QComboBox), \
+        "a Saved-look dropdown reached a pane with nothing to re-render"
+    # And it must not be reachable as a launcher job either.
+    monkeypatch.setattr(launcher, "_spawn_job", lambda *a, **k: pytest.fail(
+        "the screenshot queued an engine run"))
+    win._view = _FakeView(_reply(_data_url()))
+    win._owner = _Owner()
+    win.screenshot()
+    assert win._owner.kept
