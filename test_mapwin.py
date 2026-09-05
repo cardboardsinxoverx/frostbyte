@@ -2760,6 +2760,53 @@ def test_a_page_without_FB_LOAD_never_arms_the_swap(
     assert web.urls == [str(f1), str(f2)], "an unarmed pane must navigate"
 
 
+def test_a_page_from_a_newer_viewer_is_loaded_not_swapped_into(
+        win, tmp_path, monkeypatch):
+    """A swap carries the DATA and nothing else, so it must refuse a page
+    built from a different VIEWER.
+
+    The swap road is tried first and wins whenever the page is live, so
+    without this the pane keeps whatever viewer it happened to land on for
+    the whole session while the numbers under it go on refreshing. That is
+    exactly how new station fields (ICAO / ceiling / visibility / flight
+    category) stayed invisible against freshly built pages that carried
+    them: the payload was current, the drawing code was not.
+
+    Same viewer must still swap — an ordinary product switch has to keep the
+    camera."""
+    blob = '{"meta":{"title":"x"},"tiles":[]}'
+    tag = '<script type="application/json" id="fb-data">'
+
+    def bake(viewer_js):
+        return ("<html><script>" + viewer_js + "</script>"
+                + tag + blob + "</script></html>")
+
+    old = tmp_path / "global_300mb.html"
+    old.write_text(bake("function draw(){/* v1 */}"))
+    same = tmp_path / "global_vort500.html"       # same viewer, other product
+    same.write_text(bake("function draw(){/* v1 */}"))
+    newer = tmp_path / "global_mslp.html"         # viewer changed underneath
+    newer.write_text(bake("function draw(){/* v2, station models */}"))
+
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    assert win.show_globe(str(old))
+    assert web.urls == [str(old)], "the FIRST show must be a real page load"
+    win._globe_load_done(True)
+    assert win._globe_web_ready
+    assert win._globe_sig, "the live viewer was never fingerprinted"
+
+    assert win.show_globe(str(same))
+    assert web.urls == [str(old)], \
+        "same viewer: this had to swap, or the camera dies on every switch"
+
+    assert win.show_globe(str(newer))
+    assert web.urls == [str(old), str(newer)], \
+        "a newer viewer was swapped into instead of loaded — the page would " \
+        "keep drawing the old way with fresh data under it"
+
+
 def test_the_auto_refresh_teardown_survives_a_dead_process():
     """Closing the app mid-build kills the refresher's QProcess, and Qt can
     destroy the wrapper before the finished signal drains — the signal then
@@ -2804,6 +2851,71 @@ def test_the_boxology_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
     f2.write_text(body)
     assert win.show_globe(str(f2))           # swap -> state re-pushed
     assert any("FB_BOX(true)" in s for s in web.scripts)
+
+
+def test_the_isotherm_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
+    """The surface globe carries the chart's 5 degF isotherms in its
+    payload; the panel's Isotherms checkbox turns them on and off LIVE
+    through the viewer's own layer switch — no rebuild, no reload. Pushed
+    when the page arms, after every payload swap, and on every toggle,
+    exactly like Boxology beside it.
+
+    ON at construction, and that is part of the contract: the lines are
+    already in the page and the chart draws them, so the switch exists to
+    take them AWAY, not to go and get them."""
+    blob = '{"meta":{"title":"x"},"tiles":[]}'
+    body = ('<html><script type="application/json" id="fb-data">'
+            + blob + '</script></html>')
+    f1 = tmp_path / "global_mslp.html"
+    f1.write_text(body)
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    assert win.globe_iso.isChecked(), "the isotherms opened hidden"
+    assert win.show_globe(str(f1))
+    win._globe_load_done(True)               # arm -> pushes current state
+    assert any("FB_LAYER('iso', true)" in s for s in web.scripts), (
+        "arming the page never told it the switch position")
+    web.scripts = []
+    win.globe_iso.setChecked(False)          # toggle -> live push
+    assert any("FB_LAYER('iso', false)" in s for s in web.scripts), (
+        "the Isotherms toggle no longer reaches the loaded page")
+    web.scripts = []
+    f2 = tmp_path / "global_thickness.html"
+    f2.write_text(body)
+    assert win.show_globe(str(f2))           # swap -> state re-pushed
+    assert any("FB_LAYER('iso', false)" in s for s in web.scripts)
+
+
+def test_both_globe_switches_ride_one_push(win, tmp_path, monkeypatch):
+    """Boxology and Isotherms are pushed TOGETHER at the two moments state
+    has to be re-asserted — a page arming and a payload swapped under a
+    live one. Pinned as a pair because the failure mode is silent: a third
+    switch wired to only one of those sites looks right on every toggle and
+    is simply wrong after the next product change."""
+    body = ('<html><script type="application/json" id="fb-data">'
+            '{"meta":{"title":"x"},"tiles":[]}</script></html>')
+    f1 = tmp_path / "global_mslp.html"
+    f1.write_text(body)
+    web = _SwapWeb()
+    monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
+                        raising=False)
+    win.boxology.setChecked(True)
+    win.globe_iso.setChecked(False)
+    assert win.show_globe(str(f1))
+    web.scripts = []
+    win._globe_load_done(True)
+    armed = " ".join(web.scripts)
+    assert "FB_BOX(true)" in armed and "FB_LAYER(\'iso\', false)" in armed, \
+        f"arming pushed only some of the panel's switches: {web.scripts}"
+    web.scripts = []
+    f2 = tmp_path / "global_thickness.html"
+    f2.write_text(body)
+    assert win.show_globe(str(f2))
+    swapped = " ".join(web.scripts)
+    assert ("FB_BOX(true)" in swapped
+            and "FB_LAYER(\'iso\', false)" in swapped), \
+        f"a payload swap pushed only some of them: {web.scripts}"
 
 
 def test_the_panel_lands_on_the_checked_product_not_just_the_newest(
