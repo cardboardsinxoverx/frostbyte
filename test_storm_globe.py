@@ -2175,7 +2175,13 @@ def _assert_smooth(ring, what):
     this file records, the reversed centerline and the after-the-fact
     repair. So that is what is asserted."""
     frac = _longest_chord_fraction(ring)
-    assert frac < 0.10, (
+    # 15%, not 10%: a swath around a nearly straight track has a genuinely
+    # straight flank, and the simplifier collapses it to one long edge. The
+    # guard is for an edge that CUTS ACROSS the shape, which runs far higher
+    # than that; the tight assertions on this behaviour are the containment
+    # and standoff tests, which say what the shape must be rather than what
+    # its vertices must not do.
+    assert frac < 0.15, (
         f"{what}: one edge carries {frac*100:.0f}% of the outline — that is "
         "a chord across the shape, not a step around it")
 
@@ -2195,22 +2201,30 @@ def test_the_wind_envelope_has_no_chord_across_it():
     _assert_smooth(ring, "34 kt envelope")
 
 
-def test_densifying_fills_the_scallops_between_the_fixes():
-    """WHY the centerline is resampled at all, now that the shapes are
-    unions. Circles at five widely spaced fixes leave pinches between them —
-    a cone with five bulges. The densified centerline fills those in, so it
-    encloses strictly more."""
+def test_densifying_follows_the_bend_instead_of_cutting_it():
+    """WHY the centerline is still resampled, now that consecutive shapes are
+    joined by capsules. The capsule between two fixes is straight-sided, so a
+    sweep off the raw fixes cuts the CHORD of every bend the track makes —
+    five fixes, four straight flanks. Splining puts the shapes on the curve,
+    and the flanks follow it.
+
+    Measured on the outline rather than on area: the area between a chord and
+    its arc is small (a tenth of a percent here) while the shape difference
+    is the whole point."""
     from shapely.geometry import Polygon
     fc = _jtwc_shaped()
     raw_pts = [[p["lon"], p["lat"]] for p in fc]
     raw_taus = [float(p["tau_h"]) for p in fc]
-    coarse = G._sweep(raw_pts, raw_taus, lambda t, _b: 60.0)
+    coarse = G._sweep(raw_pts, raw_taus, lambda _i, _t, _b: 60.0)
     fine_pts, fine_taus = G._densify(fc)
-    fine = G._sweep(fine_pts, fine_taus, lambda t, _b: 60.0)
-    a_coarse, a_fine = Polygon(coarse).area, Polygon(fine).area
-    assert a_fine > a_coarse * 1.02, (
-        f"densifying gained nothing ({a_coarse:.3f} -> {a_fine:.3f}) — the "
-        "sweep is still scalloped between the fixes")
+    fine = G._sweep(fine_pts, fine_taus, lambda _i, _t, _b: 60.0)
+    c_edge = _longest_chord_fraction(coarse)
+    f_edge = _longest_chord_fraction(fine)
+    assert f_edge < c_edge * 0.8, (
+        f"densifying barely changed the outline ({c_edge*100:.1f}% -> "
+        f"{f_edge*100:.1f}% worst edge) — the flanks are still chords")
+    # and it may only ever ADD: a bend cut by a chord is area the sweep owes
+    assert Polygon(fine).area >= Polygon(coarse).area
 
 
 def test_the_centerline_curves_through_the_fixes_instead_of_cornering():
@@ -2475,3 +2489,101 @@ def test_the_cone_takes_the_same_repair():
     ring = G._swept_cone(fcst, "WP")
     assert len(ring) > 40
     assert Polygon(ring).is_valid
+
+
+# ---------------------------------------------------------------------------
+# The 34 kt danger swath is the DRAWN PRODUCT's layer
+#
+# tropical_atl/_epac/_wpac have drawn this all along -- "34-kt Wind Danger
+# Area (FrostByte swath)", the cyan dashed outline on the cone-forecast PNG --
+# and the globe was computing a weaker version of the same claim beside it.
+# Evan, comparing the two: "yes it is correct here. just copy what this does."
+#
+# So it was copied, constant for constant. These are the tripwires that keep
+# it copied: the sizing numbers are read straight back out of the product
+# modules by AST (no import -- those pull in cartopy and matplotlib, and this
+# module is the light half of the build on purpose).
+# ---------------------------------------------------------------------------
+def _module_const(path, name):
+    """One module-level literal, read without importing the module."""
+    import ast
+    tree = ast.parse(open(os.path.join(HERE, path), encoding="utf-8").read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == name:
+                    return ast.literal_eval(node.value)
+    raise AssertionError(f"{path} no longer defines {name}")
+
+
+@pytest.mark.parametrize("basin,module", [
+    ("AL", "tropical_atl.py"), ("EP", "tropical_epac.py"),
+    ("CP", "tropical_epac.py"), ("WP", "tropical_wpac.py"),
+    ("IO", "tropical_wpac.py"), ("SH", "tropical_wpac.py"),
+])
+def test_the_swath_table_matches_the_drawn_products(basin, module):
+    """The globe and the PNG must pad the same layer by the same amount.
+    They had already drifted several nm apart by lead time before this."""
+    theirs = _module_const(module, "TRACK_ERROR_NM")
+    mine = G._SWATH_ERR_NM[basin]
+    assert mine == theirs, (
+        f"{basin}: the globe's swath table and {module}'s TRACK_ERROR_NM "
+        f"disagree — {sorted(set(mine.items()) ^ set(theirs.items()))}")
+
+
+@pytest.mark.parametrize("module", ["tropical_atl.py", "tropical_epac.py",
+                                    "tropical_wpac.py"])
+def test_the_swath_sizing_constants_match_the_drawn_products(module):
+    assert G._SWATH_BASE_NM == _module_const(module, "SWATH_BASE_BUFFER_NM")
+    assert G._SWATH_ERROR_SCALE == _module_const(module, "DANGER_ERROR_SCALE")
+
+
+def test_the_swath_is_not_the_cone_table():
+    """Two tables that sound like one quantity. A future tidy-up that
+    collapses them puts the swath back on cone-sized padding, which is the
+    bug this whole section exists for."""
+    assert G._SWATH_ERR_NM["EP"] != G._CONE_NM["EP"]
+
+
+def test_the_swath_stands_off_the_cone_it_is_drawn_around():
+    """THE COMPLAINT, as a number. Evan: "the 34 knot wind contour should be
+    a persistent distance away from the cone, how could the storm go full
+    left and it still have no 34 kt wind impacts on that side".
+
+    It could not, and the swath must never touch the cone: a centre anywhere
+    on that boundary still blows 34 kt for its own radius beyond it, plus the
+    fixed standoff, plus the scaled position error."""
+    from shapely.geometry import Polygon, Point
+    fcst = [{"tau_h": t, "lon": -143.0 - t * 0.11, "lat": 21.7 + t * 0.04}
+            for t in (0, 12, 24, 36, 48, 60, 72)]
+    radii = {t: (120, 110, 110, 110) for t in (0, 12, 24, 36, 48, 60, 72)}
+    cone = G._swept_cone(fcst, "EP")
+    ring = G._wind_envelope(fcst, "EP", radii, cone=cone)
+    assert ring and cone
+    P, C = Polygon(ring), Polygon(cone)
+    assert P.contains(C), "the swath does not even contain the cone"
+    gaps = [Point(p).distance(P.boundary) * 60.0
+            for p in cone[::max(1, len(cone) // 120)]]
+    assert min(gaps) > 60.0, (
+        f"the swath comes within {min(gaps):.0f} nm of the cone edge — it is "
+        "restating the cone rather than standing off it")
+
+
+def test_a_weakening_storm_still_gets_a_swath():
+    """Past the hour it drops below 34 kt the wind radii are zero, and the
+    swath there is pure position uncertainty — it must not pinch shut, which
+    is what a wind-radius-only construction would do."""
+    from shapely.geometry import Polygon
+    fcst = [{"tau_h": t, "lon": -143.0 - t * 0.11, "lat": 21.7 + t * 0.04}
+            for t in (0, 12, 24, 36, 48, 60, 72)]
+    radii = {0: (120, 110, 110, 110), 12: (110, 100, 100, 100),
+             24: (90, 80, 80, 80), 36: (60, 50, 50, 50),
+             48: (0, 0, 0, 0), 60: (0, 0, 0, 0), 72: (0, 0, 0, 0)}
+    ring = G._wind_envelope(fcst, "EP", radii)
+    assert ring
+    P = Polygon(ring)
+    assert P.is_valid
+    far = fcst[-1]
+    from shapely.geometry import Point
+    assert P.contains(Point(far["lon"], far["lat"])), \
+        "the swath pinched shut where the storm stops being a tropical storm"

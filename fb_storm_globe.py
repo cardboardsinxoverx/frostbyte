@@ -617,8 +617,54 @@ def _densify(fcst):
 
 _SWEEP_THETA = 72          # directions sampled around each swept shape
 
+# 34 kt DANGER SWATH sizing -- PORTED FROM THE DRAWN PRODUCT, deliberately and
+# to the number. tropical_atl/_epac/_wpac already draw this layer on the cone
+# forecast PNG ("34-kt Wind Danger Area (FrostByte swath)", the cyan dashed
+# outline), and the globe was computing its own weaker version of the same
+# claim. Evan: "it is correct here. just copy what this does."
+#
+# At each forecast point the swath radius is
+#     the 34 kt reach on that bearing (the same quadrant radii the yellow
+#       wedges are drawn from, blended smoothly around the compass)
+#   + _SWATH_BASE_NM, a fixed standoff so it always clears the wedge
+#   + _SWATH_ERROR_SCALE x the position uncertainty at that lead time.
+#
+# The 1.65 is what makes it a SHIP-AVOIDANCE layer rather than a restatement
+# of the cone: the centre can be anywhere in the cone, so the wind reaches its
+# own radius past the cone's edge, and the swath is padded well beyond the
+# mean-error cone rather than to it. It is also what was missing here, and why
+# the globe's envelope could sit ON the cone edge -- which is the thing that
+# cannot happen physically, since a storm riding the left edge of its cone
+# still blows 34 kt for a hundred miles to the left of that.
+_SWATH_BASE_NM = 15.0
+_SWATH_ERROR_SCALE = 1.65
 
-def _sweep(pts, tau_at, radius_fn, simplify_deg=0.008, extra=None):
+# The position-uncertainty table the SWATH uses, which is NOT _CONE_NM. Two
+# tables for what sounds like one quantity, because they answer different
+# questions and the products already keep them apart: _CONE_NM is what this
+# module draws an approximate CONE from, and this is what the drawn products
+# pad their danger area by. They had drifted several nm apart by lead time,
+# which on a copied layer is exactly the silent divergence this suite keeps
+# catching -- so these are the products' own numbers, basin for basin, and
+# test_the_swath_table_matches_the_drawn_products reads them straight back
+# out of those modules and fails if either side moves.
+#
+#   AL          <- tropical_atl.TRACK_ERROR_NM
+#   EP, CP      <- tropical_epac.TRACK_ERROR_NM
+#   WP, IO, SH  <- tropical_wpac.TRACK_ERROR_NM
+_SWATH_ERR_NM = {
+    "AL": {0: 0, 12: 25, 24: 39, 36: 49, 48: 62, 60: 77, 72: 95, 96: 134,
+           120: 200, 144: 266, 168: 332},
+    "EP": {0: 0, 12: 25, 24: 37, 36: 48, 48: 56, 60: 66, 72: 78, 96: 106,
+           120: 138, 144: 170, 168: 202},
+    "WP": {0: 0, 12: 30, 24: 55, 36: 75, 48: 95, 72: 140, 96: 180, 120: 220,
+           144: 260, 168: 300},
+}
+_SWATH_ERR_NM["CP"] = _SWATH_ERR_NM["EP"]
+_SWATH_ERR_NM["IO"] = _SWATH_ERR_NM["SH"] = _SWATH_ERR_NM["WP"]
+
+
+def _sweep(pts, tau_at, radius_fn, simplify_deg=0.008):
     """The region swept along a centerline, as one simple closed ring.
 
     THE CONSTRUCTION, and why it is a union rather than a walk. A cone is
@@ -641,7 +687,8 @@ def _sweep(pts, tau_at, radius_fn, simplify_deg=0.008, extra=None):
     no repair to lose area to. The ends round themselves because the first
     and last shapes are in the union like every other.
 
-    `radius_fn(tau, bearing_deg)` returns nautical miles. `simplify_deg` is
+    `radius_fn(i, tau, bearing_deg)` returns nautical miles; `i` is the
+    centerline index, for a radius that depends on WHERE as well as when. `simplify_deg` is
     how finely the outline is described -- 0.008 deg is half a nautical
     mile, which keeps the shape honest right at the storm where a cone's
     radius is still small, and costs a couple of hundred vertices for a
@@ -654,35 +701,35 @@ def _sweep(pts, tau_at, radius_fn, simplify_deg=0.008, extra=None):
         from shapely.ops import unary_union
     except Exception:                                         # noqa: BLE001
         return []
-    shapes = []
-    for (lon, lat), tau in zip(pts, tau_at):
+    outlines = []
+    for i, ((lon, lat), tau) in enumerate(zip(pts, tau_at)):
         clat = max(0.15, math.cos(math.radians(lat)))
         ring = []
         for k in range(_SWEEP_THETA):
             b = 360.0 * k / _SWEEP_THETA
-            rd = max(0.0, float(radius_fn(tau, b))) / 60.0
+            rd = max(0.0, float(radius_fn(i, tau, b))) / 60.0
             if rd <= 0:
                 continue
             br = math.radians(b)
             ring.append((lon + math.sin(br) * rd / clat,
                          lat + math.cos(br) * rd))
         if len(ring) >= 3:
-            poly = Polygon(ring)
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if not poly.is_empty:
-                shapes.append(poly)
-    if extra and len(extra) >= 3:
-        # A polygon that must end up inside the result whatever the radii
-        # say -- see _wind_envelope on why the drawn cone is one.
-        try:
-            ex = Polygon(extra)
-            if not ex.is_valid:
-                ex = ex.buffer(0)
-            if not ex.is_empty:
-                shapes.append(ex)
-        except Exception:                                     # noqa: BLE001
-            pass
+            outlines.append(ring)
+    # CAPSULES between consecutive outlines, not the outlines alone: the
+    # convex hull of a neighbouring pair fills the gap between them exactly,
+    # which is what lets the sweep be honest at any centerline spacing
+    # instead of scalloping wherever the shapes stop overlapping. Straight
+    # off the drawn product's own _envelope_polys.
+    shapes = []
+    try:
+        from shapely.geometry import MultiPoint
+        for a, b in zip(outlines, outlines[1:]):
+            shapes.append(MultiPoint(list(a) + list(b)).convex_hull)
+        if len(outlines) == 1:
+            shapes.append(Polygon(outlines[0]))
+    except Exception:                                         # noqa: BLE001
+        shapes = []
+    shapes = [g for g in shapes if not g.is_empty and g.geom_type == "Polygon"]
     if not shapes:
         return []
     try:
@@ -736,7 +783,7 @@ def _swept_cone(fcst, basin):
     # splines through the fixes, so the circles sit where the track really
     # goes rather than on the chords between its corners.
     pts, tau_at = _densify(fcst)
-    return _sweep(pts, tau_at, lambda tau, _b: radius(tau))
+    return _sweep(pts, tau_at, lambda _i, tau, _b: radius(tau))
 
 
 def _hours_since(when):
@@ -932,6 +979,27 @@ def _drop_overtaken(fcst, moved):
     return out if len(out) >= 2 else fcst
 
 
+def _cone_local_nm(cone, lon, lat):
+    """How wide the DRAWN cone is at this point, in nm: the distance to its
+    nearest boundary vertex.
+
+    The drawn product calibrates its swath to the official cone polygon
+    exactly this way (tropical_atl, "Danger swath calibrated to KMZ cone"),
+    and for the same reason: a nominal error table is what you use when the
+    agency has not published a cone, and their actual one is what you use
+    when they have. Returns 0.0 with no polygon, which leaves the table.
+    """
+    if not cone:
+        return 0.0
+    clat = max(0.2, math.cos(math.radians(lat)))
+    best = None
+    for x, y in cone:
+        d = math.hypot((x - lon) * clat, y - lat)
+        if best is None or d < best:
+            best = d
+    return 0.0 if best is None else best * 60.0
+
+
 def _wind_envelope(fcst, basin, radii, cone=None):
     """Where 34 kt winds could reach once track uncertainty is allowed for.
 
@@ -953,24 +1021,28 @@ def _wind_envelope(fcst, basin, radii, cone=None):
     closed one with the storm's own 34 kt reach in every direction, so
     everything the field reaches BEHIND the centre is in the union already.
 
-    `cone` is the polygon actually being DRAWN for this storm, and it goes
-    into the union. It has to: the swelling is measured off _CONE_NM, a
-    nominal track-error table, while what the map draws in NHC's basins is
-    NHC's own cone -- and where theirs is the wider of the two, an envelope
-    built on ours alone falls INSIDE the cone it exists to contain. That is
-    exactly what it looked like on KARINA and MARIE, whose envelopes crossed
-    their own cones on one flank. Sound as meteorology, not just as a patch:
-    a system's centre can be anywhere in that cone and a tropical storm has
-    34 kt winds AT its centre, so every point of the cone is a point where
-    34 kt could occur. Union, so the wind-field bulge still shows wherever
-    the nominal radius is the larger.
+    PORTED FROM THE DRAWN PRODUCT, to the number. The cone-forecast PNG has
+    carried this layer all along -- "34-kt Wind Danger Area (FrostByte
+    swath)", the cyan dashed outline -- and the globe was computing a weaker
+    version of the same claim beside it. See _SWATH_BASE_NM for the sizing
+    and why the 1.65 on the position-uncertainty term is the part that
+    matters: without it the envelope only CONTAINED the cone rather than
+    standing off it, and wherever the drawn cone was wider than this
+    module's nominal table the two collapsed onto each other. 26 of 226
+    points around MARIE's cone had under 10 nm of clearance, some had none,
+    and a storm riding the left edge of its cone with no 34 kt winds to the
+    left of it is not a thing that happens.
+
+    The position-uncertainty term is the LARGER of the nominal table and the
+    drawn cone's own local radius, so the swath tracks whichever cone is
+    actually on the map (_cone_local_nm).
     """
-    table = _CONE_NM.get(basin)
+    table = _SWATH_ERR_NM.get(basin) or _CONE_NM.get(basin)
     if not table or len(fcst) < 2 or not radii:
         return []
     taus = sorted(table)
 
-    def cone_r(tau):
+    def track_err(tau):
         if tau <= taus[0]:
             return table[taus[0]] * (tau / max(taus[0], 1e-6))
         for a, b in zip(taus, taus[1:]):
@@ -980,10 +1052,17 @@ def _wind_envelope(fcst, basin, radii, cone=None):
         return table[taus[-1]]
 
     pts, tau_at = _densify(fcst)
-    ring = _sweep(pts, tau_at,
-                  lambda tau, b: cone_r(tau) + _quad_at(radii, tau, b),
-                  extra=cone)
-    return ring
+    # The drawn cone's local half-width at each centerline point, once.
+    local = [_cone_local_nm(cone, lon, lat) for lon, lat in pts]
+    idx = {id(t): i for i, t in enumerate(tau_at)}
+
+    def reach(i, tau, bearing):
+        """The swath radius at centerline point `i`, that hour, that way."""
+        return (_quad_at(radii, tau, bearing)
+                + _SWATH_BASE_NM
+                + _SWATH_ERROR_SCALE * max(track_err(tau), local[i]))
+
+    return _sweep(pts, tau_at, reach)
 
 
 def _nhc_cone(sid, adv=""):
