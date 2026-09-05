@@ -516,6 +516,108 @@ def _members(adeck_rows, cycle):
     return out
 
 
+# How finely the two SWEPT shapes below are drawn -- the approximate cone and
+# the 34 kt envelope. Both are built by walking offsets along the forecast
+# centerline, so their smoothness is entirely a property of how densely that
+# centerline is resampled and how many segments close the caps.
+#
+# A JTWC warning gives four points across five days. The first cut resampled
+# to 6-hourly and capped with 12 segments, which put a 5-day cone on ~45
+# vertices: fine on the whole-planet view, visibly faceted the moment you
+# scroll into the flat sector, where a "cone" with straight sides reads as a
+# claim about where the track bends. 2-hourly with 24-segment caps is three
+# times the vertices of a shape that costs tens of bytes per storm -- the
+# whole cone/envelope payload for five live systems is under 5 KB against a
+# 21 MB page, so there is nothing to trade here against the isobars.
+_SWEEP_STEP_H = 2.0        # centerline resample interval, hours
+_SWEEP_CAP_N = 24          # segments in a half-circle end cap
+
+
+def _catmull(p0, p1, p2, p3, t):
+    """One CENTRIPETAL Catmull-Rom sample between p1 and p2 at t in [0,1].
+
+    Centripetal (the alpha=0.5 knot parameterization) and not the uniform
+    variety on purpose: uniform Catmull-Rom cusps and loops where the
+    control points are unevenly spaced, and a forecast track is exactly
+    that -- 12-hourly to 72 h, then a 48-hour jump to 120. A cone with a
+    loop in it would be worse than the corners this replaces. Centripetal
+    is the variant with the no-cusp, no-self-intersection guarantee.
+    """
+    def knot(a, b, t0):
+        d = math.hypot(b[0] - a[0], b[1] - a[1])
+        return t0 + (d ** 0.5 or 1e-6)
+
+    t0 = 0.0
+    t1 = knot(p0, p1, t0)
+    t2 = knot(p1, p2, t1)
+    t3 = knot(p2, p3, t2)
+    tt = t1 + (t2 - t1) * t
+
+    def lerp(a, b, ta, tb, x):
+        if tb - ta < 1e-12:
+            return a
+        f = (x - ta) / (tb - ta)
+        return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+
+    a1 = lerp(p0, p1, t0, t1, tt)
+    a2 = lerp(p1, p2, t1, t2, tt)
+    a3 = lerp(p2, p3, t2, t3, tt)
+    b1 = lerp(a1, a2, t0, t2, tt)
+    b2 = lerp(a2, a3, t1, t3, tt)
+    return lerp(b1, b2, t1, t2, tt)
+
+
+def _densify(fcst):
+    """The forecast centerline resampled to _SWEEP_STEP_H, as (points, taus).
+
+    Shared by the cone and the envelope because they were the same fifteen
+    lines twice, and a resolution change that reached only one of them would
+    draw a smooth envelope around a faceted cone.
+
+    SPLINED, NOT JOINED. Resampling the piecewise-linear track only put more
+    vertices on the straight bits: the heading is constant inside a segment
+    and jumps at every forecast point, so the offset that builds the cone
+    wall jumped with it and left a 30 degree corner at each bend no matter
+    how finely the segments were cut. That corner is the artifact the
+    densifying was supposed to remove in the first place.
+
+    So the centerline is interpolated through the forecast points instead of
+    between them. Defensible as meteorology, not just as geometry: the track
+    between two 12-hourly points is unknown either way, and a cyclone
+    recurves along a curve rather than turning a corner -- which is why the
+    agencies smooth their own centerlines before sweeping a cone along them.
+    The forecast POSITIONS are still hit exactly; only the path between them
+    is a curve rather than a chord.
+    """
+    raw = _unwrap([(p["lon"], p["lat"]) for p in fcst])
+    ftaus = [float(p["tau_h"]) for p in fcst]
+    n = len(raw)
+    if n < 3:                       # nothing to curve through
+        ctrl = raw
+    else:
+        # End control points reflected through the endpoints, so the curve
+        # leaves the first fix along the first leg instead of flattening.
+        ctrl = ([[2 * raw[0][0] - raw[1][0], 2 * raw[0][1] - raw[1][1]]]
+                + list(raw)
+                + [[2 * raw[-1][0] - raw[-2][0], 2 * raw[-1][1] - raw[-2][1]]])
+    pts, tau_at = [], []
+    for i in range(n - 1):
+        span = ftaus[i + 1] - ftaus[i]
+        steps = max(1, int(round(span / _SWEEP_STEP_H)))
+        for k in range(steps):
+            f = k / float(steps)
+            if n < 3:
+                pts.append([raw[i][0] + (raw[i + 1][0] - raw[i][0]) * f,
+                            raw[i][1] + (raw[i + 1][1] - raw[i][1]) * f])
+            else:
+                pts.append(_catmull(ctrl[i], ctrl[i + 1],
+                                    ctrl[i + 2], ctrl[i + 3], f))
+            tau_at.append(ftaus[i] + span * f)
+    pts.append(list(raw[-1]))
+    tau_at.append(ftaus[-1])
+    return pts, tau_at
+
+
 def _swept_cone(fcst, basin):
     """A cone swept from nominal track-error circles along `fcst`.
 
@@ -547,24 +649,14 @@ def _swept_cone(fcst, basin):
     # points across five days; sweeping circles off four points draws a
     # cone with four corners, which reads as a claim about where the track
     # bends rather than as the smooth envelope the cone actually is.
-    # Resampling to 6-hourly along the great-circle-ish segments costs
-    # nothing and puts the boundary where the swept circles really are.
-    raw = _unwrap([(p["lon"], p["lat"]) for p in fcst])
-    # ftaus, not taus: `taus` is the RADIUS TABLE's tau ladder, closed over
-    # by radius() above. Rebinding it here silently fed the forecast's own
-    # taus into the table lookup and the cone came back empty.
-    ftaus = [float(p["tau_h"]) for p in fcst]
-    pts, tau_at = [], []
-    for i in range(len(raw) - 1):
-        span = ftaus[i + 1] - ftaus[i]
-        steps = max(1, int(round(span / 6.0)))
-        for k in range(steps):
-            f = k / float(steps)
-            pts.append([raw[i][0] + (raw[i + 1][0] - raw[i][0]) * f,
-                        raw[i][1] + (raw[i + 1][1] - raw[i][1]) * f])
-            tau_at.append(ftaus[i] + span * f)
-    pts.append(raw[-1])
-    tau_at.append(ftaus[-1])
+    # Resampling along the great-circle-ish segments costs nothing and puts
+    # the boundary where the swept circles really are (see _SWEEP_STEP_H).
+    #
+    # _densify reads the forecast's OWN taus, never the radius table's:
+    # `taus` above is the table ladder closed over by radius(), and an
+    # earlier cut rebound it here, silently fed the forecast taus into the
+    # table lookup, and the cone came back empty.
+    pts, tau_at = _densify(fcst)
     rads = [radius(t) for t in tau_at]
     left, right = [], []
     for i, (p, r_nm) in enumerate(zip(pts, rads)):
@@ -584,8 +676,8 @@ def _swept_cone(fcst, basin):
         right.append([lon - px / clat, lat - py])
         if i == len(pts) - 1:
             # cap the far end with the last circle rather than a flat chord
-            for k in range(1, 12):
-                a = math.pi * k / 12.0
+            for k in range(1, _SWEEP_CAP_N):
+                a = math.pi * k / _SWEEP_CAP_N
                 ca, sa = math.cos(a), math.sin(a)
                 ex = (px * ca + dx / n * r_deg * sa)
                 ey = (py * ca + dy / n * r_deg * sa)
@@ -773,19 +865,7 @@ def _wind_envelope(fcst, basin, radii):
                 return table[a] + (table[b] - table[a]) * f
         return table[taus[-1]]
 
-    raw = _unwrap([(p["lon"], p["lat"]) for p in fcst])
-    ftaus = [float(p["tau_h"]) for p in fcst]
-    pts, tau_at = [], []
-    for i in range(len(raw) - 1):
-        span = ftaus[i + 1] - ftaus[i]
-        steps = max(1, int(round(span / 6.0)))
-        for k in range(steps):
-            f = k / float(steps)
-            pts.append([raw[i][0] + (raw[i + 1][0] - raw[i][0]) * f,
-                        raw[i][1] + (raw[i + 1][1] - raw[i][1]) * f])
-            tau_at.append(ftaus[i] + span * f)
-    pts.append(raw[-1])
-    tau_at.append(ftaus[-1])
+    pts, tau_at = _densify(fcst)
 
     def edge(lon, lat, tau, bearing):
         """One boundary point, at `bearing` from the centre."""
@@ -813,11 +893,13 @@ def _wind_envelope(fcst, basin, radii):
             # is most of the wind field. Measured against NHC's own cone,
             # 4-6% of its vertices sat outside the envelope, all of them
             # bunched at the current position.
-            for k in range(1, 12):
-                rear.append(edge(lon, lat, tau, head + 90.0 + 15.0 * k))
+            _dth = 180.0 / _SWEEP_CAP_N
+            for k in range(1, _SWEEP_CAP_N):
+                rear.append(edge(lon, lat, tau, head + 90.0 + _dth * k))
         if i == len(pts) - 1:
-            for k in range(1, 12):
-                left.append(edge(lon, lat, tau, head - 90.0 + 15.0 * k))
+            _dth = 180.0 / _SWEEP_CAP_N
+            for k in range(1, _SWEEP_CAP_N):
+                left.append(edge(lon, lat, tau, head - 90.0 + _dth * k))
     # right[0] -> around the back -> left[0] -> along the left side -> the
     # far cap -> back down the right side to right[0].
     ring = rear + left + right[::-1]
@@ -1353,22 +1435,64 @@ def _mesh(lon, lat):
                        np.asarray(lat, dtype="float64"))
 
 
-def _iso_lines(grid_x, grid_y, field, levels, step_deg=0.5, key=None):
+def _simplify(seg, tol):
+    """Douglas-Peucker on one traced contour: drop the vertices that carry
+    no shape, keep the ones that do.
+
+    This replaced a flat `seg[::2]`, and the difference is the whole reason
+    the isobars can now be traced twice as finely for the same money. A
+    stride is blind -- it throws away every other vertex whether the line is
+    running dead straight across an ocean or turning through a low's centre,
+    so the straight run costs vertices it does not need and the turn loses
+    the ones it does. Half the vertices of an isobar are on straight runs.
+
+    `tol` is in degrees: the furthest a kept line may sit from the traced
+    one. Tied to the tracing grid by the caller, so it stays sub-pixel at
+    the zoom the tracing resolution is honest at.
+
+    Falls back to the old stride if shapely is not importable — the geometry
+    stack is a hard dependency everywhere this actually runs, but a coarse
+    isobar is a better failure than no isobar."""
+    try:
+        from shapely.geometry import LineString
+    except Exception:                                         # noqa: BLE001
+        return seg[::2]
+    try:
+        out = np.asarray(LineString(seg).simplify(tol,
+                                                  preserve_topology=False).coords)
+    except Exception:                                         # noqa: BLE001
+        return seg[::2]
+    return out if len(out) >= 4 else seg
+
+
+def _iso_lines(grid_x, grid_y, field, levels, step_deg=0.5, key=None,
+               simplify_deg=None):
     """A field's isolines as polylines, one entry per level.
 
     Same tracing the height ladders and the surface isobars go through
     (fb_meso_global._height_lines / _mslp_lines): contourpy on the thinned
-    grid, geometry on the wire, the browser draws it. Thinned harder than
-    the fill because an isotherm is a LINE the eye follows and a 0.25 deg
-    OISST field traces one with more vertices than any screen can show --
-    the payload was four times the size of the temperature field it
-    described before this stride went in.
+    grid, geometry on the wire, the browser draws it.
+
+    TWO KNOBS, and they are not the same knob. `step_deg` is the grid the
+    contour is TRACED on and decides how much shape the line can have at
+    all; `simplify_deg` is how finely that shape is then described. The
+    first cut spent both on the same blunt instrument -- trace coarse, then
+    drop every other vertex -- which is the worst of the trade: a 1 degree
+    trace cannot resolve a trough it never sampled, and a fixed stride then
+    removes vertices from the bends it did resolve. Tracing finer and
+    simplifying by SHAPE buys most of the detail back for the same payload
+    (see _simplify).
+
+    `simplify_deg` defaults to an eighth of the tracing step, which is the
+    point where the kept line is inside the width of its own stroke at the
+    zoom that tracing step is honest at.
     """
     import contourpy
     sx, sy = fb_meso_web._thin(grid_x, grid_y, step_deg)
     gx = np.asarray(grid_x)[::sy, ::sx]
     gy = np.asarray(grid_y)[::sy, ::sx]
     fv = np.asarray(field, dtype="float64")[::sy, ::sx]
+    tol = float(step_deg) / 8.0 if simplify_deg is None else float(simplify_deg)
     cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(fv))
     out = []
     for lvl in levels:
@@ -1378,7 +1502,7 @@ def _iso_lines(grid_x, grid_y, field, levels, step_deg=0.5, key=None):
                 continue
             ln = {"v": float(lvl),
                   "pts": [[round(float(a), 2), round(float(b), 2)]
-                          for a, b in seg[::2]]}
+                          for a, b in _simplify(seg, tol)]}
             # A KEY isoline is one the reader is always looking for, so it
             # is exempt from the viewer's zoom thinning and drawn heavier.
             # Which line that is, is meteorology, so it is decided here and
@@ -1777,8 +1901,19 @@ def _gfs_env_tile(key, label, g):
         # steps 940, 944, 948 ... so flagging it marked a contour that is
         # never traced, and the reference line silently never drew.
         isobars = np.arange(940.0, 1061.0, 4.0)
-        t["iso"] = _iso_lines(gx, gy, fld, isobars, step_deg=1.0, key=1012.0)
+        # TRACED AT 0.5 deg, not 1. GFS ships this field at 0.25 and a 1 deg
+        # trace threw three quarters of it away before the contour generator
+        # ever saw it -- visibly polygonal the moment you scrolled into the
+        # flat sector view, and a trough narrower than a degree simply did
+        # not exist. Halving the step roughly doubles the isobar payload on
+        # its own; _simplify gives that back by dropping the vertices on the
+        # straight runs instead of every other one everywhere, so the whole
+        # change lands at about twice the bytes for 1.7x the contours and
+        # every bend the field actually has.
+        t["iso"] = _iso_lines(gx, gy, fld, isobars, step_deg=0.5, key=1012.0,
+                              simplify_deg=0.03)
         t["iso_unit"] = ""
+        t["iso_step"] = 4.0
     t["layer"] = key
     return t
 

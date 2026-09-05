@@ -2032,3 +2032,223 @@ def test_the_export_leaves_the_interaction_hints_out(page):
     joined = " ".join(_export(page)["text"]).lower()
     for hint in ("drag to spin", "scroll in for", "right-click", "click a system"):
         assert hint not in joined, f"the saved picture tells the reader to {hint!r}"
+
+
+# ---------------------------------------------------------------------------
+# Contour resolution
+#
+# Two knobs that were being spent as one. `step_deg` is the grid a contour is
+# TRACED on and decides how much shape the line can have at all; the vertex
+# thinning is how finely that shape is then described. The first cut traced
+# the isobars at 1 degree off a 0.25 degree GFS field and then dropped every
+# other vertex — coarse twice over, and visibly faceted the moment the viewer
+# scrolls into the flat sector.
+# ---------------------------------------------------------------------------
+def _straight_then_bent(n=200):
+    """A polyline that runs dead straight and then turns hard. A stride
+    treats both halves alike; a shape-aware thinner should not."""
+    import numpy as np
+    xs = np.linspace(0.0, 10.0, n)
+    ys = np.where(xs < 5.0, 0.0, (xs - 5.0) ** 2 * 0.4)
+    return np.column_stack([xs, ys])
+
+
+def test_simplify_spends_its_vertices_on_the_bends():
+    """THE POINT of replacing seg[::2]. Half an isobar's vertices sit on
+    straight runs across an ocean, where they describe nothing."""
+    import math
+    import numpy as np
+    seg = _straight_then_bent()
+    kept = G._simplify(seg, 0.03)
+    assert len(kept) < len(seg), "nothing was simplified"
+    flat = sum(1 for p in kept if p[0] < 5.0)
+    bent = sum(1 for p in kept if p[0] >= 5.0)
+    assert bent > flat * 2, (
+        f"{flat} vertices on the straight half vs {bent} on the bend — the "
+        "thinning is still blind to shape")
+    # and the line it keeps has to still BE the line: every traced vertex
+    # within the tolerance of the SIMPLIFIED POLYLINE (not of its nearest
+    # kept vertex — that measures spacing, not fidelity)
+    def _dist_to_poly(pt, poly):
+        best = float("inf")
+        for a, b in zip(poly, poly[1:]):
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            L = vx * vx + vy * vy
+            t = 0.0 if L < 1e-15 else max(0.0, min(
+                1.0, ((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / L))
+            best = min(best, math.hypot(pt[0] - (a[0] + t * vx),
+                                        pt[1] - (a[1] + t * vy)))
+        return best
+    worst = max(_dist_to_poly(p, kept) for p in seg)
+    assert worst <= 0.031, f"the simplified line left the traced one by {worst}"
+
+
+def test_simplify_never_returns_a_stub():
+    """A contour too short to survive simplification is kept as traced —
+    better a four-point line than a two-point one that draws as a chord."""
+    import numpy as np
+    tiny = np.array([[0.0, 0.0], [0.1, 0.02], [0.2, 0.0], [0.1, -0.02],
+                     [0.0, 0.0]])
+    assert len(G._simplify(tiny, 5.0)) >= 4
+
+
+def _fine_grid():
+    """A 0.25 degree pressure field with a trough NARROWER THAN A DEGREE in
+    it — the feature a 1 degree trace cannot see because it never samples
+    it."""
+    import numpy as np
+    lon = np.arange(120.0, 140.0, 0.25)
+    lat = np.arange(10.0, 30.0, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    base = 1012.0 + (gy - 20.0) * 0.4
+    trough = -18.0 * np.exp(-(((gx - 130.0) / 0.35) ** 2))
+    return gx, gy, base + trough
+
+
+def test_a_feature_narrower_than_a_degree_is_traced():
+    """A 0.35 degree trough. At the old 1 degree step the contour generator
+    saw at most one sample across it."""
+    gx, gy, fld = _fine_grid()
+    coarse = G._iso_lines(gx, gy, fld, [1000.0], step_deg=1.0)
+    fine = G._iso_lines(gx, gy, fld, [1000.0], step_deg=0.5, simplify_deg=0.03)
+    cv = sum(len(l["pts"]) for l in coarse)
+    fv = sum(len(l["pts"]) for l in fine)
+    assert fv > cv * 1.5, (
+        f"0.5 deg trace gave {fv} vertices against {cv} at 1 deg — the finer "
+        "step is not reaching the contour generator")
+
+
+def test_the_isobar_ladder_and_its_key_line_survive_the_finer_trace():
+    """Resolution is not allowed to cost the meteorology: still the charts'
+    4 mb ladder, still 1012 flagged as the reference line."""
+    import numpy as np
+    gx, gy, fld = _fine_grid()
+    lines = G._iso_lines(gx, gy, fld, np.arange(940.0, 1061.0, 4.0),
+                         step_deg=0.5, key=1012.0, simplify_deg=0.03)
+    vals = sorted({l["v"] for l in lines})
+    assert vals, "no isobars traced at all"
+    assert all(abs(v % 4.0) < 1e-6 for v in vals), vals
+    keyed = [l for l in lines if l.get("key")]
+    assert keyed and all(abs(l["v"] - 1012.0) < 1e-6 for l in keyed)
+
+
+# ---------------------------------------------------------------------------
+# The swept shapes: smoothness measured, not counted
+#
+# "Smooth" is a property of the TURN at each vertex, so that is what these
+# assert. A vertex count can be met by a shape that still has four corners in
+# it; a turn-angle bound cannot.
+# ---------------------------------------------------------------------------
+def _jtwc_shaped():
+    """What a JTWC warning actually gives: a handful of points across 5 days."""
+    return [{"tau_h": 0, "lon": 140.0, "lat": 15.0},
+            {"tau_h": 24, "lon": 139.2, "lat": 18.4},
+            {"tau_h": 48, "lon": 138.0, "lat": 22.0},
+            {"tau_h": 72, "lon": 136.1, "lat": 26.0},
+            {"tau_h": 120, "lon": 133.0, "lat": 31.0}]
+
+
+def _turns(ring):
+    """Every interior turn in a ring, in degrees."""
+    import math as _m
+    out = []
+    for i in range(1, len(ring) - 1):
+        ax, ay = ring[i][0] - ring[i - 1][0], ring[i][1] - ring[i - 1][1]
+        bx, by = ring[i + 1][0] - ring[i][0], ring[i + 1][1] - ring[i][1]
+        na, nb = _m.hypot(ax, ay), _m.hypot(bx, by)
+        if na < 1e-9 or nb < 1e-9:
+            out.append(0.0)
+            continue
+        c = max(-1.0, min(1.0, (ax * bx + ay * by) / (na * nb)))
+        out.append(_m.degrees(_m.acos(c)))
+    return out
+
+
+def _assert_smooth(ring, what, sharp_allowed=2):
+    """A swept shape is smooth if the TYPICAL vertex barely turns and the
+    few that do are the ones geometry requires.
+
+    Not a max-angle bound over the whole ring: a swept circle genuinely
+    turns where the side meets the end cap (the wall flares as the radius
+    grows, the cap is an arc of the final one), and there is one such
+    tangent per cap. What must NOT be there is a corner at a FORECAST
+    POINT, which is what a piecewise-linear centerline puts in — the
+    heading jumps at every fix and takes the wall with it."""
+    t = _turns(ring)
+    med = sorted(t)[len(t) // 2]
+    sharp = [round(v, 1) for v in t if v > 15.0]
+    assert med < 4.0, f"{what}: median turn {med:.1f} deg — it is faceted"
+    assert len(sharp) <= sharp_allowed, (
+        f"{what}: {len(sharp)} corners over 15 deg {sharp} — at most "
+        f"{sharp_allowed} (the cap tangents) are geometry, the rest are the "
+        "centerline turning a corner at a forecast point")
+
+
+def test_the_swept_cone_turns_gently_everywhere():
+    ring = G._swept_cone(_jtwc_shaped(), "WP")
+    assert len(ring) >= 120, f"only {len(ring)} vertices"
+    _assert_smooth(ring, "cone")
+
+
+def test_the_wind_envelope_turns_gently_everywhere():
+    radii = {0: (120, 100, 80, 90), 24: (130, 110, 85, 95),
+             48: (140, 120, 90, 100), 72: (150, 130, 95, 110),
+             120: (160, 140, 100, 120)}
+    ring = G._wind_envelope(_jtwc_shaped(), "WP", radii)
+    assert len(ring) >= 120, f"only {len(ring)} vertices"
+    _assert_smooth(ring, "34 kt envelope")
+
+
+def test_the_centerline_curves_through_the_fixes_instead_of_cornering():
+    """THE FIX behind both of the above. Resampling a piecewise-linear track
+    only puts more vertices on the straight bits — the heading is constant
+    inside a segment and jumps at every forecast point, so the offset wall
+    jumped with it. The centerline is splined through the fixes now."""
+    import math as _m
+    fc = _jtwc_shaped()
+    pts, taus = G._densify(fc)
+    head = []
+    for i in range(len(pts) - 1):
+        head.append(_m.degrees(_m.atan2(pts[i + 1][0] - pts[i][0],
+                                        pts[i + 1][1] - pts[i][1])))
+    jumps = [abs(b - a) for a, b in zip(head, head[1:])]
+    assert max(jumps) < 6.0, (
+        f"the heading jumps {max(jumps):.1f} deg — the centerline is still "
+        "turning corners at the forecast points")
+    # and it still goes exactly where the agency said it would
+    for p in fc:
+        d = min(_m.hypot(q[0] - p["lon"], q[1] - p["lat"]) for q in pts)
+        assert d < 1e-6, f"the spline missed the {p['tau_h']} h fix by {d}"
+
+
+def test_the_spline_does_not_overshoot_the_track():
+    """Centripetal Catmull-Rom, not uniform: the taus are unevenly spaced
+    (12-hourly to 72 h, then a 48-hour jump), which is exactly where the
+    uniform variety loops. A cone with a loop in it is worse than corners."""
+    fc = _jtwc_shaped()
+    pts, _ = G._densify(fc)
+    lons = [p["lon"] for p in fc]
+    lats = [p["lat"] for p in fc]
+    pad = 0.5
+    assert min(p[0] for p in pts) > min(lons) - pad
+    assert max(p[0] for p in pts) < max(lons) + pad
+    assert min(p[1] for p in pts) > min(lats) - pad
+    assert max(p[1] for p in pts) < max(lats) + pad
+
+
+def test_both_swept_shapes_share_one_centerline():
+    """They are drawn on top of each other. A resolution change that reached
+    only one would put a smooth envelope around a faceted cone, so they take
+    the same densifier and the same cap count."""
+    fc = _jtwc_shaped()
+    pts, taus = G._densify(fc)
+    assert len(pts) == len(taus)
+    # 120 h at _SWEEP_STEP_H, plus the final point
+    assert len(pts) == int(120 / G._SWEEP_STEP_H) + 1, len(pts)
+    assert taus[0] == 0.0 and taus[-1] == 120.0
+
+
+def test_a_single_point_forecast_still_yields_nothing_rather_than_raising():
+    assert G._swept_cone([{"tau_h": 0, "lon": 140.0, "lat": 15.0}], "WP") == []
+    assert G._wind_envelope([{"tau_h": 0, "lon": 140.0, "lat": 15.0}], "WP",
+                            {0: (10, 10, 10, 10)}) == []
