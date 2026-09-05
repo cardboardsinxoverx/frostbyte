@@ -238,6 +238,51 @@ def counties_js():
     return _counties_memo
 
 
+_roads_memo = None
+
+
+def roads_js():
+    """Major roads as JS `var ROADS = [...]`, same [[lons],[lats]] shape as
+    COAST — Natural Earth 10m `roads`, filtered to the MAJOR classes.
+
+    The same subset sat.draw_major_roads_intl draws on the international
+    satellite sectors: type Major Highway or Beltway, plus anything flagged
+    expressway. That filter is the whole reason this layer is affordable —
+    the full 10m road net is 56,600 polylines and about 3.9 MB on the wire,
+    against 10,100 and 585 KB for the major classes, and at any zoom a globe
+    is read at the difference between the two is a gray mesh over the field
+    rather than the road you were looking for. The charts made the same call
+    overseas years ago; this is that call, ported.
+
+    US Interstates are NOT swapped in over CONUS the way the charts swap the
+    TIGER file in. Natural Earth carries the Interstates in this same major
+    set, so the road you look for is on the map either way, and shipping a
+    second national net to sharpen it would cost more than the whole layer.
+
+    Never fatal: a missing shapefile cache yields an empty array and a
+    logged warning — same degrade rule as borders_js."""
+    global _roads_memo
+    if _roads_memo is not None:
+        return _roads_memo
+    import logging
+    roads = []
+    try:
+        import cartopy.io.shapereader as shpreader
+        path = shpreader.natural_earth(resolution="10m", category="cultural",
+                                       name="roads")
+        keep = [r.geometry for r in shpreader.Reader(path).records()
+                if r.geometry is not None
+                and (r.attributes.get("type") in ("Major Highway", "Beltway")
+                     or r.attributes.get("expressway") == 1)]
+        roads = _lines_from_geoms(keep, 0.01, 2)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("roads_js: no road geometry for the viewer (%s) — "
+                        "the map ships without them", e)
+    _roads_memo = ("var ROADS = "
+                   + json.dumps(roads, separators=(",", ":")) + ";")
+    return _roads_memo
+
+
 def coastline_js():
     """The world coastline polylines as a JS `var COAST = [...];` statement,
     serialized from fb_pickmap_geo — the same outlines the Qt picker maps draw.

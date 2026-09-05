@@ -1,0 +1,1278 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""fb_globe_overlays.py — the sky and the hazards, over the data globe.
+
+Why this is a separate module from the globe itself
+---------------------------------------------------
+fb_meso_global builds a MODEL ANALYSIS: a blended field valid at one time,
+minutes of fetching and deriving, rebuilt on the 45-minute rota that suits
+RAP/HRRR/GFS. Satellite is a new frame every ten minutes, radar every two,
+and an NWS warning is issued the moment it is issued. Baking those into the
+globe payload would peg the freshest data in the suite to the staleness of
+the slowest, and would re-emit a 20 MB page to move a thunderstorm warning.
+
+So the overlays travel on their OWN wire and their own clock. This module
+answers the three questions a mesoanalysis wants a picture for --
+
+    what do the clouds look like        satellite()
+    where is it actually raining        radar()
+    what has the NWS got out            nws()
+
+-- as one JSON bundle the loaded viewer takes through window.FB_OVERLAY,
+without rebuilding or reloading the page under it. The panel's switches
+drive which of the three are asked for; the launcher re-asks on a short
+timer (see frostbyte_gui._globe_overlay_tick).
+
+Nothing here is new meteorology, and that is deliberate. Every pixel and
+every polygon comes from the SAME fetchers the rendered products draw
+from:
+
+    satellite   the IR window off all five geostationary birds, as CLOUD:
+                sector_map's SLIDER counts turned to kelvin where the feed
+                carries them, and the Meteosats' EUMETView rendering fitted
+                onto those over the ground they share
+    radar       radar_world (RainViewer worldwide) under
+                radar_mrms.panel_frames (the US mosaics), both colored
+                through radar_mrms.colorize_field so one colortable
+                serves both halves and the globe matches the drawn
+                radar products
+    hazards     wwa_overlay.fetch_alerts / fetch_spc_watches /
+                fetch_spc_mcds / fetch_wpc_mpds -- the polygons and the
+                colors the WWA and Mesoscale Discussion charts use,
+                shipped as GEOMETRY rather than as a picture, so the
+                browser draws them at whatever zoom you are at and the
+                hover can name the one under the cursor.
+
+Wire format
+-----------
+    {"sat":   {"label": "Cloud tops (IR window)", "valid": "...",
+               "source": "...", "birds": [...],
+               "sheets": [{"img": <b64 png>, "extent": [w,e,s,n],
+                           "valid": "...", "source": "..."}, ...]},
+     "radar": {"label": ..., "valid": ..., "source": ...,
+               "sheets": [...]},
+     "nws":   {"alerts": [{event, color, headline, id, rings:[[[lon,lat]..]]}],
+               "watches": [...], "mcds": [...], "mpds": [...],
+               "valid": "...", "extent": [...]},
+     "built": "2026-09-05T20:44:00Z"}
+
+Any of the three may be absent (not asked for) or None (asked for and the
+upstream was down). Those are different answers and the viewer says so
+differently -- a missing layer has no switch, a failed one has a dead one.
+
+Run it standalone to build a bundle for the launcher to push:
+
+    python fb_globe_overlays.py OUT.json --want sat,radar,nws
+"""
+
+import base64
+import io
+import json
+import logging
+import math
+import os
+import sys
+from datetime import datetime, timezone
+
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+# The world the globe frames when nobody names a smaller box. Latitude stops
+# at 85: the disks reach 72.7 and RainViewer's Mercator tiles stop at 85,
+# so a taller sheet is rows of transparent bytes.
+WORLD_EXTENT = [-180.0, 180.0, -85.0, 85.0]
+
+# Pixels per degree, per SHEET.
+#
+# A layer is not one picture. It is a coarse WORLD sheet plus whatever finer
+# sheets cover part of it -- the same smallest-tile-wins arrangement
+# fb_meso_web uses for its regional insets, and for the same reason: a single
+# world sheet fine enough for a US radar mosaic would be 14,000 px across,
+# and one coarse enough to ship squeezed the 1 km MRMS grid to 12 km cells
+# and let RainViewer's blocks show through its clear air. So the world stays
+# coarse, the mosaics ship at their own resolution over their own boxes, and
+# the viewer samples the smallest sheet that covers each pixel.
+#
+# The globe draws its disc at about 3 px/deg at world scale, so the WORLD
+# numbers are already finer than the orbiting view resolves; the sector view
+# is what the fine sheets are for.
+SAT_PPD = 6.0             # the cloud sheet, world
+SAT_FOCUS_PPD = 24.0      # ...and over the box in view
+RADAR_PPD = 8.0           # RainViewer worldwide
+MRMS_PPD = 24.0           # the US mosaics, whole, at ~4 km a cell
+
+# The most a sheet may be on a side, whatever ppd and extent ask for. A
+# tight sector at a high ppd would otherwise try to allocate a sheet the
+# viewer cannot decode.
+MAX_SHEET_PX = 6000
+
+# THE SATELLITE LAYER IS CLOUD, NOT A PICTURE OF THE EARTH.
+#
+# The first cut draped GeoColor -- the whole scene, land and ocean included --
+# over the analysis, which buried it: a temperature fill under an opaque
+# photograph of the ground is two maps and neither is readable. (Evan, looking
+# at it: "can't you just get the cloud imagery from the satellite instead of
+# the entire image".)
+#
+# So the layer is the IR WINDOW, coloured by the suite's own 'ch 14'
+# enhancement and made TRANSPARENT WHERE THE SCENE IS WARM. That is what an
+# overlay wants and it is not a trick: brightness temperature is the
+# measurement, and a warm pixel is the ground showing through. Cloud comes out
+# solid, clear air comes out empty, and the analysis underneath keeps reading.
+#
+# The honest limit of a single window channel: with no clear-sky reference it
+# cannot separate LOW cloud from warm ground, so stratus and shallow cumulus
+# come through faint. Mid and high cloud -- the half a mesoanalysis is read
+# against -- come through solid. Every IR overlay in the trade makes the same
+# trade for the same reason.
+#
+# All five birds ride. Three of them hand over calibrated counts; the two
+# Meteosats hand over a picture, and are fitted onto the other three's
+# temperatures across the ground they share (_fit_luma_to_bt). Measured at
+# the handover on 2026-09-05, GOES-19 and MTG differed by 1.3 points of
+# cloud fraction across their seam -- against 8.4 points between GOES-18 and
+# GOES-19, which are the same instrument calibrated the same way. The fitted
+# join is not the loose one.
+SAT_DEFAULT_PRODUCT = "ir"
+
+# Where the cloud fades in and where it goes solid, in degrees C.
+#
+# Anchored on the enhancement rather than picked: sat._goes_ir_wv_cmap
+# ('ch 14') runs plain grey down to about -20 and turns COLOURED below it,
+# which is the table's own statement about where a top stops being warm scene
+# and starts being cloud worth reading a height off. So -20 sits in the
+# MIDDLE of the ramp: the grey band above it is a faint veil (mid cloud, and
+# brighter the colder it gets), and everything the table colours is at least
+# half solid.
+#
+# The first cut put the clear end at +10 and washed the whole planet grey --
+# most of the ocean poleward of the subtropics is colder than that, and so is
+# any land at night. A CLEAR END BELOW ZERO is what keeps this an overlay
+# instead of a second opaque map.
+#
+# The honest residue: a single window channel has no clear-sky reference, so
+# where the SURFACE is genuinely this cold -- the polar night, a high winter
+# plateau -- it is drawn as though it were cloud. That is a property of IR
+# imagery, not of this code, and it is why the layer is named for what it
+# measures.
+CLOUD_CLEAR_C = -5.0      # warmer than this: nothing drawn
+CLOUD_SOLID_C = -35.0     # colder than this: fully opaque
+
+def _sat_birds():
+    """The geostationary birds, in sector_map's own order.
+
+    READ from that table rather than restated here: it is what the live
+    satellite map warps against, and a second copy of a sub-satellite
+    longitude is exactly the drift this suite keeps warning about. Five of
+    them today -- GOES-19 and -18, Himawari, and the two Meteosats -- which
+    between them ring the planet from about 72 S to 72 N.
+    """
+    import sector_map as SM
+    return list(SM._SLIDER_GEO)
+
+
+def _now_z():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sheet_size(extent, ppd):
+    """(w, h) for a sheet spanning `extent` at `ppd`, capped both ways."""
+    w = int(round(abs(extent[1] - extent[0]) * ppd))
+    h = int(round(abs(extent[3] - extent[2]) * ppd))
+    w, h = max(16, w), max(16, h)
+    if max(w, h) > MAX_SHEET_PX:
+        s = MAX_SHEET_PX / float(max(w, h))
+        w, h = max(16, int(w * s)), max(16, int(h * s))
+    return w, h
+
+
+def _sheet(arr, extent, valid="", source="", quantize=False):
+    """One sheet on the wire: a plate-carree PNG and the box it covers.
+
+    An EMPTY sheet is still a sheet. That matters most for the US mosaics: a
+    domain with nothing raining in it is MRMS saying "clear here", and the
+    viewer has to be able to lay that over RainViewer's estimate rather than
+    fall through to it. "No echoes" and "no answer" are different, and only
+    the caller knows which this is.
+    """
+    img = _png_b64(arr, quantize)
+    if img is None:
+        return None
+    return {"img": img, "extent": [round(float(v), 4) for v in extent],
+            "valid": str(valid or ""), "source": str(source or "")}
+
+
+def _png_b64(arr, quantize=False):
+    """An (H, W, 4) uint8 sheet as a base64 PNG, or None if it is malformed.
+
+    `quantize` folds the picture onto a 255-color adaptive palette plus one
+    transparent index -- fb_meso_web.axes_image's trade, for the same reason
+    and with the same caveat: it is very nearly lossless on banded data
+    (a radar colortable has fifteen colors in it) and visibly banded on a
+    photograph, so the satellite sheet does not take it.
+    """
+    from PIL import Image
+    a = np.asarray(arr, dtype="uint8")
+    if a.ndim != 3 or a.shape[2] != 4:
+        return None
+    if not (a[..., 3] > 0).any():
+        # Wholly transparent, and encoded anyway -- see _sheet. A PNG of
+        # nothing is a few hundred bytes.
+        quantize = False
+    img = Image.fromarray(a, "RGBA")
+    if quantize:
+        # Alpha survives as a palette index: quantize the RGB, then punch the
+        # transparent pixels back out. Straight P-mode conversion of an RGBA
+        # image drops alpha to black, which would paint a black world under
+        # the echoes.
+        clear = a[..., 3] == 0
+        p = img.convert("RGB").convert("P", palette=Image.ADAPTIVE, colors=255)
+        idx = np.asarray(p)
+        idx = np.where(clear, 255, np.minimum(idx, 254)).astype("uint8")
+        pal = list(p.getpalette() or [])[:255 * 3]
+        pal += [0] * (255 * 3 - len(pal)) + [0, 0, 0]
+        out = Image.fromarray(idx, "P")
+        out.putpalette(pal)
+        out.info["transparency"] = 255
+        buf = io.BytesIO()
+        out.save(buf, format="PNG", optimize=True, transparency=255)
+    else:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _wrap_into(sheet, extent, src, src_extent, score=None, src_score=None):
+    """Blit `src` (an RGBA array on `src_extent`) into `sheet` on `extent`,
+    wrapping across the antimeridian and honoring a per-pixel score.
+
+    Both grids are plate-carrée at the SAME pixels per degree -- the callers
+    snap every window to the sheet's own lattice -- so this is a slice, not
+    a resample. That matters for more than speed: resampling a satellite
+    disk twice (once out of the geostationary projection, once onto a world
+    sheet) softens the limb where it is already worst.
+
+    `score` is the sheet's running "how good is the pixel already there"
+    array and `src_score` this source's; lower wins. Pass neither for a
+    plain paint-over.
+    """
+    H, W = sheet.shape[0], sheet.shape[1]
+    sh, sw = src.shape[0], src.shape[1]
+    ppd_x = W / float(extent[1] - extent[0])
+    ppd_y = H / float(extent[3] - extent[2])
+    # Top-left of the source in sheet pixels. Latitude is north-down.
+    y0 = int(round((extent[3] - src_extent[3]) * ppd_y))
+    x0f = (src_extent[0] - extent[0]) * ppd_x
+    x0 = int(round(x0f))
+    for j0 in range(0, sh):
+        j = y0 + j0
+        if j < 0 or j >= H:
+            continue
+        # Column indices, wrapped. Done as one modulo per row rather than a
+        # loop: a world sheet is 1440 columns and this runs five times.
+        cols = (np.arange(sw) + x0) % W if (extent[1] - extent[0]) >= 359.9 \
+            else np.arange(sw) + x0
+        keep = (cols >= 0) & (cols < W)
+        cols = cols[keep]
+        row = src[j0][keep]
+        alive = row[:, 3] > 0
+        if src_score is not None and score is not None:
+            alive &= src_score[j0][keep] < score[j, cols]
+        if not alive.any():
+            continue
+        sel = cols[alive]
+        sheet[j, sel] = row[alive]
+        if src_score is not None and score is not None:
+            score[j, sel] = src_score[j0][keep][alive]
+
+
+# ---------------------------------------------------------------------------
+# Satellite
+# ---------------------------------------------------------------------------
+def _nadir_score(extent, w, h, sat_lon):
+    """Angular distance from a bird's sub-satellite point, per pixel, in
+    degrees -- the merge rule where two disks overlap.
+
+    Nadir distance and not "whichever bird was fetched last": the birds
+    overlap by thirty-odd degrees of longitude, and the overlap is exactly
+    where each one's imagery is worst. Taking the closer bird puts the seam
+    where the two are equally foreshortened, which is the only place it does
+    not read as a step in the cloud field.
+    """
+    lons = np.linspace(extent[0], extent[1], w)[None, :]
+    lats = np.linspace(extent[3], extent[2], h)[:, None]
+    dlon = np.abs(((lons - sat_lon + 180.0) % 360.0) - 180.0)
+    # Great-circle distance to (0, sat_lon). Cheap and exact enough: the
+    # comparison only has to order two birds, not measure either.
+    c = (np.cos(np.radians(lats)) * np.cos(np.radians(dlon)))
+    return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+
+# How much of a fetched disk may be blank before the slot is judged
+# mid-publish. See _published.
+BLANK_ROW_LIMIT = 0.06
+# How many slots back to walk looking for a whole one. The full disk scans
+# every 10 minutes, so three is half an hour -- past that the imagery is
+# stale enough that no imagery is the more honest answer.
+SLOT_WALKBACK = 3
+
+
+def _ir_birds():
+    """{sat id: window-channel product} for the birds whose feed carries
+    CALIBRATED COUNTS, read off sector_map's own table.
+
+    Three of the five: GOES-19, GOES-18 and Himawari come off CIRA SLIDER as
+    palette PNGs whose index is still the McIDAS brightness count, so
+    sector_map._ir_bt_from_counts turns them back into kelvin. The two
+    Meteosats come off EUMETView, which serves finished pictures -- see
+    _met_ir_birds for how they are brought onto the same temperature scale.
+    """
+    import sector_map as SM
+    return {sid: parts[1] for sid, parts in SM._SANDWICH_PARTS.items()}
+
+
+def _met_ir_birds():
+    """{sat id: (greyscale IR layer, slot minutes)} for the Meteosats.
+
+    Both entries are DERIVED from sector_map's own EUMETView tables -- the
+    layer is what its product code 14 (the IR window) resolves to, and the
+    cadence is the bird's declared slot length -- so a layer rename lands in
+    one place.
+
+    The STYLE is deliberately dropped. sector_map asks GeoServer for MTG's
+    enhanced style so the satellite map's Meteosat half matches SLIDER's
+    colouring; this layer wants the opposite. A styled raster's luminance is
+    not monotone in temperature (a colour ramp goes up and down), and
+    luminance is exactly what the fit below reads. Unstyled, GeoServer serves
+    the plain grey default -- verified 2026-09-05, channel spread 0.00 on
+    both birds -- where cold is bright and the scale is a line.
+    """
+    import sector_map as SM
+    out = {}
+    for sid, cfg in SM._EUMETVIEW_LAYERS.items():
+        hit = SM._EUMETVIEW_BY_CODE.get(sid, {}).get("14")
+        if hit is None:
+            continue
+        layer = hit[0]
+        if isinstance(layer, tuple):
+            layer = layer[0]                   # the bare layer, no style
+        out[sid] = (layer, cfg[4])
+    return out
+
+
+# The quantile ladder the Meteosat luminance fit is measured on, and the
+# guards it is refused under. Same shape as sector_map._level_to, which
+# matches one RENDERING to another between two quantiles; this goes one level
+# further and maps a rendering onto TEMPERATURE, so it is fitted across a
+# ladder rather than two points and checked for sign.
+_FIT_Q = (2.0, 5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 98.0)
+_FIT_MIN_PX = 2000        # too little shared ground to fit anything on
+_FIT_MIN_SPREAD = 8.0     # a flat raster, or a scene with no range in it
+# Kelvin per count. Cold is BRIGHT on a greyscale IR, so the slope must be
+# NEGATIVE -- a positive one means the layer is not what this assumes and the
+# fit is refused rather than inverted. The magnitude bounds are the full
+# 0-255 ramp spanning somewhere between 30 and 300 K; measured 2026-09-05,
+# MTG came out at -0.50 and MSG at -0.34, comfortably inside.
+_FIT_SLOPE_LIMITS = (-1.2, -0.12)
+# How strongly the rendering and the measurement have to DISAGREE in sign
+# before the fit is believed. This is the orientation test, and it cannot be
+# done on the fit itself: the quantiles are paired inverted by construction,
+# so a slope comes out negative whichever way round the layer actually runs,
+# and a sign check on it can never fail. The correlation over the shared
+# pixels is the thing that knows -- strongly negative for the greyscale IR
+# this reads, near zero for a raster of somewhere else or some other time,
+# positive for a layer where warm is bright. Measured live 2026-09-05: MTG
+# against GOES-19 came back at -0.88 and MSG/IODC against Himawari at -0.69,
+# the weaker one being twenty minutes off its neighbour's frame.
+_FIT_MIN_CORR = -0.5
+
+# Where a disk stops being worth believing, in degrees of ground from the
+# sub-satellite point.
+#
+# LIMB COOLING is the reason. At a grazing view angle the window channel is
+# looking through far more atmosphere than it does at nadir, so the measured
+# temperature falls by tens of kelvin with no cloud involved -- and this
+# layer turns temperature into colour and opacity, so the outer ring of every
+# disk came back as a bright orange arc of cloud that is not there (seen at
+# 65-75 N on the first five-bird mosaic, 2026-09-05).
+#
+# Faded rather than cut, and over twelve degrees rather than at a line: a hard
+# edge would trade a false arc for a real one, and confidence in the pixel
+# genuinely falls off gradually. Where two birds overlap this costs nothing --
+# the nadir merge was already giving the pixel to the closer one. What it does
+# cost is the poles, which no geostationary bird sees well and none of them
+# can cover for each other on.
+LIMB_FADE_DEG = (58.0, 70.0)
+
+
+def _limb_taper(nadir):
+    """Alpha weight from a nadir-distance field: 1 inside, 0 past the limb."""
+    lo, hi = LIMB_FADE_DEG
+    return np.clip((hi - np.asarray(nadir)) / max(hi - lo, 1e-6), 0.0, 1.0)
+
+
+def _fit_luma_to_bt(bt, luma, both):
+    """(a, b) mapping a greyscale IR rendering's luminance onto brightness
+    temperature, fitted over ground it SHARES with a calibrated bird, or None.
+
+    Why fitted and not baked: the two Meteosat feeds are different
+    instruments rendered by a WMS on its own stretch, and measured against
+    their calibrated neighbours on 2026-09-05 they came out at different
+    slopes -- MTG -0.50 K/count against GOES-19, MSG -0.34 against Himawari.
+    One constant would have been wrong for one of them, and a stretch that
+    changes upstream would go on being wrong silently. Fitting live costs
+    nothing: the overlap is ground both sheets were being fetched for
+    anyway.
+
+    QUANTILES, not pixels. The two frames are a scan cycle apart, so a cloud
+    has moved a pixel or two between them and a per-pixel regression would
+    be fitting that displacement as much as the ramp. Their DISTRIBUTIONS
+    over the same box describe the same scene regardless -- the same reason
+    sector_map._level_to matches its halves on quantiles.
+
+    Paired inverted, cold against bright, because that is the convention a
+    greyscale IR image is drawn to; the sign check below is what makes that
+    an assertion rather than an assumption.
+    """
+    n = int(np.count_nonzero(both))
+    if n < _FIT_MIN_PX:
+        return None
+    b = np.asarray(bt, dtype="float64")[both]
+    lu = np.asarray(luma, dtype="float64")[both]
+    if b.std() < 1e-6 or lu.std() < 1e-6:
+        return None
+    corr = float(np.corrcoef(b, lu)[0, 1])
+    if not (corr <= _FIT_MIN_CORR):
+        log.warning("satellite: a luminance fit correlated at %+.2f against "
+                    "its calibrated neighbour (wanted <= %.2f) -- the layer "
+                    "is not the plain grey ramp this reads, or the two "
+                    "frames are not the same scene; left out",
+                    corr, _FIT_MIN_CORR)
+        return None
+    qb = np.percentile(b, _FIT_Q)
+    ql = np.percentile(lu, _FIT_Q)[::-1]       # cold BT <-> bright luma
+    if (qb.max() - qb.min()) < _FIT_MIN_SPREAD:
+        return None
+    if (ql.max() - ql.min()) < _FIT_MIN_SPREAD:
+        return None
+    a, c = np.polyfit(ql, qb, 1)
+    if not (np.isfinite(a) and np.isfinite(c)):
+        return None
+    _fit_luma_to_bt.corr = corr        # what the caller logs
+    if not (_FIT_SLOPE_LIMITS[0] <= a <= _FIT_SLOPE_LIMITS[1]):
+        log.warning("satellite: a luminance fit came back at %.3f K/count, "
+                    "outside %s -- the layer is not the plain grey ramp this "
+                    "reads, so it is left out", a, _FIT_SLOPE_LIMITS)
+        return None
+    return float(a), float(c)
+
+
+def _published(counts, ok):
+    """Is this disk a FINISHED frame, or one caught mid-publish?
+
+    SLIDER writes a timeslot's tiles progressively, and a slot whose tiles
+    are missing 404s -- which _slider_fetch_tiles already catches and walks
+    back from. This is the other failure, the one it cannot see: the tiles
+    are all there and some of them hold a partially composited scene. It
+    arrives as bands of a single flat value across the disk (observed
+    2026-09-05 on goes-19: black rows, a red single-channel stripe and a
+    white wedge inside an otherwise correct frame), and on the count plane
+    that reads as whole rows of ZERO.
+
+    Count 0 is not a temperature anyone scans: _ir_bt_from_counts puts it at
+    +57 C, warmer than any surface on the disk. An entire row of it inside
+    the valid footprint is an artifact by construction. Rows are counted
+    rather than pixels because the corruption arrives in scan lines.
+    """
+    c = np.asarray(counts)
+    good = np.asarray(ok, dtype=bool)
+    rows = good.sum(axis=1)
+    live = rows > (0.25 * c.shape[1])       # rows with a real span of disk
+    if not live.any():
+        return False                        # nothing came back at all
+    dead = ((c == 0) & good).sum(axis=1)
+    blank = (dead[live] >= rows[live] - 1).mean()
+    return bool(blank <= BLANK_ROW_LIMIT)
+
+
+def _cloud_rgba(bt_c, ok):
+    """A brightness-temperature field (degrees C) as CLOUD: the suite's own
+    enhancement for colour, the temperature itself for alpha.
+
+    The colour table is sat._goes_ir_wv_cmap('ch 14'), the one the rendered
+    IR products draw with, so a -60 C top is the same red here as on the PNG
+    beside it. Nothing about the enhancement is restated in this module --
+    and taking TEMPERATURE rather than counts is what lets the Meteosats,
+    whose feed has no counts, arrive on the same scale and wear the same
+    colours (see _fit_luma_to_bt).
+    """
+    import sat as _sat
+    cmap, norm = _sat._goes_ir_wv_cmap("ch 14")[:2]
+    bt_c = np.asarray(bt_c, dtype="float64")
+    rgb = cmap(norm(bt_c))[..., :3]
+    a = np.clip((CLOUD_CLEAR_C - bt_c)
+                / max(CLOUD_CLEAR_C - CLOUD_SOLID_C, 1e-6), 0.0, 1.0)
+    a = np.where(np.asarray(ok, dtype=bool), a, 0.0)
+    out = np.zeros(bt_c.shape + (4,), dtype="uint8")
+    out[..., :3] = np.clip(rgb * 255.0 + 0.5, 0, 255).astype("uint8")
+    out[..., 3] = np.clip(a * 255.0 + 0.5, 0, 255).astype("uint8")
+    return out
+
+
+def _fetch_ir(SM, sat_id, win, wpx, hpx, product, max_tiles):
+    """One bird's window channel on `win`, as (bt_c, ok, ts), walking back
+    through timeslots until a frame arrives that is actually finished."""
+    slots = None
+    for attempt in range(SLOT_WALKBACK):
+        ts_override = None
+        if attempt:
+            if slots is None:
+                slots = SM._slider_latest_ts(sat_id, product=product,
+                                             sector="full_disk") or []
+            if attempt >= len(slots):
+                break
+            ts_override = slots[attempt]
+        got = SM._slider_warp_counts(sat_id, win, wpx, hpx,
+                                     max_tiles=max_tiles, product=product,
+                                     ts_override=ts_override,
+                                     sector="full_disk")
+        if got is None:
+            continue
+        counts, ok, ts = got
+        if _published(counts, ok):
+            return SM._ir_bt_from_counts(counts) - 273.15, ok, ts
+        log.warning("satellite: %s slot %s came back mid-publish; "
+                    "falling back a scan", sat_id, ts or "latest")
+    return None
+
+
+def _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step):
+    """One Meteosat's greyscale IR on `win`, as (luma, ok, ts).
+
+    Through sector_map's own slot walk rather than a clock: EUMETView
+    answers a slot it has not published yet with an empty raster, and a
+    half-ingested one renders with granule-shaped holes, both of which
+    _eumetview_walk already knows how to step back from. It is handed a cfg
+    with no NIGHT layer, which is what makes it return the raster straight
+    instead of compositing a day/night view -- an IR window channel has no
+    night side to fill.
+    """
+    w, h = SM._eumetview_clamp(wpx, hpx)
+    got = SM._eumetview_walk((layer, "", "IR", "", step), win, w, h, sat_id)
+    if got is None:
+        return None
+    rgba, when, _label = got
+    if rgba.shape[0] != hpx or rgba.shape[1] != wpx:
+        lo = np.linspace(win[0], win[1], rgba.shape[1])
+        la = np.linspace(win[3], win[2], rgba.shape[0])
+        rgba = SM.resample_rgba_to_extent(rgba, lo, la, win, wpx, hpx)
+        if rgba is None:
+            return None
+    luma = rgba[..., :3].astype("float32").mean(axis=2)
+    ok = rgba[..., 3] > 0
+    return luma, ok, when.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _wrap_plane(plane, extent, src, valid, src_extent):
+    """_wrap_into's sibling for a SCALAR field: record `src` into `plane`
+    wherever `valid`, on the same snapped lattice. Used to keep what the
+    calibrated birds measured, so the Meteosats can be fitted against it."""
+    H, W = plane.shape
+    sh, sw = src.shape
+    ppd_y = H / float(extent[3] - extent[2])
+    ppd_x = W / float(extent[1] - extent[0])
+    y0 = int(round((extent[3] - src_extent[3]) * ppd_y))
+    x0 = int(round((src_extent[0] - extent[0]) * ppd_x))
+    world = (extent[1] - extent[0]) >= 359.9
+    cols_all = np.arange(sw) + x0
+    if world:
+        cols_all = cols_all % W
+    for j0 in range(sh):
+        j = y0 + j0
+        if j < 0 or j >= H:
+            continue
+        keep = (cols_all >= 0) & (cols_all < W)
+        cols = cols_all[keep]
+        v = valid[j0][keep]
+        if not v.any():
+            continue
+        plane[j, cols[v]] = src[j0][keep][v]
+
+
+def _plane_window(plane, extent, win):
+    """The slice of `plane` that `win` covers, as (view, y0, x0). None when
+    the window falls off the plane -- which a wrapped one can, and there is
+    nothing to fit against there."""
+    H, W = plane.shape
+    ppd_y = H / float(extent[3] - extent[2])
+    ppd_x = W / float(extent[1] - extent[0])
+    y0 = int(round((extent[3] - win[3]) * ppd_y))
+    x0 = int(round((win[0] - extent[0]) * ppd_x))
+    return y0, x0
+
+
+def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
+    """Every available bird's cloud field over `extent`, merged onto one
+    plate-carree sheet by nadir distance. Returns (rgba, [ids], [stamps]).
+
+    TWO PASSES, and the order is the point.
+
+    First the birds whose feed carries calibrated counts -- GOES-19, GOES-18,
+    Himawari -- which give brightness temperature outright. What they measure
+    is kept in a temperature plane alongside the picture.
+
+    Then the two Meteosats, whose feed is a rendered greyscale IR with no
+    counts in it. Each is fitted onto that plane over the ground it SHARES
+    with a calibrated neighbour (see _fit_luma_to_bt) and converted, so it
+    joins the mosaic on the same temperature scale, wearing the same
+    enhancement and masked by the same thresholds. Both have real overlap to
+    fit on: MTG's disk reaches 71W against GOES-19's 3W, and MSG/IODC's
+    reaches 117E against Himawari's 69E.
+
+    The plane is written by the CALIBRATED birds only. Fitting one Meteosat
+    against the other would chain two estimates and compound their error,
+    and neither needs it.
+
+    A bird that fails is SKIPPED, not fatal: a mosaic missing the Indian
+    Ocean is still a mosaic, and the alternative is no cloud at all because
+    one pyramid was mid-publish.
+
+    `fits` supplies luminance fits made on another mosaic, used where this
+    one cannot make its own -- a fit is a property of the bird's RENDERING,
+    not of the box, and a tight view over Europe has no calibrated bird
+    inside it to fit against. Returns the fits it made alongside the sheet
+    so a caller can hand them on, and a COVERAGE fraction so it can tell a
+    complete sheet from one with a bird missing out of it.
+    """
+    import sector_map as SM
+    ext = list(extent)
+    W, H = _sheet_size(ext, ppd)
+    sheet = np.zeros((H, W, 4), dtype="uint8")
+    score = np.full((H, W), 1e9, dtype="float32")
+    bt_plane = np.full((H, W), np.nan, dtype="float32")
+    # WHICH GROUND A BIRD ACTUALLY CLAIMED, as opposed to which ground came
+    # out cloudy. The sheet cannot answer that -- transparent means "clear
+    # here" and "nobody looked" alike -- and the difference decides whether
+    # a fine sheet is safe to lay over a coarse one. See satellite().
+    cov = np.zeros((H, W), dtype="float32")
+    ppd_x = W / float(ext[1] - ext[0])
+    ppd_y = H / float(ext[3] - ext[2])
+    got, stamps, made = [], [], {}
+
+    def _window(sat_id):
+        """The bird's disk, clipped to the sheet in latitude and SNAPPED to
+        the sheet's pixel lattice so the blit is a slice and two birds'
+        windows share a grid where they overlap. Longitude is left unwrapped
+        -- a disk centred on 140E runs past the antimeridian, the warp is
+        happy with lon > 180, and _wrap_into puts the pixels back."""
+        disk = SM.geo_disk_extent(sat_id)
+        if disk is None:
+            return None
+        lat0 = max(min(disk[2], disk[3]), min(ext[2], ext[3]))
+        lat1 = min(max(disk[2], disk[3]), max(ext[2], ext[3]))
+        if lat1 - lat0 < 1.0:
+            return None
+        if (ext[1] - ext[0]) < 359.9:
+            lo0, lo1 = max(disk[0], ext[0]), min(disk[1], ext[1])
+            if lo1 - lo0 < 1.0:
+                return None
+        else:
+            lo0, lo1 = disk[0], disk[1]
+        x0 = math.floor((lo0 - ext[0]) * ppd_x)
+        x1 = math.ceil((lo1 - ext[0]) * ppd_x)
+        y0 = math.floor((ext[3] - lat1) * ppd_y)
+        y1 = math.ceil((ext[3] - lat0) * ppd_y)
+        win = [ext[0] + x0 / ppd_x, ext[0] + x1 / ppd_x,
+               ext[3] - y1 / ppd_y, ext[3] - y0 / ppd_y]
+        wpx, hpx = int(x1 - x0), int(y1 - y0)
+        if wpx < 8 or hpx < 8:
+            return None
+        return win, wpx, hpx
+
+    def _place(sat_id, bt_c, ok, ts, keep_plane):
+        nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
+        rgba = _cloud_rgba(bt_c, ok)
+        # The limb fades out rather than ending in a bright false arc; see
+        # LIMB_FADE_DEG. Applied to the PICTURE only -- the temperature plane
+        # keeps what was measured, because a limb pixel is still a fine
+        # anchor for a fit even where it is not worth drawing.
+        rgba[..., 3] = (rgba[..., 3].astype("float32")
+                        * _limb_taper(nadir)).astype("uint8")
+        _wrap_into(sheet, ext, rgba, win, score, nadir)
+        if keep_plane:
+            _wrap_plane(bt_plane, ext, bt_c, ok, win)
+        _wrap_plane(cov, ext, np.ones(bt_c.shape, dtype="float32"), ok, win)
+        got.append(sat_id)
+        if ts:
+            stamps.append(str(ts))
+
+    want = list(birds) if birds is not None else None
+    # ---- pass one: the calibrated birds --------------------------------
+    table = _ir_birds()
+    for sat_id, product in table.items():
+        if want is not None and sat_id not in want:
+            continue
+        w = _window(sat_id)
+        if w is None:
+            continue
+        win, wpx, hpx = w
+        try:
+            out = _fetch_ir(SM, sat_id, win, wpx, hpx, product, max_tiles)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("satellite: %s unavailable (%s)", sat_id, e)
+            continue
+        if out is None:
+            log.warning("satellite: %s returned nothing usable", sat_id)
+            continue
+        bt_c, ok, ts = out
+        _place(sat_id, bt_c, ok, ts, True)
+
+    # ---- pass two: the Meteosats, fitted onto what pass one measured ----
+    for sat_id, (layer, step) in _met_ir_birds().items():
+        if want is not None and sat_id not in want:
+            continue
+        w = _window(sat_id)
+        if w is None:
+            continue
+        win, wpx, hpx = w
+        try:
+            out = _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("satellite: %s unavailable (%s)", sat_id, e)
+            continue
+        if out is None:
+            log.warning("satellite: %s returned no frame", sat_id)
+            continue
+        luma, ok, ts = out
+        y0, x0 = _plane_window(bt_plane, ext, win)
+        ref = bt_plane[max(0, y0):y0 + hpx, max(0, x0):x0 + wpx]
+        sub = ok[max(0, -y0):max(0, -y0) + ref.shape[0],
+                 max(0, -x0):max(0, -x0) + ref.shape[1]]
+        lum = luma[max(0, -y0):max(0, -y0) + ref.shape[0],
+                   max(0, -x0):max(0, -x0) + ref.shape[1]]
+        fit = None
+        if ref.size and sub.shape == ref.shape:
+            fit = _fit_luma_to_bt(ref, lum, sub & np.isfinite(ref))
+        if fit is not None:
+            made[sat_id] = fit
+            log.info("satellite: %s fitted at %.3f K/count, offset %.1f C "
+                     "(r=%+.2f over the shared ground)", sat_id, fit[0],
+                     fit[1], getattr(_fit_luma_to_bt, "corr", float("nan")))
+        else:
+            # No calibrated bird inside THIS box -- which is the normal case
+            # for a tight view over Europe. A fit made on the world mosaic
+            # describes the same rendering and carries over.
+            fit = (fits or {}).get(sat_id)
+            if fit is None:
+                log.warning("satellite: %s has no calibrated overlap to fit "
+                            "against and no fit to inherit; left out", sat_id)
+                continue
+            log.info("satellite: %s using the world mosaic's fit", sat_id)
+        a, c = fit
+        _place(sat_id, a * luma.astype("float64") + c, ok, ts, False)
+
+    return sheet, got, stamps, made, cov
+
+
+def _sat_source(got):
+    """Which birds, and WHOSE feed each came off. Two services now, and the
+    difference is not cosmetic: the SLIDER half is calibrated counts and the
+    EUMETView half is a rendering fitted onto them (_fit_luma_to_bt), which
+    is worth saying on a map that is read as a temperature."""
+    cira = [b for b in got if b in _ir_birds()]
+    eumet = [b for b in got if b in _met_ir_birds()]
+    bits = []
+    if cira:
+        bits.append("CIRA SLIDER · " + ", ".join(cira))
+    if eumet:
+        bits.append("EUMETView · " + ", ".join(eumet) + " (fitted)")
+    return "  ·  ".join(bits)
+
+
+def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
+              birds=None, max_tiles=12, focus=None, focus_ppd=SAT_FOCUS_PPD):
+    """The cloud field over `extent`, as one or more plate-carree sheets.
+
+    A coarse WORLD sheet always, and -- when `focus` names a box small enough
+    to be worth it -- a second, much finer sheet over just that ground. The
+    world sheet is what the spinning globe reads; the focus sheet is what a
+    zoomed sector reads, and shipping both is how the layer stays crisp
+    where you are looking without paying for 14,000 px of planet.
+
+    Returns the wire dict, or None when nothing came back at all.
+    """
+    ext = list(extent or WORLD_EXTENT)
+    sheet, got, stamps, fits, cov = _cloud_mosaic(ext, ppd, max_tiles, birds)
+    if not got:
+        return None
+    sheets = []
+    world = _sheet(sheet, ext, max(stamps) if stamps else "", _sat_source(got))
+    if world is not None:
+        sheets.append(world)
+    if focus is not None:
+        fx = _clip_focus(focus, ext)
+        if fx is not None and focus_ppd > ppd * 1.5:
+            try:
+                fsheet, fgot, fstamps, _fm, fcov = _cloud_mosaic(
+                    fx, focus_ppd, max_tiles, birds, fits=fits)
+            except Exception as e:                             # noqa: BLE001
+                log.warning("satellite: the focus sheet failed (%s)", e)
+                fgot, fcov = [], None
+            # A FINE SHEET MUST NOT BE MISSING A BIRD.
+            #
+            # The viewer reads the smallest sheet covering a pixel and takes
+            # its answer as final, transparent included -- which is what
+            # makes a mosaic authoritative over its own ground. The other
+            # edge of that: ground a fine sheet never looked at reads as
+            # CLEAR SKY rather than as unknown, so a focus sheet that lost a
+            # bird would quietly erase its cloud at exactly the zoom someone
+            # went there to read it.
+            #
+            # So it is compared against the world sheet over the same box
+            # and dropped unless it saw as much ground. The world sheet is
+            # already correct there; a missing fine one costs sharpness, and
+            # a wrong one costs the weather.
+            if fgot and fcov is not None:
+                want = _plane_cover(cov, ext, fx)
+                have = float((fcov > 0).mean())
+                if have + FOCUS_COVER_SLACK < want:
+                    log.warning("satellite: the focus sheet covered %.0f%% "
+                                "of its box against the world's %.0f%% -- a "
+                                "bird is missing from it, so it is dropped "
+                                "rather than drawn as clear sky",
+                                have * 100, want * 100)
+                else:
+                    fine = _sheet(fsheet, fx, max(fstamps) if fstamps else "",
+                                  _sat_source(fgot))
+                    if fine is not None:
+                        sheets.append(fine)
+                        stamps += fstamps
+                        got = sorted(set(got) | set(fgot))
+    if not sheets:
+        return None
+    return {"label": "Cloud tops (IR window)",
+            "valid": max(stamps) if stamps else "",
+            "source": _sat_source(got),
+            "birds": got, "sheets": sheets}
+
+
+# How much less ground a fine sheet may cover than the coarse one before it
+# is judged to be missing a bird rather than merely edged differently. The
+# two are on different lattices, so their limbs land a pixel apart.
+FOCUS_COVER_SLACK = 0.03
+
+
+def _plane_cover(cov, extent, box):
+    """What fraction of `box` the coverage plane says a bird claimed."""
+    H, W = cov.shape
+    y0, x0 = _plane_window(cov, extent, box)
+    ppd_y = H / float(extent[3] - extent[2])
+    ppd_x = W / float(extent[1] - extent[0])
+    y1 = y0 + max(1, int(round((box[3] - box[2]) * ppd_y)))
+    x1 = x0 + max(1, int(round((box[1] - box[0]) * ppd_x)))
+    sub = cov[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+    return float((sub > 0).mean()) if sub.size else 0.0
+
+
+# The most ground a FOCUS sheet is worth building for. Past this the view is
+# synoptic, the world sheet already reads at that scale, and the fine one
+# would be most of a planet at four times the pixels.
+FOCUS_MAX_SPAN_DEG = 90.0
+
+
+def _clip_focus(focus, extent):
+    """A caller's focus box, clipped to `extent` and refused when it is too
+    big to be worth a second sheet or too small to be a box."""
+    try:
+        f = [float(v) for v in focus[:4]]
+    except (TypeError, ValueError):
+        return None
+    lo0 = max(min(f[0], f[1]), min(extent[0], extent[1]))
+    lo1 = min(max(f[0], f[1]), max(extent[0], extent[1]))
+    la0 = max(min(f[2], f[3]), min(extent[2], extent[3]))
+    la1 = min(max(f[2], f[3]), max(extent[2], extent[3]))
+    if lo1 - lo0 < 0.5 or la1 - la0 < 0.5:
+        return None
+    if (lo1 - lo0) > FOCUS_MAX_SPAN_DEG or (la1 - la0) > FOCUS_MAX_SPAN_DEG:
+        return None
+    return [lo0, lo1, la0, la1]
+
+
+# ---------------------------------------------------------------------------
+# Radar
+# ---------------------------------------------------------------------------
+def _rainviewer_sheet(extent, ppd):
+    """RainViewer's worldwide composite over `extent`, in the SUITE'S
+    reflectivity colors -- decoded back to dBZ and re-colored through
+    radar_mrms.colorize_field rather than draped as RainViewer ships it, so
+    a 50 dBZ core is the same red here as on the drawn radar products and as
+    in the US half of this very sheet."""
+    import radar_world as RW
+    import radar_mrms as RM
+    import sector_map as SM
+    man = RW.fetch_manifest()
+    host = man["host"]
+    frames = (man.get("radar") or {}).get("past") or []
+    if not frames:
+        return None
+    last = frames[-1]
+    # RainViewer's own tiles stop at Mercator's 85 and its coverage stops at
+    # 72 N / 60 S; asking past that is rows of nothing.
+    box = [max(-179.9, extent[0]), min(179.9, extent[1]),
+           max(-60.0, extent[2]), min(72.0, extent[3])]
+    if box[1] - box[0] < 1.0 or box[3] - box[2] < 1.0:
+        return None
+    z = RW._pick_zoom(box, region=None, n_frames=1)
+    lon_c, lat_c, dbz = RW.fetch_frame_grid(host, last["path"], box, z)
+    rgba = RM.colorize_field(dbz)
+    w, h = _sheet_size(box, ppd)
+    out = SM.resample_rgba_to_extent(rgba, lon_c, lat_c, box, w, h)
+    if out is None:
+        return None
+    ts = datetime.fromtimestamp(int(last.get("time", 0)), timezone.utc)
+    return out, box, ts.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _mrms_sheets(extent, ppd=MRMS_PPD):
+    """The US mosaics, one SHEET PER DOMAIN on its own box at its own
+    resolution.
+
+    Not folded into the world sheet, and that is the whole point. MRMS is a
+    1 km gauge-corrected mosaic; resampled onto an 8 px/deg world grid it
+    became 12 km cells, and -- worse -- its clear air is transparent, so
+    RainViewer's coarse estimate went on showing THROUGH the mosaic
+    everywhere it was not raining. What you got was neither product.
+
+    As its own sheet on its own box, MRMS is the complete answer over its own
+    ground: the viewer samples the smallest sheet covering a pixel, so inside
+    a mosaic's footprint the mosaic decides, echo and clear air alike, and
+    RainViewer covers only what MRMS never claimed.
+
+    Each domain ships WHOLE, not clipped to the view. The first cut narrowed
+    them to the box in view to save pixels, which put a rectangular seam
+    across the middle of CONUS -- MRMS inside it, RainViewer's blocks outside
+    -- and moved that seam every time the map was panned. A whole domain at
+    this resolution is a couple of hundred kilobytes, which is a great deal
+    cheaper than a boundary that is not a real one.
+    """
+    import radar_mrms as RM
+    import sector_map as SM
+    out = []
+    for domain, bounds in RM.MRMS_DOMAIN_BOUNDS:
+        lo0, lo1 = max(bounds[0], extent[0]), min(bounds[1], extent[1])
+        la0, la1 = max(bounds[2], extent[2]), min(bounds[3], extent[3])
+        if lo1 - lo0 < 0.5 or la1 - la0 < 0.5:
+            continue
+        box = [lo0, lo1, la0, la1]
+        try:
+            frames = RM.panel_frames(box, n_frames=1, domain=domain)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("radar: MRMS %s unavailable (%s)",
+                        domain or "CONUS", e)
+            continue
+        if not frames:
+            continue
+        lon_c, lat_c, rgba, ts = frames[-1]
+        w, h = _sheet_size(box, ppd)
+        arr = SM.resample_rgba_to_extent(rgba, lon_c, lat_c, box, w, h)
+        if arr is not None:
+            out.append((arr, box, ts, "MRMS " + (domain or "CONUS")))
+    return out
+
+
+def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
+          mrms_ppd=MRMS_PPD):
+    """Where it is raining, as a coarse worldwide sheet plus the US mosaics
+    at their own resolution over their own boxes.
+
+    Both halves wear the SAME colortable -- RainViewer is decoded back to dBZ
+    and re-coloured through radar_mrms.colorize_field -- so a 50 dBZ core is
+    the same red on either side of a mosaic's edge, and on the rendered radar
+    products beside them.
+
+    Either half may be missing: MRMS only exists over its five domains, and a
+    globe of Europe is RainViewer's whole answer. Returns None when neither
+    came back.
+    """
+    ext = list(extent or WORLD_EXTENT)
+    sheets, sources, stamps = [], [], []
+    if world:
+        try:
+            got = _rainviewer_sheet(ext, ppd)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("radar: worldwide composite unavailable (%s)", e)
+            got = None
+        if got is not None:
+            arr, box, ts = got
+            sh = _sheet(arr, box, ts, "RainViewer worldwide", quantize=True)
+            if sh is not None:
+                sheets.append(sh)
+                sources.append("RainViewer worldwide")
+                stamps.append(ts)
+    if mrms:
+        for arr, box, ts, name in _mrms_sheets(ext, mrms_ppd):
+            sh = _sheet(arr, box, ts, name, quantize=True)
+            if sh is None:
+                continue
+            sheets.append(sh)
+            sources.append(name)
+            if ts:
+                stamps.append(str(ts))
+    if not sheets:
+        return None
+    return {"label": "Base reflectivity",
+            "valid": max(stamps) if stamps else "",
+            "source": " · ".join(sources),
+            "sheets": sheets}
+
+
+# ---------------------------------------------------------------------------
+# The NWS half: hazards as GEOMETRY
+# ---------------------------------------------------------------------------
+# How much of a polygon survives onto the wire. 0.02 deg is about two
+# kilometres -- finer than the county mesh the zone-based alerts are cut
+# from, so a warning box keeps its shape and a county-shaped advisory keeps
+# its county. Same tolerance fb_meso_global's contour tracer settles on and
+# for the same reason: past this the browser is drawing vertices it cannot
+# distinguish.
+HAZARD_TOL_DEG = 0.02
+
+
+def _thin_ring(ring, tol=HAZARD_TOL_DEG):
+    """A closed lon/lat ring, decimated by perpendicular distance.
+
+    Douglas-Peucker without shapely: this module is imported by a launcher
+    subprocess whose whole point is to be lighter than the plotting stack
+    (see wwa_overlay's own note on why fb_alerts_live exists), and a
+    forty-line recursion is cheaper than a geometry dependency.
+    """
+    # Three decimals, ~110 m: the thinning below works to 2 km, so a
+    # fourth decimal is a digit of noise on every vertex and a fifth of the
+    # wire on a national feed.
+    pts = [(round(float(p[0]), 3), round(float(p[1]), 3)) for p in ring
+           if p is not None and len(p) >= 2]
+    if len(pts) < 4:
+        return pts
+
+    def _rdp(seq):
+        if len(seq) < 3:
+            return seq
+        (x0, y0), (x1, y1) = seq[0], seq[-1]
+        dx, dy = x1 - x0, y1 - y0
+        den = math.hypot(dx, dy)
+        worst, wi = -1.0, 0
+        for i in range(1, len(seq) - 1):
+            x, y = seq[i]
+            d = (abs(dy * x - dx * y + x1 * y0 - y1 * x0) / den if den > 1e-12
+                 else math.hypot(x - x0, y - y0))
+            if d > worst:
+                worst, wi = d, i
+        if worst <= tol:
+            return [seq[0], seq[-1]]
+        return _rdp(seq[:wi + 1])[:-1] + _rdp(seq[wi:])
+
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
+    out = _rdp(pts)
+    return out if len(out) >= 3 else pts
+
+
+def _rings_wire(rings, tol=HAZARD_TOL_DEG):
+    out = []
+    for r in rings or []:
+        thin = _thin_ring(r, tol)
+        if len(thin) >= 3:
+            out.append([[p[0], p[1]] for p in thin])
+    return out
+
+
+def nws(extent=None, timeout=25, statements=True):
+    """Everything the National Weather Service has out over `extent`, as
+    colored polygons the browser draws.
+
+    Four feeds, the four the drawn hazard charts carry:
+
+        alerts   every active watch / warning / advisory / statement, in
+                 wwa_overlay's own color decision (decide_alert_color), so
+                 a Tornado Warning is the same red here as on the WWA chart
+        watches  the SPC's severe/tornado watch parallelograms
+        mcds     SPC Mesoscale Discussions
+        mpds     WPC Mesoscale Precipitation Discussions
+
+    US-only, because the feeds are: `extent` defaults to the box the NWS
+    actually issues over rather than the world, so a global overlay is not
+    136 alerts filtered against a planet. A failure in any one feed logs
+    and leaves that list empty -- three hazard layers beat none.
+    """
+    import wwa_overlay as W
+    # The NWS's own reach: CONUS, Alaska, Hawaii, the territories and the
+    # offshore marine zones. A world extent narrows to this rather than
+    # asking the feed about the Indian Ocean.
+    us = [-180.0, -60.0, 5.0, 75.0]
+    ext = list(extent or us)
+    if (ext[1] - ext[0]) > 179.0:
+        ext = us
+    out = {"alerts": [], "watches": [], "mcds": [], "mpds": [],
+           "extent": [round(float(v), 3) for v in ext], "valid": ""}
+    try:
+        alerts, valid = W.fetch_alerts(ext, timeout=timeout,
+                                       statements=statements)
+        out["valid"] = valid
+        for a in alerts:
+            rings = _rings_wire(a.get("rings"))
+            if not rings:
+                continue
+            event = a.get("event", "")
+            tier = W.alert_tier(event)
+            out["alerts"].append({
+                "event": event,
+                "color": a.get("color", "#FFFFFF"),
+                "sev": a.get("severity", ""),
+                "id": a.get("id", ""),
+                "headline": a.get("headline", ""),
+                "office": a.get("office", ""),
+                "zone": bool(a.get("zone")),
+                "tier": tier,
+                # The VTEC-ish code the drawn chart stamps a warning box
+                # with ("TO.W", "SV.W"), from wwa_overlay's own table -- so
+                # the globe's chips read the same as the chart's and the
+                # abbreviation is never re-derived in JavaScript.
+                "stamp": (W._stamp_text(event)
+                          if tier == W.TIER_WARNING else ""),
+                # A Statement is informational and sub-warning: the chart
+                # says so with a dashed outline (STATEMENT_DASH), and so
+                # does the globe.
+                "dash": bool(W._is_statement(event)),
+                "rings": rings,
+            })
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("nws: active alerts unavailable (%s)", e)
+    try:
+        feats = W.fetch_spc_watches()
+        for feat in feats:
+            rings = [r for r in W._geojson_rings(feat.get("geometry"))
+                     if len(r) >= 3 and W._ring_hits_extent(r, ext)]
+            if not rings:
+                continue
+            rec = W._watch_record(feat.get("properties", {}) or {})
+            rec["rings"] = _rings_wire(rings)
+            out["watches"].append(rec)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("nws: SPC watches unavailable (%s)", e)
+    for key, fetch, color, tagfmt in (
+            ("mcds", W.fetch_spc_mcds, W.MD_COLOR, "MD %s"),
+            ("mpds", W.fetch_wpc_mpds, W.MPD_COLOR, "MPD %s")):
+        try:
+            for feat in fetch():
+                rings = [r for r in W._geojson_rings(feat.get("geometry"))
+                         if len(r) >= 3 and W._ring_hits_extent(r, ext)]
+                if not rings:
+                    continue
+                p = feat.get("properties", {}) or {}
+                num = str(p.get("product_num") or p.get("number") or
+                          p.get("num") or "").strip()
+                out[key].append({
+                    "num": num, "color": color,
+                    "label": (tagfmt % num) if num else tagfmt.split(" ")[0],
+                    "concerning": str(p.get("concerning", "") or "").strip(),
+                    "rings": _rings_wire(rings),
+                })
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("nws: %s unavailable (%s)", key, e)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The bundle
+# ---------------------------------------------------------------------------
+WANTS = ("sat", "radar", "nws")
+
+
+def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
+           sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None):
+    """The three overlays as one wire object. A layer that was not asked
+    for is ABSENT; one that was asked for and failed is None. The viewer
+    reads the difference -- no switch versus a dead switch.
+
+    `focus` is the box the reader is actually looking at. The raster layers
+    add a second, much finer sheet over it; the hazards ignore it, being
+    geometry that is already crisp at any zoom."""
+    want = tuple(w for w in (want or ()) if w in WANTS)
+    out = {"built": _now_z()}
+    if focus is not None:
+        out["focus"] = [round(float(v), 3) for v in focus[:4]]
+    if "sat" in want:
+        try:
+            out["sat"] = satellite(extent, product=sat_product, ppd=sat_ppd,
+                                   focus=focus)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("overlay: satellite failed (%s)", e)
+            out["sat"] = None
+    if "radar" in want:
+        try:
+            # No focus: the mosaics ship whole at their own resolution, so
+            # there is no seam for a focus box to move around (see
+            # _mrms_sheets). Only the cloud field, which really is global,
+            # needs a second sheet over the ground in view.
+            out["radar"] = radar(extent, ppd=radar_ppd)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("overlay: radar failed (%s)", e)
+            out["radar"] = None
+    if "nws" in want:
+        try:
+            out["nws"] = nws(extent)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("overlay: NWS hazards failed (%s)", e)
+            out["nws"] = None
+    return out
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="Build the globe's satellite / radar / NWS overlay "
+                    "bundle as JSON.")
+    ap.add_argument("out", help="where to write the JSON bundle")
+    ap.add_argument("--want", default=",".join(WANTS),
+                    help="comma list of sat,radar,nws (default: all three)")
+    ap.add_argument("--extent", nargs=4, type=float,
+                    metavar=("W", "E", "S", "N"),
+                    help="lon/lat box (default: the world)")
+    ap.add_argument("--sat-product", default=SAT_DEFAULT_PRODUCT,
+                    help="SLIDER product code for the satellite layer")
+    ap.add_argument("--sat-ppd", type=float, default=SAT_PPD)
+    ap.add_argument("--radar-ppd", type=float, default=RADAR_PPD)
+    ap.add_argument("--focus", nargs=4, type=float,
+                    metavar=("W", "E", "S", "N"),
+                    help="the box in view; the raster layers add a finer "
+                         "sheet over it")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(levelname)s %(message)s")
+    data = bundle(extent=a.extent,
+                  want=tuple(w.strip() for w in a.want.split(",")),
+                  sat_product=a.sat_product, sat_ppd=a.sat_ppd,
+                  radar_ppd=a.radar_ppd, focus=a.focus)
+    tmp = a.out + ".part"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, separators=(",", ":"))
+    os.replace(tmp, a.out)
+    for k in WANTS:
+        v = data.get(k, "absent")
+        log.info("%s: %s", k,
+                 "not asked" if v == "absent" else
+                 "unavailable" if v is None else
+                 (" + ".join(f"{sh['source'] or 'sheet'} "
+                              f"{len(sh['img']) // 1024} KB"
+                              for sh in v["sheets"])
+                  if "sheets" in v else
+                  f"{len(v.get('alerts', []))} alerts, "
+                  f"{len(v.get('watches', []))} watches, "
+                  f"{len(v.get('mcds', []))} MD, "
+                  f"{len(v.get('mpds', []))} MPD"))
+    log.info("wrote %s (%.1f MB)", a.out, os.path.getsize(a.out) / 1e6)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

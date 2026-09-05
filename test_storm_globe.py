@@ -1762,6 +1762,121 @@ def test_the_key_isotherm_survives_the_zoom_thinning(page):
     assert got["named"] > 0, "the key isotherm was drawn but never named"
 
 
+@pytest.fixture(scope="module")
+def sfc_page(tmp_path_factory):
+    """A SURFACE page: the mesoanalysis globe's own isobar and isotherm
+    families, on a small enough frame that the viewer opens already zoomed
+    past the rung thinning. Same template as the storm page, a different
+    line treatment on it -- which is the thing under test."""
+    import numpy as np
+    import fb_meso_global as MG
+    lon = np.arange(-100.0, -80.0, 0.25)
+    lat = np.arange(30.0, 45.0, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    g_p = 1013.0 - 20.0 * np.exp(
+        -(((gx + 90.0) / 6.0) ** 2 + ((gy - 37.0) / 4.0) ** 2))
+    temp = 40.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 45.0
+    t = fb_meso_web.tile(
+        gx, gy, np.zeros_like(gx), np.zeros_like(gx),
+        name="Probe", source="probe",
+        hgt_lines=MG._mslp_lines(gx, gy, g_p), hgt_unit="mb",
+        iso=MG._sfc_isotherms(gx, gy, temp), iso_unit="\u00b0F",
+        iso_step=MG.SFC_ISOTHERM_STEP,
+        field=temp,
+        fmeta={"label": "2 m Temperature (\u00b0F)", "lo": MG.SFC_TEMP_LO,
+               "hi": MG.SFC_TEMP_HI, "ramp": MG._ga_temp_ramp(),
+               "ticks": [float(v) for v in range(-40, 121, 10)]},
+        step_deg=0.25)
+    d = tmp_path_factory.mktemp("sfc")
+    return fb_meso_web.emit(str(d), "sfc", [t],
+                            meta={"title": "probe", "source": "probe",
+                                  "valid": "now"})
+
+
+def test_the_surface_isotherms_wear_the_charts_own_treatment(sfc_page):
+    """draw_labeled_isotherms inverted against every other contour family
+    on the page: the line and its number take the colour of that value on
+    the fill's colorbar, and the casing is WHITE.
+
+    Which is not a style preference. A fixed ink disappears at one end or
+    the other of a ramp running violet through deep red, and an isotherm
+    that vanishes over the ground it describes is worth nothing. So the
+    census is on the COLOURS: every core a hex the builder computed, every
+    number drawn in its own line's hex, and no dash under any of them --
+    the dashed dark line is the SST page's family and must not leak into
+    this one."""
+    got = _run(sfc_page, r"""
+      const ops = r.ops('cv');
+      const hex = /^#[0-9a-f]{6}$/i;
+      const txt = o => String(o.args[0]);
+      const cores = ops.filter(o => o.op === 'stroke' && hex.test(String(o.stroke))
+                                 && Math.abs(o.lw - 0.9) < 0.01);
+      console.log(JSON.stringify({
+        cores: cores.map(o => o.stroke),
+        casings: ops.filter(o => o.op === 'stroke'
+                              && o.stroke === 'rgba(255,255,255,.85)'
+                              && Math.abs(o.lw - 2.0) < 0.01).length,
+        labels: ops.filter(o => o.op === 'fillText' && /\u00b0F$/.test(txt(o)))
+                   .map(o => [txt(o), String(o.fill)]),
+        sstDark: ops.filter(o => o.op === 'stroke' &&
+                                 o.stroke === 'rgba(10,14,20,.85)').length,
+        isobars: ops.filter(o => o.op === 'fillText' && / mb$/.test(txt(o)))
+                    .length,
+      }));
+    """)
+    assert got["cores"], "no isotherm drew in its colorbar colour"
+    assert got["casings"] >= len(got["cores"]), \
+        "an isotherm core drew without its white casing"
+    assert got["sstDark"] == 0, \
+        "the SST page's dark dashed family leaked onto the surface chart"
+    assert got["labels"], "the isotherms drew but were never named"
+    for text, fill in got["labels"]:
+        assert fill in got["cores"], \
+            f"{text} was set in {fill}, which is not one of its line's colours"
+    assert got["isobars"], "the isobars stopped labelling themselves"
+
+
+def test_the_sst_isotherms_keep_their_own_look(page):
+    """The two families share one channel and must not share a look: a
+    line with no colour on it is still the SST page's thin dark dashed
+    isotherm, not a colourless version of the surface chart's."""
+    got = _run(page, r"""
+      const ops = r.ops('cv');
+      const hex = /^#[0-9a-f]{6}$/i;
+      console.log(JSON.stringify({
+        dark: ops.filter(o => o.op === 'stroke' &&
+                              o.stroke === 'rgba(10,14,20,.85)').length,
+        coloured: ops.filter(o => o.op === 'stroke' && hex.test(String(o.stroke))
+                                && Math.abs(o.lw - 0.9) < 0.01).length,
+      }));
+    """)
+    assert got["dark"] > 0, "the SST isotherms stopped drawing"
+    assert got["coloured"] == 0, \
+        "the surface chart's coloured family leaked onto the SST page"
+
+
+def test_the_rung_thinning_counts_in_the_ladders_own_step(sfc_page):
+    """At world scale the rungs pack solid and every second one drops. Which
+    ones drop has to be counted in the LADDER'S step: the old rule divided
+    by a hardcoded 2, so on a 5 degF ladder -40/-35/-30 scored -20/-18/-15
+    and the survivors were an arbitrary subset that reshuffled with the
+    zoom instead of a clean every-other-rung."""
+    import json as _json
+    import re as _re
+    d = _json.loads(_re.search(r'id="fb-data">(.*?)</script>',
+                               open(sfc_page, encoding="utf-8").read(),
+                               _re.S).group(1).replace("<\\/", "</"))
+    t = [x for x in d["tiles"] if x.get("iso")][0]
+    assert t["iso_step"] == 5.0 and t["iso_unit"] == "\u00b0F"
+    # Every rung is a multiple of the step, so halving the ladder by
+    # round(v / step) % 2 keeps a strictly alternating set.
+    vals = sorted({l["v"] for l in t["iso"]})
+    kept = [v for v in vals if not round(v / t["iso_step"]) % 2]
+    assert kept, "the thinning kept nothing"
+    assert all(abs(b - a) == 2 * t["iso_step"]
+               for a, b in zip(kept, kept[1:])), kept
+
+
 def test_the_graticule_is_dashed_and_says_where_it_is(page):
     """An unlabeled grid on a sphere you can spin tells you a line is there
     and nothing about where you are. Marks ride the centre cross -- meridians
@@ -1832,17 +1947,29 @@ def field_page(tmp_path_factory):
 
 def test_a_field_page_has_no_storm_layer_at_all(field_page):
     """The storm block rides the SAME viewer. Every entry point in it must be
-    inert on a payload that has no storms -- not merely harmless."""
+    inert on a payload that has no storms -- not merely harmless.
+
+    The RACK is no longer the test for that. It used to be: a field page had
+    nothing to switch, so the rack stayed hidden and "hidden" stood in for
+    "no storm layer". The live overlays and the field-fill switch gave a
+    field page things of its own to switch (see test_globe_overlays), so the
+    rack opens on both kinds of page now and the test asks the question it
+    always meant: are there STORM rows in it, and does the storm block draw
+    anything.
+    """
     got = _run(field_page, """
       console.log(JSON.stringify({
-        rack: r.el('lay').style.display,
+        rows: (r.el('lay').innerHTML.match(/data-k="([a-z]+)"/g) || [])
+                .map(x => x.slice(8, -1)),
         layer: typeof r.window.FB_LAYER,
         pick: r.window.FB_TAKE_PICK(),
         markers: census().markers,
         gtwo: census().gtwo,
       }));
     """)
-    assert got["rack"] == "none", "the layer rack opened on a field page"
+    storm_rows = {"env", "storms", "invest", "hist", "fcst", "cone", "r34",
+                  "radii", "cons", "det", "ens", "gtwo", "names"}
+    assert not storm_rows & set(got["rows"]), got["rows"]
     assert got["pick"] is None
     assert got["markers"] == 0 and got["gtwo"] == 0
 

@@ -537,6 +537,15 @@ class MesoPanel(QWidget):
         self._globe_keep_btn = None
         self._globe_path = ""
         self._globe_landed = False
+        # Fingerprint of the VIEWER the live page was built from (the baked
+        # file minus its payload). A swap may only carry data into a page
+        # drawing it the same way; see _viewer_sig / _swap_payload.
+        self._globe_sig = None
+        # Which overlay bundle the LIVE page already holds. The bundle is
+        # megabytes and a product click is a payload swap, so it is handed
+        # over only when the page has not got this one — see
+        # _push_globe_overlay.
+        self._globe_overlay_stamp = None
         # True once the pane's viewer page is loaded AND answers to
         # window.FB_LOAD — from then on, product switches are payload swaps
         # into the live page (camera survives, no flash), never navigations.
@@ -1085,6 +1094,10 @@ class MesoPanel(QWidget):
             "synoptic scale it is a bright mesh over the field you opened the "
             "chart to read.")
         self.roads.toggled.connect(self._on_when)
+        # ...and the GLOBE, live: the road net is baked into every viewer
+        # page, so this half is a repaint rather than the chart re-render
+        # the line above pays for. Same two-audience wiring Boxology has.
+        self.roads.toggled.connect(lambda _on: self._push_globe_roads())
         row.addWidget(self.roads)
 
         # APPENDED after Roads, keeping this row's convention. The stuck-Roads
@@ -1208,6 +1221,109 @@ class MesoPanel(QWidget):
             "on redraws itself when its fresh build lands. Turn it off on "
             "a slow or metered connection.")
         row.addWidget(self.globe_auto)
+
+        # APPENDED last, same convention as every switch above it.
+        #
+        # ON by default, like Temps and for the opposite half of its reason:
+        # Temps opens checked because turning it off costs a re-render, and
+        # this opens checked because turning it off costs NOTHING. The
+        # isotherms are already in the payload and the viewer draws them
+        # from a layer flag, so this is a live declutter switch rather than
+        # a build option -- which is also why it is not gated to the one
+        # product that ships them. A page with no isotherms in it takes the
+        # call and has nothing to hide.
+        self.globe_iso = QCheckBox("Isotherms")
+        self.globe_iso.setChecked(True)
+        self.globe_iso.setToolTip(
+            "Surface Analysis globe: draw the chart's own 5 \u00b0F "
+            "isotherms over the temperature fill, each line in the colour "
+            "its value has on the colorbar. Turn them off for a clean read "
+            "of the isobars alone \u2014 instant either way, the lines are "
+            "already in the page. Other parameters have none and ignore "
+            "this.")
+        # Live, like Boxology: the flag drives the viewer's own layer switch
+        # (window.FB_LAYER), so no rebuild and no reload.
+        self.globe_iso.toggled.connect(lambda _on: self._push_globe_iso())
+        row.addWidget(self.globe_iso)
+
+        # APPENDED last, same convention as every switch above it.
+        #
+        # THE LIVE OVERLAYS. Until now the only way to see the sky over an
+        # analysis was to render a product that draws it: the satellite tab
+        # for imagery, the WWA chart for the hazards, and neither of them on
+        # the globe you were actually reading. These three put all of it on
+        # the globe, live, and they are the same feeds those products draw
+        # from -- CIRA SLIDER for the imagery, MRMS + RainViewer for the
+        # echoes, the NWS alert feed and the SPC/WPC discussion feeds for
+        # the polygons (see fb_globe_overlays).
+        #
+        # OFF by default, all three, unlike Isotherms. Each one is a live
+        # network fetch on a short rota, and a switch that starts on is a
+        # switch that fetches for someone who never asked. Turning one on
+        # is instant if the bundle is warm and about half a minute if it is
+        # not -- the panel says which.
+        #
+        # They are LAYER switches, not build options: the page already has
+        # the bundle when they flip, so the map redraws in place (the same
+        # window.FB_LAYER road Isotherms takes). What they also do is tell
+        # the launcher whether anything wants refreshing at all, which is
+        # what keeps a globe nobody is overlaying off the network.
+        self.globe_sat = QCheckBox("🛰 Satellite")
+        self.globe_sat.setChecked(False)
+        self.globe_sat.setToolTip(
+            "Drape live CLOUD over the analysis — the IR window channel in "
+            "the suite's own enhancement, transparent where the scene is "
+            "warm, so the field and the terrain underneath keep reading. "
+            "Cold tops come through solid and coloured; the ground does not "
+            "come through at all.\n\n"
+            "All five geostationary birds, so the ring is complete. "
+            "GOES-19, GOES-18 and Himawari come off CIRA SLIDER as "
+            "calibrated counts and are read straight as temperature; the "
+            "two Meteosats come off EUMETView as a rendering with no counts "
+            "in it, and are fitted onto their neighbours' temperatures over "
+            "the ground they share — so the whole mosaic is one scale in "
+            "one enhancement.\n\n"
+            "A single window channel has no clear-sky reference, so low "
+            "stratus comes through faint and a polar-night surface can read "
+            "as cloud; and every disk fades out toward its limb, where the "
+            "view angle makes the temperature unreliable. A new frame every "
+            "ten minutes; the header says how old the one on screen is.")
+        self.globe_sat.toggled.connect(
+            lambda on: self._on_overlay_toggled("sat", on))
+        row.addWidget(self.globe_sat)
+
+        self.globe_radar = QCheckBox("📡 Radar")
+        self.globe_radar.setChecked(False)
+        self.globe_radar.setToolTip(
+            "Drape live base reflectivity over the analysis: the NOAA MRMS "
+            "mosaics over the US and its territories, RainViewer's "
+            "worldwide composite everywhere else — both painted through the "
+            "SAME colortable the rendered radar products use, so a 50 dBZ "
+            "core is the same red here as on the PNG.\n\n"
+            "Each mosaic rides at its own resolution over its own ground, "
+            "so inside CONUS (and Alaska, Hawaii, the Caribbean, Guam) what "
+            "you are reading is MRMS — echoes and clear air both. The "
+            "worldwide composite covers only what MRMS never claimed.\n\n"
+            "Refreshed in the background while it is on.")
+        self.globe_radar.toggled.connect(
+            lambda on: self._on_overlay_toggled("radar", on))
+        row.addWidget(self.globe_radar)
+
+        self.globe_nws = QCheckBox("⚠ NWS")
+        self.globe_nws.setChecked(False)
+        self.globe_nws.setToolTip(
+            "Overlay what the National Weather Service has out right now: "
+            "every active watch, warning and advisory in its own colour, "
+            "the SPC's watch boxes, and the SPC / WPC mesoscale "
+            "discussions — the same polygons and the same palette the "
+            "WWA and Mesoscale Discussion charts draw, shipped as geometry "
+            "so they stay crisp at any zoom.\n\n"
+            "Hover a polygon and the readout names it. The rack on the map "
+            "splits the three families if you want only one of them.")
+        self.globe_nws.toggled.connect(
+            lambda on: self._on_overlay_toggled("nws", on))
+        row.addWidget(self.globe_nws)
+
         # Captions start their own line rather than tucking onto the end of
         # the last one -- "Region" labels the combo AFTER it. Same rule the
         # Satellite & Radar rail keeps.
@@ -2376,7 +2492,7 @@ class MesoPanel(QWidget):
             # product switch and every auto-refresh repaint rides this —
             # the page load below is only ever paid once per pane.
             self._globe_path = path
-            self._push_globe_box()
+            self._push_globe_switches()
         elif os.path.abspath(path) != os.path.abspath(self._globe_path or "-"):
             self._globe_path = path
             self._globe_web_ready = False
@@ -2411,6 +2527,11 @@ class MesoPanel(QWidget):
         baked before the one-viewer refactor doesn't, and 'swapping' into it
         would run a harmless no-op while the screen kept the old product."""
         self._globe_web_ready = False
+        # A page that has just loaded holds no overlay bundle -- it is a
+        # fresh document. Forgetting what the OLD one was given is what
+        # makes _push_globe_switches below hand it over again; without this
+        # the satellite came back only when the next fetch landed.
+        self._globe_overlay_stamp = None
         # A load that FINISHED, however it went: the boot window is waiting
         # to stop waiting, and a page that failed is not going to get better
         # for being sat on. Only the FB_LOAD road below cares whether it
@@ -2427,7 +2548,11 @@ class MesoPanel(QWidget):
         def _arm(has):
             self._globe_web_ready = bool(has)
             if has:
-                self._push_globe_box()
+                # Remember WHICH viewer is now live, so a later swap can tell
+                # that a newer-baked page draws differently and navigate
+                # instead of pouring new data into old drawing code.
+                self._globe_sig = self._viewer_sig(self._globe_path)
+                self._push_globe_switches()
         try:
             run("typeof window.FB_LOAD === 'function'", _arm)
         except Exception:                                      # noqa: BLE001
@@ -2475,17 +2600,196 @@ class MesoPanel(QWidget):
         thickness payload ships (window.FB_BOX). The switch is the GUI's
         Boxology checkbox — the same opt-in the chart's --boxology is; a
         page without the channel takes the call as a no-op."""
+        on = "true" if self.boxology.isChecked() else "false"
+        self._run_js("window.FB_BOX && window.FB_BOX(" + on + ");")
+
+    def _push_globe_iso(self):
+        """Tell the loaded viewer whether to draw the isotherms its payload
+        ships (window.FB_LAYER, the viewer's own layer switch — the same
+        entry point the storm page's rack drives). The switch is the GUI's
+        Isotherms checkbox; a page whose tiles carry no isolines takes the
+        call and has nothing to turn off."""
+        on = "true" if self.globe_iso.isChecked() else "false"
+        self._run_js("window.FB_LAYER && window.FB_LAYER('iso', " + on + ");")
+
+    # -- the live overlays --------------------------------------------------
+    # Which panel switch drives which of the viewer's own layers. The NWS
+    # switch drives THREE (warnings, SPC watches, discussions) because it is
+    # one question at the panel's altitude -- "show me the hazards" -- and
+    # three at the map's, where a reader who wants only the watch boxes can
+    # untick the other two on the rack without the panel arguing back.
+    OVERLAY_LAYERS = {"sat": ("sat",), "radar": ("radar",),
+                      "nws": ("wwa", "spcww", "disc")}
+
+    def _overlay_switch(self, key):
+        return getattr(self, {"sat": "globe_sat", "radar": "globe_radar",
+                              "nws": "globe_nws"}[key], None)
+
+    def overlay_wanted(self):
+        """Which overlay layers the panel is asking for, as a tuple in
+        fb_globe_overlays' own order. The launcher reads this to decide
+        whether anything wants fetching at all -- a globe nobody is
+        overlaying must not touch the network."""
+        out = []
+        for key in ("sat", "radar", "nws"):
+            sw = self._overlay_switch(key)
+            if sw is not None and sw.isChecked():
+                out.append(key)
+        return tuple(out)
+
+    def _run_js(self, js, cb=None):
+        """Run a line of JS in the loaded viewer, if there is one. Every
+        live switch goes through here: the page may not exist yet (no
+        WebEngine, a stub view under test, a pane not built), and none of
+        the switches is worth an exception.
+
+        `cb` takes the expression's value when one is wanted back. It fires
+        LATER, on the UI thread — QWebEngine has no synchronous read — so a
+        caller that needs an answer has to be written around that and not
+        around a return value."""
         web = self._globe_web
         page = getattr(web, "page", None) if web is not None else None
         page = page() if callable(page) else None
         run = getattr(page, "runJavaScript", None)
         if run is None:
-            return
-        on = "true" if self.boxology.isChecked() else "false"
+            return False
         try:
-            run("window.FB_BOX && window.FB_BOX(" + on + ");")
+            run(js, cb) if cb is not None else run(js)
         except Exception:                                      # noqa: BLE001
-            pass
+            return False
+        return True
+
+    def globe_view_box(self, cb):
+        """Ask the loaded viewer what ground it is showing, and hand the
+        answer to `cb` as [W, E, S, N] (or None).
+
+        Asked of the PAGE, not tracked here: the camera lives in the viewer,
+        and a flat sector, a sphere and a polar disc each answer the question
+        differently (see window.FB_VIEW). Asynchronous, because QWebEngine
+        has no synchronous read -- the caller is the overlay fetcher, which
+        was going to run in a subprocess anyway.
+        """
+        import json
+
+        def _got(text):
+            try:
+                v = json.loads(text or "null")
+                cb([float(v["lon0"]), float(v["lon1"]),
+                    float(v["lat0"]), float(v["lat1"])] if v else None)
+            except (TypeError, ValueError, KeyError):
+                cb(None)
+
+        if not self._run_js(
+                "JSON.stringify(window.FB_VIEW ? window.FB_VIEW() : null)",
+                _got):
+            cb(None)
+
+    def _on_overlay_toggled(self, key, on):
+        """One of the three overlay switches moved.
+
+        Two things have to happen and they are on different clocks. The
+        LAYER flips immediately -- the page already holds the bundle, so
+        this is a repaint, not a fetch. The BUNDLE is the launcher's
+        business: it may be warm (nothing to do), stale, or absent, and
+        only it knows which, so this asks and lets it answer on its own
+        thread.
+        """
+        for layer in self.OVERLAY_LAYERS.get(key, ()):
+            self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s);"
+                         % (layer, "true" if on else "false"))
+        owner = self._owner
+        ask = getattr(owner, "globe_overlay_wake", None)
+        if on and callable(ask):
+            ask()
+        if on:
+            self.status.setText(
+                {"sat": "\U0001f6f0 Satellite: draping the live mosaic…",
+                 "radar": "\U0001f4e1 Radar: draping live reflectivity…",
+                 "nws": "⚠ NWS: fetching active hazards…"}[key])
+
+    def _push_globe_overlay(self, force=False):
+        """Hand the launcher's overlay bundle to the loaded viewer.
+
+        The bundle is megabytes and the payload swap that changes PRODUCT
+        happens every time you click a parameter, so it is pushed only when
+        the page does not already have THIS one: `_globe_overlay_stamp` is
+        what the live page was last given, cleared on a real page load (a
+        fresh page holds nothing) and on a fresh fetch.
+        """
+        owner = self._owner
+        blob = getattr(owner, "globe_overlay_json", None) if owner else None
+        blob = blob() if callable(blob) else blob
+        if not blob:
+            return False
+        stamp = hash(blob)
+        if not force and stamp == getattr(self, "_globe_overlay_stamp", None):
+            return True
+        if not self._run_js("window.FB_OVERLAY && window.FB_OVERLAY("
+                            + blob + ");"):
+            return False
+        self._globe_overlay_stamp = stamp
+        return True
+
+    def _push_globe_overlay_layers(self):
+        """The three switches as the viewer's five layer flags. Pushed
+        after the bundle, and again after every payload swap: the viewer
+        keeps the bundle across a swap (the weather does not change because
+        you changed level), but a page that has just LOADED starts with
+        every overlay off and has to be told what the panel is asking
+        for."""
+        wanted = self.overlay_wanted()
+        for key, layers in self.OVERLAY_LAYERS.items():
+            on = "true" if key in wanted else "false"
+            for layer in layers:
+                self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s);"
+                             % (layer, on))
+
+    def _push_globe_roads(self):
+        """Tell the loaded viewer whether to draw the road net it ships.
+        The switch is the panel's own Roads checkbox — the same one that
+        decides whether a rendered chart gets roads; on the globe it costs
+        a repaint instead of a model fetch, and the viewer holds it off
+        until the zoom earns it either way."""
+        on = "true" if self.roads.isChecked() else "false"
+        self._run_js("window.FB_LAYER && window.FB_LAYER('roads', "
+                     + on + ");")
+
+    def _push_globe_switches(self):
+        """Every live switch this panel holds over the loaded viewer, in one
+        call — so a new one is wired at the two places state has to be
+        pushed (a page arming, a payload swapped beneath it) by being added
+        HERE, rather than by remembering both sites again."""
+        self._push_globe_box()
+        self._push_globe_iso()
+        self._push_globe_roads()
+        self._push_globe_overlay()
+        self._push_globe_overlay_layers()
+
+    _DATA_TAG = '<script type="application/json" id="fb-data">'
+
+    @classmethod
+    def _split_baked(cls, html):
+        """A baked page as (viewer, payload): everything that DRAWS, and the
+        JSON blob it draws. Raises ValueError when the page carries no
+        payload tag, which is the caller's cue that it cannot be swapped."""
+        i = html.index(cls._DATA_TAG) + len(cls._DATA_TAG)
+        j = html.index("</script>", i)
+        return html[:i] + html[j:], html[i:j].strip()
+
+    @classmethod
+    def _viewer_sig(cls, path):
+        """Fingerprint of the VIEWER a built page carries — the file with its
+        payload cut out, so two pages of the same vintage match however
+        different their weather is. None when the page cannot be read or has
+        no payload tag."""
+        import hashlib
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                viewer, _blob = cls._split_baked(fh.read())
+        except (OSError, ValueError):
+            return None
+        return hashlib.blake2b(viewer.encode("utf-8", "replace"),
+                               digest_size=16).hexdigest()
 
     def _swap_payload(self, path):
         """Hand a built page's payload to the ALREADY LOADED viewer via
@@ -2494,7 +2798,19 @@ class MesoPanel(QWidget):
         auto-refresh rebuild of the product on screen repaints without a
         flash. Returns False whenever the live-page road isn't open (first
         load, no WebEngine, a stub web view in tests, a malformed file),
-        and the caller falls back to setUrl/reload."""
+        and the caller falls back to setUrl/reload.
+
+        REFUSES a page built from a DIFFERENT VIEWER than the live one. A
+        swap replaces the data and nothing else, so a page loaded before
+        gui_web/meso_globe.html changed keeps drawing the old way forever
+        while the numbers underneath it go on refreshing — and because the
+        swap road is tried FIRST and wins whenever the page is live, no
+        product switch ever navigates to collect the new viewer. That is how
+        new station fields (ICAO / ceiling / visibility / flight category)
+        stayed invisible for a whole session against freshly built pages
+        that carried them: the pane had landed on a page baked before the
+        viewer changed. Falling through to setUrl/reload here costs one page
+        load, once, the first time a newer viewer shows up."""
         if not self._globe_web_ready or self._globe_web is None:
             return False
         page = getattr(self._globe_web, "page", None)
@@ -2502,19 +2818,21 @@ class MesoPanel(QWidget):
         run = getattr(page, "runJavaScript", None)
         if run is None:
             return False
-        tag = '<script type="application/json" id="fb-data">'
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                html = fh.read()
-            i = html.index(tag) + len(tag)
-            j = html.index("</script>", i)
+                viewer, blob = self._split_baked(fh.read())
         except (OSError, ValueError):
             return False
-        blob = html[i:j].strip()
         # payload_json escapes </ so the first close tag above is the real
         # one, and the blob is a JS-legal object literal as it stands.
         if not blob.startswith("{"):
             return False
+        if self._globe_sig is not None:
+            import hashlib
+            sig = hashlib.blake2b(viewer.encode("utf-8", "replace"),
+                                  digest_size=16).hexdigest()
+            if sig != self._globe_sig:
+                return False       # newer/older viewer — load it, don't swap
         try:
             run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")
         except Exception:                                      # noqa: BLE001
@@ -2611,6 +2929,73 @@ class MesoPanel(QWidget):
             self.status.setText(
                 f"\U0001f310 Saved to {os.path.basename(os.path.dirname(kept))}/"
                 f"{os.path.basename(kept)}.")
+            self._bake_overlay_into(kept)
+
+    def _bake_overlay_into(self, kept):
+        """Fold the LIVE overlays into a globe that has just been saved.
+
+        The kept file is a copy of the preview, and the preview holds no
+        overlays by design -- they are pushed into the running page and
+        never written to disk, so a 45-minute rebuild does not decide how
+        old the satellite is. That is right for the file the app keeps
+        reloading and wrong for the file you asked it to keep: a saved globe
+        of a warned squall line that opens with no warnings on it is not the
+        map that was saved.
+
+        So the COPY, and only the copy, gets the bundle spliced into its
+        payload, along with which layers were showing. Textual rather than
+        parsed: the payload is a 25 MB JSON object and this needs to add one
+        key to it, not read it. Best-effort throughout -- the save has
+        already succeeded and been reported, and a page that could not be
+        rewritten is still the map, minus its overlay.
+        """
+        owner = self._owner
+        blob = getattr(owner, "globe_overlay_json", None) if owner else None
+        blob = blob() if callable(blob) else blob
+        if not blob or not self.overlay_wanted():
+            return
+        # WHICH LAYERS, from the page rather than from the panel. The rack
+        # carries switches the panel does not have -- the field fill, the
+        # road net -- and the saved file has to open the way the screen
+        # looked, not the way the three panel checkboxes did.
+        self._run_js("JSON.stringify(window.FB_LAYER ? window.FB_LAYER() : {})",
+                     lambda ly: self._write_baked(kept, blob, ly))
+
+    def _write_baked(self, kept, blob, layers_json):
+        """Splice `blob` into the saved page's payload as its `overlays`
+        key, with the layers that were showing beside it."""
+        import json
+        try:
+            on = sorted(k for k, v in
+                        (json.loads(layers_json or "{}") or {}).items()
+                        if v is True)
+        except (TypeError, ValueError):
+            on = []
+        body = blob.strip()
+        if not (body.startswith("{") and body.endswith("}")):
+            return
+        inner = body[1:-1].strip()
+        bundle = "{" + (inner + "," if inner else "") \
+                 + '"on":' + json.dumps(on) + "}"
+        try:
+            with open(kept, "r", encoding="utf-8") as fh:
+                html = fh.read()
+            i = html.index(self._DATA_TAG) + len(self._DATA_TAG)
+            j = html.index("</script>", i)
+            data = html[i:j].strip()
+            if not data.startswith("{"):
+                return
+            rest = data[1:].lstrip()
+            # A payload with no other keys would take a trailing comma and
+            # stop being JSON. It cannot happen on a real globe -- every
+            # emit carries meta, theme and tiles -- and costs one branch to
+            # be sure of.
+            out = (html[:i] + '{"overlays":' + bundle
+                   + ("," + rest if rest != "}" else "}") + html[j:])
+            with open(kept, "w", encoding="utf-8") as fh:
+                fh.write(out)
+        except (OSError, ValueError):
+            pass          # the save stands; only the overlay did not ride
 
     def _keep_globe_preview(self, label):
         """MINIMAL on the globe: the pane as a picture, into the preview

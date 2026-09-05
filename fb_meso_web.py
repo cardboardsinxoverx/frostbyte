@@ -164,7 +164,8 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
          hgt_unit="dam", centers=None, obs=None, step_deg=None,
          tlines=None, box=None, box_meta=None,
-         pcp=None, pcp_meta=None, topo=None, topo_meta=None):
+         pcp=None, pcp_meta=None, topo=None, topo_meta=None,
+         iso=None, iso_unit="", iso_step=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -317,6 +318,30 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         # What the contour labels SAY: dam for the height ladders, mb for
         # the surface chart's isobars riding the same channel.
         "hgt_unit": str(hgt_unit),
+        # Isolines of the tile's OWN field, on its own ladder — the surface
+        # chart's 5 °F isotherms, the SST page's 2 °C ones. A SEPARATE
+        # channel from `hgt` because it is a different line family wearing
+        # a different treatment: `hgt` is the pressure/height line and
+        # always draws draw_isobars' heavy black-on-white, while an
+        # isotherm over a temperature fill is thin: dark and dashed by
+        # default (the SST page), or — where the builder ships a `c` with
+        # the line — drawn solid in the colour that value has on the
+        # fill's own colorbar and cased in white, which is what
+        # draw_labeled_isotherms does on the surface chart.
+        #
+        # `iso_step` is the ladder's interval, and it is on the wire rather
+        # than inferred in the browser because it is what the viewer thins
+        # by when a world frame packs the rungs solid: it has to know that
+        # the rung between 30 °F and 40 °F is 35, not some multiple it
+        # guessed from the values that happened to trace today.
+        "iso": [{"v": round(float(ln["v"]), 2),
+                 "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                         for p in ln["pts"]],
+                 **({"c": str(ln["c"])} if ln.get("c") else {}),
+                 **({"key": True} if ln.get("key") else {})}
+                for ln in (iso or []) if len(ln.get("pts", [])) >= 2],
+        "iso_unit": str(iso_unit),
+        "iso_step": (float(iso_step) if iso_step else None),
         # Surface-analysis extras: field-derived H/L pressure centers, and
         # the measured obs (buoys, METARs) as station points the viewer
         # draws zoom-gated. Both arrive pre-rounded from fb_meso_global.
@@ -420,6 +445,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "shape": None, "speed": None, "u": None, "v": None,
          "fld": None, "fmeta": None, "marks": [],
          "hgt_unit": "dam", "centers": [], "obs": [],
+         "iso": [], "iso_unit": "", "iso_step": None,
          "axes": [], "cores": [], "hgt": [], "streaks": [],
          "tlines": [], "box": None, "box_meta": None,
          "pcp": None, "pcp_meta": None, "topo": None, "topo_meta": None}
@@ -429,25 +455,36 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
                   "streaks", "fld", "fmeta", "marks", "hgt_unit",
-                  "centers", "obs"):
+                  "centers", "obs", "iso", "iso_unit", "iso_step"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t
 
 
-def payload(tiles, meta=None):
+def payload(tiles, meta=None, overlays=None):
     """The wire payload: a stitched set of tiles, biggest first.
 
     Sorted HERE rather than in the viewer so the paint order is a property of
     the data — a tile added later cannot land under one it should cover.
     The theme rides every payload: the viewer built without one falls back
     to its baked-in look, but a FrostByte emit always looks like FrostByte.
+
+    `overlays` BAKES a live-overlay bundle (fb_globe_overlays.bundle) into
+    the page. Normally there is none: the overlays are pushed into the
+    loaded viewer on their own clock, precisely so a 45-minute globe build
+    does not decide how old the satellite is. A baked one is for the page
+    that leaves this process — a globe saved with what it was showing, or a
+    shipped sample — where "the imagery that was on it" has to travel with
+    the file or be lost.
     """
-    return fb_web_assets.clean({
+    out = {
         "meta": dict(meta or {}),
         "theme": theme(),
         "tiles": sorted(tiles, key=lambda t: -t["area"]),
-    })
+    }
+    if overlays:
+        out["overlays"] = overlays
+    return fb_web_assets.clean(out)
 
 
 def write_viewer(data, out_path, template=None):
@@ -457,10 +494,11 @@ def write_viewer(data, out_path, template=None):
                 "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
                 "__FB_LAKES_JS__": fb_web_assets.lakes_js(),
                 "__FB_RIVERS_JS__": fb_web_assets.rivers_js(),
-                "__FB_COUNTIES_JS__": fb_web_assets.counties_js()})
+                "__FB_COUNTIES_JS__": fb_web_assets.counties_js(),
+                "__FB_ROADS_JS__": fb_web_assets.roads_js()})
 
 
-def emit(out_dir, basename, tiles, meta=None):
+def emit(out_dir, basename, tiles, meta=None, overlays=None):
     """Stitch `tiles` and write `<out_dir>/<basename>.html`. Returns the path.
 
     Whatever tiles you have is a valid map: regions that have not been built
@@ -473,4 +511,4 @@ def emit(out_dir, basename, tiles, meta=None):
     if not tiles:
         raise ValueError("a stitched viewer needs at least one tile")
     out = os.path.join(out_dir, basename + ".html")
-    return write_viewer(payload(tiles, meta), out)
+    return write_viewer(payload(tiles, meta, overlays), out)

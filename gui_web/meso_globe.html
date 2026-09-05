@@ -26,9 +26,13 @@
   /* The layer rack. A storm payload carries a dozen things at once and the
      whole point is deciding which of them you are reading right now, so the
      switches live ON the map beside the key rather than in the launcher --
-     the map is the instrument, and its controls belong on it. Hidden
-     entirely for a mesoanalysis payload, which has one product by
-     construction and nothing to choose between. */
+     the map is the instrument, and its controls belong on it. A
+     mesoanalysis payload has one product by construction and used to have
+     nothing to choose between, so the rack stayed hidden; it now carries
+     the live overlays and the road net, which are choices about the same
+     one product, and shows on both kinds of page. On a field page it is
+     positioned under the key plate rather than on top of it -- see
+     rackTop. */
   #lay  { position:absolute; right:12px; top:9px; font-size:11px;
           background:rgba(8,19,31,.9); border:1px solid rgba(0,191,255,.25);
           border-radius:4px; padding:6px 8px; max-height:78%;
@@ -62,6 +66,7 @@
 <script>__FB_RIVERS_JS__</script>
 <script>__FB_BORDERS_JS__</script>
 <script>__FB_COUNTIES_JS__</script>
+<script>__FB_ROADS_JS__</script>
 <script>
 /* FrostByte global mesoanalysis — the field is DATA in this page, not a
    picture of data. Pan and zoom are canvas transforms over an array that is
@@ -105,7 +110,55 @@
   var SG = null, GT = null;
   var LY = {env: "sst", iso: true, storms: true, invest: true, hist: true,
             fcst: true, cone: true, r34: true, det: false, ens: false,
-            cons: false, radii: false, gtwo: true, names: true};
+            cons: false, radii: false, gtwo: true, names: true,
+            /* the live overlays (see OV below) */
+            sat: false, radar: false, wwa: false, spcww: false, disc: false,
+            /* the road net -- baked, not live, but a switch all the same */
+            roads: false,
+            /* the product's own fill. On, obviously: it is the product.
+               Off is what makes the satellite readable -- see fieldRGBA. */
+            fill: true};
+
+  /* ---- the LIVE overlays ------------------------------------------------
+     What the sky and the NWS are doing RIGHT NOW, over whatever analysis
+     the payload happens to be.
+
+     These do not ride in the payload and must not: a globe is a model
+     blend rebuilt on a 45-minute rota, while satellite is a new frame
+     every ten minutes, radar every two, and a warning is issued the
+     moment it is issued. Tying the fastest data in the app to the
+     slowest build in it would be the wrong trade twice over -- stale
+     pictures, and a 20 MB page re-emitted to move a polygon.
+
+     So they arrive on their own wire, through window.FB_OVERLAY, from
+     fb_globe_overlays. The payload swap that changes PRODUCT leaves them
+     alone (see loadPayload): the weather over Kansas does not depend on
+     whether you are looking at 300 mb wind or surface dewpoint.
+
+     Two kinds, drawn in two places:
+
+       RASTER (sat, radar) -- a coarse world sheet each, plus finer sheets
+       over the ground worth more detail, sampled per pixel in the same
+       loop that paints the field. The sphere, the polar discs and the flat
+       sector all get it for free and none of them needs its own blit path
+       (see ovAt for the smallest-sheet-wins rule).
+
+       VECTOR (the NWS hazards) -- polygons in lon/lat, drawn by the
+       browser at whatever zoom you are at, in the colors wwa_overlay
+       gives the drawn charts. Geometry rather than a picture so a
+       warning box stays a crisp box at any zoom and the hover can name
+       the one under the cursor. */
+  var OV = null;              /* the bundle as it arrived */
+  var OVIMG = {};             /* key -> decoded Image, once each */
+  var OVPX = null;            /* the composited raster sheet, as pixels */
+  var OVSIG = "";             /* what OVPX was built from, to rebuild on change */
+  /* How much of the map each raster overlay covers where it HAS something
+     to draw. Both layers are already transparent over ground they say
+     nothing about -- the cloud sheet fades out as the scene warms, the
+     radar sheet is empty where nothing is falling -- so this is only about
+     how solid the weather itself sits over the analysis, not about letting
+     the map show through the picture. */
+  var OV_ALPHA = {sat: 0.85, radar: 0.92};
   var PICK = null;          /* the storm under the cursor, for the click */
   var _lblBoxes = [];       /* placed label boxes, for the declutter */
   var _pending = null;      /* what the launcher's poll will collect */
@@ -135,6 +188,7 @@
      files) keeps the original baked-in look. */
   function applyChrome() {
     TH = (D.theme && D.theme.ramp && D.theme.ramp.length) ? D.theme : null;
+    _bg = null;                /* the cached background belongs to a theme */
     /* line-work over the fill: the charts draw dark ink on the bright
        'cool' colors, so the themed viewer does too */
     INK = TH ? "rgba(8,11,16,.78)" : null;
@@ -173,6 +227,33 @@
               return b === 0 ? NaN : this.lo + (b - 1) / 254 * (this.hi - this.lo);
             }};
   }
+  /* The interval of an isoline ladder, for a payload that did not ship one:
+     the smallest gap between distinct rungs. Every ladder these pages carry
+     is evenly spaced, so the smallest gap IS the interval -- and taking the
+     smallest rather than the median is what keeps it right on a day when a
+     rung or two simply did not trace. */
+  function isoStep(iso) {
+    if (!iso || !iso.length) return 0;
+    var vals = [], seen = {}, i;
+    for (i = 0; i < iso.length; i++)
+      if (!seen[iso[i].v]) { seen[iso[i].v] = 1; vals.push(iso[i].v); }
+    if (vals.length < 2) return 0;
+    vals.sort(function (a, b) { return a - b; });
+    var st = Infinity;
+    for (i = 1; i < vals.length; i++)
+      st = Math.min(st, vals[i] - vals[i - 1]);
+    return st > 0 && isFinite(st) ? st : 0;
+  }
+
+  /* Whether a rung drops out at this zoom: every `istride`-th rung of the
+     ladder survives, counted in ladder steps so the SURVIVORS are the same
+     lines each time rather than a set that reshuffles as the values that
+     traced change. A `key` line never drops. */
+  function isoThin(L, istep, istride) {
+    return !L.key && istride > 1 && istep > 0 &&
+           !!(Math.abs(Math.round(L.v / istep)) % istride);
+  }
+
   /* One entry per stitched product. D.tiles arrives biggest-area first, so
      painting in order lands a tight regional tile ON TOP of a broad one. */
   function buildTiles() {
@@ -203,6 +284,10 @@
                  black-on-white isobar treatment -- an isotherm over a
                  temperature fill is a thin line, not a pressure contour. */
               iso: t.iso || [], isou: t.iso_unit || "",
+              /* the ladder's own interval, for the zoom thinning below.
+                 A payload built before it went on the wire (the seed
+                 globes) has its step inferred from the values instead. */
+              isos: t.iso_step || isoStep(t.iso),
               box: null, boxm: null, pcp: null, pcpm: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
@@ -467,36 +552,16 @@
      every zoom the viewer offers. */
   var FILL_ALPHA = 0.72;
   var RELIEF = null, RELIEF_EX = null, RELIEF_WAIT = false;
+  var RELIEF_BUSY = false;   /* the gray array is being built; see reliefGray */
   var BARE_RELIEF = false;   /* set per payload; see fieldRGBA's tail */
   var RELIEF_IMG = null;     /* the decoded picture, for the world sheet */
+  /* THE PICTURE, decoded as soon as the page opens -- the world sheet blits
+     it in one call and that is all most frames ever need of it. */
   function reliefReady() {
-    if (RELIEF !== null || RELIEF_WAIT || !D.meta || !D.meta.relief) return;
+    if (RELIEF_IMG !== null || RELIEF_WAIT || !D.meta || !D.meta.relief) return;
     RELIEF_WAIT = true;              /* one decode, however often we are asked */
     var img = new Image();
     img.onload = function () {
-      /* Kept as ONE BYTE per pixel, not the four an ImageData carries: the
-         relief is gray (R=G=B), and at 6144x3072 the difference is a 19 MB
-         array against a 75 MB one. Decoded in strips for the same reason --
-         a full-frame getImageData would materialize all four channels of the
-         world at once. */
-      var w = img.width, h = img.height;
-      var g = new Uint8Array(w * h);
-      var band = Math.max(1, Math.min(h, Math.floor(4194304 / w)));
-      var rc = document.createElement("canvas");
-      rc.width = w; rc.height = band;
-      var rg = rc.getContext("2d", {willReadFrequently: true});
-      for (var y0 = 0; y0 < h; y0 += band) {
-        var hh = Math.min(band, h - y0);
-        rg.clearRect(0, 0, w, hh);
-        rg.drawImage(img, 0, y0, w, hh, 0, 0, w, hh);
-        var px = rg.getImageData(0, 0, w, hh).data;
-        for (var k = 0, n = w * hh, o = y0 * w; k < n; k++)
-          g[o + k] = px[k * 4];
-      }
-      RELIEF = {g: g, w: w, h: h};
-      /* the element itself is kept as well as the gray array: the value
-         path samples the array, and the drag-quality world sheet blits
-         the picture in one call rather than four million lookups */
       RELIEF_IMG = img;
       RELIEF_EX = D.meta.relief_extent || [-180, 180, -90, 90];
       RELIEF_WAIT = false;
@@ -508,12 +573,57 @@
     img.onerror = function () { RELIEF_WAIT = false; };
     img.src = D.meta.relief;
   }
+
+  /* ...and the GRAY ARRAY, built only when something actually samples the
+     ground by value.
+
+     This used to run on the image's own onload, and it is the reason a page
+     sat blank for ten seconds after the DOM was ready: 6144x3072 is 18.9
+     million pixels, read back through four getImageData calls of ~75 MB
+     each and copied a byte at a time. Nothing on a world-scale frame needs
+     it -- the sheet blits the picture -- so it now waits for the first
+     reliefAt, which is to say for someone to zoom in past the crossover in
+     drawOrthoField. A reader who never does never pays for it.
+
+     Built in strips for the original reason: a full-frame getImageData
+     would materialize all four channels of the world at once. Kept as ONE
+     byte per pixel because the relief is gray, which is 19 MB against 75.
+
+     Asynchronous in effect, like the tile decodes: the frame that asks
+     first draws without terrain and the redraw at the end brings it in.
+     A draw must never block on a decode. */
+  function reliefGray() {
+    if (RELIEF !== null || RELIEF_BUSY || RELIEF_IMG === null) return;
+    RELIEF_BUSY = true;
+    setTimeout(function () {
+      var img = RELIEF_IMG, w = img.width, h = img.height;
+      try {
+        var g = new Uint8Array(w * h);
+        var band = Math.max(1, Math.min(h, Math.floor(4194304 / w)));
+        var rc = document.createElement("canvas");
+        rc.width = w; rc.height = band;
+        var rg = rc.getContext("2d", {willReadFrequently: true});
+        for (var y0 = 0; y0 < h; y0 += band) {
+          var hh = Math.min(band, h - y0);
+          rg.clearRect(0, 0, w, hh);
+          rg.drawImage(img, 0, y0, w, hh, 0, 0, w, hh);
+          var px = rg.getImageData(0, 0, w, hh).data;
+          for (var k = 0, n = w * hh, o = y0 * w; k < n; k++)
+            g[o + k] = px[k * 4];
+        }
+        RELIEF = {g: g, w: w, h: h};
+      } catch (e) { /* no ground by value; the picture still blits */ }
+      RELIEF_BUSY = false;
+      draw();
+    }, 0);
+  }
+
   /* Gray level 0..255 under (lon, lat), bilinear, or -1 where the picture
      has no ground to offer. A number rather than an [r,g,b]: this runs once
      per drawn pixel per frame, and the array it used to build was a garbage
      collection the map paid for on every pan. */
   function reliefAt(lon, lat) {
-    if (RELIEF === null) return -1;
+    if (RELIEF === null) { reliefGray(); return -1; }
     var e = RELIEF_EX, w = RELIEF.w, h = RELIEF.h, g = RELIEF.g;
     var fx = (lon - e[0]) / (e[1] - e[0]);
     fx = fx - Math.floor(fx);                    /* the world wraps in lon */
@@ -533,7 +643,237 @@
     return (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
   }
 
+  /* ---- the raster overlays ----------------------------------------------
+     A layer is not one picture. It is a coarse WORLD sheet plus whatever
+     finer sheets cover part of it -- MRMS over its own mosaics, the cloud
+     field over the box you are looking at -- and the rule for reading them
+     is the one fieldRGBA already uses for the tile stack: THE SMALLEST
+     SHEET COVERING A PIXEL DECIDES IT.
+
+     That rule is doing real work, not just picking the sharper picture.
+     MRMS's clear air is transparent, so the first cut -- one world sheet
+     with the mosaics composited into it -- let RainViewer's coarse estimate
+     go on showing THROUGH the mosaic everywhere it was not raining, and the
+     result was neither product. Reading the smallest covering sheet instead
+     means that inside a mosaic's box the mosaic decides, echo and clear air
+     alike, and the worldwide composite covers only the ground MRMS never
+     claimed.
+
+     Sampled per pixel rather than composited into one buffer, because the
+     union of a 24 px/deg US sheet and a 360-degree world would be 14,000 px
+     across. Sheets stay their own size; the lookup walks them. */
+  var OV_KEYS = ["sat", "radar"];      /* paint order: sky first, echoes over */
+
+  /* A layer's sheets, coarsest first. Accepts the single-picture shape a
+     page baked before the layer grew insets still carries. */
+  function ovSheets(k) {
+    var L = OV && OV[k];
+    if (!L) return [];
+    if (L.sheets && L.sheets.length) return L.sheets;
+    return L.img ? [L] : [];
+  }
+
+  function ovSig() {
+    if (!OV) return "";
+    var bits = [];
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i], sh = ovSheets(k), one = [];
+      for (var j = 0; j < sh.length; j++)
+        one.push(LY[k] && OVIMG[k + "#" + j] ? (sh[j].valid || "1") : "0");
+      bits.push(k + ":" + one.join(","));
+    }
+    return bits.join("|");
+  }
+
+  function ovDecode() {
+    /* One Image per SHEET, decoded once and kept until that sheet's frame is
+       replaced. A redraw must never wait on a decode -- the map paints
+       without the overlay and repaints itself when the picture lands. */
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i], sheets = ovSheets(k);
+      for (var j = 0; j < sheets.length; j++) {
+        (function (id, sh) {
+          if (!sh || !sh.img) { delete OVIMG[id]; return; }
+          var have = OVIMG[id];
+          if (have && have._fbValid === (sh.valid || "") &&
+              have._fbSrc === sh.img.length) return;
+          var im = new Image();
+          im._fbValid = sh.valid || "";
+          im._fbSrc = sh.img.length;
+          im.onload = function () {
+            OVIMG[id] = im;
+            OVPX = null; OVSIG = "";      /* the stack predates this picture */
+            draw();
+          };
+          im.onerror = function () { delete OVIMG[id]; };
+          im.src = "data:image/png;base64," + sh.img;
+        })(k + "#" + j, sheets[j]);
+      }
+    }
+  }
+
+  /* Every live sheet as pixels, per key, sorted BIGGEST FIRST -- so a walk
+     backwards from the end meets the smallest, and therefore the most
+     authoritative, one first. */
+  function ovSheet() {
+    var sig = ovSig();
+    if (OVPX && sig === OVSIG) return OVPX;
+    OVSIG = sig;
+    OVPX = null;
+    if (!OV) return null;
+    var out = {}, any = false;
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i];
+      if (!LY[k]) continue;
+      var sheets = ovSheets(k), recs = [];
+      for (var j = 0; j < sheets.length; j++) {
+        var im = OVIMG[k + "#" + j], e = sheets[j].extent;
+        if (!im || !e) continue;
+        var c = document.createElement("canvas");
+        c.width = im.width; c.height = im.height;
+        var g = c.getContext("2d", {willReadFrequently: true});
+        var px;
+        try {
+          g.drawImage(im, 0, 0);
+          px = g.getImageData(0, 0, c.width, c.height);
+        } catch (err) { continue; }
+        recs.push({ex: e, w: c.width, h: c.height, d: px.data,
+                   area: Math.abs((e[1] - e[0]) * (e[3] - e[2])),
+                   global: Math.abs(e[1] - e[0]) >= 359.0});
+      }
+      if (!recs.length) continue;
+      recs.sort(function (a, b) { return b.area - a.area; });
+      out[k] = recs;
+      any = true;
+    }
+    OVPX = any ? out : null;
+    return OVPX;
+  }
+
+  /* One key's contribution at (lon, lat), into a SCRATCH array, or null.
+
+     NEAREST, deliberately: a radar colortable is categorical and a smoothed
+     edge is a smoothed threshold -- the same rule the precip and boxology
+     bands are sampled by. One reused array rather than a fresh one per call,
+     for the reason reliefAt gives about returning a number instead of a
+     triple: this runs once per drawn pixel per frame.
+
+     A covering sheet's answer is FINAL, transparent included. That is the
+     whole mechanism by which MRMS masks the worldwide composite. */
+  var _ovS = [0, 0, 0, 0];
+  function ovAt(k, lon, lat) {
+    var recs = OVPX && OVPX[k];
+    if (!recs) return null;
+    for (var i = recs.length - 1; i >= 0; i--) {
+      var S = recs[i], e = S.ex;
+      var fx = (lon - e[0]) / (e[1] - e[0]);
+      if (S.global) {
+        fx = fx - Math.floor(fx);          /* the world wraps in lon */
+      } else if (fx < 0 || fx > 1) {
+        /* a regional sheet: try the same meridian the other way round the
+           planet before deciding it does not cover this point */
+        fx += (fx < 0) ? 360 / (e[1] - e[0]) : -360 / (e[1] - e[0]);
+        if (fx < 0 || fx > 1) continue;
+      }
+      var fy = (e[3] - lat) / (e[3] - e[2]);
+      if (fy < 0 || fy > 1) continue;
+      var x = fx * S.w | 0, y = fy * S.h | 0;
+      if (x >= S.w) x = S.w - 1;
+      if (y >= S.h) y = S.h - 1;
+      var o = (y * S.w + x) * 4;
+      var a = S.d[o + 3];
+      if (!a) return null;                 /* covered, and clear */
+      _ovS[0] = S.d[o]; _ovS[1] = S.d[o + 1]; _ovS[2] = S.d[o + 2];
+      _ovS[3] = a / 255;
+      return _ovS;
+    }
+    return null;
+  }
+
+  /* The background as an RGB triple: what an overlay paints onto where the
+     analysis has no field and no terrain to offer. Cloud over bare ground is
+     exactly the reading someone switches it on for, so the overlay is NOT
+     gated on there being a field underneath it.
+
+     Cached per theme rather than per pixel; applyChrome clears it. */
+  var _bg = null;
+  function bgRGB() {
+    if (_bg) return _bg;
+    var b = TH ? TH.bg : "#08131f";
+    var n = parseInt(b.slice(1), 16);
+    _bg = [(n >> 16) & 255, (n >> 8) & 255, n & 255, 255];
+    return _bg;
+  }
+
+  /* One pixel of field with every live overlay composited over it, in
+     OV_KEYS order. `c` may be null (un-built ground), in which case the
+     overlays land on the background.
+
+     `c` is written IN PLACE: every caller hands over a per-pixel scratch
+     array it is about to copy into an ImageData and drop, so building a
+     second one here would double the allocation this whole path was written
+     to avoid. The background is shared, so it is copied. */
+  var _ovOut = [0, 0, 0, 255];
+  function withOverlay(c, lon, lat) {
+    if (!OVPX) return c;
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i];
+      var o = ovAt(k, lon, lat);
+      if (!o) continue;
+      var a = o[3] * (OV_ALPHA[k] == null ? 1 : OV_ALPHA[k]), ia = 1 - a;
+      if (!c) {
+        c = _ovOut;
+        var g = bgRGB();
+        c[0] = g[0]; c[1] = g[1]; c[2] = g[2];
+      }
+      c[0] = c[0] * ia + o[0] * a;
+      c[1] = c[1] * ia + o[1] * a;
+      c[2] = c[2] * ia + o[2] * a;
+      c[3] = 255;
+    }
+    return c;
+  }
+
+  /* The raster overlays blitted rather than sampled -- the one path that has
+     no per-pixel loop of its own (a stitch page draws rendered chart tiles as
+     pictures). Coarsest sheet first so the fine ones land on top, same order
+     the sampler resolves. */
+  function drawOverlayBlit() {
+    if (!OV) return;
+    ctx.save();
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i];
+      if (!LY[k]) continue;
+      ctx.globalAlpha = OV_ALPHA[k] == null ? 1 : OV_ALPHA[k];
+      var sheets = ovSheets(k);
+      for (var j = 0; j < sheets.length; j++) {
+        var im = OVIMG[k + "#" + j], e = sheets[j].extent;
+        if (!im || !e) continue;
+        try {
+          ctx.drawImage(im, lon2p(e[0]), lat2p(e[3]),
+                        lon2p(e[1]) - lon2p(e[0]),
+                        lat2p(e[2]) - lat2p(e[3]));
+        } catch (err) { /* an image that never decoded */ }
+      }
+    }
+    ctx.restore();
+  }
+
   function fieldRGBA(lon, lat) {
+    /* THE FILL, SWITCHED OFF.
+       Two fills cannot be read at once. Satellite imagery over a rainbow
+       temperature field is not "imagery with context", it is a mixture of
+       two pictures in which neither is legible -- so the reader gets the
+       switch rather than the viewer guessing, and with the fill off the
+       page becomes what a satellite product actually is: imagery, the
+       terrain under it, and the analysis (isobars, station models, jet
+       axes, H/L centres) drawn over the top.
+
+       Only the PAINT stops. sample() still reads the array, so the hover
+       goes on answering with the number at the cursor -- the data did not
+       go anywhere, and a map that stopped answering because a colour was
+       switched off would be a worse trade than the colour. */
+    if (!LY.fill) return groundRGBA(lon, lat);
     /* smallest tile first — the same precedence paint order gives, so the
        colour and the hover's number always come from the same product */
     for (var si = T.length - 1; si >= 0; si--) {
@@ -623,18 +963,22 @@
        the answer there, not a gap, so its payload asks for the terrain on
        its own (meta.bare_relief) and gets the relief at chart weight with
        the sea left dark. */
-    if (BARE_RELIEF) {
-      var g0 = reliefAt(lon, lat);
-      if (g0 >= 0) {
-        var b0 = TH ? TH.bg : "#08131f";
-        var bn = parseInt(b0.slice(1), 16);
-        var f2 = 0.62;              /* how much ground, how much night */
-        return [((bn >> 16) & 255) * (1 - f2) + g0 * f2,
-                ((bn >> 8) & 255) * (1 - f2) + g0 * f2,
-                (bn & 255) * (1 - f2) + g0 * f2, 255];
-      }
-    }
+    if (BARE_RELIEF) return groundRGBA(lon, lat);
     return null;
+  }
+
+  /* The ground alone: the relief at the weight a bare page draws it, sea
+     left dark. Shared by the storm globe's terrain option and by the fill
+     switch above, so "no field" looks the same however you got there. */
+  function groundRGBA(lon, lat) {
+    var g0 = reliefAt(lon, lat);
+    if (g0 < 0) return null;
+    var b0 = TH ? TH.bg : "#08131f";
+    var bn = parseInt(b0.slice(1), 16);
+    var f2 = 0.62;                  /* how much ground, how much night */
+    return [((bn >> 16) & 255) * (1 - f2) + g0 * f2,
+            ((bn >> 8) & 255) * (1 - f2) + g0 * f2,
+            (bn & 255) * (1 - f2) + g0 * f2, 255];
   }
   var _flatCv = document.createElement("canvas");
   function drawFlatField(step) {
@@ -644,11 +988,15 @@
     var og = _flatCv.getContext("2d");
     var img = og.createImageData(dw, dh);
     var d = img.data;
+    /* built (or recalled) once per frame, then one nearest lookup per
+       pixel -- see ovSheet */
+    var ovOn = !!ovSheet();
     for (var j = 0; j < dh; j++) {
       var lat = view.lat1 - (j + 0.5) / dh * (view.lat1 - view.lat0);
       for (var i = 0; i < dw; i++) {
         var lon = view.lon0 + (i + 0.5) / dw * (view.lon1 - view.lon0);
         var c = fieldRGBA(lon, lat);
+        if (ovOn) c = withOverlay(c, lon, lat);
         if (!c) continue;
         var o = (j * dw + i) * 4;
         d[o] = c[0]; d[o + 1] = c[1]; d[o + 2] = c[2]; d[o + 3] = c[3];
@@ -802,11 +1150,14 @@
       return [W / 2 + O.R * rs * Math.sin(ls),
               H / 2 - O.R * rs * Math.cos(ls), lat <= P.srim];
     }
-    var la = lat * DEG, lo = (lon - O.clon) * DEG, f0 = O.clat * DEG;
-    var cl = Math.cos(la);
+    /* the camera's own sine and cosine come from syncProj, once a frame --
+       they were being recomputed for every vertex of every polyline */
+    var la = lat * DEG, lo = (lon - O.clon) * DEG;
+    var cl = Math.cos(la), sl = Math.sin(la);
+    var clo = Math.cos(lo);
     var x = cl * Math.sin(lo);
-    var y = Math.cos(f0) * Math.sin(la) - Math.sin(f0) * cl * Math.cos(lo);
-    var z = Math.sin(f0) * Math.sin(la) + Math.cos(f0) * cl * Math.cos(lo);
+    var y = _pcf * sl - _psf * cl * clo;
+    var z = _psf * sl + _pcf * cl * clo;
     return [W / 2 + O.R * x, H / 2 - O.R * y, z > 0];
   }
   function invPT(X, Y) {
@@ -878,16 +1229,192 @@
       } else ctx.lineTo(p[0], p[1]);
     }
   }
-  function strokePair(lons, lats) {
-    var started = false;
-    for (var j = 0; j < lons.length; j++) {
-      var p = PT(lons[j], lats[j]);
-      var brk = !p[2] || (mode === "flat" && j &&
-                          Math.abs(lons[j] - lons[j - 1]) > 180);
-      if (!started || brk) {
-        if (p[2]) { ctx.moveTo(p[0], p[1]); started = true; }
-        else started = false;
-      } else ctx.lineTo(p[0], p[1]);
+  /* ---- the geography, prepared once ------------------------------------
+     WHY THIS EXISTS. The baked layers are a million vertices between them
+     -- COAST alone is 387,000 and BORDERS1 another 377,000 -- and every one
+     of them used to go through PT() on every frame. PT does six trig calls
+     per vertex in the orthographic case, two of which (the camera's own
+     sine and cosine) are the same for the whole frame, and it allocates a
+     three-element array per vertex on top. Measured on a real page at world
+     scale: 60 ms a frame of pure line work, before the field was drawn at
+     all. That is the lag.
+
+     Three things fix it, and none of them changes a pixel:
+
+       ONE, the trig goes away. A coastline's lat/lon never change, so each
+       vertex's UNIT VECTOR is computed once, here, and projecting it is
+       nine multiplies and no trig at all. (This also costs less memory than
+       the arrays it replaces: a parsed JS number array is eight bytes a
+       value plus object overhead, so the source is released once the typed
+       copy exists.)
+
+       TWO, whole polylines are CULLED before a single vertex is touched.
+       Each carries a bounding cap -- a centre unit vector and the sine of
+       its angular radius -- so "is any of this on the near side" is one dot
+       product, and the flat and polar views get a rectangle test. Zoomed
+       into a state, that is ninety-odd percent of the world's coastline
+       skipped rather than projected and thrown away by the clip.
+
+       THREE, vertices are STRIDDEN by zoom. The layers are cut at 0.01
+       degrees, which at world scale is a thirtieth of a pixel apart -- the
+       detail is real, it is simply smaller than the screen can show, and at
+       synoptic scale three quarters of it can be skipped with nothing to
+       see for it. */
+  var _geo = {};
+
+  /* Did this layer ship? Asked of the PREPARED copy as well as the source,
+     because geoPrep hands the source back to the collector once it has the
+     typed one -- so a layer that is loaded and in use has an empty array
+     where it used to have its vertices. */
+  function haveGeo(name, src) {
+    if (_geo[name]) return _geo[name].n > 0;
+    return !!(src && src.length);
+  }
+
+  function geoPrep(name, src) {
+    var g = _geo[name];
+    if (g) return g;
+    var n = 0, i, j;
+    for (i = 0; i < src.length; i++) n += src[i][0].length;
+    g = {n: src.length,
+         lon: new Float32Array(n), lat: new Float32Array(n),
+         x: new Float32Array(n), y: new Float32Array(n),
+         z: new Float32Array(n),
+         off: new Int32Array(src.length + 1),
+         w: new Float32Array(src.length), e: new Float32Array(src.length),
+         s: new Float32Array(src.length), nn: new Float32Array(src.length),
+         cx: new Float32Array(src.length), cy: new Float32Array(src.length),
+         cz: new Float32Array(src.length),
+         sr: new Float32Array(src.length)};
+    var k = 0;
+    for (i = 0; i < src.length; i++) {
+      var lons = src[i][0], lats = src[i][1];
+      g.off[i] = k;
+      var w = 180, e = -180, so = 90, no = -90;
+      for (j = 0; j < lons.length; j++) {
+        var lo = lons[j], la = lats[j];
+        var cl = Math.cos(la * DEG);
+        g.lon[k] = lo; g.lat[k] = la;
+        g.x[k] = cl * Math.cos(lo * DEG);
+        g.y[k] = cl * Math.sin(lo * DEG);
+        g.z[k] = Math.sin(la * DEG);
+        if (lo < w) w = lo;
+        if (lo > e) e = lo;
+        if (la < so) so = la;
+        if (la > no) no = la;
+        k++;
+      }
+      g.w[i] = w; g.e[i] = e; g.s[i] = so; g.nn[i] = no;
+      /* the bounding cap: the box's centre as a unit vector, and the sine
+         of the angular radius that reaches its corners. A polyline is
+         entirely on the far side when the camera's dot with the centre
+         falls below -sin(radius). */
+      var mlo = (w + e) / 2, mla = (so + no) / 2;
+      var mc = Math.cos(mla * DEG);
+      g.cx[i] = mc * Math.cos(mlo * DEG);
+      g.cy[i] = mc * Math.sin(mlo * DEG);
+      g.cz[i] = Math.sin(mla * DEG);
+      /* half-diagonal in degrees, capped at a hemisphere */
+      var half = Math.min(90, 0.5 * Math.sqrt((e - w) * (e - w) +
+                                              (no - so) * (no - so)) + 0.5);
+      g.sr[i] = Math.sin(half * DEG);
+    }
+    g.off[src.length] = k;
+    /* The source is a parsed JS array of numbers -- eight bytes a value and
+       an object header per polyline. Nothing reads it once the typed copy
+       exists, so it goes back; the replacement is smaller than the thing it
+       replaced. */
+    src.length = 0;
+    _geo[name] = g;
+    return g;
+  }
+
+  /* The camera's own trig, once a frame instead of once a vertex. */
+  var _pcf = 1, _psf = 0, _pcl = 1, _psl = 0;
+  function syncProj() {
+    var f0 = O.clat * DEG, l0 = O.clon * DEG;
+    _pcf = Math.cos(f0); _psf = Math.sin(f0);
+    _pcl = Math.cos(l0); _psl = Math.sin(l0);
+  }
+
+  /* How many vertices to skip at this zoom. The layers are cut at 0.01
+     degrees; anything finer than about a third of a pixel is detail the
+     screen cannot show. */
+  function geoStride(vspan) {
+    var perDeg = W / Math.max(vspan, 1e-6);        /* screen px per degree */
+    var st = Math.floor(0.01 * perDeg > 0 ? (0.30 / (0.01 * perDeg)) : 1);
+    return Math.max(1, Math.min(8, st || 1));
+  }
+
+  /* One layer, projected and stroked. Culls per polyline, strides per
+     vertex, and never allocates. */
+  function strokeGeo(name, src, stride) {
+    if (typeof src === "undefined" || !src) return;
+    var g = _geo[name] || (src.length ? geoPrep(name, src) : null);
+    if (!g || !g.n) return;
+    var st = stride || 1;
+    var flat = mode === "flat";
+    var polar = mode === "npolar" || mode === "spolar";
+    /* the camera as a unit vector, for the near-side test */
+    var kx = _pcf * _pcl, ky = _pcf * _psl, kz = _psf;
+    var v0 = view.lon0, v1 = view.lon1, va = view.lat0, vb = view.lat1;
+    var prA = polar ? _prA() : 1, plon0 = polar ? P.lon0 : 0;
+    var rimN = mode === "npolar" ? P.nrim : 0, rimS = P.srim;
+    var i, j, p0, p1;
+    for (i = 0; i < g.n; i++) {
+      /* ---- cull ---- */
+      if (flat) {
+        if (g.s[i] > vb || g.nn[i] < va) continue;
+        var lw2 = g.w[i], le2 = g.e[i];
+        if ((lw2 > v1 || le2 < v0) &&
+            (lw2 + 360 > v1 || le2 + 360 < v0) &&
+            (lw2 - 360 > v1 || le2 - 360 < v0)) continue;
+      } else if (polar) {
+        if (mode === "npolar" ? g.nn[i] < rimN : g.s[i] > rimS) continue;
+      } else if (kx * g.cx[i] + ky * g.cy[i] + kz * g.cz[i] < -g.sr[i]) {
+        continue;                       /* wholly on the far side */
+      }
+      /* ---- stroke ---- */
+      p0 = g.off[i]; p1 = g.off[i + 1];
+      var started = false, prevLon = 0;
+      for (j = p0; j < p1; j += st) {
+        var sx, sy, vis;
+        if (flat) {
+          sx = lon2p(g.lon[j]); sy = lat2p(g.lat[j]); vis = true;
+        } else if (polar) {
+          var la2 = g.lat[j];
+          vis = mode === "npolar" ? la2 >= rimN : la2 <= rimS;
+          var rr = Math.tan((mode === "npolar" ? 90 - la2 : 90 + la2)
+                            / 2 * DEG) / prA;
+          var ll = (g.lon[j] - plon0) * DEG;
+          sx = W / 2 + O.R * rr * Math.sin(ll);
+          sy = H / 2 + (mode === "npolar" ? 1 : -1) * O.R * rr * Math.cos(ll);
+        } else {
+          /* the whole point: no trig, just the rotation */
+          var gx = g.x[j], gy = g.y[j], gz = g.z[j];
+          var ex = -_psl * gx + _pcl * gy;
+          var ny = -_psf * (_pcl * gx + _psl * gy) + _pcf * gz;
+          var uz = _pcf * (_pcl * gx + _psl * gy) + _psf * gz;
+          sx = W / 2 + O.R * ex; sy = H / 2 - O.R * ny; vis = uz > 0;
+        }
+        var brk = !vis || (flat && started &&
+                           Math.abs(g.lon[j] - prevLon) > 180);
+        prevLon = g.lon[j];
+        if (!started || brk) {
+          if (vis) { ctx.moveTo(sx, sy); started = true; }
+          else started = false;
+        } else ctx.lineTo(sx, sy);
+      }
+      /* a stridden run must still close on its true last vertex, or a
+         coastline ends short of its own cape */
+      if (started && (p1 - 1 - p0) % st) {
+        j = p1 - 1;
+        if (flat) ctx.lineTo(lon2p(g.lon[j]), lat2p(g.lat[j]));
+        else {
+          var q = PT(g.lon[j], g.lat[j]);
+          if (q[2]) ctx.lineTo(q[0], q[1]);
+        }
+      }
     }
   }
 
@@ -896,21 +1423,30 @@
      biggest-first onto a 1440x720 world sheet. Flat mode blits tiles
      straight to the screen as always; the sphere samples THIS, one
      inverse projection per pixel. */
-  var COMP = null, COMPn = -1;
+  var COMP = null, COMPn = -1, COMPfill = null;
+  /* The world sheet's width in pixels, i.e. COMP_PX/360 pixels per degree.
+     Named because drawOrthoField compares it against the SCREEN's own
+     pixels per degree to decide whether sampling the field by value buys
+     anything -- see there. */
+  var COMP_PX = 2880;
   function composite() {
     var n = 0;
     for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
-    if (COMP && n === COMPn) return COMP;
+    if (COMP && n === COMPn && COMPfill === LY.fill) return COMP;
+    COMPfill = LY.fill;
     var c = document.createElement("canvas");
     /* 0.125°/px: fine enough that the 0.1° regional insets survive onto
        the sphere instead of being averaged back down to the base */
-    c.width = 2880; c.height = 1440;
+    c.width = COMP_PX; c.height = COMP_PX / 2;
     var g = c.getContext("2d");
     g.imageSmoothingEnabled = true;
     /* the ground first, when this payload asks for it: one blit of the
        relief picture across the whole sheet, dimmed to the same mix
-       fieldRGBA's bare branch uses, with every tile painting over it */
-    if (BARE_RELIEF && RELIEF_IMG) {
+       fieldRGBA's bare branch uses, with every tile painting over it.
+       ALSO when the fill is switched off -- the sheet has to be able to
+       show what the map shows, or the cheap sampling path below cannot be
+       used for that case. */
+    if ((BARE_RELIEF || !LY.fill) && RELIEF_IMG) {
       g.fillStyle = TH ? TH.bg : "#08131f";
       g.fillRect(0, 0, c.width, c.height);
       g.globalAlpha = 0.62;
@@ -918,7 +1454,7 @@
       catch (e) { /* a picture that never decoded: bare ground, no crash */ }
       g.globalAlpha = 1;
     }
-    for (var i2 = 0; i2 < T.length; i2++) {
+    for (var i2 = 0; LY.fill && i2 < T.length; i2++) {
       var t = T[i2];
       if (!t.ready || !t.cv) continue;
       var e = t.ex;
@@ -937,6 +1473,9 @@
     return COMP;
   }
   var _discCv = document.createElement("canvas");
+  /* the drag frame's per-pixel scratch, for the same no-garbage reason
+     _ovS exists */
+  var _sheetPx = [0, 0, 0, 255];
   function drawOrthoField(step) {
     /* Drag frames (step > 1) sample the pre-blended composite sheet — a
        cheap lookup, fluid spin. The settled full-quality frame samples
@@ -950,8 +1489,23 @@
        has no tiles at all, and the old test sent it down the composite path
        -- which, with nothing to composite, painted an empty sheet and the
        planet came out as coastlines on black. */
-    var fine = !anyPic && (T.length > 0 || BARE_RELIEF) && step === 1;
+    /* WHEN IS THE EXPENSIVE PATH WORTH IT.
+       Sampling the FIELD by value costs a walk down the tile stack, two
+       bilinear interpolations and a relief lookup per pixel; sampling the
+       pre-blended world SHEET costs one array read. The value path exists
+       so a zoomed disc stays as crisp as the flat map -- but the sheet is
+       COMP_PX/360 = 8 pixels a degree, and a world-scale disc is under
+       four, so up there it was paying for detail finer than the screen
+       could show. Measured on a real page: it was most of a 129 ms frame.
+
+       So the crossover is stated rather than assumed. The value path runs
+       when the SCREEN out-resolves the sheet, and not before. */
+    var screenPPD = (2 * O.R) / 180;
+    var sheetPPD = COMP_PX / 360;
+    var fine = !anyPic && (T.length > 0 || BARE_RELIEF || !LY.fill)
+               && step === 1 && screenPPD > sheetPPD;
     var comp = fine ? null : composite();
+    var ovOn = !!ovSheet();     /* one build per frame; see drawFlatField */
     var cd = comp ? comp.px.data : null;
     var cw = comp ? comp.px.width : 0, chh = comp ? comp.px.height : 0;
     /* Render the VISIBLE RECTANGLE, not the whole sphere.
@@ -1004,13 +1558,14 @@
           lo = lon0 + Math.atan2(x, z * cf - y * sf);
         }
         var o = (j * dw + i) * 4;
+        var lod = ((lo / DEG + 180) % 360 + 360) % 360 - 180;
+        /* the blend reaches ±89.5; the last half-degree at the disc's
+           very centre answers from the pole row rather than as a hole */
+        var lad = la / DEG;
+        if (lad > 89.45) lad = 89.45; else if (lad < -89.45) lad = -89.45;
         if (fine) {
-          var lod = ((lo / DEG + 180) % 360 + 360) % 360 - 180;
-          /* the blend reaches ±89.5; the last half-degree at the disc's
-             very centre answers from the pole row rather than as a hole */
-          var lad = la / DEG;
-          if (lad > 89.45) lad = 89.45; else if (lad < -89.45) lad = -89.45;
           var c3 = fieldRGBA(lod, lad);
+          if (ovOn) c3 = withOverlay(c3, lod, lad);
           if (c3) {
             d[o] = c3[0]; d[o + 1] = c3[1];
             d[o + 2] = c3[2]; d[o + 3] = c3[3];
@@ -1021,8 +1576,28 @@
           if (px2 >= cw) px2 = cw - 1;
           if (py2 < 0) py2 = 0; else if (py2 >= chh) py2 = chh - 1;
           var s = (py2 * cw + px2) * 4;
-          d[o] = cd[s]; d[o + 1] = cd[s + 1];
-          d[o + 2] = cd[s + 2]; d[o + 3] = cd[s + 3];
+          /* The drag frame samples the pre-blended world sheet, so the
+             overlay has to be composited HERE rather than baked into that
+             sheet: the sheet is the field's and is rebuilt only when a
+             tile finishes decoding, while the overlay changes with a
+             switch and with every fresh frame that lands. */
+          if (ovOn) {
+            var c4;
+            if (cd[s + 3]) {
+              _sheetPx[0] = cd[s]; _sheetPx[1] = cd[s + 1];
+              _sheetPx[2] = cd[s + 2]; _sheetPx[3] = 255;
+              c4 = withOverlay(_sheetPx, lod, lad);
+            } else {
+              c4 = withOverlay(null, lod, lad);
+            }
+            if (c4) {
+              d[o] = c4[0]; d[o + 1] = c4[1];
+              d[o + 2] = c4[2]; d[o + 3] = c4[3];
+            }
+          } else {
+            d[o] = cd[s]; d[o + 1] = cd[s + 1];
+            d[o + 2] = cd[s + 2]; d[o + 3] = cd[s + 3];
+          }
         }
       }
     }
@@ -1145,6 +1720,241 @@
     }
     if (started) ctx.closePath();
     return n >= 3;
+  }
+
+  /* ---- the NWS hazards -------------------------------------------------
+     Watches, warnings, advisories and the two discussion families, drawn
+     as GEOMETRY in the colors wwa_overlay gives the rendered charts. Not a
+     picture of those charts: a warning box has to stay a crisp box when
+     you scroll into a county, and the hover has to be able to name the one
+     under the cursor, and neither survives being rasterized upstream.
+
+     Paint order is the charts' own zorder, loudest last: advisories, then
+     watches, then statements, then warnings on top, with the SPC/WPC
+     discussion outlines above all of them. That order is why a Tornado
+     Warning inside a Severe Thunderstorm Watch is still visible -- the
+     opposite order buries the short-fused product under the long one,
+     which is exactly backwards from what a reader needs.
+
+     Everything is zoom-gated on COUNT rather than on extent: 240 active
+     alerts is the normal national picture, and at world scale they are a
+     rash of confetti over the analysis. The fill fades out as you zoom
+     away and the outline carries the layer instead. */
+  var HZ_ORDER = {advisory: 0, statement: 1, watch: 2, warning: 3};
+
+  function hzFillAlpha(vspan) {
+    /* Solid enough to find at a sector, faint enough at world scale that
+       the field underneath is still the subject. */
+    return vspan > 120 ? 0.10 : vspan > 40 ? 0.16 : 0.22;
+  }
+
+  function drawHazards(vspan) {
+    var N = OV && OV.nws;
+    if (!N) return;
+    _chipBoxes = [];                   /* one occupancy list per frame */
+    var lw = vspan > 120 ? 1.0 : vspan > 40 ? 1.4 : 1.8;
+    var fa = hzFillAlpha(vspan);
+    if (LY.wwa && N.alerts && N.alerts.length) {
+      var list = N.alerts.slice().sort(function (a, b) {
+        return (HZ_ORDER[a.tier] || 0) - (HZ_ORDER[b.tier] || 0);
+      });
+      for (var i = 0; i < list.length; i++) {
+        var A = list[i];
+        ctx.setLineDash(A.dash ? [6, 3] : []);
+        for (var r = 0; r < A.rings.length; r++) {
+          var ring = inFrame(A.rings[r]);
+          if (!polyPath(ring)) continue;
+          ctx.fillStyle = hexA(A.color, fa);
+          ctx.fill();
+          /* a dark casing under the color, the same read the charts get
+             from their black path effect: a thin bright outline over a
+             bright fill is invisible, and over a dark one it flares */
+          ctx.strokeStyle = "rgba(0,0,0,.55)";
+          ctx.lineWidth = lw + 1.6;
+          ctx.stroke();
+          ctx.strokeStyle = A.color;
+          ctx.lineWidth = lw;
+          ctx.stroke();
+        }
+      }
+      ctx.setLineDash([]);
+    }
+    /* SPC watch parallelograms and the two discussion families: outlines
+       only (the boxes are large and full of the warnings they contain),
+       each with its number where the chart puts it. */
+    var boxes = [];
+    if (LY.spcww && N.watches) boxes.push([N.watches, 2.4, true, "ww"]);
+    if (LY.disc && N.mcds) boxes.push([N.mcds, 2.0, false, "md"]);
+    if (LY.disc && N.mpds) boxes.push([N.mpds, 2.0, false, "md"]);
+    for (var b = 0; b < boxes.length; b++) {
+      var set = boxes[b][0], bw = boxes[b][1], solid = boxes[b][2],
+          kind = boxes[b][3];
+      for (var k = 0; k < set.length; k++) {
+        var B = set[k];
+        ctx.setLineDash(solid ? [] : [7, 4]);
+        for (var r2 = 0; r2 < B.rings.length; r2++) {
+          if (!polyPath(inFrame(B.rings[r2]))) continue;
+          ctx.fillStyle = hexA(B.color, 0.07);
+          ctx.fill();
+          ctx.strokeStyle = "rgba(0,0,0,.6)";
+          ctx.lineWidth = bw + 1.6; ctx.stroke();
+          ctx.strokeStyle = B.color;
+          ctx.lineWidth = bw; ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        /* The number, on the chip the charts use -- but only once the view
+           is tight enough for it to mean something. A world frame with
+           eight WW numbers scattered over North America is eight labels
+           nobody can read against a continent. */
+        if (vspan < 90) {
+          /* A WATCH is referred to by its NUMBER -- "WW 657" is what the
+             chart stamps, what the county-based SV.A alerts inside it
+             carry as their ETN, and what a forecaster says out loud. Its
+             `label` is the hazard type, which the colour already says and
+             the hover spells out in full; printed on the box it is a
+             sentence where a number belongs. A DISCUSSION goes the other
+             way: "MD 2243" IS its label. */
+          var tag = (kind === "ww")
+            ? (B.number ? "WW " + B.number : (B.label || ""))
+            : (B.label || (B.num ? "MD " + B.num : ""));
+          if (B.is_pds) tag += " PDS";
+          var cen = ringCentre(B.rings);
+          var q = cen ? PT(frameLon(cen[0]), cen[1]) : null;
+          if (q && q[2] && tag) chip(q[0], q[1], tag, B.color);
+        }
+      }
+    }
+  }
+
+  /* Chips placed this frame, so the next one can be nudged off them. The
+     watch boxes and the two discussion families cluster on the same
+     weather -- an MD is drawn about the storms a watch was issued for --
+     so their centroids land within a chip's width of each other and the
+     numbers stack into an unreadable smear. Same problem wwa_overlay's
+     _is_clear solves on the drawn charts, and the same answer: try
+     straight up, then down, then further out, and give up rather than
+     print one on top of another. */
+  var _chipBoxes = [];
+  function chipSpot(px, py, w, h) {
+    var tries = [0, -1.15, 1.15, -2.3, 2.3, -3.45, 3.45], t, i;
+    for (t = 0; t < tries.length; t++) {
+      var y = py + tries[t] * h, clash = false;
+      for (i = 0; i < _chipBoxes.length; i++) {
+        var B2 = _chipBoxes[i];
+        if (Math.abs(px - B2[0]) < (w + B2[2]) / 2 &&
+            Math.abs(y - B2[1]) < (h + B2[3]) / 2) { clash = true; break; }
+      }
+      if (!clash) { _chipBoxes.push([px, y, w, h]); return y; }
+    }
+    return null;                       /* no room: better absent than piled */
+  }
+
+  /* The centroid of a feature's biggest ring, in lon/lat -- where its tag
+     goes. Vertex mean rather than a true polygon centroid: a watch box is
+     a parallelogram and a discussion is convex, so the two agree to within
+     a label's width, and this needs no area integral. */
+  function ringCentre(rings) {
+    var best = null, bn = 0;
+    for (var i = 0; i < (rings || []).length; i++)
+      if (rings[i].length > bn) { bn = rings[i].length; best = rings[i]; }
+    if (!best) return null;
+    var x = 0, y = 0;
+    for (var j = 0; j < best.length; j++) { x += best[j][0]; y += best[j][1]; }
+    return [x / best.length, y / best.length];
+  }
+
+  /* A small label on a colored chip, the charts' own hazard tag: white
+     bold text, the hazard's color behind it, a white hairline around that
+     and a black halo under the lot so it survives any fill. */
+  function chip(px, py, text, color) {
+    ctx.font = "bold 10px 'DejaVu Sans','Segoe UI',sans-serif";
+    var w = ctx.measureText(text).width + 8, h = 14;
+    var y = chipSpot(px, py, w, h);
+    if (y === null) return;            /* nowhere clear for it */
+    py = y;
+    ctx.fillStyle = hexA(color, 0.92);
+    ctx.strokeStyle = "rgba(255,255,255,.85)";
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(px - w / 2, py - h / 2, w, h, 3);
+    else ctx.rect(px - w / 2, py - h / 2, w, h);
+    ctx.fill(); ctx.stroke();
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.lineWidth = 2.2; ctx.strokeStyle = "rgba(0,0,0,.7)";
+    ctx.strokeText(text, px, py);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(text, px, py);
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+  }
+
+  /* The alert under the cursor, for the readout: the smallest one whose
+     ring contains the point, because a Tornado Warning sits inside a
+     Severe Thunderstorm Watch and the tighter box is the one you are
+     pointing at. Ray casting in lon/lat, not on screen: it has to give the
+     same answer on the sphere, on a polar disc and on the flat sector. */
+  function ringHas(ring, lon, lat) {
+    /* The bounding box FIRST, and cached on the ring itself.
+       This runs for every ring of every hazard on every pointer move --
+       258 active alerts is 46,000 vertices of ray casting to answer "is
+       the cursor in any of these", and almost all of it is spent on
+       polygons the cursor is nowhere near. The box is computed once, on
+       the ring's first test, and thereafter rejects in four comparisons.
+       (Stashed as properties rather than in a side table because the rings
+       arrive with the bundle and go with it -- there is nothing to keep in
+       step and nothing to clear.) */
+    if (ring._x0 === undefined) {
+      var x0 = 180, x1 = -180, y0 = 90, y1 = -90;
+      for (var b = 0; b < ring.length; b++) {
+        var bx = ring[b][0], by = ring[b][1];
+        if (bx < x0) x0 = bx;
+        if (bx > x1) x1 = bx;
+        if (by < y0) y0 = by;
+        if (by > y1) y1 = by;
+      }
+      ring._x0 = x0; ring._x1 = x1; ring._y0 = y0; ring._y1 = y1;
+    }
+    if (lon < ring._x0 || lon > ring._x1 ||
+        lat < ring._y0 || lat > ring._y1) return false;
+    var inside = false;
+    for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      var xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+      if (((yi > lat) !== (yj > lat)) &&
+          (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
+
+  function hazardAt(lon, lat) {
+    var N = OV && OV.nws;
+    if (!N) return null;
+    var best = null, bestSpan = 1e9, i, r;
+    function consider(f, label, on) {
+      if (!on) return;
+      for (r = 0; r < (f.rings || []).length; r++) {
+        var ring = f.rings[r];
+        if (!ringHas(ring, lon, lat)) continue;
+        /* ringHas has already measured the box; the smaller one wins */
+        var span = (ring._x1 - ring._x0) * (ring._y1 - ring._y0);
+        if (span < bestSpan) { bestSpan = span; best = label; }
+      }
+    }
+    for (i = 0; i < ((N.alerts && LY.wwa) ? N.alerts.length : 0); i++)
+      consider(N.alerts[i],
+               N.alerts[i].event + (N.alerts[i].office
+                                    ? "  ·  " + N.alerts[i].office : ""),
+               true);
+    for (i = 0; i < ((N.watches && LY.spcww) ? N.watches.length : 0); i++)
+      consider(N.watches[i],
+               (N.watches[i].label || "SPC watch") +
+               (N.watches[i].number ? "  ·  WW " + N.watches[i].number
+                                    : ""), true);
+    if (LY.disc) {
+      for (i = 0; i < ((N.mcds) ? N.mcds.length : 0); i++)
+        consider(N.mcds[i], "SPC " + (N.mcds[i].label || "MD"), true);
+      for (i = 0; i < ((N.mpds) ? N.mpds.length : 0); i++)
+        consider(N.mpds[i], "WPC " + (N.mpds[i].label || "MPD"), true);
+    }
+    return best;
   }
 
   /* The cyclone glyph: a disc in the intensity's own color under two
@@ -1683,9 +2493,70 @@
     return "none";
   }
 
+  /* The overlay rows, on EVERY page. The rack used to belong to the storm
+     globe alone and returned early without one; the live overlays are the
+     first thing a mesoanalysis payload ever had to switch, so the rack now
+     opens for them too and the tropical rows below simply do not build
+     when SG is null.
+
+     A layer that was asked for and came back empty gets a DEAD row rather
+     than a missing one, because "the mosaics are down" and "you have not
+     turned radar on" are different facts and a reader has to be able to
+     tell them apart. */
+  function overlayRows() {
+    var rows = [], n, q;
+    /* The MAP group: what the page itself can switch, live bundle or not.
+       Roads is baked into every viewer rather than fetched, and the fill
+       is the product's own colour -- but both are the same kind of thing
+       to a reader, a decision about what is drawn over the ground, so they
+       sit together above the fetched layers.
+
+       A STORM page skips this group: its Environment radio already says
+       which field is painted (None (terrain) IS the fill switch there),
+       and a second control for the same thing is a control that can
+       disagree with the first. */
+    if (!SG) {
+      rows.push(["grp", "Map"]);
+      /* Only where there IS a fill to switch: a stitch page's picture
+         tiles are rendered charts and this cannot reach into them. */
+      var painted = 0;
+      for (q = 0; q < (D && D.tiles ? D.tiles.length : 0); q++)
+        if (!D.tiles[q].img) painted++;
+      rows.push(["check", "fill", null, "Field fill", painted]);
+      if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS))
+        rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
+    } else if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS)) {
+      rows.push(["grp", "Map"]);
+      rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
+    }
+    if (!OV) return rows;
+    rows.push(["grp", "Live overlay"]);
+    if ("sat" in OV)
+      rows.push(["check", "sat", null,
+                 OV.sat ? ("Satellite \u00b7 " + (OV.sat.label || "IR"))
+                        : "Satellite (unavailable)", OV.sat ? 1 : 0]);
+    if ("radar" in OV)
+      rows.push(["check", "radar", null,
+                 OV.radar ? "Radar" : "Radar (unavailable)",
+                 (OV.radar && OV.radar.img) ? 1 : 0]);
+    var N = OV.nws;
+    if ("nws" in OV) {
+      rows.push(["check", "wwa", null, "Watches / warnings",
+                 N ? (N.alerts || []).length : 0]);
+      rows.push(["check", "spcww", null, "SPC watches",
+                 N ? (N.watches || []).length : 0]);
+      n = N ? (N.mcds || []).length + (N.mpds || []).length : 0;
+      rows.push(["check", "disc", null, "Discussions (MD/MPD)", n]);
+    }
+    return rows;
+  }
+
   function buildRack() {
     var el = document.getElementById("lay");
-    if (!SG) { el.style.display = "none"; el.innerHTML = ""; return; }
+    if (!SG) {
+      renderRack(overlayRows());
+      return;
+    }
     /* The environment menu, in the order the BUILDER declares (layer_rank)
        rather than the order the tiles happen to sit in -- they are sorted
        by area for painting, which put the ocean at the bottom of the menu
@@ -1743,6 +2614,42 @@
       rows.push(["check", "gtwo", null, "NHC outlook",
                  GT.areas.length + GT.points.length]);
     }
+    rows = rows.concat(overlayRows());
+    renderRack(rows);
+  }
+
+  function rackTop() {
+    var el = document.getElementById("lay");
+    if (!el) return;
+    if (SG) { el.style.top = "9px"; return; }
+    var kEl = document.getElementById("keys");
+    var kh = (kEl && kEl.offsetHeight) || 0;
+    el.style.top = (kh ? 9 + kh + 8 : 9) + "px";
+  }
+  /* ...and again once the browser has actually laid the page out.
+     #keys has no width of its own: it is an absolutely positioned box that
+     shrink-wraps its text, so before the flex layout has settled the pane's
+     size it wraps to a column twenty lines tall. Measured at that instant
+     the rack was placed 300 px down the map. One deferred re-measure fixes
+     it for the same reason FB.fit defers the canvas sizing, and the resize
+     hook keeps it right afterwards. */
+  function rackTopSoon() {
+    rackTop();
+    var f = (typeof requestAnimationFrame === "function")
+            ? requestAnimationFrame : function (fn) { setTimeout(fn, 0); };
+    f(function () { f(rackTop); });
+  }
+  function renderRack(rows) {
+    var el = document.getElementById("lay"), i;
+    if (!rows.length) { el.style.display = "none"; el.innerHTML = ""; return; }
+    /* WHERE the rack sits. A storm page owns the top right outright --
+       setKeys sends its intensity ladder to the left for exactly that
+       reason. A FIELD page does not: the jet key and the interaction hint
+       are already up there, so the rack drops in underneath them rather
+       than landing on top of the legend the map is read by. Measured
+       rather than assumed, because that plate is one line tall on a
+       regional page and two on a global one. */
+    rackTopSoon();
     var html = [];
     for (i = 0; i < rows.length; i++) {
       var r = rows[i];
@@ -1796,6 +2703,20 @@
     }
     if (!(key in LY)) return;
     LY[key] = !!val;
+    /* An overlay switch changes what the key line has to caveat -- the
+       satellite's stamp belongs there only while the satellite is up --
+       and setKeys resizes that plate, which is what the rack positions
+       itself under. So the two are re-run together or the rack drifts
+       over the legend the first time a layer is switched off. */
+    if (key === "fill") {
+      COMP = null; COMPn = -1;   /* the sheet is painted per fill state */
+    }
+    if (key === "sat" || key === "radar" || key === "wwa" ||
+        key === "spcww" || key === "disc" || key === "roads" ||
+        key === "fill") {
+      setKeys();
+      rackTopSoon();
+    }
     syncRack();
     draw();
   }
@@ -1827,6 +2748,7 @@
 
   function draw() {
     W = cv.width; H = cv.height;
+    syncProj();                /* the camera's trig, once for the frame */
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = TH ? TH.bg : "#08131f"; ctx.fillRect(0, 0, W, H);
 
@@ -1856,6 +2778,10 @@
                         lon2p(te[1]) - lon2p(te[0]),
                         lat2p(te[2]) - lat2p(te[3]));
         }
+        /* A stitch page's tiles are PICTURES, so there is no per-pixel loop
+           to fold the overlay into. Blit it instead -- same layers, same
+           alphas, one call each. */
+        drawOverlayBlit();
       }
     }
 
@@ -1977,6 +2903,7 @@
 
     /* coastlines — the same geometry the Qt pickers draw. Themed, they
        take the adapters' own treatment: brand cyan over a dark halo. */
+    var gst = geoStride(vspan);
     if (typeof COAST !== "undefined") {
       var coastPass = TH ? [["rgba(5,8,12,.8)", 2.4],
                            [hexA(TH.accent, 0.85), 1.1]]
@@ -1984,7 +2911,7 @@
       for (var cp = 0; cp < coastPass.length; cp++) {
         ctx.strokeStyle = coastPass[cp][0]; ctx.lineWidth = coastPass[cp][1];
         ctx.beginPath();
-        for (var s = 0; s < COAST.length; s++) strokePair(COAST[s][0], COAST[s][1]);
+        strokeGeo("COAST", COAST, gst);
         ctx.stroke();
       }
       ctx.lineWidth = 1;
@@ -1997,17 +2924,17 @@
        where lakes are a few hundred closed shapes, so it earns the same
        zoom weather_maps._draw_us_counties needed before a county mesh
        stopped reading as texture. */
-    function strokeLines(L, style, lw) {
+    function strokeLines(name, L, style, lw) {
       ctx.strokeStyle = style; ctx.lineWidth = lw;
       ctx.beginPath();
-      for (var s2 = 0; s2 < L.length; s2++) strokePair(L[s2][0], L[s2][1]);
+      strokeGeo(name, L, gst);
       ctx.stroke();
     }
-    if (typeof LAKES !== "undefined" && LAKES.length && vspan < 70)
-      strokeLines(LAKES,
+    if (typeof LAKES !== "undefined" && vspan < 70)
+      strokeLines("LAKES", LAKES,
                   TH ? hexA(TH.accent, 0.40) : "rgba(140,180,215,.38)", 0.8);
-    if (typeof RIVERS !== "undefined" && RIVERS.length && vspan < 26)
-      strokeLines(RIVERS,
+    if (typeof RIVERS !== "undefined" && vspan < 26)
+      strokeLines("RIVERS", RIVERS,
                   TH ? hexA(TH.accent, 0.32) : "rgba(140,180,215,.30)", 0.6);
 
     /* political borders — countries always, states/provinces once the zoom
@@ -2016,16 +2943,39 @@
        tier drawn UNDER the one coarser than it. Same Natural Earth cache
        (and, for counties, the same Census/metpy one) the charts draw
        borders from. */
-    if (typeof COUNTIES !== "undefined" && COUNTIES.length && vspan < 11)
-      strokeLines(COUNTIES,
+    if (typeof COUNTIES !== "undefined" && vspan < 11)
+      strokeLines("COUNTIES", COUNTIES,
                   TH ? hexA(TH.accent, 0.16) : "rgba(140,180,215,.16)", 0.5);
-    if (typeof BORDERS1 !== "undefined" && BORDERS1.length && vspan < 70)
-      strokeLines(BORDERS1,
+    if (typeof BORDERS1 !== "undefined" && vspan < 70)
+      strokeLines("BORDERS1", BORDERS1,
                   TH ? hexA(TH.accent, 0.30) : "rgba(140,180,215,.28)", 0.7);
-    if (typeof BORDERS0 !== "undefined" && BORDERS0.length)
-      strokeLines(BORDERS0,
+    if (typeof BORDERS0 !== "undefined")
+      strokeLines("BORDERS0", BORDERS0,
                   TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.45)", 0.9);
     ctx.lineWidth = 1;
+
+    /* roads — the major net (Natural Earth's Major Highway / Beltway /
+       expressway classes, the same subset the drawn charts put on the
+       international sectors). OFF by default and gated hard on zoom, for
+       the reason the panel's own Roads switch gives: at synoptic scale a
+       road layer is a bright mesh over the field you opened the map to
+       read. It earns its place when the view is tight enough that "where
+       is this, on the ground" is a real question.
+
+       Black under white, the charts' own treatment (sat.draw_major_roads
+       _intl: a 1.0 px black casing under a 0.5 px white line), so a road
+       survives both a dark ocean and a bright fill. */
+    if (LY.roads && typeof ROADS !== "undefined" && vspan < 24) {
+      strokeLines("ROADS", ROADS, "rgba(0,0,0,.75)", 1.9);
+      strokeLines("ROADS", ROADS, "rgba(255,255,255,.82)", 0.9);
+      ctx.lineWidth = 1;
+    }
+
+    /* the NWS hazards: over the geography, UNDER the analysis. A warning
+       polygon is context for the field, not a replacement for it, so the
+       isobars and the jet work still cross it -- which is also where the
+       drawn WWA chart puts them (zorder 6, below every contour). */
+    drawHazards(vspan);
 
     /* height contours / isobars — the chart's own ladder as geometry,
        rungs thinned by zoom (a 150-kt jet packs the 4-dam rungs nearly
@@ -2103,35 +3053,53 @@
     }
 
     /* ---- isotherms ------------------------------------------------
-       The sea-surface chart draws "thin black dashed isotherms every
-       2 C" over its fill, and that is what these are. Thinned by zoom
-       like the height ladder, labeled in the tile's own unit once there
-       is room, and cased in a light halo so they survive the hot end of
-       the temperature ramp as well as the cold. */
+       Two chart families ride this channel, and each keeps its own look.
+
+       WITHOUT a colour, it is the sea-surface chart's "thin black dashed
+       isotherms every 2 C": dark core, light casing, dashed.
+
+       WITH one (`c`, the builder's), it is draw_labeled_isotherms --- the
+       surface analysis's 5 F ladder, where the line and its number are
+       the temperature colormap sampled at that line's OWN value, cased in
+       WHITE rather than the black every other contour family here wears.
+       That inversion is the family's whole point on the drawn chart: one
+       fixed ink would disappear at one end or the other of a ramp running
+       violet through deep red, and the colour is what makes an isotherm
+       legible against the fill it is drawn on --- it matches its own rung
+       on the colorbar.
+
+       Both are thinned by zoom like the height ladder and labeled in the
+       tile's own unit once there is room for the numbers. */
     if (LY.iso !== false) {
       var istride = vspan > 150 ? 2 : 1;
       ctx.font = "9px 'DejaVu Sans Mono',monospace";
       for (var iti = 0; iti < T.length; iti++) {
         var IS = T[iti].iso || [];
         if (!IS.length) continue;
-        /* rung thinning by VALUE, so the same isotherms survive a zoom
-           step rather than the set reshuffling under the reader. A line
-           flagged `key` by the builder never thins out: on the SST page
-           that is 26 C, the threshold the map exists to be read against. */
+        /* Rung thinning by VALUE, so the same isotherms survive a zoom
+           step rather than the set reshuffling under the reader --- and
+           against the LADDER'S OWN interval, so "every other rung" means
+           every other rung of a 5 F ladder as surely as of a 2 C one. A
+           line flagged `key` by the builder never thins out: on the SST
+           page that is 26 C, the threshold the map exists to be read
+           against. */
+        var istep = T[iti].isos || 0;
         for (var ii = 0; ii < IS.length; ii++) {
           var IL = IS[ii];
-          if (!IL.key && istride > 1 &&
-              Math.abs(Math.round(IL.v / 2)) % istride) continue;
+          if (isoThin(IL, istep, istride)) continue;
           if (IL.pts.length < 2) continue;
           ctx.beginPath(); strokePts(IL.pts);
-          ctx.lineWidth = IL.key ? 3.4 : 2.0;
-          ctx.strokeStyle = IL.key ? "rgba(255,255,255,.85)"
-                                   : "rgba(255,255,255,.45)";
+          /* the casing, then the core inside it */
+          ctx.lineWidth = IL.c ? 2.0 : (IL.key ? 3.4 : 2.0);
+          ctx.strokeStyle = IL.c ? "rgba(255,255,255,.85)"
+                                 : (IL.key ? "rgba(255,255,255,.85)"
+                                           : "rgba(255,255,255,.45)");
           ctx.stroke();
-          ctx.setLineDash(IL.key ? [] : [5, 4]);
-          ctx.lineWidth = IL.key ? 1.6 : 1.0;
-          ctx.strokeStyle = IL.key ? "rgba(8,11,16,.95)"
-                                   : "rgba(10,14,20,.85)";
+          if (!IL.c) ctx.setLineDash(IL.key ? [] : [5, 4]);
+          ctx.lineWidth = IL.c ? 0.9 : (IL.key ? 1.6 : 1.0);
+          ctx.strokeStyle = IL.c ? IL.c
+                                 : (IL.key ? "rgba(8,11,16,.95)"
+                                           : "rgba(10,14,20,.85)");
           ctx.stroke();
           ctx.setLineDash([]);
         }
@@ -2141,8 +3109,7 @@
             var IL2 = IS[i2];
             /* the key line is named at every zoom; the rest wait for room */
             if (!IL2.key && vspan >= 120) continue;
-            if (!IL2.key && istride > 1 &&
-                Math.abs(Math.round(IL2.v / 2)) % istride) continue;
+            if (isoThin(IL2, istep, istride)) continue;
             var itxt = Math.round(IL2.v) + (T[iti].isou || "");
             var iacc = 0, ilp = null;
             for (var ij = 0; ij < IL2.pts.length; ij++) {
@@ -2158,7 +3125,7 @@
                   ctx.lineWidth = 3.0;
                   ctx.strokeStyle = "rgba(255,255,255,.85)";
                   ctx.strokeText(itxt, ipp[0], ipp[1]);
-                  ctx.fillStyle = "rgba(8,11,16,.95)";
+                  ctx.fillStyle = IL2.c || "rgba(8,11,16,.95)";
                   ctx.fillText(itxt, ipp[0], ipp[1]);
                   iacc = 0;
                 }
@@ -2527,6 +3494,10 @@
      the ladder values thinned to stay readable, the label beneath. Wind
      tiles get the theme ramp from the fill floor to the tile's max. */
   function drawColorbar() {
+    /* No fill, no colorbar. A ladder of colours nothing on the map is
+       wearing is not a legend, it is a claim about the picture that is
+       false. */
+    if (!LY.fill) return;
     var base = T[0];
     if (!base) return;
     var fm2 = base.fmeta, ramp2, lo2, hi2, ticks2, label2;
@@ -2897,7 +3868,16 @@
     var ll = invPT(px, py);
     if (!ll) { hud.textContent = "off the disc — drag to spin"; return; }
     var lon = ll[0], lat = ll[1], s = sample(lon, lat);
-    if (!s) { hud.textContent = fmtLat(lat) + "  " + fmtLon(lon); return; }
+    /* What the NWS has out HERE. It goes on the end of the readout rather
+       than replacing it: the question a mesoanalysis answers is still what
+       the atmosphere is doing at this point, and the warning over it is
+       the consequence, not the reading. */
+    var hz = hazardAt(lon, lat);
+    if (!s) {
+      hud.textContent = fmtLat(lat) + "  " + fmtLon(lon) +
+                        (hz ? "        \u26a0 " + hz : "");
+      return;
+    }
     var wind = "";
     if (s.kt === s.kt) {
       var dir = (270 - Math.atan2(s.v, s.u) * 180 / Math.PI) % 360;
@@ -2917,7 +3897,8 @@
       /* WHICH product answered — 44 kt from RAP and 44 kt from GFS are
          not the same claim, and the map must not hide which one it is. */
       (s.name ? "        " + s.name : "") +
-      (s.source ? "  ·  " + s.source : "");
+      (s.source ? "  ·  " + s.source : "") +
+      (hz ? "        \u26a0 " + hz : "");
   });
 
   var drag = null;
@@ -3145,7 +4126,26 @@
       (GLOBAL_DATA
        ? "drag to spin · scroll in for the flat sector view · " +
          "N / S for the polar discs · double-click for the globe"
-       : "drag to pan · scroll to zoom · double-click to reset");
+       : "drag to pan · scroll to zoom · double-click to reset") +
+      ovStamp();
+  }
+
+  /* When the live overlays were valid. The analysis in the header and the
+     imagery over it are two different clocks -- a globe is a 45-minute
+     rota and a satellite frame is ten minutes old at worst -- and a map
+     that shows both without saying so is a map that invites you to read
+     one time off the other. Only the layers actually SWITCHED ON get a
+     stamp: an overlay nobody asked for is not a caveat. */
+  function ovStamp() {
+    if (!OV) return "";
+    var bits = [];
+    if (LY.sat && OV.sat && OV.sat.valid)
+      bits.push("satellite " + OV.sat.valid);
+    if (LY.radar && OV.radar && OV.radar.valid)
+      bits.push("radar " + OV.radar.valid);
+    if ((LY.wwa || LY.spcww || LY.disc) && OV.nws && OV.nws.valid)
+      bits.push("NWS " + OV.nws.valid);
+    return bits.length ? "<br>" + bits.join(" · ") : "";
   }
 
   /* ---- export ---------------------------------------------------------
@@ -3266,6 +4266,7 @@
   /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
      view around the same centre at the same span. */
   FB.onResize(function () {
+    rackTopSoon();          /* the key plate rewraps; the rack follows it */
     if (mode !== "flat") { FB.fit(cv); fitOrtho(); draw(); return; }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
     var dlon = view.lon1 - view.lon0;
@@ -3329,6 +4330,33 @@
         }
       }
     }
+    /* A BAKED overlay (a globe saved with what it was showing) installs
+       itself; a payload without one leaves whatever is live alone. That
+       asymmetry is the point: the panel swaps payloads to change PRODUCT
+       and to land an auto-refresh, and the weather over Kansas does not
+       depend on which level you are looking at. Clearing OV here is how
+       the satellite used to vanish every 45 minutes. */
+    if (D.overlays) {
+      OV = D.overlays;
+      OVPX = null; OVSIG = "";
+      /* A baked bundle carries WHICH LAYERS WERE SHOWING when the page was
+         saved (see fb_mapwin._write_baked), because a saved globe of a
+         warned squall line that opens with the warnings switched off is not
+         the map that was saved. `on` is the complete list of true flags, so
+         it sets the false ones too -- a page saved with the field fill off
+         has to open that way or the imagery it was saved for is buried
+         under a rainbow.
+
+         `env` is skipped: it names a tile, not a boolean, and lives on the
+         storm page's radio rather than in this list. */
+      if (OV.on) {
+        for (var ok in LY) {
+          if (ok === "env" || !LY.hasOwnProperty(ok)) continue;
+          LY[ok] = OV.on.indexOf(ok) >= 0;
+        }
+      }
+      ovDecode();
+    }
     applyChrome();
     buildTiles();
     loadTiles(seq);
@@ -3361,6 +4389,98 @@
     if (on === FB_BOX_ON) return;
     FB_BOX_ON = on;
     draw();
+  };
+  /* ---- the live overlays, from outside the page ------------------------
+     fb_globe_overlays builds the bundle in a subprocess and the panel
+     hands it here; nothing about the product on screen changes. Passing
+     null clears them. Returns what is now installed, so a caller (or a
+     test) can read back which layers actually arrived rather than which
+     ones it asked for -- "radar was requested and the mosaics were down"
+     and "radar is off" have to stay different answers. */
+  window.FB_OVERLAY = function (bundle) {
+    OV = bundle || null;
+    OVPX = null; OVSIG = "";
+    if (!OV) OVIMG = {};
+    else ovDecode();
+    setKeys();
+    buildRack();
+    draw();
+    return ovState();
+  };
+  /* What the page currently holds, per layer: "off" (no switch), "dead"
+     (asked for, upstream had nothing) or the frame's own valid time. */
+  function ovState() {
+    var out = {};
+    var keys = ["sat", "radar", "nws"];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (!OV || !(k in OV)) out[k] = "off";
+      else if (!OV[k]) out[k] = "dead";
+      else out[k] = OV[k].valid || "ok";
+    }
+    return out;
+  }
+  window.FB_OVERLAY_STATE = ovState;
+  /* What a frame costs, in milliseconds, at whatever the camera is on now.
+     A door rather than a note in a commit message: the drawing cost of this
+     page is a real engineering quantity that has been wrong before (a world
+     frame measured 129 ms once, almost all of it line work nobody could
+     see), and the only honest way to talk about it is to be able to ask. */
+  window.FB_BENCH = function (n) {
+    n = n || 12;
+    var t0 = performance.now();
+    for (var i = 0; i < n; i++) draw();
+    var ms = (performance.now() - t0) / n;
+    return {ms: Math.round(ms * 10) / 10, mode: mode,
+            span: Math.round(spanNow() * 10) / 10};
+  };
+  /* Which sheets each raster layer is actually reading, FINEST FIRST -- the
+     order ovAt consults them in, and therefore the order that decides which
+     one owns a pixel. Exposed for the same readers FB_LAYER is: the panel,
+     a test with no pixels to look at, and anyone wondering why a mosaic is
+     or is not covering the ground under the cursor. */
+  window.FB_OVERLAY_SHEETS = function () {
+    var S = ovSheet(), out = {};
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i], recs = (S && S[k]) || [], list = [];
+      for (var j = recs.length - 1; j >= 0; j--)
+        list.push({extent: recs[j].ex, px: [recs[j].w, recs[j].h]});
+      out[k] = list;
+    }
+    return out;
+  };
+  /* What the NWS has out at a point, the same answer the hover gives.
+     Exposed for the same three readers FB_LAYER is: the panel, a test that
+     has no pointer, and anything that wants to ask the map a question
+     without driving a mouse across it. */
+  window.FB_HAZARD_AT = function (lon, lat) { return hazardAt(lon, lat); };
+  /* WHERE THE READER IS LOOKING, as a lon/lat box.
+
+     The overlay builder ships a coarse world sheet plus a fine one over a
+     FOCUS box, and this is how it learns which box. Asked of the page rather
+     than tracked in the panel because the camera lives here: the flat sector
+     view has a rectangle outright, and a sphere or a polar disc has to be
+     asked what its face covers. `span` is the frame's width in degrees, so a
+     caller can decide a fine sheet is not worth building at all.
+
+     The orbiting globe answers with the disc's own footprint clamped to
+     something a sheet can be built for -- half a planet is not a focus. */
+  window.FB_VIEW = function () {
+    if (mode === "flat") {
+      return {lon0: view.lon0, lon1: view.lon1,
+              lat0: view.lat0, lat1: view.lat1,
+              span: Math.abs(view.lon1 - view.lon0), mode: mode};
+    }
+    /* A disc: the ground within the visible cap around whatever is facing
+       the reader. 70 degrees is where the limb foreshortening makes further
+       detail meaningless anyway. */
+    var clon = mode === "ortho" ? O.clon : P.lon0;
+    var clat = mode === "ortho" ? O.clat
+               : (mode === "npolar" ? 75 : -75);
+    var r = 70;
+    return {lon0: clon - r, lon1: clon + r,
+            lat0: Math.max(-90, clat - r), lat1: Math.min(90, clat + r),
+            span: 2 * r, mode: mode};
   };
   loadPayload(FB.payload("fb-data"), true);
 })();

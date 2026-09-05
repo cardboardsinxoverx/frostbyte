@@ -1637,6 +1637,14 @@ PREVIEW_KEEP_DAYS = 3
 # products simply re-blend the same run until the next one lands.
 GLOBE_REFRESH_S = 45 * 60
 
+# How old the globe's LIVE OVERLAY bundle may get before the refresher goes
+# back for another. Five minutes, against the globe's own forty-five, and the
+# gap between those two numbers is the whole reason the overlays travel on
+# their own wire: a geostationary full disk is a new frame every ten minutes,
+# a radar mosaic every two, and a warning is issued the moment it is issued.
+# Nothing is fetched at all unless a switch is on (see _globe_overlay_tick).
+GLOBE_OVERLAY_REFRESH_S = 5 * 60
+
 # How old the storm globe may be before opening it re-asks the feeds. The
 # advisory cycle is six-hourly and the b-decks update on the same beat, so
 # a twenty-minute-old map is the same map -- this only decides whether
@@ -9327,9 +9335,17 @@ class WeatherLauncherApp(QMainWindow):
         # the QProcess down mid-run ("Destroyed while process is still
         # running") and the late signal lands on a dead wrapper
         # (RuntimeError on proc.deleteLater, closing mid-fronto700 build).
-        gproc = getattr(self, "_globe_auto_proc", None)
-        if gproc is not None:
-            self._globe_auto_proc = None
+        # The live-overlay fetch rides the SAME teardown, and needs it for
+        # the same reason: it is a subprocess holding a satellite warp and
+        # an MRMS decode, and its finished signal would land on a window
+        # being destroyed. Both are torn down by one loop rather than two
+        # copies of this block, so a third rota cannot be added without
+        # inheriting the teardown.
+        for _attr in ("_globe_auto_proc", "_globe_overlay_proc"):
+            gproc = getattr(self, _attr, None)
+            if gproc is None:
+                continue
+            setattr(self, _attr, None)
             try:
                 gproc.finished.disconnect()
             except Exception:                             # noqa: BLE001
@@ -11126,6 +11142,223 @@ class WeatherLauncherApp(QMainWindow):
             except Exception:                        # noqa: BLE001
                 pass
 
+    # --- the globe's LIVE OVERLAYS -----------------------------------------
+    # A separate rota from the globe build above, on a separate clock, for a
+    # reason worth stating plainly: the globe is a MODEL ANALYSIS rebuilt
+    # every forty-five minutes and the overlays are OBSERVATIONS that change
+    # every few. Baking them into the payload would peg the freshest data in
+    # the app to the staleness of the slowest build in it, and would re-emit
+    # a twenty-megabyte page to move a thunderstorm warning. So they are
+    # fetched on their own, handed to the LIVE page through window.FB_OVERLAY,
+    # and the analysis under them is not touched.
+    #
+    # Nothing runs unless a switch is on. A globe nobody is overlaying makes
+    # no requests at all.
+
+    def globe_overlay_json(self):
+        """The current overlay bundle as a JSON string, or "" — the panel's
+        one way in. A string rather than a dict because the only thing it is
+        ever used for is being pasted into a runJavaScript call, and parsing
+        three megabytes into Python objects to serialize them straight back
+        is work nobody asked for."""
+        return getattr(self, "_globe_overlay_blob", "") or ""
+
+    def globe_overlay_wake(self):
+        """A switch just came on: look NOW rather than at the next minute
+        boundary. Idempotent — the tick is what decides whether anything is
+        actually due, so calling this with a warm bundle does nothing but
+        push what is already here."""
+        try:
+            self._globe_overlay_tick()
+        except Exception:                                # noqa: BLE001
+            logging.exception("globe overlay: wake failed")
+
+    def _globe_overlay_path(self):
+        return os.path.join(PREVIEW_ROOT, "globe", "overlay.json")
+
+    def _globe_overlay_tick(self):
+        """One step of the live-overlay refresh.
+
+        Asks the panel what is switched on; if nothing is, stops there. If
+        the bundle on disk already covers what is wanted and is younger than
+        GLOBE_OVERLAY_REFRESH_S, hands it to the page (which may be a page
+        that has only just loaded) and stops. Otherwise builds a fresh one in
+        a SUBPROCESS — fb_globe_overlays imports the satellite warp, the MRMS
+        decoder and the alert feeds, and none of that belongs in the GUI
+        process's memory or on its event loop.
+        """
+        import time
+        panel = getattr(self, "_meso", None)
+        want = getattr(panel, "overlay_wanted", None) if panel else None
+        want = want() if callable(want) else ()
+        if not want:
+            return                                   # nobody asked
+        if getattr(self, "_globe_overlay_proc", None) is not None:
+            return                                   # one fetch at a time
+        path = self._globe_overlay_path()
+        # A bundle left on disk by the last session is a real answer, and
+        # reading it is the difference between a switch that paints at once
+        # and one that costs forty seconds of satellite warping to show
+        # something that was already there. Read ONCE, on the first tick
+        # that wants anything, and only while it is still young enough to be
+        # worth showing. BEFORE the push below, so a warm restart paints on
+        # this tick rather than on the next one.
+        if not getattr(self, "_globe_overlay_blob", ""):
+            self._adopt_overlay_bundle(path)
+        # Push what is already here, always: a page that has just loaded
+        # holds nothing, and it should not have to wait out a fetch to show
+        # a bundle sitting in memory.
+        try:
+            panel._push_globe_overlay()
+            panel._push_globe_overlay_layers()
+        except Exception:                            # noqa: BLE001
+            pass
+        have = tuple(getattr(self, "_globe_overlay_want", ()) or ())
+        try:
+            age = time.time() - os.path.getmtime(path)
+        except OSError:
+            age = 1e12
+        # A bundle that does not carry a layer the reader has since switched
+        # on is stale however young it is: "radar was off when this was
+        # built" is not an answer to "show me radar".
+        stale = (age >= GLOBE_OVERLAY_REFRESH_S) or bool(set(want) - set(have))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # WHERE the reader is looking, asked of the page. The answer arrives
+        # on a callback, so the decision to fetch is made from inside it --
+        # a view that has MOVED wants its own fine sheets however young the
+        # bundle is, because a crisp mosaic over Kansas is no answer to a map
+        # now showing Ohio.
+        panel.globe_view_box(
+            lambda box, w=want, p=path, a=age, st=stale:
+                self._start_overlay_fetch(w, p, a, box, st))
+
+    # How far the view may drift before the fine sheets are worth rebuilding,
+    # as a fraction of their own width. A quarter of a frame is about where a
+    # pan starts showing ground the last fetch did not cover; the zoom test is
+    # separate, because standing still and scrolling in changes nothing about
+    # the centre and everything about the detail wanted.
+    OVERLAY_FOCUS_DRIFT = 0.25
+    OVERLAY_FOCUS_ZOOM = 1.8
+
+    def _focus_drifted(self, box):
+        """Has the view left the box the last fine sheets were built for?
+
+        True when there is nothing to compare against, so the first tick
+        after a switch always fetches. False when the page could not say
+        where it is looking -- there is no focus to chase, and the coarse
+        sheets are the whole answer.
+        """
+        if not box:
+            return False
+        had = getattr(self, "_globe_overlay_focus", None)
+        if not had:
+            return True
+        cx, cy = (box[0] + box[1]) / 2.0, (box[2] + box[3]) / 2.0
+        hx, hy = (had[0] + had[1]) / 2.0, (had[2] + had[3]) / 2.0
+        w, hw = abs(box[1] - box[0]), abs(had[1] - had[0])
+        if abs(cx - hx) > self.OVERLAY_FOCUS_DRIFT * hw:
+            return True
+        if abs(cy - hy) > self.OVERLAY_FOCUS_DRIFT * abs(had[3] - had[2]):
+            return True
+        # BOTH spans: a zoom moves the width, and a pane that changes shape
+        # moves the height on its own -- either way the fine sheet stops
+        # covering what is on screen.
+        for now, was in ((w, hw), (abs(box[3] - box[2]),
+                                   abs(had[3] - had[2]))):
+            ratio = now / max(was, 1e-6)
+            if (ratio > self.OVERLAY_FOCUS_ZOOM
+                    or ratio < 1.0 / self.OVERLAY_FOCUS_ZOOM):
+                return True
+        return False
+
+    def _start_overlay_fetch(self, want, path, age, box, stale):
+        if getattr(self, "_globe_overlay_proc", None) is not None:
+            return                                   # raced another tick
+        if not stale and not self._focus_drifted(box):
+            return                                   # fresh, and still aimed
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(
+            __import__("fb_globe_overlays").__file__)
+        argv = [script, path, "--want", ",".join(want)]
+        if box:
+            argv += ["--focus"] + [f"{v:.3f}" for v in box]
+        proc = QProcess(self)
+        proc.finished.connect(
+            lambda code, _st, w=want, b=box: self._globe_overlay_done(
+                w, code, b))
+        self._globe_overlay_proc = proc
+        proc.start(sys.executable, argv)
+        logging.info("globe overlay: fetching %s (%s)%s", ",".join(want),
+                     "no bundle yet" if age > 1e11
+                     else f"{age / 60:.0f} min old",
+                     f" · focus {box}" if box else "")
+
+    def _adopt_overlay_bundle(self, path):
+        """Take a bundle already on disk as this session's, if it is fresh
+        enough to be worth drawing. Parsed once -- three megabytes on the UI
+        thread is a few tens of milliseconds, and it is the only way to know
+        WHICH layers the file carries, which is what decides whether the
+        tick below can skip a fetch."""
+        import time
+        try:
+            if time.time() - os.path.getmtime(path) > GLOBE_OVERLAY_REFRESH_S:
+                return
+            with open(path, "r", encoding="utf-8") as fh:
+                blob = fh.read().strip()
+            if not blob.startswith("{"):
+                return
+            keys = [k for k in json.loads(blob) if k in ("sat", "radar", "nws")]
+        except (OSError, ValueError):
+            return
+        self._globe_overlay_blob = blob.replace("</", "<\\/")
+        self._globe_overlay_want = tuple(keys)
+        logging.info("globe overlay: reusing the bundle on disk (%s)",
+                     ",".join(keys) or "empty")
+
+    def _globe_overlay_done(self, want, code, box=None):
+        proc = getattr(self, "_globe_overlay_proc", None)
+        self._globe_overlay_proc = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass    # the C++ half died first (app-teardown race)
+        if code != 0:
+            logging.warning("globe overlay: fetch failed (exit %s)", code)
+            return
+        path = self._globe_overlay_path()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                blob = fh.read().strip()
+        except OSError as e:
+            logging.warning("globe overlay: built but unreadable (%s)", e)
+            return
+        if not blob.startswith("{"):
+            logging.warning("globe overlay: bundle is not an object")
+            return
+        # payload_json's escaping rule, for the same reason: this string is
+        # about to be pasted into a <script>-hosted JS call, and a "</" in
+        # any of the headline text it carries would end the enclosing
+        # element early.
+        self._globe_overlay_blob = blob.replace("</", "<\\/")
+        self._globe_overlay_want = tuple(want)
+        self._globe_overlay_focus = list(box) if box else []
+        panel = getattr(self, "_meso", None)
+        if panel is None:
+            return
+        try:
+            panel._push_globe_overlay()
+            panel._push_globe_overlay_layers()
+        except Exception:                            # noqa: BLE001
+            logging.exception("globe overlay: could not push the bundle")
+            return
+        logging.info("globe overlay: %s ready (%.1f MB)", ",".join(want),
+                     len(blob) / 1e6)
+        st = getattr(panel, "status", None)
+        if st is not None:
+            st.setText("\U0001f30d Live overlay refreshed · "
+                       + ", ".join(want))
+
     # --- the Tropical tab's constant build ---------------------------------
     # The same idea as the globe refresh above, aimed at the products people
     # actually wait on. A cone or a spaghetti plot is a minute of fetching for
@@ -11325,6 +11558,11 @@ class WeatherLauncherApp(QMainWindow):
                                          + fb_trop_auto.STORMS_RETRY_S)
             return
         storms = fb_trop_auto.normalize_storms(result)
+        # Keep the advisory numbers the feed came with. normalize_storms reduces
+        # each storm to (id, name, vmax), and these are what lets the planner
+        # retire a tracker whose own stamp says it drew an older bulletin — the
+        # freshest file in the world is still stale if it quotes advisory 11.
+        self._trop_auto_advisories = fb_trop_auto.advisory_numbers(result)
         first = not getattr(self, "_trop_auto_storms_at", 0)
         known = {s[0] for s in getattr(self, "_trop_auto_storms", [])}
         self._trop_auto_storms = storms
@@ -11384,7 +11622,8 @@ class WeatherLauncherApp(QMainWindow):
             SCRIPT_FILES.get,
             ai_ok=self._tc_discussion_ready()[0],
             ledger=self._trop_auto_ledger(),
-            include_fresh=include_fresh)
+            include_fresh=include_fresh,
+            advisories=getattr(self, "_trop_auto_advisories", None))
 
     def _trop_auto_tick(self):
         """One step: take the most valuable overdue product and render it in a
@@ -13714,6 +13953,17 @@ class WeatherLauncherApp(QMainWindow):
             self._globe_auto_timer.timeout.connect(self._globe_auto_tick)
             self._globe_auto_timer.start(60_000)
             QTimer.singleShot(20_000, self._globe_auto_tick)
+
+            # The LIVE OVERLAYS on their own, much shorter clock. Same
+            # shape -- one subprocess at a time, the pane repainted in
+            # place when it lands -- and the same once-a-minute look,
+            # because the tick is the thing that decides whether anything
+            # is wanted. With every overlay switch off it does nothing and
+            # touches nothing.
+            self._globe_overlay_timer = QTimer(self)
+            self._globe_overlay_timer.timeout.connect(
+                self._globe_overlay_tick)
+            self._globe_overlay_timer.start(60_000)
 
         # The Tropical tab's equivalent, started from the same place and for
         # the same reason. Evan: the tropical tab should have every product it
