@@ -2252,3 +2252,220 @@ def test_a_single_point_forecast_still_yields_nothing_rather_than_raising():
     assert G._swept_cone([{"tau_h": 0, "lon": 140.0, "lat": 15.0}], "WP") == []
     assert G._wind_envelope([{"tau_h": 0, "lon": 140.0, "lat": 15.0}], "WP",
                             {0: (10, 10, 10, 10)}) == []
+
+
+# ---------------------------------------------------------------------------
+# The basketball court
+#
+# Evan, looking at a live map: "what are these areas? looks like a basketball
+# court". They were 34 kt envelopes, drawn inside out.
+#
+# The envelope is anchored at the latest advisory fix rather than at the
+# deck's hour 0, because NHC draws its cone from that fix and the two must
+# not disagree near the storm. But the fix is NEWER IN TIME than hour 0, and
+# a quick mover can already be past its own hour-3 point. Replacing the
+# position and keeping that point makes the centerline's first leg run
+# BACKWARDS: every bearing taken off it reverses, the walls swap sides, the
+# rear cap is drawn across the front, and the ring crosses itself. The two
+# chords closing the crossing are the straight edges — the court.
+#
+# Seen live on KARINA, whose fix sat 54 nm ALONG-TRACK of its own OFCL hour 0.
+# ---------------------------------------------------------------------------
+def _karina():
+    """KARINA's real geometry on 05 Sep 2026, the shape that showed it."""
+    fcst = [{"tau_h": 0, "lon": -142.2, "lat": 21.2},
+            {"tau_h": 3, "lon": -142.5, "lat": 21.4},
+            {"tau_h": 12, "lon": -143.3, "lat": 21.9},
+            {"tau_h": 24, "lon": -144.9, "lat": 22.6},
+            {"tau_h": 36, "lon": -146.4, "lat": 23.1},
+            {"tau_h": 48, "lon": -148.0, "lat": 23.5},
+            {"tau_h": 60, "lon": -149.6, "lat": 24.0},
+            {"tau_h": 72, "lon": -151.2, "lat": 24.6}]
+    fix = {"lon": -143.0, "lat": 21.7}          # 54 nm along-track of hour 0
+    return fcst, fix
+
+
+def _anchored(fcst, fix):
+    env = [dict(q) for q in fcst]
+    was = dict(env[0])
+    env[0]["lon"], env[0]["lat"] = fix["lon"], fix["lat"]
+    return G._drop_overtaken(env, was)
+
+
+def test_the_anchor_drops_the_fix_it_has_already_passed():
+    fcst, fix = _karina()
+    kept = _anchored(fcst, fix)
+    assert [p["tau_h"] for p in kept] == [0, 12, 24, 36, 48, 60, 72], \
+        "the overtaken hour-3 point is still on the centerline"
+
+
+def test_the_anchored_centerline_runs_forward():
+    """The whole defect in one number: the first leg's heading."""
+    import math
+    fcst, fix = _karina()
+    kept = _anchored(fcst, fix)
+    clat = math.cos(math.radians(fix["lat"]))
+
+    def hd(a, b):
+        return (math.degrees(math.atan2((b["lon"] - a["lon"]) * clat,
+                                        b["lat"] - a["lat"])) + 360) % 360
+    track = hd(fcst[0], fcst[-1])
+    first = hd(kept[0], kept[1])
+    off = abs((first - track + 180) % 360 - 180)
+    assert off < 45, (
+        f"the first leg heads {first:.0f} deg against a track running "
+        f"{track:.0f} deg — it is running backwards again")
+
+
+def test_a_forecast_the_fix_has_not_overtaken_is_left_alone():
+    """The common case: the fix is beside hour 0, not past hour 3. Nothing
+    may be dropped, or the envelope loses its near-storm detail."""
+    fcst, _ = _karina()
+    kept = _anchored(fcst, {"lon": -142.3, "lat": 21.35})
+    assert [p["tau_h"] for p in kept] == [p["tau_h"] for p in fcst]
+
+
+def test_dropping_never_leaves_less_than_a_line():
+    """An envelope needs two points. A fix past EVERY forecast point must
+    give back the forecast rather than nothing."""
+    fcst = [{"tau_h": 0, "lon": -140.0, "lat": 20.0},
+            {"tau_h": 12, "lon": -140.5, "lat": 20.3},
+            {"tau_h": 24, "lon": -141.0, "lat": 20.6}]
+    kept = _anchored(fcst, {"lon": -145.0, "lat": 23.0})
+    assert len(kept) >= 2
+
+
+def _crosses(ring):
+    """Does this closed ring intersect itself? The court's straight edges are
+    the two chords that close a crossing, so this is the symptom itself."""
+    def seg(a, b, c, d):
+        def o(p, q, r):
+            v = ((q[1] - p[1]) * (r[0] - q[0]) - (q[0] - p[0]) * (r[1] - q[1]))
+            return 0 if abs(v) < 1e-12 else (1 if v > 0 else 2)
+        o1, o2, o3, o4 = o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b)
+        return o1 != o2 and o3 != o4
+    n = len(ring)
+    for i in range(n):
+        a, b = ring[i], ring[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue                       # they share the closing vertex
+            c, dd = ring[j], ring[(j + 1) % n]
+            if seg(a, b, c, dd):
+                return (i, j)
+    return None
+
+
+def test_the_envelope_ring_does_not_cross_itself():
+    fcst, fix = _karina()
+    radii = {0: (110, 90, 70, 80), 12: (115, 95, 72, 84), 24: (120, 100, 75, 88),
+             36: (125, 105, 78, 92), 48: (130, 110, 80, 96),
+             60: (135, 115, 82, 100), 72: (140, 120, 85, 104)}
+    ring = G._wind_envelope(_anchored(fcst, fix), "EP", radii)
+    assert len(ring) > 60
+    hit = _crosses(ring)
+    assert hit is None, (
+        f"the envelope crosses itself at segments {hit} — that is the "
+        "basketball court, drawn inside out")
+
+
+def test_the_rear_cap_is_behind_the_storm():
+    """The cap that covers the wind field BEHIND the centre. Drawn off a
+    reversed heading it lands across the front, which is what put a lobe on
+    the wrong side of every storm."""
+    import math
+    fcst, fix = _karina()
+    radii = {t: (110, 90, 70, 80) for t in (0, 12, 24, 36, 48, 60, 72)}
+    kept = _anchored(fcst, fix)
+    ring = G._wind_envelope(kept, "EP", radii)
+    clat = math.cos(math.radians(fix["lat"]))
+    track = (math.degrees(math.atan2((fcst[-1]["lon"] - fcst[0]["lon"]) * clat,
+                                     fcst[-1]["lat"] - fcst[0]["lat"])) + 360) % 360
+    rear = (track + 180) % 360
+    cap = ring[:G._SWEEP_CAP_N - 1]
+    mid = cap[len(cap) // 2]
+    b = (math.degrees(math.atan2((mid[0] - kept[0]["lon"]) * clat,
+                                 mid[1] - kept[0]["lat"])) + 360) % 360
+    off = abs((b - rear + 180) % 360 - 180)
+    assert off < 40, (
+        f"the middle of the rear cap sits at {b:.0f} deg when the rear is "
+        f"{rear:.0f} deg — the cap is on the wrong side of the storm")
+
+
+# ---------------------------------------------------------------------------
+# The other way a swept shape crosses itself
+#
+# Not a bad centerline this time (that is _drop_overtaken above) but real
+# geometry: both shapes are OFFSET CURVES, and where the track curves more
+# tightly than the offset is wide the inner wall laps itself. LOWELL did it
+# at 130 kt — 150 nm of 34 kt wind on a track turning through 60 degrees in
+# twelve hours — and no amount of extra vertices fixes it. What fixes it is
+# asking for the OUTLINE of the swept region rather than the path walked.
+# ---------------------------------------------------------------------------
+def _bowtie():
+    return [[0.0, 0.0], [2.0, 0.0], [0.0, 1.0], [2.0, 1.0]]
+
+
+def test_a_crossed_ring_is_resolved_to_its_outline():
+    from shapely.geometry import Polygon
+    assert not Polygon(_bowtie()).is_valid, "the fixture is not a bowtie"
+    out = G._outer_ring(_bowtie())
+    assert Polygon(out).is_valid, "the crossing survived"
+    assert _crosses(out) is None, "the outline still crosses itself"
+
+
+def test_a_ring_that_is_already_simple_is_untouched():
+    """Untouched byte for byte: the rear cap is found by INDEX downstream,
+    and a needless rebuild through shapely would renumber the ring."""
+    square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    assert G._outer_ring(square) == square
+
+
+def test_the_repair_keeps_the_region_rather_than_a_lobe_of_it():
+    """buffer(0) on a bowtie hands back two polygons and the largest is the
+    swept region — a swept region is connected by construction, so the other
+    is always the sliver the crossing made."""
+    from shapely.geometry import Polygon
+    ring = [[0.0, 0.0], [10.0, 0.2], [10.0, 1.0], [0.0, 0.8],
+            [0.2, 0.5], [-0.2, 0.4]]
+    out = G._outer_ring(ring)
+    assert Polygon(out).area > 5.0, "the repair kept a sliver, not the region"
+
+
+def test_a_ring_too_small_to_repair_comes_back_unchanged():
+    for junk in ([], [[0.0, 0.0]], [[0.0, 0.0], [1.0, 1.0]]):
+        assert G._outer_ring(junk) == junk
+
+
+def test_a_sharply_recurving_storm_gets_a_simple_envelope():
+    """LOWELL's shape: a big wind field on a track that turns hard right at
+    hour 0. The walked ring bowties; what ships must not."""
+    from shapely.geometry import Polygon
+    fcst = [{"tau_h": 0, "lon": -162.4, "lat": 13.4},
+            {"tau_h": 12, "lon": -163.4, "lat": 13.8},
+            {"tau_h": 24, "lon": -164.1, "lat": 14.6},
+            {"tau_h": 36, "lon": -164.2, "lat": 15.7},
+            {"tau_h": 48, "lon": -163.8, "lat": 17.0},
+            {"tau_h": 72, "lon": -162.6, "lat": 19.7},
+            {"tau_h": 120, "lon": -160.5, "lat": 25.6}]
+    radii = {p["tau_h"]: (150, 130, 110, 130) for p in fcst}
+    ring = G._wind_envelope(fcst, "EP", radii)
+    assert len(ring) > 40
+    assert Polygon(ring).is_valid, "a 130 kt recurver still ships a bowtie"
+    assert _crosses(ring) is None
+
+
+def test_the_cone_takes_the_same_repair():
+    """It is the same offset construction, so it has the same failure and
+    must have the same guard — a cone with a loop in it is worse than one
+    with corners."""
+    from shapely.geometry import Polygon
+    fcst = [{"tau_h": 0, "lon": 140.0, "lat": 15.0},
+            {"tau_h": 12, "lon": 138.5, "lat": 15.4},
+            {"tau_h": 24, "lon": 137.4, "lat": 16.6},
+            {"tau_h": 36, "lon": 137.2, "lat": 18.4},
+            {"tau_h": 48, "lon": 138.0, "lat": 20.4},
+            {"tau_h": 120, "lon": 143.0, "lat": 28.0}]
+    ring = G._swept_cone(fcst, "WP")
+    assert len(ring) > 40
+    assert Polygon(ring).is_valid

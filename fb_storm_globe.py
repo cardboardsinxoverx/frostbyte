@@ -683,7 +683,7 @@ def _swept_cone(fcst, basin):
                 ey = (py * ca + dy / n * r_deg * sa)
                 left.append([lon + ex / clat, lat + ey])
     ring = left + right[::-1]
-    return [[round(x, 2), round(y, 2)] for x, y in ring]
+    return _outer_ring([[round(x, 2), round(y, 2)] for x, y in ring])
 
 
 def _hours_since(when):
@@ -836,6 +836,101 @@ def _quad_at(radii, tau, bearing_deg):
     return q[i0] * (1.0 - fr) + q[(i0 + 1) % 4] * fr
 
 
+def _outer_ring(ring):
+    """The outline of a swept shape, guaranteed to be a simple closed curve.
+
+    Both shapes below are OFFSET CURVES: a boundary walked out to one side
+    of a track and back down the other. Where the track curves more tightly
+    than the offset is wide -- a 130 kt hurricane carries 150 nm of 34 kt
+    wind and can turn through 60 degrees in twelve hours -- the inner wall
+    laps itself and the ring comes back with a bowtie in it. Stroked, that
+    reads as a small loop pinned to the storm; filled, the crossed lobe
+    inverts.
+
+    That is real geometry, not a bad centerline (see _drop_overtaken for
+    the bad-centerline one), and it is not fixed by more vertices. What
+    fixes it is asking for the OUTLINE of the region the ring encloses
+    rather than the path that was walked: buffer(0) resolves the crossing
+    into valid polygons and the largest is the swept region. A spurious
+    lobe is a sliver against it, so "largest" is the right pick and not a
+    guess -- a swept region is connected by construction and can never
+    legitimately arrive here in two meaningful pieces.
+
+    Best-effort: without shapely, or on a ring too degenerate to repair,
+    the walked path is returned unchanged. A shape with a wart in it beats
+    no shape.
+    """
+    if len(ring) < 4:
+        return ring
+    try:
+        from shapely.geometry import Polygon
+    except Exception:                                         # noqa: BLE001
+        return ring
+    try:
+        poly = Polygon(ring)
+        if poly.is_valid:
+            return ring
+        fixed = poly.buffer(0)
+        if fixed.is_empty:
+            return ring
+        best = max(getattr(fixed, "geoms", [fixed]), key=lambda g: g.area)
+        out = [[round(float(x), 2), round(float(y), 2)]
+               for x, y in best.exterior.coords]
+        # Shapely repeats the first point to close the ring; the viewer
+        # closes it itself, and a duplicated vertex is a zero-length segment
+        # that every turn-angle measure has to special-case.
+        if len(out) > 1 and out[0] == out[-1]:
+            out = out[:-1]
+        # Three, not four: a polygon's floor is a triangle, and a crossing
+        # resolved down to one is still a better answer than the bowtie.
+        return out if len(out) >= 3 else ring
+    except Exception:                                         # noqa: BLE001
+        return ring
+
+
+def _drop_overtaken(fcst, moved):
+    """Forecast points the anchored hour 0 has already gone past.
+
+    THE BASKETBALL COURT. Anchoring the envelope at the latest fix (see the
+    caller) replaces the OFCL hour-0 POSITION and leaves the rest of the
+    forecast alone -- but that fix is newer in time than hour 0, and a
+    quick-moving storm can already be past its own hour-3 point. When it is,
+    the centerline's first leg runs BACKWARDS, and every bearing taken off
+    it is reversed: the walls swap sides and the rear cap is drawn across
+    the front. The ring then crosses itself, and the two chords that close
+    the crossing are the straight edges that made a 34 kt envelope look like
+    a basketball court on the map. Seen live on KARINA (EP112026), whose
+    advisory fix sat 54 nm along-track of its own OFCL hour 0.
+
+    So a point the anchor has overtaken is dropped: it is a forecast for a
+    time that has already happened, and keeping it puts the envelope's first
+    leg in the past. `moved` is the ORIGINAL hour-0 position, which is what
+    gives the direction of travel -- the anchored track cannot supply it,
+    since the leg in question is the broken one.
+
+    Never returns fewer than two points: an envelope needs a line, and if
+    dropping would leave a single fix the caller is better off with the
+    un-anchored forecast than with none.
+    """
+    if len(fcst) < 3 or not moved:
+        return fcst
+    a = fcst[0]
+    clat = max(0.15, math.cos(math.radians(a["lat"])))
+    ux = (fcst[1]["lon"] - moved["lon"]) * clat
+    uy = fcst[1]["lat"] - moved["lat"]
+    n = math.hypot(ux, uy)
+    if n < 1e-9:
+        return fcst
+    ux, uy = ux / n, uy / n
+    out = [a]
+    for q in fcst[1:]:
+        ahead = ((q["lon"] - a["lon"]) * clat * ux
+                 + (q["lat"] - a["lat"]) * uy)
+        if ahead > 0 or len(out) + (len(fcst) - fcst.index(q)) <= 2:
+            out.append(q)
+    return out if len(out) >= 2 else fcst
+
+
 def _wind_envelope(fcst, basin, radii):
     """Where 34 kt winds could reach once track uncertainty is allowed for.
 
@@ -903,7 +998,7 @@ def _wind_envelope(fcst, basin, radii):
     # right[0] -> around the back -> left[0] -> along the left side -> the
     # far cap -> back down the right side to right[0].
     ring = rear + left + right[::-1]
-    return [[round(x, 2), round(y, 2)] for x, y in ring]
+    return _outer_ring([[round(x, 2), round(y, 2)] for x, y in ring])
 
 
 def _nhc_cone(sid, adv=""):
@@ -1097,8 +1192,12 @@ def storm_layers(sys_):
                     d0 = _haversine_nm(sys_["lat"], sys_["lon"],
                                        env_fcst[0]["lat"], env_fcst[0]["lon"])
                     if d0 > 25.0:
+                        was = dict(env_fcst[0])
                         env_fcst[0]["lat"] = sys_["lat"]
                         env_fcst[0]["lon"] = sys_["lon"]
+                        # ...and drop whatever that fix has already passed,
+                        # or the first leg runs backwards. See _drop_overtaken.
+                        env_fcst = _drop_overtaken(env_fcst, was)
                 env_r34 = dict(fr34)
                 if 0 not in env_r34 and sys_["radii"].get("34"):
                     env_r34[0] = [(q or 0.0) for q in sys_["radii"]["34"]]
