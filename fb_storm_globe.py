@@ -521,16 +521,13 @@ def _members(adeck_rows, cycle):
 # centerline, so their smoothness is entirely a property of how densely that
 # centerline is resampled and how many segments close the caps.
 #
-# A JTWC warning gives four points across five days. The first cut resampled
-# to 6-hourly and capped with 12 segments, which put a 5-day cone on ~45
-# vertices: fine on the whole-planet view, visibly faceted the moment you
-# scroll into the flat sector, where a "cone" with straight sides reads as a
-# claim about where the track bends. 2-hourly with 24-segment caps is three
-# times the vertices of a shape that costs tens of bytes per storm -- the
-# whole cone/envelope payload for five live systems is under 5 KB against a
-# 21 MB page, so there is nothing to trade here against the isobars.
+# A JTWC warning gives four points across five days, and unioning circles at
+# four points draws a cone with four bulges -- which reads as a claim about
+# where the track bends rather than as the smooth envelope a cone is. The
+# centerline is resampled to 2-hourly first. Cheap: the whole cone/envelope
+# payload for five live systems is a few KB against a 21 MB page, so there
+# is nothing to trade here against the isobars.
 _SWEEP_STEP_H = 2.0        # centerline resample interval, hours
-_SWEEP_CAP_N = 24          # segments in a half-circle end cap
 
 
 def _catmull(p0, p1, p2, p3, t):
@@ -618,14 +615,101 @@ def _densify(fcst):
     return pts, tau_at
 
 
+_SWEEP_THETA = 72          # directions sampled around each swept shape
+
+
+def _sweep(pts, tau_at, radius_fn, simplify_deg=0.008, extra=None):
+    """The region swept along a centerline, as one simple closed ring.
+
+    THE CONSTRUCTION, and why it is a union rather than a walk. A cone is
+    defined as the ENVELOPE OF THE CIRCLES -- NHC's words -- and the 34 kt
+    envelope is the same thing with a direction-dependent radius. Both were
+    built by walking the left-hand offsets out and the right-hand offsets
+    back, which draws that envelope correctly only while the track is
+    straighter than the offset is wide. It is not, often: a 130 kt hurricane
+    carries 150 nm of 34 kt wind and can turn through 60 degrees in twelve
+    hours, and a forecast anchored at a newer fix can flare 25 nm of cone
+    across almost no distance at all. The walls then lap each other, the
+    ring comes back with a bowtie in it, and repairing that after the fact
+    cuts a straight chord across the shape -- which is what put a chord
+    through KARINA's and MARIE's cones with the envelope sitting INSIDE the
+    cone it is supposed to contain.
+
+    So the shapes are not walked any more. Each centerline point contributes
+    the closed shape of its own reach, and the union of those IS the swept
+    region -- by definition, with no walls to cross, no caps to orient, and
+    no repair to lose area to. The ends round themselves because the first
+    and last shapes are in the union like every other.
+
+    `radius_fn(tau, bearing_deg)` returns nautical miles. `simplify_deg` is
+    how finely the outline is described -- 0.008 deg is half a nautical
+    mile, which keeps the shape honest right at the storm where a cone's
+    radius is still small, and costs a couple of hundred vertices for a
+    five-day shape. Returns [] when shapely is missing or the union
+    degenerates; every caller already treats an empty ring as "this storm
+    has no such layer".
+    """
+    try:
+        from shapely.geometry import Polygon
+        from shapely.ops import unary_union
+    except Exception:                                         # noqa: BLE001
+        return []
+    shapes = []
+    for (lon, lat), tau in zip(pts, tau_at):
+        clat = max(0.15, math.cos(math.radians(lat)))
+        ring = []
+        for k in range(_SWEEP_THETA):
+            b = 360.0 * k / _SWEEP_THETA
+            rd = max(0.0, float(radius_fn(tau, b))) / 60.0
+            if rd <= 0:
+                continue
+            br = math.radians(b)
+            ring.append((lon + math.sin(br) * rd / clat,
+                         lat + math.cos(br) * rd))
+        if len(ring) >= 3:
+            poly = Polygon(ring)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            if not poly.is_empty:
+                shapes.append(poly)
+    if extra and len(extra) >= 3:
+        # A polygon that must end up inside the result whatever the radii
+        # say -- see _wind_envelope on why the drawn cone is one.
+        try:
+            ex = Polygon(extra)
+            if not ex.is_valid:
+                ex = ex.buffer(0)
+            if not ex.is_empty:
+                shapes.append(ex)
+        except Exception:                                     # noqa: BLE001
+            pass
+    if not shapes:
+        return []
+    try:
+        u = unary_union(shapes)
+        # A union of overlapping discs along a continuous track is connected;
+        # a stray piece means one shape had zero reach and fell out of the
+        # chain, so the main body is the answer either way.
+        best = max(getattr(u, "geoms", [u]), key=lambda g: g.area)
+        if simplify_deg:
+            best = best.simplify(simplify_deg, preserve_topology=True)
+        out = [[round(float(x), 2), round(float(y), 2)]
+               for x, y in best.exterior.coords]
+    except Exception:                                         # noqa: BLE001
+        return []
+    if len(out) > 1 and out[0] == out[-1]:
+        out = out[:-1]
+    return out if len(out) >= 3 else []
+
+
 def _swept_cone(fcst, basin):
     """A cone swept from nominal track-error circles along `fcst`.
 
     The cone IS a swept circle -- the envelope of the 2/3-probability
-    circles at each forecast time -- so this builds it the way NHC defines
-    it rather than approximating the shape some other way: interpolate a
-    radius at each point, walk the left-hand offsets out and the right-hand
-    offsets back, and close on the final circle.
+    circles at each forecast time -- so this builds it that way rather than
+    approximating the shape some other way: a circle at every point of the
+    densified centerline, unioned (see _sweep for why a union and not a
+    walk).
 
     Used ONLY where no official polygon exists (the JTWC basins). The radii
     are nominal, the payload says so, and the viewer draws it dashed and
@@ -646,44 +730,13 @@ def _swept_cone(fcst, basin):
         return table[taus[-1]]
 
     # DENSIFY the centerline first. A JTWC warning gives four forecast
-    # points across five days; sweeping circles off four points draws a
-    # cone with four corners, which reads as a claim about where the track
-    # bends rather than as the smooth envelope the cone actually is.
-    # Resampling along the great-circle-ish segments costs nothing and puts
-    # the boundary where the swept circles really are (see _SWEEP_STEP_H).
-    #
-    # _densify reads the forecast's OWN taus, never the radius table's:
-    # `taus` above is the table ladder closed over by radius(), and an
-    # earlier cut rebound it here, silently fed the forecast taus into the
-    # table lookup, and the cone came back empty.
+    # points across five days; unioning circles at four points draws a cone
+    # with four bulges, which reads as a claim about where the track bends
+    # rather than as the smooth envelope the cone actually is. _densify
+    # splines through the fixes, so the circles sit where the track really
+    # goes rather than on the chords between its corners.
     pts, tau_at = _densify(fcst)
-    rads = [radius(t) for t in tau_at]
-    left, right = [], []
-    for i, (p, r_nm) in enumerate(zip(pts, rads)):
-        lon, lat = p
-        # Local heading, in the plane the map draws: dlon shrinks with
-        # latitude, so the offset that looks perpendicular on screen is
-        # computed in that same stretched frame and then converted back.
-        j0, j1 = max(0, i - 1), min(len(pts) - 1, i + 1)
-        clat = max(0.15, math.cos(math.radians(lat)))
-        dx = (pts[j1][0] - pts[j0][0]) * clat
-        dy = pts[j1][1] - pts[j0][1]
-        n = math.hypot(dx, dy) or 1.0
-        # perpendicular, in degrees of latitude
-        r_deg = r_nm / 60.0
-        px, py = -dy / n * r_deg, dx / n * r_deg
-        left.append([lon + px / clat, lat + py])
-        right.append([lon - px / clat, lat - py])
-        if i == len(pts) - 1:
-            # cap the far end with the last circle rather than a flat chord
-            for k in range(1, _SWEEP_CAP_N):
-                a = math.pi * k / _SWEEP_CAP_N
-                ca, sa = math.cos(a), math.sin(a)
-                ex = (px * ca + dx / n * r_deg * sa)
-                ey = (py * ca + dy / n * r_deg * sa)
-                left.append([lon + ex / clat, lat + ey])
-    ring = left + right[::-1]
-    return _outer_ring([[round(x, 2), round(y, 2)] for x, y in ring])
+    return _sweep(pts, tau_at, lambda tau, _b: radius(tau))
 
 
 def _hours_since(when):
@@ -836,58 +889,6 @@ def _quad_at(radii, tau, bearing_deg):
     return q[i0] * (1.0 - fr) + q[(i0 + 1) % 4] * fr
 
 
-def _outer_ring(ring):
-    """The outline of a swept shape, guaranteed to be a simple closed curve.
-
-    Both shapes below are OFFSET CURVES: a boundary walked out to one side
-    of a track and back down the other. Where the track curves more tightly
-    than the offset is wide -- a 130 kt hurricane carries 150 nm of 34 kt
-    wind and can turn through 60 degrees in twelve hours -- the inner wall
-    laps itself and the ring comes back with a bowtie in it. Stroked, that
-    reads as a small loop pinned to the storm; filled, the crossed lobe
-    inverts.
-
-    That is real geometry, not a bad centerline (see _drop_overtaken for
-    the bad-centerline one), and it is not fixed by more vertices. What
-    fixes it is asking for the OUTLINE of the region the ring encloses
-    rather than the path that was walked: buffer(0) resolves the crossing
-    into valid polygons and the largest is the swept region. A spurious
-    lobe is a sliver against it, so "largest" is the right pick and not a
-    guess -- a swept region is connected by construction and can never
-    legitimately arrive here in two meaningful pieces.
-
-    Best-effort: without shapely, or on a ring too degenerate to repair,
-    the walked path is returned unchanged. A shape with a wart in it beats
-    no shape.
-    """
-    if len(ring) < 4:
-        return ring
-    try:
-        from shapely.geometry import Polygon
-    except Exception:                                         # noqa: BLE001
-        return ring
-    try:
-        poly = Polygon(ring)
-        if poly.is_valid:
-            return ring
-        fixed = poly.buffer(0)
-        if fixed.is_empty:
-            return ring
-        best = max(getattr(fixed, "geoms", [fixed]), key=lambda g: g.area)
-        out = [[round(float(x), 2), round(float(y), 2)]
-               for x, y in best.exterior.coords]
-        # Shapely repeats the first point to close the ring; the viewer
-        # closes it itself, and a duplicated vertex is a zero-length segment
-        # that every turn-angle measure has to special-case.
-        if len(out) > 1 and out[0] == out[-1]:
-            out = out[:-1]
-        # Three, not four: a polygon's floor is a triangle, and a crossing
-        # resolved down to one is still a better answer than the bowtie.
-        return out if len(out) >= 3 else ring
-    except Exception:                                         # noqa: BLE001
-        return ring
-
-
 def _drop_overtaken(fcst, moved):
     """Forecast points the anchored hour 0 has already gone past.
 
@@ -931,7 +932,7 @@ def _drop_overtaken(fcst, moved):
     return out if len(out) >= 2 else fcst
 
 
-def _wind_envelope(fcst, basin, radii):
+def _wind_envelope(fcst, basin, radii, cone=None):
     """Where 34 kt winds could reach once track uncertainty is allowed for.
 
     THE CLAIM, stated plainly because it is FrostByte's and not NHC's: the
@@ -945,6 +946,24 @@ def _wind_envelope(fcst, basin, radii):
     with a full Monte Carlo over track, intensity and size. This is the
     deterministic outline of it, so the viewer draws it dashed and the
     readout names it as ours.
+
+    Same union as the cone (_sweep), with the radius depending on direction
+    as well as tau. That is what makes the rear of the wind field come out
+    right without a cap to orient: the shape at the current position is a
+    closed one with the storm's own 34 kt reach in every direction, so
+    everything the field reaches BEHIND the centre is in the union already.
+
+    `cone` is the polygon actually being DRAWN for this storm, and it goes
+    into the union. It has to: the swelling is measured off _CONE_NM, a
+    nominal track-error table, while what the map draws in NHC's basins is
+    NHC's own cone -- and where theirs is the wider of the two, an envelope
+    built on ours alone falls INSIDE the cone it exists to contain. That is
+    exactly what it looked like on KARINA and MARIE, whose envelopes crossed
+    their own cones on one flank. Sound as meteorology, not just as a patch:
+    a system's centre can be anywhere in that cone and a tropical storm has
+    34 kt winds AT its centre, so every point of the cone is a point where
+    34 kt could occur. Union, so the wind-field bulge still shows wherever
+    the nominal radius is the larger.
     """
     table = _CONE_NM.get(basin)
     if not table or len(fcst) < 2 or not radii:
@@ -961,44 +980,10 @@ def _wind_envelope(fcst, basin, radii):
         return table[taus[-1]]
 
     pts, tau_at = _densify(fcst)
-
-    def edge(lon, lat, tau, bearing):
-        """One boundary point, at `bearing` from the centre."""
-        r_nm = cone_r(tau) + _quad_at(radii, tau, bearing)
-        rd = r_nm / 60.0
-        clat = max(0.15, math.cos(math.radians(lat)))
-        b = math.radians(bearing)
-        return [lon + math.sin(b) * rd / clat, lat + math.cos(b) * rd]
-
-    left, right, rear = [], [], []
-    for i, (p, tau) in enumerate(zip(pts, tau_at)):
-        lon, lat = p
-        j0, j1 = max(0, i - 1), min(len(pts) - 1, i + 1)
-        clat = max(0.15, math.cos(math.radians(lat)))
-        dx = (pts[j1][0] - pts[j0][0]) * clat
-        dy = pts[j1][1] - pts[j0][1]
-        head = math.degrees(math.atan2(dx, dy))          # compass heading
-        left.append(edge(lon, lat, tau, head - 90.0))
-        right.append(edge(lon, lat, tau, head + 90.0))
-        if i == 0:
-            # THE REAR CAP. Without it the envelope closed on a straight
-            # chord across the storm, and everything the 34 kt field
-            # reaches BEHIND the centre fell outside -- which for a system
-            # running west-northwest with 180 nm of reach to its southeast
-            # is most of the wind field. Measured against NHC's own cone,
-            # 4-6% of its vertices sat outside the envelope, all of them
-            # bunched at the current position.
-            _dth = 180.0 / _SWEEP_CAP_N
-            for k in range(1, _SWEEP_CAP_N):
-                rear.append(edge(lon, lat, tau, head + 90.0 + _dth * k))
-        if i == len(pts) - 1:
-            _dth = 180.0 / _SWEEP_CAP_N
-            for k in range(1, _SWEEP_CAP_N):
-                left.append(edge(lon, lat, tau, head - 90.0 + _dth * k))
-    # right[0] -> around the back -> left[0] -> along the left side -> the
-    # far cap -> back down the right side to right[0].
-    ring = rear + left + right[::-1]
-    return _outer_ring([[round(x, 2), round(y, 2)] for x, y in ring])
+    ring = _sweep(pts, tau_at,
+                  lambda tau, b: cone_r(tau) + _quad_at(radii, tau, b),
+                  extra=cone)
+    return ring
 
 
 def _nhc_cone(sid, adv=""):
@@ -1201,7 +1186,8 @@ def storm_layers(sys_):
                 env_r34 = dict(fr34)
                 if 0 not in env_r34 and sys_["radii"].get("34"):
                     env_r34[0] = [(q or 0.0) for q in sys_["radii"]["34"]]
-                sys_["r34"] = _wind_envelope(env_fcst, sys_["basin"], env_r34)
+                sys_["r34"] = _wind_envelope(env_fcst, sys_["basin"],
+                                             env_r34, cone=sys_.get("cone"))
                 sys_["r34_src"] = src if sys_["r34"] else ""
                 # How far the wind field was actually FORECAST, when the
                 # track runs past it. The envelope covers the whole cone;

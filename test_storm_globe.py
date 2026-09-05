@@ -2164,39 +2164,53 @@ def _turns(ring):
     return out
 
 
-def _assert_smooth(ring, what, sharp_allowed=2):
-    """A swept shape is smooth if the TYPICAL vertex barely turns and the
-    few that do are the ones geometry requires.
+def _assert_smooth(ring, what):
+    """A swept shape is smooth when its outline has no CHORD in it.
 
-    Not a max-angle bound over the whole ring: a swept circle genuinely
-    turns where the side meets the end cap (the wall flares as the radius
-    grows, the cap is an arc of the final one), and there is one such
-    tangent per cap. What must NOT be there is a corner at a FORECAST
-    POINT, which is what a piecewise-linear centerline puts in — the
-    heading jumps at every fix and takes the wall with it."""
-    t = _turns(ring)
-    med = sorted(t)[len(t) // 2]
-    sharp = [round(v, 1) for v in t if v > 15.0]
-    assert med < 4.0, f"{what}: median turn {med:.1f} deg — it is faceted"
-    assert len(sharp) <= sharp_allowed, (
-        f"{what}: {len(sharp)} corners over 15 deg {sharp} — at most "
-        f"{sharp_allowed} (the cap tangents) are geometry, the rest are the "
-        "centerline turning a corner at a forecast point")
+    Not a turn-angle bound: the shapes are unions of per-point reach now, so
+    a vertex-to-vertex angle measures the union's discretization rather than
+    anything a reader sees, and a cone legitimately comes to a point at the
+    storm (its radius at tau 0 is zero). What a reader does see is a long
+    straight edge cutting across a curve — the signature of both defects
+    this file records, the reversed centerline and the after-the-fact
+    repair. So that is what is asserted."""
+    frac = _longest_chord_fraction(ring)
+    assert frac < 0.10, (
+        f"{what}: one edge carries {frac*100:.0f}% of the outline — that is "
+        "a chord across the shape, not a step around it")
 
 
-def test_the_swept_cone_turns_gently_everywhere():
+def test_the_swept_cone_has_no_chord_across_it():
     ring = G._swept_cone(_jtwc_shaped(), "WP")
-    assert len(ring) >= 120, f"only {len(ring)} vertices"
+    assert len(ring) >= 30, f"only {len(ring)} vertices"
     _assert_smooth(ring, "cone")
 
 
-def test_the_wind_envelope_turns_gently_everywhere():
+def test_the_wind_envelope_has_no_chord_across_it():
     radii = {0: (120, 100, 80, 90), 24: (130, 110, 85, 95),
              48: (140, 120, 90, 100), 72: (150, 130, 95, 110),
              120: (160, 140, 100, 120)}
     ring = G._wind_envelope(_jtwc_shaped(), "WP", radii)
-    assert len(ring) >= 120, f"only {len(ring)} vertices"
+    assert len(ring) >= 30, f"only {len(ring)} vertices"
     _assert_smooth(ring, "34 kt envelope")
+
+
+def test_densifying_fills_the_scallops_between_the_fixes():
+    """WHY the centerline is resampled at all, now that the shapes are
+    unions. Circles at five widely spaced fixes leave pinches between them —
+    a cone with five bulges. The densified centerline fills those in, so it
+    encloses strictly more."""
+    from shapely.geometry import Polygon
+    fc = _jtwc_shaped()
+    raw_pts = [[p["lon"], p["lat"]] for p in fc]
+    raw_taus = [float(p["tau_h"]) for p in fc]
+    coarse = G._sweep(raw_pts, raw_taus, lambda t, _b: 60.0)
+    fine_pts, fine_taus = G._densify(fc)
+    fine = G._sweep(fine_pts, fine_taus, lambda t, _b: 60.0)
+    a_coarse, a_fine = Polygon(coarse).area, Polygon(fine).area
+    assert a_fine > a_coarse * 1.02, (
+        f"densifying gained nothing ({a_coarse:.3f} -> {a_fine:.3f}) — the "
+        "sweep is still scalloped between the fixes")
 
 
 def test_the_centerline_curves_through_the_fixes_instead_of_cornering():
@@ -2369,72 +2383,64 @@ def test_the_envelope_ring_does_not_cross_itself():
         "basketball court, drawn inside out")
 
 
-def test_the_rear_cap_is_behind_the_storm():
-    """The cap that covers the wind field BEHIND the centre. Drawn off a
-    reversed heading it lands across the front, which is what put a lobe on
-    the wrong side of every storm."""
+def test_the_envelope_reaches_behind_the_storm():
+    """The wind field BEHIND the centre. It used to be a cap walked off the
+    heading, and on a reversed heading it landed across the FRONT — which is
+    what put a lobe on the wrong side of every storm. The union has no cap
+    to orient: the shape at the current position carries the storm's own
+    34 kt reach in every direction, so this asks the shape directly."""
     import math
+    from shapely.geometry import Polygon, LineString
     fcst, fix = _karina()
-    radii = {t: (110, 90, 70, 80) for t in (0, 12, 24, 36, 48, 60, 72)}
+    reach = 110.0
+    radii = {t: (reach, reach, reach, reach)
+             for t in (0, 12, 24, 36, 48, 60, 72)}
     kept = _anchored(fcst, fix)
     ring = G._wind_envelope(kept, "EP", radii)
+    P = Polygon(ring)
     clat = math.cos(math.radians(fix["lat"]))
     track = (math.degrees(math.atan2((fcst[-1]["lon"] - fcst[0]["lon"]) * clat,
                                      fcst[-1]["lat"] - fcst[0]["lat"])) + 360) % 360
-    rear = (track + 180) % 360
-    cap = ring[:G._SWEEP_CAP_N - 1]
-    mid = cap[len(cap) // 2]
-    b = (math.degrees(math.atan2((mid[0] - kept[0]["lon"]) * clat,
-                                 mid[1] - kept[0]["lat"])) + 360) % 360
-    off = abs((b - rear + 180) % 360 - 180)
-    assert off < 40, (
-        f"the middle of the rear cap sits at {b:.0f} deg when the rear is "
-        f"{rear:.0f} deg — the cap is on the wrong side of the storm")
+    rear = math.radians((track + 180) % 360)
+    ray = LineString([(fix["lon"], fix["lat"]),
+                      (fix["lon"] + math.sin(rear) * 12 / clat,
+                       fix["lat"] + math.cos(rear) * 12)])
+    hit = ray.intersection(P.boundary)
+    pts = [hit] if hit.geom_type == "Point" else list(getattr(hit, "geoms", []))
+    assert pts, "the envelope does not reach behind the storm at all"
+    back = max(math.hypot((q.x - fix["lon"]) * clat, q.y - fix["lat"])
+               for q in pts if q.geom_type == "Point") * 60.0
+    assert back > reach * 0.75, (
+        f"the envelope reaches only {back:.0f} nm behind the storm on a "
+        f"{reach:.0f} nm wind field — the rear of the field is missing")
 
 
 # ---------------------------------------------------------------------------
 # The other way a swept shape crosses itself
 #
-# Not a bad centerline this time (that is _drop_overtaken above) but real
-# geometry: both shapes are OFFSET CURVES, and where the track curves more
-# tightly than the offset is wide the inner wall laps itself. LOWELL did it
-# at 130 kt — 150 nm of 34 kt wind on a track turning through 60 degrees in
-# twelve hours — and no amount of extra vertices fixes it. What fixes it is
-# asking for the OUTLINE of the swept region rather than the path walked.
+# Not a bad centerline (that is _drop_overtaken above) but the construction
+# itself. Walking a boundary out one side of a track and back down the other
+# draws the swept region correctly only while the track is straighter than
+# the offset is wide -- and a 130 kt hurricane carries 150 nm of 34 kt wind
+# and turns through 60 degrees in twelve hours. The walls lapped, the ring
+# came back a bowtie, and repairing that after the fact cut a straight chord
+# across the shape: which is how KARINA and MARIE ended up with an envelope
+# sitting INSIDE the cone it is supposed to contain.
+#
+# Both shapes are unions of per-point reach now (_sweep), so there are no
+# walls to cross. These pin that, and pin the chord that used to be left
+# behind by the repair.
 # ---------------------------------------------------------------------------
-def _bowtie():
-    return [[0.0, 0.0], [2.0, 0.0], [0.0, 1.0], [2.0, 1.0]]
-
-
-def test_a_crossed_ring_is_resolved_to_its_outline():
-    from shapely.geometry import Polygon
-    assert not Polygon(_bowtie()).is_valid, "the fixture is not a bowtie"
-    out = G._outer_ring(_bowtie())
-    assert Polygon(out).is_valid, "the crossing survived"
-    assert _crosses(out) is None, "the outline still crosses itself"
-
-
-def test_a_ring_that_is_already_simple_is_untouched():
-    """Untouched byte for byte: the rear cap is found by INDEX downstream,
-    and a needless rebuild through shapely would renumber the ring."""
-    square = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
-    assert G._outer_ring(square) == square
-
-
-def test_the_repair_keeps_the_region_rather_than_a_lobe_of_it():
-    """buffer(0) on a bowtie hands back two polygons and the largest is the
-    swept region — a swept region is connected by construction, so the other
-    is always the sliver the crossing made."""
-    from shapely.geometry import Polygon
-    ring = [[0.0, 0.0], [10.0, 0.2], [10.0, 1.0], [0.0, 0.8],
-            [0.2, 0.5], [-0.2, 0.4]]
-    out = G._outer_ring(ring)
-    assert Polygon(out).area > 5.0, "the repair kept a sliver, not the region"
-
-
-def test_a_ring_too_small_to_repair_comes_back_unchanged():
-    for junk in ([], [[0.0, 0.0]], [[0.0, 0.0], [1.0, 1.0]]):
-        assert G._outer_ring(junk) == junk
+def _longest_chord_fraction(ring):
+    """The longest edge as a fraction of the whole perimeter. A repair chord
+    across a swept shape is a single edge carrying a big slice of it; every
+    honest edge is one step of the outline."""
+    import math as _m
+    n = len(ring)
+    seg = [_m.hypot(ring[(i + 1) % n][0] - ring[i][0],
+                    ring[(i + 1) % n][1] - ring[i][1]) for i in range(n)]
+    total = sum(seg) or 1.0
+    return max(seg) / total
 
 
 def test_a_sharply_recurving_storm_gets_a_simple_envelope():
