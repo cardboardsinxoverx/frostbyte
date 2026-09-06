@@ -2443,7 +2443,8 @@ class MesoPanel(QWidget):
             else:
                 self.status.setText(
                     f"\U0001f310 Global {btn.text()} — pan and zoom it; "
-                    f"the readout answers anywhere.")
+                    f"the readout answers anywhere, and a right-click is "
+                    f"the point's menu.")
             self._pump()          # the queue was held while this ran
 
         build(sub, done, progress=step, log=engine_log)
@@ -3083,6 +3084,27 @@ class MesoPanel(QWidget):
         "is there a figure" is not the same question and never was."""
         return (self._globe_pane is not None
                 and self.stack.currentWidget() is self._globe_pane)
+
+    def capture_view(self):
+        """WYSIWYG print of the globe pane: exactly the pixels on screen —
+        camera, layers, key and all — as a PNG onto the Preview deck.
+
+        The right-click menu's 'Capture this view', and deliberately the
+        SAME road 💾 Save-on-Minimal already takes (_keep_globe_preview):
+        spun to a coast no regional product frames, this is how that view
+        leaves the app, and it must not be a second save with its own
+        rules. Returns False when the globe pane is not the view on screen
+        — a chart pane has its own save and never needed this one."""
+        if not self._showing_globe():
+            self.status.setText(
+                "⚠ The capture takes the globe pane, and a chart is up — "
+                "\U0001f4be Save files a chart.")
+            return False
+        btn = self._checked()
+        label = f"{btn.text()} — globe view" if btn is not None \
+            else "Globe view"
+        self._keep_globe_preview(label)
+        return True
 
     def _set_globe_saved(self, saved):
         if self._globe_keep_btn is None:

@@ -384,7 +384,7 @@ def _detail(host, det, monkeypatch=None, result=None):
             lambda sid, kind: host.asked.append((sid, kind)) or result)
         monkeypatch.setattr(sr, "station_report",
                             lambda *a: pytest.fail("asked piecemeal"))
-    G.WeatherLauncherApp._on_meso_detail(host, det)
+    G.WeatherLauncherApp._meso_point_dossier(host, det)
     return host._mesoptwin
 
 
@@ -430,10 +430,13 @@ def test_the_window_is_kept_and_restocked(monkeypatch):
 
 
 def test_junk_from_the_page_is_ignored():
+    """Both entry points: the menu (_on_meso_detail is what the poll calls)
+    and the dossier behind its first item."""
     import frostbyte_gui as G
     host = _Host()
     for bad in (None, "nope", 3, []):
         G.WeatherLauncherApp._on_meso_detail(host, bad)
+        G.WeatherLauncherApp._meso_point_dossier(host, bad)
     assert host._mesoptwin is None
 
 

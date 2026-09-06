@@ -10625,7 +10625,9 @@ class WeatherLauncherApp(QMainWindow):
                "away, always the minimal look. 💾 Save files a copy styled "
                "per the Saved-look dropdown; the Forecast tab's ▶ plays the "
                "hour fan as a loop and 🎞 Save loop sends it to the Preview "
-               "deck.")
+               "deck. Right-click the globe for the point's menu: explain "
+               "the point, capture exactly this view, or render any "
+               "launcher product that frames the spot.")
         try:
             import fb_mapwin
         except Exception as e:
@@ -13606,6 +13608,19 @@ class WeatherLauncherApp(QMainWindow):
         # full-width one it always was.
         if getattr(self, "_meso_map_host", None) is not None:
             self._meso_grid_columns(1)
+
+        # The globe's right-click menu lists each row's catalog without a
+        # trip through the combos (the type combo only ever holds the OPEN
+        # group's items). Same _analysis_groups calls as the rows above, so
+        # the menu and the row can only disagree if this table's region
+        # argument does — and test_meso_globe_menu pins each entry against
+        # its row's group combo to make that a test failure, not a drift.
+        self._meso_row_groups = {
+            key: _analysis_groups(arg) for key, arg in (
+                ("conus", "CONUS"), ("atl", "ATL"), ("epac", "EPAC"),
+                ("cpac", "CPAC"), ("eu", "EU"), ("mideast", "MIDEAST"),
+                ("wpac", "WPAC"), ("au", "AU"), ("arctic", "ARCTIC"),
+                ("antarctica", "ANTARCTICA"))}
 
     # The rail is COD's. Their satrad page is #navigation at a fixed 250px on
     # the left and #display taking the whole remaining ~80%, with the imagery
@@ -19535,10 +19550,217 @@ class WeatherLauncherApp(QMainWindow):
             self._mappointwin = win
         return win
 
+    # ------------------------------------------------------------------ #
+    # The globe's right-click menu.
+    #
+    # A right-click on the field globe used to open the point dossier and
+    # that was the whole gesture. It is now the point's MENU: explain the
+    # point (the dossier, exactly as before, one entry down), capture the
+    # view as a picture, and — the part that used to live a tab away —
+    # RENDER any launcher product that frames the spot you are pointing
+    # at. The launcher rows stay where they are; this is the same rows
+    # driven from the map, so "make me the EU vort chart" is a right-click
+    # over Poland rather than a trip through Products. And where NOTHING
+    # frames the point — the south Atlantic, central Africa, the places
+    # the regional adapters have not reached — the menu says so and
+    # offers the capture, which prints exactly what you are looking at.
+    # (Evan, 2026-09-06: right-click renders; WYSIWYG for the areas the
+    # products don't cover.)
+    # ------------------------------------------------------------------ #
+
+    # Which launcher row serves each region key: (group combo, product
+    # combo, Generate's own handler), by attribute name so a stub host
+    # without the rows degrades to no product entries rather than an
+    # AttributeError. The polar discs have no group stage — one flat combo
+    # (None marks it) — and their extra framing knobs (F-hr, lat edge,
+    # lon top) stay at the row's standing values, exactly as Generate
+    # would read them.
+    _MESO_MENU_ROWS = {
+        "conus": ("conus_map_group", "conus_map_type", "on_run_conus"),
+        "atl": ("atl_map_group", "atl_map_type", "on_run_atl"),
+        "epac": ("epac_map_group", "epac_map_type", "on_run_epac"),
+        "cpac": ("cpac_map_group", "cpac_map_type", "on_run_cpac"),
+        "eu": ("eu_map_group", "eu_map_type", "on_run_eu"),
+        "mideast": ("mideast_map_group", "mideast_map_type",
+                    "on_run_mideast"),
+        "wpac": ("wpac_map_group", "wpac_map_type", "on_run_wpac"),
+        "au": ("au_map_group", "au_map_type", "on_run_au"),
+        "arctic": ("arc_map_group", "arc_map_type", "on_run_arctic"),
+        "antarctica": ("ant_map_group", "ant_map_type",
+                       "on_run_antarctica"),
+        "npolar": (None, "arc_polar_product", "on_run_arctic_polar"),
+        "spolar": (None, "polar_product", "on_run_antarctica_polar"),
+    }
+
+    def _meso_menu_spec(self, det):
+        """What the right-click menu offers at this point, as data: the
+        coordinate line and, per region that frames the point, that row's
+        catalog. Data first so the tests can read the offer without
+        popping a menu, and so _show_meso_menu is only rendering."""
+        lat, lon = det.get("lat"), det.get("lon")
+        try:
+            lat, lon = float(lat), float(lon)
+        except (TypeError, ValueError):
+            return {"coords": "", "regions": []}
+        ns = "N" if lat >= 0 else "S"
+        ew = "E" if lon >= 0 else "W"
+        coords = f"{abs(lat):.1f}°{ns} {abs(lon):.1f}°{ew}"
+        regions = []
+        at = getattr(fb_pickmap_data, "regions_at", None)
+        hits = at(lon, lat) if callable(at) else []
+        row_groups = getattr(self, "_meso_row_groups", {})
+        for key, label in hits:
+            gattr, tattr, _rattr = self._MESO_MENU_ROWS.get(
+                key, (None, None, None))
+            if tattr is None:
+                continue
+            if gattr is None:
+                # A flat polar row: its combo IS the catalog.
+                cb = getattr(self, tattr, None)
+                if cb is None:
+                    continue
+                items = [cb.itemText(i) for i in range(cb.count())]
+                if items:
+                    regions.append((key, label, [(None, items)]))
+            else:
+                groups = row_groups.get(key)
+                if groups:
+                    regions.append((key, label, list(groups.items())))
+        return {"coords": coords, "regions": regions}
+
     def _on_meso_detail(self, det):
-        """A right-click on the Mesoanalysis globe asked a point to explain
-        itself. The page has already answered for the FIELD (it holds the
-        arrays); only a station's own report needs going out for.
+        """A right-click on the Mesoanalysis globe: put up the point's menu.
+
+        The dossier the right-click used to open outright is the first
+        entry — same window, same det, one click further away and with
+        rendering and capture beside it."""
+        if not isinstance(det, dict):
+            return
+        spec = self._meso_menu_spec(det)
+        old = getattr(self, "_meso_ctx_menu", None)
+        if old is not None:
+            # A second right-click while the first menu is up replaces it;
+            # two stacked menus answering two different points is chaos.
+            # deleteLater because the menu is parented to the window: the
+            # replaced reference alone would leave every old menu alive.
+            old.close()
+            old.deleteLater()
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        head = menu.addAction(f"\U0001f310 {spec['coords']}"
+                              if spec["coords"] else "\U0001f310 this point")
+        head.setEnabled(False)
+        act = menu.addAction("\U0001f50e Explain this point")
+        act.setToolTip("Every number the page holds here, which product "
+                       "answered, and the station's own report when the "
+                       "click landed on one — what a right-click used to "
+                       "open directly.")
+        act.triggered.connect(
+            lambda _=False, d=det: self._meso_point_dossier(d))
+        act = menu.addAction("\U0001f4f8 Capture this view (PNG → "
+                             "Preview deck)")
+        act.setToolTip("Exactly what is on screen — camera, layers, key "
+                       "and all — saved as a picture onto the Preview "
+                       "deck. The deck's own \U0001f4be Save files it in "
+                       "the output tree.")
+        act.triggered.connect(lambda _=False: self._meso_capture_view())
+        menu.addSeparator()
+        if spec["regions"]:
+            for key, label, groups in spec["regions"]:
+                sub = menu.addMenu(f"{label} products")
+                sub.setToolTipsVisible(True)
+                for gname, items in groups:
+                    host = sub.addMenu(gname) if gname else sub
+                    host.setToolTipsVisible(True)
+                    for item in items:
+                        leaf = host.addAction(item)
+                        tip = PLAIN_ENGLISH.get(item, "")
+                        if tip:
+                            leaf.setToolTip(tip)
+                        leaf.triggered.connect(
+                            lambda _=False, k=key, g=gname, l=item:
+                            self._meso_menu_generate(k, g, l))
+                sub.addSeparator()
+                jump = sub.addAction(f"Open the {label} row…")
+                jump.setToolTip("The launcher row itself — its sector "
+                                "combo, archive strip and every knob the "
+                                "menu leaves at its standing value.")
+                jump.triggered.connect(
+                    lambda _=False, k=key: self._meso_open_row(k))
+        else:
+            note = menu.addAction("No regional product frames this spot "
+                                  "— \U0001f4f8 Capture prints "
+                                  "exactly this view")
+            note.setEnabled(False)
+        self._meso_ctx_menu = menu
+        show = getattr(self, "_meso_menu_show", None)
+        if callable(show):
+            show(menu)
+
+    def _meso_menu_show(self, menu):
+        """One line, and a seam: the tests read the menu without showing
+        it by replacing exactly this. popup, NOT exec — the caller is the
+        detail poll's timer callback, and a nested exec loop under a timer
+        that keeps firing is how a second right-click stacks two menus.
+        The actions carry their own triggered connections, so nothing
+        needed exec's return value anyway."""
+        menu.popup(QCursor.pos())
+
+    def _meso_menu_generate(self, key, group, label):
+        """A product picked off the globe's menu: aim the launcher row's
+        combos and press its Generate — the same handler, reading the same
+        widgets, so the job, the Saved look and the Live-figures switch
+        all mean exactly what they mean on the row."""
+        gattr, tattr, rattr = self._MESO_MENU_ROWS.get(
+            key, (None, None, None))
+        tcb = getattr(self, tattr, None) if tattr else None
+        run = getattr(self, rattr, None) if rattr else None
+        if tcb is None or not callable(run):
+            return
+        gcb = getattr(self, gattr, None) if gattr else None
+        if gcb is not None and group:
+            i = gcb.findText(group)
+            if i < 0:
+                self._flash_status(f"⚠ The {group} group is not on that "
+                                   f"row any more — nothing was rendered.")
+                return
+            gcb.setCurrentIndex(i)
+        i = tcb.findText(label)
+        if i < 0:
+            # Refuse rather than run whatever the combo already held: a
+            # menu that renders a DIFFERENT product than it named is worse
+            # than one that says it cannot.
+            self._flash_status(f"⚠ {label} is not on that row any more — "
+                               f"nothing was rendered.")
+            return
+        tcb.setCurrentIndex(i)
+        run()
+        self._flash_status(f"▶ {label} — queued from the globe; watch "
+                           f"Jobs, the result lands on the deck.")
+
+    def _meso_capture_view(self):
+        """The menu's WYSIWYG print: the pane's own capture road."""
+        panel = getattr(self, "_meso", None)
+        if panel is not None:
+            panel.capture_view()
+
+    def _meso_open_row(self, key):
+        """From the globe to the row itself: the Products view with that
+        region's row scrolled to, flashed and focused — the same landing a
+        picker-map click gives."""
+        sub = getattr(self, "meso_subtabs", None)
+        if sub is not None:
+            for i in range(sub.count()):
+                if self._sub_tab_name(sub, i) == "Products":
+                    sub.setCurrentIndex(i)
+                    break
+        self._goto_tab("Mesoanalysis")
+        self._on_region_picked(key)
+
+    def _meso_point_dossier(self, det):
+        """A point asked to explain itself (the menu's \U0001f50e). The
+        page has already answered for the FIELD (it holds the arrays);
+        only a station's own report needs going out for.
 
         Shown immediately with what the page sent, then filled in when the
         report lands — a network round trip must not hold up numbers that

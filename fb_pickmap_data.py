@@ -73,6 +73,43 @@ def region_discs():
     per polar region builds the Disc list from here."""
     return [disc for *_row, disc in REGIONS if disc]
 
+
+# Where the round N/S-POLAR charts actually reach: their rim sits at 50°, so
+# any point poleward of it is genuinely on those discs. NOT the badge
+# latitude in REGIONS' fifth field — that is picker geography, drawn over the
+# polar band where a click can find it.
+POLAR_RIM_LAT = 50.0
+
+
+def regions_at(lon, lat):
+    """The (key, label) rows whose product actually frames (lon, lat),
+    tightest frame first.
+
+    The answer to "I am looking HERE — what can the launcher draw of it?",
+    asked by the globe's right-click menu. Boxes come back ordered by area
+    so the most specific region leads (a Florida click reads CONUS, then
+    ATL); the circumpolar discs, which frame half a hemisphere each, come
+    last for the same reason. A point nothing frames returns [] — that is an
+    answer too, and the menu says so rather than hiding the ask."""
+    lon = float(lon)
+    lat = float(lat)
+    while lon > 180:
+        lon -= 360
+    while lon < -180:
+        lon += 360
+    hits = []
+    for key, label, (w, e, s, n), _tip, _disc in REGIONS:
+        if w <= lon <= e and s <= lat <= n:
+            hits.append(((e - w) * (n - s), key, label))
+    hits.sort()
+    out = [(key, label) for _area, key, label in hits]
+    for key, label, disc_lat, _tip in region_discs():
+        if (lat >= POLAR_RIM_LAT and disc_lat > 0) or \
+           (lat <= -POLAR_RIM_LAT and disc_lat < 0):
+            out.append((key, label))
+    return out
+
+
 WORLD_EXTENT = (-180, 180, -85, 85)
 REGION_IDLE = ("world region picker — hover a box, click to jump to that "
                "product row · scroll to zoom, drag to pan")
