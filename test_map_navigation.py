@@ -611,3 +611,50 @@ def test_jet_max_hatching_declines_rather_than_raising(levels):
     assert wm.hatch_jet_max(ax, x, y, field, -95.0, 42.0,
                             levels, "#00BFFF") is None
     plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Rule 4 -- a gesture is ONE draw
+# ---------------------------------------------------------------------------
+def test_a_swipe_is_one_redraw_not_thirty(page):
+    """These figures take seconds to render -- a GOES raster re-warped by
+    cartopy, 10m vectors, zone-resolved WWA fills -- and navigation used to
+    schedule that render on EVERY mouse move, so a swipe was a slideshow.
+    During the gesture the frame is a slid pixmap (_NavPreview); the real
+    draw happens once, on release. The limits still track every move."""
+    _pv, ax, _p, _r = page
+    canvas = ax.figure.canvas
+    calls = []
+    orig = canvas.draw_idle
+    canvas.draw_idle = lambda *a, **k: calls.append(1)
+    try:
+        x0 = ax.get_xlim()
+        fire(ax, canvas, "button_press_event", -95, 38)
+        for i in range(30):
+            fire(ax, canvas, "motion_notify_event",
+                 -95 - 0.2 * (i + 1), 38 + 0.1 * (i + 1))
+        assert not calls, "the drag itself scheduled full redraws"
+        assert ax.get_xlim() != x0, "the limits stopped tracking the drag"
+        fire(ax, canvas, "button_release_event", -101, 41)
+        assert len(calls) == 1, "release should schedule exactly one draw"
+    finally:
+        canvas.draw_idle = orig
+
+
+def test_the_wheel_defers_its_draw_to_the_settle_timer(page):
+    """Five notches used to be five full renders. Now the limits move five
+    times, the pixmap scales five times, and the expensive draw waits on
+    the settle timer instead of riding every notch."""
+    _pv, ax, _p, _r = page
+    canvas = ax.figure.canvas
+    calls = []
+    orig = canvas.draw_idle
+    canvas.draw_idle = lambda *a, **k: calls.append(1)
+    try:
+        w0 = ax.get_xlim()[1] - ax.get_xlim()[0]
+        for _ in range(5):
+            fire(ax, canvas, "scroll_event", -95, 38, scroll="up")
+        assert not calls, "the wheel notches scheduled full redraws"
+        assert (ax.get_xlim()[1] - ax.get_xlim()[0]) < w0
+    finally:
+        canvas.draw_idle = orig
