@@ -344,6 +344,26 @@ def test_vertices_ship_at_three_decimals():
         assert pt == [round(pt[0], 3), round(pt[1], 3)]
 
 
+def test_tropical_rings_keep_the_coastline_the_base_map_draws():
+    """The coastal TC family's seaward edge IS the coastline, and the base
+    map draws that at full 10m fidelity. The default 2 km thinning flattens
+    every cove into a chord that wanders on and off the island; the tropical
+    tolerance keeps the coves, and ships the fourth decimal it takes to
+    place them."""
+    coast = [[-159.8 + 0.0035 * i, 22.0 + (0.004 if i % 2 else 0.0)]
+             for i in range(200)]
+    ring = coast + [[-159.0, 21.9], [-159.8, 21.9], coast[0]]
+    coarse = GO._thin_ring(ring)
+    fine = GO._thin_ring(ring, GO.HAZARD_TOL_TROPICAL_DEG)
+    assert len(coarse) < 12, "the default tolerance should flatten the coves"
+    assert len(fine) > 150, "the tropical tolerance flattened the coastline"
+    wire = GO._rings_wire([ring], GO.HAZARD_TOL_TROPICAL_DEG)[0]
+    for pt in wire:
+        assert pt == [round(pt[0], 4), round(pt[1], 4)]
+    assert any(pt != [round(pt[0], 3), round(pt[1], 3)] for pt in wire), \
+        "the fourth decimal never shipped"
+
+
 def test_the_hazards_wear_wwa_overlays_own_colours():
     """The globe and the drawn WWA chart must not disagree about what red
     means, so the colour is decide_alert_color's and not a table here."""
@@ -368,6 +388,71 @@ def test_the_hazards_wear_wwa_overlays_own_colours():
     assert a["stamp"] == W._stamp_text("Tornado Warning")
     assert a["dash"] is False
     assert len(a["rings"]) == 1
+
+
+def _ts_watch_feat():
+    """A Tropical Storm Watch as PHFO ships it: a ~20-vertex courtesy CAP
+    polygon attached to an alert whose real geometry is the coastal zone it
+    lists."""
+    sketch = [[-160.2, 21.8], [-160.05, 21.8], [-160.05, 22.05],
+              [-160.2, 22.05], [-160.2, 21.8]]
+    return {"geometry": {"type": "Polygon", "coordinates": [sketch]},
+            "properties": {"event": "Tropical Storm Watch",
+                           "severity": "Moderate", "headline": "h",
+                           "description": "d",
+                           "senderName": "NWS Honolulu HI",
+                           "affectedZones":
+                               ["https://api.weather.gov/zones/forecast/HIZ001"]}}
+
+
+def test_a_coastal_tc_watch_ships_its_zones_not_its_cap_sketch():
+    """The attached polygon on a Hurricane / Tropical Storm watch is a
+    sketch OF the zones it lists, and the zones' seaward edge is the actual
+    coastline. The zone pass claims the alert, and the wire keeps what the
+    zone endpoint drew instead of thinning it back into the sketch."""
+    import wwa_overlay as W
+    dense = [[-160.2 + 0.0035 * i, 21.8 + (0.004 if i % 2 else 0.0)]
+             for i in range(40)]
+    dense += [[-160.06, 22.05], [-160.2, 22.05], dense[0]]
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat()]), \
+         mock.patch.object(W, "_resolve_zone_geoms",
+                           return_value={"HIZ001": [dense]}), \
+         mock.patch.object(W, "fetch_spc_watches", return_value=[]), \
+         mock.patch.object(W, "fetch_spc_mcds", return_value=[]), \
+         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]):
+        out = GO.nws([-180, -60, 5, 75])
+    assert len(out["alerts"]) == 1, [a["event"] for a in out["alerts"]]
+    a = out["alerts"][0]
+    assert a["zone"] is True, "the sketch shipped instead of the zones"
+    pts = a["rings"][0]
+    assert len(pts) > 30, "the zone coastline was thinned back to a sketch"
+    assert any(p != [round(p[0], 3), round(p[1], 3)] for p in pts)
+
+
+def test_the_cap_sketch_survives_a_dead_zone_endpoint():
+    """Deferred does not mean disposable: when the zone geometry cannot be
+    had -- the zones unresolved, or the whole zone pass down -- the watch
+    falls back to the sketch it arrived with rather than vanishing. And the
+    polygon-only callers (fetch_active_alerts) never deferred it at all."""
+    import wwa_overlay as W
+    ext = [-180, -60, 5, 75]
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat()]), \
+         mock.patch.object(W, "_resolve_zone_geoms", return_value={}):
+        alerts, _ = W.fetch_alerts(ext)
+    assert len(alerts) == 1 and alerts[0]["zone"] is False
+    assert len(alerts[0]["rings"][0]) == 5, "not the sketch verbatim"
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat()]), \
+         mock.patch.object(W, "_resolve_zone_geoms",
+                           side_effect=RuntimeError("api.weather.gov 500s")):
+        alerts, _ = W.fetch_alerts(ext)
+    assert len(alerts) == 1 and alerts[0]["zone"] is False
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat()]):
+        alerts, _ = W.fetch_active_alerts(ext)
+    assert len(alerts) == 1, "the light path lost its watch"
 
 
 def test_a_world_ask_narrows_the_hazards_to_the_nws(monkeypatch):

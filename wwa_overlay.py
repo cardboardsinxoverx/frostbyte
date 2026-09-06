@@ -95,6 +95,25 @@ WINTER_ZONE_EVENTS = [
 # belong on the chart.
 _ZONE_WWA_EXTRA = {"Air Quality Alert"}
 
+# The coastal tropical cyclone products. Zone-based like the winter suite, but
+# the feed ALSO attaches a courtesy CAP polygon -- Niihau as 22 vertices -- and
+# an alert that carries geometry normally rides the storm path. For these, the
+# crude polygon is a sketch OF the zones, not the product: the geometry that
+# means anything is the coastal zones themselves, whose seaward edge is the
+# actual coastline. So the zone pass claims them, rebuilds them from the
+# per-zone endpoint, and keeps the CAP sketch only as a fallback for a zone
+# endpoint that will not answer. (Hurricane Force Wind Warning is NOT here --
+# that is the marine gale ladder wearing a tropical-sounding name -- and
+# Extreme Wind Warning is genuinely storm-based.) fb_globe_overlays keys its
+# finer wire tolerance off this same set, so what hugs the coast here still
+# hugs it after the trip to the browser.
+COASTAL_TC_EVENTS = frozenset({
+    "Hurricane Watch", "Hurricane Warning",
+    "Tropical Storm Watch", "Tropical Storm Warning",
+    "Typhoon Watch", "Typhoon Warning",
+    "Storm Surge Watch", "Storm Surge Warning",
+})
+
 # Products the alerts feed carries that are NOT weather hazards -- civil / AMBER /
 # administrative. Several end in "Warning" (Civil Danger Warning, ...), so the
 # WWA-triad suffix test would wrongly include them; this denylist keeps them off
@@ -833,7 +852,7 @@ def _alert_record(p, rings, zone=False):
 
 
 def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
-                          convective=None):
+                          convective=None, defer_coastal_tc=False):
     """Polygon-carrying alerts from raw `feats` intersecting `extent`, as
     {event, severity, headline, color, rank, tag, rings:[[(lon,lat),...]]},
     sorted so severe paints last. `statements` picks which informational
@@ -842,7 +861,10 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
     Severe Weather Statement, which just restates a warning already drawn), False
     keeps none. `tiers` restricts to a tier tuple (see alert_tier) and
     `convective` to the thunderstorm-driven half (True) or the synoptic half
-    (False); None keeps everything on either axis. Pure -- no network."""
+    (False); None keeps everything on either axis. `defer_coastal_tc` hands the
+    COASTAL_TC_EVENTS that list zones to the zone pass (fetch_alerts sets it
+    exactly when that pass will run, so nothing is deferred into a void and
+    nothing is drawn twice). Pure -- no network."""
     alerts = []
     for f in feats:
         p = f.get("properties", {}) or {}
@@ -855,6 +877,9 @@ def _build_polygon_alerts(feats, extent, statements=True, tiers=None,
         # (convective) kind by construction.
         if not _convective_ok(event, convective, zone=False):
             continue
+        if (defer_coastal_tc and event in COASTAL_TC_EVENTS
+                and p.get("affectedZones")):
+            continue          # the zone pass rebuilds it from zone geometry
         rings = _geojson_rings(f.get("geometry"))
         rings = [ring for ring in rings if _ring_hits_extent(ring, extent)]
         if not rings:
@@ -975,10 +1000,13 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
     keep = keep or _zone_keep(statements)
     per_alert, ids = [], set()
     for f in feats:
-        if f.get("geometry") is not None:
-            continue                              # polygon-carrying -> storm path
         p = f.get("properties", {}) or {}
         event = p.get("event", "") or ""
+        # Polygon-carrying -> storm path, EXCEPT the coastal TC family: their
+        # attached polygon is a ~20-vertex sketch of the zones they list, and
+        # the zones are the product (see COASTAL_TC_EVENTS).
+        if f.get("geometry") is not None and event not in COASTAL_TC_EVENTS:
+            continue
         # Tier-filter BEFORE the zone-geometry resolve so a warnings-only chart
         # never pays for the advisories' zone fetches.
         if not keep(event) or not _tier_ok(event, tiers):
@@ -992,12 +1020,12 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
         if not zids:
             continue
         ids.update(zids)
-        per_alert.append((p, zids))
+        per_alert.append((p, zids, f.get("geometry")))
     if not per_alert:
         return []
     geoms = _resolve_zone_geoms(sorted(ids), timeout=min(timeout, 15))
     alerts = []
-    for p, zids in per_alert:
+    for p, zids, cap_geom in per_alert:
         polys = []
         for zid in zids:
             for ring in geoms.get(zid, []):
@@ -1007,6 +1035,13 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
                     except Exception:
                         pass
         if not polys:
+            # The courtesy CAP sketch rather than nothing: crude edges beat a
+            # Hurricane Warning that vanishes because the zone endpoint would
+            # not answer. zone=False -- it IS the attached polygon.
+            rings = [r for r in _geojson_rings(cap_geom)
+                     if len(r) >= 3 and _ring_hits_extent(r, extent)]
+            if rings:
+                alerts.append(_alert_record(p, rings))
             continue
         try:
             rings = _shape_rings(unary_union(polys))
@@ -1057,7 +1092,11 @@ def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
     is_convective) -- so the three charts are convective / non-convective
     watch-warn / advisory."""
     feats = _fetch_active_features(timeout=timeout)
-    alerts = _build_polygon_alerts(feats, extent, statements, tiers, convective)
+    # The coastal TC family defers to the zone pass exactly when that pass
+    # will run; with winter off, the polygon pass keeps their CAP sketch --
+    # a crude Hurricane Watch on the triad-only chart beats a missing one.
+    alerts = _build_polygon_alerts(feats, extent, statements, tiers, convective,
+                                   defer_coastal_tc=winter)
     valid = datetime.now(timezone.utc).strftime("%H:%M UTC")
     if winter:
         try:
@@ -1068,6 +1107,13 @@ def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,
                                                  convective=convective)
         except Exception as e:
             log.warning("Zone-based alerts skipped (%s)", e)
+            # The coastal TC alerts were deferred INTO that pass; salvage
+            # their CAP sketches rather than losing them with it.
+            have = {a.get("id") for a in alerts}
+            alerts = alerts + [
+                a for a in _build_polygon_alerts(feats, extent, statements,
+                                                 tiers, convective)
+                if a["event"] in COASTAL_TC_EVENTS and a.get("id") not in have]
     alerts.sort(key=lambda a: a["rank"])
     return alerts, valid
 

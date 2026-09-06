@@ -1327,12 +1327,21 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
 # The NWS half: hazards as GEOMETRY
 # ---------------------------------------------------------------------------
 # How much of a polygon survives onto the wire. 0.02 deg is about two
-# kilometres -- finer than the county mesh the zone-based alerts are cut
-# from, so a warning box keeps its shape and a county-shaped advisory keeps
-# its county. Same tolerance fb_meso_global's contour tracer settles on and
-# for the same reason: past this the browser is drawing vertices it cannot
-# distinguish.
+# kilometres: a warning box keeps its shape and a county-shaped advisory
+# keeps its county, because their edges are surveyed straight lines that
+# Douglas-Peucker keeps exactly. Same tolerance fb_meso_global's contour
+# tracer settles on and for the same reason: past this the browser is
+# drawing vertices it cannot distinguish.
 HAZARD_TOL_DEG = 0.02
+# ...except the coastal tropical family, whose seaward edge IS the
+# coastline. The base map draws that coastline at full 10m fidelity now,
+# and against it a Hurricane Watch thinned to 2 km visibly wanders on and
+# off the island it covers. 0.001 deg is about 110 m -- under the NWS zone
+# mesh's own vertex spacing (~150 m median on the coastal zones), so what
+# the zone endpoint drew is what ships. The family is wwa_overlay's
+# COASTAL_TC_EVENTS, the same set that routes these alerts to zone
+# geometry in the first place -- one decision, held in one place.
+HAZARD_TOL_TROPICAL_DEG = 0.001
 
 
 def _thin_ring(ring, tol=HAZARD_TOL_DEG):
@@ -1343,10 +1352,13 @@ def _thin_ring(ring, tol=HAZARD_TOL_DEG):
     (see wwa_overlay's own note on why fb_alerts_live exists), and a
     forty-line recursion is cheaper than a geometry dependency.
     """
-    # Three decimals, ~110 m: the thinning below works to 2 km, so a
+    # Three decimals, ~110 m: the default thinning works to 2 km, so a
     # fourth decimal is a digit of noise on every vertex and a fifth of the
-    # wire on a national feed.
-    pts = [(round(float(p[0]), 3), round(float(p[1]), 3)) for p in ring
+    # wire on a national feed. At the tropical tolerance the grid and the
+    # thinning are the same 110 m, and a coastline quantized to its own
+    # tolerance staircases -- there the fourth decimal is signal.
+    nd = 3 if tol >= 0.01 else 4
+    pts = [(round(float(p[0]), nd), round(float(p[1]), nd)) for p in ring
            if p is not None and len(p) >= 2]
     if len(pts) < 4:
         return pts
@@ -1415,10 +1427,13 @@ def nws(extent=None, timeout=25, statements=True):
                                        statements=statements)
         out["valid"] = valid
         for a in alerts:
-            rings = _rings_wire(a.get("rings"))
+            event = a.get("event", "")
+            rings = _rings_wire(a.get("rings"),
+                                HAZARD_TOL_TROPICAL_DEG
+                                if event in W.COASTAL_TC_EVENTS
+                                else HAZARD_TOL_DEG)
             if not rings:
                 continue
-            event = a.get("event", "")
             tier = W.alert_tier(event)
             out["alerts"].append({
                 "event": event,
