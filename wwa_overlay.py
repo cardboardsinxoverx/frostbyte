@@ -1081,8 +1081,8 @@ _MARINE_UGC_PREFIXES = frozenset({
 
 
 def fetch_tc_zone_geoms(events=None, timeout=20, land_only=True):
-    """The active coastal-TC watches/warnings as [(event, shapely_geom)],
-    one entry per alert, ZONE-resolved.
+    """The active coastal-TC watches/warnings as [(event, shapely_geom,
+    is_marine)], ZONE-resolved.
 
     For the NHC cone charts: the alerts feed attaches a ~20-vertex courtesy
     sketch to these zone products, and a chart that draws it paints Niihau
@@ -1091,10 +1091,14 @@ def fetch_tc_zone_geoms(events=None, timeout=20, land_only=True):
     whole way keeps any holes the union has. The attached sketch is only
     the per-alert fallback for a zone endpoint that will not answer.
 
-    `land_only` drops the alerts whose zones are all marine: on the cone
-    chart the water carries NHC's own coastal-breakpoint layer, and an
-    ocean-sized opaque fill would bury the map it is warning about.
-    Best-effort: returns [] rather than raising."""
+    Each alert contributes up to TWO entries -- its land zones and its
+    marine zones, unioned separately -- because the consumers differ: the
+    cone PNG paints the land side opaque and leaves the water to NHC's own
+    coastal-breakpoint layer (an ocean-sized opaque fill would bury the map
+    it is warning about), while the interactive viewer carries both as
+    translucent, toggleable fills. `land_only` drops the marine side
+    entirely and never resolves its zones. Best-effort: returns [] rather
+    than raising."""
     evs = tuple(events) if events else tuple(sorted(COASTAL_TC_EVENTS))
     try:
         feats = _fetch_active_features(evs, timeout)
@@ -1110,39 +1114,51 @@ def fetch_tc_zone_geoms(events=None, timeout=20, land_only=True):
         zids = [u.rstrip("/").split("/")[-1]
                 for u in (p.get("affectedZones") or [])]
         zids = [z for z in zids if z]
-        if land_only:
-            zids = [z for z in zids if z[:2] not in _MARINE_UGC_PREFIXES]
-            if not zids:
-                continue              # marine-only: the breakpoint layer's job
-        if not zids and f.get("geometry") is None:
+        land = [z for z in zids if z[:2] not in _MARINE_UGC_PREFIXES]
+        marine = ([] if land_only
+                  else [z for z in zids if z[:2] in _MARINE_UGC_PREFIXES])
+        if land_only and not land:
+            continue              # marine-only: the breakpoint layer's job
+        if not land and not marine and f.get("geometry") is None:
             continue
-        ids.update(zids)
-        per.append((event, zids, f.get("geometry")))
+        ids.update(land)
+        ids.update(marine)
+        per.append((event, land, marine, f.get("geometry")))
     geoms = _resolve_zone_geoms(sorted(ids), timeout=min(timeout, 15)) if ids else {}
-    out = []
-    for event, zids, cap in per:
+
+    def _union(zone_ids):
         polys = []
-        for zid in zids:
+        for zid in zone_ids:
             for ring in geoms.get(zid, []):
                 if len(ring) >= 3:
                     try:
                         polys.append(ShpPolygon(ring).buffer(0))
                     except Exception:
                         pass
-        geom = None
-        if polys:
-            try:
-                geom = unary_union(polys)
-            except Exception:
-                geom = None
-        if geom is None and cap is not None:
+        if not polys:
+            return None
+        try:
+            return unary_union(polys)
+        except Exception:
+            return None
+
+    out = []
+    for event, land, marine, cap in per:
+        lg = _union(land)
+        if lg is None and cap is not None and (land or not marine):
+            # The courtesy sketch, rather than nothing -- but only on the
+            # land side, and never for a marine-only alert (the sketch
+            # outlines water the breakpoint layer already owns).
             try:
                 from shapely.geometry import shape as _shape
-                geom = _shape(cap)
+                lg = _shape(cap)
             except Exception:
-                geom = None
-        if geom is not None and not geom.is_empty:
-            out.append((event, geom))
+                lg = None
+        if lg is not None and not lg.is_empty:
+            out.append((event, lg, False))
+        mg = _union(marine)
+        if mg is not None and not mg.is_empty:
+            out.append((event, mg, True))
     return out
 
 
