@@ -115,14 +115,62 @@ def test_the_top_hub_card_is_out_of_the_way(win):
 
 
 def test_the_rail_rows_fit_the_column(win):
-    """_fit_to_rail relaxes the widths the rows were given for a full-width
-    page. A control still demanding 260px drags the scroller past its frame."""
+    """fb_railform frees the widths the rows were given for a full-width
+    page. A control still demanding 260px drags the scroller past its frame,
+    and the scrollbar lands ON TOP of the clipped edge."""
     usable = win._RAIL_W - 28
     for name in ALL:
         card = win._specialty_rail_cards[name]
         wide = [w for w in card.findChildren(QLabel)
                 if w.minimumWidth() > usable]
         assert not wide, f"{name}: {len(wide)} control(s) wider than the rail"
+
+
+def _block_of(w):
+    """The RailBlock that holds `w`, or None."""
+    node = w.parentWidget()
+    while node is not None and node.objectName() != "RailBlock":
+        node = node.parentWidget()
+    return node
+
+
+def test_every_row_is_a_block(win):
+    """Each product reads as one bordered form (fb_railform), not a wrap
+    that folded wherever the column width cut it. Evan, 2026-09-06:
+    "reorganize and redone completely... it's very sloppy." """
+    for name in ALL:
+        card = win._specialty_rail_cards[name]
+        for _hdr, body in _sections(card) or [(None, None)]:
+            if body is None:
+                continue
+            for blk in [c for c in body.findChildren(QWidget)
+                        if c.parentWidget() is body]:
+                assert blk.objectName() == "RailBlock", \
+                    f"{name}: a bare row survived the re-set"
+
+
+def test_generate_rides_the_head_row(win):
+    """The block's name and its Generate share the head row, so the action
+    is always visible — under the old wrap it sank to wherever the fold
+    left it, below everything else in the row."""
+    blk = _block_of(win.trop_storm_id)
+    assert blk is not None
+    head = blk.layout().itemAt(0).layout()
+    assert head is not None, "no head row"
+    kids = [head.itemAt(i).widget() for i in range(head.count())]
+    assert any(isinstance(w, QLabel) and w.text() == "Storm Tracker"
+               for w in kids), "the product tag left the head row"
+    assert any(isinstance(w, QPushButton) and w.text() == "Generate"
+               for w in kids), "Generate is not in the head row"
+
+
+def test_a_tag_less_overflow_row_folds_into_its_product(win):
+    """The meso animation strip and the cross-section model strip were
+    written as second _hrow calls only because one line ran out of tab.
+    On the rail each is HALF of a product, so it merges into the block
+    above it — one card, one Generate."""
+    assert _block_of(win.meso_fhr) is _block_of(win.meso_storm)
+    assert _block_of(win.cross_model) is _block_of(win.cross_start)
 
 
 # --------------------------------------------------------------------------
@@ -267,36 +315,26 @@ def test_the_wide_layout_opens_every_section(win):
         "the fold comes back with the column"
 
 
-def test_the_original_widths_come_back(win):
-    """_fit_to_rail caps every maximum at the column width. Left capped, the
-    rows would still stack in single file across a 1900px tab."""
+def test_the_wide_layout_keeps_the_form(win):
+    """Wide mode used to re-flow the rows into their pre-rail shape, because
+    the narrow column was a crushed version of a full-width design. The
+    blocks ARE the design now, so hiding the map only relaxes the column —
+    to _RAIL_WIDE_W, not the whole tab: a text field the width of a 1900px
+    window is not a bigger convenience, it is a longer walk to Generate."""
     tog = _toggle_btn(win, "Tropical")
-    card = win._specialty_rail_cards["Tropical"]
-    usable = win._RAIL_W - 28
+    rail = win._specialty_rail_scrolls["Tropical"]
     tog.click()
     QApplication.processEvents()
-    capped = [w for w, _mn, mx, _wrap in card._fb_rail_snap
-              if mx > usable and w.maximumWidth() <= usable]
-    assert not capped, f"{len(capped)} control(s) still pinned to the column"
+    assert rail.maximumWidth() == win._RAIL_WIDE_W, \
+        "wide mode should relax the column to the wide cap"
+    blk = _block_of(win.trop_storm_id)
+    assert blk is not None and blk.objectName() == "RailBlock", \
+        "the block form dissolved in wide mode"
     tog.click()
     QApplication.processEvents()
-
-
-def test_the_forced_line_breaks_are_cleared_and_restored(win):
-    """A caption pinned to the start of a line cannot flow horizontally."""
-    from fb_flow import FlowLayout
-    tog = _toggle_btn(win, "Tropical")
-    card = win._specialty_rail_cards["Tropical"]
-
-    def _breaks():
-        return sum(len(r.layout()._breaks) for r in card.findChildren(QWidget)
-                   if isinstance(r.layout(), FlowLayout))
-    tog.click()
-    QApplication.processEvents()
-    assert _breaks() == 0, "breaks survived into the wide layout"
-    tog.click()
-    QApplication.processEvents()
-    assert _breaks() > 0, "the column needs them back"
+    assert rail.maximumWidth() == win._RAIL_W
+    assert _block_of(win.trop_storm_id) is blk, \
+        "the narrow column rebuilt the block instead of keeping it"
 
 
 def test_the_toggle_round_trips_on_every_tab(win):

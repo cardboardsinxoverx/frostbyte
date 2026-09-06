@@ -23,7 +23,6 @@ from PyQt6.QtWidgets import (QApplication, QHBoxLayout,  # noqa: E402
                              QScrollArea, QWidget)
 
 import fb_mapwin                                         # noqa: E402
-from fb_flow import FlowLayout                           # noqa: E402
 
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
@@ -91,11 +90,51 @@ def test_the_status_and_progress_stay_with_the_chart(panel):
         assert not inner.isAncestorOf(w), "a chart-side row went to the rail"
 
 
-# --- the strip folds instead of being crushed ------------------------------
-def test_the_sector_strip_wraps(panel):
-    """Eighteen controls laid side by side in a 300px column would each be
-    squeezed to their minimum and the strip becomes unreadable."""
-    assert isinstance(panel.region.parentWidget().layout(), FlowLayout)
+# --- the strip is grouped cards, not a wrap --------------------------------
+def _rail_card_of(w):
+    """The RailBlock card that holds `w`, or None."""
+    node = w.parentWidget()
+    while node is not None and node.objectName() != "RailBlock":
+        node = node.parentWidget()
+    return node
+
+
+def test_the_strip_is_grouped_cards(panel):
+    """The strip used to be one FlowLayout of eighteen controls folding
+    wherever 300px cut it — "Temps Last Global" on one line. Evan,
+    2026-09-06: "reorganize and redone completely... it's very sloppy." It
+    is bordered cards now (fb_railform's language): Region and Sector share
+    the location card, the live overlays share the layers card."""
+    where = _rail_card_of(panel.region)
+    assert where is not None, "Region is not inside a rail card"
+    assert where.isAncestorOf(panel.sector), "Region and Sector split up"
+    layers = _rail_card_of(panel.globe_sat)
+    assert layers is not None and layers is not where
+    for w in (panel.globe_iso, panel.globe_radar, panel.globe_nws):
+        assert layers.isAncestorOf(w), "the live overlays scattered"
+
+
+def test_the_set_once_switches_sit_below_the_wall(panel):
+    """Temps/Boxology/Roads/Prefetch/Auto are set-once render options; every
+    line they took ABOVE the parameter wall pushed the wall — the actual
+    navigation — further off the top screen. They live under it now."""
+    inner = panel._rail.widget()
+    lay = inner.layout()
+    order = [lay.itemAt(i).widget() for i in range(lay.count())]
+
+    def idx_of(w):
+        for i, cand in enumerate(order):
+            if cand is not None and (cand is w or cand.isAncestorOf(w)):
+                return i
+        return -1
+
+    wall = idx_of(panel.tabs)
+    assert wall >= 0
+    assert idx_of(panel.region) < wall, "the location card sank"
+    assert idx_of(panel.globe_sat) < wall, "the layer switches sank"
+    for w in (panel.temp_stamps, panel.boxology, panel.roads,
+              panel.prefetch, panel.globe_auto):
+        assert idx_of(w) > wall, "a set-once switch is back above the wall"
 
 
 def test_the_parameter_wall_is_one_button_per_row():

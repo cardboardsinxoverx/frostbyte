@@ -1,10 +1,12 @@
 """fb_flow.py -- FlowLayout: a row of widgets that wraps instead of squeezing.
 
-Its own module because two panels in two files need it and neither imports the
-other. frostbyte_gui builds the Satellite & Radar cards with it; fb_mapwin
-builds the Mesoanalysis sector strip with it, and fb_mapwin is imported BY
-frostbyte_gui (lazily, so a test can build panels without paying for the tab),
-so the layout cannot live in either one without the import going the wrong way.
+Its own module because panels in different files need it and none imports the
+others. frostbyte_gui builds the Satellite & Radar cards with it, and
+fb_railform's switch/tool runs ride it inside every rail block; fb_mapwin is
+imported BY frostbyte_gui (lazily, so a test can build panels without paying
+for the tab), so the layout cannot live in any one of them without an import
+going the wrong way. (The Mesoanalysis sector strip used it too until the
+2026-09 rail redo re-set that strip as fb_railform cards.)
 """
 
 from PyQt6.QtCore import Qt, QPoint, QRect, QSize

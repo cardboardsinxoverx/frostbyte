@@ -381,6 +381,7 @@ if _BOOT:
                "sector_map · cartopy coastlines · CONUS sector boxes · "
                "METAR/buoy/gauge catalogs")
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
+import fb_railform
 from fb_flow import FlowLayout
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
@@ -725,6 +726,20 @@ def build_stylesheet():
     /* Section header accent tick + card-level plain-English hint. */
     QFrame#AccentTick {{ background-color: {C('cyan')}; border-radius: 1px; }}
     QLabel#SectionHint {{ color: {C('text_faint')}; font-size: 11px; }}
+    /* The rail's form language (fb_railform): each product is a bordered
+       block — name and Generate in its head row, fields stacked beneath.
+       Styled HERE, not per-widget, so _flash_row's inline flash can clear
+       back to this instead of wiping the card look with it. */
+    QWidget#RailBlock {{
+        background-color: {C('surface')};
+        border: 1px solid {C('border_muted')};
+        border-radius: 8px;
+    }}
+    QLabel#GroupTag {{
+        color: {C('text_faint')}; font-size: 10px; font-weight: bold;
+        letter-spacing: 1px;
+    }}
+    QFrame#TagRule {{ background-color: {C('border_muted')}; border: none; }}
     QLabel#HelperStrip {{ color: {C('text_muted')}; font-size: 11px; padding: 2px 4px; }}
     """
 
@@ -1000,6 +1015,9 @@ TAB_HINTS = {
                          "what that view looks like right now.",
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
+                    "The globe's ◀ ⦿ ▶ time rail steps the model itself, COD-style — "
+                    "back through the archived analyses, forward through the GFS "
+                    "forecast — six hours a step. "
                     "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
                     "bar style, and 🎞 Save loop sends it to the Preview deck. "
                     "The view is always the minimal look; 💾 Save (and the Products "
@@ -7236,6 +7254,16 @@ class WeatherLauncherApp(QMainWindow):
         # Restore last session's picker selections (combos/switches/station
         # fields) so regulars pick up exactly where they left off.
         self._restore_ui_state()
+        # The app OPENS on the browsable globe (Evan, 2026-09-06: "i like
+        # having the browsable globe first thing on the GUI"). The tab strip
+        # keeps State Maps in its leftmost slot — only the launch selection
+        # changes, so the first thing on screen is the earth, already
+        # building itself, rather than a launcher of things to wait for.
+        # Browse is Mesoanalysis's sub-tab 0 by construction, so selecting
+        # the tab is selecting the globe. Done before the boot layout pass
+        # (_layout_web_tabs), which snapshots and restores whatever tab is
+        # current — this is what it will snapshot.
+        self._goto_meso_browse()
         self._reset_slow_startup_bird()
         # Sweep unsaved renders from previous sessions. Daemon thread, no Qt:
         # a scratch sweep is never a reason the window is slow to come up.
@@ -9340,8 +9368,10 @@ class WeatherLauncherApp(QMainWindow):
         # an MRMS decode, and its finished signal would land on a window
         # being destroyed. Both are torn down by one loop rather than two
         # copies of this block, so a third rota cannot be added without
-        # inheriting the teardown.
-        for _attr in ("_globe_auto_proc", "_globe_overlay_proc"):
+        # inheriting the teardown. The time rail's frame build is that
+        # third rota, and it inherits exactly this way.
+        for _attr in ("_globe_auto_proc", "_globe_overlay_proc",
+                      "_globe_frame_proc"):
             gproc = getattr(self, _attr, None)
             if gproc is None:
                 continue
@@ -11304,7 +11334,11 @@ class WeatherLauncherApp(QMainWindow):
             order.insert(0, cur)                     # what you watch, first
         sub = next((s for s in order if age(s) > GLOBE_REFRESH_S), None)
         if sub is None:
-            return                                   # everything is fresh
+            # Everything live is fresh — the rota's idle hand pre-builds
+            # the time rail's neighbors instead, so a browsing step is a
+            # page off disk rather than a minutes-long wait.
+            self._globe_auto_frames(panel)
+            return
         out_dir = os.path.join(PREVIEW_ROOT, "globe",
                                datetime.now(timezone.utc).strftime("%Y%m%d"))
         os.makedirs(out_dir, exist_ok=True)
@@ -11319,6 +11353,22 @@ class WeatherLauncherApp(QMainWindow):
         logging.info("globe auto-refresh: building %s "
                      "(stalest, %.0f min old)", sub,
                      min(age(sub), 1e12) / 60)
+
+    def _globe_auto_frames(self, panel):
+        """Warm the time rail: with every live product fresh, build the
+        first missing neighbor frame the panel says it wants (its parked
+        product, one step either side). One at a time, on the frame slot —
+        a user's own step joins the same build rather than waiting behind
+        it (see _mapwin_globe_frame_build)."""
+        if getattr(self, "_globe_frame_proc", None) is not None:
+            return                                   # one frame at a time
+        want = getattr(panel, "globe_frames_wanted", None) if panel else None
+        want = want() if callable(want) else ()
+        for sub, stamp in want:
+            if self._mapwin_globe_frame_path(sub, stamp):
+                continue                             # already on disk
+            self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
+            return
 
     def _globe_auto_done(self, sub, code):
         proc = getattr(self, "_globe_auto_proc", None)
@@ -11948,12 +11998,9 @@ class WeatherLauncherApp(QMainWindow):
             import fb_meso_global as g
         except Exception:                                     # noqa: BLE001
             return None
-        if subcommand in g.JET_PRODUCTS:
-            stem = f"global_{g.JET_PRODUCTS[subcommand] // 100}mb"
-        elif g.supports(subcommand):
-            stem = f"global_{subcommand}"
-        else:
+        if not g.supports(subcommand):
             return None
+        stem = g.product_stem(subcommand)
         pats = [os.path.join(PREVIEW_ROOT, "globe", "*", stem + ".html"),
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*",
                              stem + ".html")]
@@ -11964,6 +12011,111 @@ class WeatherLauncherApp(QMainWindow):
         # page is a real map of the right product, which is the difference
         # between opening on the jet and opening on an empty pane.
         return seed_globe(stem + ".html")
+
+    # --- the globe's TIME RAIL: frames at other hours ----------------------
+    # A frame is the same page fb_meso_global always emits, aimed at one
+    # absolute valid hour (its third CLI argument) and filed under the dated
+    # preview folder's fan/ subdirectory — out of 🧵 Last's and the product
+    # lookup's globs on purpose, so browsing yesterday never passes for the
+    # newest build of anything. The 3-day preview sweep takes fan/ with its
+    # dated folder for free.
+
+    # A FUTURE frame's shelf life. It was cut from the newest run at build
+    # time; once the next cycle is out (~6 h) the hour deserves a re-cut,
+    # and stepping onto a stale one rebuilds instead of showing it —
+    # archive frames are history and never go stale.
+    GLOBE_FRAME_FRESH_S = 6 * 3600
+
+    def _mapwin_globe_frame_path(self, subcommand, stamp):
+        """The built time-rail frame for one product at one valid hour
+        (stamp = YYYYMMDDHH), or None. No seed fallback: a frame either
+        exists for its hour or has to be built for it."""
+        import glob
+        try:
+            import fb_meso_global as g
+        except Exception:                                     # noqa: BLE001
+            return None
+        if not g.supports(subcommand):
+            return None
+        name = g.frame_stem(subcommand, stamp) + ".html"
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "fan", name),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*", "fan",
+                             name)]
+        cands = [p for pat in pats for p in glob.glob(pat)]
+        if not cands:
+            return None
+        path = max(cands, key=os.path.getmtime)
+        try:
+            target = datetime.strptime(stamp, "%Y%m%d%H").replace(
+                tzinfo=timezone.utc)
+            if (target > datetime.now(timezone.utc)
+                    and time.time() - os.path.getmtime(path)
+                    > self.GLOBE_FRAME_FRESH_S):
+                return None            # a forecast cut from a retired run
+        except (ValueError, OSError):
+            pass
+        return path
+
+    def _mapwin_globe_frame_build(self, subcommand, stamp, done):
+        """Build one time-rail frame in a SUBPROCESS — its own interpreter,
+        its own engine, so neither the chart queue nor the auto-refresh
+        rota ever contends with time travel. One at a time on its own slot;
+        a second ask for the SAME frame joins the first's callbacks instead
+        of being refused, so the rota warming an hour and the user stepping
+        onto it land together."""
+        key = (subcommand, str(stamp))
+        if getattr(self, "_globe_frame_proc", None) is not None:
+            if getattr(self, "_globe_frame_key", None) == key:
+                self._globe_frame_done.append(done)
+                return
+            done("", "another hour is still building — try again when it "
+                     "lands (watch ▸ Engine log)")
+            return
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"),
+                               "fan")
+        os.makedirs(out_dir, exist_ok=True)
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(__import__("fb_meso_global").__file__)
+        proc = QProcess(self)
+
+        def _fin(code, _st):
+            self._globe_frame_proc = None
+            self._globe_frame_key = None
+            cbs, self._globe_frame_done = self._globe_frame_done, []
+            err = ""
+            if code != 0:
+                # the builder's own last words, so the status line can say
+                # WHY (behind the archive window, upstream gone, ...)
+                try:
+                    tail = bytes(proc.readAllStandardError()) \
+                        .decode("utf-8", "replace").strip().splitlines()
+                except Exception:                             # noqa: BLE001
+                    tail = []
+                err = (tail[-1] if tail else f"the frame build failed "
+                                             f"(exit {code})")
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass    # the C++ half died first (app-teardown race)
+            path = ("" if err else
+                    self._mapwin_globe_frame_path(subcommand, stamp) or "")
+            if not err and not path:
+                err = "the frame build wrote nothing"
+            logging.info("globe time rail: %s @ %s %s", subcommand, stamp,
+                         ("ready" if not err else f"failed ({err})"))
+            for cb in cbs:
+                try:
+                    cb(path, err)
+                except Exception:                             # noqa: BLE001
+                    logging.exception("globe time rail: callback failed")
+
+        proc.finished.connect(_fin)
+        self._globe_frame_proc = proc
+        self._globe_frame_key = key
+        self._globe_frame_done = [done]
+        proc.start(sys.executable, [script, subcommand, out_dir, str(stamp)])
+        logging.info("globe time rail: building %s @ %s", subcommand, stamp)
 
     def _mapwin_globe_reopen(self):
         """The newest built map, reopened without a rebuild — the panel's
@@ -20127,7 +20279,7 @@ class WeatherLauncherApp(QMainWindow):
         self._unfold_sections(w)
         w.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         w.setStyleSheet("background:rgba(0,191,255,50); "
-                        "border:1px solid #00BFFF; border-radius:6px;")
+                        "border:1px solid #00BFFF; border-radius:8px;")
         QTimer.singleShot(900, lambda: w.setStyleSheet(""))
 
     def _specialty_goto(self, tab_name):
@@ -20449,10 +20601,11 @@ class WeatherLauncherApp(QMainWindow):
         layout its rows should be built into.
 
         The rows themselves are not rewritten: they are the same _hrow calls
-        as every other sub-tab, and _fit_to_rail (below, after they exist)
-        relaxes the widths they were given for a full-width page. That is the
-        whole trick — the same machinery the satellite rail already uses to
-        wear controls written for a whole tab in a 268px column.
+        as every other sub-tab, and _fit_specialty_rails (after they exist)
+        re-sets each one as a fb_railform block — name and Generate in a head
+        row, fields stacked beneath. That is the whole trick: the rows keep
+        being WRITTEN for a full-width page, and the rail is a presentation
+        pass over them, not a second copy of them.
         """
         outer = QHBoxLayout(page)
         outer.setContentsMargins(6, 6, 6, 6)
@@ -20473,7 +20626,7 @@ class WeatherLauncherApp(QMainWindow):
         card = QWidget()
         col = QVBoxLayout(card)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(4)
+        col.setSpacing(6)
         # NO AlignTop here, unlike the full-width sub-pages. An aligned
         # QVBoxLayout hands each child its sizeHint instead of asking
         # heightForWidth, and a wrapping row's sizeHint is its FIRST line —
@@ -20510,53 +20663,23 @@ class WeatherLauncherApp(QMainWindow):
         return col
 
     _QT_MAX_W = 16777215        # QWIDGETSIZE_MAX — Qt's "no maximum"
-
-    @staticmethod
-    def _snapshot_rail(card):
-        """Record every width the rail is about to overwrite.
-
-        _fit_to_rail is a one-way squeeze: it drops minimums it considers too
-        big, caps every maximum at the column width, turns word-wrap on and
-        pins section labels to their own line. All of that is right for a
-        268px column and wrong the moment the map is hidden and the same rows
-        are handed the whole tab — so the numbers it replaces are kept here
-        rather than guessed at afterwards.
-        """
-        snap = []
-        for w in [card] + card.findChildren(QWidget):
-            snap.append((w, w.minimumWidth(), w.maximumWidth(),
-                         w.wordWrap() if isinstance(w, QLabel) else None))
-        card._fb_rail_snap = snap
-
-    def _restore_rail_widths(self, card):
-        """Undo _fit_to_rail — the widths, the wrapping and the line breaks."""
-        for w, mn, mx, wrap in getattr(card, "_fb_rail_snap", ()):
-            try:
-                w.setMinimumWidth(mn)
-                w.setMaximumWidth(mx)
-                if wrap is not None:
-                    w.setWordWrap(wrap)
-            except RuntimeError:
-                pass                          # widget already destroyed
-        for row in card.findChildren(QWidget):
-            lay = row.layout()
-            if isinstance(lay, FlowLayout):
-                lay.clear_breaks()
+    # How wide the control column may grow when the map is hidden. The blocks
+    # are the design now, at any width — wide mode just stops starving them,
+    # it does not re-flow them into something else. Capped well short of the
+    # tab because a text field the width of a 1900px window is not a bigger
+    # convenience, it is a longer walk to the Generate beside it.
+    _RAIL_WIDE_W = 560
 
     def _specialty_set_wide(self, name, wide):
-        """Hiding the map gives the tab back its ORIGINAL shape.
+        """Hiding the map hands the rail the room, not a different shape.
 
-        Evan: "since I'm still able to hide the map, when I hide it make all
-        this appear like it used to." Without this, hiding the map left a
-        268px column of stacked controls marooned in a 1900px tab — every
-        compromise the narrow column asks for, and nothing it buys.
-
-        The rows are the same FlowLayout rows either way. Handed the whole
-        width with their original sizes back and their forced breaks
-        cleared, they flow horizontally again, which is what they did before
-        the rail existed. Folded sections are opened too: the point of
-        folding was that thirteen wrapped rows do not fit a column, and
-        across the full width they do.
+        This used to restore the rows' pre-rail flow layout ("make all this
+        appear like it used to"), because the narrow column was a crushed
+        version of a design meant for the full width. The blocks ARE the
+        design now (fb_railform), so both widths show the same form: wide
+        mode relaxes the column to _RAIL_WIDE_W and opens every folded
+        section — the fold exists because twelve blocks outrun a 1080p
+        column, and with the map gone the height is all theirs anyway.
         """
         card = self._specialty_rail_cards.get(name)
         rail = self._specialty_rail_scrolls.get(name)
@@ -20565,15 +20688,13 @@ class WeatherLauncherApp(QMainWindow):
         if card is None or rail is None or host is None:
             return
         if wide:
-            self._restore_rail_widths(card)
-            rail.setMinimumWidth(0)
-            rail.setMaximumWidth(self._QT_MAX_W)
+            rail.setMinimumWidth(self._RAIL_W)
+            rail.setMaximumWidth(self._RAIL_WIDE_W)
             for hdr, body in self._rail_sections(card):
                 body.setVisible(True)
                 self._set_section_chevron(hdr, True)
         else:
             rail.setFixedWidth(self._RAIL_W)
-            self._fit_to_rail(card, self._RAIL_W - 28)
             rows = len(getattr(card, "_fb_rail_rows", ()) or ())
             for i, (hdr, body) in enumerate(self._rail_sections(card)):
                 open_ = not (rows > 6 and i > 0)
@@ -20652,14 +20773,14 @@ class WeatherLauncherApp(QMainWindow):
         each run of rows under the header that introduced it, and hangs the
         group off a click on that header.
 
-        WHY IT IS NOT OPTIONAL ON TROPICAL. Thirteen rows wrapped into a
-        268px column is 2218px of rail -- about three screens, against the
-        450px the same rows take across a full-width page. Without folding,
+        WHY IT IS NOT OPTIONAL ON TROPICAL. Twelve blocks stacked into a
+        268px column is a couple of thousand pixels of rail -- two or three
+        screens, with most of the products below the fold. Without folding,
         moving Tropical to a rail trades a readable width for a scroll that
-        buries eleven of its thirteen products. `fold_extra` closes every
-        section but the first, which is what makes the trade worth taking;
-        the sparse tabs (one or two sections, four rows at most) are left
-        open because they have nothing to hide.
+        buries them. `fold_extra` closes every section but the first, which
+        is what makes the trade worth taking; the sparse tabs (one or two
+        sections, four blocks at most) are left open because they have
+        nothing to hide.
         """
         lay = card.layout()
         widgets = []
@@ -20684,7 +20805,7 @@ class WeatherLauncherApp(QMainWindow):
             body = QWidget()
             bv = QVBoxLayout(body)
             bv.setContentsMargins(0, 0, 0, 0)
-            bv.setSpacing(4)
+            bv.setSpacing(6)
             for k in kids:
                 bv.addWidget(k)
             lay.addWidget(body)
@@ -20709,18 +20830,47 @@ class WeatherLauncherApp(QMainWindow):
             self._set_section_chevron(hdr, open_)
 
     def _fit_specialty_rails(self):
-        """Shrink the rail tabs' rows to the column, once their rows exist."""
+        """Re-set the rail tabs' rows as form blocks, once the rows exist.
+
+        A post-pass, deliberately: the forty-odd rows keep being written as
+        plain _hrow calls that know nothing about the rail, and fb_railform
+        reads each one back — bold tag, pickers, switches, tools, fine print
+        — and lays it out as a block instead of letting a FlowLayout fold it
+        wherever the column width happens to land. Same widgets, same
+        signals, same attribute bindings; only the arrangement changes.
+        """
         usable = self._RAIL_W - 28
         for name, card in self._specialty_rail_cards.items():
             try:
-                self._snapshot_rail(card)
-                self._fit_to_rail(card, usable)
+                lay = card.layout()
+                rows = [lay.itemAt(i).widget() for i in range(lay.count())]
+                # A row with no product tag of its own is the overflow half
+                # of the row above (the meso animation strip, the cross-
+                # section model strip) — fold it back in so the product is
+                # ONE block with one Generate. A section header in between
+                # breaks the chain, which is what keeps Tropical's tag-less
+                # picker row (first under "Active Storm") its own block.
+                prev = None
+                for w in rows:
+                    if w is None or not isinstance(w.layout(), FlowLayout):
+                        prev = None
+                        continue
+                    if prev is not None and not fb_railform.starts_titled(w):
+                        fb_railform.merge_into(prev, w)
+                        lay.removeWidget(w)
+                        w.setParent(None)
+                        w.deleteLater()
+                        continue
+                    prev = w
+                for row in [lay.itemAt(i).widget() for i in range(lay.count())]:
+                    if row is not None and isinstance(row.layout(), FlowLayout):
+                        fb_railform.blockify(row, usable)
             except Exception as e:                       # noqa: BLE001
-                logging.warning("specialty rail fit skipped: %s", e)
+                logging.warning("specialty rail form skipped: %s", e)
             try:
                 # Fold all but the first section on the tabs dense enough to
-                # need it. Six rows is where a wrapped rail stops fitting the
-                # column it is in; only Tropical (thirteen) is over it.
+                # need it. Six rows is where a stacked rail stops fitting the
+                # column it is in; only Tropical (twelve blocks) is over it.
                 rows = [w for w in card.findChildren(QWidget)
                         if w.parentWidget() is card]
                 card._fb_rail_rows = rows
