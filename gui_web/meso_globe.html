@@ -1757,10 +1757,12 @@
      only: a cone or a genesis area straddling the limb has no closed shape
      on this side of the planet, and filling the broken ring would paint a
      chord across the globe. Under three visible vertices there is nothing
-     honest to fill, so nothing is. */
-  function polyPath(pts) {
+     honest to fill, so nothing is. `keep` appends this ring to the path
+     already open instead of starting one -- how a hole rides along with
+     its exterior, so one evenodd fill leaves it empty. */
+  function polyPath(pts, keep) {
     var n = 0, started = false;
-    ctx.beginPath();
+    if (!keep) ctx.beginPath();
     for (var i = 0; i < pts.length; i++) {
       var q = PT(pts[i][0], pts[i][1]);
       if (!q[2]) continue;
@@ -1816,8 +1818,15 @@
         for (var r = 0; r < A.rings.length; r++) {
           var ring = inFrame(A.rings[r]);
           if (!polyPath(ring)) continue;
+          /* The interior rings ride the SAME path so the evenodd fill
+             leaves them empty: a marine watch ringing an island must not
+             paint the island it surrounds. The strokes below hit them
+             too -- the hole's rim is as much the alert's boundary as the
+             outer edge, and the drawn charts outline both. */
+          var hs = (A.holes && A.holes[r]) || [];
+          for (var h = 0; h < hs.length; h++) polyPath(inFrame(hs[h]), true);
           ctx.fillStyle = hexA(A.color, fa);
-          ctx.fill();
+          ctx.fill("evenodd");
           /* a dark casing under the color, the same read the charts get
              from their black path effect: a thin bright outline over a
              bright fill is invisible, and over a dark one it flares */
@@ -1985,6 +1994,13 @@
       for (r = 0; r < (f.rings || []).length; r++) {
         var ring = f.rings[r];
         if (!ringHas(ring, lon, lat)) continue;
+        /* Inside one of the ring's holes is OUTSIDE the alert: the island
+           an annular marine alert surrounds is exactly the ground it does
+           not cover, and the readout must not name it there. */
+        var hs = (f.holes && f.holes[r]) || [], hh, holed = false;
+        for (hh = 0; hh < hs.length; hh++)
+          if (ringHas(hs[hh], lon, lat)) { holed = true; break; }
+        if (holed) continue;
         /* ringHas has already measured the box; the smaller one wins */
         var span = (ring._x1 - ring._x0) * (ring._y1 - ring._y0);
         if (span < bestSpan) { bestSpan = span; best = label; }

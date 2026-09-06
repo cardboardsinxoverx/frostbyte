@@ -1394,6 +1394,28 @@ def _rings_wire(rings, tol=HAZARD_TOL_DEG):
     return out
 
 
+def _polys_wire(rings, holes, tol=HAZARD_TOL_DEG):
+    """(rings, holes) thinned for the wire, kept ALIGNED: holes[i] belongs to
+    rings[i], and a polygon whose exterior thins away takes its holes with
+    it. A hole finer than the tolerance vanishes -- at 2 km that is a hole
+    the reader could not see -- but the ones the marine unions make (the
+    Kauai waters ring their island) survive, so the browser can leave the
+    island out of the fill instead of painting it as covered."""
+    outr, outh = [], []
+    for i, r in enumerate(rings or []):
+        thin = _thin_ring(r, tol)
+        if len(thin) < 3:
+            continue
+        hs = []
+        for h in ((holes[i] if holes and i < len(holes) else []) or []):
+            th = _thin_ring(h, tol)
+            if len(th) >= 3:
+                hs.append([[p[0], p[1]] for p in th])
+        outr.append([[p[0], p[1]] for p in thin])
+        outh.append(hs)
+    return outr, outh
+
+
 def nws(extent=None, timeout=25, statements=True):
     """Everything the National Weather Service has out over `extent`, as
     colored polygons the browser draws.
@@ -1428,10 +1450,10 @@ def nws(extent=None, timeout=25, statements=True):
         out["valid"] = valid
         for a in alerts:
             event = a.get("event", "")
-            rings = _rings_wire(a.get("rings"),
-                                HAZARD_TOL_TROPICAL_DEG
-                                if event in W.COASTAL_TC_EVENTS
-                                else HAZARD_TOL_DEG)
+            rings, holes = _polys_wire(a.get("rings"), a.get("holes"),
+                                       HAZARD_TOL_TROPICAL_DEG
+                                       if event in W.COASTAL_TC_EVENTS
+                                       else HAZARD_TOL_DEG)
             if not rings:
                 continue
             tier = W.alert_tier(event)
@@ -1455,6 +1477,11 @@ def nws(extent=None, timeout=25, statements=True):
                 # does the globe.
                 "dash": bool(W._is_statement(event)),
                 "rings": rings,
+                # Interior rings, aligned by index with `rings`, shipped only
+                # when one survived the thinning: the national feed is ~250
+                # alerts and all but the annular marine unions would pay wire
+                # for stacks of empty lists.
+                **({"holes": holes} if any(holes) else {}),
             })
     except Exception as e:                                     # noqa: BLE001
         log.warning("nws: active alerts unavailable (%s)", e)
