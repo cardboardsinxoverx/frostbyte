@@ -1025,8 +1025,15 @@ def _clock(monkeypatch):
         return c, int(round((t - c).total_seconds() / 3600.0))
 
     monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", _fake_resolve)
+    monkeypatch.setattr(fb_meso_global, "_resolve_ecmwf", _fake_resolve)
+    # the forecast consensus is a TRY that reaches data.ecmwf.int — a unit
+    # test answers it "unavailable" and the blend degrades to GFS alone;
+    # the consensus tests below override this with their own fake fields
+    monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_upper",
+                        lambda level_pa, run_fhr: None)
     yield run
     fb_meso_global.set_valid_time(None)
+    fb_meso_global.set_model("blend")
     wm.ANALYSIS_DT = None
 
 
@@ -1054,7 +1061,7 @@ def test_an_hour_ahead_of_the_clock_is_a_single_model_forecast(_clock):
                      .total_seconds() / 3600.0))
     assert wm.FORECAST_HOUR == max(1, lead), \
         "the analysis-only tiers gate on FORECAST_HOUR and it never rose"
-    assert suffix == f" · GFS forecast +{max(1, lead)} h"
+    assert suffix == f" · forecast +{max(1, lead)} h"
     fb_meso_global._release_engine(wm)
     assert wm.ANALYSIS_DT is None and wm.FORECAST_HOUR == 0
 
@@ -1110,7 +1117,7 @@ def test_a_forecast_frame_ships_no_insets_and_names_gfs_alone(
     assert seen["extents"] == [[-180.0, 180.0, -89.5, 89.5]], \
         "a single-model frame re-blended an inset it must not ship"
     assert tile["_insets"] == []
-    assert tile["source"].startswith("GFS 0.25° · GFS forecast +"), \
+    assert tile["source"].startswith("GFS 0.25° · forecast +"), \
         tile["source"]
 
 
@@ -1339,3 +1346,162 @@ def test_the_hourly_surface_dict_wears_the_blends_units(monkeypatch):
     assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6     # °F
     assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3         # kt
     assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6   # hPa
+
+
+# ---------------------------------------------------------------------------
+# THE MODEL PICKER — Blend | GFS | ECMWF.
+#
+# 9. The blend is the mesoanalysis; a model PICK is that model's own
+#    solution, whole: the base hook swaps, the tiers stay out at every
+#    hour, no insets, no observations — the pages a forecaster lays side
+#    by side. Frames file with the model's tag so no pick can overwrite
+#    another's work.
+# 10. "Blend it if you can": a blend-model FORECAST frame tries the ECMWF
+#    consensus — equal-weight mean on the blend's own grid — and the
+#    source line names what actually happened, because the consensus is a
+#    TRY and the plate must not claim a partner that never arrived.
+def test_set_model_validates_and_tags_the_frames(_clock):
+    assert fb_meso_global.set_model("ecmwf") == "ecmwf"
+    stamp = (_clock - timedelta(hours=6)).strftime("%Y%m%d%H")
+    assert fb_meso_global.frame_stem("wind300", stamp, "ecmwf") == \
+        f"global_300mb_v{stamp}_ec"
+    assert fb_meso_global.frame_stem("wind300", stamp, "gfs") == \
+        f"global_300mb_v{stamp}_gfs"
+    assert fb_meso_global.frame_stem("wind300", stamp) == \
+        f"global_300mb_v{stamp}", "the blend wears no tag (old frames keep)"
+    fb_meso_global.set_valid_time(stamp)
+    assert fb_meso_global._frame_suffix() == f"_v{stamp}_ec"
+    with pytest.raises(ValueError, match="picker offers"):
+        fb_meso_global.set_model("ukmet")
+
+
+def test_an_ecmwf_pick_is_that_models_own_page(_clock):
+    fb_meso_global.set_model("ecmwf")
+    t = fb_meso_global.set_valid_time(
+        (_clock - timedelta(hours=6)).strftime("%Y%m%d%H"))
+    assert fb_meso_global._TIME_ECMWF is not None, \
+        "the pick's landing cycle must resolve up front"
+    assert fb_meso_global._single_model(), \
+        "a model pick is single-model at EVERY hour, archive included"
+    suffix = fb_meso_global._apply_time(wm)
+    try:
+        assert wm.fetch_upper_air_model is \
+            fb_meso_global._fetch_ecmwf_upper_browse
+        assert wm._ICON_BLEND is False and wm.UA_EXTRA_TIERS == (), \
+            "rule 9: a pick's page must not be 91% ICON-EU over Europe"
+        assert "archive" in suffix and "run F" in suffix, suffix
+        assert fb_meso_global._ua_source("").startswith("ECMWF IFS")
+    finally:
+        fb_meso_global._release_engine(wm)
+    assert wm._ICON_BLEND is True, "the tier switch leaked past the reset"
+    # ...and the hours/products it cannot serve refuse in words
+    off = t + timedelta(hours=1)
+    assert "3 hours" in fb_meso_global.hour_served("wind300", off, "ecmwf")
+    assert "GFS" in fb_meso_global.hour_served("sbcape", t, "ecmwf")
+    with pytest.raises(ValueError, match="ECMWF"):
+        fb_meso_global.set_valid_time(off.strftime("%Y%m%d%H"))
+
+
+def _flat_blend(value):
+    lon = np.linspace(-180.0, 180.0, 41)
+    lat = np.linspace(-85.0, 85.0, 21)
+    gx, gy = np.meshgrid(lon, lat)
+    f = np.full(gx.shape, float(value))
+    return gx, gy, f, f.copy(), f.copy(), f.copy(), f.copy()
+
+
+def test_the_forecast_consensus_mixes_equal_weight(_clock, monkeypatch):
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _flat_blend(10.0))
+    monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_upper",
+                        lambda level_pa, run_fhr: {"marker": run_fhr})
+    monkeypatch.setattr(
+        wm, "_interp_upper_to_grid",
+        lambda d, gx, gy: tuple(np.full(gx.shape, 20.0)
+                                for _ in range(6)))
+    fb_meso_global._apply_time(wm)
+    try:
+        out = fb_meso_global._blend_upper(50000)
+        assert float(out[2][0, 0]) == 15.0, \
+            "the consensus is an EQUAL-weight mean, and this is not it"
+        assert all(float(out[k][0, 0]) == 15.0 for k in range(2, 7))
+        assert fb_meso_global._EC_USED
+        assert fb_meso_global._ua_source("").startswith(
+            "GFS 0.25° + ECMWF IFS consensus")
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_the_consensus_never_touches_the_archive(_clock, monkeypatch):
+    """Rule 10's other half: observed hours take NO consensus — every
+    source there is pinned to the same observations, and ECMWF 0.25° buys
+    no resolution over GFS 0.25°."""
+    fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _flat_blend(10.0))
+    monkeypatch.setattr(
+        fb_meso_global, "_fetch_ecmwf_upper",
+        lambda *a: (_ for _ in ()).throw(AssertionError(
+            "an archive frame reached for ECMWF")))
+    fb_meso_global._apply_time(wm)
+    try:
+        out = fb_meso_global._blend_upper(50000)
+        assert float(out[2][0, 0]) == 10.0
+        assert not fb_meso_global._EC_USED
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_a_missing_consensus_partner_degrades_to_gfs_alone(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
+    monkeypatch.setattr(wm, "blend_upper_air_models",
+                        lambda level, extent: _flat_blend(10.0))
+    # the fixture already answers _fetch_ecmwf_upper with None
+    fb_meso_global._apply_time(wm)
+    try:
+        out = fb_meso_global._blend_upper(50000)
+        assert float(out[2][0, 0]) == 10.0
+        assert not fb_meso_global._EC_USED
+        assert fb_meso_global._ua_source("") == "GFS 0.25°", \
+            "the plate must not claim a partner that never arrived"
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_the_rh_from_q_copy_matches_forecast_maps():
+    """_rh_from_q is a DELIBERATE COPY (forecast_maps' URL builders read
+    that module's globals, so the physics traveled instead) — pin the
+    Bolton constants against the original so a retune breaks the TEST."""
+    import inspect
+    import forecast_maps
+    theirs = inspect.getsource(forecast_maps._rh_from_q)
+    ours = inspect.getsource(fb_meso_global._rh_from_q)
+    for lit in ("6.112", "17.67", "273.15", "29.65", "0.622", "0.378"):
+        assert lit in theirs and lit in ours, \
+            f"Bolton constant {lit} drifted between the copies"
+
+
+def test_the_ecmwf_surface_dict_wears_the_blends_units(_clock, monkeypatch):
+    fb_meso_global.set_model("ecmwf")
+    fb_meso_global.set_valid_time(
+        (_clock - timedelta(hours=6)).strftime("%Y%m%d%H"))
+    monkeypatch.setattr(
+        fb_meso_global, "_ec_msgs",
+        lambda run_fhr, sels: fb_meso_global._fold_hourly(
+            _hourly_msgs_360({
+                "2t": lambda lo, la: np.full_like(lo, 283.15),
+                "2d": lambda lo, la: np.full_like(lo, 273.15),
+                "10u": lambda lo, la: np.full_like(lo, 10.0),
+                "10v": lambda lo, la: np.full_like(lo, 0.0),
+                "msl": lambda lo, la: np.full_like(lo, 101300.0),
+            })))
+    d = fb_meso_global._fetch_ecmwf_sfc_browse([-180, 180, -90, 90])
+    assert d is not None
+    assert abs(float(d["temp"][0, 0]) - 50.0) < 1e-6          # °F
+    assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6      # °F
+    assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3          # kt
+    assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6    # hPa

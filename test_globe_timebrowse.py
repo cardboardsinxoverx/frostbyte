@@ -61,15 +61,16 @@ class _Owner:
     def _mapwin_globe_product_path(self, sub):
         return self.live.get(sub)
 
-    def _mapwin_globe_frame_path(self, sub, stamp):
-        self.finds.append((sub, stamp))
+    def _mapwin_globe_frame_path(self, sub, stamp, model="blend"):
+        self.finds.append((sub, stamp, model))
         return self.frames.get((sub, stamp))
 
-    def _mapwin_globe_frame_build(self, sub, stamp, done):
-        self.builds.append((sub, stamp, done))
+    def _mapwin_globe_frame_build(self, sub, stamp, done, model="blend"):
+        self.builds.append((sub, stamp, done, model))
 
-    def _mapwin_globe_frame_list(self, sub):
-        return list(self.framelist)
+    def _mapwin_globe_frame_list(self, sub, model="blend"):
+        return list(self.framelist.get(model, [])
+                    if isinstance(self.framelist, dict) else self.framelist)
 
 
 def _btn(sub="wind300", label="300 mb Wind"):
@@ -127,7 +128,8 @@ def test_positions_are_absolute_hours(panel, monkeypatch):
     panel._owner.frames[("wind300", target.strftime("%Y%m%d%H"))] = "f.html"
     panel._globe_step(-1)
     assert panel._globe_when == target
-    assert panel._owner.finds[-1] == ("wind300", target.strftime("%Y%m%d%H"))
+    assert panel._owner.finds[-1] == ("wind300",
+                                      target.strftime("%Y%m%d%H"), "blend")
     assert shown == ["f.html"], "a built frame must show straight off disk"
     # ...and the next step walks on from the PARKED hour, not from now
     target2 = target - timedelta(hours=1)
@@ -164,7 +166,7 @@ def test_a_missing_frame_builds_and_lands_only_if_still_wanted(
     monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
     panel._globe_step(6)
     assert not shown, "nothing on disk, nothing to show yet"
-    sub, stamp, done = panel._owner.builds[-1]
+    sub, stamp, done, model = panel._owner.builds[-1]
     assert sub == "wind300"
     assert "Building" in panel.status.text()
     # the rail moved on before the frame landed: stay quiet
@@ -188,7 +190,7 @@ def test_a_parked_rail_owns_the_parameter_wall(panel, monkeypatch):
     stamp = target.strftime("%Y%m%d%H")
     panel._owner.frames[("temp850", stamp)] = "t850.html"
     assert panel._globe_click(_btn("temp850", "850 mb Temperature")) is True
-    assert panel._owner.finds[-1] == ("temp850", stamp)
+    assert panel._owner.finds[-1] == ("temp850", stamp, "blend")
     assert shown == ["t850.html"]
     assert panel._globe_when == target, "a product click must not move time"
 
@@ -241,8 +243,9 @@ def test_the_rota_warms_the_parked_products_neighbors(panel, monkeypatch):
     target = _base6() - timedelta(hours=6)
     panel._globe_when = target
     want = panel.globe_frames_wanted()
-    stamps = {s for _sub, s in want}
-    assert {sub for sub, _s in want} == {"wind300"}
+    stamps = {s for _sub, s, _m in want}
+    assert {sub for sub, _s, _m in want} == {"wind300"}
+    assert {m for _sub, _s, m in want} == {"blend"}
     assert stamps == {(target + timedelta(hours=1)).strftime("%Y%m%d%H"),
                       (target - timedelta(hours=1)).strftime("%Y%m%d%H")}, \
         "the hourly grid warms the HOURLY neighbors"
@@ -251,7 +254,7 @@ def test_the_rota_warms_the_parked_products_neighbors(panel, monkeypatch):
     monkeypatch.setattr(panel, "_checked",
                         lambda: _btn("sbcape", "Surface CAPE"))
     want = panel.globe_frames_wanted()
-    assert {s for _sub, s in want} == {
+    assert {s for _sub, s, _m in want} == {
         (target + timedelta(hours=3)).strftime("%Y%m%d%H"),
         (target - timedelta(hours=3)).strftime("%Y%m%d%H")}
 
@@ -396,11 +399,11 @@ def test_playing_widens_the_want_to_the_loop_window(panel, monkeypatch):
     panel._globe_play_toggle()
     try:
         want = panel.globe_frames_wanted()
-        assert {sub for sub, _s in want} == {"wind300"}
+        assert {sub for sub, _s, _m in want} == {"wind300"}
         base = _base1()
         expect = {(base + timedelta(hours=h)).strftime("%Y%m%d%H")
                   for h in range(-24, 25)}
-        assert {s for _sub, s in want} == expect
+        assert {s for _sub, s, _m in want} == expect
         assert len(want) == 49, "the hourly loop window is 49 rungs"
         # nearest to now first — the top of this hour or the next one,
         # depending where inside the hour now sits
@@ -450,3 +453,80 @@ def test_the_loop_reads_the_fan_stamp_ordered(tmp_path, monkeypatch):
         "the newest re-cut of an hour must win the loop"
     assert str(p_fut) == by[f"{fut:%Y%m%d%H}"], \
         "a stale forecast frame still plays (the rota re-cuts it)"
+
+
+# --- the model picker ------------------------------------------------------
+def test_the_model_pick_rebrowses_the_parked_hour(panel, monkeypatch):
+    """Switching model on a parked rail lands the SAME hour on the new
+    model — its own frame file, its own build — and the label says which
+    solution is on screen."""
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    target = _base1() - timedelta(hours=(_base1().hour % 3))   # on-grid
+    panel._globe_when = target
+    panel._globe_model_pick("ECMWF")
+    assert panel._globe_model == "ecmwf"
+    sub, stamp, _done, model = panel._owner.builds[-1]
+    assert (sub, stamp, model) == ("wind300",
+                                   target.strftime("%Y%m%d%H"), "ecmwf")
+    assert "ECMWF" in panel._globe_time_lab.text() \
+        if getattr(panel, "_globe_time_lab", None) is not None else True
+    panel._globe_model_pick("Blend")
+    assert panel._globe_model == "blend"
+
+
+def test_an_ecmwf_pick_snaps_off_grid_hours_to_its_own_rungs(
+        panel, monkeypatch):
+    """ECMWF has no hourly rungs: picking it while parked between them
+    walks back to the nearest hour it posts, instead of refusing."""
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    on_grid = _base1() - timedelta(hours=(_base1().hour % 3))
+    panel._globe_when = on_grid + timedelta(hours=1)           # off-grid
+    panel._globe_model_pick("ECMWF")
+    assert panel._globe_when == on_grid, \
+        "the pick must land on an hour its model actually posts"
+    _sub, stamp, _done, model = panel._owner.builds[-1]
+    assert (stamp, model) == (on_grid.strftime("%Y%m%d%H"), "ecmwf")
+
+
+def test_frames_wanted_carry_the_model(panel, monkeypatch):
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    on_grid = _base6() - timedelta(hours=6)
+    panel._globe_when = on_grid
+    panel._globe_model = "ecmwf"
+    want = panel.globe_frames_wanted()
+    assert {m for _s, _st, m in want} == {"ecmwf"}
+    assert {st for _s, st, m in want} == {
+        (on_grid + timedelta(hours=3)).strftime("%Y%m%d%H"),
+        (on_grid - timedelta(hours=3)).strftime("%Y%m%d%H")}, \
+        "an ECMWF want walks to ITS rungs, never the hourly in-betweens"
+
+
+def test_the_model_tags_keep_the_frame_files_apart(tmp_path, monkeypatch):
+    """One hour, three solutions, three files — and each lookup sees only
+    its own. The blend's regex refuses the tags; each tag refuses the
+    others; no pick can overwrite or play another's work."""
+    import fb_paths
+    import frostbyte_gui as G
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "out"))
+    fan = tmp_path / "globe" / "20260906" / "fan"
+    fan.mkdir(parents=True)
+    past = (datetime.now(timezone.utc) - timedelta(hours=24)).replace(
+        minute=0, second=0, microsecond=0)
+    stamp = past.strftime("%Y%m%d%H")
+    (fan / f"global_300mb_v{stamp}.html").write_text("blend")
+    (fan / f"global_300mb_v{stamp}_gfs.html").write_text("gfs")
+    (fan / f"global_300mb_v{stamp}_ec.html").write_text("ec")
+    self = SimpleNamespace(
+        GLOBE_FRAME_FRESH_S=G.WeatherLauncherApp.GLOBE_FRAME_FRESH_S)
+    look = G.WeatherLauncherApp._mapwin_globe_frame_path
+    lst = G.WeatherLauncherApp._mapwin_globe_frame_list
+    assert look(self, "wind300", stamp).endswith(f"_v{stamp}.html")
+    assert look(self, "wind300", stamp, "gfs").endswith("_gfs.html")
+    assert look(self, "wind300", stamp, "ecmwf").endswith("_ec.html")
+    assert [p for _s, p in lst(self, "wind300")] == \
+        [str(fan / f"global_300mb_v{stamp}.html")]
+    assert [p for _s, p in lst(self, "wind300", "ecmwf")] == \
+        [str(fan / f"global_300mb_v{stamp}_ec.html")]
+    assert [p for _s, p in lst(self, "wind300", "gfs")] == \
+        [str(fan / f"global_300mb_v{stamp}_gfs.html")]

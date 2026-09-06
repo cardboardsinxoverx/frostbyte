@@ -187,9 +187,36 @@ PAST_LIMIT_H = 72         # wm._PAST_MAX's own window (UCAR archive depth)
 FUTURE_LIMIT_H = 384      # GFS's horizon, and the Best series' reach
 HOURLY_MAX_FHR = 120      # NOMADS posts hourly steps this far out
 
+# THE MODEL PICKER. A browsed frame can name its model (Evan, 2026-09-06:
+# "add the model picker with ecmwf"). Three choices, three claims:
+#
+#   * "blend"  — the FrostByte Blend, the default and the mesoanalysis
+#     itself: everything above, unchanged — PLUS, on the FORECAST side,
+#     ECMWF folded in ("blend it if you can"): a forecast frame that used
+#     to be GFS alone becomes a GFS + ECMWF IFS two-model consensus
+#     wherever the open-data cycle posts the hour (an equal-weight mean —
+#     the poor man's multi-model ensemble, and better guidance than either
+#     model alone at lead). The ARCHIVE side deliberately takes no ECMWF:
+#     at observed hours every source is pinned to the same observations
+#     and ECMWF 0.25° adds no resolution over GFS 0.25° — the tier ladder
+#     buys resolution, and there is none to buy.
+#   * "gfs" / "ecmwf" — that model's OWN solution, pure: no tiers, no
+#     insets, no observations folded in — the pages a forecaster lays side
+#     by side to see where the models disagree. ECMWF rides its open data
+#     (0.25°, 00/12Z cycles, 3-hourly to +144 then 6-hourly to +360,
+#     ~7-9 h posting latency, r/gh native, tcwv for PWAT, 925 mb on the
+#     ladder — all probed live 2026-09-06); the parcel/composite families
+#     have no ECMWF stack and say so.
 _TIME_TARGET = None       # aware target hour, or None = live (path untouched)
 _TIME_LEAD_H = 0          # hours ahead of NOW; 0 = the observed/archive side
 _TIME_HOURLY = None       # off-grid target's (cycle_dt, fhr) on NOMADS
+_TIME_MODEL = "blend"     # "blend" | "gfs" | "ecmwf" — see the block above
+_TIME_ECMWF = None        # ecmwf pick's (run_dt, fhr) on data.ecmwf.int
+_EC_CONSENSUS = None      # blend-forecast consensus (run_dt, fhr) | False
+_EC_USED = False          # did the LAST blend actually mix ECMWF in?
+
+MODEL_CHOICES = ("blend", "gfs", "ecmwf")
+MODEL_STEM_TAG = {"blend": "", "gfs": "_gfs", "ecmwf": "_ec"}
 
 _GFS_HOURLY_CGI = ("https://nomads.ncep.noaa.gov/cgi-bin/"
                    "filter_gfs_0p25_1hr.pl")
@@ -197,6 +224,18 @@ _GFS_HOURLY_PUB = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/"
                    "prod/gfs.{ymd}/{hh:02d}/atmos/")
 _GFS_HOURLY_FILE = "gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}"
 _GFS_HOURLY_CYCLES = (0, 6, 12, 18)
+
+# ECMWF IFS open data (CC-BY-4.0): forecast_maps' own endpoints, restated
+# here because that module's URL builders read ITS model registry through a
+# process global this subprocess never sets. Byte-range fetch off the
+# .index sidecar — the whole global message costs ~1-2 MB, no filter CGI.
+_EC_BASE = "https://data.ecmwf.int/forecasts"
+_EC_CYCLES = (0, 12)
+_EC_STEP_H = 3            # posting grid to +144...
+_EC_COARSE_H = 6          # ...then this to +360
+_EC_FINE_MAX_FHR = 144
+_EC_MAX_FHR = 360
+_EC_LATENCY_H = 7         # a cycle posts ~7-9 h after its own hour
 
 
 def product_stem(subcommand):
@@ -209,12 +248,16 @@ def product_stem(subcommand):
     return f"global_{subcommand}"
 
 
-def frame_stem(subcommand, when):
+def frame_stem(subcommand, when, model="blend"):
     """A time-browsed frame's basename: the live stem plus its VALID hour,
     absolute — '−6 h' names a different sky every six hours, and a file
-    must not. `when` is an aware datetime or a YYYYMMDDHH string."""
+    must not — plus the model's tag when one was picked (the blend, being
+    the mesoanalysis itself, wears none, which is also what keeps every
+    frame built before the picker existed on its same name). `when` is an
+    aware datetime or a YYYYMMDDHH string."""
     stamp = when.strftime("%Y%m%d%H") if hasattr(when, "strftime") else str(when)
-    return f"{product_stem(subcommand)}_v{stamp}"
+    return (f"{product_stem(subcommand)}_v{stamp}"
+            + MODEL_STEM_TAG.get(model, ""))
 
 
 def _off_grid(when):
@@ -223,14 +266,24 @@ def _off_grid(when):
     return when is not None and when.hour % GFS_STEP_H != 0
 
 
-def hour_served(subcommand, when):
-    """Can `subcommand` be built at `when`? "" when yes, else the reason in
-    words — the GUI's rail asks BEFORE spawning a build, and the rota's
-    want list filters on it so no background build is spent failing.
+def hour_served(subcommand, when, model="blend"):
+    """Can `subcommand` be built at `when` on `model`? "" when yes, else
+    the reason in words — the GUI's rail asks BEFORE spawning a build, and
+    the rota's want list filters on it so no background build is spent
+    failing.
 
-    Deliberately OFFLINE (grid membership and family only): whether the
-    hour's file is actually posted is the build's own business, checked
-    with the network where the network belongs."""
+    Deliberately OFFLINE (grid membership, family and model only): whether
+    the hour's file is actually posted is the build's own business,
+    checked with the network where the network belongs."""
+    if model == "ecmwf":
+        if (subcommand in THERMO_PRODUCTS
+                or subcommand in COMPOSITE_PRODUCTS):
+            return ("ECMWF open data carries no isobaric stack — the "
+                    "parcel and composite products ride the GFS")
+        if _off_grid(when):
+            return ("ECMWF open data posts every 3 hours — step to a "
+                    "00/03/06…Z hour")
+        return ""
     if not _off_grid(when):
         return ""
     if subcommand in THERMO_PRODUCTS or subcommand in COMPOSITE_PRODUCTS:
@@ -416,15 +469,301 @@ def _fetch_gfs_pwat_hourly(_extent):
             "pwat": np.asarray(vals, dtype="float64")}
 
 
+# ---------------------------------------------------------------------------
+# ECMWF IFS open data — the picker's second model, and the blend's forecast
+# consensus partner. forecast_maps' byte-range idiom (its URL builders read
+# that module's process globals, so the mechanics are restated here), the
+# engine's own small-GRIB decode, the hourly road's fold.
+def _ec_url(run, fhr):
+    return (f"{_EC_BASE}/{run:%Y%m%d}/{run:%H}z/ifs/0p25/oper/"
+            f"{run:%Y%m%d%H}0000-{int(fhr)}h-oper-fc.grib2")
+
+
+def _ec_index_url(run, fhr):
+    """The open-data index sidecar REPLACES the '.grib2' suffix —
+    forecast_maps learned the other spelling 404s (2026-07-15)."""
+    return _ec_url(run, fhr)[: -len(".grib2")] + ".index"
+
+
+def _resolve_ecmwf(target):
+    """(run_dt, fhr) for the ECMWF open-data cycle landing EXACTLY on
+    `target`: newest 00/12Z cycle old enough to have posted, whose lead is
+    on the 3-hourly grid (6-hourly past +144), probed by the .index
+    sidecar. None when no posted cycle lands there — the callers refuse in
+    words rather than snap, exactly the hourly road's rule."""
+    import requests
+    from datetime import datetime, timedelta, timezone
+    key = target.replace(minute=0, second=0, microsecond=0)
+    if key.tzinfo is None:
+        key = key.replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    start = min(key, now)
+    for back in range(0, 4):
+        day = start - timedelta(days=back)
+        for hh in sorted(_EC_CYCLES, reverse=True):
+            run = day.replace(hour=hh, minute=0, second=0, microsecond=0)
+            if run > key or run > now - timedelta(hours=_EC_LATENCY_H):
+                continue
+            fhr = int(round((key - run).total_seconds() / 3600.0))
+            if fhr > _EC_MAX_FHR or fhr % _EC_STEP_H:
+                continue
+            if fhr > _EC_FINE_MAX_FHR and fhr % _EC_COARSE_H:
+                continue
+            try:
+                if requests.head(_ec_index_url(run, fhr), timeout=20,
+                                 allow_redirects=True).status_code == 200:
+                    return run, fhr
+            except Exception:                                  # noqa: BLE001
+                continue
+    return None
+
+
+def _ec_msgs(run_fhr, selectors):
+    """Selected messages of one open-data file, decoded and folded:
+    match `selectors` (param/levtype/levelist dicts) against the .index
+    sidecar, byte-range only those messages (~1-2 MB each, global 0.25°),
+    read with the engine's own small-GRIB reader, fold 0..360 onto the
+    blend's −180..180 run. None on any failure — callers degrade or
+    refuse, never guess."""
+    import json
+    import os
+    import tempfile
+    import requests
+    import weather_maps as wm
+    run, fhr = run_fhr
+    url = _ec_url(run, fhr)
+    path = None
+    try:
+        idx = requests.get(_ec_index_url(run, fhr), timeout=60)
+        idx.raise_for_status()
+        picks = []
+        for line in idx.text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            for sel in selectors:
+                if all(str(e.get(k, "")) == str(v) for k, v in sel.items()):
+                    picks.append((int(e["_offset"]), int(e["_length"])))
+                    break
+        if not picks:
+            logging.warning("ECMWF open data: nothing in the index matched "
+                            "%s", selectors)
+            return None
+        blob = b""
+        for off, length in picks:
+            r = requests.get(url, timeout=180,
+                             headers={"Range":
+                                      f"bytes={off}-{off + length - 1}"})
+            r.raise_for_status()
+            blob += r.content
+        tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
+        tf.write(blob)
+        tf.close()
+        path = tf.name
+        msgs = wm._read_grib_msgs_small(path)
+        return _fold_hourly(msgs) if msgs else None
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("ECMWF open-data fetch failed (%s)", e)
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _rh_from_q(q, t_k, p_hpa):
+    """RH (%) from specific humidity — a DELIBERATE COPY of
+    forecast_maps._rh_from_q (same Bolton constants), for the odd open-data
+    file that posts q without r; test_meso_global pins the two against
+    each other."""
+    es = 6.112 * np.exp(17.67 * (t_k - 273.15) / (t_k - 29.65))
+    qs = 0.622 * es / np.maximum(p_hpa - 0.378 * es, 1e-3)
+    return np.clip(100.0 * q / np.maximum(qs, 1e-10), 0.0, 100.0)
+
+
+def _fetch_ecmwf_upper(level_pa, run_fhr):
+    """ECMWF isobaric fields at `level_pa` from the cycle in `run_fhr`, in
+    fetch_upper_air_model's dict — the ecmwf pick's base AND the blend's
+    consensus partner both come through here."""
+    if not run_fhr:
+        return None
+    lev = str(int(level_pa / 100))
+    logging.info("Fetching ECMWF IFS 0.25° %s hPa (%s F%03d, open data)...",
+                 lev, f"{run_fhr[0]:%Y-%m-%d %HZ}", run_fhr[1])
+    msgs = _ec_msgs(run_fhr, [dict(param=p, levtype="pl", levelist=lev)
+                              for p in ("gh", "t", "u", "v", "r", "q")])
+    if not msgs or "gh" not in msgs:
+        logging.error("ECMWF open data: no usable %s hPa fields", lev)
+        return None
+
+    def clamp(name, lo, hi):
+        if name not in msgs:
+            return None
+        v = np.asarray(msgs[name][0], dtype="float64")
+        v[(v < lo) | (v > hi)] = np.nan
+        return v
+
+    temp = clamp("t", 150, 340)
+    rh = clamp("r", 0, 105)
+    if rh is None and "q" in msgs and temp is not None:
+        rh = _rh_from_q(np.asarray(msgs["q"][0], dtype="float64"),
+                        temp, float(lev))
+        logging.info("    RH derived from specific humidity (no 'r').")
+    _v, la, lo = msgs["gh"]
+    logging.info("ECMWF %s hPa fetched (%s).", lev, np.asarray(_v).shape)
+    return {"lat": la, "lon": lo,
+            "hgt": clamp("gh", -800, 35000),
+            "temp": temp, "rh": rh,
+            "u": clamp("u", -200, 200),
+            "v": clamp("v", -200, 200)}
+
+
+def _fetch_ecmwf_upper_browse(level_pa):
+    """The upper-air base hook for the ecmwf PICK (see _apply_time)."""
+    return _fetch_ecmwf_upper(level_pa, _TIME_ECMWF)
+
+
+def _fetch_ecmwf_sfc_browse(_extent, buffer=0.0):
+    """fetch_gfs_sfc's dict (°F / kt / hPa — blend_surface_models' wire),
+    off the open data: 2 m T/Td, 10 m wind, MSL."""
+    logging.info("Fetching ECMWF IFS 0.25° surface fields "
+                 "(%s F%03d, open data)...",
+                 f"{_TIME_ECMWF[0]:%Y-%m-%d %HZ}", _TIME_ECMWF[1])
+    msgs = _ec_msgs(_TIME_ECMWF, [dict(param=p, levtype="sfc")
+                                  for p in ("msl", "2t", "2d",
+                                            "10u", "10v")])
+    if not msgs or "2t" not in msgs or "msl" not in msgs:
+        logging.warning("ECMWF open data: no usable surface fields")
+        return None
+
+    def field(name):
+        return (np.asarray(msgs[name][0], dtype="float64")
+                if name in msgs else None)
+
+    _t, la, lo = msgs["2t"]
+    t_k = field("2t")
+    dp_k = field("2d")
+    u_ms, v_ms = field("10u"), field("10v")
+    return {"lat": la, "lon": lo,
+            "temp": (t_k - 273.15) * 9.0 / 5.0 + 32.0,
+            "dewpoint": ((dp_k - 273.15) * 9.0 / 5.0 + 32.0
+                         if dp_k is not None else np.full_like(t_k, np.nan)),
+            "u": u_ms * 1.94384 if u_ms is not None else None,
+            "v": v_ms * 1.94384 if v_ms is not None else None,
+            "pressure": field("msl") / 100.0}
+
+
+def _fetch_ecmwf_pwat_browse(_extent):
+    """blend_pwat_tiered's dict off the open data: tcwv (total column
+    water vapour, kg/m² — millimetres by definition) stands in for PWAT,
+    the same quantity by another name."""
+    logging.info("Fetching ECMWF IFS 0.25° TCWV "
+                 "(%s F%03d, open data)...",
+                 f"{_TIME_ECMWF[0]:%Y-%m-%d %HZ}", _TIME_ECMWF[1])
+    msgs = _ec_msgs(_TIME_ECMWF, [dict(param="tcwv", levtype="sfc")])
+    if not msgs or "tcwv" not in msgs:
+        logging.warning("ECMWF open data: no usable TCWV field")
+        return None
+    vals, la, lo = msgs["tcwv"]
+    return {"lat": la, "lon": lo,
+            "pwat": np.asarray(vals, dtype="float64")}
+
+
+def _ec_consensus_run():
+    """The consensus partner's landing cycle, resolved once per build and
+    remembered — including the answer 'no' (False), so a five-level
+    thickness build does not probe data.ecmwf.int five times to hear it."""
+    global _EC_CONSENSUS
+    if _EC_CONSENSUS is None:
+        r = None
+        if not _off_grid(_TIME_TARGET):
+            r = _resolve_ecmwf(_TIME_TARGET)
+        if r is None:
+            logging.info(
+                "consensus: no posted ECMWF cycle lands on this hour%s — "
+                "the forecast frame rides the GFS alone",
+                (" (hourly rung; ECMWF posts 3-hourly)"
+                 if _off_grid(_TIME_TARGET) else ""))
+        _EC_CONSENSUS = r if r is not None else False
+    return _EC_CONSENSUS
+
+
+def _blend_upper(level_pa):
+    """Every builder's door to the upper-air blend. Live and archive pass
+    straight through to the engine. A blend-model FORECAST frame goes one
+    step further ("blend it if you can" — Evan, 2026-09-06): the ECMWF
+    open-data solution for the same hour is interpolated onto the blend's
+    own grid and averaged in, equal weight, wherever it has finite data —
+    a two-model consensus, better guidance at lead than either model
+    alone. ECMWF unposted, unreachable, or hourly-rung-refused degrades to
+    GFS alone with a log line, and the source line says which was built
+    (_EC_USED). The ARCHIVE side deliberately takes no consensus: at
+    observed hours every source is pinned to the same observations, and
+    ECMWF 0.25° buys no resolution over GFS 0.25°."""
+    import weather_maps as wm
+    res = wm.blend_upper_air_models(level_pa, list(wm.EXTENT))
+    if not (_forecast_frame() and _TIME_MODEL == "blend"):
+        return res
+    grid_x, grid_y = res[0], res[1]
+    if grid_x is None:
+        return res
+    run = _ec_consensus_run()
+    if not run:
+        return res
+    ec = _fetch_ecmwf_upper(level_pa, run)
+    ec_i = (wm._interp_upper_to_grid(ec, grid_x, grid_y)
+            if ec is not None else None)
+    if ec_i is None:
+        logging.warning("consensus: ECMWF %d hPa unavailable — GFS alone "
+                        "at this level", level_pa // 100)
+        return res
+    global _EC_USED
+    mixed = list(res)
+    for k, ecf in zip(range(2, 7), ec_i[:5]):
+        g = mixed[k]
+        if g is None or ecf is None:
+            continue
+        g = np.asarray(g, dtype="float64")
+        e = np.asarray(ecf, dtype="float64")
+        mixed[k] = np.where(np.isfinite(e), 0.5 * (g + e), g)
+    _EC_USED = True
+    logging.info("consensus: GFS + ECMWF %s F%03d mixed at %d hPa",
+                 f"{run[0]:%HZ}", run[1], level_pa // 100)
+    return tuple(mixed)
+
+
+def set_model(model):
+    """Pick which model serves the browsed frames. "blend" (the default)
+    is the mesoanalysis itself; "gfs"/"ecmwf" are that model's own pure
+    solution — see the MODEL PICKER block above. Set BEFORE
+    set_valid_time, which resolves the picked model's landing cycle."""
+    global _TIME_MODEL
+    m = str(model or "blend").strip().lower()
+    if m not in MODEL_CHOICES:
+        raise ValueError(f"unknown model {model!r} — the picker offers "
+                         + "/".join(MODEL_CHOICES))
+    _TIME_MODEL = m
+    return m
+
+
 def set_valid_time(spec):
     """Aim every subsequent build at one absolute valid hour (or None to
     return to the live path). `spec` is YYYYMMDDHH (UTC) or a datetime.
 
     Raises on an hour the feeds cannot honestly serve — behind the archive
-    window, beyond the model's horizon, or an hourly rung no posted NOMADS
-    file lands on — so the caller's status line says why, instead of a
-    frame quietly wearing the wrong sky. Returns the resolved target."""
-    global _TIME_TARGET, _TIME_LEAD_H, _TIME_HOURLY
+    window, beyond the model's horizon, an hourly rung no posted NOMADS
+    file lands on, or an ECMWF hour its open data does not post — so the
+    caller's status line says why, instead of a frame quietly wearing the
+    wrong sky. Returns the resolved target."""
+    global _TIME_TARGET, _TIME_LEAD_H, _TIME_HOURLY, _TIME_ECMWF
+    global _EC_CONSENSUS, _EC_USED
+    _TIME_ECMWF, _EC_CONSENSUS, _EC_USED = None, None, False
     if spec is None:
         _TIME_TARGET, _TIME_LEAD_H, _TIME_HOURLY = None, 0, None
         return None
@@ -445,7 +784,20 @@ def set_valid_time(spec):
             f"{t:%d %b %HZ} is beyond the GFS's {FUTURE_LIMIT_H}-hour "
             f"horizon")
     hourly = None
-    if _off_grid(t):
+    if _TIME_MODEL == "ecmwf":
+        # The pure-ECMWF pick: its open data has no hourly rungs and no
+        # Best series — one posted cycle has to land on the hour exactly.
+        if _off_grid(t):
+            raise ValueError("ECMWF open data posts every 3 hours — "
+                             "step to a 00/03/06…Z hour")
+        _TIME_ECMWF = _resolve_ecmwf(t)
+        if _TIME_ECMWF is None:
+            raise ValueError(
+                f"no posted ECMWF open-data cycle lands on {t:%d %b %HZ} "
+                f"— cycles run 00/12Z (~{_EC_LATENCY_H} h to post), "
+                f"3-hourly to +{_EC_FINE_MAX_FHR} then 6-hourly to "
+                f"+{_EC_MAX_FHR}")
+    elif _off_grid(t):
         # An hour between the Best series' rungs: only the NOMADS hourly
         # files serve it, so resolve the landing cycle NOW — the CLI fails
         # in one sentence instead of five families deep into a build.
@@ -468,11 +820,16 @@ def set_valid_time(spec):
     _TIME_LEAD_H = max(1, int(round(lead))) if lead > 0 else 0
     _TIME_HOURLY = hourly
     logging.info(
-        "time browse: valid %s — %s%s", f"{t:%Y-%m-%d %HZ}",
+        "time browse: valid %s — %s%s%s", f"{t:%Y-%m-%d %HZ}",
         (f"forecast, +{_TIME_LEAD_H} h from now"
-         if _TIME_LEAD_H else "archive (full blend + archived obs)"),
+         if _TIME_LEAD_H else "archive"
+         + ("" if _TIME_MODEL != "blend" else " (full blend + archived obs)")),
         (f"; hourly rung, GFS base off NOMADS {hourly[0]:%HZ} F{hourly[1]:03d}"
-         if hourly else ""))
+         if hourly else ""),
+        (f"; model pick {_TIME_MODEL}"
+         + (f" ({_TIME_ECMWF[0]:%HZ} run F{_TIME_ECMWF[1]:03d})"
+            if _TIME_ECMWF else "")
+         if _TIME_MODEL != "blend" else ""))
     return t
 
 
@@ -493,26 +850,42 @@ def _apply_time(wm, us=None):
     every builder adds it, so no frame can pass for the live analysis."""
     if _TIME_TARGET is None:
         return ""
+    global _EC_USED, _EC_CONSENSUS
+    _EC_USED, _EC_CONSENSUS = False, None      # per-borrow consensus state
     wm.ANALYSIS_DT = _TIME_TARGET
     if _TIME_LEAD_H > 0:
         # A FORECAST frame: the analysis-only tiers gate themselves on this
         # (blend_upper_air_models says so out loud in the log).
         wm.FORECAST_HOUR = _TIME_LEAD_H
-    if _TIME_HOURLY is not None:
+    if _TIME_MODEL == "ecmwf":
+        # The ecmwf pick: the base is ECMWF's own solution, whole.
+        # fetch_upper_air_model is a sanctioned engine hook (reset_engine
+        # restores it); the blend, and everything downstream, rides blind.
+        # _UA_BASE_TAG keeps the blend's own log line honest about whose
+        # data it is processing (an adapter-created name, deleted on reset).
+        wm.fetch_upper_air_model = _fetch_ecmwf_upper_browse
+        wm._UA_BASE_TAG = "ECMWF IFS"
+    elif _TIME_HOURLY is not None:
         # An hourly rung: the Best series has no such hour, so the GFS base
-        # swaps for the NOMADS hourly file. fetch_upper_air_model is a
-        # sanctioned engine hook (reset_engine restores it), and everything
-        # downstream — the blend, the tiers, the insets — rides it blind.
+        # swaps for the NOMADS hourly file — the same hook, same reason.
         wm.fetch_upper_air_model = _fetch_gfs_upper_hourly
+    if _TIME_MODEL != "blend":
+        # A model PICK is that model's own solution: the analysis tiers
+        # stay out at every hour, not only forecast ones — the page exists
+        # to be laid beside the other model's, and a frame that is 91%
+        # ICON-EU over Europe answers a different question.
+        wm._ICON_BLEND = False
+        wm.UA_EXTRA_TIERS = ()
     if us is not None:
-        if _TIME_HOURLY is not None:
-            # The precip-rate layer is a Best-series NCSS read and the Best
-            # axis has no hourly rungs to give it — an ask there would snap
-            # three hours sideways. Optional exactly like the chart's, so
-            # it sits an hourly frame out and the log says why.
+        if _TIME_HOURLY is not None or _TIME_MODEL != "blend":
+            # The precip-rate layer is a Best-series NCSS read: the Best
+            # axis has no hourly rungs to give it (an ask there snaps
+            # three hours sideways), and on a model pick it would paint
+            # GFS rain over another model's page. Optional exactly like
+            # the chart's, so it sits these frames out, said in the log.
             def _no_pcp(_extent):
-                logging.info("precip layer: the 3-hourly feed has no "
-                             "hourly rung here; skipped on this frame")
+                logging.info("precip layer: no honest source on this "
+                             "frame (hourly rung or model pick); skipped")
                 return None
             wm.fetch_precip_rate = _no_pcp
         else:
@@ -523,13 +896,40 @@ def _apply_time(wm, us=None):
             wm.fetch_precip_rate = (lambda extent:
                                     wm._fetch_precip_rate_ncss(
                                         us.GFS_CATALOG, extent, None))
-    # An hourly frame names its landing run: the base there is the newest
-    # cycle's short lead, not a Best-series analysis, and the plate says so.
-    tag = (f" (GFS {_TIME_HOURLY[0]:%HZ} run F{_TIME_HOURLY[1]:03d})"
-           if _TIME_HOURLY is not None else "")
+    # The frame names its landing run wherever the base is one cycle's
+    # file rather than a Best-series read — the plate says which.
+    if _TIME_MODEL == "ecmwf" and _TIME_ECMWF is not None:
+        tag = f" ({_TIME_ECMWF[0]:%HZ} run F{_TIME_ECMWF[1]:03d})"
+    elif _TIME_HOURLY is not None:
+        tag = f" (GFS {_TIME_HOURLY[0]:%HZ} run F{_TIME_HOURLY[1]:03d})"
+    else:
+        tag = ""
     if _TIME_LEAD_H > 0:
-        return f" · GFS forecast +{_TIME_LEAD_H} h" + tag
+        return f" · forecast +{_TIME_LEAD_H} h" + tag
     return " · archive" + tag
+
+
+def _ua_source(when):
+    """The upper-air family's source line: which meteorology actually
+    filled the frame — decided AFTER the blend ran, because the forecast
+    consensus is a TRY, and the plate must name what happened, not what
+    was hoped. Live pages come through with when='' and read exactly as
+    they always have."""
+    if _TIME_MODEL == "ecmwf":
+        return "ECMWF IFS 0.25° (open data)" + when
+    if _TIME_MODEL == "gfs":
+        return "GFS 0.25° (single model)" + when
+    if _forecast_frame():
+        return ("GFS 0.25° + ECMWF IFS consensus (open data)" if _EC_USED
+                else "GFS 0.25°") + when
+    return "GFS 0.25° · ICON-EU + NAM 3 km where they reach" + when
+
+
+def _model_sfc_base():
+    """The single-model surface family's source base — which model's own
+    2 m/10 m fields a solo frame carries."""
+    return ("ECMWF IFS 0.25° surface (open data)"
+            if _TIME_MODEL == "ecmwf" else "GFS 0.25° surface")
 
 
 def _release_engine(wm):
@@ -543,8 +943,22 @@ def _release_engine(wm):
 
 def _frame_suffix():
     """What a time-browsed build appends to its basename ('' live), so a
-    frame files beside the live page without ever overwriting it."""
-    return f"_v{_TIME_TARGET:%Y%m%d%H}" if _TIME_TARGET is not None else ""
+    frame files beside the live page without ever overwriting it — the
+    valid hour, and the model's tag when one was picked (frame_stem's own
+    naming, restated for the emit path)."""
+    if _TIME_TARGET is None:
+        return ""
+    return (f"_v{_TIME_TARGET:%Y%m%d%H}"
+            + MODEL_STEM_TAG.get(_TIME_MODEL, ""))
+
+
+def _single_model():
+    """True when the frame is one model's own solution — a gfs/ecmwf pick
+    at any hour, or a blend frame on the forecast side (where the
+    analysis-only tiers sit out regardless). Single-model frames ship no
+    tiers, no insets and no observations: the page is the model, whole."""
+    return _TIME_TARGET is not None and (_TIME_MODEL != "blend"
+                                         or _TIME_LEAD_H > 0)
 
 
 def _meta_valid():
@@ -807,8 +1221,7 @@ def build_tile(level_pa):
     try:
         _point_global(wm, us)
         when = _apply_time(wm, us)
-        grid_x, grid_y, hgt, u, v, _temp, _rh = wm.blend_upper_air_models(
-            level_pa, list(wm.EXTENT))
+        grid_x, grid_y, hgt, u, v, _temp, _rh = _blend_upper(level_pa)
         if grid_x is None or u is None or v is None:
             raise RuntimeError(
                 "the global blend produced no field (upstream models "
@@ -824,7 +1237,7 @@ def build_tile(level_pa):
         if level_pa in (30000, 20000):
             temp_500 = None
             try:
-                t5 = wm.blend_upper_air_models(50000, list(wm.EXTENT))
+                t5 = _blend_upper(50000)
                 temp_500 = t5[5] if t5 is not None else None
             except Exception:                                  # noqa: BLE001
                 logging.warning("global field: 500-hPa temperature blend "
@@ -845,10 +1258,9 @@ def build_tile(level_pa):
         # NOT _UA_SOURCE_TAG: the engine's tag names the LAST tier blended
         # over the base ("NAM 3 km/GFS"), which is the truth over the nest
         # and the wrong claim over Africa. A global tile answers for the
-        # whole planet, so it names the whole ladder — or GFS alone on a
-        # forecast frame, where the analysis-only tiers sat out.
-        src = ("GFS 0.25°" if _forecast_frame() else
-               "GFS 0.25° · ICON-EU + NAM 3 km where they reach") + when
+        # whole planet, so it names what actually filled it — the full
+        # ladder, one picked model, or the forecast consensus (_ua_source).
+        src = _ua_source(when)
         logging.info("global field: %s at %d mb ready, %d jet core(s) "
                      "(last tier tag: %s)", src, level_pa // 100,
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
@@ -858,11 +1270,12 @@ def build_tile(level_pa):
                              hgt_lines=_height_lines(grid_x, grid_y,
                                                      hgt, level_pa),
                              step_deg=0.25)
-        # Insets exist to carry the NAM/ICON-EU detail; a forecast frame is
-        # single-model, so a 0.1° regrid of the same GFS would invent
-        # sharpness the model never produced. Archive frames keep them —
-        # the tiers blend at the archive hour like everything else.
-        t["_insets"] = [] if _forecast_frame() else _inset_tiles(level_pa)
+        # Insets exist to carry the NAM/ICON-EU detail; a single-model
+        # frame (a model pick, or any forecast) has no tiers, so a 0.1°
+        # regrid of the same field would invent sharpness the model never
+        # produced. Blend-archive frames keep them — the tiers blend at
+        # the archive hour like everything else.
+        t["_insets"] = [] if _single_model() else _inset_tiles(level_pa)
         return t
     finally:
         _release_engine(wm)
@@ -912,15 +1325,13 @@ def build_product_tile(subcommand):
     try:
         _point_global(wm, us)
         when = _apply_time(wm, us)
-        grid_x, grid_y, hgt, u, v, temp, rh = wm.blend_upper_air_models(
-            level_pa, list(wm.EXTENT))
+        grid_x, grid_y, hgt, u, v, temp, rh = _blend_upper(level_pa)
         if grid_x is None or u is None or v is None:
             raise RuntimeError(
                 "the global blend produced no field (upstream models "
                 "unavailable)")
         fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh)
-        src = ("GFS 0.25°" if _forecast_frame() else
-               "GFS 0.25° · ICON-EU + NAM 3 km where they reach") + when
+        src = _ua_source(when)
         logging.info("global %s: %s at %d mb ready",
                      subcommand, variable, level_pa // 100)
         step = UA_TICK_STEPS.get(subcommand, 0)
@@ -933,8 +1344,8 @@ def build_product_tile(subcommand):
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
             field=fld, fmeta=fm, step_deg=0.25)
-        # single-model forecast frames ship no insets (see build_tile)
-        t["_insets"] = ([] if _forecast_frame() else
+        # single-model frames ship no insets (see build_tile)
+        t["_insets"] = ([] if _single_model() else
                         _inset_tiles(level_pa, variable=variable, fmeta=fm))
         return t
     finally:
@@ -955,8 +1366,7 @@ def build_wv_tile():
     try:
         _point_global(wm, us)
         when = _apply_time(wm, us)
-        grid_x, grid_y, hgt, u, v, _temp, rh = wm.blend_upper_air_models(
-            50000, list(wm.EXTENT))
+        grid_x, grid_y, hgt, u, v, _temp, rh = _blend_upper(50000)
         if grid_x is None or rh is None:
             raise RuntimeError(
                 "the global blend produced no field (upstream models "
@@ -964,8 +1374,7 @@ def build_wv_tile():
         sim = np.interp(np.clip(rh, 0, 100), WV_RH_POINTS, WV_TEMP_POINTS)
         vort = wm.compute_vorticity(u, v, grid_y, grid_x)
         marks = _vort_marks(grid_x, grid_y, vort)
-        src = ("GFS 0.25°" if _forecast_frame() else
-               "GFS 0.25° · ICON-EU + NAM 3 km where they reach") + when
+        src = _ua_source(when)
         logging.info("global 500wv: simulated WV ready, %d vort maxima",
                      len(marks))
         fm = {"label": "WV Temp (°C)", "lo": -109.0, "hi": 0.0,
@@ -975,8 +1384,8 @@ def build_wv_tile():
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
             field=sim, fmeta=fm, marks=marks, step_deg=0.25)
-        # single-model forecast frames ship no insets (see build_tile)
-        t["_insets"] = ([] if _forecast_frame() else
+        # single-model frames ship no insets (see build_tile)
+        t["_insets"] = ([] if _single_model() else
                         _inset_tiles(50000, fmeta=fm, wv=True))
         return t
     finally:
@@ -1272,13 +1681,16 @@ def build_sfc_tile():
         wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         ext = list(wm.EXTENT)
         when = _apply_time(wm)
-        fcst = _forecast_frame()
-        rap = None if fcst else wm.fetch_rap_full(ext)
-        hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
-        rtma = None if fcst else wm.fetch_rtma_sfc(ext)
-        # an hourly rung's fringe comes off the NOMADS hourly file — the
-        # Best series has no such hour to give fetch_gfs_sfc
-        gfs = (_fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
+        solo = _single_model()
+        rap = None if solo else wm.fetch_rap_full(ext)
+        hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
+        rtma = None if solo else wm.fetch_rtma_sfc(ext)
+        # The fringe's road follows the pick: ECMWF's own surface set for
+        # that model, the NOMADS hourly file for an hourly rung (the Best
+        # series has no such hour to give fetch_gfs_sfc), else the ask
+        # fetch_gfs_sfc has always made.
+        gfs = (_fetch_ecmwf_sfc_browse(ext) if _TIME_MODEL == "ecmwf"
+               else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
                else wm.fetch_gfs_sfc(ext, buffer=0.0))
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
@@ -1287,7 +1699,7 @@ def build_sfc_tile():
             raise RuntimeError(
                 "the surface blend produced no field (upstream models "
                 "unavailable)")
-        if fcst:
+        if solo:
             buoy_obs, metar_obs = [], []
         else:
             buoy_obs, metar_obs = wm.ingest_surface_obs(
@@ -1299,8 +1711,8 @@ def build_sfc_tile():
         KT = 1.943844
         u_ms = np.asarray(g_u, dtype="float64") / KT
         v_ms = np.asarray(g_v, dtype="float64") / KT
-        src = ("GFS 0.25° surface · no observations at a future hour"
-               if fcst else
+        src = (f"{_model_sfc_base()} · no observations folded in"
+               if solo else
                "RAP · HRRR · RTMA blended, GFS beyond · NDBC + METAR "
                "assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
@@ -1319,9 +1731,9 @@ def build_sfc_tile():
         # One surface inset: CONUS at the CONUS blend's own 0.1°, where
         # RTMA 2.5 km and HRRR have real detail to show. No Europe inset —
         # the surface source there IS GFS 0.25, and a finer grid over it
-        # invents nothing. A forecast frame skips it for the same reason it
-        # skips the trio: there is no finer model to show.
-        if fcst:
+        # invents nothing. A single-model frame skips it for the same
+        # reason it skips the trio: there is no finer model to show.
+        if solo:
             return t
         try:
             cext = list(INSETS[0][1])
@@ -1351,7 +1763,7 @@ def emit_for(out_dir, subcommand):
     established path and filenames (global_300mb / global_200mb); everything
     else files as global_<subcommand>.html beside them — 🧵 Last's glob
     covers both. Returns the path."""
-    why = hour_served(subcommand, _TIME_TARGET)
+    why = hour_served(subcommand, _TIME_TARGET, _TIME_MODEL)
     if why:
         raise ValueError(why)
     if subcommand in JET_PRODUCTS:
@@ -1593,11 +2005,12 @@ def build_sfc_extra_tile(sub):
         wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         ext = list(wm.EXTENT)
         when = _apply_time(wm)
-        fcst = _forecast_frame()
-        rap = None if fcst else wm.fetch_rap_full(ext)
-        hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
-        rtma = None if fcst else wm.fetch_rtma_sfc(ext)
-        gfs = (_fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
+        solo = _single_model()
+        rap = None if solo else wm.fetch_rap_full(ext)
+        hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
+        rtma = None if solo else wm.fetch_rtma_sfc(ext)
+        gfs = (_fetch_ecmwf_sfc_browse(ext) if _TIME_MODEL == "ecmwf"
+               else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
                else wm.fetch_gfs_sfc(ext, buffer=0.0))
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
         del rap, hrrr, rtma, gfs
@@ -1605,7 +2018,7 @@ def build_sfc_extra_tile(sub):
             raise RuntimeError(
                 "the surface blend produced no field (upstream models "
                 "unavailable)")
-        if not fcst:
+        if not solo:
             wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
         if sub == "surfdew":
             fld = g_dp
@@ -1626,8 +2039,8 @@ def build_sfc_extra_tile(sub):
             np.asarray(g_u, dtype="float64") / KT,
             np.asarray(g_v, dtype="float64") / KT,
             name=GLOBAL_TILE_NAME,
-            source=("GFS 0.25° surface · no observations at a future hour"
-                    if fcst else
+            source=(f"{_model_sfc_base()} · no observations folded in"
+                    if solo else
                     "RAP · HRRR · RTMA blended, GFS beyond · obs "
                     "assimilated") + when,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
@@ -1650,10 +2063,11 @@ def build_pwat_tile():
         wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         ext = list(wm.EXTENT)
         when = _apply_time(wm)
-        fcst = _forecast_frame()
-        hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
-        rap = None if fcst else wm.fetch_rap_full(ext)
-        gfs = (_fetch_gfs_pwat_hourly(ext) if _TIME_HOURLY is not None
+        solo = _single_model()
+        hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
+        rap = None if solo else wm.fetch_rap_full(ext)
+        gfs = (_fetch_ecmwf_pwat_browse(ext) if _TIME_MODEL == "ecmwf"
+               else _fetch_gfs_pwat_hourly(ext) if _TIME_HOURLY is not None
                else wm.fetch_gfs_pwat(ext))
         grid_y, grid_x, pwat_mm = wm.blend_pwat_tiered(hrrr, rap, gfs, ext)
         del hrrr, rap, gfs
@@ -1675,7 +2089,9 @@ def build_pwat_tile():
         logging.info("global pwat: field ready")
         # The GOES claim only when the layer could actually run: its
         # fetcher skips every browsed hour (the truth layer is current-only).
-        src = ("GFS 0.25° PWAT" if fcst else "HRRR > RAP > GFS tiered"
+        src = (("ECMWF IFS 0.25° TCWV (open data)"
+                if _TIME_MODEL == "ecmwf" else "GFS 0.25° PWAT")
+               if solo else "HRRR > RAP > GFS tiered"
                + ("" if _TIME_TARGET is not None
                   else " · GOES TPW corrected where seen")) + when
         return _tile(grid_x, grid_y, None, None,
@@ -1935,8 +2351,8 @@ def build_thickness_tile():
         _point_global(wm, us)
         when = _apply_time(wm, us)
         ext = list(wm.EXTENT)
-        grid_x, grid_y, hgt500, _u, _v, _t, _r =             wm.blend_upper_air_models(50000, ext)
-        _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 =             wm.blend_upper_air_models(100000, ext)
+        grid_x, grid_y, hgt500, _u, _v, _t, _r = _blend_upper(50000)
+        _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 = _blend_upper(100000)
         if grid_x is None or hgt500 is None or hgt1000 is None:
             raise RuntimeError("the thickness blends produced no field "
                                "(upstream models unavailable)")
@@ -1950,8 +2366,7 @@ def build_thickness_tile():
         # chart — a failed fetch drops the barbs, never the page.
         u850 = v850 = None
         try:
-            _g8x, _g8y, _h8, u850, v850, _t8, _r8 = \
-                wm.blend_upper_air_models(85000, ext)
+            _g8x, _g8y, _h8, u850, v850, _t8, _r8 = _blend_upper(85000)
         except Exception as e:                                 # noqa: BLE001
             logging.warning("global thickness: no 850 mb barbs (%s)", e)
         from matplotlib import colormaps
@@ -2046,9 +2461,7 @@ def build_thickness_tile():
         logging.info("global thickness: field ready")
         return _tile(grid_x, grid_y, u850, v850,
                                 name=GLOBAL_TILE_NAME,
-                                source=("GFS 0.25°" if _forecast_frame()
-                                        else "GFS 0.25° · ICON-EU + NAM "
-                                             "3 km where they reach") + when,
+                                source=_ua_source(when),
                                 hgt_lines=lines, hgt_unit="mb",
                                 field=thk, fmeta=dict(fm, alpha=0.60),
                                 tlines=tl, box=box, box_meta=box_meta,
@@ -2061,13 +2474,17 @@ def build_thickness_tile():
 if __name__ == "__main__":
     # The auto-refresher's and the time rail's entry point: a SUBPROCESS
     # build, so the GUI's engine never contends with a background rebuild.
-    #   python fb_meso_global.py <subcommand> <out_dir> [YYYYMMDDHH]
+    #   python fb_meso_global.py <subcommand> <out_dir> [YYYYMMDDHH] [model]
     # The optional third argument is an absolute valid hour (UTC) — the
     # time-browse frame road; without it the build is the live analysis,
-    # byte-for-byte the path it has always been.
+    # byte-for-byte the path it has always been. The optional fourth is
+    # the model pick (blend/gfs/ecmwf), set BEFORE the hour resolves so
+    # the pick's own cycle is what gets probed.
     import sys as _sys
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     _sub, _out = _sys.argv[1], _sys.argv[2]
+    if len(_sys.argv) > 4 and _sys.argv[4].strip():
+        set_model(_sys.argv[4])
     if len(_sys.argv) > 3 and _sys.argv[3].strip():
         set_valid_time(_sys.argv[3])
     print(emit_for(_out, _sub))

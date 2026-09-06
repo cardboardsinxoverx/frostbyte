@@ -613,6 +613,11 @@ class MesoPanel(QWidget):
         self._globe_play_timer = None
         self._globe_playing = False
         self._globe_play_speed_idx = 0
+        # WHICH MODEL the browsed frames ride: "blend" (the mesoanalysis
+        # itself, the default) or one model's own pure solution ("gfs" /
+        # "ecmwf"). Frames file per model, so switching is a lookup, not
+        # a rebuild of what the other pick already built.
+        self._globe_model = "blend"
         # Newest engine narration line, for the log subrow's collapsed tail.
         # Set before _build_log runs, which reads it to paint the empty tail.
         self._log_last = ""
@@ -2494,7 +2499,8 @@ class MesoPanel(QWidget):
             import fb_meso_global
             hop = timedelta(hours=1 if hours > 0 else -1)
             for _ in range(int(getattr(fb_meso_global, "GFS_STEP_H", 3))):
-                if not (sub and fb_meso_global.hour_served(sub, target)):
+                if not (sub and fb_meso_global.hour_served(
+                        sub, target, self._globe_model)):
                     break
                 target += hop
         except Exception:                                     # noqa: BLE001
@@ -2537,13 +2543,48 @@ class MesoPanel(QWidget):
         lab = getattr(self, "_globe_time_lab", None)
         if lab is None:
             return
+        tag = {"gfs": " · GFS", "ecmwf": " · ECMWF"}.get(
+            self._globe_model, "")
         if self._globe_when is None:
             lab.setText("⦿ live analysis")
         else:
             now = datetime.now(timezone.utc)
             dh = int(round((self._globe_when - now).total_seconds()
                            / 3600.0))
-            lab.setText(f"🕐 {self._globe_when:%a %d %b %HZ} ({dh:+d} h)")
+            lab.setText(f"🕐 {self._globe_when:%a %d %b %HZ} "
+                        f"({dh:+d} h{tag})")
+
+    def _globe_model_pick(self, text):
+        """The model combo moved. A parked rail lands the SAME hour on the
+        new model straight away (its frame off disk, or a build) — snapped
+        back to the model's own grid when the parked hour is one it does
+        not post (ECMWF has no hourly rungs). Live stays live: the picker
+        governs the browsed frames, and the live page IS the blend."""
+        m = {"blend": "blend", "gfs": "gfs", "ecmwf": "ecmwf"}.get(
+            str(text).strip().lower(), "blend")
+        if m == self._globe_model:
+            return
+        self._globe_play_stop()
+        self._globe_model = m
+        self._globe_time_label()
+        if self._globe_when is None:
+            if m != "blend":
+                self.status.setText(
+                    f"🕐 {text} rides the time rail — step ◄ ► (or ▶) to "
+                    f"see its frames; ⦿ live stays the FrostByte Blend.")
+            return
+        target = self._globe_when
+        btn = self._checked()
+        sub = getattr(btn, "subcommand", None) if btn is not None else None
+        try:
+            import fb_meso_global
+            for _ in range(int(getattr(fb_meso_global, "GFS_STEP_H", 3))):
+                if not (sub and fb_meso_global.hour_served(sub, target, m)):
+                    break
+                target -= timedelta(hours=1)
+        except Exception:                                     # noqa: BLE001
+            pass
+        self._globe_go(target)
 
     def _globe_go(self, target, btn=None):
         """Land the pane on the checked product at `target`: the built
@@ -2571,7 +2612,7 @@ class MesoPanel(QWidget):
         # hour_served, which is offline on purpose).
         try:
             import fb_meso_global
-            why = fb_meso_global.hour_served(sub, target)
+            why = fb_meso_global.hour_served(sub, target, self._globe_model)
         except Exception:                                     # noqa: BLE001
             why = ""
         if why:
@@ -2580,9 +2621,10 @@ class MesoPanel(QWidget):
         self._globe_when = target
         self._globe_time_label()
         owner = self._owner
+        model = self._globe_model
         stamp = target.strftime("%Y%m%d%H")
         find = getattr(owner, "_mapwin_globe_frame_path", None)
-        path = find(sub, stamp) if callable(find) else None
+        path = find(sub, stamp, model) if callable(find) else None
         if path and self.show_globe(path):
             self.status.setText(
                 f"🕐 {btn.text()} — {self._globe_when_words(target)}.")
@@ -2598,7 +2640,7 @@ class MesoPanel(QWidget):
             f"a few minutes in the background; it lands here when done.")
 
         def _landed(fpath, err):
-            if self._globe_when != target:
+            if self._globe_when != target or self._globe_model != model:
                 return                     # the rail moved on; say nothing
             if err:
                 self.status.setText(f"⚠ Time rail: {err}")
@@ -2610,7 +2652,7 @@ class MesoPanel(QWidget):
                     f"🕐 {btn.text()} — "
                     f"{self._globe_when_words(target)}.")
 
-        build(sub, stamp, _landed)
+        build(sub, stamp, _landed, model)
 
     def globe_frames_wanted(self):
         """(subcommand, stamp) pairs the background rota may pre-build.
@@ -2637,6 +2679,7 @@ class MesoPanel(QWidget):
         past_h, fut_h = self._globe_time_limits()
         lo = now - timedelta(hours=past_h)
         hi = now + timedelta(hours=fut_h)
+        model = self._globe_model
         if self._globe_playing:
             base = self._globe_base_hour()
             rungs = [base + timedelta(hours=h)
@@ -2645,22 +2688,22 @@ class MesoPanel(QWidget):
                                     GLOBE_TIME_STEP_H)]
             rungs.sort(key=lambda t: abs((t - now).total_seconds()))
             # hour_served keeps the want honest: a parcel product's loop
-            # wants only its 3-hourly rungs, so no background build is
-            # ever spent on an hour the family refuses
-            return tuple((sub, t.strftime("%Y%m%d%H"))
+            # wants only its 3-hourly rungs (ECMWF's likewise), so no
+            # background build is ever spent on an hour that refuses
+            return tuple((sub, t.strftime("%Y%m%d%H"), model)
                          for t in rungs
-                         if lo <= t <= hi and not served(sub, t))
+                         if lo <= t <= hi and not served(sub, t, model))
         # Parked: the next served hour out in each direction — the hourly
         # neighbor for most products, the next 3-hourly rung for a parcel
-        # product (whose in-between hours hour_served declines).
+        # product or an ECMWF pick (whose in-between hours decline).
         step3 = int(getattr(fb_meso_global, "GFS_STEP_H", 3))
         out = []
         for sign in (1, -1):
             for mag in range(GLOBE_TIME_STEP_H,
                              GLOBE_TIME_STEP_H + step3):
                 t = self._globe_when + timedelta(hours=sign * mag)
-                if lo <= t <= hi and not served(sub, t):
-                    out.append((sub, t.strftime("%Y%m%d%H")))
+                if lo <= t <= hi and not served(sub, t, model):
+                    out.append((sub, t.strftime("%Y%m%d%H"), model))
                     break
         return tuple(out)
 
@@ -2672,14 +2715,16 @@ class MesoPanel(QWidget):
     # frames land. The camera survives every flip because show_globe's
     # payload-swap road replaces the data and nothing else.
     def _globe_frames(self):
-        """The built frames for the checked product, [(stamp, path), ...]
-        stamp-ordered — the launcher owns the disk, so it answers."""
+        """The built frames for the checked product ON the picked model,
+        [(stamp, path), ...] stamp-ordered — the launcher owns the disk,
+        so it answers; the loop plays one model's set list, never a mix
+        of solutions wearing one product's name."""
         btn = self._checked()
         sub = getattr(btn, "subcommand", None) if btn is not None else None
         if not sub:
             return []
         lst = getattr(self._owner, "_mapwin_globe_frame_list", None)
-        lst = lst(sub) if callable(lst) else None
+        lst = lst(sub, self._globe_model) if callable(lst) else None
         return list(lst or [])
 
     def _globe_play_toggle(self):
@@ -2906,6 +2951,23 @@ class MesoPanel(QWidget):
                                   self._globe_step(h))
                 bar.addWidget(b)
                 return b
+            # THE MODEL PICKER: which model the browsed frames ride.
+            # Blend is the mesoanalysis itself; a model name is that
+            # model's own pure page, for laying beside the other's.
+            self.globe_time_model = QComboBox()
+            self.globe_time_model.addItems(["Blend", "GFS", "ECMWF"])
+            self.globe_time_model.setToolTip(
+                "Which model the time rail's frames ride. Blend is the "
+                "mesoanalysis itself — the full tier ladder at archive "
+                "hours, and a GFS + ECMWF consensus at forecast hours "
+                "where the open data posts. GFS and ECMWF are that "
+                "model's OWN solution, pure — no tiers, no observations "
+                "folded in — the pages a forecaster lays side by side. "
+                "ECMWF posts every 3 hours (00/12Z cycles); the parcel "
+                "products ride the GFS stack whatever the pick.")
+            self.globe_time_model.currentTextChanged.connect(
+                self._globe_model_pick)
+            bar.addWidget(self.globe_time_model)
             self.globe_time_back_day = _tbtn(
                 "⏮", f"Jump {GLOBE_TIME_JUMP_H} hours into the archive — "
                 "the full blend, with the observations that hour actually "

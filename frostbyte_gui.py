@@ -1016,10 +1016,11 @@ TAB_HINTS = {
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
                     "The globe's ◄ ⦿ ► time rail steps the model itself, COD-style — "
-                    "back through the archived analyses, forward through the GFS "
-                    "forecast — an hour a step (the parcel products keep the 3-hour "
-                    "ladder), and its ▶ loops the built hours satellite-bar style, "
-                    "growing as the rota fills the day either side of now. "
+                    "back through the archived analyses, forward through the forecast "
+                    "— an hour a step (the parcel products keep the 3-hour ladder), "
+                    "its ▶ loops the built hours satellite-bar style, and its model "
+                    "picker lays GFS and ECMWF side by side (Blend folds them into a "
+                    "consensus at forecast hours). "
                     "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
                     "bar style, and 🎞 Save loop sends it to the Preview deck. "
                     "The view is always the minimal look; 💾 Save (and the Products "
@@ -11379,10 +11380,11 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # one frame at a time
         want = getattr(panel, "globe_frames_wanted", None) if panel else None
         want = want() if callable(want) else ()
-        for sub, stamp in want:
-            if self._mapwin_globe_frame_path(sub, stamp):
+        for sub, stamp, model in want:
+            if self._mapwin_globe_frame_path(sub, stamp, model):
                 continue                             # already on disk
-            self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
+            self._mapwin_globe_frame_build(sub, stamp,
+                                           lambda *_a: None, model)
             return
 
     def _globe_auto_done(self, sub, code):
@@ -12041,10 +12043,10 @@ class WeatherLauncherApp(QMainWindow):
     # archive frames are history and never go stale.
     GLOBE_FRAME_FRESH_S = 6 * 3600
 
-    def _mapwin_globe_frame_path(self, subcommand, stamp):
+    def _mapwin_globe_frame_path(self, subcommand, stamp, model="blend"):
         """The built time-rail frame for one product at one valid hour
-        (stamp = YYYYMMDDHH), or None. No seed fallback: a frame either
-        exists for its hour or has to be built for it."""
+        (stamp = YYYYMMDDHH) on one model, or None. No seed fallback: a
+        frame either exists for its hour or has to be built for it."""
         import glob
         try:
             import fb_meso_global as g
@@ -12052,7 +12054,7 @@ class WeatherLauncherApp(QMainWindow):
             return None
         if not g.supports(subcommand):
             return None
-        name = g.frame_stem(subcommand, stamp) + ".html"
+        name = g.frame_stem(subcommand, stamp, model) + ".html"
         pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "fan", name),
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*", "fan",
                              name)]
@@ -12071,9 +12073,11 @@ class WeatherLauncherApp(QMainWindow):
             pass
         return path
 
-    def _mapwin_globe_frame_list(self, subcommand):
-        """Every built time-rail frame for one product, stamp-ordered
-        [(stamp, path), ...] — the ▶ loop's set list.
+    def _mapwin_globe_frame_list(self, subcommand, model="blend"):
+        """Every built time-rail frame for one product ON one model,
+        stamp-ordered [(stamp, path), ...] — the ▶ loop's set list. One
+        model's frames only: the blend's regex refuses the model tags and
+        each tag refuses the others, so a lap never mixes solutions.
 
         DELIBERATELY looser than _mapwin_globe_frame_path: a forecast frame
         past its freshness window still plays, because a slightly old cut
@@ -12089,11 +12093,13 @@ class WeatherLauncherApp(QMainWindow):
         if not g.supports(subcommand):
             return []
         stem = g.product_stem(subcommand)
+        tag = g.MODEL_STEM_TAG.get(model, "")
         pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "fan",
-                             stem + "_v*.html"),
+                             stem + "_v*" + tag + ".html"),
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*", "fan",
-                             stem + "_v*.html")]
-        rx = re.compile(re.escape(stem) + r"_v(\d{10})\.html$")
+                             stem + "_v*" + tag + ".html")]
+        rx = re.compile(re.escape(stem) + r"_v(\d{10})"
+                        + re.escape(tag) + r"\.html$")
         best = {}
         for pat in pats:
             for p in glob.glob(pat):
@@ -12109,14 +12115,15 @@ class WeatherLauncherApp(QMainWindow):
                     best[stamp] = (mt, p)
         return [(s, best[s][1]) for s in sorted(best)]
 
-    def _mapwin_globe_frame_build(self, subcommand, stamp, done):
+    def _mapwin_globe_frame_build(self, subcommand, stamp, done,
+                                  model="blend"):
         """Build one time-rail frame in a SUBPROCESS — its own interpreter,
         its own engine, so neither the chart queue nor the auto-refresh
         rota ever contends with time travel. One at a time on its own slot;
         a second ask for the SAME frame joins the first's callbacks instead
         of being refused, so the rota warming an hour and the user stepping
         onto it land together."""
-        key = (subcommand, str(stamp))
+        key = (subcommand, str(stamp), str(model))
         if getattr(self, "_globe_frame_proc", None) is not None:
             if getattr(self, "_globe_frame_key", None) == key:
                 self._globe_frame_done.append(done)
@@ -12152,7 +12159,8 @@ class WeatherLauncherApp(QMainWindow):
             except RuntimeError:
                 pass    # the C++ half died first (app-teardown race)
             path = ("" if err else
-                    self._mapwin_globe_frame_path(subcommand, stamp) or "")
+                    self._mapwin_globe_frame_path(subcommand, stamp,
+                                                  model) or "")
             if not err and not path:
                 err = "the frame build wrote nothing"
             logging.info("globe time rail: %s @ %s %s", subcommand, stamp,
@@ -12167,7 +12175,8 @@ class WeatherLauncherApp(QMainWindow):
         self._globe_frame_proc = proc
         self._globe_frame_key = key
         self._globe_frame_done = [done]
-        proc.start(sys.executable, [script, subcommand, out_dir, str(stamp)])
+        proc.start(sys.executable,
+                   [script, subcommand, out_dir, str(stamp), str(model)])
         logging.info("globe time rail: building %s @ %s", subcommand, stamp)
 
     def _mapwin_globe_reopen(self):
