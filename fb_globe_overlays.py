@@ -208,9 +208,35 @@ SAT_DEFAULT_PRODUCT = "ir"
 # plateau -- it is drawn as though it were cloud. That is a property of IR
 # imagery, not of this code, and it is why the layer is named for what it
 # measures.
-CLOUD_CLEAR_C = -5.0      # warmer than this: nothing drawn
-CLOUD_SOLID_C = -35.0     # colder than this: fully opaque
+CLOUD_CLEAR_C = -5.0      # colder than the sky around it, or colder than this
+CLOUD_SOLID_C = -35.0     # colder than this: fully opaque on temperature alone
 CLOUD_WHITE_C = -75.0     # ...and this is where it finishes going white
+# Where the brightness ramp STARTS, which is not where the opacity ramp does.
+# Warm low cloud has to be drawn in the grey it deserves once the clear-sky
+# test has found it (below), and at -5 it would have come out at the floor.
+CLOUD_LUMA_WARM_C = 25.0
+
+# THE WARM HALF OF THE BAND: CLOUD IS WHAT IS COLDER THAN ITS OWN SKY.
+#
+# Everything above is an ABSOLUTE test, and an absolute test can only ever
+# have the cold half of the band. Evan, on the second cut: "you're still only
+# getting the upper half of the IR band (temperature)". He is right, and the
+# reason is not a threshold that needs moving:
+#
+#     tropical trade cumulus tops       +14 C
+#     clear North Atlantic sea surface  +15 C   (measured, same hour)
+#
+# No absolute number separates those. Move the clear end warm enough to draw
+# the cumulus and the whole mid-latitude ocean paints as cloud; leave it cold
+# and every low cloud on the planet is invisible. That is why the first cut
+# "washed the planet grey" and why this one showed only high cloud: the same
+# wall, hit from either side.
+#
+# What separates them is the SCENE AROUND THEM. A clear-sky reference -- the
+# warm envelope of the neighbourhood -- makes cumulus a 12 K depression and
+# open ocean a 0 K one, wherever on the planet either sits. See _clear_sky_bt.
+CLOUD_DEP_MIN_K = 5.0     # colder than its own sky by this much: cloud
+CLOUD_DEP_SOLID_K = 25.0  # ...and by this much: fully opaque
 # The grey a top just cold enough to draw comes in at, on 0..1. Not black:
 # the veil sits over a saturated analysis, and a dark one reads as a shadow
 # on the fill rather than as cloud over it.
@@ -570,15 +596,92 @@ def _published(counts, ok):
     return bool(blank <= BLANK_ROW_LIMIT)
 
 
-def _cloud_rgba(bt_c, ok):
+# The clear-sky reference is a morphological CLOSING of the scene's warm
+# envelope, and the operator is the whole argument.
+#
+# A closing fills cold features SMALLER than its element with the warmth
+# around them, and leaves larger structure exactly where it was. Cloud is the
+# small thing; terrain and coastlines are the large ones, and they are cold
+# and warm for reasons that have nothing to do with weather.
+#
+# The first cut used a plain maximum filter -- grow the warm envelope until it
+# escapes the cloud -- and it works beautifully over water and is a disaster
+# over land. Measured at 1.5 degrees of reach: the whole of Queensland drew as
+# cloud at local noon, with a bright false rim tracing the Gulf of
+# Carpentaria, because a windowed maximum next to hot land reads cool water as
+# a depression. The Andes drew as a permanent white ridge for the same reason
+# at 4 degrees. A closing at 2 leaves both of them alone.
+#
+# 2 degrees is what the pair of failures allows. Larger recovers more of a
+# solid stratocumulus deck (whose interior has no warm neighbour to find) and
+# starts filling across mountain ranges; smaller keeps every ridge and loses
+# the decks. Cellular decks come through either way -- open and closed cells
+# both leave warm gaps well inside 2 degrees, which is exactly the scale a
+# closing is built to reach into.
+CLEAR_SKY_BLOCK_DEG = 0.25    # the envelope is taken per block, then closed
+CLEAR_SKY_CLOSE_DEG = 2.0     # ...with an element this wide
+
+
+def _clear_sky_bt(bt_c, ok, ppd):
+    """The temperature this scene would read with no cloud in it, in C.
+
+    Block maxima (the warm envelope, robust to a cold pixel or two), closed
+    against an element a couple of degrees across, smoothed, and put back on
+    the pixel grid. None if scipy is not here to do the morphology, which
+    leaves the caller on the absolute test alone.
+    """
+    try:
+        from scipy.ndimage import grey_closing, uniform_filter, zoom
+    except ImportError:                                     # pragma: no cover
+        log.warning("satellite: no scipy, so the cloud layer keeps only the "
+                    "cold half of the band")
+        return None
+    b = max(1, int(round(CLEAR_SKY_BLOCK_DEG * float(ppd))))
+    H, W = bt_c.shape
+    # A sentinel rather than NaN: a block-wise nanmax over a sheet that runs
+    # past the limb is all-NaN slices by the thousand, and each one is a
+    # RuntimeWarning on the subprocess's stderr.
+    void = -1e30
+    a = np.pad(np.where(np.asarray(ok, dtype=bool), bt_c, void),
+               ((0, (-H) % b), (0, (-W) % b)), constant_values=void)
+    coarse = a.reshape(a.shape[0] // b, b, a.shape[1] // b, b).max(axis=(1, 3))
+    live = coarse > (void / 2.0)
+    if not live.any():
+        return None
+    # Blocks with nothing in them (past the limb, outside the fetched block)
+    # take the scene's median rather than its warmest: a hole must not be able
+    # to invent a warm reference and paint the ground beside it as cloud.
+    coarse = np.where(live, coarse, float(np.median(coarse[live])))
+    # Off the block's REAL ground size, not the nominal one: a block is a whole
+    # number of pixels, so at 6 px/deg it is a third of a degree and at 38 it
+    # is a quarter. The element is two degrees of ground either way, which is
+    # the only version of it the argument above is about.
+    n = max(1, int(round(CLEAR_SKY_CLOSE_DEG / (b / float(ppd)))))
+    coarse = grey_closing(coarse, size=n, mode="nearest")
+    coarse = uniform_filter(coarse, size=3, mode="nearest")
+    out = zoom(coarse, (a.shape[0] / coarse.shape[0],
+                        a.shape[1] / coarse.shape[1]), order=1, mode="nearest")
+    return out[:H, :W]
+
+
+def _cloud_rgba(bt_c, ok, ppd=None):
     """A brightness-temperature field (degrees C) as CLOUD: neutral grey to
     white, transparent to opaque, both read off the temperature.
 
-    TWO RAMPS, NOT ONE, and they end in different places. Opacity says
-    whether there is cloud there and finishes at CLOUD_SOLID_C, which is
-    where a top stops being something you can see the ground through.
-    Brightness goes on past it to CLOUD_WHITE_C, which is what keeps a -70
-    top distinguishable from a -40 one after opacity has run out of range.
+    OPACITY IS THE WARMER OF TWO TESTS, and it takes two because one cannot
+    cover the band. Against its own sky: colder than the clear-sky reference
+    by CLOUD_DEP_MIN_K, which is what finds the warm half -- trade cumulus, a
+    stratocumulus deck, fog -- wherever on the planet it sits. And against
+    the thermometer: colder than CLOUD_CLEAR_C outright, which needs no
+    reference and so still answers where the reference cannot be trusted,
+    inside a storm shield with no clear sky in reach of it. `ppd` is what the
+    first test costs; without it only the second runs.
+
+    BRIGHTNESS IS SEPARATE FROM BOTH, and ends somewhere else again. Opacity
+    is finished at CLOUD_SOLID_C, where a top stops being something you can
+    see the ground through; brightness goes on to CLOUD_WHITE_C, which is
+    what keeps a -70 top distinguishable from a -40 one after opacity has run
+    out of range.
 
     Neutral, not the 'ch 14' enhancement -- see the note above the
     thresholds. What the enhancement was doing here was putting a second
@@ -592,10 +695,17 @@ def _cloud_rgba(bt_c, ok):
     bt_c = np.asarray(bt_c, dtype="float64")
     a = np.clip((CLOUD_CLEAR_C - bt_c)
                 / max(CLOUD_CLEAR_C - CLOUD_SOLID_C, 1e-6), 0.0, 1.0)
+    if ppd:
+        bg = _clear_sky_bt(bt_c, ok, ppd)
+        if bg is not None:
+            dep = np.clip((bg - bt_c - CLOUD_DEP_MIN_K)
+                          / max(CLOUD_DEP_SOLID_K - CLOUD_DEP_MIN_K, 1e-6),
+                          0.0, 1.0)
+            a = np.maximum(a, dep)
     a = a ** CLOUD_ALPHA_GAMMA
     a = np.where(np.asarray(ok, dtype=bool), a, 0.0)
-    lum = np.clip((CLOUD_CLEAR_C - bt_c)
-                  / max(CLOUD_CLEAR_C - CLOUD_WHITE_C, 1e-6), 0.0, 1.0)
+    lum = np.clip((CLOUD_LUMA_WARM_C - bt_c)
+                  / max(CLOUD_LUMA_WARM_C - CLOUD_WHITE_C, 1e-6), 0.0, 1.0)
     lum = CLOUD_MIN_LUMA + (1.0 - CLOUD_MIN_LUMA) * lum ** 0.85
     out = np.zeros(bt_c.shape + (4,), dtype="uint8")
     g = np.clip(lum * 255.0 + 0.5, 0, 255).astype("uint8")
@@ -785,7 +895,10 @@ def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
 
     def _place(sat_id, bt_c, ok, ts, keep_plane):
         nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
-        rgba = _cloud_rgba(bt_c, ok)
+        # The sheet's own scale, so the clear-sky element is two degrees of
+        # GROUND however fine this sheet happens to be. Both axes because a
+        # window is snapped to the sheet lattice and they agree to a pixel.
+        rgba = _cloud_rgba(bt_c, ok, ppd=(ppd_x + ppd_y) / 2.0)
         # The limb fades out rather than ending in a bright false arc; see
         # LIMB_FADE_DEG. Applied to the PICTURE only -- the temperature plane
         # keeps what was measured, because a limb pixel is still a fine

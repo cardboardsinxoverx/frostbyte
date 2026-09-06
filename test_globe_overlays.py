@@ -1412,3 +1412,68 @@ def test_a_disc_view_is_refused_a_fine_sheet():
     assert GO._clip_focus([-half, half, -half, half], world) is None
     # ...while a flat sector wider than a hemisphere still gets one.
     assert GO._clip_focus([-200.0, -100.0, -5.0, 35.0], world) is not None
+
+
+def test_the_warm_half_of_the_band_arrives_as_cloud():
+    """No absolute threshold can have it. Trade cumulus tops at +14 C and the
+    clear North Atlantic sea surface reads +15 C in the same hour -- move the
+    clear end warm enough to draw the one and you have painted the other.
+    What separates them is the sky around them."""
+    ppd = 10.0
+    ok = np.ones((200, 200), bool)
+    sea = np.full((200, 200), 25.0)          # a warm tropical scene
+    cumulus = sea.copy()
+    cumulus[95:105, 95:105] = 12.0           # a 1-degree cloud, 13 K colder
+
+    assert GO._cloud_rgba(cumulus, ok)[100, 100, 3] == 0, \
+        "the absolute test is not supposed to be able to see this"
+    lit = GO._cloud_rgba(cumulus, ok, ppd=ppd)
+    assert lit[100, 100, 3] > 120, "warm low cloud still missing"
+    assert lit[5, 5, 3] == 0, "and the clear sea beside it was painted"
+    # Drawn in the grey it deserves: visible, but nothing like a cold top.
+    assert 140 < int(lit[100, 100, 0]) < 200
+
+
+def test_a_uniform_scene_is_never_cloud_however_warm_or_cold():
+    """The property that makes a relative test safe at any latitude. A flat
+    field has no depression in it, so the clear-sky term says nothing and
+    only the thermometer speaks -- which is why a mid-latitude ocean at +15
+    stays empty while tropical cloud at +12 does not."""
+    ok = np.ones((120, 120), bool)
+    for t in (28.0, 15.0, 2.0):
+        flat = np.full((120, 120), t)
+        assert GO._cloud_rgba(flat, ok, ppd=10.0)[..., 3].max() == 0, t
+    # Cold enough and the thermometer alone still answers, flat or not.
+    frigid = np.full((120, 120), GO.CLOUD_SOLID_C - 5.0)
+    assert GO._cloud_rgba(frigid, ok, ppd=10.0)[..., 3].min() == 255
+
+
+def test_a_mountain_range_is_not_a_cloud():
+    """Why the reference is a CLOSING and not a windowed maximum. Both fill in
+    cold patches; only the closing leaves cold structure larger than its
+    element where it found it. Measured with a maximum filter: Queensland
+    drew as cloud at local noon with a false rim on the Gulf of Carpentaria,
+    and the Andes drew as a permanent white ridge."""
+    ppd = 10.0                                # 0.1 deg a pixel
+    ok = np.ones((200, 200), bool)
+    scene = np.full((200, 200), 25.0)
+    scene[:, 60:120] = 5.0                    # a 6-degree ridge, 20 K colder
+    scene[20:30, 150:160] = 5.0               # a 1-degree cloud, same depth
+    out = GO._cloud_rgba(scene, ok, ppd=ppd)
+    assert out[100, 90, 3] < 40, "the ridge drew as cloud"
+    assert out[25, 155, 3] > 150, "the cloud beside it did not draw"
+
+
+def test_without_a_scale_the_layer_falls_back_to_the_thermometer():
+    """`ppd` is what the clear-sky test costs, and a caller that cannot say
+    what its pixels are worth (or a box with no scipy behind it) gets the
+    absolute test on its own rather than a wrong reference."""
+    ok = np.ones((60, 60), bool)
+    scene = np.full((60, 60), 25.0)
+    scene[20:30, 20:30] = 10.0
+    assert GO._cloud_rgba(scene, ok)[25, 25, 3] == 0
+    assert GO._cloud_rgba(scene, ok, ppd=10.0)[25, 25, 3] > 0
+    # The cold half is unchanged either way -- this only ever adds.
+    cold = np.full((60, 60), -50.0)
+    assert (GO._cloud_rgba(cold, ok)[..., 3]
+            == GO._cloud_rgba(cold, ok, ppd=10.0)[..., 3]).all()
