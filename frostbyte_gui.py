@@ -1010,9 +1010,10 @@ PRODUCT_SYNONYMS = {
 TAB_HINTS = {
     "State Maps": "State Maps — full state weather maps, NWS forecasts, SPC severe and "
                   "WPC excessive-rain outlooks, active alerts, and city posters.",
-    "Satellite & Radar": "Satellite & Radar — live imagery pickers. Choose a sector "
-                         "on the map (or the combos above it); the side pane previews "
-                         "what that view looks like right now.",
+    "Satellite & Radar": "Satellite & Radar — the live sky. Opens on the Globe: "
+                         "the full-color mosaic of all five birds with radar over "
+                         "it, spinnable and self-refreshing. The Satellite and "
+                         "Radar sub-tabs keep the sector pickers and Generate.",
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
                     "The globe's ◄ ⦿ ► time rail steps the model itself, COD-style — "
@@ -1038,6 +1039,11 @@ TAB_HINTS = {
 
 # Same idea one level down for the Satellite & Radar child tabs.
 SATRAD_SUBTAB_HINTS = {
+    "Globe": "Globe — the live sky on a spinnable earth: the full-color "
+             "GeoColor mosaic from all five geostationary birds, radar over "
+             "it, NWS hazards on a switch. Drag to spin, scroll to zoom into "
+             "a flat sector, N/S for the polar discs. Refreshes itself; "
+             "Generate lives on the Satellite and Radar sub-tabs.",
     "Satellite": "Satellite — GOES / Himawari / Meteosat imagery and storm "
                  "floaters. Rest the cursor on a sector to drill the map into "
                  "it, click to pick it (or use the combos), and Generate "
@@ -4527,6 +4533,450 @@ class StormGlobeWindow(QWidget):
             except Exception:                                 # noqa: BLE001
                 pass
         super().closeEvent(ev)
+
+
+class SatRadGlobePanel(QWidget):
+    """The Satellite & Radar tab's globe: the mesoanalysis pane's idea,
+    applied to the imagery tab.
+
+    The tab's other two sub-pages are launchers — pickers on a rail, a flat
+    sector map, Generate renders a product. This page is the INSTRUMENT: the
+    same viewer every globe flies (gui_web/meso_globe.html), opened on a
+    bare relief earth, with the live sky draped over it and refreshed on its
+    own clock. Spin the sphere, scroll into a flat sector, N/S for the polar
+    discs; hover names the hazard under the cursor exactly as it does on the
+    mesoanalysis globe.
+
+    THE PAGE IS CHROME AND THE SKY IS LIVE. fb_sat_globe bakes a page that
+    carries no weather at all (built once, reused across sessions, rebuilt
+    only when the viewer itself has moved); everything worth looking at
+    arrives through window.FB_OVERLAY from fb_globe_overlays, built in a
+    subprocess with the satellite in IMAGERY mode — the full-color GeoColor
+    mosaic of all five birds, opaque, the picture as the product — plus the
+    radar sheets and the NWS hazard geometry the mesoanalysis globe already
+    wears. One wire, two readings: the meso pane asks the same builder for
+    cloud-as-a-veil, this pane asks it for the imagery itself, and the two
+    bundles live in different files so neither pane ever adopts the other's.
+
+    A DELIBERATE TWIN of the launcher's meso overlay loop
+    (_globe_overlay_tick and friends) rather than a third client of it: that
+    loop is welded to the meso panel's switches, its bundle file and its
+    cloud-mode fetch, and teaching it two clients meant threading a panel
+    argument through six methods on the window. The loop is ~100 lines and
+    every line of policy in it (the freshness window, the drift test, one
+    fetch at a time, adopt-the-disk-bundle-once) is kept identical here —
+    if one of the two changes, look at the other.
+    """
+
+    # Same numbers as the launcher's meso loop (OVERLAY_FOCUS_DRIFT / _ZOOM
+    # on the main window), for the same reasons — see the twin note above.
+    FOCUS_DRIFT = 0.25
+    FOCUS_ZOOM = 1.8
+    TICK_MS = 60_000
+
+    def __init__(self, owner=None):
+        super().__init__()
+        self._owner = owner
+        self._ready = False          # a page loaded and will take FB_OVERLAY
+        self._navigated = False      # was a page ever handed over
+        self._page_proc = None       # the fb_sat_globe build, if one runs
+        self._proc = None            # the overlay fetch, one at a time
+        self._blob = ""              # the bundle, as the JS-safe string
+        self._have = ()              # which layers that bundle carries
+        self._focus = None           # the box the fine sheets were built for
+        self._stamp = None           # what the live page was last handed
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 4)
+        self.status = QLabel("starting…")
+        self.status.setObjectName("Muted")
+        bar.addWidget(self.status)
+        bar.addStretch(1)
+        # The three layer switches, panel-side like the meso pane's: the
+        # rack on the map can still fine-tune (the NWS switch fans out to
+        # four map layers there), but the fetch decision lives HERE — a
+        # globe nobody is overlaying makes no requests at all.
+        self.sw_sat = QCheckBox("🛰 Imagery")
+        self.sw_sat.setChecked(True)
+        self.sw_sat.setToolTip(
+            "The full-color satellite mosaic — GeoColor from GOES-East, "
+            "GOES-West and Himawari, each Meteosat's own full-color view — "
+            "merged at the seam where two birds are equally foreshortened "
+            "and draped on the globe. Refreshed every few minutes; the box "
+            "you are looking at gets its own finer sheet.")
+        self.sw_radar = QCheckBox("📡 Radar")
+        self.sw_radar.setChecked(True)
+        self.sw_radar.setToolTip(
+            "Live reflectivity over the imagery: NOAA MRMS mosaics over the "
+            "US at their own resolution, the RainViewer worldwide composite "
+            "everywhere else, one colortable for both — the same layer the "
+            "mesoanalysis globe wears.")
+        self.sw_nws = QCheckBox("⚠ Hazards")
+        self.sw_nws.setChecked(False)
+        self.sw_nws.setToolTip(
+            "Every active NWS watch, warning and advisory, the SPC watch "
+            "boxes and mesoscale discussions, and the convective outlook — "
+            "as crisp polygons the hover can name. US only, because the "
+            "feeds are.")
+        for sw, key in ((self.sw_sat, "sat"), (self.sw_radar, "radar"),
+                        (self.sw_nws, "nws")):
+            sw.setCursor(Qt.CursorShape.PointingHandCursor)
+            sw.toggled.connect(lambda on, k=key: self._on_toggled(k, on))
+            bar.addWidget(sw)
+        self._refresh_btn = QPushButton("↻ Refresh")
+        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_btn.setToolTip(
+            "Fetch the sky again right now. The pane already refreshes "
+            "itself every few minutes; this is for the moment you want the "
+            "newest scan and not the one from four minutes ago.")
+        self._refresh_btn.clicked.connect(self.force_refresh)
+        bar.addWidget(self._refresh_btn)
+        lay.addLayout(bar)
+
+        self._view = QWebEngineView()
+        prof = _fb_web_profile()
+        if prof is not None and QWebEnginePage is not None:
+            self._page = QWebEnginePage(prof, self._view)
+            self._view.setPage(self._page)
+        try:
+            # The meso pane's white-flash cure: an empty QWebEngineView
+            # paints white until the document has a background.
+            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                     # noqa: BLE001
+            pass
+        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self._view.loadFinished.connect(self._load_done)
+        lay.addWidget(self._view, 1)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(self.TICK_MS)
+
+    # -- paths --------------------------------------------------------------
+    @staticmethod
+    def _page_dir():
+        return os.path.join(PREVIEW_ROOT, "globe")
+
+    def _page_path(self):
+        return os.path.join(self._page_dir(), "satrad_globe.html")
+
+    def _bundle_path(self):
+        # NOT the meso loop's overlay.json: that file is the cloud-mode
+        # bundle, and adopting it here would drape a translucent IR veil
+        # where the reader asked for the picture.
+        return os.path.join(self._page_dir(), "satrad_overlay.json")
+
+    # -- the page -----------------------------------------------------------
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.ensure_page()
+        self.wake()
+
+    def ensure_page(self):
+        """Load the baked page, building it first when it is missing or the
+        viewer has moved under it. Idempotent and cheap after the first call.
+
+        Staleness is by MTIME against the template and the builder, not by
+        age: the page carries no weather to go stale (the sky arrives on the
+        overlay wire), so the only reason to pay a rebuild is that the code
+        that draws it changed — which is exactly what an installer update
+        does."""
+        if self._navigated or not HAVE_WEBENGINE:
+            return
+        path = self._page_path()
+        try:
+            built = os.path.getmtime(path)
+            import fb_meso_web
+            import fb_sat_globe
+            fresh = built >= max(
+                os.path.getmtime(fb_meso_web.TEMPLATE),
+                os.path.getmtime(os.path.abspath(fb_sat_globe.__file__)))
+        except OSError:
+            fresh = False
+        if fresh:
+            self._open(path)
+            return
+        if self._page_proc is not None:
+            return
+        self.status.setText("🌍 Building the globe page…")
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(__import__("fb_sat_globe").__file__)
+        os.makedirs(self._page_dir(), exist_ok=True)
+        proc = QProcess(self)
+        proc.finished.connect(self._page_built)
+        self._page_proc = proc
+        proc.start(sys.executable, [script, self._page_dir()])
+
+    def _page_built(self, code, _st=None):
+        proc, self._page_proc = self._page_proc, None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
+        path = self._page_path()
+        if code != 0 or not os.path.exists(path):
+            logging.warning("satrad globe: page build failed (exit %s)", code)
+            self.status.setText("The globe page could not be built — see the "
+                                "log. The Satellite and Radar sub-tabs are "
+                                "unaffected.")
+            return
+        self._open(path)
+
+    def _open(self, path):
+        self._navigated = True
+        self._ready = False
+        self._view.load(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def _load_done(self, ok):
+        self._ready = bool(ok)
+        if not ok:
+            self.status.setText("The globe page failed to load.")
+            return
+        self._stamp = None           # a fresh page holds nothing
+        self.status.setText("🌍 Fetching the live sky…")
+        self._push_bundle()
+        self._push_layers()
+        self.wake()
+
+    # -- the overlay loop ---------------------------------------------------
+    def wanted(self):
+        """Which overlay layers the switches ask for, in the builder's own
+        order — the same contract as the meso panel's overlay_wanted."""
+        out = []
+        for key, sw in (("sat", self.sw_sat), ("radar", self.sw_radar),
+                        ("nws", self.sw_nws)):
+            if sw.isChecked():
+                out.append(key)
+        return tuple(out)
+
+    def wake(self):
+        """Look now rather than at the next minute boundary. Idempotent —
+        the tick decides whether anything is actually due."""
+        try:
+            self._tick()
+        except Exception:                                    # noqa: BLE001
+            logging.exception("satrad globe: wake failed")
+
+    def force_refresh(self):
+        """The Refresh button: age the bundle out and fetch."""
+        self._stamp = None
+        try:
+            os.utime(self._bundle_path(), (0, 0))
+        except OSError:
+            pass
+        self.wake()
+
+    def _tick(self):
+        import time
+        if not self._ready or not self.isVisible():
+            return
+        want = self.wanted()
+        if not want:
+            return
+        if self._proc is not None:
+            return                               # one fetch at a time
+        path = self._bundle_path()
+        # A bundle left on disk by the last session is a real answer —
+        # read once, while young enough to be worth showing.
+        if not self._blob:
+            self._adopt(path)
+        self._push_bundle()
+        self._push_layers()
+        try:
+            age = time.time() - os.path.getmtime(path)
+        except OSError:
+            age = 1e12
+        stale = (age >= GLOBE_OVERLAY_REFRESH_S) \
+            or bool(set(want) - set(self._have))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._view_box(
+            lambda box, w=want, p=path, st=stale:
+                self._start_fetch(w, p, box, st))
+
+    def _view_box(self, cb):
+        """window.FB_VIEW, as [W, E, S, N] or None — the meso panel's
+        globe_view_box, on this pane's page."""
+        def _got(text):
+            try:
+                v = json.loads(text or "null")
+                cb([float(v["lon0"]), float(v["lon1"]),
+                    float(v["lat0"]), float(v["lat1"])] if v else None)
+            except (TypeError, ValueError, KeyError):
+                cb(None)
+        if not self._run_js(
+                "JSON.stringify(window.FB_VIEW ? window.FB_VIEW() : null)",
+                _got):
+            cb(None)
+
+    def _drifted(self, box):
+        """Has the view left the box the last fine sheets were built for?
+        The launcher's _focus_drifted, on this pane's own memory."""
+        if not box:
+            return False
+        had = self._focus
+        if not had:
+            return True
+        cx, cy = (box[0] + box[1]) / 2.0, (box[2] + box[3]) / 2.0
+        hx, hy = (had[0] + had[1]) / 2.0, (had[2] + had[3]) / 2.0
+        if abs(cx - hx) > self.FOCUS_DRIFT * abs(had[1] - had[0]):
+            return True
+        if abs(cy - hy) > self.FOCUS_DRIFT * abs(had[3] - had[2]):
+            return True
+        for now, was in ((abs(box[1] - box[0]), abs(had[1] - had[0])),
+                         (abs(box[3] - box[2]), abs(had[3] - had[2]))):
+            ratio = now / max(was, 1e-6)
+            if ratio > self.FOCUS_ZOOM or ratio < 1.0 / self.FOCUS_ZOOM:
+                return True
+        return False
+
+    def _start_fetch(self, want, path, box, stale):
+        if self._proc is not None:
+            return                               # raced another tick
+        if not stale and not self._drifted(box):
+            return                               # fresh, and still aimed
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(
+            __import__("fb_globe_overlays").__file__)
+        argv = [script, path, "--want", ",".join(want),
+                "--sat-mode", "imagery"]
+        if box:
+            argv += ["--focus"] + [f"{v:.3f}" for v in box]
+        proc = QProcess(self)
+        proc.finished.connect(
+            lambda code, _st, w=want, b=box: self._fetch_done(w, code, b))
+        self._proc = proc
+        proc.start(sys.executable, argv)
+        logging.info("satrad globe: fetching %s%s", ",".join(want),
+                     f" · focus {box}" if box else "")
+
+    def _adopt(self, path):
+        import time
+        try:
+            if time.time() - os.path.getmtime(path) > GLOBE_OVERLAY_REFRESH_S:
+                return
+            with open(path, "r", encoding="utf-8") as fh:
+                blob = fh.read().strip()
+            if not blob.startswith("{"):
+                return
+            keys = [k for k in json.loads(blob)
+                    if k in ("sat", "radar", "nws")]
+        except (OSError, ValueError):
+            return
+        self._blob = blob.replace("</", "<\\/")
+        self._have = tuple(keys)
+        logging.info("satrad globe: reusing the bundle on disk (%s)",
+                     ",".join(keys) or "empty")
+
+    def _fetch_done(self, want, code, box=None):
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
+        if code != 0:
+            logging.warning("satrad globe: fetch failed (exit %s)", code)
+            self.status.setText("The live fetch failed — retrying on the "
+                                "next tick.")
+            return
+        try:
+            with open(self._bundle_path(), "r", encoding="utf-8") as fh:
+                blob = fh.read().strip()
+        except OSError as e:
+            logging.warning("satrad globe: built but unreadable (%s)", e)
+            return
+        if not blob.startswith("{"):
+            return
+        # payload_json's escaping rule: this string is pasted into a
+        # <script>-hosted JS call, and a "</" in headline text would end
+        # the enclosing element early.
+        self._blob = blob.replace("</", "<\\/")
+        self._have = tuple(want)
+        self._focus = list(box) if box else None
+        self._push_bundle()
+        self._push_layers()
+        logging.info("satrad globe: %s ready (%.1f MB)", ",".join(want),
+                     len(blob) / 1e6)
+        self.status.setText("🌍 Live · " + ", ".join(want))
+
+    # -- pushing into the page ----------------------------------------------
+    def _run_js(self, js, cb=None):
+        page = getattr(self._view, "page", None)
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if run is None:
+            return False
+        try:
+            run(js, cb) if cb is not None else run(js)
+        except Exception:                                    # noqa: BLE001
+            return False
+        return True
+
+    def _push_bundle(self, force=False):
+        if not self._blob:
+            return False
+        stamp = hash(self._blob)
+        if not force and stamp == self._stamp:
+            return True
+        if not self._run_js("window.FB_OVERLAY && window.FB_OVERLAY("
+                            + self._blob + ");"):
+            return False
+        self._stamp = stamp
+        return True
+
+    # The same fan-out the meso panel keeps: one panel switch, one or four
+    # map layers.
+    OVERLAY_LAYERS = {"sat": ("sat",), "radar": ("radar",),
+                      "nws": ("wwa", "spcww", "disc", "otlk")}
+
+    def _push_layers(self):
+        """The switches as the viewer's layer flags, pushed SOFT so a rack
+        choice made on the map is not argued with by a timer — the meso
+        panel's contract, verbatim."""
+        wanted = self.wanted()
+        for key, layers in self.OVERLAY_LAYERS.items():
+            on = "true" if key in wanted else "false"
+            for layer in layers:
+                self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s, "
+                             "true);" % (layer, on))
+
+    def teardown(self):
+        """Reap this panel's subprocesses on app close — the launcher's own
+        globe-rota teardown (see the main window's closeEvent for why quiet
+        and complete both matter), on the two procs held here."""
+        self._timer.stop()
+        for attr in ("_proc", "_page_proc"):
+            proc = getattr(self, attr, None)
+            if proc is None:
+                continue
+            setattr(self, attr, None)
+            try:
+                proc.finished.disconnect()
+            except Exception:                                # noqa: BLE001
+                pass
+            try:
+                proc.kill()
+                proc.waitForFinished(3000)
+            except Exception:                                # noqa: BLE001
+                pass
+
+    def _on_toggled(self, key, on):
+        """A switch moved: flip the layer now (the page already holds the
+        bundle — a repaint, not a fetch), then let the tick decide whether
+        a fetch is due."""
+        for layer in self.OVERLAY_LAYERS.get(key, ()):
+            self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s);"
+                         % (layer, "true" if on else "false"))
+        if on:
+            self.wake()
+            self.status.setText(
+                {"sat": "🛰 Draping the live imagery mosaic…",
+                 "radar": "📡 Draping live reflectivity…",
+                 "nws": "⚠ Fetching active NWS hazards…"}[key])
 
 
 class ServedPageWindow(QDialog):
@@ -9401,6 +9851,15 @@ class WeatherLauncherApp(QMainWindow):
                 gproc.waitForFinished(3000)
             except Exception:                             # noqa: BLE001
                 pass
+        # The Satellite & Radar globe's two subprocesses (the page build and
+        # the imagery fetch) ride the same teardown; they live on the panel
+        # rather than the window, so the panel owns the dance.
+        srg = getattr(self, "satrad_globe", None)
+        if srg is not None:
+            try:
+                srg.teardown()
+            except Exception:                             # noqa: BLE001
+                pass
         # The tropical auto-build's subprocess, torn down the same way and for
         # the same three reasons. Its ledger entry is already banked as a
         # failed attempt (see _trop_auto_tick), so a build killed here is
@@ -14188,6 +14647,41 @@ class WeatherLauncherApp(QMainWindow):
         # parent lands wherever the window manager feels like.
         QTimer.singleShot(0, self._restore_map_popouts)
 
+        # --- the Globe sub-tab: the mesoanalysis globe's idea, applied ----
+        # A third page carrying the live-imagery globe (SatRadGlobePanel).
+        # APPENDED after Satellite and Radar rather than put first, on
+        # purpose: picker-state persistence keys every widget by its page's
+        # index inside this QTabWidget, and inserting at 0 would land every
+        # saved satellite value on the radar pickers (the exact bug the
+        # path-keyed scheme was built to end). Globe-first is done with
+        # setCurrentWidget instead — the tab OPENS on the globe, and the
+        # strip order stays honest to the state file.
+        #
+        # The page starts as a stub. The QWebEngineView is built by
+        # _enable_satrad_globe once the window is up — a web view built
+        # during construction aborts under the offscreen platform, and
+        # would make every GUI test pay for a 17 MB page it never looks at.
+        globe_page = QWidget()
+        gl = QVBoxLayout(globe_page)
+        gl.setContentsMargins(0, 0, 0, 0)
+        gl.setSpacing(0)
+        stub = QLabel("The globe opens once the launcher is up.")
+        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        stub.setObjectName("Muted")
+        gl.addWidget(stub, 1)
+        self._satrad_globe_page = globe_page
+        self._satrad_globe_stub = stub
+        self.satrad_globe = None            # the panel, once built
+        sub.addTab(globe_page, "Globe")
+        sub.setCurrentWidget(globe_page)
+        # Built lazily on arrival too, for the session that somehow reaches
+        # the sub-tab before (or without) the boot pass — same gate the
+        # tropical globe uses, so nothing web-shaped exists mid-construction.
+        sub.currentChanged.connect(
+            lambda _i: self._enable_satrad_globe()
+            if (self._sub_tab_name(sub) == "Globe"
+                and getattr(self, "_globe_tab_ready", False)) else None)
+
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
     def _restore_map_popouts(self):
@@ -14464,14 +14958,15 @@ class WeatherLauncherApp(QMainWindow):
             return
         was_main = tabs.currentIndex()
         was_sub = {}
-        for attr in ("specialty_subtabs", "meso_subtabs"):
+        for attr in ("specialty_subtabs", "meso_subtabs", "satrad_subtabs"):
             sub = getattr(self, attr, None)
             if sub is not None:
                 was_sub[attr] = sub.currentIndex()
         try:
             for tab_name, sub_attr, sub_name in (
                     ("Specialty Plots", "specialty_subtabs", "Tropical"),
-                    ("Mesoanalysis", "meso_subtabs", "Browse")):
+                    ("Mesoanalysis", "meso_subtabs", "Browse"),
+                    ("Satellite & Radar", "satrad_subtabs", "Globe")):
                 for i in range(tabs.count()):
                     if self._tab_name(i) != tab_name:
                         continue
@@ -14487,6 +14982,11 @@ class WeatherLauncherApp(QMainWindow):
                         # Here, not before: this is the only moment the
                         # Tropical page has real geometry to give the globe.
                         self._enable_tropical_globe()
+                        QApplication.processEvents()
+                    elif tab_name == "Satellite & Radar":
+                        # Same rule for the imagery globe: made, hosted,
+                        # laid out here — its showEvent hands it the page.
+                        self._enable_satrad_globe()
                         QApplication.processEvents()
                     break
         except Exception as e:                           # noqa: BLE001
@@ -20693,6 +21193,35 @@ class WeatherLauncherApp(QMainWindow):
                 self._start_globe_page(win)
         except Exception as e:                           # noqa: BLE001
             logging.warning("tropical globe not hosted: %s", e)
+
+    def _enable_satrad_globe(self):
+        """Let the Satellite & Radar tab have its globe, now the window is up.
+
+        The tropical globe's two-step, for the same reason: nothing may
+        build a QWebEngineView while the launcher is still being
+        constructed, and Chromium will not finish a load for a view with no
+        geometry — so the panel is made, hosted, laid out, and only then
+        handed its page (ensure_page fires from its showEvent). Idempotent:
+        the panel is built once and every later call is a no-op.
+        """
+        if getattr(self, "satrad_globe", None) is not None:
+            return
+        page = getattr(self, "_satrad_globe_page", None)
+        if page is None or not HAVE_WEBENGINE:
+            return
+        try:
+            panel = SatRadGlobePanel(self)
+            stub = getattr(self, "_satrad_globe_stub", None)
+            if stub is not None:
+                stub.hide()
+                page.layout().removeWidget(stub)
+                stub.deleteLater()
+                self._satrad_globe_stub = None
+            page.layout().addWidget(panel, 1)
+            panel.show()
+            self.satrad_globe = panel
+        except Exception as e:                           # noqa: BLE001
+            logging.warning("satrad globe not hosted: %s", e)
 
     def _tropical_globe_host(self, name):
         """Put the storm globe in the Tropical tab, built on first arrival.

@@ -183,6 +183,24 @@ MAX_SHEET_PX = 6000
 # join is not the loose one.
 SAT_DEFAULT_PRODUCT = "ir"
 
+# THE OTHER SATELLITE LAYER: THE PICTURE ITSELF.
+#
+# Everything above is the MESOANALYSIS tab's satellite -- cloud as a veil
+# over a field, because there the analysis is the product and an opaque
+# photograph would bury it. The Satellite & Radar tab wants the opposite
+# reading of the same five disks: the imagery IS the product, full color,
+# opaque, the ground included -- GeoColor from the birds that publish it and
+# each Meteosat's own full-color rendering -- with nothing underneath but
+# the relief base. Same disks, same windows, same nadir merge, same limb
+# taper; only what is read off the feed changes. See _imagery_mosaic.
+SAT_MODE_CLOUD = "cloud"
+SAT_MODE_IMAGERY = "imagery"
+# What the SLIDER birds are asked for in imagery mode. GeoColor rather than
+# a bare band because it is the one product that reads as a map around the
+# clock -- its night side is its own IR-derived cloud over city lights, so
+# the mosaic does not go black behind the terminator.
+IMAGERY_PRODUCT = "geocolor"
+
 # Where the cloud fades in and where it goes solid, in degrees C.
 #
 # Anchored on the enhancement rather than picked: sat._goes_ir_wv_cmap
@@ -808,6 +826,51 @@ def _plane_window(plane, extent, win):
     return y0, x0
 
 
+def _bird_window(SM, sat_id, ext, ppd_x, ppd_y):
+    """One bird's disk, clipped to the sheet in latitude and SNAPPED to the
+    sheet's pixel lattice so the blit is a slice and two birds' windows share
+    a grid where they overlap. Longitude is left unwrapped -- a disk centred
+    on 140E runs past the antimeridian, the warp is happy with lon > 180,
+    and _wrap_into puts the pixels back.
+
+    Returns (win, wpx, hpx) or None where the disk misses the sheet. Shared
+    by both mosaics -- the cloud field and the full imagery are different
+    readings of the same five disks, and the geometry of where each disk
+    lands must not be able to drift between them."""
+    disk = SM.geo_disk_extent(sat_id)
+    if disk is None:
+        return None
+    lat0 = max(min(disk[2], disk[3]), min(ext[2], ext[3]))
+    lat1 = min(max(disk[2], disk[3]), max(ext[2], ext[3]))
+    if lat1 - lat0 < 1.0:
+        return None
+    if (ext[1] - ext[0]) < 359.9:
+        # THE DISK GOES INTO THE BOX'S FRAME FIRST. Both are already
+        # unwrapped -- geo_disk_extent files Himawari's at 69..212 and
+        # GOES-18's at -208..-66, and a Pacific view reports itself at
+        # -200..-100 -- so the two can describe overlapping ground and
+        # still fail to overlap as numbers. One turn of the planet, taken
+        # from the middles, and they compare.
+        k = round((((ext[0] + ext[1]) / 2.0)
+                   - ((disk[0] + disk[1]) / 2.0)) / 360.0)
+        d0, d1 = disk[0] + k * 360.0, disk[1] + k * 360.0
+        lo0, lo1 = max(d0, ext[0]), min(d1, ext[1])
+        if lo1 - lo0 < 1.0:
+            return None
+    else:
+        lo0, lo1 = disk[0], disk[1]
+    x0 = math.floor((lo0 - ext[0]) * ppd_x)
+    x1 = math.ceil((lo1 - ext[0]) * ppd_x)
+    y0 = math.floor((ext[3] - lat1) * ppd_y)
+    y1 = math.ceil((ext[3] - lat0) * ppd_y)
+    win = [ext[0] + x0 / ppd_x, ext[0] + x1 / ppd_x,
+           ext[3] - y1 / ppd_y, ext[3] - y0 / ppd_y]
+    wpx, hpx = int(x1 - x0), int(y1 - y0)
+    if wpx < 8 or hpx < 8:
+        return None
+    return win, wpx, hpx
+
+
 def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
     """Every available bird's cloud field over `extent`, merged onto one
     plate-carree sheet by nadir distance. Returns (rgba, [ids], [stamps]).
@@ -857,43 +920,7 @@ def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
     got, stamps, made = [], [], {}
 
     def _window(sat_id):
-        """The bird's disk, clipped to the sheet in latitude and SNAPPED to
-        the sheet's pixel lattice so the blit is a slice and two birds'
-        windows share a grid where they overlap. Longitude is left unwrapped
-        -- a disk centred on 140E runs past the antimeridian, the warp is
-        happy with lon > 180, and _wrap_into puts the pixels back."""
-        disk = SM.geo_disk_extent(sat_id)
-        if disk is None:
-            return None
-        lat0 = max(min(disk[2], disk[3]), min(ext[2], ext[3]))
-        lat1 = min(max(disk[2], disk[3]), max(ext[2], ext[3]))
-        if lat1 - lat0 < 1.0:
-            return None
-        if (ext[1] - ext[0]) < 359.9:
-            # THE DISK GOES INTO THE BOX'S FRAME FIRST. Both are already
-            # unwrapped -- geo_disk_extent files Himawari's at 69..212 and
-            # GOES-18's at -208..-66, and a Pacific view reports itself at
-            # -200..-100 -- so the two can describe overlapping ground and
-            # still fail to overlap as numbers. One turn of the planet, taken
-            # from the middles, and they compare.
-            k = round((((ext[0] + ext[1]) / 2.0)
-                       - ((disk[0] + disk[1]) / 2.0)) / 360.0)
-            d0, d1 = disk[0] + k * 360.0, disk[1] + k * 360.0
-            lo0, lo1 = max(d0, ext[0]), min(d1, ext[1])
-            if lo1 - lo0 < 1.0:
-                return None
-        else:
-            lo0, lo1 = disk[0], disk[1]
-        x0 = math.floor((lo0 - ext[0]) * ppd_x)
-        x1 = math.ceil((lo1 - ext[0]) * ppd_x)
-        y0 = math.floor((ext[3] - lat1) * ppd_y)
-        y1 = math.ceil((ext[3] - lat0) * ppd_y)
-        win = [ext[0] + x0 / ppd_x, ext[0] + x1 / ppd_x,
-               ext[3] - y1 / ppd_y, ext[3] - y0 / ppd_y]
-        wpx, hpx = int(x1 - x0), int(y1 - y0)
-        if wpx < 8 or hpx < 8:
-            return None
-        return win, wpx, hpx
+        return _bird_window(SM, sat_id, ext, ppd_x, ppd_y)
 
     def _place(sat_id, bt_c, ok, ts, keep_plane):
         nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
@@ -983,6 +1010,109 @@ def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
     return sheet, got, stamps, made, cov
 
 
+def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
+                    product=IMAGERY_PRODUCT):
+    """Every available bird's FULL-COLOR imagery over `extent`, merged onto
+    one plate-carree sheet by nadir distance.
+
+    The imagery twin of _cloud_mosaic, and deliberately the same shape:
+    returns (sheet, got, stamps, fits, cov) so satellite() can run either
+    mosaic through one flow. `fits` is dead weight here (there is no
+    luminance fit to make or inherit -- the feeds hand over finished
+    pictures) and comes back empty.
+
+    TWO FEEDS, ONE PICTURE. The SLIDER birds are asked for `product`
+    (GeoColor unless a caller says otherwise); the Meteosats have no
+    GeoColor, so each is asked for its own full-color day/night view --
+    MTG's GeoColour, MSG's Natural Color over its IR night fill -- through
+    the same _eumetview_walk the sector map trusts to step back from a
+    half-published slot. Different renderings meet at the seams, and that
+    is the honest answer: unlike the cloud layer there is no temperature
+    plane to fit them onto, and re-tinting a finished picture would be
+    invention, not calibration.
+
+    No mid-publish walkback on the SLIDER half: _published reads the count
+    plane, and a picture has no counts to read. A torn GeoColor frame is a
+    ten-minute blemish the next refresh replaces; refusing the whole disk
+    for it would be the worse trade.
+    """
+    import sector_map as SM
+    ext = list(extent)
+    W, H = _sheet_size(ext, ppd)
+    sheet = np.zeros((H, W, 4), dtype="uint8")
+    score = np.full((H, W), 1e9, dtype="float32")
+    cov = np.zeros((H, W), dtype="float32")
+    ppd_x = W / float(ext[1] - ext[0])
+    ppd_y = H / float(ext[3] - ext[2])
+    got, stamps = [], []
+
+    def _place(sat_id, rgba, ts, win, wpx, hpx):
+        nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
+        ok = rgba[..., 3] > 0
+        # The same limb fade the cloud layer wears, for the same reason:
+        # the outer ring of a disk is smeared, foreshortened imagery, and
+        # where two birds overlap the closer one was winning anyway.
+        rgba = rgba.copy()
+        rgba[..., 3] = (rgba[..., 3].astype("float32")
+                        * _limb_taper(nadir)).astype("uint8")
+        _wrap_into(sheet, ext, rgba, win, score, nadir)
+        _wrap_plane(cov, ext, np.ones(ok.shape, dtype="float32"), ok, win)
+        got.append(sat_id)
+        if ts:
+            stamps.append(str(ts))
+
+    want = list(birds) if birds is not None else None
+    # ---- the SLIDER birds: GeoColor (or the caller's product) ----------
+    for sat_id in _ir_birds():
+        if want is not None and sat_id not in want:
+            continue
+        w = _bird_window(SM, sat_id, ext, ppd_x, ppd_y)
+        if w is None:
+            continue
+        win, wpx, hpx = w
+        try:
+            out = SM._slider_warp(sat_id, win, wpx, hpx,
+                                  max_tiles=max_tiles, product=product,
+                                  sector="full_disk")
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("imagery: %s unavailable (%s)", sat_id, e)
+            continue
+        if out is None:
+            log.warning("imagery: %s returned nothing usable", sat_id)
+            continue
+        rgba, ts = out
+        _place(sat_id, rgba, ts, win, wpx, hpx)
+
+    # ---- the Meteosats: each bird's own full-color view ----------------
+    for sat_id, cfg in SM._EUMETVIEW_LAYERS.items():
+        if want is not None and sat_id not in want:
+            continue
+        w = _bird_window(SM, sat_id, ext, ppd_x, ppd_y)
+        if w is None:
+            continue
+        win, wpx, hpx = w
+        try:
+            cw, ch = SM._eumetview_clamp(wpx, hpx)
+            walked = SM._eumetview_walk(cfg, win, cw, ch, sat_id)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("imagery: %s unavailable (%s)", sat_id, e)
+            continue
+        if walked is None:
+            log.warning("imagery: %s returned no frame", sat_id)
+            continue
+        rgba, when, _label = walked
+        if rgba.shape[0] != hpx or rgba.shape[1] != wpx:
+            lo = np.linspace(win[0], win[1], rgba.shape[1])
+            la = np.linspace(win[3], win[2], rgba.shape[0])
+            rgba = SM.resample_rgba_to_extent(rgba, lo, la, win, wpx, hpx)
+            if rgba is None:
+                continue
+        _place(sat_id, rgba, when.strftime("%Y-%m-%d %H:%M UTC"),
+               win, wpx, hpx)
+
+    return sheet, got, stamps, {}, cov
+
+
 def _sat_source(got):
     """Which birds, and WHOSE feed each came off. Two services now, and the
     difference is not cosmetic: the SLIDER half is calibrated counts and the
@@ -995,6 +1125,21 @@ def _sat_source(got):
         bits.append("CIRA SLIDER · " + ", ".join(cira))
     if eumet:
         bits.append("EUMETView · " + ", ".join(eumet) + " (fitted)")
+    return "  ·  ".join(bits)
+
+
+def _imagery_source(got):
+    """The imagery mosaic's source line: the same two services, without the
+    "(fitted)" caveat -- nothing is fitted here, each half is its own
+    finished rendering and the seam says so honestly."""
+    import sector_map as SM
+    cira = [b for b in got if b in _ir_birds()]
+    eumet = [b for b in got if b in SM._EUMETVIEW_LAYERS]
+    bits = []
+    if cira:
+        bits.append("CIRA SLIDER · " + ", ".join(cira))
+    if eumet:
+        bits.append("EUMETView · " + ", ".join(eumet))
     return "  ·  ".join(bits)
 
 
@@ -1013,8 +1158,8 @@ def _focus_ppd(box, world_ppd=SAT_PPD, native=SAT_NATIVE_PPD):
 
 def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
               birds=None, max_tiles=12, focus=None, focus_ppd=None,
-              focus_tiles=SAT_FOCUS_TILES):
-    """The cloud field over `extent`, as one or more plate-carree sheets.
+              focus_tiles=SAT_FOCUS_TILES, mode=SAT_MODE_CLOUD):
+    """The sky over `extent`, as one or more plate-carree sheets.
 
     A coarse WORLD sheet always, and -- when `focus` names a box small enough
     to be worth it -- a second, much finer sheet over just that ground. The
@@ -1022,15 +1167,38 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     zoomed sector reads, and shipping both is how the layer stays crisp
     where you are looking without paying for 14,000 px of planet.
 
+    `mode` picks the reading. SAT_MODE_CLOUD (the default, the mesoanalysis
+    globe's layer) is the IR window as a translucent veil -- transparent
+    where the scene is warm, so the analysis under it keeps reading.
+    SAT_MODE_IMAGERY is the Satellite & Radar globe's: the full-color
+    picture itself, opaque, shipped with an `opaque` flag so the viewer
+    draws it as the product rather than as an 85% veil. Same disks, same
+    windows, same merge; see _imagery_mosaic for what changes.
+
     Returns the wire dict, or None when nothing came back at all.
     """
+    imagery = (mode == SAT_MODE_IMAGERY)
+    if imagery and product == SAT_DEFAULT_PRODUCT:
+        product = IMAGERY_PRODUCT
+    src_of = _imagery_source if imagery else _sat_source
+
+    def _mosaic(box, box_ppd, tiles, fits=None):
+        if imagery:
+            return _imagery_mosaic(box, box_ppd, max_tiles=tiles,
+                                   birds=birds, fits=fits, product=product)
+        return _cloud_mosaic(box, box_ppd, max_tiles=tiles, birds=birds,
+                             fits=fits)
+
     ext = list(extent or WORLD_EXTENT)
-    sheet, got, stamps, fits, cov = _cloud_mosaic(ext, ppd, max_tiles, birds)
+    sheet, got, stamps, fits, cov = _mosaic(ext, ppd, max_tiles)
     if not got:
         return None
     sheets = []
+    # The cloud sheet is grey by construction and ships as grey+alpha; the
+    # imagery is a photograph and ships full RGBA -- quantizing would band
+    # it, and grey would throw the color away.
     world = _sheet(sheet, ext, max(stamps) if stamps else "",
-                   _sat_source(got), gray=True)
+                   src_of(got), gray=not imagery)
     if world is not None:
         sheets.append(world)
     if focus is not None:
@@ -1038,8 +1206,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
         fppd = focus_ppd if focus_ppd else (_focus_ppd(fx, ppd) if fx else 0.0)
         if fx is not None and fppd > ppd * 1.5:
             try:
-                fsheet, fgot, fstamps, _fm, fcov = _cloud_mosaic(
-                    fx, fppd, max_tiles=focus_tiles, birds=birds, fits=fits)
+                fsheet, fgot, fstamps, _fm, fcov = _mosaic(
+                    fx, fppd, focus_tiles, fits=fits)
             except Exception as e:                             # noqa: BLE001
                 log.warning("satellite: the focus sheet failed (%s)", e)
                 fgot, fcov = [], None
@@ -1069,13 +1237,23 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                 else:
                     fine = _sheet(fsheet, fx,
                                   max(fstamps) if fstamps else "",
-                                  _sat_source(fgot), gray=True)
+                                  src_of(fgot), gray=not imagery)
                     if fine is not None:
                         sheets.append(fine)
                         stamps += fstamps
                         got = sorted(set(got) | set(fgot))
     if not sheets:
         return None
+    if imagery:
+        label = ("GeoColor imagery" if product == IMAGERY_PRODUCT
+                 else "Imagery · " + str(product))
+        return {"label": label,
+                "valid": max(stamps) if stamps else "",
+                "source": src_of(got),
+                "birds": got, "sheets": sheets,
+                # What the viewer reads to draw this at full alpha: the
+                # picture is the product here, not a veil over one.
+                "mode": SAT_MODE_IMAGERY, "opaque": True}
     return {"label": "Cloud tops (IR window)",
             "valid": max(stamps) if stamps else "",
             "source": _sat_source(got),
@@ -1592,14 +1770,19 @@ WANTS = ("sat", "radar", "nws")
 
 
 def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
-           sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None):
+           sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None,
+           sat_mode=SAT_MODE_CLOUD):
     """The three overlays as one wire object. A layer that was not asked
     for is ABSENT; one that was asked for and failed is None. The viewer
     reads the difference -- no switch versus a dead switch.
 
     `focus` is the box the reader is actually looking at. The raster layers
     add a second, much finer sheet over it; the hazards ignore it, being
-    geometry that is already crisp at any zoom."""
+    geometry that is already crisp at any zoom.
+
+    `sat_mode` is which satellite the bundle carries: the mesoanalysis
+    globe's translucent cloud veil (the default), or the Satellite & Radar
+    globe's full-color opaque imagery (SAT_MODE_IMAGERY)."""
     want = tuple(w for w in (want or ()) if w in WANTS)
     out = {"built": _now_z()}
     if focus is not None:
@@ -1607,7 +1790,7 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
     if "sat" in want:
         try:
             out["sat"] = satellite(extent, product=sat_product, ppd=sat_ppd,
-                                   focus=focus)
+                                   focus=focus, mode=sat_mode)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: satellite failed (%s)", e)
             out["sat"] = None
@@ -1644,6 +1827,11 @@ def main(argv=None):
                     help="lon/lat box (default: the world)")
     ap.add_argument("--sat-product", default=SAT_DEFAULT_PRODUCT,
                     help="SLIDER product code for the satellite layer")
+    ap.add_argument("--sat-mode", default=SAT_MODE_CLOUD,
+                    choices=(SAT_MODE_CLOUD, SAT_MODE_IMAGERY),
+                    help="the satellite reading: the mesoanalysis globe's "
+                         "translucent cloud veil, or the Satellite & Radar "
+                         "globe's full-color opaque imagery")
     ap.add_argument("--sat-ppd", type=float, default=SAT_PPD)
     ap.add_argument("--radar-ppd", type=float, default=RADAR_PPD)
     ap.add_argument("--focus", nargs=4, type=float,
@@ -1656,7 +1844,8 @@ def main(argv=None):
     data = bundle(extent=a.extent,
                   want=tuple(w.strip() for w in a.want.split(",")),
                   sat_product=a.sat_product, sat_ppd=a.sat_ppd,
-                  radar_ppd=a.radar_ppd, focus=a.focus)
+                  radar_ppd=a.radar_ppd, focus=a.focus,
+                  sat_mode=a.sat_mode)
     tmp = a.out + ".part"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, separators=(",", ":"))

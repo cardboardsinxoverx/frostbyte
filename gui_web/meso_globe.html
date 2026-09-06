@@ -199,6 +199,14 @@
      how solid the weather itself sits over the analysis, not about letting
      the map show through the picture. */
   var OV_ALPHA = {sat: 0.85, radar: 0.92};
+  /* ...except a layer that says it IS the product. The Satellite & Radar
+     globe's imagery bundle ships `opaque: true` on its sat layer: a
+     GeoColor mosaic is the map there, not a veil over one, and drawing the
+     planet at 85% put the theme's background through every ocean. */
+  function ovAlpha(k) {
+    if (OV && OV[k] && OV[k].opaque) return 1;
+    return OV_ALPHA[k] == null ? 1 : OV_ALPHA[k];
+  }
   var PICK = null;          /* the storm under the cursor, for the click */
   var _lblBoxes = [];       /* placed label boxes, for the declutter */
   var _pending = null;      /* what the launcher's poll will collect */
@@ -861,7 +869,7 @@
       var k = OV_KEYS[i];
       var o = ovAt(k, lon, lat);
       if (!o) continue;
-      var a = o[3] * (OV_ALPHA[k] == null ? 1 : OV_ALPHA[k]), ia = 1 - a;
+      var a = o[3] * ovAlpha(k), ia = 1 - a;
       if (!c) {
         c = _ovOut;
         var g = bgRGB();
@@ -885,7 +893,7 @@
     for (var i = 0; i < OV_KEYS.length; i++) {
       var k = OV_KEYS[i];
       if (!LY[k]) continue;
-      ctx.globalAlpha = OV_ALPHA[k] == null ? 1 : OV_ALPHA[k];
+      ctx.globalAlpha = ovAlpha(k);
       var sheets = ovSheets(k);
       for (var j = 0; j < sheets.length; j++) {
         var im = OVIMG[k + "#" + j], e = sheets[j].extent;
@@ -2691,9 +2699,13 @@
                  OV.sat ? ("Satellite \u00b7 " + (OV.sat.label || "IR"))
                         : "Satellite (unavailable)", OV.sat ? 1 : 0]);
     if ("radar" in OV)
+      /* Counted through ovSheets, which reads the modern sheets shape AND
+         the single-picture one a page baked before the insets. Keyed on
+         `.img` alone, every live sheets bundle got a dead disabled row --
+         echoes on the map that the rack refused to switch off. */
       rows.push(["check", "radar", null,
                  OV.radar ? "Radar" : "Radar (unavailable)",
-                 (OV.radar && OV.radar.img) ? 1 : 0]);
+                 ovSheets("radar").length]);
     var N = OV.nws;
     if ("nws" in OV) {
       rows.push(["check", "wwa", null, "Watches / warnings",
@@ -4899,12 +4911,20 @@
         "right-click one for what NHC or JTWC wrote · ✏ d draws";
       return;
     }
+    /* The jet swatches stay on every FIELD page (the export tests pin
+       that: a mesoanalysis capture keeps the legend it has always had) --
+       but a page with no tiles at all (the Satellite & Radar globe, a
+       storm build's first stage) has no analysis for them to be a legend
+       OF, and wore a key for four things that are not on the map. */
+    var jets = (D.tiles || []).length > 0;
     keysEl.innerHTML =
-      ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
-       '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
-       '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
-       '<span class="sw" style="background:' + JETC.SUP + '"></span>superposed'
-      ].join("&nbsp; ") + "<br>" +
+      (jets
+       ? ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
+          '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
+          '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
+          '<span class="sw" style="background:' + JETC.SUP +
+          '"></span>superposed'].join("&nbsp; ") + "<br>"
+       : "") +
       (GLOBAL_DATA
        ? "drag to spin · scroll to zoom — it stays the globe · " +
          "N / S for the polar discs · double-click to refit · ✏ d draws"
@@ -5109,8 +5129,30 @@
   };
 
   /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
-     view around the same centre at the same span. */
-  FB.onResize(function () {
+     view around the same centre at the same span.
+
+     Through FB.observe, NOT FB.onResize, and the difference is the whole
+     first frame. The boot draw runs at script-parse time, and a page this
+     size can reach it before the flex layout has given the canvas a box —
+     FB.fit then sizes the backing store 1x1, the entire product is drawn
+     into one pixel, CSS stretches that pixel across the pane (observed as
+     a solid-red planet: the last fill wins the pixel), and no WINDOW
+     resize ever follows to repaint it. That is the exact failure
+     FB.observe was written for: it fires once the element first HAS a
+     box, and again on every box change — Qt splitter drags and pane
+     shows included, which window resize misses entirely. */
+  FB.observe(cv, function () {
+    /* No-op when the boot fit already matched the box -- the observer's
+       initial callback and its box-settled one both land here, and
+       re-fitting an already-right canvas would draw the first frame
+       twice and reset an ortho zoom for nothing. The arithmetic mirrors
+       FB.fit's own, so "matched" means exactly "fit would change
+       nothing". */
+    var _d = window.devicePixelRatio || 1;
+    var _r = cv.getBoundingClientRect();
+    if (cv.width === Math.round(Math.max(1, Math.round(_r.width)) * _d) &&
+        cv.height === Math.round(Math.max(1, Math.round(_r.height)) * _d))
+      return;
     rackTopSoon();          /* the key plate rewraps; the rack follows it */
     if (mode !== "flat") { FB.fit(cv); fitOrtho(); draw(); return; }
     var cx = (view.lon0 + view.lon1) / 2, cy = (view.lat0 + view.lat1) / 2;
@@ -5296,6 +5338,12 @@
     return {ms: Math.round(ms * 10) / 10, mode: mode,
             span: Math.round(spanNow() * 10) / 10};
   };
+  /* The alpha a raster layer composites at — 1 for a bundle that declares
+     itself the product (the imagery globe's opaque GeoColor mosaic), the
+     house veil otherwise. Exposed for the readers FB_LAYER serves: a test
+     with no pixels to look at cannot otherwise tell the picture from an
+     85% picture. */
+  window.FB_OV_ALPHA = ovAlpha;
   /* Which sheets each raster layer is actually reading, FINEST FIRST -- the
      order ovAt consults them in, and therefore the order that decides which
      one owns a pixel. Exposed for the same readers FB_LAYER is: the panel,
