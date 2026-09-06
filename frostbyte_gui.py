@@ -20080,6 +20080,31 @@ class WeatherLauncherApp(QMainWindow):
                        "deck. The deck's own \U0001f4be Save files it in "
                        "the output tree.")
         act.triggered.connect(lambda _=False: self._meso_capture_view())
+        # The drawn discussions under the click. The page hands over
+        # IDENTITY (which MDs/MPDs cover the point, gated on the layer
+        # being on -- see meso_globe's discussionsAt); the words are
+        # fetched when somebody actually asks to read them, exactly the
+        # storm globe's right-click contract. Capped the way nothing else
+        # here is because stacked convective days can put four or five
+        # discussions over one county, and a menu is not a listing.
+        mds = det.get("mds") if isinstance(det.get("mds"), list) else []
+        mds = [h for h in mds if isinstance(h, dict) and h.get("pid")]
+        if mds:
+            menu.addSeparator()
+            for h in mds[:6]:
+                kind = str(h.get("k") or "md")
+                who = "WPC" if kind == "mpd" else "SPC"
+                label = str(h.get("label") or "").strip() or (
+                    ("MPD " if kind == "mpd" else "MD ")
+                    + str(h.get("num") or "").strip())
+                act = menu.addAction(
+                    f"\U0001f4c4 Read {who} {label} — what they wrote")
+                conc = str(h.get("concerning") or "").strip()
+                if conc:
+                    act.setToolTip(conc.capitalize())
+                act.triggered.connect(
+                    lambda _=False, hh=dict(h):
+                    self._meso_read_discussion(hh))
         try:
             plat, plon = float(det.get("lat")), float(det.get("lon"))
         except (TypeError, ValueError):
@@ -20278,6 +20303,52 @@ class WeatherLauncherApp(QMainWindow):
                            history=result.get("history"),
                            taf=result.get("taf"),
                            taf_why=result.get("taf_why"))
+
+        self._run_ai(_work, _done)
+
+    def _meso_read_discussion(self, h):
+        """A mesoscale discussion the reader asked to READ, off the globe's
+        point menu.
+
+        The same three shared pieces the storm discussions ride --
+        wwa_overlay's keyless IEM fetch for the words, StormTextWindow for
+        the display, a worker thread for the round trip -- so an MD read
+        off the globe is the product verbatim and attributed, in the
+        fixed-width font its columns were laid out for, not FrostByte's
+        summary of it. Fetched on the click rather than carried on the
+        polygon: an MD's text is kilobytes times every active discussion
+        on every overlay refresh, for a document almost nobody opens.
+        """
+        if not isinstance(h, dict):
+            return
+        kind = str(h.get("k") or "md")
+        who = "WPC" if kind == "mpd" else "SPC"
+        num = str(h.get("num") or "").strip()
+        label = str(h.get("label") or "").strip() or (
+            ("MPD " if kind == "mpd" else "MD ") + num)
+        long_name = ("Mesoscale Precipitation Discussion" if kind == "mpd"
+                     else "Mesoscale Discussion")
+        ident = {"id": label, "name": f"{long_name} {num}".strip()}
+        pid = str(h.get("pid") or "")
+        win = self._storm_text_window()
+        win.set_busy(who, ident["name"])
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+        def _work():
+            import wwa_overlay
+            return wwa_overlay.fetch_nws_text(pid)
+
+        def _done(text):
+            # '' is the fetch failing (fetch_nws_text's own contract) --
+            # an ACTIVE discussion always has text, so there is no
+            # "nothing published" case to word here.
+            if not text or not isinstance(text, str):
+                win.show_fetch_failed(ident, who)
+                return
+            win.show_products(ident, [{"source": who, "title": label,
+                                       "body": text, "age_h": None}])
 
         self._run_ai(_work, _done)
 

@@ -37,8 +37,9 @@ from:
                 serves both halves and the globe matches the drawn
                 radar products
     hazards     wwa_overlay.fetch_alerts / fetch_spc_watches /
-                fetch_spc_mcds / fetch_wpc_mpds -- the polygons and the
-                colors the WWA and Mesoscale Discussion charts use,
+                fetch_spc_mcds / fetch_wpc_mpds / fetch_spc_outlook --
+                the polygons and the colors the WWA, Mesoscale Discussion
+                and severe-outlook charts use,
                 shipped as GEOMETRY rather than as a picture, so the
                 browser draws them at whatever zoom you are at and the
                 hover can name the one under the cursor.
@@ -53,6 +54,7 @@ Wire format
                "sheets": [...]},
      "nws":   {"alerts": [{event, color, headline, id, rings:[[[lon,lat]..]]}],
                "watches": [...], "mcds": [...], "mpds": [...],
+               "outlooks": [{day, cat, label, color, rank, valid, rings}],
                "valid": "...", "extent": [...]},
      "built": "2026-09-05T20:44:00Z"}
 
@@ -1416,23 +1418,37 @@ def _polys_wire(rings, holes, tol=HAZARD_TOL_DEG):
     return outr, outh
 
 
+def _spc_stamp(s):
+    """'202609061200' -> '12Z 6 Sep': the outlook feed's own VALID format,
+    worded the way weather_maps._fmt_spc_time words it on the drawn outlook
+    charts, so the globe's key line and the chart header read the same."""
+    try:
+        dt = datetime.strptime(str(s), "%Y%m%d%H%M")
+        return f"{dt:%H}Z {dt.day} {dt:%b}"
+    except (TypeError, ValueError):
+        return ""
+
+
 def nws(extent=None, timeout=25, statements=True):
     """Everything the National Weather Service has out over `extent`, as
     colored polygons the browser draws.
 
-    Four feeds, the four the drawn hazard charts carry:
+    Five feeds, the five the drawn hazard charts carry:
 
-        alerts   every active watch / warning / advisory / statement, in
-                 wwa_overlay's own color decision (decide_alert_color), so
-                 a Tornado Warning is the same red here as on the WWA chart
-        watches  the SPC's severe/tornado watch parallelograms
-        mcds     SPC Mesoscale Discussions
-        mpds     WPC Mesoscale Precipitation Discussions
+        alerts    every active watch / warning / advisory / statement, in
+                  wwa_overlay's own color decision (decide_alert_color), so
+                  a Tornado Warning is the same red here as on the WWA chart
+        watches   the SPC's severe/tornado watch parallelograms
+        mcds      SPC Mesoscale Discussions
+        mpds      WPC Mesoscale Precipitation Discussions
+        outlooks  the SPC categorical convective outlooks, days 1-3, in
+                  SPC's own published fills -- the forecast CONTEXT the
+                  four live families above happen inside
 
     US-only, because the feeds are: `extent` defaults to the box the NWS
     actually issues over rather than the world, so a global overlay is not
     136 alerts filtered against a planet. A failure in any one feed logs
-    and leaves that list empty -- three hazard layers beat none.
+    and leaves that list empty -- four hazard layers beat none.
     """
     import wwa_overlay as W
     # The NWS's own reach: CONUS, Alaska, Hawaii, the territories and the
@@ -1443,6 +1459,7 @@ def nws(extent=None, timeout=25, statements=True):
     if (ext[1] - ext[0]) > 179.0:
         ext = us
     out = {"alerts": [], "watches": [], "mcds": [], "mpds": [],
+           "outlooks": [],
            "extent": [round(float(v), 3) for v in ext], "valid": ""}
     try:
         alerts, valid = W.fetch_alerts(ext, timeout=timeout,
@@ -1509,14 +1526,62 @@ def nws(extent=None, timeout=25, statements=True):
                 p = feat.get("properties", {}) or {}
                 num = str(p.get("product_num") or p.get("number") or
                           p.get("num") or "").strip()
+                # Identity beyond the number: the IEM product id is what the
+                # launcher fetches the discussion's own TEXT by when the
+                # right-click menu offers to read it, and the SPC's watch
+                # confidence is the one number the polygon is usually being
+                # hovered to learn.
+                pid = str(p.get("product_id") or "").strip()
+                try:
+                    conf = int(float(p.get("watch_confidence") or 0))
+                except (TypeError, ValueError):
+                    conf = 0
                 out[key].append({
                     "num": num, "color": color,
                     "label": (tagfmt % num) if num else tagfmt.split(" ")[0],
                     "concerning": str(p.get("concerning", "") or "").strip(),
                     "rings": _rings_wire(rings),
+                    **({"pid": pid} if pid else {}),
+                    **({"conf": conf} if conf else {}),
                 })
         except Exception as e:                                 # noqa: BLE001
             log.warning("nws: %s unavailable (%s)", key, e)
+    # The categorical outlooks, days 1-3. The .lyr feed is LAYERED -- each
+    # category's polygon still contains the higher ones nested inside it --
+    # so the wire keeps them sorted low risk to high per day and the viewer
+    # paints in list order, which reproduces SPC's own chart the same way
+    # the drawn outlook products do. The feed's own fill hex rides each
+    # feature; OUTLOOK_CATS only speaks when a feature arrives bare.
+    try:
+        for day in (1, 2, 3):
+            for feat in W.fetch_spc_outlook(day):
+                p = feat.get("properties", {}) or {}
+                cat = str(p.get("LABEL") or "").strip().upper()
+                if cat not in W.OUTLOOK_CATS:
+                    continue     # a sig-file style placeholder, not a band
+                long_lbl, fb_fill, rank = W.OUTLOOK_CATS[cat]
+                rings, holes = [], []
+                for poly in W._geojson_polys(feat.get("geometry")):
+                    if len(poly[0]) >= 3 and \
+                            W._ring_hits_extent(poly[0], ext):
+                        rings.append(poly[0])
+                        holes.append(poly[1:])
+                rings, holes = _polys_wire(rings, holes)
+                if not rings:
+                    continue
+                out["outlooks"].append({
+                    "day": day, "cat": cat,
+                    "label": str(p.get("LABEL2") or long_lbl),
+                    "color": str(p.get("fill") or fb_fill),
+                    "rank": rank,
+                    "valid": _spc_stamp(p.get("VALID")),
+                    "expire": _spc_stamp(p.get("EXPIRE")),
+                    "rings": rings,
+                    **({"holes": holes} if any(holes) else {}),
+                })
+        out["outlooks"].sort(key=lambda o: (o["day"], o["rank"]))
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("nws: SPC outlooks unavailable (%s)", e)
     return out
 
 
@@ -1608,7 +1673,8 @@ def main(argv=None):
                   f"{len(v.get('alerts', []))} alerts, "
                   f"{len(v.get('watches', []))} watches, "
                   f"{len(v.get('mcds', []))} MD, "
-                  f"{len(v.get('mpds', []))} MPD"))
+                  f"{len(v.get('mpds', []))} MPD, "
+                  f"{len(v.get('outlooks', []))} outlook bands"))
     log.info("wrote %s (%.1f MB)", a.out, os.path.getsize(a.out) / 1e6)
     return 0
 

@@ -331,3 +331,67 @@ def test_capture_rides_the_saves_own_road(win, monkeypatch):
         assert checked is not None and checked.text() in kept[0]
     finally:
         p.deleteLater()
+
+
+# ---------------------------------------------------------------------------
+# the discussions under the click
+# ---------------------------------------------------------------------------
+_MD = {"k": "md", "num": "2197", "label": "MD 2197",
+       "pid": "202609021251-KWNS-ACUS11-SWOMCD", "conf": 40,
+       "concerning": "SEVERE POTENTIAL...WATCH POSSIBLE"}
+
+
+def test_a_click_inside_a_discussion_offers_to_read_it(win, monkeypatch):
+    """The globe hands over IDENTITY (which MDs cover the point -- see
+    meso_globe's discussionsAt); the menu turns each into an offer to read
+    the document, worded by the office that wrote it. One that shipped
+    without a product id has nothing to fetch, so it gets no entry rather
+    than an entry that opens an empty window."""
+    monkeypatch.setattr(G.WeatherLauncherApp, "_meso_menu_show",
+                        lambda self, m: None)
+    win._on_meso_detail({"lat": 38.6, "lon": -98.2,
+                         "mds": [_MD,
+                                 {"k": "mpd", "num": "1175", "pid": "x-y-z",
+                                  "concerning": "HEAVY RAINFALL"},
+                                 {"k": "md", "num": "9999"}]})
+    acts = [a for a in win._meso_ctx_menu.actions()
+            if "Read " in (a.text() or "")]
+    assert len(acts) == 2, [a.text() for a in acts]
+    assert "SPC MD 2197" in acts[0].text()
+    assert "WPC MPD 1175" in acts[1].text()
+    assert "Severe potential" in acts[0].toolTip()
+    win._on_meso_detail({"lat": 38.6, "lon": -98.2})
+    assert not [a for a in win._meso_ctx_menu.actions()
+                if "Read " in (a.text() or "")]
+
+
+def test_reading_a_discussion_is_verbatim_and_attributed(win, monkeypatch):
+    """The window is the storm discussions' own -- fixed-width, titled by
+    the product, sourced to the office -- and the words are wwa_overlay's
+    keyless IEM fetch, never a summary."""
+    import wwa_overlay
+    asked = []
+    monkeypatch.setattr(wwa_overlay, "fetch_nws_text",
+                        lambda pid, **kw: asked.append(pid) or
+                        "Mesoscale Discussion 2197\nDISCUSSION...words")
+    monkeypatch.setattr(G.WeatherLauncherApp, "_run_ai",
+                        lambda self, fn, done: done(fn()))
+    win._meso_read_discussion(dict(_MD))
+    assert asked == [_MD["pid"]]
+    w = win._stormtextwin
+    assert w._tabs.count() == 1 and w._tabs.tabText(0) == "MD 2197"
+    assert "DISCUSSION...words" in w._tabs.widget(0).toPlainText()
+    assert "Mesoscale Discussion 2197" in w._head.text()
+    assert "SPC" in w._sub.text()
+
+
+def test_a_dead_text_fetch_says_so_instead_of_an_empty_window(win,
+                                                              monkeypatch):
+    import wwa_overlay
+    monkeypatch.setattr(wwa_overlay, "fetch_nws_text", lambda pid, **kw: "")
+    monkeypatch.setattr(G.WeatherLauncherApp, "_run_ai",
+                        lambda self, fn, done: done(fn()))
+    win._meso_read_discussion(dict(_MD))
+    w = win._stormtextwin
+    assert w._tabs.count() == 0
+    assert "Could not reach" in w._sub.text()

@@ -147,8 +147,12 @@
   var LY = {env: "sst", iso: true, storms: true, invest: true, hist: true,
             fcst: true, cone: true, r34: true, det: false, ens: false,
             cons: false, radii: false, gtwo: true, names: true,
-            /* the live overlays (see OV below) */
+            /* the live overlays (see OV below). otlkday is which SPC
+               outlook day the otlk switch shows -- a NUMBER among booleans,
+               because "outlook on" and "which day" are one layer's two
+               questions and a pair of keys beats three fake layers. */
             sat: false, radar: false, wwa: false, spcww: false, disc: false,
+            otlk: false, otlkday: 1,
             /* the road net -- baked, not live, but a switch all the same */
             roads: false,
             /* the product's own fill. On, obviously: it is the product.
@@ -1808,6 +1812,40 @@
     _chipBoxes = [];                   /* one occupancy list per frame */
     var lw = vspan > 120 ? 1.0 : vspan > 40 ? 1.4 : 1.8;
     var fa = hzFillAlpha(vspan);
+    /* The SPC categorical outlook first, UNDER everything: it is the day's
+       forecast context and the watches, discussions and warnings are the
+       weather happening inside it. The wire arrives layered and sorted low
+       risk to high (see fb_globe_overlays.nws), so painting in list order
+       stacks the translucent fills and a deeper category reads deeper --
+       the ladder SPC's own chart draws, bought here by paint order alone. */
+    if (LY.otlk && N.outlooks && N.outlooks.length) {
+      var oday = LY.otlkday || 1;
+      for (var oi = 0; oi < N.outlooks.length; oi++) {
+        var O = N.outlooks[oi];
+        if (O.day !== oday) continue;
+        for (var orr = 0; orr < O.rings.length; orr++) {
+          if (!polyPath(inFrame(O.rings[orr]))) continue;
+          var ohs = (O.holes && O.holes[orr]) || [];
+          for (var oh = 0; oh < ohs.length; oh++)
+            polyPath(inFrame(ohs[oh]), true);
+          ctx.fillStyle = hexA(O.color, fa);
+          ctx.fill("evenodd");
+          ctx.strokeStyle = "rgba(0,0,0,.5)";
+          ctx.lineWidth = lw + 1.2;
+          ctx.stroke();
+          ctx.strokeStyle = O.color;
+          ctx.lineWidth = lw;
+          ctx.stroke();
+        }
+        /* the category's own name on the chip, zoom-gated like the watch
+           numbers: TSTM across a world frame is a label nobody can use */
+        if (vspan < 90) {
+          var ocen = ringCentre(O.rings);
+          var oq = ocen ? PT(frameLon(ocen[0]), ocen[1]) : null;
+          if (oq && oq[2]) chip(oq[0], oq[1], O.cat, O.color);
+        }
+      }
+    }
     if (LY.wwa && N.alerts && N.alerts.length) {
       var list = N.alerts.slice().sort(function (a, b) {
         return (HZ_ORDER[a.tier] || 0) - (HZ_ORDER[b.tier] || 0);
@@ -2017,12 +2055,56 @@
                (N.watches[i].number ? "  ·  WW " + N.watches[i].number
                                     : ""), true);
     if (LY.disc) {
+      /* A discussion is hovered to learn what it is ABOUT, and the feed
+         says so in one line ("SEVERE POTENTIAL...WATCH POSSIBLE") plus the
+         SPC's own watch odds -- both ride the wire, so both ride the
+         readout instead of a bare number that sends the reader elsewhere. */
       for (i = 0; i < ((N.mcds) ? N.mcds.length : 0); i++)
-        consider(N.mcds[i], "SPC " + (N.mcds[i].label || "MD"), true);
+        consider(N.mcds[i], "SPC " + (N.mcds[i].label || "MD") +
+                 (N.mcds[i].concerning
+                    ? "  ·  " + N.mcds[i].concerning : "") +
+                 (N.mcds[i].conf ? " (" + N.mcds[i].conf + "%)" : ""), true);
       for (i = 0; i < ((N.mpds) ? N.mpds.length : 0); i++)
-        consider(N.mpds[i], "WPC " + (N.mpds[i].label || "MPD"), true);
+        consider(N.mpds[i], "WPC " + (N.mpds[i].label || "MPD") +
+                 (N.mpds[i].concerning
+                    ? "  ·  " + N.mpds[i].concerning : ""), true);
+    }
+    if (LY.otlk && N.outlooks) {
+      /* Only the day on display: the reader is pointing at a painted band,
+         and naming tomorrow's category under today's fill would cross the
+         two. Nested bands sort themselves out by the smallest-span rule --
+         the ENH ring sits inside the SLGT ring and wins there. */
+      for (i = 0; i < N.outlooks.length; i++)
+        consider(N.outlooks[i],
+                 (N.outlooks[i].label || N.outlooks[i].cat) +
+                 "  ·  SPC Day " + N.outlooks[i].day + " outlook",
+                 N.outlooks[i].day === (LY.otlkday || 1));
     }
     return best;
+  }
+
+  /* The discussions covering a point, as IDENTITY rather than prose: the
+     right-click menu offers to read each one, and fetching what SPC or WPC
+     actually wrote is the launcher's business (the page holds polygons,
+     not products -- see wwa_overlay.fetch_nws_text). Gated on the layer
+     switch like the hover, because a menu entry for geometry nobody can
+     see answers a question the map never asked. */
+  function discussionsAt(lon, lat) {
+    var N = OV && OV.nws, out = [], i, r;
+    if (!N || !LY.disc) return out;
+    function scan(set, kind) {
+      for (i = 0; i < (set || []).length; i++) {
+        var f = set[i], hit = false;
+        for (r = 0; r < (f.rings || []).length && !hit; r++)
+          if (ringHas(f.rings[r], lon, lat)) hit = true;
+        if (hit) out.push({k: kind, num: f.num || "", label: f.label || "",
+                           pid: f.pid || "", conf: f.conf || 0,
+                           concerning: f.concerning || ""});
+      }
+    }
+    scan(N.mcds, "md");
+    scan(N.mpds, "mpd");
+    return out;
   }
 
   /* The cyclone glyph: a disc in the intensity's own color under two
@@ -2543,6 +2625,11 @@
     if (c) out.center = c;
     var o = obsAt(px, py);
     if (o) out.obs = o;
+    /* The drawn discussions under the click: the one polygon family on a
+       FIELD page with a document behind it, so the point's menu can offer
+       the document -- "read MD 2197" -- beside the numbers. */
+    var dsc = discussionsAt(lon, lat);
+    if (dsc.length) out.mds = dsc;
     return out;
   }
 
@@ -2615,6 +2702,19 @@
                  N ? (N.watches || []).length : 0]);
       n = N ? (N.mcds || []).length + (N.mpds || []).length : 0;
       rows.push(["check", "disc", null, "Discussions (MD/MPD)", n]);
+      /* The SPC outlook: one switch for the layer, and a day rung that
+         only unfolds while it is on -- three radios under a layer that is
+         off would be rack noise about nothing. The counts are per DAY, so
+         a Day 3 the SPC has drawn nothing on gets a dead rung rather than
+         a click that silently paints nothing. */
+      var OT = (N && N.outlooks) || [], od = [0, 0, 0, 0];
+      for (q = 0; q < OT.length; q++)
+        if (OT[q].day >= 1 && OT[q].day <= 3) od[OT[q].day]++;
+      rows.push(["check", "otlk", null, "Convective outlook (SPC)",
+                 OT.length]);
+      if (OT.length && LY.otlk)
+        for (q = 1; q <= 3; q++)
+          rows.push(["radio", "otlkday", String(q), "Day " + q, od[q]]);
     }
     return rows;
   }
@@ -2723,13 +2823,19 @@
       var r = rows[i];
       if (r[0] === "grp") { html.push('<div class="grp">' + r[1] + "</div>"); continue; }
       var key = r[1], val = r[2], label = r[3], n = r[4];
-      var on = (r[0] === "radio") ? (effEnv() === val) : !!LY[key];
+      /* Radios group by their KEY: env came first, the outlook's day rung
+         second, and hardcoding name="env" put a day click in the
+         environment group where it unchecked the field. */
+      var on = (r[0] === "radio")
+        ? (key === "env" ? (effEnv() === val)
+                         : String(LY[key]) === String(val))
+        : !!LY[key];
       var dead = !n;
       html.push('<label class="' + (dead ? "dead" : on ? "" : "off") +
                 '" data-k="' + key + '" data-v="' + (val === null ? "" : val) +
                 '" data-t="' + r[0] + '">' +
                 '<input type="' + (r[0] === "radio" ? "radio" : "checkbox") +
-                '"' + (r[0] === "radio" ? ' name="env"' : "") +
+                '"' + (r[0] === "radio" ? ' name="' + key + '"' : "") +
                 (on ? " checked" : "") + (dead ? " disabled" : "") + ">" +
                 label + (n > 1 ? ' <span class="cnt">' + n + "</span>" : "") +
                 "</label>");
@@ -2740,11 +2846,27 @@
     for (i = 0; i < labels.length; i++) {
       labels[i].addEventListener("change", function (ev) {
         var lab = ev.currentTarget;
-        setLayer(lab.getAttribute("data-k"),
-                 lab.getAttribute("data-t") === "radio"
-                   ? lab.getAttribute("data-v") : !!ev.target.checked);
+        rackSet(lab.getAttribute("data-k"),
+                lab.getAttribute("data-t") === "radio"
+                  ? lab.getAttribute("data-v") : !!ev.target.checked);
       });
     }
+  }
+
+  /* Which layer keys the READER has set from the rack since the page
+     loaded. The panel re-arms its layer flags after every bundle refresh
+     and payload swap (it cannot tell a swap from a fresh page, and a fresh
+     page starts all-off) -- and its own contract says a rack choice is not
+     argued with. So a rack gesture marks its key, a SOFT push from the
+     panel yields to the mark, and a HARD push (a real panel gesture, which
+     supersedes the rack's word) clears it. Without this the Convective
+     outlook re-ticked itself on every overlay refresh. */
+  var LY_TOUCHED = {};
+  /* The rack's own gesture -- exported below for the same reason FB_LAYER
+     is: the headless harness has no pointer to click a rack row with. */
+  function rackSet(key, val) {
+    LY_TOUCHED[key] = true;
+    setLayer(key, val);
   }
 
   /* The switch itself, as a FUNCTION rather than as an event handler.
@@ -2769,6 +2891,18 @@
       draw();
       return;
     }
+    if (key === "otlkday") {
+      /* A NUMBER, not a boolean: which SPC outlook day the otlk layer
+         shows. The stamp names the day it is stamping, so setKeys re-runs
+         with it. */
+      var d = parseInt(val, 10);
+      LY.otlkday = (d >= 1 && d <= 3) ? d : 1;
+      setKeys();
+      rackTopSoon();
+      syncRack();
+      draw();
+      return;
+    }
     if (!(key in LY)) return;
     LY[key] = !!val;
     /* An overlay switch changes what the key line has to caveat -- the
@@ -2779,9 +2913,14 @@
     if (key === "fill") {
       COMP = null; COMPn = -1;   /* the sheet is painted per fill state */
     }
+    if (key === "otlk") {
+      /* the day rung unfolds under the switch only while it is on, so the
+         rack is rebuilt rather than resynced -- the Isotherms row's rule */
+      buildRack();
+    }
     if (key === "sat" || key === "radar" || key === "wwa" ||
-        key === "spcww" || key === "disc" || key === "roads" ||
-        key === "fill") {
+        key === "spcww" || key === "disc" || key === "otlk" ||
+        key === "roads" || key === "fill") {
       setKeys();
       rackTopSoon();
     }
@@ -2800,7 +2939,10 @@
       if (!inp || lab.className === "dead") continue;
       var key = lab.getAttribute("data-k");
       inp.checked = (lab.getAttribute("data-t") === "radio")
-        ? (effEnv() === lab.getAttribute("data-v")) : !!LY[key];
+        ? (key === "env"
+             ? effEnv() === lab.getAttribute("data-v")
+             : String(LY[key]) === lab.getAttribute("data-v"))
+        : !!LY[key];
       lab.className = inp.checked ? "" : "off";
     }
   }
@@ -4785,6 +4927,20 @@
       bits.push("radar " + OV.radar.valid);
     if ((LY.wwa || LY.spcww || LY.disc) && OV.nws && OV.nws.valid)
       bits.push("NWS " + OV.nws.valid);
+    /* The outlook is a FORECAST riding a live wire: its stamp is the
+       product's own valid day, not the fetch's clock, and it changes when
+       the day rung does -- which is why setLayer re-runs setKeys for
+       otlkday. */
+    if (LY.otlk && OV.nws && (OV.nws.outlooks || []).length) {
+      var oday = LY.otlkday || 1, oi;
+      for (oi = 0; oi < OV.nws.outlooks.length; oi++)
+        if (OV.nws.outlooks[oi].day === oday) {
+          bits.push("SPC Day " + oday + " outlook" +
+                    (OV.nws.outlooks[oi].valid
+                       ? " valid " + OV.nws.outlooks[oi].valid : ""));
+          break;
+        }
+    }
     return bits.length ? "<br>" + bits.join(" · ") : "";
   }
 
@@ -5037,13 +5193,17 @@
          under a rainbow.
 
          `env` is skipped: it names a tile, not a boolean, and lives on the
-         storm page's radio rather than in this list. */
+         storm page's radio rather than in this list. `otlkday` is skipped
+         for the same reason -- a day among flags -- and arrives as the
+         bundle's own key instead (see fb_mapwin._write_baked). */
       if (OV.on) {
         for (var ok in LY) {
-          if (ok === "env" || !LY.hasOwnProperty(ok)) continue;
+          if (ok === "env" || ok === "otlkday" ||
+              !LY.hasOwnProperty(ok)) continue;
           LY[ok] = OV.on.indexOf(ok) >= 0;
         }
       }
+      if (OV.otlkday >= 1 && OV.otlkday <= 3) LY.otlkday = OV.otlkday;
       ovDecode();
     }
     applyChrome();
@@ -5069,11 +5229,23 @@
   window.FB_LOAD = function (payload) { loadPayload(payload, false); };
   /* Drive a layer from outside the page: FB_LAYER("cone", false),
      FB_LAYER("env", "sst"). Returns the layer state so a caller can read
-     what a storm page is currently showing. */
-  window.FB_LAYER = function (key, val) {
-    if (key !== undefined) setLayer(key, val);
+     what a storm page is currently showing.
+
+     `soft` is the panel's re-arm voice (see LY_TOUCHED): a soft push
+     yields to a key the reader has set from the rack since the page
+     loaded, where a hard push -- a real gesture, somewhere -- supersedes
+     the rack's word and clears its mark. */
+  window.FB_LAYER = function (key, val, soft) {
+    if (key !== undefined) {
+      if (soft && LY_TOUCHED[key]) return LY;
+      if (!soft) delete LY_TOUCHED[key];
+      setLayer(key, val);
+    }
     return LY;
   };
+  /* The rack's own gesture, for the callers with no pointer to click a
+     rack row with -- the same readers FB_LAYER serves. */
+  window.FB_RACK = function (key, val) { rackSet(key, val); return LY; };
   window.FB_BOX = function (on) {
     on = !!on;
     if (on === FB_BOX_ON) return;

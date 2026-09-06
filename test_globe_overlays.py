@@ -378,7 +378,8 @@ def test_the_hazards_wear_wwa_overlays_own_colours():
          mock.patch.object(W, "_build_zone_alerts", return_value=[]), \
          mock.patch.object(W, "fetch_spc_watches", return_value=[]), \
          mock.patch.object(W, "fetch_spc_mcds", return_value=[]), \
-         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]):
+         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]), \
+         mock.patch.object(W, "fetch_spc_outlook", return_value=[]):
         out = GO.nws([-130, -60, 20, 55])
     assert len(out["alerts"]) == 1
     a = out["alerts"][0]
@@ -420,7 +421,8 @@ def test_a_coastal_tc_watch_ships_its_zones_not_its_cap_sketch():
                            return_value={"HIZ001": [dense]}), \
          mock.patch.object(W, "fetch_spc_watches", return_value=[]), \
          mock.patch.object(W, "fetch_spc_mcds", return_value=[]), \
-         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]):
+         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]), \
+         mock.patch.object(W, "fetch_spc_outlook", return_value=[]):
         out = GO.nws([-180, -60, 5, 75])
     assert len(out["alerts"]) == 1, [a["event"] for a in out["alerts"]]
     a = out["alerts"][0]
@@ -660,7 +662,8 @@ def test_the_wire_ships_the_hole_with_its_ring():
                            return_value=([annulus, plain], "20:42 UTC")), \
          mock.patch.object(W, "fetch_spc_watches", return_value=[]), \
          mock.patch.object(W, "fetch_spc_mcds", return_value=[]), \
-         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]):
+         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]), \
+         mock.patch.object(W, "fetch_spc_outlook", return_value=[]):
         out = GO.nws([-180, -60, 5, 75])
     got = {a["id"]: a for a in out["alerts"]}
     assert set(got) == {"x", "y"}
@@ -685,6 +688,7 @@ def test_a_world_ask_narrows_the_hazards_to_the_nws(monkeypatch):
     monkeypatch.setattr(W, "fetch_spc_watches", lambda *a, **k: [])
     monkeypatch.setattr(W, "fetch_spc_mcds", lambda *a, **k: [])
     monkeypatch.setattr(W, "fetch_wpc_mpds", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_outlook", lambda *a, **k: [])
     out = GO.nws(GO.WORLD_EXTENT)
     assert seen["extent"][1] <= -60, seen["extent"]
     assert out["extent"] == [round(v, 3) for v in seen["extent"]]
@@ -699,9 +703,98 @@ def test_one_feed_failing_does_not_take_the_others_with_it():
          mock.patch.object(W, "fetch_spc_watches",
                            side_effect=RuntimeError("IEM down")), \
          mock.patch.object(W, "fetch_spc_mcds", return_value=[]), \
-         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]):
+         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]), \
+         mock.patch.object(W, "fetch_spc_outlook",
+                           side_effect=RuntimeError("SPC down")):
         out = GO.nws([-130, -60, 20, 55])
     assert out["watches"] == [] and out["valid"] == "00:00 UTC"
+    assert out["outlooks"] == [], "a dead outlook feed took the list with it"
+
+
+def _otlk_feat(label, ring, fill=None, label2=None, valid="202609061200"):
+    return {"geometry": {"type": "Polygon", "coordinates": [ring]},
+            "properties": {"LABEL": label,
+                           **({"LABEL2": label2} if label2 else {}),
+                           **({"fill": fill} if fill else {}),
+                           "VALID": valid, "EXPIRE": "202609071200"}}
+
+
+def test_the_outlook_ships_sorted_in_spcs_own_colours(monkeypatch):
+    """The .lyr feed is layered -- each category still contains the higher
+    ones -- so the wire's whole contract with the viewer is ORDER: low risk
+    to high per day, painted as given. The feed's own fill hex wins over the
+    fallback table, LABEL2 over the table's long name, and the sig-file
+    style placeholder features (a LABEL no category owns) never ship."""
+    import wwa_overlay as W
+    sq = [[-100, 30], [-95, 30], [-95, 35], [-100, 35], [-100, 30]]
+    inner = [[-99, 31], [-96, 31], [-96, 34], [-99, 34], [-99, 31]]
+
+    def _otlk(day, **kw):
+        if day == 1:      # arrives high-first to prove the sort is ours
+            return [_otlk_feat("SLGT", inner, fill="#FFE066",
+                               label2="Slight Risk"),
+                    _otlk_feat("TSTM", sq, fill="#C1E9C1"),
+                    _otlk_feat("", sq), _otlk_feat("SIGN", sq)]
+        if day == 2:
+            return [_otlk_feat("MRGL", sq, valid="202609071200")]
+        return []
+    monkeypatch.setattr(W, "fetch_alerts", lambda *a, **k: ([], "00:00 UTC"))
+    monkeypatch.setattr(W, "fetch_spc_watches", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_mcds", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_wpc_mpds", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_outlook", _otlk)
+    out = GO.nws([-130, -60, 20, 55])
+    assert [(o["day"], o["cat"]) for o in out["outlooks"]] == \
+        [(1, "TSTM"), (1, "SLGT"), (2, "MRGL")]
+    tstm, slgt, mrgl = out["outlooks"]
+    assert slgt["color"] == "#FFE066" and slgt["label"] == "Slight Risk"
+    assert slgt["rank"] == 3 and tstm["rank"] == 1
+    # the feature that arrived bare wears the fallback table's fill and name
+    assert mrgl["color"] == W.OUTLOOK_CATS["MRGL"][1]
+    assert mrgl["label"] == W.OUTLOOK_CATS["MRGL"][0]
+    assert tstm["valid"] == "12Z 6 Sep" and mrgl["valid"] == "12Z 7 Sep"
+
+
+def test_an_outlook_off_the_map_stays_off_the_wire(monkeypatch):
+    """A Europe globe has no business carrying the CONUS outlook."""
+    import wwa_overlay as W
+    sq = [[-100, 30], [-95, 30], [-95, 35], [-100, 35], [-100, 30]]
+    monkeypatch.setattr(W, "fetch_alerts", lambda *a, **k: ([], "00:00 UTC"))
+    monkeypatch.setattr(W, "fetch_spc_watches", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_mcds", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_wpc_mpds", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_outlook",
+                        lambda day, **kw: [_otlk_feat("TSTM", sq)]
+                        if day == 1 else [])
+    out = GO.nws([-20, 40, 35, 65])
+    assert out["outlooks"] == []
+
+
+def test_a_discussion_carries_its_document_id(monkeypatch):
+    """The polygon is how you find an MD; the product id is how you READ it
+    (wwa_overlay.fetch_nws_text). Both ride the wire together, with the
+    SPC's watch odds -- and a record without them ships without them rather
+    than shipping empty keys."""
+    import wwa_overlay as W
+    ring = [[-100, 30], [-95, 30], [-95, 35], [-100, 35], [-100, 30]]
+    feats = [{"geometry": {"type": "Polygon", "coordinates": [ring]},
+              "properties": {"num": 2197, "concerning":
+                             "SEVERE POTENTIAL...WATCH POSSIBLE",
+                             "product_id": "202609021251-KWNS-ACUS11-SWOMCD",
+                             "watch_confidence": 40.0}},
+             {"geometry": {"type": "Polygon", "coordinates": [ring]},
+              "properties": {"num": 2198}}]
+    monkeypatch.setattr(W, "fetch_alerts", lambda *a, **k: ([], "00:00 UTC"))
+    monkeypatch.setattr(W, "fetch_spc_watches", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_mcds", lambda *a, **k: feats)
+    monkeypatch.setattr(W, "fetch_wpc_mpds", lambda *a, **k: [])
+    monkeypatch.setattr(W, "fetch_spc_outlook", lambda *a, **k: [])
+    out = GO.nws([-130, -60, 20, 55])
+    assert len(out["mcds"]) == 2
+    full, bare = out["mcds"]
+    assert full["pid"] == "202609021251-KWNS-ACUS11-SWOMCD"
+    assert full["conf"] == 40
+    assert "pid" not in bare and "conf" not in bare
 
 
 def test_a_fine_sheet_inherits_the_worlds_fit_where_it_cannot_make_one():
@@ -978,8 +1071,21 @@ BUNDLE = {
                          "color": "#FFFF00", "is_pds": False,
                          "rings": [_ring(-80, 34, 3.0)]}],
             "mcds": [{"num": "1900", "label": "MD 1900", "color": "#B026FF",
+                      "concerning": "SEVERE POTENTIAL...WATCH POSSIBLE",
+                      "conf": 40, "pid": "202609052000-KWNS-ACUS11-SWOMCD",
                       "rings": [_ring(-84.5, 37.5, 1.0)]}],
-            "mpds": []},
+            "mpds": [],
+            # layered and pre-sorted low risk to high, the wire's contract
+            "outlooks": [
+                {"day": 1, "cat": "TSTM", "label": "General Thunderstorms",
+                 "color": "#C1E9C1", "rank": 1, "valid": "12Z 5 Sep",
+                 "rings": [_ring(-81, 34, 4.0)]},
+                {"day": 1, "cat": "SLGT", "label": "Slight Risk",
+                 "color": "#FFE066", "rank": 3, "valid": "12Z 5 Sep",
+                 "rings": [_ring(-81, 34, 1.5)]},
+                {"day": 2, "cat": "MRGL", "label": "Marginal Risk",
+                 "color": "#66A366", "rank": 2, "valid": "12Z 6 Sep",
+                 "rings": [_ring(-80, 33, 2.0)]}]},
 }
 
 
@@ -1047,7 +1153,7 @@ def test_the_rack_opens_on_a_mesoanalysis_page(page):
     """)
     assert "fill" in got["before"] and "roads" in got["before"]
     assert got["after"] == ["fill", "roads", "sat", "radar", "wwa",
-                            "spcww", "disc"]
+                            "spcww", "disc", "otlk"]
 
 
 def test_a_layer_that_failed_upstream_gets_a_dead_row(page):
@@ -1094,6 +1200,160 @@ def test_the_three_hazard_families_switch_separately(page):
     """)
     assert got["ww"] == {"watch": 1, "md": 0, "warn": 0}
     assert got["md"] == {"watch": 0, "md": 1}
+
+
+def test_the_panels_re_arm_does_not_argue_with_the_rack(page):
+    """The panel re-pushes its layer flags after every bundle refresh and
+    payload swap -- it cannot tell a swap from a fresh page. Its own
+    contract says a rack choice is not argued with, and the soft push is
+    how: it yields to a key the reader has set from the rack (the outlook
+    kept re-ticking itself on every overlay refresh without this), still
+    arms an untouched key in full, and a HARD push -- a real panel gesture
+    -- supersedes the rack's word and clears its mark."""
+    got = _run(page, """
+      r.window.FB_OVERLAY(BUNDLE);
+      r.window.FB_LAYER('otlk', true, true);   // arming a fresh page
+      const armed = r.window.FB_LAYER().otlk;
+      r.window.FB_RACK('otlk', false);         // the reader unticks on the map
+      r.window.FB_LAYER('otlk', true, true);   // the rota re-arms
+      const held = r.window.FB_LAYER().otlk;
+      r.window.FB_LAYER('wwa', true, true);    // an untouched key still arms
+      const wwa = r.window.FB_LAYER().wwa;
+      r.window.FB_LAYER('otlk', true);         // a real panel gesture wins...
+      const hard = r.window.FB_LAYER().otlk;
+      r.window.FB_LAYER('otlk', false, true);  // ...and clears the mark
+      const cleared = r.window.FB_LAYER().otlk;
+      r.window.FB_LAYER('wwa', false); r.window.FB_LAYER('otlk', false);
+      console.log(JSON.stringify({armed: armed, held: held, wwa: wwa,
+                                  hard: hard, cleared: cleared}));
+    """)
+    assert got["armed"] is True, "a soft push failed to arm a fresh page"
+    assert got["held"] is False, "the re-arm re-ticked what the reader unticked"
+    assert got["wwa"] is True
+    assert got["hard"] is True
+    assert got["cleared"] is False, "the hard push left the rack's mark behind"
+
+
+def test_the_outlook_paints_one_day_layered_low_to_high(page):
+    """The wire arrives sorted low risk to high and the viewer paints in
+    list order, so the Slight fill lands ON the General-thunder fill --
+    SPC's ladder by paint order alone. Only the day on the rung draws:
+    today's Slight and tomorrow's Marginal on one map would be two
+    forecasts wearing one legend."""
+    got = _run(page, """
+      r.window.FB_OVERLAY(BUNDLE);
+      reset(); r.window.FB_LAYER('otlk', true);
+      const d1 = {tstm: strokes('#C1E9C1'), slgt: strokes('#FFE066'),
+                  mrgl: strokes('#66A366')};
+      const order = ops().filter(o => o.op === 'stroke' &&
+                                 ['#C1E9C1', '#FFE066'].indexOf(o.stroke) >= 0)
+                         .map(o => o.stroke);
+      reset(); r.window.FB_LAYER('otlkday', '2');
+      const d2 = {tstm: strokes('#C1E9C1'), mrgl: strokes('#66A366')};
+      reset(); r.window.FB_LAYER('otlk', false);
+      const off = {tstm: strokes('#C1E9C1'), mrgl: strokes('#66A366')};
+      console.log(JSON.stringify({d1: d1, order: order, d2: d2, off: off}));
+    """)
+    assert got["d1"] == {"tstm": 1, "slgt": 1, "mrgl": 0}
+    assert got["order"] == ["#C1E9C1", "#FFE066"], \
+        "the Slight band went under the General-thunder fill"
+    assert got["d2"] == {"tstm": 0, "mrgl": 1}
+    assert got["off"] == {"tstm": 0, "mrgl": 0}
+
+
+def test_the_day_rung_unfolds_only_while_the_outlook_is_on(page):
+    """Three radios under a switched-off layer would be rack noise about
+    nothing -- and a day the SPC has drawn nothing on gets a dead rung, not
+    a click that silently paints nothing."""
+    got = _run(page, """
+      r.window.FB_OVERLAY(BUNDLE);
+      const closed = rack().filter(k => k === 'otlkday').length;
+      r.window.FB_LAYER('otlk', true);
+      const open = rack().filter(k => k === 'otlkday').length;
+      const deadDays = (r.el('lay').innerHTML.match(
+          /class="dead"[^>]*data-k="otlkday"[^>]*data-v="([0-9])"/g) || [])
+          .map(x => x.match(/data-v="([0-9])"/)[1]);
+      r.window.FB_LAYER('otlk', false);
+      console.log(JSON.stringify({closed: closed, open: open,
+                                  deadDays: deadDays,
+                                  reclosed: rack()
+                                    .filter(k => k === 'otlkday').length}));
+    """)
+    assert got["closed"] == 0 and got["open"] == 3 and got["reclosed"] == 0
+    assert got["deadDays"] == ["3"], "the empty Day 3 grew a live rung"
+
+
+def test_the_hover_names_the_outlook_band_and_the_days_stay_apart(page):
+    """The nested bands sort themselves out by the smallest-span rule (the
+    Slight ring sits inside the General-thunder ring and wins there), and
+    the day not on display stays out of the readout however live its
+    geometry is."""
+    got = _run(page, """
+      r.window.FB_OVERLAY(BUNDLE);
+      r.window.FB_LAYER('otlk', true);
+      const slgt = r.window.FB_HAZARD_AT(-81, 34);
+      const tstm = r.window.FB_HAZARD_AT(-84, 31);
+      r.window.FB_LAYER('otlkday', '2');
+      const d2 = r.window.FB_HAZARD_AT(-80, 33);
+      const d1gone = r.window.FB_HAZARD_AT(-84, 31);
+      r.window.FB_LAYER('otlk', false);
+      console.log(JSON.stringify({slgt: slgt, tstm: tstm, d2: d2,
+                                  d1gone: d1gone}));
+    """)
+    assert got["slgt"] == "Slight Risk  ·  SPC Day 1 outlook"
+    assert got["tstm"] and got["tstm"].startswith("General Thunderstorms")
+    assert got["d2"] == "Marginal Risk  ·  SPC Day 2 outlook"
+    assert got["d1gone"] is None, "yesterday's rung still answers the hover"
+
+
+def test_the_hover_says_what_a_discussion_is_concerning(page):
+    """An MD is hovered to learn what it is ABOUT, and the feed says so in
+    one line plus the SPC's own watch odds. Both ride the readout."""
+    got = _run(page, """
+      r.window.FB_OVERLAY(BUNDLE);
+      r.window.FB_LAYER('disc', true);
+      console.log(JSON.stringify({md: r.window.FB_HAZARD_AT(-84.5, 37.5)}));
+    """)
+    assert got["md"] == ("SPC MD 1900  ·  SEVERE POTENTIAL..."
+                        "WATCH POSSIBLE (40%)")
+
+
+def test_a_right_click_inside_a_discussion_hands_over_its_identity(regional):
+    """The point menu offers "read MD 1900", and everything the launcher
+    needs to fetch and title the document rides the detail -- gated on the
+    layer switch, because a menu entry for geometry nobody can see answers
+    a question the map never asked."""
+    got = _run(regional, """
+      r.window.FB_OVERLAY(BUNDLE);
+      const cv = r.el('cv');
+      function detailAt(lon, lat) {
+        let hit = null;
+        outer:
+        for (var y = 20; y < 780; y += 7) {
+          for (var x = 20; x < 1260; x += 7) {
+            cv.dispatch('contextmenu', {clientX: x, clientY: y,
+                                        preventDefault: function () {}});
+            const d = r.window.FB_TAKE_DETAIL();
+            if (d && Math.abs(d.lon - lon) < 0.4 &&
+                Math.abs(d.lat - lat) < 0.4) { hit = d; break outer; }
+          }
+        }
+        return hit;
+      }
+      r.window.FB_LAYER('disc', true);
+      const on = detailAt(-84.5, 37.5);
+      r.window.FB_LAYER('disc', false);
+      const off = detailAt(-84.5, 37.5);
+      console.log(JSON.stringify({on: on && on.mds || null,
+                                  off: (off && off.mds) || null}));
+    """)
+    assert got["on"] and len(got["on"]) == 1
+    md = got["on"][0]
+    assert md["k"] == "md" and md["num"] == "1900"
+    assert md["pid"] == "202609052000-KWNS-ACUS11-SWOMCD"
+    assert md["conf"] == 40
+    assert "WATCH POSSIBLE" in md["concerning"]
+    assert got["off"] is None, "a hidden layer still fed the menu"
 
 
 def test_a_world_frame_does_not_tag_the_boxes(page):
@@ -1300,16 +1560,23 @@ def test_a_baked_bundle_opens_on_the_layers_it_was_saved_with(page):
     under a rainbow."""
     got = _run(page, """
       const p = JSON.parse(JSON.stringify(r.FB.payload('fb-data')));
-      p.overlays = Object.assign({}, BUNDLE, {on: ['sat', 'wwa']});
+      p.overlays = Object.assign({}, BUNDLE, {on: ['sat', 'wwa', 'otlk'],
+                                              otlkday: 2});
       r.window.FB_LOAD(p);
       reset(); r.window.FB_LAYER('wwa', true);
       console.log(JSON.stringify({ly: r.window.FB_LAYER(),
-                                  warn: strokes('#FF0000')}));
+                                  warn: strokes('#FF0000'),
+                                  d2: strokes('#66A366')}));
     """)
     assert got["ly"]["sat"] is True and got["ly"]["wwa"] is True
     assert got["ly"]["radar"] is False and got["ly"]["spcww"] is False
     assert got["ly"]["fill"] is False, "the saved fill state was ignored"
     assert got["warn"] == 1
+    # The outlook DAY is a value among flags: a globe saved showing
+    # tomorrow's outlook must not open showing today's, and the flag
+    # restore must not flatten the day into a boolean.
+    assert got["ly"]["otlk"] is True and got["ly"]["otlkday"] == 2
+    assert got["d2"] == 1, "the saved Day 2 band did not draw"
 
 
 def test_the_key_line_says_how_old_each_live_layer_is(page):
@@ -1486,7 +1753,37 @@ def test_a_switch_drives_the_viewers_layers_not_a_rebuild(panel, sent):
     assert [j for j in sent if "'wwa', true" in j]
     assert [j for j in sent if "'spcww', true" in j]
     assert [j for j in sent if "'disc', true" in j]
+    assert [j for j in sent if "'otlk', true" in j]
     assert not [j for j in sent if "FB_LOAD" in j]
+    # ...and HARD: this is a real gesture, the one push that overrules a
+    # rack choice rather than yielding to it.
+    assert not [j for j in sent if "'otlk', true, true" in j]
+
+
+def test_the_re_arm_is_soft_and_the_parked_off_is_hard(panel, sent):
+    """_push_globe_overlay_layers fires on every bundle refresh and payload
+    swap; pushed hard it re-ticked the outlook the reader had just unticked
+    on the rack. Soft while live, so the rack's word stands -- and still
+    hard OFF while the rail is parked, because a live overlay over a
+    browsed hour is a lie whoever asked for it."""
+    panel.globe_nws.setChecked(True)
+    try:
+        del sent[:]
+        panel._push_globe_overlay_layers()
+        assert [j for j in sent if "'otlk', true, true)" in j], \
+            "the re-arm pushed hard and would stomp a rack choice"
+        assert not [j for j in sent if "'otlk', true);" in j]
+        del sent[:]
+        panel._globe_when = object()          # a parked rail
+        panel._push_globe_overlay_layers()
+        assert [j for j in sent if "'otlk', false);" in j], \
+            "the parked force-off went missing"
+        assert not [j for j in sent if ", true)" in j], \
+            "a parked push must be hard: the rack cannot keep a live " \
+            "overlay over a browsed hour"
+    finally:
+        panel._globe_when = None
+        panel.globe_nws.setChecked(False)
 
 
 def test_the_bundle_is_pushed_once_per_page(panel, sent, monkeypatch):
@@ -1534,12 +1831,16 @@ def test_a_saved_globe_carries_what_was_on_it(panel, tmp_path):
                                "watches": [], "mcds": [], "mpds": []}})
     panel._write_baked(kept, blob,
                        json.dumps({"sat": True, "wwa": True, "fill": False,
+                                   "otlk": True, "otlkday": 2,
                                    "env": "sst"}))
     html = open(kept, encoding="utf-8").read()
     i = html.index(panel._DATA_TAG) + len(panel._DATA_TAG)
     data = json.loads(html[i:html.index("</script>", i)].replace("<\\/", "</"))
     assert data["overlays"]["nws"]["valid"] == "20:42 UTC"
-    assert data["overlays"]["on"] == ["sat", "wwa"]
+    assert data["overlays"]["on"] == ["otlk", "sat", "wwa"], \
+        "the outlook day leaked into the flag list, or a flag was lost"
+    assert data["overlays"]["otlkday"] == 2, \
+        "a globe saved showing tomorrow's outlook would open on today's"
     assert data["tiles"] and data["meta"]["title"] == "T"
 
 

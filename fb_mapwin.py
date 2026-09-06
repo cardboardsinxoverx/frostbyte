@@ -1302,12 +1302,16 @@ class MesoPanel(QWidget):
         self.globe_nws.setToolTip(
             "Overlay what the National Weather Service has out right now: "
             "every active watch, warning and advisory in its own colour, "
-            "the SPC's watch boxes, and the SPC / WPC mesoscale "
-            "discussions — the same polygons and the same palette the "
-            "WWA and Mesoscale Discussion charts draw, shipped as geometry "
-            "so they stay crisp at any zoom.\n\n"
-            "Hover a polygon and the readout names it. The rack on the map "
-            "splits the three families if you want only one of them.")
+            "the SPC's watch boxes, the SPC / WPC mesoscale discussions, "
+            "and the SPC categorical convective outlook (Day 1–3 on the "
+            "rack) — the same polygons and the same palette the WWA, "
+            "Mesoscale Discussion and severe-outlook charts draw, shipped "
+            "as geometry so they stay crisp at any zoom.\n\n"
+            "Hover a polygon and the readout names it — a discussion says "
+            "what it is concerning and the SPC's watch odds. Right-click "
+            "inside one to read the discussion itself, verbatim. The rack "
+            "on the map splits the four families if you want only one of "
+            "them.")
         self.globe_nws.toggled.connect(
             lambda on: self._on_overlay_toggled("nws", on))
 
@@ -3156,12 +3160,13 @@ class MesoPanel(QWidget):
 
     # -- the live overlays --------------------------------------------------
     # Which panel switch drives which of the viewer's own layers. The NWS
-    # switch drives THREE (warnings, SPC watches, discussions) because it is
-    # one question at the panel's altitude -- "show me the hazards" -- and
-    # three at the map's, where a reader who wants only the watch boxes can
-    # untick the other two on the rack without the panel arguing back.
+    # switch drives FOUR (warnings, SPC watches, discussions, the SPC
+    # convective outlook) because it is one question at the panel's altitude
+    # -- "show me the hazards" -- and four at the map's, where a reader who
+    # wants only the watch boxes can untick the others on the rack without
+    # the panel arguing back.
     OVERLAY_LAYERS = {"sat": ("sat",), "radar": ("radar",),
-                      "nws": ("wwa", "spcww", "disc")}
+                      "nws": ("wwa", "spcww", "disc", "otlk")}
 
     def _overlay_switch(self, key):
         return getattr(self, {"sat": "globe_sat", "radar": "globe_radar",
@@ -3288,20 +3293,28 @@ class MesoPanel(QWidget):
         return True
 
     def _push_globe_overlay_layers(self):
-        """The three switches as the viewer's five layer flags. Pushed
-        after the bundle, and again after every payload swap: the viewer
-        keeps the bundle across a swap (the weather does not change because
-        you changed level), but a page that has just LOADED starts with
-        every overlay off and has to be told what the panel is asking
-        for. A parked time rail forces every layer OFF whatever the
-        switches say: the bundle the page may still hold is the sky of
-        now, and the page under it is not."""
-        wanted = () if self._globe_when is not None else self.overlay_wanted()
+        """The three switches as the viewer's layer flags. Pushed after the
+        bundle, and again after every payload swap: the viewer keeps the
+        bundle across a swap (the weather does not change because you
+        changed level), but a page that has just LOADED starts with every
+        overlay off and has to be told what the panel is asking for.
+
+        Pushed SOFT (FB_LAYER's third argument): this re-arm fires on every
+        bundle refresh and payload swap, and a rack choice made on the map
+        since -- the outlook unticked, the watch boxes alone -- must not be
+        argued with by a timer. A fresh page has no rack choices, so the
+        soft push still arms it in full; the HARD pushes stay where a real
+        gesture lives (_on_overlay_toggled). A parked time rail forces
+        every layer OFF hard, whatever the switches or the rack say: the
+        bundle the page may still hold is the sky of now, and the page
+        under it is not."""
+        parked = self._globe_when is not None
+        wanted = () if parked else self.overlay_wanted()
         for key, layers in self.OVERLAY_LAYERS.items():
             on = "true" if key in wanted else "false"
             for layer in layers:
-                self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s);"
-                             % (layer, on))
+                self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s%s);"
+                             % (layer, on, "" if parked else ", true"))
 
     def _push_globe_roads(self):
         """Tell the loaded viewer whether to draw the road net it ships.
@@ -3525,17 +3538,23 @@ class MesoPanel(QWidget):
         key, with the layers that were showing beside it."""
         import json
         try:
-            on = sorted(k for k, v in
-                        (json.loads(layers_json or "{}") or {}).items()
-                        if v is True)
+            lyr = json.loads(layers_json or "{}") or {}
         except (TypeError, ValueError):
-            on = []
+            lyr = {}
+        on = sorted(k for k, v in lyr.items() if v is True)
+        # The outlook DAY is a value, not a flag (`v is True` already leaves
+        # it out of `on`), and a globe saved showing tomorrow's outlook must
+        # not open showing today's -- so it rides the bundle by name.
+        day = lyr.get("otlkday")
+        day = int(day) if isinstance(day, (int, float)) and 1 <= day <= 3 \
+            else None
         body = blob.strip()
         if not (body.startswith("{") and body.endswith("}")):
             return
         inner = body[1:-1].strip()
         bundle = "{" + (inner + "," if inner else "") \
-                 + '"on":' + json.dumps(on) + "}"
+                 + '"on":' + json.dumps(on) \
+                 + (',"otlkday":%d' % day if day else "") + "}"
         try:
             with open(kept, "r", encoding="utf-8") as fh:
                 html = fh.read()

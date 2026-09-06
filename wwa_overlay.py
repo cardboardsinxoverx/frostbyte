@@ -476,6 +476,31 @@ _ROUND_JOIN = {"joinstyle": "round", "capstyle": "round"}
 WPC_MPD_URL = "https://mesonet.agron.iastate.edu/api/1/nws/wpc_mpd.geojson"
 MPD_COLOR = "#00E5B4"   # aqua-teal
 
+# SPC categorical convective outlooks, off the SPC's own site rather than IEM
+# because the .lyr.geojson carries the OFFICIAL fill hex per category -- the
+# palette rides the data, exactly the property weather_maps' drawn outlook
+# charts lean on (see fetch_spc_convective_outlook there). LAYERED: each
+# category's polygon still contains the higher categories nested inside it,
+# so a consumer that paints low risk to high reproduces SPC's own chart
+# without any geometry surgery. The fallback fills mirror
+# weather_maps.SPC_CONV_CATS for the day the feed ships a feature bare.
+SPC_OUTLOOK_URL = ("https://www.spc.noaa.gov/products/outlook/"
+                   "day%dotlk_cat.lyr.geojson")
+OUTLOOK_CATS = {   # LABEL -> (long label, fallback fill, rank)
+    "TSTM": ("General Thunderstorms", "#C1E9C1", 1),
+    "MRGL": ("Marginal (1/5)",        "#66A366", 2),
+    "SLGT": ("Slight (2/5)",          "#FFE066", 3),
+    "ENH":  ("Enhanced (3/5)",        "#FFA366", 4),
+    "MDT":  ("Moderate (4/5)",        "#E06666", 5),
+    "HIGH": ("High (5/5)",            "#EE99EE", 6),
+}
+
+# One NWS text product, verbatim, by the IEM product id the MCD/MPD features
+# carry ('202609021251-KWNS-ACUS11-SWOMCD'). This is how "read the discussion"
+# works from a drawn polygon: the feeds above ship geometry and identity, and
+# the words are one keyless fetch away when somebody actually asks for them.
+IEM_TEXT_URL = "https://mesonet.agron.iastate.edu/api/1/nwstext/%s"
+
 
 def fetch_spc_mcds(timeout=15):
     """Active SPC Mesoscale Discussions (GeoJSON polygon features) from IEM.
@@ -513,6 +538,37 @@ def fetch_spc_watches(timeout=15):
     except Exception as e:
         log.warning("SPC watch fetch failed: %s", e)
     return []
+
+
+def fetch_spc_outlook(day, timeout=15):
+    """The SPC Day-`day` categorical convective outlook (GeoJSON polygon
+    features, layered low risk to high -- see SPC_OUTLOOK_URL's note).
+    Returns [] on any error (offline / timeout / throttle)."""
+    try:
+        r = requests.get(SPC_OUTLOOK_URL % int(day), timeout=timeout,
+                         headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.json().get("features", [])
+    except Exception as e:
+        log.warning("SPC day-%s outlook fetch failed: %s", day, e)
+    return []
+
+
+def fetch_nws_text(product_id, timeout=15):
+    """One NWS text product, verbatim, by IEM product id. Returns '' on any
+    error rather than raising: 'the fetch died' and 'the office wrote
+    nothing' are different answers, and the caller words them differently."""
+    pid = str(product_id or "").strip()
+    if not pid:
+        return ""
+    try:
+        r = requests.get(IEM_TEXT_URL % pid, timeout=timeout,
+                         headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            return r.text or ""
+    except Exception as e:
+        log.warning("NWS text fetch failed (%s): %s", pid, e)
+    return ""
 
 
 def _watch_style(props):
