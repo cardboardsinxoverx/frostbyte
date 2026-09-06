@@ -210,6 +210,7 @@
       keysEl.style.border = "1px solid " + hexA(TH.accent, 0.25);
       keysEl.style.color = TH.muted;
     }
+    META = D.meta || {};
     document.getElementById("title").textContent = D.meta.title || "Global Mesoanalysis";
     document.getElementById("sub").textContent =
       [D.meta.source, D.meta.valid].filter(Boolean).join("  ·  ");
@@ -1130,6 +1131,10 @@
      drive it. Regional payloads (old stitches) stay flat throughout. */
   var DEG = Math.PI / 180;
   var GLOBAL_DATA = false;           /* set per payload by loadPayload */
+  var META = {};                     /* the payload's meta, kept for
+                                        FB_PRINT — the barbs note and
+                                        whatever the plate learns to say
+                                        next ride here */
   var mode = "flat";
   var O = {clon: -95, clat: 38, R: 1};   /* the globe opens facing home */
   /* The polar DISCS — the npolar/spolar products' own framing, drawn from
@@ -2821,9 +2826,9 @@
     /* The ladder runs down to a degree: a 5-degree step in a 3-degree
        sector view puts at most one line on screen, and a reference frame
        with one line in it is not a reference frame. It stops at 1 because
-       gLat/gLon name whole degrees. */
-    var step = vspan > 180 ? 30 : vspan > 60 ? 15 : vspan > 20 ? 5
-             : vspan > 8 ? 2 : 1, k;
+       gLat/gLon name whole degrees. (gratStep, because FB_PRINT's edge
+       labels must ride the same ladder as the lines they name.) */
+    var step = gratStep(vspan), k;
     var gcol = TH ? hexA(TH.accent, 0.22) : "rgba(0,191,255,.22)";
     ctx.save();
     ctx.setLineDash([4, 5]);
@@ -2877,6 +2882,10 @@
     }
     ctx.stroke();
     ctx.restore();
+    /* A PRINT frame keeps the dashed grid but drops the number chips:
+       the plate rebuilds the coordinates as chart-frame labels OUTSIDE
+       the map (edgeTicks), where the launcher's products carry them. */
+    if (PRINTING) anchor.length = 0;
     /* the marks. Drawn after the whole grid so the dash pattern is set
        once, and BEFORE the coastlines so geography stays on top of its
        own reference frame. */
@@ -3500,17 +3509,13 @@
   }
 
   /* ---- the normal colorbar -------------------------------------------- */
-  /* The charts' own legend, from the base tile's ladder: one band per
-     contourf interval (equal width, like a discrete colorbar), ticks at
-     the ladder values thinned to stay readable, the label beneath. Wind
-     tiles get the theme ramp from the fill floor to the tile's max. */
-  function drawColorbar() {
-    /* No fill, no colorbar. A ladder of colours nothing on the map is
-       wearing is not a legend, it is a claim about the picture that is
-       false. */
-    if (!LY.fill) return;
+  /* What the legend SAYS, resolved once for both drawers: the on-canvas
+     colorbar below and FB_PRINT's plate composer in the launcher, which
+     rebuilds this ladder in the Minimal chart furniture. One resolver, so
+     the printed bar can only ever claim what the screen's bar claims. */
+  function colorbarSpec() {
     var base = T[0];
-    if (!base) return;
+    if (!base) return null;
     var fm2 = base.fmeta, ramp2, lo2, hi2, ticks2, label2;
     if (fm2 && fm2.ramp && fm2.ramp.length) {
       ramp2 = fm2.ramp; lo2 = fm2.lo; hi2 = fm2.hi;
@@ -3520,12 +3525,34 @@
       ramp2 = TH.ramp; lo2 = TH.floor_kt;
       hi2 = Math.max(WIND_HI, lo2 + 10);
       ticks2 = null; label2 = "Wind Speed (kt)";
-    } else return;
+    } else return null;
     if (!ticks2) {
       ticks2 = [];
       for (var tt5 = 0; tt5 < 9; tt5++)
         ticks2.push(lo2 + (hi2 - lo2) * tt5 / 8);
     }
+    return {ramp: ramp2, lo: lo2, hi: hi2, ticks: ticks2, label: label2};
+  }
+
+  /* True for exactly one frame while FB_PRINT renders: the print takes
+     the MAP alone — its legend is rebuilt as chart furniture around it,
+     and a second bar baked into the pixels would say everything twice. */
+  var PRINTING = false;
+
+  /* The charts' own legend, from the base tile's ladder: one band per
+     contourf interval (equal width, like a discrete colorbar), ticks at
+     the ladder values thinned to stay readable, the label beneath. Wind
+     tiles get the theme ramp from the fill floor to the tile's max. */
+  function drawColorbar() {
+    if (PRINTING) return;
+    /* No fill, no colorbar. A ladder of colours nothing on the map is
+       wearing is not a legend, it is a claim about the picture that is
+       false. */
+    if (!LY.fill) return;
+    var spec = colorbarSpec();
+    if (!spec) return;
+    var ramp2 = spec.ramp, lo2 = spec.lo, hi2 = spec.hi,
+        ticks2 = spec.ticks, label2 = spec.label;
     /* clear of the HUD overlay (~26px of absolute-positioned chrome sits
        over the canvas bottom): bar, tick row and label all end above it */
     var bw = Math.min(0.5 * W, 560), bh = 14;
@@ -3824,6 +3851,66 @@
   /* Grid marks read as whole degrees — the readout is where tenths belong,
      and "30.0N" on a gridline is a decimal nobody asked for. The two lines
      everyone navigates from get their names instead of their numbers. */
+  /* One ladder for every coordinate reference: the dashed grid, its
+     number chips, and the print plate's frame labels all step together. */
+  function gratStep(vspan) {
+    return vspan > 180 ? 30 : vspan > 60 ? 15 : vspan > 20 ? 5
+         : vspan > 8 ? 2 : 1;
+  }
+
+  /* Where the graticule crosses the FRAME, for the print plate — the
+     coordinate labels a launcher chart carries outside its map box. Walked
+     along the left and bottom edges with invPT, so a curved parallel on
+     the sphere labels exactly where it actually leaves the frame. Only
+     where the edge is ground: a whole-planet view has sky at the frame
+     and honestly gets no labels; a rim-shaped flood of crossings (the
+     limb inside the box) is discarded the same way. */
+  function edgeTicks() {
+    var out = {left: [], bottom: []};
+    if (mode !== "ortho" && mode !== "flat") return out;
+    var step = gratStep(spanNow());
+    var prev = null, y, x, g, t, v;
+    for (y = 1; y <= H - 1; y += 2) {
+      g = invPT(1.5, y);
+      var la = g ? g[1] : null;
+      if (la !== null && prev !== null && la !== prev) {
+        var a = Math.floor(prev / step), b = Math.floor(la / step);
+        if (a !== b) {
+          v = Math.max(a, b) * step;
+          t = (v - prev) / (la - prev);
+          if (isFinite(t) && t >= 0 && t <= 1 && Math.abs(v) <= 88)
+            out.left.push([y - 2 + 2 * t, gLat(v)]);
+        }
+      }
+      prev = la;
+    }
+    prev = null;
+    for (x = 1; x <= W - 1; x += 2) {
+      g = invPT(x, H - 1.5);
+      var lo = g ? g[0] : null;
+      if (lo !== null && prev !== null) {
+        if (lo - prev > 180) lo -= 360;
+        else if (lo - prev < -180) lo += 360;
+        if (lo !== prev) {
+          var a2 = Math.floor(prev / step), b2 = Math.floor(lo / step);
+          if (a2 !== b2) {
+            v = Math.max(a2, b2) * step;
+            t = (v - prev) / (lo - prev);
+            if (isFinite(t) && t >= 0 && t <= 1)
+              out.bottom.push([x - 2 + 2 * t,
+                               gLon(((v + 540) % 360) - 180)]);
+          }
+        }
+        prev = ((lo + 540) % 360) - 180;
+      } else {
+        prev = lo;
+      }
+    }
+    if (out.left.length > 14) out.left = [];
+    if (out.bottom.length > 14) out.bottom = [];
+    return out;
+  }
+
   function gLat(v) {
     var n = Math.round(v);
     return n === 0 ? "EQ" : Math.abs(n) + (n < 0 ? "S" : "N");
@@ -4308,6 +4395,55 @@
     }
   }
   window.fbExportPNG = fbExportPNG;
+
+  /* The launcher's branded print (Evan, 2026-09-06: the point-and-click
+     products wear the Minimal chart plate; the map stays the globe view).
+     Hands over ONE chrome-free frame — the map exactly as the camera
+     stands, colorbar suppressed for the frame — plus everything the
+     launcher needs to dress it as a Minimal product: the title block's
+     text, the colorbar's resolved ladder (colorbarSpec — the same one the
+     screen draws), the key rows, the theme, the camera. The launcher
+     composes; this page only testifies to what it was showing.
+     fbExportPNG above stays as-is: it is the raw capture road (chrome
+     replicated into the pixels), and the fallback when no composer
+     answers on the other end. */
+  window.FB_PRINT = function () {
+    try {
+      if (!cv.width || !cv.height) return null;
+      PRINTING = true;
+      try {
+        draw();                 /* the settled full-quality frame */
+        var png = cv.toDataURL("image/png");
+      } finally {
+        PRINTING = false;
+      }
+      draw();                   /* put the screen's own legend back */
+      var keys = [], kind;
+      if (SG) {
+        for (var ci = 0; ci < CAT.length; ci++)
+          keys.push([CAT[ci][2], CAT[ci][1]]);
+        kind = "swatch";
+      } else {
+        keys = [["AJ", JETC.AJ], ["PFJ", JETC.PFJ], ["STJ", JETC.STJ],
+                ["superposed", JETC.SUP]];
+        kind = "line";
+      }
+      return JSON.stringify({
+        png: png,
+        title: (document.getElementById("title") || {}).textContent || "",
+        sub: (document.getElementById("sub") || {}).textContent || "",
+        spec: LY.fill ? colorbarSpec() : null,
+        keys: keys, kind: kind,
+        theme: TH || null,
+        view: window.FB_VIEW(),
+        edges: edgeTicks(),
+        barb_note: (META && META.barbs) || ""
+      });
+    } catch (e) {
+      try { PRINTING = false; } catch (e2) {}
+      return null;
+    }
+  };
 
   /* A resize changes the canvas: re-fit the sphere, or re-fit the flat
      view around the same centre at the same span. */

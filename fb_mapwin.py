@@ -3028,8 +3028,51 @@ class MesoPanel(QWidget):
             self._globe_captured(None, label)
             return
         self.status.setText("\U0001f4be Capturing the globe\u2026")
+        # The BRANDED road first (Evan, 2026-09-06: the point-and-click
+        # products wear the Minimal chart plate; the map keeps the globe
+        # view). FB_PRINT hands over a chrome-free frame plus the ladder,
+        # keys and theme; the launcher's composer dresses it. Either half
+        # missing \u2014 an old page without the entry, a launcher without the
+        # composer \u2014 and _globe_printed falls back to the raw road below.
+        if callable(getattr(self._owner, "_keep_globe_print", None)):
+            run("window.FB_PRINT ? window.FB_PRINT() : null",
+                lambda text: self._globe_printed(text, label))
+            return
         run("window.fbExportPNG ? window.fbExportPNG() : null",
             lambda url: self._globe_captured(url, label))
+
+    def _globe_printed(self, text, label):
+        """FB_PRINT answered (or did not). A parseable bundle goes to the
+        launcher's composer \u2014 the Minimal chart plate around the frame the
+        page handed over. Anything less falls back to the raw capture
+        road, which composes nothing but always has pixels."""
+        import json
+        bundle = None
+        if isinstance(text, str) and text:
+            try:
+                bundle = json.loads(text)
+            except ValueError:
+                bundle = None
+        keep = getattr(self._owner, "_keep_globe_print", None)
+        if isinstance(bundle, dict) and bundle.get("png") and callable(keep):
+            path = keep(bundle, label, self._where())
+            if path:
+                self.status.setText(
+                    f"\U0001f4f8 Sent to Preview \u2014 {label}, in the "
+                    f"Minimal plate")
+                return
+        page = getattr(self._globe_web, "page", None) \
+            if self._globe_web is not None else None
+        page = page() if callable(page) else None
+        run = getattr(page, "runJavaScript", None)
+        if callable(run):
+            try:
+                run("window.fbExportPNG ? window.fbExportPNG() : null",
+                    lambda url: self._globe_captured(url, label))
+                return
+            except Exception:                              # noqa: BLE001
+                pass
+        self._globe_captured(None, label)
 
     @staticmethod
     def _blank(pixmap):

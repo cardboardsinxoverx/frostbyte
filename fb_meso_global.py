@@ -928,15 +928,21 @@ def emit_for(out_dir, subcommand):
                  else (lambda _s: build_thickness_tile()))
         _t = build(subcommand)
         title = _t.get("fmeta", {}) or {}
+        meta = {"title": "Global " +
+                         str(title.get("label", subcommand)).split(" (")[0],
+                "source": _t.get("source", ""),
+                "valid": datetime.now(timezone.utc)
+                         .strftime("%d %b %Y %HZ")}
+        if subcommand == "thickness":
+            # The chart's own barbs note: build_thickness_tile ships the
+            # 850 mb flow exactly as the chart draws it, and the branded
+            # print (FB_PRINT -> _keep_globe_print) says so the way the
+            # chart says it. Fill-only siblings ship no u/v and no note.
+            meta["barbs"] = "850 mb wind (kt)"
         return fb_meso_web.emit(
             out_dir, f"global_{subcommand}",
             [_t] + (_t.pop("_insets", None) or []),
-            meta=_relief_meta({"title": "Global " +
-                           str(title.get("label", subcommand))
-                           .split(" (")[0],
-                  "source": _t.get("source", ""),
-                  "valid": datetime.now(timezone.utc)
-                           .strftime("%d %b %Y %HZ")}))
+            meta=_relief_meta(meta))
     if subcommand not in UA_PRODUCTS:
         raise ValueError(f"{subcommand} has no globe form yet — the "
                          f"upper-air products do")
@@ -949,6 +955,9 @@ def emit_for(out_dir, subcommand):
         meta=_relief_meta({"title": f"Global {level_pa // 100} mb "
                        f"{label.split(' (')[0]}",
               "source": tile.get("source", ""),
+              # An upper-air page's barbs are the product's own level —
+              # said for the branded print the way the chart would say it.
+              "barbs": f"{level_pa // 100} mb wind (kt)",
               "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")}))
 
 

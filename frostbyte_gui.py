@@ -9771,6 +9771,208 @@ class WeatherLauncherApp(QMainWindow):
         self._route_preview_batch([path], f"{label} — {where}")
         return path
 
+    def _keep_globe_print(self, bundle, label, where):
+        """The globe pane's WYSIWYG print, dressed as a Minimal chart.
+
+        `bundle` is the page's own testimony (window.FB_PRINT): a
+        chrome-free frame of exactly the camera on screen, the colorbar's
+        resolved ladder (the same colorbarSpec the screen draws), the key
+        rows, the theme and the title text. This composes the launcher
+        half of the brand around it — fb_banner.draw_lite_banner for the
+        header (the actual Minimal header, not a copy of it), an
+        accent-framed map, the chart-style extend-both colorbar, the key
+        strip — so a point-and-click product leaves the app looking like
+        a product of this suite while its MAP stays the globe view
+        (Evan, 2026-09-06). Returns the saved path, or None — and None
+        deliberately: fb_mapwin then takes the raw-capture road, which
+        composes nothing but always has pixels."""
+        try:
+            import base64
+            import io
+            import fb_banner
+            import fb_valid_time
+            from matplotlib import colors as mcolors, image as mimage
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            from matplotlib.cm import ScalarMappable
+            from matplotlib.figure import Figure
+            from matplotlib.lines import Line2D
+            from matplotlib.patches import Rectangle
+            from matplotlib.ticker import FuncFormatter
+
+            png = bundle.get("png") or ""
+            raw = base64.b64decode(png.split(",", 1)[1].encode("ascii"))
+            img = mimage.imread(io.BytesIO(raw))
+            mh, mw = img.shape[:2]
+            if not mh or not mw:
+                return None
+            th = bundle.get("theme") or {}
+            surface = th.get("surface") or "#0e1a29"
+            accent = th.get("accent") or fb_banner.BANNER_ACCENT
+            bright = th.get("accent_bright") or accent
+            text = th.get("text") or "#e6e9f0"
+            muted = th.get("muted") or "#7f97ad"
+            border = th.get("border") or "#24435f"
+            spec = bundle.get("spec") if isinstance(bundle.get("spec"),
+                                                   dict) else None
+            if spec and (len(spec.get("ticks") or []) < 2
+                         or not spec.get("ramp")):
+                spec = None
+            keys = [k for k in (bundle.get("keys") or [])
+                    if isinstance(k, (list, tuple)) and len(k) == 2]
+            edges = bundle.get("edges") if isinstance(bundle.get("edges"),
+                                                      dict) else {}
+            e_left = [e for e in (edges.get("left") or [])
+                      if isinstance(e, (list, tuple)) and len(e) == 2]
+            e_bot = [e for e in (edges.get("bottom") or [])
+                     if isinstance(e, (list, tuple)) and len(e) == 2]
+
+            # Inches at 1:1 pixels (dpi 100): the map is never resampled,
+            # the plate grows around it. The margins are the chart's:
+            # coordinate labels live OUTSIDE the frame on the left and
+            # under it on the bottom, exactly where a launcher product
+            # carries them, so the left margin widens only when the page
+            # actually handed edge labels over.
+            dpi = 100.0
+            map_w, map_h = mw / dpi, mh / dpi
+            pad = 0.14
+            left_pad = 0.46 if e_left else pad
+            head = 0.55
+            lon_gap = 0.24 if e_bot else 0.04
+            key_h = 0.34 if keys else 0.0
+            bar_gap, bar_h = 0.12, 0.17
+            pad_bot = 0.62 if spec else 0.14   # tick row + label live here
+            fig_w = map_w + left_pad + pad
+            fig_h = head + map_h + lon_gap + key_h \
+                + ((bar_gap + bar_h) if spec else 0.0) + pad_bot
+            fig = Figure(figsize=(fig_w, fig_h), dpi=dpi)
+            FigureCanvasAgg(fig)
+            # The launcher charts' own slate, not the viewer's near-black
+            # terminal bg: the plate has to read as one of THOSE files.
+            # Copied from weather_maps.FIG_BG_COLOR (importing the engine
+            # for one literal is a boot cost this window must not pay);
+            # test_globe_print pins the copy against the source.
+            fig.patch.set_facecolor("#333333")
+            x0, mwf = left_pad / fig_w, map_w / fig_w
+            y_bar = pad_bot / fig_h
+            y_keys = (pad_bot + ((bar_h + bar_gap) if spec else 0.0)) / fig_h
+            y_map = y_keys + (key_h + lon_gap) / fig_h
+            maphf = map_h / fig_h
+
+            ax = fig.add_axes([x0, y_map, mwf, maphf])
+            ax.imshow(img, aspect="auto", interpolation="nearest")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for s in ax.spines.values():
+                s.set_color(accent)
+                s.set_linewidth(1.6)
+
+            # The chart frame's coordinate labels, where the page found
+            # its graticule actually crossing the frame (edgeTicks). The
+            # in-map number chips were suppressed for the print frame, so
+            # these are the only copy — chart-style, not a duplicate.
+            for y_px, lab in e_left:
+                fy = y_map + (mh - float(y_px)) / mh * maphf
+                fig.text(x0 - 0.006, fy, str(lab), color="#f2f2f2",
+                         fontsize=10, ha="right", va="center")
+            for x_px, lab in e_bot:
+                fx = x0 + float(x_px) / mw * mwf
+                fig.text(fx, y_map - 0.008, str(lab), color="#f2f2f2",
+                         fontsize=10, ha="center", va="top")
+
+            # The run line grows the weekday and the local clock exactly
+            # the way every chart header does — fb_valid_time.enrich is
+            # that formatter, and it leaves a sub with no Z time alone.
+            fb_banner.draw_lite_banner(
+                fig, (bundle.get("title") or label or "").strip(),
+                fb_valid_time.enrich((bundle.get("sub") or "").strip()),
+                x0, x0 + mwf, accent=bright)
+
+            note = str(bundle.get("barb_note") or "").strip()
+            if note:
+                ax.text(0.992, 0.016, f"barbs: {note}",
+                        transform=ax.transAxes, ha="right", va="bottom",
+                        color="white", fontsize=10, fontweight="bold",
+                        bbox=dict(facecolor=surface, alpha=0.75,
+                                  edgecolor=border,
+                                  boxstyle="round,pad=0.35"))
+
+            if keys:
+                kax = fig.add_axes([x0, y_keys + 0.02 / fig_h, mwf,
+                                    0.28 / fig_h])
+                kax.set_facecolor(surface)
+                kax.set_xlim(0, 1)
+                kax.set_ylim(0, 1)
+                kax.set_xticks([])
+                kax.set_yticks([])
+                for s in kax.spines.values():
+                    s.set_color(border)
+                    s.set_linewidth(0.8)
+                swatch = bundle.get("kind") == "swatch"
+                kax.text(0.5, 0.74,
+                         "Saffir-Simpson Scale" if swatch else "Jet Axes",
+                         color="white", fontsize=10.5, fontweight="bold",
+                         ha="center", va="center")
+                n = len(keys)
+                for i, (lab, col) in enumerate(keys):
+                    cx = (i + 1.0) / (n + 1.0)
+                    if swatch:
+                        kax.add_patch(Rectangle((cx - 0.05, 0.14), 0.038,
+                                                0.26, color=col))
+                    else:
+                        kax.add_line(Line2D([cx - 0.05, cx - 0.012],
+                                            [0.27, 0.27], color=col, lw=3))
+                    kax.text(cx, 0.27, str(lab), color=text, fontsize=9,
+                             ha="left", va="center")
+
+            if spec:
+                ticks = [float(t) for t in spec["ticks"]]
+                ramp = spec["ramp"]
+                lo = float(spec.get("lo", ticks[0]))
+                hi = float(spec.get("hi", ticks[-1]))
+                span = max(1e-9, hi - lo)
+
+                def _shade(v):
+                    m = min(1.0, max(0.0, (v - lo) / span))
+                    c = ramp[min(len(ramp) - 1,
+                                 int(round(m * (len(ramp) - 1))))]
+                    return [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0]
+
+                bands = [_shade((a + b) / 2.0)
+                         for a, b in zip(ticks, ticks[1:])]
+                cmap = mcolors.ListedColormap(bands).with_extremes(
+                    under=_shade(lo - span), over=_shade(hi + span))
+                norm = mcolors.BoundaryNorm(ticks, cmap.N)
+                # Same thinning the on-screen bar applies, so the plate
+                # never claims a denser ladder than the page showed.
+                lstep = max(1, -(-len(ticks) // 9))
+                cax = fig.add_axes([x0 + 0.006, y_bar,
+                                    0.46 * mwf, bar_h / fig_h])
+                cb = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap),
+                                  cax=cax, orientation="horizontal",
+                                  extend="both", spacing="uniform",
+                                  ticks=ticks[::lstep])
+
+                def _fmt(v, _p):
+                    return (str(int(round(v)))
+                            if abs(v) >= 10 or v == round(v)
+                            else f"{v:.2f}".rstrip("0"))
+
+                cax.xaxis.set_major_formatter(FuncFormatter(_fmt))
+                cax.tick_params(colors=text, labelsize=10, length=3)
+                cb.outline.set_edgecolor(border)
+                cb.set_label(str(spec.get("label") or ""), color=bright,
+                             fontsize=13, fontweight="bold", labelpad=6)
+
+            path = self._capture_scratch_path(label)
+            fig.savefig(path, dpi=dpi, facecolor=fig.get_facecolor())
+        except Exception as e:                                 # noqa: BLE001
+            # The raw road behind this one still works; a compose that
+            # cannot finish must hand back the wheel, not a traceback.
+            print(f"[GUI] globe print compose failed: {e}")
+            return None
+        self._route_preview_batch([path], f"{label} — {where}")
+        return path
+
     def _keep_mesoanalysis_preview(self, fig, label, where):
         """Write a live mesoanalysis figure into the preview scratch and push
         it onto the result deck, as if a launcher run had just finished.
