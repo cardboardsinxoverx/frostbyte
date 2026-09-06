@@ -20,8 +20,8 @@ for c in ['G', 'EARTH_RADIUS']:
 exec(re.search(r'^_RD, _CP_D, _EPS_W = .*$', src, re.M).group(0), ns)
 for f in ['_svp_pa', '_mix_ratio', '_dewpoint_K', '_dewpoint_from_r_K',
           '_tlcl_K', '_theta_e_K', '_theta_e_sat_K', '_pseudo_T',
-          '_parcel_areas', '_ascent_profile', '_eff_layer_scan',
-          '_sorted_stack', '_interp_uv_at_z',
+          '_parcel_areas', '_lift_parcel', '_ascent_profile',
+          '_eff_layer_scan', '_sorted_stack', '_interp_uv_at_z',
           '_layer_mean_wind', '_srh_layer', 'compute_composites']:
     m = re.search(rf'^def {f}\(.*?(?=^def |^# -|^# =|\Z)', src, re.M | re.S)
     exec(m.group(0), ns)
