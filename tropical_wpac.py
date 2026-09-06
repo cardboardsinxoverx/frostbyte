@@ -40,9 +40,11 @@ except Exception:
 # twins. Guarded so a missing file never breaks module load (only the marine product).
 try:
     from marine_common import (frame_marine_window, draw_observed_track, draw_forecast_track,
-                               category_legend_entries, style_category_header)
+                               category_legend_entries, style_category_header,
+                               graticule_lon_locator)
 except Exception:
     frame_marine_window = draw_observed_track = draw_forecast_track = None
+    graticule_lon_locator = None
     category_legend_entries = style_category_header = None
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
@@ -4588,6 +4590,11 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
 
     gl = ax.gridlines(draw_labels=True, alpha=0.6, color='#3932A0', linestyle='--', zorder=3.0, path_effects=[pe.Stroke(linewidth=1.5, foreground='black'), pe.Normal()])
     gl.top_labels = False; gl.right_labels = False
+    # Meridians from the RAW window (not the recentred axes coords): the
+    # default locator reads a dateline-recentred frame as near-global and
+    # draws almost none (see marine_common.graticule_lon_locator).
+    if graticule_lon_locator is not None:
+        gl.xlocator = graticule_lon_locator(_elon0, _elon1)
     gl.xlabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
     gl.ylabel_style = {'size': 10, 'color': 'white', 'path_effects': text_outline}
 
@@ -7286,6 +7293,8 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
                                    path_effects=[pe.Stroke(linewidth=1.5, foreground='black'),
                                                  pe.Normal()])
             _gl.top_labels = _gl.right_labels = False
+            if graticule_lon_locator is not None:
+                _gl.xlocator = graticule_lon_locator(_MAR_EXT[0], _MAR_EXT[1])
             _gl.xlabel_style = {'size': 9, 'color': 'white', 'path_effects': _txt_pe}
             _gl.ylabel_style = {'size': 9, 'color': 'white', 'path_effects': _txt_pe}
 

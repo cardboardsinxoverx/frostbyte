@@ -1,8 +1,10 @@
-"""Shared helpers for the Marine Key Messages products (Atlantic / E-Pac / W-Pac).
+"""Shared helpers for the tropical basin scripts (Atlantic / E-Pac / W-Pac).
 
 `marine_key_messages_ATL/EPAC/WPAC` in tropical_atl.py, tropical_epac.py and
 tropical_wpac.py are near-identical twins; these three helpers used to be copied
 verbatim into all three. They are hoisted here so a tweak is one edit, not three.
+`graticule_lon_locator` rides along for the same reason: the storm charts and
+the marine charts in all three files draw the same graticule.
 
 Design notes:
   * The three basin scripts are standalone (each defines its own `get_category_color`,
@@ -14,8 +16,11 @@ Design notes:
     -- the category block belongs at the BOTTOM of the map key, after the hazard layers.
 """
 
+import math
+
 import numpy as np
 import cartopy.crs as ccrs
+import matplotlib.ticker as mticker
 from matplotlib.lines import Line2D
 
 
@@ -60,6 +65,35 @@ def style_category_header(legend, accent):
         if txt.get_text() == CATEGORY_HEADER:
             txt.set_color(accent)
             txt.set_fontweight('bold')
+
+
+def graticule_lon_locator(lon0, lon1, target=9):
+    """Meridian locator for a chart window spanning `lon0..lon1` -- the RAW
+    window, which on an antimeridian-crossing frame runs past +/-180 (the
+    W-Pac's 96..183.5, a C-Pac cone's -198..-160).
+
+    Cartopy's default LongitudeLocator reads a dateline-recentred window as
+    nearly the whole globe and hands back a meridian every 20-30 deg:
+    Lowell's (CP, Sep 2026) cone drew ONE labelled line, at 180, across a
+    39-deg frame. Fixed ticks in true longitude survive the recentring (the
+    Gridliner transforms each into the map's own frame and labels it E/W
+    itself), so: the smallest ladder step that stays within `target`
+    meridians, wrapped into the -180..180 tick space. Latitude is left on
+    the default locator -- its 5-deg rhythm on the storm frames is the
+    density these meridians are being matched to."""
+    lo, hi = float(lon0), float(lon1)
+    if hi < lo:
+        lo, hi = hi, lo
+    span = hi - lo
+    step = next((s for s in (1, 2, 5, 10, 20) if span / s <= target), 30)
+    ticks = []
+    v = math.ceil(lo / step) * step
+    while v <= hi + 1e-9:
+        ticks.append(((v + 180.0) % 360.0) - 180.0)
+        v += step
+    # +180 and -180 wrap to the same meridian; nothing else can repeat
+    # inside a sub-360 window.
+    return mticker.FixedLocator(sorted(set(ticks)))
 
 
 def frame_marine_window(obs_lons, obs_lats, fc_lons, fc_lats,
