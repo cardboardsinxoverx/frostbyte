@@ -51,6 +51,7 @@ class _Owner:
     def __init__(self):
         self.live = {}          # sub -> live page path
         self.frames = {}        # (sub, stamp) -> frame page path
+        self.framelist = []     # [(stamp, path), ...] the ▶ loop reads
         self.finds = []
         self.builds = []
 
@@ -66,6 +67,9 @@ class _Owner:
 
     def _mapwin_globe_frame_build(self, sub, stamp, done):
         self.builds.append((sub, stamp, done))
+
+    def _mapwin_globe_frame_list(self, sub):
+        return list(self.framelist)
 
 
 def _btn(sub="wind300", label="300 mb Wind"):
@@ -94,9 +98,19 @@ def test_the_rail_rides_the_globe_panes_own_chrome(panel):
     opens saying it is live."""
     assert panel.show_globe("some_page.html")
     for name in ("globe_time_back_day", "globe_time_back", "globe_time_now",
-                 "globe_time_fwd", "globe_time_fwd_day"):
+                 "globe_time_fwd", "globe_time_fwd_day", "globe_time_play",
+                 "globe_time_speed"):
         assert getattr(panel, name, None) is not None, f"no {name} button"
     assert panel._globe_time_lab.text() == "⦿ live analysis"
+    # ▶ wears the forecast player's own glyph grammar: play in the middle,
+    # ◄/► the steps — and it flips to ⏸ while running
+    assert panel.globe_time_play.text() == "▶"
+    panel._globe_play_toggle()
+    try:
+        assert panel.globe_time_play.text() == "⏸"
+    finally:
+        panel._globe_play_stop()
+    assert panel.globe_time_play.text() == "▶"
 
 
 def test_positions_are_absolute_synoptic_hours(panel, monkeypatch):
@@ -263,3 +277,140 @@ def test_the_frame_files_hide_from_the_live_lookups(tmp_path, monkeypatch):
         G.WeatherLauncherApp._mapwin_globe_product_path(self, "wind300"))
     newest = G.WeatherLauncherApp._mapwin_globe_newest(self)
     assert newest is None or "fan" not in str(newest)
+
+
+# --- ▶ loop playback -------------------------------------------------------
+def _stamps(*hours_ago):
+    base = _base6()
+    return [(base - timedelta(hours=h)).strftime("%Y%m%d%H")
+            for h in hours_ago]
+
+
+def test_play_flips_the_built_frames_in_valid_order_and_wraps(
+        panel, monkeypatch):
+    shown = []
+    monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
+    s18, s12, s6 = _stamps(18, 12, 6)
+    # handed out of order on purpose: the loop plays VALID order, not disk
+    panel._owner.framelist = [(s6, "c.html"), (s18, "a.html"),
+                              (s12, "b.html")]
+    panel._globe_play_toggle()          # arms and flips to the oldest now
+    assert panel._globe_playing
+    assert shown == ["a.html"]
+    assert panel._globe_when.strftime("%Y%m%d%H") == s18
+    panel._globe_play_tick()
+    panel._globe_play_tick()
+    assert shown == ["a.html", "b.html", "c.html"]
+    panel._globe_play_tick()            # ...and the lap wraps
+    assert shown[-1] == "a.html"
+    panel._globe_play_stop()
+
+
+def test_the_player_is_a_consumer_never_a_builder(panel, monkeypatch):
+    """The forecast bar's contract, kept: ▶ arms the WANT and flips what
+    exists; the rota does the building. Playing must never reach the frame
+    builder itself — not even with nothing on disk to flip."""
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    panel._globe_play_toggle()          # empty disk: armed, holding
+    panel._globe_play_tick()
+    s6 = _stamps(6)[0]
+    panel._owner.framelist = [(s6, "f.html")]
+    panel._globe_play_tick()            # one frame: shows it, then holds
+    panel._globe_play_tick()
+    assert panel._owner.builds == [], \
+        "the player produced — builds belong to the rota's want list"
+    panel._globe_play_stop()
+
+
+def test_a_frame_landing_mid_lap_joins_the_loop(panel, monkeypatch):
+    """The list is re-read from disk every flip — that is what lets the
+    rota's freshly built hour appear in the running loop."""
+    shown = []
+    monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
+    s12, s6 = _stamps(12, 6)
+    panel._owner.framelist = [(s12, "a.html"), (s6, "b.html")]
+    panel._globe_play_toggle()
+    panel._globe_play_tick()
+    assert shown == ["a.html", "b.html"]
+    s18 = _stamps(18)[0]
+    panel._owner.framelist.append((s18, "new.html"))
+    panel._globe_play_tick()            # wrap lands on the NEW oldest hour
+    assert shown[-1] == "new.html"
+    panel._globe_play_stop()
+
+
+def test_deliberate_navigation_stops_the_loop(panel, monkeypatch):
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    panel._owner.framelist = [(s, f"{s}.html") for s in _stamps(12, 6)]
+    panel._globe_play_toggle()
+    assert panel._globe_playing
+    panel._globe_step(-6)               # manual control wins the timer
+    assert not panel._globe_playing
+    panel._globe_play_toggle()
+    assert panel._globe_playing
+    panel._globe_now()                  # ⦿ Now stops it too
+    assert not panel._globe_playing
+    assert panel._globe_when is None
+
+
+def test_playing_widens_the_want_to_the_loop_window(panel, monkeypatch):
+    """Parked wants two neighbors; PLAYING wants the whole −24…+24 sweep,
+    nearest hours first, so the rota grows the loop from the middle out."""
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    panel._globe_play_toggle()
+    try:
+        want = panel.globe_frames_wanted()
+        assert {sub for sub, _s in want} == {"wind300"}
+        base = _base6()
+        expect = {(base + timedelta(hours=h)).strftime("%Y%m%d%H")
+                  for h in range(-24, 25, 6)}
+        assert {s for _sub, s in want} == expect
+        assert len(want) == 9
+        # nearest to now first — which is the current synoptic hour or the
+        # next one, depending where in the six-hour window now sits
+        now = datetime.now(timezone.utc)
+        rungs = [base + timedelta(hours=h) for h in range(-24, 25, 6)]
+        nearest = min(rungs, key=lambda t: abs((t - now).total_seconds()))
+        assert want[0][1] == nearest.strftime("%Y%m%d%H")
+    finally:
+        panel._globe_play_stop()
+    # ...and stopping (still parked from the flip) narrows it back down
+    if panel._globe_when is not None:
+        assert len(panel.globe_frames_wanted()) <= 2
+
+
+def test_the_loop_reads_the_fan_stamp_ordered(tmp_path, monkeypatch):
+    """The launcher's set list: every fan/ frame of the product across the
+    dated folders, one per stamp (newest mtime wins), sorted by hour —
+    and LOOSER than the step lookup on purpose: a stale forecast frame
+    still plays while the rota re-cuts it."""
+    import fb_paths
+    import frostbyte_gui as G
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "out"))
+    d1 = tmp_path / "globe" / "20260905" / "fan"
+    d2 = tmp_path / "globe" / "20260906" / "fan"
+    d1.mkdir(parents=True)
+    d2.mkdir(parents=True)
+    old = __import__("time").time() - 8 * 3600
+    (d1 / "global_300mb_v2026090512.html").write_text("stale copy")
+    os.utime(d1 / "global_300mb_v2026090512.html", (old, old))
+    (d2 / "global_300mb_v2026090512.html").write_text("fresh re-cut")
+    (d1 / "global_300mb_v2026090418.html").write_text("x")
+    fut = (datetime.now(timezone.utc) + timedelta(hours=24))
+    p_fut = d2 / f"global_300mb_v{fut:%Y%m%d%H}.html"
+    p_fut.write_text("x")
+    os.utime(p_fut, (old, old))                    # stale forecast frame
+    (d2 / "global_temp850_v2026090512.html").write_text("other product")
+    (d2 / "global_300mb.html").write_text("the live page, not a frame")
+
+    got = G.WeatherLauncherApp._mapwin_globe_frame_list(
+        SimpleNamespace(), "wind300")
+    stamps = [s for s, _p in got]
+    assert stamps == sorted(stamps)
+    assert stamps == ["2026090418", "2026090512", f"{fut:%Y%m%d%H}"], stamps
+    by = dict(got)
+    assert by["2026090512"] == str(d2 / "global_300mb_v2026090512.html"), \
+        "the newest re-cut of an hour must win the loop"
+    assert str(p_fut) == by[f"{fut:%Y%m%d%H}"], \
+        "a stale forecast frame still plays (the rota re-cuts it)"

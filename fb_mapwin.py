@@ -426,6 +426,23 @@ GLOBE_TIME_JUMP_H = 24
 GLOBE_TIME_PAST_H = 72
 GLOBE_TIME_FUTURE_H = 384
 
+# The rail's ▶: loop playback across the BUILT frames — the forecast bar's
+# hour-fan player re-expressed over globe pages, so a hand that knows that
+# bar (or the satellite one) already knows this. Same consumer contract,
+# stated there and kept here: playing flips through what is on disk and
+# holds at gaps while the background rota fills them; it never launches a
+# build itself. While ▶ runs, globe_frames_wanted widens from the parked
+# hour's two neighbors to every missing rung of the LOOP WINDOW — a day
+# either side of now, the SPC-style sweep (yesterday's analyses into
+# tomorrow's forecast) — nearest hours first, so the loop grows from the
+# middle out. The speed ladder stops at 4x where the chart fan runs to 8x:
+# a fan flip blits a cached pixmap, a globe flip ships a whole payload
+# into the live page through FB_LOAD, and asking for that eight times a
+# second is asking the pane to fall behind its own timer.
+GLOBE_LOOP_SPEEDS = ((1200, "1x"), (600, "2x"), (300, "4x"))
+GLOBE_LOOP_BACK_H = 24
+GLOBE_LOOP_FWD_H = 24
+
 FCST_BLEND_NEAR = "hrrr"
 FCST_BLEND_FAR = "gfs"
 HRRR_HOURLY_MAX = 18      # every HRRR cycle posts at least this far
@@ -587,6 +604,11 @@ class MesoPanel(QWidget):
         # time rail's target hour, served by frame pages the launcher
         # builds in a subprocess. See _globe_step / _globe_go.
         self._globe_when = None
+        # ▶ loop playback over the built frames: the timer (made on first
+        # play), whether it is running, and where on the speed ladder.
+        self._globe_play_timer = None
+        self._globe_playing = False
+        self._globe_play_speed_idx = 0
         # Newest engine narration line, for the log subrow's collapsed tail.
         # Set before _build_log runs, which reads it to paint the empty tail.
         self._log_last = ""
@@ -2470,6 +2492,7 @@ class MesoPanel(QWidget):
     def _globe_now(self):
         """⦿ Now: back to the live analysis, the path the rail stepped
         away from — untouched, constantly refreshed, overlays allowed."""
+        self._globe_play_stop()
         self._globe_when = None
         self._globe_time_label()
         btn = self._checked()
@@ -2503,7 +2526,9 @@ class MesoPanel(QWidget):
         frame off disk when one exists, else a launcher subprocess build
         that lands here when done (the status line narrates the wait).
         Sets the parked hour either way, so stepping again walks on from
-        where you aimed, found or not."""
+        where you aimed, found or not. Deliberate navigation, so a running
+        ▶ loop stops here — manual control always wins the timer."""
+        self._globe_play_stop()
         btn = btn if btn is not None else self._checked()
         sub = getattr(btn, "subcommand", None) if btn is not None else None
         try:
@@ -2552,11 +2577,16 @@ class MesoPanel(QWidget):
         build(sub, stamp, _landed)
 
     def globe_frames_wanted(self):
-        """(subcommand, stamp) pairs the background rota may pre-build:
-        the parked product's neighboring hours, so the next step in either
-        direction is already on disk. Empty when the rail is live — the
-        fan is only warmed for someone actually browsing."""
-        if self._globe_when is None:
+        """(subcommand, stamp) pairs the background rota may pre-build.
+
+        Parked: the product's two neighboring hours, so the next step in
+        either direction is already on disk. PLAYING: every rung of the
+        loop window (a day either side of now, the SPC-style sweep),
+        nearest hours first so the loop grows from the middle out — the
+        rota skips the built ones, so this is the want list, not a build
+        order. Empty when the rail is live and quiet — the fan is only
+        warmed for someone actually browsing."""
+        if self._globe_when is None and not self._globe_playing:
             return ()
         btn = self._checked()
         sub = getattr(btn, "subcommand", None) if btn is not None else None
@@ -2568,13 +2598,122 @@ class MesoPanel(QWidget):
             return ()
         now = datetime.now(timezone.utc)
         past_h, fut_h = self._globe_time_limits()
+        lo = now - timedelta(hours=past_h)
+        hi = now + timedelta(hours=fut_h)
+        if self._globe_playing:
+            base = self._globe_base_hour()
+            rungs = [base + timedelta(hours=h)
+                     for h in range(-GLOBE_LOOP_BACK_H,
+                                    GLOBE_LOOP_FWD_H + 1,
+                                    GLOBE_TIME_STEP_H)]
+            rungs.sort(key=lambda t: abs((t - now).total_seconds()))
+            return tuple((sub, t.strftime("%Y%m%d%H"))
+                         for t in rungs if lo <= t <= hi)
         out = []
         for dh in (GLOBE_TIME_STEP_H, -GLOBE_TIME_STEP_H):
             t = self._globe_when + timedelta(hours=dh)
-            if (now - timedelta(hours=past_h) <= t
-                    <= now + timedelta(hours=fut_h)):
+            if lo <= t <= hi:
                 out.append((sub, t.strftime("%Y%m%d%H")))
         return tuple(out)
+
+    # -- ▶ loop playback over the built frames -----------------------------
+    # The forecast bar's player contract, kept exactly: a consumer of what
+    # is on disk, never a producer — ▶ arms the WANT (globe_frames_wanted
+    # above) and the background rota does the building, one subprocess at a
+    # time, while the loop flips through whatever exists and grows as
+    # frames land. The camera survives every flip because show_globe's
+    # payload-swap road replaces the data and nothing else.
+    def _globe_frames(self):
+        """The built frames for the checked product, [(stamp, path), ...]
+        stamp-ordered — the launcher owns the disk, so it answers."""
+        btn = self._checked()
+        sub = getattr(btn, "subcommand", None) if btn is not None else None
+        if not sub:
+            return []
+        lst = getattr(self._owner, "_mapwin_globe_frame_list", None)
+        lst = lst(sub) if callable(lst) else None
+        return list(lst or [])
+
+    def _globe_play_toggle(self):
+        """▶ / ⏸. Arms even with nothing built yet: the want list is what
+        makes frames exist, and the loop starts moving the moment there
+        are two to flip between."""
+        if self._globe_playing:
+            self._globe_play_stop()
+            return
+        self._globe_playing = True
+        btn = getattr(self, "globe_time_play", None)
+        if btn is not None:
+            btn.setText("⏸")
+        t = self._globe_play_timer
+        if t is None:
+            t = QTimer(self)
+            t.timeout.connect(self._globe_play_tick)
+            self._globe_play_timer = t
+        t.start(GLOBE_LOOP_SPEEDS[self._globe_play_speed_idx][0])
+        n = len(self._globe_frames())
+        self.status.setText(
+            f"▶ Looping {n} built hour{'s' if n != 1 else ''}"
+            + ("" if n >= 2 else " — nothing to flip between yet")
+            + "; the missing −24 h…+24 h rungs build in the background "
+              "(🔁 Auto) and join the loop as they land.")
+        self._globe_play_tick()        # the first flip now, not a beat out
+
+    def _globe_play_stop(self):
+        """Quietly idempotent — every deliberate navigation calls it."""
+        if not self._globe_playing:
+            return
+        self._globe_playing = False
+        if self._globe_play_timer is not None:
+            self._globe_play_timer.stop()
+        btn = getattr(self, "globe_time_play", None)
+        if btn is not None:
+            btn.setText("▶")
+        if self._globe_when is not None:
+            self.status.setText(
+                f"⏸ Holding — {self._globe_when_words(self._globe_when)}.")
+
+    def _globe_play_speed(self):
+        self._globe_play_speed_idx = ((self._globe_play_speed_idx + 1)
+                                      % len(GLOBE_LOOP_SPEEDS))
+        ms, label = GLOBE_LOOP_SPEEDS[self._globe_play_speed_idx]
+        btn = getattr(self, "globe_time_speed", None)
+        if btn is not None:
+            btn.setText(label)
+        if self._globe_playing and self._globe_play_timer is not None:
+            self._globe_play_timer.start(ms)
+
+    def _globe_play_tick(self):
+        """One flip: the next built frame in valid order, wrapping.
+
+        The frame list is re-read from disk every flip, which is what lets
+        a frame the rota just finished join the loop mid-lap. Fewer than
+        two frames is a hold, not a stop — the want is armed and they are
+        coming. A pane swapped away (a chart landed on the stack) stops
+        the loop rather than flipping pages nobody can see."""
+        if not self._globe_playing:
+            return
+        pane = self._globe_pane
+        if pane is not None and self.stack.currentWidget() is not pane:
+            self._globe_play_stop()
+            return
+        frames = sorted(self._globe_frames(), key=lambda f: f[0])
+        if not frames:
+            return
+        cur = (self._globe_when.strftime("%Y%m%d%H")
+               if self._globe_when is not None else None)
+        nxt = next((f for f in frames if cur is not None and f[0] > cur),
+                   frames[0])
+        if nxt[0] == cur:
+            return                    # one frame built so far: hold on it
+        try:
+            when = datetime.strptime(nxt[0], "%Y%m%d%H").replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            return                    # a name that is not an hour; skip
+        self._globe_when = when
+        self._globe_time_label()
+        self.show_globe(nxt[1])
 
     def _make_chart(self):
         """CREATE the PlateCarree chart for the checked parameter — the old
@@ -2584,6 +2723,7 @@ class MesoPanel(QWidget):
         if btn is None:
             self.status.setText("⚠ Pick a parameter first.")
             return
+        self._globe_play_stop()   # a chart ask outranks a running loop
         self._user_clicked = True
         self._globe_hold = False
         self._show(btn)
@@ -2705,8 +2845,11 @@ class MesoPanel(QWidget):
             # THE TIME RAIL: the same product at another hour. Buttons, not
             # a slider — every position is a globe build (the rota warms the
             # neighbors, so a step is usually instant; a cold one says it is
-            # building and lands when done). ⦿ Now returns to the live
-            # analysis path untouched.
+            # building and lands when done). The cluster wears the forecast
+            # bar's player shape — ⏮ ◄ ▶ ► ⏭ — with the jumps standing in
+            # for first/last (a loop that wraps has no ends to jump to, but
+            # a day is still a day). ⦿ Now returns to the live analysis
+            # path untouched.
             def _tbtn(glyph, tip, hours):
                 b = QPushButton(glyph)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2720,23 +2863,45 @@ class MesoPanel(QWidget):
                 "the full blend, with the observations that hour actually "
                 "had (UCAR keeps about three days).", -GLOBE_TIME_JUMP_H)
             self.globe_time_back = _tbtn(
-                "◀", f"Step {GLOBE_TIME_STEP_H} hours back along the "
+                "◄", f"Step {GLOBE_TIME_STEP_H} hours back along the "
                 "synoptic ladder.", -GLOBE_TIME_STEP_H)
-            self.globe_time_now = QPushButton("⦿ Now")
-            self.globe_time_now.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.globe_time_now.setToolTip(
-                "Back to the live analysis — the constantly refreshed page "
-                "the time rail stepped away from.")
-            self.globe_time_now.clicked.connect(self._globe_now)
-            bar.addWidget(self.globe_time_now)
+            self.globe_time_play = QPushButton("▶")
+            self.globe_time_play.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.globe_time_play.setToolTip(
+                "Play / pause the time rail as a loop: flips through this "
+                "product's BUILT hours oldest to newest, wrapping — "
+                "yesterday's analyses into tomorrow's forecast, the camera "
+                "holding across flips. A consumer, never a builder: the "
+                "missing hours a day either side of now fill in the "
+                "background (🔁 Auto) and join the loop as they land.")
+            self.globe_time_play.clicked.connect(self._globe_play_toggle)
+            bar.addWidget(self.globe_time_play)
             self.globe_time_fwd = _tbtn(
-                "▶", f"Step {GLOBE_TIME_STEP_H} hours forward. Past the "
+                "►", f"Step {GLOBE_TIME_STEP_H} hours forward. Past the "
                 "newest run this is the model's forecast — single-model, "
                 "GFS, and the source line says so.", GLOBE_TIME_STEP_H)
             self.globe_time_fwd_day = _tbtn(
                 "⏭", f"Jump {GLOBE_TIME_JUMP_H} hours into the forecast "
                 f"(GFS runs out {GLOBE_TIME_FUTURE_H} hours).",
                 GLOBE_TIME_JUMP_H)
+            self.globe_time_now = QPushButton("⦿ Now")
+            self.globe_time_now.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.globe_time_now.setToolTip(
+                "Back to the live analysis — the constantly refreshed page "
+                "the time rail stepped away from. Stops the loop.")
+            self.globe_time_now.clicked.connect(self._globe_now)
+            bar.addWidget(self.globe_time_now)
+            self.globe_time_speed = QPushButton(
+                GLOBE_LOOP_SPEEDS[self._globe_play_speed_idx][1])
+            self.globe_time_speed.setFixedWidth(34)
+            self.globe_time_speed.setCursor(
+                Qt.CursorShape.PointingHandCursor)
+            self.globe_time_speed.setToolTip(
+                "Playback speed (cycles 1x, 2x, 4x). Capped below the "
+                "chart fan's 8x: every flip here ships a whole globe "
+                "payload into the live page, not a cached pixmap.")
+            self.globe_time_speed.clicked.connect(self._globe_play_speed)
+            bar.addWidget(self.globe_time_speed)
             self._globe_time_lab = QLabel("")
             self._globe_time_lab.setObjectName("Muted")
             bar.addWidget(self._globe_time_lab)

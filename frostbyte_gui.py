@@ -1015,9 +1015,11 @@ TAB_HINTS = {
                          "what that view looks like right now.",
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
-                    "The globe's ◀ ⦿ ▶ time rail steps the model itself, COD-style — "
+                    "The globe's ◄ ⦿ ► time rail steps the model itself, COD-style — "
                     "back through the archived analyses, forward through the GFS "
-                    "forecast — six hours a step. "
+                    "forecast — six hours a step, and its ▶ loops the built hours "
+                    "satellite-bar style, growing as the rota fills the day either "
+                    "side of now. "
                     "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
                     "bar style, and 🎞 Save loop sends it to the Preview deck. "
                     "The view is always the minimal look; 💾 Save (and the Products "
@@ -12055,6 +12057,44 @@ class WeatherLauncherApp(QMainWindow):
         except (ValueError, OSError):
             pass
         return path
+
+    def _mapwin_globe_frame_list(self, subcommand):
+        """Every built time-rail frame for one product, stamp-ordered
+        [(stamp, path), ...] — the ▶ loop's set list.
+
+        DELIBERATELY looser than _mapwin_globe_frame_path: a forecast frame
+        past its freshness window still plays, because a slightly old cut
+        in a moving loop beats a hole in it — the rota's want list treats
+        that same frame as missing and re-cuts it, and the newer file wins
+        the very next lap (newest mtime per stamp, right here)."""
+        import glob
+        import re
+        try:
+            import fb_meso_global as g
+        except Exception:                                     # noqa: BLE001
+            return []
+        if not g.supports(subcommand):
+            return []
+        stem = g.product_stem(subcommand)
+        pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "fan",
+                             stem + "_v*.html"),
+                os.path.join(fb_paths.OUTPUT_DIR, "globe", "*", "fan",
+                             stem + "_v*.html")]
+        rx = re.compile(re.escape(stem) + r"_v(\d{10})\.html$")
+        best = {}
+        for pat in pats:
+            for p in glob.glob(pat):
+                m = rx.search(os.path.basename(p))
+                if m is None:
+                    continue
+                try:
+                    mt = os.path.getmtime(p)
+                except OSError:
+                    continue
+                stamp = m.group(1)
+                if stamp not in best or mt > best[stamp][0]:
+                    best[stamp] = (mt, p)
+        return [(s, best[s][1]) for s in sorted(best)]
 
     def _mapwin_globe_frame_build(self, subcommand, stamp, done):
         """Build one time-rail frame in a SUBPROCESS — its own interpreter,
