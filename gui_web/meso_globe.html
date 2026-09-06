@@ -153,6 +153,9 @@
                questions and a pair of keys beats three fake layers. */
             sat: false, radar: false, wwa: false, spcww: false, disc: false,
             otlk: false, otlkday: 1,
+            /* play the raster layers' back frames, where a bundle ships
+               them (see "the loop" above ovSheets0) */
+            loop: false,
             /* the road net -- baked, not live, but a switch all the same */
             roads: false,
             /* the product's own fill. On, obviously: it is the product.
@@ -713,13 +716,102 @@
      across. Sheets stay their own size; the lookup walks them. */
   var OV_KEYS = ["sat", "radar"];      /* paint order: sky first, echoes over */
 
-  /* A layer's sheets, coarsest first. Accepts the single-picture shape a
-     page baked before the layer grew insets still carries. */
-  function ovSheets(k) {
+  /* ---- the loop --------------------------------------------------------
+     A bundle built with --frames carries the same sky a few ten-minute
+     buckets BACK (L.frames, oldest first, one world sheet each), the live
+     sheets serving as the newest frame. LY.loop plays them: a dwell per
+     frame and a longer hold on "now" -- the satellite-bar rhythm every
+     forecaster's thumb knows. Frames are aligned from the END, so a layer
+     with fewer of them still lands on "now" together with the others. */
+  var LOOP = {i: -1, n: 0, timer: null};
+  var LOOP_DWELL_MS = 450, LOOP_HOLD_MS = 1400;
+
+  /* A layer's LIVE sheets, coarsest first. Accepts the single-picture
+     shape a page baked before the layer grew insets still carries. */
+  function ovSheets0(k) {
     var L = OV && OV[k];
     if (!L) return [];
     if (L.sheets && L.sheets.length) return L.sheets;
     return L.img ? [L] : [];
+  }
+
+  /* Every frame of a layer, oldest first, the live sheets last -- or null
+     for a layer with nothing to play. */
+  function ovFrames(k) {
+    var L = OV && OV[k];
+    if (!L || !L.frames || !L.frames.length) return null;
+    return L.frames.concat([{sheets: ovSheets0(k), valid: L.valid || ""}]);
+  }
+
+  function loopFrameCount() {
+    var n = 0;
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var fr = ovFrames(OV_KEYS[i]);
+      if (fr && LY[OV_KEYS[i]]) n = Math.max(n, fr.length);
+    }
+    return n;
+  }
+
+  function loopIdx(fr) {
+    var idx = fr.length - (LOOP.n - LOOP.i);
+    return idx < 0 ? 0 : idx;
+  }
+
+  /* A layer's sheets as DRAWN: the active loop frame's while the loop is
+     running, the live ones otherwise. */
+  function ovSheets(k) {
+    if (LY.loop && LOOP.i >= 0 && LOOP.n > 1) {
+      var fr = ovFrames(k);
+      if (fr) return (fr[loopIdx(fr)] || {}).sheets || [];
+    }
+    return ovSheets0(k);
+  }
+
+  /* The stamp of what is actually ON the map -- the active frame's while
+     looping. A key line saying 17:45 over 17:05's sky invites reading one
+     time off the other's pixels. */
+  function ovValid(k) {
+    var L = OV && OV[k];
+    if (!L) return "";
+    if (LY.loop && LOOP.i >= 0 && LOOP.n > 1) {
+      var fr = ovFrames(k);
+      if (fr) return (fr[loopIdx(fr)] || {}).valid || "";
+    }
+    return L.valid || "";
+  }
+
+  function loopStop() {
+    if (LOOP.timer) { clearTimeout(LOOP.timer); LOOP.timer = null; }
+    if (LOOP.i !== -1) { LOOP.i = -1; OVPX = null; OVSIG = ""; }
+  }
+
+  function loopTick() {
+    LOOP.n = loopFrameCount();     /* a layer toggled mid-play re-sizes it */
+    if (!LY.loop || LOOP.n < 2) {
+      loopStop();
+      setKeys(); draw();
+      return;
+    }
+    LOOP.i = (LOOP.i + 1) % LOOP.n;
+    OVPX = null; OVSIG = "";
+    setKeys();
+    draw();
+    LOOP.timer = setTimeout(
+        loopTick, LOOP.i === LOOP.n - 1 ? LOOP_HOLD_MS : LOOP_DWELL_MS);
+  }
+
+  /* (Re)start or stop the clock to match LY.loop and what the bundle
+     carries. Safe wherever state moved: the switch, a fresh bundle, a
+     raster layer toggled while playing. */
+  function loopArm() {
+    if (!LY.loop || loopFrameCount() < 2) {
+      var was = LOOP.i !== -1;
+      loopStop();
+      LOOP.n = 0;
+      if (was) { setKeys(); draw(); }
+      return;
+    }
+    if (!LOOP.timer) { LOOP.i = -1; loopTick(); }
   }
 
   function ovSig() {
@@ -728,35 +820,51 @@
     for (var i = 0; i < OV_KEYS.length; i++) {
       var k = OV_KEYS[i], sh = ovSheets(k), one = [];
       for (var j = 0; j < sh.length; j++)
-        one.push(LY[k] && OVIMG[k + "#" + j] ? (sh[j].valid || "1") : "0");
+        one.push(LY[k] && sh[j]._fbId && OVIMG[sh[j]._fbId]
+                 ? (sh[j].valid || "1") : "0");
       bits.push(k + ":" + one.join(","));
     }
-    return bits.join("|");
+    /* the frame index rides the signature -- two buckets can carry the
+       same stamp on a quiet feed, and the stack must still rebuild */
+    return bits.join("|") + "|f:" + (LY.loop ? LOOP.i : "-");
   }
 
   function ovDecode() {
-    /* One Image per SHEET, decoded once and kept until that sheet's frame is
-       replaced. A redraw must never wait on a decode -- the map paints
-       without the overlay and repaints itself when the picture lands. */
+    /* One Image per SHEET, decoded once and kept until that sheet's frame
+       is replaced. A redraw must never wait on a decode -- the map paints
+       without the overlay and repaints itself when the picture lands.
+       Loop frames decode here too, up front, so ▶ is instant. Every
+       sheet is tagged with its own image id (_fbId): the active frame
+       decides WHICH sheets draw, and the old positional key would have
+       handed frame -3 the live frame's pixels. */
     for (var i = 0; i < OV_KEYS.length; i++) {
-      var k = OV_KEYS[i], sheets = ovSheets(k);
-      for (var j = 0; j < sheets.length; j++) {
-        (function (id, sh) {
-          if (!sh || !sh.img) { delete OVIMG[id]; return; }
-          var have = OVIMG[id];
-          if (have && have._fbValid === (sh.valid || "") &&
-              have._fbSrc === sh.img.length) return;
-          var im = new Image();
-          im._fbValid = sh.valid || "";
-          im._fbSrc = sh.img.length;
-          im.onload = function () {
-            OVIMG[id] = im;
-            OVPX = null; OVSIG = "";      /* the stack predates this picture */
-            draw();
-          };
-          im.onerror = function () { delete OVIMG[id]; };
-          im.src = "data:image/png;base64," + sh.img;
-        })(k + "#" + j, sheets[j]);
+      var k = OV_KEYS[i];
+      var groups = [[k + "#", ovSheets0(k)]];
+      var L = OV && OV[k];
+      var fr = (L && L.frames) || [];
+      for (var fi = 0; fi < fr.length; fi++)
+        groups.push([k + "#f" + fi + "#", (fr[fi] || {}).sheets || []]);
+      for (var g = 0; g < groups.length; g++) {
+        var pre = groups[g][0], sheets = groups[g][1];
+        for (var j = 0; j < sheets.length; j++) {
+          (function (id, sh) {
+            if (!sh || !sh.img) { delete OVIMG[id]; return; }
+            sh._fbId = id;
+            var have = OVIMG[id];
+            if (have && have._fbValid === (sh.valid || "") &&
+                have._fbSrc === sh.img.length) return;
+            var im = new Image();
+            im._fbValid = sh.valid || "";
+            im._fbSrc = sh.img.length;
+            im.onload = function () {
+              OVIMG[id] = im;
+              OVPX = null; OVSIG = "";    /* the stack predates this picture */
+              draw();
+            };
+            im.onerror = function () { delete OVIMG[id]; };
+            im.src = "data:image/png;base64," + sh.img;
+          })(pre + j, sheets[j]);
+        }
       }
     }
   }
@@ -776,17 +884,25 @@
       if (!LY[k]) continue;
       var sheets = ovSheets(k), recs = [];
       for (var j = 0; j < sheets.length; j++) {
-        var im = OVIMG[k + "#" + j], e = sheets[j].extent;
+        var im = sheets[j]._fbId && OVIMG[sheets[j]._fbId];
+        var e = sheets[j].extent;
         if (!im || !e) continue;
-        var c = document.createElement("canvas");
-        c.width = im.width; c.height = im.height;
-        var g = c.getContext("2d", {willReadFrequently: true});
-        var px;
-        try {
-          g.drawImage(im, 0, 0);
-          px = g.getImageData(0, 0, c.width, c.height);
-        } catch (err) { continue; }
-        recs.push({ex: e, w: c.width, h: c.height, d: px.data,
+        /* extracted ONCE per decoded image and kept on it: a loop step
+           swaps which sheets are active several times a second, and
+           re-reading a 2160-px world sheet's pixels per dwell is the cost
+           that would make ▶ stutter */
+        var px = im._fbPx;
+        if (!px) {
+          var c = document.createElement("canvas");
+          c.width = im.width; c.height = im.height;
+          var g = c.getContext("2d", {willReadFrequently: true});
+          try {
+            g.drawImage(im, 0, 0);
+            px = g.getImageData(0, 0, c.width, c.height);
+          } catch (err) { continue; }
+          im._fbPx = px;
+        }
+        recs.push({ex: e, w: px.width, h: px.height, d: px.data,
                    area: Math.abs((e[1] - e[0]) * (e[3] - e[2])),
                    global: Math.abs(e[1] - e[0]) >= 359.0});
       }
@@ -896,7 +1012,8 @@
       ctx.globalAlpha = ovAlpha(k);
       var sheets = ovSheets(k);
       for (var j = 0; j < sheets.length; j++) {
-        var im = OVIMG[k + "#" + j], e = sheets[j].extent;
+        var im = sheets[j]._fbId && OVIMG[sheets[j]._fbId];
+        var e = sheets[j].extent;
         if (!im || !e) continue;
         /* IN THE VIEW'S OWN TURN OF THE PLANET. A fine sheet is built for
            the box the page reported, and flat mode pans without wrapping --
@@ -2706,6 +2823,21 @@
       rows.push(["check", "radar", null,
                  OV.radar ? "Radar" : "Radar (unavailable)",
                  ovSheets("radar").length]);
+    /* The loop row exists only when the bundle actually carries frames --
+       a fetch built without --frames has nothing to play, and that is a
+       missing switch, not a dead one: nothing upstream failed. Counted
+       off the bundle rather than loopFrameCount, which also asks whether
+       the layers are ON -- the row is how you'd find out there are frames
+       to turn them on FOR. */
+    var nfr = 0;
+    for (q = 0; q < OV_KEYS.length; q++) {
+      var Lq = OV[OV_KEYS[q]];
+      if (Lq && Lq.frames && Lq.frames.length)
+        nfr = Math.max(nfr, Lq.frames.length + 1);
+    }
+    if (nfr > 1)
+      rows.push(["check", "loop", null,
+                 "▶ Loop · " + nfr + " frames", 1]);
     var N = OV.nws;
     if ("nws" in OV) {
       rows.push(["check", "wwa", null, "Watches / warnings",
@@ -2930,9 +3062,15 @@
          rack is rebuilt rather than resynced -- the Isotherms row's rule */
       buildRack();
     }
+    if (key === "loop" ||
+        ((key === "sat" || key === "radar") && LY.loop)) {
+      /* the loop clock follows the switch, and follows a raster layer
+         toggled mid-play -- the frame count is per LIVE layer */
+      loopArm();
+    }
     if (key === "sat" || key === "radar" || key === "wwa" ||
         key === "spcww" || key === "disc" || key === "otlk" ||
-        key === "roads" || key === "fill") {
+        key === "roads" || key === "fill" || key === "loop") {
       setKeys();
       rackTopSoon();
     }
@@ -4941,10 +5079,13 @@
   function ovStamp() {
     if (!OV) return "";
     var bits = [];
-    if (LY.sat && OV.sat && OV.sat.valid)
-      bits.push("satellite " + OV.sat.valid);
-    if (LY.radar && OV.radar && OV.radar.valid)
-      bits.push("radar " + OV.radar.valid);
+    /* through ovValid, not the layer's own stamp: while the loop plays,
+       what is on the map is the active FRAME, and its time is the one the
+       line must swear to */
+    if (LY.sat && OV.sat && ovValid("sat"))
+      bits.push("satellite " + ovValid("sat"));
+    if (LY.radar && OV.radar && ovValid("radar"))
+      bits.push("radar " + ovValid("radar"));
     if ((LY.wwa || LY.spcww || LY.disc) && OV.nws && OV.nws.valid)
       bits.push("NWS " + OV.nws.valid);
     /* The outlook is a FORECAST riding a live wire: its stamp is the
@@ -5247,6 +5388,7 @@
       }
       if (OV.otlkday >= 1 && OV.otlkday <= 3) LY.otlkday = OV.otlkday;
       ovDecode();
+      loopArm();      /* a page saved mid-loop opens playing */
     }
     applyChrome();
     buildTiles();
@@ -5306,6 +5448,9 @@
     OVPX = null; OVSIG = "";
     if (!OV) OVIMG = {};
     else ovDecode();
+    /* a fresh bundle while the loop plays keeps playing with the new
+       frames; one that stopped shipping them stops the clock */
+    loopArm();
     setKeys();
     buildRack();
     draw();
@@ -5364,6 +5509,36 @@
      has no pointer, and anything that wants to ask the map a question
      without driving a mouse across it. */
   window.FB_HAZARD_AT = function (lon, lat) { return hazardAt(lon, lat); };
+  /* FLY THE CAMERA TO A LON/LAT BOX — the launcher's voice when a sector
+     is picked on the Satellite & Radar tab's flat maps: the globe turns to
+     face that ground and stands close enough that it fills the pane, so
+     the Globe sub-tab is already aimed when the reader next looks at it.
+
+     Ortho stays ortho (every globe stays a globe); a polar disc returns
+     to orbit first, because a mid-latitude sector cannot be faced from a
+     pole; a flat page fits its view the way double-click does. The zoom
+     maps span to radius through the same small-angle reading the wheel
+     lives by — pixels per degree at the disc's centre are O.R·DEG — with
+     a margin so the sector sits in frame rather than edge-to-edge, and
+     it never lands below the whole-planet floor. */
+  window.FB_AIM = function (w0, e0, s0, n0) {
+    var box = [Number(w0), Number(e0), Number(s0), Number(n0)];
+    for (var i = 0; i < 4; i++) if (!isFinite(box[i])) return null;
+    if (mode === "flat") {
+      view = fitted([Math.min(box[0], box[1]), Math.max(box[0], box[1]),
+                     Math.min(box[2], box[3]), Math.max(box[2], box[3])]);
+      draw();
+      return {mode: mode, span: spanNow()};
+    }
+    if (mode === "npolar" || mode === "spolar") mode = "ortho";
+    O.clon = (box[0] + box[1]) / 2;
+    O.clat = Math.max(-89, Math.min(89, (box[2] + box[3]) / 2));
+    var span = Math.max(4, Math.abs(box[1] - box[0]),
+                        Math.abs(box[3] - box[2]));
+    O.R = Math.max(orthoFitR(), orthoFitR() * 110 / span);
+    draw();
+    return {mode: mode, span: spanNow()};
+  };
   /* WHERE THE READER IS LOOKING, as a lon/lat box.
 
      The overlay builder ships a coarse world sheet plus a fine one over a

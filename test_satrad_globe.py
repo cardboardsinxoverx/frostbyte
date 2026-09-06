@@ -59,6 +59,41 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEADLESS = os.path.join(HERE, "gui_web", "fb_headless.js")
 
 _APP = None            # the QApplication, kept alive -- see the panel tests
+_PANEL = None          # the widgets, closed by _close_widgets on the way out
+_GUI = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _close_widgets():
+    """Tear the web view and the launcher down BEFORE the interpreter goes.
+
+    Not politeness: a QWebEnginePage still alive at exit takes the shared
+    profile down with it ("Release of profile requested but WebEnginePage
+    still not deleted") and the process ABORTS after the last assertion --
+    which in CI reads as a failing test file. test_storm_globe_gui's
+    _close_launcher is this same fixture for the same reason.
+    """
+    yield
+    global _PANEL, _GUI
+    from PyQt6.QtWidgets import QApplication
+    if _PANEL is not None:
+        try:
+            _PANEL.teardown()
+            _PANEL.close()
+            _PANEL.deleteLater()
+        except Exception:                                     # noqa: BLE001
+            pass
+        _PANEL = None
+    if _GUI is not None:
+        try:
+            _GUI.close()
+        except Exception:                                     # noqa: BLE001
+            pass
+        _GUI = None
+    app = QApplication.instance()
+    if app is not None:
+        app.processEvents()
+        app.processEvents()
 
 
 # ---------------------------------------------------------------------------
@@ -78,23 +113,37 @@ class _FakeSM:
     _DISKS = {"goes-19": (-152.0, 2.0, -81.0, 81.0),
               "meteosat-0deg": (-79.0, 79.0, -81.0, 81.0)}
 
+    # the published full-disk slots, newest first -- what the loop pins to
+    _SLOTS = [20260906120000, 20260906115000, 20260906114000,
+              20260906113000]
+
     def __init__(self):
         self.slider_calls = []
         self.eumet_calls = []
+        self.slot_asks = []
+        self.frame_asks = []
 
     def geo_disk_extent(self, sat_id, trim=None):
         return self._DISKS.get(sat_id)
 
+    def _slider_latest_ts(self, sat_id, product="geocolor", timeout=12,
+                          sector="full_disk"):
+        self.slot_asks.append((sat_id, product))
+        return list(self._SLOTS)
+
     def _slider_warp(self, sat_id, extent, out_w, out_h, max_tiles=12,
                      product="geocolor", ts_override=None,
                      sector="full_disk"):
-        self.slider_calls.append((sat_id, product, sector))
+        self.slider_calls.append((sat_id, product, sector, ts_override))
         rgba = np.zeros((out_h, out_w, 4), dtype="uint8")
         rgba[..., 0] = 200
         rgba[..., 1] = 30
         rgba[..., 2] = 30
         rgba[..., 3] = 255
-        return rgba, "2026-09-06 12:00 UTC"
+        if ts_override is None:
+            return rgba, "2026-09-06 12:00 UTC"
+        s = str(ts_override)
+        return rgba, (f"{s[0:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]} UTC")
 
     @staticmethod
     def _eumetview_clamp(w, h):
@@ -106,6 +155,13 @@ class _FakeSM:
         rgba[..., 2] = 220
         rgba[..., 3] = 255
         return rgba, datetime(2026, 9, 6, 12, 10), "GeoColour"
+
+    def _eumetview_frame(self, cfg, extent, w, h, when):
+        self.frame_asks.append(when)
+        rgba = np.zeros((h, w, 4), dtype="uint8")
+        rgba[..., 2] = 220
+        rgba[..., 3] = 255
+        return rgba, "GeoColour"
 
 
 @pytest.fixture
@@ -137,8 +193,8 @@ def test_the_imagery_mosaic_is_the_full_picture_not_a_veil(sm):
     assert met[3] == 255 and met[2] > 150 > met[0], \
         "Meteosat ground is not its own rendering"
     assert empty[3] == 0, "ground no bird covers was invented"
-    # the SLIDER half was asked for GeoColor off the full disk
-    assert ("goes-19", "geocolor", "full_disk") in sm.slider_calls
+    # the SLIDER half was asked for GeoColor off the full disk, unpinned
+    assert ("goes-19", "geocolor", "full_disk", None) in sm.slider_calls
 
 
 def test_the_imagery_seam_is_the_nadir_merge_not_paint_order(sm):
@@ -240,7 +296,7 @@ def test_an_imagery_fine_sheet_missing_a_bird_is_still_dropped(sm):
 def test_the_bundle_carries_the_sat_mode_through():
     seen = {}
 
-    def _sat(extent, product=None, ppd=None, focus=None, mode=None):
+    def _sat(extent, product=None, ppd=None, focus=None, mode=None, **kw):
         seen["mode"] = mode
         return {"label": "x", "sheets": [], "valid": "", "source": "",
                 "birds": []}
@@ -257,8 +313,9 @@ def test_the_cli_speaks_imagery(tmp_path):
     seen = {}
 
     def _bundle(extent=None, want=(), sat_product=None, sat_ppd=None,
-                radar_ppd=None, focus=None, sat_mode=None):
+                radar_ppd=None, focus=None, sat_mode=None, **kw):
         seen["mode"] = sat_mode
+        seen["frames"] = kw.get("frames")
         return {"built": "2026-09-06T00:00:00Z"}
 
     out = tmp_path / "b.json"
@@ -267,6 +324,132 @@ def test_the_cli_speaks_imagery(tmp_path):
         assert seen["mode"] == GO.SAT_MODE_IMAGERY
         GO.main([str(out), "--want", "sat"])
         assert seen["mode"] == GO.SAT_MODE_CLOUD
+
+
+# ---------------------------------------------------------------------------
+# The loop
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def anchored(monkeypatch):
+    """The loop measured from a PINNED noon: bucket arithmetic must not
+    depend on when the test happens to run."""
+    monkeypatch.setattr(GO, "_loop_anchor",
+                        lambda: datetime(2026, 9, 6, 12, 0))
+
+
+def test_a_loop_bundle_pins_each_bird_to_its_buckets_slot(sm, anchored,
+                                                          tmp_path):
+    """frames=3 is two BACK buckets (11:40, 11:50) plus the live sheets.
+    Each SLIDER bird takes its own newest slot at or before the bucket and
+    each Meteosat its floored scan -- one minute of sky per frame, not
+    "whatever was newest while the frame happened to build". Oldest first,
+    so the viewer plays forward."""
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                       frame_cache=str(tmp_path))
+    assert len(out["frames"]) == 2
+    v0, v1 = out["frames"][0]["valid"], out["frames"][1]["valid"]
+    assert v0 < v1 <= out["valid"], "the frames do not play forward"
+    pinned = [c[3] for c in sm.slider_calls if c[3] is not None]
+    assert pinned == [20260906114000, 20260906115000], \
+        "a bucket took a slot from the wrong minute"
+    assert sorted(t.minute for t in sm.frame_asks) == [40, 50], \
+        "the Meteosat frames were not floored to the buckets"
+    # each back frame is one world sheet; the live frame keeps its own shape
+    assert all(len(fr["sheets"]) == 1 for fr in out["frames"])
+
+
+def test_loop_buckets_are_cached_and_validated(sm, anchored, tmp_path):
+    """A bucket in the past never changes, so the second build fetches
+    NOTHING for the back frames -- and a cache written for one ppd answers
+    no question about another."""
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                 frame_cache=str(tmp_path))
+    n = len(sm.slider_calls)
+    out2 = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                        frame_cache=str(tmp_path))
+    fresh = [c for c in sm.slider_calls[n:] if c[3] is not None]
+    assert fresh == [], "a cached bucket was rebuilt"
+    assert len(out2["frames"]) == 2
+    n = len(sm.slider_calls)
+    GO.satellite(ppd=1.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                 frame_cache=str(tmp_path))
+    fresh = [c for c in sm.slider_calls[n:] if c[3] is not None]
+    assert len(fresh) == 2, "a cache built at 2 ppd answered a 1 ppd ask"
+
+
+def test_the_radar_loop_time_matches_the_same_buckets(anchored, monkeypatch,
+                                                      tmp_path):
+    """Frame -2's echoes and frame -2's cloud must be the same minute of
+    sky: the worldwide composite takes the manifest frame nearest each
+    bucket, and the MRMS half is asked for the bucket times themselves."""
+    import calendar
+    epochs = {}
+    for mm in (30, 40, 50, 0):
+        t = datetime(2026, 9, 6, 12 if mm == 0 else 11, mm)
+        epochs[mm] = calendar.timegm(t.timetuple())
+    past = [{"time": epochs[mm] + 120, "path": "/p%d" % mm}
+            for mm in (30, 40, 50, 0)]      # two minutes off each bucket
+
+    class _RW:
+        @staticmethod
+        def fetch_manifest():
+            return {"host": "h", "radar": {"past": past}}
+
+    picked, mrms_when = [], []
+
+    def _rv(extent, ppd, pick=None):
+        if pick is not None:
+            picked.append(pick[1]["time"])
+        arr = np.zeros((8, 8, 4), dtype="uint8")
+        arr[..., 0] = 253
+        arr[..., 3] = 255
+        return arr, [-100, -90, 30, 40], "ts"
+
+    def _mrms_frames(extent, when, ppd):
+        mrms_when.append(when)
+        return []
+
+    monkeypatch.setitem(sys.modules, "radar_world", _RW)
+    monkeypatch.setattr(GO, "_rainviewer_sheet", _rv)
+    monkeypatch.setattr(GO, "_mrms_frame_sheets", _mrms_frames)
+    monkeypatch.setattr(GO, "_mrms_sheets", lambda *a, **k: [])
+    out = GO.radar(frames=3, frame_cache=str(tmp_path))
+    assert len(out["frames"]) == 2
+    assert picked == [epochs[40] + 120, epochs[50] + 120], \
+        "a bucket took the wrong worldwide frame"
+    assert [w.minute for w in mrms_when] == [40, 50]
+
+
+def test_an_mrms_file_too_far_from_its_bucket_is_left_out(monkeypatch):
+    """Past MRMS_FRAME_SLACK_S the file describes a different sky, and
+    RainViewer's estimate underneath is the honest answer for that
+    minute."""
+    from datetime import timezone as _tz
+
+    class _RM:
+        MRMS_DOMAIN_BOUNDS = ((None, (-130.0, -60.0, 20.0, 55.0)),)
+        DEFAULT_PRODUCT = "MergedReflectivityQCComposite"
+
+        @staticmethod
+        def nearest_mrms_url(product, when, domain):
+            return "http://x/f.gz", "f.gz"
+
+        @staticmethod
+        def _parse_valid_time(name):
+            return datetime(2026, 9, 6, 10, 0, tzinfo=_tz.utc)  # 100 min off
+
+        @staticmethod
+        def download_and_unzip(url):
+            raise AssertionError("a stale file was still downloaded")
+
+        @staticmethod
+        def panel_frame_grid(path, box, **kw):
+            raise AssertionError("a stale file was still decoded")
+
+    monkeypatch.setitem(sys.modules, "radar_mrms", _RM)
+    got = GO._mrms_frame_sheets([-180, 180, -85, 85],
+                                datetime(2026, 9, 6, 11, 40))
+    assert got == []
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +500,22 @@ IMG_BUNDLE = {
 }
 
 
+def _loop_bundle():
+    """IMG_BUNDLE plus two satellite back frames on a DISTINCTIVE extent,
+    so a test can tell whose sheet is on the map by asking
+    FB_OVERLAY_SHEETS rather than reading pixels the stub never decodes."""
+    b = json.loads(json.dumps(IMG_BUNDLE))
+    b["sat"]["frames"] = [
+        {"valid": "11:40 UTC",
+         "sheets": [{"img": "DDDD", "extent": [-180, 180, -80, 80],
+                     "valid": "11:40 UTC", "source": "w"}]},
+        {"valid": "11:50 UTC",
+         "sheets": [{"img": "EEEE", "extent": [-180, 180, -80, 80],
+                     "valid": "11:50 UTC", "source": "w"}]},
+    ]
+    return b
+
+
 def _run(page, script, width=1280, height=800):
     node = _node()
     if node is None:
@@ -335,13 +534,14 @@ def _run(page, script, width=1280, height=800):
     const r = H.run(fs.readFileSync(%s, 'utf8'),
                     {width: %d, height: %d});
     const BUNDLE = %s;
+    const LOOPB = %s;
     function rack() {
       var m = r.el('lay').innerHTML.match(/data-k="([a-z]+)"/g) || [];
       return m.map(x => x.slice(8, -1));
     }
     %s
     """ % (json.dumps(HEADLESS), json.dumps(str(page)), width, height,
-           json.dumps(IMG_BUNDLE), script)
+           json.dumps(IMG_BUNDLE), json.dumps(_loop_bundle()), script)
     res = subprocess.run([node, "-e", harness], capture_output=True,
                          text=True, timeout=180)
     assert res.returncode == 0, res.stderr
@@ -390,6 +590,62 @@ def test_an_opaque_layer_composites_at_full_alpha(satpage):
     assert got["cloud"]["sat"] == 0.85
 
 
+def test_fb_aim_flies_the_sphere_to_the_box(satpage):
+    """The launcher's voice when a sector is picked: the globe turns to
+    face the box and stands closer, and it is STILL the globe -- aim must
+    not be a back door into the flat view the wheel already refused."""
+    got = _run(satpage, """
+      const before = r.window.FB_VIEW();
+      const aimed = r.window.FB_AIM(-105, -95, 30, 40);
+      const view = r.window.FB_VIEW();
+      const bad = r.window.FB_AIM('x', 0, 0, 0);
+      console.log(JSON.stringify({before: before, aimed: aimed,
+                                  view: view, bad: bad}));
+    """)
+    assert got["aimed"]["mode"] == "ortho"
+    assert got["aimed"]["span"] < got["before"]["span"], "aim did not zoom"
+    cx = (got["view"]["lon0"] + got["view"]["lon1"]) / 2
+    cy = (got["view"]["lat0"] + got["view"]["lat1"]) / 2
+    assert abs(cx - -100) < 2 and abs(cy - 35) < 2, "aim missed the box"
+    assert got["bad"] is None, "a malformed box moved the camera"
+
+
+def test_the_loop_plays_the_back_frames_and_the_stamp_follows(satpage):
+    """▶ opens on the OLDEST frame and plays forward; the sheets on the map
+    are the frame's, the key line swears to the frame's own time, and a
+    layer with no frames of its own keeps drawing its live sheets rather
+    than dropping off mid-loop. Off restores the live sky exactly."""
+    got = _run(satpage, """
+      r.window.FB_OVERLAY(BUNDLE);
+      const rows0 = rack();
+      r.window.FB_OVERLAY(LOOPB);
+      const rows1 = rack();
+      r.window.FB_LAYER('sat', true); r.window.FB_LAYER('radar', true);
+      const liveEx = r.window.FB_OVERLAY_SHEETS().sat[0].extent;
+      r.window.FB_LAYER('loop', true);
+      const f0 = {sat: r.window.FB_OVERLAY_SHEETS().sat[0].extent,
+                  radar: r.window.FB_OVERLAY_SHEETS().radar.length,
+                  stamp: r.el('keys').innerHTML.indexOf('11:40') >= 0,
+                  live: r.el('keys').innerHTML.indexOf('12:10') >= 0};
+      r.window.FB_LAYER('loop', false);
+      const off = {sat: r.window.FB_OVERLAY_SHEETS().sat[0].extent,
+                   stamp: r.el('keys').innerHTML.indexOf('12:10') >= 0};
+      console.log(JSON.stringify({rows0: rows0, rows1: rows1,
+                                  liveEx: liveEx, f0: f0, off: off}));
+    """)
+    assert "loop" not in got["rows0"], "a frameless bundle grew a loop row"
+    assert "loop" in got["rows1"]
+    assert got["liveEx"] == [-180, 180, -85, 85]
+    assert got["f0"]["sat"] == [-180, 180, -80, 80], \
+        "the loop did not open on the oldest frame"
+    assert got["f0"]["radar"] == 1, \
+        "the frameless radar dropped off the map mid-loop"
+    assert got["f0"]["stamp"] and not got["f0"]["live"], \
+        "the key line does not swear to the frame on screen"
+    assert got["off"]["sat"] == [-180, 180, -85, 85]
+    assert got["off"]["stamp"], "off did not restore the live stamp"
+
+
 def test_the_rack_names_the_layer_for_what_it_is(satpage):
     got = _run(satpage, """
       r.window.FB_OVERLAY(BUNDLE);
@@ -420,10 +676,12 @@ def panel():
     the widget, which is the point the twin note in its docstring makes."""
     global _APP
     from PyQt6.QtWidgets import QApplication
+    global _PANEL
     if not frostbyte_gui.HAVE_WEBENGINE:
         pytest.skip("no QtWebEngine in this environment")
     _APP = QApplication.instance() or QApplication(["frostbyte-tests"])
-    return frostbyte_gui.SatRadGlobePanel()
+    _PANEL = frostbyte_gui.SatRadGlobePanel()
+    return _PANEL
 
 
 @pytest.fixture
@@ -460,6 +718,7 @@ def test_the_fetch_speaks_imagery_and_keeps_its_own_bundle(panel, started):
         _exe, argv = started[-1]
         assert "--sat-mode" in argv and "imagery" in argv
         assert "--focus" in argv
+        assert "--frames" not in argv, "the light rota asked for a loop"
         assert os.path.basename(panel._bundle_path()) == "satrad_overlay.json"
     finally:
         panel._proc = None
@@ -520,15 +779,118 @@ def test_the_bundle_push_escapes_the_script_closer(panel, tmp_path,
     panel._blob, panel._have, panel._focus, panel._stamp = "", (), None, None
 
 
+def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
+                                             monkeypatch):
+    """Off, the fetch is the light single-frame rota it always was; on, the
+    argv carries --frames and the per-bucket cache -- and a YOUNG bundle
+    without frames is stale anyway, because "the loop was off when this was
+    built" is not an answer to "play me the loop"."""
+    p = tmp_path / "satrad_overlay.json"
+    p.write_text('{"sat": null, "radar": null}')
+    monkeypatch.setattr(panel, "_bundle_path", lambda: str(p))
+    monkeypatch.setattr(panel, "isVisible", lambda: True)
+    panel._ready = True
+    panel._blob = "{}"
+    panel._have = ("sat", "radar")
+    panel._frames_have = 1
+    try:
+        panel._tick()
+        assert not started, "a fresh aimed single-frame bundle refetched"
+        panel.sw_loop.blockSignals(True)
+        panel.sw_loop.setChecked(True)
+        panel.sw_loop.blockSignals(False)
+        assert panel.frames_wanted() == panel.LOOP_FRAMES
+        panel._tick()
+        assert started, "the loop never fetched its frames"
+        _exe, argv = started[-1]
+        assert "--frames" in argv and str(panel.LOOP_FRAMES) in argv
+        assert "--frame-cache" in argv
+        assert argv[argv.index("--frame-cache") + 1].endswith("satrad_frames")
+        panel._proc = None
+        panel._fetch_done(("sat", "radar"), 0, None, panel.LOOP_FRAMES)
+        assert panel._frames_have == panel.LOOP_FRAMES
+        del started[:]
+        panel._tick()
+        assert not started, "a frames-carrying fresh bundle refetched"
+    finally:
+        panel.sw_loop.blockSignals(True)
+        panel.sw_loop.setChecked(False)
+        panel.sw_loop.blockSignals(False)
+        panel._ready = False
+        panel._proc = None
+        panel._blob, panel._have, panel._stamp = "", (), None
+        panel._frames_have = 1
+        panel._focus = None
+
+
+def test_an_aim_speaks_to_the_page_and_earns_a_hidden_tick(panel, sent,
+                                                           started,
+                                                           monkeypatch):
+    """A pick is a real gesture: the globe flies (FB_AIM), and the fetch it
+    earns runs even while the pane is hidden -- ONCE. A hidden pane with no
+    aim pending stays silent, because a globe nobody is looking at must not
+    fetch five birds on a timer."""
+    monkeypatch.setattr(panel, "isVisible", lambda: False)
+    panel._ready = True
+    try:
+        assert panel.aim([-105.0, -95.0, 30.0, 40.0]) is True
+        assert [j for j in sent if "FB_AIM" in j and "-105.000" in j]
+        assert started, "the aimed tick never fetched while hidden"
+        n = len(started)
+        panel._proc = None
+        panel._tick()                    # the next hidden tick is silent
+        assert len(started) == n, "a hidden pane kept fetching after the aim"
+        assert panel.aim("nonsense") is False
+    finally:
+        panel._ready = False
+        panel._proc = None
+        panel._aim_hot = False
+        panel._blob, panel._have, panel._stamp = "", (), None
+
+
 # ---------------------------------------------------------------------------
 # The tab
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def gui():
-    global _APP
+    global _APP, _GUI
     from PyQt6.QtWidgets import QApplication
     _APP = QApplication.instance() or QApplication(["frostbyte-tests"])
-    return frostbyte_gui.WeatherLauncherApp()
+    _GUI = frostbyte_gui.WeatherLauncherApp()
+    return _GUI
+
+
+def test_a_sector_pick_aims_the_globe(gui):
+    """The pick's real job (combos, Generate) happens first and must not
+    depend on the globe; the aim rides behind it with the sector's own
+    extent, from both instruments' panels."""
+    aimed = []
+
+    class _Stub:
+        def aim(self, extent):
+            aimed.append(list(extent))
+            return True
+
+    old = gui.satrad_globe
+    gui.satrad_globe = _Stub()
+    picks = [(gui._on_sat_panel_pick,
+              {"extent": [-140.0, -90.0, 10.0, 45.0]}),
+             (gui._on_radar_panel_pick, {"key": None, "extent": None}),
+             (gui._on_radar_panel_pick,
+              {"extent": [-100.0, -90.0, 30.0, 40.0],
+               "label": "Custom box", "world": False})]
+    try:
+        for fn, info in picks:
+            try:
+                fn(info)
+            except Exception:
+                pass  # the combo cascades may object to a bare info dict...
+    finally:
+        gui.satrad_globe = old
+    # ...but the aim must have ridden along regardless
+    assert [-140.0, -90.0, 10.0, 45.0] in aimed
+    assert [-100.0, -90.0, 30.0, 40.0] in aimed
+    assert len(aimed) == 2, "a pick with no extent still moved the camera"
 
 
 def test_the_globe_sub_tab_is_appended_current_and_lazy(gui):

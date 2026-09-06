@@ -74,7 +74,7 @@ import logging
 import math
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -200,6 +200,93 @@ SAT_MODE_IMAGERY = "imagery"
 # clock -- its night side is its own IR-derived cloud over city lights, so
 # the mosaic does not go black behind the terminator.
 IMAGERY_PRODUCT = "geocolor"
+
+# THE LOOP: the same sky, a few frames back.
+#
+# A satellite page is read in motion -- the loop is how a forecaster tells
+# growth from drift -- so a bundle can carry FRAMES behind the live sheets:
+# `sat.frames` / `radar.frames`, oldest first, each one world sheet on the
+# same extent, with the live top-level sheets serving as the newest frame.
+# Every frame is a ten-minute BUCKET measured back from the newest whole
+# bucket, and both layers are built against the same buckets, so the cloud
+# at frame -3 and the echoes at frame -3 are the same minute of sky --
+# nearest_mrms_url exists for exactly this pairing and says so.
+#
+# Ten minutes because that is the full-disk scan cadence of the SLIDER
+# birds and the spacing of RainViewer's own past list. MSG's 15-minute
+# SEVIRI repeats a frame every third bucket, which is its real cadence and
+# not a defect.
+LOOP_STEP_MIN = 10
+# A bucket in the past never changes, so built frames are CACHED per bucket
+# (see _frame_cache_read): a five-minute refresh rebuilds the bucket the
+# clock just opened, not fifty minutes of satellite. Three hours of keep is
+# well past the longest loop anyone asks for.
+FRAME_CACHE_MAX_AGE_S = 3 * 3600
+# The farthest a "nearest" MRMS file may sit from its bucket before the
+# frame goes without a mosaic: past this the file describes a different
+# sky, and RainViewer's estimate underneath is the honest answer.
+MRMS_FRAME_SLACK_S = 1800
+
+
+def _loop_anchor():
+    """The newest whole LOOP_STEP_MIN bucket, naive UTC -- what every back
+    frame is measured from, so two layers built seconds apart agree about
+    which minute of sky frame -3 is."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None, second=0,
+                                             microsecond=0)
+    return now - timedelta(minutes=now.minute % LOOP_STEP_MIN)
+
+
+def _frame_cache_read(cache_dir, name, extent, ppd):
+    """A cached loop frame, or None. The extent and ppd it was built for
+    ride the file and must match -- a cache is a memo, never an answer to
+    a different question."""
+    if not cache_dir:
+        return None
+    try:
+        with open(os.path.join(cache_dir, name + ".json"),
+                  "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        if rec.get("ppd") != round(float(ppd), 3):
+            return None
+        if rec.get("extent") != [round(float(v), 3) for v in extent]:
+            return None
+        fr = rec.get("frame")
+        return fr if fr and fr.get("sheets") else None
+    except (OSError, ValueError):
+        return None
+
+
+def _frame_cache_write(cache_dir, name, extent, ppd, frame):
+    if not cache_dir:
+        return
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = os.path.join(cache_dir, name + ".part")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"ppd": round(float(ppd), 3),
+                       "extent": [round(float(v), 3) for v in extent],
+                       "frame": frame}, fh, separators=(",", ":"))
+        os.replace(tmp, os.path.join(cache_dir, name + ".json"))
+    except OSError as e:
+        log.warning("frame cache: could not keep %s (%s)", name, e)
+
+
+def _frame_cache_prune(cache_dir):
+    if not cache_dir:
+        return
+    import time as _t
+    now = _t.time()
+    try:
+        for fn in os.listdir(cache_dir):
+            p = os.path.join(cache_dir, fn)
+            try:
+                if now - os.path.getmtime(p) > FRAME_CACHE_MAX_AGE_S:
+                    os.unlink(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 # Where the cloud fades in and where it goes solid, in degrees C.
 #
@@ -1010,10 +1097,51 @@ def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
     return sheet, got, stamps, made, cov
 
 
+def _slider_slot_at(SM, sat_id, product, at):
+    """The newest published SLIDER timeslot at or before `at` (naive UTC),
+    with a minute of slack for the scan stamp, or None. What pins a bird
+    into a loop bucket: the slot list is the feed's own word on what
+    exists, so a bucket the bird never scanned simply goes without it."""
+    slots = SM._slider_latest_ts(sat_id, product=product,
+                                 sector="full_disk") or []
+    target = int((at + timedelta(minutes=1)).strftime("%Y%m%d%H%M%S"))
+    past = [s for s in slots if s <= target]
+    return max(past) if past else None
+
+
+def _eumet_frame_at(SM, cfg, win, wpx, hpx, at):
+    """One Meteosat slot pinned near `at`: the bird's own cadence floors
+    the target, and a slot that has not landed (or landed with
+    granule-shaped holes) falls back one scan rather than failing the
+    frame. Returns (rgba, when, label) like _eumetview_walk, or None."""
+    step = int(cfg[4])
+    when = at.replace(second=0, microsecond=0)
+    when = when.replace(minute=(when.minute // step) * step)
+    best = None
+    for i in range(3):
+        w_try = when - timedelta(minutes=step * i)
+        got = SM._eumetview_frame(cfg, win, wpx, hpx, w_try)
+        if got is None:
+            continue
+        arr, label = got
+        cov = float((arr[..., 3] > 0).mean())
+        if cov >= 0.25:
+            return arr, w_try, label
+        if best is None or cov > best[3]:
+            best = (arr, w_try, label, cov)
+    return best[:3] if best else None
+
+
 def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
-                    product=IMAGERY_PRODUCT):
+                    product=IMAGERY_PRODUCT, at=None):
     """Every available bird's FULL-COLOR imagery over `extent`, merged onto
     one plate-carree sheet by nadir distance.
+
+    `at` pins the mosaic to a moment (naive UTC): each SLIDER bird takes
+    its own newest slot at or before it and each Meteosat its own floored
+    scan, which is how a loop bucket holds one minute of sky rather than
+    "whatever was newest while this frame happened to build". None keeps
+    today's behavior -- every feed's latest.
 
     The imagery twin of _cloud_mosaic, and deliberately the same shape:
     returns (sheet, got, stamps, fits, cov) so satellite() can run either
@@ -1070,9 +1198,22 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         if w is None:
             continue
         win, wpx, hpx = w
+        ts_override = None
+        if at is not None:
+            try:
+                ts_override = _slider_slot_at(SM, sat_id, product, at)
+            except Exception as e:                             # noqa: BLE001
+                log.warning("imagery: %s slot list unavailable (%s)",
+                            sat_id, e)
+                continue
+            if ts_override is None:
+                log.info("imagery: %s has nothing published at %s", sat_id,
+                         at)
+                continue
         try:
             out = SM._slider_warp(sat_id, win, wpx, hpx,
                                   max_tiles=max_tiles, product=product,
+                                  ts_override=ts_override,
                                   sector="full_disk")
         except Exception as e:                                 # noqa: BLE001
             log.warning("imagery: %s unavailable (%s)", sat_id, e)
@@ -1093,7 +1234,10 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
         win, wpx, hpx = w
         try:
             cw, ch = SM._eumetview_clamp(wpx, hpx)
-            walked = SM._eumetview_walk(cfg, win, cw, ch, sat_id)
+            if at is None:
+                walked = SM._eumetview_walk(cfg, win, cw, ch, sat_id)
+            else:
+                walked = _eumet_frame_at(SM, cfg, win, cw, ch, at)
         except Exception as e:                                 # noqa: BLE001
             log.warning("imagery: %s unavailable (%s)", sat_id, e)
             continue
@@ -1111,6 +1255,42 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                win, wpx, hpx)
 
     return sheet, got, stamps, {}, cov
+
+
+def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
+                    product=IMAGERY_PRODUCT, cache_dir=None):
+    """The imagery sheets BEHIND the live one, oldest first: one world
+    mosaic per LOOP_STEP_MIN bucket, each bird pinned to its own newest
+    slot at or before that bucket (see _imagery_mosaic's `at`). Cached per
+    bucket -- a bucket in the past never changes, so a refresh only ever
+    builds the one the clock just opened. A bucket that fails or has no
+    published imagery is simply absent: a shorter loop beats an invented
+    frame."""
+    out = []
+    anchor = _loop_anchor()
+    for i in range(n_back, 0, -1):
+        target = anchor - timedelta(minutes=LOOP_STEP_MIN * i)
+        name = "sat_" + target.strftime("%Y%m%d%H%M")
+        frame = _frame_cache_read(cache_dir, name, extent, ppd)
+        if frame is None:
+            try:
+                sheet, got, stamps, _f, _cov = _imagery_mosaic(
+                    extent, ppd, max_tiles=max_tiles, birds=birds,
+                    product=product, at=target)
+            except Exception as e:                             # noqa: BLE001
+                log.warning("imagery frames: %s failed (%s)", name, e)
+                continue
+            if not got:
+                continue
+            sh = _sheet(sheet, extent, max(stamps) if stamps else "",
+                        _imagery_source(got))
+            if sh is None:
+                continue
+            frame = {"valid": sh["valid"], "sheets": [sh]}
+            _frame_cache_write(cache_dir, name, extent, ppd, frame)
+        out.append(frame)
+    _frame_cache_prune(cache_dir)
+    return out
 
 
 def _sat_source(got):
@@ -1158,8 +1338,15 @@ def _focus_ppd(box, world_ppd=SAT_PPD, native=SAT_NATIVE_PPD):
 
 def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
               birds=None, max_tiles=12, focus=None, focus_ppd=None,
-              focus_tiles=SAT_FOCUS_TILES, mode=SAT_MODE_CLOUD):
+              focus_tiles=SAT_FOCUS_TILES, mode=SAT_MODE_CLOUD,
+              frames=1, frame_cache=None):
     """The sky over `extent`, as one or more plate-carree sheets.
+
+    `frames` > 1 (imagery mode only) adds `frames - 1` world sheets BEHIND
+    the live one -- `sat.frames`, oldest first, one per LOOP_STEP_MIN
+    bucket, cached in `frame_cache` -- which is what the viewer's loop
+    plays. The live sheets stay the newest frame, so a bundle without
+    frames is exactly what it always was.
 
     A coarse WORLD sheet always, and -- when `focus` names a box small enough
     to be worth it -- a second, much finer sheet over just that ground. The
@@ -1247,13 +1434,20 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     if imagery:
         label = ("GeoColor imagery" if product == IMAGERY_PRODUCT
                  else "Imagery · " + str(product))
-        return {"label": label,
-                "valid": max(stamps) if stamps else "",
-                "source": src_of(got),
-                "birds": got, "sheets": sheets,
-                # What the viewer reads to draw this at full alpha: the
-                # picture is the product here, not a veil over one.
-                "mode": SAT_MODE_IMAGERY, "opaque": True}
+        out = {"label": label,
+               "valid": max(stamps) if stamps else "",
+               "source": src_of(got),
+               "birds": got, "sheets": sheets,
+               # What the viewer reads to draw this at full alpha: the
+               # picture is the product here, not a veil over one.
+               "mode": SAT_MODE_IMAGERY, "opaque": True}
+        if frames and int(frames) > 1:
+            back = _imagery_frames(ext, ppd, int(frames) - 1, birds=birds,
+                                   max_tiles=max_tiles, product=product,
+                                   cache_dir=frame_cache)
+            if back:
+                out["frames"] = back
+        return out
     return {"label": "Cloud tops (IR window)",
             "valid": max(stamps) if stamps else "",
             "source": _sat_source(got),
@@ -1340,21 +1534,28 @@ def _clip_focus(focus, extent):
 # ---------------------------------------------------------------------------
 # Radar
 # ---------------------------------------------------------------------------
-def _rainviewer_sheet(extent, ppd):
+def _rainviewer_sheet(extent, ppd, pick=None):
     """RainViewer's worldwide composite over `extent`, in the SUITE'S
     reflectivity colors -- decoded back to dBZ and re-colored through
     radar_mrms.colorize_field rather than draped as RainViewer ships it, so
     a 50 dBZ core is the same red here as on the drawn radar products and as
-    in the US half of this very sheet."""
+    in the US half of this very sheet.
+
+    `pick` is (host, frame-record) for a SPECIFIC frame off the manifest's
+    past list -- the loop's way in. Without it the newest frame is fetched,
+    manifest and all, exactly as before."""
     import radar_world as RW
     import radar_mrms as RM
     import sector_map as SM
-    man = RW.fetch_manifest()
-    host = man["host"]
-    frames = (man.get("radar") or {}).get("past") or []
-    if not frames:
-        return None
-    last = frames[-1]
+    if pick is None:
+        man = RW.fetch_manifest()
+        host = man["host"]
+        frames = (man.get("radar") or {}).get("past") or []
+        if not frames:
+            return None
+        last = frames[-1]
+    else:
+        host, last = pick
     # RainViewer's own tiles stop at Mercator's 85 and its coverage stops at
     # 72 N / 60 S; asking past that is rows of nothing.
     #
@@ -1432,10 +1633,116 @@ def _mrms_sheets(extent, ppd=MRMS_PPD):
     return out
 
 
+def _mrms_frame_sheets(extent, when, ppd=MRMS_PPD):
+    """The US mosaics nearest ONE moment, a sheet per domain -- the loop's
+    _mrms_sheets. `when` is naive UTC; nearest_mrms_url wants it aware and
+    is the blessed road here (its own docstring: "time-match a radar
+    overlay to each satellite animation frame's scan time"). A file
+    farther than MRMS_FRAME_SLACK_S from the bucket is left out rather
+    than drawn as that minute's sky. download_and_unzip is slot-cached on
+    disk, so a bucket costs its decode once even before the frame cache."""
+    import radar_mrms as RM
+    import sector_map as SM
+    aware = when.replace(tzinfo=timezone.utc)
+    out = []
+    for domain, bounds in RM.MRMS_DOMAIN_BOUNDS:
+        lo0, lo1 = max(bounds[0], extent[0]), min(bounds[1], extent[1])
+        la0, la1 = max(bounds[2], extent[2]), min(bounds[3], extent[3])
+        if lo1 - lo0 < 0.5 or la1 - la0 < 0.5:
+            continue
+        box = [lo0, lo1, la0, la1]
+        try:
+            url, fname = RM.nearest_mrms_url(RM.DEFAULT_PRODUCT, aware,
+                                             domain)
+            ts = RM._parse_valid_time(fname)
+            if ts is None or abs((ts - aware).total_seconds()) \
+                    > MRMS_FRAME_SLACK_S:
+                continue
+            lon_c, lat_c, rgba = RM.panel_frame_grid(
+                RM.download_and_unzip(url), box)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("radar frames: MRMS %s at %s unavailable (%s)",
+                        domain or "CONUS", when, e)
+            continue
+        w, h = _sheet_size(box, ppd)
+        arr = SM.resample_rgba_to_extent(rgba, lon_c, lat_c, box, w, h)
+        if arr is not None:
+            out.append((arr, box, ts.strftime("%Y-%m-%d %H:%M UTC"),
+                        "MRMS " + (domain or "CONUS")))
+    return out
+
+
+def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
+                  cache_dir=None):
+    """The radar sheets behind the live ones, oldest first, TIME-MATCHED
+    to the same LOOP_STEP_MIN buckets the imagery frames use -- so frame
+    -3's echoes and frame -3's cloud are the same minute of sky. Cached
+    per bucket like the imagery's. A bucket where neither half answered is
+    absent rather than empty: "no data for that minute" must not read as
+    "clear worldwide"."""
+    import radar_world as RW
+    host, past = None, []
+    if world:
+        try:
+            man = RW.fetch_manifest()
+            host = man["host"]
+            past = (man.get("radar") or {}).get("past") or []
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("radar frames: manifest unavailable (%s)", e)
+    out = []
+    anchor = _loop_anchor()
+    for i in range(n_back, 0, -1):
+        target = anchor - timedelta(minutes=LOOP_STEP_MIN * i)
+        name = "radar_" + target.strftime("%Y%m%d%H%M")
+        frame = _frame_cache_read(cache_dir, name, extent, ppd)
+        if frame is None:
+            sheets, stamps = [], []
+            if host and past:
+                epoch = int(target.replace(tzinfo=timezone.utc).timestamp())
+                near = min(past,
+                           key=lambda f: abs(int(f.get("time", 0)) - epoch))
+                if abs(int(near.get("time", 0)) - epoch) \
+                        <= LOOP_STEP_MIN * 60:
+                    try:
+                        got = _rainviewer_sheet(extent, ppd,
+                                                pick=(host, near))
+                    except Exception as e:                     # noqa: BLE001
+                        log.warning("radar frames: %s worldwide failed "
+                                    "(%s)", name, e)
+                        got = None
+                    if got is not None:
+                        arr, box, ts = got
+                        sh = _sheet(arr, box, ts, "RainViewer worldwide",
+                                    quantize=True)
+                        if sh is not None:
+                            sheets.append(sh)
+                            stamps.append(ts)
+            if mrms:
+                for arr, box, ts, srcname in _mrms_frame_sheets(
+                        extent, target, mrms_ppd):
+                    sh = _sheet(arr, box, ts, srcname, quantize=True)
+                    if sh is not None:
+                        sheets.append(sh)
+                        if ts:
+                            stamps.append(str(ts))
+            if not sheets:
+                continue
+            frame = {"valid": max(stamps) if stamps else "",
+                     "sheets": sheets}
+            _frame_cache_write(cache_dir, name, extent, ppd, frame)
+        out.append(frame)
+    _frame_cache_prune(cache_dir)
+    return out
+
+
 def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
-          mrms_ppd=MRMS_PPD, focus=None):
+          mrms_ppd=MRMS_PPD, focus=None, frames=1, frame_cache=None):
     """Where it is raining, as a coarse worldwide sheet plus the US mosaics
     at their own resolution over their own boxes.
+
+    `frames` > 1 adds `frames - 1` back frames (`radar.frames`, oldest
+    first), time-matched to the imagery loop's buckets -- see
+    _radar_frames. The live sheets stay the newest frame.
 
     Both halves wear the SAME colortable -- RainViewer is decoded back to dBZ
     and re-coloured through radar_mrms.colorize_field -- so a 50 dBZ core is
@@ -1497,10 +1804,16 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
                 stamps.append(str(ts))
     if not sheets:
         return None
-    return {"label": "Base reflectivity",
-            "valid": max(stamps) if stamps else "",
-            "source": " · ".join(sources),
-            "sheets": sheets}
+    out = {"label": "Base reflectivity",
+           "valid": max(stamps) if stamps else "",
+           "source": " · ".join(sources),
+           "sheets": sheets}
+    if frames and int(frames) > 1:
+        back = _radar_frames(ext, ppd, mrms_ppd, int(frames) - 1,
+                             world=world, mrms=mrms, cache_dir=frame_cache)
+        if back:
+            out["frames"] = back
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1771,7 +2084,7 @@ WANTS = ("sat", "radar", "nws")
 
 def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
            sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None,
-           sat_mode=SAT_MODE_CLOUD):
+           sat_mode=SAT_MODE_CLOUD, frames=1, frame_cache=None):
     """The three overlays as one wire object. A layer that was not asked
     for is ABSENT; one that was asked for and failed is None. The viewer
     reads the difference -- no switch versus a dead switch.
@@ -1782,7 +2095,12 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
 
     `sat_mode` is which satellite the bundle carries: the mesoanalysis
     globe's translucent cloud veil (the default), or the Satellite & Radar
-    globe's full-color opaque imagery (SAT_MODE_IMAGERY)."""
+    globe's full-color opaque imagery (SAT_MODE_IMAGERY).
+
+    `frames` > 1 makes it a LOOP bundle: both raster layers carry that
+    many time-matched frames counting the live one (imagery mode only for
+    the satellite half), built through the per-bucket cache in
+    `frame_cache`."""
     want = tuple(w for w in (want or ()) if w in WANTS)
     out = {"built": _now_z()}
     if focus is not None:
@@ -1790,7 +2108,8 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
     if "sat" in want:
         try:
             out["sat"] = satellite(extent, product=sat_product, ppd=sat_ppd,
-                                   focus=focus, mode=sat_mode)
+                                   focus=focus, mode=sat_mode,
+                                   frames=frames, frame_cache=frame_cache)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: satellite failed (%s)", e)
             out["sat"] = None
@@ -1801,7 +2120,8 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
             # _mrms_sheets). The focus buys the worldwide composite a finer
             # zoom over the ground in view, which is the only radar there is
             # outside the five domains.
-            out["radar"] = radar(extent, ppd=radar_ppd, focus=focus)
+            out["radar"] = radar(extent, ppd=radar_ppd, focus=focus,
+                                 frames=frames, frame_cache=frame_cache)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: radar failed (%s)", e)
             out["radar"] = None
@@ -1838,6 +2158,13 @@ def main(argv=None):
                     metavar=("W", "E", "S", "N"),
                     help="the box in view; the raster layers add a finer "
                          "sheet over it")
+    ap.add_argument("--frames", type=int, default=1,
+                    help="build a LOOP bundle carrying this many "
+                         "time-matched frames counting the live one "
+                         "(default 1: no loop)")
+    ap.add_argument("--frame-cache", default=None,
+                    help="directory the per-bucket loop frames are memoized "
+                         "in, so a refresh only builds the newest bucket")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO,
                         format="%(levelname)s %(message)s")
@@ -1845,7 +2172,8 @@ def main(argv=None):
                   want=tuple(w.strip() for w in a.want.split(",")),
                   sat_product=a.sat_product, sat_ppd=a.sat_ppd,
                   radar_ppd=a.radar_ppd, focus=a.focus,
-                  sat_mode=a.sat_mode)
+                  sat_mode=a.sat_mode, frames=a.frames,
+                  frame_cache=a.frame_cache)
     tmp = a.out + ".part"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, separators=(",", ":"))
@@ -1855,9 +2183,11 @@ def main(argv=None):
         log.info("%s: %s", k,
                  "not asked" if v == "absent" else
                  "unavailable" if v is None else
-                 (" + ".join(f"{sh['source'] or 'sheet'} "
+                 ((" + ".join(f"{sh['source'] or 'sheet'} "
                               f"{len(sh['img']) // 1024} KB"
                               for sh in v["sheets"])
+                   + (f" + {len(v['frames'])} back frames"
+                      if v.get("frames") else ""))
                   if "sheets" in v else
                   f"{len(v.get('alerts', []))} alerts, "
                   f"{len(v.get('watches', []))} watches, "

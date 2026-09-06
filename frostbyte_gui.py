@@ -4572,7 +4572,17 @@ class SatRadGlobePanel(QWidget):
     # on the main window), for the same reasons — see the twin note above.
     FOCUS_DRIFT = 0.25
     FOCUS_ZOOM = 1.8
-    TICK_MS = 60_000
+    # A third of the meso loop's minute, and deliberately so: a tick that
+    # finds nothing due costs two cheap questions (one file mtime, one JS
+    # read of FB_VIEW), while a zoomed-in reader waiting out a whole minute
+    # for the fine sheets is reading 6 px/deg cloud the entire time. The
+    # fetch itself is still gated by the freshness window and the drift
+    # test, so the shorter tick buys latency, not traffic.
+    TICK_MS = 20_000
+    # Six frames counting now = the last fifty minutes at the full-disk
+    # ten-minute cadence, which is the shortest loop that reads as motion
+    # rather than as a flicker.
+    LOOP_FRAMES = 6
 
     def __init__(self, owner=None):
         super().__init__()
@@ -4585,6 +4595,8 @@ class SatRadGlobePanel(QWidget):
         self._have = ()              # which layers that bundle carries
         self._focus = None           # the box the fine sheets were built for
         self._stamp = None           # what the live page was last handed
+        self._aim_hot = False        # an aim() earned one tick while hidden
+        self._frames_have = 1        # how many frames that bundle carries
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -4626,6 +4638,23 @@ class SatRadGlobePanel(QWidget):
             sw.setCursor(Qt.CursorShape.PointingHandCursor)
             sw.toggled.connect(lambda on, k=key: self._on_toggled(k, on))
             bar.addWidget(sw)
+        # The loop is a FETCH MODIFIER, not a fourth layer: on, the bundle
+        # carries LOOP_FRAMES time-matched frames of imagery and radar and
+        # the page plays them; off, the fetch stays the light single-frame
+        # rota. Off by default because the frames are five birds times five
+        # buckets of tiles every refresh (the per-bucket cache pays most of
+        # that back, but only after the first build).
+        self.sw_loop = QCheckBox("▶ Loop")
+        self.sw_loop.setChecked(False)
+        self.sw_loop.setToolTip(
+            "Play the last hour of sky: the imagery and the echoes as "
+            "time-matched ten-minute frames, satellite-bar style, with a "
+            "hold on now. The first fetch after switching this on builds "
+            "the back frames and takes a few minutes; after that only the "
+            "newest frame is ever built.")
+        self.sw_loop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sw_loop.toggled.connect(self._on_loop_toggled)
+        bar.addWidget(self.sw_loop)
         self._refresh_btn = QPushButton("↻ Refresh")
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_btn.setToolTip(
@@ -4668,6 +4697,11 @@ class SatRadGlobePanel(QWidget):
         # bundle, and adopting it here would drape a translucent IR veil
         # where the reader asked for the picture.
         return os.path.join(self._page_dir(), "satrad_overlay.json")
+
+    def _frame_cache_dir(self):
+        # Where fb_globe_overlays memoizes the loop's per-bucket frames, so
+        # a refresh builds one new bucket instead of an hour of satellite.
+        return os.path.join(self._page_dir(), "satrad_frames")
 
     # -- the page -----------------------------------------------------------
     def showEvent(self, ev):
@@ -4753,6 +4787,11 @@ class SatRadGlobePanel(QWidget):
                 out.append(key)
         return tuple(out)
 
+    def frames_wanted(self):
+        """How many time-matched frames the fetch should carry: the loop's
+        LOOP_FRAMES while its switch is on, else the plain single frame."""
+        return self.LOOP_FRAMES if self.sw_loop.isChecked() else 1
+
     def wake(self):
         """Look now rather than at the next minute boundary. Idempotent —
         the tick decides whether anything is actually due."""
@@ -4770,10 +4809,34 @@ class SatRadGlobePanel(QWidget):
             pass
         self.wake()
 
+    def aim(self, extent):
+        """Fly the globe to a lon/lat box — the launcher's voice when a
+        sector is picked on the Satellite or Radar sub-tab, so the Globe
+        page is already facing that ground when it is next looked at. The
+        wake after it is what earns the new view its fine sheets; a pick is
+        a real gesture, so it also buys one tick while the pane is hidden
+        (see _aim_hot in _tick)."""
+        try:
+            box = [float(v) for v in extent[:4]]
+        except (TypeError, ValueError):
+            return False
+        if not self._run_js("window.FB_AIM && window.FB_AIM"
+                            "(%.3f, %.3f, %.3f, %.3f);" % tuple(box)):
+            return False
+        self._aim_hot = True
+        self.wake()
+        return True
+
     def _tick(self):
         import time
-        if not self._ready or not self.isVisible():
+        if not self._ready:
             return
+        if not self.isVisible() and not self._aim_hot:
+            # A hidden pane fetches nothing — except the one tick an aim()
+            # just bought, so the sector someone picked has its fine sheets
+            # on the way before they switch over to look at it.
+            return
+        self._aim_hot = False
         want = self.wanted()
         if not want:
             return
@@ -4790,8 +4853,12 @@ class SatRadGlobePanel(QWidget):
             age = time.time() - os.path.getmtime(path)
         except OSError:
             age = 1e12
+        # "The loop was off when this was built" is not an answer to "play
+        # me the loop" -- frames wanted but not carried is stale however
+        # young the file, the same rule the missing-layer test applies.
         stale = (age >= GLOBE_OVERLAY_REFRESH_S) \
-            or bool(set(want) - set(self._have))
+            or bool(set(want) - set(self._have)) \
+            or (self.frames_wanted() > self._frames_have)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._view_box(
             lambda box, w=want, p=path, st=stale:
@@ -4845,13 +4912,19 @@ class SatRadGlobePanel(QWidget):
                 "--sat-mode", "imagery"]
         if box:
             argv += ["--focus"] + [f"{v:.3f}" for v in box]
+        frames = self.frames_wanted()
+        if frames > 1:
+            argv += ["--frames", str(frames),
+                     "--frame-cache", self._frame_cache_dir()]
         proc = QProcess(self)
         proc.finished.connect(
-            lambda code, _st, w=want, b=box: self._fetch_done(w, code, b))
+            lambda code, _st, w=want, b=box, fr=frames:
+                self._fetch_done(w, code, b, fr))
         self._proc = proc
         proc.start(sys.executable, argv)
-        logging.info("satrad globe: fetching %s%s", ",".join(want),
-                     f" · focus {box}" if box else "")
+        logging.info("satrad globe: fetching %s%s%s", ",".join(want),
+                     f" · focus {box}" if box else "",
+                     f" · {frames} frames" if frames > 1 else "")
 
     def _adopt(self, path):
         import time
@@ -4862,16 +4935,22 @@ class SatRadGlobePanel(QWidget):
                 blob = fh.read().strip()
             if not blob.startswith("{"):
                 return
-            keys = [k for k in json.loads(blob)
-                    if k in ("sat", "radar", "nws")]
-        except (OSError, ValueError):
+            data = json.loads(blob)
+            keys = [k for k in data if k in ("sat", "radar", "nws")]
+            frames = 1
+            for k in ("sat", "radar"):
+                fr = (data.get(k) or {}).get("frames") or []
+                frames = max(frames, len(fr) + 1)
+        except (OSError, ValueError, AttributeError):
             return
         self._blob = blob.replace("</", "<\\/")
         self._have = tuple(keys)
-        logging.info("satrad globe: reusing the bundle on disk (%s)",
-                     ",".join(keys) or "empty")
+        self._frames_have = frames
+        logging.info("satrad globe: reusing the bundle on disk (%s%s)",
+                     ",".join(keys) or "empty",
+                     f", {frames} frames" if frames > 1 else "")
 
-    def _fetch_done(self, want, code, box=None):
+    def _fetch_done(self, want, code, box=None, frames=1):
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -4896,12 +4975,16 @@ class SatRadGlobePanel(QWidget):
         # the enclosing element early.
         self._blob = blob.replace("</", "<\\/")
         self._have = tuple(want)
+        self._frames_have = max(1, int(frames))
         self._focus = list(box) if box else None
         self._push_bundle()
         self._push_layers()
-        logging.info("satrad globe: %s ready (%.1f MB)", ",".join(want),
-                     len(blob) / 1e6)
-        self.status.setText("🌍 Live · " + ", ".join(want))
+        logging.info("satrad globe: %s ready (%.1f MB%s)", ",".join(want),
+                     len(blob) / 1e6,
+                     f", {frames} frames" if frames > 1 else "")
+        self.status.setText("🌍 Live · " + ", ".join(want)
+                            + (" · looping" if frames > 1
+                               and self.sw_loop.isChecked() else ""))
 
     # -- pushing into the page ----------------------------------------------
     def _run_js(self, js, cb=None):
@@ -4936,13 +5019,31 @@ class SatRadGlobePanel(QWidget):
     def _push_layers(self):
         """The switches as the viewer's layer flags, pushed SOFT so a rack
         choice made on the map is not argued with by a timer — the meso
-        panel's contract, verbatim."""
+        panel's contract, verbatim. The loop rides the same re-arm: its
+        switch is a panel fact a freshly loaded page has to be told."""
         wanted = self.wanted()
         for key, layers in self.OVERLAY_LAYERS.items():
             on = "true" if key in wanted else "false"
             for layer in layers:
                 self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s, "
                              "true);" % (layer, on))
+        self._run_js("window.FB_LAYER && window.FB_LAYER('loop', %s, true);"
+                     % ("true" if self.sw_loop.isChecked() else "false"))
+
+    def _on_loop_toggled(self, on):
+        """The loop switch moved. The layer flips now (a page already
+        holding frames starts playing on the spot); the tick decides
+        whether a frames-carrying fetch is due — which it is, the first
+        time, and the status line owns up to what that costs."""
+        self._run_js("window.FB_LAYER && window.FB_LAYER('loop', %s);"
+                     % ("true" if on else "false"))
+        if on:
+            self.wake()
+            if self._frames_have < self.frames_wanted():
+                self.status.setText(
+                    "▶ Building the last hour of sky — the first loop "
+                    "fetch takes a few minutes; it plays as soon as the "
+                    "frames land.")
 
     def teardown(self):
         """Reap this panel's subprocesses on app close — the launcher's own
@@ -15104,6 +15205,19 @@ class WeatherLauncherApp(QMainWindow):
             return
         p.show_region(key, label=self.radar_region.currentText())
 
+    def _aim_satrad_globe(self, extent):
+        """A sector pick anywhere on this tab also aims the globe, so the
+        Globe sub-tab is already facing that ground — fine sheets fetching —
+        when it is next looked at. Quietly nothing without a hosted globe:
+        the pick's real job (the combos, Generate) must not depend on it."""
+        panel = getattr(self, "satrad_globe", None)
+        if panel is None or not extent:
+            return
+        try:
+            panel.aim(extent)
+        except Exception:                                    # noqa: BLE001
+            logging.exception("satrad globe: aim failed")
+
     def _on_sat_panel_pick(self, info):
         """Satellite panel pick: mirror it into the Bird/Sector combos (the
         normal cascades repopulate products) and honor Generate-on-pick."""
@@ -15111,6 +15225,7 @@ class WeatherLauncherApp(QMainWindow):
             self.sat_bird.setCurrentText(info["bird"])
         if info.get("label"):
             self.sat_sector.setCurrentText(info["label"])
+        self._aim_satrad_globe(info.get("extent"))
         if info.get("generate"):
             self.on_run_sat()
 
@@ -15143,6 +15258,7 @@ class WeatherLauncherApp(QMainWindow):
                 f"{self._radar_custom[1]}: {self._radar_custom[0]}")
         else:
             self._set_radar_region(info["key"])
+        self._aim_satrad_globe(info.get("extent"))
         if info.get("generate"):
             self.on_run_radar()
 
