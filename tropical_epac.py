@@ -63,10 +63,10 @@ except Exception:
 try:
     from marine_common import (frame_marine_window, draw_observed_track, draw_forecast_track,
                                category_legend_entries, style_category_header,
-                               graticule_lon_locator)
+                               graticule_lon_locator, light_up_land_under)
 except Exception:
     frame_marine_window = draw_observed_track = draw_forecast_track = None
-    graticule_lon_locator = None
+    graticule_lon_locator = light_up_land_under = None
     category_legend_entries = style_category_header = None
 import cartopy.crs as ccrs
 import cartopy.feature as cfeature
@@ -2916,37 +2916,48 @@ async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
       2) NHC GIS 5-day forecast ZIP -- the coastal breakpoint lines/polygons, keyed by the
          TCWW code (HWR/HWA/TWR/TWA). This is what covers international coastlines
          (Mexico, Cuba, the Bahamas...) that the NWS API doesn't.
-    Watches draw first (underneath), warnings on top. Returns True if anything was drawn.
+    Watches draw first (underneath), warnings on top. Returns (drew, hazards):
+    whether anything was PAINTED, plus every zone-resolved area (marine included)
+    for the interactive viewer's toggleable WWA layer.
     Ported from the legacy tropical_atl.py -- this is NHC-specific and has no JTWC analog."""
     from shapely.geometry import shape   # ships with cartopy
     drew = False
+    hazards = []          # every zone-resolved area, land AND marine, for the viewer
 
     try:
         import wwa_overlay
         _zone_geoms = await asyncio.to_thread(
             wwa_overlay.fetch_tc_zone_geoms,
             ('Hurricane Warning', 'Hurricane Watch',
-             'Tropical Storm Warning', 'Tropical Storm Watch'))
+             'Tropical Storm Warning', 'Tropical Storm Watch'), 20, False)
     except Exception as e:
         print(f"[DEBUG] WWA: NWS zone geometry skipped ({e}).")
         _zone_geoms = []
     # Drawn OPAQUE (alpha=1.0) so they carry the same visual weight as NHC's
     # bold coastal WWA breakpoints below -- the old alpha=0.4 left them
-    # looking washed-out and secondary.
+    # looking washed-out and secondary. The MARINE side is fetched but NOT
+    # painted here -- an ocean-sized opaque fill would bury the chart -- it
+    # rides `hazards` into the interactive viewer, whose fills are
+    # translucent and toggleable.
     _zstyles = {'Hurricane Warning': ('red', 3.7),
                 'Tropical Storm Warning': ('blue', 3.8),
                 'Hurricane Watch': ('magenta', 3.5),
                 'Tropical Storm Watch': ('yellow', 3.6)}
     _n = 0
-    for _event, _zgeom in _zone_geoms:
+    for _event, _zgeom, _marine in _zone_geoms:
         _fc, _zo = _zstyles.get(_event, (None, None))
         if _fc is None:
+            continue
+        hazards.append({'event': _event, 'color': _fc, 'marine': _marine,
+                        'geom': _zgeom})
+        if _marine:
             continue
         ax.add_geometries([_zgeom], transform, facecolor=_fc, edgecolor='black',
                           linewidth=0.5, alpha=1.0, zorder=_zo)
         drew = True; _n += 1
-    if _n:
-        print(f"[DEBUG] WWA: drew {_n} zone-resolved alert area(s) from the NWS API.")
+    if hazards:
+        print(f"[DEBUG] WWA: {_n} zone-resolved land fill(s) drawn, "
+              f"{len(hazards) - _n} marine area(s) for the viewer.")
 
     # NHC GIS coastal breakpoints (the [storm]_5day_[adv].zip 'ww' shapefile).
     urls_to_try = []
@@ -2991,44 +3002,49 @@ async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
                     thin_outline = [pe.Stroke(linewidth=5.5, foreground='black'), pe.Normal()]
 
                     _nn = 0
-                    # Watches first (underneath)...
-                    for record, geom in records_geoms:
-                        tcww = record.attributes.get('TCWW') or record.attributes.get('WARN')
-                        is_poly = geom.geom_type in ('Polygon', 'MultiPolygon')
-                        if tcww == 'HWA':
-                            if is_poly:
-                                ax.add_geometries([geom], transform, facecolor='magenta', edgecolor='black', linewidth=0.5, alpha=0.4, zorder=3.5)
+                    # One pass per code, watches under warnings. A breakpoint
+                    # LINE has no area of its own -- over the NWHI it reads as
+                    # a bar over open water -- so the land it warns is lit up
+                    # (light_up_land_under) and the connector slims down to
+                    # let the islets carry the message. The plain heavy
+                    # segment stays for coasts where nothing lit (Mexico,
+                    # Cuba: the line hugs a real coastline there).
+                    _ww_codes = (('HWA', 'Hurricane Watch', 'magenta', 6.0, thick_outline, 3.5),
+                                 ('TWA', 'Tropical Storm Watch', 'yellow', 3.5, thin_outline, 3.6),
+                                 ('HWR', 'Hurricane Warning', 'red', 6.0, thick_outline, 3.7),
+                                 ('TWR', 'Tropical Storm Warning', 'blue', 3.5, thin_outline, 3.8))
+                    for _code, _evname, _color, _lw, _pe_out, _zo in _ww_codes:
+                        for record, geom in records_geoms:
+                            tcww = record.attributes.get('TCWW') or record.attributes.get('WARN')
+                            if tcww != _code:
+                                continue
+                            if geom.geom_type in ('Polygon', 'MultiPolygon'):
+                                ax.add_geometries([geom], transform, facecolor=_color,
+                                                  edgecolor='black', linewidth=0.5,
+                                                  alpha=0.4, zorder=_zo)
                             else:
-                                ax.add_geometries([geom], transform, facecolor='none', edgecolor='magenta', linewidth=6.0, path_effects=thick_outline, zorder=3.5)
-                            drew = True; _nn += 1
-                        elif tcww == 'TWA':
-                            if is_poly:
-                                ax.add_geometries([geom], transform, facecolor='yellow', edgecolor='black', linewidth=0.5, alpha=0.4, zorder=3.6)
-                            else:
-                                ax.add_geometries([geom], transform, facecolor='none', edgecolor='yellow', linewidth=3.5, path_effects=thin_outline, zorder=3.6)
-                            drew = True; _nn += 1
-                    # ...warnings on top.
-                    for record, geom in records_geoms:
-                        tcww = record.attributes.get('TCWW') or record.attributes.get('WARN')
-                        is_poly = geom.geom_type in ('Polygon', 'MultiPolygon')
-                        if tcww == 'HWR':
-                            if is_poly:
-                                ax.add_geometries([geom], transform, facecolor='red', edgecolor='black', linewidth=0.5, alpha=0.4, zorder=3.7)
-                            else:
-                                ax.add_geometries([geom], transform, facecolor='none', edgecolor='red', linewidth=6.0, path_effects=thick_outline, zorder=3.7)
-                            drew = True; _nn += 1
-                        elif tcww == 'TWR':
-                            if is_poly:
-                                ax.add_geometries([geom], transform, facecolor='blue', edgecolor='black', linewidth=0.5, alpha=0.4, zorder=3.8)
-                            else:
-                                ax.add_geometries([geom], transform, facecolor='none', edgecolor='blue', linewidth=3.5, path_effects=thin_outline, zorder=3.8)
+                                _lit = (light_up_land_under(ax, geom, _color,
+                                                            transform, _zo)
+                                        if light_up_land_under else 0)
+                                _use_lw = 3.0 if _lit else _lw
+                                _use_pe = ([pe.Stroke(linewidth=_use_lw + 1.8,
+                                                      foreground='black'), pe.Normal()]
+                                           if _lit else _pe_out)
+                                ax.add_geometries([geom], transform, facecolor='none',
+                                                  edgecolor=_color, linewidth=_use_lw,
+                                                  path_effects=_use_pe, zorder=_zo)
+                                if _lit:
+                                    print(f"[DEBUG] WWA: lit {_lit} islet(s) under a "
+                                          f"{_evname} breakpoint segment.")
+                            hazards.append({'event': _evname, 'color': _color,
+                                            'marine': True, 'geom': geom})
                             drew = True; _nn += 1
                     print(f"[DEBUG] WWA: drew {_nn} coastal breakpoint feature(s) from {url.rsplit('/', 1)[-1]}.")
-                return drew
+                return drew, hazards
         except Exception as _cbe:
             print(f"[DEBUG] WWA: coastal breakpoint source {url.rsplit('/', 1)[-1]} failed ({type(_cbe).__name__}: {_cbe}); trying next.")
             continue
-    return drew
+    return drew, hazards
 
 
 def _official_fhr0(off):
@@ -6404,7 +6420,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             _adv = official_forecast.get('cone_adv_nr') or official_forecast.get('adv_nr')
         _adv_s = f"{int(_adv):03d}" if _adv is not None else None
         try:
-            _wwa_drawn = await fetch_and_plot_wwa(ax, storm_id, _adv_s, session, ccrs.PlateCarree())
+            _wwa_drawn, _wwa_hazards = await fetch_and_plot_wwa(ax, storm_id, _adv_s, session, ccrs.PlateCarree())
         except Exception as _we:
             print(f"[DEBUG] watches/warnings layer skipped: {_we}")
 
@@ -6844,6 +6860,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             ensemble_name=ensemble_name,
             cone_lons=locals().get('cone_lons'),
             cone_lats=locals().get('cone_lats'),
+            hazards=locals().get('_wwa_hazards'),
             stamp=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ"))
     except Exception as _e:                                   # noqa: BLE001
         print(f"[DEBUG] interactive track export skipped ({type(_e).__name__}): {_e}")

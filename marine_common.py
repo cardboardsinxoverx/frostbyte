@@ -101,6 +101,47 @@ def graticule_lon_locator(lon0, lon1, target=11):
     return mticker.FixedLocator(sorted(set(ticks)))
 
 
+def light_up_land_under(ax, geom, color, transform, zorder, reach=0.35,
+                        max_area=0.005):
+    """The land a breakpoint-LINE watch/warning actually warns, drawn so the
+    segment stops reading as a bar over open water.
+
+    NHC's wwlin ships a Hurricane Watch over the Northwestern Hawaiian
+    Islands as a straight segment between two breakpoints -- no coastline
+    out there to drape on, so it renders as a featureless block. The detail
+    that exists is UNDER it: buffer the segment by `reach` degrees and
+    fill every ISLET inside the capsule in the product color. Only specks
+    light up (`max_area` in square degrees, ~60 km^2): anything bigger has a
+    real coast and, for US products, a zone fill already carrying the color.
+    Returns the number of islets drawn; 0 on any failure -- the caller keeps
+    the plain segment either way."""
+    try:
+        import cartopy.io.shapereader as shpreader
+        cap = geom.buffer(float(reach))
+        env = cap.envelope
+        lit = []
+        for name in ("minor_islands", "land"):
+            try:
+                shp = shpreader.natural_earth(resolution="10m",
+                                              category="physical", name=name)
+                for g in shpreader.Reader(shp).geometries():
+                    try:
+                        if (g.area <= max_area and g.envelope.intersects(env)
+                                and g.intersects(cap)):
+                            lit.append(g)
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        if lit:
+            ax.add_geometries(lit, transform, facecolor=color,
+                              edgecolor="black", linewidth=0.6, alpha=0.9,
+                              zorder=zorder + 0.01)
+        return len(lit)
+    except Exception:
+        return 0
+
+
 def frame_marine_window(obs_lons, obs_lats, fc_lons, fc_lats,
                         base_ext, lon_clamp, lat_clamp, obs_tail=5):
     """Frame the marine map on WHERE THE STORM IS AND WHERE IT IS GOING -- the current fix and

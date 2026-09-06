@@ -474,3 +474,26 @@ def test_a_payload_with_no_title_keeps_the_templates(tmp_path):
     head = open(K.write_viewer(pay, str(tmp_path / "x.html")),
                 encoding="utf-8").read(8192)
     assert "<title>FrostByte — Interactive Track Map</title>" in head
+
+
+def test_hazards_ride_the_payload_with_their_holes_and_lines():
+    """The viewer's WWA layer: zone fills keep their holes (rings drawn
+    evenodd) and NHC breakpoint segments travel as polylines. The marine
+    flag rides along so the viewer can paint water fainter than land."""
+    from shapely.geometry import Polygon, LineString
+    annulus = Polygon([(0, 0), (2, 0), (2, 2), (0, 2)],
+                      holes=[[(0.5, 0.5), (1.0, 0.5), (1.0, 1.0), (0.5, 1.0)]])
+    hz = K._hazard_wire([
+        {"event": "Tropical Storm Watch", "color": "yellow", "marine": True,
+         "geom": annulus},
+        {"event": "Hurricane Watch", "color": "magenta",
+         "geom": LineString([(-165.6, 23.5), (-163.8, 23.3)])},
+        {"event": "junk", "color": "x", "geom": None},
+    ])
+    assert len(hz) == 2, "the geometry-less entry should be dropped"
+    assert len(hz[0]["rings"]) == 2, "the hole was dropped from the union"
+    assert hz[0]["marine"] is True
+    assert hz[1]["lines"] and len(hz[1]["lines"][0]) == 2
+    p = K.build_payload(meta={}, tracks=[], hazards=hz)
+    assert p["hazards"][0]["event"] == "Tropical Storm Watch"
+    assert K.build_payload(meta={}, tracks=[]).get("hazards") is None

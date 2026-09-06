@@ -1759,9 +1759,20 @@ def test_the_cone_charts_get_zone_geometry_too():
                            return_value={"HIZ001": [dense]}):
         out = W.fetch_tc_zone_geoms()
     assert len(out) == 1, "the marine-only watch should stay off the chart"
-    ev, geom = out[0]
-    assert ev == "Tropical Storm Watch"
+    ev, geom, is_marine = out[0]
+    assert ev == "Tropical Storm Watch" and is_marine is False
     assert len(geom.exterior.coords) > 30, "the sketch shipped, not the zones"
+    # land_only=False adds the marine side as its OWN entry, flagged, so the
+    # PNG can keep skipping it while the interactive viewer draws it.
+    sea = [[-160.5, 21.5], [-159.0, 21.5], [-159.0, 22.5],
+           [-160.5, 22.5], [-160.5, 21.5]]
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat(), marine]), \
+         mock.patch.object(W, "_resolve_zone_geoms",
+                           return_value={"HIZ001": [dense], "PHZ110": [sea]}):
+        out = W.fetch_tc_zone_geoms(land_only=False)
+    assert [(e, m) for e, _, m in out] == [("Tropical Storm Watch", False),
+                                           ("Tropical Storm Watch", True)]
     with mock.patch.object(W, "_fetch_active_features",
                            return_value=[_ts_watch_feat()]), \
          mock.patch.object(W, "_resolve_zone_geoms", return_value={}):

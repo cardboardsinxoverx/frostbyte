@@ -163,8 +163,57 @@ def _frame(tracks, history, official, pad=2.0):
     return [round(lo0, 3), round(lo1, 3), round(la0, 3), round(la1, 3)]
 
 
+def _hazard_wire(hazards):
+    """Watch/warning areas -> the viewer's wire shape.
+
+    In: [{'event', 'color', 'marine', 'geom': shapely}] — the list
+    fetch_and_plot_wwa builds while it paints the PNG: zone-resolved land
+    fills, the MARINE zone areas the PNG deliberately does not paint (an
+    opaque ocean fill would bury the chart; the viewer's fills are
+    translucent and toggleable, which is where they belong), and NHC's
+    breakpoint segments. Out: rings (exterior + holes, drawn evenodd so a
+    hole stays a hole) for areas, polylines for breakpoint lines, 3-decimal
+    coords. None when nothing survives."""
+    out = []
+    for h in hazards or []:
+        g = (h or {}).get("geom")
+        gt = getattr(g, "geom_type", "")
+        entry = {"event": str(h.get("event", "")),
+                 "color": str(h.get("color", "#FF00FF")),
+                 "marine": bool(h.get("marine"))}
+        try:
+            if gt in ("LineString", "MultiLineString"):
+                lines = [g] if gt == "LineString" else list(g.geoms)
+                entry["lines"] = [
+                    [[round(float(x), 3), round(float(y), 3)]
+                     for x, y in ln.coords]
+                    for ln in lines if len(ln.coords) >= 2]
+                if not entry["lines"]:
+                    continue
+            elif gt in ("Polygon", "MultiPolygon", "GeometryCollection"):
+                polys = ([g] if gt == "Polygon" else
+                         [p for p in g.geoms
+                          if getattr(p, "geom_type", "") == "Polygon"])
+                rings = []
+                for p in polys:
+                    for ring in [p.exterior] + list(p.interiors):
+                        pts = [[round(float(x), 3), round(float(y), 3)]
+                               for x, y in ring.coords]
+                        if len(pts) >= 4:
+                            rings.append(pts)
+                if not rings:
+                    continue
+                entry["rings"] = rings
+            else:
+                continue
+        except Exception:                                     # noqa: BLE001
+            continue
+        out.append(entry)
+    return out or None
+
+
 def build_payload(meta, tracks, groups=None, history=None, official=None,
-                  cone=None, png_name=None):
+                  cone=None, png_name=None, hazards=None):
     """Assemble the JSON payload the viewer reads.
 
     meta     : dict — title, subtitle, storm_id, storm_name, stamp, generated
@@ -173,6 +222,7 @@ def build_payload(meta, tracks, groups=None, history=None, official=None,
     history  : {'lat','lon','vmax'} best-track history behind the fix
     official : {'lat','lon','fhr','vmax','mslp'} the official forecast
     cone     : [[lon, lat], ...] forecast cone polygon
+    hazards  : _hazard_wire output — watch/warning fills and breakpoint lines
     """
     tracks = [t for t in (tracks or []) if t["lat"]]
 
@@ -220,6 +270,7 @@ def build_payload(meta, tracks, groups=None, history=None, official=None,
         "history": hist,
         "official": offl,
         "cone": poly,
+        "hazards": hazards,
         "categories": [{"max": c, "color": col, "label": lab}
                        for c, col, lab in CATEGORY_COLORS],
         "png": png_name,
@@ -313,7 +364,7 @@ def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
                       title_suffix, official_forecast=None, obs_lats=None,
                       obs_lons=None, obs_vmax=None, is_ensemble=False,
                       ensemble_name=None, cone_lons=None, cone_lats=None,
-                      out_dir=None, stamp=None):
+                      out_dir=None, stamp=None, hazards=None):
     """Emit a viewer from what create_plot already has in hand.
 
     Colors match the figure exactly: the map walks tab20 in `tracks` order, so
@@ -366,4 +417,5 @@ def emit_from_product(tracks, colors, png_path, storm_id, storm_name,
               "storm_id": storm_id, "storm_name": storm_name,
               "stamp": stamp or "", "slug": base},
         tracks=out, groups=groups, history=history, official=official,
-        cone=cone, png_name=os.path.basename(png_path))
+        cone=cone, png_name=os.path.basename(png_path),
+        hazards=_hazard_wire(hazards))
