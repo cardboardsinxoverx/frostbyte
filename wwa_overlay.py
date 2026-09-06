@@ -595,7 +595,10 @@ def _watch_tag_point(rings, extent):
 # Fetch
 # ---------------------------------------------------------------------------
 def _geojson_rings(geom):
-    """Exterior-ring [(lon, lat), ...] lists for a GeoJSON Polygon/MultiPolygon."""
+    """Exterior-ring [(lon, lat), ...] lists for a GeoJSON Polygon/MultiPolygon.
+    The exterior-only view, for feeds whose polygons never carry holes (storm
+    boxes, watch parallelograms, courtesy sketches); zone geometry goes
+    through _geojson_polys, where the interiors are real."""
     if not geom:
         return []
     t, c = geom.get("type"), geom.get("coordinates")
@@ -603,6 +606,23 @@ def _geojson_rings(geom):
         return [c[0]]
     if t == "MultiPolygon" and c:
         return [poly[0] for poly in c if poly]
+    return []
+
+
+def _geojson_polys(geom):
+    """[[exterior, hole, ...], ...] ring lists for a GeoJSON Polygon/
+    MultiPolygon -- every ring, with its association kept. The zone
+    endpoint is where this matters: PHZ112 (Kauai Leeward Waters) records
+    Niihau and Lehua as interior rings of its one polygon, and flattening
+    them to the exterior painted Niihau as covered by any alert on those
+    waters."""
+    if not geom:
+        return []
+    t, c = geom.get("type"), geom.get("coordinates")
+    if t == "Polygon" and c:
+        return [list(c)]
+    if t == "MultiPolygon" and c:
+        return [list(poly) for poly in c if poly]
     return []
 
 
@@ -952,31 +972,75 @@ def _zone_type(zid):
     return "county" if len(zid) >= 3 and zid[2] == "C" else "forecast"
 
 
+def _flat_entry(entry):
+    """True for a cache entry from the era that stored bare exterior rings
+    ([[pt, ...], ...]): its first element's first element is a coordinate
+    pair, where the current format ([[exterior, hole, ...], ...]) has a
+    ring there."""
+    return (bool(entry) and bool(entry[0]) and bool(entry[0][0])
+            and isinstance(entry[0][0][0], (int, float)))
+
+
+def _zone_polys(entry):
+    """A zone-cache entry as [[exterior, hole, ...], ...], whichever era
+    wrote it: a flat-era entry's bare rings each become a hole-less
+    polygon -- which is exactly what the old consumers built from them."""
+    if not entry:
+        return []
+    if _flat_entry(entry):
+        return [[ring] for ring in entry]
+    return entry
+
+
+def _zone_shape(poly_rings):
+    """One cache polygon ([exterior, hole, ...]) as a healed shapely
+    Polygon, holes kept -- buffer(0) mends self-intersections without
+    filling interiors. None when the exterior is degenerate."""
+    if not poly_rings or len(poly_rings[0]) < 3:
+        return None
+    try:
+        return ShpPolygon(poly_rings[0],
+                          holes=[h for h in poly_rings[1:] if len(h) >= 3]
+                          ).buffer(0)
+    except Exception:
+        return None
+
+
 def _resolve_zone_geoms(zone_ids, timeout=15):
-    """{zone_id: [rings]} for the given UGC ids, filling any cache misses from
-    the per-zone NWS endpoint in parallel. Only successful fetches are cached, so
-    a transient failure simply retries next render."""
+    """{zone_id: [[exterior, hole, ...], ...]} for the given UGC ids,
+    filling any cache misses from the per-zone NWS endpoint in parallel.
+
+    Flat-era entries (see _flat_entry) count as misses too: their interior
+    rings were dropped at fetch time and only the endpoint still knows them
+    (Niihau out of PHZ112), so the cache heals itself the next time an
+    alert actually needs the zone -- but a refetch that fails leaves the
+    flat entry standing, because crude geometry beats a zone missing from
+    a live warning. Only successful fetches are cached, so a transient
+    failure simply retries next render. Read entries through _zone_polys,
+    which levels both eras."""
     cache = _load_zone_cache()
-    missing = sorted({z for z in zone_ids if z not in cache})
+    missing = sorted({z for z in zone_ids
+                      if z not in cache or _flat_entry(cache.get(z))})
     if missing:
         def _one(zid):
             try:
                 r = requests.get(f"{ZONE_URL}/{_zone_type(zid)}/{zid}", timeout=timeout,
                                  headers={"User-Agent": _UA, "Accept": "application/geo+json"})
                 if r.status_code == 200:
-                    return zid, _geojson_rings(r.json().get("geometry"))
+                    return zid, _geojson_polys(r.json().get("geometry"))
             except Exception:
                 pass
             return zid, None
         got = 0
         with ThreadPoolExecutor(max_workers=12) as ex:
-            for zid, rings in ex.map(_one, missing):
-                if rings:
-                    cache[zid] = rings
+            for zid, polys in ex.map(_one, missing):
+                if polys:
+                    cache[zid] = polys
                     got += 1
         if got:
             _save_zone_cache()
-            log.info("Resolved %d/%d new NWS zone geometries.", got, len(missing))
+            log.info("Resolved %d/%d new or flat-era NWS zone geometries.",
+                     got, len(missing))
     return cache
 
 
@@ -1041,12 +1105,10 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
     for p, zids, cap_geom in per_alert:
         polys = []
         for zid in zids:
-            for ring in geoms.get(zid, []):
-                if len(ring) >= 3:
-                    try:
-                        polys.append(ShpPolygon(ring).buffer(0))   # heal self-intersections
-                    except Exception:
-                        pass
+            for poly in _zone_polys(geoms.get(zid)):
+                sp = _zone_shape(poly)
+                if sp is not None:
+                    polys.append(sp)
         if not polys:
             # The courtesy CAP sketch rather than nothing: crude edges beat a
             # Hurricane Warning that vanishes because the zone endpoint would
@@ -1129,12 +1191,10 @@ def fetch_tc_zone_geoms(events=None, timeout=20, land_only=True):
     def _union(zone_ids):
         polys = []
         for zid in zone_ids:
-            for ring in geoms.get(zid, []):
-                if len(ring) >= 3:
-                    try:
-                        polys.append(ShpPolygon(ring).buffer(0))
-                    except Exception:
-                        pass
+            for poly in _zone_polys(geoms.get(zid)):
+                sp = _zone_shape(poly)
+                if sp is not None:
+                    polys.append(sp)
         if not polys:
             return None
         try:

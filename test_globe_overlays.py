@@ -466,7 +466,7 @@ def _kauai_zone_geoms():
     return {z: zones[z] for z in KAUAI_WATERS}
 
 
-def _marine_tc_feat():
+def _marine_tc_feat(zones=KAUAI_WATERS):
     """A marine-only Tropical Storm Watch on the waters around Kauai: no CAP
     polygon, no land zone -- the case a co-issued land watch usually masks."""
     return {"geometry": None,
@@ -476,7 +476,7 @@ def _marine_tc_feat():
                            "senderName": "NWS Honolulu HI",
                            "affectedZones": [
                                "https://api.weather.gov/zones/forecast/" + z
-                               for z in KAUAI_WATERS]}}
+                               for z in zones]}}
 
 
 @pytest.mark.skipif(not os.path.exists(ZONE_CACHE), reason="no zone cache")
@@ -506,6 +506,75 @@ def test_a_marine_union_keeps_the_island_it_rings():
         "Lihue painted as covered"
     assert Path(ext).contains_point(WINDWARD)
     assert not any(Path(h).contains_point(WINDWARD) for h in hs)
+
+
+def test_a_single_zones_own_interior_ring_survives_the_union():
+    """Niihau's case: a hole does not always EMERGE from a union -- PHZ112
+    carries the island as an interior ring of its own one polygon, and the
+    flat-era cache dropped it before the union ever ran. With the cache
+    holding full ring sets ([[exterior, hole, ...], ...]), one zone alone
+    is enough to keep its island."""
+    import wwa_overlay as W
+    ext = [[-160.9, 21.5], [-159.9, 21.5], [-159.9, 22.3], [-160.9, 22.3],
+           [-160.9, 21.5]]
+    islet = [[-160.3, 21.8], [-160.1, 21.8], [-160.1, 22.0], [-160.3, 22.0],
+             [-160.3, 21.8]]
+    with mock.patch.object(W, "_resolve_zone_geoms",
+                           return_value={"PHZ112": [[ext, islet]]}):
+        alerts = W._build_zone_alerts([_marine_tc_feat(("PHZ112",))],
+                                      [-161, -158, 21, 23])
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert len(a["holes"]) == len(a["rings"]) == 1
+    assert a["holes"][0], "the zone's own interior ring was dropped"
+    from matplotlib.path import Path
+    centre = (-160.2, 21.9)
+    assert Path(a["rings"][0]).contains_point(centre)
+    assert any(Path(h).contains_point(centre) for h in a["holes"][0]), \
+        "the islet painted as covered"
+    assert not any(Path(h).contains_point((-160.6, 21.7))
+                   for h in a["holes"][0])
+
+
+def test_the_zone_cache_upgrades_flat_entries_and_keeps_them_on_failure(
+        monkeypatch, tmp_path):
+    """A flat-era cache entry is stale, not gone: its interior rings were
+    dropped at fetch time and only the endpoint still knows them, so the
+    resolver re-asks the next time an alert actually needs the zone and
+    rewrites the entry with its full ring sets. An upgraded entry is a
+    plain hit thereafter. And when the endpoint will not answer, the flat
+    entry stands -- crude geometry beats a zone missing from a live
+    warning."""
+    import wwa_overlay as W
+    flat_ring = [[-160.9, 21.5], [-159.9, 21.5], [-159.9, 22.3],
+                 [-160.9, 22.3], [-160.9, 21.5]]
+    islet = [[-160.3, 21.8], [-160.1, 21.8], [-160.1, 22.0],
+             [-160.3, 22.0], [-160.3, 21.8]]
+    cfile = tmp_path / "zones.json"
+    cfile.write_text(json.dumps({"PHZ112": [flat_ring]}))
+    monkeypatch.setattr(W, "_ZONE_CACHE_FILE", str(cfile))
+    monkeypatch.setattr(W, "_zone_cache", None)
+    ok = mock.Mock(status_code=200)
+    ok.json.return_value = {"geometry": {"type": "Polygon",
+                                         "coordinates": [flat_ring, islet]}}
+    with mock.patch.object(W.requests, "get", return_value=ok) as g:
+        geoms = W._resolve_zone_geoms(["PHZ112"])
+    assert g.called, "a flat-era entry did not count as a miss"
+    assert geoms["PHZ112"] == [[flat_ring, islet]]
+    assert json.loads(cfile.read_text())["PHZ112"] == [[flat_ring, islet]], \
+        "the upgrade never reached the disk"
+    monkeypatch.setattr(W, "_zone_cache", None)
+    with mock.patch.object(W.requests, "get", return_value=ok) as again:
+        W._resolve_zone_geoms(["PHZ112"])
+    assert not again.called, "an upgraded entry was re-asked"
+    cfile.write_text(json.dumps({"PHZ112": [flat_ring]}))
+    monkeypatch.setattr(W, "_zone_cache", None)
+    with mock.patch.object(W.requests, "get",
+                           side_effect=RuntimeError("api.weather.gov 500s")):
+        geoms = W._resolve_zone_geoms(["PHZ112"])
+    assert geoms["PHZ112"] == [flat_ring], "the failed refetch ate the entry"
+    assert W._zone_polys(geoms["PHZ112"]) == [[flat_ring]], \
+        "the fallback lost the zone"
 
 
 def test_the_fill_path_holds_its_hole_whatever_the_winding():
