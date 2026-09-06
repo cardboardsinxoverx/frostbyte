@@ -32,6 +32,7 @@ sector charts about where the jet is, what class it is, or how fast.
 """
 
 import logging
+import math
 
 import numpy as np
 
@@ -549,6 +550,132 @@ def build_wv_tile():
 SFC_PRODUCT = "mslp"
 SFC_ISOBAR_LADDER = (950, 1050, 2)         # arange args, the chart's 2 mb
 SFC_TEMP_LO, SFC_TEMP_HI = -40.0, 120.0    # °F, the chart's contourf span
+# draw_labeled_isotherms' own interval, and the ladder it walks: 5 °F from
+# the fill's floor to its ceiling. The chart draws these over the same
+# temperature fill; the globe was the only place they were missing.
+SFC_ISOTHERM_STEP = 5.0
+
+# Wire GEOMETRY for the surface line families.
+#
+# A FILL ships on the half-degree wire grid because the viewer samples it
+# per pixel and interpolates between nodes invisibly. A LINE does not: it
+# is drawn vertex to vertex, and every vertex the wire drops is a visible
+# facet in it. Tracing on the coarse grid AND then keeping every other
+# point of the result — which is what this did — spent the payload in the
+# worst possible place, taking the same toll on a straight run down the
+# Pacific as on the kink around a frontal wave.
+#
+# So: contour on the tile's OWN grid (0.25° global, 0.1° on the CONUS
+# inset), and take the savings back out of the vertices by shape instead
+# of by count. Douglas-Peucker drops a vertex only where dropping it moves
+# the line less than LINE_TOL_DEG, which keeps the bends and charges
+# nothing for the straights.
+#
+# 0.02° ≈ 2 km. The viewer's tightest sector zoom is a few degrees across
+# a ~1500 px canvas, so this is well under a pixel anywhere the page can
+# be taken — and it is twice as fine as the two-decimal rounding the wire
+# already applies to these points downstream.
+LINE_TOL_DEG = 0.02
+
+
+def _simplify(pts, tol=LINE_TOL_DEG):
+    """Douglas-Peucker on a lon/lat polyline, in degrees.
+
+    Iterative rather than recursive: a global 2-mb isobar can run tens of
+    thousands of vertices around the Southern Ocean, and Python's stack is
+    not the place to find that out.
+    """
+    n = len(pts)
+    if n < 3:
+        return pts
+    x = np.asarray(pts[:, 0], dtype="float64")
+    y = np.asarray(pts[:, 1], dtype="float64")
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = keep[n - 1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        dx, dy = x[j] - x[i], y[j] - y[i]
+        seg = math.hypot(dx, dy)
+        px, py = x[i + 1:j] - x[i], y[i + 1:j] - y[i]
+        # Perpendicular offset from the chord — or, on a closed contour
+        # whose ends coincide, plain distance from the shared endpoint.
+        d = (np.hypot(px, py) if seg < 1e-12
+             else np.abs(px * dy - py * dx) / seg)
+        k = int(np.argmax(d))
+        if d[k] > tol:
+            k += i + 1
+            keep[k] = True
+            stack.append((i, k))
+            stack.append((k, j))
+    return pts[keep]
+
+
+def _contour_lines(grid_x, grid_y, field, levels, key="dam", tol=LINE_TOL_DEG,
+                   color=None):
+    """A field's contours as polylines, one entry per traced level.
+
+    contourpy is matplotlib's own contour engine, so these are the same
+    lines the drawn chart's ax.contour puts down — geometry on the wire,
+    the browser draws it.
+    """
+    import contourpy
+    gx = np.asarray(grid_x, dtype="float64")
+    gy = np.asarray(grid_y, dtype="float64")
+    fv = np.asarray(field, dtype="float64")
+    cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(fv))
+    out = []
+    for lvl in levels:
+        lvl = float(lvl)
+        for seg in cg.lines(lvl):
+            seg = np.asarray(seg, dtype="float64")
+            if seg.shape[0] < 4:
+                continue                    # grid-cell specks, not contours
+            pts = _simplify(seg, tol)
+            if pts.shape[0] < 2:
+                continue
+            ln = {key: lvl, "pts": pts.tolist()}
+            if color is not None:
+                ln["c"] = color(lvl)
+            out.append(ln)
+    return out
+
+
+def _isobar_band(base, field):
+    """draw_isobars' beyond-the-band rungs, on the globe's own field.
+
+    The 950-1050 ladder is the climatological middle and nothing more. The
+    drawn chart extends it to cover whatever it is actually contouring —
+    otherwise a 928 mb typhoon core or a 1063 mb Siberian high draws as a
+    blank disc inside its last traced ring — and on a WORLD frame there is
+    almost always something out past one end or the other. Same rule as
+    the chart, including the doubling: the caller's step, doubled while
+    the extension would run past 8 lines, because an analyst drops
+    intermediate isobars in a gradient that tight rather than inking a
+    solid disc.
+    """
+    levels = np.asarray(base, dtype="float64")
+    f = np.asarray(field, dtype="float64")
+    if levels.size < 2 or not np.isfinite(f).any():
+        return levels
+    step = levels[1] - levels[0]
+    lo, hi = np.nanmin(f), np.nanmax(f)
+
+    def _rungs(gap):
+        s = step
+        while gap / s > 8:
+            s *= 2
+        return s, int(np.ceil(gap / s))
+
+    if lo < levels[0]:
+        s, n = _rungs(levels[0] - lo)
+        levels = np.concatenate([levels[0] - s * np.arange(n, 0, -1), levels])
+    if hi > levels[-1]:
+        s, n = _rungs(hi - levels[-1])
+        levels = np.concatenate([levels, levels[-1] + s * np.arange(1, n + 1)])
+    return levels
 
 
 def _ga_temp_ramp():
@@ -559,25 +686,56 @@ def _ga_temp_ramp():
 
 
 def _mslp_lines(grid_x, grid_y, g_p):
-    """The chart's 2-mb isobars as polylines, same tracing as the height
-    ladder, labeled in mb by the viewer (hgt_unit)."""
-    import contourpy
-    sx, sy = fb_meso_web._thin(grid_x, grid_y, fb_meso_web.WIRE_STEP_DEG)
-    gx = np.asarray(grid_x)[::sy, ::sx]
-    gy = np.asarray(grid_y)[::sy, ::sx]
-    pp = np.asarray(g_p, dtype="float64")[::sy, ::sx]
-    cg = contourpy.contour_generator(gx, gy, np.ma.masked_invalid(pp))
-    out = []
-    for lvl in np.arange(*SFC_ISOBAR_LADDER):
-        for seg in cg.lines(float(lvl)):
-            seg = np.asarray(seg)
-            if seg.shape[0] < 4:
-                continue
-            pts = seg[::2]
-            if not np.array_equal(pts[-1], seg[-1]):
-                pts = np.vstack([pts, seg[-1]])
-            out.append({"dam": float(lvl), "pts": pts.tolist()})
-    return out
+    """The chart's 2-mb isobars as polylines, labeled in mb by the viewer
+    (hgt_unit).
+
+    Traced on the BLEND's grid rather than the half-degree wire — see
+    LINE_TOL_DEG for why a line and a fill do not want the same array —
+    and on the chart's extended band rather than the bare 950-1050.
+
+    No Gaussian on the way in, deliberately, and this is the one place
+    the globe does not simply repeat the chart's call: draw_isobars
+    smooths at sigma=3 because it contours the raw CONUS blend, whereas
+    blend_surface_models already hands this field back carrying its own
+    sigma=4 — which on the 0.25° global grid is a full degree, twice the
+    chart's total. Smoothing it a second time would spend exactly the
+    resolution this function exists to keep.
+    """
+    return _contour_lines(grid_x, grid_y, g_p,
+                          _isobar_band(np.arange(*SFC_ISOBAR_LADDER), g_p),
+                          key="dam")
+
+
+def _sfc_isotherms(grid_x, grid_y, g_temp):
+    """draw_labeled_isotherms' ladder as geometry: 5 °F rungs across the
+    fill's own -40..120 span, each line carrying the colour the chart
+    gives it.
+
+    That colour is the family's whole point on the drawn chart — the line
+    and its number are the temperature colormap sampled at the line's OWN
+    value on the SAME norm the fill uses, so an isotherm is the colour of
+    its rung on the colorbar, and both are cased in WHITE rather than the
+    black every other contour family here wears. It is what keeps them
+    readable over a ramp that runs violet through deep red; a single ink
+    would have vanished at one end or the other. The viewer draws that
+    treatment wherever a line ships a colour with it.
+
+    Smoothed no further than the blend already smoothed it, for the same
+    reason the isobars are not (see _mslp_lines).
+    """
+    import weather_maps as wm
+    cm = wm.get_ga_temp_cmap()
+    span = SFC_TEMP_HI - SFC_TEMP_LO
+
+    def _hue(v):
+        t = min(max((v - SFC_TEMP_LO) / span, 0.0), 1.0)
+        r, g, b = (int(round(c * 255)) for c in cm(t)[:3])
+        return "#%02x%02x%02x" % (r, g, b)
+
+    return _contour_lines(
+        grid_x, grid_y, g_temp,
+        np.arange(SFC_TEMP_LO, SFC_TEMP_HI + 1.0, SFC_ISOTHERM_STEP),
+        key="v", color=_hue)
 
 
 def _pressure_centers(grid_x, grid_y, g_p):
@@ -701,6 +859,8 @@ def build_sfc_tile():
         t = _tile(
             grid_x, grid_y, u_ms, v_ms, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
+            iso=_sfc_isotherms(grid_x, grid_y, g_temp), iso_unit="°F",
+            iso_step=SFC_ISOTHERM_STEP,
             field=g_temp, fmeta=fm,
             centers=centers, obs=obs, step_deg=0.25)
         # One surface inset: CONUS at the CONUS blend's own 0.1°, where

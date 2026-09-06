@@ -1917,6 +1917,7 @@ def sst_tile():
     # seventeen identical dashes that the zoom thinning may drop.
     t["iso"] = _iso_lines(gx, gy, val, np.arange(0.0, 34.1, 2.0), key=26.0)
     t["iso_unit"] = "°C"
+    t["iso_step"] = 2.0
     t["iso_label"] = "Isotherms"
     t["layer"] = "sst"
     t["layer_label"] = "SST"

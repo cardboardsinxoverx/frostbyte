@@ -851,3 +851,130 @@ def test_every_globe_tile_goes_through_the_terrain_door():
     assert "fb_meso_web.tile(" not in outside, (
         "a globe tile is being built around _tile, and will have no terrain")
     assert src.count("fb_meso_web.tile(") == 1
+
+
+def test_the_isobars_trace_on_the_blends_own_grid_not_the_wire():
+    """Higher-resolution isobars, measured against a contour whose true
+    shape is known.
+
+    A radial pressure field puts the 1000-mb isobar on an exact circle,
+    so the traced polyline can be compared with the answer rather than
+    with itself. The old path — thin to the half-degree wire, contour,
+    then keep every other vertex — cut that circle into visible facets;
+    tracing on the blend's own grid and simplifying by SHAPE instead of by
+    count holds it to a fraction of a grid cell."""
+    lon = np.arange(-30.0, 30.01, 0.25)
+    lat = np.arange(20.0, 70.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    # p = 1013 - 30 * exp(-(r/R)^2): the 1000-mb ring is a circle about
+    # (0, 45) whose radius solves 30 * exp(-(r/R)^2) = 13, in degrees.
+    r2 = (gx - 0.0) ** 2 + (gy - 45.0) ** 2
+    R = 10.0
+    g_p = 1013.0 - 30.0 * np.exp(-r2 / (R * R))
+    want = R * np.sqrt(np.log(30.0 / 13.0))
+
+    lines = fb_meso_global._mslp_lines(gx, gy, g_p)
+    ring = [ln for ln in lines if ln["dam"] == 1000.0]
+    assert ring, "the 1000-mb ring did not trace"
+    pts = np.asarray(max((ln["pts"] for ln in ring), key=len), dtype="float64")
+    rad = np.hypot(pts[:, 0], pts[:, 1] - 45.0)
+    # Every vertex sits on the true circle to well inside one grid cell.
+    assert float(np.max(np.abs(rad - want))) < 0.05, \
+        f"traced radius wandered: {float(np.max(np.abs(rad - want))):.3f}°"
+    # And the CHORDS do too — a facet cutting the corner is the artifact
+    # this change exists to remove, and it shows up between the vertices,
+    # not at them. Sagitta of each chord vs the true arc.
+    mid = 0.5 * (pts[:-1] + pts[1:])
+    sag = np.abs(np.hypot(mid[:, 0], mid[:, 1] - 45.0) - want)
+    assert float(np.max(sag)) < fb_meso_global.LINE_TOL_DEG * 3, \
+        f"chord sagged {float(np.max(sag)):.3f}° off the arc"
+
+
+def test_douglas_peucker_keeps_the_bends_and_drops_the_straights():
+    """The vertex budget goes where the shape is."""
+    simp = fb_meso_global._simplify
+    straight = np.stack([np.linspace(0.0, 10.0, 400),
+                         np.linspace(0.0, 5.0, 400)], axis=1)
+    out = simp(straight, 0.02)
+    assert len(out) == 2, "a straight run kept interior vertices"
+    assert out[0].tolist() == straight[0].tolist()
+    assert out[-1].tolist() == straight[-1].tolist()
+
+    # A sawtooth whose teeth are far larger than the tolerance keeps
+    # every one of them.
+    x = np.arange(0.0, 20.0, 0.5)
+    y = np.where(np.arange(x.size) % 2 == 0, 0.0, 1.0)
+    teeth = np.stack([x, y], axis=1)
+    assert len(simp(teeth, 0.02)) == len(teeth)
+    # ...and a ripple entirely under it does not.
+    y2 = np.where(np.arange(x.size) % 2 == 0, 0.0, 0.001)
+    assert len(simp(np.stack([x, y2], axis=1), 0.02)) == 2
+
+
+def test_the_isobar_band_extends_like_the_chart_does():
+    """draw_isobars' beyond-the-band rungs, mirrored.
+
+    A fixed 950-1050 ladder leaves a deep tropical cyclone or a Siberian
+    high drawing as a blank disc inside its last ring. The chart extends
+    the band to cover its own field, doubling the step while the extension
+    would run past 8 lines; so does the globe."""
+    import inspect
+    src = inspect.getsource(wm.draw_isobars)
+    for needle in ("gaussian_filter(grid_p, sigma=3.0)", "while gap / s > 8:",
+                   "if lo < levels[0]:", "if hi > levels[-1]:"):
+        assert needle in src, (
+            f"draw_isobars changed ({needle!r}) — retune _isobar_band")
+
+    base = np.arange(*fb_meso_global.SFC_ISOBAR_LADDER)
+    # A field inside the band changes nothing.
+    inside = np.array([[960.0, 1040.0]])
+    assert np.array_equal(fb_meso_global._isobar_band(base, inside), base)
+    # A 928-mb core opens rungs below the floor, still on the 2-mb step
+    # (22 mb of extension is 11 rungs, inside the 8-line doubling gate at
+    # a doubled step of 4).
+    deep = np.array([[928.0, 1010.0]])
+    lv = fb_meso_global._isobar_band(base, deep)
+    assert lv.min() <= 928.0 and lv.max() == base.max()
+    assert (lv[1] - lv[0]) in (2.0, 4.0)
+    # A 1063-mb high opens them above the ceiling.
+    high = np.array([[1000.0, 1063.0]])
+    lv2 = fb_meso_global._isobar_band(base, high)
+    assert lv2.max() >= 1063.0 and lv2.min() == base.min()
+    # An all-NaN field is not an occasion to invent a ladder.
+    assert np.array_equal(
+        fb_meso_global._isobar_band(base, np.full((2, 2), np.nan)), base)
+
+
+def test_the_surface_isotherms_are_the_charts_own_family(monkeypatch):
+    """5 °F rungs off draw_labeled_isotherms, each carrying the colour the
+    chart gives it: get_ga_temp_cmap sampled at the line's own value on
+    the SAME -40..120 norm the fill uses."""
+    import inspect
+    src = inspect.getsource(wm.generate_mslp_temp_map)
+    assert "draw_labeled_isotherms(" in src and "interval=5" in src, \
+        "the surface chart's isotherms moved — retune the globe's copy"
+    isrc = inspect.getsource(wm.draw_labeled_isotherms)
+    assert "np.arange(-40, 121, interval)" in isrc, \
+        "draw_labeled_isotherms' ladder changed — retune _sfc_isotherms"
+    assert fb_meso_global.SFC_ISOTHERM_STEP == 5.0
+
+    lon = np.arange(-20.0, 20.01, 0.25)
+    lat = np.arange(20.0, 60.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    # -12 °F at the south edge to 102 °F at the north, so the -10 and 100
+    # rungs both lie strictly inside the field and trace
+    temp = -12.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 114.0
+    lines = fb_meso_global._sfc_isotherms(gx, gy, temp)
+    assert lines, "a sloped temperature field traced no isotherms"
+    vals = sorted({ln["v"] for ln in lines})
+    assert all(-40.0 <= v <= 120.0 and v % 5.0 == 0 for v in vals), vals
+    assert vals[0] == -10.0 and vals[-1] == 100.0
+    assert all(len(ln["pts"]) >= 2 for ln in lines)
+
+    cm = wm.get_ga_temp_cmap()
+    for ln in lines:
+        assert "c" in ln and ln["c"].startswith("#") and len(ln["c"]) == 7
+        t = (ln["v"] - fb_meso_global.SFC_TEMP_LO) / (
+            fb_meso_global.SFC_TEMP_HI - fb_meso_global.SFC_TEMP_LO)
+        want = "#%02x%02x%02x" % tuple(int(round(c * 255)) for c in cm(t)[:3])
+        assert ln["c"] == want, f"{ln['v']}°F is not its colorbar rung"
