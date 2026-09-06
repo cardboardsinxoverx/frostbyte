@@ -978,3 +978,212 @@ def test_the_surface_isotherms_are_the_charts_own_family(monkeypatch):
             fb_meso_global.SFC_TEMP_HI - fb_meso_global.SFC_TEMP_LO)
         want = "#%02x%02x%02x" % tuple(int(round(c * 255)) for c in cm(t)[:3])
         assert ln["c"] == want, f"{ln['v']}°F is not its colorbar rung"
+
+
+# ---------------------------------------------------------------------------
+# THE TIME AXIS — the same page at another hour.
+#
+# THE RULES THESE PIN.
+#
+# 4. Time travel is the ENGINE'S own machinery, aimed: the archive side is
+#    weather_maps' --past state (ANALYSIS_DT — Best series, archived obs,
+#    tier cycles landing on the hour), the forecast side raises
+#    FORECAST_HOUR so the analysis-only tiers gate themselves out. Nothing
+#    is re-fetched by private code that could drift from the charts.
+#
+# 5. A frame must not pass for the live analysis: its basename carries the
+#    absolute valid hour, its source line says archive or forecast, and a
+#    forecast frame ships no insets, no observations, and no CONUS surface
+#    trio — nothing has been measured at a future hour, and RTMA's Best
+#    series would answer a future ask with its LAST analysis wearing the
+#    asked-for hour.
+#
+# 6. The engine is borrowed WITH its clock: _release_engine clears
+#    ANALYSIS_DT on every exit path, because reset_engine deliberately
+#    does not (it is CLI state, not an adapter hook).
+from datetime import datetime, timedelta, timezone
+
+
+@pytest.fixture()
+def _clock(monkeypatch):
+    """A pinned newest-run and a clean time state either side of the test."""
+    run = datetime(2026, 9, 6, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr(fb_meso_global, "_newest_run_dt", lambda: run)
+    yield run
+    fb_meso_global.set_valid_time(None)
+    wm.ANALYSIS_DT = None
+
+
+def test_an_hour_at_or_behind_the_run_is_the_archive_road(_clock):
+    t = fb_meso_global.set_valid_time("2026090600")
+    assert not fb_meso_global._forecast_frame()
+    suffix = fb_meso_global._apply_time(wm)
+    assert wm.ANALYSIS_DT == t, "the archive hour never reached the engine"
+    assert wm.FORECAST_HOUR == 0, "an archive frame must keep its tiers"
+    assert suffix == " · archive"
+    fb_meso_global._release_engine(wm)
+    assert wm.ANALYSIS_DT is None, "rule 6: the borrowed clock leaked"
+
+
+def test_an_hour_past_the_run_is_a_single_model_forecast(_clock):
+    t = fb_meso_global.set_valid_time("2026090712")     # run + 30 h
+    assert fb_meso_global._forecast_frame()
+    suffix = fb_meso_global._apply_time(wm)
+    assert wm.ANALYSIS_DT == t
+    assert wm.FORECAST_HOUR == 30, \
+        "the analysis-only tiers gate on FORECAST_HOUR and it never rose"
+    assert suffix == " · GFS forecast +30 h"
+    fb_meso_global._release_engine(wm)
+    assert wm.ANALYSIS_DT is None and wm.FORECAST_HOUR == 0
+
+
+def test_hours_the_feeds_cannot_serve_are_refused(_clock):
+    now = datetime.now(timezone.utc)
+    with pytest.raises(ValueError, match="archive window"):
+        fb_meso_global.set_valid_time(
+            (now - timedelta(hours=fb_meso_global.PAST_LIMIT_H + 24))
+            .strftime("%Y%m%d%H"))
+    with pytest.raises(ValueError, match="horizon"):
+        fb_meso_global.set_valid_time(
+            (now + timedelta(hours=fb_meso_global.FUTURE_LIMIT_H + 24))
+            .strftime("%Y%m%d%H"))
+    # a refused ask leaves the state LIVE, not half-aimed
+    fb_meso_global.set_valid_time(None)
+    assert fb_meso_global._frame_suffix() == ""
+    assert fb_meso_global._apply_time(wm) == ""
+    assert wm.ANALYSIS_DT is None
+
+
+def test_frames_file_by_their_absolute_valid_hour(_clock):
+    t = fb_meso_global.set_valid_time("2026090512")
+    assert fb_meso_global._frame_suffix() == "_v2026090512"
+    # ONE naming door for the builder and the GUI's lookups alike
+    assert fb_meso_global.product_stem("wind300") == "global_300mb"
+    assert fb_meso_global.product_stem("wind200") == "global_200mb"
+    assert fb_meso_global.product_stem("temp850") == "global_temp850"
+    assert fb_meso_global.product_stem("mslp") == "global_mslp"
+    assert fb_meso_global.frame_stem("wind300", t) == \
+        "global_300mb_v2026090512"
+    assert fb_meso_global.frame_stem("temp850", "2026090512") == \
+        "global_temp850_v2026090512"
+
+
+def test_a_forecast_frame_ships_no_insets_and_names_gfs_alone(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time("2026090712")
+    seen = {"extents": []}
+
+    def fake_blend(level, extent):
+        seen["extents"].append(list(extent))
+        lon = np.linspace(-180.0, 180.0, 41)
+        lat = np.linspace(-85.0, 85.0, 21)
+        gx, gy = np.meshgrid(lon, lat)
+        z = np.zeros_like(gx)
+        return gx, gy, z, np.full(gx.shape, 15.0), z, z + 273.15, z + 50.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    tile = fb_meso_global.build_product_tile("temp850")
+    assert seen["extents"] == [[-180.0, 180.0, -89.5, 89.5]], \
+        "a single-model frame re-blended an inset it must not ship"
+    assert tile["_insets"] == []
+    assert tile["source"] == "GFS 0.25° · GFS forecast +30 h"
+
+
+def test_an_archive_frame_keeps_the_full_blend_and_its_insets(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time("2026090600")
+    seen = {"extents": []}
+
+    def fake_blend(level, extent):
+        seen["extents"].append(list(extent))
+        lon = np.linspace(-180.0, 180.0, 41)
+        lat = np.linspace(-85.0, 85.0, 21)
+        gx, gy = np.meshgrid(lon, lat)
+        z = np.zeros_like(gx)
+        return gx, gy, z, np.full(gx.shape, 15.0), z, z + 273.15, z + 50.0
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    tile = fb_meso_global.build_product_tile("temp850")
+    # world + the two regional insets, exactly as a live build
+    assert len(seen["extents"]) == 3
+    assert tile["source"].endswith(" · archive")
+    assert "NAM 3 km" in tile["source"], \
+        "an archive frame is the full blend and must say so"
+
+
+def test_a_forecast_surface_frame_has_no_trio_and_no_obs(
+        _clock, monkeypatch):
+    fb_meso_global.set_valid_time("2026090712")
+    called = {"trio": 0, "obs": 0, "gfs": 0}
+    lon = np.arange(-180.0, 180.01, 10.0)
+    lat = np.arange(-80.0, 80.01, 10.0)
+    gx, gy = np.meshgrid(lon, lat)
+    flat = np.full(gx.shape, 60.0)
+
+    for name in ("fetch_rap_full", "fetch_hrrr_sfc", "fetch_rtma_sfc"):
+        monkeypatch.setattr(
+            wm, name,
+            lambda *a, _n=name, **k: called.__setitem__(
+                "trio", called["trio"] + 1))
+    monkeypatch.setattr(
+        wm, "fetch_gfs_sfc",
+        lambda *a, **k: called.__setitem__("gfs", called["gfs"] + 1))
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+        (gy, gx, flat, flat - 10.0, flat * 0.0, flat * 0.0, flat + 953.0))
+    monkeypatch.setattr(
+        wm, "ingest_surface_obs",
+        lambda *a, **k: called.__setitem__("obs", called["obs"] + 1))
+    monkeypatch.setattr(fb_meso_global, "_pressure_centers",
+                        lambda *a: [])
+    tile = fb_meso_global.build_sfc_tile()
+    assert called["trio"] == 0, \
+        "RTMA has no forecast — the trio must sit a future hour out"
+    assert called["obs"] == 0, "nothing has been measured at a future hour"
+    assert called["gfs"] == 1
+    assert tile["obs"] == []
+    assert tile["source"].startswith("GFS 0.25° surface · no observations")
+
+
+def test_the_gfs_upper_fetch_honors_the_browsed_hour(_clock, monkeypatch):
+    """us_weather_maps.fetch_gfs_upper predates --past; the globe's time
+    rail taught it wm.ANALYSIS_DT — the Best-series handle AND the hour
+    filter, exactly the contract every CONUS fetcher keeps."""
+    import us_weather_maps as us
+    used = {"best": 0, "latest": 0, "times": []}
+
+    class _Q:
+        def lonlat_box(self, **k): pass
+        def accept(self, *_a): pass
+        def add_lonlat(self, *_a): pass
+        def variables(self, *_a): pass
+        def vertical_level(self, *_a): pass
+        def time(self, t): used["times"].append(t)
+
+    class _DS:
+        def query(self):
+            return _Q()
+
+    class _Boom(RuntimeError):
+        pass
+
+    monkeypatch.setattr(
+        wm, "_tds_subset",
+        lambda url: used.__setitem__("best", used["best"] + 1) or _DS())
+    monkeypatch.setattr(
+        wm, "latest_dataset",
+        lambda url: (_ for _ in ()).throw(_Boom("latest.xml opened")))
+    monkeypatch.setattr(
+        us, "_polite_get_data",
+        lambda *a, **k: (_ for _ in ()).throw(_Boom("stop before network")))
+
+    t = fb_meso_global.set_valid_time("2026090600")
+    fb_meso_global._apply_time(wm)
+    try:
+        assert us.fetch_gfs_upper(50000) is None   # the fetch eats _Boom
+        assert used["best"] == 1, "the browse hour rode the newest run"
+        assert used["times"] == [t.replace(tzinfo=None)], \
+            "no hour filter went on the Best-series query"
+    finally:
+        fb_meso_global._release_engine(wm)

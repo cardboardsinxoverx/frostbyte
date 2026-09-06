@@ -132,6 +132,180 @@ def supports(subcommand):
             or subcommand in MISC_PRODUCTS)
 
 
+# ---------------------------------------------------------------------------
+# THE TIME AXIS — the same page at another hour.
+#
+# The engine already owns both directions; this module only aims it:
+#
+#   * PAST is weather_maps' --past machinery (ANALYSIS_DT, the COD-style
+#     time scroll): every THREDDS fetcher swaps the newest-run dataset for
+#     the collection's Best time series and filters to the hour, the obs
+#     fetchers serve the ARCHIVED observations (NDBC history, the IEM ASOS
+#     archive), and the ICON / NAM tier resolvers pick the cycle that lands
+#     on that hour — so an archive frame is the full blended analysis as it
+#     would have been built live, not a degraded single-model repaint.
+#   * FUTURE rides the SAME Best series: its time axis runs on through the
+#     newest run's forecast hours, each served at its shortest posted lead —
+#     so a half-posted new cycle answers for the hours it has and the prior
+#     cycle backfills the rest, and no request ever snaps silently to the
+#     wrong hour the way a per-run ask against a still-posting dataset can.
+#     wm.FORECAST_HOUR is raised so the analysis-only tiers stay out (the
+#     reason is stated at that global: two models diverge with lead time,
+#     and a frame that is 97% ICON must not say GFS), the observation and
+#     GOES layers skip themselves (nothing has been measured at a future
+#     hour), and the CONUS surface trio sits out (RTMA has no forecast at
+#     all — the Best series would hand back its LAST analysis wearing the
+#     asked-for hour, the exact lie this module exists to refuse).
+#
+# One target, one door: set_valid_time() decides which side of the newest
+# GFS cycle the ask lands on, _apply_time() aims a freshly reset engine
+# inside every builder's borrow, and _release_engine() clears what
+# reset_engine deliberately leaves alone. The GUI's time rail and the CLI's
+# third argument both come through here.
+VALID_STEP_H = 6          # the browse grid: synoptic hours
+PAST_LIMIT_H = 72         # wm._PAST_MAX's own window (UCAR archive depth)
+FUTURE_LIMIT_H = 384      # GFS's horizon, and the Best series' reach
+
+_TIME_TARGET = None       # aware target hour, or None = live (path untouched)
+_TIME_LEAD_H = 0          # hours past the newest run; 0 = the archive side
+
+
+def product_stem(subcommand):
+    """The on-disk basename (no .html) of a product's LIVE page. The jet
+    charts keep their historical names; everything else files by its own
+    subcommand — the same split emit_for makes, stated once so the GUI's
+    path lookups cannot drift from what the builder writes."""
+    if subcommand in JET_PRODUCTS:
+        return f"global_{JET_PRODUCTS[subcommand] // 100}mb"
+    return f"global_{subcommand}"
+
+
+def frame_stem(subcommand, when):
+    """A time-browsed frame's basename: the live stem plus its VALID hour,
+    absolute — '−6 h' names a different sky every six hours, and a file
+    must not. `when` is an aware datetime or a YYYYMMDDHH string."""
+    stamp = when.strftime("%Y%m%d%H") if hasattr(when, "strftime") else str(when)
+    return f"{product_stem(subcommand)}_v{stamp}"
+
+
+def _newest_run_dt():
+    """The newest GFS cycle on the collection, parsed from the latest.xml
+    dataset name — us_weather_maps._resolve_run's own read, repeated here so
+    a build aimed at an hour can say which side of the model's own 'now'
+    that hour falls on. Falls back to the newest synoptic cycle likely
+    posted (~4 h latency), the same guess _resolve_run makes."""
+    import re
+    from datetime import datetime, timedelta, timezone
+    try:
+        from siphon.catalog import TDSCatalog
+        import us_weather_maps as us
+        name = getattr(TDSCatalog(us.GFS_CATALOG).datasets[0], "name", "") or ""
+        m = re.search(r"(\d{8})_(\d{4})", name)
+        if m:
+            return datetime.strptime(
+                m.group(1) + m.group(2), "%Y%m%d%H%M"
+            ).replace(tzinfo=timezone.utc)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("time browse: could not read the GFS cycle (%s)", e)
+    guess = datetime.now(timezone.utc) - timedelta(hours=4)
+    return guess.replace(hour=(guess.hour // 6) * 6, minute=0,
+                         second=0, microsecond=0)
+
+
+def set_valid_time(spec):
+    """Aim every subsequent build at one absolute valid hour (or None to
+    return to the live path). `spec` is YYYYMMDDHH (UTC) or a datetime.
+
+    Raises on an hour the feeds cannot honestly serve — behind the archive
+    window or beyond the model's horizon — so the caller's status line says
+    why, instead of a frame quietly wearing the wrong sky. Returns the
+    resolved target."""
+    global _TIME_TARGET, _TIME_LEAD_H
+    if spec is None:
+        _TIME_TARGET, _TIME_LEAD_H = None, 0
+        return None
+    from datetime import datetime, timedelta, timezone
+    t = spec
+    if not hasattr(t, "strftime"):
+        t = datetime.strptime(str(spec).strip(), "%Y%m%d%H")
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    t = t.replace(minute=0, second=0, microsecond=0)
+    now = datetime.now(timezone.utc)
+    if t < now - timedelta(hours=PAST_LIMIT_H):
+        raise ValueError(
+            f"{t:%d %b %HZ} is behind the archive window — UCAR's Best "
+            f"series keeps about {PAST_LIMIT_H} hours")
+    if t > now + timedelta(hours=FUTURE_LIMIT_H):
+        raise ValueError(
+            f"{t:%d %b %HZ} is beyond the GFS's {FUTURE_LIMIT_H}-hour "
+            f"horizon")
+    run = _newest_run_dt()
+    lead = (t - run).total_seconds() / 3600.0
+    _TIME_TARGET = t
+    _TIME_LEAD_H = int(round(lead)) if lead > 0 else 0
+    logging.info("time browse: valid %s — %s", f"{t:%Y-%m-%d %HZ}",
+                 (f"forecast, +{_TIME_LEAD_H} h past the {run:%HZ} run"
+                  if _TIME_LEAD_H else "archive (full blend + archived obs)"))
+    return t
+
+
+def _forecast_frame():
+    """True when the target sits past the newest run — the single-model,
+    nothing-measured-yet side of the axis."""
+    return _TIME_TARGET is not None and _TIME_LEAD_H > 0
+
+
+def _apply_time(wm, us=None):
+    """Aim a freshly reset engine at the target hour. Runs INSIDE a
+    builder's borrow, after the sector patches: reset_engine restores
+    FORECAST_HOUR but deliberately not ANALYSIS_DT (that is CLI state, not
+    an adapter hook), so this sets both and _release_engine clears both.
+
+    Returns the source-line suffix a time-browsed page wears, "" live —
+    every builder adds it, so no frame can pass for the live analysis."""
+    if _TIME_TARGET is None:
+        return ""
+    wm.ANALYSIS_DT = _TIME_TARGET
+    if _TIME_LEAD_H > 0:
+        # A FORECAST frame: the analysis-only tiers gate themselves on this
+        # (blend_upper_air_models says so out loud in the log).
+        wm.FORECAST_HOUR = _TIME_LEAD_H
+    if us is not None:
+        # The thickness chart's precip layer: the global patch injects
+        # us._apply_fhr, a hook keyed to an FHR this road never sets — with
+        # the hook gone, _fetch_precip_rate_ncss falls back to
+        # _apply_analysis_time and the layer lands on the target hour.
+        wm.fetch_precip_rate = (lambda extent: wm._fetch_precip_rate_ncss(
+            us.GFS_CATALOG, extent, None))
+    if _TIME_LEAD_H > 0:
+        return f" · GFS forecast +{_TIME_LEAD_H} h"
+    return " · archive"
+
+
+def _release_engine(wm):
+    """reset_engine plus the clock. ANALYSIS_DT is CLI-scoped state that
+    reset_engine deliberately leaves alone, and a globe build that borrowed
+    the engine for another hour must not leave the whole process living in
+    last Tuesday."""
+    wm.reset_engine()
+    wm.ANALYSIS_DT = None
+
+
+def _frame_suffix():
+    """What a time-browsed build appends to its basename ('' live), so a
+    frame files beside the live page without ever overwriting it."""
+    return f"_v{_TIME_TARGET:%Y%m%d%H}" if _TIME_TARGET is not None else ""
+
+
+def _meta_valid():
+    """The 'valid' line every page wears: the TARGET hour when browsing —
+    that is the claim the page makes — else now, the analysis hour."""
+    from datetime import datetime, timezone
+    t = _TIME_TARGET or datetime.now(timezone.utc)
+    return t.strftime("%d %b %Y %HZ")
+
+
 def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
     """The chart's own variable dispatch, function for function — every
     branch mirrors generate_upper_air_map's `variable ==` ladder and calls
@@ -380,9 +554,10 @@ def build_tile(level_pa):
     import weather_maps as wm
     import us_weather_maps as us
 
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         _point_global(wm, us)
+        when = _apply_time(wm, us)
         grid_x, grid_y, hgt, u, v, _temp, _rh = wm.blend_upper_air_models(
             level_pa, list(wm.EXTENT))
         if grid_x is None or u is None or v is None:
@@ -421,8 +596,10 @@ def build_tile(level_pa):
         # NOT _UA_SOURCE_TAG: the engine's tag names the LAST tier blended
         # over the base ("NAM 3 km/GFS"), which is the truth over the nest
         # and the wrong claim over Africa. A global tile answers for the
-        # whole planet, so it names the whole ladder.
-        src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
+        # whole planet, so it names the whole ladder — or GFS alone on a
+        # forecast frame, where the analysis-only tiers sat out.
+        src = ("GFS 0.25°" if _forecast_frame() else
+               "GFS 0.25° · ICON-EU + NAM 3 km where they reach") + when
         logging.info("global field: %s at %d mb ready, %d jet core(s) "
                      "(last tier tag: %s)", src, level_pa // 100,
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
@@ -432,10 +609,14 @@ def build_tile(level_pa):
                              hgt_lines=_height_lines(grid_x, grid_y,
                                                      hgt, level_pa),
                              step_deg=0.25)
-        t["_insets"] = _inset_tiles(level_pa)
+        # Insets exist to carry the NAM/ICON-EU detail; a forecast frame is
+        # single-model, so a 0.1° regrid of the same GFS would invent
+        # sharpness the model never produced. Archive frames keep them —
+        # the tiers blend at the archive hour like everything else.
+        t["_insets"] = [] if _forecast_frame() else _inset_tiles(level_pa)
         return t
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 
@@ -461,14 +642,13 @@ def emit(out_dir, level_pa, tile=None):
     """
     if tile is None:
         tile = build_tile(level_pa)
-    from datetime import datetime, timezone
     mb = level_pa // 100
     tiles = [tile] + (tile.pop("_insets", None) or [])
     return fb_meso_web.emit(
-        out_dir, f"global_{mb}mb", tiles,
+        out_dir, f"global_{mb}mb" + _frame_suffix(), tiles,
         meta=_relief_meta({"title": f"Global {mb} mb Wind",
               "source": f"{tile.get('source', '')} · jet streaks & axes",
-              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")}))
+              "valid": _meta_valid()}))
 
 
 def build_product_tile(subcommand):
@@ -479,9 +659,10 @@ def build_product_tile(subcommand):
     import weather_maps as wm
     import us_weather_maps as us
     level_pa, variable, cmap, label, lo, hi = UA_PRODUCTS[subcommand]
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         _point_global(wm, us)
+        when = _apply_time(wm, us)
         grid_x, grid_y, hgt, u, v, temp, rh = wm.blend_upper_air_models(
             level_pa, list(wm.EXTENT))
         if grid_x is None or u is None or v is None:
@@ -489,7 +670,8 @@ def build_product_tile(subcommand):
                 "the global blend produced no field (upstream models "
                 "unavailable)")
         fld = _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh)
-        src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
+        src = ("GFS 0.25°" if _forecast_frame() else
+               "GFS 0.25° · ICON-EU + NAM 3 km where they reach") + when
         logging.info("global %s: %s at %d mb ready",
                      subcommand, variable, level_pa // 100)
         step = UA_TICK_STEPS.get(subcommand, 0)
@@ -502,10 +684,12 @@ def build_product_tile(subcommand):
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
             field=fld, fmeta=fm, step_deg=0.25)
-        t["_insets"] = _inset_tiles(level_pa, variable=variable, fmeta=fm)
+        # single-model forecast frames ship no insets (see build_tile)
+        t["_insets"] = ([] if _forecast_frame() else
+                        _inset_tiles(level_pa, variable=variable, fmeta=fm))
         return t
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 def build_wv_tile():
@@ -518,9 +702,10 @@ def build_wv_tile():
     it is the only WV there is."""
     import weather_maps as wm
     import us_weather_maps as us
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         _point_global(wm, us)
+        when = _apply_time(wm, us)
         grid_x, grid_y, hgt, u, v, _temp, rh = wm.blend_upper_air_models(
             50000, list(wm.EXTENT))
         if grid_x is None or rh is None:
@@ -530,7 +715,8 @@ def build_wv_tile():
         sim = np.interp(np.clip(rh, 0, 100), WV_RH_POINTS, WV_TEMP_POINTS)
         vort = wm.compute_vorticity(u, v, grid_y, grid_x)
         marks = _vort_marks(grid_x, grid_y, vort)
-        src = "GFS 0.25° · ICON-EU + NAM 3 km where they reach"
+        src = ("GFS 0.25°" if _forecast_frame() else
+               "GFS 0.25° · ICON-EU + NAM 3 km where they reach") + when
         logging.info("global 500wv: simulated WV ready, %d vort maxima",
                      len(marks))
         fm = {"label": "WV Temp (°C)", "lo": -109.0, "hi": 0.0,
@@ -540,10 +726,12 @@ def build_wv_tile():
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
             field=sim, fmeta=fm, marks=marks, step_deg=0.25)
-        t["_insets"] = _inset_tiles(50000, fmeta=fm, wv=True)
+        # single-model forecast frames ship no insets (see build_tile)
+        t["_insets"] = ([] if _forecast_frame() else
+                        _inset_tiles(50000, fmeta=fm, wv=True))
         return t
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 # The surface analysis: the chart's own ladder and fill span.
@@ -822,15 +1010,23 @@ def build_sfc_tile():
 
     Deliberately NOT through the offshore adapter's patches: those swap the
     CONUS models out for GFS, and the CONUS models blended IN is the entire
-    point here."""
+    point here.
+
+    On a FORECAST frame the trio and the obs both sit out: RTMA has no
+    forecast at all (the Best series would answer with its LAST analysis
+    wearing the asked-for hour), and nothing has been measured at a future
+    time — so the frame is GFS alone and its source line says so. Archive
+    frames keep everything, including the archived observations."""
     import weather_maps as wm
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         ext = list(wm.EXTENT)
-        rap = wm.fetch_rap_full(ext)
-        hrrr = wm.fetch_hrrr_sfc(ext)
-        rtma = wm.fetch_rtma_sfc(ext)
+        when = _apply_time(wm)
+        fcst = _forecast_frame()
+        rap = None if fcst else wm.fetch_rap_full(ext)
+        hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
+        rtma = None if fcst else wm.fetch_rtma_sfc(ext)
         gfs = wm.fetch_gfs_sfc(ext, buffer=0.0)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
@@ -839,8 +1035,11 @@ def build_sfc_tile():
             raise RuntimeError(
                 "the surface blend produced no field (upstream models "
                 "unavailable)")
-        buoy_obs, metar_obs = wm.ingest_surface_obs(
-            grid_y, grid_x, g_temp, g_dp, g_p)
+        if fcst:
+            buoy_obs, metar_obs = [], []
+        else:
+            buoy_obs, metar_obs = wm.ingest_surface_obs(
+                grid_y, grid_x, g_temp, g_dp, g_p)
         centers = _pressure_centers(grid_x, grid_y, g_p)
         obs = _sfc_obs(buoy_obs, metar_obs)
         # The surface blend's winds are KNOTS (the fetch dicts convert);
@@ -848,8 +1047,10 @@ def build_sfc_tile():
         KT = 1.943844
         u_ms = np.asarray(g_u, dtype="float64") / KT
         v_ms = np.asarray(g_v, dtype="float64") / KT
-        src = ("RAP · HRRR · RTMA blended, GFS beyond · NDBC + METAR "
-               "assimilated")
+        src = ("GFS 0.25° surface · no observations at a future hour"
+               if fcst else
+               "RAP · HRRR · RTMA blended, GFS beyond · NDBC + METAR "
+               "assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
         fm = {"label": "2 m Temperature (°F)",
@@ -866,7 +1067,10 @@ def build_sfc_tile():
         # One surface inset: CONUS at the CONUS blend's own 0.1°, where
         # RTMA 2.5 km and HRRR have real detail to show. No Europe inset —
         # the surface source there IS GFS 0.25, and a finer grid over it
-        # invents nothing.
+        # invents nothing. A forecast frame skips it for the same reason it
+        # skips the trio: there is no finer model to show.
+        if fcst:
+            return t
         try:
             cext = list(INSETS[0][1])
             wm.EXTENT[:] = cext
@@ -887,7 +1091,7 @@ def build_sfc_tile():
             logging.warning("surface CONUS inset skipped (%s)", e)
         return t
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 def emit_for(out_dir, subcommand):
@@ -898,28 +1102,26 @@ def emit_for(out_dir, subcommand):
     if subcommand in JET_PRODUCTS:
         return emit(out_dir, JET_PRODUCTS[subcommand])
     if subcommand == SFC_PRODUCT:
-        from datetime import datetime, timezone
         _t = build_sfc_tile()
         return fb_meso_web.emit(
-            out_dir, "global_mslp", [_t] + (_t.pop("_insets", None) or []),
+            out_dir, "global_mslp" + _frame_suffix(),
+            [_t] + (_t.pop("_insets", None) or []),
             meta=_relief_meta({"title": "Global Surface Analysis & MSLP",
-                  "source": "RAP · HRRR · RTMA blended, GFS beyond · "
-                            "NDBC + METAR assimilated",
-                  "valid": datetime.now(timezone.utc)
-                           .strftime("%d %b %Y %HZ")}))
+                  # the tile's OWN source line: a forecast frame's says GFS
+                  # alone and no obs, and the page must not claim otherwise
+                  "source": _t.get("source", ""),
+                  "valid": _meta_valid()}))
     if subcommand == WV_PRODUCT:
-        from datetime import datetime, timezone
         _t = build_wv_tile()
         return fb_meso_web.emit(
-            out_dir, "global_500wv", [_t] + (_t.pop("_insets", None) or []),
+            out_dir, "global_500wv" + _frame_suffix(),
+            [_t] + (_t.pop("_insets", None) or []),
             meta=_relief_meta({"title": "Global 500 mb Vort / WV (simulated)",
-                  "source": "GFS 0.25° · ICON-EU + NAM 3 km where they "
-                            "reach · RH-simulated water vapor",
-                  "valid": datetime.now(timezone.utc)
-                           .strftime("%d %b %Y %HZ")}))
+                  "source": f"{_t.get('source', '')} · RH-simulated "
+                            "water vapor",
+                  "valid": _meta_valid()}))
     if subcommand in (THERMO_PRODUCTS + COMPOSITE_PRODUCTS
                       + SFC_EXTRA_PRODUCTS + MISC_PRODUCTS):
-        from datetime import datetime, timezone
         build = (build_thermo_tile if subcommand in THERMO_PRODUCTS else
                  build_composite_tile if subcommand in COMPOSITE_PRODUCTS
                  else build_sfc_extra_tile if subcommand in
@@ -931,8 +1133,7 @@ def emit_for(out_dir, subcommand):
         meta = {"title": "Global " +
                          str(title.get("label", subcommand)).split(" (")[0],
                 "source": _t.get("source", ""),
-                "valid": datetime.now(timezone.utc)
-                         .strftime("%d %b %Y %HZ")}
+                "valid": _meta_valid()}
         if subcommand == "thickness":
             # The chart's own barbs note: build_thickness_tile ships the
             # 850 mb flow exactly as the chart draws it, and the branded
@@ -940,25 +1141,24 @@ def emit_for(out_dir, subcommand):
             # chart says it. Fill-only siblings ship no u/v and no note.
             meta["barbs"] = "850 mb wind (kt)"
         return fb_meso_web.emit(
-            out_dir, f"global_{subcommand}",
+            out_dir, f"global_{subcommand}" + _frame_suffix(),
             [_t] + (_t.pop("_insets", None) or []),
             meta=_relief_meta(meta))
     if subcommand not in UA_PRODUCTS:
         raise ValueError(f"{subcommand} has no globe form yet — the "
                          f"upper-air products do")
-    from datetime import datetime, timezone
     level_pa, _variable, _cmap, label, _lo, _hi = UA_PRODUCTS[subcommand]
     tile = build_product_tile(subcommand)
     tiles = [tile] + (tile.pop("_insets", None) or [])
     return fb_meso_web.emit(
-        out_dir, f"global_{subcommand}", tiles,
+        out_dir, f"global_{subcommand}" + _frame_suffix(), tiles,
         meta=_relief_meta({"title": f"Global {level_pa // 100} mb "
                        f"{label.split(' (')[0]}",
               "source": tile.get("source", ""),
               # An upper-air page's barbs are the product's own level —
               # said for the branded print the way the chart would say it.
               "barbs": f"{level_pa // 100} mb wind (kt)",
-              "valid": datetime.now(timezone.utc).strftime("%d %b %Y %HZ")}))
+              "valid": _meta_valid()}))
 
 
 # ---------------------------------------------------------------------------
@@ -1004,9 +1204,10 @@ def build_thermo_tile(sub):
     otherwise — the chart's own preference order."""
     import weather_maps as wm
     import us_weather_maps as us
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         _point_global(wm, us)
+        when = _apply_time(wm, us)
         ext = list(wm.EXTENT)
         cat = us.GFS_CATALOG
         fld = None
@@ -1072,10 +1273,10 @@ def build_thermo_tile(sub):
         logging.info("global %s: field ready", sub)
         return _tile(gx, gy, None, None,
                                 name=GLOBAL_TILE_NAME,
-                                source="GFS 0.25° isobaric stack",
+                                source="GFS 0.25° isobaric stack" + when,
                                 field=fld, fmeta=fm, step_deg=0.25)
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 def build_composite_tile(sub):
@@ -1084,9 +1285,10 @@ def build_composite_tile(sub):
     and stay there — the source line says so)."""
     import weather_maps as wm
     import us_weather_maps as us
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         _point_global(wm, us)
+        when = _apply_time(wm, us)
         ext = list(wm.EXTENT)
         prof = wm.fetch_profile_stack(
             ext, catalog=us.GFS_CATALOG,
@@ -1098,7 +1300,7 @@ def build_composite_tile(sub):
         gx = np.asarray(prof["lon"], dtype="float64")
         gy = np.asarray(prof["lat"], dtype="float64")
         ny_nx = gx.shape
-        src2 = "GFS 0.25° isobaric stack"
+        src2 = "GFS 0.25° isobaric stack" + when
         if sub in ("scp", "scplm", "sigtor", "sigtorf"):
             out = wm.compute_composites(prof["p"], prof["T"], prof["RH"],
                                         prof["Z"], prof["psfc"],
@@ -1121,22 +1323,25 @@ def build_composite_tile(sub):
                                 name=GLOBAL_TILE_NAME, source=src2,
                                 field=fld, fmeta=fm, step_deg=0.25)
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 def build_sfc_extra_tile(sub):
     """2 m dewpoint / RH: the SAME surface blend build_sfc_tile runs (CONUS
     trio + GFS fringe + obs folded in), a different field on top — g_dp
     through the chart's dewpoint cmap, or rh_from_temp_dewpoint through
-    BuGn, both on the charts' own ladders."""
+    BuGn, both on the charts' own ladders. Forecast frames go GFS-only with
+    no obs, for build_sfc_tile's reasons."""
     import weather_maps as wm
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         ext = list(wm.EXTENT)
-        rap = wm.fetch_rap_full(ext)
-        hrrr = wm.fetch_hrrr_sfc(ext)
-        rtma = wm.fetch_rtma_sfc(ext)
+        when = _apply_time(wm)
+        fcst = _forecast_frame()
+        rap = None if fcst else wm.fetch_rap_full(ext)
+        hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
+        rtma = None if fcst else wm.fetch_rtma_sfc(ext)
         gfs = wm.fetch_gfs_sfc(ext, buffer=0.0)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
         del rap, hrrr, rtma, gfs
@@ -1144,7 +1349,8 @@ def build_sfc_extra_tile(sub):
             raise RuntimeError(
                 "the surface blend produced no field (upstream models "
                 "unavailable)")
-        wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
+        if not fcst:
+            wm.ingest_surface_obs(grid_y, grid_x, g_temp, g_dp, g_p)
         if sub == "surfdew":
             fld = g_dp
             cm = wm.get_dewpoint_cmap()
@@ -1164,24 +1370,33 @@ def build_sfc_extra_tile(sub):
             np.asarray(g_u, dtype="float64") / KT,
             np.asarray(g_v, dtype="float64") / KT,
             name=GLOBAL_TILE_NAME,
-            source="RAP · HRRR · RTMA blended, GFS beyond · obs assimilated",
+            source=("GFS 0.25° surface · no observations at a future hour"
+                    if fcst else
+                    "RAP · HRRR · RTMA blended, GFS beyond · obs "
+                    "assimilated") + when,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
             field=fld, fmeta=fm, step_deg=0.25)
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 def build_pwat_tile():
     """Tiered PWAT the chart's way: HRRR authoritative, RAP beyond, GFS at
     the fringe (blend_pwat_tiered on the global extent), GOES TPW
-    correction where the birds reach, inches on the house ramp."""
+    correction where the birds reach, inches on the house ramp.
+
+    A forecast frame is GFS alone: HRRR would come off the Best series at
+    a snapped-back hour (its wire tops out near now), and the GOES layer is
+    observed-only — its fetcher already refuses browsed hours itself."""
     import weather_maps as wm
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         wm.EXTENT[:] = [-180.0, 180.0, -89.5, 89.5]
         ext = list(wm.EXTENT)
-        hrrr = wm.fetch_hrrr_sfc(ext)
-        rap = wm.fetch_rap_full(ext)
+        when = _apply_time(wm)
+        fcst = _forecast_frame()
+        hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
+        rap = None if fcst else wm.fetch_rap_full(ext)
         gfs = wm.fetch_gfs_pwat(ext)
         grid_y, grid_x, pwat_mm = wm.blend_pwat_tiered(hrrr, rap, gfs, ext)
         del hrrr, rap, gfs
@@ -1201,13 +1416,16 @@ def build_pwat_tile():
                        for t in np.linspace(0.0, 1.0, 48)],
               "ticks": [round(0.25 * k, 2) for k in range(0, 13)]}
         logging.info("global pwat: field ready")
+        # The GOES claim only when the layer could actually run: its
+        # fetcher skips every browsed hour (the truth layer is current-only).
+        src = ("GFS 0.25° PWAT" if fcst else "HRRR > RAP > GFS tiered"
+               + ("" if _TIME_TARGET is not None
+                  else " · GOES TPW corrected where seen")) + when
         return _tile(grid_x, grid_y, None, None,
-                                name=GLOBAL_TILE_NAME,
-                                source="HRRR > RAP > GFS tiered · GOES TPW "
-                                       "corrected where seen",
+                                name=GLOBAL_TILE_NAME, source=src,
                                 field=pwat_in, fmeta=fm, step_deg=0.25)
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 def _axis_index(src, want, wrap=None):
@@ -1455,9 +1673,10 @@ def build_thickness_tile():
     import weather_maps as wm
     import us_weather_maps as us
     from scipy.ndimage import gaussian_filter
-    wm.reset_engine()
+    _release_engine(wm)
     try:
         _point_global(wm, us)
+        when = _apply_time(wm, us)
         ext = list(wm.EXTENT)
         grid_x, grid_y, hgt500, _u, _v, _t, _r =             wm.blend_upper_air_models(50000, ext)
         _gx, _gy, hgt1000, _u1, _v1, _t1, _r1 =             wm.blend_upper_air_models(100000, ext)
@@ -1570,22 +1789,28 @@ def build_thickness_tile():
         logging.info("global thickness: field ready")
         return _tile(grid_x, grid_y, u850, v850,
                                 name=GLOBAL_TILE_NAME,
-                                source="GFS 0.25° · ICON-EU + NAM 3 km "
-                                       "where they reach",
+                                source=("GFS 0.25°" if _forecast_frame()
+                                        else "GFS 0.25° · ICON-EU + NAM "
+                                             "3 km where they reach") + when,
                                 hgt_lines=lines, hgt_unit="mb",
                                 field=thk, fmeta=dict(fm, alpha=0.60),
                                 tlines=tl, box=box, box_meta=box_meta,
                                 pcp=pcp, pcp_meta=pcp_meta,
                                 step_deg=0.25)
     finally:
-        wm.reset_engine()
+        _release_engine(wm)
 
 
 if __name__ == "__main__":
-    # The auto-refresher's entry point: a SUBPROCESS build, so the GUI's
-    # engine never contends with a background rebuild.
-    #   python fb_meso_global.py <subcommand> <out_dir>
+    # The auto-refresher's and the time rail's entry point: a SUBPROCESS
+    # build, so the GUI's engine never contends with a background rebuild.
+    #   python fb_meso_global.py <subcommand> <out_dir> [YYYYMMDDHH]
+    # The optional third argument is an absolute valid hour (UTC) — the
+    # time-browse frame road; without it the build is the live analysis,
+    # byte-for-byte the path it has always been.
     import sys as _sys
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     _sub, _out = _sys.argv[1], _sys.argv[2]
+    if len(_sys.argv) > 3 and _sys.argv[3].strip():
+        set_valid_time(_sys.argv[3])
     print(emit_for(_out, _sub))

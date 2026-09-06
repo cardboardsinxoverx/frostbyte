@@ -521,11 +521,24 @@ def fetch_gfs_upper(level):
     RAP's isobaric variable names, so the only real work is the sector's
     lon/lat box and promoting the 1-D GFS axes to a 2-D mesh."""
     logging.info(f"Fetching GFS 0.25deg isobaric data for {level} Pa ({SECTOR_LABEL}"
-                 + (f", F{FHR:03d}" if FHR > 0 else "") + ")...")
+                 + (f", F{FHR:03d}" if FHR > 0 else "")
+                 + (f", {wm.ANALYSIS_DT:%d %b %HZ} browse hour"
+                    if wm.ANALYSIS_DT is not None else "") + ")...")
     try:
         north, south, west, east = _fetch_box(US_EXTENT)
 
-        ds = wm.latest_dataset(GFS_CATALOG).subset()
+        # The browse road: weather_maps' --past/time-scroll state
+        # (ANALYSIS_DT) swaps the newest-run dataset for the collection's
+        # Best time series and filters to the hour, exactly as every CONUS
+        # fetcher does through wm._tds_subset. The globe's time rail lands
+        # here, so the world's GFS base honors the asked-for hour instead of
+        # quietly serving the newest analysis under an archived title. (The
+        # Best axis runs on through the newest run's forecast hours, so the
+        # same door serves both directions of the browse.)
+        if wm.ANALYSIS_DT is not None:
+            ds = wm._tds_subset(GFS_CATALOG)
+        else:
+            ds = wm.latest_dataset(GFS_CATALOG).subset()
         query = ds.query()
         query.lonlat_box(north=north, south=south, east=east, west=west)
         query.accept('netcdf4')
@@ -535,6 +548,8 @@ def fetch_gfs_upper(level):
                         'Relative_humidity_isobaric')
         query.vertical_level([level])
         _apply_fhr(query)
+        if FHR <= 0:
+            wm._apply_analysis_time(query)   # no-op when live
         data = _polite_get_data(ds, query, 'GFS NCSS')
 
         def get_var(name, fallbacks=None):

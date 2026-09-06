@@ -2735,7 +2735,7 @@ class MesoPanel(QWidget):
                 "GFS, and the source line says so.", GLOBE_TIME_STEP_H)
             self.globe_time_fwd_day = _tbtn(
                 "⏭", f"Jump {GLOBE_TIME_JUMP_H} hours into the forecast "
-                "(GFS runs out {} hours).".format(GLOBE_TIME_FUTURE_H),
+                f"(GFS runs out {GLOBE_TIME_FUTURE_H} hours).",
                 GLOBE_TIME_JUMP_H)
             self._globe_time_lab = QLabel("")
             self._globe_time_lab.setObjectName("Muted")
@@ -2958,9 +2958,18 @@ class MesoPanel(QWidget):
         only it knows which, so this asks and lets it answer on its own
         thread.
         """
+        # A parked time rail keeps every live layer dark whatever the
+        # switch says (the bundle is the sky of NOW; the page is not) —
+        # the choice is remembered, and ⦿ Now pushes it for real.
+        show = on and self._globe_when is None
         for layer in self.OVERLAY_LAYERS.get(key, ()):
             self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s);"
-                         % (layer, "true" if on else "false"))
+                         % (layer, "true" if show else "false"))
+        if on and self._globe_when is not None:
+            self.status.setText(
+                "🕐 Overlays are live observations — they drape the globe "
+                "again at ⦿ Now.")
+            return
         owner = self._owner
         ask = getattr(owner, "globe_overlay_wake", None)
         if on and callable(ask):
