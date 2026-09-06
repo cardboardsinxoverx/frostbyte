@@ -20,10 +20,13 @@ THE RULES THESE PIN.
    the other's file would drape the wrong reading without a fetch ever
    failing.
 
-4. THE GLOBE SUB-TAB IS APPENDED, NOT INSERTED. Picker-state persistence
-   keys widgets by their page's index in the QTabWidget; a Globe page at
-   index 0 would land every saved satellite value on the radar pickers.
-   Globe-first is done by making it CURRENT, not first.
+4. THE GLOBE LIVES INSIDE THE SATELLITE AND RADAR PAGES, NOT IN A TAB OF
+   ITS OWN (Evan: "I want the globe added to the satellite and radar tabs
+   themselves"). Each page's map slot holds the flat sector picker AND a
+   host for the ONE shared globe, swapped by visibility -- never a stacked
+   wrapper, because picker-state keys widgets by their layout path and
+   re-pathing the panels would orphan their saved values. The globe is
+   rehomed to whichever page is current, the Tropical tab's borrow.
 
 Three layers of test, the split test_globe_overlays uses: BUILDER (Python,
 no network), VIEWER (the emitted page under node), PANEL (Qt, offscreen).
@@ -893,17 +896,47 @@ def test_a_sector_pick_aims_the_globe(gui):
     assert len(aimed) == 2, "a pick with no extent still moved the camera"
 
 
-def test_the_globe_sub_tab_is_appended_current_and_lazy(gui):
-    """Rule 4, plus the two boot rules: the tab OPENS on the globe without
-    reordering the pages the state file keys by index, and no
-    QWebEngineView exists until _enable_satrad_globe says the window is up
-    -- construction must stay cheap for every test that builds a launcher
-    and never looks at this tab."""
+def test_the_globe_lives_inside_both_pages_not_a_third_tab(gui):
+    """Rule 4, plus the boot rule: two child tabs only, each carrying a
+    hidden globe host BEHIND its picker, and no QWebEngineView exists
+    until the window is up -- construction must stay cheap for every test
+    that builds a launcher and never looks at this tab."""
     sub = gui.satrad_subtabs
     names = [sub.tabText(i).replace("&", "") for i in range(sub.count())]
-    assert names == ["Satellite", "Radar", "Globe"], \
-        "the saved picker-state paths key on the first two indexes"
-    assert sub.currentIndex() == names.index("Globe")
+    assert names == ["Satellite", "Radar"], "the globe grew a tab of its own"
     assert gui.satrad_globe is None, "a web view was built mid-construction"
-    import frostbyte_gui
-    assert "Globe" in frostbyte_gui.SATRAD_SUBTAB_HINTS
+    assert set(gui._satrad_globe_hosts) == {"sat", "radar"}
+    assert all(h.isHidden() for h in gui._satrad_globe_hosts.values()), \
+        "a globe host fronts the page before the globe exists"
+    assert not gui.sat_map_panel.isHidden()
+    assert len(gui._satrad_globe_btns) == 2, "a picker lost its 🌍 door"
+    assert gui._satrad_view == "globe", "the tab's default promise moved"
+    assert "Globe" not in frostbyte_gui.SATRAD_SUBTAB_HINTS
+
+
+def test_the_view_toggle_swaps_and_rehomes_the_one_globe(gui):
+    """🌍 fronts the globe on BOTH pages at once (one earth, one mode) and
+    the single panel follows the current page — the Tropical borrow; 🗺
+    brings the pickers back with every host tucked away."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    hosts = gui._satrad_globe_hosts
+    try:
+        gui._set_satrad_view("globe", save=False)
+        assert gui.satrad_globe is not None
+        assert gui.sat_map_panel.isHidden() and gui.radar_map_panel.isHidden()
+        assert not any(h.isHidden() for h in hosts.values())
+        assert gui.satrad_globe.parentWidget() is hosts["sat"], \
+            "the globe did not open on the current page"
+        gui.satrad_subtabs.setCurrentIndex(1)          # Radar
+        assert gui.satrad_globe.parentWidget() is hosts["radar"], \
+            "the globe did not follow the page"
+        gui.satrad_subtabs.setCurrentIndex(0)
+        assert gui.satrad_globe.parentWidget() is hosts["sat"]
+        gui._set_satrad_view("map", save=False)
+        assert not gui.sat_map_panel.isHidden()
+        assert not gui.radar_map_panel.isHidden()
+        assert all(h.isHidden() for h in hosts.values())
+    finally:
+        gui._satrad_view = "globe"
+        gui.satrad_subtabs.setCurrentIndex(0)

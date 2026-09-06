@@ -1010,10 +1010,11 @@ PRODUCT_SYNONYMS = {
 TAB_HINTS = {
     "State Maps": "State Maps — full state weather maps, NWS forecasts, SPC severe and "
                   "WPC excessive-rain outlooks, active alerts, and city posters.",
-    "Satellite & Radar": "Satellite & Radar — the live sky. Opens on the Globe: "
-                         "the full-color mosaic of all five birds with radar over "
-                         "it, spinnable and self-refreshing. The Satellite and "
-                         "Radar sub-tabs keep the sector pickers and Generate.",
+    "Satellite & Radar": "Satellite & Radar — the live sky. Each page fronts "
+                         "the 🌍 globe (all five birds' imagery with radar "
+                         "over it, spinnable, self-refreshing) or the 🗺 "
+                         "flat sector picker — one button swaps them, and "
+                         "the rails and Generate stay put either way.",
     "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
                     "SPC mesoanalysis page: pick a sector, then click parameters. "
                     "The globe's ◄ ⦿ ► time rail steps the model itself, COD-style — "
@@ -1039,19 +1040,17 @@ TAB_HINTS = {
 
 # Same idea one level down for the Satellite & Radar child tabs.
 SATRAD_SUBTAB_HINTS = {
-    "Globe": "Globe — the live sky on a spinnable earth: the full-color "
-             "GeoColor mosaic from all five geostationary birds, radar over "
-             "it, NWS hazards on a switch. Drag to spin, scroll to zoom into "
-             "a flat sector, N/S for the polar discs. Refreshes itself; "
-             "Generate lives on the Satellite and Radar sub-tabs.",
     "Satellite": "Satellite — GOES / Himawari / Meteosat imagery and storm "
-                 "floaters. Rest the cursor on a sector to drill the map into "
-                 "it, click to pick it (or use the combos), and Generate "
+                 "floaters. The 🌍 globe view drapes the live sky on a "
+                 "spinnable earth (▶ Loop plays the last hour); 🗺 Sectors "
+                 "is the flat picker — rest the cursor on a sector to drill "
+                 "in, click to pick it (or use the combos), and Generate "
                  "renders the full product or an animation.",
     "Radar": "Radar — NOAA MRMS mosaics for the US plus the RainViewer "
-             "worldwide composite. Rest the cursor on a sector to drill in; "
-             "click to pick it, split one with Sub-sectors, or SHIFT-drag a "
-             "custom box.",
+             "worldwide composite, on the same 🌍 globe / 🗺 sector picker "
+             "pair as Satellite. On the picker: rest the cursor to drill "
+             "in, click to pick, split one with Sub-sectors, or SHIFT-drag "
+             "a custom box.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -4663,6 +4662,20 @@ class SatRadGlobePanel(QWidget):
             "newest scan and not the one from four minutes ago.")
         self._refresh_btn.clicked.connect(self.force_refresh)
         bar.addWidget(self._refresh_btn)
+        # The door back to the flat sector picker — the globe and the
+        # picker share each page's map slot and swap by one click each
+        # way (the picker's own door here is its 🌍 Globe header button).
+        self._map_btn = QPushButton("🗺 Sectors")
+        self._map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._map_btn.setToolTip(
+            "Bring the flat sector picker back in front: hover to drill "
+            "into a sector, click to pick it, Generate as ever. The globe "
+            "keeps refreshing behind it and returns with 🌍 Globe on the "
+            "map's header.")
+        self._map_btn.clicked.connect(
+            lambda _c=False: getattr(self._owner, "_set_satrad_view",
+                                     lambda m: None)("map"))
+        bar.addWidget(self._map_btn)
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -14723,6 +14736,46 @@ class WeatherLauncherApp(QMainWindow):
             self, on_picked=self._on_radar_panel_pick)
         rv.addWidget(self.radar_map_panel, 1)
 
+        # --- the globe, IN these two pages (Evan: "I want the globe added
+        # to the satellite and radar tabs themselves") -------------------
+        # Each page's map area holds TWO instruments: the flat sector
+        # picker above, and a host for the live globe appended BEHIND it in
+        # the same layout — appended, not wrapped in a stack, because
+        # picker-state keys every widget by its layout path and wrapping
+        # the panels would orphan the map players' saved combos. The two
+        # swap by visibility (_apply_satrad_view); ONE globe serves both
+        # pages, rehomed to whichever is current the way the Tropical tab
+        # borrows the hub map (_rehome_satrad_globe).
+        self._satrad_globe_hosts = {}
+        for hkey, lay2 in (("sat", sv), ("radar", rv)):
+            host = QWidget()
+            hv = QVBoxLayout(host)
+            hv.setContentsMargins(0, 0, 0, 0)
+            hv.setSpacing(0)
+            host.hide()          # the pickers front until the saved view
+            lay2.addWidget(host, 1)
+            self._satrad_globe_hosts[hkey] = host
+        self.satrad_globe = None             # the panel, once built
+        sub.currentChanged.connect(lambda _i: self._rehome_satrad_globe())
+
+        # 🌍 on each map's own header row, beside ⧉ Pop out (added below,
+        # so Pop out keeps the right edge): the flat picker's door to the
+        # globe view.
+        self._satrad_globe_btns = []
+        for panel in (self.sat_map_panel, self.radar_map_panel):
+            gb = QPushButton("🌍 Globe")
+            gb.setCursor(Qt.CursorShape.PointingHandCursor)
+            gb.setToolTip(
+                "Front the live globe instead of the flat sector picker: "
+                "the full-color mosaic of all five birds with radar over "
+                "it, spinnable, self-refreshing, with the ▶ Loop. The "
+                "rail, the combos and Generate stay put — 🗺 Sectors on "
+                "the globe's bar brings this map back.")
+            gb.clicked.connect(
+                lambda _c=False: self._set_satrad_view("globe"))
+            panel.crumb_row.addWidget(gb)
+            self._satrad_globe_btns.append(gb)
+
         # ...and the second half of each rail is that panel's own sector list,
         # moved out from beside the map. The panel still owns it — only the
         # widget moves, and popping the map out takes it back (rehome_side_list).
@@ -14747,41 +14800,6 @@ class WeatherLauncherApp(QMainWindow):
         # main window is on screen, and a child window that opens before its
         # parent lands wherever the window manager feels like.
         QTimer.singleShot(0, self._restore_map_popouts)
-
-        # --- the Globe sub-tab: the mesoanalysis globe's idea, applied ----
-        # A third page carrying the live-imagery globe (SatRadGlobePanel).
-        # APPENDED after Satellite and Radar rather than put first, on
-        # purpose: picker-state persistence keys every widget by its page's
-        # index inside this QTabWidget, and inserting at 0 would land every
-        # saved satellite value on the radar pickers (the exact bug the
-        # path-keyed scheme was built to end). Globe-first is done with
-        # setCurrentWidget instead — the tab OPENS on the globe, and the
-        # strip order stays honest to the state file.
-        #
-        # The page starts as a stub. The QWebEngineView is built by
-        # _enable_satrad_globe once the window is up — a web view built
-        # during construction aborts under the offscreen platform, and
-        # would make every GUI test pay for a 17 MB page it never looks at.
-        globe_page = QWidget()
-        gl = QVBoxLayout(globe_page)
-        gl.setContentsMargins(0, 0, 0, 0)
-        gl.setSpacing(0)
-        stub = QLabel("The globe opens once the launcher is up.")
-        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        stub.setObjectName("Muted")
-        gl.addWidget(stub, 1)
-        self._satrad_globe_page = globe_page
-        self._satrad_globe_stub = stub
-        self.satrad_globe = None            # the panel, once built
-        sub.addTab(globe_page, "Globe")
-        sub.setCurrentWidget(globe_page)
-        # Built lazily on arrival too, for the session that somehow reaches
-        # the sub-tab before (or without) the boot pass — same gate the
-        # tropical globe uses, so nothing web-shaped exists mid-construction.
-        sub.currentChanged.connect(
-            lambda _i: self._enable_satrad_globe()
-            if (self._sub_tab_name(sub) == "Globe"
-                and getattr(self, "_globe_tab_ready", False)) else None)
 
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
@@ -14834,6 +14852,10 @@ class WeatherLauncherApp(QMainWindow):
         # preview shows the right sector from the very first tab open.
         self._sync_sat_panel()
         self._sync_radar_panel()
+        # A map coming BACK from its window lands in its tab slot visible;
+        # if the globe fronts the pages, re-assert the view so the returned
+        # picker tucks behind it instead of splitting the pane.
+        self._apply_satrad_view()
 
     _DEFAULT_SAT_BIRD = "GOES-East (GOES-19)"
 
@@ -15067,7 +15089,7 @@ class WeatherLauncherApp(QMainWindow):
             for tab_name, sub_attr, sub_name in (
                     ("Specialty Plots", "specialty_subtabs", "Tropical"),
                     ("Mesoanalysis", "meso_subtabs", "Browse"),
-                    ("Satellite & Radar", "satrad_subtabs", "Globe")):
+                    ("Satellite & Radar", "satrad_subtabs", "Satellite")):
                 for i in range(tabs.count()):
                     if self._tab_name(i) != tab_name:
                         continue
@@ -17901,6 +17923,11 @@ class WeatherLauncherApp(QMainWindow):
         # ignored.)
         raw = data.get("map_popout")
         self._map_popout = raw if isinstance(raw, dict) else {}
+        # Which instrument fronts the Satellite & Radar pages: the live
+        # globe (the default — the tab's promise is the sky) or the flat
+        # sector pickers. One key for both pages; see _set_satrad_view.
+        self._satrad_view = ("map" if data.get("satrad_view") == "map"
+                             else "globe")
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and
@@ -21311,33 +21338,86 @@ class WeatherLauncherApp(QMainWindow):
             logging.warning("tropical globe not hosted: %s", e)
 
     def _enable_satrad_globe(self):
-        """Let the Satellite & Radar tab have its globe, now the window is up.
+        """Let the Satellite & Radar pages have their globe, now the window
+        is up.
 
         The tropical globe's two-step, for the same reason: nothing may
         build a QWebEngineView while the launcher is still being
         constructed, and Chromium will not finish a load for a view with no
         geometry — so the panel is made, hosted, laid out, and only then
-        handed its page (ensure_page fires from its showEvent). Idempotent:
-        the panel is built once and every later call is a no-op.
+        handed its page (ensure_page fires from its showEvent, which is the
+        moment its host is both visible and current). Idempotent: built
+        once, and every later call just answers with the panel — or None,
+        which is _set_satrad_view's cue to keep the pickers up.
         """
         if getattr(self, "satrad_globe", None) is not None:
-            return
-        page = getattr(self, "_satrad_globe_page", None)
-        if page is None or not HAVE_WEBENGINE:
-            return
+            return self.satrad_globe
+        hosts = getattr(self, "_satrad_globe_hosts", None)
+        if not hosts or not HAVE_WEBENGINE:
+            return None
         try:
-            panel = SatRadGlobePanel(self)
-            stub = getattr(self, "_satrad_globe_stub", None)
-            if stub is not None:
-                stub.hide()
-                page.layout().removeWidget(stub)
-                stub.deleteLater()
-                self._satrad_globe_stub = None
-            page.layout().addWidget(panel, 1)
-            panel.show()
-            self.satrad_globe = panel
+            self.satrad_globe = SatRadGlobePanel(self)
+            self._rehome_satrad_globe()
+            self._apply_satrad_view()
         except Exception as e:                           # noqa: BLE001
             logging.warning("satrad globe not hosted: %s", e)
+            self.satrad_globe = None
+        return self.satrad_globe
+
+    def _satrad_page_key(self):
+        """Which of the two pages is current, as the hosts' dict key."""
+        name = self._sub_tab_name(getattr(self, "satrad_subtabs", None))
+        return "radar" if name == "Radar" else "sat"
+
+    def _rehome_satrad_globe(self):
+        """Put the ONE globe in whichever page is current — the Tropical
+        tab's borrow, for the same reason: two globes would be two web
+        processes, two fetch rotas and two cameras to keep in step, and the
+        page, the camera and the bundle in flight are all state on the
+        widget, so it is reparented, never rebuilt."""
+        panel = getattr(self, "satrad_globe", None)
+        hosts = getattr(self, "_satrad_globe_hosts", None)
+        if panel is None or not hosts:
+            return
+        host = hosts.get(self._satrad_page_key())
+        if host is None or panel.parentWidget() is host:
+            return
+        host.layout().addWidget(panel, 1)
+        panel.show()
+
+    def _set_satrad_view(self, mode, save=True):
+        """'globe' or 'map': which instrument fronts the Satellite and
+        Radar pages. ONE mode for both, because it is one earth — a reader
+        who fronts the globe on Satellite is not asking for the flat picker
+        back the moment they look at Radar. Persisted like the map popouts:
+        which instrument someone works on is how they work, not a
+        per-session look."""
+        mode = "map" if mode == "map" else "globe"
+        if mode == "globe" and self._enable_satrad_globe() is None:
+            mode = "map"      # no WebEngine here: the pickers ARE the tab
+        self._satrad_view = mode
+        self._apply_satrad_view()
+        if save:
+            try:
+                self._update_config(satrad_view=mode)
+            except Exception:                            # noqa: BLE001
+                pass                       # persistence is best-effort
+
+    def _apply_satrad_view(self):
+        """Show the chosen instrument on BOTH pages, by visibility rather
+        than a stacked widget — the panels keep their layout slot, so the
+        path-keyed picker state keeps every saved value."""
+        hosts = getattr(self, "_satrad_globe_hosts", None)
+        if not hosts:
+            return
+        globe_up = (getattr(self, "_satrad_view", "globe") == "globe"
+                    and getattr(self, "satrad_globe", None) is not None)
+        for panel in (getattr(self, "sat_map_panel", None),
+                      getattr(self, "radar_map_panel", None)):
+            if panel is not None and not panel.popped_out:
+                panel.setVisible(not globe_up)
+        for host in hosts.values():
+            host.setVisible(globe_up)
 
     def _tropical_globe_host(self, name):
         """Put the storm globe in the Tropical tab, built on first arrival.
