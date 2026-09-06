@@ -98,9 +98,36 @@ WORLD_EXTENT = [-180.0, 180.0, -85.0, 85.0]
 # numbers are already finer than the orbiting view resolves; the sector view
 # is what the fine sheets are for.
 SAT_PPD = 6.0             # the cloud sheet, world
-SAT_FOCUS_PPD = 24.0      # ...and over the box in view
-RADAR_PPD = 8.0           # RainViewer worldwide
-MRMS_PPD = 24.0           # the US mosaics, whole, at ~4 km a cell
+RADAR_PPD = 8.0           # RainViewer worldwide (capped at its own zoom)
+# RainViewer's own ceiling since its 2026-01-01 cut-back is zoom 7, which is
+# 256 px a tile over 360/2^7 degrees. The focus sheet is never built finer
+# than the zoom the tile budget actually bought, so this is only the roof.
+RADAR_NATIVE_PPD = 256.0 * 2 ** 7 / 360.0
+MRMS_PPD = 48.0           # the US mosaics, whole, at ~2.3 km a cell
+
+# WHERE THE FINE SHEETS STOP BEING WORTH MORE PIXELS.
+#
+# A focus sheet is not sized in px/deg at all -- it is sized to the BOX IN
+# VIEW, because the number of pixels worth shipping is a property of the pane
+# they are going to be drawn in and not of the ground they cover. Fixed at 24
+# px/deg it was upsampling a 6 km source over a tight sector and, over a wide
+# one, refused outright (see FOCUS_MAX_SPAN_DEG) -- which is what put an 18 km
+# world sheet under a 100-degree view and made the cloud look like Lego.
+#
+# So: enough pixels to fill the pane at 1.8x, which is the zoom that triggers
+# a refetch anyway (frostbyte_gui.OVERLAY_FOCUS_ZOOM), capped at what the
+# instrument actually resolves. Past that cap there is nothing left to fetch:
+# SLIDER's full-disk pyramid tops out at zoom 3, which IS the 2 km band --
+# 5424 px across a 143-degree disk, 37.9 px/deg, measured not assumed.
+SAT_FOCUS_PX = 2800.0
+SAT_NATIVE_PPD = 37.9
+
+# Tiles a fine sheet may pull PER BIRD. Twelve is what the world pass uses and
+# it is the wrong number here: reaching zoom 3 over a sector-sized box takes
+# 16 (Himawari) to 20 (GOES-18) of them, so twelve quietly settled for zoom 2
+# and half the resolution. Only the birds whose disk touches the box pay it,
+# and only when the view has moved -- see frostbyte_gui._focus_drifted.
+SAT_FOCUS_TILES = 24
 
 # The most a sheet may be on a side, whatever ppd and extent ask for. A
 # tight sector at a high ppd would otherwise try to allocate a sheet the
@@ -115,11 +142,29 @@ MAX_SHEET_PX = 6000
 # at it: "can't you just get the cloud imagery from the satellite instead of
 # the entire image".)
 #
-# So the layer is the IR WINDOW, coloured by the suite's own 'ch 14'
-# enhancement and made TRANSPARENT WHERE THE SCENE IS WARM. That is what an
-# overlay wants and it is not a trick: brightness temperature is the
-# measurement, and a warm pixel is the ground showing through. Cloud comes out
-# solid, clear air comes out empty, and the analysis underneath keeps reading.
+# So the layer is the IR WINDOW, made TRANSPARENT WHERE THE SCENE IS WARM.
+# That is what an overlay wants and it is not a trick: brightness temperature
+# is the measurement, and a warm pixel is the ground showing through. Cloud
+# comes out solid, clear air comes out empty, and the analysis underneath
+# keeps reading.
+#
+# AND IT IS DRAWN NEUTRAL, not in the suite's 'ch 14' enhancement it first
+# wore. The enhancement is a rainbow keyed to temperature, and so is the fill
+# it lands on -- two rainbow temperature scales on one map, on different
+# quantities, in different units, sharing no colour meaning. Evan, looking at
+# it over a 2 m temperature field: "the colored IR doesn't match well with the
+# temp fill", and "it's only showing the colorful parts of the IR band" --
+# which is the same fault seen from the other side. The table runs grey
+# through the warm half, and grey at a tenth opacity over a saturated fill is
+# invisible, so the only cloud that survived the trip was the part the table
+# had painted.
+#
+# Neutral fixes both at once. There is exactly ONE colour-coded quantity on
+# the map again -- the analysis -- and the cloud is what cloud looks like from
+# orbit: a grey veil where it is thin and mid-level, white and opaque where
+# the tops are cold. Height still reads, off brightness and opacity together,
+# the way it reads off every plain IR image ever put in front of a forecaster.
+# See _cloud_rgba.
 #
 # The honest limit of a single window channel: with no clear-sky reference it
 # cannot separate LOW cloud from warm ground, so stratus and shallow cumulus
@@ -146,6 +191,13 @@ SAT_DEFAULT_PRODUCT = "ir"
 # brighter the colder it gets), and everything the table colours is at least
 # half solid.
 #
+# CLOUD_WHITE_C is the other end -- where the veil finishes going white. It
+# is not where the alpha ramp ends, and it must not be: past CLOUD_SOLID_C
+# opacity has nothing left to say, and if brightness stopped there too then
+# every top from a fair-weather anvil to an overshoot would be the same flat
+# grey. -75 is the enhancement's own black-to-white turn, which is where the
+# rendered products stop having anything colder to distinguish either.
+#
 # The first cut put the clear end at +10 and washed the whole planet grey --
 # most of the ocean poleward of the subtropics is colder than that, and so is
 # any land at night. A CLEAR END BELOW ZERO is what keeps this an overlay
@@ -158,6 +210,15 @@ SAT_DEFAULT_PRODUCT = "ir"
 # measures.
 CLOUD_CLEAR_C = -5.0      # warmer than this: nothing drawn
 CLOUD_SOLID_C = -35.0     # colder than this: fully opaque
+CLOUD_WHITE_C = -75.0     # ...and this is where it finishes going white
+# The grey a top just cold enough to draw comes in at, on 0..1. Not black:
+# the veil sits over a saturated analysis, and a dark one reads as a shadow
+# on the fill rather than as cloud over it.
+CLOUD_MIN_LUMA = 0.58
+# Opacity is bent toward the faint end (a < 1 lifts it). The complaint this
+# answers is that thin cloud never arrived, and a linear ramp spends half its
+# range under 50% alpha where a saturated fill simply eats it.
+CLOUD_ALPHA_GAMMA = 0.75
 
 def _sat_birds():
     """The geostationary birds, in sector_map's own order.
@@ -187,7 +248,7 @@ def _sheet_size(extent, ppd):
     return w, h
 
 
-def _sheet(arr, extent, valid="", source="", quantize=False):
+def _sheet(arr, extent, valid="", source="", quantize=False, gray=False):
     """One sheet on the wire: a plate-carree PNG and the box it covers.
 
     An EMPTY sheet is still a sheet. That matters most for the US mosaics: a
@@ -196,18 +257,21 @@ def _sheet(arr, extent, valid="", source="", quantize=False):
     fall through to it. "No echoes" and "no answer" are different, and only
     the caller knows which this is.
     """
-    img = _png_b64(arr, quantize)
+    img = _png_b64(arr, quantize, gray)
     if img is None:
         return None
     return {"img": img, "extent": [round(float(v), 4) for v in extent],
             "valid": str(valid or ""), "source": str(source or "")}
 
 
-def _png_b64(arr, quantize=False):
+def _png_b64(arr, quantize=False, gray=False):
     """An (H, W, 4) uint8 sheet as a base64 PNG, or None if it is malformed.
 
-    `quantize` folds the picture onto a 255-color adaptive palette plus one
-    transparent index -- fb_meso_web.axes_image's trade, for the same reason
+    `gray` ships it as grey+alpha, which is exact for a sheet whose three
+    colour channels already carry the same number (the cloud layer) and
+    wrong for anything else. `quantize` folds the picture onto a 255-color
+    adaptive palette plus one transparent index -- fb_meso_web.axes_image's
+    trade, for the same reason
     and with the same caveat: it is very nearly lossless on banded data
     (a radar colortable has fifteen colors in it) and visibly banded on a
     photograph, so the satellite sheet does not take it.
@@ -237,6 +301,16 @@ def _png_b64(arr, quantize=False):
         out.info["transparency"] = 255
         buf = io.BytesIO()
         out.save(buf, format="PNG", optimize=True, transparency=255)
+    elif gray:
+        # GREY + ALPHA, two channels instead of four. Not a compression
+        # trick: the cloud sheet IS grey now (see _cloud_rgba), so three
+        # identical colour channels are three copies of the same number.
+        # Lossless, decodes to the same pixels, and measured at 65% of the
+        # RGBA encoding of the same sheet -- which is most of what the finer
+        # focus sheet costs to ship.
+        buf = io.BytesIO()
+        Image.fromarray(np.dstack([a[..., 0], a[..., 3]]), "LA").save(
+            buf, format="PNG", optimize=True)
     else:
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
@@ -497,25 +571,35 @@ def _published(counts, ok):
 
 
 def _cloud_rgba(bt_c, ok):
-    """A brightness-temperature field (degrees C) as CLOUD: the suite's own
-    enhancement for colour, the temperature itself for alpha.
+    """A brightness-temperature field (degrees C) as CLOUD: neutral grey to
+    white, transparent to opaque, both read off the temperature.
 
-    The colour table is sat._goes_ir_wv_cmap('ch 14'), the one the rendered
-    IR products draw with, so a -60 C top is the same red here as on the PNG
-    beside it. Nothing about the enhancement is restated in this module --
-    and taking TEMPERATURE rather than counts is what lets the Meteosats,
-    whose feed has no counts, arrive on the same scale and wear the same
-    colours (see _fit_luma_to_bt).
+    TWO RAMPS, NOT ONE, and they end in different places. Opacity says
+    whether there is cloud there and finishes at CLOUD_SOLID_C, which is
+    where a top stops being something you can see the ground through.
+    Brightness goes on past it to CLOUD_WHITE_C, which is what keeps a -70
+    top distinguishable from a -40 one after opacity has run out of range.
+
+    Neutral, not the 'ch 14' enhancement -- see the note above the
+    thresholds. What the enhancement was doing here was putting a second
+    rainbow temperature scale on a map that already had one, and the half of
+    it that is grey was being eaten by the fill underneath.
+
+    Taking TEMPERATURE rather than counts is what lets the Meteosats, whose
+    feed has no counts, arrive on the same scale and wear the same greys
+    (see _fit_luma_to_bt).
     """
-    import sat as _sat
-    cmap, norm = _sat._goes_ir_wv_cmap("ch 14")[:2]
     bt_c = np.asarray(bt_c, dtype="float64")
-    rgb = cmap(norm(bt_c))[..., :3]
     a = np.clip((CLOUD_CLEAR_C - bt_c)
                 / max(CLOUD_CLEAR_C - CLOUD_SOLID_C, 1e-6), 0.0, 1.0)
+    a = a ** CLOUD_ALPHA_GAMMA
     a = np.where(np.asarray(ok, dtype=bool), a, 0.0)
+    lum = np.clip((CLOUD_CLEAR_C - bt_c)
+                  / max(CLOUD_CLEAR_C - CLOUD_WHITE_C, 1e-6), 0.0, 1.0)
+    lum = CLOUD_MIN_LUMA + (1.0 - CLOUD_MIN_LUMA) * lum ** 0.85
     out = np.zeros(bt_c.shape + (4,), dtype="uint8")
-    out[..., :3] = np.clip(rgb * 255.0 + 0.5, 0, 255).astype("uint8")
+    g = np.clip(lum * 255.0 + 0.5, 0, 255).astype("uint8")
+    out[..., 0] = out[..., 1] = out[..., 2] = g
     out[..., 3] = np.clip(a * 255.0 + 0.5, 0, 255).astype("uint8")
     return out
 
@@ -674,7 +758,16 @@ def _cloud_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None):
         if lat1 - lat0 < 1.0:
             return None
         if (ext[1] - ext[0]) < 359.9:
-            lo0, lo1 = max(disk[0], ext[0]), min(disk[1], ext[1])
+            # THE DISK GOES INTO THE BOX'S FRAME FIRST. Both are already
+            # unwrapped -- geo_disk_extent files Himawari's at 69..212 and
+            # GOES-18's at -208..-66, and a Pacific view reports itself at
+            # -200..-100 -- so the two can describe overlapping ground and
+            # still fail to overlap as numbers. One turn of the planet, taken
+            # from the middles, and they compare.
+            k = round((((ext[0] + ext[1]) / 2.0)
+                       - ((disk[0] + disk[1]) / 2.0)) / 360.0)
+            d0, d1 = disk[0] + k * 360.0, disk[1] + k * 360.0
+            lo0, lo1 = max(d0, ext[0]), min(d1, ext[1])
             if lo1 - lo0 < 1.0:
                 return None
         else:
@@ -790,8 +883,22 @@ def _sat_source(got):
     return "  ·  ".join(bits)
 
 
+def _focus_ppd(box, world_ppd=SAT_PPD, native=SAT_NATIVE_PPD):
+    """How fine to build the sheet over `box`: enough to fill the pane at the
+    zoom that would refetch it anyway, capped at what the source resolves.
+    See SAT_FOCUS_PX.
+
+    `native` is that cap and it belongs to the FEED, not to this rule --
+    SLIDER's full-disk pyramid for the cloud, RainViewer's tile ceiling for
+    the echoes, and the radar path narrows it again to whatever zoom the
+    budget actually bought (see _rainviewer_sheet)."""
+    span = max(abs(box[1] - box[0]), abs(box[3] - box[2]), 1e-6)
+    return min(native, max(world_ppd, SAT_FOCUS_PX / span))
+
+
 def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
-              birds=None, max_tiles=12, focus=None, focus_ppd=SAT_FOCUS_PPD):
+              birds=None, max_tiles=12, focus=None, focus_ppd=None,
+              focus_tiles=SAT_FOCUS_TILES):
     """The cloud field over `extent`, as one or more plate-carree sheets.
 
     A coarse WORLD sheet always, and -- when `focus` names a box small enough
@@ -807,15 +914,17 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     if not got:
         return None
     sheets = []
-    world = _sheet(sheet, ext, max(stamps) if stamps else "", _sat_source(got))
+    world = _sheet(sheet, ext, max(stamps) if stamps else "",
+                   _sat_source(got), gray=True)
     if world is not None:
         sheets.append(world)
     if focus is not None:
         fx = _clip_focus(focus, ext)
-        if fx is not None and focus_ppd > ppd * 1.5:
+        fppd = focus_ppd if focus_ppd else (_focus_ppd(fx, ppd) if fx else 0.0)
+        if fx is not None and fppd > ppd * 1.5:
             try:
                 fsheet, fgot, fstamps, _fm, fcov = _cloud_mosaic(
-                    fx, focus_ppd, max_tiles, birds, fits=fits)
+                    fx, fppd, max_tiles=focus_tiles, birds=birds, fits=fits)
             except Exception as e:                             # noqa: BLE001
                 log.warning("satellite: the focus sheet failed (%s)", e)
                 fgot, fcov = [], None
@@ -843,8 +952,9 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                                 "rather than drawn as clear sky",
                                 have * 100, want * 100)
                 else:
-                    fine = _sheet(fsheet, fx, max(fstamps) if fstamps else "",
-                                  _sat_source(fgot))
+                    fine = _sheet(fsheet, fx,
+                                  max(fstamps) if fstamps else "",
+                                  _sat_source(fgot), gray=True)
                     if fine is not None:
                         sheets.append(fine)
                         stamps += fstamps
@@ -876,22 +986,57 @@ def _plane_cover(cov, extent, box):
 
 
 # The most ground a FOCUS sheet is worth building for. Past this the view is
-# synoptic, the world sheet already reads at that scale, and the fine one
-# would be most of a planet at four times the pixels.
-FOCUS_MAX_SPAN_DEG = 90.0
+# most of a hemisphere, the fine sheet is three birds' worth of tiles every
+# refresh, and the ppd it would be built at has fallen back to the world
+# sheet's anyway.
+#
+# It was 90, which is a narrower view than it sounds: a Pacific sector from
+# the dateline to Baja is 100 degrees across, and it was getting no fine
+# sheet at all -- an 18 km world sheet under a view at 17 px/deg, which is
+# what "the satellite layer looks blocky" turned out to be. The sizing rule
+# now bounds the cost on its own (SAT_FOCUS_PX pixels, whatever the span), so
+# this is left with one job: refuse the DISCS.
+#
+# 135 is chosen against them and not by taste. A sphere or a polar cap
+# answers FB_VIEW with the ground inside a 70-degree radius of whatever faces
+# the reader -- 140 degrees across, by construction, at every zoom -- and it
+# draws that disc at about 3 px/deg. A fine sheet there would be six times
+# the pixels the projection can put on screen, fetched from three birds,
+# every refresh, to be downsampled away. Anything below this is a flat
+# sector, where the pane is linear and the pixels land.
+FOCUS_MAX_SPAN_DEG = 135.0
 
 
 def _clip_focus(focus, extent):
     """A caller's focus box, clipped to `extent` and refused when it is too
-    big to be worth a second sheet or too small to be a box."""
+    big to be worth a second sheet or too small to be a box.
+
+    LONGITUDE IS NOT CLAMPED against a world extent, and that is the
+    dateline. The flat view keeps one continuous longitude frame and pans
+    without wrapping (meso_globe's `view.lon0 -= dlon`), so a Pacific sector
+    reports as -200..-100 -- the same ground as 160..260, and as good a
+    description of it. Folded into [-180, 180] that box came back as its own
+    COMPLEMENT, 260 degrees wide, which FOCUS_MAX_SPAN_DEG then refused: the
+    view most in need of a fine sheet was the one that could never be given
+    one. Everything downstream is already happy past the antimeridian --
+    _window puts each disk in the box's frame, _wrap_into blits in it, and
+    the viewer draws in it (see frameLon).
+    """
     try:
         f = [float(v) for v in focus[:4]]
     except (TypeError, ValueError):
         return None
-    lo0 = max(min(f[0], f[1]), min(extent[0], extent[1]))
-    lo1 = min(max(f[0], f[1]), max(extent[0], extent[1]))
     la0 = max(min(f[2], f[3]), min(extent[2], extent[3]))
     la1 = min(max(f[2], f[3]), max(extent[2], extent[3]))
+    lo0, lo1 = min(f[0], f[1]), max(f[0], f[1])
+    if (extent[1] - extent[0]) < 359.9:
+        # A regional ask is a real edge: bring the box into the extent's own
+        # turn of the planet, then clip to it.
+        c = (extent[0] + extent[1]) / 2.0
+        k = round((c - (lo0 + lo1) / 2.0) / 360.0)
+        lo0, lo1 = lo0 + k * 360.0, lo1 + k * 360.0
+        lo0 = max(lo0, min(extent[0], extent[1]))
+        lo1 = min(lo1, max(extent[0], extent[1]))
     if lo1 - lo0 < 0.5 or la1 - la0 < 0.5:
         return None
     if (lo1 - lo0) > FOCUS_MAX_SPAN_DEG or (la1 - la0) > FOCUS_MAX_SPAN_DEG:
@@ -919,6 +1064,13 @@ def _rainviewer_sheet(extent, ppd):
     last = frames[-1]
     # RainViewer's own tiles stop at Mercator's 85 and its coverage stops at
     # 72 N / 60 S; asking past that is rows of nothing.
+    #
+    # The longitude clamp also lands on a focus box that crosses the
+    # antimeridian, and that is the right answer here rather than a lost one:
+    # radar_world stitches by tile index and clamps to the pyramid, so there
+    # is no wrapped fetch to be had. The fine sheet then covers the side of
+    # the dateline it could reach and the world sheet keeps the rest --
+    # which is what the layering is for.
     box = [max(-179.9, extent[0]), min(179.9, extent[1]),
            max(-60.0, extent[2]), min(72.0, extent[3])]
     if box[1] - box[0] < 1.0 or box[3] - box[2] < 1.0:
@@ -926,7 +1078,13 @@ def _rainviewer_sheet(extent, ppd):
     z = RW._pick_zoom(box, region=None, n_frames=1)
     lon_c, lat_c, dbz = RW.fetch_frame_grid(host, last["path"], box, z)
     rgba = RM.colorize_field(dbz)
-    w, h = _sheet_size(box, ppd)
+    # NEVER FINER THAN WHAT CAME BACK. _pick_zoom takes the highest zoom whose
+    # tile count fits the budget, so the source resolution is a property of
+    # the box, not of this constant: the world lands on zoom 3 (5.7 px/deg)
+    # and a sector on 5 or better. Asking for 8 px/deg of a 5.7 px/deg answer
+    # is a third more bytes carrying nothing, and asking for 10 of a sector's
+    # 23 is throwing most of it away.
+    w, h = _sheet_size(box, min(float(ppd), (256.0 * 2 ** z) / 360.0))
     out = SM.resample_rgba_to_extent(rgba, lon_c, lat_c, box, w, h)
     if out is None:
         return None
@@ -982,7 +1140,7 @@ def _mrms_sheets(extent, ppd=MRMS_PPD):
 
 
 def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
-          mrms_ppd=MRMS_PPD):
+          mrms_ppd=MRMS_PPD, focus=None):
     """Where it is raining, as a coarse worldwide sheet plus the US mosaics
     at their own resolution over their own boxes.
 
@@ -994,6 +1152,16 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
     Either half may be missing: MRMS only exists over its five domains, and a
     globe of Europe is RainViewer's whole answer. Returns None when neither
     came back.
+
+    `focus` adds a third thing: the worldwide composite AGAIN, over just the
+    box in view. That is not the same picture twice. RainViewer's tiles are
+    picked by tile budget, so a whole-world ask lands on zoom 3 -- 20 km a
+    cell, which is a squall line as one fat pixel -- while the same fetch
+    over a sector reaches zoom 5 or better and resolves the line. Outside the
+    five MRMS domains that coarse sheet was the ONLY answer, so a European or
+    Australian view was reading radar at four times the cell size a US one
+    got. It is appended before the mosaics and so stays under them: MRMS is
+    still the whole truth over its own ground (see _mrms_sheets).
     """
     ext = list(extent or WORLD_EXTENT)
     sheets, sources, stamps = [], [], []
@@ -1010,6 +1178,21 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
                 sheets.append(sh)
                 sources.append("RainViewer worldwide")
                 stamps.append(ts)
+        fx = _clip_focus(focus, ext) if focus is not None else None
+        if fx is not None:
+            try:
+                got = _rainviewer_sheet(
+                    fx, _focus_ppd(fx, ppd, RADAR_NATIVE_PPD))
+            except Exception as e:                             # noqa: BLE001
+                log.warning("radar: the focus sheet failed (%s)", e)
+                got = None
+            if got is not None:
+                arr, box, ts = got
+                sh = _sheet(arr, box, ts, "RainViewer worldwide",
+                            quantize=True)
+                if sh is not None:
+                    sheets.append(sh)
+                    stamps.append(ts)
     if mrms:
         for arr, box, ts, name in _mrms_sheets(ext, mrms_ppd):
             sh = _sheet(arr, box, ts, name, quantize=True)
@@ -1210,11 +1393,12 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
             out["sat"] = None
     if "radar" in want:
         try:
-            # No focus: the mosaics ship whole at their own resolution, so
-            # there is no seam for a focus box to move around (see
-            # _mrms_sheets). Only the cloud field, which really is global,
-            # needs a second sheet over the ground in view.
-            out["radar"] = radar(extent, ppd=radar_ppd)
+            # The MOSAICS still ship whole at their own resolution, focus or
+            # not -- there is no seam for a box to move around (see
+            # _mrms_sheets). The focus buys the worldwide composite a finer
+            # zoom over the ground in view, which is the only radar there is
+            # outside the five domains.
+            out["radar"] = radar(extent, ppd=radar_ppd, focus=focus)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: radar failed (%s)", e)
             out["radar"] = None

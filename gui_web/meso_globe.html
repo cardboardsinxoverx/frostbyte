@@ -849,9 +849,16 @@
       for (var j = 0; j < sheets.length; j++) {
         var im = OVIMG[k + "#" + j], e = sheets[j].extent;
         if (!im || !e) continue;
+        /* IN THE VIEW'S OWN TURN OF THE PLANET. A fine sheet is built for
+           the box the page reported, and flat mode pans without wrapping --
+           so a Pacific sheet filed at -200..-100 has to still draw after the
+           view has drifted into the 160..260 frame describing the same
+           ground. Shifted whole, off its middle, like every other piece of
+           geometry here (frameLon). */
+        var x0 = lon2p(frameLon((e[0] + e[1]) / 2) - (e[1] - e[0]) / 2);
+        var wpx = (e[1] - e[0]) / (view.lon1 - view.lon0) * W;
         try {
-          ctx.drawImage(im, lon2p(e[0]), lat2p(e[3]),
-                        lon2p(e[1]) - lon2p(e[0]),
+          ctx.drawImage(im, x0, lat2p(e[3]), wpx,
                         lat2p(e[2]) - lat2p(e[3]));
         } catch (err) { /* an image that never decoded */ }
       }

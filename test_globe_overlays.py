@@ -159,16 +159,66 @@ def test_the_cloud_layer_is_transparent_over_a_warm_scene():
     assert GO._cloud_rgba(cold, np.zeros((3, 3), bool))[..., 3].max() == 0
 
 
-def test_the_cloud_layer_wears_the_rendered_products_enhancement():
-    """A -60 C top has to be the same red here as on the IR PNG beside it,
-    so the colour comes from sat._goes_ir_wv_cmap and not from a table in
-    this module."""
-    import sat as _sat
-    cmap, norm = _sat._goes_ir_wv_cmap("ch 14")[:2]
-    bt_c = np.linspace(30.0, -90.0, 256).reshape(16, 16)
+def test_the_cloud_layer_is_neutral_so_the_analysis_keeps_its_colours():
+    """THE MAP GETS ONE COLOUR-CODED QUANTITY, and it is the analysis.
+
+    The layer used to wear sat._goes_ir_wv_cmap('ch 14'), which is a rainbow
+    keyed to cloud-top temperature -- laid over a fill that is a rainbow
+    keyed to surface temperature. Two scales, two quantities, two units, no
+    shared meaning, and the half of the enhancement that is grey vanished
+    into the fill besides. Grey is not a downgrade here; it is the thing
+    that lets both be read at once."""
+    bt_c = np.linspace(30.0, -110.0, 256).reshape(16, 16)
     rgba = GO._cloud_rgba(bt_c, np.ones((16, 16), bool))
-    want = np.clip(cmap(norm(bt_c))[..., :3] * 255.0 + 0.5, 0, 255)
-    assert np.abs(rgba[..., :3].astype(int) - want.astype(int)).max() <= 1
+    r, g, b = rgba[..., 0], rgba[..., 1], rgba[..., 2]
+    assert (r == g).all() and (g == b).all(), "the cloud grew a hue"
+
+
+def test_cloud_brightness_goes_on_past_where_opacity_runs_out():
+    """TWO RAMPS ENDING IN DIFFERENT PLACES, which is what keeps a -70 top
+    distinguishable from a -40 one. Opacity is finished at CLOUD_SOLID_C --
+    past there you cannot see the ground through it either way -- so if
+    brightness stopped there too, every cold top on the map would be one
+    flat grey and the layer would have thrown away the half of the signal a
+    mesoanalysis is read for."""
+    ok = np.ones((1, 1), bool)
+
+    def luma(c):
+        return int(GO._cloud_rgba(np.full((1, 1), float(c)), ok)[0, 0, 0])
+
+    def alpha(c):
+        return int(GO._cloud_rgba(np.full((1, 1), float(c)), ok)[0, 0, 3])
+
+    assert alpha(GO.CLOUD_SOLID_C) == 255
+    assert alpha(GO.CLOUD_SOLID_C - 40) == 255
+    assert luma(GO.CLOUD_SOLID_C) < luma(GO.CLOUD_SOLID_C - 20) < \
+        luma(GO.CLOUD_WHITE_C)
+    assert luma(GO.CLOUD_WHITE_C) == 255                 # ...and it gets there
+    assert luma(GO.CLOUD_WHITE_C - 30) == 255            # and stays
+    # Never black: the veil sits over a saturated fill, and a dark one reads
+    # as a shadow on the analysis rather than as cloud over it.
+    assert luma(GO.CLOUD_CLEAR_C) >= int(GO.CLOUD_MIN_LUMA * 255)
+    # Thin cloud is lifted off the floor rather than fading linearly into
+    # nothing -- the complaint this answers is that it never arrived at all.
+    quarter = GO.CLOUD_CLEAR_C + 0.25 * (GO.CLOUD_SOLID_C - GO.CLOUD_CLEAR_C)
+    assert alpha(quarter) > 0.25 * 255
+
+
+def test_a_grey_sheet_ships_as_grey_and_comes_back_the_same_pixels():
+    """Three identical colour channels are three copies of one number. The
+    cloud sheet is grey by construction now, so it goes on the wire as
+    grey+alpha -- which has to be exactly lossless, alpha included, or it is
+    a compression trick and not an encoding."""
+    import base64
+    import io
+    from PIL import Image
+    bt_c = np.linspace(20.0, -95.0, 32 * 32).reshape(32, 32)
+    arr = GO._cloud_rgba(bt_c, np.ones((32, 32), bool))
+    b64 = GO._png_b64(arr, gray=True)
+    back = np.asarray(Image.open(io.BytesIO(base64.b64decode(b64)))
+                      .convert("RGBA"))
+    assert (back == arr).all(), "grey+alpha did not round-trip"
+    assert len(b64) < len(GO._png_b64(arr)), "and it should be smaller"
 
 
 def test_the_calibrated_birds_come_from_sector_maps_own_table():
@@ -1257,3 +1307,108 @@ def test_only_one_fetch_is_in_flight_at_a_time(panel, started, monkeypatch):
         panel.globe_radar.setChecked(False)
         own._globe_overlay_proc = None
     assert started == []
+
+
+def test_a_fine_sheet_is_sized_to_the_box_not_to_a_constant():
+    """A focus sheet is worth exactly as many pixels as the pane can show,
+    plus room to zoom before the next refetch -- a property of the PANE, not
+    of the ground. Fixed at 24 px/deg it upsampled a tight sector and, over a
+    wide one, was refused outright; either way the reader got the 6 px/deg
+    world sheet under a view at seventeen."""
+    tight = GO._focus_ppd([-100.0, -80.0, 30.0, 45.0])
+    wide = GO._focus_ppd([-200.0, -100.0, -5.0, 35.0])
+    assert tight == GO.SAT_NATIVE_PPD          # capped: nothing finer exists
+    assert GO.SAT_PPD * 4 < wide < GO.SAT_NATIVE_PPD
+    # However wide the box, the sheet stays about the same number of pixels.
+    for span in (20.0, 60.0, 100.0, 150.0):
+        box = [0.0, span, 0.0, span / 2.0]
+        px = span * GO._focus_ppd(box)
+        assert px <= GO.SAT_FOCUS_PX + 1, (span, px)
+
+    # And never coarser than the world sheet it is meant to improve on.
+    assert GO._focus_ppd([0.0, 350.0, 0.0, 20.0]) >= GO.SAT_PPD
+    # The cap belongs to the feed: radar's ceiling is RainViewer's, not the
+    # satellite pyramid's.
+    assert GO._focus_ppd([-12.0, 30.0, 36.0, 60.0],
+                         native=GO.RADAR_NATIVE_PPD) > GO.SAT_NATIVE_PPD
+
+
+def test_a_view_across_the_dateline_still_gets_a_fine_sheet():
+    """The flat view pans without wrapping, so a Pacific sector reports as
+    -200..-100 -- the same ground as 160..260. Folded into [-180, 180] it
+    came back as its own complement, 260 degrees wide, and was refused for
+    being too big: the view most in need of a fine sheet was the one that
+    could never be given one."""
+    world = list(GO.WORLD_EXTENT)
+    box = GO._clip_focus([-200.0, -100.0, -5.0, 35.0], world)
+    assert box == [-200.0, -100.0, -5.0, 35.0]
+    # The same ground described the other way round is equally acceptable.
+    same = GO._clip_focus([160.0, 260.0, -5.0, 35.0], world)
+    assert same == [160.0, 260.0, -5.0, 35.0]
+    # Latitude is still clipped to the layer, and a genuinely global box is
+    # still refused.
+    high = GO._clip_focus([-200.0, -100.0, -5.0, 95.0], world)
+    assert high[3] == 85.0
+    assert GO._clip_focus([-180.0, 180.0, -40.0, 40.0], world) is None
+    # A REGIONAL extent is a real edge, and the box is brought into its frame
+    # before being clipped to it.
+    reg = [100.0, 200.0, -20.0, 20.0]
+    shifted = GO._clip_focus([-200.0, -170.0, -5.0, 5.0], reg)
+    assert shifted == [160.0, 190.0, -5.0, 5.0]
+
+
+def test_a_disk_is_put_in_the_boxs_frame_before_it_is_clipped(monkeypatch):
+    """Same fault one layer down. geo_disk_extent files Himawari's disk at
+    69..212 and GOES-18's at -208..-66; a Pacific box at -200..-100 overlaps
+    both on the ground and neither as numbers, so the mosaic came back
+    missing the bird that covers half of it."""
+    seen = []
+
+    def fake_counts(SM, sat_id, win, wpx, hpx, product, max_tiles):
+        seen.append(sat_id)
+        return None                      # nothing drawn; we want the ASK
+
+    monkeypatch.setattr(GO, "_fetch_ir", fake_counts)
+    monkeypatch.setattr(GO, "_fetch_met_ir",
+                        lambda *a, **k: None)
+    GO._cloud_mosaic([-200.0, -100.0, -5.0, 35.0], 4.0, max_tiles=4)
+    assert "himawari" in seen, "the bird west of the dateline was not asked"
+    assert "goes-18" in seen
+
+
+def test_the_worldwide_composite_is_never_finer_than_what_came_back():
+    """RainViewer's zoom is picked by tile budget, so the source resolution
+    is a property of the box. A world ask lands on zoom 3 -- 5.7 px/deg --
+    and building an 8 px/deg sheet of it is a third more bytes carrying
+    nothing new."""
+    import radar_world as RW
+    z = RW._pick_zoom(GO.WORLD_EXTENT, None, 1)
+    src = 256.0 * 2 ** z / 360.0
+    assert src < GO.RADAR_PPD, "this test is only meaningful while it is"
+    # A sector reaches further into the pyramid, which is the whole reason
+    # the focus sheet is worth fetching at all.
+    assert RW._pick_zoom([-12.0, 30.0, 36.0, 60.0], None, 1) > z
+
+
+def test_a_disc_view_is_refused_a_fine_sheet():
+    """The limit's remaining job. A sphere or a polar cap answers FB_VIEW
+    with the ground inside a fixed radius of whatever faces the reader -- the
+    same span at every zoom -- and draws it at about 3 px/deg. A fine sheet
+    there is pixels the projection cannot put on screen, fetched from three
+    birds, every refresh. Read out of the viewer so that changing the disc's
+    radius fails HERE rather than quietly turning the fetch back on."""
+    import re
+    with open(os.path.join(HERE, "gui_web", "meso_globe.html"),
+              encoding="utf-8") as fh:
+        src = fh.read()
+    m = re.search(r"window\.FB_VIEW\s*=.*?var r\s*=\s*(\d+)", src, re.S)
+    assert m, "FB_VIEW no longer reports a disc radius"
+    disc_span = 2 * int(m.group(1))
+    assert disc_span > GO.FOCUS_MAX_SPAN_DEG, (
+        "a disc view (%d deg across) would now be given a fine sheet"
+        % disc_span)
+    world = list(GO.WORLD_EXTENT)
+    half = disc_span / 2.0
+    assert GO._clip_focus([-half, half, -half, half], world) is None
+    # ...while a flat sector wider than a hemisphere still gets one.
+    assert GO._clip_focus([-200.0, -100.0, -5.0, 35.0], world) is not None
