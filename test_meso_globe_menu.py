@@ -149,8 +149,80 @@ def test_over_open_ocean_the_menu_says_so(win, monkeypatch):
     acts = win._meso_ctx_menu.actions()
     note = [a for a in acts if "No regional product frames" in a.text()]
     assert note and not note[0].isEnabled()
-    assert not [a for a in acts if a.menu() is not None], \
+    # The point instruments (sounding submenu) travel everywhere; the only
+    # submenus an unframed point may carry are theirs, never a region's.
+    subs = [a.text() for a in acts if a.menu() is not None]
+    assert subs and all("sounding" in t for t in subs), \
         "an unframed point must offer no region submenu"
+
+
+def test_the_point_instruments_travel_to_every_point(win, monkeypatch):
+    """The Skew-T and the meteogram are questions any coordinate can be
+    asked — open ocean included — so they ride the menu even where no
+    regional product frames the spot."""
+    monkeypatch.setattr(G.WeatherLauncherApp, "_meso_menu_show",
+                        lambda self, m: None)
+    win._on_meso_detail({"lat": -30.0, "lon": -25.0})
+    texts = [a.text() for a in win._meso_ctx_menu.actions() if a.text()]
+    assert any("Create sounding" in t for t in texts)
+    assert any("Forecast meteogram" in t for t in texts)
+
+
+def test_junk_coordinates_offer_no_point_instruments(win, monkeypatch):
+    monkeypatch.setattr(G.WeatherLauncherApp, "_meso_menu_show",
+                        lambda self, m: None)
+    win._on_meso_detail({"lat": "no", "lon": None})
+    texts = [a.text() for a in win._meso_ctx_menu.actions() if a.text()]
+    assert not any("sounding" in t or "meteogram" in t for t in texts)
+
+
+def test_a_globe_sounding_reads_the_clicked_coordinate(win, monkeypatch):
+    """The menu's Skew-T entries hand the click's own lat/lon to the same
+    handlers the flat picker maps use — point column and BUFKIT site both."""
+    got = []
+    monkeypatch.setattr(G.WeatherLauncherApp, "_create_point_sounding_at",
+                        lambda self, lat, lon, model=None:
+                        got.append(("point", lat, lon, model)))
+    monkeypatch.setattr(G.WeatherLauncherApp, "_create_sounding_at",
+                        lambda self, lat, lon, model=None:
+                        got.append(("site", lat, lon, model)))
+    monkeypatch.setattr(G.WeatherLauncherApp, "_meso_menu_show",
+                        lambda self, m: None)
+    win._on_meso_detail({"lat": 38.6, "lon": -98.2})
+    snd = next(a for a in win._meso_ctx_menu.actions()
+               if a.menu() is not None and "Create sounding" in a.text())
+    pt = next(a for a in snd.menu().actions()
+              if a.menu() is not None and "At this point" in a.text())
+    next(a for a in pt.menu().actions()
+         if "Analysis" in a.text()).trigger()
+    next(a for a in pt.menu().actions()
+         if a.text().startswith("GFS")).trigger()
+    site = next(a for a in snd.menu().actions()
+                if a.menu() is not None and "BUFKIT" in a.text())
+    next(a for a in site.menu().actions()
+         if "Analysis" in a.text()).trigger()
+    next(a for a in site.menu().actions()
+         if a.text() == "NAMM").trigger()
+    assert got == [("point", 38.6, -98.2, None),
+                   ("point", 38.6, -98.2, "gfs"),
+                   ("site", 38.6, -98.2, None),
+                   ("site", 38.6, -98.2, "namm")]
+
+
+def test_a_globe_meteogram_runs_the_forecast_script(win, monkeypatch):
+    jobs = []
+    monkeypatch.setattr(win, "_spawn_job",
+                        lambda cmd, *a, **kw: jobs.append(cmd))
+    monkeypatch.setattr(G.WeatherLauncherApp, "_meso_menu_show",
+                        lambda self, m: None)
+    win._on_meso_detail({"lat": 34.16, "lon": -84.79})
+    met = next(a for a in win._meso_ctx_menu.actions()
+               if "Forecast meteogram" in a.text())
+    met.trigger()
+    assert len(jobs) == 1
+    assert any("forecast_meteogram" in str(c) for c in jobs[0])
+    assert "34.160/-84.790" in jobs[0], \
+        "the script must be handed the click's own coordinate"
 
 
 def test_the_menu_explains_on_request(win, monkeypatch):

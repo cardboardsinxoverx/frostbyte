@@ -8067,8 +8067,7 @@ class WeatherLauncherApp(QMainWindow):
             self._spawn_job([sys.executable, SCRIPT_FILES["gefs_plume"], loc],
                             "DYNAMIC_CONUS")
         elif chosen == a_meteo:
-            self._spawn_job([sys.executable, SCRIPT_FILES["fcst_meteogram"], loc],
-                            "DYNAMIC_CONUS")
+            self._create_meteogram_at(lat, lon)
         elif chosen == a_gauge:
             self._spawn_job([sys.executable, SCRIPT_FILES["hydro_maps"], "gauge",
                              "--lat", f"{lat:.4f}", "--lon", f"{lon:.4f}"],
@@ -8152,6 +8151,20 @@ class WeatherLauncherApp(QMainWindow):
         self._flash_status(f"🌡 Sounding at {code} ({name}) — "
                            f"{dist:.0f} km from the click")
         self._spawn_job([sys.executable, SCRIPT_FILES["skewt"]] + args,
+                        "DYNAMIC_CONUS")
+
+    def _create_meteogram_at(self, lat, lon):
+        """Forecast meteogram at a clicked coordinate — one road for every
+        surface that can produce a click (the locator maps and the globe
+        both land here). forecast_meteogram.py reads the NWS grid inside
+        NDFD coverage and falls back to ECMWF open data overseas, so any
+        point that can be clicked is a point it can answer."""
+        self._flash_status(
+            f"\U0001F321 Forecast meteogram at "
+            f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'} "
+            f"{abs(lon):.2f}°{'E' if lon >= 0 else 'W'}")
+        self._spawn_job([sys.executable, SCRIPT_FILES["fcst_meteogram"],
+                         f"{lat:.3f}/{lon:.3f}"],
                         "DYNAMIC_CONUS")
 
     def _pick_locator_region(self):
@@ -20058,6 +20071,13 @@ class WeatherLauncherApp(QMainWindow):
                        "deck. The deck's own \U0001f4be Save files it in "
                        "the output tree.")
         act.triggered.connect(lambda _=False: self._meso_capture_view())
+        try:
+            plat, plon = float(det.get("lat")), float(det.get("lon"))
+        except (TypeError, ValueError):
+            plat = plon = None
+        if plat is not None:
+            menu.addSeparator()
+            self._meso_menu_point_products(menu, plat, plon, spec["coords"])
         menu.addSeparator()
         if spec["regions"]:
             for key, label, groups in spec["regions"]:
@@ -20090,6 +20110,59 @@ class WeatherLauncherApp(QMainWindow):
         show = getattr(self, "_meso_menu_show", None)
         if callable(show):
             show(menu)
+
+    def _meso_menu_point_products(self, menu, lat, lon, coords):
+        """The globe menu's point instruments: a Skew-T and a forecast
+        meteogram at the clicked coordinate — the same products the flat
+        picker maps' right-click runs, through the same handlers, so a
+        sounding asked of the globe is the sounding the locator map would
+        have made.
+
+        Offered at EVERY point, framed or not: the region catalogs below
+        are gated on what frames the spot, but a vertical profile and a
+        point forecast are questions any coordinate can be asked. Where an
+        answer genuinely does not exist (a BUFKIT site over the open
+        Atlantic) the handler says so in a dialog, which beats the menu
+        pretending the instrument was never there."""
+        sub = menu.addMenu("\U0001F321 Create sounding")
+        sub.setToolTipsVisible(True)
+        sub_pt = sub.addMenu(f"At this point — {coords}")
+        sub_pt.setToolTipsVisible(True)
+        sub_pt.menuAction().setToolTip(
+            "The gridded model column at the coordinate itself — exactly "
+            "where you clicked, anywhere on the planet, but on isobaric "
+            "levels 25 hPa apart.")
+        act = sub_pt.addAction("Analysis (RAP inside CONUS, else GFS)")
+        act.triggered.connect(
+            lambda _=False: self._create_point_sounding_at(lat, lon))
+        sub_pt.addSeparator()
+        for label, key in (("RAP 13 km", "rap"), ("GFS 0.25°", "gfs")):
+            act = sub_pt.addAction(label)
+            act.triggered.connect(
+                lambda _=False, k=key:
+                self._create_point_sounding_at(lat, lon, model=k))
+        sub_site = sub.addMenu("At the nearest BUFKIT site")
+        sub_site.setToolTipsVisible(True)
+        sub_site.menuAction().setToolTip(
+            "That site's BUFKIT profile, on the model's native levels — "
+            "better resolved where a parcel lives, at the cost of being "
+            "up to 250 km from the click, and only where BUFKIT is "
+            "written (the U.S.).")
+        act = sub_site.addAction("Analysis (auto model)")
+        act.triggered.connect(
+            lambda _=False: self._create_sounding_at(lat, lon))
+        sub_site.addSeparator()
+        for name in ("GFS", "HRRR", "NAM", "NAMM", "RAP"):
+            act = sub_site.addAction(name)
+            act.triggered.connect(
+                lambda _=False, k=name.lower():
+                self._create_sounding_at(lat, lon, model=k))
+        act = menu.addAction("\U0001F321 Forecast meteogram here")
+        act.setToolTip("Hourly point-forecast panels at this spot — the "
+                       "NWS grid over the U.S., ECMWF open data "
+                       "everywhere else.")
+        act.triggered.connect(
+            lambda _=False: self._create_meteogram_at(lat, lon))
 
     def _meso_menu_show(self, menu):
         """One line, and a seam: the tests read the menu without showing
