@@ -2549,12 +2549,37 @@ def load_world_radar_titles():
 # ---------------------------------------------------------------------------
 _SLIDER_BASE = "https://rammb-slider.cira.colostate.edu/data"
 _SLIDER_H = 35786023.0
+# `half` is the LIMB: the disk's angular radius, which is what decides how much
+# of a map a bird can see. `span` is the PYRAMID: how much sky CIRA's square
+# tile grid covers, which is what decides where in it a given piece of ground
+# lands. They are not the same number, and assuming they were put every
+# Himawari map 1.2% off.
+#
+# GOES's full-disk pyramid is cropped to the disk -- the limb touches the left
+# and right edges of the square, measured at zoom 2 as x half-fraction 0.500000
+# -- so there the two ARE equal, which is why nothing caught this. Himawari's
+# is not: AHI's 5500 x 5500 2 km grid is published with its space margin
+# intact, and the disk fills 0.98765 of the square. Its span is that grid's own
+# half-width, (5500/2) x 2^16 / CFAC 20466275 degrees = 0.153692 rad, which the
+# limb measurement independently puts at 0.15375 +/- 0.0001.
+#
+# Reading a 0.153692 pyramid as a 0.151852 one samples every pixel 1.2% too far
+# out, which draws the ground 1.2% of its distance from nadir TOWARD nadir:
+# nothing at the sub-satellite point, a quarter degree over northern Australia,
+# half a degree by Indochina. The Meteosat spans are measured off their zoom-0
+# tiles (those pyramids carry a margin too) and are unexercised -- both birds
+# come off EUMETView here, and CIRA's Meteosat feeds stopped in July.
 _SLIDER_GEO = {
-    "goes-19":       {"lon": -75.0,  "sweep": "x", "half": 0.151844},
-    "goes-18":       {"lon": -137.0, "sweep": "x", "half": 0.151844},
-    "himawari":      {"lon": 140.7,  "sweep": "y", "half": 0.151872},
-    "meteosat-0deg": {"lon": 0.0,    "sweep": "y", "half": 0.151844},
-    "meteosat-9":    {"lon": 45.5,   "sweep": "y", "half": 0.151844},
+    "goes-19":       {"lon": -75.0,  "sweep": "x", "half": 0.151844,
+                      "span": 0.151852},
+    "goes-18":       {"lon": -137.0, "sweep": "x", "half": 0.151844,
+                      "span": 0.151852},
+    "himawari":      {"lon": 140.7,  "sweep": "y", "half": 0.151872,
+                      "span": 0.153692},
+    "meteosat-0deg": {"lon": 0.0,    "sweep": "y", "half": 0.151844,
+                      "span": 0.155884},
+    "meteosat-9":    {"lon": 45.5,   "sweep": "y", "half": 0.151844,
+                      "span": 0.155884},
 }
 # The 5-minute scan. A GOES full disk is one image every 10 minutes; the CONUS
 # (GOES-East) and PACUS (GOES-West) sectors are re-scanned every 5, and SLIDER
@@ -2785,12 +2810,16 @@ def _slider_view(sat_id, sector="full_disk"):
     the north-west corner of the square, 'side' its edge, and 'clip'
     (x0, x1, yb, yt) the part of it the instrument actually scans (None for a
     full disk, where the limb is the only edge). None if this bird doesn't
-    publish the sector."""
+    publish the sector.
+
+    The full disk's square is the bird's `span`, NOT its `half`: what the
+    pyramid covers, not what the disk fills. On GOES those are the same number
+    and on Himawari they are not -- see _SLIDER_GEO."""
     meta = _SLIDER_GEO.get(sat_id)
     if meta is None:
         return None
     if sector == "full_disk":
-        X = _SLIDER_H * meta["half"]
+        X = _SLIDER_H * meta["span"]
         return {"lon": meta["lon"], "sweep": meta["sweep"],
                 "left": -X, "top": X, "side": 2 * X, "clip": None}
     geo = _SLIDER_CONUS_GEO.get(sat_id) if sector == "conus" else None

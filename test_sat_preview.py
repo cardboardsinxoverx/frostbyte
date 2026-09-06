@@ -1826,3 +1826,49 @@ def test_an_unpairable_base_is_not_blended_at_all(monkeypatch):
     # And the window is real time, not the digits either side of an hour.
     assert sector_map._slots_pair(20260905175021, 20260905180021)
     assert not sector_map._slots_pair(20260905200021, 20260905175021)
+
+
+def test_the_full_disk_square_is_the_pyramid_not_the_disk():
+    """`half` is how much sky the DISK fills; `span` is how much the tile
+    PYRAMID covers. Collapse the two and every map off a bird whose pyramid
+    carries a margin is drawn toward nadir by the difference -- which is how
+    Himawari-9's coastlines came to sit a quarter degree off northern
+    Australia and half a degree off Indochina.
+
+    Both numbers are checked against what they are, not against each other:
+    GOES crops its full disk to the limb, so its square IS the disk's
+    bounding box; AHI publishes the whole 5500 x 5500 2 km grid, so its square
+    is that grid's half-width off CFAC/COFF."""
+    import math
+    limb = math.asin(6378137.0 / (6378137.0 + sector_map._SLIDER_H))
+    for sat in ("goes-19", "goes-18"):
+        span = sector_map._SLIDER_GEO[sat]["span"]
+        assert abs(span - limb) < 1e-5, (sat, span, limb)
+
+    ahi = math.radians((5500 / 2) * 2 ** 16 / 20466275)   # AHI 2 km FD grid
+    him = sector_map._SLIDER_GEO["himawari"]
+    assert abs(him["span"] - ahi) < 1e-5, (him["span"], ahi)
+    # The margin is real and not a rounding difference: 1.2% of the square.
+    assert him["span"] > him["half"] * 1.011
+
+    # And the view has to be built on the pyramid, or none of the above lands.
+    for sat, meta in sector_map._SLIDER_GEO.items():
+        view = sector_map._slider_view(sat, "full_disk")
+        assert abs(view["side"] - 2 * sector_map._SLIDER_H * meta["span"]) < 1.0
+        assert abs(view["left"] + view["side"] / 2) < 1.0   # disk-centred square
+        assert abs(view["top"] - view["side"] / 2) < 1.0
+
+
+def test_the_limb_lands_where_the_tiles_show_it():
+    """The same fact stated the way the tiles show it. Measured off the zoom-2
+    pyramids: the disk fills the GOES square edge to edge, 0.9877 of
+    Himawari's, 0.9741 of Meteosat's. That fill is exactly half/span, so it is
+    what the pair of constants has to reproduce -- and it is what goes wrong
+    if anyone collapses them back into one number."""
+    for sat, measured in (("goes-19", 1.0000), ("goes-18", 1.0000),
+                          ("himawari", 0.9877), ("meteosat-0deg", 0.9741),
+                          ("meteosat-9", 0.9741)):
+        meta = sector_map._SLIDER_GEO[sat]
+        view = sector_map._slider_view(sat, "full_disk")
+        limb_frac = 2 * (sector_map._SLIDER_H * meta["half"]) / view["side"]
+        assert abs(limb_frac - measured) < 0.002, (sat, limb_frac, measured)
