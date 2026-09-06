@@ -1182,17 +1182,16 @@ def test_every_layer_switch_changes_what_is_drawn(page):
     assert got["noG"] == 0
 
 
-def test_a_dateline_storms_track_survives_the_flat_sector_view(page):
-    """THE BUG. The storm layer is the one geometry on this page that is
-    UNWRAPPED -- _unwrap puts a West Pacific track in one continuous frame,
-    so 175E to 175W ships as 175 .. 185. That is right on the sphere, where
-    PT's trigonometry does not care, and wrong in flat mode, where lon2p is
-    linear: a sector view centred on 178W spans about -179..-177 and a
-    track stored at 174..182 projects a full 360 degrees off the edge.
-
-    Measured before the fix: the marker drew, the hover found the storm,
-    and every one of its track vertices landed off-screen. A dot with no
-    history, no forecast, no cone and no plume, and nothing looking broken.
+def test_a_dateline_storms_track_survives_the_deep_zoom(page):
+    """The storm layer is the one geometry on this page that is UNWRAPPED —
+    _unwrap puts a West Pacific track in one continuous frame, so 175E to
+    175W ships as 175 .. 185. The sphere's trigonometry does not care, and
+    the wheel now NEVER leaves the sphere (Evan, 2026-09-06: "i want it a
+    GLOBE completely" — the storm page's glide into the flat sector went
+    the way the field globe's already had). So the claim this pins moved
+    with the behavior: twenty notches deep over the dateline, the page is
+    still orthographic and the unwrapped track still draws on screen, in
+    its category colors, with the intensity each vertex carries.
     """
     got = _run(page, """
       const cv = r.el('cv');
@@ -1226,8 +1225,8 @@ def test_a_dateline_storms_track_survives_the_flat_sector_view(page):
         return track();
       }
       const sphere = frame();
-      // spin to face the dateline, release the drag, then scroll into the
-      // flat sector view there
+      // spin to face the dateline, release the drag, then scroll DEEP —
+      // the wheel must keep the sphere the whole way down
       cv.dispatch('mousedown', {clientX: 200, clientY: 400});
       cv.dispatch('mousemove', {clientX: 733, clientY: 400});
       r.fire('mouseup', {});
@@ -1235,21 +1234,25 @@ def test_a_dateline_storms_track_survives_the_flat_sector_view(page):
       for (var i = 0; i < 20; i++)
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
-      const flat = frame();
+      const deep = frame();
       cv.dispatch('mousemove', {clientX: 640, clientY: 400});
       console.log(JSON.stringify({sphere: sphere, facing: facing,
-                                  flat: flat,
+                                  deep: deep,
+                                  view: r.window.FB_VIEW(),
                                   hud: r.el('hud').textContent.slice(0, 30)}));
     """)
     assert "DATELINE" in got["hud"], (
         "the test never reached the storm: %r" % (got["hud"],))
     assert got["sphere"]["on"] > 0 and got["facing"]["on"] > 0
+    assert got["view"]["mode"] == "ortho", (
+        "twenty notches in and the storm page stopped being a globe: %r"
+        % (got["view"],))
     # the colored segments still exist at all -- inFrame must copy the whole
     # vertex, because the third element is the intensity each one is drawn in
-    assert got["flat"]["all"] > 0, (
-        "the track's intensity was lost in the reframe, so nothing drew in "
+    assert got["deep"]["all"] > 0, (
+        "the track's intensity was lost at depth, so nothing drew in "
         "its category color")
-    assert got["flat"]["on"] > 0, (
+    assert got["deep"]["on"] > 0, (
         "the dateline track projected entirely off-screen: %r" % (got,))
 
 
@@ -1441,7 +1444,7 @@ def test_an_approximate_cone_is_drawn_dashed(page):
 
 
 def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
-    """The bug this pins, in both projections.
+    """The bug this pins, at both depths.
 
     The mesoanalysis viewer only ever paints ground UNDER a field: fieldRGBA
     answers from the tile stack, and the composite sheet is built out of
@@ -1449,10 +1452,11 @@ def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
     at all -- so the first cut opened on coastlines over black, with the
     relief decoded, in memory, and never asked for.
 
-    Both the sphere's value path and the flat sector's have to reach the
-    ground on their own. `drawImage` is the tell: it is the blit at the end
-    of drawFlatField / drawOrthoField, and with no tiles and no terrain
-    there is nothing for either to blit.
+    The sphere's value path has to reach the ground on its own, at world
+    scale and zoomed sixteen notches deep (the wheel keeps the sphere now;
+    the glide is gone). `drawImage` is the tell: it is the blit at the end
+    of drawOrthoField, and with no tiles and no terrain there is nothing
+    to blit.
     """
     got = _run(page, """
       const cv = r.el('cv');
@@ -1462,19 +1466,23 @@ def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
       function reset() { cv._ctx.ops.length = 0; }
       reset(); r.window.FB_LAYER('env', 'none');
       const ortho = blits();
-      // scroll in until the viewer glides from the sphere to the flat sector
+      // scroll DEEP — the page must still be the sphere down there
       for (var i = 0; i < 16; i++)
         cv.dispatch('wheel', {deltaY: -120, clientX: 470, clientY: 540,
                               preventDefault: function () {}});
       reset(); r.window.FB_LAYER('storms', true);   // force one clean frame
-      const flat = blits();
+      const deep = blits();
       reset(); r.window.FB_LAYER('env', 'sst');
       const withFill = blits();
-      console.log(JSON.stringify({ortho: ortho, flat: flat,
+      console.log(JSON.stringify({ortho: ortho, deep: deep,
+                                  mode: r.window.FB_VIEW().mode,
                                   withFill: withFill}));
     """)
     assert got["ortho"] > 0, "the sphere painted nothing with the fill off"
-    assert got["flat"] > 0, "the flat sector painted nothing with the fill off"
+    assert got["mode"] == "ortho", (
+        "sixteen notches in and the storm page left the sphere: %r"
+        % (got["mode"],))
+    assert got["deep"] > 0, "the deep sphere painted nothing with the fill off"
     assert got["withFill"] > 0, "switching a field back on stopped the paint"
 
 
@@ -2157,7 +2165,8 @@ def test_the_export_leaves_the_interaction_hints_out(page):
     drive the view, not part of what the view says, and it has no business
     in a filed picture."""
     joined = " ".join(_export(page)["text"]).lower()
-    for hint in ("drag to spin", "scroll in for", "right-click", "click a system"):
+    for hint in ("drag to spin", "stays the globe", "right-click",
+                 "click a system"):
         assert hint not in joined, f"the saved picture tells the reader to {hint!r}"
 
 

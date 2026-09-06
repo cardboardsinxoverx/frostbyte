@@ -12,8 +12,8 @@ a fish, which two are close enough to be doing the Fujiwhara — a list cannot
 say, and a forecaster answers those questions by LOOKING.
 
 So the same globe the Mesoanalysis tab flies (gui_web/meso_globe.html: spin
-the sphere, scroll into a flat sector, N/S for the polar discs, the state
-maps' terrain under everything) gets a second kind of payload. Every live
+the sphere, scroll to zoom — it stays the globe, N/S for the polar discs,
+the state maps' terrain under everything) gets a second kind of payload. Every live
 system in every basin lands on it at once — position, best track behind it,
 the official forecast ahead, the cone, the guidance spread, the wind field's
 own footprint — over an environment fill you can switch, with genesis areas

@@ -4198,61 +4198,42 @@
          to bring into frame, because the frame already holds all of it. */
       var oldR = O.R;
       O.R = Math.max(orthoFitR(), O.R / f);
-      if (!SG) {
-        /* THE FIELD GLOBE STAYS A GLOBE. Scrolling in used to glide into
-           the flat sector view (or a polar disc past 60°); now it only
-           ever changes how close you stand — the sphere at any depth,
-           the insets sharpening underneath. What survives from the glide
-           is its one kindness, the CURSOR ANCHOR: the ground under the
-           pointer stays under the pointer. Not by sliding the centre
-           along the centre→cursor great circle — the bearing of the
-           point turns as the centre travels, and the point walks off
-           sideways (measured: ~15° of drift over one 25-notch burst) —
-           but the way the DRAG already does it: project the point at the
-           new radius, pan the residual, iterate. The tolerance is TIGHT
-           (a fiftieth of a pixel) because it is per notch and one-sided:
-           a residual the size of half a pixel reads as nothing on one
-           tick and as a slow outward walk over a twenty-notch burst
-           (measured: ~2° of drift at 0.5 px). Zoom OUT does not anchor: the
-           floor is the whole planet, and walking the centre away from
-           the cursor on the way there buys nothing. N / S still open the
-           polar discs deliberately; only the wheel stopped changing
-           modes. */
-        if (under && O.R > oldR) {
-          for (var it = 0; it < 8; it++) {
-            syncProj();          /* PT reads the frame-cached camera trig */
-            var q = PT(under[0], under[1]);
-            if (!q[2]) break;
-            var ex = px - q[0], ey = py - q[1];
-            if (Math.abs(ex) + Math.abs(ey) < 0.02) break;
-            var dpp = 1 / (O.R * DEG);
-            O.clon -= ex * dpp;
-            O.clat += ey * dpp;
-            if (O.clat > 89.5) O.clat = 89.5;
-            if (O.clat < -89.5) O.clat = -89.5;
-            if (O.clon > 180) O.clon -= 360;
-            if (O.clon < -180) O.clon += 360;
-          }
-        }
-      } else if (spanNow() < 65 && GLOBAL_DATA) {
-        /* THE STORM PAGE KEEPS THE GLIDE. Zoomed in far enough that a
-           sector is what you are looking at: the flat map, centred where
-           the cursor stood — unless the sector is POLAR. A polar
-           location gets the POLAR chart: the npolar/spolar disc framing,
-           rotated so the cursor's meridian faces you, because
-           PlateCarree poleward of 60° smears the pole across the top of
-           a rectangle and that is not any product of this suite. */
-        var cn = under || [O.clon, O.clat];
-        var half = spanNow() / 2;
-        if (cn[1] > 60 || cn[1] < -60) {
-          mode = cn[1] > 60 ? "npolar" : "spolar";
-          P.lon0 = cn[0];
-          fitOrtho();
-        } else {
-          mode = "flat";
-          view = fitted([cn[0] - half, cn[0] + half,
-                         Math.max(-89, cn[1] - half / 2),
-                         Math.min(89, cn[1] + half / 2)]);
+      /* EVERY GLOBE STAYS A GLOBE. Scrolling in used to glide into the
+         flat sector view (or a polar disc past 60°); now it only ever
+         changes how close you stand — the sphere at any depth, the
+         insets sharpening underneath. The field globe learned this
+         first; the storm page kept its glide until Evan hit it there
+         too (2026-09-06: "i want it a GLOBE completely — none of this
+         switch to landscape view"), so the wheel now behaves the same
+         on both pages. What survives from the glide is its one
+         kindness, the CURSOR ANCHOR: the ground under the pointer
+         stays under the pointer. Not by sliding the centre along the
+         centre→cursor great circle — the bearing of the point turns as
+         the centre travels, and the point walks off sideways (measured:
+         ~15° of drift over one 25-notch burst) — but the way the DRAG
+         already does it: project the point at the new radius, pan the
+         residual, iterate. The tolerance is TIGHT (a fiftieth of a
+         pixel) because it is per notch and one-sided: a residual the
+         size of half a pixel reads as nothing on one tick and as a slow
+         outward walk over a twenty-notch burst (measured: ~2° of drift
+         at 0.5 px). Zoom OUT does not anchor: the floor is the whole
+         planet, and walking the centre away from the cursor on the way
+         there buys nothing. N / S still open the polar discs
+         deliberately; only the wheel stopped changing modes. */
+      if (under && O.R > oldR) {
+        for (var it = 0; it < 8; it++) {
+          syncProj();            /* PT reads the frame-cached camera trig */
+          var q = PT(under[0], under[1]);
+          if (!q[2]) break;
+          var ex = px - q[0], ey = py - q[1];
+          if (Math.abs(ex) + Math.abs(ey) < 0.02) break;
+          var dpp = 1 / (O.R * DEG);
+          O.clon -= ex * dpp;
+          O.clat += ey * dpp;
+          if (O.clat > 89.5) O.clat = 89.5;
+          if (O.clat < -89.5) O.clat = -89.5;
+          if (O.clon > 180) O.clon -= 360;
+          if (O.clon < -180) O.clon += 360;
         }
       }
     } else {
@@ -4755,7 +4736,7 @@
       keysEl.style.maxWidth = "330px";
       keysEl.style.textAlign = "left";
       keysEl.innerHTML = sw.join("&nbsp; ") + "<br>" +
-        "drag to spin · scroll in for the flat sector view · " +
+        "drag to spin · scroll to zoom — it stays the globe · " +
         "N / S for the polar discs · click a system to aim the rows · " +
         "right-click one for what NHC or JTWC wrote · ✏ d draws";
       return;

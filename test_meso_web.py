@@ -527,35 +527,39 @@ def test_the_fill_is_resampled_by_value_not_stretched():
 
 
 def test_polar_locations_get_the_polar_charts():
-    """'Use the POLAR charts for the POLAR locations of the earth': where
-    the zoom glide still exists — the STORM page — it routes by the
-    latitude under the cursor: poleward of 60 it lands on the
-    npolar/spolar disc framing (rotated to that meridian), never on
-    PlateCarree with the pole smeared across the top of a rectangle."""
+    """'Use the POLAR charts for the POLAR locations of the earth': the
+    npolar/spolar disc framings survive as DELIBERATE destinations — the
+    N/S keys — now that no page glides anywhere on the wheel. What must
+    never come back is the wheel deciding a mode for you: the whole
+    handler carries no mode assignment on the way in."""
     js = _template()
-    assert "cn[1] > 60 || cn[1] < -60" in js, (
-        "the sector transition no longer routes polar zooms")
-    assert 'cn[1] > 60 ? "npolar" : "spolar"' in js
+    assert '"npolar"' in js and '"spolar"' in js, (
+        "the polar disc framings themselves went missing")
+    assert re.search(r'key.*[Nn]\b|"n"|"N"', js), (
+        "no key route into the polar discs survives")
+    wheel = js.split('cv.addEventListener("wheel"', 1)[1]
+    wheel = wheel.split(", {passive: false});", 1)[0]
+    assert 'mode = "flat"' not in wheel and \
+        'mode = cn[1] > 60' not in wheel, (
+        "the wheel is choosing projections again")
 
 
-def test_the_field_globe_stays_a_globe():
+def test_every_globe_stays_a_globe():
     """Evan, 2026-09-06: 'just stay as the globe when you zoom in and
-    out.' On the FIELD globe the wheel never changes modes — no glide
-    into the flat sector view, no polar-disc handoff — it only changes
-    how close you stand, anchored on the ground under the cursor. The
-    glide survives solely on the STORM page (whose dateline-track tests
-    drive it), so the gate is the SG flag, and the anchor is the exact
-    one — sin(th2) = scale·sin(th) — that keeps the orthographic offset
-    R·sin(th) pinned to the pointer."""
+    out' — and later, at the storm page's surviving glide: 'i want it a
+    GLOBE completely. none of this switch to landscape view crap.' So
+    BOTH pages now: the wheel never changes modes — no glide into the
+    flat sector view, no polar-disc handoff — it only changes how close
+    you stand, anchored on the ground under the cursor (project, pan the
+    residual, iterate), on every payload the viewer serves. The SG gate
+    that kept the storm page's glide is gone WITH the glide."""
     js = _template()
     wheel = js.split('cv.addEventListener("wheel"', 1)[1]
     wheel = wheel.split(", {passive: false});", 1)[0]
-    # The stay-a-globe branch guards the glide: !SG first, glide in the
-    # else — an un-gated glide would put the field globe back on flat.
-    assert re.search(r"if\s*\(!SG\)\s*\{", wheel), (
-        "the field globe's wheel branch lost its gate")
-    assert wheel.index("if (!SG)") < wheel.index("spanNow() < 65"), (
-        "the glide is no longer behind the storm-page gate")
+    assert "spanNow() < 65" not in wheel, (
+        "the storm page's glide threshold is back")
+    assert not re.search(r"if\s*\(!SG\)\s*\{", wheel), (
+        "the wheel is split by page again — both stay globes now")
     # The cursor anchor — project, pan the residual, iterate — and only
     # on the way IN (O.R grew).
     assert "var q = PT(under[0], under[1]);" in wheel, (
