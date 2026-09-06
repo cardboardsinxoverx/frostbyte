@@ -3429,7 +3429,10 @@ def _compose_seviri_rgb(recipe, data, obs_time=None, central_lon=0.0, row0_south
             fields[ch] = _seviri_planck_bt_k(arr, ch)
     if 'sandwich' in recipe:
         vt, it = recipe['sandwich']
-        return _sandwich_rgb(fields[vt], fields[it])
+        # mu0 was already built for the reflectance calibration above (VIS006 is
+        # a solar channel); its 0.05 floor sits below SANDWICH_NIGHT_MU, so the
+        # night side still reaches the pure-IR end of the blend.
+        return _sandwich_rgb(fields[vt], fields[it], mu0=mu0)
     return _compose_rgb(recipe, fields)
 
 
@@ -4611,7 +4614,10 @@ def load_himawari_isatss_rgb(product_code, offset=0, progress=lambda f, m: None,
     progress(0.62, "Compositing RGB...")
     if 'sandwich' in recipe:
         vt, it = recipe['sandwich']
-        rgb = _sandwich_rgb(fields[vt], fields[it])
+        # AHI navigation per isatss_to_dataarray's projection attrs.
+        mu0 = _geos_mu0_grid(tgt_x, tgt_y, 140.7, tslot,
+                             satellite_height=_ISATSS_PPH, sweep='y')
+        rgb = _sandwich_rgb(fields[vt], fields[it], mu0=mu0)
     else:
         rgb = _compose_rgb(recipe, fields)
     extent = [float(tgt_x.min()), float(tgt_x.max()),
@@ -5615,7 +5621,7 @@ ABI_RGB_RECIPES = {
               legend=_LEGEND_FIRE),
     204: dict(label="Sandwich (Vis + IR)",
               channels=('02', '13'), sandwich=('02', '13'),
-              caption="0.64µm visible luminance × IR enhancement on cloud tops colder than −20 °C"),
+              caption="0.64µm visible luminance (IR-gray luminance at night) × IR enhancement on cloud tops colder than −20 °C  —  day & night"),
     205: dict(label="Airmass RGB",
               channels=('08', '10', '12', '13'),
               comps=[('08-10', -26.2, 0.6, 1.0), ('12-13', -43.2, 6.7, 1.0), ('08', 243.9, 208.5, 1.0)],
@@ -5659,7 +5665,7 @@ AHI_RGB_RECIPES = {
               legend=_LEGEND_FIRE),
     204: dict(label="Sandwich (Vis + IR)",
               channels=('M1C03', 'M1C13'), sandwich=('M1C03', 'M1C13'),
-              caption="0.64µm visible luminance × IR enhancement on cloud tops colder than −20 °C"),
+              caption="0.64µm visible luminance (IR-gray luminance at night) × IR enhancement on cloud tops colder than −20 °C  —  day & night"),
     205: dict(label="Airmass RGB",
               channels=('M1C08', 'M1C10', 'M1C12', 'M1C13'),
               comps=[('M1C08-M1C10', -26.2, 0.6, 1.0), ('M1C12-M1C13', -43.2, 6.7, 1.0), ('M1C08', 243.9, 208.5, 1.0)],
@@ -5702,7 +5708,7 @@ SEVIRI_RGB_RECIPES = {
                       ("burn scar", (0.45, 0.20, 0.15)), ("water", (0.04, 0.07, 0.13))]),
     204: dict(label="Sandwich (Vis + IR)",
               channels=('VIS006', 'IR_108'), sandwich=('VIS006', 'IR_108'),
-              caption="0.6µm visible luminance × IR enhancement on cloud tops colder than −20 °C"),
+              caption="0.6µm visible luminance (IR-gray luminance at night) × IR enhancement on cloud tops colder than −20 °C  —  day & night"),
     205: dict(label="Airmass RGB",
               channels=('WV_062', 'WV_073', 'IR_097', 'IR_108'),
               comps=[('WV_062-WV_073', -25.0, 0.0, 1.0), ('IR_097-IR_108', -40.0, 5.0, 1.0), ('WV_062', 243.0, 208.0, 1.0)],
@@ -5753,13 +5759,94 @@ def _compose_rgb(recipe, data):
 SANDWICH_COLD_START_C = -20.0
 SANDWICH_FEATHER_C = 15.0
 
+# Day/night luminance handover. The visible term carries the Sandwich by day
+# but is noise after sunset -- a meso loop parked on a Pacific storm used to
+# render twelve black hours out of every day. Below a few degrees of sun the
+# luminance crossfades (per pixel, across the terminator) to an IR-derived
+# gray, cold tops bright, so night frames keep their structure under the very
+# same tint. mu0 = cos(solar zenith).
+SANDWICH_DAY_MU = 0.156        # cos(81 deg): full visible luminance sunward of this
+SANDWICH_NIGHT_MU = 0.052      # cos(87 deg): pure IR luminance darkward of this
+SANDWICH_NIGHT_WARM_C = 30.0   # night gray anchor: this BT and warmer sit at the floor
+SANDWICH_NIGHT_SPAN_C = 100.0  # ...brightening linearly to 1.0 at warm-span (-70 C)
+SANDWICH_NIGHT_FLOOR = 0.04    # never quite black: night surface reads as scene, not space
+
+
+def _geos_mu0_grid(x_m, y_m, central_lon, when_utc, satellite_height=35785831.0,
+                   sweep='y', coarse=64):
+    """cos(solar zenith) over a geostationary grid (1-D x/y in metres, passed in
+    DATA order so the result stays row-aligned), computed coarse and
+    nearest-upsampled -- SZA is smooth at these scales. Off-disk pixels come
+    back NaN; None when time/navigation is missing (-> day-only blend)."""
+    if when_utc is None:
+        return None
+    try:
+        gx = np.linspace(float(x_m[0]), float(x_m[-1]), coarse)
+        gy = np.linspace(float(y_m[0]), float(y_m[-1]), coarse)
+        XX, YY = np.meshgrid(gx, gy)
+        proj = ccrs.Geostationary(satellite_height=satellite_height,
+                                  central_longitude=central_lon, sweep_axis=sweep)
+        ll = ccrs.PlateCarree().transform_points(proj, XX, YY)
+        lon, lat = ll[..., 0], ll[..., 1]
+        bad = ~np.isfinite(lon) | (np.abs(lon) > 1e9)
+        mu_c = _solar_zenith_cos(np.where(bad, 0.0, lat), np.where(bad, 0.0, lon),
+                                 when_utc)
+        mu_c = np.where(bad, np.nan, mu_c)
+        ny, nx = len(y_m), len(x_m)
+        ri = np.clip(np.arange(ny) * coarse // ny, 0, coarse - 1)
+        ci = np.clip(np.arange(nx) * coarse // nx, 0, coarse - 1)
+        return mu_c[np.ix_(ri, ci)]
+    except Exception as e:
+        logging.warning(f"Sandwich mu0 grid unavailable ({e}); day-only blend.")
+        return None
+
+
+def _goes_ds_mu0(ds):
+    """Sandwich day/night mask for a parsed ABI dataset: cos(solar zenith) on
+    its y/x grid at the scan time. None -> callers render the day-only blend."""
+    try:
+        gip = None
+        for _k in ("goes_imager_projection", "geostationary"):
+            if _k in ds:
+                gip = ds[_k]; break
+        if gip is None or 'x' not in ds.dims or 'y' not in ds.dims:
+            return None
+        H = float(gip.perspective_point_height)
+        lon0 = float(gip.longitude_of_projection_origin)
+        sweep = str(getattr(gip, 'sweep_angle_axis', 'x'))
+        # Same units dance as _crop_goes_to_box: post-parse_cf coords may be
+        # metres already, or still scan-angle radians.
+        x_units = str(ds['x'].attrs.get('units', '')).lower()
+        scale = 1.0 if x_units.startswith('m') else H
+        x_m = np.asarray(ds['x'].values, dtype='float64') * scale
+        y_m = np.asarray(ds['y'].values, dtype='float64') * scale
+        when = None
+        if 't' in ds:
+            tv = np.asarray(ds['t'].values).ravel()[0]
+            when = dt.fromtimestamp(int(np.datetime64(tv, 's').astype('int64')),
+                                    tz=timezone.utc)
+        else:
+            iso = str(ds.attrs.get('time_coverage_end',
+                                   ds.attrs.get('time_coverage_start', '')))
+            if iso:
+                when = dt.fromisoformat(iso.rstrip('Z')).replace(tzinfo=timezone.utc)
+        return _geos_mu0_grid(x_m, y_m, lon0, when, satellite_height=H, sweep=sweep)
+    except Exception as e:
+        logging.warning(f"Sandwich day/night mask unavailable ({e}); day-only blend.")
+        return None
+
 
 def _sandwich_rgb(vis_refl, bt_k, cold_start_c=SANDWICH_COLD_START_C,
-                  feather_c=SANDWICH_FEATHER_C):
-    """Vis/IR 'sandwich': visible luminance multiplied by the house IR enhancement
+                  feather_c=SANDWICH_FEATHER_C, mu0=None):
+    """Vis/IR 'sandwich': scene luminance multiplied by the house IR enhancement
     (the plot_goes Ch14 palette) over cold cloud tops. Warm/clear scene stays pure
-    grayscale visible; the tint feathers in from cold_start_c down over feather_c
-    degrees so there's no hard seam. Day product: night scenes render dark."""
+    grayscale; the tint feathers in from cold_start_c down over feather_c degrees
+    so there's no hard seam. By day the luminance is the visible band (adaptive
+    white point + gamma, same as the single-band product); where `mu0` (cos solar
+    zenith, array broadcastable to the fields) says the sun is down it crossfades
+    to an IR-derived gray -- cold tops bright -- so night frames keep their
+    structure instead of rendering black. mu0=None keeps the historical day-only
+    blend (sector_map's preview contract depends on it)."""
     v = np.asarray(vis_refl, dtype='float64')
     bt_c = np.asarray(bt_k, dtype='float64') - 273.15
     space = ~np.isfinite(v) & ~np.isfinite(bt_c)
@@ -5768,6 +5855,14 @@ def _sandwich_rgb(vis_refl, bt_k, cold_start_c=SANDWICH_COLD_START_C,
     white = np.nanpercentile(lit, 95) if lit.size > 100 else 1.0
     white = float(np.clip(white, 0.15, 1.0))
     v = np.clip(np.nan_to_num(v, nan=0.0) / (white + 1e-6), 0.0, 1.0) ** 0.55
+    if mu0 is not None:
+        night = np.clip((SANDWICH_NIGHT_WARM_C - bt_c) / SANDWICH_NIGHT_SPAN_C,
+                        SANDWICH_NIGHT_FLOOR, 1.0)
+        night = np.where(np.isfinite(bt_c), night, 0.0)
+        dayw = np.clip((np.asarray(mu0, dtype='float64') - SANDWICH_NIGHT_MU)
+                       / (SANDWICH_DAY_MU - SANDWICH_NIGHT_MU), 0.0, 1.0)
+        dayw = np.nan_to_num(dayw, nan=1.0)   # off-disk/unknown -> historical day path
+        v = dayw * v + (1.0 - dayw) * night
     cmap, norm = _goes_ir_wv_cmap('ch 14')[:2]
     col = cmap(norm(np.nan_to_num(bt_c, nan=56.0)))[..., :3]
     w = np.clip((cold_start_c - bt_c) / max(feather_c, 1e-6), 0.0, 1.0)
@@ -5889,7 +5984,7 @@ def _draw_rgb_scale(fig, cax, recipe, text_outline, caption=None):
         vis_sm.set_array([])
         cb1 = fig.colorbar(vis_sm, cax=lax, orientation='horizontal')
         cb1.set_ticks([0.0, 0.25, 0.5, 0.75, 1.0])
-        _style_cbar(cb1, "Visible reflectance (luminance)")
+        _style_cbar(cb1, "Luminance — visible (day) · IR gray (night)")
         # Right bar: the IR tint ramp, feather included.
         rax = fig.add_axes([pos.x0 + pos.width * 0.56, pos.y0,
                             pos.width * 0.44, pos.height])
@@ -6016,11 +6111,13 @@ def _fetch_goes_mcmip_rgb(satellite_name, scan_area, region, product_code,
             v = ds[f'CMI_C{ctok}' if not ctok.startswith('CMI') else ctok]
             data[ctok] = np.asarray(v.values, dtype='float64')   # reflectance 0-1 / BT K
         arr = ds[f"CMI_C{recipe['channels'][0]}"].metpy.quantify().load()
+        # After any crop/decimation, so the mask lands row-aligned with `data`.
+        mu0 = _goes_ds_mu0(ds) if 'sandwich' in recipe else None
 
     progress(0.60, "Compositing RGB...")
     if 'sandwich' in recipe:
         vt, it = recipe['sandwich']
-        rgb = _sandwich_rgb(data[vt], data[it])
+        rgb = _sandwich_rgb(data[vt], data[it], mu0=mu0)
     else:
         rgb = _compose_rgb(recipe, data)
     return ds, arr, rgb, recipe, sat_id, is_backup
@@ -6525,7 +6622,12 @@ def plot_goes_composite(product_code, output_path_preview, output_path_archive=N
         lon0, lon1, lat0, lat1 = extent
         if 'sandwich' in rgb_recipe:
             vt, it = rgb_recipe['sandwich']
-            rgb = _sandwich_rgb(planes[vt], planes[it])
+            # Lon/lat target grid -> mu0 directly; scene time = west bird's stamp.
+            _swt = _parse_ts_dt(wts) or _parse_ts_dt(ets) or dt.now(timezone.utc)
+            LON2, LAT2 = np.meshgrid(tgt_lon, tgt_lat)
+            mu0 = _solar_zenith_cos(LAT2, LON2, _swt)
+            del LON2, LAT2
+            rgb = _sandwich_rgb(planes[vt], planes[it], mu0=mu0)
         else:
             rgb = _compose_rgb(rgb_recipe, planes)
         del planes

@@ -1042,8 +1042,9 @@ def build_sandwich():
         body(fig, 0.045, 0.185,
              "The Sandwich's edge over plain enhanced IR is spatial detail: you see the individual "
              "updraft turrets and overshoots inside the cold shield, not just a smooth blob. Over "
-             "plain visible, its edge is the quantitative height scale. Daytime only — after dark "
-             "the visible layer goes black.", size=10, color=MUTED, wchars=118)
+             "plain visible, its edge is the quantitative height scale. After dark the luminance "
+             "hands over to an IR-derived gray, so the tint and structure survive the night — but "
+             "the fine visible texture is a daytime privilege.", size=10, color=MUTED, wchars=118)
         save_png(fig, 3)
         pdf.savefig(fig, facecolor=BG)
         plt.close(fig)
@@ -1061,8 +1062,9 @@ def build_sandwich():
         body(fig, 0.045, 0.615, "Limitations — know before trusting", size=13,
              color=ACCENT, weight="bold")
         lims = [
-            "Daytime only: the visible layer is reflected sunlight, so the whole product goes dark "
-            "at night and washes out near the terminator (low sun, long shadows).",
+            "Night mode is IR-only: past the terminator the luminance crossfades from visible "
+            "reflectance to an IR-derived gray, so tops keep their color all night — but the "
+            "sub-IR-pixel turret texture, the product's daytime edge, is gone after dark.",
             "The color is 10.3 µm cloud-top temperature only — it does not distinguish ice "
             "from water or read moisture; it is a HEIGHT scale, not a phase product.",
             "Thin cirrus over a warm scene can pick up a faint tint even without deep convection — "
