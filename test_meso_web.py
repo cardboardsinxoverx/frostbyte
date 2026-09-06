@@ -275,9 +275,10 @@ def test_every_view_reset_goes_through_the_fit():
 
 def test_the_planet_opens_as_a_sphere_and_sectors_go_flat():
     """A global payload orbits: orthographic, drag to spin, N/S for the
-    poles. PlateCarree is what a SPECIFIC AREA gets — scroll in past a
-    sector-sized span and the view goes flat there; scroll back out and
-    the orbit returns. Regional payloads never leave the flat map."""
+    poles. The FIELD globe now stays that sphere at every zoom (see
+    test_the_field_globe_stays_a_globe); PlateCarree remains for regional
+    payloads, which never leave the flat map, and for the STORM page's
+    scroll-into-a-sector glide."""
     js = _template()
     assert "GLOBAL_DATA" in js and '(EX[1] - EX[0]) >= 300' in js
     assert "function PT(" in js and "function invPT(" in js
@@ -526,15 +527,46 @@ def test_the_fill_is_resampled_by_value_not_stretched():
 
 
 def test_polar_locations_get_the_polar_charts():
-    """'Use the POLAR charts for the POLAR locations of the earth': the
-    ortho->sector zoom transition routes by the latitude under the cursor
-    — poleward of 60 it lands on the npolar/spolar disc framing (rotated
-    to that meridian), never on PlateCarree with the pole smeared across
-    the top of a rectangle."""
+    """'Use the POLAR charts for the POLAR locations of the earth': where
+    the zoom glide still exists — the STORM page — it routes by the
+    latitude under the cursor: poleward of 60 it lands on the
+    npolar/spolar disc framing (rotated to that meridian), never on
+    PlateCarree with the pole smeared across the top of a rectangle."""
     js = _template()
     assert "cn[1] > 60 || cn[1] < -60" in js, (
         "the sector transition no longer routes polar zooms")
     assert 'cn[1] > 60 ? "npolar" : "spolar"' in js
+
+
+def test_the_field_globe_stays_a_globe():
+    """Evan, 2026-09-06: 'just stay as the globe when you zoom in and
+    out.' On the FIELD globe the wheel never changes modes — no glide
+    into the flat sector view, no polar-disc handoff — it only changes
+    how close you stand, anchored on the ground under the cursor. The
+    glide survives solely on the STORM page (whose dateline-track tests
+    drive it), so the gate is the SG flag, and the anchor is the exact
+    one — sin(th2) = scale·sin(th) — that keeps the orthographic offset
+    R·sin(th) pinned to the pointer."""
+    js = _template()
+    wheel = js.split('cv.addEventListener("wheel"', 1)[1]
+    wheel = wheel.split(", {passive: false});", 1)[0]
+    # The stay-a-globe branch guards the glide: !SG first, glide in the
+    # else — an un-gated glide would put the field globe back on flat.
+    assert re.search(r"if\s*\(!SG\)\s*\{", wheel), (
+        "the field globe's wheel branch lost its gate")
+    assert wheel.index("if (!SG)") < wheel.index("spanNow() < 65"), (
+        "the glide is no longer behind the storm-page gate")
+    # The cursor anchor — project, pan the residual, iterate — and only
+    # on the way IN (O.R grew).
+    assert "var q = PT(under[0], under[1]);" in wheel, (
+        "zooming no longer anchors on the ground under the cursor")
+    assert "under && O.R > oldR" in wheel, (
+        "zooming OUT must not walk the centre")
+    # And FB_VIEW answers the zoomed sphere honestly — the visible cap,
+    # not the fixed 70° the un-zoomable sphere used to claim — which is
+    # what lets the overlay fetcher hand a zoomed globe fine sheets.
+    assert 'if (mode === "ortho") r = Math.min(70, spanNow() / 2);' in js, (
+        "a zoomed-in sphere is claiming a hemisphere again")
 
 
 def test_wind_fill_binds_one_ceiling_across_the_composite():

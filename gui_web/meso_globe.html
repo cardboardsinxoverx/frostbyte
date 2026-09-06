@@ -1121,9 +1121,13 @@
      Two ways to stand: ORTHO — the planet as a sphere, Google-Earth style,
      drag to spin (spin to a pole and you ARE the polar chart) — and FLAT,
      the PlateCarree pan/zoom this viewer has always had. A global payload
-     opens on the sphere; zooming into a specific area glides into flat,
-     zooming back out returns to orbit. Regional payloads (old stitches)
-     stay flat throughout. */
+     opens on the sphere. On the FIELD globe the sphere is where the wheel
+     STAYS — zoom is how close you stand, anchored on the cursor, never a
+     handoff into flat or a polar disc (Evan, 2026-09-06: "just stay as
+     the globe when you zoom in and out"); N / S still open the discs
+     deliberately. The STORM page keeps the old glide into the flat
+     sector view — its dateline tracks are framed for it and its tests
+     drive it. Regional payloads (old stitches) stay flat throughout. */
   var DEG = Math.PI / 180;
   var GLOBAL_DATA = false;           /* set per payload by loadPayload */
   var mode = "flat";
@@ -4057,18 +4061,53 @@
       var under = invPT(px, py);
       /* SCROLLING OUT STOPS AT THE WHOLE PLANET. Past the fit the sphere just
          shrinks into a marble adrift in a dark pane -- there is no more world
-         to bring into frame, because the frame already holds all of it. In is
-         another matter entirely: it keeps going until the sector view takes
-         over below. */
+         to bring into frame, because the frame already holds all of it. */
+      var oldR = O.R;
       O.R = Math.max(orthoFitR(), O.R / f);
-      /* zoomed in far enough that a sector is what you are looking at:
-         glide into the flat map, centred where the cursor stood — unless
-         the sector is POLAR. A polar location gets the POLAR chart: the
-         npolar/spolar disc framing, rotated so the cursor's meridian
-         faces you, because PlateCarree poleward of 60° smears the pole
-         across the top of a rectangle and that is not any product of
-         this suite. */
-      if (spanNow() < 65 && GLOBAL_DATA) {
+      if (!SG) {
+        /* THE FIELD GLOBE STAYS A GLOBE. Scrolling in used to glide into
+           the flat sector view (or a polar disc past 60°); now it only
+           ever changes how close you stand — the sphere at any depth,
+           the insets sharpening underneath. What survives from the glide
+           is its one kindness, the CURSOR ANCHOR: the ground under the
+           pointer stays under the pointer. Not by sliding the centre
+           along the centre→cursor great circle — the bearing of the
+           point turns as the centre travels, and the point walks off
+           sideways (measured: ~15° of drift over one 25-notch burst) —
+           but the way the DRAG already does it: project the point at the
+           new radius, pan the residual, iterate. The tolerance is TIGHT
+           (a fiftieth of a pixel) because it is per notch and one-sided:
+           a residual the size of half a pixel reads as nothing on one
+           tick and as a slow outward walk over a twenty-notch burst
+           (measured: ~2° of drift at 0.5 px). Zoom OUT does not anchor: the
+           floor is the whole planet, and walking the centre away from
+           the cursor on the way there buys nothing. N / S still open the
+           polar discs deliberately; only the wheel stopped changing
+           modes. */
+        if (under && O.R > oldR) {
+          for (var it = 0; it < 8; it++) {
+            syncProj();          /* PT reads the frame-cached camera trig */
+            var q = PT(under[0], under[1]);
+            if (!q[2]) break;
+            var ex = px - q[0], ey = py - q[1];
+            if (Math.abs(ex) + Math.abs(ey) < 0.02) break;
+            var dpp = 1 / (O.R * DEG);
+            O.clon -= ex * dpp;
+            O.clat += ey * dpp;
+            if (O.clat > 89.5) O.clat = 89.5;
+            if (O.clat < -89.5) O.clat = -89.5;
+            if (O.clon > 180) O.clon -= 360;
+            if (O.clon < -180) O.clon += 360;
+          }
+        }
+      } else if (spanNow() < 65 && GLOBAL_DATA) {
+        /* THE STORM PAGE KEEPS THE GLIDE. Zoomed in far enough that a
+           sector is what you are looking at: the flat map, centred where
+           the cursor stood — unless the sector is POLAR. A polar
+           location gets the POLAR chart: the npolar/spolar disc framing,
+           rotated so the cursor's meridian faces you, because
+           PlateCarree poleward of 60° smears the pole across the top of
+           a rectangle and that is not any product of this suite. */
         var cn = under || [O.clon, O.clat];
         var half = spanNow() / 2;
         if (cn[1] > 60 || cn[1] < -60) {
@@ -4131,8 +4170,8 @@
        '<span class="sw" style="background:' + JETC.SUP + '"></span>superposed'
       ].join("&nbsp; ") + "<br>" +
       (GLOBAL_DATA
-       ? "drag to spin · scroll in for the flat sector view · " +
-         "N / S for the polar discs · double-click for the globe"
+       ? "drag to spin · scroll to zoom — it stays the globe · " +
+         "N / S for the polar discs · double-click to refit"
        : "drag to pan · scroll to zoom · double-click to reset") +
       ovStamp();
   }
@@ -4480,11 +4519,16 @@
     }
     /* A disc: the ground within the visible cap around whatever is facing
        the reader. 70 degrees is where the limb foreshortening makes further
-       detail meaningless anyway. */
+       detail meaningless anyway. The SPHERE used to answer the same fixed
+       cap — right when deep zoom always glided into flat, wrong now that
+       the field globe stays orthographic at any depth: a zoomed-in sphere
+       shows a genuinely smaller cap, and answering it honestly is what
+       earns it the fine overlay sheets the flat view used to get. */
     var clon = mode === "ortho" ? O.clon : P.lon0;
     var clat = mode === "ortho" ? O.clat
                : (mode === "npolar" ? 75 : -75);
     var r = 70;
+    if (mode === "ortho") r = Math.min(70, spanNow() / 2);
     return {lon0: clon - r, lon1: clon + r,
             lat0: Math.max(-90, clat - r), lat1: Math.min(90, clat + r),
             span: 2 * r, mode: mode};
