@@ -67,7 +67,7 @@ def style_category_header(legend, accent):
             txt.set_fontweight('bold')
 
 
-def graticule_lon_locator(lon0, lon1, target=9):
+def graticule_lon_locator(lon0, lon1, target=11):
     """Meridian locator for a chart window spanning `lon0..lon1` -- the RAW
     window, which on an antimeridian-crossing frame runs past +/-180 (the
     W-Pac's 96..183.5, a C-Pac cone's -198..-160).
@@ -80,7 +80,12 @@ def graticule_lon_locator(lon0, lon1, target=9):
     itself), so: the smallest ladder step that stays within `target`
     meridians, wrapped into the -180..180 tick space. Latitude is left on
     the default locator -- its 5-deg rhythm on the storm frames is the
-    density these meridians are being matched to."""
+    density these meridians are being matched to, and since the frames run
+    about twice as wide as they are tall, matching that rhythm takes about
+    twice the parallel count: `target` 11 holds the 5-deg step out to a
+    55-deg window (Lowell's advisory-41 refit came out 45.1 deg wide, and a
+    budget of 9 dropped it to the 10-deg rung -- four meridians against
+    five parallels)."""
     lo, hi = float(lon0), float(lon1)
     if hi < lo:
         lo, hi = hi, lo

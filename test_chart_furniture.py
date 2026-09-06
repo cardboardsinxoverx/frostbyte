@@ -356,3 +356,13 @@ def test_the_meridians_survive_the_recentred_projection():
         assert "180°" in texts and "165°E" in texts and "160°W" in texts
     finally:
         plt.close(fig)
+
+
+def test_a_wide_storm_frame_keeps_the_five_degree_rhythm():
+    """Lowell's advisory-41 refit framed 45.1 deg of longitude and a
+    9-meridian budget dropped it to the 10-deg rung: four meridians under
+    five parallels. The frames run ~2:1, so the budget is ~2x the parallel
+    count and the 5-deg step holds."""
+    locs = mc.graticule_lon_locator(-189.0, -143.9).locs
+    assert len(locs) == 9
+    assert 175.0 in locs and -180.0 in locs and -145.0 in locs
