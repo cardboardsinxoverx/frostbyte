@@ -922,7 +922,15 @@ def _ua_source(when):
     if _forecast_frame():
         return ("GFS 0.25° + ECMWF IFS consensus (open data)" if _EC_USED
                 else "GFS 0.25°") + when
-    return "GFS 0.25° · ICON-EU + NAM 3 km where they reach" + when
+    # The analysis-side plate says where the Euro lives (Evan, looking at
+    # the live page: "it doesn't mention the ecmwf") — it JOINS at
+    # forecast hours, and cannot honestly join sooner: open data posts
+    # ~7-9 h behind its cycle, so at an observed hour its shortest lead
+    # is a stale forecast, and folding that into a fresh obs-pinned
+    # analysis would degrade it. Same pointer style as the shear barbs'
+    # "ride the chart" note: name where the missing thing is, in words.
+    return ("GFS 0.25° · ICON-EU + NAM 3 km where they reach · "
+            "+ECMWF at forecast hours") + when
 
 
 def _model_sfc_base():
