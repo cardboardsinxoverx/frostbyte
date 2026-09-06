@@ -46,6 +46,40 @@
   #lay label.dead { color:#4a5a6b; cursor:default; text-decoration:line-through; }
   #lay input { vertical-align:middle; margin:0 6px 2px 0; }
   #lay .cnt { color:#7f97ad; }
+  /* The sketch bar. The analyst's pencil: collapsed it is one quiet button
+     on the left edge; armed it opens into the tool column. Left-middle
+     because every other corner is spoken for (title top-left, rack and
+     keys top-right, hud and colorbar along the bottom). */
+  #skbar { position:absolute; left:10px; top:50%; transform:translateY(-50%);
+           background:rgba(8,19,31,.9); border:1px solid rgba(0,191,255,.25);
+           border-radius:6px; padding:4px; font-size:13px;
+           user-select:none; }
+  #skbar .skb { display:block; width:26px; height:26px; line-height:26px;
+                text-align:center; border-radius:4px; cursor:pointer;
+                color:#c7d6e4; margin:2px 0; border:1px solid transparent; }
+  #skbar .skb:hover { background:rgba(0,191,255,.12); }
+  #skbar .skb.on { border-color:#41E4FF; background:rgba(0,191,255,.16);
+                   color:#e6f7ff; }
+  #skbar .skb.dim { color:#4a5a6b; cursor:default; }
+  #skbar .skb.dim:hover { background:transparent; }
+  #skbar hr { border:none; border-top:1px solid rgba(0,191,255,.18);
+              margin:3px 1px; }
+  #skbar .skc { display:inline-block; width:12px; height:12px; margin:2px;
+                border-radius:3px; cursor:pointer;
+                border:1px solid rgba(255,255,255,.25); vertical-align:middle; }
+  #skbar .skc.on { border:2px solid #fff; margin:1px; }
+  #skbar .skw { display:block; text-align:center; cursor:pointer;
+                padding:1px 0; border-radius:4px;
+                border:1px solid transparent; }
+  #skbar .skw.on { border-color:#41E4FF; }
+  #skbar .skw i { display:inline-block; background:#c7d6e4;
+                  border-radius:2px; vertical-align:middle; }
+  #skbar.closed .skmore { display:none; }
+  #sktext { position:absolute; display:none; z-index:5;
+            background:rgba(8,19,31,.95); color:#e6f7ff;
+            border:1px solid #41E4FF; border-radius:3px; padding:2px 5px;
+            font:12px 'DejaVu Sans Mono',Consolas,monospace; min-width:110px;
+            outline:none; }
 </style>
 
 <div id="wrap">
@@ -56,6 +90,8 @@
   </div>
   <div id="keys"></div>
   <div id="lay"></div>
+  <div id="skbar" class="closed"></div>
+  <input id="sktext" spellcheck="false">
   <div id="hud">move the pointer over the map</div>
 </div>
 
@@ -3479,6 +3515,9 @@
        page the systems ARE the subject and nothing may be drawn across
        them. Inert on a mesoanalysis payload. */
     drawStorms(vspan);
+    /* the analyst's ink, over everything: an annotation exists to be read
+       across whatever it was drawn about, and it clips with the disc */
+    drawSketch();
 
     if (clipped) ctx.restore();
     drawColorbar();
@@ -3493,7 +3532,7 @@
     var out = [], r0 = cv.getBoundingClientRect();
     var sx = (r0.width ? cv.width / r0.width : 1);
     var sy = (r0.height ? cv.height / r0.height : 1);
-    var ids = ["tl", "keys", "lay", "hud"];
+    var ids = ["tl", "keys", "lay", "hud", "skbar"];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
       if (!el || (el.style && el.style.display === "none")) continue;
@@ -3926,6 +3965,7 @@
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
+    if (sketchMove(e, px, py)) return;   /* a live stroke owns the pointer */
     if (drag) {
       if (mode === "npolar" || mode === "spolar") {
         /* spin the disc about its pole: rotate by the angle the cursor
@@ -4001,6 +4041,10 @@
 
   var drag = null;
   cv.addEventListener("mousedown", function (e) {
+    /* an armed sketch tool claims the press ON the disc; shift-drag (and
+       any press off the disc) still spins, so the pencil never locks the
+       camera */
+    if (sketchDown(e)) return;
     var r = cv.getBoundingClientRect();
     drag = {px: (e.clientX - r.left) * (cv.width / r.width),
             py: (e.clientY - r.top) * (cv.height / r.height)};
@@ -4010,6 +4054,7 @@
     cv.style.cursor = "grabbing";
   });
   window.addEventListener("mouseup", function () {
+    if (sketchUp()) { _skCursor(); return; }
     if (drag) { drag = null; dragQuality = 1; draw(); }
     cv.style.cursor = "crosshair";
   });
@@ -4026,6 +4071,7 @@
      Guarded on movement, because a drag ENDS on the storm you started
      spinning from and would otherwise pick it. */
   cv.addEventListener("click", function (e) {
+    if (SK.tool) return;      /* drawing over a storm must not pick it */
     if (!SG || !(D.meta && D.meta.pick)) return;
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
@@ -4112,6 +4158,7 @@
     var d = _pendingDetail; _pendingDetail = null; return d;
   };
   cv.addEventListener("dblclick", function () {
+    if (SK.tool) return;      /* two quick strokes must not refit the camera */
     if (GLOBAL_DATA) { mode = "ortho"; fitOrtho(); }
     else view = fitted(EX);
     draw();
@@ -4223,6 +4270,469 @@
     drawCoarseThenFine();
   }, {passive: false});
 
+  /* ---- the sketch layer ------------------------------------------------
+     The analyst's pencil (Evan, 2026-09-06: "a really good drawing feature
+     would be nice"). Everything drawn here is stored in LON/LAT, never in
+     pixels, so the ink rides the earth: spin the sphere and the arrow you
+     drew across the Gulf turns with the Gulf, zoom and it keeps its place,
+     open a polar disc and it is projected like any coastline — hidden
+     beyond the limb, clipped at the rim, split at the date line in flat
+     view, because it goes through the same PT/strokePts road the map's own
+     geometry takes.
+
+     Four tools: PEN (freehand), ARROW (a great-circle shaft with a head —
+     the annotation a steering flow or an advection wants), TEXT (a label
+     anchored to a point), ERASE (whole strokes, not pixels — a sketch is
+     made of claims, and you retract a claim, not a corner of it). Undo and
+     redo cover every one of them, clear included.
+
+     The ink SURVIVES: product swaps (FB_LOAD replaces the payload, not this
+     array), camera and mode changes (geo-anchored), and — via localStorage,
+     where the embed provides one — the page rebuild the auto rota pays a
+     few times an hour, so a marked-up globe does not come back clean just
+     because a fresher run landed. Storm and field pages keep separate
+     shelves; a day-old sketch is stale analysis and is not restored.
+
+     It also ships in every save: drawSketch paints into the same canvas
+     FB_PRINT and the launcher's screenshot read, so what you annotated is
+     what you filed. */
+  var SK_COLORS = ["#41E4FF", "#FFD166", "#FF5C5C",
+                   "#FF5CE1", "#5FD08A", "#F2F6FB"];
+  var SK = {tool: null, color: SK_COLORS[0], w: 3,
+            inks: [], undos: [], redos: [], live: null, erasing: false};
+  var _skRestored = false, _skSaveT = null;
+
+  function _skStore() {
+    try { return window.localStorage || null; } catch (e) { return null; }
+  }
+  function _skKey() { return "fb_sketch_" + (SG ? "storm" : "field"); }
+  function sketchSave() {
+    if (_skSaveT) clearTimeout(_skSaveT);
+    _skSaveT = setTimeout(function () {
+      _skSaveT = null;
+      var st = _skStore();
+      if (!st) return;
+      try {
+        st.setItem(_skKey(), JSON.stringify(
+          {v: 1, t: Date.now(), prefs: {color: SK.color, w: SK.w},
+           inks: SK.inks}));
+      } catch (e) { /* a full or sealed store never breaks the pencil */ }
+    }, 300);
+  }
+  function sketchAfterLoad(_first) {
+    if (_skRestored) return;
+    _skRestored = true;               /* SG is settled by the first payload */
+    var st = _skStore();
+    if (st) {
+      try {
+        var rec = JSON.parse(st.getItem(_skKey()) || "null");
+        if (rec && rec.v === 1 && Date.now() - rec.t < 86400e3) {
+          SK.inks = rec.inks || [];
+          if (rec.prefs) {
+            if (SK_COLORS.indexOf(rec.prefs.color) >= 0)
+              SK.color = rec.prefs.color;
+            if ([2, 3, 5].indexOf(rec.prefs.w) >= 0) SK.w = rec.prefs.w;
+          }
+        }
+      } catch (e) { /* an unreadable shelf is an empty shelf */ }
+    }
+    buildSkbar();
+    _skWireText();
+  }
+
+  /* one great circle, as points strokePts can walk (24 legs is smooth at
+     any zoom the annotation survives) */
+  function skArc(a, b) {
+    var la0 = a[1] * DEG, lo0 = a[0] * DEG, la1 = b[1] * DEG, lo1 = b[0] * DEG;
+    var x0 = Math.cos(la0) * Math.cos(lo0), y0 = Math.cos(la0) * Math.sin(lo0),
+        z0 = Math.sin(la0);
+    var x1 = Math.cos(la1) * Math.cos(lo1), y1 = Math.cos(la1) * Math.sin(lo1),
+        z1 = Math.sin(la1);
+    var dot = Math.max(-1, Math.min(1, x0 * x1 + y0 * y1 + z0 * z1));
+    var ang = Math.acos(dot), out = [];
+    if (ang < 1e-6) return [a.slice(0, 2), b.slice(0, 2)];
+    for (var i = 0; i <= 24; i++) {
+      var f = i / 24, s0 = Math.sin((1 - f) * ang) / Math.sin(ang),
+          s1 = Math.sin(f * ang) / Math.sin(ang);
+      var x = s0 * x0 + s1 * x1, y = s0 * y0 + s1 * y1, z = s0 * z0 + s1 * z1;
+      out.push([Math.atan2(y, x) / DEG,
+                Math.asin(Math.max(-1, Math.min(1, z))) / DEG]);
+    }
+    return out;
+  }
+
+  function _skPath(ink) {
+    ctx.beginPath();
+    strokePts(ink.kind === "arrow" ? skArc(ink.pts[0], ink.pts[1]) : ink.pts);
+  }
+  function _skHead(ink) {
+    /* the head sits on the SHAFT'S own screen direction at the tip */
+    var arc = skArc(ink.pts[0], ink.pts[1]);
+    var tip = PT(arc[24][0], arc[24][1]);
+    if (!tip[2]) return;
+    var back = PT(arc[23][0], arc[23][1]);
+    if (!back[2]) return;
+    var ang = Math.atan2(tip[1] - back[1], tip[0] - back[0]);
+    var L = 7 + 2.5 * ink.w;
+    ctx.beginPath();
+    ctx.moveTo(tip[0], tip[1]);
+    ctx.lineTo(tip[0] - L * Math.cos(ang - 0.46),
+               tip[1] - L * Math.sin(ang - 0.46));
+    ctx.moveTo(tip[0], tip[1]);
+    ctx.lineTo(tip[0] - L * Math.cos(ang + 0.46),
+               tip[1] - L * Math.sin(ang + 0.46));
+  }
+  function drawSketch() {
+    var list = SK.live ? SK.inks.concat([SK.live]) : SK.inks;
+    if (!list.length) return;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (var i = 0; i < list.length; i++) {
+      var k = list[i];
+      if (k.kind === "text") {
+        var p = PT(k.pts[0][0], k.pts[0][1]);
+        if (!p[2]) continue;
+        ctx.font = "bold 12px 'DejaVu Sans Mono',monospace";
+        ctx.lineWidth = 3; ctx.strokeStyle = "rgba(8,11,16,.9)";
+        ctx.strokeText(k.text, p[0] + 6, p[1] - 5);
+        ctx.fillStyle = k.color;
+        ctx.fillText(k.text, p[0] + 6, p[1] - 5);
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], 2, 0, 2 * Math.PI);
+        ctx.fill();
+        continue;
+      }
+      if (k.pts.length < 2) continue;
+      /* the page's own convention: a dark casing under the color, so
+         bright ink survives a bright fill */
+      _skPath(k);
+      ctx.lineWidth = k.w + 2.5; ctx.strokeStyle = "rgba(8,11,16,.75)";
+      ctx.stroke();
+      _skPath(k);
+      ctx.lineWidth = k.w; ctx.strokeStyle = k.color;
+      ctx.stroke();
+      if (k.kind === "arrow") {
+        _skHead(k);
+        ctx.lineWidth = k.w + 2.5; ctx.strokeStyle = "rgba(8,11,16,.75)";
+        ctx.stroke();
+        _skHead(k);
+        ctx.lineWidth = k.w; ctx.strokeStyle = k.color;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  /* undo is an OP LOG, not a snapshot pile: add, delete (with its slot,
+     so a stroke comes back where it sat) and clear are each one entry */
+  function _skDo(op) {
+    SK.undos.push(op);
+    if (SK.undos.length > 200) SK.undos.shift();
+    SK.redos.length = 0;
+    sketchSave(); refreshSkbar();
+  }
+  function sketchUndo() {
+    var op = SK.undos.pop();
+    if (!op) return false;
+    if (op.op === "add") SK.inks.splice(SK.inks.indexOf(op.ink), 1);
+    else if (op.op === "del") SK.inks.splice(op.at, 0, op.ink);
+    else if (op.op === "clear") SK.inks = op.inks.slice();
+    SK.redos.push(op);
+    sketchSave(); refreshSkbar(); draw();
+    return true;
+  }
+  function sketchRedo() {
+    var op = SK.redos.pop();
+    if (!op) return false;
+    if (op.op === "add") SK.inks.push(op.ink);
+    else if (op.op === "del") SK.inks.splice(op.at, 1);
+    else if (op.op === "clear") SK.inks = [];
+    SK.undos.push(op);
+    sketchSave(); refreshSkbar(); draw();
+    return true;
+  }
+  function sketchClear() {
+    if (!SK.inks.length) return;
+    _skDo({op: "clear", inks: SK.inks.slice()});
+    SK.inks = [];
+    draw();
+  }
+
+  function _skEvXY(e) {
+    var r = cv.getBoundingClientRect();
+    return [(e.clientX - r.left) * (cv.width / r.width),
+            (e.clientY - r.top) * (cv.height / r.height)];
+  }
+  /* stroke-level hit test: nearest distance from the cursor to any DRAWN
+     segment, in pixels — the eraser and nothing else asks it */
+  function _skHit(px, py) {
+    for (var i = SK.inks.length - 1; i >= 0; i--) {
+      var k = SK.inks[i];
+      if (k.kind === "text") {
+        var p = PT(k.pts[0][0], k.pts[0][1]);
+        if (p[2] && Math.hypot(px - p[0], py - p[1]) <
+            14 + 3 * (k.text || "").length) return i;
+        continue;
+      }
+      var pts = k.kind === "arrow" ? skArc(k.pts[0], k.pts[1]) : k.pts;
+      var last = null;
+      for (var j = 0; j < pts.length; j++) {
+        var q = PT(pts[j][0], pts[j][1]);
+        if (!q[2]) { last = null; continue; }
+        if (last) {
+          var dx = q[0] - last[0], dy = q[1] - last[1];
+          var L2 = dx * dx + dy * dy || 1e-9;
+          var t = Math.max(0, Math.min(1,
+                  ((px - last[0]) * dx + (py - last[1]) * dy) / L2));
+          if (Math.hypot(px - (last[0] + t * dx),
+                         py - (last[1] + t * dy)) < Math.max(8, k.w + 5))
+            return i;
+        }
+        last = q;
+      }
+    }
+    return -1;
+  }
+  function _skErase(px, py) {
+    var i = _skHit(px, py);
+    if (i < 0) return;
+    _skDo({op: "del", ink: SK.inks[i], at: i});
+    SK.inks.splice(i, 1);
+    draw();
+  }
+
+  /* the text tool's input, floated over the anchor it will label */
+  var _skTextAt = null;
+  function _skOpenText(px, py, ll) {
+    var inp = document.getElementById("sktext");
+    if (!inp || !inp.style) return;
+    _skTextAt = ll;
+    var r = cv.getBoundingClientRect();
+    inp.style.left = Math.round(px * (r.width / cv.width) + 8) + "px";
+    inp.style.top = Math.round(py * (r.height / cv.height) - 10) + "px";
+    inp.style.display = "block";
+    inp.value = "";
+    try { inp.focus(); } catch (e) {}
+  }
+  function _skCloseText(commit) {
+    var inp = document.getElementById("sktext");
+    if (!inp || _skTextAt === null) return;
+    var txt = (inp.value || "").trim();
+    if (commit && txt) {
+      var ink = {kind: "text", pts: [_skTextAt], text: txt,
+                 color: SK.color, w: SK.w};
+      SK.inks.push(ink);
+      _skDo({op: "add", ink: ink});
+    }
+    _skTextAt = null;
+    inp.style.display = "none";
+    inp.value = "";
+    /* hand the keyboard back: a hidden input that keeps focus swallows
+       every later Escape, and the tool becomes un-disarmable */
+    try { inp.blur(); } catch (e) {}
+    draw();
+  }
+  function _skWireText() {
+    var inp = document.getElementById("sktext");
+    if (!inp || !inp.addEventListener) return;
+    /* clicking away is an answer too: a box with words in it commits, an
+       empty one just goes away */
+    inp.addEventListener("blur", function () {
+      if (_skTextAt !== null)
+        _skCloseText(!!(inp.value || "").trim());
+    });
+  }
+
+  function _skCursor() {
+    cv.style.cursor = SK.tool === "erase" ? "cell"
+                      : SK.tool ? "crosshair" : "crosshair";
+  }
+  function sketchArm(tool) {
+    SK.tool = SK.tool === tool ? null : tool;
+    _skCloseText(false);
+    SK.live = null; SK.erasing = false;
+    _skCursor(); refreshSkbar();
+    if (SK.tool) {
+      var hints = {pen: "pen — drag to draw · shift-drag spins · Esc done",
+                   arrow: "arrow — drag tail to tip · Esc done",
+                   text: "text — click the point to label · Esc done",
+                   erase: "eraser — click or drag across a stroke · Esc done"};
+      hud.textContent = hints[SK.tool];
+    }
+  }
+
+  /* the three gates the pointer handlers ask, in their own order:
+     down may CLAIM the press, move rides only a claimed press, up ends it */
+  function sketchDown(e) {
+    if (!SK.tool || e.shiftKey || e.button) return false;
+    var xy = _skEvXY(e), ll = invPT(xy[0], xy[1]);
+    if (!ll) return false;               /* off the disc: the drag may spin */
+    if (SK.tool === "erase") { SK.erasing = true; _skErase(xy[0], xy[1]); return true; }
+    if (SK.tool === "text") { _skOpenText(xy[0], xy[1], ll); return true; }
+    SK.live = {kind: SK.tool === "arrow" ? "arrow" : "pen",
+               color: SK.color, w: SK.w, pts: [ll, ll],
+               _lx: xy[0], _ly: xy[1]};
+    return true;
+  }
+  function sketchMove(e, px, py) {
+    if (SK.erasing) { _skErase(px, py); return true; }
+    if (!SK.live) return false;
+    var ll = invPT(px, py);
+    if (ll) {
+      if (SK.live.kind === "arrow") SK.live.pts[1] = ll;
+      else if (Math.hypot(px - SK.live._lx, py - SK.live._ly) > 3) {
+        SK.live.pts.push(ll);
+        SK.live._lx = px; SK.live._ly = py;
+      }
+    }
+    draw();
+    return true;
+  }
+  function sketchUp() {
+    if (SK.erasing) { SK.erasing = false; return true; }
+    if (!SK.live) return false;
+    var k = SK.live; SK.live = null;
+    delete k._lx; delete k._ly;
+    var keep = k.kind === "arrow"
+      ? (k.pts[0][0] !== k.pts[1][0] || k.pts[0][1] !== k.pts[1][1])
+      : k.pts.length > 2;
+    if (keep) {
+      SK.inks.push(k);
+      _skDo({op: "add", ink: k});
+    }
+    draw();
+    return true;
+  }
+
+  /* ---- the bar ---------------------------------------------------------
+     Collapsed: one pencil. Armed: the tool column. innerHTML + queries,
+     the same road renderRack takes, so the headless stub can walk it. */
+  var _skbarBuilt = false;
+  function buildSkbar() {
+    var bar = document.getElementById("skbar");
+    if (!bar || _skbarBuilt) { refreshSkbar(); return; }
+    _skbarBuilt = true;
+    var h = '<span class="skb" data-sk="open" title="Draw on the map (d)">✏</span>' +
+            '<div class="skmore">' +
+            '<span class="skb" data-sk="pen" title="Pen (d)">✏</span>' +
+            '<span class="skb" data-sk="arrow" title="Arrow (a)">➤</span>' +
+            '<span class="skb" data-sk="text" title="Label (t)">T</span>' +
+            '<span class="skb" data-sk="erase" title="Eraser (e)">⌫</span>' +
+            '<hr>';
+    for (var i = 0; i < SK_COLORS.length; i++)
+      h += '<span class="skc" data-c="' + SK_COLORS[i] +
+           '" style="background:' + SK_COLORS[i] + '"></span>' +
+           (i % 2 ? "<br>" : "");
+    h += '<hr>';
+    var ws = [2, 3, 5];
+    for (var wi = 0; wi < ws.length; wi++)
+      h += '<span class="skw" data-w="' + ws[wi] + '"><i style="width:14px;height:' +
+           ws[wi] + 'px"></i></span>';
+    h += '<hr>' +
+         '<span class="skb" data-sk="undo" title="Undo (ctrl-z)">↶</span>' +
+         '<span class="skb" data-sk="redo" title="Redo (ctrl-y)">↷</span>' +
+         '<span class="skb" data-sk="clear" title="Clear every stroke">✕</span>' +
+         '</div>';
+    bar.innerHTML = h;
+    bar.addEventListener("mousedown", function (e) {
+      /* the bar must never start a globe drag under the click */
+      if (e.stopPropagation) e.stopPropagation();
+      if (e.preventDefault) e.preventDefault();
+      var t = e.target || {};
+      var act = t.getAttribute ? t.getAttribute("data-sk") : null;
+      var col = t.getAttribute ? t.getAttribute("data-c") : null;
+      var wid = t.getAttribute ? t.getAttribute("data-w") : null;
+      if (col) { SK.color = col; sketchSave(); refreshSkbar(); return; }
+      if (wid) { SK.w = +wid; sketchSave(); refreshSkbar(); return; }
+      if (!act) return;
+      if (act === "open") sketchArm("pen");
+      else if (act === "undo") sketchUndo();
+      else if (act === "redo") sketchRedo();
+      else if (act === "clear") sketchClear();
+      else sketchArm(act);
+    });
+    refreshSkbar();
+  }
+  function refreshSkbar() {
+    var bar = document.getElementById("skbar");
+    if (!bar || !_skbarBuilt) return;
+    if (bar.classList) {
+      bar.classList.toggle("closed", !SK.tool);
+    }
+    var els = bar.querySelectorAll ? bar.querySelectorAll("[data-sk]") : [];
+    for (var i = 0; i < els.length; i++) {
+      var k = els[i].getAttribute("data-sk");
+      if (!els[i].classList) continue;
+      els[i].classList.toggle("on", k === SK.tool);
+      if (k === "undo") els[i].classList.toggle("dim", !SK.undos.length);
+      if (k === "redo") els[i].classList.toggle("dim", !SK.redos.length);
+      if (k === "clear") els[i].classList.toggle("dim", !SK.inks.length);
+    }
+    var cs = bar.querySelectorAll ? bar.querySelectorAll("[data-c]") : [];
+    for (var c = 0; c < cs.length; c++)
+      if (cs[c].classList)
+        cs[c].classList.toggle("on", cs[c].getAttribute("data-c") === SK.color);
+    var wsEls = bar.querySelectorAll ? bar.querySelectorAll("[data-w]") : [];
+    for (var w = 0; w < wsEls.length; w++)
+      if (wsEls[w].classList)
+        wsEls[w].classList.toggle("on", +wsEls[w].getAttribute("data-w") === SK.w);
+  }
+
+  window.addEventListener("keydown", function (e) {
+    var tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      if (e.target.id === "sktext") {
+        if (e.key === "Enter") _skCloseText(true);
+        if (e.key === "Escape") {
+          /* an open box cancels first; with no box open the Escape means
+             the TOOL, exactly as it would from the map */
+          if (_skTextAt !== null) _skCloseText(false);
+          else if (SK.tool) sketchArm(SK.tool);
+        }
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) &&
+        (e.key === "z" || e.key === "Z")) {
+      if (e.shiftKey ? sketchRedo() : sketchUndo()) e.preventDefault();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key === "y" || e.key === "Y")) {
+      if (sketchRedo()) e.preventDefault();
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape") {
+      if (SK.tool) sketchArm(SK.tool);       /* arm toggles itself off */
+      return;
+    }
+    var tools = {d: "pen", a: "arrow", t: "text", e: "erase"};
+    var want = tools[e.key.toLowerCase ? e.key.toLowerCase() : e.key];
+    if (want) sketchArm(want);
+  });
+
+  /* the pencil from outside the page: the launcher, and the tests that
+     have no pointer. Same one-object shape FB_LAYER answers with. */
+  window.FB_SKETCH = function (cmd, arg) {
+    if (cmd === "tool") sketchArm(arg);
+    else if (cmd === "color") { SK.color = arg; refreshSkbar(); }
+    else if (cmd === "width") { SK.w = +arg; refreshSkbar(); }
+    else if (cmd === "undo") sketchUndo();
+    else if (cmd === "redo") sketchRedo();
+    else if (cmd === "clear") sketchClear();
+    else if (cmd === "text" && arg) {
+      var ink = {kind: "text", pts: [[arg.lon, arg.lat]],
+                 text: arg.text || "", color: SK.color, w: SK.w};
+      SK.inks.push(ink); _skDo({op: "add", ink: ink}); draw();
+    }
+    else if (cmd === "list")
+      return JSON.parse(JSON.stringify(SK.inks));
+    return {tool: SK.tool, color: SK.color, w: SK.w,
+            inks: SK.inks.length, undos: SK.undos.length,
+            redos: SK.redos.length};
+  };
+
   function setKeys() {
     /* The storm page's legend is the intensity ladder. It cannot stay in
        the top right (the layer rack is there) and it cannot go bottom left
@@ -4247,7 +4757,7 @@
       keysEl.innerHTML = sw.join("&nbsp; ") + "<br>" +
         "drag to spin · scroll in for the flat sector view · " +
         "N / S for the polar discs · click a system to aim the rows · " +
-        "right-click one for what NHC or JTWC wrote";
+        "right-click one for what NHC or JTWC wrote · ✏ d draws";
       return;
     }
     keysEl.innerHTML =
@@ -4258,8 +4768,8 @@
       ].join("&nbsp; ") + "<br>" +
       (GLOBAL_DATA
        ? "drag to spin · scroll to zoom — it stays the globe · " +
-         "N / S for the polar discs · double-click to refit"
-       : "drag to pan · scroll to zoom · double-click to reset") +
+         "N / S for the polar discs · double-click to refit · ✏ d draws"
+       : "drag to pan · scroll to zoom · double-click to reset · ✏ d draws") +
       ovStamp();
   }
 
@@ -4556,6 +5066,7 @@
       FB.fit(cv); view = fitted(EX);
       if (mode === "ortho") fitOrtho();
     }
+    sketchAfterLoad(first);   /* the ink shelf opens once SG is settled */
     draw();
   }
   window.FB_LOAD = function (payload) { loadPayload(payload, false); };
