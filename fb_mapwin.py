@@ -415,13 +415,17 @@ LOOP_SPEEDS = ((1000, "1x"), (500, "2x"), (250, "4x"), (125, "8x"))
 LOOP_STRIDES = (("all", 1), ("2n", 2), ("4n", 4), ("6n", 6), ("12n", 12))
 
 # The GLOBE's time rail: browse the model past and future without leaving
-# the data view. Steps are synoptic hours, not the forecast bar's hourly
-# scrub, because each position is a full globe build (minutes in a
-# subprocess, warmed by the rota) rather than a chart already in the fan —
-# a free-sliding scrubber over that cost would be a trap dressed as a
-# control. The limits are fb_meso_global's own (the UCAR archive depth and
-# the GFS horizon), read live where possible; these are the fallbacks.
-GLOBE_TIME_STEP_H = 6
+# the data view. HOURLY steps (Evan, 2026-09-06: "finer stepping with
+# hourly frames") — the on-3-hour rungs ride the Best series as ever, and
+# the hours between ride fb_meso_global's NOMADS hourly road; the parcel/
+# composite products alone keep the 3-hour ladder (hour_served says so
+# before a build is ever spawned). Still buttons, not a slider: each
+# position is a full globe build (minutes in a subprocess, warmed by the
+# rota) rather than a chart already in the fan — a free-sliding scrubber
+# over that cost would be a trap dressed as a control. The limits are
+# fb_meso_global's own (the UCAR archive depth and the GFS horizon), read
+# live where possible; these are the fallbacks.
+GLOBE_TIME_STEP_H = 1
 GLOBE_TIME_JUMP_H = 24
 GLOBE_TIME_PAST_H = 72
 GLOBE_TIME_FUTURE_H = 384
@@ -2453,7 +2457,9 @@ class MesoPanel(QWidget):
     # subprocess (the live engine is never borrowed for time travel) and
     # file as global_<product>_v<YYYYMMDDHH>.html beside the live pages.
     def _globe_base_hour(self):
-        """The rail's origin: the last synoptic hour (00/06/12/18Z)."""
+        """The rail's origin: the top of the current hour (the grid is
+        hourly; the floor arithmetic keeps working should the step ever
+        coarsen again)."""
         now = datetime.now(timezone.utc).replace(minute=0, second=0,
                                                  microsecond=0)
         return now.replace(hour=(now.hour // GLOBE_TIME_STEP_H)
@@ -2470,11 +2476,29 @@ class MesoPanel(QWidget):
 
     def _globe_step(self, hours):
         """Move the rail by `hours` from where it is parked (or from the
-        last synoptic hour when it is live), refusing hours the feeds
+        top of this hour when it is live), refusing hours the feeds
         cannot honestly serve rather than building a frame that would
-        wear the wrong sky."""
+        wear the wrong sky.
+
+        A product that cannot wear the landing hour steps THROUGH it, in
+        the direction of travel, to the next hour it can — so a parcel
+        product's ► lands on the next 3-hourly rung instead of refusing
+        three clicks in a row (hour_served is the judge; a directionless
+        ask, a product click on a parked off-grid hour, still refuses in
+        words — see _globe_go)."""
         base = self._globe_when or self._globe_base_hour()
         target = base + timedelta(hours=int(hours))
+        btn = self._checked()
+        sub = getattr(btn, "subcommand", None) if btn is not None else None
+        try:
+            import fb_meso_global
+            hop = timedelta(hours=1 if hours > 0 else -1)
+            for _ in range(int(getattr(fb_meso_global, "GFS_STEP_H", 3))):
+                if not (sub and fb_meso_global.hour_served(sub, target)):
+                    break
+                target += hop
+        except Exception:                                     # noqa: BLE001
+            pass
         now = datetime.now(timezone.utc)
         past_h, fut_h = self._globe_time_limits()
         if target < now - timedelta(hours=past_h):
@@ -2541,6 +2565,18 @@ class MesoPanel(QWidget):
                 "⚠ Pick a globe product first — the time rail steps the "
                 "product on screen.")
             return
+        # Hours a product cannot honestly wear are refused HERE, in words,
+        # before a subprocess is ever spawned to fail — the parcel and
+        # composite families keep the 3-hour ladder (see fb_meso_global.
+        # hour_served, which is offline on purpose).
+        try:
+            import fb_meso_global
+            why = fb_meso_global.hour_served(sub, target)
+        except Exception:                                     # noqa: BLE001
+            why = ""
+        if why:
+            self.status.setText(f"🕐 {why}.")
+            return
         self._globe_when = target
         self._globe_time_label()
         owner = self._owner
@@ -2594,6 +2630,7 @@ class MesoPanel(QWidget):
             import fb_meso_global
             if not (sub and fb_meso_global.supports(sub)):
                 return ()
+            served = fb_meso_global.hour_served
         except Exception:                                     # noqa: BLE001
             return ()
         now = datetime.now(timezone.utc)
@@ -2607,13 +2644,24 @@ class MesoPanel(QWidget):
                                     GLOBE_LOOP_FWD_H + 1,
                                     GLOBE_TIME_STEP_H)]
             rungs.sort(key=lambda t: abs((t - now).total_seconds()))
+            # hour_served keeps the want honest: a parcel product's loop
+            # wants only its 3-hourly rungs, so no background build is
+            # ever spent on an hour the family refuses
             return tuple((sub, t.strftime("%Y%m%d%H"))
-                         for t in rungs if lo <= t <= hi)
+                         for t in rungs
+                         if lo <= t <= hi and not served(sub, t))
+        # Parked: the next served hour out in each direction — the hourly
+        # neighbor for most products, the next 3-hourly rung for a parcel
+        # product (whose in-between hours hour_served declines).
+        step3 = int(getattr(fb_meso_global, "GFS_STEP_H", 3))
         out = []
-        for dh in (GLOBE_TIME_STEP_H, -GLOBE_TIME_STEP_H):
-            t = self._globe_when + timedelta(hours=dh)
-            if lo <= t <= hi:
-                out.append((sub, t.strftime("%Y%m%d%H")))
+        for sign in (1, -1):
+            for mag in range(GLOBE_TIME_STEP_H,
+                             GLOBE_TIME_STEP_H + step3):
+                t = self._globe_when + timedelta(hours=sign * mag)
+                if lo <= t <= hi and not served(sub, t):
+                    out.append((sub, t.strftime("%Y%m%d%H")))
+                    break
         return tuple(out)
 
     # -- ▶ loop playback over the built frames -----------------------------
@@ -2863,8 +2911,10 @@ class MesoPanel(QWidget):
                 "the full blend, with the observations that hour actually "
                 "had (UCAR keeps about three days).", -GLOBE_TIME_JUMP_H)
             self.globe_time_back = _tbtn(
-                "◄", f"Step {GLOBE_TIME_STEP_H} hours back along the "
-                "synoptic ladder.", -GLOBE_TIME_STEP_H)
+                "◄", "Step an hour back. Between the 3-hourly rungs the "
+                "GFS base rides NOMADS' own hourly files; the parcel and "
+                "composite products alone keep the 3-hour ladder.",
+                -GLOBE_TIME_STEP_H)
             self.globe_time_play = QPushButton("▶")
             self.globe_time_play.setCursor(Qt.CursorShape.PointingHandCursor)
             self.globe_time_play.setToolTip(
@@ -2877,9 +2927,10 @@ class MesoPanel(QWidget):
             self.globe_time_play.clicked.connect(self._globe_play_toggle)
             bar.addWidget(self.globe_time_play)
             self.globe_time_fwd = _tbtn(
-                "►", f"Step {GLOBE_TIME_STEP_H} hours forward. Past the "
-                "newest run this is the model's forecast — single-model, "
-                "GFS, and the source line says so.", GLOBE_TIME_STEP_H)
+                "►", "Step an hour forward. Past the newest run this is "
+                "the model's forecast — single-model, GFS, and the source "
+                "line says so; hourly steps reach about 120 h out, the "
+                "3-hour ladder the rest of the way.", GLOBE_TIME_STEP_H)
             self.globe_time_fwd_day = _tbtn(
                 "⏭", f"Jump {GLOBE_TIME_JUMP_H} hours into the forecast "
                 f"(GFS runs out {GLOBE_TIME_FUTURE_H} hours).",

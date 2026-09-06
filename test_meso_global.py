@@ -1006,16 +1006,32 @@ from datetime import datetime, timedelta, timezone
 
 @pytest.fixture()
 def _clock(monkeypatch):
-    """A pinned newest-run and a clean time state either side of the test."""
-    run = datetime(2026, 9, 6, 6, tzinfo=timezone.utc)
-    monkeypatch.setattr(fb_meso_global, "_newest_run_dt", lambda: run)
+    """A reference cycle RELATIVE TO NOW — set_valid_time's window checks
+    and its archive/forecast boundary read the real clock, so a hardcoded
+    date here is a test that rots in three days — plus an offline
+    hourly-cycle resolver, and a clean time state either side of the
+    test."""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                             microsecond=0)
+    run = now - timedelta(hours=4)
+    run = run.replace(hour=(run.hour // 6) * 6)
+
+    def _fake_resolve(t):
+        """The real resolver's shape, offline: newest 6-hourly cycle at or
+        before the target, fhr = the hours between."""
+        c = run
+        while c > t:
+            c -= timedelta(hours=6)
+        return c, int(round((t - c).total_seconds() / 3600.0))
+
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly", _fake_resolve)
     yield run
     fb_meso_global.set_valid_time(None)
     wm.ANALYSIS_DT = None
 
 
-def test_an_hour_at_or_behind_the_run_is_the_archive_road(_clock):
-    t = fb_meso_global.set_valid_time("2026090600")
+def test_an_hour_behind_the_clock_is_the_archive_road(_clock):
+    t = fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
     assert not fb_meso_global._forecast_frame()
     suffix = fb_meso_global._apply_time(wm)
     assert wm.ANALYSIS_DT == t, "the archive hour never reached the engine"
@@ -1025,14 +1041,20 @@ def test_an_hour_at_or_behind_the_run_is_the_archive_road(_clock):
     assert wm.ANALYSIS_DT is None, "rule 6: the borrowed clock leaked"
 
 
-def test_an_hour_past_the_run_is_a_single_model_forecast(_clock):
-    t = fb_meso_global.set_valid_time("2026090712")     # run + 30 h
+def test_an_hour_ahead_of_the_clock_is_a_single_model_forecast(_clock):
+    target = _clock + timedelta(hours=30)
+    t = fb_meso_global.set_valid_time(target.strftime("%Y%m%d%H"))
     assert fb_meso_global._forecast_frame()
     suffix = fb_meso_global._apply_time(wm)
     assert wm.ANALYSIS_DT == t
-    assert wm.FORECAST_HOUR == 30, \
+    # the lead is measured from NOW (the archive/forecast boundary), and
+    # _clock sits 4-9 h behind now — so +30 h from the cycle is +21..+26 h
+    # of real lead, and the exact figure is the clock's to decide
+    lead = int(round((target - datetime.now(timezone.utc))
+                     .total_seconds() / 3600.0))
+    assert wm.FORECAST_HOUR == max(1, lead), \
         "the analysis-only tiers gate on FORECAST_HOUR and it never rose"
-    assert suffix == " · GFS forecast +30 h"
+    assert suffix == f" · GFS forecast +{max(1, lead)} h"
     fb_meso_global._release_engine(wm)
     assert wm.ANALYSIS_DT is None and wm.FORECAST_HOUR == 0
 
@@ -1055,22 +1077,24 @@ def test_hours_the_feeds_cannot_serve_are_refused(_clock):
 
 
 def test_frames_file_by_their_absolute_valid_hour(_clock):
-    t = fb_meso_global.set_valid_time("2026090512")
-    assert fb_meso_global._frame_suffix() == "_v2026090512"
+    stamp = (_clock - timedelta(hours=18)).strftime("%Y%m%d%H")
+    t = fb_meso_global.set_valid_time(stamp)
+    assert fb_meso_global._frame_suffix() == f"_v{stamp}"
     # ONE naming door for the builder and the GUI's lookups alike
     assert fb_meso_global.product_stem("wind300") == "global_300mb"
     assert fb_meso_global.product_stem("wind200") == "global_200mb"
     assert fb_meso_global.product_stem("temp850") == "global_temp850"
     assert fb_meso_global.product_stem("mslp") == "global_mslp"
     assert fb_meso_global.frame_stem("wind300", t) == \
-        "global_300mb_v2026090512"
-    assert fb_meso_global.frame_stem("temp850", "2026090512") == \
-        "global_temp850_v2026090512"
+        f"global_300mb_v{stamp}"
+    assert fb_meso_global.frame_stem("temp850", stamp) == \
+        f"global_temp850_v{stamp}"
 
 
 def test_a_forecast_frame_ships_no_insets_and_names_gfs_alone(
         _clock, monkeypatch):
-    fb_meso_global.set_valid_time("2026090712")
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
     seen = {"extents": []}
 
     def fake_blend(level, extent):
@@ -1086,12 +1110,13 @@ def test_a_forecast_frame_ships_no_insets_and_names_gfs_alone(
     assert seen["extents"] == [[-180.0, 180.0, -89.5, 89.5]], \
         "a single-model frame re-blended an inset it must not ship"
     assert tile["_insets"] == []
-    assert tile["source"] == "GFS 0.25° · GFS forecast +30 h"
+    assert tile["source"].startswith("GFS 0.25° · GFS forecast +"), \
+        tile["source"]
 
 
 def test_an_archive_frame_keeps_the_full_blend_and_its_insets(
         _clock, monkeypatch):
-    fb_meso_global.set_valid_time("2026090600")
+    fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
     seen = {"extents": []}
 
     def fake_blend(level, extent):
@@ -1113,7 +1138,8 @@ def test_an_archive_frame_keeps_the_full_blend_and_its_insets(
 
 def test_a_forecast_surface_frame_has_no_trio_and_no_obs(
         _clock, monkeypatch):
-    fb_meso_global.set_valid_time("2026090712")
+    fb_meso_global.set_valid_time(
+        (_clock + timedelta(hours=30)).strftime("%Y%m%d%H"))
     called = {"trio": 0, "obs": 0, "gfs": 0}
     lon = np.arange(-180.0, 180.01, 10.0)
     lat = np.arange(-80.0, 80.01, 10.0)
@@ -1178,7 +1204,7 @@ def test_the_gfs_upper_fetch_honors_the_browsed_hour(_clock, monkeypatch):
         us, "_polite_get_data",
         lambda *a, **k: (_ for _ in ()).throw(_Boom("stop before network")))
 
-    t = fb_meso_global.set_valid_time("2026090600")
+    t = fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
     fb_meso_global._apply_time(wm)
     try:
         assert us.fetch_gfs_upper(50000) is None   # the fetch eats _Boom
@@ -1187,3 +1213,129 @@ def test_the_gfs_upper_fetch_honors_the_browsed_hour(_clock, monkeypatch):
             "no hour filter went on the Best-series query"
     finally:
         fb_meso_global._release_engine(wm)
+
+
+# ---------------------------------------------------------------------------
+# THE HOURLY ROAD — rungs between the Best series' 3-hourly steps.
+#
+# 7. The Best axis is 3-hourly and NCSS SNAPS a missing hour to its
+#    neighbor — so an off-grid hour must never reach it. The GFS base
+#    swaps for the NOMADS hourly file (the NAM nest's own filter road),
+#    resolved to the cycle that lands on the hour, and the frame's source
+#    line names that cycle and lead.
+# 8. What cannot follow says so: the parcel/composite families keep the
+#    3-hour ladder (hour_served, asked by the GUI before any build), and
+#    the thickness precip layer sits hourly frames out.
+def test_an_off_grid_hour_rides_the_nomads_hourly_road(_clock, monkeypatch):
+    t = fb_meso_global.set_valid_time(
+        (_clock - timedelta(hours=5)).strftime("%Y%m%d%H"))
+    assert fb_meso_global._off_grid(t)
+    cycle, fhr = fb_meso_global._TIME_HOURLY
+    assert cycle == _clock - timedelta(hours=6) and fhr == 1, \
+        "the hourly rung must resolve to the cycle that LANDS on it"
+    import us_weather_maps as us
+    suffix = fb_meso_global._apply_time(wm, us)
+    try:
+        assert wm.fetch_upper_air_model is \
+            fb_meso_global._fetch_gfs_upper_hourly, \
+            "an off-grid hour must never reach the snapping Best axis"
+        assert "archive" in suffix and f"F{fhr:03d}" in suffix, suffix
+        # the precip layer is a Best-series read: it sits hourly frames out
+        assert wm.fetch_precip_rate([0, 1, 0, 1]) is None
+    finally:
+        fb_meso_global._release_engine(wm)
+    assert wm.fetch_upper_air_model is not \
+        fb_meso_global._fetch_gfs_upper_hourly, \
+        "rule 2: the borrowed engine hook leaked past the reset"
+
+
+def test_an_on_grid_hour_keeps_the_best_series_road(_clock):
+    fb_meso_global.set_valid_time(_clock.strftime("%Y%m%d%H"))
+    assert fb_meso_global._TIME_HOURLY is None
+    fb_meso_global._apply_time(wm)
+    try:
+        assert wm.fetch_upper_air_model is not \
+            fb_meso_global._fetch_gfs_upper_hourly
+    finally:
+        fb_meso_global._release_engine(wm)
+
+
+def test_an_unreachable_hourly_rung_is_refused(_clock, monkeypatch):
+    monkeypatch.setattr(fb_meso_global, "_resolve_gfs_hourly",
+                        lambda t: None)
+    with pytest.raises(ValueError, match="hourly"):
+        fb_meso_global.set_valid_time(
+            (_clock - timedelta(hours=5)).strftime("%Y%m%d%H"))
+
+
+def test_the_parcel_family_keeps_the_three_hour_ladder(_clock, tmp_path):
+    off = _clock - timedelta(hours=5)
+    on = _clock - timedelta(hours=6)
+    assert "3-hourly" in fb_meso_global.hour_served("sbcape", off)
+    assert "3-hourly" in fb_meso_global.hour_served("scp", off)
+    assert fb_meso_global.hour_served("sbcape", on) == ""
+    assert fb_meso_global.hour_served("wind300", off) == ""
+    assert fb_meso_global.hour_served("mslp", off) == ""
+    fb_meso_global.set_valid_time(off.strftime("%Y%m%d%H"))
+    with pytest.raises(ValueError, match="3-hourly"):
+        fb_meso_global.emit_for(str(tmp_path), "sbcape")
+
+
+def _hourly_msgs_360(fields):
+    """Synthetic grib decode on GFS's own 0..360 grid: lon runs 0..359
+    so the fold-and-roll has a dateline cut to find."""
+    lon1 = np.arange(0.0, 360.0, 1.0)
+    lat1 = np.arange(-90.0, 91.0, 1.0)
+    lo, la = np.meshgrid(lon1, lat1)
+    return {name: (make(lo, la), la.copy(), lo.copy())
+            for name, make in fields.items()}
+
+
+def test_the_hourly_fetch_folds_the_dateline(monkeypatch):
+    """The grib's 0..360 axis must come back one ascending −180..180 run —
+    the mid-array 180 → −179 jump is the exact bug _fetch_precip_rate_ncss
+    documents (a single wet cell painting its band around the planet)."""
+    monkeypatch.setattr(fb_meso_global, "_TIME_HOURLY",
+                        (datetime(2026, 9, 6, 6, tzinfo=timezone.utc), 1))
+    monkeypatch.setattr(
+        fb_meso_global, "_gfs_hourly_msgs",
+        lambda params: _hourly_msgs_360({
+            "gh": lambda lo, la: np.full_like(lo, 1500.0),
+            "t": lambda lo, la: np.full_like(lo, 288.0),
+            "r": lambda lo, la: np.full_like(lo, 50.0),
+            # u CARRIES half its original longitude (inside the ±200 kt
+            # sanity clamp), so roll alignment is checkable per cell
+            "u": lambda lo, la: lo * 0.5,
+            "v": lambda lo, la: np.full_like(lo, 999.0),   # clamps to NaN
+        }))
+    d = fb_meso_global._fetch_gfs_upper_hourly(85000)
+    assert d is not None
+    row = d["lon"][0]
+    assert np.all(np.diff(row) > 0), "the folded axis is not one run"
+    assert row[0] == -180.0 and row[-1] == 179.0
+    # every field rolled WITH its axis: u still matches its own longitude
+    want = np.where(d["lon"] < 0, d["lon"] + 360.0, d["lon"]) * 0.5
+    assert np.allclose(d["u"], want), "a field rolled apart from its axis"
+    assert np.isnan(d["v"]).all(), "the sanity clamp went missing"
+
+
+def test_the_hourly_surface_dict_wears_the_blends_units(monkeypatch):
+    """fetch_gfs_sfc's own wire: °F, kt, hPa — blend_surface_models must
+    not be able to tell which road the fringe came in on."""
+    monkeypatch.setattr(fb_meso_global, "_TIME_HOURLY",
+                        (datetime(2026, 9, 6, 6, tzinfo=timezone.utc), 1))
+    monkeypatch.setattr(
+        fb_meso_global, "_gfs_hourly_msgs",
+        lambda params: _hourly_msgs_360({
+            "2t": lambda lo, la: np.full_like(lo, 283.15),   # 10 °C
+            "2d": lambda lo, la: np.full_like(lo, 273.15),   # 0 °C
+            "10u": lambda lo, la: np.full_like(lo, 10.0),    # m/s
+            "10v": lambda lo, la: np.full_like(lo, 0.0),
+            "prmsl": lambda lo, la: np.full_like(lo, 101300.0),
+        }))
+    d = fb_meso_global._fetch_gfs_sfc_hourly([-180, 180, -90, 90])
+    assert d is not None
+    assert abs(float(d["temp"][0, 0]) - 50.0) < 1e-6         # °F
+    assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6     # °F
+    assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3         # kt
+    assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6   # hPa

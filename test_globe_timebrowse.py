@@ -86,9 +86,13 @@ def panel(monkeypatch):
     p._globe_when = None
 
 
+def _base1():
+    return datetime.now(timezone.utc).replace(minute=0, second=0,
+                                              microsecond=0)
+
+
 def _base6():
-    now = datetime.now(timezone.utc).replace(minute=0, second=0,
-                                             microsecond=0)
+    now = _base1()
     return now.replace(hour=(now.hour // 6) * 6)
 
 
@@ -113,22 +117,45 @@ def test_the_rail_rides_the_globe_panes_own_chrome(panel):
     assert panel.globe_time_play.text() == "▶"
 
 
-def test_positions_are_absolute_synoptic_hours(panel, monkeypatch):
-    """Stepping back from live lands on the previous rung of the 00/06/12/
-    18Z ladder — an absolute hour, asked of the launcher by its stamp."""
+def test_positions_are_absolute_hours(panel, monkeypatch):
+    """Stepping back from live lands on the previous top of the hour — the
+    grid is HOURLY now — an absolute hour, asked of the launcher by its
+    stamp."""
     shown = []
     monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
-    target = _base6() - timedelta(hours=6)
+    target = _base1() - timedelta(hours=1)
     panel._owner.frames[("wind300", target.strftime("%Y%m%d%H"))] = "f.html"
-    panel._globe_step(-6)
+    panel._globe_step(-1)
     assert panel._globe_when == target
     assert panel._owner.finds[-1] == ("wind300", target.strftime("%Y%m%d%H"))
     assert shown == ["f.html"], "a built frame must show straight off disk"
     # ...and the next step walks on from the PARKED hour, not from now
-    target2 = target - timedelta(hours=6)
+    target2 = target - timedelta(hours=1)
     panel._owner.frames[("wind300", target2.strftime("%Y%m%d%H"))] = "g.html"
-    panel._globe_step(-6)
+    panel._globe_step(-1)
     assert panel._globe_when == target2
+
+
+def test_a_parcel_product_steps_through_to_its_own_rungs(panel, monkeypatch):
+    """sbcape cannot wear an off-grid hour (the isobaric stack is
+    3-hourly), so ► steps THROUGH the refused hours to the next rung its
+    family serves — one click, not three refusals."""
+    monkeypatch.setattr(panel, "_checked",
+                        lambda: _btn("sbcape", "Surface CAPE"))
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    on_grid = _base1() - timedelta(hours=_base1().hour % 3)
+    panel._globe_when = on_grid
+    panel._globe_step(1)
+    assert panel._globe_when == on_grid + timedelta(hours=3), \
+        "► from a 3-hourly rung must land on the NEXT 3-hourly rung"
+    panel._globe_step(-1)
+    assert panel._globe_when == on_grid, \
+        "◄ must walk back through the refused hours the same way"
+    # a directionless ask (a product click at a parked off-grid hour) is
+    # refused in words instead of silently moved
+    panel._globe_when = on_grid + timedelta(hours=1)
+    panel._globe_go(panel._globe_when)
+    assert "3-hourly" in panel.status.text()
 
 
 def test_a_missing_frame_builds_and_lands_only_if_still_wanted(
@@ -208,7 +235,7 @@ def test_live_overlays_never_drape_a_browsed_hour(panel):
         panel.globe_sat.setChecked(False)
 
 
-def test_the_rota_warms_the_parked_products_neighbors(panel):
+def test_the_rota_warms_the_parked_products_neighbors(panel, monkeypatch):
     assert panel.globe_frames_wanted() == (), \
         "a live rail must not spend background builds on frames"
     target = _base6() - timedelta(hours=6)
@@ -216,8 +243,17 @@ def test_the_rota_warms_the_parked_products_neighbors(panel):
     want = panel.globe_frames_wanted()
     stamps = {s for _sub, s in want}
     assert {sub for sub, _s in want} == {"wind300"}
-    assert stamps == {(target + timedelta(hours=6)).strftime("%Y%m%d%H"),
-                      (target - timedelta(hours=6)).strftime("%Y%m%d%H")}
+    assert stamps == {(target + timedelta(hours=1)).strftime("%Y%m%d%H"),
+                      (target - timedelta(hours=1)).strftime("%Y%m%d%H")}, \
+        "the hourly grid warms the HOURLY neighbors"
+    # a parcel product's neighbors are its own rungs: the next 3-hourly
+    # hour out in each direction, never an hour its family refuses
+    monkeypatch.setattr(panel, "_checked",
+                        lambda: _btn("sbcape", "Surface CAPE"))
+    want = panel.globe_frames_wanted()
+    assert {s for _sub, s in want} == {
+        (target + timedelta(hours=3)).strftime("%Y%m%d%H"),
+        (target - timedelta(hours=3)).strftime("%Y%m%d%H")}
 
 
 # --- the launcher's frame files -------------------------------------------
@@ -361,15 +397,15 @@ def test_playing_widens_the_want_to_the_loop_window(panel, monkeypatch):
     try:
         want = panel.globe_frames_wanted()
         assert {sub for sub, _s in want} == {"wind300"}
-        base = _base6()
+        base = _base1()
         expect = {(base + timedelta(hours=h)).strftime("%Y%m%d%H")
-                  for h in range(-24, 25, 6)}
+                  for h in range(-24, 25)}
         assert {s for _sub, s in want} == expect
-        assert len(want) == 9
-        # nearest to now first — which is the current synoptic hour or the
-        # next one, depending where in the six-hour window now sits
+        assert len(want) == 49, "the hourly loop window is 49 rungs"
+        # nearest to now first — the top of this hour or the next one,
+        # depending where inside the hour now sits
         now = datetime.now(timezone.utc)
-        rungs = [base + timedelta(hours=h) for h in range(-24, 25, 6)]
+        rungs = [base + timedelta(hours=h) for h in range(-24, 25)]
         nearest = min(rungs, key=lambda t: abs((t - now).total_seconds()))
         assert want[0][1] == nearest.strftime("%Y%m%d%H")
     finally:

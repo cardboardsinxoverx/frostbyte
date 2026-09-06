@@ -157,17 +157,46 @@ def supports(subcommand):
 #     all — the Best series would hand back its LAST analysis wearing the
 #     asked-for hour, the exact lie this module exists to refuse).
 #
-# One target, one door: set_valid_time() decides which side of the newest
-# GFS cycle the ask lands on, _apply_time() aims a freshly reset engine
-# inside every builder's borrow, and _release_engine() clears what
-# reset_engine deliberately leaves alone. The GUI's time rail and the CLI's
-# third argument both come through here.
-VALID_STEP_H = 6          # the browse grid: synoptic hours
+# One target, one door: set_valid_time() decides which side of the CLOCK
+# the ask lands on (an hour already lived is the archive, whatever run
+# serves its base — UCAR's relay trails NCEP by hours, and an observed
+# hour must never be dressed as a forecast for it), _apply_time() aims a
+# freshly reset engine inside every builder's borrow, and
+# _release_engine() clears what reset_engine deliberately leaves alone.
+# The GUI's time rail and the CLI's third argument both come through here.
+#
+# THE HOURLY ROAD. The rail steps by the hour, and the Best series cannot:
+# UCAR's GFS 0.25° axis is strictly 3-hourly (probed live 2026-09-06, past
+# and future alike, out to the 384-hour end), and an NCSS ask for 07Z there
+# SNAPS to 06Z and answers — the silently-wrong-sky failure this module
+# exists to refuse. So an OFF-GRID hour (not a multiple of GFS_STEP_H)
+# swaps the GFS base for NOMADS' own hourly files — pgrb2.0p25 posts every
+# hour to F120 — through the same grib-filter door the NAM nest rides,
+# resolved the same way (newest cycle whose posted file lands on the hour).
+# Everything else in the frame is ALREADY hourly and rides unchanged: the
+# ICON/NAM tier resolvers, RAP/HRRR/RTMA, and both obs archives all key on
+# ANALYSIS_DT at hour resolution. Only two things cannot follow: the
+# thickness chart's precip-rate layer (a Best-series NCSS read — dropped on
+# hourly frames, with a log line saying so) and the parcel/composite
+# families (their science is the full isobaric stack, ~200 MB per hourly
+# frame through the filter — they keep the 3-hour ladder, refused off-grid
+# in words; see hour_served).
+VALID_STEP_H = 1          # the browse grid: any top of the hour
+GFS_STEP_H = 3            # the THREDDS collection's own axis (probed)
 PAST_LIMIT_H = 72         # wm._PAST_MAX's own window (UCAR archive depth)
 FUTURE_LIMIT_H = 384      # GFS's horizon, and the Best series' reach
+HOURLY_MAX_FHR = 120      # NOMADS posts hourly steps this far out
 
 _TIME_TARGET = None       # aware target hour, or None = live (path untouched)
-_TIME_LEAD_H = 0          # hours past the newest run; 0 = the archive side
+_TIME_LEAD_H = 0          # hours ahead of NOW; 0 = the observed/archive side
+_TIME_HOURLY = None       # off-grid target's (cycle_dt, fhr) on NOMADS
+
+_GFS_HOURLY_CGI = ("https://nomads.ncep.noaa.gov/cgi-bin/"
+                   "filter_gfs_0p25_1hr.pl")
+_GFS_HOURLY_PUB = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/"
+                   "prod/gfs.{ymd}/{hh:02d}/atmos/")
+_GFS_HOURLY_FILE = "gfs.t{hh:02d}z.pgrb2.0p25.f{fhr:03d}"
+_GFS_HOURLY_CYCLES = (0, 6, 12, 18)
 
 
 def product_stem(subcommand):
@@ -188,28 +217,203 @@ def frame_stem(subcommand, when):
     return f"{product_stem(subcommand)}_v{stamp}"
 
 
-def _newest_run_dt():
-    """The newest GFS cycle on the collection, parsed from the latest.xml
-    dataset name — us_weather_maps._resolve_run's own read, repeated here so
-    a build aimed at an hour can say which side of the model's own 'now'
-    that hour falls on. Falls back to the newest synoptic cycle likely
-    posted (~4 h latency), the same guess _resolve_run makes."""
-    import re
-    from datetime import datetime, timedelta, timezone
+def _off_grid(when):
+    """True when `when` sits between the Best series' 3-hourly rungs — the
+    hours only the NOMADS hourly road can serve honestly."""
+    return when is not None and when.hour % GFS_STEP_H != 0
+
+
+def hour_served(subcommand, when):
+    """Can `subcommand` be built at `when`? "" when yes, else the reason in
+    words — the GUI's rail asks BEFORE spawning a build, and the rota's
+    want list filters on it so no background build is spent failing.
+
+    Deliberately OFFLINE (grid membership and family only): whether the
+    hour's file is actually posted is the build's own business, checked
+    with the network where the network belongs."""
+    if not _off_grid(when):
+        return ""
+    if subcommand in THERMO_PRODUCTS or subcommand in COMPOSITE_PRODUCTS:
+        return ("the parcel and composite products ride the 3-hourly "
+                "isobaric stack — step to a 00/03/06…Z hour for "
+                f"{subcommand}")
+    return ""
+
+
+def _resolve_gfs_hourly(target):
+    """(cycle_dt, fhr) for the NOMADS hourly GFS file landing on `target`:
+    the newest cycle <= target with fhr = whole hours to target in
+    [0, HOURLY_MAX_FHR] whose file is actually posted (HEAD the tiny .idx —
+    _nam3k_resolve's own probe, for the same reason). None when nothing
+    lands there, and the caller says so instead of building a lie."""
+    import requests
+    from datetime import timedelta, timezone
+    key = target.replace(minute=0, second=0, microsecond=0)
+    if key.tzinfo is None:
+        key = key.replace(tzinfo=timezone.utc)
+    for back in range(0, 4):
+        day = key - timedelta(days=back)
+        for hh in sorted(_GFS_HOURLY_CYCLES, reverse=True):
+            cycle = day.replace(hour=hh)
+            if cycle > key:
+                continue
+            fhr = int(round((key - cycle).total_seconds() / 3600.0))
+            if not (0 <= fhr <= HOURLY_MAX_FHR):
+                continue
+            url = (_GFS_HOURLY_PUB.format(ymd=cycle.strftime("%Y%m%d"),
+                                          hh=cycle.hour)
+                   + _GFS_HOURLY_FILE.format(hh=cycle.hour, fhr=fhr)
+                   + ".idx")
+            try:
+                if requests.head(url, timeout=15,
+                                 allow_redirects=True).status_code == 200:
+                    return cycle, fhr
+            except Exception:                                  # noqa: BLE001
+                continue
+    return None
+
+
+def _gfs_hourly_msgs(params):
+    """One grib-filter request against the resolved hourly file, decoded to
+    weather_maps' {shortName: (vals, lats, lons)} — the NAM nest's own
+    download-and-decode, pointed at the GFS. None on any failure."""
+    import os
+    import tempfile
+    import requests
+    import weather_maps as wm
+    cycle, fhr = _TIME_HOURLY
+    p = {"file": _GFS_HOURLY_FILE.format(hh=cycle.hour, fhr=fhr),
+         "dir": f"/gfs.{cycle:%Y%m%d}/{cycle.hour:02d}/atmos"}
+    p.update(params)
+    path = None
     try:
-        from siphon.catalog import TDSCatalog
-        import us_weather_maps as us
-        name = getattr(TDSCatalog(us.GFS_CATALOG).datasets[0], "name", "") or ""
-        m = re.search(r"(\d{8})_(\d{4})", name)
-        if m:
-            return datetime.strptime(
-                m.group(1) + m.group(2), "%Y%m%d%H%M"
-            ).replace(tzinfo=timezone.utc)
+        r = requests.get(_GFS_HOURLY_CGI, params=p, timeout=300)
+        r.raise_for_status()
+        if not r.content.startswith(b"GRIB"):
+            logging.warning("hourly GFS: the grib filter answered without "
+                            "a GRIB; nothing served")
+            return None
+        tf = tempfile.NamedTemporaryFile(suffix=".grib2", delete=False)
+        tf.write(r.content)
+        tf.close()
+        path = tf.name
+        return wm._read_grib_msgs_small(path)
     except Exception as e:                                     # noqa: BLE001
-        logging.warning("time browse: could not read the GFS cycle (%s)", e)
-    guess = datetime.now(timezone.utc) - timedelta(hours=4)
-    return guess.replace(hour=(guess.hour // 6) * 6, minute=0,
-                         second=0, microsecond=0)
+        logging.warning("hourly GFS fetch failed (%s)", e)
+        return None
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def _fold_hourly(msgs):
+    """The grib comes 0..360; the blend mesh runs −180..180. Fold with
+    us_weather_maps' own modulo (180° → −180, so the circle has ONE seam)
+    and ROLL every field onto one ascending run — a mesh that jumps
+    179.75 → −180 mid-array is the dateline bug _fetch_precip_rate_ncss
+    documents. The blend's triangulation would forgive the cut; the roll
+    costs nothing and leaves nothing to forgive."""
+    out = {}
+    roll = None
+    for name, (vals, lats, lons) in msgs.items():
+        lo = ((np.asarray(lons, dtype="float64") + 180.0) % 360.0) - 180.0
+        if roll is None:
+            row = lo[0] if lo.ndim == 2 else lo
+            cut = np.flatnonzero(np.diff(row) < 0)
+            roll = -(int(cut[0]) + 1) if cut.size == 1 else 0
+        out[name] = (np.roll(vals, roll, axis=-1),
+                     np.asarray(lats, dtype="float64"),
+                     np.roll(lo, roll, axis=-1))
+    return out
+
+
+def _fetch_gfs_upper_hourly(level_pa):
+    """The upper-air base for an OFF-GRID hour: HGT/TMP/RH/UGRD/VGRD at
+    `level_pa` from the resolved NOMADS hourly file, in exactly the dict
+    fetch_upper_air_model hands blend_upper_air_models — so the whole
+    blend, tiers and insets included, rides it without knowing."""
+    cycle, fhr = _TIME_HOURLY
+    mb = int(level_pa / 100)
+    logging.info("Fetching hourly GFS 0.25° %d hPa "
+                 "(%s F%03d, NOMADS)...", mb, f"{cycle:%Y-%m-%d %HZ}", fhr)
+    msgs = _gfs_hourly_msgs({f"lev_{mb}_mb": "on", "var_HGT": "on",
+                             "var_TMP": "on", "var_RH": "on",
+                             "var_UGRD": "on", "var_VGRD": "on"})
+    if not msgs or "gh" not in msgs:
+        logging.error("hourly GFS: no usable %d hPa fields", mb)
+        return None
+    msgs = _fold_hourly(msgs)
+
+    def clamp(name, lo, hi):
+        if name not in msgs:
+            return None
+        v = np.asarray(msgs[name][0], dtype="float64")
+        v[(v < lo) | (v > hi)] = np.nan
+        return v
+
+    _v, la, lo = msgs["gh"]
+    logging.info("hourly GFS %d hPa fetched (%s).", mb,
+                 np.asarray(_v).shape)
+    return {"lat": la, "lon": lo,
+            "hgt": clamp("gh", -800, 35000),
+            "temp": clamp("t", 150, 340),
+            "rh": clamp("r", 0, 105),
+            "u": clamp("u", -200, 200),
+            "v": clamp("v", -200, 200)}
+
+
+def _fetch_gfs_sfc_hourly(_extent, buffer=0.0):
+    """fetch_gfs_sfc's dict (°F / kt / hPa — blend_surface_models' wire),
+    off the hourly file: 2 m T/Td, 10 m wind, PRMSL."""
+    cycle, fhr = _TIME_HOURLY
+    logging.info("Fetching hourly GFS 0.25° surface fields "
+                 "(%s F%03d, NOMADS)...", f"{cycle:%Y-%m-%d %HZ}", fhr)
+    msgs = _gfs_hourly_msgs({"lev_2_m_above_ground": "on",
+                             "lev_10_m_above_ground": "on",
+                             "lev_mean_sea_level": "on",
+                             "var_TMP": "on", "var_DPT": "on",
+                             "var_UGRD": "on", "var_VGRD": "on",
+                             "var_PRMSL": "on"})
+    if not msgs or "2t" not in msgs or "prmsl" not in msgs:
+        logging.warning("hourly GFS: no usable surface fields")
+        return None
+    msgs = _fold_hourly(msgs)
+
+    def field(name):
+        return (np.asarray(msgs[name][0], dtype="float64")
+                if name in msgs else None)
+
+    _t, la, lo = msgs["2t"]
+    t_k = field("2t")
+    dp_k = field("2d")
+    u_ms, v_ms = field("10u"), field("10v")
+    return {"lat": la, "lon": lo,
+            "temp": (t_k - 273.15) * 9.0 / 5.0 + 32.0,
+            "dewpoint": ((dp_k - 273.15) * 9.0 / 5.0 + 32.0
+                         if dp_k is not None else np.full_like(t_k, np.nan)),
+            "u": u_ms * 1.94384 if u_ms is not None else None,
+            "v": v_ms * 1.94384 if v_ms is not None else None,
+            "pressure": field("prmsl") / 100.0}
+
+
+def _fetch_gfs_pwat_hourly(_extent):
+    """blend_pwat_tiered's GFS dict ('pwat' in mm) off the hourly file."""
+    cycle, fhr = _TIME_HOURLY
+    logging.info("Fetching hourly GFS 0.25° PWAT "
+                 "(%s F%03d, NOMADS)...", f"{cycle:%Y-%m-%d %HZ}", fhr)
+    msgs = _gfs_hourly_msgs({
+        "lev_entire_atmosphere_(considered_as_a_single_layer)": "on",
+        "var_PWAT": "on"})
+    if not msgs or "pwat" not in msgs:
+        logging.warning("hourly GFS: no usable PWAT field")
+        return None
+    msgs = _fold_hourly(msgs)
+    vals, la, lo = msgs["pwat"]
+    return {"lat": la, "lon": lo,
+            "pwat": np.asarray(vals, dtype="float64")}
 
 
 def set_valid_time(spec):
@@ -217,12 +421,12 @@ def set_valid_time(spec):
     return to the live path). `spec` is YYYYMMDDHH (UTC) or a datetime.
 
     Raises on an hour the feeds cannot honestly serve — behind the archive
-    window or beyond the model's horizon — so the caller's status line says
-    why, instead of a frame quietly wearing the wrong sky. Returns the
-    resolved target."""
-    global _TIME_TARGET, _TIME_LEAD_H
+    window, beyond the model's horizon, or an hourly rung no posted NOMADS
+    file lands on — so the caller's status line says why, instead of a
+    frame quietly wearing the wrong sky. Returns the resolved target."""
+    global _TIME_TARGET, _TIME_LEAD_H, _TIME_HOURLY
     if spec is None:
-        _TIME_TARGET, _TIME_LEAD_H = None, 0
+        _TIME_TARGET, _TIME_LEAD_H, _TIME_HOURLY = None, 0, None
         return None
     from datetime import datetime, timedelta, timezone
     t = spec
@@ -240,19 +444,42 @@ def set_valid_time(spec):
         raise ValueError(
             f"{t:%d %b %HZ} is beyond the GFS's {FUTURE_LIMIT_H}-hour "
             f"horizon")
-    run = _newest_run_dt()
-    lead = (t - run).total_seconds() / 3600.0
+    hourly = None
+    if _off_grid(t):
+        # An hour between the Best series' rungs: only the NOMADS hourly
+        # files serve it, so resolve the landing cycle NOW — the CLI fails
+        # in one sentence instead of five families deep into a build.
+        hourly = _resolve_gfs_hourly(t)
+        if hourly is None:
+            raise ValueError(
+                f"no posted hourly GFS file lands on {t:%d %b %HZ} — the "
+                f"hourly steps reach about {HOURLY_MAX_FHR} h past the "
+                f"newest cycle; the 3-hour ladder (00/03/06…Z) goes the "
+                f"rest of the way")
+    # The archive/forecast boundary is NOW, not the newest relayed run.
+    # UCAR's relay trails NCEP by hours, and an OBSERVED hour must never
+    # be dressed as a forecast for it: its obs exist in the archives, and
+    # the tier resolvers land on it (or drop out, probed) — the same
+    # short-lead-plus-observations claim the LIVE page makes about now.
+    # Only an hour still ahead of the clock is a forecast, and gets the
+    # single-model, nothing-measured treatment.
+    lead = (t - now).total_seconds() / 3600.0
     _TIME_TARGET = t
-    _TIME_LEAD_H = int(round(lead)) if lead > 0 else 0
-    logging.info("time browse: valid %s — %s", f"{t:%Y-%m-%d %HZ}",
-                 (f"forecast, +{_TIME_LEAD_H} h past the {run:%HZ} run"
-                  if _TIME_LEAD_H else "archive (full blend + archived obs)"))
+    _TIME_LEAD_H = max(1, int(round(lead))) if lead > 0 else 0
+    _TIME_HOURLY = hourly
+    logging.info(
+        "time browse: valid %s — %s%s", f"{t:%Y-%m-%d %HZ}",
+        (f"forecast, +{_TIME_LEAD_H} h from now"
+         if _TIME_LEAD_H else "archive (full blend + archived obs)"),
+        (f"; hourly rung, GFS base off NOMADS {hourly[0]:%HZ} F{hourly[1]:03d}"
+         if hourly else ""))
     return t
 
 
 def _forecast_frame():
-    """True when the target sits past the newest run — the single-model,
-    nothing-measured-yet side of the axis."""
+    """True when the target is still ahead of the clock — the single-model,
+    nothing-measured-yet side of the axis. An hour already lived is the
+    archive whatever run happens to serve its base (see set_valid_time)."""
     return _TIME_TARGET is not None and _TIME_LEAD_H > 0
 
 
@@ -271,16 +498,38 @@ def _apply_time(wm, us=None):
         # A FORECAST frame: the analysis-only tiers gate themselves on this
         # (blend_upper_air_models says so out loud in the log).
         wm.FORECAST_HOUR = _TIME_LEAD_H
+    if _TIME_HOURLY is not None:
+        # An hourly rung: the Best series has no such hour, so the GFS base
+        # swaps for the NOMADS hourly file. fetch_upper_air_model is a
+        # sanctioned engine hook (reset_engine restores it), and everything
+        # downstream — the blend, the tiers, the insets — rides it blind.
+        wm.fetch_upper_air_model = _fetch_gfs_upper_hourly
     if us is not None:
-        # The thickness chart's precip layer: the global patch injects
-        # us._apply_fhr, a hook keyed to an FHR this road never sets — with
-        # the hook gone, _fetch_precip_rate_ncss falls back to
-        # _apply_analysis_time and the layer lands on the target hour.
-        wm.fetch_precip_rate = (lambda extent: wm._fetch_precip_rate_ncss(
-            us.GFS_CATALOG, extent, None))
+        if _TIME_HOURLY is not None:
+            # The precip-rate layer is a Best-series NCSS read and the Best
+            # axis has no hourly rungs to give it — an ask there would snap
+            # three hours sideways. Optional exactly like the chart's, so
+            # it sits an hourly frame out and the log says why.
+            def _no_pcp(_extent):
+                logging.info("precip layer: the 3-hourly feed has no "
+                             "hourly rung here; skipped on this frame")
+                return None
+            wm.fetch_precip_rate = _no_pcp
+        else:
+            # The thickness chart's precip layer: the global patch injects
+            # us._apply_fhr, a hook keyed to an FHR this road never sets —
+            # with the hook gone, _fetch_precip_rate_ncss falls back to
+            # _apply_analysis_time and the layer lands on the target hour.
+            wm.fetch_precip_rate = (lambda extent:
+                                    wm._fetch_precip_rate_ncss(
+                                        us.GFS_CATALOG, extent, None))
+    # An hourly frame names its landing run: the base there is the newest
+    # cycle's short lead, not a Best-series analysis, and the plate says so.
+    tag = (f" (GFS {_TIME_HOURLY[0]:%HZ} run F{_TIME_HOURLY[1]:03d})"
+           if _TIME_HOURLY is not None else "")
     if _TIME_LEAD_H > 0:
-        return f" · GFS forecast +{_TIME_LEAD_H} h"
-    return " · archive"
+        return f" · GFS forecast +{_TIME_LEAD_H} h" + tag
+    return " · archive" + tag
 
 
 def _release_engine(wm):
@@ -1027,7 +1276,10 @@ def build_sfc_tile():
         rap = None if fcst else wm.fetch_rap_full(ext)
         hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
         rtma = None if fcst else wm.fetch_rtma_sfc(ext)
-        gfs = wm.fetch_gfs_sfc(ext, buffer=0.0)
+        # an hourly rung's fringe comes off the NOMADS hourly file — the
+        # Best series has no such hour to give fetch_gfs_sfc
+        gfs = (_fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
+               else wm.fetch_gfs_sfc(ext, buffer=0.0))
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
         del rap, hrrr, rtma, gfs
@@ -1099,6 +1351,9 @@ def emit_for(out_dir, subcommand):
     established path and filenames (global_300mb / global_200mb); everything
     else files as global_<subcommand>.html beside them — 🧵 Last's glob
     covers both. Returns the path."""
+    why = hour_served(subcommand, _TIME_TARGET)
+    if why:
+        raise ValueError(why)
     if subcommand in JET_PRODUCTS:
         return emit(out_dir, JET_PRODUCTS[subcommand])
     if subcommand == SFC_PRODUCT:
@@ -1342,7 +1597,8 @@ def build_sfc_extra_tile(sub):
         rap = None if fcst else wm.fetch_rap_full(ext)
         hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
         rtma = None if fcst else wm.fetch_rtma_sfc(ext)
-        gfs = wm.fetch_gfs_sfc(ext, buffer=0.0)
+        gfs = (_fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
+               else wm.fetch_gfs_sfc(ext, buffer=0.0))
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_dp is None:
@@ -1397,7 +1653,8 @@ def build_pwat_tile():
         fcst = _forecast_frame()
         hrrr = None if fcst else wm.fetch_hrrr_sfc(ext)
         rap = None if fcst else wm.fetch_rap_full(ext)
-        gfs = wm.fetch_gfs_pwat(ext)
+        gfs = (_fetch_gfs_pwat_hourly(ext) if _TIME_HOURLY is not None
+               else wm.fetch_gfs_pwat(ext))
         grid_y, grid_x, pwat_mm = wm.blend_pwat_tiered(hrrr, rap, gfs, ext)
         del hrrr, rap, gfs
         if pwat_mm is None:
