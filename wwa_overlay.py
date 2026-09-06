@@ -53,6 +53,7 @@ import requests
 import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 import matplotlib.colors as mcolors
+from matplotlib.path import Path as MplPath
 import cartopy.crs as ccrs
 from shapely.geometry import Polygon as ShpPolygon, Point as ShpPoint
 from shapely.ops import unary_union
@@ -832,10 +833,13 @@ def identity_fields(p):
     }
 
 
-def _alert_record(p, rings, zone=False):
+def _alert_record(p, rings, zone=False, holes=None):
     """The per-alert dict every draw/summary path consumes: geometry + styling
     (event / severity / color / rank / rings) alongside the identity and text
     fields a chart panel or terminal summary prints (see identity_fields).
+    `holes` is aligned with `rings` -- holes[i] lists the interior rings
+    punched out of rings[i] -- and is present on every record (empty for the
+    storm polygons, which never have any) so no consumer has to ask.
     Pure -- no network."""
     event = p.get("event", "") or ""
     return {
@@ -846,6 +850,7 @@ def _alert_record(p, rings, zone=False):
                                     p.get("headline", ""), p.get("description", "")),
         "rank": _SEVERITY_RANK.get(event, 10),
         "rings": rings,
+        "holes": holes if holes is not None else [[] for _ in rings],
         "zone": zone,
         **identity_fields(p),
     }
@@ -976,15 +981,23 @@ def _resolve_zone_geoms(zone_ids, timeout=15):
 
 
 def _shape_rings(geom):
-    """Exterior rings of a shapely Polygon/MultiPolygon as [(lon,lat),...] lists."""
+    """(rings, holes) of a shapely Polygon/MultiPolygon as parallel lists:
+    rings[i] is an exterior [(lon,lat),...] and holes[i] the list of interior
+    rings punched out of it. The interiors are not a nicety -- the marine
+    zones around an island UNION to an annulus (PHZ110-113 make a ring of
+    water around Kauai), and dropping the interior ring painted the one piece
+    of ground the alert explicitly does not cover."""
     if geom is None or geom.is_empty:
-        return []
+        return [], []
     if geom.geom_type == "Polygon":
-        return [list(geom.exterior.coords)]
-    if geom.geom_type in ("MultiPolygon", "GeometryCollection"):
-        return [list(g.exterior.coords) for g in geom.geoms
-                if getattr(g, "geom_type", "") == "Polygon"]
-    return []
+        polys = [geom]
+    elif geom.geom_type in ("MultiPolygon", "GeometryCollection"):
+        polys = [g for g in geom.geoms
+                 if getattr(g, "geom_type", "") == "Polygon"]
+    else:
+        return [], []
+    return ([list(g.exterior.coords) for g in polys],
+            [[list(i.coords) for i in g.interiors] for g in polys])
 
 
 def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
@@ -1044,14 +1057,93 @@ def _build_zone_alerts(feats, extent, timeout=15, keep=None, statements=True,
                 alerts.append(_alert_record(p, rings))
             continue
         try:
-            rings = _shape_rings(unary_union(polys))
+            rings, holes = _shape_rings(unary_union(polys))
         except Exception:
-            rings = [list(pp.exterior.coords) for pp in polys]
-        rings = [rr for rr in rings if _ring_hits_extent(rr, extent)]
-        if not rings:
+            rings, holes = [list(pp.exterior.coords) for pp in polys], None
+        holes = holes or [[] for _ in rings]
+        # Extent-filter by POLYGON, not by ring: a hole belongs to its
+        # exterior and goes (or stays) with it.
+        keep_ix = [i for i, rr in enumerate(rings) if _ring_hits_extent(rr, extent)]
+        if not keep_ix:
             continue
-        alerts.append(_alert_record(p, rings, zone=True))
+        alerts.append(_alert_record(p, [rings[i] for i in keep_ix], zone=True,
+                                    holes=[holes[i] for i in keep_ix]))
     return alerts
+
+
+# UGC prefixes that mark a MARINE zone (coastal waters, offshore, Great
+# Lakes). The 3rd-char Z/C split says forecast-vs-county; it does not say
+# wet-vs-dry -- that is the first two letters.
+_MARINE_UGC_PREFIXES = frozenset({
+    "AM", "AN", "GM", "LC", "LE", "LH", "LM", "LO", "LS",
+    "PH", "PK", "PM", "PS", "PZ", "SL",
+})
+
+
+def fetch_tc_zone_geoms(events=None, timeout=20, land_only=True):
+    """The active coastal-TC watches/warnings as [(event, shapely_geom)],
+    one entry per alert, ZONE-resolved.
+
+    For the NHC cone charts: the alerts feed attaches a ~20-vertex courtesy
+    sketch to these zone products, and a chart that draws it paints Niihau
+    as a lump. The zones are the product (see COASTAL_TC_EVENTS); their
+    union hugs the coastline the base map draws, and staying in shapely the
+    whole way keeps any holes the union has. The attached sketch is only
+    the per-alert fallback for a zone endpoint that will not answer.
+
+    `land_only` drops the alerts whose zones are all marine: on the cone
+    chart the water carries NHC's own coastal-breakpoint layer, and an
+    ocean-sized opaque fill would bury the map it is warning about.
+    Best-effort: returns [] rather than raising."""
+    evs = tuple(events) if events else tuple(sorted(COASTAL_TC_EVENTS))
+    try:
+        feats = _fetch_active_features(evs, timeout)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("TC zone geoms: alerts fetch failed (%s)", e)
+        return []
+    per, ids = [], set()
+    for f in feats:
+        p = f.get("properties", {}) or {}
+        event = p.get("event", "") or ""
+        if event not in evs:
+            continue
+        zids = [u.rstrip("/").split("/")[-1]
+                for u in (p.get("affectedZones") or [])]
+        zids = [z for z in zids if z]
+        if land_only:
+            zids = [z for z in zids if z[:2] not in _MARINE_UGC_PREFIXES]
+            if not zids:
+                continue              # marine-only: the breakpoint layer's job
+        if not zids and f.get("geometry") is None:
+            continue
+        ids.update(zids)
+        per.append((event, zids, f.get("geometry")))
+    geoms = _resolve_zone_geoms(sorted(ids), timeout=min(timeout, 15)) if ids else {}
+    out = []
+    for event, zids, cap in per:
+        polys = []
+        for zid in zids:
+            for ring in geoms.get(zid, []):
+                if len(ring) >= 3:
+                    try:
+                        polys.append(ShpPolygon(ring).buffer(0))
+                    except Exception:
+                        pass
+        geom = None
+        if polys:
+            try:
+                geom = unary_union(polys)
+            except Exception:
+                geom = None
+        if geom is None and cap is not None:
+            try:
+                from shapely.geometry import shape as _shape
+                geom = _shape(cap)
+            except Exception:
+                geom = None
+        if geom is not None and not geom.is_empty:
+            out.append((event, geom))
+    return out
 
 
 def fetch_zone_alerts(extent, timeout=20, events=None, statements=True,
@@ -1360,6 +1452,52 @@ def seed_spots(ax, extent, points, *, chars=9):
     return [(float(lo), float(la), cw, ch) for lo, la in points]
 
 
+def _ring_signed_area(ring):
+    """Shoelace sum (doubled): > 0 means counterclockwise. Works whether or
+    not the ring repeats its first point at the end."""
+    s = 0.0
+    n = len(ring)
+    for i in range(n):
+        x0, y0 = ring[i][0], ring[i][1]
+        x1, y1 = ring[(i + 1) % n][0], ring[(i + 1) % n][1]
+        s += x0 * y1 - x1 * y0
+    return s
+
+
+def _poly_path(ring, holes=()):
+    """One fillable matplotlib Path: `ring` minus its `holes`, as subpaths of
+    a single compound path. Winding is ENFORCED (exterior counterclockwise,
+    holes clockwise) rather than trusted, because every matplotlib backend
+    fills by the nonzero rule, under which a hole wound the same way as its
+    exterior fills right back in -- and neither the GeoJSON feeds nor a
+    shapely union promise an orientation. Returns None when the exterior
+    itself is degenerate (nothing honest to fill).
+
+    For DRAWING only: the returned path's contains_point ignores winding
+    (it answers "in any subpath?"), so hit-testing must ask the rings
+    individually -- inside the exterior and inside no hole -- the way the
+    globe's hazardAt does."""
+    def _pts(r, ccw):
+        pts = [(float(q[0]), float(q[1])) for q in r]
+        if len(pts) >= 2 and pts[0] == pts[-1]:
+            pts = pts[:-1]                       # CLOSEPOLY closes it below
+        if len(pts) < 3:
+            return None
+        if (_ring_signed_area(pts) > 0) != ccw:
+            pts.reverse()
+        return pts
+    ext = _pts(ring, True)
+    if ext is None:
+        return None
+    verts, codes = [], []
+    for pts in [ext] + [p for p in (_pts(h, False) for h in holes or ())
+                        if p is not None]:
+        verts += pts + [pts[0]]
+        codes += ([MplPath.MOVETO] + [MplPath.LINETO] * (len(pts) - 1)
+                  + [MplPath.CLOSEPOLY])
+    return MplPath(verts, codes)
+
+
 def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
                 accent="#00BFFF", label_statements=True,
                 tag_zorder=TAG_ZORDER, label_warnings=True, label_limit=10,
@@ -1411,12 +1549,21 @@ def draw_alerts(ax, alerts, extent=None, *, legend=True, zorder=6.0,
         if is_warn:
             stroke.append(pe.withStroke(linewidth=lw + 1.7, foreground="white",
                                         **_ROUND_JOIN))
-        for ring in a["rings"]:
-            ax.add_patch(mpatches.Polygon(
-                ring, closed=True, facecolor=color, edgecolor="none",
+        holes = a.get("holes") or ()
+        for k, ring in enumerate(a["rings"]):
+            # One compound path per polygon, the interior rings riding as
+            # subpaths: the fill leaves them empty and the outline strokes
+            # their rims too -- an annular marine alert draws the island's
+            # coast exactly because that coast is its own inner boundary.
+            # (Hatch follows the fill logic, so a hatched hole stays bare.)
+            path = _poly_path(ring, holes[k] if k < len(holes) else ())
+            if path is None:
+                continue
+            ax.add_patch(mpatches.PathPatch(
+                path, facecolor=color, edgecolor="none",
                 alpha=fill_a, zorder=zorder, transform=ccrs.PlateCarree()))
-            outline = mpatches.Polygon(
-                ring, closed=True, facecolor="none", edgecolor=color,
+            outline = mpatches.PathPatch(
+                path, facecolor="none", edgecolor=color,
                 linewidth=lw, alpha=1.0, zorder=zorder + 0.02, hatch=hatch,
                 linestyle=ls, transform=ccrs.PlateCarree(), **_ROUND_JOIN)
             outline.set_path_effects(stroke)

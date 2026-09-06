@@ -2776,8 +2776,11 @@ def ofcl_atcf_from_tcm(tcm_text, storm_id, expected_cycle):
 
 async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
     """NHC coastal watches/warnings, drawn under the track (z 3.5-3.8). Two sources:
-      1) NWS Alerts API -- live INLAND zone polygons for US territory (the NHC 5-day ZIP
-         only carries coastal breakpoints).
+      1) NWS Alerts API, ZONE-RESOLVED -- the feed attaches a ~20-vertex courtesy sketch
+         to these zone products (Niihau as a lump), so wwa_overlay.fetch_tc_zone_geoms
+         rebuilds each alert from its zones and the fill hugs the actual coastline.
+         Land zones only; US territory (the NHC 5-day ZIP only carries coastal
+         breakpoints, and the marine watches are that layer's job).
       2) NHC GIS 5-day forecast ZIP -- the coastal breakpoint lines/polygons, keyed by the
          TCWW code (HWR/HWA/TWR/TWA). This is what covers international coastlines
          (Mexico, Cuba, the Bahamas...) that the NWS API doesn't.
@@ -2786,40 +2789,32 @@ async def fetch_and_plot_wwa(ax, storm_id, adv_num, session, transform):
     from shapely.geometry import shape   # ships with cartopy
     drew = False
 
-    nws_url = ("https://api.weather.gov/alerts/active?event=Hurricane%20Warning,"
-               "Hurricane%20Watch,Tropical%20Storm%20Warning,Tropical%20Storm%20Watch")
     try:
-        async with session.get(nws_url, headers={'User-Agent': 'FrostByte/1.0'}) as response:
-            if response.status == 200:
-                data = await response.json()
-                _n = 0
-                for feature in data.get('features', []):
-                    event = feature['properties'].get('event', '')
-                    geom = feature.get('geometry')
-                    if not geom:
-                        continue
-                    try:
-                        poly = shape(geom)
-                        # Inland WFO-issued alert zones are drawn OPAQUE (alpha=1.0) so they
-                        # carry the same visual weight as NHC's bold coastal WWA breakpoints
-                        # below -- the old alpha=0.4 left them looking washed-out and secondary.
-                        if 'Hurricane Warning' in event:
-                            ax.add_geometries([poly], transform, facecolor='red', edgecolor='black', linewidth=0.5, alpha=1.0, zorder=3.7)
-                        elif 'Tropical Storm Warning' in event:
-                            ax.add_geometries([poly], transform, facecolor='blue', edgecolor='black', linewidth=0.5, alpha=1.0, zorder=3.8)
-                        elif 'Hurricane Watch' in event:
-                            ax.add_geometries([poly], transform, facecolor='magenta', edgecolor='black', linewidth=0.5, alpha=1.0, zorder=3.5)
-                        elif 'Tropical Storm Watch' in event:
-                            ax.add_geometries([poly], transform, facecolor='yellow', edgecolor='black', linewidth=0.5, alpha=1.0, zorder=3.6)
-                        else:
-                            continue
-                        drew = True; _n += 1
-                    except Exception:
-                        continue
-                if _n:
-                    print(f"[DEBUG] WWA: drew {_n} inland zone polygon(s) from the NWS Alerts API.")
+        import wwa_overlay
+        _zone_geoms = await asyncio.to_thread(
+            wwa_overlay.fetch_tc_zone_geoms,
+            ('Hurricane Warning', 'Hurricane Watch',
+             'Tropical Storm Warning', 'Tropical Storm Watch'))
     except Exception as e:
-        print(f"[DEBUG] WWA: NWS Alerts API skipped ({e}).")
+        print(f"[DEBUG] WWA: NWS zone geometry skipped ({e}).")
+        _zone_geoms = []
+    # Drawn OPAQUE (alpha=1.0) so they carry the same visual weight as NHC's
+    # bold coastal WWA breakpoints below -- the old alpha=0.4 left them
+    # looking washed-out and secondary.
+    _zstyles = {'Hurricane Warning': ('red', 3.7),
+                'Tropical Storm Warning': ('blue', 3.8),
+                'Hurricane Watch': ('magenta', 3.5),
+                'Tropical Storm Watch': ('yellow', 3.6)}
+    _n = 0
+    for _event, _zgeom in _zone_geoms:
+        _fc, _zo = _zstyles.get(_event, (None, None))
+        if _fc is None:
+            continue
+        ax.add_geometries([_zgeom], transform, facecolor=_fc, edgecolor='black',
+                          linewidth=0.5, alpha=1.0, zorder=_zo)
+        drew = True; _n += 1
+    if _n:
+        print(f"[DEBUG] WWA: drew {_n} zone-resolved alert area(s) from the NWS API.")
 
     # NHC GIS coastal breakpoints (the [storm]_5day_[adv].zip 'ww' shapefile).
     urls_to_try = []

@@ -455,6 +455,152 @@ def test_the_cap_sketch_survives_a_dead_zone_endpoint():
     assert len(alerts) == 1, "the light path lost its watch"
 
 
+ZONE_CACHE = os.path.join(HERE, "cache", "nws_zone_geom.json")
+KAUAI_WATERS = ("PHZ110", "PHZ111", "PHZ112", "PHZ113")
+LIHUE = (-159.37, 21.97)           # on Kauai, inside the marine union's hole
+WINDWARD = (-159.6, 22.35)         # off the north shore, genuinely covered
+
+
+def _kauai_zone_geoms():
+    zones = json.load(open(ZONE_CACHE))
+    return {z: zones[z] for z in KAUAI_WATERS}
+
+
+def _marine_tc_feat():
+    """A marine-only Tropical Storm Watch on the waters around Kauai: no CAP
+    polygon, no land zone -- the case a co-issued land watch usually masks."""
+    return {"geometry": None,
+            "properties": {"event": "Tropical Storm Watch",
+                           "severity": "Moderate", "headline": "h",
+                           "description": "d",
+                           "senderName": "NWS Honolulu HI",
+                           "affectedZones": [
+                               "https://api.weather.gov/zones/forecast/" + z
+                               for z in KAUAI_WATERS]}}
+
+
+@pytest.mark.skipif(not os.path.exists(ZONE_CACHE), reason="no zone cache")
+def test_a_marine_union_keeps_the_island_it_rings():
+    """PHZ110-113 are the waters AROUND Kauai: their union is an annulus and
+    the island is its interior ring. _shape_rings used to return exteriors
+    only, so a marine-only tropical watch filled the island it explicitly
+    does not cover -- masked in the field only because a land watch usually
+    rides along."""
+    import wwa_overlay as W
+    with mock.patch.object(W, "_resolve_zone_geoms",
+                           return_value=_kauai_zone_geoms()):
+        alerts = W._build_zone_alerts([_marine_tc_feat()], [-161, -158, 21, 23])
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert a["zone"] is True
+    assert len(a["holes"]) == len(a["rings"]) == 1
+    assert a["holes"][0], "the union's interior ring was dropped"
+    # The hole IS the island: Lihue sits inside both rings (so an
+    # exteriors-only consumer would paint it), the windward water point
+    # inside the exterior alone. Per-ring tests, because a compound path's
+    # own contains_point cannot see holes (see _poly_path).
+    from matplotlib.path import Path
+    ext, hs = a["rings"][0], a["holes"][0]
+    assert Path(ext).contains_point(LIHUE)
+    assert any(Path(h).contains_point(LIHUE) for h in hs), \
+        "Lihue painted as covered"
+    assert Path(ext).contains_point(WINDWARD)
+    assert not any(Path(h).contains_point(WINDWARD) for h in hs)
+
+
+def test_the_fill_path_holds_its_hole_whatever_the_winding():
+    """matplotlib backends fill by the nonzero rule, under which a hole
+    wound the SAME way as its exterior fills right back in -- and a
+    compound path's contains_point cannot see holes at all, so the only
+    honest check is the RENDER. _poly_path must enforce opposite winding
+    however the rings arrive: GeoJSON promises RFC 7946 orientation and
+    the feeds do not keep it, and shapely promises nothing at all."""
+    import wwa_overlay as W
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import PathPatch
+    sq = [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]
+    hole = [[4, 4], [6, 4], [6, 6], [4, 6], [4, 4]]
+    for h in (hole, hole[::-1]):
+        for ext in (sq, sq[::-1]):
+            path = W._poly_path(ext, [h])
+            fig = plt.figure(figsize=(2, 2), dpi=50, facecolor="white")
+            try:
+                ax = fig.add_axes([0, 0, 1, 1])
+                ax.set_xlim(0, 10); ax.set_ylim(0, 10); ax.axis("off")
+                ax.add_patch(PathPatch(path, facecolor="black",
+                                       edgecolor="none"))
+                fig.canvas.draw()
+                buf = np.asarray(fig.canvas.buffer_rgba())
+                mid = buf[buf.shape[0] // 2, buf.shape[1] // 2, 0]
+                body = buf[buf.shape[0] // 2, int(buf.shape[1] * 0.15), 0]
+                assert mid == 255, "the hole filled back in"
+                assert body == 0, "the polygon itself did not fill"
+            finally:
+                plt.close(fig)
+    assert W._poly_path(sq[:2]) is None, "a degenerate exterior must not fill"
+
+
+@pytest.mark.skipif(not os.path.exists(ZONE_CACHE), reason="no zone cache")
+def test_the_drawn_chart_leaves_the_island_unpainted():
+    """The pixels themselves: draw_alerts over Kauai with the annular marine
+    watch, and the island's middle stays paper-white while the windward
+    waters wear the fill. Census of the render, not of the intent."""
+    import wwa_overlay as W
+    import matplotlib.pyplot as plt
+    import cartopy.crs as ccrs
+    with mock.patch.object(W, "_resolve_zone_geoms",
+                           return_value=_kauai_zone_geoms()):
+        alerts = W._build_zone_alerts([_marine_tc_feat()], [-161, -158, 21, 23])
+    fig = plt.figure(figsize=(4, 3), dpi=100, facecolor="white")
+    try:
+        ax = fig.add_axes([0, 0, 1, 1], projection=ccrs.PlateCarree())
+        ax.set_extent([-160.9, -158.3, 21.1, 22.9], crs=ccrs.PlateCarree())
+        ax.patch.set_facecolor("white")
+        assert W.draw_alerts(ax, alerts, legend=False, label_warnings=False) == 1
+        fig.canvas.draw()
+        buf = np.asarray(fig.canvas.buffer_rgba())
+
+        def px(lon, lat):
+            x, y = ax.transData.transform((lon, lat))
+            return buf[buf.shape[0] - 1 - int(round(y)), int(round(x)), :3]
+
+        island = px(-159.5, 22.05)      # mid-island, clear of the coast rim
+        water = px(*WINDWARD)
+        assert (island.astype(int) > 246).all(), island
+        assert (water.astype(int) < 246).any(), water
+    finally:
+        plt.close(fig)
+
+
+def test_the_wire_ships_the_hole_with_its_ring():
+    """fb_globe_overlays hands the browser the interior rings ALIGNED with
+    their exteriors -- and only when there are any, because ~250 alerts on
+    the national wire must not pay bytes for stacks of empty lists."""
+    import wwa_overlay as W
+    annulus = {"event": "Gale Warning", "color": "#DDA0DD",
+               "severity": "Moderate", "id": "x", "headline": "h",
+               "office": "PHFO", "zone": True, "rank": 5,
+               "rings": [[[-160.0, 21.0], [-158.5, 21.0], [-158.5, 23.0],
+                          [-160.0, 23.0], [-160.0, 21.0]]],
+               "holes": [[[[-159.7, 21.8], [-159.2, 21.8], [-159.2, 22.3],
+                           [-159.7, 22.3], [-159.7, 21.8]]]]}
+    plain = dict(annulus, id="y", holes=[[]],
+                 rings=[[[-100.0, 30.0], [-99.0, 30.0], [-99.0, 31.0],
+                         [-100.0, 31.0], [-100.0, 30.0]]])
+    with mock.patch.object(W, "fetch_alerts",
+                           return_value=([annulus, plain], "20:42 UTC")), \
+         mock.patch.object(W, "fetch_spc_watches", return_value=[]), \
+         mock.patch.object(W, "fetch_spc_mcds", return_value=[]), \
+         mock.patch.object(W, "fetch_wpc_mpds", return_value=[]):
+        out = GO.nws([-180, -60, 5, 75])
+    got = {a["id"]: a for a in out["alerts"]}
+    assert set(got) == {"x", "y"}
+    assert len(got["x"]["holes"]) == len(got["x"]["rings"]) == 1
+    assert len(got["x"]["holes"][0]) == 1
+    assert len(got["x"]["holes"][0][0]) >= 4
+    assert "holes" not in got["y"], "an empty hole list shipped"
+
+
 def test_a_world_ask_narrows_the_hazards_to_the_nws(monkeypatch):
     """The alert feeds are US products. A global overlay must not hand the
     whole planet to fetch_alerts and filter 250 alerts against the Indian
@@ -1151,6 +1297,35 @@ def test_the_hover_names_the_hazard_under_the_cursor(page):
     assert got["nowhere"] is None
 
 
+def test_the_globe_leaves_the_island_out_of_an_annular_alert(page):
+    """Both consumers of a hole, in the viewer itself: the canvas fill rides
+    the interior ring in the SAME path (one evenodd fill, so the island
+    stays bare), and the hover refuses to name the alert inside its own
+    hole while still naming it over the water."""
+    got = _run(page, """
+      var B2 = JSON.parse(JSON.stringify(BUNDLE));
+      B2.nws.alerts = [{event: "Gale Warning", color: "#DDA0DD",
+                        tier: "warning", stamp: "", dash: false,
+                        office: "PHFO", id: "PHFO GL.W #1", headline: "h",
+                        rings: [[[-86, 31], [-82, 31], [-82, 35],
+                                 [-86, 35], [-86, 31]]],
+                        holes: [[[[-84.5, 32.5], [-83.5, 32.5], [-83.5, 33.5],
+                                  [-84.5, 33.5], [-84.5, 32.5]]]]}];
+      r.window.FB_OVERLAY(B2);
+      reset();
+      r.window.FB_LAYER('wwa', true);
+      var ev = ops().filter(o => o.op === 'fill' &&
+                            o.args[0] === 'evenodd').length;
+      console.log(JSON.stringify({
+        island: r.window.FB_HAZARD_AT(-84, 33),
+        water: r.window.FB_HAZARD_AT(-85.5, 34.5),
+        evenodd: ev}));
+    """)
+    assert got["island"] is None, "the hover names the alert inside its hole"
+    assert got["water"] and got["water"].startswith("Gale Warning")
+    assert got["evenodd"] >= 1, "the hole did not ride the fill path"
+
+
 # ---------------------------------------------------------------------------
 # The panel
 # ---------------------------------------------------------------------------
@@ -1562,3 +1737,33 @@ def test_without_a_scale_the_layer_falls_back_to_the_thermometer():
     cold = np.full((60, 60), -50.0)
     assert (GO._cloud_rgba(cold, ok)[..., 3]
             == GO._cloud_rgba(cold, ok, ppd=10.0)[..., 3]).all()
+
+
+def test_the_cone_charts_get_zone_geometry_too():
+    """fetch_tc_zone_geoms feeds tropical_atl/epac's fetch_and_plot_wwa: the
+    same courtesy-sketch trap, cured with the same zone resolve -- kept in
+    shapely so the fill hugs the coast and keeps its holes. Marine-only
+    alerts stay off (the water is NHC's breakpoint layer's job), and a dead
+    zone endpoint falls back to the sketch instead of a blank chart."""
+    import wwa_overlay as W
+    dense = [[-160.2 + 0.0035 * i, 21.8 + (0.004 if i % 2 else 0.0)]
+             for i in range(40)]
+    dense += [[-160.06, 22.05], [-160.2, 22.05], dense[0]]
+    marine = {"geometry": None,
+              "properties": {"event": "Tropical Storm Watch",
+                             "affectedZones":
+                                 ["https://api.weather.gov/zones/forecast/PHZ110"]}}
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat(), marine]), \
+         mock.patch.object(W, "_resolve_zone_geoms",
+                           return_value={"HIZ001": [dense]}):
+        out = W.fetch_tc_zone_geoms()
+    assert len(out) == 1, "the marine-only watch should stay off the chart"
+    ev, geom = out[0]
+    assert ev == "Tropical Storm Watch"
+    assert len(geom.exterior.coords) > 30, "the sketch shipped, not the zones"
+    with mock.patch.object(W, "_fetch_active_features",
+                           return_value=[_ts_watch_feat()]), \
+         mock.patch.object(W, "_resolve_zone_geoms", return_value={}):
+        out = W.fetch_tc_zone_geoms()
+    assert len(out) == 1 and len(out[0][1].exterior.coords) == 5
