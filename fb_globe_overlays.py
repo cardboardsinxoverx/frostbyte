@@ -396,6 +396,15 @@ def _cov_unpack(rec):
         return None
 
 
+# Pyramid tiles age out FASTER than loop frames, and have to: a globe-wide
+# prewarm is ~34 MB a scan bucket at level 1 and four times that a level
+# deeper, so keeping three hours of them the way the loop keeps its frames
+# would be gigabytes of imagery nobody can see any more (the bucket it
+# belongs to is long gone). Forty minutes is the few buckets' worth that a
+# reader moving around still gets hits from.
+TILE_CACHE_MAX_AGE_S = 40 * 60
+
+
 def _frame_cache_prune(cache_dir):
     if not cache_dir:
         return
@@ -404,8 +413,10 @@ def _frame_cache_prune(cache_dir):
     try:
         for fn in os.listdir(cache_dir):
             p = os.path.join(cache_dir, fn)
+            cap = (TILE_CACHE_MAX_AGE_S if fn.startswith("tile_")
+                   else FRAME_CACHE_MAX_AGE_S)
             try:
-                if now - os.path.getmtime(p) > FRAME_CACHE_MAX_AGE_S:
+                if now - os.path.getmtime(p) > cap:
                     os.unlink(p)
             except OSError:
                 pass
@@ -1381,6 +1392,41 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     return sheet, got, stamps, {}, cov
 
 
+def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
+                      src_of, imagery, max_tiles):
+    """One pyramid tile: built, checked against the world's coverage, and
+    cached under its own place on the lattice. None when it could not be
+    built or should not be trusted.
+
+    Shared by the view-driven pyramid and the whole-globe prewarm so there
+    is one definition of what a tile IS -- including the guard, which is
+    the part that must not diverge: ground a tile never looked at reads as
+    CLEAR SKY to the viewer, not as unknown, so a tile that lost a bird has
+    to be dropped rather than drawn.
+    """
+    try:
+        sheet, got, stamps, _f, tcov = mosaic(box, ppd, max_tiles)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("focus tile %s failed (%s)", name, e)
+        return None
+    if not got or tcov is None:
+        return None
+    want = _plane_cover(cov, ext, box)
+    have = float((tcov > 0).mean())
+    if have + FOCUS_COVER_SLACK < want:
+        log.warning("focus tile %s covered %.0f%% against the world's %.0f%% "
+                    "— a bird is missing from it, so it is dropped rather "
+                    "than drawn as clear sky", name, have * 100, want * 100)
+        return None
+    sh = _sheet(sheet, box, max(stamps) if stamps else "", src_of(got),
+                gray=not imagery)
+    if sh is None:
+        return None
+    _frame_cache_write(cache_dir, name, box, ppd,
+                       {"valid": sh.get("valid", ""), "sheets": [sh]})
+    return sh
+
+
 def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
                    tag, max_tiles=SAT_FOCUS_TILES, max_level=None,
                    cached_only=False):
@@ -1450,29 +1496,10 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
 
     def _one(job):
         name, box = job
-        try:
-            sheet, got, stamps, _f, tcov = mosaic(box, ppd, max_tiles)
-        except Exception as e:                                 # noqa: BLE001
-            log.warning("focus tile %s failed (%s)", name, e)
-            return None
-        if not got or tcov is None:
-            return None
-        want = _plane_cover(cov, ext, box)
-        have = float((tcov > 0).mean())
-        if have + FOCUS_COVER_SLACK < want:
-            log.warning("focus tile %s covered %.0f%% against the world's "
-                        "%.0f%% — a bird is missing from it, so it is "
-                        "dropped rather than drawn as clear sky",
-                        name, have * 100, want * 100)
-            return None
-        sh = _sheet(sheet, box, max(stamps) if stamps else "",
-                    _imagery_source(got) if tag == "img" else _sat_source(got),
-                    gray=(tag != "img"))
-        if sh is None:
-            return None
-        _frame_cache_write(cache_dir, name, box, ppd,
-                           {"valid": sh.get("valid", ""), "sheets": [sh]})
-        return sh
+        return _build_focus_tile(
+            name, box, ppd, lambda b, p, t: mosaic(b, p, t), None, cov, ext,
+            cache_dir, _imagery_source if tag == "img" else _sat_source,
+            tag == "img", max_tiles)
 
     # IN PARALLEL, because the cost is latency and not arithmetic: a tile
     # is a handful of HTTPS round trips to CIRA and then a warp that takes
@@ -1585,6 +1612,136 @@ def _focus_ppd(box, world_ppd=SAT_PPD, native=SAT_NATIVE_PPD):
     return min(native, max(world_ppd, SAT_FOCUS_PX / span))
 
 
+# How far from the equator a prewarm bothers going. The geostationary ring
+# sees to about 81 degrees and the limb taper has given up well before
+# that, so a tile centred past this is a tile that would come back empty
+# and be rebuilt empty on the next pass.
+PREWARM_MAX_LAT = 72.0
+
+
+def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
+            cache_dir=None, product=SAT_DEFAULT_PRODUCT, birds=None,
+            max_tiles=SAT_FOCUS_TILES, stop=None, progress=None):
+    """Build the pyramid over the WHOLE GLOBE, into the cache.
+
+    The focus pyramid only ever built the ground someone was looking at,
+    so the first look anywhere new was the coarse world sheet and a wait
+    (Evan, on a blocky North Pacific: "please do that for the entire
+    globe"). This walks the lattice instead and fills it in, coarsest
+    level first, so wherever the reader goes next the tiles are already
+    there and the chooser's coarse stage has something sharp to show
+    immediately.
+
+    Coarsest FIRST on purpose: level 0 is six tiles and lifts the whole
+    planet off the 6 px/deg world sheet in a couple of minutes, and every
+    level after that is a refinement on top of a globe that already reads.
+    A run that is cut short (see `stop`) has therefore always improved the
+    map uniformly rather than sharpening one corner of it.
+
+    `stop()` is polled between tiles and ends the walk when it returns
+    true -- the launcher yields to a real, reader-driven fetch this way.
+    Returns how many tiles were built.
+    """
+    imagery = (mode == SAT_MODE_IMAGERY)
+    if imagery and product == SAT_DEFAULT_PRODUCT:
+        product = IMAGERY_PRODUCT
+    src_of = _imagery_source if imagery else _sat_source
+
+    def _mosaic(box, box_ppd, tiles, fits=None):
+        if imagery:
+            return _imagery_mosaic(box, box_ppd, max_tiles=tiles,
+                                   birds=birds, fits=fits, product=product)
+        return _cloud_mosaic(box, box_ppd, max_tiles=tiles, birds=birds,
+                             fits=fits)
+
+    ext = list(extent or WORLD_EXTENT)
+    world, got, _stamps, fits, cov = _world_pass(
+        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12)
+    if not got or cov is None:
+        log.warning("prewarm: no world pass to measure coverage against")
+        return 0
+    bucket = _loop_anchor().strftime("%Y%m%d%H%M")
+    tag = "img" if imagery else "cloud"
+    built = 0
+    for z in range(0, int(levels) + 1):
+        if _focus_level_ppd(z) <= SAT_PPD * 1.5:
+            continue               # no sharper than the world sheet already
+        d = FOCUS_L0_DEG / (2 ** z)
+        n = 0
+        for ty in range(int(math.ceil(180.0 / d))):
+            for tx in range(int(round(360.0 / d))):
+                if stop is not None and stop():
+                    log.info("prewarm: stopped after %d tiles", built)
+                    return built
+                box = _focus_tile_box(z, tx, ty)
+                if min(abs(box[2]), abs(box[3])) > PREWARM_MAX_LAT:
+                    continue       # no bird sees it
+                box = [max(box[0], ext[0]), min(box[1], ext[1]),
+                       max(box[2], ext[2]), min(box[3], ext[3])]
+                if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
+                    continue
+                name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
+                if _frame_cache_read(cache_dir, name, box,
+                                     _focus_level_ppd(z)) is not None:
+                    continue
+                sh = _build_focus_tile(
+                    name, box, _focus_level_ppd(z),
+                    lambda b, p, t: _mosaic(b, p, t, fits=fits),
+                    fits, cov, ext, cache_dir, src_of, imagery, max_tiles)
+                if sh is not None:
+                    built += 1
+                    n += 1
+        log.info("prewarm: level %d (%.0f px/deg) — %d new tiles",
+                 z, _focus_level_ppd(z), n)
+        if progress:
+            progress(z, built)
+    return built
+
+
+def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles):
+    """The coarse world sheet, CACHED PER SCAN BUCKET, as
+    (sheet, birds, stamps, fits, coverage).
+
+    Measured on the live feeds: the world mosaic is 26 s of the 46 s an
+    imagery pass costs -- five birds' tiles for a planet that has not
+    changed since the last fetch -- while the focus tiles, the only part a
+    moved view invalidates, are the rest. Rebuilding both on every pan
+    paid the expensive half again for nothing and the fetch routinely
+    could not finish before the view moved and restarted it. The reader's
+    symptom was that radar (whose mosaics ship whole at their own
+    resolution regardless) sharpened and the satellite never did.
+
+    Keyed on the ten-minute scan bucket, the cadence the birds publish at,
+    so it is rebuilt when there is new imagery to rebuild it from and
+    reused when there is not. The record carries the COVERAGE plane too,
+    because the focus tiles are checked against it (see _focus_pyramid)
+    and a cached world without it would silently stop guarding them.
+    """
+    name = "world_%s_%s" % ("img" if imagery else "cloud",
+                            _loop_anchor().strftime("%Y%m%d%H%M"))
+    hit = _frame_cache_read(cache_dir, name, ext, ppd)
+    if hit is not None and hit.get("cov"):
+        world = (hit.get("sheets") or [None])[0]
+        cov = _cov_unpack(hit["cov"])
+        got = list(hit.get("birds") or [])
+        if world is not None and cov is not None and got:
+            return world, got, list(hit.get("stamps") or []), {}, cov
+    sheet, got, stamps, fits, cov = mosaic(ext, ppd, max_tiles)
+    if not got:
+        return None, [], [], {}, None
+    # The cloud sheet is grey by construction and ships as grey+alpha; the
+    # imagery is a photograph and ships full RGBA -- quantizing would band
+    # it, and grey would throw the color away.
+    world = _sheet(sheet, ext, max(stamps) if stamps else "",
+                   src_of(got), gray=not imagery)
+    if world is not None:
+        _frame_cache_write(cache_dir, name, ext, ppd,
+                           {"valid": world.get("valid", ""),
+                            "sheets": [world], "birds": got,
+                            "stamps": stamps, "cov": _cov_pack(cov)})
+    return world, got, stamps, fits, cov
+
+
 def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
               birds=None, max_tiles=12, focus=None, focus_ppd=None,
               focus_tiles=SAT_FOCUS_TILES, mode=SAT_MODE_CLOUD,
@@ -1627,48 +1784,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                              fits=fits)
 
     ext = list(extent or WORLD_EXTENT)
-    # THE WORLD SHEET IS CACHED PER SCAN BUCKET, and that is the difference
-    # between a focus sheet that lands and one that never does.
-    #
-    # Measured on the live feeds: the world mosaic is 26 s of the 46 s an
-    # imagery pass costs -- five birds' tiles for a planet that has not
-    # changed since the last fetch -- while the FOCUS sheet, the only half
-    # a moved view actually invalidates, is the other 20. Rebuilding both
-    # every time the reader pans meant the expensive half was being paid
-    # again for nothing, and the fetch routinely could not finish before
-    # the view moved and restarted it. The reader's symptom: radar (whose
-    # mosaics ship whole at their own resolution regardless) sharpened,
-    # and the satellite never did.
-    #
-    # Keyed on the ten-minute scan bucket, which is the cadence the birds
-    # actually publish at, so the sheet is rebuilt when there is new
-    # imagery to rebuild it from and reused when there is not.
-    world, cov = None, None
-    wname = "world_%s_%s" % ("img" if imagery else "cloud",
-                             _loop_anchor().strftime("%Y%m%d%H%M"))
-    hit = _frame_cache_read(frame_cache, wname, ext, ppd)
-    if hit is not None and hit.get("cov"):
-        world = (hit.get("sheets") or [None])[0]
-        cov = _cov_unpack(hit["cov"])
-        got = list(hit.get("birds") or [])
-        stamps = list(hit.get("stamps") or [])
-        fits = {}
-        if world is None or cov is None or not got:
-            world, cov = None, None
-    if world is None:
-        sheet, got, stamps, fits, cov = _mosaic(ext, ppd, max_tiles)
-        if not got:
-            return None
-        # The cloud sheet is grey by construction and ships as grey+alpha;
-        # the imagery is a photograph and ships full RGBA -- quantizing
-        # would band it, and grey would throw the color away.
-        world = _sheet(sheet, ext, max(stamps) if stamps else "",
-                       src_of(got), gray=not imagery)
-        if world is not None:
-            _frame_cache_write(frame_cache, wname, ext, ppd,
-                               {"valid": world.get("valid", ""),
-                                "sheets": [world], "birds": got,
-                                "stamps": stamps, "cov": _cov_pack(cov)})
+    world, got, stamps, fits, cov = _world_pass(
+        ext, ppd, _mosaic, src_of, imagery, frame_cache, max_tiles)
     if not got:
         return None
     sheets = []
@@ -2462,6 +2579,11 @@ def main(argv=None):
                     help="build a LOOP bundle carrying this many "
                          "time-matched frames counting the live one "
                          "(default 1: no loop)")
+    ap.add_argument("--prewarm", type=int, default=None, metavar="LEVEL",
+                    help="build the pyramid over the WHOLE GLOBE up to this "
+                         "level, into --frame-cache, and write no bundle: "
+                         "the background warm that makes any view land on "
+                         "tiles that are already there")
     ap.add_argument("--stage", action="store_true",
                     help="write a coarse bundle out of the tile cache first "
                          "and announce it on stdout (STAGE coarse <path>), "
@@ -2481,6 +2603,13 @@ def main(argv=None):
             json.dump(payload, fh, separators=(",", ":"))
         os.replace(tmp, a.out)
 
+    if a.prewarm is not None:
+        n = prewarm(extent=a.extent, mode=a.sat_mode, ppd=a.sat_ppd,
+                    levels=a.prewarm, cache_dir=a.frame_cache,
+                    product=a.sat_product)
+        log.info("prewarm: %d new tiles", n)
+        _frame_cache_prune(a.frame_cache)
+        return 0
     want = tuple(w.strip() for w in a.want.split(","))
     kw = dict(extent=a.extent, want=want, sat_product=a.sat_product,
               sat_ppd=a.sat_ppd, radar_ppd=a.radar_ppd, focus=a.focus,

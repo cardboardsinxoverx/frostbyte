@@ -1098,6 +1098,13 @@ def started(monkeypatch):
     return seen
 
 
+def _view_fetches(started):
+    """The reader-driven fetches among the processes a test recorded — the
+    background globe warm runs through the same builder and would
+    otherwise read as one."""
+    return [argv for _exe, argv in started if "--prewarm" not in argv]
+
+
 @pytest.fixture(scope="module")
 def panel():
     """One SatRadGlobePanel, no launcher: unlike the meso pane it is
@@ -1224,14 +1231,16 @@ def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
     panel._frames_have = 1
     try:
         panel._tick()
-        assert not started, "a fresh aimed single-frame bundle refetched"
+        assert not _view_fetches(started), \
+            "a fresh aimed single-frame bundle refetched"
+        panel._stop_prewarm()
         panel.sw_loop.blockSignals(True)
         panel.sw_loop.setChecked(True)
         panel.sw_loop.blockSignals(False)
         assert panel.frames_wanted() == panel.LOOP_FRAMES
         panel._tick()
-        assert started, "the loop never fetched its frames"
-        _exe, argv = started[-1]
+        assert _view_fetches(started), "the loop never fetched its frames"
+        argv = _view_fetches(started)[-1]
         assert "--frames" in argv and str(panel.LOOP_FRAMES) in argv
         assert "--frame-cache" in argv
         assert argv[argv.index("--frame-cache") + 1].endswith("satrad_frames")
@@ -1240,8 +1249,10 @@ def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
         assert panel._frames_have == panel.LOOP_FRAMES
         del started[:]
         panel._tick()
-        assert not started, "a frames-carrying fresh bundle refetched"
+        assert not _view_fetches(started), \
+            "a frames-carrying fresh bundle refetched"
     finally:
+        panel._stop_prewarm()
         panel.sw_loop.blockSignals(True)
         panel.sw_loop.setChecked(False)
         panel.sw_loop.blockSignals(False)
@@ -1297,6 +1308,45 @@ def test_a_moving_view_is_not_chased(panel, started, tmp_path,
         panel._proc = None
         panel._focus = None
         panel._settle, panel._settle_box = 0, None
+        panel._blob, panel._have, panel._stamp = "", (), None
+
+
+def test_the_globe_warms_when_idle_and_yields_to_a_real_fetch(panel, started,
+                                                              tmp_path,
+                                                              monkeypatch):
+    """Evan, on fresh ground that opened blocky: "please do that for the
+    entire globe". So an idle pane fills the rest of the planet in rather
+    than waiting to be asked -- and the moment the reader's own view needs
+    something, the warm gets out of the way. Whatever it had already built
+    is on disk and still counts."""
+    p = tmp_path / "satrad_overlay.json"
+    monkeypatch.setattr(panel, "_bundle_path", lambda: str(p))
+    monkeypatch.setattr(panel, "isVisible", lambda: True)
+    monkeypatch.setattr(panel, "_run_js", lambda js, cb=None:
+                        (cb(None) if cb else None) or True)
+    panel._ready = True
+    panel._focus = [-100.0, -90.0, 30.0, 40.0]
+    try:
+        # nothing due for the view: the idle path warms the globe
+        panel._start_fetch(("sat",), str(p), [-100.0, -90.0, 30.0, 40.0],
+                           False)
+        assert panel._prewarm is not None, "an idle pane warmed nothing"
+        assert started, "the warm never started a process"
+        _exe, argv = started[-1]
+        assert "--prewarm" in argv and str(panel.PREWARM_LEVEL) in argv
+        assert "--frame-cache" in argv
+        assert "--focus" not in argv, "the warm is not a view fetch"
+        # ...and a real fetch preempts it
+        n = len(started)
+        panel._start_fetch(("sat",), str(p), [10.0, 40.0, 30.0, 45.0], True)
+        assert panel._prewarm is None, "the warm kept running under a fetch"
+        assert len(started) > n, "the real fetch never started"
+        assert "--focus" in started[-1][1]
+    finally:
+        panel._stop_prewarm()
+        panel._ready = False
+        panel._proc = None
+        panel._focus = None
         panel._blob, panel._have, panel._stamp = "", (), None
 
 

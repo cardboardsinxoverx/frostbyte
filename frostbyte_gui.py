@@ -4600,6 +4600,7 @@ class SatRadGlobePanel(QWidget):
         self._stamp = None           # what the live page was last handed
         self._aim_hot = False        # an aim() earned one tick while hidden
         self._out_buf = ""           # the builder's narration, part-read
+        self._prewarm = None         # the background globe warm, if running
         self._frames_have = 1        # how many frames that bundle carries
         self._sector_blob = None     # the box set the page was last handed
         self._settle = 0             # polls the view has held still for
@@ -4999,7 +5000,12 @@ class SatRadGlobePanel(QWidget):
         if self._proc is not None:
             return                               # raced another tick
         if not stale and not self._drifted(box):
+            # Nothing due for the view — so this is the moment to fill the
+            # REST of the globe in, rather than idling until the reader
+            # moves somewhere that has never been built.
+            self._maybe_prewarm()
             return                               # fresh, and still aimed
+        self._stop_prewarm()
         from PyQt6.QtCore import QProcess
         script = os.path.abspath(
             __import__("fb_globe_overlays").__file__)
@@ -5088,6 +5094,64 @@ class SatRadGlobePanel(QWidget):
                 self.status.setText(
                     "🔎 Sharpening the view — showing what is already "
                     "built…")
+
+    # How deep the background warm fills the globe in. Level 1 is the whole
+    # planet at 17 px/deg -- measured live, 18 tiles in about six minutes,
+    # 34 MB -- which lifts EVERY view off the 6 px/deg world sheet instead
+    # of only the one being looked at. A level deeper is four times that
+    # and would still be running when the scan bucket rolled.
+    PREWARM_LEVEL = 1
+
+    def _maybe_prewarm(self):
+        """Fill the rest of the globe in while nothing is being asked for.
+
+        Only while the pane is actually on screen and nothing is due: this
+        is the reader's own tab getting ready for wherever they look next,
+        not a rota that runs against a public service all day. A real
+        fetch preempts it (see _start_fetch)."""
+        if self._proc is not None or self._prewarm is not None:
+            return
+        if not self._ready or not self.isVisible() or not self.wanted():
+            return
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(
+            __import__("fb_globe_overlays").__file__)
+        proc = QProcess(self)
+        proc.finished.connect(self._prewarm_done)
+        self._prewarm = proc
+        proc.start(sys.executable,
+                   [script, os.path.join(self._page_dir(), "_prewarm.json"),
+                    "--sat-mode", "imagery",
+                    "--frame-cache", self._frame_cache_dir(),
+                    "--prewarm", str(self.PREWARM_LEVEL)])
+        logging.info("satrad globe: warming the globe to level %d",
+                     self.PREWARM_LEVEL)
+
+    def _prewarm_done(self, code=0, _st=None):
+        proc, self._prewarm = self._prewarm, None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
+        if code == 0:
+            logging.info("satrad globe: the globe warm finished")
+
+    def _stop_prewarm(self):
+        """A reader-driven fetch is starting; the warm gets out of its way.
+        Whatever it had already built is on disk and keeps counting."""
+        proc, self._prewarm = self._prewarm, None
+        if proc is None:
+            return
+        try:
+            proc.finished.disconnect()
+        except Exception:                                    # noqa: BLE001
+            pass
+        try:
+            proc.kill()
+            proc.waitForFinished(2000)
+        except Exception:                                    # noqa: BLE001
+            pass
 
     def _adopt_stage(self, want, box, frames):
         """Push the bundle sitting on disk right now. Deliberately does NOT
@@ -5268,6 +5332,7 @@ class SatRadGlobePanel(QWidget):
         and complete both matter), on the two procs held here."""
         self._timer.stop()
         self._watch.stop()
+        self._stop_prewarm()
         for attr in ("_proc", "_page_proc"):
             proc = getattr(self, attr, None)
             if proc is None:
