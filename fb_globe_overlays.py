@@ -2678,20 +2678,36 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
     the satellite half), built through the per-bucket cache in
     `frame_cache`."""
     want = tuple(w for w in (want or ()) if w in WANTS)
+    if focus_cached_only:
+        # THE CACHE-ONLY BUNDLE IS CACHE-ONLY ACROSS THE BOARD. Its one
+        # job is to be on screen in well under a second; the first cut
+        # only made the SATELLITE cache-only and still ran the full radar
+        # and hazards builds, which made the "instant" stage half a minute
+        # -- and, on a cold cache, wrote {"sat": null} to disk and pushed
+        # it, which blanked the pane and poisoned the bundle the next boot
+        # adopts. A layer with nothing cached is OMITTED, never null: the
+        # panel merges this bundle over whatever the page already holds,
+        # and an omitted key leaves the old layer standing.
+        want = tuple(w for w in want if w == "sat")
     out = {"built": _now_z()}
     if focus is not None:
         out["focus"] = [round(float(v), 3) for v in focus[:4]]
     if "sat" in want:
         try:
-            out["sat"] = satellite(extent, product=sat_product, ppd=sat_ppd,
-                                   focus=focus, mode=sat_mode,
-                                   frames=frames, frame_cache=frame_cache,
-                                   focus_max_level=focus_max_level,
-                                   focus_cached_only=focus_cached_only)
+            got_sat = satellite(extent, product=sat_product, ppd=sat_ppd,
+                                focus=focus, mode=sat_mode,
+                                frames=frames, frame_cache=frame_cache,
+                                focus_max_level=focus_max_level,
+                                focus_cached_only=focus_cached_only)
+            if got_sat is not None or not focus_cached_only:
+                out["sat"] = got_sat
             _frame_cache_prune(frame_cache)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: satellite failed (%s)", e)
-            out["sat"] = None
+            if not focus_cached_only:
+                # a REAL fetch that failed is a dead switch; a cache probe
+                # that failed is simply nothing to show
+                out["sat"] = None
     if "radar" in want:
         try:
             # The MOSAICS still ship whole at their own resolution, focus or
@@ -2794,8 +2810,17 @@ def main(argv=None):
     if a.stage and a.focus:
         try:
             first = bundle(focus_cached_only=True, **kw)
-            _write(first)
-            print("STAGE coarse " + a.out, flush=True)
+            if first.get("sat"):
+                # Its own file, NOT a.out: the coarse bundle is partial by
+                # design, and a crash between the stages must not leave it
+                # as the bundle the next boot adopts.
+                part = a.out + ".coarse"
+                with open(part + ".part", "w", encoding="utf-8") as fh:
+                    json.dump(first, fh, separators=(",", ":"))
+                os.replace(part + ".part", part)
+                print("STAGE coarse " + part, flush=True)
+            else:
+                log.info("the coarse stage has nothing cached to show")
         except Exception as e:                                 # noqa: BLE001
             log.warning("the coarse stage failed (%s)", e)
     data = bundle(**kw)

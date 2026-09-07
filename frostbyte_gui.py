@@ -4846,6 +4846,20 @@ class SatRadGlobePanel(QWidget):
         LOOP_FRAMES while its switch is on, else the plain single frame."""
         return self.LOOP_FRAMES if self.sw_loop.isChecked() else 1
 
+    def boot_fetch(self):
+        """The splash's voice: start the first sky fetch even though the
+        pane may not be the tab the session restored — the splash is about
+        to WAIT on this sky, and a hidden pane's tick would otherwise
+        decline to fetch it and leave the wait burning its whole leash."""
+        self._aim_hot = True
+        self.wake()
+
+    def sky_ready(self):
+        """Has a bundle with real satellite content been pushed to the
+        page? What the splash holds for — and instantly true on a warm
+        relaunch, where _adopt pushes the last session's bundle."""
+        return self._stamp is not None and '"sat":{' in (self._blob or "")
+
     def wake(self):
         """Look now rather than at the next minute boundary. Idempotent —
         the tick decides whether anything is actually due."""
@@ -5057,6 +5071,11 @@ class SatRadGlobePanel(QWidget):
                 return
             data = json.loads(blob)
             keys = [k for k in data if k in ("sat", "radar", "nws")]
+            if keys and all(data.get(k) is None for k in keys):
+                # every layer dead: a partial or failed bundle got written
+                # last session, and adopting it paints NOTHING over a page
+                # that could at least be fetching
+                return
             frames = 1
             for k in ("sat", "radar"):
                 fr = (data.get(k) or {}).get("frames") or []
@@ -5090,7 +5109,7 @@ class SatRadGlobePanel(QWidget):
             line = line.strip()
             if not line.startswith("STAGE coarse "):
                 continue
-            if self._adopt_stage(want, box, frames):
+            if self._adopt_stage(line.split(" ", 2)[2], want, box, frames):
                 self.status.setText(
                     "🔎 Sharpening the view — showing what is already "
                     "built…")
@@ -5164,20 +5183,33 @@ class SatRadGlobePanel(QWidget):
         except Exception:                                    # noqa: BLE001
             pass
 
-    def _adopt_stage(self, want, box, frames):
-        """Push the bundle sitting on disk right now. Deliberately does NOT
-        move `_focus`: the view has not been fully served yet, and letting
-        the drift test think it has would leave the fine tiles unfetched if
-        the reader nudged the camera."""
+    def _adopt_stage(self, path, want, box, frames):
+        """Push the coarse bundle the builder just announced, MERGED over
+        whatever the page already holds. Merged, because the coarse stage
+        is partial by design (satellite only, and only when something was
+        cached): pushed alone mid-session it would blank the radar and the
+        hazards for the seconds until the fine bundle lands.
+
+        Deliberately does NOT move `_focus`: the view has not been fully
+        served yet, and letting the drift test think it has would leave
+        the fine tiles unfetched if the reader nudged the camera."""
         try:
-            with open(self._bundle_path(), "r", encoding="utf-8") as fh:
-                blob = fh.read().strip()
-        except OSError:
+            with open(path, "r", encoding="utf-8") as fh:
+                coarse = json.load(fh)
+        except (OSError, ValueError):
             return False
-        if not blob.startswith("{"):
+        if not isinstance(coarse, dict) or not coarse.get("sat"):
             return False
-        self._blob = blob.replace("</", "<\\/")
-        self._have = tuple(want)
+        merged = coarse
+        if self._blob:
+            try:
+                merged = json.loads(self._blob.replace("<\\/", "</"))
+                for k, v in coarse.items():
+                    merged[k] = v
+            except ValueError:
+                merged = coarse
+        self._blob = json.dumps(
+            merged, separators=(",", ":")).replace("</", "<\\/")
         self._frames_have = max(1, int(frames))
         return bool(self._push_bundle())
 
@@ -15344,6 +15376,28 @@ class WeatherLauncherApp(QMainWindow):
                           detail=self._storm_globe_boot_detail())
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Storm globe wait skipped: {e}")
+        # THE GLOBE'S FIRST SKY. Evan: "why can't the splash screen just
+        # load for a minute instead of being misled" — so it does. The
+        # splash holds here until the imagery pane has a real satellite
+        # bundle draped, up to a minute and a quarter: a warm relaunch
+        # adopts the last session's bundle and clears this instantly, a
+        # cold one waits out the first world+radar fetch, and only an
+        # upstream having a genuinely bad day makes the leash matter —
+        # at which point the app opens and the fetch finishes behind it,
+        # which beats holding the launcher shut on someone else's server.
+        # boot_fetch first, because the layout pass has put the saved tab
+        # back by now and a hidden pane's tick declines to fetch.
+        pane = getattr(self, "satrad_globe", None)
+        if pane is not None:
+            try:
+                pane.boot_fetch()
+                boot.wait(pane.sky_ready, timeout=75.0,
+                          text="Draping the live sky on the globe…",
+                          upto=0.999,
+                          detail="the first look is fetched fresh — a "
+                                 "relaunch reuses the last one")
+            except Exception as e:                       # noqa: BLE001
+                logging.warning(f"Sky wait skipped: {e}")
 
     def _layout_web_tabs(self):
         """Give the tabs that carry a web view real geometry, briefly.

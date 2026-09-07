@@ -363,6 +363,108 @@ def test_a_pan_rebuilds_only_the_focus_sheet(sm, anchored, tmp_path):
         f"the pan rebuilt {len(seen)} tiles against a cold {n_cold - 1}"
 
 
+def test_a_cold_coarse_stage_ships_nothing_rather_than_a_dead_sky(sm,
+                                                                  anchored,
+                                                                  tmp_path):
+    """THE "ABSOLUTELY NOTHING" REGRESSION. On a cold cache the coarse
+    stage used to come back {"sat": null}, get written over the real
+    bundle on disk, and get pushed -- which blanked the pane on the spot
+    and poisoned what the next boot adopts (Evan: "there's absolutely
+    nothing when you first open the app... you went backwards"). A
+    cache-only pass that finds nothing must say NOTHING: the sat key is
+    omitted, never null, and radar and hazards are never built at all --
+    the first cut still ran the full radar build inside the stage whose
+    entire point was to be instant."""
+    calls = []
+    real = GO._imagery_mosaic
+
+    def _spy(extent, ppd, **kw):
+        calls.append(extent)
+        return real(extent, ppd, **kw)
+
+    with mock.patch.object(GO, "_imagery_mosaic", _spy), \
+         mock.patch.object(GO, "radar",
+                           side_effect=AssertionError(
+                               "the instant stage built radar")), \
+         mock.patch.object(GO, "nws",
+                           side_effect=AssertionError(
+                               "the instant stage built hazards")):
+        out = GO.bundle(want=("sat", "radar", "nws"), sat_mode="imagery",
+                        focus=[-100.0, -80.0, 25.0, 40.0],
+                        frame_cache=str(tmp_path), focus_cached_only=True)
+    assert calls == [], "a cache-only pass fetched imagery"
+    assert "sat" not in out, "a dead sat layer was shipped as null"
+    assert "radar" not in out and "nws" not in out
+
+
+def test_the_coarse_stage_merges_over_the_page_not_over_the_radar(gui,
+                                                                  tmp_path):
+    """The coarse bundle is partial by design (satellite only), so the
+    panel merges it over what the page already holds -- pushed alone
+    mid-session it would blank the radar and hazards for the seconds
+    until the fine bundle lands."""
+    import frostbyte_gui as G
+    p = G.SatRadGlobePanel.__new__(G.SatRadGlobePanel)
+    pushed = []
+    p._run_js = lambda js, cb=None: pushed.append(js) or True
+    p._stamp = None
+    p._frames_have = 1
+    old = {"built": "x", "sat": {"label": "old sky", "sheets": []},
+           "radar": {"label": "echoes", "sheets": []}}
+    p._blob = json.dumps(old, separators=(",", ":")).replace("</", "<\\/")
+    coarse = tmp_path / "b.json.coarse"
+    coarse.write_text(json.dumps(
+        {"built": "y", "sat": {"label": "cached sky", "sheets": []}}))
+    assert p._adopt_stage(str(coarse), ("sat", "radar"), None, 1) is True
+    merged = json.loads(p._blob.replace("<\\/", "</"))
+    assert merged["sat"]["label"] == "cached sky", "the coarse sat lost"
+    assert merged["radar"]["label"] == "echoes", \
+        "the merge dropped the radar the page was showing"
+    # ...and a coarse file with no real sat is refused outright
+    dead = tmp_path / "dead.coarse"
+    dead.write_text(json.dumps({"built": "z", "sat": None}))
+    assert p._adopt_stage(str(dead), ("sat",), None, 1) is False
+
+
+def test_an_all_dead_stored_bundle_is_not_adopted(panel, tmp_path,
+                                                  monkeypatch):
+    """Healing for a file the buggy build may have left behind: a bundle
+    whose every layer is null paints nothing, and adopting it convinces
+    the pane it has already answered."""
+    p = tmp_path / "satrad_overlay.json"
+    p.write_text(json.dumps({"built": "x", "sat": None, "radar": None}))
+    monkeypatch.setattr(panel, "_bundle_path", lambda: str(p))
+    panel._blob, panel._have = "", ()
+    panel._adopt(str(p))
+    assert panel._blob == "", "an all-dead bundle was adopted"
+
+
+def test_the_splash_can_hold_for_the_first_sky(panel):
+    """"why can't the splash screen just load for a minute" -- it can:
+    sky_ready is what boot.wait polls, true only once a bundle with real
+    satellite content has been PUSHED, and boot_fetch is the one-shot
+    that lets the first fetch run even though the layout pass has put the
+    session's saved tab back and the pane is hidden."""
+    panel._stamp = None
+    panel._blob = ""
+    assert panel.sky_ready() is False
+    panel._blob = '{"built":"x","radar":{"label":"r"}}'
+    panel._stamp = 1
+    assert panel.sky_ready() is False, "radar alone counted as a sky"
+    panel._blob = '{"built":"x","sat":{"label":"s"}}'
+    assert panel.sky_ready() is True
+    panel._stamp = None
+    assert panel.sky_ready() is False, "an unpushed bundle counted"
+    try:
+        panel.boot_fetch()
+        assert panel._aim_hot or panel._proc is not None, \
+            "boot_fetch did not arm a hidden-pane fetch"
+    finally:
+        panel._aim_hot = False
+        panel._proc = None
+        panel._blob, panel._stamp = "", None
+
+
 def test_the_coarse_stage_falls_back_down_the_pyramid(sm, anchored, tmp_path):
     """SLIDER's translateTileNumber, which shows a COARSER level rather
     than nothing while the finer tiles are still arriving. Zooming in is
