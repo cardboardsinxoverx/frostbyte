@@ -1185,6 +1185,62 @@ def test_the_field_contour_families_are_an_analysts_call():
             == ([], "", None), var
 
 
+def test_the_shortwave_axes_ride_the_globe(monkeypatch):
+    """The 500/700 trough/ridge tracer, harvested as geometry: the
+    engine's OWN draw_shortwave_axes on a throwaway axes, its kept axes
+    read back through _AXES_DEBUG_SINK as lon/lat runs — and only at the
+    levels whose drawn charts run it."""
+    lon = np.arange(-140.0, -59.99, 0.5)
+    lat = np.arange(20.0, 60.01, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    slope = (gy - gy.min()) / (gy.max() - gy.min())
+    # a wave train deep enough to clear the flank gate at 700 (40 m
+    # contour interval): 80 m crests riding a poleward height drop
+    hgt = 3200.0 - 350.0 * slope + 80.0 * np.sin(np.radians(gx) * 5)
+    u = np.full_like(hgt, 10.0)
+    v = np.zeros_like(hgt)
+    monkeypatch.setattr(wm, "EXTENT", [-140.0, -60.0, 20.0, 60.0])
+
+    axes = fb_meso_global._trace_shortwaves(gx, gy, u, v, hgt, 70000)
+    assert axes, "a waved height field traced no shortwave axes"
+    for a in axes:
+        assert a["kind"] in ("TROUGH", "RIDGE")
+        assert len(a["pts"]) >= 2
+        for p in a["pts"]:
+            assert -140.0 <= p[0] <= -60.0 and 20.0 <= p[1] <= 60.0
+    # the sink is restored, not left armed
+    assert wm._AXES_DEBUG_SINK is None
+    # off the 500/700 pair the tracer stands down
+    assert fb_meso_global._trace_shortwaves(gx, gy, u, v, hgt, 85000) == []
+
+
+def test_the_seam_padded_global_grid_is_trimmed_to_one_wrap(monkeypatch):
+    """The real blend's wire grid runs −180.5..180.25 — its own seam
+    padding, 360.75° of longitude. The engine pads the seam AGAIN for a
+    wrapping domain, and scipy refused the overlapping axis (the first
+    real build traced no axes). The tracer must hand it exactly one
+    clean wrap, [−180, 180), strictly ascending."""
+    lon = np.arange(-180.5, 180.26, 0.25)          # the blend's own padding
+    lat = np.arange(-89.5, 89.51, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    hgt = np.full_like(gx, 3000.0)
+    u = v = np.zeros_like(gx)
+    monkeypatch.setattr(wm, "EXTENT", [-180.0, 180.0, -89.5, 89.5])
+
+    seen = []
+
+    def _spy(ax, grid_x, grid_y, *_a, **_k):
+        seen.append(np.asarray(grid_x)[0, :])
+        return 0, 0
+    monkeypatch.setattr(wm, "draw_shortwave_axes", _spy)
+    fb_meso_global._trace_shortwaves(gx, gy, u, v, hgt, 70000)
+    assert seen, "the tracer never reached the engine"
+    for row in seen:
+        assert row[0] >= -180.0 and row[-1] < 180.0
+        assert np.all(np.diff(row) > 0), "lon must be strictly ascending"
+        assert row[-1] - row[0] < 360.0, "one wrap, no duplicated seam"
+
+
 def test_theta_e_is_boltons():
     """compute_theta_e against Bolton eq 39 ballparks: a saturated 20 °C
     parcel at 850 hPa carries ~360 K, and drying the air can only lower

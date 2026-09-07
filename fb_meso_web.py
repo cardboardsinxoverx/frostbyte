@@ -165,7 +165,7 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_unit="dam", centers=None, obs=None, step_deg=None,
          tlines=None, box=None, box_meta=None,
          pcp=None, pcp_meta=None, topo=None, topo_meta=None,
-         iso=None, iso_unit="", iso_step=None):
+         iso=None, iso_unit="", iso_step=None, swax=None):
     """One product as a TILE: its own field on its own extent, with the model
     that drew it named on it.
 
@@ -342,6 +342,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                 for ln in (iso or []) if len(ln.get("pts", [])) >= 2],
         "iso_unit": str(iso_unit),
         "iso_step": (float(iso_step) if iso_step else None),
+        # Shortwave trough/ridge axes off the 500/700 height curvature —
+        # the chart's own tracer harvested as lon/lat runs. The RIDGE
+        # geometry ships smooth: the viewer zigzags it in pixels, so the
+        # dress stays uniform at every zoom instead of shrinking with
+        # the map the way a baked zigzag would.
+        "swax": [{"kind": str(a["kind"]),
+                  "pts": [[round(float(p[0]), 2), round(float(p[1]), 2)]
+                          for p in a.get("pts", [])]}
+                 for a in (swax or []) if len(a.get("pts", [])) >= 2],
         # Surface-analysis extras: field-derived H/L pressure centers, and
         # the measured obs (buoys, METARs) as station points the viewer
         # draws zoom-gated. Both arrive pre-rounded from fb_meso_global.
@@ -445,7 +454,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "shape": None, "speed": None, "u": None, "v": None,
          "fld": None, "fmeta": None, "marks": [],
          "hgt_unit": "dam", "centers": [], "obs": [],
-         "iso": [], "iso_unit": "", "iso_step": None,
+         "iso": [], "iso_unit": "", "iso_step": None, "swax": [],
          "axes": [], "cores": [], "hgt": [], "streaks": [],
          "tlines": [], "box": None, "box_meta": None,
          "pcp": None, "pcp_meta": None, "topo": None, "topo_meta": None}
@@ -455,7 +464,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
         # is only ever asked "what is the value here".
         for k in ("shape", "speed", "u", "v", "axes", "cores", "hgt",
                   "streaks", "fld", "fmeta", "marks", "hgt_unit",
-                  "centers", "obs", "iso", "iso_unit", "iso_step"):
+                  "centers", "obs", "iso", "iso_unit", "iso_step", "swax"):
             t[k] = field[k]
         t["field_extent"] = field["extent"]
     return t

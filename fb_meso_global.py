@@ -1168,6 +1168,86 @@ def _trace_axes(grid_x, grid_y, jca):
     return out
 
 
+def _trace_shortwaves(grid_x, grid_y, u, v, hgt, level_pa):
+    """The chart's OWN trough/ridge tracer, run for geometry: weather_maps.
+    draw_shortwave_axes on a throwaway PlateCarree axes (the _trace_axes
+    pattern), harvested through the engine's _AXES_DEBUG_SINK — each kept
+    axis back as lon/lat points BEFORE the ridge's zigzag dress, which
+    the viewer applies in pixels.
+
+    Height-curvature only: the engine places axes off hgt alone (u/v ride
+    for its TC gate), so nothing extra is fetched — the classification
+    that wants a second temperature blend is the jets', not this.
+
+    The chart's own native-engine protections travel: the 28° seed floor
+    (seed-only, so a real trough may still dig equatorward) and TC
+    suppression — on a world frame there is almost always a warm core
+    somewhere that must not grow a trough axis. max_axes is raised from
+    the chart's 6: that budget portions a CONUS frame, and a planet
+    holds both hemispheres' wave trains at once.
+    """
+    import cartopy.crs as ccrs
+    from matplotlib.figure import Figure
+    import weather_maps as wm
+    if hgt is None or level_pa not in (50000, 70000):
+        return []
+    # The global blend pads its OWN seam: the wire grid runs
+    # −180.5..180.25 — 360.75° of longitude, the seam columns duplicated
+    # at both ends. The engine pads the seam itself for a wrapping
+    # domain, and scipy refuses the doubly-padded, overlapping axis
+    # ("strictly ascending", found on the first real build; every
+    # synthetic grid was clean). Hand it ONE clean wrap: the columns on
+    # [−180, 180). Bounded extents pass through whole.
+    cols = (grid_x[0, :] >= -180.0) & (grid_x[0, :] < 180.0)
+    if not cols.all() and cols.sum() >= 8:
+        grid_x, grid_y = grid_x[:, cols], grid_y[:, cols]
+        u, v, hgt = u[:, cols], v[:, cols], hgt[:, cols]
+    # The engine's stereographic working plane centres on ONE pole for a
+    # wrapping domain — sound for the polar discs and every bounded
+    # sector it was built on, degenerate for a frame holding both poles
+    # at once (the far hemisphere blows up off the plane and nothing
+    # seeds; measured: a full-globe call returns zero axes over a wave
+    # train it happily traces per hemisphere). So a both-poles extent
+    # runs the engine per hemisphere, each band wrapping its OWN pole,
+    # cut at ±15°: the 28° seed floor owns the tropics anyway, and the
+    # margin keeps a trough digging to 20° from clipping at a band edge.
+    ext = list(wm.EXTENT)
+    bands = ([(15.0, ext[3]), (ext[2], -15.0)]
+             if ext[2] < -60.0 and ext[3] > 60.0 else
+             [(ext[2], ext[3])])
+    out = []
+    prior = wm._AXES_DEBUG_SINK
+    try:
+        for lat0, lat1 in bands:
+            rows = (grid_y[:, 0] >= lat0) & (grid_y[:, 0] <= lat1)
+            if rows.sum() < 8:
+                continue
+            wm.EXTENT[:] = [ext[0], ext[1], float(lat0), float(lat1)]
+            fig = Figure(figsize=(18, 11))
+            ax = fig.add_subplot(1, 1, 1, projection=ccrs.PlateCarree())
+            ax.set_extent(list(wm.EXTENT), crs=ccrs.PlateCarree())
+            sink = []
+            wm._AXES_DEBUG_SINK = sink
+            try:
+                wm.draw_shortwave_axes(
+                    ax, grid_x[rows], grid_y[rows], u[rows], v[rows],
+                    hgt[rows], level_pa, "wind_speed", min_seed_lat=28.0,
+                    seed_lat_only=True, tc_suppress=True,
+                    max_axes=16, key_into=[])
+            except Exception as e:                             # noqa: BLE001
+                logging.warning("global shortwave axes skipped for lat "
+                                "%s..%s (%s)", lat0, lat1, e)
+                continue
+            out.extend({"kind": a["kind"],
+                        "pts": [[float(p[0]), float(p[1])]
+                                for p in a["pts"]]}
+                       for a in sink if len(a.get("pts", [])) >= 2)
+    finally:
+        wm._AXES_DEBUG_SINK = prior
+        wm.EXTENT[:] = ext
+    return out
+
+
 def _streak_lines(grid_x, grid_y, jca, level_pa):
     """The chart's per-class isotach streak ladders, as geometry: the
     class-masked streak_base off the seam, the fill ladder trimmed to each
@@ -1297,7 +1377,9 @@ def build_tile(level_pa):
                              hgt_lines=_height_lines(grid_x, grid_y,
                                                      hgt, level_pa),
                              step_deg=0.25,
-                             iso=iso, iso_unit=iso_unit, iso_step=iso_step)
+                             iso=iso, iso_unit=iso_unit, iso_step=iso_step,
+                             swax=_trace_shortwaves(grid_x, grid_y, u, v,
+                                                    hgt, level_pa))
         # Insets exist to carry the NAM/ICON-EU detail; a single-model
         # frame (a model pick, or any forecast) has no tiers, so a 0.1°
         # regrid of the same field would invent sharpness the model never
@@ -1513,7 +1595,8 @@ def build_product_tile(subcommand):
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
             field=fld, fmeta=fm, step_deg=0.25,
-            iso=iso, iso_unit=iso_unit, iso_step=iso_step)
+            iso=iso, iso_unit=iso_unit, iso_step=iso_step,
+            swax=_trace_shortwaves(grid_x, grid_y, u, v, hgt, level_pa))
         # single-model frames ship no insets (see build_tile)
         t["_insets"] = ([] if _single_model() else
                         _inset_tiles(level_pa, variable=variable, fmeta=fm))
@@ -1553,7 +1636,8 @@ def build_wv_tile():
         t = _tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, 50000),
-            field=sim, fmeta=fm, marks=marks, step_deg=0.25)
+            field=sim, fmeta=fm, marks=marks, step_deg=0.25,
+            swax=_trace_shortwaves(grid_x, grid_y, u, v, hgt, 50000))
         # single-model frames ship no insets (see build_tile)
         t["_insets"] = ([] if _single_model() else
                         _inset_tiles(50000, fmeta=fm, wv=True))

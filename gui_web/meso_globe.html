@@ -409,6 +409,9 @@
                  black-on-white isobar treatment -- an isotherm over a
                  temperature fill is a thin line, not a pressure contour. */
               iso: t.iso || [], isou: t.iso_unit || "",
+              /* the 500/700 charts' shortwave trough/ridge axes, smooth
+                 lon/lat runs; ridges are zigzag-dressed at draw time */
+              swax: t.swax || [],
               /* the ladder's own interval, for the zoom thinning below.
                  A payload built before it went on the wire (the seed
                  globes) has its step inferred from the values instead. */
@@ -1606,6 +1609,38 @@
         else started = false;
       } else ctx.lineTo(p[0], p[1]);
     }
+  }
+  /* strokePts, zigzag-dressed: the ridge-axis treatment. The dress is
+     applied in PIXELS as the path is walked, so a ridge wears the same
+     zigzag at any zoom -- geometry ships smooth (see fb_meso_web tile()).
+     Amplitude/step echo the charts' make_zigzag proportions (1:2). */
+  function strokeZigzag(pts) {
+    var AMP = 4, STEP = 9, side = 1, rem = 0, lp = null;
+    for (var j = 0; j < pts.length; j++) {
+      var p = PT(pts[j][0], pts[j][1]);
+      var brk = !p[2] || (mode === "flat" && j &&
+                          Math.abs(pts[j][0] - pts[j - 1][0]) > 180);
+      if (brk || !lp) {
+        if (lp) ctx.lineTo(lp[0], lp[1]);   /* close the run at its true end */
+        if (p[2]) { ctx.moveTo(p[0], p[1]); lp = p; }
+        else lp = null;
+        rem = 0;
+        continue;
+      }
+      var dx = p[0] - lp[0], dy = p[1] - lp[1];
+      var d = Math.hypot(dx, dy);
+      if (d < 1e-6) continue;
+      var ux = dx / d, uy = dy / d, t = STEP - rem;
+      while (t < d) {
+        var mx = lp[0] + ux * t, my = lp[1] + uy * t;
+        ctx.lineTo(mx - uy * AMP * side, my + ux * AMP * side);
+        side = -side;
+        t += STEP;
+      }
+      rem = (rem + d) % STEP;
+      lp = p;
+    }
+    if (lp) ctx.lineTo(lp[0], lp[1]);
   }
   /* strokePts with the line BROKEN around this contour's own inline
      labels — matplotlib's clabel(inline=True), which is how every chart
@@ -4064,6 +4099,27 @@
       ctx.stroke(); ctx.fill();
     }
 
+    /* trough & ridge axes — the 500/700 charts' shortwave tracer run
+       for geometry by the builder. The chart's own inks: a trough is
+       the black core in the heavy indigo casing, a ridge the same core
+       zigzagged (dressed here, in pixels — see strokeZigzag) in the
+       turquoise casing. */
+    var SW = [];
+    for (tk = 0; tk < T.length; tk++) SW = SW.concat(T[tk].swax || []);
+    for (var swp = 0; swp < 2; swp++) {
+      for (var sw = 0; sw < SW.length; sw++) {
+        var swpts = SW[sw].pts;
+        if (swpts.length < 2) continue;
+        var swr = SW[sw].kind !== "TROUGH";
+        ctx.strokeStyle = swp ? "rgba(0,0,0,.9)"
+                              : (swr ? "#00CED1" : "#4B0082");
+        ctx.lineWidth = swp ? (swr ? 1.6 : 2.0) : (swr ? 4.0 : 4.8);
+        ctx.beginPath();
+        if (swr) strokeZigzag(swpts); else strokePts(swpts);
+        ctx.stroke();
+      }
+    }
+
     /* jet cores — STARS, like the charts' jet-max markers. Seeded maxima
        are the map at any zoom; the DEMOTED secondary stars (seed=false,
        the chart's axis-budget leftovers) wait for a real zoom, or a world
@@ -5683,13 +5739,24 @@
        storm build's first stage) has no analysis for them to be a legend
        OF, and wore a key for four things that are not on the map. */
     var jets = (D.tiles || []).length > 0;
+    /* trough/ridge chips only when THIS payload traced axes — a page
+       without them must not wear a key for lines it does not have */
+    var waves = false;
+    for (var wv2 = 0; wv2 < (D.tiles || []).length; wv2++)
+      if ((D.tiles[wv2].swax || []).length) { waves = true; break; }
     keysEl.innerHTML =
       (jets
        ? ['<span class="sw" style="background:' + JETC.AJ + '"></span>AJ',
           '<span class="sw" style="background:' + JETC.PFJ + '"></span>PFJ',
           '<span class="sw" style="background:' + JETC.STJ + '"></span>STJ',
           '<span class="sw" style="background:' + JETC.SUP +
-          '"></span>superposed'].join("&nbsp; ") + "<br>"
+          '"></span>superposed'].join("&nbsp; ") +
+         (waves
+          ? "&nbsp; " +
+            ['<span class="sw" style="background:#4B0082"></span>trough',
+             '<span class="sw" style="background:#00CED1"></span>ridge'
+            ].join("&nbsp; ")
+          : "") + "<br>"
        : "") +
       (GLOBAL_DATA
        ? "drag to spin · scroll to zoom — it stays the globe · " +
