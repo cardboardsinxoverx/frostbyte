@@ -2823,6 +2823,79 @@ def test_the_auto_refresh_teardown_survives_a_dead_process():
     assert o._globe_auto_proc is None
 
 
+def test_a_failed_build_cools_its_product_down_instead_of_starving():
+    """The failure ledger: a nonzero exit books a linear cooldown (capped),
+    a success clears it. Without this a product that always fails is
+    always the stalest, wins every rota slot, and starves the planet —
+    measured before the fix: two days of rota produced five pages."""
+    import time
+    o = owner()
+    o._globe_auto_fail = {}
+    o._globe_book_result("temp700", 1, "auto-refresh")
+    n1, t1 = o._globe_auto_fail["temp700"]
+    assert n1 == 1 and t1 > time.time()
+    o._globe_book_result("temp700", 1, "auto-refresh")
+    n2, t2 = o._globe_auto_fail["temp700"]
+    assert n2 == 2 and t2 > t1, "the cooldown must grow with each failure"
+    for _ in range(40):
+        o._globe_book_result("temp700", 1, "auto-refresh")
+    _, tcap = o._globe_auto_fail["temp700"]
+    assert tcap - time.time() <= frostbyte_gui.GLOBE_FAIL_COOLDOWN_MAX_S + 60, \
+        "the cooldown must cap — an outage backs off, it does not banish"
+    o._globe_book_result("temp700", 0, "auto-refresh")
+    assert "temp700" not in o._globe_auto_fail
+
+
+def test_the_watch_lane_refuses_the_wrong_moments(monkeypatch):
+    """_globe_watch_build starts nothing when the page is already fresh,
+    the rota lane already holds the product, the product is cooling down,
+    or its own lane is busy — the panel's status wording keys off that
+    False, so a refusal must be a clean False, not a spawned build."""
+    import time
+    o = owner()
+    fresh_path = os.path.join(frostbyte_gui.PREVIEW_ROOT, "globe", "x",
+                              "global_temp700.html")
+    monkeypatch.setattr(o, "_mapwin_globe_product_path",
+                        lambda s: fresh_path, raising=False)
+    monkeypatch.setattr(os.path, "getmtime", lambda p: time.time())
+    monkeypatch.setattr(o, "_globe_watch_proc", None, raising=False)
+    monkeypatch.setattr(o, "_globe_auto_sub", None, raising=False)
+    monkeypatch.setattr(o, "_globe_auto_fail", {}, raising=False)
+    assert o._globe_watch_build("temp700") is False       # fresh on disk
+
+    monkeypatch.setattr(o, "_globe_auto_sub", "temp700", raising=False)
+    assert o._globe_watch_build("temp700") is False       # rota has it
+    monkeypatch.setattr(o, "_globe_auto_sub", None, raising=False)
+
+    monkeypatch.setattr(o, "_globe_auto_fail",
+                        {"temp700": (1, time.time() + 999)}, raising=False)
+    assert o._globe_watch_build("temp700") is False       # cooling down
+    monkeypatch.setattr(o, "_globe_auto_fail", {}, raising=False)
+
+    monkeypatch.setattr(o, "_globe_watch_proc", object(), raising=False)
+    assert o._globe_watch_build("temp700") is False       # lane busy
+
+
+def test_a_stale_globe_page_kicks_the_watch_lane(monkeypatch):
+    """A parameter click that lands on an off-disk page must not leave the
+    user parked on it: the panel asks the owner's watch lane to freshen
+    the product on screen, and its status says a fresh build is coming
+    rather than telling the user to go press Global."""
+    o = owner()
+    w = fb_mapwin.MesoPanel(o, o._mapwin_script, lambda *a: None)
+    kicked = []
+    monkeypatch.setattr(o, "_mapwin_globe_product_path",
+                        lambda s: "/tmp/global_temp700.html", raising=False)
+    monkeypatch.setattr(o, "_globe_watch_build",
+                        lambda s: kicked.append(s) or True, raising=False)
+    monkeypatch.setattr(w, "show_globe", lambda p: True)
+    btn = next(b for btns in w.buttons.values() for b in btns
+               if getattr(b, "subcommand", None) == "temp700")
+    assert w._globe_click(btn)
+    assert kicked == ["temp700"], "the watch lane was never asked"
+    assert "fresh one is building" in w.status.text()
+
+
 def test_the_boxology_switch_drives_the_globe_page(win, tmp_path, monkeypatch):
     """The thickness globe carries its boxology bands in the payload; the
     panel's Boxology checkbox turns them on and off LIVE via window.FB_BOX

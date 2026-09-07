@@ -2454,9 +2454,18 @@ class MesoPanel(QWidget):
         newest = getattr(self._owner, "_mapwin_globe_product_path",
                          lambda s: None)(sub)
         if newest and self.show_globe(newest):
+            # A stale page never just sits there: the watch lane freshens
+            # the product ON SCREEN in its own subprocess, out of the
+            # rota's turn, and the pane redraws in place when it lands.
+            # False back means fresh already, building already, cooling
+            # down, or 🔁 Auto is off — the status says which world.
+            kicked = getattr(self._owner, "_globe_watch_build",
+                             lambda s: False)(sub)
             self.status.setText(
-                f"\U0001f310 {btn.text()} — the newest build, off disk. "
-                f"\U0001f310 Global refreshes it.")
+                f"\U0001f310 {btn.text()} — the newest build, off disk"
+                + (", and a fresh one is building now — this pane redraws "
+                   "itself when it lands." if kicked
+                   else ". \U0001f310 Global refreshes it."))
             return True
         self._build_global()
         return True

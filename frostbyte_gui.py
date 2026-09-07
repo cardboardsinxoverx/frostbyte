@@ -1735,6 +1735,23 @@ PREVIEW_KEEP_DAYS = 3
 # products simply re-blend the same run until the next one lands.
 GLOBE_REFRESH_S = 45 * 60
 
+# A build markedly longer than the longest honest one is a hang — a fetch
+# stalled without a timeout holds its QProcess open forever, the rota's
+# one-at-a-time rule then holds the ROTA forever, and every product on the
+# planet ages in lockstep behind it (measured: two days of rota produced
+# five pages). Past this deadline the subprocess is killed and the slot
+# freed; a build that genuinely needed longer retries and gets the failure
+# backoff below.
+GLOBE_BUILD_DEADLINE_S = 90 * 60
+
+# After a failed build the product COOLS DOWN instead of retrying next
+# tick. Without this a product that always fails is always the stalest,
+# wins every slot, and starves the rest of the rota — the second half of
+# how two days produced five pages. Linear per consecutive failure,
+# capped: a upstream outage backs off to an hourly knock, not silence.
+GLOBE_FAIL_COOLDOWN_S = 20 * 60
+GLOBE_FAIL_COOLDOWN_MAX_S = 3 * 3600
+
 # How old the globe's LIVE OVERLAY bundle may get before the refresher goes
 # back for another. Five minutes, against the globe's own forty-five, and the
 # gap between those two numbers is the whole reason the overlays travel on
@@ -10712,7 +10729,8 @@ class WeatherLauncherApp(QMainWindow):
         # copies of this block, so a third rota cannot be added without
         # inheriting the teardown. The time rail's frame build is that
         # third rota, and it inherits exactly this way.
-        for _attr in ("_globe_auto_proc", "_globe_overlay_proc",
+        for _attr in ("_globe_auto_proc", "_globe_watch_proc",
+                      "_globe_overlay_proc",
                       "_globe_frame_proc", "_satrad_boot_warm",
                       "_nexrad_proc"):
             gproc = getattr(self, _attr, None)
@@ -12684,7 +12702,15 @@ class WeatherLauncherApp(QMainWindow):
         cur = getattr(btn, "subcommand", None)
         if cur in rota and age(cur) > GLOBE_REFRESH_S:
             order.insert(0, cur)                     # what you watch, first
-        sub = next((s for s in order if age(s) > GLOBE_REFRESH_S), None)
+        # The failure ledger: a product whose last build failed sits out a
+        # cooldown instead of being the eternal stalest that wins every
+        # slot and starves the rota (see GLOBE_FAIL_COOLDOWN_S).
+        cool = getattr(self, "_globe_auto_fail", {})
+        watch = getattr(self, "_globe_watch_sub", None)
+        sub = next((s for s in order
+                    if age(s) > GLOBE_REFRESH_S
+                    and s != watch                   # the watch lane has it
+                    and now >= cool.get(s, (0, 0.0))[1]), None)
         if sub is None:
             # Everything live is fresh — the rota's idle hand pre-builds
             # the time rail's neighbors instead, so a browsing step is a
@@ -12701,10 +12727,31 @@ class WeatherLauncherApp(QMainWindow):
         proc.finished.connect(
             lambda code, _st, s=sub: self._globe_auto_done(s, code))
         self._globe_auto_proc = proc
+        self._globe_auto_sub = sub
         proc.start(sys.executable, [script, sub, out_dir])
+        self._globe_build_watchdog("_globe_auto_proc", proc, sub)
         logging.info("globe auto-refresh: building %s "
                      "(stalest, %.0f min old)", sub,
                      min(age(sub), 1e12) / 60)
+
+    def _globe_build_watchdog(self, attr, proc, sub):
+        """Arm the hang deadline for one build lane: if this exact QProcess
+        still holds the lane after GLOBE_BUILD_DEADLINE_S, it is killed and
+        the lane freed. The kill's own finished signal runs the lane's
+        done-handler with a nonzero code, which is what books the failure
+        cooldown — a hang and a crash age a product the same way."""
+        from PyQt6.QtCore import QTimer
+
+        def _reap():
+            if getattr(self, attr, None) is proc:
+                logging.warning("globe build watchdog: %s exceeded %d min — "
+                                "killing the hung build", sub,
+                                GLOBE_BUILD_DEADLINE_S // 60)
+                try:
+                    proc.kill()
+                except RuntimeError:
+                    pass    # the C++ half died first (app-teardown race)
+        QTimer.singleShot(GLOBE_BUILD_DEADLINE_S * 1000, _reap)
 
     def _globe_auto_frames(self, panel):
         """Warm the time rail: with every live product fresh, build the
@@ -12726,16 +12773,31 @@ class WeatherLauncherApp(QMainWindow):
     def _globe_auto_done(self, sub, code):
         proc = getattr(self, "_globe_auto_proc", None)
         self._globe_auto_proc = None
+        self._globe_auto_sub = None
         if proc is not None:
             try:
                 proc.deleteLater()
             except RuntimeError:
                 pass    # the C++ half died first (app-teardown race)
+        self._globe_book_result(sub, code, "auto-refresh")
+
+    def _globe_book_result(self, sub, code, lane):
+        """Shared tail of both build lanes: book the failure ledger, and on
+        success redraw the pane in place when it is showing this product."""
+        import time
+        cool = getattr(self, "_globe_auto_fail", None)
+        if cool is None:
+            cool = self._globe_auto_fail = {}
         if code != 0:
-            logging.warning("globe auto-refresh: %s failed (exit %s)",
-                            sub, code)
+            n = cool.get(sub, (0, 0.0))[0] + 1
+            wait = min(GLOBE_FAIL_COOLDOWN_S * n, GLOBE_FAIL_COOLDOWN_MAX_S)
+            cool[sub] = (n, time.time() + wait)
+            logging.warning("globe %s: %s failed (exit %s) — cooling "
+                            "down %d min (failure #%d)", lane, sub, code,
+                            wait // 60, n)
             return
-        logging.info("globe auto-refresh: %s ready", sub)
+        cool.pop(sub, None)
+        logging.info("globe %s: %s ready", lane, sub)
         panel = getattr(self, "_meso", None)
         path = self._mapwin_globe_product_path(sub)
         if panel is None or not path:
@@ -12748,6 +12810,74 @@ class WeatherLauncherApp(QMainWindow):
                 panel.show_globe(path)
             except Exception:                        # noqa: BLE001
                 pass
+
+    def _globe_watch_build(self, sub):
+        """The product ON SCREEN, freshened out of turn: a SECOND build
+        lane beside the rota, so the page the user is actually reading
+        never waits an hour behind whatever the rota happens to be
+        grinding. Its own subprocess with its own interpreter and engine
+        (the same isolation the rota lane rides), one watched build at a
+        time, same watchdog and failure ledger.
+
+        Returns True when a build was started — the panel words its
+        status line off that — and False when the page is already fresh,
+        already building in either lane, cooling down from a failure, or
+        the product has no globe form."""
+        import time
+        panel = getattr(self, "_meso", None)
+        auto = getattr(panel, "globe_auto", None) if panel else None
+        if auto is not None and not auto.isChecked():
+            return False                 # the user turned background builds off
+        if getattr(self, "_globe_watch_proc", None) is not None:
+            return False
+        if getattr(self, "_globe_auto_sub", None) == sub:
+            return False                 # the rota lane is already on it
+        try:
+            import fb_meso_global as g
+            if not g.supports(sub):
+                return False
+        except Exception:                            # noqa: BLE001
+            return False
+        now = time.time()
+        cool = getattr(self, "_globe_auto_fail", {})
+        if now < cool.get(sub, (0, 0.0))[1]:
+            return False
+        pth = self._mapwin_globe_product_path(sub)
+        try:
+            # seed pages (a first launch's canned sample) live outside the
+            # output tree and are ALWAYS stale by definition
+            fresh = (pth and (PREVIEW_ROOT in pth
+                              or fb_paths.OUTPUT_DIR in pth)
+                     and now - os.path.getmtime(pth) <= GLOBE_REFRESH_S)
+        except OSError:
+            fresh = False
+        if fresh:
+            return False
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(out_dir, exist_ok=True)
+        from PyQt6.QtCore import QProcess
+        script = os.path.abspath(g.__file__)
+        proc = QProcess(self)
+        proc.finished.connect(
+            lambda code, _st, s=sub: self._globe_watch_done(s, code))
+        self._globe_watch_proc = proc
+        self._globe_watch_sub = sub
+        proc.start(sys.executable, [script, sub, out_dir])
+        self._globe_build_watchdog("_globe_watch_proc", proc, sub)
+        logging.info("globe watch lane: building %s (on screen, stale)", sub)
+        return True
+
+    def _globe_watch_done(self, sub, code):
+        proc = getattr(self, "_globe_watch_proc", None)
+        self._globe_watch_proc = None
+        self._globe_watch_sub = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass    # the C++ half died first (app-teardown race)
+        self._globe_book_result(sub, code, "watch lane")
 
     # --- the globe's LIVE OVERLAYS -----------------------------------------
     # A separate rota from the globe build above, on a separate clock, for a
