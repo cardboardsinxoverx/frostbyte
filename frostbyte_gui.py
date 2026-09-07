@@ -5163,6 +5163,13 @@ class SatRadGlobePanel(QWidget):
             self._maybe_prewarm()
             return                               # fresh, and still aimed
         self._stop_prewarm()
+        # ...and the BOOT warm too: a reader is waiting on this fetch, and
+        # the level-4 planet sweep pulling the same public tile hosts is
+        # exactly the bandwidth the fetch needs. The sweep's tiles are on
+        # disk and stay counted; it resumes when the fetch is done.
+        yield_warm = getattr(self._owner, "satrad_warm_yield", None)
+        if yield_warm is not None:
+            yield_warm()
         from PyQt6.QtCore import QProcess
         script = os.path.abspath(
             __import__("fb_globe_overlays").__file__)
@@ -5256,12 +5263,21 @@ class SatRadGlobePanel(QWidget):
         while "\n" in self._out_buf:
             line, self._out_buf = self._out_buf.split("\n", 1)
             line = line.strip()
-            if not line.startswith("STAGE coarse "):
-                continue
-            if self._adopt_stage(line.split(" ", 2)[2], want, box, frames):
-                self.status.setText(
-                    "🔎 Sharpening the view — showing what is already "
-                    "built…")
+            if line.startswith("STAGE coarse "):
+                if self._adopt_stage(line.split(" ", 2)[2], want, box,
+                                     frames):
+                    self.status.setText(
+                        "🔎 Sharpening the view — showing what is already "
+                        "built…")
+            elif line.startswith("STAGE live "):
+                # The sharp live frame, whole — the loop's back frames are
+                # still building behind it (fb_globe_overlays' live-first
+                # stage), so the reader is looking at a clear CURRENT sky
+                # while the animation deepens.
+                if self._adopt_stage(line.split(" ", 2)[2], want, box,
+                                     frames):
+                    self.status.setText(
+                        "🌍 Live view up — building the loop behind it…")
 
     # How deep the background warm fills the globe in. Level 3 is the whole
     # planet at 68 px/deg — SLIDER's own deepest — and level 4 (136) exists
@@ -5362,6 +5378,15 @@ class SatRadGlobePanel(QWidget):
             try:
                 merged = json.loads(self._blob.replace("<\\/", "</"))
                 for k, v in coarse.items():
+                    old = merged.get(k)
+                    if (isinstance(v, dict) and isinstance(old, dict)
+                            and "frames" not in v and old.get("frames")):
+                        # A staged bundle carries no back frames — it is
+                        # the live sky, ahead of the loop pass. The frames
+                        # already on the page keep playing under the new
+                        # live sheet rather than the loop stopping dead
+                        # until the fine bundle lands.
+                        v = dict(v, frames=old["frames"])
                     merged[k] = v
             except ValueError:
                 merged = coarse
@@ -5378,6 +5403,9 @@ class SatRadGlobePanel(QWidget):
                 proc.deleteLater()
             except RuntimeError:
                 pass
+        resume = getattr(self._owner, "satrad_warm_resume", None)
+        if resume is not None:
+            resume()            # the sweep the fetch preempted picks back up
         if code != 0:
             logging.warning("satrad globe: fetch failed (exit %s)", code)
             self.status.setText("The live fetch failed — retrying on the "
@@ -22890,6 +22918,37 @@ class WeatherLauncherApp(QMainWindow):
         warms at once would be twice the connections to a public service
         for the same tiles."""
         return getattr(self, "_satrad_boot_warm", None) is not None
+
+    def satrad_warm_yield(self):
+        """A reader-driven fetch is starting: the boot warm surrenders the
+        pipe rather than splitting it (the sweep and the fetch pull from
+        the same public tile hosts). Everything it built is on disk and
+        stays counted; satrad_warm_resume restarts the sweep, and the
+        restart fast-forwards over every tile still fresh."""
+        proc = getattr(self, "_satrad_boot_warm", None)
+        if proc is None:
+            return
+        self._satrad_boot_warm = None
+        self._satrad_warm_resume_due = True
+        try:
+            proc.finished.disconnect()
+        except Exception:                                    # noqa: BLE001
+            pass
+        try:
+            proc.kill()
+            proc.waitForFinished(2000)
+        except Exception:                                    # noqa: BLE001
+            pass
+        logging.info("satrad globe: boot warm yielded to a reader fetch")
+
+    def satrad_warm_resume(self):
+        """The fetch that preempted the boot warm is done; the sweep picks
+        back up where the cache says it left off. A no-op unless a yield
+        actually cut a warm short."""
+        if not getattr(self, "_satrad_warm_resume_due", False):
+            return
+        self._satrad_warm_resume_due = False
+        self._satrad_warm_start()
 
     def _enable_satrad_globe(self):
         """Let the Satellite & Radar pages have their globe, now the window

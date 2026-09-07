@@ -3446,6 +3446,25 @@ def main(argv=None):
                 log.info("the coarse stage has nothing cached to show")
         except Exception as e:                                 # noqa: BLE001
             log.warning("the coarse stage failed (%s)", e)
+    if a.stage and a.focus and a.frames > 1:
+        # THE LIVE FRAME OUTRANKS THE LOOP. A loop ask used to hold the
+        # sharp live view hostage to every back bucket -- minutes of
+        # fetches the reader never asked to wait on ("a frame can't loop
+        # until it's clear"). So: one full live pass first, announced the
+        # moment it is written, and the loop pass deepens BEHIND a pane
+        # that is already sharp. The satellite half of the second pass is
+        # cache reads (the world sheet and the pyramid tiles are keyed per
+        # bucket); only radar's quick single-zoom sheets are paid twice.
+        try:
+            live = bundle(**{**kw, "frames": 1})
+            if live.get("sat"):
+                part = a.out + ".live"
+                with open(part + ".part", "w", encoding="utf-8") as fh:
+                    json.dump(live, fh, separators=(",", ":"))
+                os.replace(part + ".part", part)
+                print("STAGE live " + part, flush=True)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("the live stage failed (%s)", e)
     data = bundle(**kw)
     _write(data)
     if a.stage and a.focus:
