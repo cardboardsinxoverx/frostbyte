@@ -3333,6 +3333,280 @@ def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=12,
         return None
 
 
+# --- NOAA STAR: the nice-resolution half of the mix --------------------------
+# "remember college of dupage AND NOAA's satellite view is mixed in too.
+# can't you get the nice resolution sat imagery from NOAA and combine that
+# with slider?" -- STAR's CDN publishes the ABI CONUS/PACUS GeoColor as
+# whole timestamped JPEGs up to 10000x6000, which is half-kilometre class:
+# about twice the linear detail SLIDER's full-disk pyramid tops out at
+# (zoom 4, ~76 px/deg). The globe lays these over the SLIDER base wherever
+# the view is zoomed deep enough for the difference to exist.
+#
+# CONUS and PACUS only, deliberately. STAR's timestamped full-disk ladder
+# tops out usefully at 10848 (the 21696 exists but is a ~1.4 GB decode per
+# frame), which is the resolution SLIDER already serves -- and Himawari is
+# not on this CDN at all. So NOAA sharpens the ground the suite actually
+# forecasts on, and SLIDER carries the rest of the planet.
+#
+# The IMAGE IS THE SCAN RECTANGLE. Unlike SLIDER's square pyramid there is
+# no padding: the 10000x6000 frame maps corner-to-corner onto the CONUS
+# clip box already tabled in _SLIDER_CONUS_GEO (the same ABI domain), so
+# the warp below reuses those constants and cannot drift from the tile
+# path's geometry. Verified against a SLIDER conus warp of the same box:
+# the cross-correlation peaks at zero shift for both birds.
+_STAR_BASE = "https://cdn.star.nesdis.noaa.gov"
+_STAR_DIRS = {"goes-19": "GOES19", "goes-18": "GOES18"}
+# the size ladder STAR renders CONUS GeoColor at, widths ascending
+_STAR_WIDTHS = (1250, 2500, 5000, 10000)
+_STAR_TIMES_TTL = 240.0
+_star_times = {}                # sat_id -> (fetched_monotonic, {width: [ts]})
+_star_decoded = OrderedDict()   # url -> (H, W, 3) uint8; tiny LRU, see below
+_STAR_DECODE_KEEP = 2
+
+
+def _star_conus_times(sat_id, timeout=15):
+    """{width: [ts strings, newest first]} for a bird's CONUS GeoColor,
+    parsed off the CDN's directory listing and cached for a few minutes
+    like SLIDER's latest_times.json. The ts format is STAR's own
+    YYYYJJJHHMM (julian day)."""
+    import time as _t
+    import re as _re
+    import requests
+    hit = _star_times.get(sat_id)
+    if hit is not None and _t.monotonic() - hit[0] < _STAR_TIMES_TTL:
+        return hit[1]
+    d = _STAR_DIRS.get(sat_id)
+    if d is None:
+        return {}
+    url = f"{_STAR_BASE}/{d}/ABI/CONUS/GEOCOLOR/"
+    try:
+        r = requests.get(url, headers=_SLIDER_UA, timeout=timeout)
+        r.raise_for_status()
+        found = {}
+        for ts, w in _re.findall(
+                r'href="(\d{11})_[A-Z0-9]+-ABI-CONUS-GEOCOLOR-(\d+)x\d+\.jpg"',
+                r.text):
+            found.setdefault(int(w), []).append(ts)
+        out = {w: sorted(set(v), reverse=True) for w, v in found.items()}
+    except Exception as e:
+        print(f"[sector_map] STAR listing unavailable for {sat_id} "
+              f"({type(e).__name__}: {e})", file=sys.stderr)
+        out = {}
+    if out:
+        _star_times[sat_id] = (_t.monotonic(), out)
+    return out
+
+
+def _star_conus_image(sat_id, need_w, at=None, timeout=25):
+    """One decoded CONUS GeoColor frame: ((H, W, 3) uint8, ts) or None.
+
+    The size is the smallest rung of the ladder that answers `need_w`
+    output pixels across the FULL domain, so a modest tile never pays for
+    the 10000 px render. `at` (naive UTC) pins the newest frame at or
+    before that minute, the loop's way in; None takes the newest.
+
+    Fetched through the same 3-hour disk cache the SLIDER tiles ride
+    (keyed by URL -- a timestamped frame is immutable), and the DECODE is
+    memoized too: a deep-zoom build cuts several pyramid tiles out of one
+    frame, and re-decoding a 10000x6000 JPEG per tile would cost more
+    than the fetches."""
+    import numpy as _np
+    from datetime import datetime as _dt, timedelta as _td
+    times = _star_conus_times(sat_id)
+    if not times:
+        return None
+    widths = [w for w in _STAR_WIDTHS if w in times]
+    if not widths:
+        return None
+    pick_w = next((w for w in widths if w >= need_w), widths[-1])
+    slots = times[pick_w]
+    ts = slots[0] if slots else None
+    if at is not None and slots:
+        tgt = (at + _td(minutes=1)).strftime("%Y%j%H%M")
+        past = [s for s in slots if s <= tgt]
+        ts = past[0] if past else None
+    if ts is None:
+        return None
+    d = _STAR_DIRS[sat_id]
+    h_of = {1250: 750, 2500: 1500, 5000: 3000, 10000: 6000}
+    url = (f"{_STAR_BASE}/{d}/ABI/CONUS/GEOCOLOR/"
+           f"{ts}_{d}-ABI-CONUS-GEOCOLOR-{pick_w}x{h_of[pick_w]}.jpg")
+    got = _star_decoded.get(url)
+    if got is None:
+        blob = _slider_disk_read(url)
+        if blob is None:
+            import requests
+            try:
+                r = requests.get(url, headers=_SLIDER_UA, timeout=timeout)
+                r.raise_for_status()
+                blob = r.content
+                _slider_disk_write(url, blob)
+            except Exception as e:
+                print(f"[sector_map] STAR frame unavailable "
+                      f"({type(e).__name__}: {e})", file=sys.stderr)
+                return None
+        try:
+            from PIL import Image as _PILImage
+            import io as _io
+            arr = _np.asarray(
+                _PILImage.open(_io.BytesIO(blob)).convert("RGB"))
+        except Exception as e:
+            print(f"[sector_map] STAR frame undecodable "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            return None
+        arr = _star_declutter(arr)
+        # The frame is imagery down to a WHITE CAPTION BAR ("07 Sep 2026
+        # 10:01Z - NOAA/NESDIS/STAR - ..."), whose height is nearly fixed
+        # in pixels and so a different fraction of every rung (measured:
+        # 3.2% of 750, 1.4% of 6000). Found per frame -- rows more than
+        # half pure white, walked up from the bottom -- rather than
+        # tabled, so a rendering change upstream costs cropped ocean, not
+        # a caption draped across the Gulf.
+        h = arr.shape[0]
+        white = (arr > 235).all(axis=2).mean(axis=1)
+        bar_top = h
+        while bar_top > int(h * 0.93) and white[bar_top - 1] > 0.5:
+            bar_top -= 1
+        got = (arr, bar_top)
+        _star_decoded[url] = got
+        while len(_star_decoded) > _STAR_DECODE_KEEP:
+            _star_decoded.popitem(last=False)
+    return got[0], ts, got[1]
+
+
+def _star_declutter(arr):
+    """The frame with NOAA's burned-in map lines taken back out.
+
+    STAR draws coastlines and state borders INTO the imagery as thin
+    pure-white strokes, and FrostByte draws its own vectors over the
+    globe -- two map layers on one picture, one of them unremovable by
+    toggle. A stroke is exactly white AND thin (its 5x5 neighborhood is
+    mostly not white; a sunlit cloud interior is white WALL TO WALL), so
+    those pixels -- dilated one step to catch the anti-aliased fringe --
+    are refilled with the local minimum, which is the dark scene the
+    stroke was drawn over. Where a stroke crosses bright cloud it was
+    invisible anyway, and the white-fraction test leaves the cloud alone.
+    Without scipy the lines stay, which is only cosmetic."""
+    try:
+        from scipy.ndimage import (uniform_filter, minimum_filter,
+                                   binary_dilation)
+    except ImportError:                                     # pragma: no cover
+        return arr
+    import numpy as _np
+    white = (arr >= 240).all(axis=2)
+    if not white.any():
+        return arr
+    frac = uniform_filter(white.astype("float32"), size=5)
+    line = white & (frac < 0.55)
+    if not line.any():
+        return arr
+    line = binary_dilation(line, iterations=2)
+    fill = minimum_filter(arr, size=(5, 5, 1))
+    out = arr.copy()
+    out[line] = fill[line]
+    return out
+
+
+def star_domain_extent(sat_id):
+    """The lat/lon box a bird's STAR CONUS frame can claim, or None --
+    what gates the deep pyramid level to ground the sharper feed exists
+    for. Derived from the same clip constants the warp uses."""
+    geo = _SLIDER_CONUS_GEO.get(sat_id)
+    meta = _SLIDER_GEO.get(sat_id)
+    if geo is None or meta is None or sat_id not in _STAR_DIRS:
+        return None
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
+                 sweep=meta["sweep"], ellps="WGS84")
+        xs = _np.linspace(geo["x0"], geo["x1"], 41) * _SLIDER_H
+        ys = _np.linspace(geo["yb"], geo["yt"], 21) * _SLIDER_H
+        gx, gy = _np.meshgrid(xs, ys)
+        lon, lat = p(gx.ravel(), gy.ravel(), inverse=True)
+        lon, lat = _np.asarray(lon), _np.asarray(lat)
+        good = (_np.isfinite(lon) & _np.isfinite(lat)
+                & (_np.abs(lon) <= 1e3) & (_np.abs(lat) <= 1e3))
+        if good.sum() < 3:
+            return None
+        # Unwrapped AROUND THE BIRD, not folded at the antimeridian: the
+        # PACUS domain crosses it, and a min/max on folded longitudes
+        # came back as its own complement (-179.6..179.4).
+        lon = ((lon[good] - meta["lon"] + 180.0) % 360.0
+               - 180.0 + meta["lon"])
+        return [float(lon.min()), float(lon.max()),
+                float(lat[good].min()), float(lat[good].max())]
+    except Exception:
+        return None
+
+
+def _star_conus_warp(sat_id, extent, out_w, out_h, at=None):
+    """A bird's STAR CONUS GeoColor for `extent`, warped onto the same
+    plate-carrée grid _slider_warp answers on: ((out_h, out_w, 4) uint8,
+    ts str) or None. Transparent outside the scan rectangle and past the
+    trimmed limb, so the caller can lay it straight over the SLIDER base
+    and keep everything the sharper feed does not cover."""
+    geo = _SLIDER_CONUS_GEO.get(sat_id)
+    meta = _SLIDER_GEO.get(sat_id)
+    if geo is None or meta is None:
+        return None
+    frac = _geos_frac_box(sat_id, extent, sector="conus")
+    if frac is None:
+        return None
+    got = _star_conus_image(
+        sat_id, int(out_w / max(frac[1] - frac[0], 1e-6)), at=at)
+    if got is None:
+        return None
+    img, ts, bar_top = got
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
+                                  _np.linspace(lat1, lat0, out_h))
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=meta["lon"],
+                 sweep=meta["sweep"], ellps="WGS84")
+        gx, gy = p(lons, lats)
+        gx, gy = _np.asarray(gx), _np.asarray(gy)
+        x0, x1 = geo["x0"] * _SLIDER_H, geo["x1"] * _SLIDER_H
+        yt, yb = geo["yt"] * _SLIDER_H, geo["yb"] * _SLIDER_H
+        px = (gx - x0) / (x1 - x0) * img.shape[1]
+        py = (yt - gy) / (yt - yb) * img.shape[0]
+        ok = (_np.isfinite(px) & _np.isfinite(py)
+              & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
+        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
+        ok &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
+        pxi = _np.where(ok, px, 0).astype(_np.int64)
+        pyi = _np.where(ok, py, 0).astype(_np.int64)
+        ok &= ((pxi >= 0) & (pxi < img.shape[1])
+               & (pyi >= 0) & (pyi < bar_top))
+        # ...and the NOAA roundel in the bottom-left corner, which rides
+        # ABOVE the caption bar (measured to 7.3% of the width and at
+        # most 11% of the height over the three rungs checked). Both
+        # masked regions are open Pacific at the domain's south-west, so
+        # the SLIDER base underneath keeps them.
+        ok &= ~((pxi < int(0.08 * img.shape[1]))
+                & (pyi > bar_top - int(0.11 * img.shape[0])))
+        out = _np.zeros((int(out_h), int(out_w), 4), _np.uint8)
+        out[ok, :3] = img[pyi[ok], pxi[ok]]
+        out[ok, 3] = 255
+        t = _dt_from_star(ts)
+        return out, (t.strftime("%Y-%m-%d %H:%M UTC") if t else str(ts))
+    except Exception as e:
+        print(f"[sector_map] STAR warp failed ({type(e).__name__}: {e})",
+              file=sys.stderr)
+        return None
+
+
+def _dt_from_star(ts):
+    """STAR's YYYYJJJHHMM stamp as a naive UTC datetime, or None."""
+    from datetime import datetime as _dt
+    try:
+        return _dt.strptime(str(ts), "%Y%j%H%M")
+    except (ValueError, TypeError):
+        return None
+
+
 # --- the Sandwich, blended here ---------------------------------------------
 # SLIDER has no sandwich product, so the map builds one: GeoColor with the
 # house IR enhancement laid over the tops that are cold enough to have a height

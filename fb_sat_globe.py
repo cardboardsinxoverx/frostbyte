@@ -47,8 +47,8 @@ def build_payload():
     """
     meta = {
         "title": "Satellite & Radar — Live",
-        "source": ("CIRA SLIDER · EUMETView · RainViewer · NOAA MRMS · "
-                   "NWS hazards, on the live overlay wire"),
+        "source": ("CIRA SLIDER · NOAA STAR · EUMETView · RainViewer · "
+                   "NOAA MRMS · NWS hazards, on the live overlay wire"),
         "valid": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
         "bare_relief": True,
     }

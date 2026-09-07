@@ -120,6 +120,9 @@ class _FakeSM:
         "meteosat-0deg": {"14": (("mtg_fd:channel_ir105", "styled"),)}}
     _DISKS = {"goes-19": (-152.0, 2.0, -81.0, 81.0),
               "meteosat-0deg": (-79.0, 79.0, -81.0, 81.0)}
+    # NOAA STAR's sharper CONUS frame: one bird, a sub-box of its disk
+    _STAR_DIRS = {"goes-19": "GOES19"}
+    _STAR_DOMAIN = [-110.0, -70.0, 20.0, 50.0]
 
     # the published full-disk slots, newest first -- what the loop pins to
     _SLOTS = [20260906120000, 20260906115000, 20260906114000,
@@ -132,9 +135,28 @@ class _FakeSM:
         self.frame_asks = []
         self.counts_calls = []
         self.blend_calls = []
+        self.star_calls = []
 
     def geo_disk_extent(self, sat_id, trim=None):
         return self._DISKS.get(sat_id)
+
+    def star_domain_extent(self, sat_id):
+        return (list(self._STAR_DOMAIN)
+                if sat_id in self._STAR_DIRS else None)
+
+    def _star_conus_warp(self, sat_id, extent, out_w, out_h, at=None):
+        """MAGENTA wherever STAR's domain covers, transparent elsewhere --
+        the paste must keep the SLIDER base outside it."""
+        self.star_calls.append((sat_id, at))
+        rgba = np.zeros((out_h, out_w, 4), dtype="uint8")
+        lons = np.linspace(extent[0], extent[1], out_w)[None, :]
+        lats = np.linspace(extent[3], extent[2], out_h)[:, None]
+        d = self._STAR_DOMAIN
+        inside = np.broadcast_to((lons >= d[0]) & (lons <= d[1])
+                                 & (lats >= d[2]) & (lats <= d[3]),
+                                 (out_h, out_w))
+        rgba[inside] = (200, 30, 200, 255)
+        return rgba, "2026-09-06 12:00 UTC"
 
     @staticmethod
     def _ir_bt_from_counts(counts):
@@ -363,6 +385,58 @@ def test_the_loop_frames_follow_the_zoom(sm, anchored, tmp_path):
                  frame_cache=str(tmp_path))
     pinned = [c for c in sm.slider_calls[n:] if c[3] is not None]
     assert pinned == [], "a cached focus bucket was rebuilt"
+
+
+def test_noaa_star_sharpens_the_us_ground(sm):
+    """"can't you get the nice resolution sat imagery from NOAA and
+    combine that with slider?" A window built finer than STAR_MIN_PPD
+    lays STAR's CONUS frame over the SLIDER base inside its domain and
+    keeps SLIDER everywhere else; the coarse world build never pays for
+    the sharper feed at all."""
+    box = [-120.0, -90.0, 25.0, 40.0]
+    sheet, _got, _st, _f, _cov = GO._imagery_mosaic(
+        box, 60.0, birds=["goes-19"])
+    assert sm.star_calls and sm.star_calls[0][0] == "goes-19"
+    inside = _px(sheet, box, 60.0, -100.0, 30.0)
+    outside = _px(sheet, box, 60.0, -115.0, 30.0)
+    assert inside[2] > 150 and inside[0] > 150, \
+        f"STAR never landed inside its domain: {inside}"
+    assert outside[0] > 150 > outside[2], \
+        f"the SLIDER base was lost outside the domain: {outside}"
+    sm.star_calls.clear()
+    world = [-180.0, 180.0, -85.0, 85.0]
+    sheet2, _g2, _s2, _f2, _c2 = GO._imagery_mosaic(
+        world, 2.0, birds=["goes-19"])
+    assert sm.star_calls == [], "the world sheet paid for the 0.5 km feed"
+    px2 = _px(sheet2, world, 2.0, -100.0, 30.0)
+    assert px2[0] > 150 > px2[2]
+
+
+def test_the_star_base_wears_the_sandwich_tint(sm):
+    """Under the sandwich the sharper base is tinted through sector_map's
+    own blend before it is pasted -- plain GeoColor inside a sandwich
+    would read as a hole in the enhancement."""
+    box = [-120.0, -90.0, 25.0, 40.0]
+    sheet, _got, _st, _f, _cov = GO._imagery_mosaic(
+        box, 60.0, birds=["goes-19"], product="fb_sandwich")
+    assert sm.star_calls, "the sandwich skipped the sharper base"
+    assert sm.blend_calls, "the STAR base skipped the tint"
+    px = _px(sheet, box, 60.0, -100.0, 30.0)   # warm ground in the ramp
+    assert px[2] > 150 and px[0] > 150, \
+        f"the tinted STAR base was not kept where warm: {px}"
+
+
+def test_star_ground_gates_the_deep_level(sm):
+    """Level 4 exists only where the sharper feed does: the pyramid's
+    ceiling is STAR's over its domain and SLIDER's everywhere else --
+    including a PACUS-style domain unwrapped past the antimeridian."""
+    assert GO._star_ground([-105.0, -95.0, 25.0, 35.0])
+    assert not GO._star_ground([120.0, 140.0, -30.0, -10.0])
+    sm._STAR_DOMAIN = [-184.4, -89.6, 14.0, 53.0]
+    assert GO._star_ground([170.0, 179.0, 20.0, 40.0]), \
+        "a domain past the antimeridian lost its own ground"
+    assert GO._focus_level(10.0, GO.STAR_NATIVE_PPD) == 4
+    assert GO._focus_level(10.0, GO.IMAGERY_NATIVE_PPD) == 3
 
 
 def test_the_meteosats_ride_their_own_full_colour_view(sm):

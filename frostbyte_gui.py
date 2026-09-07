@@ -5161,8 +5161,11 @@ class SatRadGlobePanel(QWidget):
                     "built…")
 
     # How deep the background warm fills the globe in. Level 3 is the whole
-    # planet at 68 px/deg — the pyramid's own deepest level, so the warm
-    # and the view build the same tiles and "sharp" stops depending on
+    # planet at 68 px/deg — SLIDER's own deepest — and level 4 (136) exists
+    # only over the ground NOAA STAR resolves, which the warm's own gate
+    # enforces (fb_globe_overlays.prewarm skips z4 elsewhere). The whole
+    # pyramid either way, so the warm and the view build the same tiles
+    # and "sharp" stops depending on
     # where the reader has already looked ("i dont want it to sharpen the
     # view based on what the user is looking at"). The sweep stays
     # affordable because a warmed tile is skipped while fresh
@@ -5171,7 +5174,7 @@ class SatRadGlobePanel(QWidget):
     # rebuild are disk-cached per slot. Level 1 still lands first and
     # lifts the whole planet off the world sheet within minutes; the deep
     # levels fill in behind it, nearest the reader's ground first.
-    PREWARM_LEVEL = 3
+    PREWARM_LEVEL = 4
 
     def _maybe_prewarm(self):
         """Fill the rest of the globe in while nothing is being asked for.

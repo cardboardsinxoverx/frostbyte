@@ -346,7 +346,10 @@ def _frame_cache_write(cache_dir, name, extent, ppd, frame):
 # for detail it does not have.
 FOCUS_TILE_PX = 1024
 FOCUS_L0_DEG = 120.0
-FOCUS_MAX_LEVEL = 3
+# Level 4 exists for the ground NOAA STAR resolves (see STAR_NATIVE_PPD);
+# everywhere else the native cap keeps the pyramid at 3, where SLIDER's
+# own feed runs out.
+FOCUS_MAX_LEVEL = 4
 # The most tiles one view may build. A view needing more than this is
 # zoomed far enough out that the level below covers it at a quarter the
 # cost -- the same trade SLIDER's tile budget makes.
@@ -1444,6 +1447,88 @@ def _eumet_frame_at(SM, cfg, win, wpx, hpx, at):
     return best[:3] if best else None
 
 
+# "remember college of dupage AND NOAA's satellite view is mixed in too.
+# can't you get the nice resolution sat imagery from NOAA and combine that
+# with slider?" -- NOAA STAR's CDN serves the ABI CONUS and PACUS GeoColor
+# as whole half-kilometre-class frames (sector_map._star_conus_warp), about
+# twice the linear detail SLIDER's full-disk pyramid tops out at. Where a
+# window is being built finer than this, the STAR frame is laid over the
+# SLIDER base inside its domain -- and under the sandwich it is tinted by
+# the same counts first, so the sharper base wears the same product.
+STAR_MIN_PPD = 45.0
+# What the STAR feed resolves, for the pyramid's level pick: twice
+# SLIDER's measured GeoColor native, which is what lets a view over its
+# ground earn level 4 (136 px/deg) while the rest of the planet stays
+# capped where SLIDER runs out.
+STAR_NATIVE_PPD = 2 * IMAGERY_NATIVE_PPD
+
+
+def _star_ground(box):
+    """Does `box` overlap any bird's STAR CONUS domain? Gates the deep
+    pyramid level and the warm's deepest sweep to ground the sharper feed
+    exists for. One turn of the planet is allowed for, PACUS-style."""
+    import sector_map as SM
+    for sid in getattr(SM, "_STAR_DIRS", {}):
+        dom = SM.star_domain_extent(sid)
+        if dom is None:
+            continue
+        k = round((((box[0] + box[1]) / 2.0)
+                   - ((dom[0] + dom[1]) / 2.0)) / 360.0)
+        d0, d1 = dom[0] + k * 360.0, dom[1] + k * 360.0
+        if (min(box[1], d1) - max(box[0], d0) > 0.5
+                and min(box[3], dom[3]) - max(box[2], dom[2]) > 0.5):
+            return True
+    return False
+
+
+def _star_overlay(SM, sat_id, rgba, win, wpx, hpx, product, at, max_tiles):
+    """The bird's window with NOAA STAR's sharper frame laid over the
+    ground it covers, or the window untouched when STAR has nothing --
+    every failure leaves the SLIDER base standing, so the mix can only
+    ever add detail."""
+    try:
+        got = SM._star_conus_warp(sat_id, win, wpx, hpx, at=at)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery: %s STAR frame unavailable (%s)", sat_id, e)
+        return rgba
+    if got is None:
+        return rgba
+    srgba, _sts = got
+    sok = srgba[..., 3] > 0
+    if not sok.any():
+        return rgba
+    if product == getattr(SM, "_SLIDER_SANDWICH", "fb_sandwich"):
+        # The sharper base wears the SAME product: tinted through
+        # sector_map's own blend by the bird's counts, pinned to the same
+        # bucket when the frame is. No tint, no paste -- plain GeoColor
+        # inside a sandwich would read as a hole in the enhancement.
+        ts_pin = None
+        if at is not None:
+            try:
+                ts_pin = _slider_slot_at(
+                    SM, sat_id, SM._SANDWICH_PARTS[sat_id][1], at)
+            except Exception:                                  # noqa: BLE001
+                return rgba
+        try:
+            got3 = SM._slider_warp_counts(
+                sat_id, win, wpx, hpx, max_tiles=max_tiles,
+                product=SM._SANDWICH_PARTS[sat_id][1],
+                ts_override=ts_pin, sector="full_disk")
+        except Exception:                                      # noqa: BLE001
+            got3 = None
+        if got3 is None:
+            return rgba
+        counts, cok, _cts = got3
+        blended = SM._sandwich_blend(srgba, counts,
+                                     np.asarray(cok, dtype=bool) & sok)
+        if blended is None:
+            return rgba
+        srgba = blended
+    out = rgba.copy()
+    out[sok] = srgba[sok]
+    return out
+
+
 # How wide the crossfade between two overlapping birds runs, in degrees of
 # NADIR-DISTANCE margin. The seam sits where two disks are equally
 # foreshortened, and the old winner-take-all handoff drew it as a hard
@@ -1606,6 +1691,13 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
             log.warning("imagery: %s returned nothing usable", sat_id)
             continue
         rgba, ts = out
+        if (sat_id in getattr(SM, "_STAR_DIRS", {})
+                and wpx / max(win[1] - win[0], 1e-6) >= STAR_MIN_PPD
+                and product in (IMAGERY_PRODUCT,
+                                getattr(SM, "_SLIDER_SANDWICH",
+                                        "fb_sandwich"))):
+            rgba = _star_overlay(SM, sat_id, rgba, win, wpx, hpx,
+                                 product, at, max_tiles)
         _place(sat_id, rgba, ts, win, wpx, hpx)
         if bt_plane is not None and sat_id in SM._SANDWICH_PARTS:
             # Keep what this bird MEASURED alongside what it drew: the
@@ -2183,6 +2275,9 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
                    max(box[2], ext[2]), min(box[3], ext[3])]
             if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
                 continue
+            if z >= 4 and (product not in (IMAGERY_PRODUCT, "fb_sandwich")
+                           or not _star_ground(box)):
+                continue       # only NOAA STAR's ground resolves this deep
             name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
             within = (PREWARM_FRESH_S if _slider_sees(box)
                       else PREWARM_MET_FRESH_S)
@@ -2348,6 +2443,12 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
         # ground resolution). One shared constant here is what pinned the
         # picture to the band's limit.
         native = IMAGERY_NATIVE_PPD if imagery else SAT_NATIVE_PPD
+        # ...and over ground NOAA STAR resolves, the ceiling is STAR's:
+        # the view can earn the level SLIDER alone could not fill.
+        if (imagery and fx is not None
+                and product in (IMAGERY_PRODUCT, "fb_sandwich")
+                and _star_ground(fx)):
+            native = STAR_NATIVE_PPD
         # A PYRAMID ON A FIXED LATTICE, not a sheet cut to this view -- see
         # _focus_pyramid, and SLIDER's own arrangement above it. Each tile
         # is checked against the world's coverage and cached under its own
