@@ -7,9 +7,11 @@ velocity by tilt, SRM, the dual-pol trio (ZDR / CC / KDP) by tilt, one-hour and
 storm-total precip, VIL, echo tops, the VAD wind profile and the hydrometeor
 classification. Raw NIDS files come from the Unidata THREDDS Level III feed
 (keyless, the same wire COD's own images are built from), are decoded with
-MetPy's Level3File, and render into the FrostByte glass frame on an azimuthal
-equidistant map centered on the radar — so a frame here reads like the MRMS
-and satellite frames, not like a reskin of COD's GIFs.
+MetPy's Level3File, and render on an azimuthal equidistant map centered on
+the radar. The default look is the SIMPLE view — the maximized picture with
+the COD-style data bar along its foot as the only caption and a slim scale
+inside the right edge (Evan: no banner, no output theme, "just keep the
+bottom bar"); --style tv renders the broadcast glass plate instead.
 
 Data source (verified live):
     https://thredds.ucar.edu/thredds/catalog/nexrad/level3/<PROD>/<SITE3>/<YYYYMMDD>/
@@ -67,6 +69,10 @@ try:
     from fb_watermark import draw_dynamic_background
 except Exception:                                          # pragma: no cover
     draw_dynamic_background = None
+try:
+    import fb_databar
+except Exception:                                          # pragma: no cover
+    fb_databar = None
 
 logging.basicConfig(level=logging.INFO, format='%(message)s')
 log = logging.getLogger('radar_nexrad')
@@ -422,15 +428,30 @@ def _draw_range_rings(ax, max_km):
     ax.plot([0], [0], marker='+', color=GLASS_ACCENT, ms=10, mew=1.6, zorder=12.5)
 
 
+STYLES = ("simple", "tv")
+
+
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
-               counties=True):
-    """One NIDS file -> one themed PPI frame."""
+               counties=True, style="simple"):
+    """One NIDS file -> one PPI frame.
+
+    style 'simple' (the default — Evan: "just keep the bottom bar, all the
+    info is there"): the picture IS the product. The map runs full-bleed to
+    the canvas, the COD-style data bar along its foot carries everything the
+    broadcast banner would have said, a slim scale rides inside the right
+    edge, and none of the plate chrome comes along — no banner, no textured
+    margin background, no emblem, no hazard-key band (the live hazard count
+    stays in the bar's text).
+
+    style 'tv': the broadcast plate the rest of the suite ships — glass
+    header, margin colorbar, the hazard key band, the dynamic background."""
+    simple = style != "tv"
     icao = icao.upper()
     name, st, slat, slon = SITES[icao]
     decoded = read_level3(nids_path)
     lat = decoded.get('lat') or slat
     lon = decoded.get('lon') or slon
-    style = product_style(code)
+    pstyle = product_style(code)
 
     # Display window: the product's own range, capped at 300 km — NEXLAB's
     # local view. Super-res reflectivity carries data to 460 km, but framed
@@ -443,14 +464,26 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     extent_deg = _degree_extent(lat, lon, view_km)
 
     proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)
-    map_rect, wwa_legend_box = nexrad_map_layout(wwa and _HAVE_WWA)
-    # The PPI is square (equal x/y range), so size the figure so the axes box
-    # is square too: fig_w * frac_w == fig_h * frac_h. GeoAxes would letterbox
-    # a wrong box rather than distort, but the frame should be tight.
     fig_w = 10.0
-    fig_h = fig_w * map_rect[2] / map_rect[3]
-    fig = plt.figure(figsize=(fig_w, fig_h), facecolor='black')
-    ax = fig.add_axes(map_rect, projection=proj)
+    if simple:
+        # Full bleed: the axes ARE the canvas. The figure gets the data
+        # bar's height back on top of the square, so when draw_on_axes
+        # grows the y-range downward for its band the picture itself still
+        # fills a 10x10 square instead of letterboxing.
+        wwa_legend_box = None
+        fig = plt.figure(figsize=(fig_w, fig_w), facecolor='black')
+        bar_in = fb_databar.default_h_in(fig) if fb_databar else 0.0
+        fig.set_size_inches(fig_w, fig_w + bar_in)
+        ax = fig.add_axes([0.0, 0.0, 1.0, 1.0], projection=proj)
+    else:
+        map_rect, wwa_legend_box = nexrad_map_layout(wwa and _HAVE_WWA)
+        # The PPI is square (equal x/y range), so size the figure so the
+        # axes box is square too: fig_w * frac_w == fig_h * frac_h. GeoAxes
+        # would letterbox a wrong box rather than distort, but the frame
+        # should be tight.
+        fig_h = fig_w * map_rect[2] / map_rect[3]
+        fig = plt.figure(figsize=(fig_w, fig_h), facecolor='black')
+        ax = fig.add_axes(map_rect, projection=proj)
     lim = view_km * 1000.0
     ax.set_xlim(-lim, lim)
     ax.set_ylim(-lim, lim)
@@ -463,14 +496,14 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         x = rng_m[None, :] * np.sin(az)[:, None]
         y = rng_m[None, :] * np.cos(az)[:, None]
         data = decoded['data']
-        if style['key'] == 'hhc':
+        if pstyle['key'] == 'hhc':
             colors = ['#00000000'] + [c for _, c in HHC_CLASSES.values()]
             cmap = ListedColormap(colors)
             norm = BoundaryNorm(np.arange(len(colors) + 1) - 0.5, cmap.N)
             ax.pcolormesh(x, y, np.ma.round(data), cmap=cmap, norm=norm,
                           shading='flat', zorder=1.5)
         else:
-            ax.pcolormesh(x, y, data, cmap=style['cmap'], norm=style['norm'],
+            ax.pcolormesh(x, y, data, cmap=pstyle['cmap'], norm=pstyle['norm'],
                           shading='flat', zorder=1.5)
     else:
         box = dict(boxstyle='round,pad=0.6', facecolor='#0b1016',
@@ -485,7 +518,13 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         _add_counties(ax, extent_deg)
     if _HAVE_THEME:
         _add_frost_map_features(ax, res='50m', states=True, borders=True)
-        _style_map_frame(ax, color=GLASS_ACCENT, lw=2.0)
+        if simple:
+            # No frame: the map edge IS the image edge, and a cyan border
+            # would be the theme sneaking back in.
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        else:
+            _style_map_frame(ax, color=GLASS_ACCENT, lw=2.0)
         draw_us_overlays(ax, extent_deg, z_lift=rm._REF_Z_LIFT)
     _draw_range_rings(ax, max_km)
 
@@ -500,58 +539,108 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
                 log.warning("WWA fetch failed (%s); rendering without.", e)
                 alerts = []
         try:
+            # Simple keeps the polygons and drops the key band — the live
+            # hazard count still rides the data bar's text.
             n_wwa = wwa_overlay.draw_alerts(
-                ax, alerts, extent_deg, legend=True, zorder=12.0,
+                ax, alerts, extent_deg, legend=not simple, zorder=12.0,
                 accent=GLASS_ACCENT, legend_box=wwa_legend_box)
         except Exception as e:                           # noqa: BLE001
             log.warning("WWA draw failed: %s", e)
-
-    # Scale: colorbar for continuous products, the class key for HHC.
-    if style['key'] == 'hhc':
-        handles = [mpatches.Patch(facecolor=c, edgecolor='white', linewidth=0.5,
-                                  label=lbl)
-                   for cls, (lbl, c) in HHC_CLASSES.items() if cls != 13]
-        leg = ax.legend(handles=handles, loc='lower left', fontsize=6.5, ncol=2,
-                        framealpha=0.82, facecolor='#0b1016',
-                        edgecolor=GLASS_ACCENT, labelcolor='white')
-        leg.set_zorder(51)
-    elif style['cmap'] is not None:
-        cax = fig.add_axes([0.5 - 0.30, 0.045, 0.60, 0.020])
-        sm = ScalarMappable(cmap=style['cmap'], norm=style['norm'])
-        sm.set_array([])
-        cb = fig.colorbar(sm, cax=cax, orientation='horizontal',
-                          boundaries=style['bounds'], ticks=style['ticks'],
-                          extend=style['extend'])
-        cb.set_label(style['unit'] or style['label'], color=GLASS_ACCENT,
-                     fontsize=10, path_effects=[
-                         pe.withStroke(linewidth=2.5, foreground='black'),
-                         pe.Normal()])
-        cb.ax.xaxis.set_tick_params(color=GLASS_ACCENT, labelcolor='white',
-                                    labelsize=8)
-        cb.outline.set_edgecolor(GLASS_ACCENT)
 
     valid = decoded.get('valid') or _parse_valid(os.path.basename(nids_path))
     vstr = valid.strftime('%Y-%m-%d %H:%M UTC') if valid else 'valid time n/a'
     el = decoded.get('el')
     el_str = f" {el:.1f}°" if isinstance(el, (int, float)) and el else ""
     place = f"{name}, {st}" if st else name
-    title_top = f"NEXRAD {icao} {place} — {style['label']}{el_str}"
+    title_top = f"NEXRAD {icao} {place} — {pstyle['label']}{el_str}"
     title_bot = f"{vstr}  ·  {code}  ·  NWS WSR-88D Level III via Unidata"
     if n_wwa:
         title_bot += f"  ·  {n_wwa} active NWS hazard{'s' if n_wwa != 1 else ''}"
-    if _HAVE_THEME:
-        _frost_title_header(ax, title_top, title_bot)
-    else:                                                # pragma: no cover
-        fig.suptitle(title_top + "\n" + title_bot, color='white')
 
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
-    if draw_dynamic_background:
-        draw_dynamic_background(fig, panels=None)
-    fig.savefig(out_path, dpi=140, facecolor=fig.get_facecolor(),
-                bbox_inches='tight', pad_inches=0)
+    if simple:
+        # The bottom bar is the caption — banner's two lines, one strip.
+        bar_h = 0.0
+        if fb_databar is not None:
+            try:
+                bar_h = fb_databar.draw_on_axes(ax, title_top, title_bot)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("data bar skipped: %s", e)
+        if pstyle['key'] == 'hhc':
+            _hhc_legend(ax, anchor=(0.005, bar_h + 0.012))
+        elif pstyle['cmap'] is not None:
+            _inset_scale(ax, pstyle, floor=bar_h)
+        fig.savefig(out_path, dpi=140, facecolor='black')
+    else:
+        if pstyle['key'] == 'hhc':
+            _hhc_legend(ax)
+        elif pstyle['cmap'] is not None:
+            cax = fig.add_axes([0.5 - 0.30, 0.045, 0.60, 0.020])
+            sm = ScalarMappable(cmap=pstyle['cmap'], norm=pstyle['norm'])
+            sm.set_array([])
+            cb = fig.colorbar(sm, cax=cax, orientation='horizontal',
+                              boundaries=pstyle['bounds'], ticks=pstyle['ticks'],
+                              extend=pstyle['extend'])
+            cb.set_label(pstyle['unit'] or pstyle['label'], color=GLASS_ACCENT,
+                         fontsize=10, path_effects=[
+                             pe.withStroke(linewidth=2.5, foreground='black'),
+                             pe.Normal()])
+            cb.ax.xaxis.set_tick_params(color=GLASS_ACCENT, labelcolor='white',
+                                        labelsize=8)
+            cb.outline.set_edgecolor(GLASS_ACCENT)
+        if _HAVE_THEME:
+            _frost_title_header(ax, title_top, title_bot)
+        else:                                            # pragma: no cover
+            fig.suptitle(title_top + "\n" + title_bot, color='white')
+        if draw_dynamic_background:
+            draw_dynamic_background(fig, panels=None)
+        fig.savefig(out_path, dpi=140, facecolor=fig.get_facecolor(),
+                    bbox_inches='tight', pad_inches=0)
     plt.close(fig)
     log.info("Saved %s", out_path)
     return out_path
+
+
+def _hhc_legend(ax, anchor=None):
+    """The HHC class key. `anchor` lifts it clear of the simple view's data
+    bar; None keeps the plate's lower-left placement."""
+    handles = [mpatches.Patch(facecolor=c, edgecolor='white', linewidth=0.5,
+                              label=lbl)
+               for cls, (lbl, c) in HHC_CLASSES.items() if cls != 13]
+    kw = {}
+    if anchor is not None:
+        kw = dict(bbox_to_anchor=anchor, borderaxespad=0.0)
+    leg = ax.legend(handles=handles, loc='lower left', fontsize=6.5, ncol=2,
+                    framealpha=0.82, facecolor='#0b1016',
+                    edgecolor=GLASS_ACCENT, labelcolor='white', **kw)
+    leg.set_zorder(51)
+    return leg
+
+
+def _inset_scale(ax, pstyle, floor=0.0):
+    """The simple view's scale: the plate's colorbar moved INSIDE the right
+    edge and made slim (sat.py's _bare_scale geometry), so the picture keeps
+    every margin. Costs ~1% of the width; the unit sits atop the strip."""
+    fig = ax.figure
+    cax = ax.inset_axes([0.958, max(floor + 0.04, 0.10), 0.012, 0.40],
+                        zorder=30)
+    sm = ScalarMappable(cmap=pstyle['cmap'], norm=pstyle['norm'])
+    sm.set_array([])
+    cb = fig.colorbar(sm, cax=cax, orientation='vertical',
+                      boundaries=pstyle['bounds'], ticks=pstyle['ticks'],
+                      extend=pstyle['extend'])
+    cax.yaxis.set_ticks_position('left')
+    cax.tick_params(labelsize=5.5, length=1.8, width=0.5, pad=1.4,
+                    colors='white')
+    for t in cax.get_yticklabels():
+        t.set_path_effects([pe.withStroke(linewidth=1.2, foreground='black',
+                                          alpha=0.85)])
+    cb.outline.set_edgecolor(GLASS_ACCENT)
+    if pstyle['unit']:
+        cax.set_title(pstyle['unit'], color='white', fontsize=6.0, pad=2.5,
+                      path_effects=[pe.withStroke(linewidth=1.2,
+                                                  foreground='black')])
+    return cb
 
 
 # --------------------------------------------------------------------------
@@ -608,8 +697,6 @@ def render_vwp(nids_paths, icao, out_path, max_kft=None):
              "NWS WSR-88D Level III via Unidata  ·  barbs in kt, "
              "colored by speed", color='#9ab', fontsize=9)
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
-    if draw_dynamic_background:
-        draw_dynamic_background(fig, panels=None)
     fig.savefig(out_path, dpi=140, facecolor=fig.get_facecolor(),
                 bbox_inches='tight', pad_inches=0)
     plt.close(fig)
@@ -621,7 +708,8 @@ def render_vwp(nids_paths, icao, out_path, max_kft=None):
 # Single frame + the loop. Same manifest contract as radar_mrms.animate, so
 # the GUI flip-player picks these up with zero new wiring.
 # --------------------------------------------------------------------------
-def render_frame(icao, code, out_path, wwa=True, counties=True):
+def render_frame(icao, code, out_path, wwa=True, counties=True,
+                 style="simple"):
     files = recent_nexrad_files(icao, code, 1)
     if not files:
         raise RuntimeError(
@@ -630,7 +718,8 @@ def render_frame(icao, code, out_path, wwa=True, counties=True):
             "is behind.")
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
-    return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties)
+    return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,
+                      style=style)
 
 
 def _render_frame_task(payload):
@@ -639,14 +728,15 @@ def _render_frame_task(payload):
         render_ppi(payload['path'], payload['icao'], payload['code'],
                    payload['out'], wwa=payload['wwa'],
                    wwa_alerts=payload['wwa_alerts'],
-                   counties=payload['counties'])
+                   counties=payload['counties'],
+                   style=payload.get('style', 'simple'))
         return payload['i'], payload['out'], None
     except Exception as e:                               # noqa: BLE001
         return payload['i'], None, str(e)
 
 
 def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
-            counties=True):
+            counties=True, style="simple"):
     icao = icao.upper()
     n_frames = max(2, min(max(IMAGE_COUNTS), int(n_frames)))
     fps = max(1, int(fps))
@@ -686,7 +776,8 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
     n = len(files)
     payloads = [dict(i=i, path=paths[i], icao=icao, code=code,
                      out=os.path.join(run_dir, f"_off_{i:03d}.png"),
-                     wwa=wwa, wwa_alerts=wwa_alerts, counties=counties)
+                     wwa=wwa, wwa_alerts=wwa_alerts, counties=counties,
+                     style=style)
                 for i in range(n)]
     rendered = {}
     workers = _radar_worker_count(n)
@@ -721,7 +812,8 @@ def animate(icao, code, out_dir, n_frames=24, fps=10, make_mp4=True, wwa=True,
             i = p['i']
             try:
                 render_ppi(p['path'], icao, code, p['out'], wwa=wwa,
-                           wwa_alerts=wwa_alerts, counties=counties)
+                           wwa_alerts=wwa_alerts, counties=counties,
+                           style=style)
                 rendered[i] = p['out']
             except Exception as e:                       # noqa: BLE001
                 log.warning("Frame %d failed (%s); skipping.", i, e)
@@ -811,6 +903,11 @@ def main(argv=None):
                          default=True, help="County boundaries (default: on)")
     cty_grp.add_argument('--no-counties', dest='counties',
                          action='store_false')
+    p.add_argument('--style', default='simple', choices=STYLES,
+                   help="simple (default): the maximized picture with the "
+                        "COD-style data bar as its only caption. tv: the "
+                        "broadcast plate — glass header, margin colorbar, "
+                        "hazard key band.")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
@@ -847,12 +944,13 @@ def main(argv=None):
                 f"anim_nexrad_{icao.lower()}_{code.lower()}")
             animate(icao, code, out_dir, n_frames=args.frames, fps=args.fps,
                     make_mp4=not args.no_mp4, wwa=args.wwa,
-                    counties=args.counties)
+                    counties=args.counties, style=args.style)
             return 0
         out = args.out or os.path.join(
             fb_paths.output_dir("radar_nexrad"),
             f"radar_nexrad_{icao.lower()}_{code.lower()}.png")
-        render_frame(icao, code, out, wwa=args.wwa, counties=args.counties)
+        render_frame(icao, code, out, wwa=args.wwa, counties=args.counties,
+                     style=args.style)
     except Exception as e:                               # noqa: BLE001
         log.error("Failed to render NEXRAD frame: %s", e)
         return 1

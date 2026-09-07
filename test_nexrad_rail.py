@@ -129,6 +129,17 @@ def test_generate_routes_by_mode():
         assert "--no-wwa" in cmd
         win.radar_nexrad_wwa.setChecked(True)
 
+        # Style: Simple is the renderer's default and says nothing; only
+        # Broadcast rides the argv (Evan: no header, no output theme —
+        # "just keep the bottom bar").
+        assert win.radar_nexrad_style.currentText() == "Simple"
+        assert "--style" not in cmd
+        win.radar_nexrad_style.setCurrentText("Broadcast (TV)")
+        win.on_run_radar()
+        cmd, _kw = launched[-1]
+        assert cmd[cmd.index("--style") + 1] == "tv"
+        win.radar_nexrad_style.setCurrentText("Simple")
+
         win._set_radar_mode("mosaic", save=False)
         win.on_run_radar()
         cmd, _kw = launched[-1]

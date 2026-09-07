@@ -16848,6 +16848,16 @@ class WeatherLauncherApp(QMainWindow):
         nv.addWidget(cgrid_host)
 
         orow = _hrow(nv, flow=True)
+        orow.addWidget(QLabel("Style"))
+        self.radar_nexrad_style = _combo(["Simple", "Broadcast (TV)"],
+                                         "Simple", width=118)
+        self.radar_nexrad_style.setToolTip(
+            "Simple (default): the maximized radar picture itself — the "
+            "COD-style data bar along its foot is the only caption, the "
+            "scale rides inside the right edge, and none of the plate "
+            "chrome comes along. Broadcast (TV): the glass-framed plate "
+            "the rest of the suite ships, banner and all.")
+        orow.addWidget(self.radar_nexrad_style)
         self.radar_nexrad_loop = _switch("Loop")
         self.radar_nexrad_loop.setChecked(True)
         self.radar_nexrad_loop.setToolTip(
@@ -26295,6 +26305,10 @@ class WeatherLauncherApp(QMainWindow):
         extra = []
         if not self.radar_nexrad_wwa.isChecked():
             extra += ["--no-wwa"]
+        # The default says nothing (simple IS the renderer's default) —
+        # same contract as the satellite card's Style combo.
+        if self.radar_nexrad_style.currentText() != "Simple":
+            extra += ["--style", "tv"]
         tag = f"{icao.lower()}_{code.lower()}"
         if code != "NVW" and self.radar_nexrad_loop.isChecked():
             try:

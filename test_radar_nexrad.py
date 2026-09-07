@@ -169,3 +169,15 @@ def test_main_refuses_unknown_site_and_product(capsys):
         rn.main(["KLOT", "Q9Q"])
     err = capsys.readouterr().err
     assert "Unknown" in err
+
+
+def test_simple_is_the_default_style():
+    """Evan: no banner, no anti-tamper background, maximize the radar —
+    "just keep the bottom bar." So the plain picture is what a bare argv
+    renders, and the broadcast plate is the one that must be asked for."""
+    assert rn.STYLES == ("simple", "tv")
+    import inspect
+    for fn in (rn.render_ppi, rn.render_frame, rn.animate):
+        assert inspect.signature(fn).parameters['style'].default == "simple"
+    with pytest.raises(SystemExit):
+        rn.main(["KLOT", "N0B", "--style", "fancy"])
