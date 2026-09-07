@@ -1382,7 +1382,8 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
 
 
 def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
-                   tag, max_tiles=SAT_FOCUS_TILES):
+                   tag, max_tiles=SAT_FOCUS_TILES, max_level=None,
+                   cached_only=False):
     """The focus, as tiles off a fixed lattice rather than one bespoke
     sheet. Returns [sheet, ...] finest-last, or [] when the view does not
     earn any.
@@ -1400,24 +1401,52 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
         # Too many tiles for one view: a level down is a quarter of them
         # and, at this span, detail the pane cannot show anyway.
         z -= 1
-    ppd = _focus_level_ppd(z)
-    if ppd <= SAT_PPD * 1.5:
+    if max_level is not None:
+        z = min(z, int(max_level))
+        if z < 0:
+            return []
+    if _focus_level_ppd(z) <= SAT_PPD * 1.5:
         return []                  # the world sheet already reads this well
-    out, todo = [], []
-    for tx, ty in _focus_tiles_for(focus, z):
-        box = _focus_tile_box(z, tx, ty)
-        box = [max(box[0], ext[0]), min(box[1], ext[1]),
-               max(box[2], ext[2]), min(box[3], ext[3])]
-        if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
-            continue
-        name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
-        hit = _frame_cache_read(cache_dir, name, box, ppd)
-        if hit is not None:
-            sh = (hit.get("sheets") or [None])[0]
-            if sh is not None:
-                out.append(sh)
+
+    def _collect(level):
+        """(cached sheets, tiles still to build) for one pyramid level."""
+        lppd = _focus_level_ppd(level)
+        have, need = [], []
+        for tx, ty in _focus_tiles_for(focus, level):
+            box = _focus_tile_box(level, tx, ty)
+            box = [max(box[0], ext[0]), min(box[1], ext[1]),
+                   max(box[2], ext[2]), min(box[3], ext[3])]
+            if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
                 continue
-        todo.append((name, box))
+            name = "tile_%s_%d_%d_%d_%s" % (tag, level, tx, ty, bucket)
+            hit = _frame_cache_read(cache_dir, name, box, lppd)
+            if hit is not None:
+                sh = (hit.get("sheets") or [None])[0]
+                if sh is not None:
+                    have.append(sh)
+                    continue
+            need.append((name, box))
+        return have, need
+
+    if cached_only:
+        # THE FIRST STAGE SERVES WHATEVER IS ALREADY BUILT, and walks DOWN
+        # the pyramid to find it -- SLIDER's translateTileNumber, which
+        # shows a coarser level rather than nothing while the finer tiles
+        # are still arriving. Zooming in is the case that matters: the
+        # level you have just asked for is empty by definition, and the
+        # wider view you came from is sitting in the cache one or two
+        # levels down. Asking only about the target level (which is what
+        # this did first) found nothing every time and shipped the 6
+        # px/deg world sheet on its own.
+        for level in range(z, -1, -1):
+            if _focus_level_ppd(level) <= SAT_PPD * 1.5:
+                break
+            have, _need = _collect(level)
+            if have:
+                return have
+        return []
+    ppd = _focus_level_ppd(z)
+    out, todo = _collect(z)
 
     def _one(job):
         name, box = job
@@ -1559,7 +1588,8 @@ def _focus_ppd(box, world_ppd=SAT_PPD, native=SAT_NATIVE_PPD):
 def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
               birds=None, max_tiles=12, focus=None, focus_ppd=None,
               focus_tiles=SAT_FOCUS_TILES, mode=SAT_MODE_CLOUD,
-              frames=1, frame_cache=None):
+              frames=1, frame_cache=None, focus_max_level=None,
+              focus_cached_only=False):
     """The sky over `extent`, as one or more plate-carree sheets.
 
     `frames` > 1 (imagery mode only) adds `frames - 1` world sheets BEHIND
@@ -1689,7 +1719,9 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             for sh in _focus_pyramid(
                     fx, ext, cov, _tile_mosaic, native, frame_cache,
                     _loop_anchor().strftime("%Y%m%d%H%M"),
-                    "img" if imagery else "cloud", focus_tiles):
+                    "img" if imagery else "cloud", focus_tiles,
+                    max_level=focus_max_level,
+                    cached_only=focus_cached_only):
                 sheets.append(sh)
                 if sh.get("valid"):
                     stamps.append(sh["valid"])
@@ -2348,7 +2380,8 @@ WANTS = ("sat", "radar", "nws")
 
 def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
            sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None,
-           sat_mode=SAT_MODE_CLOUD, frames=1, frame_cache=None):
+           sat_mode=SAT_MODE_CLOUD, frames=1, frame_cache=None,
+           focus_max_level=None, focus_cached_only=False):
     """The three overlays as one wire object. A layer that was not asked
     for is ABSENT; one that was asked for and failed is None. The viewer
     reads the difference -- no switch versus a dead switch.
@@ -2373,7 +2406,9 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
         try:
             out["sat"] = satellite(extent, product=sat_product, ppd=sat_ppd,
                                    focus=focus, mode=sat_mode,
-                                   frames=frames, frame_cache=frame_cache)
+                                   frames=frames, frame_cache=frame_cache,
+                                   focus_max_level=focus_max_level,
+                                   focus_cached_only=focus_cached_only)
             _frame_cache_prune(frame_cache)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: satellite failed (%s)", e)
@@ -2427,22 +2462,51 @@ def main(argv=None):
                     help="build a LOOP bundle carrying this many "
                          "time-matched frames counting the live one "
                          "(default 1: no loop)")
+    ap.add_argument("--stage", action="store_true",
+                    help="write a coarse bundle out of the tile cache first "
+                         "and announce it on stdout (STAGE coarse <path>), "
+                         "then the full one (STAGE fine <path>) -- so a "
+                         "reader sees the sharpest tiles already built "
+                         "while the rest are still being fetched")
     ap.add_argument("--frame-cache", default=None,
                     help="directory the per-bucket loop frames are memoized "
                          "in, so a refresh only builds the newest bucket")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO,
                         format="%(levelname)s %(message)s")
-    data = bundle(extent=a.extent,
-                  want=tuple(w.strip() for w in a.want.split(",")),
-                  sat_product=a.sat_product, sat_ppd=a.sat_ppd,
-                  radar_ppd=a.radar_ppd, focus=a.focus,
-                  sat_mode=a.sat_mode, frames=a.frames,
-                  frame_cache=a.frame_cache)
-    tmp = a.out + ".part"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, separators=(",", ":"))
-    os.replace(tmp, a.out)
+
+    def _write(payload):
+        tmp = a.out + ".part"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp, a.out)
+
+    want = tuple(w.strip() for w in a.want.split(","))
+    kw = dict(extent=a.extent, want=want, sat_product=a.sat_product,
+              sat_ppd=a.sat_ppd, radar_ppd=a.radar_ppd, focus=a.focus,
+              sat_mode=a.sat_mode, frames=a.frames,
+              frame_cache=a.frame_cache)
+    # A COARSE PASS FIRST, out of the cache alone.
+    #
+    # SLIDER's translateTileNumber shows a coarser level while the finer
+    # tiles are still arriving, so there is never a moment with nothing on
+    # screen. This is that, on a one-shot builder: a first bundle carrying
+    # only tiles ALREADY on disk -- a wider view built earlier, the last
+    # visit to this ground -- written and announced immediately, then the
+    # real pass behind it. It costs nothing it would not have spent anyway
+    # (the world sheet it also needs is cached per scan bucket), and where
+    # the cache is empty it simply ships the world sheet and says so.
+    if a.stage and a.focus:
+        try:
+            first = bundle(focus_cached_only=True, **kw)
+            _write(first)
+            print("STAGE coarse " + a.out, flush=True)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("the coarse stage failed (%s)", e)
+    data = bundle(**kw)
+    _write(data)
+    if a.stage and a.focus:
+        print("STAGE fine " + a.out, flush=True)
     for k in WANTS:
         v = data.get(k, "absent")
         log.info("%s: %s", k,

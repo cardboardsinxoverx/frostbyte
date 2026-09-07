@@ -363,6 +363,62 @@ def test_a_pan_rebuilds_only_the_focus_sheet(sm, anchored, tmp_path):
         f"the pan rebuilt {len(seen)} tiles against a cold {n_cold - 1}"
 
 
+def test_the_coarse_stage_falls_back_down_the_pyramid(sm, anchored, tmp_path):
+    """SLIDER's translateTileNumber, which shows a COARSER level rather
+    than nothing while the finer tiles are still arriving. Zooming in is
+    the case that matters: the level just asked for is empty by
+    definition, and the wider view the reader came from is sitting in the
+    cache a level or two down. Asking only about the target level found
+    nothing every time and shipped the 6 px/deg world sheet alone.
+
+    Measured live after this: a zoom put 34 px/deg on screen in 0.1 s and
+    the 68 px/deg tiles landed behind it."""
+    wide = [-140.0, -60.0, 10.0, 50.0]
+    tight = [-100.0, -72.0, 26.0, 42.0]
+
+    def spans(out):
+        return {round(abs(s["extent"][1] - s["extent"][0]), 3)
+                for s in out["sheets"]
+                if abs(s["extent"][1] - s["extent"][0]) < 300}
+
+    # The wide view builds a level and caches it. Which level is the
+    # pyramid's business -- the span asks for one and the tile budget can
+    # step it down -- so this reads the answer off the tiles rather than
+    # recomputing it, and cares only that the tight view wants a finer one.
+    wide_out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=wide,
+                            frame_cache=str(tmp_path))
+    tight_out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=tight,
+                             frame_cache=str(tmp_path))
+    wide_span, tight_span = spans(wide_out), spans(tight_out)
+    assert wide_span and tight_span
+    assert min(wide_span) > max(tight_span), \
+        "the two views built the same level; there is no fallback to test"
+
+    # Now the FALLBACK, on ground whose fine tiles are not cached: a tight
+    # view next door, asked for the first stage only. It must serve the
+    # coarser level it does have, and fetch nothing at all.
+    # Inside the wide view's coarse tiles, but sharing none of the tight
+    # view's fine ones -- otherwise the fallback finds the fine level
+    # already cached (which is right, and not what this is testing).
+    nextdoor = [-145.0, -120.0, 20.0, 35.0]
+    calls = []
+    real = GO._imagery_mosaic
+
+    def _spy(extent, ppd, **kw):
+        calls.append(round(float(ppd), 1))
+        return real(extent, ppd, **kw)
+
+    with mock.patch.object(GO, "_imagery_mosaic", _spy):
+        out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                           focus=nextdoor, frame_cache=str(tmp_path),
+                           focus_cached_only=True)
+    assert calls == [], f"the coarse stage fetched {calls}"
+    got = spans(out)
+    assert got, "the coarse stage shipped the world sheet alone"
+    assert got <= wide_span, \
+        f"the fallback served {got}, not the coarser level it had cached"
+
+
 def test_a_cached_world_still_guards_the_focus_sheet(sm, anchored, tmp_path):
     """The guard compares the fine sheet's coverage against the WORLD's, so
     a cached world has to carry its coverage or the guard silently stops

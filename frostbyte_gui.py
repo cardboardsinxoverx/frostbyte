@@ -4599,6 +4599,7 @@ class SatRadGlobePanel(QWidget):
         self._focus = None           # the box the fine sheets were built for
         self._stamp = None           # what the live page was last handed
         self._aim_hot = False        # an aim() earned one tick while hidden
+        self._out_buf = ""           # the builder's narration, part-read
         self._frames_have = 1        # how many frames that bundle carries
         self._sector_blob = None     # the box set the page was last handed
         self._settle = 0             # polls the view has held still for
@@ -5013,7 +5014,17 @@ class SatRadGlobePanel(QWidget):
         argv += ["--frame-cache", self._frame_cache_dir()]
         if frames > 1:
             argv += ["--frames", str(frames)]
+        if box:
+            # Staged, so the tiles already on disk go up while the rest are
+            # still being fetched — the coarser-level fallback SLIDER shows
+            # rather than a pane that sits at world resolution until every
+            # fine tile has landed.
+            argv += ["--stage"]
         proc = QProcess(self)
+        self._out_buf = ""
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc, w=want, b=box, fr=frames:
+                self._fetch_output(p, w, b, fr))
         proc.finished.connect(
             lambda code, _st, w=want, b=box, fr=frames:
                 self._fetch_done(w, code, b, fr))
@@ -5052,6 +5063,48 @@ class SatRadGlobePanel(QWidget):
         logging.info("satrad globe: reusing the bundle on disk (%s%s)",
                      ",".join(keys) or "empty",
                      f", {frames} frames" if frames > 1 else "")
+
+    def _fetch_output(self, proc, want, box, frames):
+        """The builder's narration. It announces STAGE coarse the moment a
+        bundle carrying the already-cached tiles is on disk, and STAGE fine
+        when the rest have been fetched — so the sharpest thing available
+        goes up straight away instead of the pane sitting at world
+        resolution for the length of the fetch.
+
+        The coarse stage is ADOPTED, not merely noted: the file at that
+        path is a complete bundle, so pushing it is the same road the
+        finished one takes."""
+        try:
+            self._out_buf += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                    # noqa: BLE001
+            return
+        while "\n" in self._out_buf:
+            line, self._out_buf = self._out_buf.split("\n", 1)
+            line = line.strip()
+            if not line.startswith("STAGE coarse "):
+                continue
+            if self._adopt_stage(want, box, frames):
+                self.status.setText(
+                    "🔎 Sharpening the view — showing what is already "
+                    "built…")
+
+    def _adopt_stage(self, want, box, frames):
+        """Push the bundle sitting on disk right now. Deliberately does NOT
+        move `_focus`: the view has not been fully served yet, and letting
+        the drift test think it has would leave the fine tiles unfetched if
+        the reader nudged the camera."""
+        try:
+            with open(self._bundle_path(), "r", encoding="utf-8") as fh:
+                blob = fh.read().strip()
+        except OSError:
+            return False
+        if not blob.startswith("{"):
+            return False
+        self._blob = blob.replace("</", "<\\/")
+        self._have = tuple(want)
+        self._frames_have = max(1, int(frames))
+        return bool(self._push_bundle())
 
     def _fetch_done(self, want, code, box=None, frames=1):
         proc, self._proc = self._proc, None
