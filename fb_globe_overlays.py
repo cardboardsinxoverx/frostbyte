@@ -289,6 +289,86 @@ def _frame_cache_write(cache_dir, name, extent, ppd, frame):
         log.warning("frame cache: could not keep %s (%s)", name, e)
 
 
+# THE FOCUS PYRAMID — how SLIDER does it, adapted to a globe.
+#
+# Looked at their client (2026-09-07): there is no bespoke image sized to
+# your view anywhere in it. There is a fixed pyramid of 678 px tiles
+# addressed [zoom, y, x]; getTilesToLoadRotated hands back only the tiles
+# the viewport touches at the current zoom; the tiles are plain <img src>
+# swaps, so the BROWSER'S URL CACHE makes a pan re-use everything it
+# already has; and translateTileNumber falls back to a coarser level so
+# there is always something on screen while the finer tiles arrive.
+#
+# What we were doing was the opposite of all of that: one warped sheet cut
+# to the exact box in view, at a resolution picked as a compromise for that
+# box, thrown away and rebuilt from scratch the moment the view moved
+# (Evan: "it just takes forever ... and ONLY for the spot on the screen ...
+# i suggest not downloading a simple resolution and trying to make it one
+# size fits all").
+#
+# So the focus is a pyramid on a FIXED lat/lon lattice now. Tiles land on
+# the same boundaries every time, which is the whole point: pan a little
+# and the tiles you already built are still the tiles you need, and only
+# the newly exposed ones cost anything. Each level has its own resolution,
+# so nothing is a one-size compromise -- you get the level your zoom
+# earns, and the coarse world sheet underneath is the fallback the finer
+# ones land on top of.
+#
+# 120 degrees at level 0 divides 360 exactly, and doubling four times ends
+# at 15-degree tiles of 1024 px = 68 px/deg, which is as close to
+# GeoColor's own 76 as a power-of-two ladder gets without asking the feed
+# for detail it does not have.
+FOCUS_TILE_PX = 1024
+FOCUS_L0_DEG = 120.0
+FOCUS_MAX_LEVEL = 3
+# The most tiles one view may build. A view needing more than this is
+# zoomed far enough out that the level below covers it at a quarter the
+# cost -- the same trade SLIDER's tile budget makes.
+FOCUS_TILE_BUDGET = 12
+
+
+def _focus_level_ppd(z):
+    return FOCUS_TILE_PX / (FOCUS_L0_DEG / (2 ** z))
+
+
+def _focus_level(span, native):
+    """The pyramid level a view `span` degrees across wants: the coarsest
+    one at least as sharp as the pane can show, never finer than the feed
+    resolves."""
+    want = min(float(native), max(SAT_PPD, SAT_FOCUS_PX / max(span, 1e-6)))
+    best = 0
+    for z in range(FOCUS_MAX_LEVEL + 1):
+        ppd = _focus_level_ppd(z)
+        if ppd > float(native) * 1.05:
+            break
+        best = z
+        if ppd >= want:
+            break
+    return best
+
+
+def _focus_tile_box(z, tx, ty):
+    """The lon/lat box of one pyramid tile, on the fixed lattice."""
+    d = FOCUS_L0_DEG / (2 ** z)
+    lon0 = -180.0 + tx * d
+    lat1 = 90.0 - ty * d
+    return [lon0, lon0 + d, lat1 - d, lat1]
+
+
+def _focus_tiles_for(box, z):
+    """Every tile of level `z` the view `box` touches, as (tx, ty)."""
+    d = FOCUS_L0_DEG / (2 ** z)
+    tx0 = int(math.floor((box[0] + 180.0) / d))
+    tx1 = int(math.floor((box[1] + 180.0 - 1e-9) / d))
+    ty0 = int(math.floor((90.0 - box[3]) / d))
+    ty1 = int(math.floor((90.0 - box[2] - 1e-9) / d))
+    out = []
+    for ty in range(ty0, ty1 + 1):
+        for tx in range(tx0, tx1 + 1):
+            out.append((tx, ty))
+    return out
+
+
 def _cov_pack(cov):
     """A coverage plane as a 1-degree-cell bitmap on the wire to disk.
 
@@ -1301,6 +1381,102 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     return sheet, got, stamps, {}, cov
 
 
+def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
+                   tag, max_tiles=SAT_FOCUS_TILES):
+    """The focus, as tiles off a fixed lattice rather than one bespoke
+    sheet. Returns [sheet, ...] finest-last, or [] when the view does not
+    earn any.
+
+    Each tile is built once and CACHED under its own (level, x, y, scan
+    bucket) name, so panning re-uses every tile it already has and only
+    the newly exposed ones cost a fetch -- SLIDER's arrangement, and the
+    reason its viewer feels instant where ours felt like it never
+    finished. `mosaic(box, ppd)` builds one; `cov` is the world sheet's
+    coverage, which each tile is still checked against so a tile that
+    lost a bird is dropped rather than drawn as clear sky."""
+    span = max(abs(focus[1] - focus[0]), abs(focus[3] - focus[2]))
+    z = _focus_level(span, native)
+    while z > 0 and len(_focus_tiles_for(focus, z)) > FOCUS_TILE_BUDGET:
+        # Too many tiles for one view: a level down is a quarter of them
+        # and, at this span, detail the pane cannot show anyway.
+        z -= 1
+    ppd = _focus_level_ppd(z)
+    if ppd <= SAT_PPD * 1.5:
+        return []                  # the world sheet already reads this well
+    out, todo = [], []
+    for tx, ty in _focus_tiles_for(focus, z):
+        box = _focus_tile_box(z, tx, ty)
+        box = [max(box[0], ext[0]), min(box[1], ext[1]),
+               max(box[2], ext[2]), min(box[3], ext[3])]
+        if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
+            continue
+        name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
+        hit = _frame_cache_read(cache_dir, name, box, ppd)
+        if hit is not None:
+            sh = (hit.get("sheets") or [None])[0]
+            if sh is not None:
+                out.append(sh)
+                continue
+        todo.append((name, box))
+
+    def _one(job):
+        name, box = job
+        try:
+            sheet, got, stamps, _f, tcov = mosaic(box, ppd, max_tiles)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("focus tile %s failed (%s)", name, e)
+            return None
+        if not got or tcov is None:
+            return None
+        want = _plane_cover(cov, ext, box)
+        have = float((tcov > 0).mean())
+        if have + FOCUS_COVER_SLACK < want:
+            log.warning("focus tile %s covered %.0f%% against the world's "
+                        "%.0f%% — a bird is missing from it, so it is "
+                        "dropped rather than drawn as clear sky",
+                        name, have * 100, want * 100)
+            return None
+        sh = _sheet(sheet, box, max(stamps) if stamps else "",
+                    _imagery_source(got) if tag == "img" else _sat_source(got),
+                    gray=(tag != "img"))
+        if sh is None:
+            return None
+        _frame_cache_write(cache_dir, name, box, ppd,
+                           {"valid": sh.get("valid", ""), "sheets": [sh]})
+        return sh
+
+    # IN PARALLEL, because the cost is latency and not arithmetic: a tile
+    # is a handful of HTTPS round trips to CIRA and then a warp that takes
+    # a moment. Four at a time -- sector_map's own semaphore is what keeps
+    # the total number of connections to a public service polite, so this
+    # only decides how many tiles are in flight behind it.
+    #
+    # PLAIN THREADS, joined here, rather than a ThreadPoolExecutor: the
+    # executor registers a global atexit hook that joins its workers during
+    # interpreter shutdown, and in the GUI test process that lands in the
+    # middle of Qt's own teardown and turns a WebEngine warning into an
+    # abort. Nothing here outlives this call.
+    if todo:
+        import threading
+        done = [None] * len(todo)
+
+        def _run(i):
+            done[i] = _one(todo[i])
+
+        threads = [threading.Thread(target=_run, args=(i,), daemon=True)
+                   for i in range(len(todo))]
+        live = []
+        for t in threads:
+            t.start()
+            live.append(t)
+            if len(live) >= 4:
+                live.pop(0).join()
+        for t in threads:
+            t.join()
+        out.extend([sh for sh in done if sh is not None])
+    return out
+
+
 def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                     product=IMAGERY_PRODUCT, cache_dir=None):
     """The imagery sheets BEHIND the live one, oldest first: one world
@@ -1475,29 +1651,20 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
         # ground resolution). One shared constant here is what pinned the
         # picture to the band's limit.
         native = IMAGERY_NATIVE_PPD if imagery else SAT_NATIVE_PPD
-        fppd = (focus_ppd if focus_ppd
-                else (_focus_ppd(fx, ppd, native) if fx else 0.0))
-        if fx is not None and fppd > ppd * 1.5:
+        # A PYRAMID ON A FIXED LATTICE, not a sheet cut to this view -- see
+        # _focus_pyramid, and SLIDER's own arrangement above it. Each tile
+        # is checked against the world's coverage and cached under its own
+        # name, so a pan re-uses every tile it already has.
+        #
+        # `focus_ppd` still forces one bespoke sheet, because a caller that
+        # names a resolution is asking for exactly that (the tests do).
+        if fx is not None and focus_ppd:
             try:
                 fsheet, fgot, fstamps, _fm, fcov = _mosaic(
-                    fx, fppd, focus_tiles, fits=fits)
+                    fx, focus_ppd, focus_tiles, fits=fits)
             except Exception as e:                             # noqa: BLE001
                 log.warning("satellite: the focus sheet failed (%s)", e)
                 fgot, fcov = [], None
-            # A FINE SHEET MUST NOT BE MISSING A BIRD.
-            #
-            # The viewer reads the smallest sheet covering a pixel and takes
-            # its answer as final, transparent included -- which is what
-            # makes a mosaic authoritative over its own ground. The other
-            # edge of that: ground a fine sheet never looked at reads as
-            # CLEAR SKY rather than as unknown, so a focus sheet that lost a
-            # bird would quietly erase its cloud at exactly the zoom someone
-            # went there to read it.
-            #
-            # So it is compared against the world sheet over the same box
-            # and dropped unless it saw as much ground. The world sheet is
-            # already correct there; a missing fine one costs sharpness, and
-            # a wrong one costs the weather.
             if fgot and fcov is not None:
                 want = _plane_cover(cov, ext, fx)
                 have = float((fcov > 0).mean())
@@ -1515,6 +1682,17 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                         sheets.append(fine)
                         stamps += fstamps
                         got = sorted(set(got) | set(fgot))
+        elif fx is not None:
+            def _tile_mosaic(box, box_ppd, tiles):
+                return _mosaic(box, box_ppd, tiles, fits=fits)
+
+            for sh in _focus_pyramid(
+                    fx, ext, cov, _tile_mosaic, native, frame_cache,
+                    _loop_anchor().strftime("%Y%m%d%H%M"),
+                    "img" if imagery else "cloud", focus_tiles):
+                sheets.append(sh)
+                if sh.get("valid"):
+                    stamps.append(sh["valid"])
     if not sheets:
         return None
     if imagery:

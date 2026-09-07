@@ -265,10 +265,16 @@ def test_the_imagery_focus_sheet_asks_for_geocolors_own_ceiling(sm):
     improving. Each mode must ask against its own feed."""
     assert GO.IMAGERY_NATIVE_PPD > GO.SAT_NATIVE_PPD * 1.9
     box = [-115.0, -85.0, 28.0, 48.0]          # a 30-degree sector
-    assert GO._focus_ppd(box, 6.0, GO.SAT_NATIVE_PPD) == GO.SAT_NATIVE_PPD
-    assert GO._focus_ppd(box, 6.0, GO.IMAGERY_NATIVE_PPD) == \
-        GO.IMAGERY_NATIVE_PPD
-    # ...and the flow actually hands the imagery pass the taller ceiling
+    # The pyramid climbs to the level its own feed resolves and stops: the
+    # imagery reaches a level the cloud veil is not allowed to.
+    zi = GO._focus_level(30.0, GO.IMAGERY_NATIVE_PPD)
+    zc = GO._focus_level(30.0, GO.SAT_NATIVE_PPD)
+    assert zi > zc, "the imagery is held to the band's ceiling again"
+    assert GO._focus_level_ppd(zi) > GO.SAT_NATIVE_PPD, \
+        "the imagery's top level is no sharper than the band's"
+    assert GO._focus_level_ppd(zi) <= GO.IMAGERY_NATIVE_PPD * 1.05, \
+        "the pyramid asks the feed for detail it does not publish"
+    # ...and the flow actually builds the focus at that level
     seen = []
     real = GO._imagery_mosaic
 
@@ -279,8 +285,8 @@ def test_the_imagery_focus_sheet_asks_for_geocolors_own_ceiling(sm):
     with mock.patch.object(GO, "_imagery_mosaic", _spy):
         GO.satellite(ppd=6.0, mode=GO.SAT_MODE_IMAGERY, focus=box)
     assert seen[0] == 6.0, "the world sheet moved"
-    assert seen[1] == round(GO.IMAGERY_NATIVE_PPD, 1), \
-        f"the focus sheet was built at {seen[1]} px/deg, not GeoColor's own"
+    assert set(seen[1:]) == {round(GO._focus_level_ppd(zi), 1)}, \
+        f"the focus tiles were built at {set(seen[1:])} px/deg"
 
 
 def test_the_slider_pyramid_depth_is_per_product():
@@ -328,23 +334,33 @@ def test_a_pan_rebuilds_only_the_focus_sheet(sm, anchored, tmp_path):
         return real(extent, ppd, **kw)
 
     A = [-106.0, -66.0, 23.0, 39.0]
-    B = [-118.0, -78.0, 20.0, 36.0]
     with mock.patch.object(GO, "_imagery_mosaic", _spy):
         one = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=A,
                            frame_cache=str(tmp_path))
         n_cold = len(seen)
-        two = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=B,
+        # THE SAME VIEW AGAIN: the world sheet is cached per scan bucket
+        # and every focus tile is cached under its own place on the
+        # lattice, so a second look costs nothing at all.
+        two = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=A,
                            frame_cache=str(tmp_path))
-    assert n_cold == 2, "a cold pass should build the world and the focus"
-    pan = seen[n_cold:]
-    assert pan == [round(abs(B[1] - B[0]))], \
-        f"the pan rebuilt {pan} — the world mosaic was paid for again"
-    # ...and the panned bundle is still a complete, two-sheet answer
-    assert len(two["sheets"]) == 2
-    assert two["sheets"][0] == one["sheets"][0], \
-        "the reused world sheet came back different"
-    assert two["sheets"][1]["extent"][0] != one["sheets"][1]["extent"][0], \
-        "the focus sheet did not follow the view"
+    assert n_cold > 1, "a cold pass should build the world and the focus"
+    assert seen[n_cold:] == [], \
+        f"looking at the same view again rebuilt {seen[n_cold:]}"
+    assert two["sheets"] == one["sheets"], \
+        "the reused sheets came back different"
+    # ...and a PAN pays only for the ground it newly exposed. The lattice
+    # is fixed, so the tiles it still covers are the tiles it already has —
+    # which is the whole reason SLIDER feels instant and a bespoke
+    # per-view sheet never could.
+    world = round(abs(GO.WORLD_EXTENT[1] - GO.WORLD_EXTENT[0]))
+    with mock.patch.object(GO, "_imagery_mosaic", _spy):
+        del seen[:]
+        GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                     focus=[-100.0, -60.0, 23.0, 39.0],
+                     frame_cache=str(tmp_path))
+    assert world not in seen, "the pan paid for the world mosaic again"
+    assert len(seen) < n_cold - 1, \
+        f"the pan rebuilt {len(seen)} tiles against a cold {n_cold - 1}"
 
 
 def test_a_cached_world_still_guards_the_focus_sheet(sm, anchored, tmp_path):
@@ -366,7 +382,7 @@ def test_a_cached_world_still_guards_the_focus_sheet(sm, anchored, tmp_path):
                            focus=[-106.0, -66.0, 23.0, 39.0],
                            frame_cache=str(tmp_path))
     assert len(out["sheets"]) == 1, \
-        "a half-blind focus sheet was shipped over a cached world"
+        "a half-blind focus tile was shipped over a cached world"
 
 
 def test_an_imagery_fine_sheet_missing_a_bird_is_still_dropped(sm):
@@ -380,8 +396,12 @@ def test_an_imagery_fine_sheet_missing_a_bird_is_still_dropped(sm):
                 product=GO.IMAGERY_PRODUCT):
         got = real(extent, ppd, max_tiles=max_tiles, birds=birds,
                    fits=fits, product=product)
-        calls.append(extent)
-        if len(calls) > 1:              # the focus pass: half the ground
+        # Keyed on the EXTENT rather than on call order: the focus tiles
+        # are built in parallel now, so "the second call" is not a thing
+        # that exists.
+        world = abs(extent[1] - extent[0]) > 300
+        calls.append(world)
+        if not world:                   # a focus tile: half the ground
             sheet, birds_got, stamps, fits2, cov = got
             cov = cov.copy()
             cov[:, cov.shape[1] // 2:] = 0.0
@@ -391,8 +411,8 @@ def test_an_imagery_fine_sheet_missing_a_bird_is_still_dropped(sm):
     with mock.patch.object(GO, "_imagery_mosaic", _mosaic):
         out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
                            focus=[-100, -80, 30, 45])
-    assert len(calls) == 2, "the focus pass never ran"
-    assert len(out["sheets"]) == 1, "a half-blind fine sheet was shipped"
+    assert calls.count(False) >= 1, "the focus pass never ran"
+    assert len(out["sheets"]) == 1, "a half-blind fine tile was shipped"
 
 
 def test_the_bundle_carries_the_sat_mode_through():

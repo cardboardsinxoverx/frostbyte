@@ -813,9 +813,15 @@ def test_a_fine_sheet_inherits_the_worlds_fit_where_it_cannot_make_one():
 
     with mock.patch.object(GO, "_cloud_mosaic", _mosaic):
         out = GO.satellite(focus=[10, 40, 40, 60])
-    assert len(out["sheets"]) == 2
+    # The world sheet plus the focus PYRAMID's tiles (the focus is a
+    # lattice of tiles now, not one bespoke sheet -- see _focus_pyramid),
+    # and every one of those passes has to inherit the fit.
+    assert len(out["sheets"]) >= 2
     assert seen["fits"][0] is None, "the world pass was handed a fit"
-    assert seen["fits"][1] == {"meteosat-0deg": (-0.4, 30.0)}
+    assert len(seen["fits"]) > 1, "no focus pass ran at all"
+    assert all(f == {"meteosat-0deg": (-0.4, 30.0)}
+               for f in seen["fits"][1:]), \
+        "a focus tile was built without the world's fit"
 
 
 def test_a_fine_sheet_missing_a_bird_is_dropped_rather_than_drawn():
