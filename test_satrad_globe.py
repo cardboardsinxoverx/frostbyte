@@ -256,6 +256,45 @@ def test_imagery_mode_ships_opaque_full_colour_sheets(sm):
     assert px[0] > 150 > px[2], "the mosaic came back colorless"
 
 
+def test_the_imagery_focus_sheet_asks_for_geocolors_own_ceiling(sm):
+    """THE ZOOM BUG. Both readings were sized against SAT_NATIVE_PPD, which
+    is band_13's full-disk pyramid (zoom 3, ~38 px/deg) -- so the imagery
+    globe was held to the BAND's 2 km while GeoColor's own feed publishes a
+    level deeper (zoom 4, ~76 px/deg, probed 2026-09-07). That ceiling is
+    exactly what a reader hits when they scroll in and the picture stops
+    improving. Each mode must ask against its own feed."""
+    assert GO.IMAGERY_NATIVE_PPD > GO.SAT_NATIVE_PPD * 1.9
+    box = [-115.0, -85.0, 28.0, 48.0]          # a 30-degree sector
+    assert GO._focus_ppd(box, 6.0, GO.SAT_NATIVE_PPD) == GO.SAT_NATIVE_PPD
+    assert GO._focus_ppd(box, 6.0, GO.IMAGERY_NATIVE_PPD) == \
+        GO.IMAGERY_NATIVE_PPD
+    # ...and the flow actually hands the imagery pass the taller ceiling
+    seen = []
+    real = GO._imagery_mosaic
+
+    def _spy(extent, ppd, **kw):
+        seen.append(round(float(ppd), 1))
+        return real(extent, ppd, **kw)
+
+    with mock.patch.object(GO, "_imagery_mosaic", _spy):
+        GO.satellite(ppd=6.0, mode=GO.SAT_MODE_IMAGERY, focus=box)
+    assert seen[0] == 6.0, "the world sheet moved"
+    assert seen[1] == round(GO.IMAGERY_NATIVE_PPD, 1), \
+        f"the focus sheet was built at {seen[1]} px/deg, not GeoColor's own"
+
+
+def test_the_slider_pyramid_depth_is_per_product():
+    """Measured against the service, not assumed: GeoColor carries a level
+    the bands do not. A table rather than a probe per fetch -- and _block
+    steps DOWN on a total miss, which is what keeps a too-generous entry
+    from ever blanking a map."""
+    import sector_map as _SM
+    assert _SM._SLIDER_MAX_ZOOM.get("geocolor") == 4
+    assert _SM._SLIDER_MAX_ZOOM_DEFAULT == 3
+    assert _SM._SLIDER_MAX_ZOOM.get("band_13",
+                                    _SM._SLIDER_MAX_ZOOM_DEFAULT) == 3
+
+
 def test_cloud_mode_is_untouched_by_the_new_flag():
     """The mesoanalysis globe's layer must not grow an opaque switch it
     never asked for -- its bundle stays exactly what it was."""
@@ -649,6 +688,89 @@ def test_the_loop_plays_the_back_frames_and_the_stamp_follows(satpage):
     assert got["off"]["stamp"], "off did not restore the live stamp"
 
 
+SECTORS = {"inst": "sat", "label": "Sectors · GOES-West (GOES-18)",
+           "boxes": [{"key": "westcoast", "label": "West Coast US",
+                      "ext": [-129, -108, 32, 50]},
+                     {"key": "west_california", "label": "California",
+                      "ext": [-125, -114, 32, 42.5]},
+                     {"key": "west_meso2", "label": "Mesoscale Floater 2",
+                      "ext": [-150, -140, 10, 20], "live": True}]}
+
+
+def test_the_sectors_draw_switch_and_answer_the_smallest_box(satpage):
+    """The flat picker's boxes, on the globe. They arrive pushed (the set
+    is per bird), grow a rack row of their own, and answer a point with the
+    SMALLEST box covering it -- fb_pickmap's rule, and the reason a floater
+    inside a bigger sector is still reachable."""
+    got = _run(satpage, """
+      const before = rack();
+      const n = r.window.FB_SECTORS(%s);
+      const at = {big: r.window.FB_SECTOR_AT(-127, 48),
+                  small: r.window.FB_SECTOR_AT(-120, 36),
+                  floater: r.window.FB_SECTOR_AT(-145, 15),
+                  none: r.window.FB_SECTOR_AT(20, 50)};
+      const rows = rack();
+      const cleared = r.window.FB_SECTORS(null);
+      console.log(JSON.stringify({before: before, n: n, at: at,
+                                  rows: rows, cleared: cleared,
+                                  after: rack()}));
+    """ % json.dumps(SECTORS))
+    assert "sectors" not in got["before"], "a page with no boxes grew a row"
+    assert got["n"] == 3 and "sectors" in got["rows"]
+    assert got["at"]["big"]["key"] == "westcoast"
+    assert got["at"]["small"]["key"] == "west_california", \
+        "the wider box swallowed the one nested inside it"
+    assert got["at"]["floater"]["key"] == "west_meso2"
+    assert got["at"]["none"] is None, "a point outside every box matched one"
+    assert got["cleared"] == 0 and "sectors" not in got["after"]
+
+
+def test_a_sector_click_is_handed_over_once(satpage):
+    """The pick waits in the page until the launcher's poll comes for it --
+    the road every picker here takes, because a page-ready race can only
+    ever lose a click -- and it is handed over exactly once."""
+    got = _run(satpage, """
+      r.window.FB_SECTORS(%s);
+      const cv = r.el('cv');
+      let hit = null;
+      outer:
+      for (var y = 12; y < 780; y += 5) {
+        for (var x = 12; x < 1260; x += 5) {
+          cv.dispatch('click', {clientX: x, clientY: y,
+                                preventDefault: function () {}});
+          const p = r.window.FB_TAKE_SECTOR();
+          if (p) { hit = p; break outer; }
+        }
+      }
+      console.log(JSON.stringify({hit: hit,
+                                  again: r.window.FB_TAKE_SECTOR()}));
+    """ % json.dumps(SECTORS))
+    assert got["hit"], "no click anywhere on the globe hit a sector"
+    assert got["hit"]["inst"] == "sat"
+    assert got["hit"]["key"] in ("westcoast", "west_california", "west_meso2")
+    assert len(got["hit"]["ext"]) == 4
+    assert got["again"] is None, "the same pick was handed over twice"
+
+
+def test_the_sectors_switch_off_without_touching_the_overlays(satpage):
+    """One rack row, one layer: switching the boxes off must not disturb
+    the imagery under them, and must stop them answering the pointer."""
+    got = _run(satpage, """
+      r.window.FB_OVERLAY(BUNDLE);
+      r.window.FB_SECTORS(%s);
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_LAYER('sectors', false);
+      const off = {at: r.window.FB_SECTOR_AT(-120, 36),
+                   sat: r.window.FB_OVERLAY_STATE().sat};
+      r.window.FB_LAYER('sectors', true);
+      const on = {at: r.window.FB_SECTOR_AT(-120, 36)};
+      console.log(JSON.stringify({off: off, on: on}));
+    """ % json.dumps(SECTORS))
+    assert got["off"]["at"] is None, "a switched-off box still answered"
+    assert got["off"]["sat"] == "12:10 UTC", "the imagery went with them"
+    assert got["on"]["at"]["key"] == "west_california"
+
+
 def test_the_rack_names_the_layer_for_what_it_is(satpage):
     got = _run(satpage, """
       r.window.FB_OVERLAY(BUNDLE);
@@ -828,12 +950,24 @@ def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
 
 def test_an_aim_speaks_to_the_page_and_earns_a_hidden_tick(panel, sent,
                                                            started,
+                                                           tmp_path,
                                                            monkeypatch):
     """A pick is a real gesture: the globe flies (FB_AIM), and the fetch it
     earns runs even while the pane is hidden -- ONCE. A hidden pane with no
     aim pending stays silent, because a globe nobody is looking at must not
-    fetch five birds on a timer."""
+    fetch five birds on a timer.
+
+    The bundle path is REDIRECTED, and that is not decoration: pointed at
+    the real preview tree this test passes on a clean machine and fails on
+    a developer's, because the app itself leaves a fresh satrad_overlay.json
+    there and _adopt rightly reads it -- at which point nothing is stale and
+    the correct answer is not to fetch. A panel test must never be able to
+    read what the running launcher wrote.
+    """
     monkeypatch.setattr(panel, "isVisible", lambda: False)
+    monkeypatch.setattr(panel, "_bundle_path",
+                        lambda: str(tmp_path / "satrad_overlay.json"))
+    panel._blob, panel._have = "", ()
     panel._ready = True
     try:
         assert panel.aim([-105.0, -95.0, 30.0, 40.0]) is True

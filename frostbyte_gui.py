@@ -4582,6 +4582,10 @@ class SatRadGlobePanel(QWidget):
     # ten-minute cadence, which is the shortest loop that reads as motion
     # rather than as a flicker.
     LOOP_FRAMES = 6
+    # The pointer's own clock: a sector click has to feel instant, and a
+    # zoom has to start sharpening while the reader is still looking at it.
+    # The storm globe polls its picks at 200 ms for the same reason.
+    WATCH_MS = 250
 
     def __init__(self, owner=None):
         super().__init__()
@@ -4596,6 +4600,7 @@ class SatRadGlobePanel(QWidget):
         self._stamp = None           # what the live page was last handed
         self._aim_hot = False        # an aim() earned one tick while hidden
         self._frames_have = 1        # how many frames that bundle carries
+        self._sector_blob = None     # the box set the page was last handed
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -4696,6 +4701,19 @@ class SatRadGlobePanel(QWidget):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
         self._timer.start(self.TICK_MS)
+        # The click poll, and the WATCH on where the camera is pointed.
+        #
+        # Two jobs on one short timer because both are the same cheap
+        # question — one runJavaScript returning a few bytes — and both are
+        # about the pointer rather than the rota. The view watch is what
+        # makes zooming in SHARPEN promptly: the freshness tick runs every
+        # twenty seconds, and waiting that long to notice the reader has
+        # scrolled into a sector means reading 6 px/deg cloud the whole
+        # time. It never fetches on its own; it only tells the tick that
+        # the view has drifted, and the drift test still decides.
+        self._watch = QTimer(self)
+        self._watch.timeout.connect(self._poll_view)
+        self._watch.start(self.WATCH_MS)
 
     # -- paths --------------------------------------------------------------
     @staticmethod
@@ -4784,9 +4802,13 @@ class SatRadGlobePanel(QWidget):
             self.status.setText("The globe page failed to load.")
             return
         self._stamp = None           # a fresh page holds nothing
+        self._sector_blob = None     # ...including the boxes
         self.status.setText("🌍 Fetching the live sky…")
         self._push_bundle()
         self._push_layers()
+        ask = getattr(self._owner, "_push_satrad_sectors", None)
+        if ask is not None:
+            ask()
         self.wake()
 
     # -- the overlay loop ---------------------------------------------------
@@ -4876,6 +4898,25 @@ class SatRadGlobePanel(QWidget):
         self._view_box(
             lambda box, w=want, p=path, st=stale:
                 self._start_fetch(w, p, box, st))
+
+    def _poll_view(self):
+        """One tick of the pointer clock: collect a sector click, and ask
+        whether the camera has moved far enough to want fresher sheets.
+
+        The fetch itself still goes through _tick, so every gate that
+        applies to the rota applies here: one fetch at a time, layers
+        switched on, the drift test. What this buys is LATENCY — noticing
+        the zoom in a quarter second instead of up to twenty."""
+        if not self._ready or not self.isVisible():
+            return
+        self._poll_sector()
+        if self._proc is not None or not self.wanted():
+            return
+        self._view_box(self._view_moved)
+
+    def _view_moved(self, box):
+        if box and self._drifted(box) and self._proc is None:
+            self._tick()
 
     def _view_box(self, cb):
         """window.FB_VIEW, as [W, E, S, N] or None — the meso panel's
@@ -5012,6 +5053,46 @@ class SatRadGlobePanel(QWidget):
             return False
         return True
 
+    def push_sectors(self, payload):
+        """Hand the page the instrument's sector boxes (window.FB_SECTORS).
+
+        Pushed only when the SET changed: the launcher re-offers them on
+        every page switch, bird change and globe show, and re-pushing an
+        identical list would clear the hover under the reader's cursor for
+        nothing."""
+        blob = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+        if blob == getattr(self, "_sector_blob", None):
+            return True
+        if not self._run_js("window.FB_SECTORS && window.FB_SECTORS("
+                            + blob + ");"):
+            return False
+        self._sector_blob = blob
+        return True
+
+    def _poll_sector(self):
+        """Collect a sector click off the page and hand it to the launcher.
+
+        POLLED rather than delivered over a channel, the road every picker
+        in this suite takes: a page-ready race can only ever lose a click,
+        so the page holds the pick until someone comes for it (see
+        fb_pickmap's own note, and the storm globe's FB_TAKE_PICK)."""
+        if not self._ready or not self.isVisible():
+            return
+        self._run_js("JSON.stringify(window.FB_TAKE_SECTOR ? "
+                     "(window.FB_TAKE_SECTOR() || null) : null)",
+                     self._sector_picked)
+
+    def _sector_picked(self, text):
+        try:
+            got = json.loads(text or "null")
+        except (TypeError, ValueError):
+            return
+        if not got:
+            return
+        fn = getattr(self._owner, "_on_globe_sector_pick", None)
+        if fn is not None:
+            fn(got)
+
     def _push_bundle(self, force=False):
         if not self._blob:
             return False
@@ -5063,6 +5144,7 @@ class SatRadGlobePanel(QWidget):
         globe-rota teardown (see the main window's closeEvent for why quiet
         and complete both matter), on the two procs held here."""
         self._timer.stop()
+        self._watch.stop()
         for attr in ("_proc", "_page_proc"):
             proc = getattr(self, attr, None)
             if proc is None:
@@ -15212,6 +15294,9 @@ class WeatherLauncherApp(QMainWindow):
                key=self._current_region(), label=self.sat_sector.currentText(),
                glm=self.glm_switch.isChecked() and self.glm_switch.isEnabled(),
                radar=self.radar_switch.isChecked())
+        # The globe's boxes are this bird's boxes, so they follow the combo
+        # the same way the flat map does.
+        self._push_satrad_sectors()
 
     def _sync_radar_panel(self):
         """Card combos -> radar panel: preview the selected region (custom
@@ -15226,6 +15311,92 @@ class WeatherLauncherApp(QMainWindow):
                 p.show_region("__custom__", extent=list(ext), label=lbl)
             return
         p.show_region(key, label=self.radar_region.currentText())
+
+    # --- the flat picker's sectors, on the globe --------------------------
+    # Both instruments answer "which ground do you want rendered" with a set
+    # of named boxes, and the globe is the other half of the same page, so
+    # the boxes ride it too. Built from the SAME loaders the flat panels
+    # build theirs from (sector_map.load_sat_extents / load_radar_regions)
+    # rather than reached out of the panels' internals: one source of truth,
+    # two drawings of it, and no private state to go stale.
+
+    def _satrad_sector_payload(self):
+        """{inst, label, boxes:[{key,label,ext,live}]} for the page that is
+        current, or None when there is nothing to draw."""
+        import sector_map as _SM
+        key = self._satrad_page_key()
+        boxes = []
+        if key == "sat":
+            bird = self.sat_bird.currentText()
+            info = (getattr(self, "SATELLITES", None) or {}).get(bird, {})
+            ext = _SM.load_sat_extents()
+            for label, skey in (info.get("sectors") or {}).items():
+                box = ext.get(skey)
+                if box and len(box) >= 4:
+                    boxes.append({"key": skey, "label": label,
+                                  "ext": [float(v) for v in box[:4]]})
+            # The mesoscale floaters have no fixed box — they chase a storm,
+            # and the panel is what locates them. Where it has, they ride
+            # along DASHED, because a box relocated ten minutes ago is not
+            # the surveyed geometry the rest of these are.
+            live = getattr(getattr(self, "sat_map_panel", None),
+                           "_meso_live_boxes", None) or {}
+            for skey, got in live.items():
+                try:
+                    box = list(got[0])[:4]
+                except (TypeError, IndexError):
+                    continue
+                lbl = next((l for l, k in (info.get("sectors") or {}).items()
+                            if k == skey), skey)
+                boxes.append({"key": skey, "label": lbl,
+                              "ext": [float(v) for v in box], "live": True})
+            label = f"Sectors · {bird}" if bird else "Sectors"
+        else:
+            for skey, spec in _SM.load_radar_regions().items():
+                if len(spec) < 4:
+                    continue
+                boxes.append({"key": skey,
+                              "label": _SM._RADAR_LABELS.get(skey, skey),
+                              "ext": [float(v) for v in spec[:4]]})
+            label = "Radar sectors"
+        if not boxes:
+            return None
+        return {"inst": key, "label": label, "boxes": boxes}
+
+    def _push_satrad_sectors(self):
+        """Offer the current page's boxes to the globe. Cheap and idempotent
+        — the panel drops a push that would not change anything."""
+        panel = getattr(self, "satrad_globe", None)
+        if panel is None:
+            return
+        try:
+            payload = self._satrad_sector_payload()
+            if payload is not None:
+                panel.push_sectors(payload)
+        except Exception:                                    # noqa: BLE001
+            logging.exception("satrad globe: could not push the sectors")
+
+    def _on_globe_sector_pick(self, got):
+        """A box clicked ON THE GLOBE, turned into the pick the flat map
+        would have made — so the rails, the combos and Generate all behave
+        exactly as they do when the sector is clicked on the picker. Routed
+        by the instrument the page was showing rather than by whichever
+        sub-tab is current now, because the click happened on that one."""
+        ext = got.get("ext")
+        if got.get("inst") == "radar":
+            self._on_radar_panel_pick({"key": got.get("key"), "extent": None,
+                                       "label": got.get("label")}
+                                      if got.get("key") else
+                                      {"extent": ext, "label":
+                                       got.get("label"), "world": True})
+        else:
+            self._on_sat_panel_pick({"bird": self.sat_bird.currentText(),
+                                     "label": got.get("label"),
+                                     "extent": ext})
+        # ...and aim the camera at what was just picked, the way clicking a
+        # sector on the flat map drills the map into it.
+        if ext:
+            self._aim_satrad_globe(ext)
 
     def _aim_satrad_globe(self, extent):
         """A sector pick anywhere on this tab also aims the globe, so the
@@ -21380,10 +21551,14 @@ class WeatherLauncherApp(QMainWindow):
         if panel is None or not hosts:
             return
         host = hosts.get(self._satrad_page_key())
-        if host is None or panel.parentWidget() is host:
+        if host is None:
             return
-        host.layout().addWidget(panel, 1)
-        panel.show()
+        if panel.parentWidget() is not host:
+            host.layout().addWidget(panel, 1)
+            panel.show()
+        # The boxes belong to the INSTRUMENT, so they follow the page even
+        # when the widget did not have to move.
+        self._push_satrad_sectors()
 
     def _set_satrad_view(self, mode, save=True):
         """'globe' or 'map': which instrument fronts the Satellite and

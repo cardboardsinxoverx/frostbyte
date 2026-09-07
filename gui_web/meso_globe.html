@@ -158,6 +158,8 @@
             loop: false,
             /* the road net -- baked, not live, but a switch all the same */
             roads: false,
+            /* the instrument's own sector boxes (see SEC) */
+            sectors: true,
             /* the product's own fill. On, obviously: it is the product.
                Off is what makes the satellite readable -- see fieldRGBA. */
             fill: true};
@@ -210,6 +212,28 @@
     if (OV && OV[k] && OV[k].opaque) return 1;
     return OV_ALPHA[k] == null ? 1 : OV_ALPHA[k];
   }
+  /* ---- the instrument's sector boxes -----------------------------------
+     THE FLAT PICKER'S BOXES, ON THE GLOBE. The Satellite and Radar pages
+     each answer "which ground do you want rendered" with a set of named
+     boxes, and the globe is the other half of that same page -- so the
+     boxes ride it too, and a click on one aims the rails exactly as a
+     click on the flat map does (Evan: "i want my highlighted sectors back
+     on the globe too").
+
+     PUSHED, not baked: the set is per BIRD on the satellite side (change
+     the Bird combo and the boxes change under you) and per instrument
+     between the two pages, while the page itself is built once and
+     reused. Same wire as the overlays, and the same reason.
+
+         window.FB_SECTORS({inst: "sat"|"radar", label: "...",
+                            boxes: [{key, label, ext:[w,e,s,n], live}]})
+
+     `live` marks a box that MOVES -- a mesoscale floater chasing a storm
+     -- which is drawn dashed, because a box the launcher relocated ten
+     minutes ago is not the fixed geometry the rest of them are. */
+  var SEC = null;           /* the pushed set */
+  var SEC_HOVER = null;     /* the box under the cursor, by key */
+  var _pendingSector = null; /* what the launcher's poll will collect */
   var PICK = null;          /* the storm under the cursor, for the click */
   var _lblBoxes = [];       /* placed label boxes, for the declutter */
   var _pending = null;      /* what the launcher's poll will collect */
@@ -1931,6 +1955,91 @@
     return vspan > 120 ? 0.10 : vspan > 40 ? 0.16 : 0.22;
   }
 
+  /* ---- the sector boxes ------------------------------------------------
+     A lon/lat rectangle is NOT four straight lines on a globe: its top and
+     bottom are parallels, which bow, and at a sector's size the bow is
+     several pixels. So each edge is densified and the ring goes through
+     the same projection every other piece of geometry here does -- which
+     also gets the limb break and the flat view's antimeridian wrap for
+     free (see strokePts). */
+  function secRing(ext) {
+    var w = ext[0], e = ext[1], s = ext[2], n = ext[3];
+    var step = Math.max(1, Math.abs(e - w) / 24), pts = [], x;
+    for (x = w; x < e; x += step) pts.push([x, n]);
+    pts.push([e, n]);
+    for (x = e; x > w; x -= step) pts.push([x, s]);
+    pts.push([w, s]);
+    pts.push([w, n]);
+    return pts;
+  }
+
+  function secBoxes() {
+    return (SEC && LY.sectors && SEC.boxes) ? SEC.boxes : [];
+  }
+
+  /* The box under a point, SMALLEST WINS -- fb_pickmap's own rule for its
+     boxes, and the reason a floater inside CONUS is still clickable. */
+  function sectorAt(lon, lat) {
+    var boxes = secBoxes(), best = null, bestA = 1e18;
+    for (var i = 0; i < boxes.length; i++) {
+      var b = boxes[i], e = b.ext;
+      var dl = ((lon - e[0] + 540) % 360) - 180;       /* into the box's turn */
+      var lo = e[0] + dl;
+      if (lo < e[0] || lo > e[1] || lat < e[2] || lat > e[3]) continue;
+      var a = Math.abs((e[1] - e[0]) * (e[3] - e[2]));
+      if (a < bestA) { bestA = a; best = b; }
+    }
+    return best;
+  }
+
+  function drawSectors(vspan) {
+    var boxes = secBoxes();
+    if (!boxes.length) return;
+    var accent = (TH && TH.accent) || "#1FC4E8";
+    var bright = (TH && TH.accent_bright) || "#41E4FF";
+    ctx.save();
+    for (var i = 0; i < boxes.length; i++) {
+      var b = boxes[i], on = SEC_HOVER === b.key;
+      var pts = inFrame(secRing(b.ext));
+      ctx.setLineDash(b.live ? [7, 4] : []);
+      /* the hovered box FILLS -- the flat picker lights a sector up on
+         hover and the globe has to answer the pointer the same way */
+      if (on && polyPath(pts)) {
+        ctx.fillStyle = hexA(bright, 0.16);
+        ctx.fill();
+      }
+      /* dark casing under the colour, the hazard layer's own read: a thin
+         bright line over bright cloud is invisible and over dark ocean it
+         flares. strokePts only BUILDS the path -- every caller here strokes
+         it themselves, which is what lets the casing and the colour share
+         one traversal. */
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(0,0,0,.55)";
+      ctx.lineWidth = (on ? 2.6 : 1.6) + 1.4;
+      strokePts(pts);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.strokeStyle = on ? bright : accent;
+      ctx.lineWidth = on ? 2.6 : 1.6;
+      strokePts(pts);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    /* Names, zoom-gated on the BOX rather than the frame: a sector wide
+       enough to read on screen gets its label whatever the camera is
+       doing, which is what keeps the floaters named when you lean in and
+       the continent-sized boxes named when you pull out. */
+    for (i = 0; i < boxes.length; i++) {
+      var b2 = boxes[i], e2 = b2.ext;
+      var q = PT(frameLon((e2[0] + e2[1]) / 2), (e2[2] + e2[3]) / 2);
+      if (!q[2]) continue;
+      var wpx = Math.abs(e2[1] - e2[0]) / Math.max(vspan, 1e-6) * W;
+      if (wpx < 64 && SEC_HOVER !== b2.key) continue;
+      chip(q[0], q[1], b2.label, SEC_HOVER === b2.key ? bright : accent);
+    }
+    ctx.restore();
+  }
+
   function drawHazards(vspan) {
     var N = OV && OV.nws;
     if (!N) return;
@@ -2805,6 +2914,11 @@
       rows.push(["check", "fill", null, "Field fill", painted]);
       if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS))
         rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
+      /* only where an instrument has actually pushed boxes: a page nobody
+         handed a sector set has no switch, not a dead one */
+      if (SEC && SEC.boxes && SEC.boxes.length)
+        rows.push(["check", "sectors", null,
+                   SEC.label || "Sectors", SEC.boxes.length]);
     } else if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS)) {
       rows.push(["grp", "Map"]);
       rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
@@ -3068,6 +3182,7 @@
          toggled mid-play -- the frame count is per LIVE layer */
       loopArm();
     }
+    if (key === "sectors" && !LY.sectors) SEC_HOVER = null;
     if (key === "sat" || key === "radar" || key === "wwa" ||
         key === "spcww" || key === "disc" || key === "otlk" ||
         key === "roads" || key === "fill" || key === "loop") {
@@ -3340,6 +3455,10 @@
        isobars and the jet work still cross it -- which is also where the
        drawn WWA chart puts them (zorder 6, below every contour). */
     drawHazards(vspan);
+    /* AFTER the hazards, deliberately: chip() places labels against the
+       occupancy list drawHazards resets, so drawing first would have the
+       warning chips land on top of the sector names. */
+    drawSectors(vspan);
 
     /* height contours / isobars — the chart's own ladder as geometry,
        rungs thinned by zoom (a 150-kt jet packs the 4-dam rungs nearly
@@ -4312,8 +4431,30 @@
       if (hit) { hud.textContent = stormLine(hit); return; }
     }
     var ll = invPT(px, py);
-    if (!ll) { hud.textContent = "off the disc — drag to spin"; return; }
+    if (!ll) {
+      if (SEC_HOVER) { SEC_HOVER = null; draw(); }
+      hud.textContent = "off the disc — drag to spin";
+      return;
+    }
     var lon = ll[0], lat = ll[1], s = sample(lon, lat);
+    /* THE SECTOR UNDER THE CURSOR, lit like the flat picker lights it.
+       Answered before the field readout and returned from, because on the
+       imagery pages the box IS the question -- which ground do you want
+       rendered -- and there is no analysis under it to report anyway. */
+    var sec = sectorAt(lon, lat);
+    if ((sec ? sec.key : null) !== SEC_HOVER) {
+      SEC_HOVER = sec ? sec.key : null;
+      draw();
+    }
+    if (sec) {
+      cv.style.cursor = "pointer";
+      hud.textContent = sec.label + "        click to pick it — "
+                      + (SEC && SEC.inst === "radar" ? "the radar rows"
+                                                     : "the satellite rows")
+                      + " aim here";
+      return;
+    }
+    if (!SG) cv.style.cursor = "crosshair";
     /* What the NWS has out HERE. It goes on the end of the readout rather
        than replacing it: the question a mesoanalysis answers is still what
        the atmosphere is doing at this point, and the warning over it is
@@ -4380,7 +4521,27 @@
      spinning from and would otherwise pick it. */
   cv.addEventListener("click", function (e) {
     if (SK.tool) return;      /* drawing over a storm must not pick it */
-    if (!SG || !(D.meta && D.meta.pick)) return;
+    var r0 = cv.getBoundingClientRect();
+    var px0 = (e.clientX - r0.left) * (cv.width / r0.width);
+    var py0 = (e.clientY - r0.top) * (cv.height / r0.height);
+    /* A SECTOR PICK, and it comes first: it is what the imagery pages are
+       for, and it must work on a page with no storm layer at all -- the
+       storm guard below returns early on exactly those pages. A spin that
+       ends over a box is still a spin, so the drag test is honoured here
+       too. */
+    if (secBoxes().length && !_dragged) {
+      var ll0 = invPT(px0, py0);
+      var sec = ll0 && sectorAt(ll0[0], ll0[1]);
+      if (sec) {
+        _pendingSector = {key: sec.key, label: sec.label,
+                          ext: sec.ext.slice(),
+                          inst: (SEC && SEC.inst) || ""};
+        hud.textContent = "picked  " + sec.label +
+                          "  —  the rows now aim here";
+        return;
+      }
+    }
+    if (!SG || !(D.meta && D.meta.pick)) { _dragged = false; return; }
     var r = cv.getBoundingClientRect();
     var px = (e.clientX - r.left) * (cv.width / r.width);
     var py = (e.clientY - r.top) * (cv.height / r.height);
@@ -4415,6 +4576,29 @@
   /* The open-water click, on the same poll and the same hand-over-once rule. */
   window.FB_TAKE_POINT = function () {
     var p = _pendingPoint; _pendingPoint = null; return p;
+  };
+  /* The sector click, same poll and same hand-over-once rule: the launcher
+     turns it into the pick the flat map would have made. */
+  window.FB_TAKE_SECTOR = function () {
+    var p = _pendingSector; _pendingSector = null; return p;
+  };
+  /* The instrument's boxes, from outside the page. Pushed rather than baked
+     because the set changes with the Bird combo and between the two pages,
+     while the page is built once -- see SEC. Passing null clears them.
+     Returns how many are installed so a caller (or a test) can read back
+     what actually landed. */
+  window.FB_SECTORS = function (payload) {
+    SEC = (payload && payload.boxes && payload.boxes.length) ? payload : null;
+    SEC_HOVER = null;
+    buildRack();
+    draw();
+    return SEC ? SEC.boxes.length : 0;
+  };
+  /* What box sits at a point, for the readers FB_LAYER serves: the panel,
+     and a test with no pointer to move across the map. */
+  window.FB_SECTOR_AT = function (lon, lat) {
+    var b = sectorAt(lon, lat);
+    return b ? {key: b.key, label: b.label} : null;
   };
 
   /* RIGHT-CLICK: what the warning agency actually wrote about this system.
@@ -5381,7 +5565,14 @@
          bundle's own key instead (see fb_mapwin._write_baked). */
       if (OV.on) {
         for (var ok in LY) {
-          if (ok === "env" || ok === "otlkday" ||
+          /* `sectors` is skipped for the reason `env` and `otlkday` are:
+             the list describes which LIVE OVERLAY layers were showing, and
+             the instrument's sector boxes are not one of them -- they
+             arrive on their own wire (FB_SECTORS) and are not in the
+             bundle at all. Flattened against it they came back off on
+             every baked page, which is a layer switched off by a list that
+             never had a say in it. */
+          if (ok === "env" || ok === "otlkday" || ok === "sectors" ||
               !LY.hasOwnProperty(ok)) continue;
           LY[ok] = OV.on.indexOf(ok) >= 0;
         }
@@ -5533,9 +5724,18 @@
     if (mode === "npolar" || mode === "spolar") mode = "ortho";
     O.clon = (box[0] + box[1]) / 2;
     O.clat = Math.max(-89, Math.min(89, (box[2] + box[3]) / 2));
-    var span = Math.max(4, Math.abs(box[1] - box[0]),
-                        Math.abs(box[3] - box[2]));
-    O.R = Math.max(orthoFitR(), orthoFitR() * 110 / span);
+    /* THE PROJECTION'S OWN SCALE, not a fudge factor. Near the centre of
+       an orthographic disc one degree is O.R * DEG pixels, so fitting `d`
+       degrees across `p` pixels wants R = p / (d * DEG). Both axes are
+       asked and the SMALLER radius wins, which is the one that gets the
+       whole box in frame; MARGIN leaves a little air around it so the
+       sector is not drawn hard against the edge of the pane. A constant
+       picked by eye instead put a 30-degree box in a 107-degree frame. */
+    var MARGIN = 1.15;
+    var dlon = Math.max(1e-6, Math.abs(box[1] - box[0]));
+    var dlat = Math.max(1e-6, Math.abs(box[3] - box[2]));
+    O.R = Math.max(orthoFitR(),
+                   Math.min(W / (dlon * DEG), H / (dlat * DEG)) / MARGIN);
     draw();
     return {mode: mode, span: spanNow()};
   };

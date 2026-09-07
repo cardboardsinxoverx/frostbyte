@@ -2608,6 +2608,28 @@ _SLIDER_CONUS_GEO = {
 # them. Letting a full-CONUS view take all 16 quadruples a loop's requests --
 # measured at 60 s to first frame against 27 -- for detail the pane can't show.
 _SLIDER_CONUS_MAX_ZOOM = 2
+# HOW DEEP EACH FULL-DISK PYRAMID ACTUALLY GOES, per product.
+#
+# It was a flat 3 for every product, and that is true of the BANDS and wrong
+# for GeoColor -- which is the one the globe drapes the planet in. Probed
+# live against the service on 2026-09-07, tile 000 of the middle row:
+#
+#     goes-19  geocolor  z0..z4 = 200,  z5 = 404      678 px tiles
+#     goes-18  geocolor  z0..z4 = 200,  z5 = 404
+#     himawari geocolor  z0..z4 = 200,  z5 = 404      688 px tiles
+#     goes-19  band_13   z0..z3 = 200,  z4 = 404
+#
+# So GeoColor carries a whole extra level -- 10848 px across the disk against
+# 5424, about 76 px/deg against 38 -- and capping it at 3 was throwing half
+# the resolution of the imagery globe away at exactly the zoom someone leans
+# in to read it.
+#
+# A TABLE, NOT AN ASSERTION: _slider_block steps down a level whenever a zoom
+# comes back with nothing at all (see its walk), so an entry that is too
+# generous costs one wasted round trip and never a blank map. That is what
+# makes it safe to state a measured number here rather than probe every time.
+_SLIDER_MAX_ZOOM = {"geocolor": 4}
+_SLIDER_MAX_ZOOM_DEFAULT = 3
 # Below this much of the map inside the sector's footprint, the sector is not
 # worth it -- the CONUS scan stops around 51 N, so a view reaching well into
 # Canada is mostly full disk anyway. Above it the uncovered strip is filled in
@@ -2912,12 +2934,14 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
     if not tslist:
         return None
     T = _slider_tile_px.get((sat_id, sector), 625 if conus else 678)
+    top = (_SLIDER_CONUS_MAX_ZOOM if conus
+           else _SLIDER_MAX_ZOOM.get(product, _SLIDER_MAX_ZOOM_DEFAULT))
     if frac is None:
         zoom = 1
     else:
         fw = max(frac[1] - frac[0], 1e-3)
         zoom = int(math.ceil(math.log2(max(1.0, target_px / (fw * T)))))
-        zoom = max(0, min(_SLIDER_CONUS_MAX_ZOOM if conus else 3, zoom))
+        zoom = max(0, min(top, zoom))
         while zoom > 0:
             n = 2 ** zoom
             tx0 = min(n - 1, max(0, int(frac[0] * n)))
@@ -2928,25 +2952,35 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=12,
                 break
             zoom -= 1
 
-    n = 2 ** zoom
-    if frac is None:
-        tx0 = ty0 = 0
-        tx1 = ty1 = n - 1
-    else:
-        tx0 = min(n - 1, max(0, int(frac[0] * n)))
-        tx1 = min(n - 1, max(0, int(frac[1] * n)))
-        ty0 = min(n - 1, max(0, int(frac[2] * n)))
-        ty1 = min(n - 1, max(0, int(frac[3] * n)))
-    for ts in tslist[:3]:
-        got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
-                                  sector=sector, raw=raw)
-        if got is not None:
-            canvas, T = got
-            _slider_tile_px[(sat_id, sector)] = T
-            tsS = str(ts)
-            return (canvas, T, zoom, tx0, ty0,
-                    f"{tsS[0:4]}-{tsS[4:6]}-{tsS[6:8]} "
-                    f"{tsS[8:10]}:{tsS[10:12]} UTC")
+    # WALK DOWN, not just back. Timeslots answer "is this frame finished";
+    # the ZOOM answers "does this pyramid go this deep", and only the service
+    # knows -- a product whose table entry is one level too generous 404s
+    # every tile at every slot, which the old single-zoom walk reported as no
+    # imagery at all. Stepping down a level on a total miss makes
+    # _SLIDER_MAX_ZOOM a measured hint instead of a promise.
+    while zoom >= 0:
+        n = 2 ** zoom
+        if frac is None:
+            tx0 = ty0 = 0
+            tx1 = ty1 = n - 1
+        else:
+            tx0 = min(n - 1, max(0, int(frac[0] * n)))
+            tx1 = min(n - 1, max(0, int(frac[1] * n)))
+            ty0 = min(n - 1, max(0, int(frac[2] * n)))
+            ty1 = min(n - 1, max(0, int(frac[3] * n)))
+        for ts in tslist[:3]:
+            got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1,
+                                      tx0, tx1, sector=sector, raw=raw)
+            if got is not None:
+                canvas, T = got
+                _slider_tile_px[(sat_id, sector)] = T
+                tsS = str(ts)
+                return (canvas, T, zoom, tx0, ty0,
+                        f"{tsS[0:4]}-{tsS[4:6]}-{tsS[6:8]} "
+                        f"{tsS[8:10]}:{tsS[10:12]} UTC")
+        if zoom == 0:
+            break
+        zoom -= 1        # silent, like every other miss in this module
     return None
 
 

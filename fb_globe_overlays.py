@@ -122,14 +122,31 @@ MRMS_PPD = 48.0           # the US mosaics, whole, at ~2.3 km a cell
 # SLIDER's full-disk pyramid tops out at zoom 3, which IS the 2 km band --
 # 5424 px across a 143-degree disk, 37.9 px/deg, measured not assumed.
 SAT_FOCUS_PX = 2800.0
+# What the CLOUD layer resolves: band_13's full-disk pyramid stops at zoom 3,
+# 5424 px across a 143-degree disk. Measured, not assumed.
 SAT_NATIVE_PPD = 37.9
+# ...and what the IMAGERY layer resolves, which is not the same number and was
+# wearing this one. GeoColor publishes a whole extra level (zoom 4, 10848 px
+# across the same disk -- probed against the service 2026-09-07, see
+# sector_map._SLIDER_MAX_ZOOM), so the imagery globe was being held to the
+# band's 2 km when its own feed carries 1 km. That ceiling is exactly what a
+# reader hits when they scroll in and the picture stops getting better.
+IMAGERY_NATIVE_PPD = 75.9
 
 # Tiles a fine sheet may pull PER BIRD. Twelve is what the world pass uses and
 # it is the wrong number here: reaching zoom 3 over a sector-sized box takes
 # 16 (Himawari) to 20 (GOES-18) of them, so twelve quietly settled for zoom 2
 # and half the resolution. Only the birds whose disk touches the box pay it,
 # and only when the view has moved -- see frostbyte_gui._focus_drifted.
-SAT_FOCUS_TILES = 24
+#
+# Forty-eight now that GeoColor's zoom 4 is reachable: a level deeper is four
+# times the tiles for the same ground, so 24 would have let the imagery ask
+# for 76 px/deg and quietly settle for 38 -- the same trap twelve was. At 48 a
+# box up to about 45 degrees across reaches zoom 4 (a 30-degree box is ~16
+# tiles a bird, a 45-degree one ~25), and past that the budget steps back down
+# on its own, which is the right answer anyway: SAT_FOCUS_PX caps what a wide
+# view asks for below what zoom 3 already delivers.
+SAT_FOCUS_TILES = 48
 
 # The most a sheet may be on a side, whatever ppd and extent ask for. A
 # tight sector at a high ppd would otherwise try to allocate a sheet the
@@ -1390,7 +1407,13 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
         sheets.append(world)
     if focus is not None:
         fx = _clip_focus(focus, ext)
-        fppd = focus_ppd if focus_ppd else (_focus_ppd(fx, ppd) if fx else 0.0)
+        # Each reading against ITS OWN feed's ceiling: the cloud veil is
+        # band_13 (zoom 3), the imagery is GeoColor (zoom 4, twice the
+        # ground resolution). One shared constant here is what pinned the
+        # picture to the band's limit.
+        native = IMAGERY_NATIVE_PPD if imagery else SAT_NATIVE_PPD
+        fppd = (focus_ppd if focus_ppd
+                else (_focus_ppd(fx, ppd, native) if fx else 0.0))
         if fx is not None and fppd > ppd * 1.5:
             try:
                 fsheet, fgot, fstamps, _fm, fcov = _mosaic(
