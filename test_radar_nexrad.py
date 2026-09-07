@@ -1,0 +1,171 @@
+"""The NEXRAD dual-pol browser's render side: the COD product menu, the
+colortables, the VAD parser and the fetch windowing — everything that can be
+pinned without a wire."""
+import datetime as _dt
+
+import pytest
+
+import radar_nexrad as rn
+import nexrad_sites
+
+
+# --- the menu is COD's menu -------------------------------------------------
+def test_product_menu_is_the_cod_table():
+    """Read live off weather.cod.edu/satrad/nexrad (table#prodSelect,
+    2026-09-07). If COD renames a code this pin goes stale together with the
+    THREDDS directory it names — update both."""
+    assert rn.PRODUCT_MENU == (
+        ("Base Reflectivity", (("N0B", "1"), ("N1B", "2"), ("N2B", "3"), ("N3B", "4"))),
+        ("Base Velocity", (("N0G", "1"), ("N1G", "2"), ("N2U", "3"), ("N3U", "4"))),
+        ("Storm Relative Mean Velocity", (("N0S", "1"),)),
+        ("Differential Reflectivity", (("N0X", "1"), ("N1X", "2"), ("N2X", "3"), ("N3X", "4"))),
+        ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
+        ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
+        ("Precipitation", (("OHA", "1 hour"), ("DSP", "Storm Total"))),
+        ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+    )
+    assert rn.IMAGE_COUNTS == (6, 12, 24, 48, 96, 200)
+
+
+def test_every_menu_code_has_a_product_entry_and_style():
+    menu_codes = [c for _sec, entries in rn.PRODUCT_MENU for c, _ in entries]
+    assert sorted(menu_codes) == sorted(rn.PRODUCTS)
+    for code in menu_codes:
+        style = rn.product_style(code)
+        if style['key'] in ('vad', 'hhc'):
+            assert style['cmap'] is None       # legend/wall, not a colorbar
+        else:
+            assert style['cmap'] is not None
+            assert style['norm'] is not None
+
+
+# --- colortables ------------------------------------------------------------
+@pytest.mark.parametrize("bounds,colors", [
+    (rn._REFL_BOUNDS, rn._REFL_COLORS),
+    (rn._VEL_BOUNDS, rn._VEL_COLORS),
+    (rn._ZDR_BOUNDS, rn._ZDR_COLORS),
+    (rn._CC_BOUNDS, rn._CC_COLORS),
+    (rn._KDP_BOUNDS, rn._KDP_COLORS),
+    (rn._VIL_BOUNDS, rn._VIL_COLORS),
+    (rn._EET_BOUNDS, rn._EET_COLORS),
+])
+def test_colortable_shapes(bounds, colors):
+    """A BoundaryNorm needs exactly one color per bin, and bins that ascend —
+    an off-by-one here shifts every color on the plate."""
+    assert len(colors) == len(bounds) - 1
+    assert all(b2 > b1 for b1, b2 in zip(bounds, bounds[1:]))
+
+
+def test_velocity_ramp_turns_at_zero():
+    """Inbound greens, outbound reds, the turn exactly at 0 kt — a velocity
+    plate whose colors cross anywhere else misreads every couplet."""
+    zero_bin = rn._VEL_BOUNDS.index(0.)
+    for c in rn._VEL_COLORS[:zero_bin]:            # every inbound bin
+        r, g = int(c[1:3], 16), int(c[3:5], 16)
+        assert g >= r, c
+    for c in rn._VEL_COLORS[zero_bin:]:            # every outbound bin
+        r, g = int(c[1:3], 16), int(c[3:5], 16)
+        assert r >= g, c
+
+
+# --- the VAD parser ---------------------------------------------------------
+_VAD_PAGE = (
+    "                    VAD Algorithm Output  09/07/26  10:58\n"
+    "    ALT      U       V       W    DIR   SPD   RMS     DIV     SRNG    ELEV\n"
+    "   100ft    m/s     m/s    cm/s   deg   kts   kts    E-3/s     nm      deg\n"
+    "    011    -5.7     5.7     NA    135   016   7.7      NA      5.67    0.5\n"
+    "    018    -9.3     4.8     1.1   117   020   6.6   -0.0355   16.20    0.5\n"
+    "    018    -9.0     4.9     NA    118   021   6.0      NA     16.31    0.9\n"
+    "    120    -2.8    -1.7    50.9   060   006   1.8   -0.1755   16.20    6.4\n"
+)
+
+
+def test_vad_parser_reads_the_real_table_format():
+    levels = rn.parse_vad_pages([_VAD_PAGE])
+    alts = [alt for alt, _d, _s in levels]
+    assert alts == [1.1, 1.8, 12.0]                 # kft, sorted, deduped
+    assert levels[0][1:] == (135.0, 16.0)           # dir/spd straight off the row
+    # The duplicated 1.8 kft altitude keeps the later report.
+    assert levels[1][1:] == (118.0, 21.0)
+
+
+def test_vad_parser_ignores_headers_and_junk():
+    assert rn.parse_vad_pages(["no table here\n1234 not a row"]) == []
+    assert rn.parse_vad_pages([]) == []
+    assert rn.parse_vad_pages(None) == []
+
+
+# --- frame layout -----------------------------------------------------------
+def test_wwa_band_comes_out_of_the_map_not_the_margins():
+    """Same contract radar_mrms.wwa_map_layout keeps: the hazard key's band is
+    carved from the map's height, the top edge stays, and --no-wwa is the
+    original geometry."""
+    with_band, box = rn.nexrad_map_layout(True)
+    without, none_box = rn.nexrad_map_layout(False)
+    assert none_box is None
+    assert without == list(rn.MAP_RECT)
+    # Same top edge and width.
+    assert abs((with_band[1] + with_band[3]) - (without[1] + without[3])) < 1e-9
+    assert with_band[0] == without[0] and with_band[2] == without[2]
+    # The key spans the map's own width, entirely inside the surrendered band.
+    assert (box[0], box[2]) == (with_band[0], with_band[2])
+    assert box[1] + box[3] <= with_band[1]
+
+
+# --- fetch windowing --------------------------------------------------------
+def test_recent_files_walk_back_days_and_keep_chronology(monkeypatch):
+    """200 images span two calendar days; the walk-back must prepend the
+    OLDER day so the tail stays oldest -> newest."""
+    days = {}
+
+    def fake_day(code, icao, day, timeout=30):
+        return days.get(day, [])
+
+    monkeypatch.setattr(rn, "_day_files", fake_day)
+    today = _dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d')
+    yday = (_dt.datetime.now(_dt.timezone.utc)
+            - _dt.timedelta(days=1)).strftime('%Y%m%d')
+    days[today] = [(f"t{i}", f"u-t{i}") for i in range(3)]
+    days[yday] = [(f"y{i}", f"u-y{i}") for i in range(4)]
+
+    got = rn.recent_nexrad_files('KLOT', 'N0B', 5)
+    assert [f for f, _ in got] == ["y2", "y3", "t0", "t1", "t2"]
+    # And a satisfied count never touches the older day.
+    got = rn.recent_nexrad_files('KLOT', 'N0B', 2)
+    assert [f for f, _ in got] == ["t1", "t2"]
+
+
+def test_filename_valid_time():
+    v = rn._parse_valid("Level3_LOT_N0B_20260907_1105.nids")
+    assert v == _dt.datetime(2026, 9, 7, 11, 5, tzinfo=_dt.timezone.utc)
+    assert rn._parse_valid("garbage.nids") is None
+
+
+# --- the site catalog -------------------------------------------------------
+def test_site_catalog_shape():
+    assert len(nexrad_sites.SITES) == 158
+    for icao in ("KLOT", "KFFC", "PGUA", "TJUA"):
+        assert icao in nexrad_sites.SITES
+    for icao, (name, _st, lat, lon) in nexrad_sites.SITES.items():
+        assert len(icao) == 4 and icao.isupper()
+        assert name
+        assert -15 <= lat <= 72 and -180 <= lon <= 180
+
+
+def test_site_resolution_however_written():
+    assert nexrad_sites.resolve("klot") == "KLOT"
+    assert nexrad_sites.resolve("LOT") == "KLOT"
+    assert nexrad_sites.resolve("KLOT — Chicago, IL") == "KLOT"
+    assert nexrad_sites.resolve("XXXX") is None
+    assert nexrad_sites.resolve("") is None
+    assert nexrad_sites.site3("KLOT") == "LOT"
+
+
+# --- argv contract ----------------------------------------------------------
+def test_main_refuses_unknown_site_and_product(capsys):
+    with pytest.raises(SystemExit):
+        rn.main(["KZZZ", "N0B"])
+    with pytest.raises(SystemExit):
+        rn.main(["KLOT", "Q9Q"])
+    err = capsys.readouterr().err
+    assert "Unknown" in err

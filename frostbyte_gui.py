@@ -383,6 +383,9 @@ if _BOOT:
 # COD-NEXLAB-style clickable sector maps (hover to highlight, click to pick).
 import fb_railform
 from fb_flow import FlowLayout
+# The WSR-88D catalog for the Radar page's site combo. Qt-free and tiny —
+# safe here, unlike the render stack the product alias maps keep out.
+from nexrad_sites import SITES as NEXRAD_SITES, site_label as nexrad_site_label
 from sector_map import (SatSectorMapPanel, RadarMapPanel, StationMapDialog,
                         SimpleBoxMapDialog, ForecastDomainDialog,
                         NearestStationDialog, RouteMapDialog, StateMapDialog,
@@ -1111,11 +1114,11 @@ SATRAD_SUBTAB_HINTS = {
                  "is the flat picker — rest the cursor on a sector to drill "
                  "in, click to pick it (or use the combos), and Generate "
                  "renders the full product or an animation.",
-    "Radar": "Radar — NOAA MRMS mosaics for the US plus the RainViewer "
-             "worldwide composite, on the same 🌍 globe / 🗺 sector picker "
-             "pair as Satellite. On the picker: rest the cursor to drill "
-             "in, click to pick, split one with Sub-sectors, or SHIFT-drag "
-             "a custom box.",
+    "Radar": "Radar — a single WSR-88D at full dual-pol depth (reflectivity, "
+             "velocity, SRM, ZDR, CC, KDP, precip, VIL, echo tops, VWP, HHC "
+             "— the COD NEXLAB menu), or the Mosaics option: NOAA MRMS for "
+             "the US plus the RainViewer worldwide composite. Both share "
+             "the same 🌍 globe / 🗺 sector picker pair as Satellite.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -1580,6 +1583,7 @@ SCRIPT_FILES = {
     "sat": "sat.py",
     "radar": "radar_mrms.py",
     "radar_world": "radar_world.py",
+    "radar_nexrad": "radar_nexrad.py",
     "main_cli": "frostbyte.py",
     "fcst_meteogram": "forecast_meteogram.py",
     "obs_meteogram": "obs_meteogram.py",
@@ -15128,6 +15132,11 @@ class WeatherLauncherApp(QMainWindow):
             bold = "bold" in lab.styleSheet().lower()
             if bold or lab.fontMetrics().horizontalAdvance(lab.text()) > full:
                 lab.setMinimumWidth(full)
+                # ...and no wider: a QLabel's sizeHint prefers one line even
+                # with wordWrap on, so a band barely past the rail's span
+                # ("Correlation Coefficient: Select Tilt") CLIPPED its tail
+                # instead of wrapping the way the longer ones already did.
+                lab.setMaximumWidth(full)
                 if bold:
                     # ...and a section head wears NEXLAB's band (see the
                     # #NexRail QSS): the property is the styling hook, so
@@ -15884,7 +15893,15 @@ class WeatherLauncherApp(QMainWindow):
         'custom (map)' combo entry and run via --extent. The panel says which
         renderer can reach the box (info['world']): MRMS only has grids over
         its own mosaics, so a box drawn over Europe or Japan is RainViewer's.
-        The entry lands under CONUS or World to match."""
+        The entry lands under CONUS or World to match.
+
+        A pick while the NEXRAD browser fronts the rail flips the rail to
+        Mosaics first — the sector map IS the mosaic navigation, so someone
+        clicking it is asking for that radar, not the site products."""
+        if getattr(self, "_radar_mode", "nexrad") != "mosaic":
+            # save=False: the flip serves THIS click; a stray click on the
+            # map must not rewrite which radar the next launch opens on.
+            self._set_radar_mode("mosaic", save=False)
         if info.get("extent"):
             self._radar_custom = (info["extent"],
                                   info.get("label") or "Custom box")
@@ -16483,23 +16500,282 @@ class WeatherLauncherApp(QMainWindow):
         # picked rather than GeoColor under every choice. Sector changes carry
         # the product through _sync_sat_panel; this is the product-only path.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_sat_panel())
+        # NEXLAB's two loop dials, on the rail at Evan's word ("please put
+        # the loop options in the side bar" / "it can go to 96"): how many
+        # frames the globe's ▶ loop plays, and how many scans apart. They
+        # write config and poke the globe panel, whose own staleness check
+        # buys the refetch. QPushButtons on purpose: picker-state tracks
+        # combos, checks and line edits, so these add no saved paths --
+        # the config keys are their persistence.
+        from PyQt6.QtWidgets import QButtonGroup
+        lof = _bold("Choose Number of Frames:")
+        lof.setProperty("nexband", True)
+        v.addWidget(lof)
+        self._loop_frame_btns = {}
+        lrow = _hrow(v, flow=True)
+        grp_f = QButtonGroup(card)
+        grp_f.setExclusive(True)
+        for n in (6, 12, 24, 48, 96):
+            b = QPushButton(str(n))
+            b.setCheckable(True)
+            b.setMinimumWidth(38)
+            b.setChecked(int(getattr(self, "_satrad_loop_frames", 6)) == n)
+            b.clicked.connect(lambda _c=False, n=n:
+                              self._set_satrad_loop(frames=n))
+            grp_f.addButton(b)
+            lrow.addWidget(b)
+            self._loop_frame_btns[n] = b
+        los = _bold("Choose Frame Interval:")
+        los.setProperty("nexband", True)
+        v.addWidget(los)
+        self._loop_stride_btns = {}
+        srow = _hrow(v, flow=True)
+        grp_s = QButtonGroup(card)
+        grp_s.setExclusive(True)
+        for label, sv in (("All", 1), ("2n", 2), ("4n", 4), ("6n", 6),
+                          ("12n", 12)):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setMinimumWidth(38)
+            b.setChecked(int(getattr(self, "_satrad_loop_stride", 1)) == sv)
+            b.clicked.connect(lambda _c=False, sv=sv:
+                              self._set_satrad_loop(stride=sv))
+            grp_s.addButton(b)
+            srow.addWidget(b)
+            self._loop_stride_btns[sv] = b
+
         self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
         self._on_sat_change()
 
+    def _set_satrad_loop(self, frames=None, stride=None):
+        """One of the rail's loop dials clicked: remember it, and wake the
+        globe panel so its staleness check can buy the deeper fetch."""
+        if frames is not None:
+            self._satrad_loop_frames = int(frames)
+            self._update_config(satrad_loop_frames=int(frames))
+        if stride is not None:
+            self._satrad_loop_stride = int(stride)
+            self._update_config(satrad_loop_stride=int(stride))
+        pane = getattr(self, "satrad_globe", None)
+        if pane is not None:
+            pane.wake()
+
+    # The COD NEXRAD product menu, band for band (weather.cod.edu/satrad/
+    # nexrad, table#prodSelect read live 2026-09-07): section label ->
+    # ((NIDS code, button text), ...). Hardcoded so the GUI never imports
+    # the render stack — same pattern as the product alias maps;
+    # test_radar_nexrad pins this copy to radar_nexrad.PRODUCT_MENU.
+    NEXRAD_PRODUCT_MENU = (
+        ("Base Reflectivity: Select Tilt",
+         (("N0B", "1"), ("N1B", "2"), ("N2B", "3"), ("N3B", "4"))),
+        ("Base Velocity: Select Tilt",
+         (("N0G", "1"), ("N1G", "2"), ("N2U", "3"), ("N3U", "4"))),
+        ("Storm Relative Mean Velocity: Select Tilt",
+         (("N0S", "1"),)),
+        ("Differential Reflectivity: Select Tilt",
+         (("N0X", "1"), ("N1X", "2"), ("N2X", "3"), ("N3X", "4"))),
+        ("Correlation Coefficient: Select Tilt",
+         (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
+        ("Specific Differential Phase: Select Tilt",
+         (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
+        ("Precipitation",
+         (("OHA", "1 hour"), ("DSP", "Storm Total"))),
+        ("Other Products",
+         (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
+    )
+    NEXRAD_IMAGE_COUNTS = (6, 12, 24, 48, 96, 200)   # COD's image-count grid
+
+    # What each product actually shows, for the tilt buttons' tooltips.
+    _NEXRAD_PROD_TIPS = {
+        "refl": "Base reflectivity (dBZ) at this tilt — precipitation "
+                "intensity, super-res out to 460 km.",
+        "vel": "Base radial velocity (kt) at this tilt — green toward the "
+               "radar, red away.",
+        "srm": "Storm-relative mean velocity (kt) — base velocity minus the "
+               "average storm motion, so rotation stands out.",
+        "zdr": "Differential reflectivity (dB) — big flat drops read high, "
+               "hail near zero.",
+        "cc": "Correlation coefficient (ρhv) — uniform rain near 1.0; "
+              "debris, hail mixes and non-met targets drop it.",
+        "kdp": "Specific differential phase (°/km) — liquid water content; "
+               "the heavy-rain finder.",
+        "OHA": "Radar-estimated rainfall over the last hour (in).",
+        "DSP": "Radar-estimated storm total rainfall (in) since the last "
+               "reset.",
+        "DVL": "Vertically integrated liquid (kg/m²) — a hail-potential "
+               "proxy.",
+        "EET": "Enhanced echo tops (kft) — how deep the updrafts are.",
+        "NVW": "VAD wind profile — the radar's own wind sounding, drawn as "
+               "a time-height barb wall from the last N volume scans.",
+        "HHC": "Hybrid hydrometeor classification — what the dual-pol "
+               "algorithm thinks each echo IS (rain, snow, hail, bugs…).",
+    }
+
+    @classmethod
+    def _nexrad_product_codes(cls):
+        return [c for _sec, entries in cls.NEXRAD_PRODUCT_MENU
+                for c, _lbl in entries]
+
+    @staticmethod
+    def _nexrad_tip_key(code):
+        """Which _NEXRAD_PROD_TIPS entry a code reads from."""
+        if code in ("OHA", "DSP", "DVL", "EET", "NVW", "HHC"):
+            return code
+        return {"B": "refl", "G": "vel", "U": "vel", "S": "srm",
+                "X": "zdr", "C": "cc", "K": "kdp"}[code[-1]]
+
     def _build_radar_card(self, lay):
-        """Self-rendered radar: NOAA MRMS for the US/territories plus the
-        RainViewer worldwide composite (both keyless). Mirrors the satellite
-        card's animation setup: region + product, plus an Animate switch with
-        Frames/FPS. World regions run radar_world.py (reflectivity only, no NWS
-        warnings), everything else radar_mrms.py; a map-drawn custom box goes
-        to whichever of the two can cover it."""
+        """The Radar rail, two radars deep.
+
+        Primary: the COD NEXRAD page itself — one WSR-88D, browsed at full
+        dual-pol depth. NEXLAB's exact menu (bands of tilt buttons, the
+        image-count grid), a site combo over it, rendered by radar_nexrad.py
+        from the same Unidata Level III wire COD builds its own GIFs from.
+
+        Secondary, one mode button away: the mosaics the tab used to front —
+        NOAA MRMS for the US/territories plus the RainViewer worldwide
+        composite, with the region cascade and Animate row unchanged. World
+        regions run radar_world.py, everything else radar_mrms.py; a
+        map-drawn custom box goes to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
         self.radar_card = card
         v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
+        # --- Mode: which radar this page fronts -------------------------
+        mrow = _hrow(v, flow=True)
+        self._radar_mode_btns = {}
+        for key, text, tip in (
+                ("nexrad", "NEXRAD Site (Dual-Pol)",
+                 "One WSR-88D at full depth — reflectivity, velocity, SRM, "
+                 "ZDR, CC, KDP, precip totals, VIL, echo tops, the VAD wind "
+                 "profile and the hydrometeor classification, tilt by tilt. "
+                 "The COD NEXRAD page, rendered in-house."),
+                ("mosaic", "Mosaics (US && World)",
+                 "The stitched view: NOAA MRMS composite reflectivity/QPE "
+                 "for the US and territories, RainViewer's worldwide "
+                 "composite everywhere else — regions, sub-sectors and "
+                 "custom boxes on the map below.")):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, k=key: self._set_radar_mode(k))
+            mrow.addWidget(b)
+            self._radar_mode_btns[key] = b
+
+        # --- NEXRAD: the primary mode ------------------------------------
+        nex = QWidget()
+        self.radar_nexrad_box = nex
+        nv = QVBoxLayout(nex)
+        nv.setContentsMargins(0, 0, 0, 0)
+        nv.setSpacing(2)
+        v.addWidget(nex)
+
+        def _band(text):
+            # Straight into the column, not a flow row: a band a few px past
+            # the rail's span must WRAP, and a FlowLayout hands a label its
+            # one-line hint and clips the tail. The vbox constrains width,
+            # wordWrap does the rest; the nexband QSS paints COD's band.
+            lab = QLabel(text)
+            lab.setProperty("nexband", True)
+            lab.setWordWrap(True)
+            nv.addWidget(lab)
+            return lab
+
+        _band("Site")
+        srow = _hrow(nv, flow=True)
+        self.radar_site = _combo(
+            [nexrad_site_label(k) for k in sorted(NEXRAD_SITES)],
+            nexrad_site_label("KFFC") if "KFFC" in NEXRAD_SITES else None,
+            width=210)
+        self.radar_site.setToolTip(
+            "Which WSR-88D to browse — all 158 radars on the Unidata Level "
+            "III feed, CONUS + Alaska/Hawaii/Guam/San Juan and the Korea "
+            "DoD sites. Every product band below renders from this site's "
+            "own scans.")
+        srow.addWidget(self.radar_site)
+
+        # Product bands: COD's stacked menu, checkable buttons in a 4-wide
+        # grid under each band label. One selection across ALL bands, like
+        # NEXLAB's table — picking a tilt IS picking the product.
+        self._nexrad_prod_btns = {}
+        for section, entries in self.NEXRAD_PRODUCT_MENU:
+            _band(section)
+            grid_host = QWidget()
+            g = QGridLayout(grid_host)
+            g.setContentsMargins(6, 0, 6, 2)
+            g.setSpacing(3)
+            for i, (code, blabel) in enumerate(entries):
+                b = QPushButton(blabel)
+                b.setCheckable(True)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setToolTip(f"{code} — "
+                             + self._NEXRAD_PROD_TIPS[self._nexrad_tip_key(code)])
+                b.clicked.connect(
+                    lambda _c=False, c=code: self._pick_nexrad_product(c))
+                g.addWidget(b, i // 4, i % 4)
+                self._nexrad_prod_btns[code] = b
+            for col in range(4):
+                g.setColumnStretch(col, 1)
+            nv.addWidget(grid_host)
+
+        _band("Select Number of Images")
+        cgrid_host = QWidget()
+        cg = QGridLayout(cgrid_host)
+        cg.setContentsMargins(6, 0, 6, 2)
+        cg.setSpacing(3)
+        self._nexrad_count_btns = {}
+        for i, n in enumerate(self.NEXRAD_IMAGE_COUNTS):
+            b = QPushButton(str(n))
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(f"Loop the last {n} scans (~{n * 6} minutes of "
+                         "radar). For VWP: how many volume scans wide the "
+                         "time-height wall is.")
+            b.clicked.connect(
+                lambda _c=False, k=n: self._pick_nexrad_count(k))
+            cg.addWidget(b, i // 3, i % 3)
+            self._nexrad_count_btns[n] = b
+        for col in range(3):
+            cg.setColumnStretch(col, 1)
+        nv.addWidget(cgrid_host)
+
+        orow = _hrow(nv, flow=True)
+        self.radar_nexrad_loop = _switch("Loop")
+        self.radar_nexrad_loop.setChecked(True)
+        self.radar_nexrad_loop.setToolTip(
+            "On: render the picked number of scans as an animation (full-res "
+            "loop + MP4, like the mosaics' Animate). Off: just the latest "
+            "scan as a still. VWP ignores this — its one image already IS "
+            "the time axis.")
+        orow.addWidget(self.radar_nexrad_loop)
+        orow.addWidget(QLabel("FPS"))
+        self.radar_nexrad_fps = _entry(width=46, text="8")
+        orow.addWidget(self.radar_nexrad_fps)
+        self.radar_nexrad_wwa = _switch("Warnings", width=90)
+        self.radar_nexrad_wwa.setChecked(True)
+        self.radar_nexrad_wwa.setToolTip(
+            "Overlay active NWS Watch/Warning/Advisory polygons from "
+            "api.weather.gov, with the hazard key under the map — same "
+            "overlay the mosaics carry.")
+        orow.addWidget(self.radar_nexrad_wwa)
+
+        ngrow = _hrow(nv, flow=True)
+        _nex_gen = _btn("Generate", self.on_run_radar, width=110)
+        _nex_gen.setObjectName("NexGo")
+        ngrow.addWidget(_nex_gen)
+
+        # --- Mosaics: the secondary mode ---------------------------------
+        mos = QWidget()
+        self.radar_mosaic_box = mos
+        mv = QVBoxLayout(mos)
+        mv.setContentsMargins(0, 0, 0, 0)
+        mv.setSpacing(2)
+        v.addWidget(mos)
+
         # Row 1: continent → sublocation cascade / product / Generate
-        r1 = _hrow(v, flow=True)
+        r1 = _hrow(mv, flow=True)
         r1.addWidget(_bold("Region"))
         self.radar_continent = _combo(
             [name for name, _ in self.RADAR_CONTINENTS], "CONUS", width=104)
@@ -16541,7 +16817,7 @@ class WeatherLauncherApp(QMainWindow):
         r1.addWidget(_rad_gen)
 
         # Row 2: animation controls (same layout as the satellite card)
-        r2 = _hrow(v, flow=True)
+        r2 = _hrow(mv, flow=True)
         albl = _bold("Animation"); albl.setFixedWidth(74); r2.addWidget(albl)
         self.radar_animate = _switch("Animate"); r2.addWidget(self.radar_animate)
         r2.addWidget(QLabel("Frames"))
@@ -16552,7 +16828,57 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_note.setObjectName("Muted")
         r2.addWidget(self.radar_note); r2.addStretch(1)
 
+        # Last session's mode, product and count come back checked (their
+        # values were read in _load_settings; buttons are not picker-state
+        # widgets, so this card re-applies them itself).
+        self._pick_nexrad_product(self._radar_nexrad_prod, save=False)
+        self._pick_nexrad_count(self._radar_nexrad_count, save=False)
+        self._set_radar_mode(self._radar_mode, save=False)
+
         lay.addWidget(card)
+
+    def _set_radar_mode(self, mode, save=True):
+        """'nexrad' or 'mosaic': which radar the rail (and Generate) drives.
+        Swapped by visibility, the way the satrad globe fronts its pages —
+        the widgets keep their slots, so attr-keyed picker state keeps
+        every saved value."""
+        mode = "mosaic" if mode == "mosaic" else "nexrad"
+        self._radar_mode = mode
+        self.radar_nexrad_box.setVisible(mode == "nexrad")
+        self.radar_mosaic_box.setVisible(mode == "mosaic")
+        for key, b in self._radar_mode_btns.items():
+            b.setChecked(key == mode)
+        if save:
+            try:
+                self._update_config(radar_mode=mode)
+            except Exception:                            # noqa: BLE001
+                pass                       # persistence is best-effort
+
+    def _pick_nexrad_product(self, code, save=True):
+        """One selection across every band, like NEXLAB's table — checking
+        a tilt unchecks whatever held the selection before."""
+        if code not in self._nexrad_prod_btns:
+            code = "N0B"
+        self._radar_nexrad_prod = code
+        for c, b in self._nexrad_prod_btns.items():
+            b.setChecked(c == code)
+        if save:
+            try:
+                self._update_config(radar_nexrad_prod=code)
+            except Exception:                            # noqa: BLE001
+                pass
+
+    def _pick_nexrad_count(self, n, save=True):
+        if n not in self._nexrad_count_btns:
+            n = 24
+        self._radar_nexrad_count = n
+        for k, b in self._nexrad_count_btns.items():
+            b.setChecked(k == n)
+        if save:
+            try:
+                self._update_config(radar_nexrad_count=n)
+            except Exception:                            # noqa: BLE001
+                pass
 
     # Worldwide-composite region keys — MUST stay in sync with
     # radar_world.WORLD_REGIONS (hardcoded here so the GUI never imports the
@@ -18559,6 +18885,22 @@ class WeatherLauncherApp(QMainWindow):
         # sector pickers. One key for both pages; see _set_satrad_view.
         self._satrad_view = ("map" if data.get("satrad_view") == "map"
                              else "globe")
+        # Which radar the Radar page fronts: the single-site NEXRAD dual-pol
+        # browser (the primary — the COD NEXRAD page, self-rendered) or the
+        # old mosaics (MRMS + RainViewer), now the secondary option. The
+        # picked product/count are saved here too: they are checkable
+        # buttons, which the picker-state walker does not track.
+        self._radar_mode = ("mosaic" if data.get("radar_mode") == "mosaic"
+                            else "nexrad")
+        prod = str(data.get("radar_nexrad_prod", "") or "")
+        self._radar_nexrad_prod = (prod if prod in
+                                   self._nexrad_product_codes() else "N0B")
+        try:
+            cnt = int(data.get("radar_nexrad_count", 24))
+        except (TypeError, ValueError):
+            cnt = 24
+        self._radar_nexrad_count = (cnt if cnt in self.NEXRAD_IMAGE_COUNTS
+                                    else 24)
         # Which imagery the globe drapes. The Sandwich — Evan's own
         # composite, GeoColor with the IR enhancement over the cold tops —
         # is the default at his word ("doing the sandwich would be cool
@@ -18566,6 +18908,20 @@ class WeatherLauncherApp(QMainWindow):
         self._satrad_imgstyle = ("geocolor"
                                  if data.get("satrad_imgstyle") == "geocolor"
                                  else "sandwich")
+        # The globe loop's shape, NEXLAB's two dials: how many frames and
+        # how many scans apart ("please put the loop options in the side
+        # bar" / "it can go to 96"). Clamped to the offered rungs so a
+        # hand-edited config cannot ask the wire for a thousand frames.
+        try:
+            lf = int(data.get("satrad_loop_frames", 6))
+        except (TypeError, ValueError):
+            lf = 6
+        self._satrad_loop_frames = lf if lf in (6, 12, 24, 48, 96) else 6
+        try:
+            ls = int(data.get("satrad_loop_stride", 1))
+        except (TypeError, ValueError):
+            ls = 1
+        self._satrad_loop_stride = ls if ls in (1, 2, 4, 6, 12) else 1
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and
@@ -25762,6 +26118,9 @@ class WeatherLauncherApp(QMainWindow):
     _RADAR_CUSTOM_ITEM = "custom (map)"
 
     def on_run_radar(self):
+        if getattr(self, "_radar_mode", "nexrad") == "nexrad":
+            self._run_radar_nexrad()
+            return
         region = self._radar_region_key()
         extent = label = None
         if region == self._RADAR_CUSTOM_ITEM:
@@ -25812,6 +26171,42 @@ class WeatherLauncherApp(QMainWindow):
             out = os.path.join(self._out_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
             cmd = [sys.executable, script, region, "--product", product, *extra,
                    "--out", out]
+            self._spawn_job(cmd, output_image_name=out)
+
+    def _run_radar_nexrad(self):
+        """Spawn radar_nexrad.py: the picked site + product + image count.
+        Loop on renders the count as an animation (same ANIM_* manifest the
+        MRMS loops emit, so the flip-player just works); Loop off renders
+        the latest scan. NVW always renders its one time-height wall — the
+        count picks how many volume scans wide it is."""
+        icao = self.radar_site.currentText().split("—")[0].strip().upper()
+        if icao not in NEXRAD_SITES:
+            self._error("Pick a NEXRAD site first.", title="Radar")
+            return
+        code = getattr(self, "_radar_nexrad_prod", "N0B")
+        n = getattr(self, "_radar_nexrad_count", 24)
+        script = SCRIPT_FILES["radar_nexrad"]
+        extra = []
+        if not self.radar_nexrad_wwa.isChecked():
+            extra += ["--no-wwa"]
+        tag = f"{icao.lower()}_{code.lower()}"
+        if code != "NVW" and self.radar_nexrad_loop.isChecked():
+            try:
+                fps = int(self.radar_nexrad_fps.text())
+            except (ValueError, TypeError):
+                fps = 8
+            fps = max(1, min(30, fps))
+            out_dir = os.path.join(self._out_dir("radar_nexrad"),
+                                   f"anim_nexrad_{tag}")
+            cmd = [sys.executable, script, icao, code, *extra,
+                   "--animate", "--frames", str(n), "--fps", str(fps),
+                   "--out", out_dir]
+            self._spawn_job(cmd, want_anim=True)
+        else:
+            out = os.path.join(self._out_dir("radar_nexrad"),
+                               f"radar_nexrad_{tag}.png")
+            cmd = [sys.executable, script, icao, code, *extra,
+                   "--frames", str(n), "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
     def _run_radar_world(self, region, extent=None, label=None):
