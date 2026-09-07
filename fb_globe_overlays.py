@@ -1727,7 +1727,8 @@ def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S):
 
 def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             cache_dir=None, product=SAT_DEFAULT_PRODUCT, birds=None,
-            max_tiles=SAT_FOCUS_TILES, stop=None, progress=None):
+            max_tiles=SAT_FOCUS_TILES, stop=None, progress=None,
+            first=None):
     """Build the pyramid over the WHOLE GLOBE, into the cache.
 
     The focus pyramid only ever built the ground someone was looking at,
@@ -1747,6 +1748,14 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
     `stop()` is polled between tiles and ends the walk when it returns
     true -- the launcher yields to a real, reader-driven fetch this way.
     Returns how many tiles were built.
+
+    `first` is a (lon, lat) to fill OUTWARD FROM -- "can you focus on
+    loading just the satellite that comes up at first?" The session opens
+    looking at one bird's ground (the Satellite card's current bird), so
+    within each level the tiles nearest that point build first and the far
+    side of the planet builds last. A warm cut short has then sharpened
+    the ground the reader is actually facing, not Greenwich-first in
+    lattice order.
     """
     imagery = (mode == SAT_MODE_IMAGERY)
     if imagery and product == SAT_DEFAULT_PRODUCT:
@@ -1774,28 +1783,41 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             continue               # no sharper than the world sheet already
         d = FOCUS_L0_DEG / (2 ** z)
         n = 0
-        for ty in range(int(math.ceil(180.0 / d))):
-            for tx in range(int(round(360.0 / d))):
-                if stop is not None and stop():
-                    log.info("prewarm: stopped after %d tiles", built)
-                    return built
-                box = _focus_tile_box(z, tx, ty)
-                if min(abs(box[2]), abs(box[3])) > PREWARM_MAX_LAT:
-                    continue       # no bird sees it
-                box = [max(box[0], ext[0]), min(box[1], ext[1]),
-                       max(box[2], ext[2]), min(box[3], ext[3])]
-                if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
-                    continue
-                name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
-                if _tile_is_fresh(cache_dir, tag, z, tx, ty):
-                    continue
-                sh = _build_focus_tile(
-                    name, box, _focus_level_ppd(z),
-                    lambda b, p, t: _mosaic(b, p, t, fits=fits),
-                    fits, cov, ext, cache_dir, src_of, imagery, max_tiles)
-                if sh is not None:
-                    built += 1
-                    n += 1
+        cells = [(tx, ty)
+                 for ty in range(int(math.ceil(180.0 / d)))
+                 for tx in range(int(round(360.0 / d)))]
+        if first is not None:
+            flon, flat = float(first[0]), float(first[1])
+
+            def _near(cell):
+                b = _focus_tile_box(z, cell[0], cell[1])
+                clon = (b[0] + b[1]) / 2.0
+                clat = (b[2] + b[3]) / 2.0
+                dlon = abs(((clon - flon + 180.0) % 360.0) - 180.0)
+                return math.hypot(dlon, clat - flat)
+
+            cells.sort(key=_near)
+        for tx, ty in cells:
+            if stop is not None and stop():
+                log.info("prewarm: stopped after %d tiles", built)
+                return built
+            box = _focus_tile_box(z, tx, ty)
+            if min(abs(box[2]), abs(box[3])) > PREWARM_MAX_LAT:
+                continue           # no bird sees it
+            box = [max(box[0], ext[0]), min(box[1], ext[1]),
+                   max(box[2], ext[2]), min(box[3], ext[3])]
+            if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
+                continue
+            name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
+            if _tile_is_fresh(cache_dir, tag, z, tx, ty):
+                continue
+            sh = _build_focus_tile(
+                name, box, _focus_level_ppd(z),
+                lambda b, p, t: _mosaic(b, p, t, fits=fits),
+                fits, cov, ext, cache_dir, src_of, imagery, max_tiles)
+            if sh is not None:
+                built += 1
+                n += 1
         log.info("prewarm: level %d (%.0f px/deg) — %d new tiles",
                  z, _focus_level_ppd(z), n)
         if progress:
@@ -2719,6 +2741,10 @@ def main(argv=None):
                     help="build a LOOP bundle carrying this many "
                          "time-matched frames counting the live one "
                          "(default 1: no loop)")
+    ap.add_argument("--prewarm-first", nargs=2, type=float, default=None,
+                    metavar=("LON", "LAT"),
+                    help="fill outward from this point, so a warm cut short "
+                         "has sharpened the ground the session opens facing")
     ap.add_argument("--prewarm", type=int, default=None, metavar="LEVEL",
                     help="build the pyramid over the WHOLE GLOBE up to this "
                          "level, into --frame-cache, and write no bundle: "
@@ -2746,7 +2772,7 @@ def main(argv=None):
     if a.prewarm is not None:
         n = prewarm(extent=a.extent, mode=a.sat_mode, ppd=a.sat_ppd,
                     levels=a.prewarm, cache_dir=a.frame_cache,
-                    product=a.sat_product)
+                    product=a.sat_product, first=a.prewarm_first)
         log.info("prewarm: %d new tiles", n)
         _frame_cache_prune(a.frame_cache)
         return 0

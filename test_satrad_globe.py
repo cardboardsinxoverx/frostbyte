@@ -419,6 +419,40 @@ def test_the_coarse_stage_falls_back_down_the_pyramid(sm, anchored, tmp_path):
         f"the fallback served {got}, not the coarser level it had cached"
 
 
+def test_the_warm_fills_outward_from_the_opening_bird(sm, anchored,
+                                                      tmp_path):
+    """"can you focus on loading just the satellite that comes up at
+    first?" The session opens on one bird's ground, so within each level
+    the tiles nearest its disk centre build first and the far side of the
+    planet builds last — a warm cut short (or still running when the pane
+    opens) has then sharpened what the reader is actually facing, instead
+    of walking the lattice Greenwich-first."""
+    seen = []
+    real = GO._imagery_mosaic
+
+    def _spy(extent, ppd, **kw):
+        seen.append(list(extent))
+        return real(extent, ppd, **kw)
+
+    with mock.patch.object(GO, "_imagery_mosaic", _spy):
+        GO.prewarm(levels=1, cache_dir=str(tmp_path),
+                   first=(-75.2, 0.0))
+    # seen[0] is the world pass; the rest are level-1 tiles in build order
+    tiles = seen[1:]
+    assert len(tiles) > 4, "the warm built too little to order"
+
+    def dist(ext):
+        clon = (ext[0] + ext[1]) / 2.0
+        return abs(((clon + 75.2 + 180.0) % 360.0) - 180.0)
+
+    near_half = [dist(t) for t in tiles[:len(tiles) // 2]]
+    far_half = [dist(t) for t in tiles[len(tiles) // 2:]]
+    assert max(near_half) <= min(far_half) + 60.0, \
+        "the warm is not filling outward from the opening bird"
+    assert dist(tiles[0]) < 45.0, \
+        f"the first tile built was {dist(tiles[0]):.0f}° from the bird"
+
+
 def test_warmed_ground_stays_sharp_after_the_bucket_rolls(sm, tmp_path,
                                                           monkeypatch):
     """"i said the ENTIRE GLOBE." Making the whole planet sharp is only
@@ -1377,6 +1411,45 @@ def test_a_moving_view_is_not_chased(panel, started, tmp_path,
         panel._focus = None
         panel._settle, panel._settle_box = 0, None
         panel._blob, panel._have, panel._stamp = "", (), None
+
+
+def test_the_boot_warm_starts_once_and_the_panel_defers_to_it(gui, started,
+                                                              monkeypatch):
+    """"that really should be done during the splash screen." The launcher
+    starts ONE warm under the splash, aimed outward from the opening
+    bird's disk; a second call is a no-op, and the panel's own idle warm
+    stands down while it runs — two warms at once is twice the connections
+    to a public service for the same tiles."""
+    gui._satrad_boot_warm = None
+    try:
+        gui._satrad_warm_start()
+        assert started, "the boot warm never started"
+        _exe, argv = started[-1]
+        assert "--prewarm" in argv and "--prewarm-first" in argv
+        lon = float(argv[argv.index("--prewarm-first") + 1])
+        assert -180.0 <= lon <= 180.0
+        assert gui.satrad_warm_running() is True
+        n = len(started)
+        gui._satrad_warm_start()
+        assert len(started) == n, "a second boot warm was started"
+        # the panel stands down while the boot warm runs
+        p = frostbyte_gui.SatRadGlobePanel.__new__(
+            frostbyte_gui.SatRadGlobePanel)
+        p._proc = None
+        p._prewarm = None
+        p._ready = True
+        p._owner = gui
+        p.isVisible = lambda: True
+        p.wanted = lambda: ("sat",)
+        frostbyte_gui.SatRadGlobePanel._maybe_prewarm(p)
+        assert p._prewarm is None, \
+            "the panel warmed on top of the splash's warm"
+        assert len(started) == n
+    finally:
+        proc = gui._satrad_boot_warm
+        gui._satrad_boot_warm = None
+        if proc is not None:
+            proc.deleteLater()
 
 
 def test_the_globe_warms_when_idle_and_yields_to_a_real_fetch(panel, started,

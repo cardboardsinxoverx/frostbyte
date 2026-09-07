@@ -5115,17 +5115,26 @@ class SatRadGlobePanel(QWidget):
             return
         if not self._ready or not self.isVisible() or not self.wanted():
             return
+        boot_warm = getattr(self._owner, "satrad_warm_running", None)
+        if boot_warm is not None and boot_warm():
+            return              # the splash's warm is already on it
         from PyQt6.QtCore import QProcess
         script = os.path.abspath(
             __import__("fb_globe_overlays").__file__)
         proc = QProcess(self)
         proc.finished.connect(self._prewarm_done)
         self._prewarm = proc
-        proc.start(sys.executable,
-                   [script, os.path.join(self._page_dir(), "_prewarm.json"),
-                    "--sat-mode", "imagery",
-                    "--frame-cache", self._frame_cache_dir(),
-                    "--prewarm", str(self.PREWARM_LEVEL)])
+        argv = [script, os.path.join(self._page_dir(), "_prewarm.json"),
+                "--sat-mode", "imagery",
+                "--frame-cache", self._frame_cache_dir(),
+                "--prewarm", str(self.PREWARM_LEVEL)]
+        if self._focus:
+            # outward from where the reader is looking, for the same
+            # reason the boot warm starts at the opening bird's disk
+            argv += ["--prewarm-first",
+                     f"{(self._focus[0] + self._focus[1]) / 2:.1f}",
+                     f"{(self._focus[2] + self._focus[3]) / 2:.1f}"]
+        proc.start(sys.executable, argv)
         logging.info("satrad globe: warming the globe to level %d",
                      self.PREWARM_LEVEL)
 
@@ -10223,7 +10232,7 @@ class WeatherLauncherApp(QMainWindow):
         # inheriting the teardown. The time rail's frame build is that
         # third rota, and it inherits exactly this way.
         for _attr in ("_globe_auto_proc", "_globe_overlay_proc",
-                      "_globe_frame_proc"):
+                      "_globe_frame_proc", "_satrad_boot_warm"):
             gproc = getattr(self, _attr, None)
             if gproc is None:
                 continue
@@ -15180,6 +15189,10 @@ class WeatherLauncherApp(QMainWindow):
         # longer OPENS on one (_reset_slow_startup_bird), but it can still be
         # the live selection on a relaunch, and a bad day upstream must not be
         # able to hold the launcher shut.
+        # The globe's own warm rides the whole splash (and keeps going
+        # behind the open window) — started FIRST so its clock overlaps
+        # every wait below rather than following them.
+        self._satrad_warm_start()
         stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0,
                    0.80, self._sat_boot_detail),
                   ("Fetching live radar echoes…", "radar_map_panel", 6.0,
@@ -21758,6 +21771,80 @@ class WeatherLauncherApp(QMainWindow):
                 self._start_globe_page(win)
         except Exception as e:                           # noqa: BLE001
             logging.warning("tropical globe not hosted: %s", e)
+
+    # --- the imagery globe's boot warm -------------------------------------
+    def _satrad_first_lon(self):
+        """Where the session opens looking: the Satellite card's current
+        bird's disk centre. "Can you focus on loading just the satellite
+        that comes up at first?" — this is that satellite. Read off
+        sector_map's own disk geometry rather than the card's display
+        string; the GOES-East default stands in when nothing answers."""
+        try:
+            import sector_map as _SM
+            bird = self.sat_bird.currentText()
+            ids = _SM.SatSectorMapDialog._imagery_ids_for_bird(bird)
+            disk = _SM.geo_disk_extent(ids[0]) if ids else None
+            if disk:
+                lon = (disk[0] + disk[1]) / 2.0
+                return ((lon + 180.0) % 360.0) - 180.0
+        except Exception:                                    # noqa: BLE001
+            pass
+        return -75.2
+
+    def _satrad_warm_start(self):
+        """Start filling the imagery pyramid the moment the splash is up.
+
+        Evan: "that really should be done during the splash screen." The
+        warm cannot HOLD the splash — a cold planet is minutes of tiles —
+        but it can be STARTED under it, aimed at the bird the session
+        opens on, so the ground in front of the reader sharpens first and
+        the far side of the planet last. With the source tiles kept on
+        disk, a relaunch's warm is mostly cache checks and finishes fast.
+        One per session; the panel's own idle warm defers to it."""
+        if getattr(self, "_satrad_boot_warm", None) is not None:
+            return
+        if not HAVE_WEBENGINE:
+            return              # no pane will ever read these tiles
+        try:
+            from PyQt6.QtCore import QProcess
+            script = os.path.abspath(
+                __import__("fb_globe_overlays").__file__)
+            gdir = os.path.join(PREVIEW_ROOT, "globe")
+            os.makedirs(gdir, exist_ok=True)
+            proc = QProcess(self)
+            proc.finished.connect(self._satrad_warm_done)
+            self._satrad_boot_warm = proc
+            proc.start(sys.executable,
+                       [script, os.path.join(gdir, "_prewarm.json"),
+                        "--sat-mode", "imagery",
+                        "--frame-cache", os.path.join(gdir, "satrad_frames"),
+                        "--prewarm", str(SatRadGlobePanel.PREWARM_LEVEL),
+                        "--prewarm-first",
+                        f"{self._satrad_first_lon():.1f}", "0.0"])
+            logging.info("satrad globe: boot warm started (level %d, "
+                         "outward from %.0f°)",
+                         SatRadGlobePanel.PREWARM_LEVEL,
+                         self._satrad_first_lon())
+        except Exception:                                    # noqa: BLE001
+            logging.exception("satrad globe: boot warm failed to start")
+            self._satrad_boot_warm = None
+
+    def _satrad_warm_done(self, code=0, _st=None):
+        proc = getattr(self, "_satrad_boot_warm", None)
+        self._satrad_boot_warm = None
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass
+        logging.info("satrad globe: boot warm %s",
+                     "finished" if code == 0 else f"exited {code}")
+
+    def satrad_warm_running(self):
+        """The panel asks before starting an idle warm of its own — two
+        warms at once would be twice the connections to a public service
+        for the same tiles."""
+        return getattr(self, "_satrad_boot_warm", None) is not None
 
     def _enable_satrad_globe(self):
         """Let the Satellite & Radar pages have their globe, now the window
