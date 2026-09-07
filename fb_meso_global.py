@@ -1665,6 +1665,41 @@ def _sfc_obs(buoy_obs, metar_obs):
     return out
 
 
+def _sfc_fringe(wm, ext, solo):
+    """The surface blend's outer tier for a global frame — the model that
+    covers every ring the CONUS trio never reaches — as (data, name).
+
+    The road follows the pick, as it always has: ECMWF's own surface set
+    for that model, the NOMADS hourly file for an hourly rung (the Best
+    series has no such hour to give fetch_gfs_sfc), else the ask
+    fetch_gfs_sfc has always made. `name` travels with it so the source
+    line names the model that actually filled the fringe — an ECMWF frame
+    used to credit GFS for it.
+
+    A BLENDED frame with no fringe does not build. On a global extent that
+    tier is not a garnish, it is every ring outside North America: on
+    07 Sep 2026 18Z the fetch came back empty, the blend fell to RAP /
+    HRRR / RTMA alone, and the page shipped as a world map whose isobars
+    and barbs stopped at the CONUS border while the temperature fill —
+    the one field that bypasses interp_group's extrapolation mask — fanned
+    Kansas's edge values out over the Pacific in Voronoi wedges. The fill
+    is bounded now (weather_maps.SFC_BACKGROUND_MAX_DEG), so the same
+    frame would come out honestly blank rather than invented; refusing it
+    outright is what keeps that blank page from being cached as "the
+    newest build" ahead of a complete one. A SOLO frame is the fringe
+    model whole, and its own empty-blend guard says so better."""
+    name = ("ECMWF IFS" if _TIME_MODEL == "ecmwf" else "GFS")
+    data = (_fetch_ecmwf_sfc_browse(ext) if _TIME_MODEL == "ecmwf"
+            else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
+            else wm.fetch_gfs_sfc(ext, buffer=0.0))
+    if solo or (data and data.get("temp") is not None):
+        return data, name
+    raise RuntimeError(
+        f"the {name} fringe is unavailable, so this frame would carry the "
+        "CONUS models alone — a global surface analysis blank everywhere "
+        "outside North America")
+
+
 def build_sfc_tile():
     """The surface analysis on the globe, the way the CONUS chart builds it:
     RAP + HRRR + RTMA blended with GFS filling every ring beyond them
@@ -1693,13 +1728,7 @@ def build_sfc_tile():
         rap = None if solo else wm.fetch_rap_full(ext)
         hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
-        # The fringe's road follows the pick: ECMWF's own surface set for
-        # that model, the NOMADS hourly file for an hourly rung (the Best
-        # series has no such hour to give fetch_gfs_sfc), else the ask
-        # fetch_gfs_sfc has always made.
-        gfs = (_fetch_ecmwf_sfc_browse(ext) if _TIME_MODEL == "ecmwf"
-               else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
-               else wm.fetch_gfs_sfc(ext, buffer=0.0))
+        gfs, fringe = _sfc_fringe(wm, ext, solo)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p = \
             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
         del rap, hrrr, rtma, gfs
@@ -1721,7 +1750,7 @@ def build_sfc_tile():
         v_ms = np.asarray(g_v, dtype="float64") / KT
         src = (f"{_model_sfc_base()} · no observations folded in"
                if solo else
-               "RAP · HRRR · RTMA blended, GFS beyond · NDBC + METAR "
+               f"RAP · HRRR · RTMA blended, {fringe} beyond · NDBC + METAR "
                "assimilated") + when
         logging.info("global surface: blend ready, %d obs, %d centers",
                      len(obs), len(centers))
@@ -2017,9 +2046,7 @@ def build_sfc_extra_tile(sub):
         rap = None if solo else wm.fetch_rap_full(ext)
         hrrr = None if solo else wm.fetch_hrrr_sfc(ext)
         rtma = None if solo else wm.fetch_rtma_sfc(ext)
-        gfs = (_fetch_ecmwf_sfc_browse(ext) if _TIME_MODEL == "ecmwf"
-               else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
-               else wm.fetch_gfs_sfc(ext, buffer=0.0))
+        gfs, fringe = _sfc_fringe(wm, ext, solo)
         grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p =             wm.blend_surface_models(rap, hrrr, rtma, ext, gfs_data=gfs)
         del rap, hrrr, rtma, gfs
         if grid_x is None or g_dp is None:
@@ -2049,7 +2076,7 @@ def build_sfc_extra_tile(sub):
             name=GLOBAL_TILE_NAME,
             source=(f"{_model_sfc_base()} · no observations folded in"
                     if solo else
-                    "RAP · HRRR · RTMA blended, GFS beyond · obs "
+                    f"RAP · HRRR · RTMA blended, {fringe} beyond · obs "
                     "assimilated") + when,
             hgt_lines=_mslp_lines(grid_x, grid_y, g_p), hgt_unit="mb",
             field=fld, fmeta=fm, step_deg=0.25)

@@ -49,6 +49,21 @@ def _world(nx=41, ny=21, u_ms=15.0):
     return gx, gy, z, u, v, z, z
 
 
+def _fringe(nx=9, ny=5):
+    """A GFS surface fetch that arrived — the outer tier of the surface
+    blend, in the shape fetch_gfs_sfc returns it. The blend itself is
+    stubbed in these tests, so only its ARRIVAL matters: _sfc_fringe
+    refuses to build a blended global frame without one (a world map whose
+    every ring outside North America would be blank)."""
+    lon = np.linspace(-180.0, 180.0, nx)
+    lat = np.linspace(-85.0, 85.0, ny)
+    gx, gy = np.meshgrid(lon, lat)
+    return {"lon": gx, "lat": gy, "temp": np.full(gx.shape, 60.0),
+            "dewpoint": np.full(gx.shape, 50.0),
+            "pressure": np.full(gx.shape, 1013.0),
+            "u": np.zeros_like(gx), "v": np.zeros_like(gx)}
+
+
 def test_build_tile_runs_the_engines_own_global_sector(monkeypatch):
     seen = {"levels": [], "extents": []}
 
@@ -403,7 +418,7 @@ def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):
     monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
     monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
     monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
-    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
         lambda rap, hrrr, rtma, ext, gfs_data=None:
@@ -522,7 +537,7 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
     monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
     monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
     monkeypatch.setattr(wm, "fetch_gfs_sfc",
-                        lambda e, buffer=8.0: {})
+                        lambda e, buffer=8.0: _fringe())
     monkeypatch.setattr(
         wm, "blend_surface_models",
         lambda rap, hrrr, rtma, ext, gfs_data=None:
@@ -562,6 +577,92 @@ def test_the_surface_globe_is_the_conus_charts_own_build(monkeypatch,
 
     out = fb_meso_global.emit_for(str(tmp_path), "mslp")
     assert out.endswith("global_mslp.html")
+
+
+def test_a_blended_surface_frame_without_its_fringe_does_not_build(
+        monkeypatch):
+    """Rule 3, at the tier that owns five sixths of the planet.
+
+    07 Sep 2026 18Z: the GFS surface fetch came back empty, the blend fell
+    to RAP / HRRR / RTMA alone, and the page shipped anyway — isobars and
+    barbs stopping dead at the CONUS border while the temperature fill,
+    the one field that bypasses interp_group's extrapolation mask, fanned
+    Kansas's edge values out over the Pacific in Voronoi wedges. A world
+    map made of one continent's air.
+
+    A blended global frame with no fringe is now refused outright, so the
+    complete build already on disk keeps the pane."""
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {"temp": 1})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: None)
+    monkeypatch.setattr(wm, "blend_surface_models",
+                        lambda *a, **k: pytest.fail(
+                            "the blend ran without a fringe to blend"))
+    for build in (lambda: fb_meso_global.build_sfc_tile(),
+                  lambda: fb_meso_global.build_sfc_extra_tile("surfdew")):
+        with pytest.raises(RuntimeError, match="fringe is unavailable"):
+            build()
+
+
+def test_the_surface_source_line_names_the_fringe_that_arrived(monkeypatch):
+    """The frame credits the model that actually filled the outer ring.
+    An ECMWF frame used to say "GFS beyond" over ECMWF's own field."""
+    gx, gy, *_ = _world()
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: _fringe())
+    monkeypatch.setattr(fb_meso_global, "_fetch_ecmwf_sfc_browse",
+                        lambda e, buffer=0.0: _fringe())
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+            (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
+             np.zeros_like(gx), np.zeros_like(gx),
+             np.full(gx.shape, 1013.0)))
+    monkeypatch.setattr(wm, "ingest_surface_obs", lambda *a, **k: ([], []))
+    assert "GFS beyond" in fb_meso_global.build_sfc_tile()["source"]
+    monkeypatch.setattr(fb_meso_global, "_TIME_MODEL", "ecmwf")
+    src = fb_meso_global.build_sfc_tile()["source"]
+    assert "ECMWF IFS beyond" in src and "GFS beyond" not in src
+
+
+def test_the_temperature_background_stops_short_of_inventing_a_world():
+    """The blend's ONE unmasked field, bounded.
+
+    Temperature skips interp_group's 0.3° extrapolation mask on purpose —
+    the chart wants the Gulf and the Atlantic shelf filled out of the
+    models that ring them, not a hole around every domain. Unbounded, that
+    same line let a CONUS-only cloud answer for the whole planet. The
+    background now stops at SFC_BACKGROUND_MAX_DEG, which has to be far
+    enough that a bounded chart never notices and near enough that an
+    ocean away is blank."""
+    lon = np.arange(-125.0, -66.0, 0.5)
+    lat = np.arange(25.0, 49.5, 0.5)
+    LO, LA = np.meshgrid(lon, lat)
+    conus_only = {"lon": LO, "lat": LA,
+                  "temp": 70.0 + 0.3 * (LO + 95.0) - 0.8 * (LA - 37.0),
+                  "dewpoint": np.full(LO.shape, 55.0),
+                  "pressure": np.full(LO.shape, 1013.0),
+                  "u": np.full(LO.shape, 10.0), "v": np.zeros_like(LO)}
+    ext = [-180.0, 180.0, -89.5, 89.5]
+    wm.EXTENT[:] = ext
+    gy, gx, g_temp, *_ = wm.blend_surface_models(
+        conus_only, None, None, ext, gfs_data=None)
+
+    def at(lon_q, lat_q):
+        return g_temp[int(np.argmin(np.abs(gy[:, 0] - lat_q))),
+                      int(np.argmin(np.abs(gx[0] - lon_q)))]
+
+    assert np.isfinite(at(-95.0, 39.0)), "the models' own ground went blank"
+    assert np.isfinite(at(-70.0, 39.0)), \
+        "the shelf just off the coast is the background this fill is for"
+    for away in ((120.0, 40.0), (-150.0, -40.0), (60.0, 0.0), (0.0, 70.0)):
+        assert not np.isfinite(at(*away)), \
+            f"Kansas is still answering for {away}"
+    assert np.isfinite(g_temp).mean() < 0.10, \
+        "a CONUS cloud is filling more of the planet than CONUS"
 
 
 def test_emit_names_the_file_beside_the_stitch(tmp_path, monkeypatch):

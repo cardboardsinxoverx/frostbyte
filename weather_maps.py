@@ -9218,6 +9218,31 @@ def blend_icon_surface(grid_y, grid_x, g_temp, g_dp, g_u, g_v, g_p, extent):
 # gap at 0.45°, so the farthest pixel in it sits 0.22° from a point and lives.
 GFS_FRINGE_MIN_DEG = 0.20
 
+# How far the TEMPERATURE background may be carried past real data.
+#
+# Temperature is the one field in the blend that bypasses interp_group's
+# 0.3° extrapolation mask: the chart wants a filled background — the Gulf,
+# the Atlantic shelf, Mexico — rather than a hole ringing every model
+# domain, so beyond the hull it takes the nearest point's value outright.
+#
+# That is sound with a bound and a lie without one. On a CONUS extent the
+# nearest real point is always a degree or two away, so the fill reads as
+# what it is: the shore's air carried a little way out to sea. On the
+# GLOBAL extent, the day the GFS fringe failed to arrive (07 Sep 2026 18Z),
+# the same line carried a CONUS-only cloud across the whole planet — the
+# edge nodes' values fanned out in Voronoi wedges from Kansas, and the
+# globe painted the Eastern Hemisphere a flat 43 °F and the Southern a
+# flat 85 °F. Every masked field went honestly blank; only temperature
+# invented a world.
+#
+# 5° (~550 km) is chosen to be invisible to every bounded chart — the
+# CONUS box sits entirely inside RAP's 13 km domain, and even RTMA alone
+# leaves its farthest ocean corner under 4° from data — while making it
+# impossible for one model's coastline to answer for an ocean it never
+# saw. Past the cap the fill goes NaN and the viewer's rule takes over:
+# ground with no data reads as ABSENT.
+SFC_BACKGROUND_MAX_DEG = 5.0
+
 
 def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
     """Unified surface analysis grid from the CONUS models, with GFS filling
@@ -9383,11 +9408,24 @@ def blend_surface_models(rap_data, hrrr_data, rtma_data, extent, gfs_data=None):
                 else:
                     res = gaussian_filter(res, sigma=sigma)
             else:
-                # Temperature bypasses the distance mask so it seamlessly fills the map background
+                # Temperature bypasses the 0.3° mask so it seamlessly fills the
+                # map background — but seamlessly is not without limit. Fill
+                # first and blur, so the blur is well conditioned right out to
+                # the edge, then cut at SFC_BACKGROUND_MAX_DEG: past there the
+                # nearest real point is too far away to be answering for this
+                # pixel at all. See the constant for the day that mattered.
                 mask_nan = np.isnan(res)
                 if np.any(mask_nan):
                     res[mask_nan] = vals[near_idx[mask_nan]]
                 res = gaussian_filter(res, sigma=sigma)
+                far = dists > SFC_BACKGROUND_MAX_DEG
+                if np.any(far):
+                    logging.warning(
+                        "  Surface blend [temperature]: %.1f%% of the grid "
+                        "lies more than %.1f° from any model point and is "
+                        "left BLANK rather than filled from the nearest one.",
+                        100.0 * far.mean(), SFC_BACKGROUND_MAX_DEG)
+                    res[far] = np.nan
             out.append(res)
         return out
 
