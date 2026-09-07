@@ -2237,9 +2237,11 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
 
     def _slider_sees(box):
         """Does any calibrated bird's disk reach this tile? Decides which
-        freshness clock it lives on -- see PREWARM_MET_FRESH_S."""
+        freshness clock it lives on -- see PREWARM_MET_FRESH_S. Probed at
+        4 px/deg: _bird_window refuses windows under 8 px, and a deep
+        tile at 1 px/deg sits exactly on that rail."""
         for sid in _ir_birds():
-            if _bird_window(SM, sid, box, 1.0, 1.0) is not None:
+            if _bird_window(SM, sid, box, 4.0, 4.0) is not None:
                 return True
         return False
 
