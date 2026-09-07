@@ -4603,6 +4603,7 @@ class SatRadGlobePanel(QWidget):
         self._prewarm = None         # the background globe warm, if running
         self._frames_have = 1        # how many frames that bundle carries
         self._sector_blob = None     # the box set the page was last handed
+        self._product_have = ""      # which imagery that bundle wears
         self._settle = 0             # polls the view has held still for
         self._settle_box = None
         lay = QVBoxLayout(self)
@@ -4646,6 +4647,25 @@ class SatRadGlobePanel(QWidget):
             sw.setCursor(Qt.CursorShape.PointingHandCursor)
             sw.toggled.connect(lambda on, k=key: self._on_toggled(k, on))
             bar.addWidget(sw)
+        # WHICH IMAGERY the globe wears: the house Sandwich (GeoColor
+        # with the IR enhancement over cold tops — the same blend the
+        # sector map builds for card code 204) or plain GeoColor. A fetch
+        # modifier like the loop: changing it marks the bundle stale and
+        # the next fetch drapes the other product, from its own tile
+        # cache so the two never hand each other stale ground.
+        self.style_combo = QComboBox()
+        self.style_combo.addItems(["🥪 Sandwich (Vis + IR)", "🎨 GeoColor"])
+        self.style_combo.setToolTip(
+            "What the imagery layer shows. The Sandwich is FrostByte's "
+            "own composite — GeoColor with the Clean IR enhancement over "
+            "the cold tops, the same blend the sector map builds — and "
+            "GeoColor is the plain true-color view. GOES and Himawari "
+            "wear it; the Meteosats have no IR counts to tint with and "
+            "keep their own day/night views either way.")
+        if getattr(owner, "_satrad_imgstyle", "sandwich") == "geocolor":
+            self.style_combo.setCurrentIndex(1)
+        self.style_combo.currentIndexChanged.connect(self._on_style_changed)
+        bar.addWidget(self.style_combo)
         # The loop is a FETCH MODIFIER, not a fourth layer: on, the bundle
         # carries LOOP_FRAMES time-matched frames of imagery and radar and
         # the page plays them; off, the fetch stays the light single-frame
@@ -4841,6 +4861,27 @@ class SatRadGlobePanel(QWidget):
                 out.append(key)
         return tuple(out)
 
+    def product_wanted(self):
+        """Which imagery the style picker asks for, as the builder's own
+        token."""
+        return ("geocolor" if self.style_combo.currentIndex() == 1
+                else "sandwich")
+
+    def _on_style_changed(self, _i):
+        """The style moved: remember it, and let the tick notice the
+        bundle no longer wears what is wanted."""
+        owner = self._owner
+        if owner is not None:
+            owner._satrad_imgstyle = self.product_wanted()
+            try:
+                owner._update_config(satrad_imgstyle=self.product_wanted())
+            except Exception:                                # noqa: BLE001
+                pass
+        self.status.setText("🥪 Blending the Sandwich…"
+                            if self.product_wanted() == "sandwich"
+                            else "🎨 Switching to GeoColor…")
+        self.wake()
+
     def frames_wanted(self):
         """How many time-matched frames the fetch should carry: the loop's
         LOOP_FRAMES while its switch is on, else the plain single frame."""
@@ -4926,7 +4967,8 @@ class SatRadGlobePanel(QWidget):
         # young the file, the same rule the missing-layer test applies.
         stale = (age >= GLOBE_OVERLAY_REFRESH_S) \
             or bool(set(want) - set(self._have)) \
-            or (self.frames_wanted() > self._frames_have)
+            or (self.frames_wanted() > self._frames_have) \
+            or (self.product_wanted() != self._product_have)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._view_box(
             lambda box, w=want, p=path, st=stale:
@@ -5024,7 +5066,8 @@ class SatRadGlobePanel(QWidget):
         script = os.path.abspath(
             __import__("fb_globe_overlays").__file__)
         argv = [script, path, "--want", ",".join(want),
-                "--sat-mode", "imagery"]
+                "--sat-mode", "imagery",
+                "--sat-product", self.product_wanted()]
         if box:
             argv += ["--focus"] + [f"{v:.3f}" for v in box]
         frames = self.frames_wanted()
@@ -5046,8 +5089,9 @@ class SatRadGlobePanel(QWidget):
             lambda p=proc, w=want, b=box, fr=frames:
                 self._fetch_output(p, w, b, fr))
         proc.finished.connect(
-            lambda code, _st, w=want, b=box, fr=frames:
-                self._fetch_done(w, code, b, fr))
+            lambda code, _st, w=want, b=box, fr=frames,
+                   pr=self.product_wanted():
+                self._fetch_done(w, code, b, fr, pr))
         self._proc = proc
         proc.start(sys.executable, argv)
         # Say WHICH pass this is. A focused refetch is the one the reader
@@ -5080,11 +5124,13 @@ class SatRadGlobePanel(QWidget):
             for k in ("sat", "radar"):
                 fr = (data.get(k) or {}).get("frames") or []
                 frames = max(frames, len(fr) + 1)
+            prod = (data.get("sat") or {}).get("product") or "geocolor"
         except (OSError, ValueError, AttributeError):
             return
         self._blob = blob.replace("</", "<\\/")
         self._have = tuple(keys)
         self._frames_have = frames
+        self._product_have = prod
         logging.info("satrad globe: reusing the bundle on disk (%s%s)",
                      ",".join(keys) or "empty",
                      f", {frames} frames" if frames > 1 else "")
@@ -5145,6 +5191,7 @@ class SatRadGlobePanel(QWidget):
         self._prewarm = proc
         argv = [script, os.path.join(self._page_dir(), "_prewarm.json"),
                 "--sat-mode", "imagery",
+                "--sat-product", self.product_wanted(),
                 "--frame-cache", self._frame_cache_dir(),
                 "--prewarm", str(self.PREWARM_LEVEL)]
         if self._focus:
@@ -5213,7 +5260,7 @@ class SatRadGlobePanel(QWidget):
         self._frames_have = max(1, int(frames))
         return bool(self._push_bundle())
 
-    def _fetch_done(self, want, code, box=None, frames=1):
+    def _fetch_done(self, want, code, box=None, frames=1, product=""):
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -5239,6 +5286,8 @@ class SatRadGlobePanel(QWidget):
         self._blob = blob.replace("</", "<\\/")
         self._have = tuple(want)
         self._frames_have = max(1, int(frames))
+        if product:
+            self._product_have = product
         self._focus = list(box) if box else None
         self._push_bundle()
         self._push_layers()
@@ -18417,6 +18466,13 @@ class WeatherLauncherApp(QMainWindow):
         # sector pickers. One key for both pages; see _set_satrad_view.
         self._satrad_view = ("map" if data.get("satrad_view") == "map"
                              else "globe")
+        # Which imagery the globe drapes. The Sandwich — Evan's own
+        # composite, GeoColor with the IR enhancement over the cold tops —
+        # is the default at his word ("doing the sandwich would be cool
+        # for default"); GeoColor stays one pick away.
+        self._satrad_imgstyle = ("geocolor"
+                                 if data.get("satrad_imgstyle") == "geocolor"
+                                 else "sandwich")
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and
@@ -21871,6 +21927,8 @@ class WeatherLauncherApp(QMainWindow):
             proc.start(sys.executable,
                        [script, os.path.join(gdir, "_prewarm.json"),
                         "--sat-mode", "imagery",
+                        "--sat-product",
+                        getattr(self, "_satrad_imgstyle", "sandwich"),
                         "--frame-cache", os.path.join(gdir, "satrad_frames"),
                         "--prewarm", str(SatRadGlobePanel.PREWARM_LEVEL),
                         "--prewarm-first",

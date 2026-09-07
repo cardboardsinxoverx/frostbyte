@@ -110,6 +110,7 @@ class _FakeSM:
     _SLIDER_GEO = {"goes-19": {"lon": -75.2},
                    "meteosat-0deg": {"lon": 0.0}}
     _SANDWICH_PARTS = {"goes-19": ("geocolor", "band_13")}
+    _SLIDER_SANDWICH = "fb_sandwich"
     _EUMETVIEW_LAYERS = {
         "meteosat-0deg": ("mtg_fd:rgb_geocolour", "", "MTG-I GeoColour",
                           "", 10)}
@@ -299,6 +300,63 @@ def test_the_slider_pyramid_depth_is_per_product():
     assert _SM._SLIDER_MAX_ZOOM_DEFAULT == 3
     assert _SM._SLIDER_MAX_ZOOM.get("band_13",
                                     _SM._SLIDER_MAX_ZOOM_DEFAULT) == 3
+
+
+def test_the_sandwich_drapes_the_globe_as_the_house_blend(sm, tmp_path):
+    """"doing the sandwich would be cool for default." The globe reaches
+    Evan's composite through the same _slider_warp router the sector map
+    uses (product fb_sandwich), so the blend is HIS blend, not a likeness
+    -- and each style keeps its own cache tag, or a GeoColor fallback tile
+    would be handed to a Sandwich view and called cached."""
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                       product="sandwich", frame_cache=str(tmp_path))
+    assert out["label"] == "Sandwich (Vis + IR)"
+    assert out["product"] == "sandwich"
+    assert out["opaque"] is True
+    # the SLIDER birds were asked for the blend itself
+    assert any(c[1] == "fb_sandwich" for c in sm.slider_calls), \
+        "the sandwich never reached _slider_warp"
+    # ...and its cache lives under its own tag, beside GeoColor's
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                 product="geocolor", frame_cache=str(tmp_path))
+    import os
+    tags = {f.split("_")[1] for f in os.listdir(str(tmp_path))
+            if f.startswith("world_")}
+    assert tags == {"img", "imgsw"}, tags
+    # the resolver's full contract, in one place
+    assert GO._imagery_resolve("geocolor")[3] == "img"
+    assert GO._imagery_resolve("204")[1] == "sandwich"
+    assert GO._imagery_resolve("sandwich")[0] == "fb_sandwich"
+
+
+def test_a_style_change_makes_a_fresh_bundle_stale(panel, started, tmp_path,
+                                                   monkeypatch):
+    """The style is a fetch modifier like the loop: a young bundle wearing
+    the OTHER imagery is stale however fresh its clock — "the sandwich was
+    off when this was built" is not an answer to "show me the sandwich".
+    And the default IS the sandwich, at Evan's word."""
+    assert panel.product_wanted() == "sandwich", "the default moved"
+    p = tmp_path / "satrad_overlay.json"
+    p.write_text('{"sat": {"label": "x", "product": "geocolor"}}')
+    monkeypatch.setattr(panel, "_bundle_path", lambda: str(p))
+    monkeypatch.setattr(panel, "isVisible", lambda: True)
+    monkeypatch.setattr(panel, "_run_js", lambda js, cb=None:
+                        (cb(None) if cb else None) or True)
+    panel._ready = True
+    panel._blob, panel._have = "", ()
+    try:
+        panel._tick()          # adopts the geocolor bundle...
+        assert panel._product_have == "geocolor"
+        assert _view_fetches(started), \
+            "a bundle wearing the wrong imagery was accepted as fresh"
+        argv = _view_fetches(started)[-1]
+        assert argv[argv.index("--sat-product") + 1] == "sandwich"
+    finally:
+        panel._ready = False
+        panel._proc = None
+        panel._stop_prewarm()
+        panel._blob, panel._have, panel._stamp = "", (), None
+        panel._product_have = ""
 
 
 def test_cloud_mode_is_untouched_by_the_new_flag():
@@ -1433,6 +1491,7 @@ def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
     panel._blob = "{}"
     panel._have = ("sat", "radar")
     panel._frames_have = 1
+    panel._product_have = panel.product_wanted()
     try:
         panel._tick()
         assert not _view_fetches(started), \

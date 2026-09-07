@@ -217,6 +217,32 @@ SAT_MODE_IMAGERY = "imagery"
 # clock -- its night side is its own IR-derived cloud over city lights, so
 # the mosaic does not go black behind the terminator.
 IMAGERY_PRODUCT = "geocolor"
+# ...and the OTHER imagery worth draping: Evan's own composite. "it wasn't
+# an exact composite like my already built composites though, that would
+# be cool" -- the Sandwich (card code 204), GeoColor with the house IR
+# enhancement over the cold tops, blended in sector_map from two pyramids.
+# The globe reaches it through the same _slider_warp router the sector map
+# uses, so the blend is HIS blend, not a likeness of it. The Meteosats
+# have no sandwich (no counts to tint with) and keep their own day/night
+# views, which the per-bird source line says honestly.
+IMAGERY_SANDWICH = "sandwich"
+
+
+def _imagery_resolve(product):
+    """(slider product, wire token, label, cache tag) for an imagery ask.
+
+    The cache TAG is the part that must not be forgotten: the pyramid
+    tiles, the world sheets and the loop frames are all keyed by it, and
+    one shared tag would hand a GeoColor fallback tile to a Sandwich view
+    and call it cached."""
+    if product in (None, "", SAT_DEFAULT_PRODUCT, IMAGERY_PRODUCT):
+        return IMAGERY_PRODUCT, IMAGERY_PRODUCT, "GeoColor imagery", "img"
+    if product in (IMAGERY_SANDWICH, "204", "fb_sandwich"):
+        import sector_map as SM
+        return (SM._SLIDER_SANDWICH, IMAGERY_SANDWICH,
+                "Sandwich (Vis + IR)", "imgsw")
+    return product, str(product), "Imagery · " + str(product), \
+        "img" + "".join(c for c in str(product) if c.isalnum())
 
 # THE LOOP: the same sky, a few frames back.
 #
@@ -1573,8 +1599,9 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
         name, box = job
         return _build_focus_tile(
             name, box, ppd, lambda b, p, t: mosaic(b, p, t), None, cov, ext,
-            cache_dir, _imagery_source if tag == "img" else _sat_source,
-            tag == "img", max_tiles)
+            cache_dir,
+            _imagery_source if tag.startswith("img") else _sat_source,
+            tag.startswith("img"), max_tiles)
 
     # IN PARALLEL, because the cost is latency and not arithmetic: a tile
     # is a handful of HTTPS round trips to CIRA and then a warp that takes
@@ -1609,7 +1636,7 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
 
 
 def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
-                    product=IMAGERY_PRODUCT, cache_dir=None):
+                    product=IMAGERY_PRODUCT, cache_dir=None, tag="img"):
     """The imagery sheets BEHIND the live one, oldest first: one world
     mosaic per LOOP_STEP_MIN bucket, each bird pinned to its own newest
     slot at or before that bucket (see _imagery_mosaic's `at`). Cached per
@@ -1621,7 +1648,7 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     anchor = _loop_anchor()
     for i in range(n_back, 0, -1):
         target = anchor - timedelta(minutes=LOOP_STEP_MIN * i)
-        name = "sat_" + target.strftime("%Y%m%d%H%M")
+        name = "sat_%s_%s" % (tag, target.strftime("%Y%m%d%H%M"))
         frame = _frame_cache_read(cache_dir, name, extent, ppd)
         if frame is None:
             try:
@@ -1758,8 +1785,9 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
     lattice order.
     """
     imagery = (mode == SAT_MODE_IMAGERY)
-    if imagery and product == SAT_DEFAULT_PRODUCT:
-        product = IMAGERY_PRODUCT
+    tag = "img" if imagery else "cloud"
+    if imagery:
+        product, _token, _label, tag = _imagery_resolve(product)
     src_of = _imagery_source if imagery else _sat_source
 
     def _mosaic(box, box_ppd, tiles, fits=None):
@@ -1771,12 +1799,11 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
 
     ext = list(extent or WORLD_EXTENT)
     world, got, _stamps, fits, cov = _world_pass(
-        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12)
+        ext, ppd, _mosaic, src_of, imagery, cache_dir, 12, tag=tag)
     if not got or cov is None:
         log.warning("prewarm: no world pass to measure coverage against")
         return 0
     bucket = _loop_anchor().strftime("%Y%m%d%H%M")
-    tag = "img" if imagery else "cloud"
     built = 0
     for z in range(0, int(levels) + 1):
         if _focus_level_ppd(z) <= SAT_PPD * 1.5:
@@ -1852,7 +1879,7 @@ def _world_newest(cache_dir, tag, ext, ppd):
 
 
 def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
-                any_bucket=False):
+                any_bucket=False, tag=None):
     """The coarse world sheet, CACHED PER SCAN BUCKET, as
     (sheet, birds, stamps, fits, coverage).
 
@@ -1871,7 +1898,8 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
     because the focus tiles are checked against it (see _focus_pyramid)
     and a cached world without it would silently stop guarding them.
     """
-    tag = "img" if imagery else "cloud"
+    if tag is None:
+        tag = "img" if imagery else "cloud"
     name = "world_%s_%s" % (tag, _loop_anchor().strftime("%Y%m%d%H%M"))
     hit = _frame_cache_read(cache_dir, name, ext, ppd)
     if hit is None and any_bucket:
@@ -1933,8 +1961,9 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     Returns the wire dict, or None when nothing came back at all.
     """
     imagery = (mode == SAT_MODE_IMAGERY)
-    if imagery and product == SAT_DEFAULT_PRODUCT:
-        product = IMAGERY_PRODUCT
+    token, label, tag = product, "", ("img" if imagery else "cloud")
+    if imagery:
+        product, token, label, tag = _imagery_resolve(product)
     src_of = _imagery_source if imagery else _sat_source
 
     def _mosaic(box, box_ppd, tiles, fits=None):
@@ -1947,7 +1976,7 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     ext = list(extent or WORLD_EXTENT)
     world, got, stamps, fits, cov = _world_pass(
         ext, ppd, _mosaic, src_of, imagery, frame_cache, max_tiles,
-        any_bucket=focus_cached_only)
+        any_bucket=focus_cached_only, tag=tag)
     if not got:
         return None
     sheets = []
@@ -1998,7 +2027,7 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             for sh in _focus_pyramid(
                     fx, ext, cov, _tile_mosaic, native, frame_cache,
                     _loop_anchor().strftime("%Y%m%d%H%M"),
-                    "img" if imagery else "cloud", focus_tiles,
+                    tag, focus_tiles,
                     max_level=focus_max_level,
                     cached_only=focus_cached_only):
                 sheets.append(sh)
@@ -2007,19 +2036,19 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     if not sheets:
         return None
     if imagery:
-        label = ("GeoColor imagery" if product == IMAGERY_PRODUCT
-                 else "Imagery · " + str(product))
         out = {"label": label,
                "valid": max(stamps) if stamps else "",
                "source": src_of(got),
                "birds": got, "sheets": sheets,
                # What the viewer reads to draw this at full alpha: the
-               # picture is the product here, not a veil over one.
-               "mode": SAT_MODE_IMAGERY, "opaque": True}
+               # picture is the product here, not a veil over one -- and
+               # the token the panel reads back to know WHICH imagery the
+               # bundle wears, so a style change registers as stale.
+               "mode": SAT_MODE_IMAGERY, "opaque": True, "product": token}
         if frames and int(frames) > 1:
             back = _imagery_frames(ext, ppd, int(frames) - 1, birds=birds,
                                    max_tiles=max_tiles, product=product,
-                                   cache_dir=frame_cache)
+                                   cache_dir=frame_cache, tag=tag)
             if back:
                 out["frames"] = back
         return out
