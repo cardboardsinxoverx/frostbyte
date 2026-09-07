@@ -40,14 +40,18 @@
   /* the top chrome sits ON the map: a text-shadow alone dies against a
      bright fill, so the title block and the key hints ride the same
      surface plate the hud wears */
+  /* Both top plates are WIDTH-CAPPED so they wrap instead of meeting in
+     the middle: the credit line grew a source ("NOAA STAR") and the two
+     boxes collided at the top of a mid-width pane. 50 + 36 leaves air
+     between them at any width. */
   #tl   { position:absolute; left:12px; top:9px; padding:5px 10px;
-          background:rgba(8,19,31,.86);
+          background:rgba(8,19,31,.86); max-width:50%;
           border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   #title{ font-size:13px; font-weight:bold; color:#aee6ff; }
   #sub  { font-size:11px; color:#7f97ad; margin-top:2px; }
   #keys { position:absolute; right:12px; top:9px; font-size:11px;
           text-align:right; color:#7f97ad; padding:5px 10px;
-          background:rgba(8,19,31,.86);
+          background:rgba(8,19,31,.86); max-width:36%;
           border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   .sw   { display:inline-block; width:22px; height:3px; vertical-align:middle;
           margin:0 4px 2px 0; }
@@ -865,8 +869,11 @@
     OVPX = null; OVSIG = "";
     setKeys();
     draw();
+    /* a long loop plays FASTER per frame -- NEXLAB's rhythm: 96 frames
+       at the six-frame dwell would be a forty-second lap */
     LOOP.timer = setTimeout(
-        loopTick, LOOP.i === LOOP.n - 1 ? LOOP_HOLD_MS : LOOP_DWELL_MS);
+        loopTick, LOOP.i === LOOP.n - 1 ? LOOP_HOLD_MS
+                  : (LOOP.n > 24 ? 120 : LOOP_DWELL_MS));
   }
 
   /* (Re)start or stop the clock to match LY.loop and what the bundle
@@ -918,8 +925,13 @@
     if (on !== AB_ON) {
       AB_ON = on;
       bar.style.display = on ? "block" : "none";
+      /* the hover strip stays the page's LAST line: the bar slides in
+         ABOVE it ("that gray bar that shows cursor coords should be
+         placed below the black bar"), so from the map down it reads
+         picture, product line, slider, cursor */
       var hudEl = document.getElementById("hud");
-      if (hudEl) hudEl.style.bottom = on ? bar.offsetHeight + "px" : "0";
+      bar.style.bottom = on && hudEl
+          ? (hudEl.offsetHeight || 26) + "px" : "0";
     }
     if (!on) { AB_SIG = ""; return; }
     var n = loopFrameCount();
@@ -995,6 +1007,31 @@
   window.FB_TAKE_PLAY = function () {
     var v = PLAY_REQ; PLAY_REQ = false; return v;
   };
+  /* A long loop's tail: the bundle carries the newest frames and the
+     panel streams the OLDER cached buckets here in chunks, oldest-last
+     within each call, prepended in front of what is playing. Deduped by
+     stamp so a re-poll cannot double a frame. Returns how many frames
+     the layer now holds, which is what the panel reads to know it is
+     done. */
+  window.FB_FRAMES_MORE = function (k, older) {
+    if (!OV || !OV[k] || !older || !older.length) return -1;
+    var L = OV[k];
+    var have = {};
+    (L.frames || []).forEach(function (f) {
+      have[(f && f.valid) || ""] = 1;
+    });
+    older = older.filter(function (f) {
+      return f && f.sheets && !have[f.valid || ""];
+    });
+    if (older.length) {
+      L.frames = older.concat(L.frames || []);
+      ovDecode();
+      loopArm();
+      AB_SIG = "";
+      setKeys(); draw();
+    }
+    return (L.frames || []).length;
+  };
 
   function ovSig() {
     if (!OV) return "";
@@ -1025,7 +1062,12 @@
       var L = OV && OV[k];
       var fr = (L && L.frames) || [];
       for (var fi = 0; fi < fr.length; fi++)
-        groups.push([k + "#f" + fi + "#", (fr[fi] || {}).sheets || []]);
+        /* keyed by the frame's own STAMP, not its position: a long loop
+           arrives in installments PREPENDED at the front
+           (FB_FRAMES_MORE), and positional keys would re-decode every
+           frame each time the indices shifted under them */
+        groups.push([k + "#f" + ((fr[fi] || {}).valid || fi) + "#",
+                     (fr[fi] || {}).sheets || []]);
       for (var g = 0; g < groups.length; g++) {
         var pre = groups[g][0], sheets = groups[g][1];
         for (var j = 0; j < sheets.length; j++) {

@@ -365,6 +365,51 @@ def test_the_world_record_carries_the_fits(sm, anchored, tmp_path):
         "the cached world answered without its fits"
 
 
+def test_a_long_loop_builds_in_installments(sm, anchored, tmp_path):
+    """"it can go to 96." A frame is megabytes and a cold 96-frame ask is
+    hours of mosaics, so neither all builds nor all ships at once: at
+    most FRAME_BUILD_BUDGET uncached buckets are built per pass (newest
+    first -- the frames closest to now are the ones read hardest), the
+    bundle embeds only the newest FRAME_EMBED_MAX, and the cache DEEPENS
+    pass over pass for the panel to stream from."""
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=20,
+                       frame_cache=str(tmp_path))
+    n_files = len([f for f in os.listdir(str(tmp_path))
+                   if f.startswith("sat_img_")])
+    assert n_files == GO.FRAME_BUILD_BUDGET, \
+        "one pass built more than its budget"
+    assert len(out["frames"]) == GO.FRAME_EMBED_MAX
+    # newest first: the ready frames are the ones nearest the anchor
+    assert out["frames"][-1]["valid"] == "2026-09-06 11:50 UTC"
+    out2 = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=20,
+                        frame_cache=str(tmp_path))
+    n2 = len([f for f in os.listdir(str(tmp_path))
+              if f.startswith("sat_img_")])
+    assert n2 == min(19, 2 * GO.FRAME_BUILD_BUDGET), \
+        "the second pass did not deepen the cache"
+    assert len(out2["frames"]) == GO.FRAME_EMBED_MAX
+
+
+def test_the_frame_interval_spaces_the_buckets(sm, anchored, tmp_path):
+    """NEXLAB's 2n: every second scan. The pinned slots step by two
+    buckets, and the bucket files keep their TRUE stamps, so an All loop
+    and a 2n loop share every frame they have in common."""
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                 frame_cache=str(tmp_path), frame_stride=2)
+    # the SLIDER bird pins 11:40; the 11:20 bucket has no published slot
+    # in the fake's list, so the Meteosat alone carries that frame --
+    # exactly the absent-half rule the docstring promises
+    pinned = [c[3] for c in sm.slider_calls if c[3] is not None]
+    assert pinned == [20260906114000], \
+        f"the stride did not space the buckets: {pinned}"
+    assert sorted(t.minute for t in sm.frame_asks) == [20, 40], \
+        "the Meteosat frames were not floored to the strided buckets"
+    names = sorted(f for f in os.listdir(str(tmp_path))
+                   if f.startswith("sat_img_"))
+    assert names == ["sat_img_202609061120.json",
+                     "sat_img_202609061140.json"], names
+
+
 def test_the_layers_ship_their_own_colorbars(sm, tmp_path):
     """The sandwich carries its temperature key and the radar its dBZ
     ladder, both baked from the products' OWN tables (sat.py's cmap,
@@ -1081,8 +1126,10 @@ def test_a_loop_bundle_pins_each_bird_to_its_buckets_slot(sm, anchored,
     assert len(out["frames"]) == 2
     v0, v1 = out["frames"][0]["valid"], out["frames"][1]["valid"]
     assert v0 < v1 <= out["valid"], "the frames do not play forward"
+    # order-insensitive: the frames BUILD newest-first now (the long
+    # loop's budget rule) while the wire stays oldest-first
     pinned = [c[3] for c in sm.slider_calls if c[3] is not None]
-    assert pinned == [20260906114000, 20260906115000], \
+    assert sorted(pinned) == [20260906114000, 20260906115000], \
         "a bucket took a slot from the wrong minute"
     assert sorted(t.minute for t in sm.frame_asks) == [40, 50], \
         "the Meteosat frames were not floored to the buckets"
@@ -1402,6 +1449,28 @@ def test_the_bar_scrubs_and_parks_the_loop(satpage):
     assert 80 in got["ext"] and 85 not in got["ext"], \
         "the parked frame's sheets are not the ones on the map"
     assert got["glyph2"] == "❚❚", "▶ did not resume the parked loop"
+
+
+def test_a_long_loops_tail_streams_in_through_frames_more(satpage):
+    """FB_FRAMES_MORE prepends older cached frames in front of what is
+    playing -- the long loop's delivery road -- deduped by stamp so a
+    re-stream after a reload doubles nothing, and the counter grows."""
+    got = _run(satpage, """
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_OVERLAY(LOOPB);
+      const older = [{valid: '11:20 UTC',
+                      sheets: [{img: 'FFFF', extent: [-180, 180, -80, 80],
+                                valid: '11:20 UTC', source: 'w'}]}];
+      const out = {};
+      out.n1 = r.window.FB_FRAMES_MORE('sat', older);
+      out.n2 = r.window.FB_FRAMES_MORE('sat', older);
+      out.first = ((r.window.FB_OVERLAY(LOOPB), null),
+                   null);   // a fresh bundle replaces the frame list
+      out.reset = (LOOPB.sat.frames || []).length;
+      console.log(JSON.stringify(out));
+    """)
+    assert got["n1"] == 3, "the older frame never joined the loop"
+    assert got["n2"] == 3, "a re-stream doubled a frame"
 
 
 def test_the_colorbars_and_watermark_ride_the_canvas(satpage):
@@ -1849,6 +1918,81 @@ def test_the_bundle_push_escapes_the_script_closer(panel, tmp_path,
     assert panel._focus == [-100.0, -80.0, 30.0, 45.0]
     assert [j for j in sent if "FB_OVERLAY(" in j]
     panel._blob, panel._have, panel._focus, panel._stamp = "", (), None, None
+
+
+def test_the_rail_dials_shape_the_fetch_and_stream_the_tail(
+        panel, sent, tmp_path, monkeypatch):
+    """The rail's NEXLAB dials are the loop's shape: 96 frames at 2n rides
+    the argv as --frames 96 --frame-stride 2, and after the fetch the
+    panel streams the older cached buckets onto the page in chunks --
+    world sheet always, the fine sheet only when it was built for the box
+    in view."""
+    import fb_globe_overlays as GO
+    from datetime import datetime as _dt
+
+    class _Owner:
+        _satrad_loop_frames = 96
+        _satrad_loop_stride = 2
+    monkeypatch.setattr(panel, "_owner", _Owner())
+    panel.sw_loop.blockSignals(True)
+    panel.sw_loop.setChecked(True)
+    panel.sw_loop.blockSignals(False)
+    try:
+        assert panel.frames_wanted() == 96
+        assert panel.stride_wanted() == 2
+        monkeypatch.setattr(panel, "_frame_cache_dir",
+                            lambda: str(tmp_path))
+        monkeypatch.setattr(GO, "_loop_anchor",
+                            lambda: _dt(2026, 9, 6, 12, 0))
+        # two tail buckets on disk (2n spacing), one with a fine half for
+        # the CURRENT box and one whose fine half was another view's
+        panel._focus = [-106.0, -66.0, 23.0, 39.0]
+        tag = GO._imagery_resolve(panel.product_wanted())[3]
+        # i >= 9 at 2n spacing: buckets BEHIND the embedded newest eight
+        for bucket, box in (("202609060840", [-106.0, -66.0, 23.0, 39.0]),
+                            ("202609060900", [0.0, 30.0, 0.0, 30.0])):
+            GO._frame_cache_write(
+                str(tmp_path), "sat_%s_%s" % (tag, bucket),
+                [-180, 180, -85, 85], 6.0,
+                {"valid": bucket, "sheets": [{"img": "AAAA",
+                                              "extent": [-180, 180, -85, 85],
+                                              "valid": bucket}]})
+            GO._frame_cache_write(
+                str(tmp_path), "satf_%s_%s" % (tag, bucket), box, 20.0,
+                {"valid": bucket, "sheets": [{"img": "BBBB", "extent": box,
+                                              "valid": bucket}]})
+        panel._ready = True
+        panel._stamp = "x"
+        panel._more_sig = None
+        del sent[:]
+        panel._push_more_frames()
+        more = [js for js in sent if "FB_FRAMES_MORE" in js]
+        assert more, "the tail never streamed"
+        frames = []
+        for js in more:
+            frames += json.loads(js[js.index("("):].split("'sat', ", 1)[1]
+                                 .rsplit(");", 1)[0])
+        assert [f["valid"] for f in frames] == ["202609060840",
+                                                "202609060900"], \
+            "the tail is not oldest-first"
+        assert len(frames[0]["sheets"]) == 2, \
+            "the matching fine half was dropped"
+        assert len(frames[1]["sheets"]) == 1, \
+            "another view's fine half was streamed"
+        # the same signature streams once
+        del sent[:]
+        panel._push_more_frames()
+        assert not [js for js in sent if "FB_FRAMES_MORE" in js], \
+            "an unchanged loop re-streamed its tail"
+    finally:
+        panel.sw_loop.blockSignals(True)
+        panel.sw_loop.setChecked(False)
+        panel.sw_loop.blockSignals(False)
+        panel._ready = False
+        panel._focus = None
+        panel._more_sig = None
+        panel._stop_prewarm()
+        panel._proc = None
 
 
 def test_the_bars_play_press_flips_the_loop_switch(panel):

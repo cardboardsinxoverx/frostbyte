@@ -4671,6 +4671,7 @@ class SatRadGlobePanel(QWidget):
         self._out_buf = ""           # the builder's narration, part-read
         self._prewarm = None         # the background globe warm, if running
         self._frames_have = 1        # how many frames that bundle carries
+        self._stride_have = 1        # ...and how many buckets apart they sit
         self._sector_blob = None     # the box set the page was last handed
         self._product_have = ""      # which imagery that bundle wears
         self._settle = 0             # polls the view has held still for
@@ -4952,9 +4953,19 @@ class SatRadGlobePanel(QWidget):
         self.wake()
 
     def frames_wanted(self):
-        """How many time-matched frames the fetch should carry: the loop's
-        LOOP_FRAMES while its switch is on, else the plain single frame."""
-        return self.LOOP_FRAMES if self.sw_loop.isChecked() else 1
+        """How many time-matched frames the fetch should carry: the rail's
+        NEXLAB frame-count dial while the loop switch is on, else the
+        plain single frame."""
+        if not self.sw_loop.isChecked():
+            return 1
+        n = getattr(self._owner, "_satrad_loop_frames", None)
+        return int(n) if n in (6, 12, 24, 48, 96) else self.LOOP_FRAMES
+
+    def stride_wanted(self):
+        """Buckets between loop frames -- the rail's frame-interval dial
+        (All/2n/4n/6n/12n), NEXLAB's second knob."""
+        v = getattr(self._owner, "_satrad_loop_stride", 1)
+        return int(v) if v in (1, 2, 4, 6, 12) else 1
 
     def boot_fetch(self):
         """The splash's voice: start the first sky fetch even though the
@@ -5037,6 +5048,7 @@ class SatRadGlobePanel(QWidget):
         stale = (age >= GLOBE_OVERLAY_REFRESH_S) \
             or bool(set(want) - set(self._have)) \
             or (self.frames_wanted() > self._frames_have) \
+            or (self.stride_wanted() != getattr(self, "_stride_have", 1)) \
             or (self.product_wanted() != self._product_have)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self._view_box(
@@ -5146,6 +5158,8 @@ class SatRadGlobePanel(QWidget):
         argv += ["--frame-cache", self._frame_cache_dir()]
         if frames > 1:
             argv += ["--frames", str(frames)]
+            if self.stride_wanted() > 1:
+                argv += ["--frame-stride", str(self.stride_wanted())]
         if box:
             # Staged, so the tiles already on disk go up while the rest are
             # still being fetched — the coarser-level fallback SLIDER shows
@@ -5159,8 +5173,8 @@ class SatRadGlobePanel(QWidget):
                 self._fetch_output(p, w, b, fr))
         proc.finished.connect(
             lambda code, _st, w=want, b=box, fr=frames,
-                   pr=self.product_wanted():
-                self._fetch_done(w, code, b, fr, pr))
+                   pr=self.product_wanted(), sd=self.stride_wanted():
+                self._fetch_done(w, code, b, fr, pr, sd))
         self._proc = proc
         proc.start(sys.executable, argv)
         # Say WHICH pass this is. A focused refetch is the one the reader
@@ -5336,7 +5350,8 @@ class SatRadGlobePanel(QWidget):
         self._frames_have = max(1, int(frames))
         return bool(self._push_bundle())
 
-    def _fetch_done(self, want, code, box=None, frames=1, product=""):
+    def _fetch_done(self, want, code, box=None, frames=1, product="",
+                    stride=1):
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -5362,11 +5377,13 @@ class SatRadGlobePanel(QWidget):
         self._blob = blob.replace("</", "<\\/")
         self._have = tuple(want)
         self._frames_have = max(1, int(frames))
+        self._stride_have = max(1, int(stride))
         if product:
             self._product_have = product
         self._focus = list(box) if box else None
         self._push_bundle()
         self._push_layers()
+        self._push_more_frames()
         logging.info("satrad globe: %s ready (%.1f MB%s)", ",".join(want),
                      len(blob) / 1e6,
                      f", {frames} frames" if frames > 1 else "")
@@ -5464,6 +5481,95 @@ class SatRadGlobePanel(QWidget):
             return False
         self._stamp = stamp
         return True
+
+    def _push_more_frames(self):
+        """Stream a LONG loop's tail onto the page.
+
+        The bundle carries only the newest FRAME_EMBED_MAX back frames --
+        past that the blob stops being a message -- so the older cached
+        buckets go over in small chunks through FB_FRAMES_MORE, each
+        chunk pushed from the previous one's callback so the render
+        process is never handed a queue of hundred-megabyte strings. The
+        page dedupes by stamp, so a re-stream after a reload costs
+        nothing. Buckets not built yet are simply skipped: the builder's
+        per-run budget fills them across the coming refreshes and the
+        loop deepens as they land."""
+        import fb_globe_overlays as GO
+        from datetime import timedelta
+        want = self.frames_wanted()
+        if want <= 1 + GO.FRAME_EMBED_MAX or not self._ready:
+            return
+        try:
+            tag = GO._imagery_resolve(self.product_wanted())[3]
+        except Exception:                                    # noqa: BLE001
+            return
+        anchor = GO._loop_anchor()
+        stride = self.stride_wanted()
+        sig = (self._stamp, tag, anchor, stride, want)
+        if getattr(self, "_more_sig", None) == sig:
+            return
+        self._more_sig = sig
+        buckets = [
+            (anchor - timedelta(minutes=GO.LOOP_STEP_MIN * stride * i)
+             ).strftime("%Y%m%d%H%M")
+            for i in range(want - 1, GO.FRAME_EMBED_MAX, -1)]
+
+        CH = 4
+
+        def _next(idx=0, sent=0):
+            if idx >= len(buckets):
+                if sent:
+                    logging.info("satrad globe: streamed %d older loop "
+                                 "frames", sent)
+                return
+            chunk = []
+            while idx < len(buckets) and len(chunk) < CH:
+                fr = self._read_cached_frame(tag, buckets[idx])
+                if fr is not None:
+                    chunk.append(fr)
+                idx += 1
+            if not chunk:
+                _next(idx, sent)
+                return
+            js = ("window.FB_FRAMES_MORE && window.FB_FRAMES_MORE('sat', "
+                  + json.dumps(chunk).replace("</", "<\\/") + ");")
+            if not self._run_js(js, lambda _r, i=idx, n=sent + len(chunk):
+                                _next(i, n)):
+                return
+        _next()
+
+    def _read_cached_frame(self, tag, bucket):
+        """One loop bucket off the frame cache, world sheet plus -- when
+        it was built for the box in view -- its fine sheet. None when the
+        bucket has not been built yet."""
+        cache = self._frame_cache_dir()
+        try:
+            with open(os.path.join(cache, "sat_%s_%s.json" % (tag, bucket)),
+                      "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        fr = rec.get("frame")
+        if not fr or not fr.get("sheets"):
+            return None
+        out = {"valid": fr.get("valid", ""), "sheets": list(fr["sheets"])}
+        cur = self._focus
+        if cur:
+            try:
+                with open(os.path.join(cache, "satf_%s_%s.json"
+                                       % (tag, bucket)),
+                          "r", encoding="utf-8") as fh:
+                    rec2 = json.load(fh)
+                fr2, box = rec2.get("frame"), rec2.get("extent")
+                if (fr2 and fr2.get("sheets") and box
+                        and all(abs(float(a) - float(b)) <= 0.51
+                                for a, b in zip(box, cur))):
+                    out["sheets"] = out["sheets"] + list(fr2["sheets"])
+                    out["valid"] = max(out["valid"],
+                                       fr2.get("valid", ""))
+            except (OSError, ValueError, TypeError):
+                pass
+        return out
 
     # The same fan-out the meso panel keeps: one panel switch, one or four
     # map layers.

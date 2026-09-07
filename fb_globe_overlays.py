@@ -508,6 +508,8 @@ def _frame_cache_prune(cache_dir):
                     os.unlink(p)           # superseded where it stands
                     continue
                 cap = TILE_CACHE_MAX_AGE_S
+            elif fn.startswith("sat_") or fn.startswith("satf_"):
+                cap = SAT_FRAME_KEEP_S
             else:
                 cap = FRAME_CACHE_MAX_AGE_S
             if now - os.path.getmtime(p) > cap:
@@ -1994,6 +1996,22 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
 # sheet does -- and the hold frame at the end of every pass is the live
 # pyramid at its full budget anyway.
 FRAME_FOCUS_PX = 1400.0
+# How many UNCACHED loop buckets one builder run will construct. A 96-frame
+# ask on a cold cache is hours of mosaics; eight per pass keeps every fetch
+# bounded at a couple of minutes while the loop deepens refresh over
+# refresh -- the rota answer, not the hold-the-line one.
+FRAME_BUILD_BUDGET = 8
+# How many back frames ride IN the bundle. A frame is 5-8 MB of encoded
+# sheets and the whole bundle crosses the wire as ONE runJavaScript call;
+# eight keeps that call at the size the six-frame loop already proved out,
+# and the panel streams the older cached frames onto the page in small
+# chunks through FB_FRAMES_MORE instead (SatRadGlobePanel._push_more_frames).
+FRAME_EMBED_MAX = 8
+# How long the SATELLITE loop's bucket files live. Three hours covered a
+# six-frame loop; a 96-frame 2n loop is 32 hours of sky, and its buckets
+# are exactly the thing the long loop is built out of. Radar keeps the
+# short horizon -- its sources cannot reach that far back anyway.
+SAT_FRAME_KEEP_S = 48 * 3600
 
 
 def _sandwich_colorbar():
@@ -2050,7 +2068,7 @@ def _radar_colorbar():
 def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                     product=IMAGERY_PRODUCT, cache_dir=None, tag="img",
                     focus=None, focus_ppd=None, focus_tiles=SAT_FOCUS_TILES,
-                    cov=None, fits=None):
+                    cov=None, fits=None, stride=1):
     """The imagery sheets BEHIND the live one, oldest first: one world
     mosaic per LOOP_STEP_MIN bucket, each bird pinned to its own newest
     slot at or before that bucket (see _imagery_mosaic's `at`). Cached per
@@ -2068,15 +2086,35 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     guard is what retires it when the view moves. It is gated on `cov`
     exactly as the live focus sheets are: a frame that lost a bird over
     the box would play its ground as CLEAR SKY over the world sheet, so
-    that frame stays world-only instead."""
-    out = []
+    that frame stays world-only instead.
+
+    `stride` spaces the buckets -- NEXLAB's frame interval, in scans:
+    2 is every second ten-minute bucket, and a 96-frame 2n loop is 32
+    hours of sky. Bucket names stay TRUE to the bucket, so an All loop
+    and a 2n loop share every frame they have in common.
+
+    A LONG loop is not built in one sitting. At most FRAME_BUILD_BUDGET
+    uncached buckets are built per call, NEWEST first (the frames closest
+    to now are the ones a forecaster reads hardest), and the rest stay
+    absent until the next refresh builds the next few -- the loop
+    DEEPENS across the session's own rota instead of pinning one fetch
+    for an hour. Cached buckets always ride, however many.
+    """
     anchor = _loop_anchor()
-    for i in range(n_back, 0, -1):
-        target = anchor - timedelta(minutes=LOOP_STEP_MIN * i)
+    stride = max(1, int(stride or 1))
+    targets = [anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
+               for i in range(n_back, 0, -1)]        # oldest first
+    frames, built = {}, 0
+    for target in reversed(targets):                 # newest first
         bucket = target.strftime("%Y%m%d%H%M")
         name = "sat_%s_%s" % (tag, bucket)
         frame = _frame_cache_read(cache_dir, name, extent, ppd)
+        fresh = False                # this bucket spent build budget
         if frame is None:
+            if built >= FRAME_BUILD_BUDGET:
+                continue             # this bucket's turn comes next refresh
+            built += 1
+            fresh = True
             try:
                 sheet, got, stamps, _f, _cov = _imagery_mosaic(
                     extent, ppd, max_tiles=max_tiles, birds=birds,
@@ -2095,7 +2133,14 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
         if focus is not None and focus_ppd:
             fname = "satf_%s_%s" % (tag, bucket)
             ffr = _frame_cache_read(cache_dir, fname, focus, focus_ppd)
-            if ffr is None:
+            if ffr is None and (fresh or built < FRAME_BUILD_BUDGET):
+                # A bucket whose world just built finishes its fine half
+                # too -- one coherent frame beats two half-built ones --
+                # and an already-cached world may spend budget on its
+                # missing fine sheet. Past the budget the frame ships
+                # world-only rather than not at all.
+                if not fresh:
+                    built += 1
                 ffr = _focus_frame(focus, focus_ppd, target, birds,
                                    focus_tiles, product, cov, extent,
                                    fits=fits)
@@ -2106,7 +2151,12 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                 frame = {"valid": max(frame.get("valid", ""),
                                       ffr.get("valid", "")),
                          "sheets": list(frame["sheets"]) + ffr["sheets"]}
-        out.append(frame)
+        frames[bucket] = frame
+    out = [frames[t.strftime("%Y%m%d%H%M")] for t in targets
+           if t.strftime("%Y%m%d%H%M") in frames]
+    if len(out) < len(targets):
+        log.info("imagery frames: %d of %d buckets ready; the rest build "
+                 "across the coming refreshes", len(out), len(targets))
     _frame_cache_prune(cache_dir)
     return out
 
@@ -2442,7 +2492,7 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
               birds=None, max_tiles=12, focus=None, focus_ppd=None,
               focus_tiles=SAT_FOCUS_TILES, mode=SAT_MODE_CLOUD,
               frames=1, frame_cache=None, focus_max_level=None,
-              focus_cached_only=False):
+              focus_cached_only=False, frame_stride=1):
     """The sky over `extent`, as one or more plate-carree sheets.
 
     `frames` > 1 (imagery mode only) adds `frames - 1` world sheets BEHIND
@@ -2578,9 +2628,12 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                                    focus=fx if fppd else None,
                                    focus_ppd=fppd,
                                    focus_tiles=focus_tiles, cov=cov,
-                                   fits=fits)
+                                   fits=fits, stride=frame_stride)
             if back:
-                out["frames"] = back
+                # A LONG loop does not all ride the bundle: the newest
+                # FRAME_EMBED_MAX come here and the panel streams the
+                # older cached buckets onto the page behind them.
+                out["frames"] = back[-FRAME_EMBED_MAX:]
         return out
     return {"label": "Cloud tops (IR window)",
             "valid": max(stamps) if stamps else "",
@@ -2807,7 +2860,7 @@ def _mrms_frame_sheets(extent, when, ppd=MRMS_PPD):
 
 
 def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
-                  cache_dir=None):
+                  cache_dir=None, stride=1):
     """The radar sheets behind the live ones, oldest first, TIME-MATCHED
     to the same LOOP_STEP_MIN buckets the imagery frames use -- so frame
     -3's echoes and frame -3's cloud are the same minute of sky. Cached
@@ -2825,8 +2878,9 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
             log.warning("radar frames: manifest unavailable (%s)", e)
     out = []
     anchor = _loop_anchor()
+    stride = max(1, int(stride or 1))
     for i in range(n_back, 0, -1):
-        target = anchor - timedelta(minutes=LOOP_STEP_MIN * i)
+        target = anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
         name = "radar_" + target.strftime("%Y%m%d%H%M")
         frame = _frame_cache_read(cache_dir, name, extent, ppd)
         if frame is None:
@@ -2870,7 +2924,8 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
 
 
 def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
-          mrms_ppd=MRMS_PPD, focus=None, frames=1, frame_cache=None):
+          mrms_ppd=MRMS_PPD, focus=None, frames=1, frame_cache=None,
+          frame_stride=1):
     """Where it is raining, as a coarse worldwide sheet plus the US mosaics
     at their own resolution over their own boxes.
 
@@ -2947,7 +3002,8 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
         out["key"] = key
     if frames and int(frames) > 1:
         back = _radar_frames(ext, ppd, mrms_ppd, int(frames) - 1,
-                             world=world, mrms=mrms, cache_dir=frame_cache)
+                             world=world, mrms=mrms, cache_dir=frame_cache,
+                             stride=frame_stride)
         if back:
             out["frames"] = back
     return out
@@ -3222,7 +3278,7 @@ WANTS = ("sat", "radar", "nws")
 def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
            sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None,
            sat_mode=SAT_MODE_CLOUD, frames=1, frame_cache=None,
-           focus_max_level=None, focus_cached_only=False):
+           focus_max_level=None, focus_cached_only=False, frame_stride=1):
     """The three overlays as one wire object. A layer that was not asked
     for is ABSENT; one that was asked for and failed is None. The viewer
     reads the difference -- no switch versus a dead switch.
@@ -3260,7 +3316,8 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
                                 focus=focus, mode=sat_mode,
                                 frames=frames, frame_cache=frame_cache,
                                 focus_max_level=focus_max_level,
-                                focus_cached_only=focus_cached_only)
+                                focus_cached_only=focus_cached_only,
+                                frame_stride=frame_stride)
             if got_sat is not None or not focus_cached_only:
                 out["sat"] = got_sat
             _frame_cache_prune(frame_cache)
@@ -3278,7 +3335,8 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
             # zoom over the ground in view, which is the only radar there is
             # outside the five domains.
             out["radar"] = radar(extent, ppd=radar_ppd, focus=focus,
-                                 frames=frames, frame_cache=frame_cache)
+                                 frames=frames, frame_cache=frame_cache,
+                                 frame_stride=frame_stride)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: radar failed (%s)", e)
             out["radar"] = None
@@ -3319,6 +3377,9 @@ def main(argv=None):
                     help="build a LOOP bundle carrying this many "
                          "time-matched frames counting the live one "
                          "(default 1: no loop)")
+    ap.add_argument("--frame-stride", type=int, default=1,
+                    help="buckets between loop frames -- NEXLAB's frame "
+                         "interval: 2 is every second ten-minute scan")
     ap.add_argument("--prewarm-first", nargs=2, type=float, default=None,
                     metavar=("LON", "LAT"),
                     help="fill outward from this point, so a warm cut short "
@@ -3358,7 +3419,7 @@ def main(argv=None):
     kw = dict(extent=a.extent, want=want, sat_product=a.sat_product,
               sat_ppd=a.sat_ppd, radar_ppd=a.radar_ppd, focus=a.focus,
               sat_mode=a.sat_mode, frames=a.frames,
-              frame_cache=a.frame_cache)
+              frame_cache=a.frame_cache, frame_stride=a.frame_stride)
     # A COARSE PASS FIRST, out of the cache alone.
     #
     # SLIDER's translateTileNumber shows a coarser level while the finer
