@@ -8551,17 +8551,33 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
             # Ladder runs two steps further down than it used to: the category section adds
             # eight fixed rows on top of the variable hazard rows, so a storm that lights up
             # every layer needs the smaller sizes to clear the last message.
-            for _lfs in (9, 8.2, 7.4, 6.6, 6.0, 5.4):
+            #
+            # ...and when even 5.4 pt didn't fit, the old ladder just fell out of the loop and
+            # drew the overlap anyway: a fully-populated storm (every hazard layer + a wrapped
+            # 8-message block) put the key straight through the last message. So the ladder now
+            # falls back to TWO COLUMNS -- half the rows at a legible size beats one column at
+            # 5 pt on a chart mariners read -- and the fit is asserted at the end rather than
+            # assumed. The panel is 5.10 in wide, so two columns fit comfortably.
+            _fit = False
+            for _lfs, _ncol in ((9, 1), (8.2, 1), (7.4, 1), (6.6, 1),
+                                (8.2, 2), (7.4, 2), (6.6, 2), (6.0, 2), (5.4, 2)):
                 _leg = ax_text.legend(handles=_handles, labels=_labels, loc='lower center',
-                                      bbox_to_anchor=(0.5, _gap_bot),
+                                      bbox_to_anchor=(0.5, _gap_bot), ncol=_ncol,
                                       fontsize=_lfs, facecolor=BG_COLOR, edgecolor=GLASS_ACCENT,
                                       framealpha=1.0, fancybox=True, labelspacing=0.45,
                                       borderpad=0.7, handlelength=2.2,
-                                      title='Map key')
+                                      columnspacing=1.4, title='Map key')
                 fig.canvas.draw()
                 _lh = _leg.get_window_extent(fig.canvas.get_renderer()).height / _panel_h_px
                 if _gap_bot + _lh <= _gap_top:
+                    _fit = True
+                    print(f"[DEBUG] Marine map key: {len(_labels)} rows fit at {_lfs}pt "
+                          f"x{_ncol} col ({_lh:.3f} of panel, gap {_gap_top - _gap_bot:.3f}).")
                     break
+            if not _fit:
+                print(f"[DEBUG] Marine map key: {len(_labels)} rows do NOT fit the "
+                      f"{_gap_top - _gap_bot:.3f} gap even at 5.4pt x2 -- key may overlap the "
+                      f"last message. Shorten the key messages or the map key.")
             style_glass_legend(_leg, alpha=1.0)
             _leg.set_zorder(20)
             _leg.get_title().set_color(GLASS_ACCENT)
