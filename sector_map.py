@@ -2738,6 +2738,101 @@ def _slider_latest_ts(sat_id, product=_SLIDER_DEFAULT_PRODUCT, timeout=12,
     return times
 
 
+# Where CIRA's own tiles are kept between runs, and how long for.
+#
+# Keyed by URL, because that is what the tile IS: a timestamped, immutable
+# picture. A slot's tiles never change once published, so a hit is always
+# correct and only ever becomes uninteresting -- which is what the age cap
+# is for. Three hours covers a loop's worth of slots plus the browsing
+# either side of it; past that the imagery is not being looked at again.
+_SLIDER_DISK_DIR = os.path.join(CACHE_DIR, "slider_tiles")
+_SLIDER_DISK_MAX_AGE_S = 3 * 3600
+_SLIDER_DISK_SWEEP_EVERY = 400        # tiles written between sweeps
+_slider_disk_writes = 0
+
+
+def _slider_disk_path(url):
+    """A tile's place on disk, mirroring the service's own layout so the
+    directory is readable and two products can never collide."""
+    tail = url.split("/imagery/", 1)[-1]
+    if not tail or ".." in tail:
+        return None
+    return os.path.join(_SLIDER_DISK_DIR, *tail.split("/"))
+
+
+def _slider_disk_read_key(key):
+    """The cache under a plain relative key -- what the WMS half uses,
+    having no URL path worth mirroring."""
+    if not key or ".." in key:
+        return None
+    p = os.path.join(_SLIDER_DISK_DIR, *key.split("/"))
+    try:
+        if time.time() - os.path.getmtime(p) > _SLIDER_DISK_MAX_AGE_S:
+            return None
+        with open(p, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _slider_disk_write_key(key, blob):
+    if not key or ".." in key or not blob:
+        return
+    _slider_disk_put(os.path.join(_SLIDER_DISK_DIR, *key.split("/")), blob)
+
+
+def _slider_disk_read(url):
+    p = _slider_disk_path(url)
+    if not p:
+        return None
+    try:
+        if time.time() - os.path.getmtime(p) > _SLIDER_DISK_MAX_AGE_S:
+            return None
+        with open(p, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _slider_disk_write(url, blob):
+    p = _slider_disk_path(url)
+    if not p or not blob:
+        return
+    _slider_disk_put(p, blob)
+
+
+def _slider_disk_put(p, blob):
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".part"
+        with open(tmp, "wb") as fh:
+            fh.write(blob)
+        os.replace(tmp, p)              # atomic: a torn tile is never read
+    except OSError:
+        return
+    global _slider_disk_writes
+    _slider_disk_writes += 1
+    if _slider_disk_writes % _SLIDER_DISK_SWEEP_EVERY == 0:
+        _slider_disk_sweep()
+
+
+def _slider_disk_sweep():
+    """Drop tiles past the age cap. Cheap and occasional -- every few
+    hundred writes -- rather than a timer nothing owns."""
+    now = time.time()
+    try:
+        for root, _dirs, files in os.walk(_SLIDER_DISK_DIR):
+            for fn in files:
+                p = os.path.join(root, fn)
+                try:
+                    if now - os.path.getmtime(p) > _SLIDER_DISK_MAX_AGE_S:
+                        os.unlink(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                         timeout=12, sector="full_disk", raw=False):
     """Stitch tiles [ty0..ty1]x[tx0..tx1] of the `zoom` grid into one RGB
@@ -2780,16 +2875,30 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
         url = (f"{_SLIDER_BASE}/imagery/{tsS[0:4]}/{tsS[4:6]}/{tsS[6:8]}/"
                f"{sat_id}---{sector}/{product}/{tsS}/{zoom:02d}/"
                f"{ty:03d}_{tx:03d}.png")
+        # ON DISK FIRST, and this is the difference between the globe
+        # feeling instant and feeling broken. Measured on one 15-degree
+        # tile of GeoColor: downloading CIRA's source tiles 9.58 s, the
+        # warp that turns them into our sheet 0.16 s. Ninety-eight per
+        # cent of the wait was the network -- and the LRU above it lives
+        # in memory, while the overlay builder is a FRESH SUBPROCESS every
+        # time, so every run re-downloaded tiles the last one had just
+        # fetched. SLIDER's own viewer has never paid this twice: its
+        # tiles are <img src> and the browser's URL cache keeps them. This
+        # is that cache, on disk, keyed the same way -- by the URL.
+        blob = _slider_disk_read(url)
+        if blob is None:
+            try:
+                with _slider_http_sem:  # shared ceiling across concurrent frames
+                    r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
+            except Exception:
+                return cell, None
+            if (r.status_code != 200 or
+                    not r.headers.get("Content-Type", "").startswith("image")):
+                return cell, None
+            blob = r.content
+            _slider_disk_write(url, blob)
         try:
-            with _slider_http_sem:      # shared ceiling across concurrent frames
-                r = requests.get(url, timeout=timeout, headers=_SLIDER_UA)
-        except Exception:
-            return cell, None
-        if (r.status_code != 200 or
-                not r.headers.get("Content-Type", "").startswith("image")):
-            return cell, None
-        try:
-            im = _PILImage.open(BytesIO(r.content))
+            im = _PILImage.open(BytesIO(blob))
             if not raw:
                 return cell, _np.asarray(im.convert("RGB"))
             # convert() would throw the counts away, and the color it leaves
@@ -3954,17 +4063,35 @@ def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60):
     from PIL import Image as _PILImage
     layer, style = layer if isinstance(layer, tuple) else (layer, "")
     lon0, lon1, lat0, lat1 = (float(v) for v in extent)
-    r = requests.get(_EUMETVIEW, timeout=timeout, headers=_SLIDER_UA, params={
+    params = {
         "service": "WMS", "request": "GetMap", "version": "1.3.0",
         "layers": layer, "styles": style, "format": "image/png",
         "transparent": "true", "crs": "EPSG:4326",
         "time": when.strftime("%Y-%m-%dT%H:%M:00.000Z"),
         # WMS 1.3.0 + EPSG:4326 is lat/lon axis order, NOT lon/lat
         "bbox": f"{lat0},{lon0},{lat1},{lon1}",
-        "width": int(out_w), "height": int(out_h)})
-    if not r.headers.get("Content-Type", "").startswith("image"):
-        return None                      # GeoServer answers errors in XML
-    return _np.asarray(_PILImage.open(BytesIO(r.content)).convert("RGBA"))
+        "width": int(out_w), "height": int(out_h)}
+    # KEPT ON DISK like the SLIDER tiles, and for the same reason plus a
+    # sharper one: an explicit TIME makes this request immutable, and this
+    # is the slowest upstream in the suite (measured 8 s on a good run and
+    # well past two minutes on a bad one -- see the boot-window note in
+    # frostbyte_gui.prewarm_imagery). The globe asks for the same Meteosat
+    # ground once per output tile and once per subprocess, so without a
+    # cache it pays that over and over.
+    key = "eumetview/" + hashlib.md5(
+        repr(sorted(params.items())).encode()).hexdigest() + ".png"
+    blob = _slider_disk_read_key(key)
+    if blob is None:
+        r = requests.get(_EUMETVIEW, timeout=timeout, headers=_SLIDER_UA,
+                         params=params)
+        if not r.headers.get("Content-Type", "").startswith("image"):
+            return None                  # GeoServer answers errors in XML
+        blob = r.content
+        _slider_disk_write_key(key, blob)
+    try:
+        return _np.asarray(_PILImage.open(BytesIO(blob)).convert("RGBA"))
+    except Exception:
+        return None
 
 
 # How much of a given box a healthy frame actually paints, learned per
