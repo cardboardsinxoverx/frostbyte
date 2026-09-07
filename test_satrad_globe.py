@@ -114,6 +114,10 @@ class _FakeSM:
     _EUMETVIEW_LAYERS = {
         "meteosat-0deg": ("mtg_fd:rgb_geocolour", "", "MTG-I GeoColour",
                           "", 10)}
+    # code 14 (the IR window) resolves to a (layer, style) pair like the
+    # real table's; _met_ir_birds must strip the style off
+    _EUMETVIEW_BY_CODE = {
+        "meteosat-0deg": {"14": (("mtg_fd:channel_ir105", "styled"),)}}
     _DISKS = {"goes-19": (-152.0, 2.0, -81.0, 81.0),
               "meteosat-0deg": (-79.0, 79.0, -81.0, 81.0)}
 
@@ -126,9 +130,38 @@ class _FakeSM:
         self.eumet_calls = []
         self.slot_asks = []
         self.frame_asks = []
+        self.counts_calls = []
+        self.blend_calls = []
 
     def geo_disk_extent(self, sat_id, trim=None):
         return self._DISKS.get(sat_id)
+
+    @staticmethod
+    def _ir_bt_from_counts(counts):
+        # the real GVAR curve, so the fake's fit plane is in real kelvin
+        c = np.asarray(counts, dtype="float32")
+        return np.where(c > 176.0, 418.0 - c, 330.0 - c / 2.0)
+
+    def _slider_warp_counts(self, sat_id, extent, out_w, out_h,
+                            max_tiles=12, product="band_13",
+                            ts_override=None, sector="full_disk"):
+        """Counts as a west-to-east ramp: the scene gets COLDER eastward,
+        which the fake grey IR below agrees with (cold is bright), so the
+        luminance fit has a real relationship to find."""
+        self.counts_calls.append((sat_id, product, ts_override))
+        lons = np.linspace(extent[0], extent[1], out_w)[None, :]
+        counts = np.broadcast_to(60.0 + (lons + 180.0) / 360.0 * 116.0,
+                                 (out_h, out_w)).astype("float32")
+        ok = np.ones((out_h, out_w), dtype=bool)
+        return counts, ok, "2026-09-06 12:00 UTC"
+
+    def _sandwich_blend(self, base_rgba, counts, ok):
+        """The house tint, recognizably: cold tops turn pure green."""
+        self.blend_calls.append(np.asarray(counts).shape)
+        out = np.array(base_rgba, copy=True)
+        cold = (np.asarray(counts) > 110.0) & np.asarray(ok, dtype=bool)
+        out[cold] = (30, 200, 30, 255)
+        return out
 
     def _slider_latest_ts(self, sat_id, product="geocolor", timeout=12,
                           sector="full_disk"):
@@ -156,6 +189,17 @@ class _FakeSM:
     def _eumetview_walk(self, cfg, extent, w, h, sat_id):
         self.eumet_calls.append((sat_id, cfg))
         rgba = np.zeros((h, w, 4), dtype="uint8")
+        if cfg[2] == "IR":
+            # the plain grey IR window: brighter (colder) eastward, in
+            # step with _slider_warp_counts' ramp
+            lons = np.linspace(extent[0], extent[1], w)[None, :]
+            g = np.broadcast_to((lons + 180.0) / 360.0 * 255.0,
+                                (h, w)).astype("uint8")
+            rgba[..., 0] = g
+            rgba[..., 1] = g
+            rgba[..., 2] = g
+            rgba[..., 3] = 255
+            return rgba, datetime(2026, 9, 6, 12, 10), "IR"
         rgba[..., 2] = 220
         rgba[..., 3] = 255
         return rgba, datetime(2026, 9, 6, 12, 10), "GeoColour"
@@ -224,6 +268,101 @@ def test_the_imagery_limb_fades_like_the_cloud_layers(sm):
     gone = _px(sheet, ext, 2.0, -75.0, 78.0)        # past the 70-deg rail
     assert 0 < mid[3] < 255, "the limb is not fading"
     assert gone[3] == 0, "the far limb still drew"
+
+
+def test_the_bird_seams_crossfade_instead_of_stepping(sm):
+    """"work on the composites, i want everything to blend in." The old
+    merge handed each pixel to the closer bird whole, so two renderings
+    met at a hard vertical line. Through FEATHER_DEG of nadir margin the
+    two now crossfade: red share falls monotonically west-to-east across
+    the seam, is genuinely mixed at its middle, and either side of the
+    band each bird still stands alone -- the feather must not smear a
+    sharp bird with a foreshortened one far from the seam."""
+    ext = [-180.0, 180.0, -85.0, 85.0]
+    sheet, _got, _st, _f, _cov = GO._imagery_mosaic(ext, 2.0)
+
+    def red_share(lon):
+        px = _px(sheet, ext, 2.0, lon, 0.0)
+        return int(px[0]) - int(px[2])
+
+    mid = _px(sheet, ext, 2.0, -38.0, 0.0)      # the equal-nadir seam
+    assert 40 < mid[0] < 170 and 40 < mid[2] < 190, \
+        f"the seam is not a blend: {mid}"
+    assert mid[3] == 255, "the blend went translucent"
+    shares = [red_share(lo) for lo in (-44.0, -41.0, -38.0, -35.0, -32.0)]
+    assert shares == sorted(shares, reverse=True), \
+        f"the crossfade is not monotone: {shares}"
+    assert shares[0] > 100, "the west edge of the band lost its bird"
+    assert shares[-1] < -100, "the east edge of the band lost its bird"
+
+
+def test_the_euro_sandwich_wears_the_house_tint(sm):
+    """"the sandwich doesn't wanna work for the euro sat." Now it does,
+    and honestly: the Meteosat's grey IR window is fitted onto the
+    brightness temperatures the SLIDER pass measured (the cloud layer's
+    own bridge), inverted to GVAR counts and handed to sector_map's
+    _sandwich_blend -- so the tint the Euro half wears is THE tint, not a
+    likeness. Cold Meteosat tops take the enhancement; warm ground keeps
+    the bird's own rendering; the fit rides the fits dict for tiles with
+    no calibrated bird in the box."""
+    ext = [-180.0, 180.0, -85.0, 85.0]
+    sheet, got, _st, made, _cov = GO._imagery_mosaic(
+        ext, 2.0, product="fb_sandwich")
+    assert "meteosat-0deg" in got
+    # the SLIDER bird's counts were refetched for the fit plane
+    assert any(c[1] == "band_13" for c in sm.counts_calls), \
+        "the calibrated plane was never measured"
+    # the fit was made, with the greyscale convention's negative slope
+    assert "meteosat-0deg" in made, "no fit came back for the tiles"
+    assert made["meteosat-0deg"][0] < 0
+    assert sm.blend_calls, "sector_map's own blend was never reached"
+    cold = _px(sheet, ext, 2.0, 20.0, 0.0)      # cold Meteosat top
+    warm = _px(sheet, ext, 2.0, -32.0, 0.0)     # warm Meteosat ground
+    assert cold[1] > 150 > cold[2], f"the cold top took no tint: {cold}"
+    assert warm[2] > 150 > warm[1], f"warm ground was tinted: {warm}"
+
+
+def test_the_world_record_carries_the_fits(sm, anchored, tmp_path):
+    """A focus tile with no calibrated bird in its box inherits the world
+    mosaic's fit -- and the world sheet is CACHED, so the fits must ride
+    the record like the coverage does, or every such tile would go
+    fitless (and the Euro sandwich plain) whenever the world came off
+    disk."""
+    ext = [-180.0, 180.0, -85.0, 85.0]
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, product="sandwich",
+                 frame_cache=str(tmp_path))
+
+    def _boom(*a, **k):
+        raise AssertionError("the cached world was rebuilt")
+
+    _w, got, _st, fits, _cov = GO._world_pass(
+        ext, 2.0, _boom, GO._imagery_source, True, str(tmp_path), 12,
+        tag="imgsw")
+    assert got, "the world record never came back off disk"
+    assert fits.get("meteosat-0deg") and fits["meteosat-0deg"][0] < 0, \
+        "the cached world answered without its fits"
+
+
+def test_the_loop_frames_follow_the_zoom(sm, anchored, tmp_path):
+    """"its able to play blocky imagery which shouldn't happen." The back
+    frames were world sheets only, so ▶ swapped a zoomed view's pyramid
+    tiles for 6 px/deg the moment it ran. Each back bucket now carries a
+    second, fine sheet over the focus box, pinned to the same minute,
+    cached under its own satf_ name -- and a second ask builds nothing."""
+    A = [-106.0, -66.0, 23.0, 39.0]
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3,
+                       focus=A, frame_cache=str(tmp_path))
+    assert all(len(fr["sheets"]) == 2 for fr in out["frames"]), \
+        "a back frame is missing its fine sheet"
+    fine = out["frames"][0]["sheets"][1]
+    assert fine["extent"] == A, "the fine sheet is not the focus box"
+    satf = [f for f in os.listdir(str(tmp_path)) if f.startswith("satf_")]
+    assert len(satf) == 2, satf
+    n = len(sm.slider_calls)
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frames=3, focus=A,
+                 frame_cache=str(tmp_path))
+    pinned = [c for c in sm.slider_calls[n:] if c[3] is not None]
+    assert pinned == [], "a cached focus bucket was rebuilt"
 
 
 def test_the_meteosats_ride_their_own_full_colour_view(sm):

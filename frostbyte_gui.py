@@ -5160,14 +5160,18 @@ class SatRadGlobePanel(QWidget):
                     "🔎 Sharpening the view — showing what is already "
                     "built…")
 
-    # How deep the background warm fills the globe in. Level 2 is the whole
-    # planet at 34 px/deg — ninety-odd tiles, which is more than one scan
-    # bucket's worth of work and does not need to be: a warmed tile stays
-    # readable across buckets (fb_globe_overlays._tile_newest), so the warm
-    # DEEPENS the globe over a session instead of racing the clock and
-    # losing. Level 1 lands first and lifts the whole planet off the world
-    # sheet within minutes; level 2 fills in behind it.
-    PREWARM_LEVEL = 2
+    # How deep the background warm fills the globe in. Level 3 is the whole
+    # planet at 68 px/deg — the pyramid's own deepest level, so the warm
+    # and the view build the same tiles and "sharp" stops depending on
+    # where the reader has already looked ("i dont want it to sharpen the
+    # view based on what the user is looking at"). The sweep stays
+    # affordable because a warmed tile is skipped while fresh
+    # (fb_globe_overlays._tile_is_fresh; Meteosat-only ground on its own
+    # slower clock, PREWARM_MET_FRESH_S) and the source tiles behind a
+    # rebuild are disk-cached per slot. Level 1 still lands first and
+    # lifts the whole planet off the world sheet within minutes; the deep
+    # levels fill in behind it, nearest the reader's ground first.
+    PREWARM_LEVEL = 3
 
     def _maybe_prewarm(self):
         """Fill the rest of the globe in while nothing is being asked for.

@@ -1109,7 +1109,7 @@ def _fetch_ir(SM, sat_id, win, wpx, hpx, product, max_tiles):
     return None
 
 
-def _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step):
+def _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step, at=None):
     """One Meteosat's greyscale IR on `win`, as (luma, ok, ts).
 
     Through sector_map's own slot walk rather than a clock: EUMETView
@@ -1119,9 +1119,17 @@ def _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step):
     with no NIGHT layer, which is what makes it return the raster straight
     instead of compositing a day/night view -- an IR window channel has no
     night side to fill.
+
+    `at` pins the scan to a loop bucket the way the color view's is (see
+    _eumet_frame_at) -- the Euro sandwich's tint has to ride the same
+    minute as the base it tints.
     """
     w, h = SM._eumetview_clamp(wpx, hpx)
-    got = SM._eumetview_walk((layer, "", "IR", "", step), win, w, h, sat_id)
+    cfg = (layer, "", "IR", "", step)
+    if at is not None:
+        got = _eumet_frame_at(SM, cfg, win, w, h, at)
+    else:
+        got = SM._eumetview_walk(cfg, win, w, h, sat_id)
     if got is None:
         return None
     rgba, when, _label = got
@@ -1136,12 +1144,18 @@ def _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step):
     return luma, ok, when.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _wrap_plane(plane, extent, src, valid, src_extent):
-    """_wrap_into's sibling for a SCALAR field: record `src` into `plane`
-    wherever `valid`, on the same snapped lattice. Used to keep what the
-    calibrated birds measured, so the Meteosats can be fitted against it."""
-    H, W = plane.shape
-    sh, sw = src.shape
+def _wrap_plane(plane, extent, src, valid, src_extent, op="set"):
+    """_wrap_into's sibling for a SCALAR (or stacked) field: fold `src`
+    into `plane` wherever `valid`, on the same snapped lattice, wrapping
+    at the antimeridian exactly as the picture blit does.
+
+    `op` is how it folds. "set" records what a calibrated bird measured
+    so the Meteosats can be fitted against it; "min" and "add" are the
+    feathered merge's two reductions (the closest-nadir plane, then the
+    weighted accumulation -- see _imagery_mosaic). `valid` may be None
+    when every source pixel counts."""
+    H, W = plane.shape[0], plane.shape[1]
+    sh, sw = src.shape[0], src.shape[1]
     ppd_y = H / float(extent[3] - extent[2])
     ppd_x = W / float(extent[1] - extent[0])
     y0 = int(round((extent[3] - src_extent[3]) * ppd_y))
@@ -1156,10 +1170,47 @@ def _wrap_plane(plane, extent, src, valid, src_extent):
             continue
         keep = (cols_all >= 0) & (cols_all < W)
         cols = cols_all[keep]
-        v = valid[j0][keep]
+        v = valid[j0][keep] if valid is not None \
+            else np.ones(cols.shape, dtype=bool)
         if not v.any():
             continue
-        plane[j, cols[v]] = src[j0][keep][v]
+        sel, row = cols[v], src[j0][keep][v]
+        if op == "min":
+            plane[j, sel] = np.minimum(plane[j, sel], row)
+        elif op == "add":
+            # np.add.at, not +=: a wrapped window can land two source
+            # columns on one sheet column, and fancy-index += keeps only
+            # the last write.
+            np.add.at(plane, (j, sel), row)
+        else:
+            plane[j, sel] = row
+
+
+def _wrap_gather(plane, extent, shape, src_extent):
+    """The inverse read: `plane`'s values under a window, as a
+    window-shaped array -- with the same wrapping, which is why this is
+    not a slice. Ground the window covers that falls off the plane comes
+    back as the fill (the plane's dtype max matters to nobody; callers
+    pass planes seeded with their own neutral value)."""
+    H, W = plane.shape[0], plane.shape[1]
+    sh, sw = int(shape[0]), int(shape[1])
+    out = np.full((sh, sw), np.inf, dtype=plane.dtype)
+    ppd_y = H / float(extent[3] - extent[2])
+    ppd_x = W / float(extent[1] - extent[0])
+    y0 = int(round((extent[3] - src_extent[3]) * ppd_y))
+    x0 = int(round((src_extent[0] - extent[0]) * ppd_x))
+    world = (extent[1] - extent[0]) >= 359.9
+    cols_all = np.arange(sw) + x0
+    if world:
+        cols_all = cols_all % W
+    keep = (cols_all >= 0) & (cols_all < W)
+    cols = cols_all[keep]
+    for j0 in range(sh):
+        j = y0 + j0
+        if j < 0 or j >= H:
+            continue
+        out[j0][keep] = plane[j, cols]
+    return out
 
 
 def _plane_window(plane, extent, win):
@@ -1393,10 +1444,36 @@ def _eumet_frame_at(SM, cfg, win, wpx, hpx, at):
     return best[:3] if best else None
 
 
+# How wide the crossfade between two overlapping birds runs, in degrees of
+# NADIR-DISTANCE margin. The seam sits where two disks are equally
+# foreshortened, and the old winner-take-all handoff drew it as a hard
+# vertical line -- two different renderings meeting at a step ("work on
+# the composites, i want everything to blend in"). Within this margin of
+# the closest bird's nadir distance the losers keep a linearly fading
+# share instead, which puts about five degrees of gradual mix on either
+# side of an equatorial seam. Ten and not thirty: both birds are still
+# well inside their credible view through the band (the limb fade does
+# not even begin until 58), and a wide feather would smear a sharp bird
+# with a foreshortened one far from the seam.
+FEATHER_DEG = 10.0
+
+
+def _counts_from_bt(bt_k):
+    """SLIDER's 8-bit IR count for a brightness temperature in kelvin --
+    the exact inverse of sector_map._ir_bt_from_counts' GVAR curve
+    (continuous at 242 K: both halves meet on count 176). It exists so a
+    FITTED Meteosat temperature can be handed to sector_map._sandwich_blend
+    as counts and wear the SAME tint the SLIDER birds do: one color table,
+    one pair of feather constants, nothing restated to drift."""
+    b = np.asarray(bt_k, dtype=np.float32)
+    return np.clip(np.where(b < 242.0, 418.0 - b, (330.0 - b) * 2.0),
+                   0.0, 255.0)
+
+
 def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                     product=IMAGERY_PRODUCT, at=None):
     """Every available bird's FULL-COLOR imagery over `extent`, merged onto
-    one plate-carree sheet by nadir distance.
+    one plate-carree sheet, FEATHERED where disks overlap.
 
     `at` pins the mosaic to a moment (naive UTC): each SLIDER bird takes
     its own newest slot at or before it and each Meteosat its own floored
@@ -1406,19 +1483,31 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
 
     The imagery twin of _cloud_mosaic, and deliberately the same shape:
     returns (sheet, got, stamps, fits, cov) so satellite() can run either
-    mosaic through one flow. `fits` is dead weight here (there is no
-    luminance fit to make or inherit -- the feeds hand over finished
-    pictures) and comes back empty.
+    mosaic through one flow.
 
     TWO FEEDS, ONE PICTURE. The SLIDER birds are asked for `product`
     (GeoColor unless a caller says otherwise); the Meteosats have no
     GeoColor, so each is asked for its own full-color day/night view --
     MTG's GeoColour, MSG's Natural Color over its IR night fill -- through
     the same _eumetview_walk the sector map trusts to step back from a
-    half-published slot. Different renderings meet at the seams, and that
-    is the honest answer: unlike the cloud layer there is no temperature
-    plane to fit them onto, and re-tinting a finished picture would be
-    invention, not calibration.
+    half-published slot.
+
+    THE SANDWICH CROSSES THE SEAM. When `product` is the sandwich, each
+    Meteosat's greyscale IR is fetched alongside its color view, fitted
+    onto the brightness-temperature plane the SLIDER birds measured
+    (_fit_luma_to_bt -- the cloud layer's own bridge), inverted back to
+    counts and run through sector_map._sandwich_blend, so the Euro half
+    wears the very tint the GOES half does ("the sandwich doesn't wanna
+    work for the euro sat"). The fit is returned in the fits dict and
+    inherited by tiles with no calibrated bird in the box, exactly as the
+    cloud layer's is.
+
+    THE MERGE IS A FEATHER, not a handoff. Every bird's pixel weight is
+    its limb-tapered alpha times a linear ramp on how far its nadir
+    distance sits behind the closest bird's (FEATHER_DEG); the sheet is
+    the weight-normalized blend. Away from the seams one weight is 1 and
+    the rest are 0, which is the old behavior to the pixel; through a
+    seam the two renderings crossfade instead of meeting at a step.
 
     The SLIDER half walks back from a torn slot exactly as the count
     plane's guard does, judged off the pixels (_torn_picture): the tile
@@ -1429,22 +1518,23 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     ext = list(extent)
     W, H = _sheet_size(ext, ppd)
     sheet = np.zeros((H, W, 4), dtype="uint8")
-    score = np.full((H, W), 1e9, dtype="float32")
     cov = np.zeros((H, W), dtype="float32")
+    sandwich = (product == getattr(SM, "_SLIDER_SANDWICH", "fb_sandwich"))
+    bt_plane = np.full((H, W), np.nan, dtype="float32") if sandwich else None
     ppd_x = W / float(ext[1] - ext[0])
     ppd_y = H / float(ext[3] - ext[2])
-    got, stamps = [], []
+    got, stamps, made, placed = [], [], {}, []
 
     def _place(sat_id, rgba, ts, win, wpx, hpx):
         nadir = _nadir_score(win, wpx, hpx, SM._SLIDER_GEO[sat_id]["lon"])
         ok = rgba[..., 3] > 0
         # The same limb fade the cloud layer wears, for the same reason:
         # the outer ring of a disk is smeared, foreshortened imagery, and
-        # where two birds overlap the closer one was winning anyway.
+        # where two birds overlap the closer one carries the blend anyway.
         rgba = rgba.copy()
         rgba[..., 3] = (rgba[..., 3].astype("float32")
                         * _limb_taper(nadir)).astype("uint8")
-        _wrap_into(sheet, ext, rgba, win, score, nadir)
+        placed.append((rgba, nadir.astype("float32"), win))
         _wrap_plane(cov, ext, np.ones(ok.shape, dtype="float32"), ok, win)
         got.append(sat_id)
         if ts:
@@ -1517,6 +1607,26 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
             continue
         rgba, ts = out
         _place(sat_id, rgba, ts, win, wpx, hpx)
+        if bt_plane is not None and sat_id in SM._SANDWICH_PARTS:
+            # Keep what this bird MEASURED alongside what it drew: the
+            # sandwich's own IR counts, refetched off the disk-cached
+            # tiles the blend just used, so the Meteosats below have a
+            # calibrated plane to be fitted against -- _cloud_mosaic's
+            # arrangement, on the imagery path.
+            try:
+                got3 = SM._slider_warp_counts(
+                    sat_id, win, wpx, hpx, max_tiles=max_tiles,
+                    product=SM._SANDWICH_PARTS[sat_id][1],
+                    ts_override=ts_try, sector="full_disk")
+            except Exception as e:                             # noqa: BLE001
+                got3 = None
+                log.warning("imagery: %s counts unavailable for the fit "
+                            "plane (%s)", sat_id, e)
+            if got3 is not None:
+                counts, cok, _cts = got3
+                _wrap_plane(bt_plane, ext,
+                            SM._ir_bt_from_counts(counts) - 273.15,
+                            np.asarray(cok, dtype=bool), win)
 
     # ---- the Meteosats: each bird's own full-color view ----------------
     for sat_id, cfg in SM._EUMETVIEW_LAYERS.items():
@@ -1545,10 +1655,91 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
             rgba = SM.resample_rgba_to_extent(rgba, lo, la, win, wpx, hpx)
             if rgba is None:
                 continue
+        if sandwich:
+            rgba = _met_sandwich(SM, sat_id, rgba, win, wpx, hpx,
+                                 bt_plane, ext, fits, made, at)
         _place(sat_id, rgba, when.strftime("%Y-%m-%d %H:%M UTC"),
                win, wpx, hpx)
 
-    return sheet, got, stamps, {}, cov
+    # ---- the feathered merge -------------------------------------------
+    # Two reductions over the placed windows: first the closest claimed
+    # nadir distance per sheet pixel, then each bird's weighted pixels
+    # accumulated against it. See the docstring; away from every seam this
+    # reproduces the old winner-take-all to the pixel.
+    if placed:
+        best = np.full((H, W), 1e9, dtype="float32")
+        for rgba, nadir, win in placed:
+            eff = np.where(rgba[..., 3] > 0, nadir, np.float32(1e9))
+            _wrap_plane(best, ext, eff, None, win, op="min")
+        rgb_sum = np.zeros((H, W, 3), dtype="float32")
+        w_sum = np.zeros((H, W), dtype="float32")
+        for rgba, nadir, win in placed:
+            a = rgba[..., 3].astype("float32") / 255.0
+            bw = _wrap_gather(best, ext, nadir.shape, win)
+            u = np.clip((bw + FEATHER_DEG - nadir) / FEATHER_DEG,
+                        0.0, 1.0) * a
+            _wrap_plane(rgb_sum, ext,
+                        rgba[..., :3].astype("float32") * u[..., None],
+                        None, win, op="add")
+            _wrap_plane(w_sum, ext, u, None, win, op="add")
+        live = w_sum > 1e-4
+        sheet[..., :3] = np.where(
+            live[..., None],
+            rgb_sum / np.maximum(w_sum, 1e-6)[..., None] + 0.5,
+            0.0).astype("uint8")
+        sheet[..., 3] = np.where(
+            live, np.clip(w_sum, 0.0, 1.0) * 255.0 + 0.5, 0.0
+        ).astype("uint8")
+
+    return sheet, got, stamps, made, cov
+
+
+def _met_sandwich(SM, sat_id, rgba, win, wpx, hpx, bt_plane, ext, fits,
+                  made, at):
+    """One Meteosat's color view, sandwiched -- or returned untouched when
+    the tint cannot be honestly made.
+
+    The chain: the bird's plain grey IR window (_fetch_met_ir), fitted
+    onto the calibrated plane the SLIDER pass measured (or inheriting the
+    world mosaic's fit where this box has no calibrated bird in it),
+    inverted to GVAR counts, and handed to sector_map._sandwich_blend so
+    the tint is THE tint. Any link missing -- no IR frame, no fit, sat.py
+    unreachable -- and the plain view stands, which is what the sandwich
+    already did for these birds and is always honest."""
+    table = _met_ir_birds()
+    if sat_id not in table:
+        return rgba
+    layer, step = table[sat_id]
+    try:
+        out = _fetch_met_ir(SM, sat_id, win, wpx, hpx, layer, step, at=at)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery: %s greyscale IR unavailable (%s)", sat_id, e)
+        return rgba
+    if out is None:
+        log.warning("imagery: %s greyscale IR returned no frame; the "
+                    "sandwich stays plain there", sat_id)
+        return rgba
+    luma, ok, _ts = out
+    fit = None
+    if bt_plane is not None:
+        ref = _wrap_gather(bt_plane, ext, luma.shape, win)
+        both = ok & np.isfinite(ref)
+        fit = _fit_luma_to_bt(ref, luma, both)
+    if fit is not None:
+        made[sat_id] = fit
+        log.info("imagery: %s fitted at %.3f K/count, offset %.1f C for "
+                 "the sandwich tint", sat_id, fit[0], fit[1])
+    else:
+        fit = (fits or {}).get(sat_id)
+        if fit is None:
+            log.warning("imagery: %s has no calibrated overlap to fit "
+                        "against and no fit to inherit; the sandwich "
+                        "stays plain there", sat_id)
+            return rgba
+    a, c = fit
+    bt_k = a * luma.astype("float64") + c + 273.15
+    blended = SM._sandwich_blend(rgba, _counts_from_bt(bt_k), ok)
+    return rgba if blended is None else blended
 
 
 def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
@@ -1705,26 +1896,48 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
     return out
 
 
+# The pixel budget of one LOOP frame's fine sheet, per axis. Half the live
+# sheet's SAT_FOCUS_PX: a loop is read in motion and there are up to six of
+# these riding the wire at once, so each costs a quarter of what one live
+# sheet does -- and the hold frame at the end of every pass is the live
+# pyramid at its full budget anyway.
+FRAME_FOCUS_PX = 1400.0
+
+
 def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
-                    product=IMAGERY_PRODUCT, cache_dir=None, tag="img"):
+                    product=IMAGERY_PRODUCT, cache_dir=None, tag="img",
+                    focus=None, focus_ppd=None, focus_tiles=SAT_FOCUS_TILES,
+                    cov=None, fits=None):
     """The imagery sheets BEHIND the live one, oldest first: one world
     mosaic per LOOP_STEP_MIN bucket, each bird pinned to its own newest
     slot at or before that bucket (see _imagery_mosaic's `at`). Cached per
     bucket -- a bucket in the past never changes, so a refresh only ever
     builds the one the clock just opened. A bucket that fails or has no
     published imagery is simply absent: a shorter loop beats an invented
-    frame."""
+    frame.
+
+    `focus` (+ `focus_ppd`) rides a FINE sheet on each frame over just that
+    box, pinned to the same bucket -- the loop's answer to "it's able to
+    play blocky imagery": a zoomed view used to swap its pyramid tiles for
+    6 px/deg world frames the moment ▶ ran, so the closer you looked the
+    worse the motion got. The fine sheet is cached per bucket like the
+    world one, under its own name, and _frame_cache_read's extent/ppd
+    guard is what retires it when the view moves. It is gated on `cov`
+    exactly as the live focus sheets are: a frame that lost a bird over
+    the box would play its ground as CLEAR SKY over the world sheet, so
+    that frame stays world-only instead."""
     out = []
     anchor = _loop_anchor()
     for i in range(n_back, 0, -1):
         target = anchor - timedelta(minutes=LOOP_STEP_MIN * i)
-        name = "sat_%s_%s" % (tag, target.strftime("%Y%m%d%H%M"))
+        bucket = target.strftime("%Y%m%d%H%M")
+        name = "sat_%s_%s" % (tag, bucket)
         frame = _frame_cache_read(cache_dir, name, extent, ppd)
         if frame is None:
             try:
                 sheet, got, stamps, _f, _cov = _imagery_mosaic(
                     extent, ppd, max_tiles=max_tiles, birds=birds,
-                    product=product, at=target)
+                    product=product, at=target, fits=fits)
             except Exception as e:                             # noqa: BLE001
                 log.warning("imagery frames: %s failed (%s)", name, e)
                 continue
@@ -1736,9 +1949,53 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                 continue
             frame = {"valid": sh["valid"], "sheets": [sh]}
             _frame_cache_write(cache_dir, name, extent, ppd, frame)
+        if focus is not None and focus_ppd:
+            fname = "satf_%s_%s" % (tag, bucket)
+            ffr = _frame_cache_read(cache_dir, fname, focus, focus_ppd)
+            if ffr is None:
+                ffr = _focus_frame(focus, focus_ppd, target, birds,
+                                   focus_tiles, product, cov, extent,
+                                   fits=fits)
+                if ffr is not None:
+                    _frame_cache_write(cache_dir, fname, focus, focus_ppd,
+                                       ffr)
+            if ffr is not None:
+                frame = {"valid": max(frame.get("valid", ""),
+                                      ffr.get("valid", "")),
+                         "sheets": list(frame["sheets"]) + ffr["sheets"]}
         out.append(frame)
     _frame_cache_prune(cache_dir)
     return out
+
+
+def _focus_frame(focus, focus_ppd, target, birds, max_tiles, product,
+                 cov, ext, fits=None):
+    """One loop bucket's fine sheet over the focus box, or None -- split
+    out so the cache read above stays the fast path."""
+    try:
+        fsheet, fgot, fstamps, _f, fcov = _imagery_mosaic(
+            focus, focus_ppd, max_tiles=max_tiles, birds=birds,
+            product=product, at=target, fits=fits)
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery frames: focus %s failed (%s)",
+                    target.strftime("%H%M"), e)
+        return None
+    if not fgot or fcov is None:
+        return None
+    if cov is not None:
+        want = _plane_cover(cov, ext, focus)
+        have = float((fcov > 0).mean())
+        if have + FOCUS_COVER_SLACK < want:
+            log.warning("imagery frames: bucket %s covered %.0f%% of the "
+                        "box against the world's %.0f%% -- a bird is "
+                        "missing, so that frame plays coarse",
+                        target.strftime("%H%M"), have * 100, want * 100)
+            return None
+    fsh = _sheet(fsheet, focus, max(fstamps) if fstamps else "",
+                 _imagery_source(fgot))
+    if fsh is None:
+        return None
+    return {"valid": fsh["valid"], "sheets": [fsh]}
 
 
 def _sat_source(got):
@@ -1796,6 +2053,17 @@ PREWARM_MAX_LAT = 72.0
 # has a reasonably recent tile is left alone and the warm spends its time
 # going DEEPER, or filling in ground that has none at all.
 PREWARM_FRESH_S = 30 * 60
+# ...except ground only the METEOSATS see (about 3W-69E: Europe, Africa,
+# the western Indian Ocean), which holds its tiles four times longer. The
+# SLIDER half of a sweep is warp work over a disk-cached tile pyramid; the
+# EUMETView half is a rendered WMS that takes seconds per picture and is
+# someone else's public service, so a standing rota re-drawing it every
+# half hour would be most of the sweep and most of the bandwidth for the
+# ground least likely to be under the reader's eye. Sharp everywhere is
+# the promise ("i dont want it to sharpen based on what the user is
+# looking at"); the CURRENT minute everywhere is not -- the view fetch
+# still refreshes whatever ground is actually being read.
+PREWARM_MET_FRESH_S = 2 * 3600
 
 
 def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S):
@@ -1873,6 +2141,16 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
     if not got or cov is None:
         log.warning("prewarm: no world pass to measure coverage against")
         return 0
+    import sector_map as SM
+
+    def _slider_sees(box):
+        """Does any calibrated bird's disk reach this tile? Decides which
+        freshness clock it lives on -- see PREWARM_MET_FRESH_S."""
+        for sid in _ir_birds():
+            if _bird_window(SM, sid, box, 1.0, 1.0) is not None:
+                return True
+        return False
+
     bucket = _loop_anchor().strftime("%Y%m%d%H%M")
     built = 0
     for z in range(0, int(levels) + 1):
@@ -1906,7 +2184,9 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
                 continue
             name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
-            if _tile_is_fresh(cache_dir, tag, z, tx, ty):
+            within = (PREWARM_FRESH_S if _slider_sees(box)
+                      else PREWARM_MET_FRESH_S)
+            if _tile_is_fresh(cache_dir, tag, z, tx, ty, within=within):
                 continue
             sh = _build_focus_tile(
                 name, box, _focus_level_ppd(z),
@@ -1979,7 +2259,14 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
         cov = _cov_unpack(hit["cov"])
         got = list(hit.get("birds") or [])
         if world is not None and cov is not None and got:
-            return world, got, list(hit.get("stamps") or []), {}, cov
+            # The fits ride the record like the coverage does: a focus
+            # tile with no calibrated bird in its box inherits the world
+            # mosaic's fit, and a cached world that answered {} was
+            # quietly starving every such tile until the next full build.
+            fits = {str(k): tuple(float(x) for x in v)
+                    for k, v in (hit.get("fits") or {}).items()
+                    if isinstance(v, (list, tuple)) and len(v) == 2}
+            return world, got, list(hit.get("stamps") or []), fits, cov
     if any_bucket:
         # The fallback stage never builds. If there is nothing cached at
         # all this is a genuinely cold start, and the real pass behind it
@@ -1997,7 +2284,9 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
         _frame_cache_write(cache_dir, name, ext, ppd,
                            {"valid": world.get("valid", ""),
                             "sheets": [world], "birds": got,
-                            "stamps": stamps, "cov": _cov_pack(cov)})
+                            "stamps": stamps, "cov": _cov_pack(cov),
+                            "fits": {k: list(v)
+                                     for k, v in (fits or {}).items()}})
     return world, got, stamps, fits, cov
 
 
@@ -2052,8 +2341,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     sheets = []
     if world is not None:
         sheets.append(world)
+    fx = _clip_focus(focus, ext) if focus is not None else None
     if focus is not None:
-        fx = _clip_focus(focus, ext)
         # Each reading against ITS OWN feed's ceiling: the cloud veil is
         # band_13 (zoom 3), the imagery is GeoColor (zoom 4, twice the
         # ground resolution). One shared constant here is what pinned the
@@ -2116,9 +2405,22 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                # bundle wears, so a style change registers as stale.
                "mode": SAT_MODE_IMAGERY, "opaque": True, "product": token}
         if frames and int(frames) > 1:
+            # The loop follows the zoom: each back bucket gets a fine sheet
+            # over the focus box too, at the frame budget's own resolution,
+            # skipped when the view barely outzooms the world frame anyway.
+            fppd = None
+            if fx is not None:
+                span = max(fx[1] - fx[0], fx[3] - fx[2], 1e-6)
+                fppd = min(IMAGERY_NATIVE_PPD, FRAME_FOCUS_PX / span)
+                if fppd < 1.5 * ppd:
+                    fppd = None
             back = _imagery_frames(ext, ppd, int(frames) - 1, birds=birds,
                                    max_tiles=max_tiles, product=product,
-                                   cache_dir=frame_cache, tag=tag)
+                                   cache_dir=frame_cache, tag=tag,
+                                   focus=fx if fppd else None,
+                                   focus_ppd=fppd,
+                                   focus_tiles=focus_tiles, cov=cov,
+                                   fits=fits)
             if back:
                 out["frames"] = back
         return out
