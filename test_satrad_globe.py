@@ -309,6 +309,66 @@ def test_cloud_mode_is_untouched_by_the_new_flag():
     assert "opaque" not in out and "mode" not in out
 
 
+def test_a_pan_rebuilds_only_the_focus_sheet(sm, anchored, tmp_path):
+    """THE "IT NEVER SHARPENS" BUG, builder half. Measured on the live
+    feeds: the world mosaic is 26 s of a 46 s imagery pass and the focus
+    sheet is the other 20 -- and a moved view invalidates only the focus.
+    Rebuilding both on every pan meant the fetch could rarely finish before
+    the reader moved again and restarted it, so the world sheet was all
+    that ever reached the map (radar looked fine throughout, because its
+    mosaics ship whole at their own resolution either way).
+
+    Cached per ten-minute scan bucket -- the cadence the birds publish at
+    -- so a pan pays for the half that actually changed."""
+    seen = []
+    real = GO._imagery_mosaic
+
+    def _spy(extent, ppd, **kw):
+        seen.append(round(abs(extent[1] - extent[0])))
+        return real(extent, ppd, **kw)
+
+    A = [-106.0, -66.0, 23.0, 39.0]
+    B = [-118.0, -78.0, 20.0, 36.0]
+    with mock.patch.object(GO, "_imagery_mosaic", _spy):
+        one = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=A,
+                           frame_cache=str(tmp_path))
+        n_cold = len(seen)
+        two = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=B,
+                           frame_cache=str(tmp_path))
+    assert n_cold == 2, "a cold pass should build the world and the focus"
+    pan = seen[n_cold:]
+    assert pan == [round(abs(B[1] - B[0]))], \
+        f"the pan rebuilt {pan} — the world mosaic was paid for again"
+    # ...and the panned bundle is still a complete, two-sheet answer
+    assert len(two["sheets"]) == 2
+    assert two["sheets"][0] == one["sheets"][0], \
+        "the reused world sheet came back different"
+    assert two["sheets"][1]["extent"][0] != one["sheets"][1]["extent"][0], \
+        "the focus sheet did not follow the view"
+
+
+def test_a_cached_world_still_guards_the_focus_sheet(sm, anchored, tmp_path):
+    """The guard compares the fine sheet's coverage against the WORLD's, so
+    a cached world has to carry its coverage or the guard silently stops
+    guarding — and a focus sheet missing a bird would be drawn as clear
+    sky over the ground someone zoomed in to read."""
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, frame_cache=str(tmp_path))
+    real = GO._imagery_mosaic
+
+    def _half(extent, ppd, **kw):
+        sheet, got, stamps, fits, cov = real(extent, ppd, **kw)
+        cov = cov.copy()
+        cov[:, cov.shape[1] // 2:] = 0.0          # a bird went missing
+        return sheet, got, stamps, fits, cov
+
+    with mock.patch.object(GO, "_imagery_mosaic", _half):
+        out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                           focus=[-106.0, -66.0, 23.0, 39.0],
+                           frame_cache=str(tmp_path))
+    assert len(out["sheets"]) == 1, \
+        "a half-blind focus sheet was shipped over a cached world"
+
+
 def test_an_imagery_fine_sheet_missing_a_bird_is_still_dropped(sm):
     """The coverage guard is the flow's, not the cloud mosaic's: a fine
     imagery sheet that lost a bird would read as bare ground at exactly the
@@ -991,6 +1051,54 @@ def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
         panel._blob, panel._have, panel._stamp = "", (), None
         panel._frames_have = 1
         panel._focus = None
+
+
+def test_a_moving_view_is_not_chased(panel, started, tmp_path,
+                                     monkeypatch):
+    """THE "IT NEVER SHARPENS" BUG, panel half. A pan or a zoom is a burst
+    of movement; firing on its first frame aims a minute-long fetch at
+    ground the reader is still travelling through, and the poll that
+    notices they have arrived then has to throw it away and start again.
+    So a drifted view has to HOLD STILL before it is worth fetching."""
+    p = tmp_path / "satrad_overlay.json"
+    monkeypatch.setattr(panel, "_bundle_path", lambda: str(p))
+    monkeypatch.setattr(panel, "isVisible", lambda: True)
+    still = [-40.0, -10.0, 10.0, 30.0]
+
+    # The page answers FB_VIEW with where the camera actually is, so the
+    # fetch this earns carries a real --focus the way it does in the app.
+    def _js(js, cb=None):
+        if cb is not None:
+            cb(json.dumps({"lon0": still[0], "lon1": still[1],
+                           "lat0": still[2], "lat1": still[3],
+                           "span": still[1] - still[0], "mode": "ortho"})
+               if "FB_VIEW" in js else "null")
+        return True
+
+    monkeypatch.setattr(panel, "_run_js", _js)
+    panel._ready = True
+    panel._focus = [-100.0, -90.0, 30.0, 40.0]
+    try:
+        # travelling: every poll lands somewhere new, and none of them fetch
+        for i in range(8):
+            panel._view_moved([-60.0 - i, -20.0 - i, 10.0, 30.0])
+        assert not started, "the fetch chased a view that was still moving"
+        # ...and now it stops. One poll to record where it landed, then
+        # SETTLE_POLLS more to confirm it held there.
+        for _ in range(panel.SETTLE_POLLS + 1):
+            panel._view_moved(still)
+        assert started, "a settled view never earned its fetch"
+        assert len(started) == 1, "one settle, one fetch"
+        _exe, argv = started[-1]
+        assert "--focus" in argv
+        # the world-sheet cache rides every fetch, not just a looping one
+        assert "--frame-cache" in argv
+    finally:
+        panel._ready = False
+        panel._proc = None
+        panel._focus = None
+        panel._settle, panel._settle_box = 0, None
+        panel._blob, panel._have, panel._stamp = "", (), None
 
 
 def test_an_aim_speaks_to_the_page_and_earns_a_hidden_tick(panel, sent,

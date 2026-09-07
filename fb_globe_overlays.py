@@ -289,6 +289,33 @@ def _frame_cache_write(cache_dir, name, extent, ppd, frame):
         log.warning("frame cache: could not keep %s (%s)", name, e)
 
 
+def _cov_pack(cov):
+    """A coverage plane as a 1-degree-cell bitmap on the wire to disk.
+
+    The world mosaic's coverage is what the focus guard compares against
+    (see satellite), so a CACHED world sheet has to carry it or the guard
+    silently stops guarding. Full resolution it is megabytes of float; at
+    one cell per degree it is 64 KB beside a 5 MB sheet and plenty exact
+    for a fraction over a box."""
+    a = np.asarray(cov)
+    h = min(180, a.shape[0])
+    w = min(360, a.shape[1])
+    ys = (np.arange(h) * a.shape[0] // h).clip(0, a.shape[0] - 1)
+    xs = (np.arange(w) * a.shape[1] // w).clip(0, a.shape[1] - 1)
+    small = (a[np.ix_(ys, xs)] > 0).astype("uint8")
+    return {"w": int(w), "h": int(h),
+            "b": base64.b64encode(small.tobytes()).decode("ascii")}
+
+
+def _cov_unpack(rec):
+    try:
+        raw = base64.b64decode(rec["b"])
+        return np.frombuffer(raw, dtype="uint8").reshape(
+            int(rec["h"]), int(rec["w"])).astype("float32")
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
 def _frame_cache_prune(cache_dir):
     if not cache_dir:
         return
@@ -1394,15 +1421,51 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                              fits=fits)
 
     ext = list(extent or WORLD_EXTENT)
-    sheet, got, stamps, fits, cov = _mosaic(ext, ppd, max_tiles)
+    # THE WORLD SHEET IS CACHED PER SCAN BUCKET, and that is the difference
+    # between a focus sheet that lands and one that never does.
+    #
+    # Measured on the live feeds: the world mosaic is 26 s of the 46 s an
+    # imagery pass costs -- five birds' tiles for a planet that has not
+    # changed since the last fetch -- while the FOCUS sheet, the only half
+    # a moved view actually invalidates, is the other 20. Rebuilding both
+    # every time the reader pans meant the expensive half was being paid
+    # again for nothing, and the fetch routinely could not finish before
+    # the view moved and restarted it. The reader's symptom: radar (whose
+    # mosaics ship whole at their own resolution regardless) sharpened,
+    # and the satellite never did.
+    #
+    # Keyed on the ten-minute scan bucket, which is the cadence the birds
+    # actually publish at, so the sheet is rebuilt when there is new
+    # imagery to rebuild it from and reused when there is not.
+    world, cov = None, None
+    wname = "world_%s_%s" % ("img" if imagery else "cloud",
+                             _loop_anchor().strftime("%Y%m%d%H%M"))
+    hit = _frame_cache_read(frame_cache, wname, ext, ppd)
+    if hit is not None and hit.get("cov"):
+        world = (hit.get("sheets") or [None])[0]
+        cov = _cov_unpack(hit["cov"])
+        got = list(hit.get("birds") or [])
+        stamps = list(hit.get("stamps") or [])
+        fits = {}
+        if world is None or cov is None or not got:
+            world, cov = None, None
+    if world is None:
+        sheet, got, stamps, fits, cov = _mosaic(ext, ppd, max_tiles)
+        if not got:
+            return None
+        # The cloud sheet is grey by construction and ships as grey+alpha;
+        # the imagery is a photograph and ships full RGBA -- quantizing
+        # would band it, and grey would throw the color away.
+        world = _sheet(sheet, ext, max(stamps) if stamps else "",
+                       src_of(got), gray=not imagery)
+        if world is not None:
+            _frame_cache_write(frame_cache, wname, ext, ppd,
+                               {"valid": world.get("valid", ""),
+                                "sheets": [world], "birds": got,
+                                "stamps": stamps, "cov": _cov_pack(cov)})
     if not got:
         return None
     sheets = []
-    # The cloud sheet is grey by construction and ships as grey+alpha; the
-    # imagery is a photograph and ships full RGBA -- quantizing would band
-    # it, and grey would throw the color away.
-    world = _sheet(sheet, ext, max(stamps) if stamps else "",
-                   src_of(got), gray=not imagery)
     if world is not None:
         sheets.append(world)
     if focus is not None:
@@ -2133,6 +2196,7 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
             out["sat"] = satellite(extent, product=sat_product, ppd=sat_ppd,
                                    focus=focus, mode=sat_mode,
                                    frames=frames, frame_cache=frame_cache)
+            _frame_cache_prune(frame_cache)
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: satellite failed (%s)", e)
             out["sat"] = None

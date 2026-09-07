@@ -4601,6 +4601,8 @@ class SatRadGlobePanel(QWidget):
         self._aim_hot = False        # an aim() earned one tick while hidden
         self._frames_have = 1        # how many frames that bundle carries
         self._sector_blob = None     # the box set the page was last handed
+        self._settle = 0             # polls the view has held still for
+        self._settle_box = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -4914,8 +4916,31 @@ class SatRadGlobePanel(QWidget):
             return
         self._view_box(self._view_moved)
 
+    # How still the camera has to be before a drifted view is worth
+    # fetching, in consecutive polls. A pan or a zoom is a burst of
+    # movement, and firing on the first frame of it starts a minute-long
+    # fetch aimed at ground the reader is still travelling through — which
+    # then has to be thrown away and started again when they stop. Four
+    # polls is a second of quiet: long enough that the fetch is aimed at
+    # where they actually landed, short enough not to feel deliberate.
+    SETTLE_POLLS = 4
+
     def _view_moved(self, box):
-        if box and self._drifted(box) and self._proc is None:
+        """A view that has DRIFTED and then held still is what earns a
+        fetch. Anything still moving only resets the count."""
+        if not box or self._proc is not None:
+            self._settle = 0
+            return
+        if not self._drifted(box):
+            self._settle = 0
+            return
+        last = getattr(self, "_settle_box", None)
+        moved = (last is None
+                 or max(abs(a - b) for a, b in zip(box, last)) > 0.05)
+        self._settle_box = list(box)
+        self._settle = 0 if moved else getattr(self, "_settle", 0) + 1
+        if self._settle >= self.SETTLE_POLLS:
+            self._settle = 0
             self._tick()
 
     def _view_box(self, cb):
@@ -4967,15 +4992,24 @@ class SatRadGlobePanel(QWidget):
         if box:
             argv += ["--focus"] + [f"{v:.3f}" for v in box]
         frames = self.frames_wanted()
+        # The cache goes on EVERY fetch, not just a looping one: it holds
+        # the world sheet per scan bucket, which is the expensive half of a
+        # pass and the half a moved view does not invalidate.
+        argv += ["--frame-cache", self._frame_cache_dir()]
         if frames > 1:
-            argv += ["--frames", str(frames),
-                     "--frame-cache", self._frame_cache_dir()]
+            argv += ["--frames", str(frames)]
         proc = QProcess(self)
         proc.finished.connect(
             lambda code, _st, w=want, b=box, fr=frames:
                 self._fetch_done(w, code, b, fr))
         self._proc = proc
         proc.start(sys.executable, argv)
+        # Say WHICH pass this is. A focused refetch is the one the reader
+        # is waiting on after a zoom, and "fetching the live sky" for the
+        # third time in a row reads as a pane that is stuck rather than one
+        # that is sharpening.
+        self.status.setText(
+            "🔎 Sharpening the view…" if box else "🌍 Fetching the live sky…")
         logging.info("satrad globe: fetching %s%s%s", ",".join(want),
                      f" · focus {box}" if box else "",
                      f" · {frames} frames" if frames > 1 else "")
