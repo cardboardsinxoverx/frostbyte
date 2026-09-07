@@ -953,6 +953,43 @@ CLEAR_SKY_BLOCK_DEG = 0.25    # the envelope is taken per block, then closed
 CLEAR_SKY_CLOSE_DEG = 2.0     # ...with an element this wide
 
 
+# How much of a bird's window may be an exactly-flat saturated field
+# before the slot is judged mid-publish. Measured on the live tear
+# (goes-18 GeoColor 20260907085022): the wedge held 21% of the window at
+# pure white; the clean slots either side held 0.0%. Real overcast and
+# ice are bright but never EXACTLY one value over a twelfth of a disk.
+TORN_FLAT_LIMIT = 0.08
+
+
+def _torn_picture(rgba):
+    """Is this PICTURE a mid-publish frame? _published's tear, read off
+    the pixels instead of the count plane -- the imagery path has no
+    counts to read.
+
+    The artifact is a POLYGON of one flat saturated value (the white
+    wedge -- seen twice on the live globe, and Evan knows it from the
+    feed itself: "the GOES has been doing that"), not full scan rows, so
+    a row test misses it. This one asks: what fraction of the window is
+    EXACTLY flat (identical to its right and down neighbours) AND
+    saturated -- pure white, or a pure single channel (the red-stripe
+    variant)? Genuinely black regions are exempt: GeoColor's night ocean
+    away from any lights is legitimately flat black, and flagging it
+    would walk back every quiet Pacific night forever."""
+    ok = rgba[..., 3] > 0
+    n_ok = int(ok.sum())
+    if n_ok < 1000:
+        return False                 # nothing to judge; the caller's None case
+    px = rgba[..., :3].astype("int16")
+    same = (np.all(px[:, 1:] == px[:, :-1], axis=2)[1:, :]
+            & np.all(px[1:, :] == px[:-1, :], axis=2)[:, 1:]
+            & ok[1:, 1:])
+    sub = px[1:, 1:]
+    white = np.all(sub >= 250, axis=2)
+    stripe = (np.max(sub, axis=2) >= 250) & (np.min(sub, axis=2) <= 5)
+    torn = same & (white | stripe)
+    return bool(torn.sum() / float(n_ok) > TORN_FLAT_LIMIT)
+
+
 def _clear_sky_bt(bt_c, ok, ppd):
     """The temperature this scene would read with no cloud in it, in C.
 
@@ -1383,10 +1420,10 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
     plane to fit them onto, and re-tinting a finished picture would be
     invention, not calibration.
 
-    No mid-publish walkback on the SLIDER half: _published reads the count
-    plane, and a picture has no counts to read. A torn GeoColor frame is a
-    ten-minute blemish the next refresh replaces; refusing the whole disk
-    for it would be the worse trade.
+    The SLIDER half walks back from a torn slot exactly as the count
+    plane's guard does, judged off the pixels (_torn_picture): the tile
+    cache made "a torn frame is a ten-minute blemish" false, because a
+    torn slot baked into a cached tile outlives its own healing upstream.
     """
     import sector_map as SM
     ext = list(extent)
@@ -1434,14 +1471,47 @@ def _imagery_mosaic(extent, ppd, max_tiles=12, birds=None, fits=None,
                 log.info("imagery: %s has nothing published at %s", sat_id,
                          at)
                 continue
-        try:
-            out = SM._slider_warp(sat_id, win, wpx, hpx,
-                                  max_tiles=max_tiles, product=product,
-                                  ts_override=ts_override,
-                                  sector="full_disk")
-        except Exception as e:                                 # noqa: BLE001
-            log.warning("imagery: %s unavailable (%s)", sat_id, e)
-            continue
+        out, slots = None, None
+        for attempt in range(SLOT_WALKBACK):
+            ts_try = ts_override
+            if attempt:
+                # WALK BACK from a torn slot, the count plane's own cure
+                # (_published / _fetch_ir) on the picture path. The old
+                # theory -- a torn frame is a ten-minute blemish the next
+                # refresh replaces -- died with the tile cache: a torn
+                # slot baked into a cached tile outlives its own healing
+                # upstream, which is the white wedge that kept coming
+                # back.
+                if slots is None:
+                    try:
+                        slots = SM._slider_latest_ts(
+                            sat_id, product=product,
+                            sector="full_disk") or []
+                    except Exception:                          # noqa: BLE001
+                        slots = []
+                    if ts_override is not None and ts_override in slots:
+                        slots = [t for t in slots if t <= ts_override]
+                if attempt >= len(slots):
+                    break
+                ts_try = slots[attempt]
+            try:
+                got2 = SM._slider_warp(sat_id, win, wpx, hpx,
+                                       max_tiles=max_tiles, product=product,
+                                       ts_override=ts_try,
+                                       sector="full_disk")
+            except Exception as e:                             # noqa: BLE001
+                log.warning("imagery: %s unavailable (%s)", sat_id, e)
+                break
+            if got2 is None:
+                continue
+            if _torn_picture(got2[0]):
+                log.warning("imagery: %s slot %s came back mid-publish; "
+                            "falling back a scan", sat_id,
+                            ts_try or "latest")
+                out = out or None
+                continue
+            out = got2
+            break
         if out is None:
             log.warning("imagery: %s returned nothing usable", sat_id)
             continue

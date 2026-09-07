@@ -302,6 +302,65 @@ def test_the_slider_pyramid_depth_is_per_product():
                                     _SM._SLIDER_MAX_ZOOM_DEFAULT) == 3
 
 
+def test_a_torn_slot_is_seen_on_the_picture_and_walked_back_from(sm):
+    """The white wedge, finally run to ground. SLIDER writes a slot's
+    tiles progressively; caught mid-publish, GeoColor carries a POLYGON of
+    pure flat white (goes-18 20260907085022, measured: 21% of the window,
+    with the clean slots either side at 0.0%). The cloud path's count
+    guard never protected the imagery path, and the tile cache made "a
+    torn frame is a ten-minute blemish" false -- a torn slot baked into a
+    cached tile outlives its own healing upstream, which is why the wedge
+    kept coming back (Evan: "the GOES has been doing that").
+
+    So the picture path walks back exactly as the count path does, judged
+    off the pixels: exactly-flat saturated regions, with genuinely black
+    night ocean exempt or every quiet Pacific night would walk forever."""
+    rng = np.random.default_rng(7)
+    night = np.zeros((200, 300, 4), "uint8")
+    night[..., :3] = rng.integers(0, 40, (200, 300, 3))
+    night[..., 3] = 255
+    assert GO._torn_picture(night) is False
+    flat_black = night.copy()
+    flat_black[40:120, 50:250, :3] = 0            # legit dark ocean
+    assert GO._torn_picture(flat_black) is False, \
+        "a quiet night ocean was called a tear"
+    wedge = night.copy()
+    wedge[40:120, 50:250, :3] = 255               # the artifact
+    assert GO._torn_picture(wedge) is True
+    stripe = night.copy()
+    stripe[40:120, 50:250] = (255, 0, 0, 255)     # the red variant
+    assert GO._torn_picture(stripe) is True
+    overcast = night.copy()
+    overcast[..., :3] = np.clip(rng.normal(230, 6, (200, 300, 3)),
+                                0, 255).astype("uint8")
+    assert GO._torn_picture(overcast) is False
+
+    # ...and the mosaic WALKS: first slot torn, second clean, the clean
+    # one is what lands
+    torn_ts = {sm._SLOTS[0]}
+
+    def _warp(sat_id, extent, out_w, out_h, max_tiles=12,
+              product="geocolor", ts_override=None, sector="full_disk"):
+        sm.slider_calls.append((sat_id, product, sector, ts_override))
+        rgba = np.zeros((out_h, out_w, 4), dtype="uint8")
+        if ts_override in torn_ts or ts_override is None:
+            rgba[..., :3] = 255                   # the wedge fills the frame
+        else:
+            rgba[..., 0] = 200; rgba[..., 1] = 30; rgba[..., 2] = 30
+        rgba[..., 3] = 255
+        return rgba, str(ts_override or "latest")
+
+    sm._slider_warp = _warp
+    ext = [-180.0, 180.0, -85.0, 85.0]
+    sheet, got, stamps, _f, _cov = GO._imagery_mosaic(
+        ext, 2.0, birds=["goes-19"])
+    assert "goes-19" in got
+    px = _px(sheet, ext, 2.0, -75.0, 0.0)
+    assert px[0] > 150 > px[2], "the torn slot's white frame was kept"
+    walked = [c[3] for c in sm.slider_calls if c[0] == "goes-19"]
+    assert sm._SLOTS[1] in walked, "the mosaic never walked back a slot"
+
+
 def test_the_sandwich_drapes_the_globe_as_the_house_blend(sm, tmp_path):
     """"doing the sandwich would be cool for default." The globe reaches
     Evan's composite through the same _slider_warp router the sector map
