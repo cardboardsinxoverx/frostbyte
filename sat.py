@@ -2315,7 +2315,7 @@ _HIM_HALF_ANGLE = 0.151872                       # full-disk limb half-angle (~A
 HIM_X_MAX = HIMAWARI_SAT_HEIGHT * math.tan(_HIM_HALF_ANGLE)
 HIM_X_MIN = HIM_Y_MIN = -HIM_X_MAX
 HIM_Y_MAX = HIM_X_MAX
-SLIDER_BASE = "https://rammb-slider.cira.colostate.edu/data"
+SLIDER_BASE = "https://slider.cira.colostate.edu/data"
 SLIDER_SAT = "himawari"                          # Himawari-9 full disk
 
 # Default framing for the GeoColor products (lon_min, lon_max, lat_min, lat_max).

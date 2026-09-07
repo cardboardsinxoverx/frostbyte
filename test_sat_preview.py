@@ -1661,7 +1661,13 @@ def test_getmap_sends_the_style_it_was_given(monkeypatch):
         sent.update(kw.get("params", {}))
         raise RuntimeError("stop here -- params captured")
 
-    monkeypatch.setattr("requests.get", _fake_get)
+    # Every fetch in the module goes through the one pooled keep-alive session
+    # (sector_map._slider_http), not through requests.get -- see the note on
+    # _slider_session. Standing in for the session is what patches the door.
+    class _Sess:
+        get = staticmethod(_fake_get)
+
+    monkeypatch.setattr(sector_map, "_slider_http", lambda: _Sess())
     when = _dt.datetime(2026, 8, 11, 5, 30)
     for layer, want_layer, want_style in (
             (("mtg_fd:ir105_hrfi", "sty"), "mtg_fd:ir105_hrfi", "sty"),
@@ -1872,3 +1878,123 @@ def test_the_limb_lands_where_the_tiles_show_it():
         view = sector_map._slider_view(sat, "full_disk")
         limb_frac = 2 * (sector_map._SLIDER_H * meta["half"]) / view["side"]
         assert abs(limb_frac - measured) < 0.002, (sat, limb_frac, measured)
+
+
+# --- the instant first paint -------------------------------------------------
+
+
+def test_the_cache_only_pass_never_reaches_the_network(tmp_path, monkeypatch):
+    """The promise the instant paint is built on: cache_only draws from tiles
+    already on disk and does not open a socket, however slow or absent the
+    network is. If it ever does, the "instant" pass costs a round trip and the
+    panel is back to sitting on a loading line."""
+    import io as _io
+    import numpy as np
+    from PIL import Image as PILImage
+
+    monkeypatch.setattr(sector_map, "_SLIDER_DISK_DIR", str(tmp_path))
+    monkeypatch.setattr(sector_map, "_slider_tiles", type(
+        sector_map._slider_tiles)())
+    monkeypatch.setattr(sector_map, "_slider_cached_slots_at", {})
+
+    def _no_network(*a, **k):
+        raise AssertionError("the cache-only pass opened a connection")
+
+    monkeypatch.setattr(sector_map, "_slider_http", _no_network)
+    monkeypatch.setattr(sector_map, "_slider_latest_ts", _no_network)
+
+    # One slot of the CONUS pyramid's deepest level, laid out the way the
+    # cache lays it out -- the slot directory IS how the pass finds the time.
+    ts = "20260907182617"
+    blob = _io.BytesIO()
+    PILImage.fromarray(np.full((625, 625, 3), 120, "uint8")).save(blob, "PNG")
+    for ty in range(4):
+        for tx in range(4):
+            d = (tmp_path / "2026" / "09" / "07" / "goes-19---conus" /
+                 "band_13" / ts / "02")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{ty:03d}_{tx:03d}.png").write_bytes(blob.getvalue())
+
+    assert sector_map._slider_cached_slots(
+        "goes-19", "band_13", "conus") == [int(ts)], \
+        "the slot list has to come out of the cache's own layout"
+
+    got = sector_map.fetch_map_imagery("goes-19", [-100.0, -80.0, 30.0, 45.0],
+                                       600, 400, product="13", cache_only=True)
+    assert got is not None, "a fully cached block did not come back"
+    assert got[1] == "2026-09-07 18:26 UTC"
+    assert got[0].shape == (400, 600, 4)
+
+
+def test_a_cache_miss_stays_a_miss_instead_of_downloading(tmp_path,
+                                                          monkeypatch):
+    """The other half: a block the cache cannot complete returns None rather
+    than quietly falling through to a fetch. The live pass behind it is what
+    downloads."""
+    monkeypatch.setattr(sector_map, "_SLIDER_DISK_DIR", str(tmp_path))
+    monkeypatch.setattr(sector_map, "_slider_cached_slots_at", {})
+    monkeypatch.setattr(sector_map, "_slider_http", lambda: 1 / 0)
+    monkeypatch.setattr(sector_map, "_slider_latest_ts",
+                        lambda *a, **k: 1 / 0)
+    got = sector_map.fetch_map_imagery("goes-19", [-100.0, -80.0, 30.0, 45.0],
+                                       600, 400, product="13", cache_only=True)
+    assert got is None
+
+
+def test_the_block_holds_its_zoom_when_the_link_times_out(monkeypatch):
+    """A tile that timed out is not a tile that does not exist. The walk down
+    the pyramid is for a level the service does not publish; spending it on a
+    busy link drapes the map two levels coarse and says nothing about why."""
+    seen = []
+
+    def _tiles(sat_id, product, ts, zoom, *a, **kw):
+        seen.append(zoom)
+        report = kw.get("report")
+        if report is not None:
+            report["transport"] = True          # every attempt times out
+        return None
+
+    monkeypatch.setattr(sector_map, "_slider_fetch_tiles", _tiles)
+    monkeypatch.setattr(sector_map, "_slider_latest_ts",
+                        lambda *a, **k: [20260907182617])
+    assert sector_map._slider_block("goes-19", (0.4, 0.5, 0.4, 0.5),
+                                    target_px=1200, product="band_13",
+                                    sector="conus") is None
+    # Two passes at the level it wanted before any resolution is given up.
+    assert seen[:2] == [seen[0], seen[0]], seen
+    assert seen[0] == sector_map._SLIDER_CONUS_MAX_ZOOM, seen
+
+
+def test_the_whole_conus_scan_gets_the_pyramids_deepest_level():
+    """The CONUS view's sharpness, stated in source pixels.
+
+    GOES CONUS publishes to zoom 2 and no further: a 4 x 4 grid of 625 px
+    tiles. A map framed on the whole scan therefore needs all sixteen or it
+    cannot have that level -- and at a twelve-tile ceiling it fell to zoom 1,
+    1250 px stretched across a 1300 px panel. That is not a subtle loss; it is
+    the soft, upscaled look, caused by a number and not by the satellite."""
+    seen = []
+
+    def _tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1, **kw):
+        seen.append((zoom, (ty1 - ty0 + 1) * (tx1 - tx0 + 1)))
+        return None
+
+    orig_tiles = sector_map._slider_fetch_tiles
+    orig_ts = sector_map._slider_latest_ts
+    sector_map._slider_fetch_tiles = _tiles
+    sector_map._slider_latest_ts = lambda *a, **k: [20260907182617]
+    try:
+        for cap, want_zoom, want_tiles in ((12, 1, 4),
+                                           (sector_map._SLIDER_BLOCK_TILES,
+                                            2, 16)):
+            seen.clear()
+            sector_map._slider_block("goes-19", (0.0, 1.0, 0.0, 1.0),
+                                     target_px=1300, max_tiles=cap,
+                                     product="band_13", sector="conus")
+            assert seen[0] == (want_zoom, want_tiles), (cap, seen[0])
+    finally:
+        sector_map._slider_fetch_tiles = orig_tiles
+        sector_map._slider_latest_ts = orig_ts
+
+    # 2500 px of scan under a 1300 px panel, against 1250 before.
+    assert sector_map._SLIDER_BLOCK_TILES >= 16

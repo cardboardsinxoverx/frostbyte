@@ -1668,7 +1668,7 @@ def fetch_ocean_currents(extent):
         return None, None, None, None, None, None
 
 # --- HIMAWARI-9 GEOCOLOR via CIRA SLIDER (vis day / IR night "white clouds") ---
-SLIDER_BASE = "https://rammb-slider.cira.colostate.edu/data"
+SLIDER_BASE = "https://slider.cira.colostate.edu/data"
 SLIDER_SAT = "himawari"
 
 def fetch_himawari_geocolor(zoom=2, timeout=20):

@@ -72,7 +72,7 @@ x_max = sat_height * half_angle
 x_min, y_min, y_max = -x_max, -x_max, x_max
 
 # CIRA SLIDER GeoColor (vis day / IR night "white cloud" look), tiled full disk.
-SLIDER_BASE = "https://rammb-slider.cira.colostate.edu/data"
+SLIDER_BASE = "https://slider.cira.colostate.edu/data"
 SLIDER_SAT = "himawari"               # Himawari-9 full disk
 
 # Map extent for filtering / display.  Keep the full 100-180E width and low
