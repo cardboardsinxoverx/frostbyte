@@ -75,6 +75,8 @@ UA_PRODUCTS = {
                   "Temperature (°C)", -33, 21),
     "temp850":   (85000, "temperature", "RdYlBu_r",
                   "Temperature (°C)", -27, 30),
+    "thetae850": (85000, "theta_e", "turbo", "Theta-E (K)", 240, 380),
+    "thetae700": (70000, "theta_e", "turbo", "Theta-E (K)", 250, 360),
     "rh925":     (92500, "relative_humidity", "BuGn",
                   "Relative Humidity (%)", 10, 100),
     "rh850":     (85000, "relative_humidity", "BuGn",
@@ -101,6 +103,7 @@ UA_PRODUCTS = {
 UA_TICK_STEPS = {
     "wind500": 10, "wind850": 10, "wind925": 10, "vort500": 1,
     "temp500": 3, "temp700": 3, "temp850": 3,
+    "thetae850": 10, "thetae700": 10,
     "rh925": 5, "rh850": 5, "rh700": 5, "rh500": 5, "rh300": 5,
     "fronto700": 0.3, "dew850": 2, "dew925": 2,
     "mAdv850": 0.2, "mAdv925": 0.25, "tAdv850": 0.25, "tAdv925": 0.25,
@@ -997,6 +1000,8 @@ def _derive(variable, level_pa, grid_x, grid_y, u, v, temp, rh):
         return wm.compute_dewpoint(temp, rh)
     if variable == "temperature":
         return temp - 273.15
+    if variable == "theta_e":
+        return wm.compute_theta_e(temp, rh, level_pa)
     if variable == "divergence":
         return wm.compute_divergence(u, v, grid_y, grid_x)
     if variable == "frontogenesis":

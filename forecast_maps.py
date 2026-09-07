@@ -4220,6 +4220,16 @@ def run_temp850():
           'Temperature (°C)', np.arange(-27, 31, 3))
 
 
+def run_thetae850():
+    _pipe(85000, 'theta_e', 'turbo', '850-hPa Theta-E and Heights',
+          'Theta-E (K)', np.arange(240, 381, 5))
+
+
+def run_thetae700():
+    _pipe(70000, 'theta_e', 'turbo', '700-hPa Theta-E and Heights',
+          'Theta-E (K)', np.arange(250, 361, 5))
+
+
 def run_vort500():
     _pipe(50000, 'vorticity', 'seismic', '500-hPa Relative Vorticity and Heights',
           'Vorticity ($10^{-5}$ s$^{-1}$)', np.linspace(-20, 20, 41), plot_vort_max=True)
@@ -4561,6 +4571,8 @@ COMMANDS = {
     'temp500': run_temp500,
     'temp700': run_temp700,
     'temp850': run_temp850,
+    'thetae850': run_thetae850,
+    'thetae700': run_thetae700,
     'vort500': run_vort500,
     '500wv': run_500wv,
     'rh925': run_rh925,
@@ -4985,6 +4997,8 @@ def main(argv=None):
         ('temp500', '500 hPa temperature'),
         ('temp700', '700 hPa temperature'),
         ('temp850', '850 hPa temperature'),
+        ('thetae850', '850 hPa theta-e'),
+        ('thetae700', '700 hPa theta-e'),
         ('500wv', '500mb vorticity over simulated WV'),
         ('thickness', 'MSLP & 1000-500 hPa thickness'),
         ('vort500', '500 hPa relative vorticity'),

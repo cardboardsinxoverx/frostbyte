@@ -846,6 +846,8 @@ PLAIN_ENGLISH = {
     "925 mb Moisture Advection": "Moisture being blown in low in the atmosphere — a heavy-rain ingredient.",
     "850 mb Temperature": "Temperature about 5,000 ft up — a common warm/cold-air-mass gauge.",
     "850 mb Dewpoint": "Moisture about 5,000 ft up — a key severe-storm and rain ingredient.",
+    "850 mb Theta-E": "Heat and moisture combined about 5,000 ft up — warm, humid tongues that fuel storms.",
+    "700 mb Theta-E": "Heat and moisture combined about 10,000 ft up — traces the moist axis feeding rain bands.",
     "850 mb Wind Speed": "Wind speed about 5,000 ft up (the low-level jet).",
     "850 mb Relative Humidity": "Humidity about 5,000 ft up.",
     "850 mb Moisture Advection": "Moisture being carried in about 5,000 ft up — fuels heavy rain and storms.",
@@ -14579,6 +14581,8 @@ class WeatherLauncherApp(QMainWindow):
         # 925 mb suite — CONUS engine only (weather_maps.py / forecast_maps.py).
         UPPER_925_ITEMS = ["925 mb Wind Speed", "925 mb Dewpoint",
                            "925 mb Temp Advection", "925 mb Moisture Advection"]
+        # Theta-E pair — CONUS engine only, same pair of scripts.
+        THETAE_ITEMS = ["850 mb Theta-E", "700 mb Theta-E"]
         # CAPE suite runs everywhere (CONUS RAP / OCONUS GFS).
         CAPE_ITEMS = ["SB CAPE (Surface-Based)", "ML CAPE (Mixed-Layer)",
                       "MU CAPE (Most-Unstable)", "0-3 km CAPE (3CAPE)",
@@ -14658,7 +14662,7 @@ class WeatherLauncherApp(QMainWindow):
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
-                upper += UPPER_925_ITEMS
+                upper += THETAE_ITEMS + UPPER_925_ITEMS
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
@@ -14698,7 +14702,8 @@ class WeatherLauncherApp(QMainWindow):
                       "Severe Wx": severe,
                       "Radio Wx": ["Tropo Ducting (VHF/UHF)"]}
             if region == "CONUS":
-                upper += ["850 mb Frontogenesis"] + UPPER_925_ITEMS
+                upper += (["850 mb Frontogenesis"] + THETAE_ITEMS
+                          + UPPER_925_ITEMS)
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
@@ -18166,6 +18171,7 @@ class WeatherLauncherApp(QMainWindow):
         "Surface Analysis (MSLP)": None, "1000-500 mb Thickness": "thickness",
         "300 mb Wind Speed": "wind300",
         "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
+        "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",
         "500 mb Relative Vorticity": "vort500", "500 mb Water Vapor & Vorticity": "500wv",
         "925 mb Relative Humidity": "rh925", "850 mb Relative Humidity": "rh850",
         "700 mb Relative Humidity": "rh700", "500 mb Relative Humidity": "rh500",
@@ -18868,6 +18874,7 @@ class WeatherLauncherApp(QMainWindow):
             "Surface Forecast (MSLP)": "mslp", "1000-500 mb Thickness": "thickness",
             "300 mb Wind Speed": "wind300",
             "300 mb Divergence/Convergence": "divcon300", "500 mb Wind Speed": "wind500", "500 mb Temperature": "temp500", "700 mb Temperature": "temp700", "850 mb Temperature": "temp850",
+            "850 mb Theta-E": "thetae850", "700 mb Theta-E": "thetae700",
             "500 mb Relative Vorticity": "vort500", "500 mb Water Vapor & Vorticity": "500wv",
             "925 mb Relative Humidity": "rh925", "850 mb Relative Humidity": "rh850",
             "700 mb Relative Humidity": "rh700", "500 mb Relative Humidity": "rh500",

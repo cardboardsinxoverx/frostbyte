@@ -4153,6 +4153,18 @@ def compute_dewpoint(T, rh):
     gamma = (a * T_C) / (b + T_C)
     return (b * (ln_rh + gamma)) / (a - ln_rh - gamma)
 
+def compute_theta_e(T, rh, level_pa):
+    """Equivalent potential temperature (K) at a pressure level.
+
+    Bolton (1980) end to end, through the same helpers the skew-T stack
+    already trusts: dewpoint by inverting Bolton's SVP, T_lcl by eq 15,
+    theta-e by eq 39. T in K, rh in %, level_pa in Pa."""
+    T = np.asarray(T, dtype='float64')
+    p = float(level_pa)
+    Td = _dewpoint_K(T, rh)
+    r = _mix_ratio(p, _svp_pa(Td))
+    return _theta_e_K(T, p, r, _tlcl_K(T, Td))
+
 def rh_from_temp_dewpoint(temp_f, dp_f):
     """2 m relative humidity (%) from temperature and dewpoint, both in °F.
 
@@ -16158,6 +16170,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         elif variable == 'moisture_advection': data = moisture_advection_gkghr(temp, rh, u, v, grid_x, grid_y, level)
         elif variable == 'dewpoint': data = compute_dewpoint(temp, rh)
         elif variable == 'temperature': data = temp - 273.15
+        elif variable == 'theta_e': data = compute_theta_e(temp, rh, level)
         elif variable == 'divergence': data = compute_divergence(u, v, grid_y, grid_x)
         elif variable == 'frontogenesis': data = frontogenesis_700hPa(temp, u, v, grid_y, grid_x, level_pa=level)
         else: data = np.zeros_like(grid_x)
@@ -16912,6 +16925,12 @@ def run_temp700():
 
 def run_temp850():
     run_upper_air_pipeline(85000, 'temperature', 'RdYlBu_r', 'RAP Analysis: 850-hPa Temperature and Heights', 'Temperature (°C)', np.arange(-27, 31, 3))
+
+def run_thetae850():
+    run_upper_air_pipeline(85000, 'theta_e', 'turbo', 'RAP Analysis: 850-hPa Theta-E and Heights', 'Theta-E (K)', np.arange(240, 381, 5))
+
+def run_thetae700():
+    run_upper_air_pipeline(70000, 'theta_e', 'turbo', 'RAP Analysis: 700-hPa Theta-E and Heights', 'Theta-E (K)', np.arange(250, 361, 5))
 
 def run_500wv():
     run_upper_air_pipeline(50000, 'vorticity', 'RdBu_r',
@@ -18537,6 +18556,8 @@ def main(argv=None):
     subparsers.add_parser('temp500', parents=[sector_parent], help='500 hPa Temperature')
     subparsers.add_parser('temp700', parents=[sector_parent], help='700 hPa Temperature')
     subparsers.add_parser('temp850', parents=[sector_parent], help='850 hPa Temperature')
+    subparsers.add_parser('thetae850', parents=[sector_parent], help='850 hPa Theta-E (equivalent potential temperature)')
+    subparsers.add_parser('thetae700', parents=[sector_parent], help='700 hPa Theta-E (equivalent potential temperature)')
     subparsers.add_parser('rh925', parents=[sector_parent], help='925 hPa Relative Humidity')
     subparsers.add_parser('rh850', parents=[sector_parent], help='850 hPa Relative Humidity')
     subparsers.add_parser('rh700', parents=[sector_parent], help='700 hPa Relative Humidity')
@@ -18721,6 +18742,8 @@ def main(argv=None):
         'temp500': run_temp500,
         'temp700': run_temp700,
         'temp850': run_temp850,
+        'thetae850': run_thetae850,
+        'thetae700': run_thetae700,
         '500wv': run_500wv,
         'rh925': run_rh925,
         'rh850': run_rh850,

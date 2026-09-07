@@ -257,7 +257,8 @@ def test_every_product_triple_matches_the_engines_own_chart():
     # and the derivations name real engine functions
     for fn in ("compute_wind_speed", "compute_vorticity", "compute_dewpoint",
                "temperature_advection_khr", "moisture_advection_gkghr",
-               "compute_divergence", "frontogenesis_700hPa"):
+               "compute_divergence", "frontogenesis_700hPa",
+               "compute_theta_e"):
         assert callable(getattr(wm, fn)), fn
 
 
@@ -1606,3 +1607,18 @@ def test_the_ecmwf_surface_dict_wears_the_blends_units(_clock, monkeypatch):
     assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6      # °F
     assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3          # kt
     assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6    # hPa
+
+
+def test_theta_e_is_boltons():
+    """compute_theta_e against Bolton eq 39 ballparks: a saturated 20 °C
+    parcel at 850 hPa carries ~360 K, and drying the air can only lower
+    it."""
+    t = np.full((4, 4), 293.15)
+    wet = wm.compute_theta_e(t, np.full((4, 4), 100.0), 85000)
+    assert 350.0 < float(wet[0, 0]) < 370.0
+    dry = wm.compute_theta_e(t, np.full((4, 4), 20.0), 85000)
+    assert np.all(dry < wet)
+    # and the globe's derivation is the engine's function, temp in K
+    got = fb_meso_global._derive("theta_e", 85000, None, None, None, None,
+                                 t, np.full((4, 4), 100.0))
+    assert np.allclose(got, wet)
