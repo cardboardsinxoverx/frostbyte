@@ -419,6 +419,74 @@ def test_the_coarse_stage_falls_back_down_the_pyramid(sm, anchored, tmp_path):
         f"the fallback served {got}, not the coarser level it had cached"
 
 
+def test_warmed_ground_stays_sharp_after_the_bucket_rolls(sm, tmp_path,
+                                                          monkeypatch):
+    """"i said the ENTIRE GLOBE." Making the whole planet sharp is only
+    possible if a tile outlives the ten-minute scan it was built for --
+    otherwise "sharp everywhere" would mean rebuilding the entire globe
+    every ten minutes, which cannot be done and is not what anybody wants:
+    browsing the South Atlantic needs the imagery to be THERE and to say
+    when it is from, not to be the current scan.
+
+    So the fallback stage reads the newest tile at each place whatever
+    bucket it came from -- and the world sheet under it the same way, or
+    the "instant" stage would spend half a minute rebuilding five birds'
+    worth of planet because the clock ticked."""
+    at = [datetime(2026, 9, 7, 6, 0)]
+    monkeypatch.setattr(GO, "_loop_anchor", lambda: at[0])
+    box = [-120.0, -60.0, -50.0, -20.0]
+    GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=box,
+                 frame_cache=str(tmp_path))
+    # ...the scan bucket rolls twice, and nothing is rebuilt for it
+    at[0] = datetime(2026, 9, 7, 6, 20)
+    calls = []
+    real = GO._imagery_mosaic
+
+    def _spy(extent, ppd, **kw):
+        calls.append(round(float(ppd), 1))
+        return real(extent, ppd, **kw)
+
+    with mock.patch.object(GO, "_imagery_mosaic", _spy):
+        out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY, focus=box,
+                           frame_cache=str(tmp_path),
+                           focus_cached_only=True)
+    assert calls == [], f"the fallback stage rebuilt {calls} after a roll"
+    assert out is not None, "the fallback stage lost the world sheet"
+    fine = [s for s in out["sheets"]
+            if abs(s["extent"][1] - s["extent"][0]) < 300]
+    assert fine, "warmed ground went blank when its bucket rolled"
+
+
+def test_superseded_tiles_are_pruned_by_place_not_by_age(tmp_path):
+    """What bounds a globe-wide warm to one globe's worth of disk. Once a
+    newer tile lands at the same place on the lattice the older file can
+    never be read again -- _tile_newest takes the newest -- so it goes,
+    however young it is. Pruning by age alone would keep a hundred tiles
+    every ten minutes for as long as the cap allowed."""
+    box = GO._focus_tile_box(1, 2, 1)
+    ppd = GO._focus_level_ppd(1)
+    for bucket in ("202609070600", "202609070610", "202609070620"):
+        GO._frame_cache_write(
+            str(tmp_path), "tile_img_1_2_1_" + bucket, box, ppd,
+            {"valid": bucket,
+             "sheets": [{"img": "AA", "valid": bucket, "source": "x",
+                         "extent": [round(v, 4) for v in box]}]})
+    # a DIFFERENT place, which must survive untouched
+    other = GO._focus_tile_box(1, 3, 1)
+    GO._frame_cache_write(str(tmp_path), "tile_img_1_3_1_202609070600",
+                          other, ppd,
+                          {"valid": "x", "sheets": [
+                              {"img": "AA", "valid": "x", "source": "x",
+                               "extent": [round(v, 4) for v in other]}]})
+    assert GO._tile_newest(str(tmp_path), "img", 1, 2, 1, box,
+                           ppd)["valid"] == "202609070620"
+    GO._frame_cache_prune(str(tmp_path))
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert left == ["tile_img_1_2_1_202609070620.json",
+                    "tile_img_1_3_1_202609070600.json"], left
+    assert GO._tile_newest(str(tmp_path), "img", 1, 2, 1, box, ppd) is not None
+
+
 def test_a_cached_world_still_guards_the_focus_sheet(sm, anchored, tmp_path):
     """The guard compares the fine sheet's coverage against the WORLD's, so
     a cached world has to carry its coverage or the guard silently stops

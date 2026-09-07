@@ -5095,12 +5095,14 @@ class SatRadGlobePanel(QWidget):
                     "🔎 Sharpening the view — showing what is already "
                     "built…")
 
-    # How deep the background warm fills the globe in. Level 1 is the whole
-    # planet at 17 px/deg -- measured live, 18 tiles in about six minutes,
-    # 34 MB -- which lifts EVERY view off the 6 px/deg world sheet instead
-    # of only the one being looked at. A level deeper is four times that
-    # and would still be running when the scan bucket rolled.
-    PREWARM_LEVEL = 1
+    # How deep the background warm fills the globe in. Level 2 is the whole
+    # planet at 34 px/deg — ninety-odd tiles, which is more than one scan
+    # bucket's worth of work and does not need to be: a warmed tile stays
+    # readable across buckets (fb_globe_overlays._tile_newest), so the warm
+    # DEEPENS the globe over a session instead of racing the clock and
+    # losing. Level 1 lands first and lifts the whole planet off the world
+    # sheet within minutes; level 2 fills in behind it.
+    PREWARM_LEVEL = 2
 
     def _maybe_prewarm(self):
         """Fill the rest of the globe in while nothing is being asked for.

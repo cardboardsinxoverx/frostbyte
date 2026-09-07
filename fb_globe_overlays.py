@@ -396,32 +396,95 @@ def _cov_unpack(rec):
         return None
 
 
-# Pyramid tiles age out FASTER than loop frames, and have to: a globe-wide
-# prewarm is ~34 MB a scan bucket at level 1 and four times that a level
-# deeper, so keeping three hours of them the way the loop keeps its frames
-# would be gigabytes of imagery nobody can see any more (the bucket it
-# belongs to is long gone). Forty minutes is the few buckets' worth that a
-# reader moving around still gets hits from.
-TILE_CACHE_MAX_AGE_S = 40 * 60
+# A tile only ages out once nothing is refreshing that ground at all --
+# superseded ones are dropped by POSITION instead (see _frame_cache_prune),
+# which is what keeps the cache to one globe's worth however long the warm
+# runs. Six hours is the floor for ground the warm has stopped reaching.
+TILE_CACHE_MAX_AGE_S = 6 * 3600
+
+
+def _tile_newest(cache_dir, tag, z, tx, ty, box, ppd):
+    """The newest cached tile for one place on the lattice, WHATEVER SCAN
+    BUCKET it came from, or None.
+
+    This is what lets the globe be sharp everywhere. A tile is pinned to a
+    ten-minute bucket because that is when the imagery changes, and if
+    that were also the only tile anyone could read, then "sharp
+    everywhere" would mean rebuilding the entire planet every ten minutes
+    -- which cannot be done and is not even wanted. Nobody browsing the
+    South Atlantic needs it to be the current scan; they need it to be
+    THERE and to say when it is from (every sheet carries its own valid
+    stamp, so it does).
+
+    So: the view in front of the reader is built fresh against the current
+    bucket, and everywhere else falls back to the newest tile on hand.
+    """
+    if not cache_dir:
+        return None
+    import glob
+    pat = os.path.join(cache_dir, "tile_%s_%d_%d_%d_*.json" % (tag, z, tx, ty))
+    try:
+        names = sorted(glob.glob(pat))
+    except OSError:
+        return None
+    for path in reversed(names):          # the bucket sorts as a timestamp
+        rec = _frame_cache_read(cache_dir,
+                                os.path.basename(path)[:-len(".json")],
+                                box, ppd)
+        if rec is not None:
+            sh = (rec.get("sheets") or [None])[0]
+            if sh is not None:
+                return sh
+    return None
 
 
 def _frame_cache_prune(cache_dir):
+    """Drop what nothing can read again.
+
+    Tiles are pruned BY POSITION rather than by age: once a newer tile
+    lands at the same place on the lattice, _tile_newest will always take
+    that one, so the older file is dead the moment it is superseded. That
+    is what bounds the cache to ONE GLOBE'S worth however long the warm
+    runs -- a hundred-odd tiles, not a hundred every ten minutes -- and it
+    is what makes a globe-wide warm affordable at all.
+    """
     if not cache_dir:
         return
     import time as _t
     now = _t.time()
     try:
-        for fn in os.listdir(cache_dir):
-            p = os.path.join(cache_dir, fn)
-            cap = (TILE_CACHE_MAX_AGE_S if fn.startswith("tile_")
-                   else FRAME_CACHE_MAX_AGE_S)
-            try:
-                if now - os.path.getmtime(p) > cap:
-                    os.unlink(p)
-            except OSError:
-                pass
+        names = os.listdir(cache_dir)
     except OSError:
-        pass
+        return
+
+    def _place(fn):
+        """(place, bucket) for a tile file — everything but the trailing
+        bucket names where it sits."""
+        if not (fn.startswith("tile_") and fn.endswith(".json")):
+            return None
+        stem = fn[:-len(".json")].rsplit("_", 1)
+        return tuple(stem) if len(stem) == 2 else None
+
+    newest = {}
+    for fn in names:
+        got = _place(fn)
+        if got and (got[0] not in newest or got[1] > newest[got[0]]):
+            newest[got[0]] = got[1]
+    for fn in names:
+        p = os.path.join(cache_dir, fn)
+        got = _place(fn)
+        try:
+            if got is not None:
+                if newest.get(got[0]) != got[1]:
+                    os.unlink(p)           # superseded where it stands
+                    continue
+                cap = TILE_CACHE_MAX_AGE_S
+            else:
+                cap = FRAME_CACHE_MAX_AGE_S
+            if now - os.path.getmtime(p) > cap:
+                os.unlink(p)
+        except OSError:
+            pass
 
 # Where the cloud fades in and where it goes solid, in degrees C.
 #
@@ -1454,8 +1517,13 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
     if _focus_level_ppd(z) <= SAT_PPD * 1.5:
         return []                  # the world sheet already reads this well
 
-    def _collect(level):
-        """(cached sheets, tiles still to build) for one pyramid level."""
+    def _collect(level, any_bucket=False):
+        """(cached sheets, tiles still to build) for one pyramid level.
+
+        `any_bucket` takes the newest tile at each place whatever scan it
+        came from -- what the fallback stage reads, so ground the warm
+        filled in twenty minutes ago is still sharp ground rather than
+        nothing. The view's own fetch stays on the current bucket."""
         lppd = _focus_level_ppd(level)
         have, need = [], []
         for tx, ty in _focus_tiles_for(focus, level):
@@ -1465,6 +1533,13 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
             if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
                 continue
             name = "tile_%s_%d_%d_%d_%s" % (tag, level, tx, ty, bucket)
+            if any_bucket:
+                sh = _tile_newest(cache_dir, tag, level, tx, ty, box, lppd)
+                if sh is not None:
+                    have.append(sh)
+                    continue
+                need.append((name, box))
+                continue
             hit = _frame_cache_read(cache_dir, name, box, lppd)
             if hit is not None:
                 sh = (hit.get("sheets") or [None])[0]
@@ -1487,7 +1562,7 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
         for level in range(z, -1, -1):
             if _focus_level_ppd(level) <= SAT_PPD * 1.5:
                 break
-            have, _need = _collect(level)
+            have, _need = _collect(level, any_bucket=True)
             if have:
                 return have
         return []
@@ -1617,6 +1692,37 @@ def _focus_ppd(box, world_ppd=SAT_PPD, native=SAT_NATIVE_PPD):
 # that, so a tile centred past this is a tile that would come back empty
 # and be rebuilt empty on the next pass.
 PREWARM_MAX_LAT = 72.0
+# How stale a tile may be before the warm rebuilds it. The warm's job is
+# to make the whole globe SHARP, not to hold it all at the current scan --
+# nothing can, and nobody browsing the South Atlantic needs it to be (the
+# sheet carries its own valid stamp either way). So ground that already
+# has a reasonably recent tile is left alone and the warm spends its time
+# going DEEPER, or filling in ground that has none at all.
+PREWARM_FRESH_S = 30 * 60
+
+
+def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S):
+    """Does this place on the lattice already hold a tile younger than
+    `within`? Read off the BUCKET in the filename rather than the file's
+    mtime: the bucket is the minute of sky the tile shows, which is the
+    thing the warm is deciding about."""
+    if not cache_dir:
+        return False
+    import glob
+    try:
+        names = glob.glob(os.path.join(
+            cache_dir, "tile_%s_%d_%d_%d_*.json" % (tag, z, tx, ty)))
+    except OSError:
+        return False
+    if not names:
+        return False
+    newest = max(os.path.basename(n)[:-len(".json")].rsplit("_", 1)[-1]
+                 for n in names)
+    try:
+        when = datetime.strptime(newest, "%Y%m%d%H%M")
+    except ValueError:
+        return False
+    return (_loop_anchor() - when).total_seconds() < within
 
 
 def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
@@ -1681,8 +1787,7 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
                 if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
                     continue
                 name = "tile_%s_%d_%d_%d_%s" % (tag, z, tx, ty, bucket)
-                if _frame_cache_read(cache_dir, name, box,
-                                     _focus_level_ppd(z)) is not None:
+                if _tile_is_fresh(cache_dir, tag, z, tx, ty):
                     continue
                 sh = _build_focus_tile(
                     name, box, _focus_level_ppd(z),
@@ -1698,7 +1803,34 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
     return built
 
 
-def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles):
+def _world_newest(cache_dir, tag, ext, ppd):
+    """The newest cached world record whatever bucket it came from.
+
+    The fallback stage's world sheet. Its whole job is to be INSTANT --
+    it is what goes up while the real pass is still fetching -- and
+    rebuilding the five-bird world mosaic because the scan bucket happened
+    to roll a minute ago costs half a minute and answers a question nobody
+    asked. The sheet carries its own valid stamp, so an older one is
+    honest rather than wrong."""
+    if not cache_dir:
+        return None
+    import glob
+    try:
+        names = sorted(glob.glob(
+            os.path.join(cache_dir, "world_%s_*.json" % tag)))
+    except OSError:
+        return None
+    for path in reversed(names):
+        rec = _frame_cache_read(cache_dir,
+                                os.path.basename(path)[:-len(".json")],
+                                ext, ppd)
+        if rec is not None and rec.get("cov"):
+            return rec
+    return None
+
+
+def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
+                any_bucket=False):
     """The coarse world sheet, CACHED PER SCAN BUCKET, as
     (sheet, birds, stamps, fits, coverage).
 
@@ -1717,15 +1849,22 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles):
     because the focus tiles are checked against it (see _focus_pyramid)
     and a cached world without it would silently stop guarding them.
     """
-    name = "world_%s_%s" % ("img" if imagery else "cloud",
-                            _loop_anchor().strftime("%Y%m%d%H%M"))
+    tag = "img" if imagery else "cloud"
+    name = "world_%s_%s" % (tag, _loop_anchor().strftime("%Y%m%d%H%M"))
     hit = _frame_cache_read(cache_dir, name, ext, ppd)
+    if hit is None and any_bucket:
+        hit = _world_newest(cache_dir, tag, ext, ppd)
     if hit is not None and hit.get("cov"):
         world = (hit.get("sheets") or [None])[0]
         cov = _cov_unpack(hit["cov"])
         got = list(hit.get("birds") or [])
         if world is not None and cov is not None and got:
             return world, got, list(hit.get("stamps") or []), {}, cov
+    if any_bucket:
+        # The fallback stage never builds. If there is nothing cached at
+        # all this is a genuinely cold start, and the real pass behind it
+        # is the answer.
+        return None, [], [], {}, None
     sheet, got, stamps, fits, cov = mosaic(ext, ppd, max_tiles)
     if not got:
         return None, [], [], {}, None
@@ -1785,7 +1924,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
 
     ext = list(extent or WORLD_EXTENT)
     world, got, stamps, fits, cov = _world_pass(
-        ext, ppd, _mosaic, src_of, imagery, frame_cache, max_tiles)
+        ext, ppd, _mosaic, src_of, imagery, frame_cache, max_tiles,
+        any_bucket=focus_cached_only)
     if not got:
         return None
     sheets = []
