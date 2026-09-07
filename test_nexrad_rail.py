@@ -92,63 +92,65 @@ def test_one_selection_across_every_band():
         win._pick_nexrad_product(prior, save=False)
 
 
-def test_generate_routes_by_mode():
-    """One Generate, two engines: NEXRAD mode spawns radar_nexrad.py with
-    site/product/count; Mosaics mode spawns radar_mrms.py exactly as it
-    always did."""
+def test_nexrad_is_a_view_not_a_file():
+    """Evan: "a product like College of DuPage has it on their site, not
+    something that makes a file." So NEXRAD mode has NO Generate, a run
+    request loads the pane instead of spawning a job, and picking a product
+    IS the request — while the Mosaics mode keeps its Generate-and-file
+    path exactly as it was."""
     win = window()
-    launched = []
+    launched, loads = [], []
     real_spawn = win._spawn_job
+    real_reload = win._nexrad_panel_reload
     win._spawn_job = lambda cmd, *a, **k: launched.append(
-        ([str(c) for c in cmd], k))
+        [str(c) for c in cmd])
+    win._nexrad_panel_reload = lambda force=False: loads.append(force)
     prior_prod = win._radar_nexrad_prod
-    prior_count = win._radar_nexrad_count
     try:
-        win._pick_nexrad_product("N0X", save=False)
-        win._pick_nexrad_count(48, save=False)
-        win.radar_site.setCurrentText("KLOT — Chicago, IL")
+        # No Generate button lives in the NEXRAD box.
+        from PyQt6.QtWidgets import QPushButton
+        assert not [b for b in win.radar_nexrad_box.findChildren(QPushButton)
+                    if b.objectName() == "NexGo"]
 
-        win.radar_nexrad_loop.setChecked(True)
+        # A run request (recents, shortcuts) loads the pane, files nothing.
         win.on_run_radar()
-        cmd, kw = launched[-1]
-        assert cmd[1].endswith("radar_nexrad.py")
-        assert cmd[2] == "KLOT" and cmd[3] == "N0X"
-        assert cmd[cmd.index("--frames") + 1] == "48"
-        assert "--animate" in cmd and kw.get("want_anim")
+        assert loads and not launched
 
-        win.radar_nexrad_loop.setChecked(False)
-        win.on_run_radar()
-        cmd, kw = launched[-1]
-        assert "--animate" not in cmd
-        assert kw.get("output_image_name", "").endswith(".png")
+        # Clicking a product button is the COD click: it loads.
+        loads.clear()
+        win._nexrad_prod_btns["N0C"].click()
+        assert loads
+        assert win._radar_nexrad_prod == "N0C"
 
-        # The Warnings switch reaches the argv the same way the mosaics' does.
-        win.radar_nexrad_wwa.setChecked(False)
-        win.on_run_radar()
-        cmd, _kw = launched[-1]
-        assert "--no-wwa" in cmd
-        win.radar_nexrad_wwa.setChecked(True)
-
-        # Style: Simple is the renderer's default and says nothing; only
-        # Broadcast rides the argv (Evan: no header, no output theme —
-        # "just keep the bottom bar").
-        assert win.radar_nexrad_style.currentText() == "Simple"
-        assert "--style" not in cmd
-        win.radar_nexrad_style.setCurrentText("Broadcast (TV)")
-        win.on_run_radar()
-        cmd, _kw = launched[-1]
-        assert cmd[cmd.index("--style") + 1] == "tv"
-        win.radar_nexrad_style.setCurrentText("Simple")
-
+        # Mosaics keep the old engine and its file products.
         win._set_radar_mode("mosaic", save=False)
+        loads.clear()
         win.on_run_radar()
-        cmd, _kw = launched[-1]
-        assert cmd[1].endswith("radar_mrms.py")
+        assert launched and launched[-1][1].endswith("radar_mrms.py")
+        assert not loads
     finally:
         win._spawn_job = real_spawn
-        win.radar_nexrad_loop.setChecked(True)
+        win._nexrad_panel_reload = real_reload
         win._pick_nexrad_product(prior_prod, save=False)
-        win._pick_nexrad_count(prior_count, save=False)
+        win._set_radar_mode("nexrad", save=False)
+
+
+def test_the_nexrad_pane_owns_the_radar_page():
+    """While the site browser is the mode, the Radar page IS COD's product
+    view: the pane fronts it whatever the globe/sectors choice says, and
+    flipping to Mosaics hands the page back to the picker pair. A hidden
+    pane never spawns a render — the reload waits for its first show."""
+    win = window()
+    try:
+        win._set_radar_mode("nexrad", save=False)
+        assert not win.nexrad_viewer.isHidden()
+        assert win.radar_map_panel.isHidden()
+        win._set_radar_mode("mosaic", save=False)
+        assert win.nexrad_viewer.isHidden()
+        # The window is offscreen and never shown, so the mode flip above
+        # must NOT have started a --panel process.
+        assert win._nexrad_proc is None
+    finally:
         win._set_radar_mode("nexrad", save=False)
 
 

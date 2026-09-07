@@ -1,6 +1,7 @@
 """The NEXRAD dual-pol browser's render side: the COD product menu, the
 colortables, the VAD parser and the fetch windowing — everything that can be
 pinned without a wire."""
+import os
 import datetime as _dt
 
 import pytest
@@ -169,6 +170,20 @@ def test_main_refuses_unknown_site_and_product(capsys):
         rn.main(["KLOT", "Q9Q"])
     err = capsys.readouterr().err
     assert "Unknown" in err
+
+
+def test_panel_cache_slots_key_on_the_warning_overlay():
+    """A scan with the WWA polygons baked on is a different picture from
+    the same scan without them — flipping the switch must not replay the
+    wrong cache slot."""
+    v = _dt.datetime(2026, 9, 7, 11, 5, tzinfo=_dt.timezone.utc)
+    w = rn.panel_frame_path('KLOT', 'N0B', v, True)
+    nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
+    assert w != nw
+    assert os.path.basename(w) == "klot_n0b_20260907_1105_w.png"
+    assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw.png"
+    # ...and the slots live in the CACHE, never the output tree.
+    assert f"{os.sep}cache{os.sep}" in w or "cache" in w.split(os.sep)
 
 
 def test_simple_is_the_default_style():

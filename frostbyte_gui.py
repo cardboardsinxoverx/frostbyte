@@ -1116,9 +1116,10 @@ SATRAD_SUBTAB_HINTS = {
                  "renders the full product or an animation.",
     "Radar": "Radar — a single WSR-88D at full dual-pol depth (reflectivity, "
              "velocity, SRM, ZDR, CC, KDP, precip, VIL, echo tops, VWP, HHC "
-             "— the COD NEXLAB menu), or the Mosaics option: NOAA MRMS for "
-             "the US plus the RainViewer worldwide composite. Both share "
-             "the same 🌍 globe / 🗺 sector picker pair as Satellite.",
+             "— the COD NEXLAB menu). Picking a product LOADS it into the "
+             "pane, newest scan first, and ▶ plays the loop — nothing is "
+             "filed. The Mosaics option (NOAA MRMS + RainViewer worldwide) "
+             "keeps the 🌍 globe / 🗺 sector picker pair and Generate.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -8112,6 +8113,216 @@ class CommandPalette(QDialog):
         return super().eventFilter(obj, ev)
 
 
+class NexradSiteViewer(QWidget):
+    """The Radar page's NEXRAD pane: COD's product view, in the app.
+
+    Evan: "it should be a product like College of DuPage has it on their
+    site, not something that makes a file." So picking a tilt LOADS it —
+    radar_nexrad.py --panel renders the scans into the shared cache and
+    speaks one PANEL_FRAME line per picture; this pane shows each as it
+    lands (newest first, the loop deepening backward behind it) under
+    NEXLAB's bottom bar: the product/valid line, ◀◀ ▶ ▶▶ and the cyan
+    scrub track with its frame pill. Nothing is written to the output
+    tree and no job enters the Jobs dock; a product browsed before
+    replays from cache before a new pixel is drawn.
+
+    The pane owns only display state. WHAT to load (site, product, count,
+    warnings) belongs to the rail; the launcher starts the --panel process
+    and feeds frames in through add_frame()."""
+
+    _PIX_CACHE_MAX = 48       # decoded frames held; 200-frame loops re-decode
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.on_first_show = None      # launcher hook: load on first look
+        self._shown_once = False
+        self._frames = []              # [(valid_iso, path)] oldest -> newest
+        self._pix = {}                 # path -> QPixmap, capped
+        self._idx = -1
+        self._fps = 8
+        self._playing = False
+        self._done = False
+        self._title = ""
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._advance)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        self._img = QLabel()
+        self._img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._img.setStyleSheet("background:#000;")
+        self._img.setMinimumSize(200, 200)
+        self._img.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                QSizePolicy.Policy.Expanding)
+        v.addWidget(self._img, 1)
+
+        bar = QWidget()
+        bar.setStyleSheet(
+            "background:#000;"
+            "QLabel { color:#00BFFF; font-family:monospace; }")
+        bv = QVBoxLayout(bar)
+        bv.setContentsMargins(6, 2, 6, 4)
+        bv.setSpacing(2)
+        self._info = QLabel("pick a product on the rail")
+        self._info.setStyleSheet("color:#00BFFF; font-family:monospace;"
+                                 "font-size:11px; background:#000;")
+        self._info.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bv.addWidget(self._info)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+
+        def _mk(text, cb, tip):
+            b = QPushButton(text)
+            b.setFixedWidth(34)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.setStyleSheet("QPushButton { background:#10161d; color:#00BFFF;"
+                            "border:1px solid #1e2833; padding:2px; }"
+                            "QPushButton:hover { background:#1a2430; }")
+            b.clicked.connect(cb)
+            row.addWidget(b)
+            return b
+
+        _mk("◀◀", lambda: self._step(-1), "One scan back (parks the loop)")
+        self._play_btn = _mk("▶", self._toggle_play,
+                             "Play / pause the loop of loaded scans")
+        _mk("▶▶", lambda: self._step(1), "One scan forward (parks the loop)")
+        self._slider = QSlider(Qt.Orientation.Horizontal)
+        self._slider.setStyleSheet(
+            "QSlider::groove:horizontal { background:#0a3742; height:8px; }"
+            "QSlider::sub-page:horizontal { background:#00BFFF; height:8px; }"
+            "QSlider::handle:horizontal { background:#e6f7ff; width:10px;"
+            " margin:-3px 0; }")
+        self._slider.setToolTip("Scrub the loop — reading one frame is not "
+                                "playing, so scrubbing parks it")
+        self._slider.sliderMoved.connect(self._scrubbed)
+        self._slider.setRange(0, 0)
+        row.addWidget(self._slider, 1)
+        self._pill = QLabel("–/–")
+        self._pill.setStyleSheet("color:#e6f7ff; font-family:monospace;"
+                                 "font-size:11px; background:#000;")
+        row.addWidget(self._pill)
+        self._status = QLabel("")
+        self._status.setStyleSheet("color:#5a7a8a; font-family:monospace;"
+                                   "font-size:10px; background:#000;")
+        row.addWidget(self._status)
+        bv.addLayout(row)
+        v.addWidget(bar)
+
+    # ---- lifecycle -------------------------------------------------------
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self._shown_once:
+            self._shown_once = True
+            if self.on_first_show is not None:
+                QTimer.singleShot(0, self.on_first_show)
+
+    def begin(self, title):
+        """A new product was picked: forget the old loop, wait for frames."""
+        self.stop_playback()
+        self._frames = []
+        self._pix.clear()
+        self._idx = -1
+        self._done = False
+        self._title = title
+        self._info.setText(title)
+        self._slider.setRange(0, 0)
+        self._pill.setText("–/–")
+        self._status.setText("loading…")
+        self._img.setPixmap(QPixmap())
+        self._img.setText("")
+
+    def add_frame(self, valid_iso, path):
+        """One rendered scan arrived. Frames come newest-first while the
+        backfill runs, so they are kept sorted by valid time; the display
+        follows the NEWEST frame until someone parks the loop or plays."""
+        if any(p == path for _v, p in self._frames):
+            return
+        self._frames.append((valid_iso or "", path))
+        self._frames.sort(key=lambda vp: vp[0])
+        self._slider.setRange(0, len(self._frames) - 1)
+        if not self._playing:
+            self._show(len(self._frames) - 1)
+        n = len(self._frames)
+        self._status.setText(f"{n} scan{'s' if n != 1 else ''} loaded")
+
+    def finish(self, note=""):
+        self._done = True
+        self._status.setText(note or f"{len(self._frames)} scans · ▶ plays")
+
+    def set_status(self, text):
+        self._status.setText(text)
+
+    def set_fps(self, fps):
+        self._fps = max(1, min(30, int(fps)))
+        if self._playing:
+            self._timer.start(int(1000 / self._fps))
+
+    def frame_count(self):
+        return len(self._frames)
+
+    def stop_playback(self):
+        self._playing = False
+        self._timer.stop()
+        self._play_btn.setText("▶")
+
+    # ---- display ---------------------------------------------------------
+    def _pixmap(self, path):
+        pm = self._pix.get(path)
+        if pm is None:
+            pm = QPixmap(path)
+            if len(self._pix) >= self._PIX_CACHE_MAX:
+                self._pix.pop(next(iter(self._pix)))
+            self._pix[path] = pm
+        return pm
+
+    def _show(self, idx):
+        if not self._frames:
+            return
+        idx = max(0, min(idx, len(self._frames) - 1))
+        self._idx = idx
+        _valid, path = self._frames[idx]
+        pm = self._pixmap(path)
+        if not pm.isNull():
+            self._img.setPixmap(pm.scaled(
+                self._img.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation))
+        self._slider.blockSignals(True)
+        self._slider.setValue(idx)
+        self._slider.blockSignals(False)
+        self._pill.setText(f"{idx + 1}/{len(self._frames)}")
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._idx >= 0:
+            self._show(self._idx)
+
+    # ---- the loop --------------------------------------------------------
+    def _toggle_play(self):
+        if self._playing:
+            self.stop_playback()
+            return
+        if len(self._frames) < 2:
+            return
+        self._playing = True
+        self._play_btn.setText("⏸")
+        self._timer.start(int(1000 / self._fps))
+
+    def _advance(self):
+        if not self._frames:
+            return
+        self._show((self._idx + 1) % len(self._frames))
+
+    def _step(self, d):
+        self.stop_playback()
+        self._show(self._idx + d)
+
+    def _scrubbed(self, value):
+        self.stop_playback()
+        self._show(value)
+
+
 class WeatherLauncherApp(QMainWindow):
     # Marshals an arbitrary callable onto the GUI thread (replaces tk .after(0)).
     sig_invoke = pyqtSignal(object)
@@ -10500,7 +10711,8 @@ class WeatherLauncherApp(QMainWindow):
         # inheriting the teardown. The time rail's frame build is that
         # third rota, and it inherits exactly this way.
         for _attr in ("_globe_auto_proc", "_globe_overlay_proc",
-                      "_globe_frame_proc", "_satrad_boot_warm"):
+                      "_globe_frame_proc", "_satrad_boot_warm",
+                      "_nexrad_proc"):
             gproc = getattr(self, _attr, None)
             if gproc is None:
                 continue
@@ -15324,6 +15536,19 @@ class WeatherLauncherApp(QMainWindow):
         self.satrad_globe = None             # the panel, once built
         sub.currentChanged.connect(lambda _i: self._rehome_satrad_globe())
 
+        # The NEXRAD pane: COD's product view, the Radar page's center
+        # while the site browser is the mode. Appended like the globe
+        # hosts — a third visibility-swapped occupant, never a stack, for
+        # the same picker-path reason. It loads on its first show (not at
+        # construction: a hidden tab must not spawn a render process).
+        self.nexrad_viewer = NexradSiteViewer()
+        self.nexrad_viewer.hide()
+        self.nexrad_viewer.on_first_show = self._nexrad_panel_reload
+        rv.addWidget(self.nexrad_viewer, 1)
+        self._nexrad_proc = None
+        self._nexrad_buf = ""
+        self._nexrad_panel_sig = None
+
         # 🌍 on each map's own header row, beside ⧉ Pop out (added below,
         # so Pop out keeps the right edge): the flat picker's door to the
         # globe view.
@@ -15366,6 +15591,12 @@ class WeatherLauncherApp(QMainWindow):
         # main window is on screen, and a child window that opens before its
         # parent lands wherever the window manager feels like.
         QTimer.singleShot(0, self._restore_map_popouts)
+
+        # Settle the center panes now every occupant exists: the mode was
+        # applied while the card built, before the map panels and the
+        # NEXRAD pane were constructed, so the Radar page's third occupant
+        # would otherwise stay hidden until the first view flip.
+        self._apply_satrad_view()
 
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
@@ -16847,40 +17078,29 @@ class WeatherLauncherApp(QMainWindow):
             cg.setColumnStretch(col, 1)
         nv.addWidget(cgrid_host)
 
+        # No Generate here, and nothing lands in the output tree — picking
+        # a product LOADS it into the pane, the way COD's page works
+        # (Evan: "a product like College of DuPage has it on their site,
+        # not something that makes a file"). FPS paces the pane's ▶ loop;
+        # Warnings re-renders the scans with the polygons baked on.
         orow = _hrow(nv, flow=True)
-        orow.addWidget(QLabel("Style"))
-        self.radar_nexrad_style = _combo(["Simple", "Broadcast (TV)"],
-                                         "Simple", width=118)
-        self.radar_nexrad_style.setToolTip(
-            "Simple (default): the maximized radar picture itself — the "
-            "COD-style data bar along its foot is the only caption, the "
-            "scale rides inside the right edge, and none of the plate "
-            "chrome comes along. Broadcast (TV): the glass-framed plate "
-            "the rest of the suite ships, banner and all.")
-        orow.addWidget(self.radar_nexrad_style)
-        self.radar_nexrad_loop = _switch("Loop")
-        self.radar_nexrad_loop.setChecked(True)
-        self.radar_nexrad_loop.setToolTip(
-            "On: render the picked number of scans as an animation (full-res "
-            "loop + MP4, like the mosaics' Animate). Off: just the latest "
-            "scan as a still. VWP ignores this — its one image already IS "
-            "the time axis.")
-        orow.addWidget(self.radar_nexrad_loop)
         orow.addWidget(QLabel("FPS"))
         self.radar_nexrad_fps = _entry(width=46, text="8")
+        self.radar_nexrad_fps.setToolTip(
+            "How fast the pane's ▶ loop plays, frames per second.")
+        self.radar_nexrad_fps.textChanged.connect(self._on_nexrad_fps)
         orow.addWidget(self.radar_nexrad_fps)
         self.radar_nexrad_wwa = _switch("Warnings", width=90)
         self.radar_nexrad_wwa.setChecked(True)
         self.radar_nexrad_wwa.setToolTip(
-            "Overlay active NWS Watch/Warning/Advisory polygons from "
-            "api.weather.gov, with the hazard key under the map — same "
-            "overlay the mosaics carry.")
+            "Draw active NWS Watch/Warning/Advisory polygons from "
+            "api.weather.gov on every scan — same overlay the mosaics "
+            "carry. Flipping it re-renders the loaded product.")
+        self.radar_nexrad_wwa.toggled.connect(
+            lambda _on: self._nexrad_panel_reload())
         orow.addWidget(self.radar_nexrad_wwa)
-
-        ngrow = _hrow(nv, flow=True)
-        _nex_gen = _btn("Generate", self.on_run_radar, width=110)
-        _nex_gen.setObjectName("NexGo")
-        ngrow.addWidget(_nex_gen)
+        self.radar_site.currentTextChanged.connect(
+            lambda _t: self._nexrad_panel_reload())
 
         # --- Mosaics: the secondary mode ---------------------------------
         mos = QWidget()
@@ -16964,6 +17184,12 @@ class WeatherLauncherApp(QMainWindow):
         self.radar_mosaic_box.setVisible(mode == "mosaic")
         for key, b in self._radar_mode_btns.items():
             b.setChecked(key == mode)
+        # The center pane follows the mode: NEXRAD fronts the site viewer,
+        # Mosaics hands the page back to the globe / sector-picker pair.
+        self._apply_satrad_view()
+        self._rehome_satrad_globe()
+        if mode == "nexrad":
+            self._nexrad_panel_reload()
         if save:
             try:
                 self._update_config(radar_mode=mode)
@@ -16979,6 +17205,10 @@ class WeatherLauncherApp(QMainWindow):
         for c, b in self._nexrad_prod_btns.items():
             b.setChecked(c == code)
         if save:
+            # save=True is the finger on the button — COD loads on click,
+            # so the pick IS the request. Build-time restores (save=False)
+            # only set state; the pane loads on its first show instead.
+            self._nexrad_panel_reload()
             try:
                 self._update_config(radar_nexrad_prod=code)
             except Exception:                            # noqa: BLE001
@@ -16991,6 +17221,7 @@ class WeatherLauncherApp(QMainWindow):
         for k, b in self._nexrad_count_btns.items():
             b.setChecked(k == n)
         if save:
+            self._nexrad_panel_reload()
             try:
                 self._update_config(radar_nexrad_count=n)
             except Exception:                            # noqa: BLE001
@@ -22565,7 +22796,12 @@ class WeatherLauncherApp(QMainWindow):
         hosts = getattr(self, "_satrad_globe_hosts", None)
         if panel is None or not hosts:
             return
-        host = hosts.get(self._satrad_page_key())
+        key = self._satrad_page_key()
+        if key == "radar" and getattr(self, "_radar_mode", "nexrad") == "nexrad":
+            # The NEXRAD pane fronts this page; the globe stays where it
+            # is (its host here is hidden — see _apply_satrad_view).
+            return
+        host = hosts.get(key)
         if host is None:
             return
         if panel.parentWidget() is not host:
@@ -22596,18 +22832,29 @@ class WeatherLauncherApp(QMainWindow):
     def _apply_satrad_view(self):
         """Show the chosen instrument on BOTH pages, by visibility rather
         than a stacked widget — the panels keep their layout slot, so the
-        path-keyed picker state keeps every saved value."""
+        path-keyed picker state keeps every saved value.
+
+        The Radar page has a third occupant: while the NEXRAD site browser
+        is the mode, the page IS COD's product view — the site pane fronts
+        it whatever the 🌍/🗺 choice says, and the globe/sector pair serves
+        the Mosaics mode. The Satellite page never changes shape here."""
         hosts = getattr(self, "_satrad_globe_hosts", None)
         if not hosts:
             return
         globe_up = (getattr(self, "_satrad_view", "globe") == "globe"
                     and getattr(self, "satrad_globe", None) is not None)
-        for panel in (getattr(self, "sat_map_panel", None),
-                      getattr(self, "radar_map_panel", None)):
-            if panel is not None and not panel.popped_out:
-                panel.setVisible(not globe_up)
-        for host in hosts.values():
-            host.setVisible(globe_up)
+        nexrad_up = (getattr(self, "_radar_mode", "nexrad") == "nexrad"
+                     and getattr(self, "nexrad_viewer", None) is not None)
+        sat_panel = getattr(self, "sat_map_panel", None)
+        if sat_panel is not None and not sat_panel.popped_out:
+            sat_panel.setVisible(not globe_up)
+        rad_panel = getattr(self, "radar_map_panel", None)
+        if rad_panel is not None and not rad_panel.popped_out:
+            rad_panel.setVisible(not globe_up and not nexrad_up)
+        for hkey, host in hosts.items():
+            host.setVisible(globe_up and not (hkey == "radar" and nexrad_up))
+        if getattr(self, "nexrad_viewer", None) is not None:
+            self.nexrad_viewer.setVisible(nexrad_up)
 
     def _tropical_globe_host(self, name):
         """Put the storm globe in the Tropical tab, built on first arrival.
@@ -26234,8 +26481,11 @@ class WeatherLauncherApp(QMainWindow):
     _RADAR_CUSTOM_ITEM = "custom (map)"
 
     def on_run_radar(self):
+        # NEXRAD mode has no Generate and makes no file — a run request
+        # (recents, shortcuts) just loads the picked product into the pane,
+        # exactly what clicking its button does.
         if getattr(self, "_radar_mode", "nexrad") == "nexrad":
-            self._run_radar_nexrad()
+            self._nexrad_panel_reload(force=True)
             return
         region = self._radar_region_key()
         extent = label = None
@@ -26289,45 +26539,106 @@ class WeatherLauncherApp(QMainWindow):
                    "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
-    def _run_radar_nexrad(self):
-        """Spawn radar_nexrad.py: the picked site + product + image count.
-        Loop on renders the count as an animation (same ANIM_* manifest the
-        MRMS loops emit, so the flip-player just works); Loop off renders
-        the latest scan. NVW always renders its one time-height wall — the
-        count picks how many volume scans wide it is."""
+    def _nexrad_panel_reload(self, force=False):
+        """Load the rail's picked site/product/count into the NEXRAD pane —
+        the COD click. No job, no output file: radar_nexrad.py --panel
+        renders into the shared cache and narrates PANEL_FRAME lines; the
+        pane draws them as they land.
+
+        Held while the pane cannot be seen (hidden tab, mosaic mode, the
+        window still building): the pane's first show fires this again, so
+        a session never pays for a render nobody is looking at."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return
+        if getattr(self, "_radar_mode", "nexrad") != "nexrad":
+            return
+        if not viewer.isVisible():
+            self._nexrad_panel_sig = None    # stale — reload on first show
+            return
         icao = self.radar_site.currentText().split("—")[0].strip().upper()
         if icao not in NEXRAD_SITES:
-            self._error("Pick a NEXRAD site first.", title="Radar")
+            viewer.set_status("pick a site")
             return
         code = getattr(self, "_radar_nexrad_prod", "N0B")
         n = getattr(self, "_radar_nexrad_count", 24)
-        script = SCRIPT_FILES["radar_nexrad"]
-        extra = []
-        if not self.radar_nexrad_wwa.isChecked():
-            extra += ["--no-wwa"]
-        # The default says nothing (simple IS the renderer's default) —
-        # same contract as the satellite card's Style combo.
-        if self.radar_nexrad_style.currentText() != "Simple":
-            extra += ["--style", "tv"]
-        tag = f"{icao.lower()}_{code.lower()}"
-        if code != "NVW" and self.radar_nexrad_loop.isChecked():
-            try:
-                fps = int(self.radar_nexrad_fps.text())
-            except (ValueError, TypeError):
-                fps = 8
-            fps = max(1, min(30, fps))
-            out_dir = os.path.join(self._out_dir("radar_nexrad"),
-                                   f"anim_nexrad_{tag}")
-            cmd = [sys.executable, script, icao, code, *extra,
-                   "--animate", "--frames", str(n), "--fps", str(fps),
-                   "--out", out_dir]
-            self._spawn_job(cmd, want_anim=True)
-        else:
-            out = os.path.join(self._out_dir("radar_nexrad"),
-                               f"radar_nexrad_{tag}.png")
-            cmd = [sys.executable, script, icao, code, *extra,
-                   "--frames", str(n), "--out", out]
-            self._spawn_job(cmd, output_image_name=out)
+        wwa = self.radar_nexrad_wwa.isChecked()
+        sig = (icao, code, n, wwa)
+        if not force and sig == self._nexrad_panel_sig and viewer.frame_count():
+            return                           # already showing exactly this
+        self._nexrad_panel_sig = sig
+        self._nexrad_stop_proc()
+        label = dict((c, f"{sec.split(':')[0]}")
+                     for sec, entries in self.NEXRAD_PRODUCT_MENU
+                     for c, _b in entries)[code]
+        viewer.begin(f"{icao} · {label} ({code}) · last {n} scans")
+        viewer.set_fps(self._nexrad_fps_value())
+
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_nexrad_panel_output)
+        proc.finished.connect(self._on_nexrad_panel_finished)
+        self._nexrad_proc = proc
+        self._nexrad_buf = ""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              SCRIPT_FILES["radar_nexrad"])
+        args = [script, icao, code, "--panel", "--frames", str(n)]
+        if not wwa:
+            args.append("--no-wwa")
+        proc.start(sys.executable, args)
+
+    def _nexrad_fps_value(self):
+        try:
+            return max(1, min(30, int(self.radar_nexrad_fps.text())))
+        except (ValueError, TypeError):
+            return 8
+
+    def _on_nexrad_fps(self, _text):
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None:
+            viewer.set_fps(self._nexrad_fps_value())
+
+    def _nexrad_stop_proc(self):
+        proc = getattr(self, "_nexrad_proc", None)
+        self._nexrad_proc = None
+        if proc is None:
+            return
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.finished.disconnect()
+        except Exception:                                # noqa: BLE001
+            pass
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+
+    def _on_nexrad_panel_output(self):
+        proc = self._nexrad_proc
+        viewer = getattr(self, "nexrad_viewer", None)
+        if proc is None or viewer is None:
+            return
+        try:
+            self._nexrad_buf += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                # noqa: BLE001
+            return
+        while "\n" in self._nexrad_buf:
+            line, self._nexrad_buf = self._nexrad_buf.split("\n", 1)
+            line = line.strip()
+            if line.startswith("PANEL_FRAME "):
+                parts = line.split(" ", 2)
+                if len(parts) == 3:
+                    viewer.add_frame(parts[1], parts[2])
+            elif line.startswith("PANEL_NOTE "):
+                viewer.set_status(line[len("PANEL_NOTE "):])
+            elif line.startswith("PANEL_DONE"):
+                viewer.finish()
+
+    def _on_nexrad_panel_finished(self, _code=0, _status=None):
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is not None and viewer.frame_count() == 0:
+            viewer.set_status("nothing came back — feed down, or the "
+                              "product is idle at this site")
+        self._nexrad_proc = None
 
     def _run_radar_world(self, region, extent=None, label=None):
         """Spawn radar_world.py (RainViewer worldwide composite). Reflectivity

@@ -30,6 +30,7 @@ import time
 import shutil
 import logging
 import argparse
+import contextlib
 import subprocess
 import multiprocessing
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
@@ -432,7 +433,7 @@ STYLES = ("simple", "tv")
 
 
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
-               counties=True, style="simple"):
+               counties=True, style="simple", dpi=140):
     """One NIDS file -> one PPI frame.
 
     style 'simple' (the default — Evan: "just keep the bottom bar, all the
@@ -570,7 +571,7 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             _hhc_legend(ax, anchor=(0.005, bar_h + 0.012))
         elif pstyle['cmap'] is not None:
             _inset_scale(ax, pstyle, floor=bar_h)
-        fig.savefig(out_path, dpi=140, facecolor='black')
+        fig.savefig(out_path, dpi=dpi, facecolor='black')
     else:
         if pstyle['key'] == 'hhc':
             _hhc_legend(ax)
@@ -594,7 +595,7 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             fig.suptitle(title_top + "\n" + title_bot, color='white')
         if draw_dynamic_background:
             draw_dynamic_background(fig, panels=None)
-        fig.savefig(out_path, dpi=140, facecolor=fig.get_facecolor(),
+        fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor(),
                     bbox_inches='tight', pad_inches=0)
     plt.close(fig)
     log.info("Saved %s", out_path)
@@ -648,7 +649,7 @@ def _inset_scale(ax, pstyle, floor=0.0):
 # graphic; ours rebuilds the same time-height barb wall from the last N NVW
 # tables, which reads better and stays in the house frame.
 # --------------------------------------------------------------------------
-def render_vwp(nids_paths, icao, out_path, max_kft=None):
+def render_vwp(nids_paths, icao, out_path, max_kft=None, dpi=140):
     icao = icao.upper()
     name, st, _lat, _lon = SITES[icao]
     columns = []
@@ -697,11 +698,150 @@ def render_vwp(nids_paths, icao, out_path, max_kft=None):
              "NWS WSR-88D Level III via Unidata  ·  barbs in kt, "
              "colored by speed", color='#9ab', fontsize=9)
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
-    fig.savefig(out_path, dpi=140, facecolor=fig.get_facecolor(),
+    fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor(),
                 bbox_inches='tight', pad_inches=0)
     plt.close(fig)
     log.info("Saved %s", out_path)
     return out_path
+
+
+# --------------------------------------------------------------------------
+# Panel mode: the COD page's own behavior, spoken over stdout.
+#
+# Picking a product on NEXLAB does not produce a file — the site renders the
+# scans on request and the page shows them as they arrive. This is that:
+# frames land in the shared CACHE (never the output tree), each is announced
+# the moment it is ready, and the GUI's NEXRAD pane draws them live. Newest
+# first, so the pane has a picture in seconds; the older scans backfill and
+# the loop deepens behind it. A product already rendered replays instantly.
+# --------------------------------------------------------------------------
+PANEL_DPI = 115          # ~1150 px — pane-sized, and ~2/3 the render cost
+
+
+def panel_dir(icao, code):
+    import fb_paths
+    d = os.path.join(fb_paths.CACHE_DIR, "nexrad_l3", "panel",
+                     icao.upper(), code.upper())
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def panel_frame_path(icao, code, valid, wwa):
+    """Cache slot for one panel frame. The wwa tag is part of the name:
+    a frame with warning polygons baked on is a different picture from the
+    same scan without them, and flipping the switch must not replay the
+    wrong one."""
+    stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
+    tag = 'w' if wwa else 'nw'
+    return os.path.join(panel_dir(icao, code),
+                        f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
+
+
+def _say(tag, *parts):
+    print(" ".join([tag, *map(str, parts)]), flush=True)
+
+
+def panel(icao, code, n, wwa=True, counties=True):
+    """Render the last N scans for the GUI's NEXRAD pane.
+
+    Speaks one line per frame the moment it is ready (cached ones first,
+    then the missing renders, newest scan first):
+        PANEL_FRAME <valid-iso> <abs path>
+        PANEL_DONE <count>
+    and PANEL_NOTE <text> for anything the pane should tell the reader."""
+    icao = icao.upper()
+    if code == "NVW":
+        return _panel_vwp(icao, n)
+    files = recent_nexrad_files(icao, code, n)
+    if not files:
+        _say("PANEL_NOTE", f"no recent {code} files for {icao} — the "
+             "product may be idle at this site (DSP/OHA between storms)")
+        _say("PANEL_DONE", 0)
+        return 0
+
+    _say("PANEL_NOTE", f"fetching {len(files)} scans…")
+    paths = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
+        futs = {ex.submit(download_nids, url, fn, icao, code): i
+                for i, (fn, url) in enumerate(files)}
+        for fut in as_completed(futs):
+            try:
+                paths[futs[fut]] = fut.result()
+            except Exception as e:                       # noqa: BLE001
+                log.warning("fetch failed: %s", e)
+
+    wwa_alerts = None
+    if wwa and _HAVE_WWA:
+        _lat, _lon = SITES[icao][2], SITES[icao][3]
+        try:
+            wwa_alerts, _ = wwa_overlay.fetch_alerts(
+                _degree_extent(_lat, _lon, 230.0), winter=True,
+                tiers=WWA_TIERS)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("WWA fetch failed (%s); frames render without.", e)
+            wwa_alerts = []
+
+    # Cached frames speak first — a product browsed an hour ago replays
+    # before a single new pixel is drawn. Then the missing renders, newest
+    # scan first, so the pane's picture is current in seconds and the loop
+    # deepens backward behind it.
+    todo = []
+    served = 0
+    for i, (fname, _url) in enumerate(files):
+        if i not in paths:
+            continue
+        valid = _parse_valid(fname)
+        out = panel_frame_path(icao, code, valid, bool(wwa))
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            _say("PANEL_FRAME", valid.isoformat() if valid else "?",
+                 os.path.abspath(out))
+            served += 1
+        else:
+            todo.append((valid, paths[i], out))
+    for k, (valid, nids, out) in enumerate(reversed(todo)):
+        _say("PANEL_NOTE", f"rendering {k + 1}/{len(todo)}…")
+        tmp = out + ".tmp.png"
+        try:
+            render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
+                       counties=counties, style="simple", dpi=PANEL_DPI)
+            os.replace(tmp, out)
+        except Exception as e:                           # noqa: BLE001
+            log.warning("panel frame failed (%s); skipping.", e)
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            continue
+        _say("PANEL_FRAME", valid.isoformat() if valid else "?",
+             os.path.abspath(out))
+        served += 1
+    _prune_cache(panel_dir(icao, code))
+    _say("PANEL_DONE", served)
+    return served
+
+
+def _panel_vwp(icao, n):
+    """The VWP is one time-height wall, not a loop — the pane gets a single
+    frame whose cache slot is keyed by the newest volume AND the width asked
+    for (a 48-column wall is not a 12-column wall rendered lazily)."""
+    files = recent_nexrad_files(icao, "NVW", max(2, n))
+    if not files:
+        _say("PANEL_NOTE", f"no NVW files for {icao}")
+        _say("PANEL_DONE", 0)
+        return 0
+    paths = [download_nids(url, fn, icao, "NVW") for fn, url in files]
+    newest = _parse_valid(files[-1][0])
+    stamp = newest.strftime('%Y%m%d_%H%M') if newest else 'unknown'
+    out = os.path.join(panel_dir(icao, "NVW"),
+                       f"{icao.lower()}_nvw_{stamp}_x{len(files)}.png")
+    if not (os.path.exists(out) and os.path.getsize(out) > 0):
+        _say("PANEL_NOTE", "building the VAD wind wall…")
+        tmp = out + ".tmp.png"
+        render_vwp(paths, icao, tmp, dpi=PANEL_DPI)
+        os.replace(tmp, out)
+    _say("PANEL_FRAME", newest.isoformat() if newest else "?",
+         os.path.abspath(out))
+    _prune_cache(panel_dir(icao, "NVW"))
+    _say("PANEL_DONE", 1)
+    return 1
 
 
 # --------------------------------------------------------------------------
@@ -908,6 +1048,12 @@ def main(argv=None):
                         "COD-style data bar as its only caption. tv: the "
                         "broadcast plate — glass header, margin colorbar, "
                         "hazard key band.")
+    p.add_argument('--panel', action='store_true',
+                   help="GUI pane mode: render the last --frames scans into "
+                        "the shared cache (never the output tree) and speak "
+                        "PANEL_FRAME lines as each is ready — the COD page's "
+                        "click-to-load, not a file product. Implies the "
+                        "simple style; ignores --animate/--out.")
     p.add_argument('--no-topo', action='store_true',
                    help="Disable ETOPO terrain shading (FB_NO_TOPO=1 works too)")
     args = p.parse_args(argv)
@@ -925,6 +1071,10 @@ def main(argv=None):
 
     try:
         import fb_paths
+        if args.panel:
+            n = max(1, min(max(IMAGE_COUNTS), args.frames))
+            panel(icao, code, n, wwa=args.wwa, counties=args.counties)
+            return 0
         if code == "NVW":
             # The VWP is one time-height wall built FROM the last N tables —
             # looping it frame by frame would just wiggle the newest column.
