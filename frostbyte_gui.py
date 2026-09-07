@@ -4669,10 +4669,25 @@ class SatRadGlobePanel(QWidget):
             "newest scan and not the one from four minutes ago.")
         self._refresh_btn.clicked.connect(self.force_refresh)
         bar.addWidget(self._refresh_btn)
+        # The sector chooser: College of DuPage's shape, where the
+        # selection boxes are a page you go to and picking one takes you
+        # to the imagery. Drawn permanently they are a hundred-odd boxes
+        # over the thing you came to look at, so this is a MODE — on to
+        # choose, and a pick (or Esc) puts it away again.
+        self.btn_sectors = QPushButton("▦ Sectors")
+        self.btn_sectors.setCheckable(True)
+        self.btn_sectors.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sectors.setToolTip(
+            "Show every bird's sector boxes on the globe and pick one — "
+            "the imagery dims, the boxes come up, and clicking one aims "
+            "the rails at it, flies the camera there and puts the boxes "
+            "away. Esc backs out without picking.")
+        self.btn_sectors.toggled.connect(self._on_sectors_toggled)
+        bar.addWidget(self.btn_sectors)
         # The door back to the flat sector picker — the globe and the
         # picker share each page's map slot and swap by one click each
         # way (the picker's own door here is its 🌍 Globe header button).
-        self._map_btn = QPushButton("🗺 Sectors")
+        self._map_btn = QPushButton("🗺 Flat map")
         self._map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._map_btn.setToolTip(
             "Bring the flat sector picker back in front: hover to drill "
@@ -5112,15 +5127,36 @@ class SatRadGlobePanel(QWidget):
         fb_pickmap's own note, and the storm globe's FB_TAKE_PICK)."""
         if not self._ready or not self.isVisible():
             return
-        self._run_js("JSON.stringify(window.FB_TAKE_SECTOR ? "
-                     "(window.FB_TAKE_SECTOR() || null) : null)",
-                     self._sector_picked)
+        # The pick AND the mode in one evaluation: the page leaves the
+        # chooser on its own (a pick, or Esc), and a button still claiming
+        # a mode that is over is worse than no button.
+        self._run_js(
+            "JSON.stringify({pick: window.FB_TAKE_SECTOR ? "
+            "(window.FB_TAKE_SECTOR() || null) : null, on: !!(window.FB_LAYER "
+            "&& window.FB_LAYER().sectors)})", self._sector_picked)
+
+    def _on_sectors_toggled(self, on):
+        """The chooser button. The page owns the mode — it also leaves it
+        on a pick — so this only ever pushes intent."""
+        self._run_js("window.FB_LAYER && window.FB_LAYER('sectors', %s);"
+                     % ("true" if on else "false"))
+        if on:
+            self.status.setText(
+                "▦ Pick a sector on the globe — Esc backs out.")
 
     def _sector_picked(self, text):
         try:
-            got = json.loads(text or "null")
+            rec = json.loads(text or "null") or {}
         except (TypeError, ValueError):
             return
+        # Follow the page's mode, whichever way it moved it — a pick and an
+        # Esc both leave the chooser, and neither goes through the button.
+        on = bool(rec.get("on"))
+        if on != self.btn_sectors.isChecked():
+            self.btn_sectors.blockSignals(True)
+            self.btn_sectors.setChecked(on)
+            self.btn_sectors.blockSignals(False)
+        got = rec.get("pick")
         if not got:
             return
         fn = getattr(self._owner, "_on_globe_sector_pick", None)
@@ -15359,7 +15395,7 @@ class WeatherLauncherApp(QMainWindow):
         current, or None when there is nothing to draw."""
         import sector_map as _SM
         key = self._satrad_page_key()
-        boxes = []
+        boxes, groups = [], []
         if key == "sat":
             # EVERY BIRD'S SECTORS, not just the one in the combo. The flat
             # picker shows one bird because it is framed on one bird's disk;
@@ -15381,7 +15417,7 @@ class WeatherLauncherApp(QMainWindow):
             ext = _SM.load_sat_extents()
             order = ([cur] if cur in sats else []) + [b for b in sats
                                                       if b != cur]
-            seen = {}
+            seen, geo, birds = {}, {}, {}
             for bird in order:
                 info = sats.get(bird, {}) or {}
                 for lbl, skey in (info.get("sectors") or {}).items():
@@ -15389,9 +15425,38 @@ class WeatherLauncherApp(QMainWindow):
                     if not box or len(box) < 4 or skey in seen:
                         continue
                     seen[skey] = True
-                    boxes.append({"key": skey, "label": lbl, "bird": bird,
-                                  "ext": [float(v) for v in box[:4]],
-                                  **({"cur": True} if bird == cur else {})})
+                    geo[skey] = (lbl, [float(v) for v in box[:4]])
+                    birds[skey] = bird
+            # DRILL DOWN, the way the flat picker and College of DuPage both
+            # do it: a hundred and thirty-six boxes at once is an index
+            # nobody can read (Evan: "doesn't CoD have separate view pages
+            # so their sector pages aren't messy"). Grouped through
+            # sector_map's OWN splitter, so the globe's regions are the
+            # picker's regions and there is one definition of them —
+            # 136 sectors become 9 regions plus 15 whole-domain views, and
+            # the members only appear once you have chosen one.
+            regions, loose = _SM.group_sectors_by_region(geo)
+            groups = []
+            for name, members in regions.items():
+                groups.append({
+                    "key": "@" + name, "label": name, "grp": True,
+                    "n": len(members), "cur": True,
+                    "ext": [float(v) for v in _SM.region_extent(members)]})
+                for skey, (lbl, box) in members.items():
+                    boxes.append({"key": skey, "label": lbl,
+                                  "bird": birds.get(skey, cur), "ext": box,
+                                  "group": name,
+                                  **({"cur": True}
+                                     if birds.get(skey) == cur else {})})
+            # The unclaimed whole-domain views (full disks, hemispheres, the
+            # composites) have no region to sit under and belong on the
+            # index itself — the picker files them the same way, under
+            # WHOLE DOMAINS.
+            for skey, (lbl, box) in loose.items():
+                boxes.append({"key": skey, "label": lbl,
+                              "bird": birds.get(skey, cur), "ext": box,
+                              **({"cur": True}
+                                 if birds.get(skey) == cur else {})})
             # The mesoscale floaters have no fixed box — they chase a storm,
             # and the panel is what locates them. Where it has, they ride
             # along DASHED, because a box relocated ten minutes ago is not
@@ -15409,7 +15474,7 @@ class WeatherLauncherApp(QMainWindow):
                 boxes.append({"key": skey, "label": lbl, "bird": cur,
                               "ext": [float(v) for v in box],
                               "live": True, "cur": True})
-            label = "Sectors · all birds"
+            label = "Choose a sector"
         else:
             for skey, spec in _SM.load_radar_regions().items():
                 if len(spec) < 4:
@@ -15420,7 +15485,10 @@ class WeatherLauncherApp(QMainWindow):
             label = "Radar sectors"
         if not boxes:
             return None
-        return {"inst": key, "label": label, "boxes": boxes}
+        out = {"inst": key, "label": label, "boxes": boxes}
+        if groups:
+            out["groups"] = groups
+        return out
 
     def _push_satrad_sectors(self):
         """Offer the current page's boxes to the globe. Cheap and idempotent

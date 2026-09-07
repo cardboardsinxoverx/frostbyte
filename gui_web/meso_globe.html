@@ -158,8 +158,15 @@
             loop: false,
             /* the road net -- baked, not live, but a switch all the same */
             roads: false,
-            /* the instrument's own sector boxes (see SEC) */
-            sectors: true,
+            /* THE SECTOR CHOOSER, and it is a MODE rather than a layer.
+               College of DuPage puts its selection boxes on a page of
+               their own and takes you to the imagery once you pick one;
+               drawn permanently over the sky, a hundred-odd boxes are
+               just clutter over the thing you came to look at (Evan:
+               "this is really cluttered"). So: off by default, turned on
+               to choose, and a pick turns it back off — see drawSectors
+               and the click handler. */
+            sectors: false,
             /* the product's own fill. On, obviously: it is the product.
                Off is what makes the satellite readable -- see fieldRGBA. */
             fill: true};
@@ -1973,8 +1980,42 @@
     return pts;
   }
 
+  /* WHAT THE CHOOSER IS SHOWING RIGHT NOW: the region index, or one
+     region's members. Two levels rather than every box at once, the shape
+     the flat picker and College of DuPage both use — a hundred and
+     thirty-six boxes on one map is not an index, it is a mess. */
+  var SEC_LEVEL = null;     /* null = the index; else a group's label */
+  var SEC_CHIPS = [];       /* where this frame's labels were drawn */
+
+  /* The box whose LABEL is under the pointer. Checked before the geometry,
+     because a chip is drawn on top of the map and the reader is aiming at
+     the words: clicking "CONUS (44)" has to choose CONUS even when the
+     declutter has moved that chip over Alaska's box. Last drawn wins —
+     that is the one painted on top. */
+  function secChipAt(px, py) {
+    for (var i = SEC_CHIPS.length - 1; i >= 0; i--) {
+      var c = SEC_CHIPS[i];
+      if (px >= c.x && px <= c.x + c.w && py >= c.y && py <= c.y + c.h)
+        return c.box;
+    }
+    return null;
+  }
+
   function secBoxes() {
-    return (SEC && LY.sectors && SEC.boxes) ? SEC.boxes : [];
+    if (!SEC || !LY.sectors) return [];
+    var all = SEC.boxes || [];
+    if (SEC_LEVEL) {
+      var mine = [];
+      for (var i = 0; i < all.length; i++)
+        if (all[i].group === SEC_LEVEL) mine.push(all[i]);
+      return mine;
+    }
+    /* the index: the region boxes, plus the whole-domain views that
+       belong to no region and so have nowhere to be drilled into */
+    var out = (SEC.groups || []).slice();
+    for (var j = 0; j < all.length; j++)
+      if (!all[j].group) out.push(all[j]);
+    return out;
   }
 
   /* The box under a point, SMALLEST WINS -- fb_pickmap's own rule for its
@@ -1998,6 +2039,15 @@
     var accent = (TH && TH.accent) || "#1FC4E8";
     var bright = (TH && TH.accent_bright) || "#41E4FF";
     ctx.save();
+    /* A SCRIM, because this is a chooser and not an overlay. The boxes are
+       being read against whatever sky happens to be under them, and cyan
+       lines over bright cloud tops are the one thing that does not read.
+       Light enough that the imagery still tells you which sector you
+       want — which is the entire reason to choose one on the globe rather
+       than off a list. */
+    ctx.fillStyle = hexA((TH && TH.bg) || "#0B0D12", 0.42);
+    ctx.fillRect(0, 0, W, H);
+    SEC_CHIPS = [];
     for (var i = 0; i < boxes.length; i++) {
       var b = boxes[i], on = SEC_HOVER === b.key;
       var pts = inFrame(secRing(b.ext));
@@ -2046,11 +2096,43 @@
         var q = PT(frameLon((e2[0] + e2[1]) / 2), (e2[2] + e2[3]) / 2);
         if (!q[2]) continue;
         var wpx = Math.abs(e2[1] - e2[0]) / Math.max(vspan, 1e-6) * W;
-        if (wpx < 64 && !hot) continue;
+        /* A REGION always says its name: it is the index, and an index
+           entry you cannot read is not one. Its count comes with it, the
+           way the picker's own region rows carry theirs. */
+        if (wpx < 64 && !hot && !b2.grp) continue;
         ctx.globalAlpha = (hot || b2.cur) ? 1 : 0.55;
-        chip(q[0], q[1], b2.label, hot ? bright : accent);
+        var rect = chip(q[0], q[1],
+                        b2.grp ? (b2.label + "  (" + (b2.n || 0) + ")")
+                               : b2.label,
+                        hot ? bright : accent);
+        /* the label is a hit target of its own — see secChipAt */
+        if (rect) { rect.box = b2; SEC_CHIPS.push(rect); }
       }
     }
+    ctx.globalAlpha = 1;
+    /* What this mode IS, said on the map. A reader who turned the boxes on
+       from the rack has no other way to learn that clicking one leaves the
+       chooser, or that Esc backs out of it. */
+    var msg = SEC_LEVEL
+            ? (SEC_LEVEL + " — pick a sector, Esc for the regions")
+            : "Pick a region or a whole view — Esc to cancel";
+    ctx.font = "bold 12px 'DejaVu Sans','Segoe UI',sans-serif";
+    var tw = ctx.measureText(msg).width + 18;
+    /* LOW, not at the top: the title card and the gesture hint are
+       absolutely-positioned chrome sitting over the canvas up there, and a
+       banner drawn under them is a banner nobody sees. */
+    var by = H - 52;
+    ctx.fillStyle = hexA((TH && TH.surface) || "#1C1F28", 0.94);
+    ctx.strokeStyle = hexA(bright, 0.7);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect((W - tw) / 2, by, tw, 24, 4);
+    else ctx.rect((W - tw) / 2, by, tw, 24);
+    ctx.fill(); ctx.stroke();
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = (TH && TH.text) || "#E6E9F0";
+    ctx.fillText(msg, W / 2, by + 12);
+    ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
     ctx.restore();
   }
 
@@ -2217,7 +2299,7 @@
     ctx.font = "bold 10px 'DejaVu Sans','Segoe UI',sans-serif";
     var w = ctx.measureText(text).width + 8, h = 14;
     var y = chipSpot(px, py, w, h);
-    if (y === null) return;            /* nowhere clear for it */
+    if (y === null) return null;       /* nowhere clear for it */
     py = y;
     ctx.fillStyle = hexA(color, 0.92);
     ctx.strokeStyle = "rgba(255,255,255,.85)";
@@ -2232,6 +2314,12 @@
     ctx.fillStyle = "#ffffff";
     ctx.fillText(text, px, py);
     ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    /* WHERE IT ACTUALLY LANDED. The declutter moves a chip off its own
+       feature to find clear space, so the only way a caller can let the
+       reader click a LABEL is to be told the rectangle it was drawn in.
+       See the sector chooser, where clicking "CONUS (44)" picked whatever
+       box happened to lie under the displaced chip. */
+    return {x: px - w / 2, y: py - h / 2, w: w, h: h};
   }
 
   /* The alert under the cursor, for the readout: the smallest one whose
@@ -2932,7 +3020,8 @@
          handed a sector set has no switch, not a dead one */
       if (SEC && SEC.boxes && SEC.boxes.length)
         rows.push(["check", "sectors", null,
-                   SEC.label || "Sectors", SEC.boxes.length]);
+                   "▦ " + (SEC.label || "Choose a sector"),
+                   SEC.boxes.length]);
     } else if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS)) {
       rows.push(["grp", "Map"]);
       rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
@@ -4550,12 +4639,36 @@
        too. */
     if (secBoxes().length && !_dragged) {
       var ll0 = invPT(px0, py0);
-      var sec = ll0 && sectorAt(ll0[0], ll0[1]);
+      var sec = secChipAt(px0, py0)
+             || (ll0 && sectorAt(ll0[0], ll0[1]));
+      if (sec && sec.grp) {
+        /* A REGION, not a sector: drilling in, not picking. The camera
+           goes with it — a region's members are only readable framed on
+           the region — and Esc walks back out to the index. */
+        SEC_LEVEL = sec.label;
+        SEC_HOVER = null;
+        if (window.FB_AIM) window.FB_AIM(sec.ext[0], sec.ext[1],
+                                         sec.ext[2], sec.ext[3]);
+        buildRack();
+        draw();
+        hud.textContent = sec.label + " — pick a sector, or Esc to go back";
+        return;
+      }
       if (sec) {
         _pendingSector = {key: sec.key, label: sec.label,
                           ext: sec.ext.slice(),
                           inst: (SEC && SEC.inst) || "",
                           bird: sec.bird || ""};
+        /* AND OUT OF THE CHOOSER. Picking is the whole reason the boxes
+           were up; leaving them drawn over the sector you just chose is
+           the clutter this mode exists to end. The panel learns the mode
+           changed from the same poll that collects the pick. */
+        LY.sectors = false;
+        SEC_HOVER = null;
+        SEC_LEVEL = null;
+        cv.style.cursor = "crosshair";
+        buildRack();
+        draw();
         hud.textContent = "picked  " + sec.label +
                           "  —  the rows now aim here";
         return;
@@ -4610,9 +4723,25 @@
   window.FB_SECTORS = function (payload) {
     SEC = (payload && payload.boxes && payload.boxes.length) ? payload : null;
     SEC_HOVER = null;
+    SEC_LEVEL = null;
     buildRack();
     draw();
     return SEC ? SEC.boxes.length : 0;
+  };
+  /* Where this frame's sector LABELS were drawn, and what each one names.
+     The declutter moves a chip off its own box to find clear space, so
+     this is the only way anything outside the page — a test, or a reader
+     asking why a click landed where it did — can know what is under the
+     pointer when the pointer is over a word. */
+  window.FB_SECTOR_CHIPS = function () {
+    var out = [];
+    for (var i = 0; i < SEC_CHIPS.length; i++) {
+      var c = SEC_CHIPS[i];
+      out.push({key: c.box.key, label: c.box.label,
+                grp: !!c.box.grp,
+                x: Math.round(c.x + c.w / 2), y: Math.round(c.y + c.h / 2)});
+    }
+    return out;
   };
   /* What box sits at a point, for the readers FB_LAYER serves: the panel,
      and a test with no pointer to move across the map. */
@@ -4680,6 +4809,18 @@
      cartopy's own o'clock, drag to rotate lon0 exactly like the products'
      --lon0 flag. Same payload, same layers; only the projection is theirs. */
   window.addEventListener("keydown", function (e) {
+    /* Esc backs out of the sector chooser without picking anything —
+       the way out of a mode you opened by mistake. */
+    if (e.key === "Escape" && LY.sectors && SEC) {
+      /* one step at a time: out of a region back to the index, and only
+         from the index out of the chooser altogether */
+      if (SEC_LEVEL) SEC_LEVEL = null;
+      else LY.sectors = false;
+      SEC_HOVER = null;
+      buildRack();
+      draw();
+      return;
+    }
     if (e.key !== "n" && e.key !== "N" && e.key !== "s" && e.key !== "S") return;
     if (!GLOBAL_DATA) return;
     mode = (e.key === "n" || e.key === "N") ? "npolar" : "spolar";

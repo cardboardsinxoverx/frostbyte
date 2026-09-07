@@ -761,28 +761,150 @@ def test_the_sectors_draw_switch_and_answer_the_smallest_box(satpage):
     """The flat picker's boxes, on the globe. They arrive pushed (the set
     is per bird), grow a rack row of their own, and answer a point with the
     SMALLEST box covering it -- fb_pickmap's rule, and the reason a floater
-    inside a bigger sector is still reachable."""
+    inside a bigger sector is still reachable.
+
+    They arrive SWITCHED OFF: the boxes are a chooser you enter, not an
+    overlay that lives over the sky (see the chooser test below)."""
     got = _run(satpage, """
       const before = rack();
       const n = r.window.FB_SECTORS(%s);
+      const idle = r.window.FB_LAYER().sectors;
+      const shut = r.window.FB_SECTOR_AT(-120, 36);
+      r.window.FB_LAYER('sectors', true);
       const at = {big: r.window.FB_SECTOR_AT(-127, 48),
                   small: r.window.FB_SECTOR_AT(-120, 36),
                   floater: r.window.FB_SECTOR_AT(-145, 15),
                   none: r.window.FB_SECTOR_AT(20, 50)};
       const rows = rack();
       const cleared = r.window.FB_SECTORS(null);
-      console.log(JSON.stringify({before: before, n: n, at: at,
-                                  rows: rows, cleared: cleared,
-                                  after: rack()}));
+      console.log(JSON.stringify({before: before, n: n, idle: idle,
+                                  shut: shut, at: at, rows: rows,
+                                  cleared: cleared, after: rack()}));
     """ % json.dumps(SECTORS))
     assert "sectors" not in got["before"], "a page with no boxes grew a row"
     assert got["n"] == 3 and "sectors" in got["rows"]
+    assert got["idle"] is False, "the boxes came up over the sky uninvited"
+    assert got["shut"] is None, "a chooser that is shut still answered"
     assert got["at"]["big"]["key"] == "westcoast"
     assert got["at"]["small"]["key"] == "west_california", \
         "the wider box swallowed the one nested inside it"
     assert got["at"]["floater"]["key"] == "west_meso2"
     assert got["at"]["none"] is None, "a point outside every box matched one"
     assert got["cleared"] == 0 and "sectors" not in got["after"]
+
+
+SECTORS_G = {
+    "inst": "sat", "label": "Choose a sector",
+    "groups": [{"key": "@CONUS", "label": "CONUS", "grp": True, "n": 2,
+                "cur": True, "ext": [-125, -70, 25, 50]}],
+    "boxes": [{"key": "texas", "label": "Texas", "bird": "GOES-East",
+               "ext": [-107, -93, 25, 37], "group": "CONUS", "cur": True},
+              {"key": "florida", "label": "Florida", "bird": "GOES-East",
+               "ext": [-88, -79, 24, 31], "group": "CONUS", "cur": True},
+              {"key": "fulldisk", "label": "Full Disk", "bird": "GOES-East",
+               "ext": [-150, 0, -60, 60], "cur": True}]}
+
+
+def test_the_chooser_drills_down_instead_of_dumping_every_box(satpage):
+    """College of DuPage's actual shape, which is the point Evan was
+    making: the sectors are not one flat sheet of boxes, they are an INDEX
+    you drill through. So the chooser opens on the regions (plus the
+    whole-domain views that belong to no region), a click on a region
+    shows only its members and flies there, and only a member is a pick.
+
+    Grouped through sector_map's own splitter, so the globe's regions are
+    the flat picker's regions -- 136 sectors become nine regions and
+    fifteen whole views on the index."""
+    got = _run(satpage, """
+      r.window.FB_SECTORS(%s);
+      r.window.FB_LAYER('sectors', true);
+      const cv = r.el('cv');
+      function keys() {
+        return r.window.FB_SECTOR_CHIPS().map(c => c.key).sort();
+      }
+      const index = keys();
+      const grp = r.window.FB_SECTOR_CHIPS().filter(c => c.grp)[0];
+      cv.dispatch('click', {clientX: grp.x, clientY: grp.y,
+                            preventDefault: function () {}});
+      const drilled = {pick: r.window.FB_TAKE_SECTOR(),
+                       on: r.window.FB_LAYER().sectors, keys: keys()};
+      const mem = r.window.FB_SECTOR_CHIPS().filter(c => !c.grp)[0];
+      cv.dispatch('click', {clientX: mem.x, clientY: mem.y,
+                            preventDefault: function () {}});
+      const picked = {pick: r.window.FB_TAKE_SECTOR(),
+                      on: r.window.FB_LAYER().sectors};
+      console.log(JSON.stringify({index: index, drilled: drilled,
+                                  picked: picked}));
+    """ % json.dumps(SECTORS_G))
+    # the index is the region and the loose whole view -- NOT the members
+    assert got["index"] == ["@CONUS", "fulldisk"], got["index"]
+    # a region drills in rather than picking
+    assert got["drilled"]["pick"] is None, "a region was picked as a sector"
+    assert got["drilled"]["on"] is True, "drilling closed the chooser"
+    assert "@CONUS" not in got["drilled"]["keys"]
+    assert set(got["drilled"]["keys"]) <= {"texas", "florida"}, \
+        got["drilled"]["keys"]
+    # ...and a member is the pick, which closes the chooser
+    assert got["picked"]["pick"]["key"] in ("texas", "florida")
+    assert got["picked"]["on"] is False
+
+
+def test_a_displaced_label_still_picks_what_it_names(satpage):
+    """The declutter moves a chip off its own box to find clear space, so
+    the words "CONUS (44)" routinely sit over some other sector's ground.
+    A reader aims at the WORD, so the word is the hit target -- clicking it
+    picked whatever box happened to lie underneath before this."""
+    got = _run(satpage, """
+      r.window.FB_SECTORS(%s);
+      r.window.FB_LAYER('sectors', true);
+      const chips = r.window.FB_SECTOR_CHIPS();
+      const grp = chips.filter(c => c.grp)[0];
+      const cv = r.el('cv');
+      cv.dispatch('click', {clientX: grp.x, clientY: grp.y,
+                            preventDefault: function () {}});
+      console.log(JSON.stringify({drilled: r.window.FB_LAYER().sectors,
+                                  keys: r.window.FB_SECTOR_CHIPS()
+                                          .map(c => c.key).sort(),
+                                  chip: grp}));
+    """ % json.dumps(SECTORS_G))
+    # the click landed on the region's LABEL and drilled into that region,
+    # whatever ground the chip had been pushed over
+    assert got["drilled"] is True
+    assert set(got["keys"]) <= {"texas", "florida"}, \
+        "the label click picked something other than what it named"
+
+
+def test_the_chooser_closes_when_you_pick_and_on_escape(satpage):
+    """College of DuPage's shape, which is what this is copied from: the
+    selection boxes are a page you go TO, and picking one takes you to the
+    imagery. A hundred-odd boxes left drawn over the sector you just chose
+    are the clutter the mode exists to end -- so a pick closes it, and Esc
+    backs out of it without picking anything."""
+    got = _run(satpage, """
+      r.window.FB_SECTORS(%s);
+      r.window.FB_LAYER('sectors', true);
+      const cv = r.el('cv');
+      let picked = null;
+      outer:
+      for (var y = 12; y < 780; y += 5) {
+        for (var x = 12; x < 1260; x += 5) {
+          cv.dispatch('click', {clientX: x, clientY: y,
+                                preventDefault: function () {}});
+          const p = r.window.FB_TAKE_SECTOR();
+          if (p) { picked = p; break outer; }
+        }
+      }
+      const afterPick = r.window.FB_LAYER().sectors;
+      r.window.FB_LAYER('sectors', true);
+      r.fire('keydown', {key: 'Escape'});
+      const afterEsc = r.window.FB_LAYER().sectors;
+      console.log(JSON.stringify({picked: !!picked, afterPick: afterPick,
+                                  afterEsc: afterEsc}));
+    """ % json.dumps(SECTORS))
+    assert got["picked"], "no click hit a sector"
+    assert got["afterPick"] is False, \
+        "the boxes stayed up over the sector that was just picked"
+    assert got["afterEsc"] is False, "Esc did not back out of the chooser"
 
 
 def test_the_view_reports_the_pane_not_a_square_guess(satpage):
@@ -836,6 +958,7 @@ def test_a_sector_click_is_handed_over_once(satpage):
     ever lose a click -- and it is handed over exactly once."""
     got = _run(satpage, """
       r.window.FB_SECTORS(%s);
+      r.window.FB_LAYER('sectors', true);
       const cv = r.el('cv');
       let hit = null;
       outer:
@@ -864,7 +987,7 @@ def test_the_sectors_switch_off_without_touching_the_overlays(satpage):
       r.window.FB_OVERLAY(BUNDLE);
       r.window.FB_SECTORS(%s);
       r.window.FB_LAYER('sat', true);
-      r.window.FB_LAYER('sectors', false);
+      r.window.FB_LAYER('sectors', false);   /* the chooser starts shut */
       const off = {at: r.window.FB_SECTOR_AT(-120, 36),
                    sat: r.window.FB_OVERLAY_STATE().sat};
       r.window.FB_LAYER('sectors', true);
@@ -1200,6 +1323,18 @@ def test_the_sectors_cover_every_bird_not_just_the_combos(gui):
     assert len(keys) > len(one) * 1.5, \
         f"only {len(keys)} boxes — the other birds' sectors are missing"
     assert all(b.get("bird") for b in pay["boxes"]), "a box has no bird"
+    # ...and they arrive GROUPED, so the chooser opens on an index a reader
+    # can take in rather than on every box at once
+    groups = pay.get("groups") or []
+    assert groups, "the sectors came through ungrouped"
+    index = len(groups) + sum(1 for b in pay["boxes"] if not b.get("group"))
+    assert index < len(pay["boxes"]) / 3, \
+        f"the index is {index} boxes against {len(pay['boxes'])} sectors"
+    named = {g["label"] for g in groups}
+    assert all(b["group"] in named
+               for b in pay["boxes"] if b.get("group")), \
+        "a sector claims a region that is not on the index"
+    assert all(g.get("grp") and g.get("n") for g in groups)
     assert any(b.get("cur") for b in pay["boxes"]), "no box is the current bird's"
     # a Himawari sector really is reachable from a GOES session
     hima = [b for b in pay["boxes"] if "Himawari" in b["bird"]]
