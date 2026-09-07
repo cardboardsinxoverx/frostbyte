@@ -1047,10 +1047,12 @@ def test_the_isobar_band_extends_like_the_chart_does():
         fb_meso_global._isobar_band(base, np.full((2, 2), np.nan)), base)
 
 
-def test_the_surface_isotherms_are_the_charts_own_family(monkeypatch):
-    """5 °F rungs off draw_labeled_isotherms, each carrying the colour the
-    chart gives it: get_ga_temp_cmap sampled at the line's own value on
-    the SAME -40..120 norm the fill uses."""
+def test_the_surface_isotherms_wear_the_sign_inks(monkeypatch):
+    """The chart's 5 °F ladder in the temperature charts' sign inks: red
+    above freezing, blue below, and the 32 °F line — off the ladder,
+    drawn anyway — bold purple and key. The DRAWN chart keeps its
+    colormap-hued draw_labeled_isotherms family; the tripwires pin that
+    the step and span here still mirror it."""
     import inspect
     src = inspect.getsource(wm.generate_mslp_temp_map)
     assert "draw_labeled_isotherms(" in src and "interval=5" in src, \
@@ -1064,22 +1066,138 @@ def test_the_surface_isotherms_are_the_charts_own_family(monkeypatch):
     lat = np.arange(20.0, 60.01, 0.25)
     gx, gy = np.meshgrid(lon, lat)
     # -12 °F at the south edge to 102 °F at the north, so the -10 and 100
-    # rungs both lie strictly inside the field and trace
+    # rungs both lie strictly inside the field and trace — 32 included
     temp = -12.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 114.0
     lines = fb_meso_global._sfc_isotherms(gx, gy, temp)
     assert lines, "a sloped temperature field traced no isotherms"
     vals = sorted({ln["v"] for ln in lines})
-    assert all(-40.0 <= v <= 120.0 and v % 5.0 == 0 for v in vals), vals
+    assert all(-40.0 <= v <= 120.0 and (v % 5.0 == 0 or v == 32.0)
+               for v in vals), vals
     assert vals[0] == -10.0 and vals[-1] == 100.0
+    assert 32.0 in vals, "the freezing line must draw off the 5 °F ladder"
     assert all(len(ln["pts"]) >= 2 for ln in lines)
 
-    cm = wm.get_ga_temp_cmap()
     for ln in lines:
-        assert "c" in ln and ln["c"].startswith("#") and len(ln["c"]) == 7
-        t = (ln["v"] - fb_meso_global.SFC_TEMP_LO) / (
-            fb_meso_global.SFC_TEMP_HI - fb_meso_global.SFC_TEMP_LO)
-        want = "#%02x%02x%02x" % tuple(int(round(c * 255)) for c in cm(t)[:3])
-        assert ln["c"] == want, f"{ln['v']}°F is not its colorbar rung"
+        if ln["v"] == 32.0:
+            assert ln["c"] == fb_meso_global.UA_ISO_ZERO
+        elif ln["v"] > 32.0:
+            assert ln["c"] == fb_meso_global.UA_ISO_WARM
+        else:
+            assert ln["c"] == fb_meso_global.UA_ISO_COLD
+        # only the freezing line is key — bold, never thinned, always named
+        assert bool(ln.get("key")) == (ln["v"] == 32.0)
+
+
+def test_the_upper_air_isotherms_ink_by_sign_and_bold_the_freezing_line():
+    """The temperature charts' 5 °C family: rungs off the field's own
+    span, red above freezing, blue below, and 0 °C purple wearing the
+    `key` flag the viewer bolds and always labels."""
+    assert fb_meso_global.UA_ISOTHERM_STEP == 5.0
+
+    lon = np.arange(-20.0, 20.01, 0.25)
+    lat = np.arange(20.0, 60.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    # -12 °C at the south edge to +12 °C at the north: the -10..10 rungs
+    # all lie strictly inside the field, freezing line included
+    temp = -12.0 + (gy - gy.min()) / (gy.max() - gy.min()) * 24.0
+    lines = fb_meso_global._ua_isotherms(gx, gy, temp)
+    assert lines, "a sloped temperature field traced no isotherms"
+    vals = sorted({ln["v"] for ln in lines})
+    assert vals == [-10.0, -5.0, 0.0, 5.0, 10.0]
+    assert all(len(ln["pts"]) >= 2 for ln in lines)
+    for ln in lines:
+        if ln["v"] > 0:
+            assert ln["c"] == fb_meso_global.UA_ISO_WARM
+        elif ln["v"] < 0:
+            assert ln["c"] == fb_meso_global.UA_ISO_COLD
+        else:
+            assert ln["c"] == fb_meso_global.UA_ISO_ZERO
+        # only the freezing line is key — it must never thin out of a zoom
+        assert bool(ln.get("key")) == (ln["v"] == 0.0)
+
+    # an all-NaN field traces nothing rather than raising
+    assert fb_meso_global._ua_isotherms(gx, gy, np.full_like(temp, np.nan)) \
+        == []
+
+
+def test_the_field_contour_families_are_an_analysts_call():
+    """Which fills contour their own field, and on whose ladder: wind gets
+    isotachs from 40 kt up, RH the 30/50/70/90 saturation rungs with 70 as
+    the key, theta-e and dewpoint their ladders — and the signed cellular
+    fields stay fill-only on purpose."""
+    lon = np.arange(-20.0, 20.01, 0.25)
+    lat = np.arange(20.0, 60.01, 0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    slope = (gy - gy.min()) / (gy.max() - gy.min())
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "wind_speed", gx, gy, 5.0 + slope * 110.0,
+        cmap="YlOrBr", lo=20, hi=180)
+    assert (unit, step) == (" kt", 20.0)
+    vals = sorted({ln["v"] for ln in iso})
+    assert vals and vals[0] == 40.0 and all(v % 20 == 0 for v in vals), \
+        "isotachs start at 40 kt, every 20"
+    # each isotach wears its own rung on the fill's colorbar
+    from matplotlib import colormaps
+    cm = colormaps["YlOrBr"]
+    for ln in iso:
+        want = "#%02x%02x%02x" % tuple(
+            int(round(c * 255)) for c in cm((ln["v"] - 20) / 160.0)[:3])
+        assert ln["c"] == want, f"{ln['v']} kt is not its colorbar rung"
+    # without a ramp handed in (the caller has no cmap), plain dashed
+    iso, _u, _s = fb_meso_global._field_isolines(
+        "wind_speed", gx, gy, 5.0 + slope * 110.0)
+    assert iso and not any(ln.get("c") for ln in iso)
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "relative_humidity", gx, gy, slope * 100.0)
+    assert (unit, step) == ("%", 20.0)
+    vals = sorted({ln["v"] for ln in iso})
+    assert vals == [30.0, 50.0, 70.0, 90.0]
+    for ln in iso:
+        assert bool(ln.get("key")) == (ln["v"] == 70.0), \
+            "70% is the key rung, and only 70%"
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "theta_e", gx, gy, 300.0 + slope * 42.0,
+        cmap="turbo", lo=240, hi=380)
+    assert (unit, step) == ("K", 5.0)
+    vals = sorted({ln["v"] for ln in iso})
+    assert vals and all(v % 5 == 0 for v in vals)
+    assert all(ln.get("c", "").startswith("#") for ln in iso), \
+        "theta-e rungs ride the fill's colorbar"
+
+    iso, unit, step = fb_meso_global._field_isolines(
+        "dewpoint", gx, gy, -12.0 + slope * 24.0)
+    assert (unit, step) == ("°C", 5.0)
+    assert iso and not any(ln.get("c") or ln.get("key") for ln in iso), \
+        "dewpoint rungs are the plain dashed family"
+
+    # temperature routes to the sign-inked family
+    iso, unit, step = fb_meso_global._field_isolines(
+        "temperature", gx, gy, -12.0 + slope * 24.0)
+    assert iso and all("c" in ln for ln in iso)
+
+    # the signed cellular fields ship no lines
+    for var in ("vorticity", "divergence", "temp_advection",
+                "moisture_advection", "frontogenesis"):
+        assert fb_meso_global._field_isolines(var, gx, gy, slope) \
+            == ([], "", None), var
+
+
+def test_theta_e_is_boltons():
+    """compute_theta_e against Bolton eq 39 ballparks: a saturated 20 °C
+    parcel at 850 hPa carries ~360 K, and drying the air can only lower
+    it."""
+    t = np.full((4, 4), 293.15)
+    wet = wm.compute_theta_e(t, np.full((4, 4), 100.0), 85000)
+    assert 350.0 < float(wet[0, 0]) < 370.0
+    dry = wm.compute_theta_e(t, np.full((4, 4), 20.0), 85000)
+    assert np.all(dry < wet)
+    # and the globe's derivation is the engine's function, temp in K
+    got = fb_meso_global._derive("theta_e", 85000, None, None, None, None,
+                                 t, np.full((4, 4), 100.0))
+    assert np.allclose(got, wet)
 
 
 # ---------------------------------------------------------------------------
@@ -1607,18 +1725,3 @@ def test_the_ecmwf_surface_dict_wears_the_blends_units(_clock, monkeypatch):
     assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6      # °F
     assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3          # kt
     assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6    # hPa
-
-
-def test_theta_e_is_boltons():
-    """compute_theta_e against Bolton eq 39 ballparks: a saturated 20 °C
-    parcel at 850 hPa carries ~360 K, and drying the air can only lower
-    it."""
-    t = np.full((4, 4), 293.15)
-    wet = wm.compute_theta_e(t, np.full((4, 4), 100.0), 85000)
-    assert 350.0 < float(wet[0, 0]) < 370.0
-    dry = wm.compute_theta_e(t, np.full((4, 4), 20.0), 85000)
-    assert np.all(dry < wet)
-    # and the globe's derivation is the engine's function, temp in K
-    got = fb_meso_global._derive("theta_e", 85000, None, None, None, None,
-                                 t, np.full((4, 4), 100.0))
-    assert np.allclose(got, wet)

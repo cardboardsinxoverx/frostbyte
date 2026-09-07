@@ -10804,6 +10804,36 @@ def draw_labeled_isotherms(ax, grid_x, grid_y, temp_f, cmap, norm, interval=5,
         label.set_zorder(4.0)                    # keep the numbers readable on top
     return cs
 
+def draw_field_contours(ax, grid_x, grid_y, data, levels, cmap, norm,
+                        fmt='%d', sigma=1.5, linewidth=0.8, halo_lw=1.8):
+    """Colorbar-hued contours of a chart's OWN fill — draw_labeled_isotherms'
+    treatment (line and number take the colormap at their own value, cased
+    in a white halo) generalized to any field and ladder. The wind charts'
+    isotach family and the theta-e rungs ride this; `cmap` is a Colormap
+    object and `norm` the fill's own, so a line matches its rung on the
+    colorbar exactly as the surface isotherms do."""
+    smoothed = gaussian_filter(data, sigma=sigma) if sigma else data
+    cs = ax.contour(grid_x, grid_y, smoothed, levels=levels, cmap=cmap,
+                    norm=norm, linewidths=linewidth, zorder=2.25,
+                    transform=ccrs.PlateCarree())
+    cs.set_path_effects([pe.Stroke(linewidth=halo_lw, foreground='white'),
+                         pe.Normal()])
+    white_outline = [pe.withStroke(linewidth=CONTOUR_LABEL_STROKE,
+                                   foreground='white'), pe.Normal()]
+    clabels = ax.clabel(cs, fmt=fmt, inline=True, inline_spacing=2,
+                        fontsize=CONTOUR_LABEL_FS)
+    for label in clabels:
+        try:
+            val = float(re.sub(r'[^0-9.+-]', '',
+                               label.get_text().replace('−', '-')))
+            label.set_color(cmap(norm(val)))
+        except Exception:
+            pass
+        label.set_path_effects(white_outline)
+        label.set_fontweight(CONTOUR_LABEL_WEIGHT)
+        label.set_zorder(4.0)
+    return cs
+
 def _cbar_rect_under_map(ax, y=0.08, h=0.025, inset=0.004):
     """Colorbar rect anchored to the map's ACTUAL drawn width (after cartopy's
     equal-aspect shrink), matching what add_clean_colorbar does. The WV-overlay
@@ -16379,7 +16409,33 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         if h_levels is not None:
             draw_isobars(ax, grid_x, grid_y, heights_dam, h_levels, fmt='%i dam')
 
-        if level in [92500, 85000, 70000, 50000]:
+        # The fill's OWN contour family on the charts that read by rung —
+        # mirroring the globe (fb_meso_global._field_isolines): isotachs
+        # every 20 kt from 40 up on the plain wind charts (300/200 carry
+        # the per-class streak ladders instead, and 850 keeps the LLJ
+        # family as its wind ink), theta-e every 5 K. Colorbar-hued in a
+        # white halo — draw_labeled_isotherms' treatment, generalized.
+        if levels is not None and variable in ('wind_speed', 'theta_e') \
+                and level not in (30000, 20000):
+            from matplotlib import colormaps as _cmaps
+            _fcm = _cmaps[cmap] if isinstance(cmap, str) else cmap
+            _fnorm = mcolors.Normalize(vmin=float(np.min(levels)),
+                                       vmax=float(np.max(levels)))
+            if variable == 'theta_e':
+                draw_field_contours(
+                    ax, grid_x, grid_y, data,
+                    np.arange(float(np.min(levels)),
+                              float(np.max(levels)) + 1.0, 5.0),
+                    _fcm, _fnorm, fmt='%dK')
+            elif level != 85000:
+                draw_field_contours(
+                    ax, grid_x, grid_y, data,
+                    np.arange(40.0, float(np.max(levels)) + 1.0, 20.0),
+                    _fcm, _fnorm, fmt='%d kt')
+
+        # ... except on theta-e, whose 5 K family IS the thermal read —
+        # air-temperature isotherms over it would ink the same chart twice.
+        if level in [92500, 85000, 70000, 50000] and variable != 'theta_e':
             temp_c = temp - 273.15
             if variable == 'relative_humidity':
                 # RH charts: the isotherms are the secondary field here, and at

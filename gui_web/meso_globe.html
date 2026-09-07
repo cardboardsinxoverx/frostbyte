@@ -3841,6 +3841,9 @@
        surface analysis's 5 F ladder, where the line and its number are
        the temperature colormap sampled at that line's OWN value, cased in
        WHITE rather than the black every other contour family here wears.
+       The upper-air temperature charts ride the same colored branch with
+       analyst inks instead of colorbar rungs: red above 0 C, blue below,
+       the freezing line itself purple and `key` (bold, always named).
        That inversion is the family's whole point on the drawn chart: one
        fixed ink would disappear at one end or the other of a ramp running
        violet through deep red, and the colour is what makes an isotherm
@@ -3868,14 +3871,15 @@
           if (isoThin(IL, istep, istride)) continue;
           if (IL.pts.length < 2) continue;
           ctx.beginPath(); strokePts(IL.pts);
-          /* the casing, then the core inside it */
-          ctx.lineWidth = IL.c ? 2.0 : (IL.key ? 3.4 : 2.0);
+          /* the casing, then the core inside it; `key` bolds either
+             family (the SST page's 26 C, the temperature charts' 0 C) */
+          ctx.lineWidth = IL.c ? (IL.key ? 3.2 : 2.0) : (IL.key ? 3.4 : 2.0);
           ctx.strokeStyle = IL.c ? "rgba(255,255,255,.85)"
                                  : (IL.key ? "rgba(255,255,255,.85)"
                                            : "rgba(255,255,255,.45)");
           ctx.stroke();
           if (!IL.c) ctx.setLineDash(IL.key ? [] : [5, 4]);
-          ctx.lineWidth = IL.c ? 0.9 : (IL.key ? 1.6 : 1.0);
+          ctx.lineWidth = IL.c ? (IL.key ? 1.8 : 0.9) : (IL.key ? 1.6 : 1.0);
           ctx.strokeStyle = IL.c ? IL.c
                                  : (IL.key ? "rgba(8,11,16,.95)"
                                            : "rgba(10,14,20,.85)");

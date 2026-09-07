@@ -1277,12 +1277,27 @@ def build_tile(level_pa):
         logging.info("global field: %s at %d mb ready, %d jet core(s) "
                      "(last tier tag: %s)", src, level_pa // 100,
                      len(cores), getattr(wm, "_UA_SOURCE_TAG", ""))
+        # The wind view's isotachs — except at the jet levels, whose
+        # per-class streak ladders ARE the isotach family; a second full
+        # set there would double-ink every jet on Earth. The ink samples
+        # the viewer's own wind fill: the theme ramp (fb_meso_web's
+        # WIND_CMAP) on the same floor_kt..max(60, max) span the page
+        # paints the speed with, so each isotach matches its rung.
+        iso, iso_unit, iso_step = ([], "", None)
+        if level_pa not in (30000, 20000):
+            spd_kt = np.hypot(u, v) * 1.943844
+            iso, iso_unit, iso_step = _field_isolines(
+                "wind_speed", grid_x, grid_y, spd_kt,
+                cmap=fb_meso_web.WIND_CMAP,
+                lo=fb_meso_web.WIND_FILL_FLOOR_KT,
+                hi=max(60.0, float(np.nanmax(spd_kt))))
         t = _tile(grid_x, grid_y, u, v,
                              name=GLOBAL_TILE_NAME, source=src,
                              axes=axes, cores=cores, streaks=streaks,
                              hgt_lines=_height_lines(grid_x, grid_y,
                                                      hgt, level_pa),
-                             step_deg=0.25)
+                             step_deg=0.25,
+                             iso=iso, iso_unit=iso_unit, iso_step=iso_step)
         # Insets exist to carry the NAM/ICON-EU detail; a single-model
         # frame (a model pick, or any forecast) has no tiers, so a 0.1°
         # regrid of the same field would invent sharpness the model never
@@ -1326,6 +1341,140 @@ def emit(out_dir, level_pa, tile=None):
               "valid": _meta_valid()}))
 
 
+# The upper-air temperature charts' isotherm family: 5 °C rungs traced
+# over the fill, inked by sign the way an analyst draws them — red above
+# freezing, blue below, and the 0 °C line itself bold purple, flagged
+# `key` so the viewer never thins it out of a zoom and names it at every
+# level. Thin lines in the height ladder's weight class; the viewer cases
+# each in white, which is what keeps a blue rung legible over the blue
+# end of its own fill.
+UA_ISOTHERM_STEP = 5.0
+UA_ISO_WARM = "#cc2222"     # above 0 °C
+UA_ISO_ZERO = "#7d2ae8"     # the freezing line, bold
+UA_ISO_COLD = "#2244cc"     # below 0 °C
+
+
+def _ua_isotherms(grid_x, grid_y, temp_c):
+    """5 °C isotherms for the upper-air temperature charts, as geometry.
+
+    The ladder covers the FIELD's own span (multiples of 5) rather than
+    the colorbar's: 500 mb lives around -20 with nothing warm of +6 on
+    the bar, 850 mb crosses freezing almost everywhere — the rungs the
+    planet actually holds are the rungs that trace. Sign picks the ink;
+    0 °C rides the `key` flag, which the viewer draws bold and labels at
+    every zoom.
+    """
+    f = np.asarray(temp_c, dtype="float64")
+    if not np.isfinite(f).any():
+        return []
+    step = UA_ISOTHERM_STEP
+    lo, hi = float(np.nanmin(f)), float(np.nanmax(f))
+    levels = [v for v in np.arange(math.floor(lo / step) * step,
+                                   hi + step / 2.0, step)
+              if lo < v < hi]
+
+    def _ink(v):
+        if v > 0:
+            return UA_ISO_WARM
+        return UA_ISO_ZERO if v == 0 else UA_ISO_COLD
+
+    lines = _contour_lines(grid_x, grid_y, f, levels, key="v", color=_ink)
+    for ln in lines:
+        if ln["v"] == 0.0:
+            ln["key"] = True
+    return lines
+
+
+def _field_rungs(grid_x, grid_y, fld, step, floor=None, levels=None,
+                 key=None, color=None):
+    """Rungs of a fill's own field: multiples of `step` across the
+    field's span (from `floor` up, where a family only reads above a
+    threshold), or an explicit `levels` ladder for the family whose rungs
+    sit off the step grid (RH's 30/50/70/90 ride a 20 spacing). Either
+    way only rungs strictly inside the field trace. Without a `color`
+    the viewer draws these dashed dark in white casing (the SST
+    treatment); with one each line ships its ink and draws solid, cased
+    white. A `key` rung draws bold and named at every zoom."""
+    f = np.asarray(fld, dtype="float64")
+    if not np.isfinite(f).any():
+        return []
+    lo, hi = float(np.nanmin(f)), float(np.nanmax(f))
+    ladder = (levels if levels is not None else
+              np.arange(math.floor(lo / step) * step, hi + step / 2.0, step))
+    levels = [v for v in ladder
+              if lo < v < hi and (floor is None or v >= floor)]
+    lines = _contour_lines(grid_x, grid_y, f, levels, key="v", color=color)
+    if key is not None:
+        for ln in lines:
+            if ln["v"] == key:
+                ln["key"] = True
+    return lines
+
+
+def _ramp_hue(cmap, lo, hi):
+    """The fill's own colorbar as a line ink: the product colormap sampled
+    at the rung's OWN value on the fill's lo..hi span — the same rule
+    draw_labeled_isotherms uses on the surface chart, so a line matches
+    its rung on the colorbar."""
+    from matplotlib import colormaps
+    cm = colormaps[cmap]
+    span = max(float(hi) - float(lo), 1e-9)
+
+    def _hue(v):
+        t = min(max((float(v) - float(lo)) / span, 0.0), 1.0)
+        return "#%02x%02x%02x" % tuple(int(round(c * 255))
+                                       for c in cm(t)[:3])
+    return _hue
+
+
+def _field_isolines(variable, grid_x, grid_y, fld, cmap=None, lo=None,
+                    hi=None):
+    """The product fill's own contour family, as (iso, unit, step) for the
+    tile — ([], "", None) for the fills that stay fill-only.
+
+    Who gets lines and who does not is an analyst's call, not a loop over
+    the table: temperature and dewpoint get their 5 °C ladders, wind gets
+    20-kt isotachs from 40 kt up (below that is fill, not feature), RH
+    gets the 30/50/70/90 saturation rungs with 70 as the key, and theta-e
+    gets 5 K rungs for reading ridge axes. The signed cellular fields —
+    vorticity, the advections, frontogenesis, divergence — stay fill-only
+    on purpose: their structure lives at grid scale, and a traced ladder
+    over them is spaghetti, not analysis.
+
+    Ink: temperature wears its sign inks (see _ua_isotherms); wind and
+    theta-e ride their fill's own colorbar via _ramp_hue when the caller
+    hands the ramp (cmap + lo/hi), solid and white-cased in the viewer;
+    RH and dewpoint stay the dashed dark family — BuGn's rung colors are
+    too close to their own fill for a line to earn its ink there.
+
+    RH and theta-e trace a Gaussian-smoothed copy (the engine's own
+    nan-aware filter; the FILL keeps the raw field) because both carry
+    real structure at grid scale that a LINE family cannot wear — a
+    contour that wiggles with every cell buries the synoptic axis it
+    exists to show.
+    """
+    import weather_maps as wm
+    hue = _ramp_hue(cmap, lo, hi) if cmap is not None else None
+    if variable == "temperature":
+        return (_ua_isotherms(grid_x, grid_y, fld), "°C", UA_ISOTHERM_STEP)
+    if variable == "dewpoint":
+        return (_field_rungs(grid_x, grid_y, fld, 5.0), "°C", 5.0)
+    if variable == "wind_speed":
+        return (_field_rungs(grid_x, grid_y, fld, 20.0, floor=40.0,
+                             color=hue),
+                " kt", 20.0)
+    if variable == "relative_humidity":
+        return (_field_rungs(grid_x, grid_y, wm._nan_gaussian(fld, 2.0),
+                             20.0, levels=(30.0, 50.0, 70.0, 90.0),
+                             key=70.0),
+                "%", 20.0)
+    if variable == "theta_e":
+        return (_field_rungs(grid_x, grid_y, wm._nan_gaussian(fld, 2.0),
+                             5.0, color=hue),
+                "K", 5.0)
+    return [], "", None
+
+
 def build_product_tile(subcommand):
     """One UPPER-AIR chart product as a global data tile: the blend at its
     level, the chart's own derivation over it, the chart's own colormap
@@ -1353,10 +1502,18 @@ def build_product_tile(subcommand):
               "ticks": ([float(t) for t in
                          np.arange(lo, hi + step / 2.0, step)]
                         if step else [])}
+        # The fill's own contour family, where the fill has one (see
+        # _field_isolines). World tile only, like every other line family
+        # (see _inset_tiles): an inset re-trace would draw each rung
+        # twice a half-pixel apart.
+        iso, iso_unit, iso_step = _field_isolines(variable, grid_x, grid_y,
+                                                  fld, cmap=cmap, lo=lo,
+                                                  hi=hi)
         t = _tile(
             grid_x, grid_y, u, v, name=GLOBAL_TILE_NAME, source=src,
             hgt_lines=_height_lines(grid_x, grid_y, hgt, level_pa),
-            field=fld, fmeta=fm, step_deg=0.25)
+            field=fld, fmeta=fm, step_deg=0.25,
+            iso=iso, iso_unit=iso_unit, iso_step=iso_step)
         # single-model frames ship no insets (see build_tile)
         t["_insets"] = ([] if _single_model() else
                         _inset_tiles(level_pa, variable=variable, fmeta=fm))
@@ -1566,35 +1723,35 @@ def _mslp_lines(grid_x, grid_y, g_p):
 
 
 def _sfc_isotherms(grid_x, grid_y, g_temp):
-    """draw_labeled_isotherms' ladder as geometry: 5 °F rungs across the
-    fill's own -40..120 span, each line carrying the colour the chart
-    gives it.
+    """The surface chart's 5 °F ladder, worn with the temperature charts'
+    sign inks rather than draw_labeled_isotherms' colormap hues: red
+    above freezing, blue below, and the 32 °F line itself bold purple,
+    flagged key — off the 5 °F ladder, drawn anyway, because at the
+    surface it is THE line (rain/snow, frost, icing).
 
-    That colour is the family's whole point on the drawn chart — the line
-    and its number are the temperature colormap sampled at the line's OWN
-    value on the SAME norm the fill uses, so an isotherm is the colour of
-    its rung on the colorbar, and both are cased in WHITE rather than the
-    black every other contour family here wears. It is what keeps them
-    readable over a ramp that runs violet through deep red; a single ink
-    would have vanished at one end or the other. The viewer draws that
-    treatment wherever a line ships a colour with it.
+    The drawn chart keeps its colormap-hued family; this one used to
+    mirror it, and on the globe a line sampling the SAME ramp as the fill
+    beneath it read as bare white casing (Evan, 2026-09-07) — a fixed ink
+    per side of freezing is what that casing was compensating for.
 
     Smoothed no further than the blend already smoothed it, for the same
     reason the isobars are not (see _mslp_lines).
     """
-    import weather_maps as wm
-    cm = wm.get_ga_temp_cmap()
-    span = SFC_TEMP_HI - SFC_TEMP_LO
+    levels = sorted({float(v) for v in
+                     np.arange(SFC_TEMP_LO, SFC_TEMP_HI + 1.0,
+                               SFC_ISOTHERM_STEP)} | {32.0})
 
-    def _hue(v):
-        t = min(max((v - SFC_TEMP_LO) / span, 0.0), 1.0)
-        r, g, b = (int(round(c * 255)) for c in cm(t)[:3])
-        return "#%02x%02x%02x" % (r, g, b)
+    def _ink(v):
+        if v == 32.0:
+            return UA_ISO_ZERO
+        return UA_ISO_WARM if v > 32.0 else UA_ISO_COLD
 
-    return _contour_lines(
-        grid_x, grid_y, g_temp,
-        np.arange(SFC_TEMP_LO, SFC_TEMP_HI + 1.0, SFC_ISOTHERM_STEP),
-        key="v", color=_hue)
+    lines = _contour_lines(grid_x, grid_y, g_temp, levels, key="v",
+                           color=_ink)
+    for ln in lines:
+        if ln["v"] == 32.0:
+            ln["key"] = True
+    return lines
 
 
 def _pressure_centers(grid_x, grid_y, g_p):
