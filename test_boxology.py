@@ -128,6 +128,144 @@ def test_the_equatorial_belt_is_masked_not_shaded():
 
 
 # --------------------------------------------------------------------------
+# The tapers (curvature and terrain -- the premise guards)
+#
+# The one property every test here leans on: a taper only REDUCES. The
+# gradient-wind ratio applied as a "correction" would amplify ridge-side
+# shading the geostrophic identity has no claim to, so the module fades to
+# silence instead -- and a taper that ever amplifies is that bug reborn.
+# --------------------------------------------------------------------------
+
+def _bowl_patch(ro, lat0=45.0, dh_dy=60.0 / 3e5, n=41, span=3.0):
+    """A paraboloid low, z0 = c r^2 / 2, crossed by a linear thickness field.
+
+    Solid-body geostrophic rotation: |grad Z0| = c r and |kappa| = 1/r, so
+    Ro = (g/f^2) c everywhere -- ONE curvature Rossby number for the whole
+    patch (bar the f drift across it), dialled directly by ``ro``.
+    """
+    f = 2.0 * bx.OMEGA * np.sin(np.radians(lat0))
+    c = ro * f * f / bx.G
+    lats = lat0 + np.linspace(-span, span, n)
+    lons = np.linspace(-span, span, n) / np.cos(np.radians(lat0))
+    LO, LA = np.meshgrid(lons, lats)
+    x = np.radians(LO) * bx.EARTH_R * np.cos(np.radians(lat0))
+    y = np.radians(LA - lat0) * bx.EARTH_R
+    z0 = 0.5 * c * (x * x + y * y)
+    mslp = 1000.0 + z0 / bx.HPA_TO_GPM
+    thk = (dh_dy * y) / 10.0
+    return LO, LA, mslp, thk
+
+
+_NO_SMOOTH = dict(mslp_sigma=0, thk_sigma=0)
+
+
+def test_straight_flow_is_left_untouched_by_the_curvature_taper():
+    """Linear fields have zero streamline curvature, so the default-on taper
+    must be an exact no-op there -- the closed-form tests above depend on it."""
+    LO, LA, mslp, thk = _linear_patch()
+    on = bx.advection_field(LO, LA, mslp, thk, **_NO_SMOOTH)
+    off = bx.advection_field(LO, LA, mslp, thk, curvature_taper=False,
+                             **_NO_SMOOTH)
+    assert np.ma.allclose(on, off, rtol=0, atol=0)
+
+
+def test_a_vortex_past_the_ro_ceiling_fades_to_silence():
+    """Ro ~ 9 is deep gradient-wind territory; the honest output is nothing."""
+    LO, LA, mslp, thk = _bowl_patch(ro=9.0)
+    on = bx.advection_field(LO, LA, mslp, thk, **_NO_SMOOTH)
+    off = bx.advection_field(LO, LA, mslp, thk, curvature_taper=False,
+                             **_NO_SMOOTH)
+    assert float(np.abs(off).max()) > 1.0        # there WAS advection to hide
+    assert float(np.abs(on).max()) < 1e-6 * float(np.abs(off).max())
+
+
+def test_gentle_curvature_is_left_alone():
+    """Ro ~ 0.5 sits under the fade floor: every synoptic wave has SOME
+    curvature, and a taper that nibbled at all of them would dim the whole
+    product, not guard its premise."""
+    LO, LA, mslp, thk = _bowl_patch(ro=0.5)
+    on = bx.advection_field(LO, LA, mslp, thk, **_NO_SMOOTH)
+    off = bx.advection_field(LO, LA, mslp, thk, curvature_taper=False,
+                             **_NO_SMOOTH)
+    assert np.ma.allclose(on, off, rtol=0, atol=0)
+
+
+def test_the_curvature_taper_never_amplifies():
+    """|tapered| <= |untapered| pointwise, on a field wavy enough to visit
+    troughs, ridges, cols and everything between."""
+    lats = np.linspace(35.0, 55.0, 101)
+    lons = np.linspace(-15.0, 15.0, 101)
+    LO, LA = np.meshgrid(lons, lats)
+    x = np.radians(LO) * bx.EARTH_R * np.cos(np.radians(45.0))
+    y = np.radians(LA - 45.0) * bx.EARTH_R
+    mslp = 1000.0 + 60.0 * np.sin(x / 8e5) * np.cos(y / 6e5) / bx.HPA_TO_GPM
+    thk = 540.0 + 6.0 * np.cos(x / 7e5 + 1.0) * np.sin(y / 9e5)
+    on = bx.advection_field(LO, LA, mslp, thk, **_NO_SMOOTH)
+    off = bx.advection_field(LO, LA, mslp, thk, curvature_taper=False,
+                             **_NO_SMOOTH)
+    assert np.all(np.abs(on.filled(0.0)) <= np.abs(off.filled(0.0)) + 1e-9)
+
+
+def test_terrain_above_the_band_is_silenced_and_the_fade_is_linear():
+    LO, LA, mslp, thk = _linear_patch()
+    base = bx.advection_field(LO, LA, mslp, thk, **_NO_SMOOTH)
+    sea = bx.advection_field(LO, LA, mslp, thk,
+                             elev_m=np.zeros_like(LO), **_NO_SMOOTH)
+    mid = bx.advection_field(LO, LA, mslp, thk,
+                             elev_m=np.full_like(LO, 1500.0), **_NO_SMOOTH)
+    high = bx.advection_field(LO, LA, mslp, thk,
+                              elev_m=np.full_like(LO, 3000.0), **_NO_SMOOTH)
+    assert np.ma.allclose(sea, base, rtol=0, atol=0)   # sea level: no-op
+    assert np.ma.allclose(mid, 0.5 * base, rtol=1e-12) # mid-band: half
+    assert float(np.abs(high).max()) == 0.0            # plateau: silence
+
+
+def test_the_box_rate_carries_the_tapers():
+    """The boxes and the pointwise field must agree about where the premise
+    holds -- and the taper kwargs must thread through box_shading without
+    tripping label_boxes, which has no use for them."""
+    LO, LA, mslp, thk = _linear_patch(n=161)
+    plain = bx.box_shading(LO, LA, mslp, thk, **_NO_SMOOTH)
+    sea = bx.box_shading(LO, LA, mslp, thk,
+                         elev_m=np.zeros_like(LO), **_NO_SMOOTH)
+    high = bx.box_shading(LO, LA, mslp, thk,
+                          elev_m=np.full_like(LO, 3000.0), **_NO_SMOOTH)
+    assert plain.any()
+    assert np.array_equal(sea, plain)
+    assert not high.any()
+
+
+def test_sample_dem_reads_the_dem_in_the_right_orientation(monkeypatch):
+    """Row 0 of an ETOPO export is the NORTH edge; a flipped read would fade
+    the wrong hemisphere of every chart and no other test would notice."""
+    import fb_topo
+    dem = np.add.outer(np.arange(41) * 1000.0, np.arange(81) * 1.0)
+    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: dem)
+    LO, LA = np.meshgrid(np.linspace(-10.0, 10.0, 81),
+                         np.linspace(30.0, 50.0, 41))
+    elev = bx.sample_dem(LO, LA)
+    assert elev is not None and elev.shape == LO.shape
+    assert elev[-1, 0] == dem[0, 0]      # northernmost mesh row = DEM row 0
+    assert elev[0, 0] == dem[-1, 0]      # southernmost mesh row = last row
+    assert np.all(np.diff(elev[:, 0]) < 0)   # climbs south in this DEM
+    assert np.all(np.diff(elev[0, :]) > 0)   # and east
+
+
+def test_sample_dem_fails_soft(monkeypatch):
+    """No DEM, no taper, NO exception -- a chart is never held hostage."""
+    import fb_topo
+    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: None)
+    LO, LA = np.meshgrid(np.linspace(-5.0, 5.0, 11),
+                         np.linspace(40.0, 50.0, 11))
+    assert bx.sample_dem(LO, LA) is None
+
+    def _boom(extent):
+        raise RuntimeError("NCEI is having a day")
+    monkeypatch.setattr(fb_topo, "get_dem", _boom)
+    assert bx.sample_dem(LO, LA) is None
+
+
+# --------------------------------------------------------------------------
 # The ramp
 # --------------------------------------------------------------------------
 

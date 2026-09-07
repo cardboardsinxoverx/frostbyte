@@ -44,7 +44,7 @@ Converted to temperature through the hypsometric relation h = (R/g) T ln 2,
 
 which is what advection_field() returns (in K/day).
 
-TWO THINGS THIS IS DELIBERATELY SHAPED AROUND.
+FOUR THINGS THIS IS DELIBERATELY SHAPED AROUND.
 
   * SHADE WHAT IS DRAWN. J is a product of gradients, so it amplifies every
     wiggle the eye never sees -- and shading that disagrees with the visible
@@ -58,6 +58,24 @@ TWO THINGS THIS IS DELIBERATELY SHAPED AROUND.
     is faded out between LAT_FADE_LO and LAT_FADE_HI rather than cut at a
     threshold, because a hard cut draws a straight line across the map that
     looks like an analysis boundary.
+  * GEOSTROPHY ALSO FAILS IN STRONGLY CURVED FLOW. Around a tight low the
+    real wind is subgeostrophic (super- around a sharp ridge), and the
+    identity above is built on the geostrophic wind alone. Where the
+    curvature Rossby number Ro = (g/f^2) |grad Z0| |kappa| climbs past
+    RO_FADE_LO the field fades, gone by RO_FADE_HI. It FADES -- it is never
+    rescaled by the gradient-wind ratio, because that ratio corrects a wind
+    speed, not the Jacobian of the two plotted fields, and applying it here
+    would sharpen ridge-side shading the identity has no claim to. Where the
+    premise fails the honest output is silence, not a corrected guess.
+  * THE LAYER NEEDS GROUND NEAR SEA LEVEL. Over high terrain the bottom of
+    the 1000-500 hPa column is below the dirt, and both plotted fields are
+    reductions -- conventions, not measurements (the suite already refuses
+    METAR sea-level pressure above the same height, weather_maps.
+    _METAR_MSLP_MAX_ELEV_M). The field fades from TERRAIN_FADE_LO, gone by
+    TERRAIN_FADE_HI. Elevation is the caller's to supply (``elev_m``);
+    sample_dem() reads it off the suite's cached ETOPO so a chart pays no
+    new network cost, and a missing DEM just skips this taper, never the
+    chart.
 """
 import logging
 
@@ -77,7 +95,7 @@ EARTH_R = 6.371e6        # mean Earth radius, m
 # the isobars were drawn from even on charts that carry true MSLP instead.
 HPA_TO_GPM = 8.0
 
-# K/day per unit Jacobian, before the 1/f. g^2/(R ln2) ~ 0.4833 K/s.
+# g^2/(R ln2) ~ 0.4833 K/s^2; it is K/s per unit Jacobian only after the 1/f.
 _K = G * G / (R_D * LN2)
 
 # Colours: the suite's warm/cold pair, same red and blue as the H/L stamps and
@@ -129,6 +147,19 @@ HATCH_LW = 0.55          # matplotlib's default hatch line is too fine to read
 # Equator fade (degrees). Nothing below LO, full strength above HI.
 LAT_FADE_LO, LAT_FADE_HI = 12.0, 20.0
 
+# Curvature fade (dimensionless). Full strength while the curvature Rossby
+# number Ro = (g/f^2) |grad Z0| |kappa| stays under LO, nothing past HI --
+# by Ro ~ 3 the gradient-wind correction to the real wind is order-one and
+# the geostrophic identity underneath has stopped describing the layer.
+RO_FADE_LO, RO_FADE_HI = 1.0, 3.0
+
+# Terrain fade (metres). LO is the suite's own line for "the sea-level
+# reduction is no longer a measurement" (METAR MSLP is refused above 1000 m
+# for the same reason); by HI -- the high intermountain basins and the
+# Colorado Plateau floor -- the 1000 hPa surface is a few hundred hPa under
+# the ground and both contour families are pure convention.
+TERRAIN_FADE_LO, TERRAIN_FADE_HI = 1000.0, 2000.0
+
 # Contour intervals the technique is being read against, for the box-size
 # diagnostic only -- they do NOT enter the advection itself.
 DEF_DP_HPA = 4.0         # isobar interval on the house surface charts
@@ -155,18 +186,79 @@ def _metric(lon2d, lat2d):
     return dx, dy
 
 
-def advection_field(lon2d, lat2d, mslp_hpa, thk_dam,
-                    mslp_sigma=3.0, thk_sigma=0.0):
-    """Layer-mean (1000-500 hPa) geostrophic temperature advection, K/day.
+def _curvature_taper(dzdx, dzdy, dx, dy, f):
+    """1 where the flow is straight, 0 where it is too curved to trust.
 
-    Positive is warm advection. Returns a masked array -- masked over the
-    equatorial belt where the geostrophic relation does not hold.
+    kappa is the signed curvature of the Z0 contours -- the geostrophic
+    streamlines -- so Ro = V |kappa| / f = (g/f^2) |grad Z0| |kappa| without
+    ever forming the wind. A REDUCTION only, clipped to [0, 1]: see the
+    module docstring for why the gradient-wind ratio must not appear here."""
+    zxx = np.gradient(dzdx, axis=1) / dx
+    zyy = np.gradient(dzdy, axis=0) / dy
+    zxy = np.gradient(dzdx, axis=0) / dy
+    gmag2 = dzdx * dzdx + dzdy * dzdy
+    # |kappa| = |Zxx Zy^2 - 2 Zxy Zx Zy + Zyy Zx^2| / |grad Z|^3, and the
+    # |grad Z0| factor of Ro cancels one power, so |grad Z|^2 divides out.
+    num = np.abs(zxx * dzdy * dzdy - 2.0 * zxy * dzdx * dzdy
+                 + zyy * dzdx * dzdx)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        ro = (G / (f * f)) * num / gmag2
+    # A col or ridge axis (grad Z -> 0) sends kappa to infinity, but calm air
+    # is not curved FLOW -- and the Jacobian is already zero there, so calling
+    # it straight tapers nothing that was going to draw.
+    ro = np.where(gmag2 < 1e-12, 0.0, ro)
+    return np.clip((RO_FADE_HI - ro) / (RO_FADE_HI - RO_FADE_LO), 0.0, 1.0)
 
-    ``mslp_sigma`` / ``thk_sigma`` are the EXTRA smoothing applied here. The
-    defaults assume the caller is the house thickness chart, which hands over
-    raw MSLP (draw_isobars will smooth it at sigma=3.0 when it draws it) and
-    thickness already smoothed at sigma=1.5. Match them to whatever the chart
-    actually contours; see the module docstring."""
+
+def _terrain_taper(elev_m):
+    """1 near sea level, 0 above the band where the layer is fiction."""
+    e = np.asarray(elev_m, dtype='float64')
+    return np.clip((TERRAIN_FADE_HI - e) / (TERRAIN_FADE_HI - TERRAIN_FADE_LO),
+                   0.0, 1.0)
+
+
+def sample_dem(lon2d, lat2d):
+    """ETOPO elevation (m) on the chart's own mesh, or None.
+
+    Reads fb_topo's forever-cached DEM for the mesh's bounding box -- the
+    hillshade has usually fetched it already, so a real chart pays no new
+    network cost. Nearest-neighbour is plenty against a 1000 m-wide fade.
+    Returns None on any failure (offline first render, polar mesh, fb_topo
+    missing); callers hand the result to ``elev_m``, where None simply skips
+    the terrain taper -- a chart is never held hostage to a topo fetch."""
+    try:
+        import fb_topo
+        lon = np.asarray(lon2d, dtype='float64')
+        lat = np.asarray(lat2d, dtype='float64')
+        extent = [float(np.nanmin(lon)), float(np.nanmax(lon)),
+                  float(np.nanmin(lat)), float(np.nanmax(lat))]
+        dem = fb_topo.get_dem(extent)
+        if dem is None:
+            return None
+        # Index math must use the SAME box get_dem keyed its raster to, so
+        # normalize exactly as it does (0.25-deg quantized, e > 180 flagging a
+        # dateline crossing). Row 0 of the DEM is the northern edge.
+        w, e, s, n = fb_topo._norm_extent(extent)
+        hgt, wid = dem.shape
+        lon_u = np.mod(lon - w, 360.0) + w
+        col = np.clip(np.rint((lon_u - w) / (e - w) * (wid - 1)),
+                      0, wid - 1).astype(np.intp)
+        row = np.clip(np.rint((n - lat) / (n - s) * (hgt - 1)),
+                      0, hgt - 1).astype(np.intp)
+        return dem[row, col]
+    except Exception as exc:                                 # noqa: BLE001
+        logging.info(f"Boxology: DEM unavailable, terrain taper skipped ({exc}).")
+        return None
+
+
+def _advection_parts(lon2d, lat2d, mslp_hpa, thk_dam,
+                     mslp_sigma=3.0, thk_sigma=0.0,
+                     curvature_taper=True, elev_m=None):
+    """The shared core: returns (advection masked array, taper field, belt).
+
+    The taper field is the product of every premise guard -- latitude,
+    curvature, terrain -- and is what box_shading averages per box so the
+    box rate fades exactly where the pointwise field does."""
     lat = np.asarray(lat2d, dtype='float64')
     p = np.asarray(mslp_hpa, dtype='float64')
     h = np.asarray(thk_dam, dtype='float64') * 10.0        # dam -> m
@@ -199,10 +291,40 @@ def advection_field(lon2d, lat2d, mslp_hpa, thk_dam,
     f = 2.0 * OMEGA * np.sin(np.radians(lat))
     f = np.where(belt, np.nan, f)
     taper = np.clip((a - LAT_FADE_LO) / (LAT_FADE_HI - LAT_FADE_LO), 0.0, 1.0)
+    if curvature_taper:
+        taper = taper * _curvature_taper(dzdx, dzdy, dx, dy, f)
+    if elev_m is not None:
+        taper = taper * _terrain_taper(elev_m)
     with np.errstate(divide='ignore', invalid='ignore'):
         adv = -(_K / f) * jac * taper * 86400.0             # K/day
 
-    return np.ma.masked_invalid(np.ma.masked_where(belt, adv))
+    adv = np.ma.masked_invalid(np.ma.masked_where(belt, adv))
+    return adv, taper, belt
+
+
+def advection_field(lon2d, lat2d, mslp_hpa, thk_dam,
+                    mslp_sigma=3.0, thk_sigma=0.0,
+                    curvature_taper=True, elev_m=None):
+    """Layer-mean (1000-500 hPa) geostrophic temperature advection, K/day.
+
+    Positive is warm advection. Returns a masked array -- masked over the
+    equatorial belt where the geostrophic relation does not hold, and faded
+    (never gradient-wind corrected) where the flow is too curved or the
+    ground too high for the premise; see the module docstring.
+
+    ``mslp_sigma`` / ``thk_sigma`` are the EXTRA smoothing applied here. The
+    defaults assume the caller is the house thickness chart, which hands over
+    raw MSLP (draw_isobars will smooth it at sigma=3.0 when it draws it) and
+    thickness already smoothed at sigma=1.5. Match them to whatever the chart
+    actually contours.
+
+    ``curvature_taper`` is pure arithmetic and defaults on. ``elev_m`` is an
+    elevation field on the same mesh (sample_dem() supplies one); None skips
+    the terrain taper."""
+    adv, _taper, _belt = _advection_parts(
+        lon2d, lat2d, mslp_hpa, thk_dam, mslp_sigma, thk_sigma,
+        curvature_taper, elev_m)
+    return adv
 
 
 def box_side_km(lon2d, lat2d, mslp_hpa, thk_dam,
@@ -283,16 +405,27 @@ def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
     measured area is the part that fits on the chart, not the box's real area,
     so they would read as far tighter than they are. A hand analyst does not
     count a box running off the map either.
+
+    The taper kwargs (``curvature_taper``, ``elev_m``) ride along to the
+    advection core; the box rate is scaled by the box-MEAN taper, so a box
+    fades exactly as much as the pointwise field inside it does and the two
+    renderings never disagree about where the premise holds.
     """
     from scipy.ndimage import mean as _lmean, sum as _lsum
 
+    # label_boxes cuts geometry from the two contoured fields alone -- the
+    # premise tapers are advection-side arguments and must not reach it.
+    curv = kw.pop('curvature_taper', True)
+    elev_m = kw.pop('elev_m', None)
     labels, n = label_boxes(lon2d, lat2d, mslp_hpa, thk_dam,
                             dp_hpa, dthk_dam, **kw)
     out = np.zeros(labels.shape, dtype=np.int16)
     if not n:
         return out
 
-    adv = advection_field(lon2d, lat2d, mslp_hpa, thk_dam, **kw)
+    adv, taper, _belt = _advection_parts(lon2d, lat2d, mslp_hpa, thk_dam,
+                                         curvature_taper=curv, elev_m=elev_m,
+                                         **kw)
     lat = np.asarray(lat2d, dtype='float64')
     dx, dy = _metric(lon2d, lat)
     cell = np.abs(dx * dy)                                  # m^2 per grid cell
@@ -302,11 +435,12 @@ def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
     signed = np.asarray(_lmean(np.nan_to_num(adv.filled(0.0)), labels, idx))
     fbar = np.asarray(_lmean(np.abs(2.0 * OMEGA * np.sin(np.radians(lat))),
                              labels, idx))
+    tbar = np.asarray(_lmean(np.nan_to_num(taper), labels, idx))
 
     # The quantum, per box: (g^2/(R ln2)) * dZ0 * dh / f, in K.m^2/day.
     quantum = (_K * (dp_hpa * HPA_TO_GPM) * (dthk_dam * 10.0) * 86400.0)
     with np.errstate(divide='ignore', invalid='ignore'):
-        rate = quantum / (fbar * area)                      # K/day, box mean
+        rate = quantum * tbar / (fbar * area)               # K/day, box mean
 
     if drop_edge:
         edge = set(np.unique(np.concatenate([

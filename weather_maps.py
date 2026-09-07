@@ -17064,7 +17064,12 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 # a hand analyst shades one. The smooth per-pixel field the
                 # hatch version draws is the same quantity, but it is not the
                 # technique -- and at chart scale it read as a faint wash.
-                _boxology_adv = fb_boxology.shade_boxes(ax, grid_x, grid_y, mslp, thk)
+                # elev_m feeds the terrain taper off the same ETOPO cache the
+                # hillshade fills; a None (offline first render) skips the
+                # taper, not the shading.
+                _boxology_adv = fb_boxology.shade_boxes(
+                    ax, grid_x, grid_y, mslp, thk,
+                    elev_m=fb_boxology.sample_dem(grid_x, grid_y))
             except Exception as _e:
                 logging.warning(f"Thickness: boxology shading skipped ({_e}).")
 
