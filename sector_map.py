@@ -3482,13 +3482,17 @@ def _star_declutter(arr):
     globe -- two map layers on one picture, one of them unremovable by
     toggle. A stroke is exactly white AND thin (its 5x5 neighborhood is
     mostly not white; a sunlit cloud interior is white WALL TO WALL), so
-    those pixels -- dilated one step to catch the anti-aliased fringe --
-    are refilled with the local minimum, which is the dark scene the
-    stroke was drawn over. Where a stroke crosses bright cloud it was
-    invisible anyway, and the white-fraction test leaves the cloud alone.
-    Without scipy the lines stay, which is only cosmetic."""
+    those pixels -- dilated a couple of steps to catch the anti-aliased
+    fringe -- are refilled with a grey OPENING of the scene: the erosion
+    reaches past the stroke to the ground it was drawn over, the dilation
+    restores that ground's own brightness, so the fill is dark over night
+    ocean and bright over sunlit land alike (a plain minimum would scar
+    the day side with a dark stroke-shadow). Where a stroke crosses
+    bright cloud it was invisible anyway, and the white-fraction test
+    leaves the cloud alone. Without scipy the lines stay, which is only
+    cosmetic."""
     try:
-        from scipy.ndimage import (uniform_filter, minimum_filter,
+        from scipy.ndimage import (uniform_filter, grey_opening,
                                    binary_dilation)
     except ImportError:                                     # pragma: no cover
         return arr
@@ -3501,7 +3505,7 @@ def _star_declutter(arr):
     if not line.any():
         return arr
     line = binary_dilation(line, iterations=2)
-    fill = minimum_filter(arr, size=(5, 5, 1))
+    fill = grey_opening(arr, size=(5, 5, 1))
     out = arr.copy()
     out[line] = fill[line]
     return out

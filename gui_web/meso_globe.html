@@ -9,6 +9,34 @@
   #hud  { position:absolute; left:0; right:0; bottom:0; padding:5px 12px;
           font-size:12px; background:rgba(8,19,31,.86);
           border-top:1px solid rgba(0,191,255,.25); white-space:pre; }
+  /* The animation bar -- NEXLAB's bottom strip, worn on the imagery
+     globe: product/valid line over a scrub track with ▶ and steppers.
+     The track wears the suite's cyan where COD's wears green. */
+  #animbar { position:absolute; left:0; right:0; bottom:0; display:none;
+             z-index:6; font-family:'DejaVu Sans Mono',Consolas,monospace; }
+  #animtop { background:rgba(0,0,0,.92); color:#e8eef5; font-size:11px;
+             text-align:center; padding:3px 8px; white-space:nowrap;
+             overflow:hidden; text-overflow:ellipsis;
+             border-top:1px solid rgba(0,191,255,.25); }
+  #animrow { display:flex; align-items:center; background:rgba(8,19,31,.96);
+             padding:3px 6px; gap:6px; }
+  #animtrack { position:relative; flex:1 1 auto; height:18px;
+               border-radius:9px;
+               background:linear-gradient(180deg,#38d5e8,#128fb0);
+               box-shadow:inset 0 1px 2px rgba(0,0,0,.4); cursor:pointer; }
+  #animhint { position:absolute; left:0; right:0; top:2px; text-align:center;
+              font-size:11px; color:#04222b; pointer-events:none;
+              white-space:nowrap; overflow:hidden; }
+  #animthumb { position:absolute; top:1px; width:14px; height:16px;
+               border-radius:8px; background:#f4fbfd;
+               border:1px solid #0a5b6e; margin-left:-7px; display:none; }
+  #animbar button { background:#0f2a3a; color:#cfeef7; font-size:12px;
+                    border:1px solid rgba(0,191,255,.35); border-radius:4px;
+                    line-height:1; padding:4px 9px; cursor:pointer; }
+  #animbar button:hover { background:#15455c; }
+  #animcount { min-width:44px; text-align:center; background:#f4fbfd;
+               color:#083241; border-radius:9px; font-size:11px;
+               padding:2px 6px; }
   /* the top chrome sits ON the map: a text-shadow alone dies against a
      bright fill, so the title block and the key hints ride the same
      surface plate the hud wears */
@@ -93,6 +121,16 @@
   <div id="skbar" class="closed"></div>
   <input id="sktext" spellcheck="false">
   <div id="hud">move the pointer over the map</div>
+  <div id="animbar">
+    <div id="animtop"></div>
+    <div id="animrow">
+      <div id="animtrack"><div id="animhint"></div><div id="animthumb"></div></div>
+      <span id="animcount"></span>
+      <button id="animback" title="one frame back">◀◀</button>
+      <button id="animplay" title="play / pause">▶</button>
+      <button id="animfwd" title="one frame forward">▶▶</button>
+    </div>
+  </div>
 </div>
 
 <script type="application/json" id="fb-data">__FB_MESO_DATA__</script>
@@ -844,6 +882,119 @@
     }
     if (!LOOP.timer) { LOOP.i = -1; loopTick(); }
   }
+
+  /* ---- the animation bar ----------------------------------------------
+     NEXLAB's bottom strip, on the imagery globe only (the cloud-mode
+     pages never show it): the product/valid line, a cyan scrub track
+     whose thumb IS the loop position, ▶ that plays, pauses, or -- with
+     no frames on the wire yet -- asks the panel to build them
+     (FB_TAKE_PLAY, drained by the poll that already reads the sector
+     door), and one-frame steppers. Scrubbing PARKS the loop on a frame:
+     reading a single frame is not playing, so the timer stops and the
+     key line swears to the parked frame's stamp. */
+  var PLAY_REQ = false;        /* ▶ pressed before any frames arrived */
+  var AB_ON = false, AB_SIG = "";
+  function abEl(id) { return document.getElementById(id); }
+  function animBarOn() {
+    return !!(OV && OV.sat && OV.sat.opaque && LY.sat);
+  }
+  function loopPause() {
+    if (LOOP.timer) { clearTimeout(LOOP.timer); LOOP.timer = null; }
+  }
+  function loopShow(i) {
+    var n = loopFrameCount();
+    if (n < 2) return;
+    if (!LY.loop) rackSet("loop", true);
+    loopPause();
+    LOOP.n = n;
+    LOOP.i = ((i % n) + n) % n;
+    OVPX = null; OVSIG = "";
+    setKeys(); draw();
+  }
+  function animBarSync() {
+    var bar = abEl("animbar");
+    if (!bar) return;
+    var on = animBarOn();
+    if (on !== AB_ON) {
+      AB_ON = on;
+      bar.style.display = on ? "block" : "none";
+      var hudEl = document.getElementById("hud");
+      if (hudEl) hudEl.style.bottom = on ? bar.offsetHeight + "px" : "0";
+    }
+    if (!on) { AB_SIG = ""; return; }
+    var n = loopFrameCount();
+    var playing = !!LOOP.timer;
+    var idx = (LY.loop && LOOP.i >= 0) ? LOOP.i : (n ? n - 1 : 0);
+    var L = OV.sat, bits = [(L.label || "Satellite").toUpperCase()];
+    var v = ovValid("sat");
+    if (v) bits.push("VALID " + v.toUpperCase());
+    if (LY.radar && OV.radar && ovValid("radar"))
+      bits.push("RADAR " + ovValid("radar").toUpperCase());
+    var top = bits.join("  |  ");
+    var hint = "";
+    if (n < 2)
+      hint = LY.loop ? "Building the loop…"
+                     : "Click ▶ to build and play the loop";
+    else if (!playing && LOOP.i < 0)
+      hint = "Move Slider or Click Play to Animate";
+    var sig = [top, n, idx, playing, hint].join("|");
+    if (sig === AB_SIG) return;
+    AB_SIG = sig;
+    abEl("animtop").textContent = top;
+    abEl("animhint").textContent = hint;
+    abEl("animcount").textContent = n >= 2 ? (idx + 1) + "/" + n : "live";
+    abEl("animplay").textContent = playing ? "❚❚" : "▶";
+    var th = abEl("animthumb"), tr = abEl("animtrack");
+    if (n >= 2) {
+      th.style.display = "block";
+      var w = tr.clientWidth || 1;
+      th.style.left = (7 + (w - 14) * (n > 1 ? idx / (n - 1) : 1)) + "px";
+    } else th.style.display = "none";
+  }
+  function abSeekAt(ev) {
+    var tr = abEl("animtrack"), r = tr.getBoundingClientRect();
+    var n = loopFrameCount();
+    if (n < 2) return;
+    var f = (ev.clientX - r.left - 7) / Math.max(r.width - 14, 1);
+    loopShow(Math.round(Math.max(0, Math.min(1, f)) * (n - 1)));
+    animBarSync();
+  }
+  (function abWire() {
+    var tr = abEl("animtrack");
+    if (!tr) return;
+    var dragging = false;
+    tr.addEventListener("mousedown", function (e) {
+      dragging = true; abSeekAt(e); e.preventDefault();
+    });
+    window.addEventListener("mousemove", function (e) {
+      if (dragging) abSeekAt(e);
+    });
+    window.addEventListener("mouseup", function () { dragging = false; });
+    abEl("animplay").addEventListener("click", function () {
+      var n = loopFrameCount();
+      if (n < 2) {
+        PLAY_REQ = true;             /* the panel's poll picks this up */
+        if (!LY.loop) rackSet("loop", true);
+        AB_SIG = ""; animBarSync();
+        return;
+      }
+      if (LOOP.timer) loopPause();
+      else if (LY.loop) loopTick();
+      else rackSet("loop", true);
+      AB_SIG = ""; animBarSync();
+    });
+    abEl("animback").addEventListener("click", function () {
+      loopShow((LOOP.i < 0 ? loopFrameCount() : LOOP.i) - 1);
+      animBarSync();
+    });
+    abEl("animfwd").addEventListener("click", function () {
+      loopShow((LOOP.i < 0 ? -1 : LOOP.i) + 1);
+      animBarSync();
+    });
+  })();
+  window.FB_TAKE_PLAY = function () {
+    var v = PLAY_REQ; PLAY_REQ = false; return v;
+  };
 
   function ovSig() {
     if (!OV) return "";
@@ -4051,6 +4202,92 @@
 
     if (clipped) ctx.restore();
     drawColorbar();
+    drawOvKeys();
+    drawWatermark();
+    animBarSync();
+  }
+
+  /* ---- the overlay colorbars ------------------------------------------
+     A layer that ships a `key` ({img, ticks, title} -- the sandwich's
+     temperature ramp, the radar's dBZ ladder, both baked in Python so
+     the scale IS the product's) wears it on the right edge, drawn on the
+     canvas so a saved PNG keeps its own legend. */
+  var KEYIMG = {};
+  function ovKeyImage(key) {
+    var id = key._fbkid || (key._fbkid = "k" + (key.img || "").length);
+    var im = KEYIMG[id];
+    if (!im) {
+      im = new Image();
+      /* registered BEFORE src: a stub Image fires onload synchronously,
+         and the nested draw has to find this one rather than mint
+         another forever */
+      KEYIMG[id] = im;
+      im.onload = function () { im._fbok = true; draw(); };
+      im.src = "data:image/png;base64," + key.img;
+    }
+    /* _fbok, not .complete alone: the loaded mark is what ovDecode's
+       images carry too, and it is the one the headless stub can set */
+    return (im._fbok || im.complete) ? im : null;
+  }
+  function drawOvKeys() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return;
+    var slots = [];
+    if (LY.sat && OV && OV.sat && OV.sat.key) slots.push(OV.sat.key);
+    if (LY.radar && OV && OV.radar && OV.radar.key) slots.push(OV.radar.key);
+    if (!slots.length) return;
+    var kh = Math.min(230, Math.round(H * 0.36));
+    var total = kh * slots.length + 30 * (slots.length - 1);
+    /* never under the layer rack: on a short pane the centered stack
+       would start beneath it, and the rack is DOM riding over the
+       canvas -- the bar's top ticks were unreadable there */
+    var x = W - 30, y = Math.max(150, Math.round((H - total) / 2));
+    for (var i = 0; i < slots.length; i++) {
+      var key = slots[i], im = ovKeyImage(key);
+      if (im) {
+        ctx.save();
+        ctx.fillStyle = "rgba(8,19,31,.55)";
+        ctx.fillRect(x - 34, y - 18, 52, kh + 24);
+        ctx.drawImage(im, x, y, 14, kh);
+        ctx.strokeStyle = "rgba(230,240,250,.6)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, 13, kh - 1);
+        ctx.font = "10px 'DejaVu Sans Mono',Consolas,monospace";
+        ctx.fillStyle = "#e8eef5";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        var t = key.ticks || [];
+        for (var j = 0; j < t.length; j++) {
+          var ty = Math.round(y + t[j][0] * kh) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(x - 3, ty); ctx.lineTo(x, ty);
+          ctx.stroke();
+          ctx.fillText(String(t[j][1]), x - 5, ty);
+        }
+        ctx.textAlign = "center";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(key.title || "", x + 7, y - 6);
+        ctx.restore();
+      }
+      y += kh + 30;
+    }
+  }
+
+  /* The translucent corner mark the imagery pages wear, COD-style --
+     bottom left, above the animation bar, part of the canvas so an
+     export keeps it. */
+  function drawWatermark() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return;
+    if (!(OV && OV.sat && OV.sat.opaque && LY.sat)) return;
+    ctx.save();
+    ctx.globalAlpha = 0.32;
+    ctx.font = "bold 15px 'DejaVu Sans Mono',Consolas,monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.shadowColor = "rgba(0,0,0,.8)";
+    ctx.shadowBlur = 3;
+    ctx.fillStyle = "#dff4fb";
+    ctx.fillText("FrostByte", 14, H - 72);
+    ctx.restore();
   }
 
   /* Where the page's own furniture sits, in CANVAS pixels: the absolutely

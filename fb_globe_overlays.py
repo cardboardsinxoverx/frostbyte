@@ -1996,6 +1996,57 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
 FRAME_FOCUS_PX = 1400.0
 
 
+def _sandwich_colorbar():
+    """The sandwich's temperature key: {img, ticks, title} for the wire,
+    baked from sat.py's own color table and norm so the scale on the map
+    edge IS the product's -- the same import _sandwich_blend leans on,
+    for the same no-drift reason. Runs -110 C (top) down to the cold
+    start, which is exactly the span the tint paints; warmer than that
+    the map is GeoColor and a bar would be describing pixels it does not
+    color. None when sat.py is unreachable, and the layer simply ships
+    without a key."""
+    try:
+        import sat as _sat
+        cmap, norm = _sat._goes_ir_wv_cmap("ch 14")[:2]
+        top, bottom = -110.0, float(_sat.SANDWICH_COLD_START_C)
+        bt = np.linspace(top, bottom, 256)
+        col = (np.asarray(cmap(norm(bt)))[:, :3] * 255.0 + 0.5).astype("uint8")
+        strip = np.dstack([np.repeat(col[:, None, :], 8, axis=1),
+                           np.full((256, 8, 1), 255, dtype="uint8")])
+        img = _png_b64(strip)
+        if img is None:
+            return None
+        ticks = [[round((t - top) / (bottom - top), 4), str(int(t))]
+                 for t in range(-100, int(bottom) + 1, 20)]
+        return {"img": img, "ticks": ticks, "title": "°C"}
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("imagery key unavailable (%s)", e)
+        return None
+
+
+def _radar_colorbar():
+    """The radar layer's dBZ ladder, colored through the SAME
+    colorize_field every sheet on the wire goes through, so the bar
+    cannot disagree with the pixels beside it."""
+    try:
+        import radar_mrms as RM
+        bounds, _table, scale = RM._panel_palette(RM.DEFAULT_PRODUCT)
+        lo, hi = float(bounds[0]), float(bounds[-1])
+        vals = np.linspace(hi, lo, 256).astype("float32")
+        v = vals if scale in (1.0, 0, None) else vals / float(scale)
+        rgba = RM.colorize_field(v[:, None], RM.DEFAULT_PRODUCT)
+        img = _png_b64(np.repeat(rgba, 8, axis=1))
+        if img is None:
+            return None
+        t0 = int(math.ceil(lo / 10.0)) * 10
+        ticks = [[round((hi - t) / (hi - lo), 4), str(int(t))]
+                 for t in range(t0, int(hi) + 1, 10)]
+        return {"img": img, "ticks": ticks, "title": "dBZ"}
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("radar key unavailable (%s)", e)
+        return None
+
+
 def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                     product=IMAGERY_PRODUCT, cache_dir=None, tag="img",
                     focus=None, focus_ppd=None, focus_tiles=SAT_FOCUS_TILES,
@@ -2507,6 +2558,10 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                # the token the panel reads back to know WHICH imagery the
                # bundle wears, so a style change registers as stale.
                "mode": SAT_MODE_IMAGERY, "opaque": True, "product": token}
+        if product == "fb_sandwich":
+            key = _sandwich_colorbar()
+            if key:
+                out["key"] = key
         if frames and int(frames) > 1:
             # The loop follows the zoom: each back bucket gets a fine sheet
             # over the focus box too, at the frame budget's own resolution,
@@ -2887,6 +2942,9 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
            "valid": max(stamps) if stamps else "",
            "source": " · ".join(sources),
            "sheets": sheets}
+    key = _radar_colorbar()
+    if key:
+        out["key"] = key
     if frames and int(frames) > 1:
         back = _radar_frames(ext, ppd, mrms_ppd, int(frames) - 1,
                              world=world, mrms=mrms, cache_dir=frame_cache)

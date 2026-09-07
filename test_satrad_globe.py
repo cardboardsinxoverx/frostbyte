@@ -365,6 +365,26 @@ def test_the_world_record_carries_the_fits(sm, anchored, tmp_path):
         "the cached world answered without its fits"
 
 
+def test_the_layers_ship_their_own_colorbars(sm, tmp_path):
+    """The sandwich carries its temperature key and the radar its dBZ
+    ladder, both baked from the products' OWN tables (sat.py's cmap,
+    radar_mrms' palette) so the bar on the map edge cannot disagree with
+    the pixels beside it. GeoColor ships no key -- there is no scale to
+    read off a true-color picture."""
+    key = GO._sandwich_colorbar()
+    assert key and key["title"] == "°C" and key["img"]
+    fr = [t[0] for t in key["ticks"]]
+    assert fr == sorted(fr) and 0.0 <= fr[0] and fr[-1] <= 1.0
+    rk = GO._radar_colorbar()
+    assert rk and rk["title"] == "dBZ" and rk["ticks"]
+    out = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                       product="sandwich", frame_cache=str(tmp_path))
+    assert out.get("key", {}).get("title") == "°C"
+    out2 = GO.satellite(ppd=2.0, mode=GO.SAT_MODE_IMAGERY,
+                        product="geocolor", frame_cache=str(tmp_path))
+    assert "key" not in out2
+
+
 def test_the_loop_frames_follow_the_zoom(sm, anchored, tmp_path):
     """"its able to play blocky imagery which shouldn't happen." The back
     frames were world sheets only, so ▶ swapped a zoomed view's pyramid
@@ -1322,6 +1342,88 @@ def test_fb_aim_flies_the_sphere_to_the_box(satpage):
     assert got["bad"] is None, "a malformed box moved the camera"
 
 
+def test_the_animation_bar_rides_the_imagery_globe(satpage):
+    """NEXLAB's bottom strip, on the imagery globe only: it appears with
+    an opaque satellite bundle, names the product and its valid time in
+    the top line, and offers ▶ as the way INTO a loop -- with no frames
+    on the wire the press is held for the panel (FB_TAKE_PLAY drains it
+    exactly once) and the loop layer arms so the frames play the moment
+    they land. A cloud-mode bundle never shows the bar."""
+    got = _run(satpage, """
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_OVERLAY(BUNDLE);
+      const bar = r.el('animbar'), out = {};
+      out.shown = bar.style.display;
+      out.top = r.el('animtop').textContent;
+      out.hint = r.el('animhint').textContent;
+      out.count = r.el('animcount').textContent;
+      r.el('animplay').click();
+      out.play1 = r.window.FB_TAKE_PLAY();
+      out.play2 = r.window.FB_TAKE_PLAY();
+      out.loopOn = !!r.window.FB_LAYER().loop;
+      r.window.FB_OVERLAY({built: '', sat: {label: 'Cloud tops',
+        valid: '12:10 UTC', sheets: [{img: 'AAAA',
+        extent: [-180, 180, -85, 85]}]}});
+      out.cloud = bar.style.display;
+      console.log(JSON.stringify(out));
+    """)
+    assert got["shown"] == "block", "the bar never appeared"
+    assert "GEOCOLOR IMAGERY" in got["top"] and "VALID" in got["top"]
+    assert "▶" in got["hint"], got["hint"]
+    assert got["count"] == "live"
+    assert got["play1"] is True and got["play2"] is False, \
+        "FB_TAKE_PLAY must hand the ask over exactly once"
+    assert got["loopOn"] is True, "▶ did not arm the loop layer"
+    assert got["cloud"] == "none", "a cloud-mode page wore the scrubber"
+
+
+def test_the_bar_scrubs_and_parks_the_loop(satpage):
+    """Scrubbing is reading, not playing: a stepper press parks the loop
+    on a frame -- the timer stops, ▶ shows as playable again, the counter
+    names the parked frame, and the sheets on the map are that frame's.
+    ▶ from a parked frame resumes the clock."""
+    got = _run(satpage, """
+      r.window.FB_LAYER('sat', true);
+      r.window.FB_OVERLAY(LOOPB);
+      r.window.FB_LAYER('loop', true);   // arms and shows frame 0
+      r.el('animback').click();          // parks: 0 -> wraps to live
+      r.el('animback').click();          // live -> back frame 1
+      const out = {};
+      out.count = r.el('animcount').textContent;
+      out.glyph = r.el('animplay').textContent;
+      out.ext = r.window.FB_OVERLAY_SHEETS().sat.map(
+          s => s.extent[3]);
+      r.el('animplay').click();          // resume
+      out.glyph2 = r.el('animplay').textContent;
+      console.log(JSON.stringify(out));
+    """)
+    assert got["count"] == "2/3", got
+    assert got["glyph"] == "▶", "a parked loop still claims to be playing"
+    assert 80 in got["ext"] and 85 not in got["ext"], \
+        "the parked frame's sheets are not the ones on the map"
+    assert got["glyph2"] == "❚❚", "▶ did not resume the parked loop"
+
+
+def test_the_colorbars_and_watermark_ride_the_canvas(satpage):
+    """A layer that ships a `key` wears it on the canvas -- so a saved
+    PNG keeps the scale -- and the imagery page signs its corner with the
+    translucent FrostByte mark, COD's arrangement in the suite's hand."""
+    got = _run(satpage, """
+      r.window.FB_LAYER('sat', true);
+      var b = JSON.parse(JSON.stringify(BUNDLE));
+      b.sat.key = {img: 'CCCC', ticks: [[0, '-100'], [1, '-20']],
+                   title: '\\u00b0C'};
+      r.window.FB_OVERLAY(b);
+      const texts = r.ops('cv').filter(o => o.op === 'fillText')
+                     .map(o => String(o.args[0]));
+      console.log(JSON.stringify({texts: texts}));
+    """)
+    texts = got["texts"]
+    assert any("FrostByte" in t for t in texts), "the watermark is missing"
+    assert "-100" in texts and "-20" in texts, "the key's ticks never drew"
+    assert "°C" in texts, "the key's title never drew"
+
+
 def test_the_loop_plays_the_back_frames_and_the_stamp_follows(satpage):
     """▶ opens on the OLDEST frame and plays forward; the sheets on the map
     are the frame's, the key line swears to the frame's own time, and a
@@ -1747,6 +1849,25 @@ def test_the_bundle_push_escapes_the_script_closer(panel, tmp_path,
     assert panel._focus == [-100.0, -80.0, 30.0, 45.0]
     assert [j for j in sent if "FB_OVERLAY(" in j]
     panel._blob, panel._have, panel._focus, panel._stamp = "", (), None, None
+
+
+def test_the_bars_play_press_flips_the_loop_switch(panel):
+    """The page's ▶ with no frames rides the sector poll (FB_TAKE_PLAY);
+    when it lands here it checks the panel's own Loop switch, whose
+    toggle handler is what buys the frames fetch -- one road into the
+    loop, whichever side of the wire the gesture started on."""
+    try:
+        assert not panel.sw_loop.isChecked()
+        panel._sector_picked('{"on": false, "play": true}')
+        assert panel.sw_loop.isChecked(), "the play ask never reached Loop"
+        panel._sector_picked('{"on": false, "play": false}')
+        assert panel.sw_loop.isChecked(), "a quiet poll unchecked the loop"
+    finally:
+        panel.sw_loop.blockSignals(True)
+        panel.sw_loop.setChecked(False)
+        panel.sw_loop.blockSignals(False)
+        panel._stop_prewarm()
+        panel._proc = None
 
 
 def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,

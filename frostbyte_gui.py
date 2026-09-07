@@ -528,6 +528,71 @@ def build_stylesheet():
     QPushButton#Ghost {{ background-color: transparent; color: {C('text_muted')}; }}
     QPushButton#Ghost:hover {{ background-color: {C('surface_high')}; }}
     QPushButton#Danger:hover {{ background-color: {C('danger')}; }}
+
+    /* The satrad rails wear NEXLAB's stacked-menu look (COD's #navigation),
+       in the suite's palette: flat full-width rows split by hairlines,
+       section labels as centered bands, the one Generate keeping its
+       accent. Scoped to the two rails by objectName. */
+    QScrollArea#NexRail QPushButton {{
+        background-color: {C('surface')};
+        color: {C('text')};
+        border: none;
+        border-bottom: 1px solid {C('bg')};
+        border-radius: 0px;
+        padding: 5px 8px;
+        font-weight: normal;
+    }}
+    QScrollArea#NexRail QPushButton:hover {{
+        background-color: {C('surface_high')};
+        color: {C('cyan')};
+    }}
+    QScrollArea#NexRail QPushButton:pressed,
+    QScrollArea#NexRail QPushButton:checked {{
+        background-color: {C('cyan')};
+        color: {C('bg')};
+    }}
+    QScrollArea#NexRail QPushButton:disabled {{
+        background-color: {C('surface')};
+        color: {C('text_faint')};
+    }}
+    QScrollArea#NexRail QPushButton#Outline {{
+        background-color: {C('surface')};
+        border: none;
+        border-bottom: 1px solid {C('bg')};
+        color: {C('text')};
+    }}
+    QScrollArea#NexRail QPushButton#Outline:hover {{
+        background-color: {C('surface_high')};
+        color: {C('cyan')};
+    }}
+    QScrollArea#NexRail QPushButton#NexGo {{
+        background-color: {C('accent')};
+        color: {C('text')};
+        border-radius: 6px;
+        font-weight: bold;
+    }}
+    QScrollArea#NexRail QPushButton#NexGo:hover {{
+        background-color: {C('accent_hover')};
+    }}
+    QScrollArea#NexRail QLabel[nexband="true"] {{
+        background-color: {C('surface_high')};
+        color: {C('text')};
+        padding: 4px 6px;
+        border-top: 1px solid {C('bg')};
+        border-bottom: 1px solid {C('bg')};
+        font-weight: bold;
+        qproperty-alignment: 'AlignCenter';
+    }}
+    QScrollArea#NexRail QLabel#Header {{
+        background-color: {C('surface_high')};
+        padding: 5px 6px;
+        border-top: 1px solid {C('bg')};
+        border-bottom: 1px solid {C('bg')};
+        qproperty-alignment: 'AlignCenter';
+    }}
+    QScrollArea#NexRail QComboBox {{
+        border-radius: 0px;
+    }}
     /* Mesoanalysis parameter buttons (fb_mapwin). A wall of thirty of these
        under the default accent fill reads as thirty active buttons, so the
        resting state is deliberately quiet and CHECKED is the loud one -- the
@@ -5349,7 +5414,8 @@ class SatRadGlobePanel(QWidget):
         self._run_js(
             "JSON.stringify({pick: window.FB_TAKE_SECTOR ? "
             "(window.FB_TAKE_SECTOR() || null) : null, on: !!(window.FB_LAYER "
-            "&& window.FB_LAYER().sectors)})", self._sector_picked)
+            "&& window.FB_LAYER().sectors), play: !!(window.FB_TAKE_PLAY "
+            "&& window.FB_TAKE_PLAY())})", self._sector_picked)
 
     def _on_sectors_toggled(self, on):
         """The chooser button. The page owns the mode — it also leaves it
@@ -5372,6 +5438,10 @@ class SatRadGlobePanel(QWidget):
             self.btn_sectors.blockSignals(True)
             self.btn_sectors.setChecked(on)
             self.btn_sectors.blockSignals(False)
+        if rec.get("play") and not self.sw_loop.isChecked():
+            # The bar's ▶ with no frames on the wire: the page asked for a
+            # loop, and the switch's own toggle handler buys the fetch.
+            self.sw_loop.setChecked(True)
         got = rec.get("pick")
         if not got:
             return
@@ -15055,9 +15125,14 @@ class WeatherLauncherApp(QMainWindow):
             # the whole line. A short caption only has to START one -- pinning
             # "Frames" and "FPS" to full width as well made the card taller
             # than the rail and pushed the sector list below the fold.
-            if ("bold" in lab.styleSheet().lower()
-                    or lab.fontMetrics().horizontalAdvance(lab.text()) > full):
+            bold = "bold" in lab.styleSheet().lower()
+            if bold or lab.fontMetrics().horizontalAdvance(lab.text()) > full:
                 lab.setMinimumWidth(full)
+                if bold:
+                    # ...and a section head wears NEXLAB's band (see the
+                    # #NexRail QSS): the property is the styling hook, so
+                    # no widget moves and no saved picker path changes.
+                    lab.setProperty("nexband", True)
             else:
                 par.layout().set_break_before(lab)
 
@@ -15087,6 +15162,13 @@ class WeatherLauncherApp(QMainWindow):
 
         self.sat_rail, sat_rail = self._make_rail()
         self.radar_rail, radar_rail = self._make_rail()
+        # NEXLAB's rail, by name: the QSS block scoped to #NexRail turns
+        # these two columns into COD's stacked menu -- flat full-width
+        # rows, section labels as centered bands -- in the suite's own
+        # dark palette. Scoped by objectName so the Tropical tab's rail
+        # (same helper) keeps its look.
+        self.sat_rail.setObjectName("NexRail")
+        self.radar_rail.setObjectName("NexRail")
         sv.addWidget(self.sat_rail)
         rv.addWidget(self.radar_rail)
         self._build_satellite_card(sat_rail)
@@ -16188,7 +16270,9 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_product = _combo(width=260)
         f1.addWidget(self.sat_product)
         f1.addStretch(1)
-        f1.addWidget(_btn("Generate", self.on_run_sat, width=80))
+        _sat_gen = _btn("Generate", self.on_run_sat, width=80)
+        _sat_gen.setObjectName("NexGo")   # the one accent row in a flat rail
+        f1.addWidget(_sat_gen)
 
         # Row 2: floater basin / storm / source / GLM  (microwave controls live on
         # their own row 2b below, which only appears on the tcweb floater)
@@ -16452,7 +16536,9 @@ class WeatherLauncherApp(QMainWindow):
             "self-filters to the region and adds a hazard legend.")
         r1.addWidget(self.radar_wwa)
         r1.addStretch(1)
-        r1.addWidget(_btn("Generate", self.on_run_radar, width=90))
+        _rad_gen = _btn("Generate", self.on_run_radar, width=90)
+        _rad_gen.setObjectName("NexGo")
+        r1.addWidget(_rad_gen)
 
         # Row 2: animation controls (same layout as the satellite card)
         r2 = _hrow(v, flow=True)
