@@ -15327,30 +15327,55 @@ class WeatherLauncherApp(QMainWindow):
         key = self._satrad_page_key()
         boxes = []
         if key == "sat":
-            bird = self.sat_bird.currentText()
-            info = (getattr(self, "SATELLITES", None) or {}).get(bird, {})
+            # EVERY BIRD'S SECTORS, not just the one in the combo. The flat
+            # picker shows one bird because it is framed on one bird's disk;
+            # the globe is the whole planet, so a box over Japan is as
+            # reachable as one over Kansas and hiding it behind the combo
+            # makes the reader change birds to find out what is there.
+            #
+            # Each box carries the bird that renders it, so clicking one
+            # aims BOTH combos — the pick routes through the same
+            # _on_sat_panel_pick the flat map uses, which sets the bird
+            # first and lets the sector cascade repopulate under it.
+            #
+            # Keyed dedupe with the CURRENT bird winning: the composites and
+            # the SLIDER twins offer the same sector under the same key, and
+            # the copy that should answer a click is the one the reader is
+            # already on.
+            cur = self.sat_bird.currentText()
+            sats = getattr(self, "SATELLITES", None) or {}
             ext = _SM.load_sat_extents()
-            for label, skey in (info.get("sectors") or {}).items():
-                box = ext.get(skey)
-                if box and len(box) >= 4:
-                    boxes.append({"key": skey, "label": label,
-                                  "ext": [float(v) for v in box[:4]]})
+            order = ([cur] if cur in sats else []) + [b for b in sats
+                                                      if b != cur]
+            seen = {}
+            for bird in order:
+                info = sats.get(bird, {}) or {}
+                for lbl, skey in (info.get("sectors") or {}).items():
+                    box = ext.get(skey)
+                    if not box or len(box) < 4 or skey in seen:
+                        continue
+                    seen[skey] = True
+                    boxes.append({"key": skey, "label": lbl, "bird": bird,
+                                  "ext": [float(v) for v in box[:4]],
+                                  **({"cur": True} if bird == cur else {})})
             # The mesoscale floaters have no fixed box — they chase a storm,
             # and the panel is what locates them. Where it has, they ride
             # along DASHED, because a box relocated ten minutes ago is not
             # the surveyed geometry the rest of these are.
             live = getattr(getattr(self, "sat_map_panel", None),
                            "_meso_live_boxes", None) or {}
+            cur_secs = (sats.get(cur, {}) or {}).get("sectors") or {}
             for skey, got in live.items():
                 try:
                     box = list(got[0])[:4]
                 except (TypeError, IndexError):
                     continue
-                lbl = next((l for l, k in (info.get("sectors") or {}).items()
-                            if k == skey), skey)
-                boxes.append({"key": skey, "label": lbl,
-                              "ext": [float(v) for v in box], "live": True})
-            label = f"Sectors · {bird}" if bird else "Sectors"
+                lbl = next((l for l, k in cur_secs.items() if k == skey),
+                           skey)
+                boxes.append({"key": skey, "label": lbl, "bird": cur,
+                              "ext": [float(v) for v in box],
+                              "live": True, "cur": True})
+            label = "Sectors · all birds"
         else:
             for skey, spec in _SM.load_radar_regions().items():
                 if len(spec) < 4:
@@ -15390,7 +15415,11 @@ class WeatherLauncherApp(QMainWindow):
                                       {"extent": ext, "label":
                                        got.get("label"), "world": True})
         else:
-            self._on_sat_panel_pick({"bird": self.sat_bird.currentText(),
+            # The BOX's own bird, not the combo's: picking a Himawari sector
+            # off the globe has to move the reader to Himawari, or the
+            # sector cascade has no entry to land the label on.
+            self._on_sat_panel_pick({"bird": got.get("bird")
+                                     or self.sat_bird.currentText(),
                                      "label": got.get("label"),
                                      "extent": ext})
         # ...and aim the camera at what was just picked, the way clicking a

@@ -2002,6 +2002,11 @@
       var b = boxes[i], on = SEC_HOVER === b.key;
       var pts = inFrame(secRing(b.ext));
       ctx.setLineDash(b.live ? [7, 4] : []);
+      /* EVERY bird's sectors ride the globe, which is a hundred-odd boxes;
+         the one the reader is actually on is drawn at full strength and
+         the rest sit back, so the set stays reachable without becoming a
+         hairball. Hovering any of them brings it forward. */
+      ctx.globalAlpha = (on || b.cur) ? 1 : 0.34;
       /* the hovered box FILLS -- the flat picker lights a sector up on
          hover and the globe has to answer the pointer the same way */
       if (on && polyPath(pts)) {
@@ -2025,17 +2030,26 @@
       ctx.stroke();
     }
     ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
     /* Names, zoom-gated on the BOX rather than the frame: a sector wide
        enough to read on screen gets its label whatever the camera is
        doing, which is what keeps the floaters named when you lean in and
-       the continent-sized boxes named when you pull out. */
-    for (i = 0; i < boxes.length; i++) {
-      var b2 = boxes[i], e2 = b2.ext;
-      var q = PT(frameLon((e2[0] + e2[1]) / 2), (e2[2] + e2[3]) / 2);
-      if (!q[2]) continue;
-      var wpx = Math.abs(e2[1] - e2[0]) / Math.max(vspan, 1e-6) * W;
-      if (wpx < 64 && SEC_HOVER !== b2.key) continue;
-      chip(q[0], q[1], b2.label, SEC_HOVER === b2.key ? bright : accent);
+       the continent-sized boxes named when you pull out. The CURRENT
+       bird's are labelled first so that when a hundred boxes compete for
+       the same ground, the occupancy list hands the space to the ones the
+       reader is working in. */
+    for (var pass = 0; pass < 2; pass++) {
+      for (i = 0; i < boxes.length; i++) {
+        var b2 = boxes[i], e2 = b2.ext;
+        if (!!b2.cur !== (pass === 0)) continue;
+        var hot = SEC_HOVER === b2.key;
+        var q = PT(frameLon((e2[0] + e2[1]) / 2), (e2[2] + e2[3]) / 2);
+        if (!q[2]) continue;
+        var wpx = Math.abs(e2[1] - e2[0]) / Math.max(vspan, 1e-6) * W;
+        if (wpx < 64 && !hot) continue;
+        ctx.globalAlpha = (hot || b2.cur) ? 1 : 0.55;
+        chip(q[0], q[1], b2.label, hot ? bright : accent);
+      }
     }
     ctx.restore();
   }
@@ -4448,7 +4462,12 @@
     }
     if (sec) {
       cv.style.cursor = "pointer";
-      hud.textContent = sec.label + "        click to pick it — "
+      /* The BIRD is named on any box that is not the one the reader is
+         already on: picking it moves the combo, and being told that
+         before the click beats discovering it after. */
+      hud.textContent = sec.label
+                      + (sec.bird && !sec.cur ? "  ·  " + sec.bird : "")
+                      + "        click to pick it — "
                       + (SEC && SEC.inst === "radar" ? "the radar rows"
                                                      : "the satellite rows")
                       + " aim here";
@@ -4535,7 +4554,8 @@
       if (sec) {
         _pendingSector = {key: sec.key, label: sec.label,
                           ext: sec.ext.slice(),
-                          inst: (SEC && SEC.inst) || ""};
+                          inst: (SEC && SEC.inst) || "",
+                          bird: sec.bird || ""};
         hud.textContent = "picked  " + sec.label +
                           "  —  the rows now aim here";
         return;
@@ -5762,15 +5782,41 @@
        cap — right when deep zoom always glided into flat, wrong now that
        the field globe stays orthographic at any depth: a zoomed-in sphere
        shows a genuinely smaller cap, and answering it honestly is what
-       earns it the fine overlay sheets the flat view used to get. */
+       earns it the fine overlay sheets the flat view used to get.
+
+       AND IT HAS TO BE THE PANE'S OWN FOOTPRINT, measured off the
+       projection rather than off spanNow(). Near the middle of an
+       orthographic disc one degree is O.R * DEG pixels, so what the pane
+       shows is W and H divided by that — separately, because a wide pane
+       shows far more longitude than latitude and one number for both was
+       reporting a square view nobody is looking at.
+
+       spanNow() is NOT that number and is left alone: for ortho it is
+       360·min(W,H)/2R, which is pi times the degrees actually on screen
+       (measured: a view showing 32° of latitude reports 101). Every zoom
+       gate on this page — the chips, the roads, the hazard fill alpha —
+       is tuned against that scale and would silently retune if it moved.
+       What it must not do is decide the FETCH geometry, which is what it
+       was doing here: a click that framed a 65-degree sector reported a
+       101-degree box, and the overlay builder sized the fine sheet for it
+       at 28 px/deg instead of the 43 the pane could show. That is the
+       "it does not get any sharper when I zoom in" bug, in one line. */
     var clon = mode === "ortho" ? O.clon : P.lon0;
     var clat = mode === "ortho" ? O.clat
                : (mode === "npolar" ? 75 : -75);
-    var r = 70;
-    if (mode === "ortho") r = Math.min(70, spanNow() / 2);
-    return {lon0: clon - r, lon1: clon + r,
-            lat0: Math.max(-90, clat - r), lat1: Math.min(90, clat + r),
-            span: 2 * r, mode: mode};
+    var rx = 70, ry = 70;
+    if (mode === "ortho") {
+      var ppdeg = Math.max(1e-6, O.R * DEG);   /* pixels per degree, centre */
+      ry = Math.min(70, (H / 2) / ppdeg);
+      /* Longitude converges with latitude, so the same pixels cover more
+         of it the further from the equator the camera sits. Floored, or a
+         near-polar view would ask for the whole planet. */
+      rx = Math.min(70, (W / 2) / ppdeg
+                        / Math.max(0.25, Math.cos(clat * DEG)));
+    }
+    return {lon0: clon - rx, lon1: clon + rx,
+            lat0: Math.max(-90, clat - ry), lat1: Math.min(90, clat + ry),
+            span: 2 * Math.max(rx, ry), mode: mode};
   };
   loadPayload(FB.payload("fb-data"), true);
 })();

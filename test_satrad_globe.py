@@ -725,6 +725,51 @@ def test_the_sectors_draw_switch_and_answer_the_smallest_box(satpage):
     assert got["cleared"] == 0 and "sectors" not in got["after"]
 
 
+def test_the_view_reports_the_pane_not_a_square_guess(satpage):
+    """THE "IT NEVER GETS SHARPER" BUG. FB_VIEW fed the fetch its focus box
+    off spanNow(), which for ortho is pi times the degrees actually on
+    screen -- and applied that one number to BOTH axes, so a wide pane
+    showing 65 x 32 degrees reported a 101-degree square. The overlay
+    builder then sized the fine sheet for a view twice the size of the real
+    one and handed back something coarser than the pane could show.
+
+    So: the box must track the pane's own shape (wider than tall), must
+    shrink as the camera closes in, and must still report the whole visible
+    cap when the globe is pulled all the way out -- which is what keeps
+    FOCUS_MAX_SPAN_DEG refusing to build a fine sheet for a hemisphere."""
+    got = _run(satpage, """
+      r.window.FB_AIM(-140, -95, 5, 33);       /* the Eastern Pacific box */
+      const near = r.window.FB_VIEW();
+      r.window.FB_AIM(-125, -115, 33, 39);     /* closer still */
+      const closer = r.window.FB_VIEW();
+      console.log(JSON.stringify({near: near, closer: closer}));
+    """, width=1600, height=790)
+    n, c = got["near"], got["closer"]
+    wide = n["lon1"] - n["lon0"], n["lat1"] - n["lat0"]
+    assert wide[0] > wide[1] * 1.5, \
+        f"a 1600x790 pane reported a {wide[0]:.0f}x{wide[1]:.0f} box"
+    assert 45 < wide[0] < 90, f"the box does not match the pane ({wide[0]:.0f})"
+    assert (c["lon1"] - c["lon0"]) < wide[0] * 0.75, \
+        "closing in did not shrink the box the fetch is aimed at"
+    # ...and what the builder would now buy for that box
+    assert 2800.0 / n["span"] > 37.9, \
+        "the fine sheet would still be coarser than the old band ceiling"
+    # The other edge, now that the box is COMPUTED rather than constant: a
+    # globe pulled all the way out must still be refused a fine sheet, or
+    # every refresh fetches three birds' worth of tiles for a hemisphere
+    # the projection draws at about 3 px/deg. The source regex in
+    # test_globe_overlays can only see the cap; this sees the answer.
+    out = _run(satpage, """
+      console.log(JSON.stringify(r.window.FB_VIEW()));
+    """, width=1600, height=790)
+    assert out["span"] > GO.FOCUS_MAX_SPAN_DEG, \
+        f"a whole globe reports {out['span']:.0f}° and would be given a " \
+        "fine sheet"
+    assert GO._clip_focus([out["lon0"], out["lon1"],
+                           out["lat0"], out["lat1"]],
+                          list(GO.WORLD_EXTENT)) is None
+
+
 def test_a_sector_click_is_handed_over_once(satpage):
     """The pick waits in the page until the launcher's poll comes for it --
     the road every picker here takes, because a page-ready race can only
@@ -1028,6 +1073,50 @@ def test_a_sector_pick_aims_the_globe(gui):
     assert [-140.0, -90.0, 10.0, 45.0] in aimed
     assert [-100.0, -90.0, 30.0, 40.0] in aimed
     assert len(aimed) == 2, "a pick with no extent still moved the camera"
+
+
+def test_the_sectors_cover_every_bird_not_just_the_combos(gui):
+    """Evan: "i need sectors for ALL satellites". The flat picker shows one
+    bird because it is framed on one bird's disk; the globe is the whole
+    planet, so every bird's boxes ride it -- each carrying the bird that
+    renders it, so a click can move the combo there, and the current bird's
+    marked so the drawing can keep them legible among the rest."""
+    import sector_map as _SM
+    pay = gui._satrad_sector_payload()
+    assert pay["inst"] == "sat"
+    keys = {b["key"] for b in pay["boxes"]}
+    cur = gui.sat_bird.currentText()
+    # every bird's sectors are in there, not one bird's worth
+    one = {k for l, k in
+           ((gui.SATELLITES.get(cur) or {}).get("sectors") or {}).items()}
+    assert len(keys) > len(one) * 1.5, \
+        f"only {len(keys)} boxes — the other birds' sectors are missing"
+    assert all(b.get("bird") for b in pay["boxes"]), "a box has no bird"
+    assert any(b.get("cur") for b in pay["boxes"]), "no box is the current bird's"
+    # a Himawari sector really is reachable from a GOES session
+    hima = [b for b in pay["boxes"] if "Himawari" in b["bird"]]
+    assert hima, "no Himawari sector on the globe"
+    # ...and every box names ground that exists
+    for b in pay["boxes"]:
+        w, e, s, n = b["ext"]
+        assert e > w and n > s, f"{b['key']} is not a box"
+
+
+def test_a_globe_pick_moves_the_bird_before_the_sector(gui):
+    """A Himawari box clicked from a GOES session has to set the BIRD
+    first — the sector combo is repopulated by that change, and a label
+    pushed into the old bird's list lands nowhere."""
+    seen = {}
+    gui._on_sat_panel_pick = lambda info: seen.update(info)
+    try:
+        gui._on_globe_sector_pick({"inst": "sat", "key": "himawari_japan",
+                                   "label": "Japan", "bird": "Himawari-9",
+                                   "ext": [125.0, 150.0, 25.0, 47.0]})
+    finally:
+        del gui._on_sat_panel_pick
+    assert seen.get("bird") == "Himawari-9", \
+        "the pick kept the combo's bird and would have dropped the sector"
+    assert seen.get("label") == "Japan"
 
 
 def test_the_globe_lives_inside_both_pages_not_a_third_tab(gui):

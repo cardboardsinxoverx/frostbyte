@@ -2031,7 +2031,12 @@ def test_a_disc_view_is_refused_a_fine_sheet():
     with open(os.path.join(HERE, "gui_web", "meso_globe.html"),
               encoding="utf-8") as fh:
         src = fh.read()
-    m = re.search(r"window\.FB_VIEW\s*=.*?var r\s*=\s*(\d+)", src, re.S)
+    # The cap, wherever FB_VIEW keeps it. It used to be a bare `var r = 70`
+    # that was also the whole answer; the box is measured off the
+    # projection now (see meso_globe's FB_VIEW), and this cap is what still
+    # bounds a globe pulled all the way out — which is the only case this
+    # test is about.
+    m = re.search(r"window\.FB_VIEW\s*=.*?var rx\s*=\s*(\d+)", src, re.S)
     assert m, "FB_VIEW no longer reports a disc radius"
     disc_span = 2 * int(m.group(1))
     assert disc_span > GO.FOCUS_MAX_SPAN_DEG, (

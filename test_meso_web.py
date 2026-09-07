@@ -569,8 +569,26 @@ def test_every_globe_stays_a_globe():
     # And FB_VIEW answers the zoomed sphere honestly — the visible cap,
     # not the fixed 70° the un-zoomable sphere used to claim — which is
     # what lets the overlay fetcher hand a zoomed globe fine sheets.
-    assert 'if (mode === "ortho") r = Math.min(70, spanNow() / 2);' in js, (
-        "a zoomed-in sphere is claiming a hemisphere again")
+    #
+    # Read as the MECHANISM rather than as one line of source. This used to
+    # pin `r = Math.min(70, spanNow() / 2)`, which met the letter of the
+    # rule and not its point: spanNow() is pi times the degrees actually on
+    # screen for an ortho view, and one radius was being applied to both
+    # axes, so a wide pane showing 65x32 degrees reported a 101-degree
+    # square and the fetcher sized the fine sheet for a view twice the real
+    # one. The box is measured off the projection now (O.R * DEG pixels per
+    # degree, W and H asked separately) and still clamped at the cap.
+    # to the end of the file: FB_VIEW is the last thing the viewer defines,
+    # and an inner "};" (the flat branch's) is not the end of it
+    view = js.split("window.FB_VIEW = function", 1)[1]
+    assert "O.R * DEG" in view, (
+        "FB_VIEW no longer measures the sphere off its own projection — a "
+        "zoomed globe cannot be handed sheets sized for the view it shows")
+    assert "Math.min(70," in view, (
+        "a zoomed-in sphere is claiming more than the visible cap again")
+    assert "W / 2" in view and "H / 2" in view, (
+        "the pane's two axes are one number again — a wide view reports a "
+        "square nobody is looking at")
 
 
 def test_wind_fill_binds_one_ceiling_across_the_composite():
