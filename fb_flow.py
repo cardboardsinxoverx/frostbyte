@@ -89,7 +89,30 @@ class FlowLayout(QLayout):
 
     def setGeometry(self, rect):
         super().setGeometry(rect)
-        self._lay(rect, test=False)
+        used = self._lay(rect, test=False)
+        # Pin the row's floor to the height this wrap ACTUALLY needs.
+        #
+        # A wrap's height is a function of the width it is given, and Qt never
+        # asks at the right width: QLayout::totalSizeHint() asks
+        # heightForWidth at the layout's PREFERRED width — the widest item on
+        # it — so a row that would like 272px but is handed 234 answers for
+        # 272, which is a line short of the truth. The parent then allots the
+        # short answer and the last line is clipped. In the rail that is the
+        # Satellite card's Generate button, cut down to a few pixels of colour
+        # under the product combo.
+        #
+        # A minimum height is the one statement the parent cannot cache its
+        # way around. Compared against the CURRENT floor rather than against
+        # the width we last laid at, because the wrap also changes when the
+        # CONTENT does — these rows are filled after they are first laid out,
+        # and a combo that grows from 40px to 249px when its bird is picked
+        # pushes the button after it onto a line of its own. Only acting on a
+        # real change keeps it to one extra pass instead of a loop.
+        par = self.parentWidget()
+        if par is not None and par.minimumHeight() != used:
+            par.setMinimumHeight(used)
+            self.invalidate()
+            par.updateGeometry()
 
     def sizeHint(self):
         return self.minimumSize()

@@ -448,6 +448,119 @@ def C(token):
     return _BRAND_FALLBACK.get(token, "#FF00FF")
 
 
+# ---------------------------------------------------------------------------
+# Layout rhythm.
+#
+# Every row in this file used to pick its own padding — 4 here, 6 there, 8 in
+# the row below — and the result reads exactly like what it is: controls shoved
+# together with whatever number was in the last row somebody wrote. Desk
+# software that reads as ORGANIZED is not using more space, it is using the
+# SAME space everywhere, so the eye can tell "these two controls belong to each
+# other" from "these two groups don't" without reading a word.
+#
+# Five steps, and nothing in between. If a layout wants a number that is not on
+# this scale, the layout is wrong, not the scale.
+# ---------------------------------------------------------------------------
+PAD_XS = 4      # a caption and the control it names — they are one thing
+PAD_S = 8       # sibling controls sharing a line
+PAD_M = 12      # inside a card: its walls, and between its stacked rows
+PAD_L = 18      # between cards, and between groups within a card
+PAD_XL = 24     # the page's own margin
+ROW_H = 30      # every single-line control stands this tall
+
+
+def _rule(vertical=False):
+    """A hairline divider. Vertical ones separate control groups on a strip
+    the way the reference desk software separates its ribbon groups; the eye
+    reads the rule as "a new group starts here" without a heading."""
+    f = QFrame()
+    f.setObjectName("GroupRule")
+    if vertical:
+        f.setFixedWidth(1)
+    else:
+        f.setFixedHeight(1)
+    return f
+
+
+def _group_label(text):
+    """The small muted caps under a group of controls that names the group.
+    Straight from the reference ribbon: the group is legible as a group
+    because it is captioned, so the controls inside it need no borders."""
+    lab = QLabel(text.upper())
+    lab.setObjectName("RibbonGroup")
+    lab.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+    return lab
+
+
+def _ribbon_group(widgets, title, spacing=PAD_S, stretch=False):
+    """One captioned cluster for a control strip: the controls on a row, the
+    group's name in small caps beneath them. Returns the group widget.
+
+    The control row is pinned to one height so that every group's caption
+    lands on the SAME baseline across the strip — a row of captions that
+    stair-steps because one group's buttons are two pixels shorter is exactly
+    the kind of not-quite-aligned that makes a toolbar read as thrown
+    together."""
+    w = QWidget()
+    v = QVBoxLayout(w)
+    v.setContentsMargins(PAD_M, PAD_XS, PAD_M, PAD_XS)
+    v.setSpacing(PAD_XS)
+    bar = QWidget()
+    bar.setFixedHeight(ROW_H)
+    row = QHBoxLayout(bar)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(spacing)
+    for c in widgets:
+        row.addWidget(c)
+    if stretch:
+        row.addStretch(1)
+    v.addWidget(bar)
+    lab = _group_label(title)
+    if stretch:
+        # A group that owns the strip's slack gets its caption over its
+        # CONTROLS, not floating in the middle of the empty half.
+        lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    v.addWidget(lab)
+    return w
+
+
+def _btn_grid(buttons, cols):
+    """A block of same-shaped buttons on a grid, `cols` across, every cell the
+    same width. A dozen full-width buttons stacked in a column is a wall; the
+    same dozen in captioned groups of two or three is a menu you can read.
+    Returns the container widget."""
+    w = QWidget()
+    w.setObjectName("Row")
+    g = QGridLayout(w)
+    g.setContentsMargins(0, 0, 0, 0)
+    g.setHorizontalSpacing(PAD_S)
+    g.setVerticalSpacing(PAD_S)
+    for i in range(cols):
+        g.setColumnStretch(i, 1)
+    for i, b in enumerate(buttons):
+        b.setMinimumWidth(0)
+        g.addWidget(b, i // cols, i % cols)
+    return w
+
+
+def _card_group(title):
+    """A quiet heading BETWEEN groups of controls inside one card: small caps
+    with a hairline running out to the card's edge. The same mark the rail
+    uses (fb_railform.group_tag), so a group boundary looks identical
+    wherever you meet one."""
+    w = QWidget()
+    w.setObjectName("Row")
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, PAD_S, 0, PAD_XS)
+    h.setSpacing(PAD_S)
+    lab = QLabel(title.upper())
+    lab.setObjectName("GroupTag")
+    h.addWidget(lab, 0)
+    rule = _rule()
+    h.addWidget(rule, 1)
+    return w
+
+
 def _chevron_asset():
     """Path to the combo-box drop-down chevron, written to the cache on first
     use. Styling QComboBox::drop-down in QSS suppresses the platform arrow, and
@@ -500,6 +613,7 @@ def build_stylesheet():
     }}
     QFrame#Card, QFrame#Surface {{
         background-color: {C('surface')};
+        border: 1px solid {C('border_muted')};
         border-radius: 12px;
     }}
     QFrame#Inset {{
@@ -516,11 +630,13 @@ def build_stylesheet():
         color: {C('text')};
         border: none;
         border-radius: 6px;
-        padding: 6px 12px;
+        padding: 7px 14px;
+        min-height: 16px;
         font-weight: bold;
     }}
     QPushButton:hover {{ background-color: {C('accent_hover')}; }}
     QPushButton:pressed {{ background-color: {C('accent_active')}; }}
+    QPushButton[fbIcon="true"] {{ padding: 7px 6px; }}
     QPushButton:disabled {{ background-color: {C('surface_high')}; color: {C('text_faint')}; }}
     QPushButton#Outline {{
         background-color: {C('outline_btn_bg')};
@@ -607,6 +723,7 @@ def build_stylesheet():
         border: 1px solid {C('border')};
         font-weight: normal;
         padding: 5px 8px;
+        min-height: 14px;
     }}
     QPushButton#Param:hover {{
         background-color: {C('outline_btn_hover')};
@@ -630,7 +747,8 @@ def build_stylesheet():
         color: {C('text')};
         border: 1px solid {C('border')};
         border-radius: 6px;
-        padding: 5px 8px;
+        padding: 6px 10px;
+        min-height: 16px;
         selection-background-color: {C('accent')};
     }}
     QLineEdit:focus {{ border: 1px solid {C('cyan')}; }}
@@ -649,7 +767,8 @@ def build_stylesheet():
         color: {C('text')};
         border: 1px solid {C('border')};
         border-radius: 6px;
-        padding: 4px 8px;
+        padding: 6px 10px;
+        min-height: 16px;
     }}
     QComboBox:disabled {{ color: {C('text_faint')}; background-color: {C('inset')}; }}
     {_drop_down}
@@ -678,7 +797,10 @@ def build_stylesheet():
         color: {C('text')};
     }}
 
-    QCheckBox {{ background: transparent; color: {C('text')}; spacing: 6px; }}
+    QCheckBox {{
+        background: transparent; color: {C('text')};
+        spacing: 8px; min-height: 22px;
+    }}
     QCheckBox::indicator {{
         width: 34px; height: 18px; border-radius: 9px;
         background-color: {C('slider_track')};
@@ -729,10 +851,10 @@ def build_stylesheet():
            tab's "new imagery" cyan flash. The muted base color for unselected
            tabs is instead set programmatically (see _init_tab_text_colors);
            the :selected / :hover states below still theme their own text. */
-        padding: 7px 14px;
-        margin-right: 2px;
-        border-top-left-radius: 6px;
-        border-top-right-radius: 6px;
+        padding: 9px 18px;
+        margin-right: 3px;
+        border-top-left-radius: 7px;
+        border-top-right-radius: 7px;
     }}
     QTabBar::tab:selected {{ background-color: {C('accent')}; color: {C('text')}; }}
     QTabBar::tab:hover {{ background-color: {C('accent_hover')}; color: {C('text')}; }}
@@ -791,6 +913,12 @@ def build_stylesheet():
     }}
     QPushButton#SearchBar:hover {{ border: 1px solid {C('cyan')}; color: {C('text_muted')}; }}
     QPushButton#SearchBar:focus {{ border: 1px solid {C('cyan')}; }}
+    /* A row container is a LAYOUT, not a surface. Left to the app-wide
+       QWidget rule it paints the window background, so any part of a card's
+       row its controls don't cover shows as a dark rectangle sitting inside
+       the card — the range slider's line is 185px of slider in a 254px row,
+       and the other 69px read as a mystery box. */
+    QWidget#Row {{ background: transparent; }}
     /* Section header accent tick + card-level plain-English hint. */
     QFrame#AccentTick {{ background-color: {C('cyan')}; border-radius: 1px; }}
     QLabel#SectionHint {{ color: {C('text_faint')}; font-size: 11px; }}
@@ -809,6 +937,82 @@ def build_stylesheet():
     }}
     QFrame#TagRule {{ background-color: {C('border_muted')}; border: none; }}
     QLabel#HelperStrip {{ color: {C('text_muted')}; font-size: 11px; padding: 2px 4px; }}
+
+    /* --- The organized-desk layer -------------------------------------
+       Everything below exists to make the app read as GROUPED rather than
+       as a wall of controls: a hairline that says "new group", a caption
+       that names it, a header bar that holds the app-wide actions, and a
+       status bar that takes the running commentary off the work area. */
+
+    /* The divider between control groups. Vertical on a strip, horizontal
+       between stacked sections — same hairline either way, so a group
+       boundary looks the same wherever you meet one. */
+    QFrame#GroupRule {{ background-color: {C('border')}; border: none; }}
+
+    /* The small caps under a ribbon group naming it. Faint on purpose: it
+       is a signpost you read once, not a control. */
+    QLabel#RibbonGroup {{
+        color: {C('text_faint')};
+        font-size: 10px;
+        letter-spacing: 1px;
+    }}
+
+    /* The app's header: wordmark, global search, account-level actions. One
+       band, its own surface, so the tab strip below it starts clean. */
+    QWidget#HeaderBar {{
+        background-color: {C('surface')};
+        border: 1px solid {C('border_muted')};
+        border-radius: 10px;
+    }}
+    QLabel#Wordmark {{
+        color: {C('text')}; font-size: 15px; font-weight: bold;
+        letter-spacing: 2px;
+    }}
+    QLabel#WordmarkSub {{
+        color: {C('cyan')}; font-size: 15px; font-weight: bold;
+        letter-spacing: 2px;
+    }}
+
+    /* The control strip under the tabs — the ribbon. Groups sit on it
+       separated by GroupRules; it is a band, not a card, so it reads as
+       part of the chrome rather than as content. */
+    QWidget#Ribbon {{
+        background-color: {C('surface')};
+        border: 1px solid {C('border_muted')};
+        border-radius: 10px;
+    }}
+    /* Ribbon buttons are quiet by default. A strip of eight accent-filled
+       buttons is eight things shouting; the reference's ribbon buttons are
+       flat until you touch them. */
+    QWidget#Ribbon QPushButton {{
+        background-color: transparent;
+        color: {C('text')};
+        border: 1px solid transparent;
+        font-weight: normal;
+        padding: 6px 10px;
+    }}
+    QWidget#Ribbon QPushButton:hover {{
+        background-color: {C('surface_high')};
+        border: 1px solid {C('border')};
+        color: {C('cyan')};
+    }}
+    QWidget#Ribbon QPushButton:pressed {{ background-color: {C('accent')}; }}
+    QWidget#Ribbon QPushButton:disabled {{
+        background-color: transparent; color: {C('text_faint')};
+    }}
+
+    /* The status bar: what the app is doing, and what is selected. It runs
+       the full width at the very bottom, below everything, the way a desk
+       app's does — so the running commentary stops competing with the
+       controls for the same strip of window. */
+    QWidget#StatusBar {{
+        background-color: {C('inset')};
+        border: 1px solid {C('border_muted')};
+        border-radius: 8px;
+    }}
+    QLabel#StatusText {{ color: {C('text_muted')}; font-size: 11px; }}
+    QLabel#StatusDot {{ color: {C('success')}; font-size: 11px; }}
+    QLabel#StatusHint {{ color: {C('text_faint')}; font-size: 11px; }}
     """
 
 
@@ -2966,7 +3170,7 @@ class ExplainDialog(QDialog):
         self.setModal(False)
         self.resize(560, 720)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         lay.setSpacing(8)
 
         self._title = QLabel("")
@@ -3118,7 +3322,7 @@ class DiscussionReviewDialog(QDialog):
         self.edited = None
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         lay.setSpacing(8)
 
         head = QLabel(f"{title}")
@@ -5772,15 +5976,14 @@ class WebPageBridge(QObject):
 
 
 # small helpers to keep the tab builders readable ----------------------------
-def _hrow(parent_layout, spacing=6, flow=False):
+def _hrow(parent_layout, spacing=PAD_S, flow=False):
     """One row of a card. `flow=True` lets it wrap — see FlowLayout; used by
     the cards that live in the Satellite & Radar rail."""
     w = QWidget()
+    w.setObjectName("Row")             # a layout, not a surface — see QSS
     if flow:
         h = FlowLayout(w, spacing)
-        # tighter than a full-width row: the rail stacks four of these plus the
-        # sector list, and 2px a row is a whole entry's worth of list by the end
-        h.setContentsMargins(6, 2, 6, 2)
+        h.setContentsMargins(PAD_M, PAD_XS, PAD_M, PAD_XS)
         # Without this the row is handed its single-line sizeHint by the
         # column above it and everything past the first wrap is clipped --
         # QWidgetItem only asks for heightForWidth when the POLICY says the
@@ -5791,16 +5994,62 @@ def _hrow(parent_layout, spacing=6, flow=False):
         w.setSizePolicy(sp)
     else:
         h = QHBoxLayout(w)
-        h.setContentsMargins(6, 4, 6, 4)
+        h.setContentsMargins(PAD_M, PAD_XS, PAD_M, PAD_XS)
     h.setSpacing(spacing)
     parent_layout.addWidget(w)
     return h
+
+
+def _amp(text):
+    """Double a lone "&" in a control's label.
+
+    Qt reads it as an Alt-mnemonic marker, so "Theory & Math" renders as
+    "Theory _Math" with the M underlined, "Rain & Storms" as "Rain _Storms",
+    and "+ AI discussion & X posts" as "…discussion _X posts". Nothing in this
+    app uses Alt-mnemonics on buttons, so the ampersand a label actually says
+    is always the one that should show. (The tab bar escapes its own — see
+    _tab_name — because those strings are also lookup keys.)
+
+    A label that already carries an escaped "&&" is left alone: the
+    alternation tries the pair first, so escaping is idempotent and a caller
+    that got there before us does not end up with three."""
+    return re.sub(r"&&|&", "&&", text or "")
 
 
 def _bold(text):
     lab = QLabel(text)
     lab.setStyleSheet("font-weight:bold;")
     return lab
+
+
+class ElidedLabel(QLabel):
+    """A one-line label that ends in an ellipsis rather than growing. The
+    status bar's product gloss is a sentence of unpredictable length; wrapped,
+    it changes the bar's height as you browse and everything above it jumps.
+    Elided, the bar is the same height forever and the full text is a hover
+    away."""
+
+    def __init__(self, text=""):
+        super().__init__()
+        self._full = text
+        super().setText(text)
+
+    def setText(self, text):                                   # noqa: N802
+        self._full = text or ""
+        self.setToolTip(self._full)
+        self._repaint_elided()
+
+    def fullText(self):                                        # noqa: N802
+        return self._full
+
+    def resizeEvent(self, ev):                                 # noqa: N802
+        super().resizeEvent(ev)
+        self._repaint_elided()
+
+    def _repaint_elided(self):
+        m = self.fontMetrics()
+        super().setText(m.elidedText(self._full, Qt.TextElideMode.ElideRight,
+                                     max(40, self.width() - 2)))
 
 
 def _section_header(text, hint=None):
@@ -5810,14 +6059,14 @@ def _section_header(text, hint=None):
     from the controls under it. Returns a QWidget ready to add to a layout."""
     w = QWidget()
     v = QVBoxLayout(w)
-    v.setContentsMargins(0, 0, 0, 0)
-    v.setSpacing(1)
+    v.setContentsMargins(0, PAD_XS, 0, PAD_S)
+    v.setSpacing(PAD_XS)
     top = QHBoxLayout()
     top.setContentsMargins(0, 0, 0, 0)
-    top.setSpacing(7)
+    top.setSpacing(PAD_S)
     tick = QFrame()
     tick.setObjectName("AccentTick")
-    tick.setFixedSize(3, 15)
+    tick.setFixedSize(3, 16)
     top.addWidget(tick)
     lab = QLabel(text)
     lab.setObjectName("Header")
@@ -6145,9 +6394,21 @@ def _entry(placeholder="", width=None, text=None, password=False):
 
 
 def _btn(text, on_click, width=None, kind="accent"):
-    b = QPushButton(text)
+    b = QPushButton(_amp(text))
+    if len(text.strip()) <= 2:
+        # A one-glyph button (⟳, 🗺, ?) wants square padding. With the word
+        # padding it needs ~46px to show a 12px glyph, and on a crowded rail
+        # line Qt squeezes it below that and clips the glyph to nothing —
+        # leaving a blank colored box where the control used to be.
+        b.setProperty("fbIcon", True)
     if kind == "outline":
         b.setObjectName("Outline")
+    elif kind == "ghost":
+        # Flat until you touch it. A strip of eight accent-filled buttons is
+        # eight things shouting for attention; a toolbar's buttons should be
+        # quiet and let the work area be the loud part.
+        b.setObjectName("Ghost")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
     b.clicked.connect(on_click)
     # Use a MINIMUM width (not fixed) so bold labels like "Generate" can't get
     # clipped to "enerat" when the requested width is smaller than the text.
@@ -6163,7 +6424,9 @@ def _menu_btn(text, items, on_pick, width=None, kind="accent"):
     item is chosen. Styled exactly like a normal _btn so it blends into the
     card, with the QMenu themed via the app QSS.
     """
-    b = QPushButton(text)
+    # No literal chevron in the label: a QPushButton with a menu draws its own
+    # indicator, and a "▾" typed into the text put a SECOND arrow beside it.
+    b = QPushButton(_amp(re.sub(r"\s*▾\s*$", "", text)))
     if kind == "outline":
         b.setObjectName("Outline")
     menu = QMenu(b)
@@ -6178,7 +6441,7 @@ def _menu_btn(text, items, on_pick, width=None, kind="accent"):
 
 
 def _switch(text, width=None):
-    c = QCheckBox(text)
+    c = QCheckBox(_amp(text))
     if width:
         c.setMinimumWidth(width)
     return c
@@ -7913,7 +8176,7 @@ class CommandPalette(QDialog):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(root)
         v = QVBoxLayout(root)
-        v.setContentsMargins(12, 12, 12, 12)
+        v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         v.setSpacing(8)
 
         self.search = QLineEdit()
@@ -8410,16 +8673,36 @@ class WeatherLauncherApp(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(10, 10, 10, 10)
-        outer.setSpacing(6)
+        outer.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        outer.setSpacing(PAD_S)
 
-        # Global product search bar — a click (or Ctrl+K) opens the command
-        # palette that searches every map/plot by plain-English keyword. Sits
-        # above the tabs so it's the first thing a newcomer sees; styled to
-        # read as a search field rather than a button (#SearchBar QSS).
-        search_row = QHBoxLayout()
-        search_row.setContentsMargins(0, 0, 0, 0)
-        search_row.setSpacing(6)
+        # --- Header bar ------------------------------------------------
+        # The app's own title band: wordmark, the global search, and the
+        # actions that belong to the whole app rather than to a tab. It sits
+        # in its own surface so the tab strip below it starts on clean
+        # ground, instead of the search field floating on the page.
+        #
+        # The search bar is the band's centre: a click (or Ctrl+K) opens the
+        # command palette that searches every map and plot by plain-English
+        # keyword, and it is styled to read as a search FIELD rather than as a
+        # button (#SearchBar QSS) so a newcomer recognises it on sight.
+        header = QWidget()
+        header.setObjectName("HeaderBar")
+        header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        search_row = QHBoxLayout(header)
+        search_row.setContentsMargins(PAD_M, PAD_S, PAD_M, PAD_S)
+        search_row.setSpacing(PAD_M)
+        mark = QHBoxLayout()
+        mark.setContentsMargins(0, 0, 0, 0)
+        mark.setSpacing(0)
+        _m1 = QLabel("FROST")
+        _m1.setObjectName("Wordmark")
+        _m2 = QLabel("BYTE")
+        _m2.setObjectName("WordmarkSub")
+        mark.addWidget(_m1)
+        mark.addWidget(_m2)
+        search_row.addLayout(mark)
+        search_row.addWidget(_rule(vertical=True))
         self._search_bar = QPushButton("\U0001F50D   Search maps, storms, radar…        Ctrl+K")
         self._search_bar.setObjectName("SearchBar")
         self._search_bar.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -8441,7 +8724,46 @@ class WeatherLauncherApp(QMainWindow):
         self._presets_btn.setMenu(self._presets_menu)
         self._presets_btn.setEnabled(fb_recipes is not None)
         search_row.addWidget(self._presets_btn)
-        outer.addLayout(search_row)
+        # Reopen the product window from anywhere. Every map a run makes lands
+        # in that window; until now the only way back to it was the Preview
+        # tab, which is a tab you have to leave your work to visit.
+        self.header_products_btn = QPushButton("\u29c9  Products")
+        self.header_products_btn.setObjectName("Outline")
+        self.header_products_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_products_btn.setToolTip(
+            "Put the product window back on screen with the last batch of "
+            "maps in it.")
+        self.header_products_btn.clicked.connect(self._reopen_last_products)
+        self.header_products_btn.setEnabled(False)
+        search_row.addWidget(self.header_products_btn)
+        # The reference desk software keeps a Help affordance in the same
+        # corner; ours opens the shortcut sheet, which nothing else lists.
+        self._shortcuts_btn = QPushButton("?")
+        self._shortcuts_btn.setObjectName("Outline")
+        self._shortcuts_btn.setFixedWidth(34)
+        self._shortcuts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._shortcuts_btn.setToolTip("Keyboard shortcuts  (F1)")
+        self._shortcuts_btn.clicked.connect(self._show_shortcuts)
+        search_row.addWidget(self._shortcuts_btn)
+        outer.addWidget(header)
+
+        # --- Ribbon ------------------------------------------------------
+        # The app-wide command strip, borrowed wholesale from the reference:
+        # controls in CLUSTERS, each cluster captioned in small caps and
+        # fenced off by a hairline rule. This is what stops a toolbar reading
+        # as a wall — the eye gets told where one group ends before it has to
+        # read a single button label.
+        #
+        # It also empties the bottom of the window. Recent used to be a loose
+        # row up here while the folder and documentation buttons were a
+        # second loose row down there, sharing a strip with the Jobs toggle
+        # and the helper text. Same buttons, four named groups, one band.
+        ribbon = QWidget()
+        ribbon.setObjectName("Ribbon")
+        ribbon.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        rib = QHBoxLayout(ribbon)
+        rib.setContentsMargins(PAD_S, PAD_XS, PAD_S, PAD_XS)
+        rib.setSpacing(0)
 
         # Jump-to chips: the user's recent products (padded with the curated
         # QUICKSTART_PRODUCTS on a fresh install). Populated in _refresh_chips()
@@ -8450,9 +8772,47 @@ class WeatherLauncherApp(QMainWindow):
         # job (and the forecaster still gets to set the hour/model first).
         chip_host = QWidget()
         self._chip_bar = QHBoxLayout(chip_host)
-        self._chip_bar.setContentsMargins(2, 0, 2, 0)
-        self._chip_bar.setSpacing(6)
-        outer.addWidget(chip_host)
+        self._chip_bar.setContentsMargins(0, 0, 0, 0)
+        self._chip_bar.setSpacing(PAD_S)
+        rib.addWidget(_ribbon_group([chip_host], "Recent", stretch=True), 1)
+        rib.addWidget(_rule(vertical=True))
+
+        # One level up from the file: the product's own folder, holding every
+        # dated run of it. This used to open the ROOT of the output tree and be
+        # called "Open output folder", which is what people pressed when they
+        # wanted their map — and the root is a hundred product folders none of
+        # which is obviously theirs. The map itself is 📁 Find my map on the
+        # Preview deck; this is the browse-around button, and says so.
+        parent_btn = _btn("\U0001F4C1 This product", self._open_parent_product_folder,
+                          width=None, kind="ghost")
+        parent_btn.setToolTip(
+            "Open the product folder for the result on screen — one level up "
+            "from the map, so you see every dated run of that product. Nothing "
+            "on screen: the product of your most recent saved result.\n"
+            "For the map itself, use 📁 Find my map on the Preview deck.")
+        # The whole tree. It was buried three clicks deep in Settings, which is
+        # a strange place to keep the folder all your work lands in.
+        tree_btn = _btn("\U0001F5C2 Output tree", self._open_output_folder,
+                        width=None, kind="ghost")
+        tree_btn.setToolTip("Open the root of the output tree — every product, "
+                            "every date.")
+        rib.addWidget(_ribbon_group([parent_btn, tree_btn], "Folders"))
+        rib.addWidget(_rule(vertical=True))
+
+        # Bundled documentation — always one click away on every tab.
+        guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
+                         width=None, kind="ghost")
+        theory_btn = _btn("\U0001F4D0 Theory & Math", self._open_theory,
+                          width=None, kind="ghost")
+        keys_btn = _btn("\u2328 Shortcuts", self._show_shortcuts,
+                        width=None, kind="ghost")
+        rib.addWidget(_ribbon_group([guide_btn, theory_btn, keys_btn], "Reference"))
+        rib.addWidget(_rule(vertical=True))
+
+        # The Jobs group is assembled here but its widgets are made below,
+        # with the dock they control — see the Jobs dock section.
+        self._ribbon_jobs_slot = rib
+        outer.addWidget(ribbon)
 
         # The window keeps the native OS title bar (minimize / maximize /
         # close); no in-app title strip is drawn above the tabs.
@@ -8495,13 +8855,15 @@ class WeatherLauncherApp(QMainWindow):
                 # would cap the chart at the viewport height and put a
                 # scrollbar beside it. Its Products sub-page carries its OWN
                 # scroll area instead (see setup_mesoanalysis_tab).
-                host_lay.setContentsMargins(8, 8, 8, 8)
+                host_lay.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
                 content = host                     # used directly, no scroll
             else:
                 scroll = QScrollArea()
                 scroll.setWidgetResizable(True)    # content tracks viewport width
                 content = QWidget()
-                QVBoxLayout(content).setContentsMargins(8, 8, 8, 8)
+                cl = QVBoxLayout(content)
+                cl.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+                cl.setSpacing(PAD_L)
                 scroll.setWidget(content)
                 host_lay.addWidget(scroll)
             # Qt reads a lone "&" as an Alt-mnemonic marker ("Satellite &
@@ -8531,48 +8893,17 @@ class WeatherLauncherApp(QMainWindow):
         self._build_preview_tab()
 
         # --- Jobs dock -------------------------------------------------------
-        jobs_header = QHBoxLayout()
+        # Its controls belong to the ribbon's last group; the dock itself sits
+        # under the tabs. (The Interactive toggle lives in the Storm Tracker
+        # row, built later in setup_specialty_plots_tab.)
         self._jobs_toggle = QPushButton()
         self._jobs_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self._jobs_toggle.setStyleSheet(self._jobs_toggle_style(C("cyan")))
         self._jobs_toggle.clicked.connect(self._toggle_jobs_dock)
-        jobs_header.addWidget(self._jobs_toggle)
-        jobs_header.addStretch(1)
-        # The Interactive toggle lives in the Storm Tracker row (built later in
-        # setup_specialty_plots_tab); it's created there and stored on self.
-        # One level up from the file: the product's own folder, holding every
-        # dated run of it. This used to open the ROOT of the output tree and be
-        # called "Open output folder", which is what people pressed when they
-        # wanted their map — and the root is a hundred product folders none of
-        # which is obviously theirs. The map itself is 📁 Find my map on the
-        # Preview deck; this is the browse-around button, and says so.
-        parent_btn = _btn("📁 Parent product folder",
-                          self._open_parent_product_folder,
-                          width=196, kind="outline")
-        parent_btn.setToolTip(
-            "Open the product folder for the result on screen — one level up "
-            "from the map, so you see every dated run of that product. Nothing "
-            "on screen: the product of your most recent saved result.\n"
-            "For the map itself, use 📁 Find my map on the Preview deck; for the "
-            "whole tree, Settings → Output folder → Open folder.")
-        jobs_header.addWidget(parent_btn)
-        jobs_header.addWidget(_btn("Clear finished", self._clear_finished_jobs,
-                                   width=120, kind="outline"))
-        # Bundled documentation — always one click away on every tab.
-        jobs_header.addWidget(_btn("📕 User Guide", self._open_user_guide,
-                                   width=120, kind="outline"))
-        jobs_header.addWidget(_btn("📐 Theory & Math", self._open_theory,
-                                   width=140, kind="outline"))
-        outer.addLayout(jobs_header)
-
-        # Always-on plain-English helper strip: shows what the currently
-        # selected analysis/forecast product actually maps to, in one sentence,
-        # so the jargon label above it stops being a mystery. Wired to the
-        # *_map_type combos after the tabs are built (see _install_product_helper).
-        self._pe_helper = QLabel(self._PE_HELPER_DEFAULT)
-        self._pe_helper.setObjectName("HelperStrip")
-        self._pe_helper.setWordWrap(True)
-        outer.addWidget(self._pe_helper)
+        clear_btn = _btn("Clear finished", self._clear_finished_jobs,
+                         width=None, kind="ghost")
+        self._ribbon_jobs_slot.addWidget(
+            _ribbon_group([self._jobs_toggle, clear_btn], "Jobs"))
 
         self._jobs_scroll = QScrollArea()
         self._jobs_scroll.setWidgetResizable(True)
@@ -8580,8 +8911,8 @@ class WeatherLauncherApp(QMainWindow):
         self._jobs_scroll.setObjectName("Inset")
         dock = QWidget()
         self._jobs_layout = QVBoxLayout(dock)
-        self._jobs_layout.setContentsMargins(6, 6, 6, 6)
-        self._jobs_layout.setSpacing(6)
+        self._jobs_layout.setContentsMargins(PAD_S, PAD_S, PAD_S, PAD_S)
+        self._jobs_layout.setSpacing(PAD_S)
         self._jobs_hint = QLabel("No jobs yet — launch anything and it shows up here "
                                  "with its own progress bar and terminal.")
         self._jobs_hint.setStyleSheet(f"color:{C('text_faint')};")
@@ -8590,6 +8921,45 @@ class WeatherLauncherApp(QMainWindow):
         self._jobs_layout.addStretch(1)
         self._jobs_scroll.setWidget(dock)
         outer.addWidget(self._jobs_scroll)
+
+        # --- Status bar --------------------------------------------------
+        # The running commentary, moved off the work area and onto its own
+        # rail at the very bottom, the way a desk app does it: state on the
+        # left, what you are looking at in the middle, the standing hint on
+        # the right. The plain-English helper strip that used to sit wedged
+        # between the buttons and the dock is the middle field now — same
+        # text, somewhere it isn't competing with controls for the strip.
+        status = QWidget()
+        status.setObjectName("StatusBar")
+        status.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sbar = QHBoxLayout(status)
+        sbar.setContentsMargins(PAD_M, PAD_XS, PAD_M, PAD_XS)
+        sbar.setSpacing(PAD_M)
+        self._status_dot = QLabel("\u25a0")
+        self._status_dot.setObjectName("StatusDot")
+        sbar.addWidget(self._status_dot)
+        self._status_state = QLabel("READY")
+        self._status_state.setObjectName("StatusText")
+        sbar.addWidget(self._status_state)
+        sbar.addWidget(_rule(vertical=True))
+        # Always-on plain-English helper: what the currently selected
+        # analysis/forecast product actually maps to, in one sentence, so the
+        # jargon label above it stops being a mystery. Wired to the
+        # *_map_type combos after the tabs are built (_install_product_helper).
+        self._pe_helper = ElidedLabel(self._PE_HELPER_DEFAULT)
+        self._pe_helper.setObjectName("HelperStrip")
+        # One line, elided. This field used to wrap to three lines and shove
+        # the whole window's contents up; a status bar that changes height as
+        # you browse is a status bar that makes everything else move.
+        self._pe_helper.setWordWrap(False)
+        self._pe_helper.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                      QSizePolicy.Policy.Preferred)
+        sbar.addWidget(self._pe_helper, 1)
+        sbar.addWidget(_rule(vertical=True))
+        _hint = QLabel("Ctrl+K search  ·  F1 shortcuts")
+        _hint.setObjectName("StatusHint")
+        sbar.addWidget(_hint)
+        outer.addWidget(status)
 
         self._job_cards = []
         self._job_max = 12
@@ -8621,6 +8991,7 @@ class WeatherLauncherApp(QMainWindow):
         # Ctrl+K opens the global product search from anywhere in the window.
         self._palette_sc = QShortcut(QKeySequence("Ctrl+K"), self)
         self._palette_sc.activated.connect(self._open_palette)
+        self._install_shortcuts()
 
         self._refresh_chips()
         # Every AI-gated control starts disabled unless a key is configured.
@@ -9712,10 +10083,12 @@ class WeatherLauncherApp(QMainWindow):
     def _update_deck_nav(self):
         n = len(self._results)
         i = self._result_idx
-        # The ⧉ Products reopen button lives on the same bar but tracks the last
-        # pop-out batch, not the deck's own slides.
-        if hasattr(self, "deck_popout_btn"):
-            self.deck_popout_btn.setEnabled(bool(self._last_product_batch))
+        # The two ⧉ Products reopen buttons — one on this bar, one in the
+        # header — track the last pop-out batch, not the deck's own slides.
+        for b in ("deck_popout_btn", "header_products_btn"):
+            btn = getattr(self, b, None)
+            if btn is not None:
+                btn.setEnabled(bool(self._last_product_batch))
         if n == 0:
             self.deck_counter.setText("0 / 0")
             self.deck_title.setText("")
@@ -10380,27 +10753,34 @@ class WeatherLauncherApp(QMainWindow):
         if not titles:
             return
 
-        lab = QLabel("⚡ " + ("Recent:" if self._recent_products else "Start here:"))
-        lab.setStyleSheet(f"color:{C('text_muted')}; font-size:11px; font-weight:bold;")
-        self._chip_bar.addWidget(lab)
+        # No "Recent:" tag any more — the ribbon group is CAPTIONED "Recent",
+        # so a label saying the same thing again is the sort of doubled-up
+        # text that makes a strip feel busy. The lightning bolt stays as the
+        # group's mark when the list is still the curated starters.
+        if not self._recent_products:
+            lab = QLabel("\u26a1 Start here:")
+            lab.setStyleSheet(
+                f"color:{C('text_faint')}; font-size:11px; font-weight:bold;")
+            self._chip_bar.addWidget(lab)
         for t in titles:
             entry = by_title[t]
-            b = QPushButton(t)
+            b = QPushButton(_amp(t))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setStyleSheet(
                 "QPushButton {"
-                f"  background:{C('surface')}; color:{C('cyan')};"
-                f"  border:1px solid {C('border')}; border-radius:10px;"
-                "   padding:2px 10px; font-size:11px;"
+                f"  background:{C('inset')}; color:{C('cyan')};"
+                f"  border:1px solid {C('border')}; border-radius:13px;"
+                # Stands ROW_H tall like every other control on the strip.
+                "   padding:5px 14px; min-height:15px; font-size:11px;"
                 "}"
-                f"QPushButton:hover {{ border:1px solid {C('cyan')}; }}")
+                f"QPushButton:hover {{ border:1px solid {C('cyan')};"
+                f"  background:{C('outline_btn_hover')}; }}")
             gloss = entry.get("plain") or ""
             b.setToolTip((gloss + "\n\n" if gloss else "")
                          + "Click to jump to this product's controls "
                            "(it won't run until you press Generate).")
             b.clicked.connect(lambda _c=False, e=entry: self._reveal_entry(e, launch=False))
             self._chip_bar.addWidget(b)
-        self._chip_bar.addStretch(1)
 
     def _palette_ask_ai(self, query, done_cb):
         """Palette callback: route a natural-language query through Claude.
@@ -10537,6 +10917,130 @@ class WeatherLauncherApp(QMainWindow):
             msg = TAB_HINTS.get(tab, self._PE_HELPER_DEFAULT)
         self._pe_helper.setText(msg)
 
+    # ----------------------------------------------------------------------
+    # Keyboard
+    # ----------------------------------------------------------------------
+    # One table, two consumers: it installs the shortcuts AND prints the sheet,
+    # so a key that works is a key that's listed and vice versa. (Entries with
+    # no handler are things the app already does elsewhere — the globe's own
+    # in-page keys, the dialogs' Esc — listed because a shortcut sheet that
+    # only covers what this table binds is a sheet that lies by omission.)
+    def _shortcut_table(self):
+        n_tabs = self.tabs.count()
+        rows = [
+            ("Find", [
+                ("Ctrl+K", "Search every map, plot and product by plain English",
+                 self._open_palette),
+            ]),
+            ("Go", [
+                (f"Ctrl+1 … Ctrl+{min(9, n_tabs)}", "Jump straight to a tab", None),
+                ("Ctrl+Tab", "Next tab", lambda: self._cycle_tab(1)),
+                ("Ctrl+Shift+Tab", "Previous tab", lambda: self._cycle_tab(-1)),
+            ]),
+            ("Work", [
+                ("Ctrl+P", "Put the product window back on screen",
+                 self._reopen_last_products),
+                ("Ctrl+J", "Show or hide the Jobs panel", self._toggle_jobs_dock),
+                ("Ctrl+O", "Open the output tree in the file manager",
+                 self._open_output_folder),
+                ("Ctrl+Shift+O", "Open the folder for the product on screen",
+                 self._open_parent_product_folder),
+            ]),
+            ("Help", [
+                ("F1", "This list", self._show_shortcuts),
+                ("F2", "User Guide", self._open_user_guide),
+            ]),
+            ("On the globe", [
+                ("drag", "Spin it", None),
+                ("scroll", "Zoom — the projection stays a globe", None),
+                ("double-click", "Refit to the window", None),
+                ("N / S", "Snap to the north or south polar disc", None),
+                ("D", "Draw on it freehand", None),
+            ]),
+            ("In a dialog", [
+                ("Esc", "Close it", None),
+                ("\u2190 / \u2192", "Previous / next frame in a loop", None),
+            ]),
+        ]
+        return rows
+
+    def _install_shortcuts(self):
+        """Bind every handler in the table, plus Ctrl+<n> per tab."""
+        self._shortcuts = []
+        for _group, items in self._shortcut_table():
+            for keys, _what, fn in items:
+                if fn is None or "…" in keys or " " in keys.strip("+"):
+                    continue                # descriptive rows, or bound below
+                sc = QShortcut(QKeySequence(keys), self)
+                sc.activated.connect(fn)
+                self._shortcuts.append(sc)
+        for i in range(min(9, self.tabs.count())):
+            sc = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self)
+            sc.activated.connect(lambda _=False, n=i: self.tabs.setCurrentIndex(n))
+            self._shortcuts.append(sc)
+
+    def _cycle_tab(self, step):
+        n = self.tabs.count()
+        if n:
+            self.tabs.setCurrentIndex((self.tabs.currentIndex() + step) % n)
+
+    def _show_shortcuts(self):
+        """The shortcut sheet — the reference desk software's "?" in the
+        bottom corner. Built from _shortcut_table so it can't drift."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Keyboard shortcuts")
+        dlg.setMinimumWidth(560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(PAD_XL, PAD_L, PAD_XL, PAD_L)
+        lay.setSpacing(PAD_M)
+        head = QLabel("Keyboard shortcuts")
+        head.setObjectName("Header")
+        lay.addWidget(head)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, PAD_S, 0)
+        bl.setSpacing(PAD_L)
+        for group, items in self._shortcut_table():
+            card = QFrame()
+            card.setObjectName("Card")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+            cl.setSpacing(PAD_S)
+            tag = QLabel(group.upper())
+            tag.setObjectName("GroupTag")
+            cl.addWidget(tag)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(PAD_L)
+            grid.setVerticalSpacing(PAD_S)
+            grid.setColumnStretch(1, 1)
+            for r, (keys, what, _fn) in enumerate(items):
+                k = QLabel(keys)
+                k.setStyleSheet(
+                    f"background:{C('inset')}; color:{C('cyan')}; "
+                    f"border:1px solid {C('border')}; border-radius:5px; "
+                    f"padding:3px 8px; font-family:Consolas,monospace;")
+                k.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                grid.addWidget(k, r, 0)
+                d = QLabel(what)
+                d.setObjectName("Muted")
+                d.setWordWrap(True)
+                grid.addWidget(d, r, 1)
+            cl.addLayout(grid)
+            bl.addWidget(card)
+        bl.addStretch(1)
+        scroll.setWidget(body)
+        lay.addWidget(scroll, 1)
+        close = _btn("Close", dlg.accept, width=110)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(close)
+        lay.addLayout(row)
+        dlg.resize(600, 640)
+        dlg.exec()
+
     def _apply_tab_icons(self):
         self.tabs.setIconSize(QSize(16, 16))
         for i in range(self.tabs.count()):
@@ -10570,8 +11074,27 @@ class WeatherLauncherApp(QMainWindow):
             return f"usually ~{max(5, int(round(med / 5.0)) * 5)} sec"
         return f"usually ~{int(round(med / 60.0))} min"
 
+    def _refresh_status(self):
+        """Paint the status bar's left field from what the app is doing. Green
+        and READY when nothing is running; cyan and a count while jobs are in
+        flight, so a collapsed Jobs panel is no longer the difference between
+        knowing and not knowing that the machine is busy."""
+        dot, state = getattr(self, "_status_dot", None), getattr(
+            self, "_status_state", None)
+        if dot is None or state is None:
+            return
+        live = [c for c in getattr(self, "_job_cards", [])
+                if not getattr(c, "done", True)]
+        if live:
+            dot.setStyleSheet(f"color:{C('cyan')};")
+            state.setText(f"RUNNING \u00b7 {len(live)}")
+        else:
+            dot.setStyleSheet(f"color:{C('success')};")
+            state.setText("READY")
+
     def _on_job_finished(self, card, ok):
         """Bank a successful run's duration for its product key (newest 5)."""
+        self._refresh_status()
         t0 = getattr(card, "_dur_t0", None)
         key = getattr(card, "_dur_key", None)
         if not ok or t0 is None or key is None or getattr(card, "_dur_saved", False):
@@ -10649,6 +11172,7 @@ class WeatherLauncherApp(QMainWindow):
 
     def _update_jobs_placeholder(self):
         self._jobs_hint.setVisible(not self._job_cards)
+        self._refresh_status()
 
     def _make_job_card(self, title, closable=True):
         card = JobCard(title, closable=closable)
@@ -10659,6 +11183,7 @@ class WeatherLauncherApp(QMainWindow):
         self._job_cards.append(card)
         self._prune_jobs()
         self._update_jobs_placeholder()
+        self._refresh_status()
         if self._jobs_collapsed:
             self._flash_jobs_toggle()
         QTimer.singleShot(30, lambda: self._jobs_scroll.verticalScrollBar().setValue(
@@ -13835,7 +14360,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(10, 8, 10, 8)
+        v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         head = QHBoxLayout()
         head.addWidget(_section_header(
             "State Picker",
@@ -14029,12 +14554,31 @@ class WeatherLauncherApp(QMainWindow):
         # Cards the state picker aims/flashes, by name (filled below).
         self._state_cards = {}
         grid_w = QWidget()
+        grid_w.setObjectName("Row")
         g = QGridLayout(grid_w)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setHorizontalSpacing(PAD_L)
+        g.setVerticalSpacing(PAD_L)
+        # Cards keep their OWN height and hang from the top of the row. A grid
+        # cell otherwise stretches every card to the tallest one in the row,
+        # and a QVBoxLayout with slack spreads its children through it — which
+        # is why four of these five cards had their title floating in the
+        # middle of an empty box with the hint text stranded at the bottom.
+        g.setAlignment(Qt.AlignmentFlag.AlignTop)
         lay.addWidget(grid_w)
         lay.addStretch(1)
 
+        def _cardlay(frame):
+            """Every card on this tab: the scale's walls, the scale's gap
+            between rows, and contents that start at the top."""
+            v = QVBoxLayout(frame)
+            v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+            v.setSpacing(PAD_S)
+            v.setAlignment(Qt.AlignmentFlag.AlignTop)
+            return v
+
         col0 = QFrame(); col0.setObjectName("Card")
-        c0 = QVBoxLayout(col0)
+        c0 = _cardlay(col0)
         c0.addWidget(_section_header(
             "States", "Full current-conditions weather map for a state "
             "(radar, temps, winds)."))
@@ -14053,16 +14597,17 @@ class WeatherLauncherApp(QMainWindow):
             default="Georgia (GA)")
         c0.addWidget(self.combo_states)
         st_row = QHBoxLayout()
+        st_row.setSpacing(PAD_S)
         st_map_b = _btn("🗺 Map", self.on_state_map_pick, width=60, kind="outline")
         st_map_b.setToolTip("Pick the state on a map")
         st_row.addWidget(st_map_b)
         st_row.addWidget(_btn("Generate Map", self.on_generate_state_map))
         c0.addLayout(st_row)
-        g.addWidget(col0, 0, 0)
+        g.addWidget(col0, 0, 0, Qt.AlignmentFlag.AlignTop)
         self._state_cards["states"] = col0
 
         col1 = QFrame(); col1.setObjectName("Card")
-        c1 = QVBoxLayout(col1)
+        c1 = _cardlay(col1)
         c1.addWidget(_section_header(
             "NDFD Forecasts", "Official National Weather Service forecast — "
             "highs, lows and rain chances for a state."))
@@ -14078,12 +14623,13 @@ class WeatherLauncherApp(QMainWindow):
             default="Georgia (GA)")
         c1.addWidget(self.combo_ndfd)
         nd_row = QHBoxLayout()
+        nd_row.setSpacing(PAD_S)
         nd_map_b = _btn("🗺 Map", self.on_ndfd_map_pick, width=60, kind="outline")
         nd_map_b.setToolTip("Pick the state on a map")
         nd_row.addWidget(nd_map_b)
         nd_row.addWidget(_btn("Generate NDFD Map", self.on_generate_ndfd_map))
         c1.addLayout(nd_row)
-        g.addWidget(col1, 0, 1)
+        g.addWidget(col1, 0, 1, Qt.AlignmentFlag.AlignTop)
         self._state_cards["ndfd"] = col1
 
         # Single-purpose state maps (SPC Day-1 convective/fire outlook + NWS
@@ -14091,14 +14637,25 @@ class WeatherLauncherApp(QMainWindow):
         # states and it generates immediately, independent
         # of the States card selection.
         col2 = QFrame(); col2.setObjectName("Card")
-        c2 = QVBoxLayout(col2)
+        c2 = _cardlay(col2)
         c2.addWidget(_section_header(
             "State Specialty", "Severe-storm outlook and active watches / "
             "warnings for a state."))
-        # One button per outlook day, the same shape as Excessive Rain below.
+        # THE GROUPS. Thirteen full-width menu buttons stacked in one column
+        # was the tallest thing on the tab and the least readable: every row
+        # the same shape and the same purple, the shared words ("SPC Outlook",
+        # "Excessive Rain") repeated down the stack, and the whole card three
+        # times the height of its neighbours — which is what stretched every
+        # other card on the row and left them with their contents floating in
+        # the middle of an empty box.
+        #
+        # Captioned groups fix all of it at once. The group name carries the
+        # shared prefix, so the buttons under "SPC OUTLOOK" only have to say
+        # "Day 1"; short labels then fit three across instead of one, and the
+        # card comes down to about a third of its height.
         spc_btns = []
         for _d in (1, 2, 3):
-            _b = _menu_btn(f"SPC Outlook D{_d}  ▾", self._SPECIALTY_STATE_ITEMS,
+            _b = _menu_btn(f"Day {_d}  ▾", self._SPECIALTY_STATE_ITEMS,
                            lambda code, d=_d: self.on_generate_state_spc(code, d))
             _b.setToolTip(f"Day-{_d} SPC convective + fire-weather outlook, framed on "
                           f"the state — pick any state in the menu")
@@ -14137,34 +14694,37 @@ class WeatherLauncherApp(QMainWindow):
                          "onto the state's METAR visibility reports. The state "
                          "frame is where a valley fog bank and the ridge above "
                          "it are separate features. Pick any state in the menu.")
-        for _b in spc_btns:
-            c2.addWidget(_b)
-        c2.addWidget(wwa_b)
-        c2.addWidget(ncv_b)
-        c2.addWidget(adv_b)
-        c2.addWidget(md_b)
-        c2.addWidget(vis_b)
-        c2.addWidget(cig_b)
+        c2.addWidget(_card_group("SPC outlook"))
+        c2.addWidget(_btn_grid(spc_btns, 3))
+        c2.addWidget(_card_group("Watches & warnings"))
+        c2.addWidget(_btn_grid([wwa_b, ncv_b, adv_b, md_b], 2))
+        c2.addWidget(_card_group("Aviation"))
+        c2.addWidget(_btn_grid([vis_b, cig_b], 2))
         # WPC Excessive Rainfall: one button PER DAY, so the day is chosen the
         # same way the regional launcher does it (a distinct entry per day)
         # rather than by a separate combo. Each button's menu picks the state,
         # exactly like its neighbours.
+        ero_btns = []
         for _d in (1, 2, 3):
-            ero_b = _menu_btn(f"Excessive Rain D{_d}  ▾", self._SPECIALTY_STATE_ITEMS,
+            ero_b = _menu_btn(f"Day {_d}  ▾", self._SPECIALTY_STATE_ITEMS,
                               lambda code, d=_d: self.on_generate_state_ero(code, d))
             ero_b.setToolTip(
                 f"WPC Day-{_d} Excessive Rainfall Outlook (flash-flood risk), "
                 f"framed on the state — pick any state in the menu")
-            c2.addWidget(ero_b)
-        sp_map_b = _btn("🗺 Map", self.on_specialty_map_pick, width=60, kind="outline")
+            ero_btns.append(ero_b)
+        c2.addWidget(_card_group("Excessive rain"))
+        c2.addWidget(_btn_grid(ero_btns, 3))
+        sp_map_b = _btn("🗺 Pick state on a map", self.on_specialty_map_pick,
+                        kind="outline")
         sp_map_b.setToolTip("Pick a state on a map, then choose SPC Outlook, WWA Alerts, or Mesoscale Disc")
+        c2.addWidget(_card_group("Aim"))
         c2.addWidget(sp_map_b)
-        g.addWidget(col2, 0, 2)
+        g.addWidget(col2, 0, 2, Qt.AlignmentFlag.AlignTop)
         self._state_cards["specialty"] = col2
 
         # City 7-day broadcast posters (NWS point forecast + hourly charts).
         col3 = QFrame(); col3.setObjectName("Card")
-        c3 = QVBoxLayout(col3)
+        c3 = _cardlay(col3)
         c3.addWidget(_section_header(
             "City 7-Day Poster", "Broadcast-style 7-day forecast poster for a "
             "city — highs/lows, icons, hourly temp and rain-chance charts."))
@@ -14211,14 +14771,14 @@ class WeatherLauncherApp(QMainWindow):
         self._mark_engine_availability(self.combo_city7day_engine)
         c3.addWidget(self.combo_city7day_engine)
         c3.addWidget(_btn("Generate Poster", self.on_generate_city7day))
-        g.addWidget(col3, 0, 3)
+        g.addWidget(col3, 0, 3, Qt.AlignmentFlag.AlignTop)
         self._state_cards["city7"] = col3
 
         # Daily climate report (gauge-style NWS CLI posters) — every state has
         # CLI sites, so this card is nationwide: pick a state, then either the
         # whole state (one poster per site) or a single site.
         col4 = QFrame(); col4.setObjectName("Card")
-        c4 = QVBoxLayout(col4)
+        c4 = _cardlay(col4)
         c4.addWidget(_section_header(
             "Daily Climate Report",
             "Yesterday's official climate report for an airport — high/low "
@@ -14238,7 +14798,7 @@ class WeatherLauncherApp(QMainWindow):
         c4.addWidget(self.combo_climrep_station)
         self._refresh_climrep_stations()
         c4.addWidget(_btn("Generate Report", self.on_generate_climate_report))
-        g.addWidget(col4, 0, 4)
+        g.addWidget(col4, 0, 4, Qt.AlignmentFlag.AlignTop)
         self._state_cards["climrep"] = col4
 
         g.setColumnStretch(5, 1)
@@ -14565,7 +15125,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(10, 8, 10, 8)
+        v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         head = QHBoxLayout()
         head.addWidget(_section_header(
             "World Region Picker",
@@ -14881,7 +15441,7 @@ class WeatherLauncherApp(QMainWindow):
         def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
             v = QVBoxLayout(card)
-            v.setContentsMargins(10, 8, 10, 8)
+            v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
             v.addWidget(_section_header(title, hint))
             lay.addWidget(card)
             return card, v
@@ -15247,7 +15807,11 @@ class WeatherLauncherApp(QMainWindow):
         # ---- Overlays row: product-specific map overlays layered on top of the
         # analysis / outlook products, independent of the archive animation
         # above. Each toggle names the product family it applies to.
-        overlayrow = _hrow(av)
+        # Wraps: eight toggles on one line is 1368px of row in an 848px
+        # column, and a panel that scrolls sideways to reach a checkbox is the
+        # definition of crammed. Folding is the whole reason _hrow has a flow
+        # mode — the rail rows have used it all along.
+        overlayrow = _hrow(av, flow=True)
         _ovl_lab = _bold("Overlays")
         _ovl_lab.setFixedWidth(66)
         _ovl_lab.setToolTip("Optional map overlays for specific products — "
@@ -15375,7 +15939,7 @@ class WeatherLauncherApp(QMainWindow):
         _, fv = _card("Forecast Models",
                       "Future-hour forecasts from GFS/NAM/HRRR/ECMWF — set the "
                       "region, model and forecast hour, then Generate.")
-        top = _hrow(fv); _tag(top, "FCST")
+        top = _hrow(fv, flow=True); _tag(top, "FCST")
         # Region picker: CONUS forecasts allow any model; OCONUS is GFS-only.
         # Region order mirrors the analysis card's category sections:
         # Americas/Atlantic, Europe·Africa·Mideast, Asia-Pacific, Polar.
@@ -15461,7 +16025,7 @@ class WeatherLauncherApp(QMainWindow):
         # clusters is enabled at a time, so there's never a question of which
         # hour control the Generate button will read: "Still frame" reads the
         # F-hr box, "Animation" reads the range slider + Step + FPS.
-        bot = _hrow(fv)
+        bot = _hrow(fv, flow=True)
         ow = _bold("Output"); ow.setFixedWidth(54); bot.addWidget(ow)
         self.fcst_still = QRadioButton("Still frame")
         self.fcst_anim = QRadioButton("Animation (MP4)")
@@ -15543,7 +16107,14 @@ class WeatherLauncherApp(QMainWindow):
     # out about 455px wide in a 1900px window. Same controls, moved 90 degrees:
     # the card and the sector list share one narrow column and the map gets
     # everything else, in both axes.
-    _RAIL_W = 268           # COD's 250 + room for our combos' text
+    _RAIL_W = 288           # COD's 250 + room for our combos' text and
+                            # the block walls the spacing scale gives them
+    # What a rail ROW's contents actually get, versus what the CARD gets.
+    # Measured off the built rail: column 260 → card row 234 → contents 222.
+    # The two are different numbers and the difference matters — see
+    # _fit_to_rail, where treating them as one clipped the satellite product
+    # combo's drop-down arrow off at the scrollbar.
+    _RAIL_INNER_PAD = 38
     # The Products view's column. Wider than _RAIL_W on purpose: its widest
     # row (CONUS -- sector combo, archive button, group, product, Generate +
     # Find + Save) needs 776px to stay on one line, and a row that wraps is
@@ -15569,13 +16140,13 @@ class WeatherLauncherApp(QMainWindow):
                            "{ background: transparent; }")
         inner = QWidget()
         box = QVBoxLayout(inner)
-        box.setContentsMargins(0, 0, 4, 0)
-        box.setSpacing(6)
+        box.setContentsMargins(0, 0, PAD_S, 0)
+        box.setSpacing(PAD_M)
         rail.setWidget(inner)
         return rail, box
 
     @staticmethod
-    def _fit_to_rail(root, usable):
+    def _fit_to_rail(root, usable, inner=None):
         """Let controls written for a full-width card fit a narrow column.
 
         The rows were sized for the whole width of a tab — the product combo
@@ -15583,12 +16154,24 @@ class WeatherLauncherApp(QMainWindow):
         width that large drags the rail's scroll area out past its own frame.
         None of those numbers mean anything in a column, so everything is
         relaxed to at most the rail's width and left to elide its own text.
+
+        `usable` is the column the CARD gets; `inner` is what a CONTROL on a
+        row inside that card gets, once the card's walls and the row's own are
+        taken out. Sizing both to `usable` looks right and is not: a picker
+        pinned to exactly the card's width still overruns the row inside it,
+        and a minimum width Qt cannot honour is not a narrower control, it is
+        a clipped one — which is how the satellite product combo came to sit
+        in the rail with its drop-down arrow cut off at the scrollbar.
         """
+        inner = usable if inner is None else inner
+        # Containers keep the column; the things ON them keep the row.
+        controls = (QComboBox, QLineEdit, QPushButton, QCheckBox, QSlider)
         for w in [root] + root.findChildren(QWidget):
-            if w.minimumWidth() > usable:
+            cap = inner if isinstance(w, controls) else usable
+            if w.minimumWidth() > cap:
                 w.setMinimumWidth(0)
-            if w.maximumWidth() > usable:
-                w.setMaximumWidth(usable)
+            if w.maximumWidth() > cap:
+                w.setMaximumWidth(cap)
         # A SECTION label claims its whole line, which is what turns a
         # horizontal strip into COD's stacked menu: "Bird" over its combo,
         # "Floater" over its cluster. Left to flow, it tucks in beside whatever
@@ -15664,8 +16247,9 @@ class WeatherLauncherApp(QMainWindow):
         self._build_satellite_card(sat_rail)
         self._build_radar_card(radar_rail)
         usable = self._RAIL_W - 28      # margins + room for the rail's scrollbar
-        self._fit_to_rail(self.sat_card, usable)
-        self._fit_to_rail(self.radar_card, usable)
+        inner = usable - self._RAIL_INNER_PAD
+        self._fit_to_rail(self.sat_card, usable, inner)
+        self._fit_to_rail(self.radar_card, usable, inner)
 
         # Embedded map panels (sector_map.py). Built AFTER the cards so the
         # combos they mirror exist; their live fetches wait for first show.
@@ -16034,6 +16618,36 @@ class WeatherLauncherApp(QMainWindow):
         # which beats holding the launcher shut on someone else's server.
         # boot_fetch first, because the layout pass has put the saved tab
         # back by now and a hidden pane's tick declines to fetch.
+        # THE WORLD BASE, AND IT IS WAITED ON. This is the wait Evan asked
+        # for and did not have: "i want it to load DURING THE SPLASH
+        # SCREEN. not some fake it says its loading in the splash screen
+        # and there's no time added to the loading session."
+        #
+        # It has to come BEFORE the sky drape below, because the drape is
+        # what reads these tiles: fb_globe_overlays._world_lattice ships
+        # whatever level-1 tiles are on disk AT THAT MOMENT and never
+        # builds one itself, so a bundle built before the warm reaches
+        # level 1 goes out on the old 6 px/deg world sheet and the globe
+        # opens coarse no matter how long anything else waited.
+        #
+        # Eighteen tiles cover the earth. On a relaunch they are all still
+        # fresh and this returns at once; on a cold cache it is a real
+        # couple of minutes of real fetching, and the line under the bar
+        # counts them off as they land (_satrad_warm_said drives it). The
+        # leash is generous rather than absent — past it the app opens and
+        # the warm keeps going behind the window, which is still better
+        # than a launcher held shut on someone else's server.
+        self._satrad_boot = boot
+        try:
+            if not self.satrad_base_ready():
+                boot.wait(self.satrad_base_ready, timeout=150.0,
+                          text="Building the globe's world base…",
+                          upto=0.99, detail=self.satrad_warm_detail())
+        except Exception as e:                           # noqa: BLE001
+            logging.warning(f"World-base wait skipped: {e}")
+        finally:
+            self._satrad_boot = None
+
         pane = getattr(self, "satrad_globe", None)
         if pane is not None:
             try:
@@ -16431,7 +17045,7 @@ class WeatherLauncherApp(QMainWindow):
     def _build_satellite_card(self, lay):
         card = QFrame(); card.setObjectName("Card")
         self.sat_card = card
-        v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
+        v = QVBoxLayout(card); v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         hdr = QLabel("Satellite"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
         goes_prods = {"2": "Red Visible (0.64µm)", "14": "Clean LW IR Window (10.3µm)",
@@ -17139,7 +17753,7 @@ class WeatherLauncherApp(QMainWindow):
         map-drawn custom box goes to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
         self.radar_card = card
-        v = QVBoxLayout(card); v.setContentsMargins(10, 8, 10, 8)
+        v = QVBoxLayout(card); v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         hdr = QLabel("Radar"); hdr.setObjectName("Header"); v.addWidget(hdr)
 
         # --- Mode: which radar this page fronts -------------------------
@@ -20010,7 +20624,7 @@ class WeatherLauncherApp(QMainWindow):
         # --- Weather School (interactive HTML course, opens in the browser) ---
         wcard = QFrame(); wcard.setObjectName("Card")
         wv = QVBoxLayout(wcard)
-        wv.setContentsMargins(10, 8, 10, 8)
+        wv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         wv.addWidget(_section_header(
             "FrostByte Weather School",
             "A free self-paced meteorology course — nine Foundations modules "
@@ -20042,7 +20656,7 @@ class WeatherLauncherApp(QMainWindow):
 
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(10, 8, 10, 8)
+        v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         v.addWidget(_section_header(
             "Satellite RGB Reading Guides",
             "Illustrated, source-faithful guides to reading each multispectral "
@@ -20079,7 +20693,7 @@ class WeatherLauncherApp(QMainWindow):
         # as a band picker, which is how you actually reach for one.
         bcard = QFrame(); bcard.setObjectName("Card")
         bv = QVBoxLayout(bcard)
-        bv.setContentsMargins(10, 8, 10, 8)
+        bv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         bv.addWidget(_section_header(
             "Single-Band Reading Guides (ABI 1-16)",
             "One guide per raw ABI channel — what the band measures, the ramp "
@@ -20110,7 +20724,7 @@ class WeatherLauncherApp(QMainWindow):
         # --- Skew-T field guide (standalone PDF, opens in the OS viewer) ---
         scard = QFrame(); scard.setObjectName("Card")
         sv = QVBoxLayout(scard)
-        sv.setContentsMargins(10, 8, 10, 8)
+        sv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         sv.addWidget(_section_header(
             "Skew-T Field Guide",
             "Every panel on the upper-air sounding, numbered and explained — "
@@ -20131,7 +20745,7 @@ class WeatherLauncherApp(QMainWindow):
         # --- Radio Wx reading guide (built by make_styled_guides.py) ---
         rcard = QFrame(); rcard.setObjectName("Card")
         rv = QVBoxLayout(rcard)
-        rv.setContentsMargins(10, 8, 10, 8)
+        rv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         rv.addWidget(_section_header(
             "Radio Wx Reading Guide",
             "How to read and apply the radio-weather charts — MUF/foF2 "
@@ -20149,7 +20763,7 @@ class WeatherLauncherApp(QMainWindow):
         # --- Bathymetry reading guide (built by make_styled_guides.py) ---
         bcard = QFrame(); bcard.setObjectName("Card")
         bv = QVBoxLayout(bcard)
-        bv.setContentsMargins(10, 8, 10, 8)
+        bv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         bv.addWidget(_section_header(
             "Bathymetry Reading Guide",
             "How to read the seabed products — spot depths and what the "
@@ -20169,7 +20783,7 @@ class WeatherLauncherApp(QMainWindow):
         # --- Landfall Wind Impacts reading guide (make_tcimpacts_guide.py) ---
         tcard = QFrame(); tcard.setObjectName("Card")
         tv = QVBoxLayout(tcard)
-        tv.setContentsMargins(10, 8, 10, 8)
+        tv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         tv.addWidget(_section_header(
             "Landfall Wind Impacts Reading Guide",
             "How to read the tropical impacts board — the wind-to-severity "
@@ -20194,7 +20808,7 @@ class WeatherLauncherApp(QMainWindow):
         frame = QFrame(); frame.setObjectName("Surface")
         frame.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        v = QVBoxLayout(frame); v.setContentsMargins(12, 12, 12, 12)
+        v = QVBoxLayout(frame); v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         title = QLabel("EUMETSAT Data Store credentials")
         title.setStyleSheet("font-size:15px; font-weight:bold;")
         v.addWidget(title)
@@ -20206,12 +20820,15 @@ class WeatherLauncherApp(QMainWindow):
 
         row = _hrow(v)
         lab = QLabel("Consumer Key"); lab.setFixedWidth(120); row.addWidget(lab)
-        self.settings_key_entry = _entry(width=420); row.addWidget(self.settings_key_entry, 1)
+        self.settings_key_entry = _entry(width=420)
+        row.addWidget(self.settings_key_entry)
+        row.addStretch(1)
 
         row = _hrow(v)
         lab = QLabel("Consumer Secret"); lab.setFixedWidth(120); row.addWidget(lab)
         self.settings_secret_entry = _entry(width=420, password=True)
-        row.addWidget(self.settings_secret_entry, 1)
+        row.addWidget(self.settings_secret_entry)
+        row.addStretch(1)
 
         btns = _hrow(v)
         btns.addWidget(_btn("Save", self._save_settings, width=90))
@@ -20235,7 +20852,7 @@ class WeatherLauncherApp(QMainWindow):
         aframe = QFrame(); aframe.setObjectName("Surface")
         aframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        av = QVBoxLayout(aframe); av.setContentsMargins(12, 12, 12, 12)
+        av = QVBoxLayout(aframe); av.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         atitle = QLabel("Anthropic API key  —  AI features (optional)")
         atitle.setStyleSheet("font-size:15px; font-weight:bold;")
         av.addWidget(atitle)
@@ -20260,7 +20877,8 @@ class WeatherLauncherApp(QMainWindow):
         alab = QLabel("API Key"); alab.setFixedWidth(120); arow.addWidget(alab)
         self.settings_anthropic_entry = _entry(width=420, password=True)
         self.settings_anthropic_entry.setPlaceholderText("sk-ant-...")
-        arow.addWidget(self.settings_anthropic_entry, 1)
+        arow.addWidget(self.settings_anthropic_entry)
+        arow.addStretch(1)
 
         arow = _hrow(av)
         alab = QLabel("Briefing model"); alab.setFixedWidth(120); arow.addWidget(alab)
@@ -20294,7 +20912,7 @@ class WeatherLauncherApp(QMainWindow):
         lframe = QFrame(); lframe.setObjectName("Surface")
         lframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        lv = QVBoxLayout(lframe); lv.setContentsMargins(12, 12, 12, 12)
+        lv = QVBoxLayout(lframe); lv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         ltitle = QLabel("Local AI model  —  no API key, no cost, works offline")
         ltitle.setStyleSheet("font-size:15px; font-weight:bold;")
         lv.addWidget(ltitle)
@@ -20371,7 +20989,7 @@ class WeatherLauncherApp(QMainWindow):
         oframe = QFrame(); oframe.setObjectName("Surface")
         oframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        ov = QVBoxLayout(oframe); ov.setContentsMargins(12, 12, 12, 12)
+        ov = QVBoxLayout(oframe); ov.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         otitle = QLabel("Output folder  —  where your finished maps are filed")
         otitle.setStyleSheet("font-size:15px; font-weight:bold;")
         ov.addWidget(otitle)
@@ -20427,7 +21045,7 @@ class WeatherLauncherApp(QMainWindow):
         vframe = QFrame(); vframe.setObjectName("Surface")
         vframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        vv = QVBoxLayout(vframe); vv.setContentsMargins(12, 12, 12, 12)
+        vv = QVBoxLayout(vframe); vv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         vtitle = QLabel("Preview before saving  —  keep the charts you want")
         vtitle.setStyleSheet("font-size:15px; font-weight:bold;")
         vv.addWidget(vtitle)
@@ -20481,7 +21099,7 @@ class WeatherLauncherApp(QMainWindow):
         pframe = QFrame(); pframe.setObjectName("Surface")
         pframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        pv = QVBoxLayout(pframe); pv.setContentsMargins(12, 12, 12, 12)
+        pv = QVBoxLayout(pframe); pv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         ptitle = QLabel("Satellite pre-fetch  —  faster animations, more data use")
         ptitle.setStyleSheet("font-size:15px; font-weight:bold;")
         pv.addWidget(ptitle)
@@ -20518,7 +21136,7 @@ class WeatherLauncherApp(QMainWindow):
         bframe = QFrame(); bframe.setObjectName("Surface")
         bframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        bv = QVBoxLayout(bframe); bv.setContentsMargins(12, 12, 12, 12)
+        bv = QVBoxLayout(bframe); bv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         btitle = QLabel("Scheduled batches  —  have the maps waiting for you")
         btitle.setStyleSheet("font-size:15px; font-weight:bold;")
         bv.addWidget(btitle)
@@ -20550,7 +21168,7 @@ class WeatherLauncherApp(QMainWindow):
         uframe = QFrame(); uframe.setObjectName("Surface")
         uframe.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                              f"border:2px solid {C('accent')}; border-radius:8px; }}")
-        uv = QVBoxLayout(uframe); uv.setContentsMargins(12, 12, 12, 12)
+        uv = QVBoxLayout(uframe); uv.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         utitle = QLabel("About, updates and diagnostics")
         utitle.setStyleSheet("font-size:15px; font-weight:bold;")
         uv.addWidget(utitle)
@@ -20610,6 +21228,20 @@ class WeatherLauncherApp(QMainWindow):
         self.update_check_switch.toggled.connect(self._save_update_check_pref)
 
         lay.addStretch(1)
+
+        # Every explanatory paragraph on this tab WRAPS. Written as one long
+        # line apiece, they set the page's minimum width to the longest
+        # sentence on it — about 1550px — so the tab arrived with a horizontal
+        # scrollbar and its cards running off the right edge of the window on
+        # any normal screen. A paragraph is content; it should reflow to the
+        # window, not size it. (Rows are left out: their labels are short and a
+        # wrapping label beside a fixed-width field fights the row's height.)
+        for lab in frame.parentWidget().findChildren(QLabel):
+            if len(lab.text()) > 110 and not lab.wordWrap():
+                if isinstance(lab.parentWidget(), QWidget) and \
+                        lab.parentWidget().objectName() == "Row":
+                    continue
+                lab.setWordWrap(True)
 
         if self.eumetsat_key:
             self.settings_key_entry.setText(self.eumetsat_key)
@@ -21515,7 +22147,7 @@ class WeatherLauncherApp(QMainWindow):
             return
         card = QFrame(); card.setObjectName("Card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(10, 8, 10, 8)
+        v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
         head = QHBoxLayout()
         head.addWidget(_section_header(
             "Specialty Hub",
@@ -22865,17 +23497,28 @@ class WeatherLauncherApp(QMainWindow):
     def _satrad_warm_start(self):
         """Start filling the imagery pyramid the moment the splash is up.
 
-        Evan: "that really should be done during the splash screen." The
-        warm cannot HOLD the splash — a cold planet is minutes of tiles —
-        but it can be STARTED under it, aimed at the bird the session
-        opens on, so the ground in front of the reader sharpens first and
-        the far side of the planet last. With the source tiles kept on
-        disk, a relaunch's warm is mostly cache checks and finishes fast.
+        Evan: "that really should be done during the splash screen." It is
+        started here, aimed at the bird the session opens on so the ground
+        in front of the reader sharpens first and the far side of the
+        planet last — and, unlike before, the splash now WAITS for the
+        first level of it (see prewarm_imagery and satrad_base_ready).
+
+        The old note here said the warm "cannot HOLD the splash — a cold
+        planet is minutes of tiles", and used that to justify starting it
+        and walking away. That was true of the WHOLE pyramid and false of
+        the part that matters: level 1 is eighteen tiles and it is the
+        base the entire globe is drawn on (fb_globe_overlays'
+        WORLD_BASE_LEVEL). Not waiting for it is precisely why the app
+        opened on a 6 px/deg planet however much imagery had been fetched
+        — the splash was honest that it had STARTED something and silent
+        about it not being there yet.
+
         One per session; the panel's own idle warm defers to it."""
         if getattr(self, "_satrad_boot_warm", None) is not None:
             return
         if not HAVE_WEBENGINE:
-            return              # no pane will ever read these tiles
+            self._satrad_base_ready = True   # nothing will read these tiles
+            return
         try:
             from PyQt6.QtCore import QProcess
             script = os.path.abspath(
@@ -22884,7 +23527,10 @@ class WeatherLauncherApp(QMainWindow):
             os.makedirs(gdir, exist_ok=True)
             proc = QProcess(self)
             proc.finished.connect(self._satrad_warm_done)
+            proc.readyReadStandardOutput.connect(self._satrad_warm_said)
             self._satrad_boot_warm = proc
+            self._satrad_base_ready = False
+            self._satrad_warm_line = ""
             proc.start(sys.executable,
                        [script, os.path.join(gdir, "_prewarm.json"),
                         "--sat-mode", "imagery",
@@ -22901,6 +23547,60 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:                                    # noqa: BLE001
             logging.exception("satrad globe: boot warm failed to start")
             self._satrad_boot_warm = None
+            self._satrad_base_ready = True   # never hold the door on a crash
+
+    # What the warm says on stdout: "WARM <level> <done> <total> <built>"
+    # per tile and "WARM_LEVEL <level> <built>" as each one closes. See
+    # fb_globe_overlays.main.
+    def _satrad_warm_said(self):
+        proc = getattr(self, "_satrad_boot_warm", None)
+        if proc is None:
+            return
+        try:
+            text = bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except Exception:                                    # noqa: BLE001
+            return
+        import fb_globe_overlays as GO
+        for line in text.splitlines():
+            bits = line.split()
+            if not bits:
+                continue
+            if bits[0] == "WARM" and len(bits) >= 5:
+                z, done, total = int(bits[1]), int(bits[2]), int(bits[3])
+                if z <= GO.WORLD_BASE_LEVEL:
+                    self._satrad_warm_line = (
+                        "the world base — %d of %d tiles" % (done, total))
+                else:
+                    self._satrad_warm_line = (
+                        "sharpening level %d — %d of %d" % (z, done, total))
+            elif bits[0] == "WARM_LEVEL" and len(bits) >= 2:
+                if int(bits[1]) >= GO.WORLD_BASE_LEVEL:
+                    self._satrad_base_ready = True
+            elif bits[0] == "WARM_DONE":
+                self._satrad_base_ready = True
+        # Straight onto the splash while it is the thing being waited for.
+        # boot.wait sets its detail line once, at the top of the wait, so
+        # a counter that is going to move has to push rather than be
+        # polled. Best-effort: a boot window the user has already closed
+        # raises out of step(), and that must not take the warm with it.
+        boot = getattr(self, "_satrad_boot", None)
+        if boot is not None and self._satrad_warm_line:
+            try:
+                boot.step("Building the globe's world base…",
+                          boot.win.frac(), self._satrad_warm_line)
+            except Exception:                                # noqa: BLE001
+                self._satrad_boot = None
+
+    def satrad_base_ready(self):
+        """Has the globe got its sharp base everywhere yet? The splash's
+        one question. True before the warm even starts, so a build without
+        WebEngine — or one whose warm could not launch — never waits."""
+        return bool(getattr(self, "_satrad_base_ready", True))
+
+    def satrad_warm_detail(self):
+        """The line under the splash's bar: what the warm is on right now."""
+        return getattr(self, "_satrad_warm_line", "") or "the world base"
 
     def _satrad_warm_done(self, code=0, _st=None):
         proc = getattr(self, "_satrad_boot_warm", None)
@@ -23159,8 +23859,8 @@ class WeatherLauncherApp(QMainWindow):
         pass over them, not a second copy of them.
         """
         outer = QHBoxLayout(page)
-        outer.setContentsMargins(6, 6, 6, 6)
-        outer.setSpacing(8)
+        outer.setContentsMargins(PAD_S, PAD_S, PAD_S, PAD_S)
+        outer.setSpacing(PAD_M)
         rail, box = self._make_rail()
         # The rail and, under it, the map toggle. Outside the scroller on
         # purpose: it is the one control here that is about the PAGE rather
@@ -23169,7 +23869,7 @@ class WeatherLauncherApp(QMainWindow):
         # strip's header, which a rail-style tab hides.
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(4)
+        left.setSpacing(PAD_S)
         left.addWidget(rail, 1)
         outer.addLayout(left, 0)
         self._specialty_rail_scrolls[name] = rail
@@ -23177,7 +23877,7 @@ class WeatherLauncherApp(QMainWindow):
         card = QWidget()
         col = QVBoxLayout(card)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(6)
+        col.setSpacing(PAD_M)
         # NO AlignTop here, unlike the full-width sub-pages. An aligned
         # QVBoxLayout hands each child its sizeHint instead of asking
         # heightForWidth, and a wrapping row's sizeHint is its FIRST line —
@@ -23390,7 +24090,7 @@ class WeatherLauncherApp(QMainWindow):
         wherever the column width happens to land. Same widgets, same
         signals, same attribute bindings; only the arrangement changes.
         """
-        usable = self._RAIL_W - 28
+        usable = self._RAIL_W - 28 - self._RAIL_INNER_PAD
         for name, card in self._specialty_rail_cards.items():
             try:
                 lay = card.layout()
@@ -26300,7 +27000,7 @@ class WeatherLauncherApp(QMainWindow):
         def _card(title, hint=None):
             card = QFrame(); card.setObjectName("Card")
             v = QVBoxLayout(card)
-            v.setContentsMargins(10, 8, 10, 8)
+            v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
             v.addWidget(_section_header(title, hint))
             lay.addWidget(card)
             return v

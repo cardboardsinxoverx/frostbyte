@@ -47,6 +47,10 @@ QT_MAX_W = 16777215          # QWIDGETSIZE_MAX — Qt's "no maximum"
 # claiming a line the way a full picker does.
 SMALL_W = 120
 
+# The app's spacing scale, mirrored (see build() — this module is imported by
+# frostbyte_gui, so it cannot import the scale back out of it).
+PAD_XS, PAD_S, PAD_M, PAD_L = 4, 8, 12, 18
+
 # A caption is a label ABOUT the control after it ("FHR", "lead:"). Anything
 # longer than this is a sentence about the product, which is a footnote.
 CAPTION_CHARS = 24
@@ -66,8 +70,8 @@ def group_tag(text, first=False):
     so it opens with a little air above it — except the first one."""
     w = QWidget()
     h = QHBoxLayout(w)
-    h.setContentsMargins(2, 0 if first else 8, 2, 0)
-    h.setSpacing(6)
+    h.setContentsMargins(2, 0 if first else PAD_L, 2, PAD_XS)
+    h.setSpacing(PAD_S)
     lab = QLabel(text.upper())
     lab.setObjectName("GroupTag")
     h.addWidget(lab, 0)
@@ -78,12 +82,13 @@ def group_tag(text, first=False):
     return w
 
 
-def flow_run(widgets, spacing=6):
+def flow_run(widgets, spacing=PAD_S):
     """A line of small same-kind widgets (switches, tool buttons) that wraps
     when the column is narrower than the run. The sizePolicy dance is what
     makes the wrap REPORT its height — QWidgetItem only asks heightForWidth
     when the policy says the widget has one."""
     w = QWidget()
+    w.setObjectName("Row")          # transparent — see frostbyte_gui QSS
     f = FlowLayout(w, spacing)
     f.setContentsMargins(0, 0, 0, 0)
     sp = w.sizePolicy()
@@ -179,9 +184,10 @@ class _Block:
     # -- gathering ---------------------------------------------------------
     def _new_line(self):
         w = QWidget()
+        w.setObjectName("Row")      # transparent — see frostbyte_gui QSS
         h = QHBoxLayout(w)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(6)
+        h.setSpacing(PAD_S)
         self.lines.append(w)
         self._last_field = h
         return h
@@ -245,12 +251,16 @@ class _Block:
     # -- emitting ----------------------------------------------------------
     def build(self, row):
         v = QVBoxLayout(row)
-        v.setContentsMargins(8, 6, 8, 7)
-        v.setSpacing(5)
+        # The block's walls and the gap between its lines come off the app's
+        # spacing scale (frostbyte_gui.PAD_*), duplicated here as literals
+        # because this module is imported BY frostbyte_gui and must not
+        # import it back. Keep the two in step.
+        v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+        v.setSpacing(PAD_S)
         if self.title is not None or self.primary is not None:
             head = QHBoxLayout()
             head.setContentsMargins(0, 0, 0, 0)
-            head.setSpacing(6)
+            head.setSpacing(PAD_S)
             if self.title is not None:
                 head.addWidget(self.title)
             head.addStretch(1)
@@ -265,13 +275,33 @@ class _Block:
             # where a switch just rides along with Generate. A tool as wide
             # as the column stacks full-width; the small ones share a
             # wrapping line.
+            wide, narrow = [], []
             for b in self.tools:
-                if b.sizeHint().width() > self.usable * 0.55:
+                (wide if b.sizeHint().width() > self.usable * 0.55
+                 else narrow).append(b)
+            for b in wide:
+                # Its OWN line, filling it. A FlowLayout hands every child its
+                # sizeHint, so an Expanding policy inside one buys nothing —
+                # the three storm buttons all stopped at their own text width
+                # and left a ragged column of dead space beside them.
+                b.setMinimumWidth(0)
+                b.setMaximumWidth(QT_MAX_W)
+                sp = b.sizePolicy()
+                sp.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
+                b.setSizePolicy(sp)
+                v.addWidget(b)
+            if len(narrow) > 1 and (
+                    sum(b.sizeHint().width() for b in narrow)
+                    + PAD_S * (len(narrow) - 1) <= self.usable):
+                v.addWidget(flow_run(narrow))
+            else:
+                for b in narrow:
                     b.setMinimumWidth(0)
+                    b.setMaximumWidth(QT_MAX_W)
                     sp = b.sizePolicy()
                     sp.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
                     b.setSizePolicy(sp)
-            v.addWidget(flow_run(self.tools))
+                    v.addWidget(b)
         if self.toggles:
             v.addWidget(flow_run(self.toggles))
         for n in self.notes:
