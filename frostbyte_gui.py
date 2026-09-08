@@ -24487,6 +24487,24 @@ class WeatherLauncherApp(QMainWindow):
                 "install has neither reaching it. The picker beside it works "
                 "regardless.")
         r.addWidget(self.storm_globe_btn)
+        # The same forecast as NUMBERS. The globe answers "where is it
+        # going" at a glance and cannot be read off — nobody gets
+        # 18.7N 161.8W and 95 kt out of a glyph on a sphere — so the
+        # advisory track also comes as a table you can read a figure out
+        # of, or hand to somebody who wants the numbers not the picture.
+        self.storm_table_btn = _btn("\U0001F4CB Track table",
+                                    self.on_track_table, width=140,
+                                    kind="outline")
+        self.storm_table_btn.setToolTip(
+            "The official forecast for the storm in the row above, as a "
+            "table: hour, valid time, position, intensity and class, and "
+            "the forecast 34/50/64 kt wind radii at each point.")
+        if fb_storm_globe is None:
+            self.storm_table_btn.setEnabled(False)
+            self.storm_table_btn.setToolTip(
+                "The track table needs fb_storm_globe, which this install "
+                "has no path to.")
+        r.addWidget(self.storm_table_btn)
         # What is ALREADY on disk for the picked storm. The tropical
         # products are rendered on their own schedule, so by the time you
         # pick a cyclone the cone, the spaghetti, the SST and the marine
@@ -25824,6 +25842,122 @@ class WeatherLauncherApp(QMainWindow):
             menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
 
         self._run_ai(_work, _done)
+
+    def on_track_table(self):
+        """The picked storm's official forecast, as a table.
+
+        The deck is a network fetch, so it goes off the GUI thread the same
+        way the active-storm list does and comes back through _run_ai's
+        callback."""
+        sid, _basin = self._normalize_storm_id(self.trop_storm_id.text())
+        if not sid:
+            self._info("No storm picked",
+                       "Type a storm ID into the Storm Tracker row, or use "
+                       "🌀 Pick active storm… / 🌎 Storm globe… to fill it.")
+            return
+        self.storm_table_btn.setEnabled(False)
+        self.storm_table_btn.setText("\U0001F4CB Reading deck…")
+
+        def _work():
+            try:
+                return sid, fb_storm_globe.track_table(sid)
+            except Exception as e:                   # noqa: BLE001
+                return sid, e
+
+        self._run_ai(_work, self._track_table_ready)
+
+    def _track_table_ready(self, result):
+        self.storm_table_btn.setEnabled(True)
+        self.storm_table_btn.setText("\U0001F4CB Track table")
+        sid, rows = result
+        if isinstance(rows, Exception):
+            self._info("Track table unavailable",
+                       f"The a-deck for {sid} could not be read.\n\n{rows}")
+            return
+        if not rows:
+            # Said plainly, because it is a real answer and not a failure:
+            # the JTWC basins publish their forecast in the warning prose
+            # rather than in the interagency deck.
+            self._info(
+                "No official forecast in the deck",
+                f"{sid} has no OFCL forecast track posted right now.\n\n"
+                "NHC's basins (Atlantic, E/C Pacific) carry one in the "
+                "interagency a-deck. JTWC publishes its forecast in the "
+                "warning text instead — use TC Discussion for those.")
+            return
+        path = os.path.join(fb_paths.CACHE_DIR, f"track_table_{sid}.html")
+        try:
+            os.makedirs(fb_paths.CACHE_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(self._track_table_html(sid, rows))
+        except Exception as e:                       # noqa: BLE001
+            self._info("Could not write the table", str(e))
+            return
+        self._show_html(path, f"Track table — {sid}", key=f"tracktable:{sid}")
+
+    @staticmethod
+    def _track_table_html(sid, rows):
+        """The table itself, in the suite's own palette.
+
+        HTML rather than a widget so it opens in the same in-app pane every
+        other document uses, prints, and can be saved as a file somebody
+        else can read."""
+        def _lat(v):
+            return "—" if v is None else f"{abs(v):.1f}\u00b0{'N' if v >= 0 else 'S'}"
+
+        def _lon(v):
+            return "—" if v is None else f"{abs(v):.1f}\u00b0{'E' if v >= 0 else 'W'}"
+
+        head = ("<tr><th>HOUR</th><th>VALID (UTC)</th><th>LAT</th><th>LON</th>"
+                "<th>WIND</th><th>CLASS</th>"
+                "<th>34 kt NE/SE/SW/NW</th><th>50 kt</th><th>64 kt</th></tr>")
+
+        def _quad(radii, key):
+            q = radii.get(key)
+            return "\u2014" if not q else " / ".join(str(int(x)) for x in q)
+
+        body = []
+        for r in rows:
+            valid = r["valid"].strftime("%d %b %H%MZ") if r["valid"] else "\u2014"
+            wind = "\u2014" if r["vmax"] is None else f"{int(r['vmax'])} kt"
+            body.append(
+                "<tr>"
+                f"<td class=n>{r['tau']} h</td>"
+                f"<td>{valid}</td>"
+                f"<td class=n>{_lat(r['lat'])}</td>"
+                f"<td class=n>{_lon(r['lon'])}</td>"
+                f"<td class=n>{wind}</td>"
+                f"<td>{r['cat']}</td>"
+                f"<td class=n>{_quad(r['radii'], '34')}</td>"
+                f"<td class=n>{_quad(r['radii'], '50')}</td>"
+                f"<td class=n>{_quad(r['radii'], '64')}</td>"
+                "</tr>")
+        return f"""<!doctype html><meta charset="utf-8">
+<title>Track table — {sid}</title>
+<style>
+ body {{ background:{C('bg')}; color:{C('text')}; margin:0; padding:22px;
+        font-family:'DejaVu Sans',system-ui,sans-serif; }}
+ h1   {{ font-size:16px; color:{C('cyan')}; margin:0 0 4px; letter-spacing:1px; }}
+ p.sub{{ color:{C('text_faint')}; font-size:12px; margin:0 0 18px; }}
+ /* Natural column widths, not stretched to the pane: at 100% the two
+    empty radii columns were flung to the far edge and the eye had to
+    travel a hand's width to read a dash. */
+ table{{ border-collapse:collapse; width:auto; font-size:13px; }}
+ p.sub, h1 {{ max-width:900px; }}
+ th   {{ text-align:left; padding:8px 12px; font-size:10px; letter-spacing:1px;
+        color:{C('text_faint')}; border-bottom:1px solid {C('border')};
+        white-space:nowrap; }}
+ td   {{ padding:8px 12px; border-bottom:1px solid {C('border_muted')};
+        white-space:nowrap; }}
+ td.n {{ font-family:'DejaVu Sans Mono',Consolas,monospace; }}
+ tr:hover td {{ background:{C('surface')}; }}
+</style>
+<h1>{sid} &middot; official forecast</h1>
+<p class=sub>NHC's OFCL track from the interagency a-deck. Wind radii are the
+forecast quadrant reach in nautical miles, NE / SE / SW / NW; a dash is a
+threshold that tau does not forecast, which is not the same as zero.</p>
+<table>{head}{''.join(body)}</table>
+"""
 
     def on_storm_globe(self):
         """Open (or re-raise) the worldwide storm globe.

@@ -49,6 +49,22 @@
           border:1px solid rgba(0,191,255,.25); border-radius:4px; }
   #title{ font-size:13px; font-weight:bold; color:#aee6ff; }
   #sub  { font-size:11px; color:#7f97ad; margin-top:2px; }
+  /* The selected system's vitals. The hover line answers "what is this?"
+     for whatever the cursor is over and is gone the moment it moves; this
+     answers "what am I working on?" and stays until you pick something
+     else. A labelled block rather than a sentence, because these four
+     numbers get READ OFF — winds, pressure, motion, position — and a
+     sentence makes you hunt for each one. */
+  #vitals { position:absolute; left:12px; top:9px; padding:6px 10px;
+            display:none; font-size:11px; z-index:5;
+            font-family:'DejaVu Sans Mono',Consolas,monospace;
+            background:rgba(8,19,31,.92); color:#dfe9f5;
+            border:1px solid rgba(0,191,255,.35); border-radius:4px; }
+  #vitals .vh { font-size:12px; font-weight:bold; color:#aee6ff;
+                margin-bottom:4px; }
+  #vitals .vr { white-space:pre; }
+  #vitals .vk { color:#7f97ad; }
+  #vitals .vx { color:#7f97ad; margin-top:4px; font-size:10px; }
   #keys { position:absolute; right:12px; top:9px; font-size:11px;
           text-align:right; color:#7f97ad; padding:5px 10px;
           background:rgba(8,19,31,.86); max-width:36%;
@@ -78,6 +94,19 @@
   #lay label.dead { color:#4a5a6b; cursor:default; text-decoration:line-through; }
   #lay input { vertical-align:middle; margin:0 6px 2px 0; }
   #lay .cnt { color:#7f97ad; }
+  /* Per-layer options. A layer with more to say than on/off wears a gear;
+     the gear opens ITS choices under it, indented, instead of every option
+     in the payload living in one flat list where "Hour + wind" reads as a
+     layer of its own. */
+  #lay .lrow { display:flex; align-items:center; gap:6px; }
+  #lay .lrow label { flex:1 1 auto; }
+  #lay .gear { flex:0 0 auto; cursor:pointer; color:#63798f;
+               padding:0 2px; border-radius:3px; user-select:none; }
+  #lay .gear:hover { color:#41E4FF; background:rgba(0,191,255,.12); }
+  #lay .gear.on { color:#41E4FF; }
+  #lay .sub { margin:1px 0 3px 16px; padding-left:7px;
+              border-left:1px solid rgba(0,191,255,.22); }
+  #lay .sub label { font-size:10px; }
   /* The sketch bar. The analyst's pencil: collapsed it is one quiet button
      on the left edge; armed it opens into the tool column. Left-middle
      because every other corner is spoken for (title top-left, rack and
@@ -120,6 +149,7 @@
     <div id="title"></div>
     <div id="sub"></div>
   </div>
+  <div id="vitals"></div>
   <div id="keys"></div>
   <div id="lay"></div>
   <div id="skbar" class="closed"></div>
@@ -188,7 +218,11 @@
   var SG = null, GT = null;
   var LY = {env: "sst", iso: true, storms: true, invest: true, hist: true,
             fcst: true, cone: true, r34: true, det: false, ens: false,
-            cons: false, radii: false, gtwo: true, names: true,
+            cons: false, radii: false, fradii: false,
+            /* what a forecast dot says beside it, and which thresholds the
+               wind-radii layers draw — see the rack's gears */
+            fcstlbl: "tau", rad34: true, rad50: true, rad64: true,
+            gtwo: true, names: true,
             /* the live overlays (see OV below). otlkday is which SPC
                outlook day the otlk switch shows -- a NUMBER among booleans,
                because "outlook on" and "which day" are one layer's two
@@ -2795,13 +2829,22 @@
   /* The 34 kt envelope belongs to the 34 kt ring: same threshold, same
      colour, so the pair reads as one claim about one wind speed. */
   var R34_COLOR = "#FFD400";
-  function drawRadii(st) {
+  /* One painter, two callers: the analyzed fix draws solid, and every
+     forecast tau draws the same rings dashed and a shade thinner. Same
+     colours on purpose — a 64 kt ring is a 64 kt ring whether it was
+     measured an hour ago or forecast for Thursday — with the dash carrying
+     the whole of the difference between observed and forecast. */
+  function drawRadii(st, dashed) {
+    if (!st.radii) return;
     var keys = ["34", "50", "64"], lat = st.lat, lon = frameLon(st.lon);
     var clat = Math.max(0.15, Math.cos(lat * DEG));
+    if (dashed) ctx.setLineDash([5, 4]);
     for (var ki = 0; ki < keys.length; ki++) {
+      if (!LY["rad" + keys[ki]]) continue;   /* switched off in the gear */
       var q = st.radii[keys[ki]];
       if (!q) continue;
       var sty = RADII_STYLE[keys[ki]];
+      if (dashed) sty = [sty[0], Math.max(1.0, sty[1] - 0.4)];
       for (var qi = 0; qi < 4; qi++) {
         var nm = q[qi];
         if (!nm) continue;
@@ -2821,6 +2864,7 @@
         ctx.beginPath(); strokePts(pts); ctx.stroke();
       }
     }
+    if (dashed) ctx.setLineDash([]);
   }
 
   function drawStorms(vspan) {
@@ -3035,8 +3079,14 @@
           ctx.fillStyle = fc;
           ctx.lineWidth = 1.2; ctx.strokeStyle = caseFor(fc, 0.9);
           ctx.fill(); ctx.stroke();
-          if (vspan < 60 && st.fcst[j].tau) {
+          if (vspan < 60 && st.fcst[j].tau && LY.fcstlbl !== "off") {
             var ft = st.fcst[j].tau + "h";
+            /* the intensity forecast for that hour, on the same label.
+               "48h" says when; "48h · 105 kt" says what you are being told
+               about — which is the question a forecast dot is there to
+               answer. */
+            if (LY.fcstlbl === "wind" && st.fcst[j].vmax)
+              ft += " \u00b7 " + st.fcst[j].vmax.toFixed(0) + "kt";
             ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.85)";
             ctx.strokeText(ft, fq[0] + 6, fq[1] - 4);
             ctx.fillStyle = "#dfe9f5";
@@ -3046,6 +3096,18 @@
       }
       if (LY.radii && st.radii && st.lat !== null && st.lon !== null)
         drawRadii(st);
+      /* The advisory's wind field tau by tau. NHC forecasts the SIZE of the
+         storm as well as its track, and the cone says nothing about it: two
+         systems can share a cone and put hurricane-force wind over quite
+         different amounts of water. Under the centres, so a ring never
+         hides the position it belongs to. */
+      if (LY.fradii)
+        for (var fri = 0; fri < (st.fcst || []).length; fri++) {
+          var frp = st.fcst[fri];
+          if (frp.lat === null || frp.lon === null) continue;
+          if (!frp.radii || !Object.keys(frp.radii).length) continue;
+          drawRadii(frp, true);
+        }
     }
 
     /* --- the systems themselves, on top ------------------------------- */
@@ -3137,6 +3199,74 @@
      of a dot on a map before deciding to open it: what it is, how strong,
      how it is moving, who is warning on it, and how much of the rest of
      this page belongs to it. */
+  /* THE SELECTION, which is not the hover. PICK follows the cursor and is
+     gone the moment it moves; SEL_ID is what you clicked, and it stays. The
+     vitals plate reads off SEL_ID so the numbers you are working to hold
+     still while you move the pointer around the map looking at other
+     things. */
+  var SEL_ID = null;
+
+  function selStorm() {
+    if (!SEL_ID || !SG) return null;
+    for (var i = 0; i < SG.length; i++)
+      if (SG[i].id === SEL_ID) return SG[i];
+    return null;                     /* selected storm gone from the payload */
+  }
+
+  function renderVitals() {
+    var el = document.getElementById("vitals");
+    if (!el) return;
+    var st = selStorm();
+    if (!st) { el.style.display = "none"; return; }
+    function row(k, v) {
+      return '<div class="vr"><span class="vk">' + k + '</span>  ' + v +
+             '</div>';
+    }
+    var nm = (st.name && st.name !== "INVEST") ? st.name : st.id;
+    var h = '<div class="vh">' + (st.cls ? st.cls + " " : "") + nm + '</div>';
+    if (st.vmax)
+      h += row("WINDS   ", st.vmax.toFixed(0) + " kt \u00b7 " +
+                           Math.round(st.vmax * 1.15078) + " mph");
+    if (st.mslp) h += row("PRESSURE", st.mslp.toFixed(0) + " hPa");
+    /* mkt with no mdir is a system too slow to have a heading worth
+       quoting -- the advisories call that stationary, and so do we */
+    if (st.mkt || st.mkt === 0)
+      h += row("MOTION  ", st.mdir
+               ? st.mdir + " at " + st.mkt.toFixed(0) + " kt"
+               : "stationary");
+    if (st.lat !== null && st.lon !== null)
+      h += row("POSITION", fmtLat(st.lat) + " " + fmtLon(st.lon));
+    var tail = [st.id];
+    if (st.cycle) tail.push(st.cycle);
+    if (st.agency) tail.push(st.agency);
+    h += '<div class="vx">' + tail.join("  \u00b7  ") + '</div>';
+    el.innerHTML = h;
+    el.style.display = "block";
+    /* Hangs below whatever is already in the top-left corner, measured
+       rather than guessed. Two things can be up there: the title plate,
+       which grows a second line whenever the product name is long, and —
+       on a STORM page — the intensity ladder, which setKeys sends left
+       precisely because the rack owns the right. Taking only the title's
+       bottom put the vitals straight through the Cat 1-5 key. */
+    try {
+      var wrap = document.getElementById("wrap");
+      var wr = wrap && wrap.getBoundingClientRect
+             ? wrap.getBoundingClientRect() : null;
+      var bottom = 0;
+      var above = ["tl", "keys"];
+      for (var ai = 0; ai < above.length && wr; ai++) {
+        var pl = document.getElementById(above[ai]);
+        if (!pl || !pl.getBoundingClientRect) continue;
+        var pr = pl.getBoundingClientRect();
+        if (!pr.height || !pr.width) continue;
+        /* only what actually sits on this side of the pane */
+        if (pr.left - wr.left > wr.width * 0.5) continue;
+        bottom = Math.max(bottom, pr.bottom - wr.top);
+      }
+      if (bottom) el.style.top = Math.round(bottom + 8) + "px";
+    } catch (err) { /* the headless stub measures nothing; 9px stands */ }
+  }
+
   function stormLine(st) {
     var bits = [(st.name && st.name !== "INVEST" ? st.name + "  " : "") +
                 "(" + st.id + ")"];
@@ -3402,12 +3532,15 @@
                    D.tiles[i].layer_rank == null ? 99 : D.tiles[i].layer_rank]);
     envs.sort(function (a, b) { return a[2] - b[2]; });
     var nEns = 0, nDet = 0, nCons = 0, nCone = 0, nRad = 0, nInv = 0;
-    var nR34 = 0;
+    var nR34 = 0, nFRad = 0;
     for (i = 0; i < SG.length; i++) {
       if (SG[i].invest) nInv++;
       if (SG[i].cone && SG[i].cone.length) nCone++;
       if (SG[i].r34 && SG[i].r34.length) nR34++;
       if (SG[i].radii && Object.keys(SG[i].radii).length) nRad++;
+      for (var fq = 0; fq < (SG[i].fcst || []).length; fq++)
+        if (SG[i].fcst[fq].radii &&
+            Object.keys(SG[i].fcst[fq].radii).length) { nFRad++; break; }
       for (var j = 0; j < (SG[i].members || []).length; j++) {
         var k = SG[i].members[j].kind;
         if (k === "ens") nEns++; else if (k === "det") nDet++; else nCons++;
@@ -3434,10 +3567,21 @@
     rows.push(["check", "names", null, "Labels", 1]);
     rows.push(["grp", "Track"]);
     rows.push(["check", "hist", null, "Best track", 1]);
-    rows.push(["check", "fcst", null, "Official forecast", 1]);
+    rows.push(["check", "fcst", null, "Official forecast", 1, [
+      ["radio", "fcstlbl", "off", "No labels"],
+      ["radio", "fcstlbl", "tau", "Hour"],
+      ["radio", "fcstlbl", "wind", "Hour + wind"],
+    ]]);
     rows.push(["check", "cone", null, "Cone", nCone]);
     rows.push(["check", "r34", null, "34 kt envelope", nR34]);
-    rows.push(["check", "radii", null, "Wind radii", nRad]);
+    var _radopts = [
+      ["check", "rad34", null, "34 kt"],
+      ["check", "rad50", null, "50 kt"],
+      ["check", "rad64", null, "64 kt"],
+    ];
+    rows.push(["check", "radii", null, "Wind radii", nRad, _radopts]);
+    rows.push(["check", "fradii", null, "Forecast wind radii", nFRad,
+               _radopts]);
     rows.push(["grp", "Guidance"]);
     rows.push(["check", "cons", null, "Consensus", nCons]);
     rows.push(["check", "det", null, "Models", nDet]);
@@ -3496,17 +3640,48 @@
                          : String(LY[key]) === String(val))
         : !!LY[key];
       var dead = !n;
-      html.push('<label class="' + (dead ? "dead" : on ? "" : "off") +
+      var one = '<label class="' + (dead ? "dead" : on ? "" : "off") +
                 '" data-k="' + key + '" data-v="' + (val === null ? "" : val) +
                 '" data-t="' + r[0] + '">' +
                 '<input type="' + (r[0] === "radio" ? "radio" : "checkbox") +
                 '"' + (r[0] === "radio" ? ' name="' + key + '"' : "") +
                 (on ? " checked" : "") + (dead ? " disabled" : "") + ">" +
                 label + (n > 1 ? ' <span class="cnt">' + n + "</span>" : "") +
-                "</label>");
+                "</label>";
+      var opts = r[5];
+      if (!opts || !opts.length || dead) { html.push(one); continue; }
+      /* the gear, and the layer's own options under it */
+      var open = !!RACK_OPEN[key];
+      html.push('<div class="lrow">' + one +
+                '<span class="gear' + (open ? " on" : "") +
+                '" data-g="' + key + '" title="Options for ' + label +
+                '">\u2699</span></div>');
+      if (!open) continue;
+      html.push('<div class="sub">');
+      for (var oi = 0; oi < opts.length; oi++) {
+        var o = opts[oi], okey = o[1], oval = o[2];
+        var oon = (o[0] === "radio") ? String(LY[okey]) === String(oval)
+                                     : !!LY[okey];
+        html.push('<label class="' + (oon ? "" : "off") +
+                  '" data-k="' + okey + '" data-v="' +
+                  (oval === null ? "" : oval) + '" data-t="' + o[0] + '">' +
+                  '<input type="' + (o[0] === "radio" ? "radio" : "checkbox") +
+                  '"' + (o[0] === "radio" ? ' name="' + okey + '"' : "") +
+                  (oon ? " checked" : "") + ">" + o[3] + "</label>");
+      }
+      html.push("</div>");
     }
     el.innerHTML = html.join("");
     el.style.display = "block";
+    var gears = el.querySelectorAll("[data-g]");
+    for (i = 0; i < gears.length; i++) {
+      gears[i].addEventListener("click", function (ev) {
+        var g = ev.currentTarget.getAttribute("data-g");
+        RACK_OPEN[g] = !RACK_OPEN[g];
+        buildRack();                    /* redraw the rack, not the map */
+        if (ev.stopPropagation) ev.stopPropagation();
+      });
+    }
     var labels = el.querySelectorAll("label");
     for (i = 0; i < labels.length; i++) {
       labels[i].addEventListener("change", function (ev) {
@@ -3526,6 +3701,11 @@
      panel yields to the mark, and a HARD push (a real panel gesture, which
      supersedes the rack's word) clears it. Without this the Convective
      outlook re-ticked itself on every overlay refresh. */
+  /* Which layers have their options drawer open. Rack-local and kept
+     across rebuilds: the rack is rebuilt on every payload swap, and a
+     drawer that closed itself every time the bundle refreshed would be a
+     drawer nobody could use. */
+  var RACK_OPEN = {};
   var LY_TOUCHED = {};
   /* The rack's own gesture -- exported below for the same reason FB_LAYER
      is: the headless harness has no pointer to click a rack row with. */
@@ -3564,6 +3744,16 @@
       LY.otlkday = (d >= 1 && d <= 3) ? d : 1;
       setKeys();
       rackTopSoon();
+      syncRack();
+      draw();
+      return;
+    }
+    if (key === "fcstlbl") {
+      /* A STRING among booleans, for otlkday's reason: what a forecast dot
+         says beside it is one layer's setting, not three layers. Without
+         its own branch the assignment below coerced it to `true` and the
+         option looked wired while changing nothing. */
+      LY.fcstlbl = (val === "off" || val === "wind") ? val : "tau";
       syncRack();
       draw();
       return;
@@ -4525,7 +4715,7 @@
     var out = [], r0 = cv.getBoundingClientRect();
     var sx = (r0.width ? cv.width / r0.width : 1);
     var sy = (r0.height ? cv.height / r0.height : 1);
-    var ids = ["tl", "keys", "lay", "hud", "skbar"];
+    var ids = ["tl", "vitals", "keys", "lay", "hud", "skbar"];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
       if (!el || (el.style && el.style.display === "none")) continue;
@@ -5150,6 +5340,7 @@
          and which POINT (aims waves + bathymetry). A click on open water is
          how you ask both, and it needs no basin boxes drawn to hit -- the
          Qt side reads the basin off the latitude and longitude. */
+      SEL_ID = null; renderVitals();     /* nothing selected any more */
       var pt = detailAt(px, py);
       if (!pt) { hud.textContent = "off the disc — drag to spin"; return; }
       _pendingPoint = {lat: pt.lat, lon: pt.lon};
@@ -5157,6 +5348,8 @@
                         "  —  the basin rows and waves now aim here";
       return;
     }
+    SEL_ID = hit.id;
+    renderVitals();
     _pending = {id: hit.id, name: hit.name || "",
                 invest: !!hit.invest};
     /* say so on the map: the launcher is a window away and the click has
@@ -5458,9 +5651,62 @@
     return out;
   }
 
+  /* an arc ink is one drawn between TWO points along a great circle —
+     the arrow and the ruler both. Everything that special-cased "arrow"
+     asks this instead, so the ruler rides the arrow's road for free. */
+  function _skIsArc(k) {
+    return k.kind === "arrow" || k.kind === "measure";
+  }
+
+  /* range and bearing on the sphere. Same great circle skArc draws, read
+     for its numbers instead of its shape: the central angle is the range,
+     and the initial bearing is the forward azimuth at the first point —
+     which is the one a forecaster quotes, not the average over the leg. */
+  function skGeo(a, b) {
+    var la0 = a[1] * DEG, lo0 = a[0] * DEG,
+        la1 = b[1] * DEG, lo1 = b[0] * DEG;
+    var dlo = lo1 - lo0;
+    var c = Math.sin(la0) * Math.sin(la1) +
+            Math.cos(la0) * Math.cos(la1) * Math.cos(dlo);
+    var ang = Math.acos(Math.max(-1, Math.min(1, c)));
+    var km = ang * 6371.0088;              /* IUGG mean earth radius */
+    var y = Math.sin(dlo) * Math.cos(la1);
+    var x = Math.cos(la0) * Math.sin(la1) -
+            Math.sin(la0) * Math.cos(la1) * Math.cos(dlo);
+    return {km: km, nm: km / 1.852, mi: km / 1.609344,
+            deg: (Math.atan2(y, x) / DEG + 360) % 360};
+  }
+
+  /* nm first: this is a marine and aviation desk before it is a public
+     one, and a three-figure bearing is how a bearing is written. */
+  function skReadout(a, b) {
+    var g = skGeo(a, b);
+    var brg = Math.round(g.deg) % 360;
+    return Math.round(g.nm) + " nm \u00b7 " + Math.round(g.mi) + " mi \u00b7 " +
+           Math.round(g.km) + " km \u00b7 " +
+           (brg < 10 ? "00" : brg < 100 ? "0" : "") + brg + "\u00b0";
+  }
+
   function _skPath(ink) {
     ctx.beginPath();
-    strokePts(ink.kind === "arrow" ? skArc(ink.pts[0], ink.pts[1]) : ink.pts);
+    strokePts(_skIsArc(ink) ? skArc(ink.pts[0], ink.pts[1]) : ink.pts);
+  }
+
+  /* a tick square across each end, so a range line reads as a MEASUREMENT
+     and not as one more arrow somebody forgot to put a head on */
+  function _skCaps(ink) {
+    var arc = skArc(ink.pts[0], ink.pts[1]);
+    var ends = [[arc[0], arc[1]], [arc[24], arc[23]]];
+    ctx.beginPath();
+    for (var i = 0; i < 2; i++) {
+      var p = PT(ends[i][0][0], ends[i][0][1]);
+      var q = PT(ends[i][1][0], ends[i][1][1]);
+      if (!p[2] || !q[2]) continue;
+      var ang = Math.atan2(q[1] - p[1], q[0] - p[0]) + Math.PI / 2;
+      var L = 5 + 1.5 * ink.w;
+      ctx.moveTo(p[0] - L * Math.cos(ang), p[1] - L * Math.sin(ang));
+      ctx.lineTo(p[0] + L * Math.cos(ang), p[1] + L * Math.sin(ang));
+    }
   }
   function _skHead(ink) {
     /* the head sits on the SHAFT'S own screen direction at the tip */
@@ -5517,6 +5763,28 @@
         ctx.lineWidth = k.w; ctx.strokeStyle = k.color;
         ctx.stroke();
       }
+      if (k.kind === "measure") {
+        _skCaps(k);
+        ctx.lineWidth = k.w + 2.5; ctx.strokeStyle = "rgba(8,11,16,.75)";
+        ctx.stroke();
+        _skCaps(k);
+        ctx.lineWidth = k.w; ctx.strokeStyle = k.color;
+        ctx.stroke();
+        /* the numbers ride the MIDDLE of the leg, where they cannot be
+           mistaken for a label belonging to either endpoint */
+        var mid = PT(skArc(k.pts[0], k.pts[1])[12][0],
+                     skArc(k.pts[0], k.pts[1])[12][1]);
+        if (mid[2]) {
+          var txt = skReadout(k.pts[0], k.pts[1]);
+          ctx.font = "bold 12px 'DejaVu Sans Mono',monospace";
+          ctx.textAlign = "center";
+          ctx.lineWidth = 3; ctx.strokeStyle = "rgba(8,11,16,.9)";
+          ctx.strokeText(txt, mid[0], mid[1] - 8);
+          ctx.fillStyle = k.color;
+          ctx.fillText(txt, mid[0], mid[1] - 8);
+          ctx.textAlign = "start";
+        }
+      }
     }
     ctx.restore();
   }
@@ -5572,7 +5840,7 @@
             14 + 3 * (k.text || "").length) return i;
         continue;
       }
-      var pts = k.kind === "arrow" ? skArc(k.pts[0], k.pts[1]) : k.pts;
+      var pts = _skIsArc(k) ? skArc(k.pts[0], k.pts[1]) : k.pts;
       var last = null;
       for (var j = 0; j < pts.length; j++) {
         var q = PT(pts[j][0], pts[j][1]);
@@ -5654,6 +5922,8 @@
       var hints = {pen: "pen — drag to draw · shift-drag spins · Esc done",
                    arrow: "arrow — drag tail to tip · Esc done",
                    text: "text — click the point to label · Esc done",
+                   measure: "range — drag between two points · nm · mi · km "
+                            + "and bearing · Esc done",
                    erase: "eraser — click or drag across a stroke · Esc done"};
       hud.textContent = hints[SK.tool];
     }
@@ -5667,7 +5937,8 @@
     if (!ll) return false;               /* off the disc: the drag may spin */
     if (SK.tool === "erase") { SK.erasing = true; _skErase(xy[0], xy[1]); return true; }
     if (SK.tool === "text") { _skOpenText(xy[0], xy[1], ll); return true; }
-    SK.live = {kind: SK.tool === "arrow" ? "arrow" : "pen",
+    SK.live = {kind: (SK.tool === "arrow" || SK.tool === "measure")
+                     ? SK.tool : "pen",
                color: SK.color, w: SK.w, pts: [ll, ll],
                _lx: xy[0], _ly: xy[1]};
     return true;
@@ -5677,7 +5948,7 @@
     if (!SK.live) return false;
     var ll = invPT(px, py);
     if (ll) {
-      if (SK.live.kind === "arrow") SK.live.pts[1] = ll;
+      if (_skIsArc(SK.live)) SK.live.pts[1] = ll;
       else if (Math.hypot(px - SK.live._lx, py - SK.live._ly) > 3) {
         SK.live.pts.push(ll);
         SK.live._lx = px; SK.live._ly = py;
@@ -5691,7 +5962,7 @@
     if (!SK.live) return false;
     var k = SK.live; SK.live = null;
     delete k._lx; delete k._ly;
-    var keep = k.kind === "arrow"
+    var keep = _skIsArc(k)
       ? (k.pts[0][0] !== k.pts[1][0] || k.pts[0][1] !== k.pts[1][1])
       : k.pts.length > 2;
     if (keep) {
@@ -5715,6 +5986,8 @@
             '<span class="skb" data-sk="pen" title="Pen (d)">✏</span>' +
             '<span class="skb" data-sk="arrow" title="Arrow (a)">➤</span>' +
             '<span class="skb" data-sk="text" title="Label (t)">T</span>' +
+            '<span class="skb" data-sk="measure" ' +
+            'title="Range and bearing (m)">↔</span>' +
             '<span class="skb" data-sk="erase" title="Eraser (e)">⌫</span>' +
             '<hr>';
     for (var i = 0; i < SK_COLORS.length; i++)
@@ -5804,7 +6077,7 @@
       if (SK.tool) sketchArm(SK.tool);       /* arm toggles itself off */
       return;
     }
-    var tools = {d: "pen", a: "arrow", t: "text", e: "erase"};
+    var tools = {d: "pen", a: "arrow", t: "text", m: "measure", e: "erase"};
     var want = tools[e.key.toLowerCase ? e.key.toLowerCase() : e.key];
     if (want) sketchArm(want);
   });
@@ -5825,6 +6098,11 @@
     }
     else if (cmd === "list")
       return JSON.parse(JSON.stringify(SK.inks));
+    /* range and bearing between two [lon, lat] pairs, without drawing
+       anything. The launcher gets the sphere's own answer instead of
+       carrying a second copy of the geodesy in Python. */
+    else if (cmd === "range" && arg)
+      return skGeo(arg.a, arg.b);
     return {tool: SK.tool, color: SK.color, w: SK.w,
             inks: SK.inks.length, undos: SK.undos.length,
             redos: SK.redos.length};
@@ -5854,7 +6132,7 @@
       keysEl.innerHTML = sw.join("&nbsp; ") + "<br>" +
         "drag to spin · scroll to zoom — it stays the globe · " +
         "N / S for the polar discs · click a system to aim the rows · " +
-        "right-click one for what NHC or JTWC wrote · ✏ d draws";
+        "right-click one for what NHC or JTWC wrote · ✏ d draws · ↔ m measures";
       return;
     }
     /* The jet swatches stay on every FIELD page (the export tests pin
@@ -5884,8 +6162,10 @@
        : "") +
       (GLOBAL_DATA
        ? "drag to spin · scroll to zoom — it stays the globe · " +
-         "N / S for the polar discs · double-click to refit · ✏ d draws"
-       : "drag to pan · scroll to zoom · double-click to reset · ✏ d draws") +
+         "N / S for the polar discs · double-click to refit · ✏ d draws · "
+         + "↔ m measures"
+       : "drag to pan · scroll to zoom · double-click to reset · ✏ d draws · "
+         + "↔ m measures") +
       ovStamp();
   }
 
@@ -6139,6 +6419,12 @@
        swap it can never match again, so the armed ring would just stop
        appearing until the pointer moved. */
     PICK = null;
+    /* SEL_ID, by contrast, SURVIVES the swap: it is an id, not an object,
+       so the system you were working on is still the system you were
+       working on after a rebuild lands — with its numbers refreshed to
+       whatever the new payload says. It hides itself if that storm has
+       gone off the board (see selStorm). */
+    renderVitals();
     BARE_RELIEF = !!(D.meta && D.meta.bare_relief);
     /* ---- which environment field is up, across a staged rebuild -------
        The build ships TWICE: the systems first with no fields at all, the

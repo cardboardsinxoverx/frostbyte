@@ -143,6 +143,60 @@ def test_wind_radii_come_off_the_latest_fix_only(stubbed):
     assert st["radii"]["64"][2] is None
 
 
+def test_the_storm_reports_which_way_it_is_going(stubbed):
+    """meso_globe's hover line has read st.mdir / st.mkt since it was
+    written and nothing ever set them, so every system on the globe gave its
+    position and its intensity and stayed silent about its motion — the one
+    thing a track is watched FOR.
+
+    Derived the way a forecaster derives it: bearing and rate between the
+    last two analyzed fixes. The fixture runs north and west at six-hourly
+    steps, so the answer is a northwesterly heading at a plausible rate."""
+    st = _sys()
+    G.storm_layers(st)
+    assert st["mdir"] in ("NW", "WNW", "NNW"), st["mdir"]
+    assert 8 < st["mkt"] < 25, st["mkt"]
+    assert 270 < st["mdeg"] < 340, st["mdeg"]
+
+
+def test_a_gap_in_the_deck_reports_no_motion_rather_than_a_stale_one(stubbed,
+                                                                    monkeypatch):
+    """Two fixes a day apart average away the very thing the reader wants
+    (which way it is going NOW). Better to say nothing than to publish a
+    number that looks current and is not."""
+    rows = _bdeck().splitlines()
+    # keep the first fix's rows and the last fix's rows: 18 h apart
+    keep = [r for r in rows if "2026082800" in r or "2026082818" in r]
+    import tc_discussion as td
+    monkeypatch.setattr(td, "fetch_bdeck", lambda sid: "\n".join(keep))
+    st = _sys()
+    G.storm_layers(st)
+    assert st.get("mdir") is None and st.get("mkt") is None, (
+        "an 18-hour gap was reported as present motion: %r"
+        % ({k: st.get(k) for k in ("mdir", "mkt")},))
+
+
+def test_every_forecast_point_carries_the_wind_field_forecast_for_it(stubbed):
+    """The cone says where the centre might go; it says nothing about how
+    big the storm will be, and two systems can share a cone while putting
+    damaging wind over quite different amounts of water. NHC forecasts the
+    radii tau by tau, so each forecast point carries its own."""
+    st = _sys()
+    G.storm_layers(st)
+    assert st["fcst"], "no forecast to hang a wind field on"
+    withr = [p for p in st["fcst"] if p["radii"]]
+    assert withr, "not one forecast point carried radii"
+    for p in withr:
+        assert sorted(p["radii"]) == ["34"], (
+            "the fixture publishes only the 34 kt row: %r" % (p["radii"],))
+        assert len(p["radii"]["34"]) == 4, p["radii"]
+        assert any(p["radii"]["34"]), "an all-zero quadrant set is not a field"
+    # ...and the wind field SHRINKS along this fixture's track, which is the
+    # whole reason to draw it per tau rather than once at the current fix.
+    first, last = withr[0]["radii"]["34"], withr[-1]["radii"]["34"]
+    assert sum(last) < sum(first), (first, last)
+
+
 def test_the_feed_position_is_backfilled_from_the_deck(stubbed):
     """A system the feeds gave no position (a fresh invest, or a tcweb entry
     mid-update) still lands on the map if its b-deck has a fix."""
@@ -1049,8 +1103,13 @@ def page(tmp_path_factory):
             "cycle": "28/18Z",
             "hist": [[lon0 - i * 1.5, lat0 - i * 0.9, 50 + i * 12]
                      for i in range(5)][::-1],
+            # ...each with the wind field forecast FOR it, shrinking with
+            # tau, which is what makes drawing them per tau worth doing
             "fcst": [{"tau": t, "lon": lon0 + t * 0.04, "lat": lat0 + t * 0.05,
-                      "vmax": 95} for t in (0, 24, 48, 72)],
+                      "vmax": 95,
+                      "radii": ({"34": [120 - t, 100 - t, 80 - t, 90 - t]}
+                                if t < 72 else {})}
+                     for t in (0, 24, 48, 72)],
             "cone": [[lon0 - 3, lat0 - 2], [lon0 + 5, lat0 + 3],
                      [lon0 + 4, lat0 + 6], [lon0 - 5, lat0 + 2]],
             "cone_src": "NHC" if sid.startswith("AL") else "approx",
@@ -1536,6 +1595,170 @@ def test_right_clicking_a_system_asks_for_the_agencys_words(page):
         "the request has to carry what the fetch needs: %r" % (first,))
     assert got["second"] is None, "the request was handed over twice"
     assert "asking" in got["hud"], got["hud"]
+
+
+def test_a_layer_with_options_wears_a_gear(page):
+    """Some layers have more to say than on/off, and their choices belong
+    UNDER the layer they belong to rather than flattened into the same list
+    — where "Hour + wind" reads as a layer of its own and the rack grows a
+    row for every option in the payload.
+
+    The rack's markup is the assertion: the gear is emitted for exactly the
+    layers that have options and for no others. (The drawer's open/close is
+    a DOM gesture; the node stub does not query markup it did not parse at
+    load, so the OPTIONS are exercised through their effect on the drawing
+    in the tests below.)"""
+    got = _run(page, """
+      const html = r.el('lay').innerHTML;
+      const keys = [];
+      const re = /data-g="([^"]+)"/g;
+      let m;
+      while ((m = re.exec(html))) keys.push(m[1]);
+      console.log(JSON.stringify({keys: keys,
+                                  hasSub: html.indexOf('class="sub"') >= 0}));
+    """)
+    assert sorted(got["keys"]) == ["fcst", "fradii", "radii"], got["keys"]
+    assert not got["hasSub"], "an option drawer was open before any gear click"
+
+
+def test_the_forecast_dot_can_say_the_intensity_forecast_for_it(page):
+    """"48h" says WHEN. "48h · 95kt" says what you are being TOLD — which is
+    the question a forecast dot is there to answer. Off, hour, or hour and
+    wind, from the forecast layer's own gear.
+
+    The setting is a STRING among booleans, so it needs setLayer's otlkday
+    branch rather than its `!!val` default: without one the rack drove an
+    option that read back as `true` and changed nothing on the map."""
+    got = _run(page, """
+      function hours() {
+        return r.ops('cv').filter(o => o.op === 'fillText')
+                .map(o => String(o.args[0])).filter(t => /^\\d+h/.test(t));
+      }
+      // The hour labels are gated on the drawn span, and on the SPHERE that
+      // is not the view's degree width -- a 20-degree box is still a
+      // 60-plus-degree span of visible globe. Frame it tight enough to earn
+      // them, and re-aim for each reading because FB_LAYER only repaints
+      // when the value it is handed actually changes.
+      function frame(mode) {
+        r.window.FB_LAYER('fcstlbl', mode);
+        reset(); r.window.FB_AIM(-64, -56, 18, 26);
+        return hours();
+      }
+      console.log(JSON.stringify({tau: frame('tau'), wind: frame('wind'),
+                                  off: frame('off'),
+                                  state: r.window.FB_LAYER().fcstlbl}));
+    """)
+    assert got["tau"], "no forecast hour labels even framed tight"
+    assert all("kt" not in t for t in got["tau"]), got["tau"]
+    assert got["wind"] and all("kt" in t for t in got["wind"]), got["wind"]
+    assert got["off"] == [], got["off"]
+    assert got["state"] == "off", (
+        "the setting came back coerced to a boolean: %r" % (got["state"],))
+
+
+def test_the_radii_gear_picks_which_thresholds_are_drawn(page):
+    """The wind-radii layers draw three nested quadrant sets at once, which
+    is a lot of ink when the question is only "where is hurricane-force
+    wind?". The gear's thresholds answer that: each is its own switch, and
+    turning them all off leaves the layer on with nothing to say."""
+    got = _run(page, """
+      const RAD = {'34': '#FFD400', '50': '#FF9500', '64': '#FF3B3B'};
+      function rings(key) {
+        return r.ops('cv').filter(o => o.op === 'stroke' &&
+                                       o.stroke === RAD[key]).length;
+      }
+      // the analyzed rings, alone: the 34 kt ENVELOPE shares the 34 kt
+      // colour on purpose, so it has to be out of the way
+      r.window.FB_LAYER('r34', false);
+      r.window.FB_LAYER('radii', true);
+      function frame() { reset(); r.window.FB_AIM(-70, -50, 12, 30); }
+      frame();
+      const all = [rings('34'), rings('50'), rings('64')];
+      r.window.FB_LAYER('rad50', false);
+      r.window.FB_LAYER('rad64', false);
+      frame();
+      const only34 = [rings('34'), rings('50'), rings('64')];
+      r.window.FB_LAYER('rad34', false);
+      frame();
+      const none = rings('34') + rings('50') + rings('64');
+      console.log(JSON.stringify({all: all, only34: only34, none: none}));
+    """)
+    assert all(n > 0 for n in got["all"]), (
+        "all three thresholds should draw by default: %r" % (got["all"],))
+    assert got["only34"][0] > 0, got["only34"]
+    assert got["only34"][1] == 0 and got["only34"][2] == 0, (
+        "50 and 64 kt kept drawing with their switches off: %r"
+        % (got["only34"],))
+    assert got["none"] == 0, "the layer drew with every threshold off"
+
+
+def test_clicking_a_system_pins_its_vitals(page):
+    """The hover line answers "what is this?" for whatever is under the
+    cursor and is gone the moment it moves. A click PINS the system you are
+    working on: winds, pressure, motion and position as a labelled block
+    that holds still while you go and look at something else.
+
+    Labelled, not a sentence: these four get read off one at a time, and a
+    sentence makes you hunt for each."""
+    got = _run(page, """
+      const cv = r.el('cv');
+      let spot = null;
+      outer:
+      for (var y = 20; y < 780; y += 7) {
+        for (var x = 20; x < 1260; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          if (r.el('hud').textContent.indexOf('right-click') >= 0) {
+            spot = [x, y]; break outer;
+          }
+        }
+      }
+      const before = r.el('vitals').innerHTML;
+      cv.dispatch('click', {clientX: spot[0], clientY: spot[1]});
+      const pinned = r.el('vitals').innerHTML;
+      const shown = r.el('vitals').style.display;
+      // ...and it survives the pointer wandering off the system
+      cv.dispatch('mousemove', {clientX: 5, clientY: 5});
+      const after = r.el('vitals').innerHTML;
+      console.log(JSON.stringify({before: before, shown: shown,
+                                  pinned: pinned, after: after}));
+    """)
+    assert not got["before"], "the plate was filled before anything was picked"
+    assert got["shown"] != "none", "the vitals never came up"
+    for label in ("WINDS", "PRESSURE", "MOTION", "POSITION"):
+        assert label in got["pinned"], (label, got["pinned"])
+    assert "95 kt" in got["pinned"] and "960 hPa" in got["pinned"], got["pinned"]
+    assert "WNW at 12 kt" in got["pinned"], got["pinned"]
+    assert got["after"] == got["pinned"], (
+        "the pinned vitals followed the pointer away")
+
+
+def test_the_forecast_wind_field_draws_dashed_along_the_track(page):
+    """The advisory forecasts the SIZE of the storm as well as its track,
+    and the cone says nothing about it. Off by default — it is a lot of ink
+    — and dashed when it is on, because the whole difference between these
+    rings and the analyzed ones is observed versus forecast."""
+    got = _run(page, """
+      const RAD = ['#FF3B3B', '#FF9500', '#FFD400'];
+      function rings() {
+        return r.ops('cv').filter(o => o.op === 'stroke' &&
+                                       RAD.includes(o.stroke)).length;
+      }
+      // The 34 kt ENVELOPE is drawn in the 34 kt ring's own colour on
+      // purpose (same threshold, same claim), so it has to be off or it
+      // counts as rings that were never drawn.
+      r.window.FB_LAYER('r34', false);
+      r.window.FB_LAYER('radii', false);
+      reset(); r.window.FB_LAYER('fradii', false);
+      const off = rings();
+      reset(); r.window.FB_LAYER('fradii', true);
+      const on = rings();
+      const dashed = r.ops('cv').filter(o => o.op === 'setLineDash' &&
+                                             (o.args[0] || []).length).length;
+      console.log(JSON.stringify({off: off, on: on, dashed: dashed}));
+    """)
+    assert got["off"] == 0, "the forecast wind field drew with its switch off"
+    assert got["on"] > 0, "switching it on drew nothing"
+    assert got["dashed"] > 0, "the forecast rings drew solid, like analyzed ones"
 
 
 def test_the_map_offers_the_right_office(page):

@@ -20,13 +20,17 @@ drives the camera:
 3. RETRACTABLE CLAIMS. The eraser removes whole strokes; undo/redo/clear
    are one ledger and every one of them reverses.
 
-4. THE INK OUTLIVES THE PRODUCT. FB_LOAD swaps the payload underneath it;
+4. THE RULER IS THE ARROW'S TWIN. Two anchors on a great circle, reading
+   its own range and bearing off the sphere rather than off the glass.
+
+5. THE INK OUTLIVES THE PRODUCT. FB_LOAD swaps the payload underneath it;
    the sketch stays. (Reload persistence rides localStorage, which the
    node stub deliberately lacks — the guarded path not throwing IS the
    assertion here.)
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -181,6 +185,41 @@ def test_an_arrow_is_two_anchors_with_its_head_at_the_tip(tmp_path):
     assert got["kind"] == "arrow"
     assert got["npts"] == 2, "an arrow is its tail and its tip"
     assert got["legs"] > 20, "the shaft is a chord, not a great circle"
+
+
+def test_the_ruler_reads_range_and_bearing_off_the_sphere(tmp_path):
+    """The ruler is the arrow's twin — two anchors, a great-circle leg —
+    that prints its own numbers instead of a head. The distance is the
+    central angle on the sphere, so it is the range a forecaster would
+    quote and not a chord across the glass, and it is written the way a
+    marine desk writes one: nautical miles first, bearing in three
+    figures."""
+    got = _run(_page(tmp_path), """
+      W.FB_SKETCH('tool', 'measure');
+      stroke(500, 420, 780, 300);
+      const inks = W.FB_SKETCH('list');
+      const texts = paintOps(o => o.op === 'fillText').map(o => o.args[0]);
+      // the math itself, asked at pairs whose answer is known
+      const R = (a, b) => W.FB_SKETCH('range', {a: a, b: b});
+      const g = [R([0, 0], [0, 1]).km,            // one degree of latitude
+                 R([-80, 25], [-80, 25]).km,      // a point on itself
+                 R([0, 0], [90, 0]).deg];         // due east on the equator
+      console.log(JSON.stringify({kind: inks[0].kind, npts: inks[0].pts.length,
+        readout: texts.filter(t => /nm/.test(t)), geo: g}));
+    """)
+    assert got["kind"] == "measure"
+    assert got["npts"] == 2, "a range line is its two ends"
+    assert got["readout"], "the ruler draws its own numbers on the map"
+    label = got["readout"][0]
+    for unit in ("nm", "mi", "km"):
+        assert unit in label, f"{unit} missing from {label!r}"
+    assert re.search(r"\d{3}\u00b0", label), \
+        f"a bearing is written in three figures: {label!r}"
+
+    one_deg, self_range, due_east = got["geo"]
+    assert abs(one_deg - 111.195) < 0.5, "a degree of latitude is ~111.2 km"
+    assert self_range == 0, "a point is no distance from itself"
+    assert abs(due_east - 90.0) < 0.01, "along the equator the bearing is 090"
 
 
 def test_the_eraser_retracts_whole_strokes_and_undo_returns_them(tmp_path):

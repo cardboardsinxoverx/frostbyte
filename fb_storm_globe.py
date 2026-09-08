@@ -364,6 +364,67 @@ def active_systems(timeout=25, advised_only=True):
 # ---------------------------------------------------------------------------
 # ONE STORM'S GEOMETRY
 # ---------------------------------------------------------------------------
+# Sixteen points, because that is how a forecaster says it and how every
+# advisory writes it -- "moving NNE at 17 kt", never "moving 026 at 17".
+_COMPASS = ("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+            "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+
+
+def _motion(rows):
+    """Present movement as {mdir, mkt, deg}, off the last two analyzed fixes.
+
+    meso_globe's hover line has asked for st.mdir / st.mkt since it was
+    written and nothing has ever supplied them, so every storm on the globe
+    has been reporting its position and intensity and staying silent about
+    the one thing a reader watches a track for.
+
+    The decks carry no motion field -- ATCF publishes STORMDIR/STORMSPEED
+    only on some techs and not reliably at tau 0 -- so it is derived the way
+    a forecaster derives it: the bearing and rate between the two most
+    recent BEST positions. Twelve hours apart at most; a wider gap is a deck
+    with a hole in it, and two fixes a day apart average away the very thing
+    the reader wants (which way it is going NOW), so that returns nothing
+    rather than a number that looks current and is not.
+    """
+    best = {}
+    for r in rows:
+        if r.get("tau"):
+            continue                       # tau 0 only -- same rule as the track
+        if r["tech"] in ("BEST", "CARQ"):
+            best.setdefault((r["cycle"], r["tech"]), r)
+    fixes = [v for (c, t), v in sorted(best.items()) if t == "BEST"]
+    if len(fixes) < 2:
+        fixes = [v for (c, t), v in sorted(best.items())]
+    if len(fixes) < 2:
+        return None
+    a, b = fixes[-2], fixes[-1]
+    try:
+        dt = (b["cycle"] - a["cycle"]).total_seconds() / 3600.0
+    except Exception:                                          # noqa: BLE001
+        return None
+    if not 0 < dt <= 12.0:
+        return None
+    la0, lo0 = _f(a["lat"]), _f(a["lon"])
+    la1, lo1 = _f(b["lat"]), _f(b["lon"])
+    if None in (la0, lo0, la1, lo1):
+        return None
+    nm = _haversine_nm(la0, lo0, la1, lo1)
+    p0, p1 = math.radians(la0), math.radians(la1)
+    dlo = math.radians(lo1 - lo0)
+    y = math.sin(dlo) * math.cos(p1)
+    x = (math.cos(p0) * math.sin(p1)
+         - math.sin(p0) * math.cos(p1) * math.cos(dlo))
+    deg = (math.degrees(math.atan2(y, x)) + 360) % 360
+    kt = nm / dt
+    # A storm barely moving has no meaningful heading, so it reports none
+    # and the readout says "stationary" — better than a bearing computed off
+    # the jitter between two fixes in the same place.
+    if kt < 1.0:
+        return {"mdir": "", "mkt": round(kt, 1), "deg": None}
+    return {"mdir": _COMPASS[int((deg + 11.25) % 360 / 22.5)],
+            "mkt": round(kt, 1), "deg": round(deg)}
+
+
 def _bdeck_track(rows):
     """Best-track history as [[lon, lat, vmax], ...], oldest first.
 
@@ -1130,6 +1191,63 @@ def _nhc_cone(sid, adv=""):
     return []
 
 
+# Saffir-Simpson, plus the two sub-hurricane classes the advisories use.
+# Ordered strongest first so the first threshold met is the answer.
+_CATS = ((137, "Cat 5"), (113, "Cat 4"), (96, "Cat 3"), (83, "Cat 2"),
+         (64, "Cat 1"), (34, "Trop Storm"), (0, "Trop Dep"))
+
+
+def _cat_name(kt):
+    if kt is None:
+        return ""
+    for lo, name in _CATS:
+        if kt >= lo:
+            return name
+    return ""
+
+
+def track_table(sid, adeck_text=None):
+    """The official forecast as ROWS: tau, valid time, position, intensity,
+    class and the forecast wind field at each point.
+
+    The map answers "where is it going" at a glance and cannot be read off:
+    nobody gets 18.7N 161.8W and 95 kt out of a glyph on a sphere. This is
+    the same forecast as a table you can read a number out of, copy, or hand
+    to somebody who wants the numbers rather than the picture.
+
+    Returns [] when the deck carries no official forecast -- the JTWC basins
+    publish theirs in the warning prose, not the deck, and a table is not the
+    place to start parsing that.
+    """
+    import tc_discussion
+    txt = adeck_text if adeck_text is not None else tc_discussion.fetch_adeck(sid)
+    if not txt:
+        return []
+    rows = tc_discussion.parse_atcf(txt)
+    pts, cyc = _forecast_track(rows)
+    if not pts or cyc is None:
+        return []
+    radii = {str(rad): _ofcl_radii(rows, cyc, rad) for rad in (34, 50, 64)}
+    out = []
+    for p in pts:
+        tau = int(p["tau_h"])
+        vmax = _f(p["vmax_kt"], 0)
+        row = {"tau": tau,
+               "valid": (cyc + timedelta(hours=tau)
+                         if isinstance(cyc, datetime) else None),
+               "lat": _f(p["lat"]), "lon": _f(p["lon"]),
+               # OFCL carries no forecast pressure -- official_forecast
+               # returns position and intensity only -- so there is no
+               # pressure column to leave empty.
+               "vmax": vmax, "cat": _cat_name(vmax), "radii": {}}
+        for key in ("34", "50", "64"):
+            q = (radii.get(key) or {}).get(tau)
+            if q and any(q):
+                row["radii"][key] = [(x or 0.0) for x in q]
+        out.append(row)
+    return out
+
+
 def storm_layers(sys_):
     """Everything drawable for ONE system, merged into its dict.
 
@@ -1154,6 +1272,10 @@ def storm_layers(sys_):
         if btxt:
             brows = tc_discussion.parse_atcf(btxt)
             sys_["hist"], fix = _bdeck_track(brows)
+            _mv = _motion(brows)
+            if _mv:
+                sys_["mdir"], sys_["mkt"] = _mv["mdir"], _mv["mkt"]
+                sys_["mdeg"] = _mv["deg"]
             if fix is not None:
                 sys_["radii"] = _wind_radii(brows, fix["cycle"])
                 # The feed's position can lag the deck by a fix; where the
@@ -1178,12 +1300,19 @@ def storm_layers(sys_):
         if not atxt:
             atxt = tc_discussion.fetch_adeck(sid)
         fcst, age_h, fr34 = [], None, {}
+        # The whole forecast wind field, not just its 34 kt edge. The
+        # envelope only ever needed the outer threshold; drawing the RINGS
+        # tau by tau is the advisory's own picture of how the damaging wind
+        # grows and shrinks along the track, and that needs all three.
+        fr_all = {}
         if atxt:
             arows = tc_discussion.parse_atcf(atxt)
             fcst, cyc = _forecast_track(arows)
             age_h = _hours_since(cyc)
             if cyc is not None:
                 fr34 = _ofcl_radii(arows, cyc, 34)
+                fr_all = {str(rad): _ofcl_radii(arows, cyc, rad)
+                          for rad in (34, 50, 64)}
             # The guidance cycle is chosen on its OWN evidence rather than
             # taken from the official track: for the JTWC basins there is no
             # official row in the deck at all, and keying the plume off one
@@ -1219,8 +1348,20 @@ def storm_layers(sys_):
                 logger.info("storm globe: %s forecast withheld (%s)",
                             sid, why)
             fcst = []
+        # Each forecast point carries the wind field NHC forecast FOR it.
+        # Only the thresholds that tau actually has: an absent 64 kt row is
+        # "no hurricane-force wind forecast then", which is a real answer
+        # and must not be drawn as a ring of zero.
+        def _fr_at(tau):
+            out = {}
+            for key in ("34", "50", "64"):
+                q = (fr_all.get(key) or {}).get(int(tau))
+                if q and any(q):
+                    out[key] = [(x or 0.0) for x in q]
+            return out
         sys_["fcst"] = [{"tau": p["tau_h"], "lon": _f(p["lon"]),
-                         "lat": _f(p["lat"]), "vmax": _f(p["vmax_kt"], 0)}
+                         "lat": _f(p["lat"]), "vmax": _f(p["vmax_kt"], 0),
+                         "radii": _fr_at(p["tau_h"])}
                         for p in fcst]
         if fcst:
             # The cone rides the forecast it belongs to: with no current
