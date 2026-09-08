@@ -4091,12 +4091,19 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
         # would only add threads to contend for the same CPU.
         return [f for f in (_one(ts) for ts in ts_subset) if f is not None]
 
-    # COUNTED AS THEY LAND, because a 48-frame loop off a shared public
+    # HANDED OVER AS THEY LAND, because a 48-frame loop off a shared public
     # service is a minute of silence otherwise and the reader has no way to
-    # tell it from a hang. The callback runs on the pool's threads, so it
-    # must do nothing but hand the number somewhere thread-safe -- the one
-    # caller emits a Qt signal, which is exactly that.
+    # tell it from a hang -- and because there is no reason to sit on frames
+    # that are already decoded. `progress(done, total, landed)` gets the
+    # count AND everything that has arrived, sorted oldest-first so it is a
+    # playable loop in its own right rather than a bag of frames.
+    #
+    # The pool hands them back in completion order, not slot order, so the
+    # sort is what makes a partial loop coherent: frames appear scattered
+    # through the timeline and the animation fills in rather than growing
+    # only at one end.
     done, seen = [0], threading.Lock()
+    landed = []
 
     def _counted(ts):
         got = _one(ts)
@@ -4104,8 +4111,13 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
             with seen:
                 done[0] += 1
                 n = done[0]
+                if got is not None:
+                    landed.append(got)
+                # copied under the lock: the caller walks this on its own
+                # thread while the pool is still appending to the original
+                snap = sorted(landed, key=lambda f: f[1])
             try:
-                progress(n, len(ts_subset))
+                progress(n, len(ts_subset), snap)
             except Exception:                                # noqa: BLE001
                 pass            # a broken readout must not lose the frame
         return got
@@ -5105,6 +5117,22 @@ def nearest_overlay(frames, when):
     return best if best is not None else frames[-1][1]
 
 
+def _anim_frame_ts(frame):
+    """The slot timestamp of one player frame, or "".
+
+    Read off the DATA BAR tuple (ident, valid, res) the fetch builds, which
+    is the only part of a frame that names its moment without being parsed
+    back out of prose -- the caption grows notes ("night side", "+ 12 GLM
+    flashes", "loading the loop… 12/48") and would not compare equal to
+    itself across a rebuild."""
+    if not isinstance(frame, tuple) or len(frame) < 3:
+        return ""
+    strip = frame[2]
+    if isinstance(strip, (tuple, list)) and len(strip) >= 2:
+        return str(strip[1] or "")
+    return ""
+
+
 class _ImagerySignals(QObject):
     """Carries an off-thread map-imagery fetch back to the GUI thread.
     Payload: (list of (MapPanel, QImage), caption, token) -- QImage is safe to
@@ -5163,6 +5191,12 @@ class _MapImageryMixin:
     # step would otherwise be its own block of tiles off a shared public
     # service -- the token check drops the RESULTS but the requests still ran.
     _DEBOUNCE_MS = 300
+    # How often a still-arriving loop redraws. Every landed frame would be
+    # 48 full drapes of a growing list -- the panel would spend the fetch
+    # repainting instead of fetching, and the picture would flicker. Half a
+    # second is faster than a reader can notice a gap and slow enough that
+    # the drape is a rounding error against the network wait.
+    _PARTIAL_EMIT_S = 0.5
 
     def _gate(self, name, thunk):
         """Run a live fetch now. The embedded panels override this to defer
@@ -5618,11 +5652,32 @@ class _MapImageryMixin:
             self.readout.isVisible()            # touch: raises if deleted
         except RuntimeError:
             return
+        was = _anim_frame_ts(
+            (getattr(self, "_anim_frames", None) or [None])[
+                min(getattr(self, "_anim_idx", 0),
+                    len(getattr(self, "_anim_frames", None) or [1]) - 1)])
         if isinstance(pairs, list) and pairs and isinstance(pairs[0], tuple) and len(pairs[0]) >= 2 and isinstance(pairs[0][0], list):
             self._anim_frames = pairs
         else:
             self._anim_frames = [(pairs, caption)]
+        # STAY ON THE FRAME, NOT THE INDEX. The loop now drapes while it is
+        # still arriving, and every partial drape is a LONGER list with the
+        # new slots sorted into it -- so the frame the reader is watching
+        # slides to a different index through no action of theirs. Pinning
+        # the index would walk the animation backwards under them; pinning
+        # the newest (which is what this did) would yank a paused reader to
+        # the end of the loop every time another frame landed.
+        #
+        # Matched on the slot's own timestamp, so it survives the frame
+        # being rebuilt with overlays at the end. A first drape, or a fetch
+        # for a different product, matches nothing and falls back to the
+        # newest frame -- which is what a fresh look should show.
         self._anim_idx = len(self._anim_frames) - 1
+        if was:
+            for i, fr in enumerate(self._anim_frames):
+                if _anim_frame_ts(fr) == was:
+                    self._anim_idx = i
+                    break
         self._show_anim_frame(self._anim_idx)
         # Pick playback back up if a fetch interrupted it (_cancel_pending).
         # Only once there is a loop to run: a cached single frame is the bridge
@@ -6234,21 +6289,57 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     self._emit_imagery(
                         [(pairs, f"{cap}  ·  loading the loop…", strip)],
                         "", token)
-            # The wait the reader actually feels. n_frames is whatever the
+            # THE LOOP FILLS IN AS IT ARRIVES. n_frames is whatever the
             # player's count combo says -- 48 and 96 are on that menu -- and
             # every one of them is a tile block off CIRA, so this is the
             # stretch where the panel used to go quiet with a single still
-            # up and a play button that did nothing.
+            # up and a play button that did nothing. Frames are decoded by
+            # the time the callback sees them; holding all 48 back until the
+            # last one lands was throwing away a minute of watchable
+            # animation for nothing.
+            #
+            # Each frame is built ONCE, into `built`, and every partial
+            # drape re-emits that dict's values in slot order. Rebuilding
+            # the whole list per tick would be quadratic in a loop this
+            # long, and the QImage copy is the expensive half.
             base_cap = (f"{bird} · "
                         f"{preview_product_label(ids[0], product)}")
+            built, last_emit = {}, [0.0]
 
-            def _tick(done_n, total_n):
-                self._emit_note(
-                    f"{base_cap}  ·  loading the loop… {done_n}/{total_n}",
-                    token)
+            def _tick(done_n, total_n, landed):
+                note = f"{base_cap}  ·  loading the loop… {done_n}/{total_n}"
                 if done_n == 1 or done_n == total_n:
                     print(f"[sector_map] loop {ids[0]} {product or 'default'}: "
                           f"{done_n}/{total_n} frames", file=sys.stderr)
+                for f in landed:
+                    if f[1] not in built:
+                        # BARE, like the cached and still passes above: MRMS
+                        # and GLM are network and are pulled once for the
+                        # whole loop (see _overlays), which cannot be done
+                        # until the newest frame is known. The final drape
+                        # below replaces these with the overlaid versions --
+                        # or reuses them verbatim when no overlay is on.
+                        built[f[1]] = _frame(*f)
+                # The last tick is the loop finishing; the real drape is one
+                # statement away and carries the overlays, so let it do it.
+                now = time.monotonic()
+                if done_n >= total_n or len(built) < 2:
+                    self._emit_note(note, token)
+                    return
+                if now - last_emit[0] < self._PARTIAL_EMIT_S:
+                    self._emit_note(note, token)
+                    return
+                last_emit[0] = now
+                out = [built[k] for k in sorted(built)]
+                # Say how far along ON THE FRAME, not only in the note: the
+                # caption the reader sees is whichever frame is showing, so
+                # a count parked in the note alone disappears the moment the
+                # animation steps off the newest one.
+                pairs_l, cap_l, strip_l = out[-1]
+                out[-1] = (pairs_l,
+                           f"{cap_l}  ·  loading the loop… {done_n}/{total_n}",
+                           strip_l)
+                self._emit_imagery(out, "", token)
 
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
                                                     product, num_frames=n_frames,
@@ -6260,7 +6351,24 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     return ([], "Live imagery unavailable right now.")
                 return [_frame(*first, **_overlays([first]))]
             ov = _overlays(raw_loop)
-            frames_out = [_frame(*f, **ov) for f in raw_loop]
+            # REUSE ONLY WHAT IS STILL TRUE. _frame with no overlays is
+            # exactly what the partial passes already built, so a plain
+            # single-bird loop finishes as a dict lookup instead of 48 more
+            # QImage copies.
+            #
+            # Not with a second bird, though, and this is a trap worth
+            # naming: fetch_map_imagery_loop_multi blends the fill bird into
+            # the base frames' arrays IN PLACE (_blend_view_pair), while
+            # _qimage_from_array COPIES. So a frame built during the partial
+            # pass is a snapshot from before the blend, and reusing it would
+            # quietly ship the primary bird's unblended limb after the panel
+            # had already been given the merged version to look at.
+            reusable = (len(ids) == 1 and not radar_on and not glm_on
+                        and len(built) >= len(raw_loop))
+            if reusable:
+                frames_out = [built[f[1]] for f in raw_loop if f[1] in built]
+            else:
+                frames_out = [_frame(*f, **ov) for f in raw_loop]
             if frames_out:
                 last = frames_out[-1]
                 self._cache_frame(want, last[0][0][1], last[1], last[2])
