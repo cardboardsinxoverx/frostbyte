@@ -74,6 +74,7 @@ import logging
 import math
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -355,9 +356,58 @@ FOCUS_MAX_LEVEL = 4
 # cost -- the same trade SLIDER's tile budget makes.
 FOCUS_TILE_BUDGET = 12
 
+# THE WORLD BASE: the whole planet off the lattice, not one coarse sheet.
+#
+# Under every fine sheet there has always been ONE world picture at
+# SAT_PPD, and on an imagery globe that sheet is what you are looking at
+# the moment you spin somewhere new, zoom out, or drift past the edge of
+# the focus box. At 6 px/deg it is 2160 px of planet, so a pane showing 24
+# px/deg upsamples it FOUR TIMES -- which is the Lego the reader keeps
+# being handed however much high-resolution data was fetched, because the
+# data was never the thing they were looking at.
+#
+# It cannot simply be built finer. One 16 px/deg world sheet is 5760x2720,
+# and the world pass that fills it is already 26 s of a 46 s fetch; seven
+# times the pixels would be paid on every refresh, for ground nobody is
+# reading.
+#
+# So the base comes off the SAME LATTICE the focus does, at level 1 --
+# 60-degree tiles at 17.07 px/deg, eighteen of which cover the earth. The
+# whole point is that these are the tiles the background warm ALREADY
+# builds and caches (fb_globe_overlays.prewarm walks the lattice coarsest
+# first, so level 1 is the first thing it finishes and the last thing it
+# needs to redo). Shipping them costs no fetch at all: they are read from
+# disk, and any tile that is missing simply falls through to the coarse
+# world sheet exactly as before.
+#
+# Net effect: 2.85x the linear resolution over the ENTIRE globe, for the
+# price of reading eighteen files -- and it is uniform, so the picture no
+# longer gets abruptly worse the moment the view leaves the focus box.
+WORLD_BASE_LEVEL = 1
+
 
 def _focus_level_ppd(z):
     return FOCUS_TILE_PX / (FOCUS_L0_DEG / (2 ** z))
+
+
+def _tile_cached(cache_dir, tag, z, tx, ty, bucket):
+    """Is this exact tile already on disk for this scan bucket?
+
+    Deliberately a bare stat and not a _frame_cache_read: this is asked
+    once per candidate tile per level while the budget walks down the
+    pyramid, and the answer only has to be good enough to decide whether a
+    FETCH is owed. A file that turns out to be stale or malformed is
+    caught by the real read a moment later and simply gets built."""
+    if not cache_dir:
+        return False
+    return os.path.exists(os.path.join(
+        cache_dir, "tile_%s_%d_%d_%d_%s.json" % (tag, z, tx, ty, bucket)))
+
+
+def _tiles_to_build(box, z, cache_dir, tag, bucket):
+    """How many of level `z`'s tiles over `box` are NOT already built."""
+    return sum(0 if _tile_cached(cache_dir, tag, z, tx, ty, bucket) else 1
+               for tx, ty in _focus_tiles_for(box, z))
 
 
 def _focus_level(span, native):
@@ -610,8 +660,9 @@ def _sheet_size(extent, ppd):
     return w, h
 
 
-def _sheet(arr, extent, valid="", source="", quantize=False, gray=False):
-    """One sheet on the wire: a plate-carree PNG and the box it covers.
+def _sheet(arr, extent, valid="", source="", quantize=False, gray=False,
+           photo=False):
+    """One sheet on the wire: a plate-carree picture and the box it covers.
 
     An EMPTY sheet is still a sheet. That matters most for the US mosaics: a
     domain with nothing raining in it is MRMS saying "clear here", and the
@@ -619,34 +670,84 @@ def _sheet(arr, extent, valid="", source="", quantize=False, gray=False):
     fall through to it. "No echoes" and "no answer" are different, and only
     the caller knows which this is.
     """
-    img = _png_b64(arr, quantize, gray)
+    img = _png_b64(arr, quantize, gray, photo)
     if img is None:
         return None
     return {"img": img, "extent": [round(float(v), 4) for v in extent],
             "valid": str(valid or ""), "source": str(source or "")}
 
 
-def _png_b64(arr, quantize=False, gray=False):
-    """An (H, W, 4) uint8 sheet as a base64 PNG, or None if it is malformed.
+# HOW SHARP THE PHOTOGRAPHIC SHEETS MAY BE, AND WHAT PAYS FOR IT.
+#
+# The whole bundle crosses to the page as ONE runJavaScript call, so bytes
+# are not a tidiness concern here -- they are the ceiling on resolution.
+# Every px/deg the imagery gains costs bytes as the SQUARE, so the encoder
+# is what decides how sharp the globe is allowed to be.
+#
+# PNG was the wrong container for this content and had been since the
+# imagery mode was added. PNG is lossless and predicts each row from the
+# last, which is superb on the radar's fifteen flat colours and close to
+# worthless on a photograph of cloud: measured on a real Sandwich tile
+# (1024x1024, 2026-09-07) it spent 2.68 MB and 458 ms. The same tile as
+# WebP at quality 92 is 0.56 MB and 55 ms -- 4.8x smaller and 8x faster to
+# write, which buys both a sharper globe AND a quicker warm sweep.
+#
+# WHY 92, AND WHY THE LOSS IS ACCEPTABLE HERE WHEN IT IS NOT FOR RADAR.
+# WebP's lossy mode subsamples chroma, so its error does not fall much
+# below an RMS of ~10 counts however high the quality goes (measured
+# 11.2 at q80, 10.1 at q98) -- that error lives entirely in the
+# single-pixel speckle at the edges of the Sandwich enhancement, and at
+# 2x magnification the round trip is not tellable from the original. What
+# it must never touch is a CATEGORICAL picture, where a smeared colour is
+# a misread number: the radar sheets keep their exact palette PNG, and so
+# does the grey cloud veil, whose two-channel encoding is already smaller
+# than WebP would make it.
+WEBP_QUALITY = 92
+# libwebp's speed/size dial. 2 is the knee: 0-2 all land within a percent
+# of the same bytes, 4 doubles the time and 6 costs 6x for nothing.
+WEBP_METHOD = 2
 
-    `gray` ships it as grey+alpha, which is exact for a sheet whose three
-    colour channels already carry the same number (the cloud layer) and
-    wrong for anything else. `quantize` folds the picture onto a 255-color
-    adaptive palette plus one transparent index -- fb_meso_web.axes_image's
-    trade, for the same reason
-    and with the same caveat: it is very nearly lossless on banded data
-    (a radar colortable has fifteen colors in it) and visibly banded on a
-    photograph, so the satellite sheet does not take it.
+
+def _png_b64(arr, quantize=False, gray=False, photo=False):
+    """An (H, W, 4) uint8 sheet as base64, or None if it is malformed.
+
+    `photo` ships it as WebP, which is what every full-colour SATELLITE
+    sheet wants and what nothing else does -- see WEBP_QUALITY above.
+    `gray` ships it as grey+alpha PNG, which is exact for a sheet whose
+    three colour channels already carry the same number (the cloud layer)
+    and wrong for anything else. `quantize` folds the picture onto a
+    255-color adaptive palette plus one transparent index --
+    fb_meso_web.axes_image's trade, for the same reason and with the same
+    caveat: it is very nearly lossless on banded data (a radar colortable
+    has fifteen colors in it) and visibly banded on a photograph, so the
+    satellite sheet does not take it.
+
+    The viewer sniffs which container came back rather than being told
+    (see meso_globe.html's decoder), so a cache holding tiles written
+    before this moved to WebP keeps decoding alongside the new ones.
     """
     from PIL import Image
     a = np.asarray(arr, dtype="uint8")
     if a.ndim != 3 or a.shape[2] != 4:
         return None
     if not (a[..., 3] > 0).any():
-        # Wholly transparent, and encoded anyway -- see _sheet. A PNG of
-        # nothing is a few hundred bytes.
-        quantize = False
+        # Wholly transparent, and encoded anyway -- see _sheet. A picture
+        # of nothing is a few hundred bytes either way.
+        quantize = photo = False
     img = Image.fromarray(a, "RGBA")
+    if photo:
+        buf = io.BytesIO()
+        try:
+            img.save(buf, format="WEBP", quality=WEBP_QUALITY,
+                     method=WEBP_METHOD)
+        except Exception as e:                                 # noqa: BLE001
+            # A Pillow built without WebP would otherwise take the whole
+            # globe down; a fatter sheet is a much smaller problem.
+            log.warning("webp encode unavailable (%s) -- falling back to "
+                        "PNG, which ships a coarser globe", e)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
     if quantize:
         # Alpha survives as a palette index: quantize the RGB, then punch the
         # transparent pixels back out. Straight P-mode conversion of an RGBA
@@ -1863,12 +1964,105 @@ def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
                     "than drawn as clear sky", name, have * 100, want * 100)
         return None
     sh = _sheet(sheet, box, max(stamps) if stamps else "", src_of(got),
-                gray=not imagery)
+                gray=not imagery, photo=imagery)
     if sh is None:
         return None
     _frame_cache_write(cache_dir, name, box, ppd,
                        {"valid": sh.get("valid", ""), "sheets": [sh]})
     return sh
+
+
+def recode_cache(cache_dir, progress=None):
+    """Re-encode every PHOTOGRAPHIC sheet in the frame cache as WebP.
+
+    A migration, not a rota. The imagery tiles used to be written as
+    optimized PNG and a warmed cache holds hundreds of them; left alone
+    they would keep shipping at four to five times the bytes until each
+    one's scan bucket happened to roll, which for the deep levels is
+    never (a level-3 tile is rebuilt only when someone looks at that
+    ground). One pass converts them in place -- decode, re-encode, write
+    back -- and afterwards the whole cache is on the cheap container.
+
+    Only `img`-tagged records are touched: the cloud veil's grey PNG and
+    the radar's exact palette must not become lossy. Returns
+    (converted, bytes_saved). Safe to re-run -- a sheet already on WebP is
+    recognised by its magic and skipped."""
+    import glob
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return 0, 0
+    names = sorted(glob.glob(os.path.join(cache_dir, "*.json")))
+    hit = saved = 0
+    for i, path in enumerate(names):
+        base = os.path.basename(path)
+        # tile_img..., world_img..., satf_img... -- the imagery tags only
+        if "_img" not in base:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        sheets = ((rec.get("frame") or {}).get("sheets") or [])
+        touched = False
+        for sh in sheets:
+            b64 = sh.get("img") or ""
+            if not b64 or b64[0] == "U":
+                continue                     # already WebP (RIFF)
+            try:
+                from PIL import Image
+                im = Image.open(io.BytesIO(base64.b64decode(b64)))
+                arr = np.asarray(im.convert("RGBA"))
+                new = _png_b64(arr, photo=True)
+            except Exception:                              # noqa: BLE001
+                continue
+            if not new or len(new) >= len(b64):
+                continue                     # no win: leave it alone
+            saved += (len(b64) - len(new)) * 3 // 4
+            sh["img"] = new
+            touched = True
+        if not touched:
+            continue
+        try:
+            tmp = path[:-len(".json")] + ".part"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, separators=(",", ":"))
+            os.replace(tmp, path)
+            hit += 1
+        except OSError:
+            continue
+        if progress is not None and hit % 10 == 0:
+            progress(i + 1, len(names))
+    log.info("frame cache: re-encoded %d records, %.1f MB smaller",
+             hit, saved / 1e6)
+    return hit, saved
+
+
+def _world_lattice(ext, cache_dir, tag, level=WORLD_BASE_LEVEL):
+    """Every level-`level` tile of the whole world that is already built,
+    newest scan first, as wire sheets. Never builds one.
+
+    Read-only on purpose. This runs inside the reader's own fetch, and the
+    thing it must not do is turn "draw the globe" into "go and mosaic the
+    planet" -- the warm's job is to have these ready, and where it has not
+    got to yet the coarse world sheet is still underneath. So a cold cache
+    costs nothing here and a warm one costs eighteen file reads.
+
+    Clipped to `ext` so a caller working a sub-window of the planet still
+    gets tiles that line up with its own sheet."""
+    out = []
+    if not cache_dir:
+        return out
+    for tx, ty in _focus_tiles_for(list(WORLD_EXTENT), level):
+        box = _focus_tile_box(level, tx, ty)
+        box = [max(box[0], ext[0]), min(box[1], ext[1]),
+               max(box[2], ext[2]), min(box[3], ext[3])]
+        if box[1] - box[0] < 0.25 or box[3] - box[2] < 0.25:
+            continue
+        sh = _tile_newest(cache_dir, tag, level, tx, ty, box,
+                          _focus_level_ppd(level))
+        if sh is not None:
+            out.append(sh)
+    return out
 
 
 def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
@@ -1887,9 +2081,21 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
     lost a bird is dropped rather than drawn as clear sky."""
     span = max(abs(focus[1] - focus[0]), abs(focus[3] - focus[2]))
     z = _focus_level(span, native)
-    while z > 0 and len(_focus_tiles_for(focus, z)) > FOCUS_TILE_BUDGET:
+    while z > 0 and _tiles_to_build(focus, z, cache_dir, tag,
+                                    bucket) > FOCUS_TILE_BUDGET:
         # Too many tiles for one view: a level down is a quarter of them
         # and, at this span, detail the pane cannot show anyway.
+        #
+        # COUNTED AS TILES STILL TO BUILD, not as tiles touched, and the
+        # difference is most of what "it never gets sharper" was. The
+        # budget exists to bound a FETCH -- a handful of HTTPS round trips
+        # per tile -- and a tile already sitting in the frame cache costs
+        # none of that. Counting it anyway meant the warm could fill the
+        # whole planet to level 3 and 4 (measured 2026-09-07: 237 tiles at
+        # z3, 111 at z4 on disk) and the view would still step itself down
+        # to level 2 and ship 34 px/deg, because eighteen level-3 tiles
+        # were "over budget" when seventeen of them were free. The reader
+        # paid for the detail and then was not shown it.
         z -= 1
     if max_level is not None:
         z = min(z, int(max_level))
@@ -2125,7 +2331,7 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
             if not got:
                 continue
             sh = _sheet(sheet, extent, max(stamps) if stamps else "",
-                        _imagery_source(got))
+                        _imagery_source(got), photo=True)
             if sh is None:
                 continue
             frame = {"valid": sh["valid"], "sheets": [sh]}
@@ -2185,7 +2391,7 @@ def _focus_frame(focus, focus_ppd, target, birds, max_tiles, product,
                         target.strftime("%H%M"), have * 100, want * 100)
             return None
     fsh = _sheet(fsheet, focus, max(fstamps) if fstamps else "",
-                 _imagery_source(fgot))
+                 _imagery_source(fgot), photo=True)
     if fsh is None:
         return None
     return {"valid": fsh["valid"], "sheets": [fsh]}
@@ -2286,7 +2492,7 @@ def _tile_is_fresh(cache_dir, tag, z, tx, ty, within=PREWARM_FRESH_S):
 def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
             cache_dir=None, product=SAT_DEFAULT_PRODUCT, birds=None,
             max_tiles=SAT_FOCUS_TILES, stop=None, progress=None,
-            first=None):
+            first=None, level_done=None):
     """Build the pyramid over the WHOLE GLOBE, into the cache.
 
     The focus pyramid only ever built the ground someone was looking at,
@@ -2367,10 +2573,15 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
                 return math.hypot(dlon, clat - flat)
 
             cells.sort(key=_near)
-        for tx, ty in cells:
+        for seen, (tx, ty) in enumerate(cells):
             if stop is not None and stop():
                 log.info("prewarm: stopped after %d tiles", built)
                 return built
+            if progress:
+                # Per TILE, not per level. The splash waits on this walk now
+                # (frostbyte_gui.prewarm_imagery), and a bar that moves once
+                # every eighteen tiles is a bar that looks hung.
+                progress(z, seen, len(cells), built)
             box = _focus_tile_box(z, tx, ty)
             if min(abs(box[2]), abs(box[3])) > PREWARM_MAX_LAT:
                 continue           # no bird sees it
@@ -2396,7 +2607,14 @@ def prewarm(extent=None, mode=SAT_MODE_IMAGERY, ppd=SAT_PPD, levels=2,
         log.info("prewarm: level %d (%.0f px/deg) — %d new tiles",
                  z, _focus_level_ppd(z), n)
         if progress:
-            progress(z, built)
+            progress(z, len(cells), len(cells), built)
+        if level_done:
+            # Level WORLD_BASE_LEVEL finishing is the moment the globe has a
+            # sharp base EVERYWHERE, which is the thing worth holding a
+            # splash screen for. Every level after it only deepens ground
+            # the reader may never look at, and is left to run behind the
+            # open window.
+            level_done(z, built)
     return built
 
 
@@ -2477,7 +2695,7 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
     # imagery is a photograph and ships full RGBA -- quantizing would band
     # it, and grey would throw the color away.
     world = _sheet(sheet, ext, max(stamps) if stamps else "",
-                   src_of(got), gray=not imagery)
+                   src_of(got), gray=not imagery, photo=imagery)
     if world is not None:
         _frame_cache_write(cache_dir, name, ext, ppd,
                            {"valid": world.get("valid", ""),
@@ -2539,6 +2757,12 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
     sheets = []
     if world is not None:
         sheets.append(world)
+    # ...and the whole planet at level 1 on top of it, from cache. The
+    # viewer resolves smallest-sheet-wins, so these sit under every focus
+    # tile and over the coarse world sheet without anything having to say
+    # so. See WORLD_BASE_LEVEL.
+    if imagery:
+        sheets.extend(_world_lattice(ext, frame_cache, tag))
     fx = _clip_focus(focus, ext) if focus is not None else None
     if focus is not None:
         # Each reading against ITS OWN feed's ceiling: the cloud veil is
@@ -2578,7 +2802,8 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                 else:
                     fine = _sheet(fsheet, fx,
                                   max(fstamps) if fstamps else "",
-                                  src_of(fgot), gray=not imagery)
+                                  src_of(fgot), gray=not imagery,
+                                  photo=imagery)
                     if fine is not None:
                         sheets.append(fine)
                         stamps += fstamps
@@ -3409,10 +3634,49 @@ def main(argv=None):
         os.replace(tmp, a.out)
 
     if a.prewarm is not None:
+        # SPOKEN ALOUD ON STDOUT, because the splash screen is listening.
+        # Evan: "i want it to load DURING THE SPLASH SCREEN. not some fake
+        # it says its loading in the splash screen and there's no time
+        # added to the loading session." A warm that only logged could be
+        # started under the splash but never WAITED on, so the splash was
+        # telling the truth about having started something and nothing
+        # about whether it had finished -- and the globe came up coarse
+        # anyway. These two lines are what let the launcher hold the door
+        # until the world actually has a base under it.
+        last = [0.0]
+
+        def _say(z, done, total, built):
+            now = time.time()
+            if done and done < total and now - last[0] < 0.25:
+                return                       # a line per tile, not per poll
+            last[0] = now
+            print("WARM %d %d %d %d" % (z, done, total, built), flush=True)
+
+        def _level(z, built):
+            print("WARM_LEVEL %d %d" % (z, built), flush=True)
+
         n = prewarm(extent=a.extent, mode=a.sat_mode, ppd=a.sat_ppd,
                     levels=a.prewarm, cache_dir=a.frame_cache,
-                    product=a.sat_product, first=a.prewarm_first)
+                    product=a.sat_product, first=a.prewarm_first,
+                    progress=_say, level_done=_level)
+        print("WARM_DONE %d" % n, flush=True)
         log.info("prewarm: %d new tiles", n)
+        # ...and, ONCE per cache, convert whatever the old PNG encoder left
+        # behind. AFTER the warm and after WARM_DONE, so it can never be on
+        # the splash's critical path: by here the launcher has long since
+        # opened. A warmed cache holds hundreds of records and the deep
+        # levels are rebuilt only when someone looks at that ground, so
+        # without this pass they would ship at four to five times the bytes
+        # essentially forever. Measured on Evan's cache: 538 records, 643 MB
+        # saved, 42 s. The marker keeps it to one run.
+        mark = os.path.join(a.frame_cache or ".", ".webp_recoded")
+        if a.frame_cache and not os.path.exists(mark):
+            try:
+                hit, saved = recode_cache(a.frame_cache)
+                with open(mark, "w", encoding="utf-8") as fh:
+                    fh.write("%d %d\n" % (hit, saved))
+            except Exception:                                # noqa: BLE001
+                log.exception("frame cache: re-encode pass failed")
         _frame_cache_prune(a.frame_cache)
         return 0
     want = tuple(w.strip() for w in a.want.split(","))

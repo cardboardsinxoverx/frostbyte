@@ -1089,7 +1089,14 @@
               draw();
             };
             im.onerror = function () { delete OVIMG[id]; };
-            im.src = "data:image/png;base64," + sh.img;
+            /* PNG's base64 opens "iVBORw0"; WebP is a RIFF container and
+               opens "UklGR". SNIFFED rather than declared, because the
+               frame cache outlives the encoder: a tile built before the
+               imagery sheets moved to WebP is still a valid PNG sitting on
+               disk, and both have to decode in the same bundle. */
+            im.src = "data:image/"
+                     + (sh.img.charAt(0) === "U" ? "webp" : "png")
+                     + ";base64," + sh.img;
           })(pre + j, sheets[j]);
         }
       }
@@ -1142,13 +1149,38 @@
     return OVPX;
   }
 
+  /* WHICH LAYERS MAY BE INTERPOLATED, and why it is not all of them.
+
+     A radar colortable is CATEGORICAL: every colour in it stands for a dBZ
+     band, so a blended edge is a blended threshold and the picture starts
+     asserting reflectivities nobody measured. Radar stays NEAREST, which is
+     the same rule the precip and boxology bands are sampled by.
+
+     Satellite is the opposite kind of quantity and was wearing the radar's
+     rule by accident. GeoColor and the Sandwich are CONTINUOUS-TONE
+     photographs; so is the cloud mode's IR veil. Nearest-sampling a
+     photograph quantises it to whichever source pixel happens to land under
+     each screen pixel, and the sheet and the screen are never on the same
+     lattice -- so a 34 px/deg sheet under a 24 px/deg pane threw away four
+     source pixels in ten and stair-stepped what was left, and the same sheet
+     under a HiDPI pane at 48 px/deg painted every source pixel as a 1.4 px
+     block. That is the "blocky satellite" the fetches were never going to
+     fix: the pixels arrived, and the sampler dropped them on the floor.
+     (Measured against this bundle on 2026-09-07: the sheets are sharp, the
+     screen was not.) */
+  var OV_SMOOTH = {sat: 1};
+  /* Interpolate only on the SETTLED frame. A drag or a wheel burst renders
+     at quarter work already (dragQuality); four taps a pixel there would
+     buy detail nobody can see on a moving planet and cost the fluidity that
+     is the whole point of the cheap frame. Set by the two pixel loops
+     before they run, read by ovAt. */
+  var OV_FINE = false;
+
   /* One key's contribution at (lon, lat), into a SCRATCH array, or null.
 
-     NEAREST, deliberately: a radar colortable is categorical and a smoothed
-     edge is a smoothed threshold -- the same rule the precip and boxology
-     bands are sampled by. One reused array rather than a fresh one per call,
-     for the reason reliefAt gives about returning a number instead of a
-     triple: this runs once per drawn pixel per frame.
+     One reused array rather than a fresh one per call, for the reason
+     reliefAt gives about returning a number instead of a triple: this runs
+     once per drawn pixel per frame.
 
      A covering sheet's answer is FINAL, transparent included. That is the
      whole mechanism by which MRMS masks the worldwide composite. */
@@ -1156,6 +1188,7 @@
   function ovAt(k, lon, lat) {
     var recs = OVPX && OVPX[k];
     if (!recs) return null;
+    var smooth = OV_FINE && OV_SMOOTH[k];
     for (var i = recs.length - 1; i >= 0; i--) {
       var S = recs[i], e = S.ex;
       var fx = (lon - e[0]) / (e[1] - e[0]);
@@ -1169,14 +1202,50 @@
       }
       var fy = (e[3] - lat) / (e[3] - e[2]);
       if (fy < 0 || fy > 1) continue;
-      var x = fx * S.w | 0, y = fy * S.h | 0;
-      if (x >= S.w) x = S.w - 1;
-      if (y >= S.h) y = S.h - 1;
-      var o = (y * S.w + x) * 4;
-      var a = S.d[o + 3];
-      if (!a) return null;                 /* covered, and clear */
-      _ovS[0] = S.d[o]; _ovS[1] = S.d[o + 1]; _ovS[2] = S.d[o + 2];
-      _ovS[3] = a / 255;
+      if (!smooth) {
+        var x = fx * S.w | 0, y = fy * S.h | 0;
+        if (x >= S.w) x = S.w - 1;
+        if (y >= S.h) y = S.h - 1;
+        var o = (y * S.w + x) * 4;
+        var a = S.d[o + 3];
+        if (!a) return null;               /* covered, and clear */
+        _ovS[0] = S.d[o]; _ovS[1] = S.d[o + 1]; _ovS[2] = S.d[o + 2];
+        _ovS[3] = a / 255;
+        return _ovS;
+      }
+      /* BILINEAR, PREMULTIPLIED. Sample centres sit at pixel middles, so
+         the -0.5; clamped at the sheet edge, which is what makes two
+         neighbouring pyramid tiles meet without a seam (they agree on the
+         boundary row to within half a source pixel, well under a screen
+         one at every level the pyramid ships).
+
+         Weighting the colour by each tap's ALPHA is the part that cannot
+         be skipped: a plain four-tap average at the ragged edge of a
+         satellite disk mixes the transparent pixels beyond the limb into
+         the picture and draws a dark fringe all round it. Premultiplied,
+         a transparent neighbour contributes nothing but its absence. */
+      var gx = fx * S.w - 0.5, gy = fy * S.h - 0.5;
+      if (gx < 0) gx = 0; else if (gx > S.w - 1) gx = S.w - 1;
+      if (gy < 0) gy = 0; else if (gy > S.h - 1) gy = S.h - 1;
+      var x0 = gx | 0, y0 = gy | 0;
+      var x1 = x0 + 1 < S.w ? x0 + 1 : S.w - 1;
+      var y1 = y0 + 1 < S.h ? y0 + 1 : S.h - 1;
+      var tx = gx - x0, ty = gy - y0;
+      var w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty);
+      var w01 = (1 - tx) * ty, w11 = tx * ty;
+      var o00 = (y0 * S.w + x0) * 4, o10 = (y0 * S.w + x1) * 4;
+      var o01 = (y1 * S.w + x0) * 4, o11 = (y1 * S.w + x1) * 4;
+      var a00 = S.d[o00 + 3] * w00, a10 = S.d[o10 + 3] * w10;
+      var a01 = S.d[o01 + 3] * w01, a11 = S.d[o11 + 3] * w11;
+      var aa = a00 + a10 + a01 + a11;
+      if (!aa) return null;                /* covered, and clear */
+      _ovS[0] = (S.d[o00] * a00 + S.d[o10] * a10
+                 + S.d[o01] * a01 + S.d[o11] * a11) / aa;
+      _ovS[1] = (S.d[o00 + 1] * a00 + S.d[o10 + 1] * a10
+                 + S.d[o01 + 1] * a01 + S.d[o11 + 1] * a11) / aa;
+      _ovS[2] = (S.d[o00 + 2] * a00 + S.d[o10 + 2] * a10
+                 + S.d[o01 + 2] * a01 + S.d[o11 + 2] * a11) / aa;
+      _ovS[3] = aa / 255;          /* aa is a weighted 0-255 alpha */
       return _ovS;
     }
     return null;
@@ -1388,9 +1457,10 @@
     var og = _flatCv.getContext("2d");
     var img = og.createImageData(dw, dh);
     var d = img.data;
-    /* built (or recalled) once per frame, then one nearest lookup per
-       pixel -- see ovSheet */
+    /* built (or recalled) once per frame, then one lookup per pixel --
+       see ovSheet */
     var ovOn = !!ovSheet();
+    OV_FINE = step === 1;       /* interpolate the sky; see OV_SMOOTH */
     for (var j = 0; j < dh; j++) {
       var lat = view.lat1 - (j + 0.5) / dh * (view.lat1 - view.lat0);
       for (var i = 0; i < dw; i++) {
@@ -1946,6 +2016,12 @@
                && step === 1 && screenPPD > sheetPPD;
     var comp = fine ? null : composite();
     var ovOn = !!ovSheet();     /* one build per frame; see drawFlatField */
+    /* The overlay's own quality gate, and NOT the same test as `fine`
+       above: `fine` asks whether the FIELD is worth sampling by value,
+       which a picture payload can never be. The sky is a picture either
+       way, so it interpolates on any settled frame -- including the
+       bare-relief imagery globe, where the overlay is the entire map. */
+    OV_FINE = step === 1;
     var cd = comp ? comp.px.data : null;
     var cw = comp ? comp.px.width : 0, chh = comp ? comp.px.height : 0;
     /* Render the VISIBLE RECTANGLE, not the whole sphere.
