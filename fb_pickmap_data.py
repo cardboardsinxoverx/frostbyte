@@ -285,10 +285,13 @@ SPECIALTY_MODES = {
                      payload={"kind": "set", "combo": "airsig_region",
                               "value": "global", "rows": ["airsig"]})],
         point=None,
-        idle="AVIATION — AIR/SIGMETs by hazard over FIR lines: click one to "
-             "aim the map row, right-click for its bulletin; zoom in for "
-             "sounding sites and what each field is reporting, a region to "
-             "fly there"),
+        # Tightened to the strip's own width. Naming the station plots cost
+        # this line 235 px more than the narrowest window that ships can
+        # show, and the tail is the half that gets clipped — so the map's
+        # newest trick was the part nobody would have read.
+        idle="AVIATION — AIR/SIGMETs by hazard over FIR lines: click aims "
+             "the row, right-click the bulletin; zoom for soundings and "
+             "station plots, a region to fly there"),
     "Meteograms": dict(
         view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[],
         point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],

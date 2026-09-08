@@ -2265,6 +2265,14 @@ def test_a_sector_pick_aims_the_globe(gui):
                 pass  # the combo cascades may object to a bare info dict...
     finally:
         gui.satrad_globe = old
+        # ...and put the VIEW back with it. A pick rehomes the globe, and
+        # with a stub standing in for one _apply_satrad_view reads the tab
+        # as globe-up and fronts both hosts. Restoring the attribute alone
+        # left the launcher — which is module-scoped, so it is the same
+        # launcher the next test reads — showing globe hosts with no globe
+        # in them, which is exactly what the next test asserts cannot
+        # happen. It has been failing on this since it was written.
+        gui._apply_satrad_view()
     # ...but the aim must have ridden along regardless
     assert [-140.0, -90.0, 10.0, 45.0] in aimed
     assert [-100.0, -90.0, 30.0, 40.0] in aimed

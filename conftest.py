@@ -40,6 +40,35 @@ import os
 if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# ...and the same problem from a third direction, with a quieter symptom.
+#
+# Qt requires QtWebEngineWidgets to be imported BEFORE any QCoreApplication
+# exists ("...or Qt.AA_ShareOpenGLContexts must be set"). Several test modules
+# build a QApplication at import, and the first of them alphabetically
+# (test_airsig_live) is collected long before anything imports frostbyte_gui —
+# so by the time frostbyte_gui ran its own guarded WebEngine import, that
+# import could only fail. It fails QUIETLY: the module sets HAVE_WEBENGINE
+# False and carries on, which is right for an install with no WebEngine and
+# wrong here, where the bindings are sitting on disk.
+#
+# The cost was invisible. Every `if not HAVE_WEBENGINE: pytest.skip()` in the
+# suite took the skip, so the globe, the product web views and the school
+# pages went unexercised for the whole run; the one WebEngine test with no
+# such guard (satrad's boot warm) simply failed, and failed only in a full
+# run, which is what made it look like flaky ordering rather than a suite
+# running with a third of its subject switched off.
+#
+# So the import happens HERE, in the one file that is imported before any test
+# module. Same Chromium flag frostbyte_gui sets for the same reason, set first
+# because it too must precede the import. Guarded: an environment genuinely
+# without the bindings is still a legitimate one, and it keeps the old
+# behaviour.
+os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+try:
+    import PyQt6.QtWebEngineWidgets                          # noqa: F401
+except Exception:                                            # noqa: BLE001
+    pass
+
 
 def _top_level_body(tree):
     """Module-level statements, descending into `if`/`try`/`with`/loops but NOT
