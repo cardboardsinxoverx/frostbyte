@@ -62,10 +62,11 @@ from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
 from PyQt6.QtGui import (QBrush, QColor, QPainter, QPen, QPixmap, QFont,
                         QFontMetricsF, QCursor, QPainterPath, QPolygonF)
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGraphicsEllipseItem,
-    QGraphicsItem, QGraphicsPolygonItem, QGraphicsRectItem, QGraphicsScene,
-    QGraphicsSimpleTextItem, QGraphicsView, QHBoxLayout, QLabel, QMenu,
-    QPushButton, QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
+    QGraphicsEllipseItem, QGraphicsItem, QGraphicsPolygonItem,
+    QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
+    QHBoxLayout, QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QSlider,
+    QVBoxLayout, QWidget,
 )
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1741,6 +1742,7 @@ class MapPlayerControls(QFrame):
     sig_speed_changed = pyqtSignal(int)      # delay ms
     sig_frames_count_changed = pyqtSignal(int)
     sig_stride_changed = pyqtSignal(int)
+    sig_save_requested = pyqtSignal(str)     # "frame" | "gif" | "mp4"
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1848,6 +1850,35 @@ class MapPlayerControls(QFrame):
         self.btn_mode.setStyleSheet(btn_style)
         self.btn_mode.setFixedWidth(30)
         lay.addWidget(self.btn_mode)
+
+        # KEEP WHAT IS ON THE SCREEN. Everything else in this bar is about
+        # looking; this is the one control that takes something away with
+        # you, so it sits at the end of the row rather than among the
+        # transport keys where it would be pressed by accident.
+        #
+        # A menu rather than a plain button because "download" is genuinely
+        # two questions on an animation player -- the frame you are looking
+        # at, or the whole loop -- and guessing one of them wrong means the
+        # reader waits out an encode for the wrong thing.
+        self.btn_save = QPushButton("⤓")
+        self.btn_save.setToolTip("Save the current frame, or the whole loop")
+        self.btn_save.setStyleSheet(btn_style)
+        # Wider than the other icon keys: Qt draws its own menu chevron
+        # beside the glyph on a button that carries a QMenu, and at the 30
+        # the transport keys use the two sit on top of each other.
+        self.btn_save.setFixedWidth(42)
+        self._save_menu = QMenu(self)
+        self.act_save_frame = self._save_menu.addAction("This frame (PNG)")
+        self.act_save_gif = self._save_menu.addAction("The loop (animated GIF)")
+        self.act_save_mp4 = self._save_menu.addAction("The loop (MP4)")
+        self.act_save_frame.triggered.connect(
+            lambda: self.sig_save_requested.emit("frame"))
+        self.act_save_gif.triggered.connect(
+            lambda: self.sig_save_requested.emit("gif"))
+        self.act_save_mp4.triggered.connect(
+            lambda: self.sig_save_requested.emit("mp4"))
+        self.btn_save.setMenu(self._save_menu)
+        lay.addWidget(self.btn_save)
 
         self.frame_label = QLabel("1 / 1")
         self.frame_label.setStyleSheet(f"color:{PAL['text']}; font-size:11px; font-weight:bold;")
@@ -5117,6 +5148,91 @@ def nearest_overlay(frames, when):
     return best if best is not None else frames[-1][1]
 
 
+def _qimage_to_array(qimg):
+    """One QImage as an (H, W, 3) uint8 RGB array.
+
+    Through RGBA8888 and the image's own bytesPerLine, because Qt PADS its
+    scanlines to a 4-byte boundary: reading the buffer as width*4 gives a
+    picture that shears further left on every row for any width the padding
+    actually bites on."""
+    import numpy as np
+    from PyQt6.QtGui import QImage
+    im = qimg.convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h, stride = im.width(), im.height(), im.bytesPerLine()
+    ptr = im.constBits()
+    ptr.setsize(im.sizeInBytes())
+    a = np.frombuffer(bytes(ptr), dtype=np.uint8)
+    return a.reshape(h, stride // 4, 4)[:, :w, :3].copy()
+
+
+def _write_gif(imgs, path, per_ms):
+    """The loop as an animated GIF, at the speed it was being watched.
+
+    GIF is 256 colours a frame, which a satellite IR enhancement will band --
+    that is the format, not a bug in the write, and it is why the MP4 option
+    sits next to it. Quantised per frame with a shared adaptive palette so
+    the banding at least does not CRAWL between frames."""
+    from PIL import Image
+    frames = [Image.fromarray(_qimage_to_array(q)) for q in imgs]
+    pal = frames[0].quantize(colors=255, method=Image.MEDIANCUT)
+    out = [f.quantize(palette=pal, dither=Image.FLOYDSTEINBERG)
+           for f in frames]
+    out[0].save(path, save_all=True, append_images=out[1:],
+                duration=int(per_ms), loop=0, optimize=False, disposal=2)
+
+
+def _ffmpeg_exe():
+    """The ffmpeg binary, or "" -- imageio_ffmpeg ships one, and a system
+    install answers just as well. Probed rather than assumed so the menu can
+    say what is missing instead of failing at the end of an encode."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:                                        # noqa: BLE001
+        pass
+    import shutil
+    return shutil.which("ffmpeg") or ""
+
+
+def _write_mp4(imgs, path, per_ms, exe):
+    """The loop as H.264, fed to ffmpeg on a pipe.
+
+    Piped rather than written out as a folder of PNGs first: a 96-frame loop
+    at full sector size is most of a gigabyte on disk for a file that is
+    about to be a few megabytes, and the temp directory is not the reader's
+    to spend.
+
+    Dimensions are forced EVEN -- yuv420p halves both axes for chroma, and
+    an odd width makes libx264 refuse the stream outright."""
+    import subprocess
+    a0 = _qimage_to_array(imgs[0])
+    h, w = a0.shape[0] & ~1, a0.shape[1] & ~1
+    fps = max(1.0, min(60.0, 1000.0 / max(1, int(per_ms))))
+    cmd = [exe, "-y", "-loglevel", "error",
+           "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{w}x{h}", "-r", f"{fps:.3f}", "-i", "-",
+           "-an", "-vcodec", "libx264", "-preset", "veryfast",
+           "-crf", "18", "-pix_fmt", "yuv420p", path]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    try:
+        for q in imgs:
+            arr = _qimage_to_array(q)
+            if arr.shape[0] < h or arr.shape[1] < w:
+                continue          # a frame off a different grid; skip it
+            proc.stdin.write(arr[:h, :w, :].tobytes())
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:                                    # noqa: BLE001
+            pass
+    err = proc.stderr.read().decode("utf-8", "replace")
+    proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(err.strip()[:300] or "ffmpeg failed")
+
+
 def _anim_frame_ts(frame):
     """The slot timestamp of one player frame, or "".
 
@@ -5241,6 +5357,7 @@ class _MapImageryMixin:
             bar.sig_speed_changed.connect(self._on_player_speed_changed)
             bar.sig_frames_count_changed.connect(self._on_player_frames_count_changed)
             bar.sig_stride_changed.connect(self._on_player_stride_changed)
+            bar.sig_save_requested.connect(self._on_player_save_requested)
 
     # -- auto-reload -------------------------------------------------------
     # The map used to sit at whatever frame it fetched when you opened the tab:
@@ -5489,6 +5606,136 @@ class _MapImageryMixin:
 
     def _on_player_stride_changed(self, stride):
         self._anim_stride = stride
+
+    # -- taking it with you ------------------------------------------------
+    def _save_stem(self):
+        """A filename that says what the picture IS, without punctuation a
+        filesystem will argue about: bird, product and the frame's own slot
+        time, which is the only part that makes two saves of the same view
+        different files."""
+        bits = []
+        try:
+            bits.append(self.bird_combo.currentText())
+        except Exception:                                    # noqa: BLE001
+            pass
+        try:
+            bits.append(preview_product_label(
+                self._imagery_ids_for_bird(bits[0])[0], self._product_code))
+        except Exception:                                    # noqa: BLE001
+            pass
+        frames = getattr(self, "_anim_frames", None) or []
+        idx = min(getattr(self, "_anim_idx", 0), max(0, len(frames) - 1))
+        ts = _anim_frame_ts(frames[idx]) if frames else ""
+        bits.append(ts or time.strftime("%Y%m%d%H%M"))
+        stem = "_".join(b for b in bits if b)
+        keep = []
+        for ch in stem:
+            keep.append(ch if (ch.isalnum() or ch in "-_") else
+                        ("_" if ch in " ·/\\:" else ""))
+        return "".join(keep).strip("_") or "sector_map"
+
+    def _frame_images(self):
+        """The player's frames as QImages, oldest first -- the MAIN map's
+        image from each. A frame carries one pair per panel (the radar
+        insets ride along); the first is the map this window is about."""
+        out = []
+        for fr in (getattr(self, "_anim_frames", None) or []):
+            pairs = fr[0] if isinstance(fr, tuple) else None
+            if not pairs:
+                continue
+            img = pairs[0][1] if isinstance(pairs[0], tuple) else None
+            if img is not None and not img.isNull():
+                out.append(img)
+        return out
+
+    def _on_player_save_requested(self, kind):
+        """⤓ — write the current frame, or the loop, where the reader says.
+
+        Deliberately a FILE DIALOG rather than a silent drop into the output
+        tree. The rest of the suite auto-saves what it renders because the
+        render was the point; this button is the reader deciding to keep
+        something they were already looking at, and where it goes is part of
+        that decision. The dialog opens on the output tree anyway, so
+        agreeing with the house scheme is one keypress.
+        """
+        imgs = self._frame_images()
+        if not imgs:
+            self._set_caption(note="Nothing to save yet — the map is still "
+                                   "loading.")
+            return
+        idx = min(getattr(self, "_anim_idx", 0), len(imgs) - 1)
+        try:
+            import fb_paths
+            start = fb_paths.output_dir("sector_map")
+        except Exception:                                    # noqa: BLE001
+            start = os.path.expanduser("~")
+        stem = self._save_stem()
+
+        if kind == "frame":
+            path, _f = QFileDialog.getSaveFileName(
+                self, "Save this frame", os.path.join(start, stem + ".png"),
+                "PNG image (*.png)")
+            if not path:
+                return
+            ok = imgs[idx].save(path, "PNG")
+            self._set_caption(note=(f"Saved {os.path.basename(path)}" if ok
+                                    else "Could not write that file."))
+            return
+
+        if len(imgs) < 2:
+            self._set_caption(note="Only one frame has landed — there is no "
+                                   "loop to save yet.")
+            return
+        # The animation is written at the speed it is being WATCHED at, so
+        # what lands on disk is the thing the reader was looking at rather
+        # than a default cadence they then have to re-find.
+        try:
+            per_ms = max(20, int(self._anim_timer.interval()))
+        except Exception:                                    # noqa: BLE001
+            per_ms = 250
+
+        if kind == "gif":
+            path, _f = QFileDialog.getSaveFileName(
+                self, "Save the loop", os.path.join(start, stem + ".gif"),
+                "Animated GIF (*.gif)")
+            if not path:
+                return
+            self._set_caption(note=f"Writing {len(imgs)} frames…")
+            QApplication.processEvents()
+            try:
+                _write_gif(imgs, path, per_ms)
+            except Exception as e:                           # noqa: BLE001
+                print("[sector_map] gif save failed:", e, file=sys.stderr)
+                self._set_caption(note=f"Could not write the GIF ({type(e).__name__}).")
+                return
+            self._set_caption(note=f"Saved {os.path.basename(path)} "
+                                   f"({len(imgs)} frames)")
+            return
+
+        if kind == "mp4":
+            exe = _ffmpeg_exe()
+            if not exe:
+                # Said plainly, with the fix, rather than a dead menu item:
+                # the GIF path needs nothing extra and is right there.
+                self._set_caption(
+                    note="MP4 needs ffmpeg — `pip install imageio-ffmpeg`. "
+                         "The GIF option works without it.")
+                return
+            path, _f = QFileDialog.getSaveFileName(
+                self, "Save the loop", os.path.join(start, stem + ".mp4"),
+                "MP4 video (*.mp4)")
+            if not path:
+                return
+            self._set_caption(note=f"Encoding {len(imgs)} frames…")
+            QApplication.processEvents()
+            try:
+                _write_mp4(imgs, path, per_ms, exe)
+            except Exception as e:                           # noqa: BLE001
+                print("[sector_map] mp4 save failed:", e, file=sys.stderr)
+                self._set_caption(note=f"Could not write the MP4 ({type(e).__name__}).")
+                return
+            self._set_caption(note=f"Saved {os.path.basename(path)} "
+                                   f"({len(imgs)} frames)")
 
     def _anim_step(self):
         frames = getattr(self, "_anim_frames", None)
