@@ -4450,21 +4450,69 @@
     }
   }
 
+  /* How much furniture is parked over the BOTTOM of the canvas, in canvas
+     pixels.
+
+     The plates are absolutely positioned at bottom:0 and sized by their
+     own content -- #animbar is a valid/product line plus a scrub row, and
+     it grows when the product name wraps -- so their height is a DOM
+     measurement, never a constant. It has to be scaled by the device
+     ratio for the same reason chromeBoxes scales its rects: CSS pixels
+     and canvas pixels are the same number only at 1x, and everything
+     drawn here is in canvas pixels.
+
+     That mismatch is the bug this replaces. The mark was placed at a flat
+     H - 72, which reads as "72 px above the bottom" and is only that on a
+     1x display; at 2x it is 36 CSS px, which is INSIDE a 44 px animation
+     bar, so the wordmark slid under the black bar and was clipped by it.
+     Measured, it clears at any ratio and any bar height. */
+  function bottomChromePx() {
+    var r0 = cv.getBoundingClientRect();
+    if (!r0.height) return 0;
+    var sy = cv.height / r0.height;
+    var most = 0;
+    var ids = ["animbar", "hud"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el) continue;
+      /* display:none plates measure 0x0, so the height test covers both */
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || !r.height) continue;
+      most = Math.max(most, r.height * sy);
+    }
+    return most;
+  }
+
   /* The translucent corner mark the imagery pages wear, COD-style --
-     bottom left, above the animation bar, part of the canvas so an
-     export keeps it. */
+     bottom left, ABOVE whatever bottom plate is up, part of the canvas so
+     an export keeps it. */
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
     if (!(OV && OV.sat && OV.sat.opaque && LY.sat)) return;
     ctx.save();
     ctx.globalAlpha = 0.32;
-    ctx.font = "bold 15px 'DejaVu Sans Mono',Consolas,monospace";
+    /* 15 CSS px, whatever the device ratio. A flat 15 canvas px is 15 CSS
+       px only at 1x and shrinks to seven and a half at 2x -- the same
+       units confusion as the placement below, just in the other
+       direction, where it made the mark tiny instead of buried. */
+    var r0 = cv.getBoundingClientRect();
+    var sy = (r0.height ? cv.height / r0.height : 1);
+    var px = Math.max(11, Math.round(15 * sy));
+    ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
     ctx.shadowColor = "rgba(0,0,0,.8)";
     ctx.shadowBlur = 3;
     ctx.fillStyle = "#dff4fb";
-    ctx.fillText("FrostByte", 14, H - 72);
+    /* A HALF-LINE OF AIR above the plate, measured off the plate rather
+       than counted down from the bottom of the canvas. 1.5x the text size
+       puts the baseline clear by about 20 CSS px and the descenders by
+       fifteen, which is where the mark sat at 1x before -- so this looks
+       the same on a normal display and stops being swallowed on a HiDPI
+       one. Floored at the text height so a pane too short to hold both
+       still shows the mark rather than drawing it off the top. */
+    var y = H - bottomChromePx() - Math.round(px * 1.5);
+    ctx.fillText("FrostByte", Math.round(px * 0.9), Math.max(px, y));
     ctx.restore();
   }
 
