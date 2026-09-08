@@ -287,7 +287,8 @@ SPECIALTY_MODES = {
         point=None,
         idle="AVIATION — AIR/SIGMETs by hazard over FIR lines: click one to "
              "aim the map row, right-click for its bulletin; zoom in for "
-             "sounding sites, a region to fly there"),
+             "sounding sites and what each field is reporting, a region to "
+             "fly there"),
     "Meteograms": dict(
         view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[],
         point=dict(targets=["fcst_meteo_loc", "gefs_plume_loc"],

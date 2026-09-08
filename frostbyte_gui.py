@@ -153,6 +153,13 @@ try:
     import fb_airsig_live
 except Exception:
     fb_airsig_live = None
+# The decoded METARs the Aviation picker plots ON its airport dots — the
+# surface chart's station model, at the field you are about to ask for a
+# sounding from. Guarded like the rest: without it the dots are dots.
+try:
+    import fb_metar_live
+except Exception:
+    fb_metar_live = None
 # The raw observation behind a plotted station, for the meso globe's
 # right-click. Guarded like the rest: without it the point window still
 # shows everything the page sent, minus the station's own report.
@@ -1981,6 +1988,21 @@ SPECIALTY_STORMS_FRESH_S = 5 * 60
 # continuously, so this sits on the storms' five-minute beat: two small JSON
 # fetches, and the polygons are what the tab exists to show.
 AIRSIG_FRESH_S = 5 * 60
+
+# How stale the station models on the Aviation picker's airports may get
+# before the next look re-asks the AWC. A METAR is issued hourly and amended
+# between, so five minutes is well inside the report's own beat — this is
+# about not asking twice for the same frame while a hand moves the globe.
+METAR_FRESH_S = 5 * 60
+# How many airports one refresh will name. The map draws far fewer once the
+# models are packed, but the ones it had no room for are exactly what a small
+# spin brings into frame — so the request covers the whole frame and then
+# some, and moving around inside it costs nothing.
+METAR_MAX_IDS = 400
+# How much of the frame may be airports the last fetch did not name before
+# the next settle re-asks. A drag pauses often and slides the frame by a few
+# fields each time; a real move changes a real fraction of them.
+METAR_NEW_IDS_SLACK = 0.15
 
 # Worker threads that were still running when the window closed. They are
 # reparented out of the window and parked here so Python does not collect
@@ -22174,6 +22196,10 @@ class WeatherLauncherApp(QMainWindow):
         panel.map.picked.connect(self._on_specialty_picked)
         panel.map.pointPicked.connect(self._on_specialty_point)
         panel.map.detailRequested.connect(self._on_specialty_detail)
+        # Station models are fetched for the frame on screen, so the map has
+        # to say when the frame moved -- a spin over the Rockies must not
+        # keep plotting the obs the last look at the Gulf came back with.
+        panel.map.viewChanged.connect(self._on_specialty_view)
         self._specialty_panel = panel
         self._specialty_armed = {}
         self._specialty_mode = None
@@ -22187,6 +22213,13 @@ class WeatherLauncherApp(QMainWindow):
         self._airsig_feats = []
         self._airsig_at = 0.0
         self._airsig_busy = False
+        # And what those airports are REPORTING: {ICAO: ob} for the fields
+        # the last fetch named, filled off-thread by _metar_refresh and read
+        # by _specialty_station_obs.
+        self._metar_obs = {}
+        self._metar_ids = set()
+        self._metar_at = 0.0
+        self._metar_busy = False
         v.addWidget(panel)
         # Kept so a rail-style sub-tab can borrow the panel and give it back
         # (see _rehome_specialty_map): the card is what gets hidden while the
@@ -22227,6 +22260,7 @@ class WeatherLauncherApp(QMainWindow):
         if not mode:
             panel.map.set_features([])
             panel.map.set_legend([])
+            panel.map.set_station_obs({})
             panel.map.set_context_lines(())
             panel.map.set_projection("flat")
             panel.map.set_point_mode(None)
@@ -22263,6 +22297,14 @@ class WeatherLauncherApp(QMainWindow):
         features += self._specialty_skewt_dots(name)
         features += self._specialty_airsig_hazards(name)
         panel.map.set_features(features)
+        # The models ride on the dots, so they are set alongside them: the
+        # cache is whatever the last fetch left, and _metar_refresh decides
+        # whether this look at the tab costs the AWC a request.
+        if name == "Aviation":
+            self._metar_refresh()
+            panel.map.set_station_obs(self._specialty_station_obs())
+        else:
+            panel.map.set_station_obs({})
         panel.map.set_legend(self._specialty_airsig_legend(name))
         panel.map.set_context_lines(self._specialty_fir_lines(name))
         panel.map.set_idle_text(mode["idle"])
@@ -22414,6 +22456,115 @@ class WeatherLauncherApp(QMainWindow):
                              "lat": lat, "lon": lon, "place": place}))
         self._skewt_dots = dots
         return dots
+
+    # -- what the airports are reporting ----------------------------------
+    def _specialty_station_obs(self):
+        """{dot key: ob} for every sounding site with a current METAR.
+
+        The dots are keyed 'sk:<code>' by the table they came from and the
+        reports come back keyed by ICAO, which for a station like OUN (the
+        office) or 06D (a BUFKIT field) is not the same string — so the
+        match is made through the payload's own `icao`, which both tables
+        already carry. A site with no current report simply stays a dot.
+        """
+        obs = getattr(self, "_metar_obs", None)
+        if not obs:
+            return {}
+        out = {}
+        for d in (getattr(self, "_skewt_dots", None) or []):
+            ob = obs.get(str(d.payload.get("icao") or "").upper())
+            if ob is not None:
+                out[d.key] = ob
+        return out
+
+    def _metar_wanted_ids(self):
+        """The ICAO ids of the airports on screen, nearest the middle of the
+        frame first — what a refresh should ask the AWC for.
+
+        Empty until the map has room for station models, so opening the tab
+        on a whole globe costs no request: the map itself decides that, in
+        visible_dots, because it is the one that knows how much room a
+        station has at this zoom in this panel.
+        """
+        panel = getattr(self, "_specialty_panel", None)
+        if panel is None or fb_pickmap is None:
+            return []
+        seen, ids = set(), []
+        for d in panel.map.visible_dots(limit=METAR_MAX_IDS):
+            icao = str((d.payload or {}).get("icao") or "").strip().upper()
+            if icao and icao not in seen:
+                seen.add(icao)
+                ids.append(icao)
+        return ids
+
+    def _metar_refresh(self, _box=None, force=False):
+        """Keep the Aviation map's station models current, off the GUI
+        thread.
+
+        FETCHED BY NAME, not by box. The AWC's box query decides for itself
+        how many stations a big frame deserves and thins accordingly, which
+        would leave the map plotting whichever fields the feed felt like
+        mentioning; the map knows exactly which airports it is showing, so
+        it asks for those. The same cache discipline as the hazards — a
+        background pass fills it, the paint only reads — plus one guard the
+        hazards do not need: a spin that brings new airports into frame
+        re-asks even while the last answer is still fresh, because "current"
+        and "about what you are looking at" are two different questions.
+        """
+        import time
+        if fb_metar_live is None or getattr(self, "_metar_busy", False):
+            return
+        panel = getattr(self, "_specialty_panel", None)
+        if panel is None:
+            return
+        ids = self._metar_wanted_ids()
+        if not ids:
+            return                         # no room for models; no request
+        want = set(ids)
+        fresh = time.time() - getattr(self, "_metar_at", 0.0) < METAR_FRESH_S
+        if not force and fresh and self._metar_covered(want):
+            return
+
+        def _work():
+            return fb_metar_live.fetch_obs(ids=ids)
+
+        def _done(result):
+            self._metar_busy = False
+            if not isinstance(result, dict) or not result:
+                return                     # the feed is down; keep the old
+            self._metar_at = time.time()
+            self._metar_ids = want
+            # Replace rather than merge: a station that has dropped off the
+            # wire should go back to being a dot, and merging would leave
+            # this morning's barb on it until the app restarted.
+            self._metar_obs = result
+            if self._specialty_mode == "Aviation":
+                panel.map.set_station_obs(self._specialty_station_obs())
+
+        self._metar_busy = True
+        self._run_ai(_work, _done)
+
+    def _metar_covered(self, want):
+        """True when the reports in hand still answer for the airports on
+        screen.
+
+        MOSTLY, not exactly. A hand on the globe emits a settle every time
+        it pauses, and a frame that has slid by a few airports is still the
+        frame those reports were fetched for — insisting on every id would
+        turn a slow drag across the country into a request per pause. A real
+        move brings in a real fraction of new fields and re-asks.
+        """
+        had = getattr(self, "_metar_ids", set())
+        if not had or not want:
+            return False
+        return len(want - had) <= METAR_NEW_IDS_SLACK * len(want)
+
+    def _on_specialty_view(self, _box):
+        """The hub's map settled somewhere new. Only Aviation asks the AWC
+        what its airports are doing; every other mode's map is regions and
+        storms, which do not move with the frame."""
+        if self._specialty_mode == "Aviation":
+            self._metar_refresh()
 
     # -- the Aviation map's live AIR/SIGMETs ------------------------------
     def _specialty_airsig_hazards(self, mode_name):
