@@ -4044,7 +4044,7 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
 
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
-                           num_frames=6, cache_only=False):
+                           num_frames=6, cache_only=False, progress=None):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
 
@@ -4090,10 +4090,30 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
         # Nothing to overlap: these are file reads and warps, and the pool
         # would only add threads to contend for the same CPU.
         return [f for f in (_one(ts) for ts in ts_subset) if f is not None]
+
+    # COUNTED AS THEY LAND, because a 48-frame loop off a shared public
+    # service is a minute of silence otherwise and the reader has no way to
+    # tell it from a hang. The callback runs on the pool's threads, so it
+    # must do nothing but hand the number somewhere thread-safe -- the one
+    # caller emits a Qt signal, which is exactly that.
+    done, seen = [0], threading.Lock()
+
+    def _counted(ts):
+        got = _one(ts)
+        if progress is not None:
+            with seen:
+                done[0] += 1
+                n = done[0]
+            try:
+                progress(n, len(ts_subset))
+            except Exception:                                # noqa: BLE001
+                pass            # a broken readout must not lose the frame
+        return got
+
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(
             max_workers=min(_SLIDER_LOOP_WORKERS, len(ts_subset))) as pool:
-        return [f for f in pool.map(_one, ts_subset) if f is not None]
+        return [f for f in pool.map(_counted, ts_subset) if f is not None]
 
 
 # --- more than one disk under one map ---------------------------------------
@@ -4387,10 +4407,16 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
 
 
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
-                                 num_frames=6, cache_only=False):
-    """fetch_map_imagery_loop with the same geometry blend, frame by frame."""
+                                 num_frames=6, cache_only=False,
+                                 progress=None):
+    """fetch_map_imagery_loop with the same geometry blend, frame by frame.
+
+    `progress(done, total)` reports the PRIMARY bird's frames only. The
+    blend birds behind it are a minority of the wait and counting them
+    would make the number run backwards when a second bird joins."""
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
-                                  num_frames=num_frames, cache_only=cache_only)
+                                  num_frames=num_frames, cache_only=cache_only,
+                                  progress=progress)
     if not base or len(ids) < 2:
         return base
     h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
@@ -5084,6 +5110,11 @@ class _ImagerySignals(QObject):
     Payload: (list of (MapPanel, QImage), caption, token) -- QImage is safe to
     build off-thread, QPixmap is not, so the drape itself happens in the slot."""
     ready = pyqtSignal(object, str, int)
+    # A word about a fetch still running, on the same token so a superseded
+    # one cannot talk over its replacement. Separate from `ready` because it
+    # carries NO frames: emitting a progress note through ready would have
+    # _on_imagery_ready adopt it as the animation and throw the loop away.
+    note = pyqtSignal(str, int)
 
 
 class _MapImageryMixin:
@@ -5146,6 +5177,7 @@ class _MapImageryMixin:
             return
         self._img_sig = _ImagerySignals()
         self._img_sig.ready.connect(self._on_imagery_ready)
+        self._img_sig.note.connect(self._on_imagery_note)
         self._img_token = 0
         self._img_want = None      # what the draped imagery currently shows
         self._img_cache = OrderedDict()   # want -> (QImage, caption, monotonic)
@@ -5353,11 +5385,54 @@ class _MapImageryMixin:
             bar.set_playing(False)
 
     # -- animation player handlers -----------------------------------------
+    # The caption's note line has two independent authors (see _set_caption):
+    # this one and the selection. Naming the string lets the arming note be
+    # taken back without stepping on a note the selection put there -- e.g.
+    # "this floater has no box", which is still true after the loop lands.
+    _ARMED_NOTE = "▶ armed — playing as soon as the loop lands."
+
     def _on_player_play_toggled(self, playing):
-        if playing and getattr(self, "_anim_frames", None):
-            self._anim_timer.start()
-        else:
+        """▶ / ❚❚.
+
+        PRESSED BEFORE THE LOOP HAS LANDED, IT ARMS. The panel drapes a
+        single still first and fetches the animation behind it (see
+        _refresh_imagery), so for the first stretch after a pick there is
+        exactly one frame. The old test here was `_anim_frames` truthy,
+        which a one-frame list satisfies -- so ▶ started the timer, every
+        tick stepped (idx + stride) % 1 back to the same frame, and the
+        button sat there reading ❚❚ over a picture that never moved.
+        Evan: "clicking play here, it doesn't work immediately. it takes a
+        while for it to work and nothing is going on in the terminal
+        either." It was not slow to react; it had already reacted, to
+        nothing.
+
+        So a press with no loop yet sets the same _resume_play latch a
+        fetch-interrupted playback uses, and _on_imagery_ready starts the
+        animation the moment real frames arrive. Pressing again before
+        that disarms it, because a button that cannot be un-pressed is its
+        own bug."""
+        frames = getattr(self, "_anim_frames", None) or []
+        if not playing:
+            if self._resume_play and \
+                    getattr(self, "_cap_note", "") == self._ARMED_NOTE:
+                self._set_caption(note="")
+            self._resume_play = False       # cancels an armed play too
             self._anim_timer.stop()
+            return
+        if len(frames) > 1:
+            self._anim_timer.start()
+            return
+        # Nothing to run yet: arm, and say so where the reader is looking.
+        self._resume_play = True
+        self._anim_timer.stop()
+        # The note slot has one line and two authors. The SELECTION's note
+        # ("this floater has no box") outranks this one -- it explains why
+        # there may be nothing to play at all -- so the arming message only
+        # takes the slot when it is free. The base line is saying "loading
+        # the loop… n/m" either way, which is the part that answers "is
+        # anything happening".
+        if not getattr(self, "_cap_note", ""):
+            self._set_caption(note=self._ARMED_NOTE)
 
     def _on_player_frame_changed(self, idx):
         frames = getattr(self, "_anim_frames", None)
@@ -5505,6 +5580,24 @@ class _MapImageryMixin:
         self._img_landed = True
         self._set_caption(base=caption)
 
+    def _on_imagery_note(self, text, token):
+        """A progress line from a fetch that is still running.
+
+        Caption only -- it must never touch _anim_frames, so a loop landing
+        a millisecond later is not competing with it."""
+        if token != getattr(self, "_img_token", -1):
+            return
+        try:
+            self._set_caption(base=text)
+        except RuntimeError:
+            pass                            # the panel went away mid-fetch
+
+    def _emit_note(self, text, token):
+        try:
+            self._img_sig.note.emit(text, token)
+        except Exception:                                    # noqa: BLE001
+            pass
+
     def _emit_imagery(self, pairs, caption, token):
         """Worker-thread helper for multi-map fetches (the radar insets): drape
         what has landed so far without waiting for the rest."""
@@ -5540,6 +5633,8 @@ class _MapImageryMixin:
             if bar is not None:
                 bar.set_playing(True)
             self._anim_timer.start()
+            if getattr(self, "_cap_note", "") == self._ARMED_NOTE:
+                self._set_caption(note="")  # the promise has been kept
 
     # -- caption line under the map ----------------------------------------
     # Two independent authors: the imagery fetch (source + timestamp) and the
@@ -6139,8 +6234,25 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     self._emit_imagery(
                         [(pairs, f"{cap}  ·  loading the loop…", strip)],
                         "", token)
+            # The wait the reader actually feels. n_frames is whatever the
+            # player's count combo says -- 48 and 96 are on that menu -- and
+            # every one of them is a tile block off CIRA, so this is the
+            # stretch where the panel used to go quiet with a single still
+            # up and a play button that did nothing.
+            base_cap = (f"{bird} · "
+                        f"{preview_product_label(ids[0], product)}")
+
+            def _tick(done_n, total_n):
+                self._emit_note(
+                    f"{base_cap}  ·  loading the loop… {done_n}/{total_n}",
+                    token)
+                if done_n == 1 or done_n == total_n:
+                    print(f"[sector_map] loop {ids[0]} {product or 'default'}: "
+                          f"{done_n}/{total_n} frames", file=sys.stderr)
+
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
-                                                    product, num_frames=n_frames)
+                                                    product, num_frames=n_frames,
+                                                    progress=_tick)
             if not raw_loop:
                 # The still may already be up; don't paint over it with an
                 # error the map has just disproved.
