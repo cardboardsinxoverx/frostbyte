@@ -4861,48 +4861,66 @@ class StormGlobeWindow(QWidget):
         super().closeEvent(ev)
 
 
-class LiveSkyPanel(QWidget):
-    """The Space & Astro tab's map: the sky over the user's own spot.
+class SpaceViewPanel(QWidget):
+    """The Space & Astro tab's map: whichever of its pages you asked for.
 
-    THE TAB'S MAP IS THE SKY NOW, the way Tropical's is the storm globe and
-    Satellite & Radar's is the imagery globe. The shared picker's job on
-    this tab was to answer "where" — click to set the Astro location, click
-    a pole for the aurora disc — and this answers it with the actual sky
-    over that spot, an earth beside it you can drag the observer around on,
-    and a rail that runs the whole thing forward a day. The picker is one
-    button away (the rail's 🗺 Picker toggle, beside Hide map) for the two
-    things it still does better: naming an aurora hemisphere, and filling
-    the location box without typing.
+    THE TAB'S MAP IS ONE OF ITS OWN PRODUCTS, the way Tropical's is the
+    storm globe and Satellite & Radar's is the imagery globe. It opens on
+    the sky over the reader's own spot, and the rail's buttons swap it for
+    the aurora/HF globe or the space-weather dashboard.
 
-    WHY IT IS CHEAP ENOUGH TO BE THE DEFAULT. The page is SELF-CONTAINED and
-    static once built: no overlay wire, no refresh loop, no subprocess left
-    running — which is the whole difference from the two globes above, both
-    of which carry live raster layers on their own clocks. What it costs is
-    one build (a couple of seconds, mostly writing 10 MB of coastlines) and
-    then a file:// load. So it is built LAZILY on first arrival and reused
-    until it goes stale. It also needs no NETWORK: ephem, the star catalogue
-    and the coastlines are all on disk, which is a thing none of the other
-    three embedded maps can say.
+    WHY THE BUTTONS DRIVE THIS RATHER THAN A JOB CARD. Evan: "I'd like for
+    these buttons here to push a new view to the main GUI, not having to
+    find it in the jobs section." A job card is the right home for a
+    product that ENDS in a file — a PNG you keep, a batch of them. These
+    three end in a page you LOOK at, and routing them through the jobs list
+    made you find the card, find its button, and get a second window, to
+    see something the tab already had a place for. So the build still runs
+    as a subprocess and still narrates itself, but it narrates onto this
+    panel's status line and lands in this panel's view.
 
-    WHAT MAKES IT STALE. The payload's clock window runs ±24 h about the
-    build, so an old page still DRAWS correctly — what rots is where "now"
-    sits on the rail. An hour is the tolerance: past that the rail's now
-    mark is visibly wrong, and the rebuild is cheap.
+    ⧉ ENLARGE is the same trip the storm globe makes, and for the same
+    reason: reparented, never rebuilt. The page on screen, wherever the
+    reader spun it to, and any build in flight are all state on this
+    widget, and a rebuild costs a subprocess and up to 18 MB.
+
+    WHAT EACH PAGE COSTS, which is why they are built lazily and cached:
+    the dashboard is a handful of small JSON feeds, the sky is ephem plus
+    10 MB of coastlines, and the globe is four nowcast grids and 18 MB. All
+    three are self-contained once written -- no overlay wire, no refresh
+    loop, nothing left running.
     """
 
-    # How old the built page may be before arriving at the tab rebuilds it.
-    # See the class note: the page stays correct much longer than this, it
-    # just stops being about NOW.
-    MAX_AGE_S = 3600
+    # The three pages, and how stale each may get before arriving at it
+    # rebuilds. They rot at different rates and for different reasons: the
+    # dashboard is a live instrument panel, the globe's four fields are
+    # ~30-minute nowcasts, and the sky's drawing stays right for a day --
+    # what goes stale there is only where "now" sits on its rail.
+    PAGES = {
+        "sky": {"script": "space_sky", "args": (), "file": "live_sky.html",
+                "label": "Live Sky", "max_age": 3600, "located": True},
+        "globe": {"script": "space_web", "args": (),
+                  "file": "space_astro_globe.html",
+                  "label": "Aurora · HF · terminator", "max_age": 1800,
+                  "located": False},
+        "swx": {"script": "space_web", "args": ("swx",),
+                "file": "space_wx.html", "label": "Space weather",
+                "max_age": 900, "located": False},
+    }
+    DEFAULT_PAGE = "sky"
 
     def __init__(self, owner=None):
         super().__init__()
         self._owner = owner
         self._proc = None          # the build, when one is running
-        self._path = ""            # the page on screen
-        self._built_for = None     # (lat, lon) it was built for
-        self._built_at = 0.0
-        self._pending = None       # a location asked for mid-build
+        self._kind = self.DEFAULT_PAGE
+        self._built = {}           # kind -> {"path", "at", "for"}
+        self._pending = None       # (kind, location) asked for mid-build
+        self._out = ""             # the builder's narration, part-read
+        self._home = None          # where it sits when popped out
+        self._stub = None
+        self._geo = None
+        self._popsize = (1280, 860)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -4911,17 +4929,25 @@ class LiveSkyPanel(QWidget):
         bar.setContentsMargins(8, 4, 8, 4)
         self.status = QLabel("starting…")
         self.status.setObjectName("Muted")
-        bar.addWidget(self.status)
-        bar.addStretch(1)
+        bar.addWidget(self.status, 1)
         self._refresh = QPushButton("⟳ Now")
         self._refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh.setToolTip(
-            "Rebuild the sky for this instant. The page already covers ±24 h "
-            "on its own rail — this is for when it has been open long enough "
-            "that 'now' has moved off it.")
-        self._refresh.clicked.connect(lambda: self.aim(self._loc_text(),
-                                                       force=True))
+            "Rebuild this page for the current hour. The sky already covers "
+            "±24 h on its own rail; this is for when it has been open long "
+            "enough that 'now' has moved off it, or when a nowcast behind "
+            "one of the other two has refreshed.")
+        self._refresh.clicked.connect(lambda: self.show_page(self._kind,
+                                                             force=True))
         bar.addWidget(self._refresh)
+        self._pop_btn = QPushButton("⧉ Enlarge")
+        self._pop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pop_btn.setToolTip(
+            "Open this page in its own window — full screen if you want it, "
+            "and it stays up beside the rows while you work. Close it, or "
+            "press ⧉ Put back, to return it here.")
+        self._pop_btn.clicked.connect(self.toggle_popout)
+        bar.addWidget(self._pop_btn)
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -4938,6 +4964,76 @@ class LiveSkyPanel(QWidget):
         self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         lay.addWidget(self._view, 1)
 
+    # -- in the tab, or in a window ---------------------------------------
+    @property
+    def popped_out(self):
+        return self._home is not None
+
+    def toggle_popout(self):
+        self.put_back() if self.popped_out else self.pop_out()
+
+    def pop_out(self):
+        """Become a top-level window, leaving a placeholder in the tab."""
+        if self.popped_out:
+            self.raise_(); self.activateWindow(); return
+        lay = self.parentWidget().layout() if self.parentWidget() else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if lay is None or idx < 0:
+            self.setWindowFlags(Qt.WindowType.Window
+                                | Qt.WindowType.WindowMinimizeButtonHint
+                                | Qt.WindowType.WindowMaximizeButtonHint
+                                | Qt.WindowType.WindowCloseButtonHint)
+            self.resize(*self._popsize)
+            self.show(); self.raise_(); self.activateWindow()
+            return
+        self._home = (lay, idx, lay.stretch(idx))
+        stub = QLabel("This page is open in its own window.\n"
+                      "Close it, or press ⧉ Put back, to return it here.")
+        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        stub.setObjectName("Muted")
+        stub.setWordWrap(True)
+        self._stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._home[2])
+        self.setParent(self._owner, Qt.WindowType.Window)
+        # All three named explicitly: a plain Qt.Window gets a close button
+        # and nothing else on most window managers, which would leave a
+        # full-screen page with no way onto the taskbar.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.setGeometry(self._geo) if self._geo is not None \
+            else self.resize(*self._popsize)
+        self._pop_btn.setText("⧉ Put back")
+        self.show(); self.raise_(); self.activateWindow()
+
+    def put_back(self):
+        """Return to the Space & Astro tab."""
+        if not self.popped_out:
+            return
+        lay, idx, stretch = self._home
+        self._geo = self.geometry()        # remembered for the next enlarge
+        self._home = None
+        stub, self._stub = self._stub, None
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._pop_btn.setText("⧉ Enlarge")
+        self.show()
+
+    def closeEvent(self, ev):
+        """Closing the enlarged window puts it back rather than destroying
+        it — the page and any build in flight live on this widget."""
+        if self.popped_out:
+            ev.ignore()
+            self.put_back()
+            return
+        super().closeEvent(ev)
+
     # -- what it is looking at ---------------------------------------------
     def _loc_text(self):
         """The Astro row's location box, which is the tab's idea of 'here'.
@@ -4953,35 +5049,50 @@ class LiveSkyPanel(QWidget):
             return ""
 
     def aim(self, location=None, force=False):
-        """Point the panel at `location`, building the page if it must.
-
-        Cheap when nothing has moved: the same spot inside the freshness
-        window is already on screen, and arriving at the tab must not cost a
-        rebuild every time.
-        """
-        if not HAVE_WEBENGINE:
+        """Re-aim the SKY at `location`. What arriving at the tab calls."""
+        if self._kind != "sky" and not force:
+            # showing one of the other two; the location box does not move
+            # a globe of the whole planet or a page of time series
             return
-        loc = (location or self._loc_text() or "").strip()
+        self.show_page("sky", location=location, force=force)
+
+    def show_page(self, kind, location=None, force=False):
+        """Put `kind` on screen, building it if it must.
+
+        Cheap when nothing has moved: the same page for the same spot
+        inside its freshness window is already loaded, and arriving at the
+        tab must not cost a rebuild every time.
+        """
+        if not HAVE_WEBENGINE or kind not in self.PAGES:
+            return
+        spec = self.PAGES[kind]
+        loc = (location if location is not None else self._loc_text()).strip()
         where = None
-        try:
-            import fb_space_sky
-            where = fb_space_sky.resolve(loc)
-        except Exception as e:                                 # noqa: BLE001
-            logging.info("live sky: %s", e)
+        if spec["located"]:
+            try:
+                import fb_space_sky
+                where = fb_space_sky.resolve(loc)
+            except Exception as e:                             # noqa: BLE001
+                logging.info("space view: %s", e)
         key = (round(where[0], 3), round(where[1], 3)) if where else None
-        fresh = (time.time() - self._built_at) < self.MAX_AGE_S
-        if (not force and self._path and key == self._built_for and fresh):
+        had = self._built.get(kind)
+        fresh = had and (time.time() - had["at"]) < spec["max_age"]
+        if (not force and fresh and had["for"] == key):
+            self._kind = kind
+            self._load(had["path"], kind, where)
             return
         if self._proc is not None:
-            self._pending = loc          # one build at a time; see _done
+            self._pending = (kind, loc)   # one at a time; see _done
             return
-        self._build(loc, where)
+        self._kind = kind
+        self._build(kind, loc, where)
 
-    def _build(self, loc, where):
+    def _build(self, kind, loc, where):
         from PyQt6.QtCore import QProcess
-        script = SCRIPT_FILES.get("space_sky")
+        spec = self.PAGES[kind]
+        script = SCRIPT_FILES.get(spec["script"])
         if not (script and os.path.exists(script)):
-            self.status.setText("fb_space_sky.py not found")
+            self.status.setText(f"{spec['script']}.py not found")
             return
         out_dir = os.path.join(PREVIEW_ROOT, "space",
                                datetime.now(timezone.utc).strftime("%Y%m%d"))
@@ -4990,21 +5101,49 @@ class LiveSkyPanel(QWidget):
         except OSError as e:
             self.status.setText(f"cannot write the preview dir ({e})")
             return
-        self.status.setText(
-            "building the sky over " + (where[2] if where else "here") + "…")
+        self.status.setText("building " + spec["label"] + "…")
+        self._out = ""
         proc = QProcess(self)
         self._proc = proc
         self._want = where
-        args = [os.path.abspath(script), out_dir]
-        if loc:
+        args = [os.path.abspath(script), out_dir] + list(spec["args"])
+        if spec["located"] and loc:
             args.append(loc)
-        proc.finished.connect(lambda code, _st: self._done(code, out_dir))
+        # THE BUILD NARRATES ONTO THE STATUS LINE. This is what the job card
+        # was giving and what moving off it would otherwise have cost: the
+        # globe is four nowcast feeds and the better part of a minute, and a
+        # panel that just sat there would read as broken.
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(
+            lambda p=proc, k=kind: self._narrate(p, k))
+        proc.finished.connect(
+            lambda code, _st, k=kind, d=out_dir: self._done(code, k, d))
         # A process that fails to START emits errorOccurred and NOT finished,
         # so without this the one-build-at-a-time guard latches on forever
         # and the panel never builds again -- a missing interpreter would
         # cost the tab its map for the rest of the session.
         proc.errorOccurred.connect(lambda _e: self._failed_to_start())
         proc.start(sys.executable, args)
+
+    def _narrate(self, proc, kind):
+        """Turn the builder's own PROGRESS lines into a status line — the
+        same lines the job card reads, going somewhere the reader is
+        already looking."""
+        try:
+            self._out += bytes(proc.readAllStandardOutput()).decode(
+                "utf-8", "replace")
+        except RuntimeError:
+            return
+        label = self.PAGES[kind]["label"]
+        for line in self._out.splitlines():
+            if line.startswith("PROGRESS "):
+                bits = line.split(None, 2)
+                if len(bits) == 3:
+                    try:
+                        pct = int(round(float(bits[1]) * 100))
+                    except ValueError:
+                        continue
+                    self.status.setText(f"{label} · {pct}% · {bits[2]}")
 
     def _failed_to_start(self):
         """The build never ran. Release the guard so the next ask can try."""
@@ -5016,37 +5155,49 @@ class LiveSkyPanel(QWidget):
             pass
         self._proc = None
         self._pending = None
-        self.status.setText("the sky build could not start — see the Engine log")
-        logging.warning("live sky: the build process failed to start")
+        self.status.setText("the build could not start — see the Engine log")
+        logging.warning("space view: the build process failed to start")
 
-    def _done(self, code, out_dir):
+    def _done(self, code, kind, out_dir):
         proc, self._proc = self._proc, None
         try:
             proc.deleteLater()
         except RuntimeError:
             pass                        # the C++ half went first
-        path = os.path.join(out_dir, "live_sky.html")
+        spec = self.PAGES[kind]
+        path = os.path.join(out_dir, spec["file"])
         if code != 0 or not os.path.exists(path):
-            self.status.setText("the sky build failed — see the Engine log")
-            logging.warning("live sky: build exited %s", code)
-            return
-        self._path = path
-        self._built_for = ((round(self._want[0], 3), round(self._want[1], 3))
-                           if self._want else None)
-        self._built_at = time.time()
+            # the builder's own last words, so the panel can say WHY
+            tail = [l for l in self._out.splitlines() if l.strip()]
+            why = tail[-1][:120] if tail else f"exit {code}"
+            self.status.setText(f"{spec['label']} failed — {why}")
+            logging.warning("space view: %s build exited %s", kind, code)
+        else:
+            self._built[kind] = {
+                "path": path, "at": time.time(),
+                "for": ((round(self._want[0], 3), round(self._want[1], 3))
+                        if self._want else None)}
+            self._load(path, kind, self._want)
+        if self._pending is not None:
+            # Asked for something else while this was running. Take the LAST
+            # ask and nothing in between -- a reader clicking through the
+            # three buttons must not queue three builds.
+            nk, nl = self._pending
+            self._pending = None
+            self.show_page(nk, location=nl)
+
+    def _load(self, path, kind, where):
+        spec = self.PAGES[kind]
+        hint = {"sky": " · drag to look around · click the earth to move",
+                "globe": " · drag to spin · N / S for the polar discs",
+                "swx": " · drag across a panel to zoom every panel"}
         self.status.setText(
-            (self._want[2] if self._want else "the sky") +
-            " · drag to look around · click the earth to move")
+            (where[2] if (where and spec["located"]) else spec["label"]) +
+            hint.get(kind, ""))
         try:
             self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         except Exception as e:                                 # noqa: BLE001
-            logging.warning("live sky: load failed (%s)", e)
-        if self._pending is not None:
-            # A location was typed while this build was running. Take the
-            # LAST one asked for and nothing in between -- a reader tabbing
-            # through airport codes must not queue six builds.
-            nxt, self._pending = self._pending, None
-            self.aim(nxt, force=True)
+            logging.warning("space view: load failed (%s)", e)
 
 
 class SatRadGlobePanel(QWidget):
@@ -24281,7 +24432,8 @@ class WeatherLauncherApp(QMainWindow):
             return False
         if not getattr(self, "_space_sky_wanted", True):
             return False              # the reader asked for the picker
-        if not getattr(self, "_globe_tab_ready", False):
+        if not (getattr(self, "_globe_tab_ready", False)
+                or getattr(self, "_space_view_ready", False)):
             # Same gate the storm globe uses, for the same reason: nothing
             # may build a QWebEngineView while the launcher is still being
             # constructed (_apply_specialty_mode fires during setup), and no
@@ -24293,16 +24445,54 @@ class WeatherLauncherApp(QMainWindow):
             return False
         panel = getattr(self, "_sky_panel", None)
         if panel is None:
-            panel = self._sky_panel = LiveSkyPanel(self)
+            panel = self._sky_panel = SpaceViewPanel(self)
+        if panel.popped_out:
+            # In its own window. The host keeps the stub it left behind, so
+            # the picker must still stay out of it.
+            return True
         if panel.parentWidget() is not host:
             host.layout().addWidget(panel, 1)
             panel.show()
         # Arriving at the tab is what aims it. Cheap when nothing moved --
         # aim() returns immediately for the same spot inside its freshness
-        # window -- and it is what makes the sky follow the Astro row's
-        # location box without a second control to keep in step.
+        # window, and does nothing at all when one of the other two pages is
+        # up -- and it is what makes the sky follow the Astro row's location
+        # box without a second control to keep in step.
         panel.aim()
         return True
+
+    def _space_view(self, kind):
+        """Push one of the tab's own pages into its map slot.
+
+        What the rail's buttons call instead of spawning a job. The panel is
+        made and hosted the same way arriving at the tab makes it, so the
+        button works whether or not the reader has been here yet — and the
+        page lands where they are already looking rather than behind a card
+        in the jobs list.
+        """
+        if not HAVE_WEBENGINE:
+            self._error("This view needs QtWebEngine, which this build has "
+                        "no bindings for.")
+            return
+        # The reader asked for a page; that supersedes having swapped to the
+        # picker earlier, or the tab would take a button press and show
+        # nothing.
+        self._space_sky_wanted = True
+        self._specialty_goto("Space & Astro")
+        # ITS OWN GATE, not the storm globe's. Both exist to keep a web view
+        # from being built while the launcher is still constructing, and a
+        # button press proves that is over -- but setting _globe_tab_ready
+        # here would also arm TROPICAL, so the next visit there would build
+        # an 18 MB storm globe as a side effect of a Space & Astro click.
+        self._space_view_ready = True
+        self._rehome_specialty_map()
+        panel = getattr(self, "_sky_panel", None)
+        if panel is None:
+            return
+        panel.show_page(kind)
+        if panel.popped_out:
+            panel.raise_()
+            panel.activateWindow()
 
     def _rehome_specialty_map(self):
         """Put the hub map where the current sub-tab wants it.
@@ -25706,35 +25896,20 @@ class WeatherLauncherApp(QMainWindow):
     # three land through the ordinary job card — the builders print the
     # "🌐 Interactive:" marker, so the card grows a button that opens the
     # page in the in-app browser pane like every other emitted viewer.
-    def _space_web_dir(self):
-        """Where the Space & Astro pages are built. The preview scratch,
-        dated, exactly as the mesoanalysis globe does it: these are nowcasts
-        with a shelf life of an hour, and 💾 on the viewer is what promotes
-        one into the output tree."""
-        d = os.path.join(PREVIEW_ROOT, "space",
-                         datetime.now(timezone.utc).strftime("%Y%m%d"))
-        os.makedirs(d, exist_ok=True)
-        return d
-
-    def _space_web_job(self, key, args):
-        script = SCRIPT_FILES.get(key)
-        if not (script and os.path.exists(script)):
-            self._error(f"Script not found: {script}")
-            return
-        self._spawn_job([sys.executable, script, self._space_web_dir()]
-                        + list(args))
-
+    # THESE THREE PUSH A VIEW, THEY DO NOT QUEUE A JOB. A job card is the
+    # right home for a product that ends in a FILE; these end in a page you
+    # look at, and the tab already has the place to look. See SpaceViewPanel.
     def on_run_space_globe(self):
         """Aurora + HF propagation + the terminator, as one layered globe."""
-        self._space_web_job("space_web", [])
+        self._space_view("globe")
 
     def on_run_space_dash(self):
         """The space-weather feeds as a live dashboard page."""
-        self._space_web_job("space_web", ["swx"])
+        self._space_view("swx")
 
     def on_run_space_sky(self):
         """The sky as a dome and a first-person horizon, with the earth."""
-        self._space_web_job("space_sky", [])
+        self._space_view("sky")
 
     def on_run_radio_hf(self):
         # Global HF propagation nowcast maps (radio_hf.py; keyless kc2g/SWPC).

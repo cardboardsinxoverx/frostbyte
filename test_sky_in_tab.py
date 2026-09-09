@@ -68,17 +68,17 @@ def _stub_builds():
     fixture that depends on `win` is too late by exactly that much, and
     leaves a QProcess running past the end of the run.
     """
-    def _fake(self, loc, where):
-        _BUILDS.append((loc, where))
-        self._path = "/tmp/not-a-real-page.html"
-        self._built_for = ((round(where[0], 3), round(where[1], 3))
-                           if where else None)
-        self._built_at = time.time()
+    def _fake(self, kind, loc, where):
+        _BUILDS.append((kind, loc, where))
+        self._built[kind] = {
+            "path": "/tmp/not-a-real-page.html", "at": time.time(),
+            "for": ((round(where[0], 3), round(where[1], 3))
+                    if where else None)}
 
-    real = G.LiveSkyPanel._build
-    G.LiveSkyPanel._build = _fake
+    real = G.SpaceViewPanel._build
+    G.SpaceViewPanel._build = _fake
     yield
-    G.LiveSkyPanel._build = real
+    G.SpaceViewPanel._build = real
 
 
 @pytest.fixture(scope="module")
@@ -171,8 +171,8 @@ def test_it_is_built_for_the_location_box(win, no_real_builds):
     win.astro_loc.setText("KJFK")
     panel.aim(force=True)
     assert no_real_builds, "no build was asked for"
-    loc, where = no_real_builds[-1]
-    assert loc == "KJFK"
+    kind, loc, where = no_real_builds[-1]
+    assert kind == "sky" and loc == "KJFK"
     assert where is not None and abs(where[0] - 40.6) < 1.0, where
 
 
@@ -206,7 +206,8 @@ def test_a_stale_page_rebuilds(win, no_real_builds):
     n = len(no_real_builds)
     # the payload's clock window still COVERS now; what has rotted is where
     # "now" sits on the rail, which is what the age check is about
-    panel._built_at = time.time() - G.LiveSkyPanel.MAX_AGE_S - 1
+    spec = G.SpaceViewPanel.PAGES["sky"]
+    panel._built["sky"]["at"] = time.time() - spec["max_age"] - 1
     panel.aim()
     assert len(no_real_builds) == n + 1, "a stale page was left on screen"
 
@@ -221,7 +222,8 @@ def test_one_build_at_a_time(win, no_real_builds):
         panel.aim("KORD", force=True)
         panel.aim("KDEN", force=True)
         assert len(no_real_builds) == n, "a second build started"
-        assert panel._pending == "KDEN", "only the LAST ask should survive"
+        assert panel._pending == ("sky", "KDEN"), \
+            "only the LAST ask should survive"
     finally:
         panel._proc = None
 
@@ -237,7 +239,7 @@ def test_a_build_that_cannot_start_releases_the_guard(win):
     # on whatever is in _proc, and a stand-in that cannot would be testing
     # the stand-in
     panel._proc = QProcess(panel)
-    panel._pending = "KORD"
+    panel._pending = ("sky", "KORD")
     panel._failed_to_start()
     assert panel._proc is None, "the guard latched on"
     assert panel._pending is None
@@ -248,13 +250,156 @@ def test_a_build_that_cannot_start_releases_the_guard(win):
 
 
 # ---------------------------------------------------------------------------
+# The rail's buttons push a VIEW, not a job
+# ---------------------------------------------------------------------------
+def test_the_buttons_push_a_page_into_the_tab(win, no_real_builds):
+    """Evan: "I'd like for these buttons here to push a new view to the main
+    GUI, not having to find it in the jobs section." A job card is the right
+    home for a product that ends in a FILE; these three end in a page you
+    look at, and the tab already has the place to look."""
+    for handler, kind in ((win.on_run_space_globe, "globe"),
+                          (win.on_run_space_dash, "swx"),
+                          (win.on_run_space_sky, "sky")):
+        del _BUILDS[:]
+        # ...from cold. A page already cached and fresh is CORRECTLY not
+        # rebuilt, so leaving the cache in place would have this asserting
+        # that the panel is bad at its job.
+        p = getattr(win, "_sky_panel", None)
+        if p is not None:
+            p._built.clear()
+        handler()
+        QApplication.processEvents()
+        assert _BUILDS, f"{kind}: nothing was built"
+        assert _BUILDS[-1][0] == kind, _BUILDS[-1]
+        assert win._sky_panel._kind == kind
+
+
+def test_a_page_already_on_screen_is_not_rebuilt(win, no_real_builds):
+    """The other half of the same rule: pressing the button for the page you
+    are already looking at must not cost a subprocess and 18 MB."""
+    win.on_run_space_globe()
+    QApplication.processEvents()
+    n = len(_BUILDS)
+    win.on_run_space_globe()
+    QApplication.processEvents()
+    assert len(_BUILDS) == n, "re-pressing the button rebuilt the page"
+
+
+def test_a_button_makes_the_tab_current_and_the_panel_visible(win):
+    """It has to work whether or not the reader has been to the tab yet,
+    and whether or not they had swapped to the picker."""
+    _goto(win, "Climate")
+    win._space_sky_wanted = False           # they had asked for the picker
+    win.on_run_space_dash()
+    QApplication.processEvents()
+    assert win._sub_tab_name(win.specialty_subtabs) == TAB
+    assert win._space_sky_wanted is True, "the ask did not supersede it"
+    host = win._specialty_rail_hosts.get(TAB)
+    assert win._sky_panel.parentWidget() is host
+
+
+def test_each_page_is_cached_on_its_own_clock(win, no_real_builds):
+    """Three pages that rot at different rates: the dashboard is an
+    instrument panel, the globe's fields are ~30-minute nowcasts, and the
+    sky's drawing stays right for a day."""
+    ages = {k: v["max_age"] for k, v in G.SpaceViewPanel.PAGES.items()}
+    assert ages["swx"] < ages["globe"] < ages["sky"], ages
+    panel = win._sky_panel
+    panel.show_page("globe", force=True)
+    panel.show_page("swx", force=True)
+    n = len(_BUILDS)
+    panel.show_page("globe")            # still fresh -> no rebuild
+    assert len(_BUILDS) == n, "a fresh page was rebuilt"
+    assert panel._kind == "globe"
+
+
+def test_switching_pages_does_not_queue_three_builds(win, no_real_builds):
+    from PyQt6.QtCore import QProcess
+    panel = win._sky_panel
+    panel._proc = QProcess(panel)
+    try:
+        n = len(_BUILDS)
+        panel.show_page("globe", force=True)
+        panel.show_page("swx", force=True)
+        panel.show_page("sky", force=True)
+        assert len(_BUILDS) == n, "a build started while one was running"
+        assert panel._pending[0] == "sky", panel._pending
+    finally:
+        panel._proc = None
+
+
+def test_the_location_box_does_not_move_a_global_page(win, no_real_builds):
+    """The sky follows the Astro row's location; a globe of the whole planet
+    and a page of time series do not, and re-aiming them on every keystroke
+    would rebuild an 18 MB page for nothing."""
+    panel = win._sky_panel
+    panel.show_page("globe", force=True)
+    n = len(_BUILDS)
+    win.astro_loc.setText("KSEA")
+    panel.aim()
+    assert len(_BUILDS) == n, "the globe rebuilt for a location change"
+
+
+# ---------------------------------------------------------------------------
+# Enlarge -- reparented, never rebuilt
+# ---------------------------------------------------------------------------
+def test_enlarge_moves_the_panel_without_rebuilding(win, no_real_builds):
+    """The page on screen, wherever the reader spun it to, and any build in
+    flight are all state on this widget — so it travels, it does not get
+    made again."""
+    _goto(win)
+    panel = win._sky_panel
+    panel.show_page("sky", force=True)
+    host = win._specialty_rail_hosts.get(TAB)
+    n = len(_BUILDS)
+    panel.pop_out()
+    try:
+        assert panel.popped_out
+        assert panel.parentWidget() is not host
+        assert len(_BUILDS) == n, "enlarging rebuilt the page"
+        # and the picker still must not be sent into the host, which now
+        # holds the stub the panel left behind
+        assert win._space_sky_host(TAB) is True
+    finally:
+        panel.put_back()
+    assert not panel.popped_out
+    assert panel.parentWidget() is host, "it did not come back"
+    assert len(_BUILDS) == n
+
+
+def test_closing_the_enlarged_window_puts_it_back(win):
+    from PyQt6.QtGui import QCloseEvent
+    _goto(win)
+    panel = win._sky_panel
+    panel.pop_out()
+    ev = QCloseEvent()
+    panel.closeEvent(ev)
+    assert not ev.isAccepted(), "the close was not intercepted"
+    assert not panel.popped_out
+
+
+# ---------------------------------------------------------------------------
 # Rule 5 -- not during construction
 # ---------------------------------------------------------------------------
 def test_nothing_is_built_before_the_window_is_up(win, monkeypatch):
     """The gate the storm globe uses, on the sky too: _apply_specialty_mode
     fires while the sub-tab strip is still being filled."""
     monkeypatch.setattr(win, "_globe_tab_ready", False, raising=False)
+    monkeypatch.setattr(win, "_space_view_ready", False, raising=False)
     assert win._space_sky_host(TAB) is False
+
+
+def test_a_button_does_not_arm_the_tropical_globe(win, monkeypatch):
+    """Both gates mean "the launcher has finished constructing", and a
+    button press proves it — but they are separate on purpose. Arming the
+    shared one here would build an 18 MB storm globe on the next visit to
+    Tropical as a side effect of a Space & Astro click."""
+    monkeypatch.setattr(win, "_globe_tab_ready", False, raising=False)
+    monkeypatch.setattr(win, "_space_view_ready", False, raising=False)
+    win.on_run_space_dash()
+    QApplication.processEvents()
+    assert win._space_view_ready is True
+    assert win._globe_tab_ready is False, "the tropical globe was armed"
 
 
 def test_only_space_and_astro_gets_it(win):
