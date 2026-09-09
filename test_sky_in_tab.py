@@ -111,7 +111,23 @@ def no_real_builds(win):
     yield _BUILDS
 
 
+def _main_tab(win, name):
+    for i in range(win.tabs.count()):
+        if win._tab_name(i) == name:
+            win.tabs.setCurrentIndex(i)
+            QApplication.processEvents()
+            return True
+    return False
+
+
 def _goto(win, name=TAB):
+    """The MAIN tab as well as the sub-tab.
+
+    _specialty_goto only drives the sub-strip, and the app launches on
+    Mesoanalysis — so a test that only moved the sub-tab was asking about
+    Space & Astro while the launcher was showing something else, which is
+    exactly the state _view_host is right to refuse."""
+    _main_tab(win, "Specialty Plots")
     win._specialty_goto(name)
     QApplication.processEvents()
     return win._sub_tab_name(win.specialty_subtabs)
@@ -472,6 +488,98 @@ def test_closing_the_enlarged_window_puts_it_back(win):
     panel.closeEvent(ev)
     assert not ev.isAccepted(), "the close was not intercepted"
     assert not panel.popped_out
+
+
+# ---------------------------------------------------------------------------
+# Generate lands in the tab too -- the product window, docked
+# ---------------------------------------------------------------------------
+def _png(tmp_path, name="chart.png"):
+    from PyQt6.QtGui import QImage
+    img = QImage(64, 48, QImage.Format.Format_RGB32)
+    img.fill(0x203040)
+    p = tmp_path / name
+    img.save(str(p))
+    return str(p)
+
+
+def test_a_generated_product_lands_in_the_tab(win, tmp_path):
+    """Evan: "...bring that into the part of the GUI after you click on it in
+    the side panel and produce it in the GUI." A product that arrives in a
+    window you have to go and find is the same complaint the three pages
+    had, and it gets the same answer."""
+    _goto(win)
+    win._route_preview_batch([_png(tmp_path)], "Astro")
+    QApplication.processEvents()
+    pw = win._product_win
+    host = win._specialty_rail_hosts.get(TAB)
+    assert pw.docked, "the product opened as a window instead"
+    assert pw.parentWidget() is host
+
+
+def test_the_tabs_own_view_is_hidden_not_removed(win, tmp_path):
+    """The sky panel holds a loaded page, a camera the reader spun and
+    sometimes a build in flight. Taking it out of the layout to make room
+    for a PNG would be paying a rebuild for a glance."""
+    _goto(win)
+    panel = win._sky_panel
+    host = win._specialty_rail_hosts.get(TAB)
+    win._route_preview_batch([_png(tmp_path, "a.png")], "Astro")
+    QApplication.processEvents()
+    assert panel.isHidden(), "the sky was left showing under the product"
+    assert panel.parentWidget() is host, "the sky was evicted, not hidden"
+
+
+def test_back_gives_the_slot_to_the_map_and_keeps_the_products(win, tmp_path):
+    _goto(win)
+    panel = win._sky_panel
+    win._route_preview_batch([_png(tmp_path, "b.png")], "Astro")
+    QApplication.processEvents()
+    pw = win._product_win
+    n = len(pw._slides)
+    pw._back_to_host()
+    QApplication.processEvents()
+    assert not pw.docked
+    assert not panel.isHidden(), "the map did not come back"
+    assert len(pw._slides) == n, "going back threw the products away"
+
+
+def test_enlarge_and_put_back_round_trip(win, tmp_path):
+    _goto(win)
+    host = win._specialty_rail_hosts.get(TAB)
+    win._route_preview_batch([_png(tmp_path, "c.png")], "Astro")
+    QApplication.processEvents()
+    pw = win._product_win
+    n = len(pw._slides)
+    pw._toggle_dock()                   # -> its own window
+    QApplication.processEvents()
+    assert not pw.docked
+    assert pw.dock_btn.text().startswith("⧉ Put back")
+    pw._toggle_dock()                   # -> back to the tab
+    QApplication.processEvents()
+    assert pw.docked and pw.parentWidget() is host
+    assert len(pw._slides) == n, "the round trip rebuilt the deck"
+
+
+def test_a_tab_with_no_slot_keeps_its_window(win, tmp_path):
+    """The whole of the fallback, and why this is one router rather than a
+    pane per tab: a tab with nowhere to put a product gets the window it has
+    always had."""
+    assert _main_tab(win, "Preview")
+    assert win._view_host() is None
+    pw = win._product_win
+    pw._back_to_host()                  # start undocked
+    win._route_preview_batch([_png(tmp_path, "d.png")], "elsewhere")
+    QApplication.processEvents()
+    assert not pw.docked, "it docked into a tab that has no slot"
+
+
+def test_the_specialty_tab_is_the_only_one_offering_a_slot(win):
+    """Mesoanalysis and Satellite & Radar have slots too, but theirs hold
+    live instruments on their own clocks — covering one with a PNG is a
+    different decision and is left for its own pass."""
+    for name in ("Mesoanalysis", "Satellite & Radar", "State Maps"):
+        if _main_tab(win, name):
+            assert win._view_host() is None, name
 
 
 # ---------------------------------------------------------------------------

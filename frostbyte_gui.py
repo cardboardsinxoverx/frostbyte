@@ -7349,6 +7349,9 @@ class ProductWindow(QWidget):
         self._run_title = title or "Products"
         self._product = None            # output-tree folder for a live keep
         self._shown_once = False
+        self._host = None               # the tab slot it is docked in, if any
+        self._hidden = []               # what it is covering while docked
+        self._geo = None                # remembered across enlarge/put-back
         self.setObjectName("Surface")
         self.setStyleSheet(build_stylesheet())     # theme independent of parent
         self.resize(1100, 780)
@@ -7409,6 +7412,32 @@ class ProductWindow(QWidget):
                                  kind="outline")
         self.save_btn = _btn("💾 Save all", self._save_all, width=116,
                              kind="outline")
+        # DOCKED OR FLOATING, and the two buttons that move it.
+        #
+        # Evan: "I'd like to bring the button that creates a separate product
+        # ... into the part of the GUI after you click on it in the side
+        # panel and produce it in the GUI... I'd like to do this all around
+        # the app." A product that lands in a window you have to go and find
+        # is the same complaint the three web pages had, and it has the same
+        # answer: put it where the reader is already looking.
+        #
+        # This is ONE mechanism rather than a product pane per tab. The window
+        # already knows how to page, save, export and open a folder for
+        # anything a run makes; what it did not know how to be was a child
+        # widget. So it learns that, and every tab with a view slot gets the
+        # whole thing for free -- while a tab with no slot keeps the window it
+        # has always had.
+        self.dock_btn = _btn("⧉ Enlarge", self._toggle_dock, width=96,
+                             kind="outline")
+        self.dock_btn.setToolTip(
+            "Open this in its own window — full screen if you want it. "
+            "Close it, or press ⧉ Put back, to return it to the tab.")
+        self.back_btn = _btn("← Map", self._back_to_host, width=74,
+                             kind="outline")
+        self.back_btn.setToolTip(
+            "Put the tab's own view back. The products stay here — press "
+            "the ⧉ Products button, or run something, to bring them up "
+            "again.")
         self.close_btn = _btn("✕", self._remove_current, width=34,
                               kind="outline")
         self.close_btn.setToolTip("Drop the product currently on screen")
@@ -7442,6 +7471,8 @@ class ProductWindow(QWidget):
         bl.addWidget(self.save_btn)
         bl.addWidget(self.folder_btn)
         bl.addSpacing(6)
+        bl.addWidget(self.back_btn)
+        bl.addWidget(self.dock_btn)
         bl.addWidget(self.close_btn)
         bl.addWidget(self.clear_btn)
         root.addWidget(bar)
@@ -7571,6 +7602,93 @@ class ProductWindow(QWidget):
         for i, s in enumerate(self._slides):
             self.jump.addItem(f"{i + 1}. {s.title}")
         self.jump.blockSignals(False)
+
+    # -- docked in a tab, or a window of its own ---------------------------
+    @property
+    def docked(self):
+        return self._host is not None
+
+    def dock(self, host):
+        """Take over `host`'s view slot, hiding whatever was in it.
+
+        The occupant is HIDDEN rather than removed: the sky panel, the storm
+        globe and the mesoanalysis pane all hold a loaded page, a camera the
+        reader spun and sometimes a build in flight, and taking them out of
+        their layout to make room for a chart would be paying a rebuild for
+        a glance at a PNG.
+        """
+        if host is None:
+            return
+        lay = host.layout()
+        if lay is None:
+            return
+        if self._host is host and not self.isHidden():
+            self._sync_dock_buttons()
+            return
+        self._release_host()
+        self._hidden = []
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if w is not None and w is not self and not w.isHidden():
+                w.hide()
+                self._hidden.append(w)
+        self._host = host
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.addWidget(self, 1)
+        self.show()
+        self._sync_dock_buttons()
+
+    def _release_host(self):
+        """Come out of whatever slot we are in, putting its occupant back."""
+        host, self._host = self._host, None
+        for w in self._hidden:
+            try:
+                w.show()
+            except RuntimeError:
+                pass                    # it went down with its tab
+        self._hidden = []
+        if host is not None:
+            lay = host.layout()
+            if lay is not None:
+                lay.removeWidget(self)
+        return host
+
+    def _back_to_host(self):
+        """Give the slot back to the tab's own view, keeping the products."""
+        if not self.docked:
+            return
+        self._release_host()
+        self.setParent(self.owner)
+        self.hide()
+        self._sync_dock_buttons()
+
+    def _toggle_dock(self):
+        """Docked -> its own window; floating -> back to the tab it came
+        from, if it still has one."""
+        if self.docked:
+            self._last_host = self._host
+            self._release_host()
+            self.setParent(self.owner, Qt.WindowType.Window
+                           | Qt.WindowType.WindowMinimizeButtonHint
+                           | Qt.WindowType.WindowMaximizeButtonHint
+                           | Qt.WindowType.WindowCloseButtonHint)
+            if self._geo is not None:
+                self.setGeometry(self._geo)
+            self.show_window()
+        else:
+            host = getattr(self, "_last_host", None)
+            if host is None:
+                return
+            self._geo = self.geometry()
+            self.dock(host)
+        self._sync_dock_buttons()
+
+    def _sync_dock_buttons(self):
+        """The two buttons only mean something in one state each."""
+        self.dock_btn.setText("⧉ Enlarge" if self.docked else "⧉ Put back")
+        self.dock_btn.setEnabled(self.docked
+                                 or getattr(self, "_last_host", None) is not None)
+        self.back_btn.setVisible(self.docked)
 
     def show_window(self):
         """Put the window on screen, wherever the user last left it.
@@ -10491,6 +10609,29 @@ class WeatherLauncherApp(QMainWindow):
             self._product_popups.append(win)
         return win
 
+    def _view_host(self):
+        """The view slot of the tab currently on screen, or None.
+
+        THE ONE PLACE THAT KNOWS WHERE A PRODUCT SHOULD LAND. Tabs that have
+        a slot get their products IN it; tabs that do not keep the window
+        they have always had, which is the whole of the fallback and is why
+        this change is one router rather than a pane per tab.
+
+        Deliberately narrow for now: the specialty sub-tabs, whose rails put
+        the controls on the left and a full-height view beside them, are the
+        shape this fits. Mesoanalysis and Satellite & Radar have slots too,
+        but theirs are live instruments on their own clocks (an overlay
+        loop, a refresher) and covering one with a PNG is a different
+        decision from covering a static picker -- so they are left for their
+        own pass rather than swept in here.
+        """
+        if self._tab_name(self.tabs.currentIndex()) != "Specialty Plots":
+            return None
+        sub = getattr(self, "specialty_subtabs", None)
+        if sub is None:
+            return None
+        return self._specialty_rail_hosts.get(self._sub_tab_name(sub))
+
     def _open_product_popup(self, paths, title=""):
         """Show the products of ONE run in the product window, so you can page
         through every map the script made (cone, spaghetti, shear, closeup…)
@@ -10502,7 +10643,17 @@ class WeatherLauncherApp(QMainWindow):
         self._last_product_batch = (title, list(paths))
         win = self._product_window()
         win.set_stack(title, paths)
-        win.show_window()
+        # IN THE TAB IF THE TAB HAS ROOM FOR IT, in its own window otherwise.
+        # A product that lands in a window you have to go and find is the
+        # complaint the three Space & Astro pages had, and it has the same
+        # answer -- put it where the reader is already looking, and leave
+        # ⧉ Enlarge for when they want the monitor.
+        host = self._view_host()
+        if host is not None:
+            win._last_host = host
+            win.dock(host)
+        else:
+            win.show_window()
         self._update_deck_nav()          # light up the ⧉ Products reopen button
 
     def _reopen_last_products(self):
