@@ -23094,6 +23094,10 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._rehome_specialty_map()
         name = self._sub_tab_name(sub)
+        # A gated row's button is enabled later than the bar is built (the
+        # API-key check runs after the tab exists), so the bar re-reads its
+        # gate every time the tab is looked at.
+        self._sync_run_bar(name)
         mode = fb_pickmap_data.SPECIALTY_MODES.get(name)
         self._specialty_mode = name if mode else None
         panel.set_active_chip(name)
@@ -24874,11 +24878,30 @@ class WeatherLauncherApp(QMainWindow):
     # The rows keep their inputs; what they lose is their button. Clicking
     # a row makes it the active one, and the bar's Generate says which row
     # it will run so the pairing is never a guess.
-    def _register_run_row(self, tab, row, label, handler):
-        """Say that `row`'s Generate lives under the display now."""
+    # Rows whose Generate has moved under the product display:
+    # tab -> [(row widget, label, handler, gate), ...]. Class attributes so
+    # they exist before the first row registers itself -- the sub-tabs are
+    # built in declaration order and Aviation's rows land before any
+    # __init__-time dict would have been made.
+    _run_rows = None
+    _active_run_row = None
+
+    def _register_run_row(self, tab, row, label, handler, gate=None):
+        """Say that `row`'s Generate lives under the display now.
+
+        `gate` is a button whose ENABLED state and tooltip this row's
+        Generate should mirror -- for the rows that are not always runnable.
+        TC Discussion is the one: _tc_discussion_ready() disables it and
+        writes the reason on it when there is no API key, and that logic has
+        to keep working with the button out of the row. Rather than move the
+        rule, the widget stays where it is (hidden) and the bar reads it.
+        """
         if row is None:
             return
-        self._run_rows.setdefault(tab, []).append((row, label, handler))
+        if self._run_rows is None:
+            self._run_rows = {}
+            self._active_run_row = {}
+        self._run_rows.setdefault(tab, []).append((row, label, handler, gate))
         row.installEventFilter(self)
         for kid in row.findChildren(QWidget):
             # A click on a LABEL inside the row is still a click on the row.
@@ -24889,8 +24912,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def eventFilter(self, obj, ev):
         if ev.type() == QEvent.Type.MouseButtonPress:
-            for tab, rows in getattr(self, "_run_rows", {}).items():
-                for i, (row, _lab, _fn) in enumerate(rows):
+            for tab, rows in (self._run_rows or {}).items():
+                for i, (row, _lab, _fn, _gate) in enumerate(rows):
                     if obj is row or (row is not None
                                       and row.isAncestorOf(obj)):
                         self._set_active_run_row(tab, i)
@@ -24898,11 +24921,11 @@ class WeatherLauncherApp(QMainWindow):
         return super().eventFilter(obj, ev)
 
     def _set_active_run_row(self, tab, idx):
-        rows = self._run_rows.get(tab) or []
+        rows = (self._run_rows or {}).get(tab) or []
         if not (0 <= idx < len(rows)):
             return
         self._active_run_row[tab] = idx
-        for i, (row, _lab, _fn) in enumerate(rows):
+        for i, (row, _lab, _fn, _gate) in enumerate(rows):
             if row is None:
                 continue
             row.setProperty("activeRow", i == idx)
@@ -24913,8 +24936,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _sync_run_bar(self, tab):
         """Point the bar's button at whichever row is active."""
-        bar = self._specialty_action_bars.get(tab)
-        rows = self._run_rows.get(tab) or []
+        bar = getattr(self, "_specialty_action_bars", {}).get(tab)
+        rows = (self._run_rows or {}).get(tab) or []
         if bar is None or not rows:
             return
         widget, _lay = bar
@@ -24923,11 +24946,23 @@ class WeatherLauncherApp(QMainWindow):
             return
         idx = self._active_run_row.get(tab, 0)
         idx = idx if 0 <= idx < len(rows) else 0
-        btn.setText("⟳ Generate " + rows[idx][1])
+        _row, label, _fn, gate = rows[idx]
+        btn.setText("⟳ Generate " + label)
+        # A row that is not runnable says so ON the button that would run
+        # it, in the words its own gate already carries.
+        if gate is not None:
+            btn.setEnabled(gate.isEnabled())
+            btn.setToolTip(gate.toolTip())
+        else:
+            btn.setEnabled(True)
+            btn.setToolTip(
+                "Make the product for the row highlighted in the rail. Click "
+                "a different row to point this at it — the button always "
+                "says which one it will run.")
         widget.show()
 
     def _run_active_row(self, tab):
-        rows = self._run_rows.get(tab) or []
+        rows = (self._run_rows or {}).get(tab) or []
         if not rows:
             return
         idx = self._active_run_row.get(tab, 0)
@@ -24936,8 +24971,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _build_run_bar(self, tab):
         """The Generate that lives under the product display."""
-        bar = self._specialty_action_bars.get(tab)
-        rows = self._run_rows.get(tab) or []
+        bar = getattr(self, "_specialty_action_bars", {}).get(tab)
+        rows = (self._run_rows or {}).get(tab) or []
         if bar is None or not rows:
             return
         _widget, lay = bar
@@ -25412,8 +25447,7 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_action_bars = {}
         # Rows whose Generate has moved under the product display:
         # tab -> [(row widget, label, handler), ...]. See _wire_run_rows.
-        self._run_rows = {}
-        self._active_run_row = {}
+
         self._specialty_rail_cards = {}
         self._specialty_rail_scrolls = {}
         self._specialty_rail_outers = {}
@@ -25519,7 +25553,8 @@ class WeatherLauncherApp(QMainWindow):
         self.cross_anim_info.setObjectName("Faint")
         r.addWidget(self.cross_anim_info)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_cross_section, width=60))
+        self._register_run_row("Aviation", r.parentWidget(), "Cross-section",
+                               self.on_run_cross_section)
         self.cross_anim_hours.textChanged.connect(self._update_cross_anim_info)
         self.cross_anim_step.textChanged.connect(self._update_cross_anim_info)
         self.cross_model.currentTextChanged.connect(self._update_cross_anim_info)
@@ -25541,7 +25576,8 @@ class WeatherLauncherApp(QMainWindow):
             "Center (ADDS) — free, no key.")
         r.addWidget(self.airsig_hazard)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_airsigmet, width=60))
+        self._register_run_row("Aviation", r.parentWidget(), "AIR/SIGMETs",
+                               self.on_run_airsigmet)
         self._specialty_named_rows["airsig"] = r.parentWidget()
 
         # --- Tropical --------------------------------------------------
@@ -25665,7 +25701,8 @@ class WeatherLauncherApp(QMainWindow):
         self.interactive_mode = self._make_interactive_switch("Interactive")
         r.addWidget(self.interactive_mode)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_tropical, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Storm tracker",
+                               self.on_run_tropical)
         self._active_storm_rows.append(r.parentWidget())
 
         # Tropical meso models (HAFS/HWRF/HMON) — per-storm, so it lives with
@@ -25701,7 +25738,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(QLabel("FPS"))
         self.meso_fps = _entry(width=52, text="8"); r.addWidget(self.meso_fps)
         self.meso_anim = _switch("Animate"); r.addWidget(self.meso_anim)
-        r.addWidget(_btn("Generate", self.on_run_meso, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Meso model",
+                               self.on_run_meso)
         r.addStretch(1)
 
         # TC diagnostics: CIMSS-style shear trend + satellite intensity consensus,
@@ -25721,7 +25759,8 @@ class WeatherLauncherApp(QMainWindow):
             "Consensus: ADT/SATCON/D-PRINT/D-MINT vs the official best-track (wind, or MSLP).\n"
             "Dvorak: ADT scene-typed CI# curve + AiDT + best-track (T#/CI# ↔ MSW).")
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_tc_diag, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "TC diagnostics",
+                               self.on_run_tc_diag)
         self._active_storm_rows.append(r.parentWidget())
 
         # Cumulative ACE: season-to-date basin ACE or a single storm's running
@@ -25743,7 +25782,8 @@ class WeatherLauncherApp(QMainWindow):
             "Storm: best-track intensity over the Saffir-Simpson bands with the "
             "storm's cumulative ACE on a twin axis.")
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_tc_ace, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Cumulative ACE",
+                               self.on_run_tc_ace)
 
         # AI TC discussion (tc_discussion.py): the reasoning BEHIND the cone —
         # model spread by tau, who's left/right of the official track, what the
@@ -25809,9 +25849,19 @@ class WeatherLauncherApp(QMainWindow):
             "read fine on a storm with no eyewall.")
         r.addWidget(self.tcdisc_infrared)
         r.addStretch(1)
+        # KEPT, HIDDEN, AND USED AS A GATE. _tc_discussion_ready() enables
+        # this button and writes its tooltip (no API key -> disabled, with
+        # the reason on it), and that logic must survive the button leaving
+        # the row. So the widget stays exactly where it was and simply does
+        # not show; the Generate under the display mirrors its enabled state
+        # and its tooltip whenever this row is the active one.
         self.tcdisc_run_btn = _btn("Generate", self.on_run_tc_discussion,
                                    width=60)
         r.addWidget(self.tcdisc_run_btn)
+        self.tcdisc_run_btn.hide()
+        self._register_run_row("Tropical", r.parentWidget(), "TC discussion",
+                               self.on_run_tc_discussion,
+                               gate=self.tcdisc_run_btn)
         self._specialty_named_rows["tcdisc"] = r.parentWidget()
         self._active_storm_rows.append(r.parentWidget())
 
@@ -25893,7 +25943,8 @@ class WeatherLauncherApp(QMainWindow):
             "airborne vs just-landed — before you hit Generate. Renders nothing; "
             "honors the basin filter. (Upcoming sorties are the ‘Planned’ button.)")
         r.addWidget(self.recon_check_btn)
-        r.addWidget(_btn("Generate", self.on_run_recon, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Aircraft recon",
+                               self.on_run_recon)
         self._active_storm_rows.append(r.parentWidget())
 
         # Live storm-ID validation on the section's entries (recon's filter
@@ -25914,7 +25965,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.trop_outlook_basin)
         gl = QLabel("Tropical Genesis"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_7day_outlook, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Tropical outlook",
+                               self.on_run_7day_outlook)
         # Rows the Specialty-hub basin boxes aim + flash (_hrow's layout is
         # owned by the row's container widget, hence parentWidget()).
         self._specialty_basin_rows = [r.parentWidget()]
@@ -25929,7 +25981,8 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("GFS 200-850 hPa shear streamlines + favorability")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_atl_shear, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Wind shear",
+                               self.on_run_atl_shear)
         self._specialty_basin_rows.append(r.parentWidget())
 
         trop.addWidget(_section_header(
@@ -25945,7 +25998,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.sst_basin)
         gl = QLabel("OISST SST + RTOFS currents"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_sst_currents, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Ocean / SST",
+                               self.on_run_sst_currents)
         self._specialty_basin_rows.append(r.parentWidget())
 
         # Ocean waves & swell — NOAA GFS-Wave (public WAVEWATCH III). One global
@@ -25968,7 +26022,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.wave_pt)
         gl = QLabel("GFS-Wave / WW3"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_gfswave, width=60))
+        self._register_run_row("Tropical", r.parentWidget(), "Waves / swell",
+                               self.on_run_gfswave)
         self._specialty_basin_rows.append(r.parentWidget())
         self._specialty_named_rows["waves"] = r.parentWidget()
 
@@ -25984,7 +26039,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(met_map_b)
         self.meteogram_hours = _entry("Hours (0=latest)", width=120); r.addWidget(self.meteogram_hours)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_meteogram, width=60))
+        self._register_run_row("Meteograms", r.parentWidget(), "Meteogram",
+                               self.on_run_meteogram)
 
         r = _hrow(met, flow=True)
         r.addWidget(_bold("Fcst Meteo"))
@@ -25993,7 +26049,8 @@ class WeatherLauncherApp(QMainWindow):
         _LazyCompleter(self.fcst_meteo_loc, _airport_items, self)
         self.fcst_meteo_hours = _entry("Hours (def: 72)", width=120); r.addWidget(self.fcst_meteo_hours)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_fcst_meteogram, width=60))
+        self._register_run_row("Meteograms", r.parentWidget(), "Forecast meteogram",
+                               self.on_run_fcst_meteogram)
         self._specialty_named_rows["fcst_meteo"] = r.parentWidget()
 
         # GEFS ensemble plume — the whole 31-member spread as a plume (temp/dew/
@@ -26008,7 +26065,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.gefs_plume_hours)
         gl = QLabel("GEFS 31-member"); gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_gefs_plume, width=60))
+        self._register_run_row("Meteograms", r.parentWidget(), "Ensemble plume",
+                               self.on_run_gefs_plume)
         self._specialty_named_rows["gefs_plume"] = r.parentWidget()
 
         # --- Windrose ---
@@ -26031,7 +26089,8 @@ class WeatherLauncherApp(QMainWindow):
         self.windrose_storm = _entry("Storm", width=85); r.addWidget(self.windrose_storm)
         self.windrose_year = _entry("Year", width=55); r.addWidget(self.windrose_year)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_windrose, width=60))
+        self._register_run_row("Windrose", r.parentWidget(), "Windrose",
+                               self.on_run_windrose)
 
         # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
         # arctic_polar.py) moved to the regional launcher's POLAR section
@@ -26179,7 +26238,6 @@ class WeatherLauncherApp(QMainWindow):
         r.addStretch(1)
         self._register_run_row("Space & Astro", r.parentWidget(),
                                "HF propagation", self.on_run_radio_hf)
-        self._build_run_bar("Space & Astro")
 
         # --- Climate & Teleconnections (the slow modes that steer weeks-seasons)
         clim = sub_pages["Climate"]
@@ -26194,7 +26252,8 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("MJO (OMI) · ENSO/ONI · AO/NAO/PNA — CPC/NOAA indices")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_climate, width=60))
+        self._register_run_row("Climate", r.parentWidget(), "Teleconnections",
+                               self.on_run_climate)
 
         # Departure-from-normal maps: GFS analysis − NCEP 1991-2020 daily LTM.
         r = _hrow(clim, flow=True)
@@ -26210,7 +26269,8 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("departure from 1991–2020 daily normal")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_anomaly, width=60))
+        self._register_run_row("Climate", r.parentWidget(), "Anomaly maps",
+                               self.on_run_anomaly)
         self._specialty_named_rows["anomaly"] = r.parentWidget()
 
         # CFSv2 seasonal outlooks — the same departure-from-normal idea as the
@@ -26242,7 +26302,8 @@ class WeatherLauncherApp(QMainWindow):
                     "fetches (~1 min)")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_cfs_maps, width=60))
+        self._register_run_row("Climate", r.parentWidget(), "CFS seasonal",
+                               self.on_run_cfs_maps)
         self._specialty_named_rows["cfs"] = r.parentWidget()
 
         # The time-series half: the ENSO plume everyone watches, and a
@@ -26261,7 +26322,8 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("plume = 9-month ENSO tracks · point = monthly T/precip bars")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_cfs_plume, width=60))
+        self._register_run_row("Climate", r.parentWidget(), "CFS ENSO / point",
+                               self.on_run_cfs_plume)
         self._specialty_named_rows["cfs_plume"] = r.parentWidget()
 
         # --- Hydrology: NOAA National Water Model / NWPS river flood & flow ---
@@ -26279,7 +26341,8 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("NOAA NWM / NWPS gauges — first run fetches ~12k (≈40 s)")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_hydro, width=60))
+        self._register_run_row("Hydrology", r.parentWidget(), "River flood",
+                               self.on_run_hydro)
         self._specialty_named_rows["hydro"] = r.parentWidget()
 
         # Single-station hydrograph: type a UGC / gauge id / ICAO / lat-lon (or
@@ -26294,7 +26357,8 @@ class WeatherLauncherApp(QMainWindow):
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
         r.addWidget(_btn("🗺 Map", self.on_hydro_gauge_map, width=66, kind="outline"))
-        r.addWidget(_btn("Generate", self.on_run_hydro_gauge, width=60))
+        self._register_run_row("Hydrology", r.parentWidget(), "River gauge",
+                               self.on_run_hydro_gauge)
         self._specialty_named_rows["hydro_gauge"] = r.parentWidget()
 
         # --- Seabed: bathymetry (NOAA NCEI multi-resolution DEM) ---
@@ -26347,7 +26411,8 @@ class WeatherLauncherApp(QMainWindow):
             "statistics, and hover anywhere for a live readout. Use this to "
             "explore; use Generate for a briefing image of what you found.")
         r.addWidget(map_b)
-        r.addWidget(_btn("Generate", self.on_run_bathy, width=60))
+        self._register_run_row("Hydrology", r.parentWidget(), "Bathymetry",
+                               self.on_run_bathy)
         self._specialty_named_rows["bathy"] = r.parentWidget()
 
         # --- Snow: SNODAS analysis + GFS snowfall forecast (snow_maps.py) ---
@@ -26374,8 +26439,17 @@ class WeatherLauncherApp(QMainWindow):
         gl = QLabel("SNODAS = analysis (today) · GFS Kuchera/10:1 = forecast accum")
         gl.setObjectName("Muted"); r.addWidget(gl)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_snow, width=60))
+        self._register_run_row("Snow", r.parentWidget(), "Snow depth / SWE",
+                               self.on_run_snow)
         self._specialty_named_rows["snow"] = r.parentWidget()
+
+        # EVERY TAB THAT REGISTERED ROWS GETS ITS BAR, built here rather
+        # than at the end of each tab's own block: the rows are added in
+        # eight places and "remember to call this last" is a rule that holds
+        # until the ninth. Built once every row exists, so the order the rows
+        # were declared in is the order the bar offers them.
+        for _tab in list(self._run_rows):
+            self._build_run_bar(_tab)
 
         # Every row now exists, so the rail tabs can be shrunk to their column.
         self._fit_specialty_rails()

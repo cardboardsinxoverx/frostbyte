@@ -149,10 +149,9 @@ def test_every_row_is_a_block(win):
                     f"{name}: a bare row survived the re-set"
 
 
-def test_generate_rides_the_head_row(win):
-    """The block's name and its Generate share the head row, so the action
-    is always visible — under the old wrap it sank to wherever the fold
-    left it, below everything else in the row."""
+def test_the_block_still_names_itself_in_its_head_row(win):
+    """The tag stays up top, which is how you tell one block from the next
+    when they are stacked in a column."""
     blk = _block_of(win.trop_storm_id)
     assert blk is not None
     head = blk.layout().itemAt(0).layout()
@@ -160,8 +159,27 @@ def test_generate_rides_the_head_row(win):
     kids = [head.itemAt(i).widget() for i in range(head.count())]
     assert any(isinstance(w, QLabel) and w.text() == "Storm Tracker"
                for w in kids), "the product tag left the head row"
-    assert any(isinstance(w, QPushButton) and w.text() == "Generate"
-               for w in kids), "Generate is not in the head row"
+
+
+def test_the_action_is_out_of_the_scroller_entirely(win):
+    """This used to say "Generate rides the head row", because under the old
+    wrap the action sank to wherever the fold left it. It does not ride any
+    row now: it moved under the product display (Evan: "I don't need a
+    confusing Generate button anymore in the sidebar"), which keeps the same
+    promise more strongly — the button is OUTSIDE the scroll area, so no
+    amount of folding or scrolling can put it out of reach, and there is one
+    of them instead of one per block."""
+    _goto(win, "Tropical")
+    rows = win._run_rows.get("Tropical") or []
+    assert rows, "Tropical registered no rows"
+    for row, label, _fn, _gate in rows:
+        strays = [b for b in row.findChildren(QPushButton)
+                  if b.text().strip() == "Generate" and not b.isHidden()]
+        assert not strays, f"{label} still shows a Generate in the rail"
+    btn = win._run_btns["Tropical"]
+    rail = win._specialty_rail_scrolls["Tropical"]
+    assert not rail.isAncestorOf(btn), "the action is inside the scroller"
+    assert btn.text().startswith("⟳ Generate ")
 
 
 def test_a_tag_less_overflow_row_folds_into_its_product(win):
