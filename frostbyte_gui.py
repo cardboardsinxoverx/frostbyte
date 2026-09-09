@@ -60,6 +60,7 @@ import re
 import sys
 import json
 import time
+import types
 import shlex
 import atexit
 import inspect
@@ -9083,6 +9084,283 @@ class CommandPalette(QDialog):
         return super().eventFilter(obj, ev)
 
 
+class ZoomPanImage(QWidget):
+    """A picture you can get closer to: wheel zooms, drag pans.
+
+    THE GESTURE IS THE HOUSE ONE, and that is the whole point of the class.
+    Every other place this app puts a picture under the mouse -- the live sky
+    (fb_live_sky._SkyView), the clickable pick maps, both web globes -- says
+    the same three things: scroll to zoom, drag to pan, double-click to reset.
+    The radar pane said none of them: it was a QLabel showing one scan scaled
+    to the pane, and a 1150 px render of a county-sized hook echo shrunk into
+    half a screen is a picture you cannot read. So it gets the house verbs
+    rather than a fourth dialect.
+
+    THE VIEW IS NORMALISED, NOT IN PIXELS, and that is what makes it usable on
+    a loop. The state is a zoom multiplier over the fitted view plus the view
+    CENTRE in image coordinates (0..1 across the frame), so it means the same
+    thing on the next frame, and the next frame is always arriving: the loop
+    swaps a scan every eighth of a second, and a catch-up re-renders the whole
+    thing. Held in pixels, a zoom set on one scan would drift or be thrown away
+    on the next -- and zooming into a storm and pressing play is exactly what
+    this is for. Held this way it simply stays where you put it.
+
+    ONLY THE VISIBLE SLICE IS DRAWN. drawPixmap gets the source rectangle the
+    pane can actually see, not the whole frame with a target rectangle running
+    off the edges: at the 16x ceiling that second form asks Qt to scale a
+    1150 px scan into an 18 000 px raster and then throw nearly all of it away.
+
+    The wheel bottoms out on the fitted view, for the reason SectorMapView's
+    already does (see its wheelEvent): out past fit is a smaller picture adrift
+    in a bigger pane, and there is nothing out there to go and look at.
+    """
+
+    # A ceiling the scan can stand behind. The panel render is 1150 px across
+    # a ~460 km frame -- about 400 m a pixel -- and the pane shows it a good
+    # deal smaller than that, so 8x is already past native and well past the
+    # 250 m gates the data actually has. Further in is not more information,
+    # it is a bigger picture of the same bins, which is why the interpolation
+    # is switched off at 4x rather than carried all the way up.
+    _MAX_ZOOM = 8.0
+    # Per wheel notch, and deliberately SectorMapView's number rather than a
+    # new one: the mosaic map is one mode button away on this same Radar page,
+    # and a wheel that bites differently on the two halves of one page is two
+    # instruments. (interactive_viewer and fb_pickmap use 1.25, the globes
+    # 1.2; the near neighbour wins.)
+    _STEP = 1.18
+    _SLOP = 4.0             # px of travel that still counts as a click
+    # Past this the pixels ARE the data -- a smoothed radar bin is a lie about
+    # resolution the scan does not have, and the same reason the drape on the
+    # sector map is interpolated only while it is near its own raster.
+    _SMOOTH_TO = 4.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pix = None
+        self._zoom = 1.0
+        self._cx, self._cy = 0.5, 0.5
+        self._press = None
+        self._press_center = None
+        self.on_zoom_changed = None      # owner hook: the readout and ⤢ button
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(200, 200)
+
+    # -- what is on it -----------------------------------------------------
+    def set_frame(self, pix):
+        """Show `pix`, keeping wherever the view is. The loop calls this.
+
+        Unless the picture changed SHAPE. Holding the view as a fraction of
+        the frame is what lets it survive a loop at all, and it is sound while
+        the frames are the same window over the same ground -- which same-site
+        PPI scans are, pixel for pixel. The VWP is not: it is a landscape
+        time-height wall saved with a tight bounding box, so its own width
+        moves with the tick labels, and a fraction carried onto it points at
+        nothing in particular. A shape change is a new picture and opens
+        whole.
+        """
+        was = self._aspect()
+        self._pix = pix
+        now = self._aspect()
+        if was and now and abs(now - was) > 0.01 * was:
+            self.reset_view()
+        else:
+            self._clamp_center()
+        self.update()
+
+    def _aspect(self):
+        if self._pix is None or self._pix.isNull() or not self._pix.height():
+            return None
+        return self._pix.width() / self._pix.height()
+
+    def clear_frame(self):
+        self._pix = None
+        self.update()
+
+    def zoom(self):
+        return self._zoom
+
+    def is_zoomed(self):
+        return self._zoom > 1.0001
+
+    def reset_view(self):
+        """Back to the whole frame. Returns whether that changed anything, so
+        a caller can leave a ⤢ button gray when there is nothing to undo."""
+        changed = self.is_zoomed() or self._cx != 0.5 or self._cy != 0.5
+        self._zoom, self._cx, self._cy = 1.0, 0.5, 0.5
+        self._sync_cursor()
+        self.update()
+        if changed:
+            self._announce()
+        return changed
+
+    def _announce(self):
+        if callable(self.on_zoom_changed):
+            try:
+                self.on_zoom_changed(self._zoom)
+            except Exception:                            # noqa: BLE001
+                pass                     # a readout is never worth a crash
+
+    def _sync_cursor(self):
+        # An open hand says "this moves" before the user tries it, and only
+        # while there is somewhere to move to.
+        self.setCursor(Qt.CursorShape.OpenHandCursor if self.is_zoomed()
+                       else Qt.CursorShape.ArrowCursor)
+
+    # -- where the picture lands -------------------------------------------
+    def _fit_scale(self):
+        """Magnification at which the whole frame fits the pane."""
+        if self._pix is None or self._pix.isNull():
+            return 0.0
+        iw, ih = self._pix.width(), self._pix.height()
+        w, h = self.width(), self.height()
+        if iw <= 0 or ih <= 0 or w <= 0 or h <= 0:
+            return 0.0
+        return min(w / iw, h / ih)
+
+    def _placement(self):
+        """(scale, ox, oy, dw, dh): where the whole frame lands, in pane px.
+
+        An axis the frame does not fill stays centred -- letterboxing is not
+        somewhere to pan to -- and one it overflows is clamped to the frame's
+        own edges, so the picture can never be dragged off the pane.
+        """
+        fit = self._fit_scale()
+        if fit <= 0:
+            return None
+        scale = fit * self._zoom
+        dw, dh = self._pix.width() * scale, self._pix.height() * scale
+        w, h = self.width(), self.height()
+        if dw <= w:
+            ox = (w - dw) / 2.0
+        else:
+            ox = min(0.0, max(w - dw, w / 2.0 - self._cx * dw))
+        if dh <= h:
+            oy = (h - dh) / 2.0
+        else:
+            oy = min(0.0, max(h - dh, h / 2.0 - self._cy * dh))
+        return scale, ox, oy, dw, dh
+
+    def _clamp_center(self):
+        """Pull the stored centre back to what the pane can actually show.
+        Called wherever the geometry moves under it: a resize, and a frame that
+        came back a different size or shape than the one before it."""
+        p = self._placement()
+        if p is None:
+            return
+        _s, ox, oy, dw, dh = p
+        w, h = self.width(), self.height()
+        self._cx = 0.5 if dw <= w else (w / 2.0 - ox) / dw
+        self._cy = 0.5 if dh <= h else (h / 2.0 - oy) / dh
+
+    def image_at(self, pos):
+        """The frame point under a pane position, in 0..1 image coordinates."""
+        p = self._placement()
+        if p is None:
+            return None
+        _s, ox, oy, dw, dh = p
+        return ((pos.x() - ox) / dw, (pos.y() - oy) / dh)
+
+    # -- drawing -----------------------------------------------------------
+    def paintEvent(self, _ev):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#000000"))
+        p = self._placement()
+        if p is None:
+            painter.end()
+            return
+        scale, ox, oy, dw, dh = p
+        iw, ih = self._pix.width(), self._pix.height()
+        w, h = self.width(), self.height()
+        sx0, sy0 = max(0.0, -ox / scale), max(0.0, -oy / scale)
+        sx1 = min(float(iw), (w - ox) / scale)
+        sy1 = min(float(ih), (h - oy) / scale)
+        if sx1 <= sx0 or sy1 <= sy0:
+            painter.end()
+            return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform,
+                              self._zoom <= self._SMOOTH_TO)
+        painter.drawPixmap(
+            QRectF(ox + sx0 * scale, oy + sy0 * scale,
+                   (sx1 - sx0) * scale, (sy1 - sy0) * scale),
+            self._pix, QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0))
+        painter.end()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._clamp_center()
+
+    # -- the mouse ---------------------------------------------------------
+    def wheelEvent(self, ev):
+        # ACCEPTED WHATEVER HAPPENS, including at the zoom floor and with no
+        # picture at all. The pane lives inside the tab's scroll area, and a
+        # wheel event handed back propagates up into it: the gesture would
+        # stop zooming and quietly start scrolling the page instead.
+        ev.accept()
+        if self._pix is None:
+            return
+        notches = ev.angleDelta().y() / 120.0
+        if not notches:
+            return
+        anchor, before = self.image_at(ev.position()), self._zoom
+        self._zoom = max(1.0, min(self._MAX_ZOOM,
+                                  self._zoom * (self._STEP ** notches)))
+        if self._zoom == before:
+            return
+        # Zoom about the cursor: whatever was under it stays under it, on
+        # whichever axis is long enough to hold a position at all.
+        if anchor is not None and self.is_zoomed():
+            p = self._placement()
+            if p is not None:
+                _s, _ox, _oy, dw, dh = p
+                w, h = self.width(), self.height()
+                if dw > w:
+                    self._cx = (w / 2.0 - (ev.position().x() - anchor[0] * dw)) / dw
+                if dh > h:
+                    self._cy = (h / 2.0 - (ev.position().y() - anchor[1] * dh)) / dh
+        else:
+            self._cx = self._cy = 0.5
+        self._clamp_center()
+        self._sync_cursor()
+        self.update()
+        self._announce()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self._pix is not None:
+            self._press = ev.position()
+            self._press_center = (self._cx, self._cy)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            ev.accept()
+
+    def mouseMoveEvent(self, ev):
+        if self._press is None:
+            return
+        # Measured from the PRESS, not from the last move: accumulating
+        # per-move deltas against a centre that is being clamped each time
+        # makes a drag along an edge crawl.
+        d = ev.position() - self._press
+        p = self._placement()
+        if p is None:
+            return
+        _s, _ox, _oy, dw, dh = p
+        self._cx = self._press_center[0] - d.x() / max(dw, 1.0)
+        self._cy = self._press_center[1] - d.y() / max(dh, 1.0)
+        self._clamp_center()
+        self.update()
+        ev.accept()
+
+    def mouseReleaseEvent(self, ev):
+        if self._press is None:
+            return
+        self._press = None
+        self._sync_cursor()
+        ev.accept()
+
+    def mouseDoubleClickEvent(self, ev):
+        self.reset_view()
+        ev.accept()
+
+
 class NexradSiteViewer(QWidget):
     """The Radar page's NEXRAD pane: COD's product view, in the app.
 
@@ -9101,11 +9379,19 @@ class NexradSiteViewer(QWidget):
     and feeds frames in through add_frame()."""
 
     _PIX_CACHE_MAX = 48       # decoded frames held; 200-frame loops re-decode
+    # The sector maps' clocks (sector_map._MapImageryMixin), for the same
+    # reason: a loop left up for an hour used to still end at the scan it
+    # opened on. Five minutes is one volume in precipitation mode; the
+    # clear-air VCPs are slower and simply come back with nothing new. The
+    # clock runs only while the pane is on screen, and a pane that comes
+    # back past the stale mark catches up once on its own.
+    _AUTO_REFRESH_S = 300.0
+    _STALE_S = 300.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.on_first_show = None      # launcher hook: load on first look
-        self._shown_once = False
+        self.on_show = None            # launcher hook: load, or catch up, on every look
+        self.on_tick = None            # launcher hook: newer scans onto the loop
         self._frames = []              # [(valid_iso, path)] oldest -> newest
         self._pix = {}                 # path -> QPixmap, capped
         self._idx = -1
@@ -9113,18 +9399,29 @@ class NexradSiteViewer(QWidget):
         self._playing = False
         self._done = False
         self._title = ""
+        self._depth = 0                # how many scans the rail asked for
+        self._when = ""                # valid time of the frame on screen
+        self._loaded_at = 0.0          # monotonic: when the feed was last asked
+        self._refreshing = False       # a catch-up is adding to the loop that is up
+        self._parked = False           # the reader stopped on a scan of their own
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._advance)
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setInterval(int(self._AUTO_REFRESH_S * 1000))
+        self._auto_timer.timeout.connect(self._tick)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        self._img = QLabel()
-        self._img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._img.setStyleSheet("background:#000;")
-        self._img.setMinimumSize(200, 200)
-        self._img.setSizePolicy(QSizePolicy.Policy.Expanding,
-                                QSizePolicy.Policy.Expanding)
+        # The scan, under the mouse: scroll to zoom, drag to pan, double-click
+        # to reset. A WSR-88D frame is 230 km across and the thing being looked
+        # at is often one county of it.
+        self._img = ZoomPanImage()
+        self._img.on_zoom_changed = self._on_zoom_changed
+        self._img.setToolTip(
+            "Scroll to zoom, drag to pan, double-click to reset.\n"
+            "The zoom stays put as the loop plays and as new scans land, so "
+            "you can sit on a storm and watch it move.")
         v.addWidget(self._img, 1)
 
         bar = QWidget()
@@ -9158,6 +9455,12 @@ class NexradSiteViewer(QWidget):
         self._play_btn = _mk("▶", self._toggle_play,
                              "Play / pause the loop of loaded scans")
         _mk("▶▶", lambda: self._step(1), "One scan forward (parks the loop)")
+        # The sector map's ⤢ Fit, in this bar and on the same terms: gray
+        # until there is a zoom to undo, so a button that would do nothing
+        # never looks broken.
+        self._fit_btn = _mk("⤢", self._img.reset_view,
+                            "Back to the whole scan (or double-click it)")
+        self._fit_btn.setEnabled(False)
         self._slider = QSlider(Qt.Orientation.Horizontal)
         self._slider.setStyleSheet(
             "QSlider::groove:horizontal { background:#0a3742; height:8px; }"
@@ -9173,6 +9476,11 @@ class NexradSiteViewer(QWidget):
         self._pill.setStyleSheet("color:#e6f7ff; font-family:monospace;"
                                  "font-size:11px; background:#000;")
         row.addWidget(self._pill)
+        self._zoom_pill = QLabel("")
+        self._zoom_pill.setStyleSheet("color:#00BFFF; font-family:monospace;"
+                                      "font-size:11px; background:#000;")
+        self._zoom_pill.setToolTip("How far into the scan you are")
+        row.addWidget(self._zoom_pill)
         self._status = QLabel("")
         self._status.setStyleSheet("color:#5a7a8a; font-family:monospace;"
                                    "font-size:10px; background:#000;")
@@ -9181,27 +9489,64 @@ class NexradSiteViewer(QWidget):
         v.addWidget(bar)
 
     # ---- lifecycle -------------------------------------------------------
+    # The sector maps' rule, exactly: the feed is asked on every show (the
+    # launcher's hook decides whether that is a first load, a catch-up on a
+    # loop that has gone stale, or nothing), and the clock runs only while
+    # the pane can be seen -- a hidden tab costs nothing.
     def showEvent(self, ev):
         super().showEvent(ev)
-        if not self._shown_once:
-            self._shown_once = True
-            if self.on_first_show is not None:
-                QTimer.singleShot(0, self.on_first_show)
+        self._auto_timer.start()
+        if self.on_show is not None:
+            QTimer.singleShot(0, self.on_show)
 
-    def begin(self, title):
-        """A new product was picked: forget the old loop, wait for frames."""
+    def hideEvent(self, ev):
+        self._auto_timer.stop()
+        super().hideEvent(ev)
+
+    def _tick(self):
+        if self.isVisible() and self.on_tick is not None:
+            self.on_tick()
+
+    def stale(self):
+        """Whether the loop up is older than the pane's stale mark."""
+        return time.monotonic() - self._loaded_at > self._STALE_S
+
+    def done(self):
+        """Whether the last load (or catch-up) has spoken its PANEL_DONE."""
+        return self._done
+
+    def begin(self, title, depth=None, new_ground=True):
+        """A new product was picked: forget the old loop, wait for frames.
+
+        `depth` is the count the rail asked for -- what a later catch-up trims
+        the loop back to. `new_ground` says whether the picture about to
+        arrive is of somewhere else, which is what decides the fate of a zoom;
+        see the reset below.
+        """
         self.stop_playback()
         self._frames = []
         self._pix.clear()
         self._idx = -1
         self._done = False
+        self._refreshing = False
+        self._parked = False
+        self._depth = int(depth or 0)
+        self._loaded_at = time.monotonic()
         self._title = title
         self._info.setText(title)
+        self._when = ""
         self._slider.setRange(0, 0)
         self._pill.setText("–/–")
         self._status.setText("loading…")
-        self._img.setPixmap(QPixmap())
-        self._img.setText("")
+        self._img.clear_frame()
+        # A zoom is a place the reader chose to be, so it is thrown away only
+        # when that place stops existing. A new SITE or PRODUCT is new ground
+        # and the reset is right. The other two things that come through here
+        # are not: changing the scan count, or flipping Warnings, re-renders
+        # the very same window over the very same county, and forgetting a
+        # deliberate zoom for that reads as the app losing its place.
+        if new_ground:
+            self._img.reset_view()
 
     def add_frame(self, valid_iso, path):
         """One rendered scan arrived. Frames come newest-first while the
@@ -9209,17 +9554,70 @@ class NexradSiteViewer(QWidget):
         follows the NEWEST frame until someone parks the loop or plays."""
         if any(p == path for _v, p in self._frames):
             return
+        cur = (self._frames[self._idx][1]
+               if 0 <= self._idx < len(self._frames) else None)
         self._frames.append((valid_iso or "", path))
         self._frames.sort(key=lambda vp: vp[0])
         self._slider.setRange(0, len(self._frames) - 1)
-        if not self._playing:
+        if self._playing:
+            pass                       # the loop plays on through the deeper list
+        elif self._parked and cur is not None:
+            # A reader who stopped on a scan stays on it -- a catch-up
+            # landing a newer one must not yank them to the end of the loop.
+            self._show(self._index_of(cur, len(self._frames) - 1))
+        else:
             self._show(len(self._frames) - 1)
         n = len(self._frames)
         self._status.setText(f"{n} scan{'s' if n != 1 else ''} loaded")
 
+    def refresh(self):
+        """Newer scans onto the loop that is up -- the sector maps' auto-
+        reload, in this pane's terms. Nothing is cleared: the picture stays,
+        the status says the feed is being checked, every scan the renderer
+        speaks is added (one already here is ignored, see add_frame), and
+        finish() trims the oldest so the loop stays the depth the rail asked
+        for. A blank pane for the length of a render would read as the tick
+        having broken something, which is the sector maps' reason too."""
+        self._refreshing = True
+        self._done = False
+        self._loaded_at = time.monotonic()
+        self._status.setText("checking for new scans…")
+
     def finish(self, note=""):
         self._done = True
+        if self._refreshing:
+            self._refreshing = False
+            self._trim()
         self._status.setText(note or f"{len(self._frames)} scans · ▶ plays")
+
+    def _index_of(self, path, default):
+        for i, (_v, p) in enumerate(self._frames):
+            if p == path:
+                return i
+        return default
+
+    def _trim(self):
+        """Drop the oldest scans past the depth the rail asked for: a catch-up
+        adds the newest, so the loop would otherwise deepen past the count the
+        reader picked. A parked reader keeps their scan if it survives, else
+        the oldest that did -- the nearest thing to where they were."""
+        extra = len(self._frames) - self._depth
+        if self._depth <= 0 or extra <= 0:
+            return
+        cur = (self._frames[self._idx][1]
+               if 0 <= self._idx < len(self._frames) else None)
+        for _v, p in self._frames[:extra]:
+            self._pix.pop(p, None)
+        del self._frames[:extra]
+        self._slider.setRange(0, max(0, len(self._frames) - 1))
+        if not self._frames:
+            return
+        if self._playing:
+            self._idx = max(0, min(self._idx - extra, len(self._frames) - 1))
+        elif self._parked and cur is not None:
+            self._show(self._index_of(cur, 0))
+        else:
+            self._show(len(self._frames) - 1)
 
     def set_status(self, text):
         self._status.setText(text)
@@ -9228,6 +9626,36 @@ class NexradSiteViewer(QWidget):
         self._fps = max(1, min(30, int(fps)))
         if self._playing:
             self._timer.start(int(1000 / self._fps))
+
+    @staticmethod
+    def _fmt_valid(valid_iso):
+        """'2026-09-09T14:30:00+00:00' -> '14:30Z'. Anything unparseable is
+        shown as it came: a strange stamp is worth more than no stamp."""
+        s = (valid_iso or "").strip()
+        if not s:
+            return ""
+        try:
+            return datetime.fromisoformat(s).strftime("%H:%MZ")
+        except (ValueError, TypeError):
+            return s if len(s) <= 20 else s[:20]
+
+    def _set_when(self, valid_iso):
+        when = self._fmt_valid(valid_iso)
+        if when == self._when:
+            return
+        self._when = when
+        self._info.setText(f"{self._title}  ·  {when}" if when else self._title)
+
+    def _on_zoom_changed(self, z):
+        """The view moved: say how far in, and light ⤢ once there is
+        something for it to undo."""
+        zoomed = z > 1.0001
+        self._zoom_pill.setText(f"{z:.1f}\u00d7" if zoomed else "")
+        self._fit_btn.setEnabled(zoomed)
+
+    def zoom(self):
+        """How far into the scan the view is; 1.0 is the whole frame."""
+        return self._img.zoom()
 
     def frame_count(self):
         return len(self._frames)
@@ -9252,30 +9680,42 @@ class NexradSiteViewer(QWidget):
             return
         idx = max(0, min(idx, len(self._frames) - 1))
         self._idx = idx
-        _valid, path = self._frames[idx]
+        valid, path = self._frames[idx]
+        # THE TIME COMES OUT OF THE PICTURE AND INTO THE BAR. Every scan
+        # carries its valid time in the data bar baked across the bottom of
+        # the render, which was fine while the whole frame was always on
+        # screen -- and zooming is precisely the act of pushing that strip off
+        # it. The pane has held each frame's valid time all along and never
+        # showed it; now it does, so a reader sitting at 8x on a couplet can
+        # still say which minute they are watching.
+        self._set_when(valid)
         pm = self._pixmap(path)
         if not pm.isNull():
-            self._img.setPixmap(pm.scaled(
-                self._img.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation))
+            # Handed over at FULL resolution and placed by the view: it is the
+            # zoom that decides which pixels are wanted, and pre-scaling to the
+            # pane here would throw away the detail the zoom exists to reach.
+            self._img.set_frame(pm)
         self._slider.blockSignals(True)
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
         self._pill.setText(f"{idx + 1}/{len(self._frames)}")
 
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if self._idx >= 0:
-            self._show(self._idx)
+    # (No resizeEvent: the view places the frame itself on every paint and
+    # re-clamps its own centre, so a resize no longer costs a rescale of the
+    # whole scan.)
 
     # ---- the loop --------------------------------------------------------
+    # Pausing, stepping and scrubbing all PARK the reader on a scan: from
+    # then on a catch-up leaves them there (see add_frame). Playing unparks.
     def _toggle_play(self):
         if self._playing:
             self.stop_playback()
+            self._parked = True
             return
         if len(self._frames) < 2:
             return
         self._playing = True
+        self._parked = False
         self._play_btn.setText("⏸")
         self._timer.start(int(1000 / self._fps))
 
@@ -9286,10 +9726,12 @@ class NexradSiteViewer(QWidget):
 
     def _step(self, d):
         self.stop_playback()
+        self._parked = True
         self._show(self._idx + d)
 
     def _scrubbed(self, value):
         self.stop_playback()
+        self._parked = True
         self._show(value)
 
 
@@ -17030,11 +17472,15 @@ class WeatherLauncherApp(QMainWindow):
         # The NEXRAD pane: COD's product view, the Radar page's center
         # while the site browser is the mode. Appended like the globe
         # hosts — a third visibility-swapped occupant, never a stack, for
-        # the same picker-path reason. It loads on its first show (not at
-        # construction: a hidden tab must not spawn a render process).
+        # the same picker-path reason. It loads the way the sector maps
+        # do: not at construction (a hidden tab must not spawn a render
+        # process) but at the boot splash (prewarm_imagery) or, failing
+        # that, its first show; every later show catches a stale loop up,
+        # and its own clock does the same while it is on screen.
         self.nexrad_viewer = NexradSiteViewer()
         self.nexrad_viewer.hide()
-        self.nexrad_viewer.on_first_show = self._nexrad_panel_reload
+        self.nexrad_viewer.on_show = self._nexrad_panel_reload
+        self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
@@ -17180,6 +17626,12 @@ class WeatherLauncherApp(QMainWindow):
         someone else's public services, so a slow or dead upstream delays the
         launcher by at most the seconds below and never blocks it. Whatever
         hasn't landed by then finishes behind the open window exactly as before.
+
+        The Radar page's NEXRAD site pane is warmed and waited on the same
+        way when it is the mode (see _radar_boot_stages): it is what that
+        page opens on, and its first frame is a Level III render in a
+        subprocess — 10 s warm, 30 cold — which is exactly the wait that
+        belongs under the splash rather than in front of the reader.
         """
         # (status line, panel attribute, own cap, bar milestone, detail
         # line — the last names the upstream and the exact selection being
@@ -17200,14 +17652,17 @@ class WeatherLauncherApp(QMainWindow):
         # behind the open window) — started FIRST so its clock overlaps
         # every wait below rather than following them.
         self._satrad_warm_start()
-        stages = [("Fetching live satellite imagery…", "sat_map_panel", 10.0,
-                   0.80, self._sat_boot_detail),
-                  ("Fetching live radar echoes…", "radar_map_panel", 6.0,
-                   0.97, self._radar_boot_detail)]
-        live = [(text, getattr(self, attr, None), cap, upto, detail)
-                for text, attr, cap, upto, detail in stages]
-        # Warm both first so the two fetches overlap; the waits below are just
-        # collecting results that are already in flight.
+        # (status line, panel, own cap, bar milestone, detail) — a panel is
+        # anything with warm() and imagery_landed(); a stage with no status
+        # line is warmed but not waited on.
+        stages = [("Fetching live satellite imagery…",
+                   getattr(self, "sat_map_panel", None), 10.0,
+                   0.80, self._sat_boot_detail)]
+        stages += self._radar_boot_stages()
+        live = [(text, panel, cap, upto, detail)
+                for text, panel, cap, upto, detail in stages]
+        # Warm everything first so the fetches overlap; the waits below are
+        # just collecting results that are already in flight.
         for _text, panel, _cap, _upto, _detail in live:
             if panel is not None:
                 try:
@@ -17255,8 +17710,8 @@ class WeatherLauncherApp(QMainWindow):
 
         deadline = time.monotonic() + 12.0  # hard ceiling on the whole warm-up
         for text, panel, cap, upto, detail in live:
-            if panel is None:
-                continue
+            if panel is None or text is None:
+                continue                # nothing there, or warmed-not-waited
             left = min(cap, deadline - time.monotonic())
             try:
                 line = detail()
@@ -17538,6 +17993,60 @@ class WeatherLauncherApp(QMainWindow):
         src = ("RainViewer worldwide composite" if self._radar_is_world(key)
                else "NOAA MRMS mosaic")
         return f"{src} · {self.radar_region.currentText()} · tiles + legend"
+
+    def _nexrad_boot_detail(self):
+        """Same for the NEXRAD site pane: the wire, the site and the product
+        the render is for."""
+        icao = self.radar_site.currentText().split("—")[0].strip().upper()
+        code = getattr(self, "_radar_nexrad_prod", "N0B")
+        n = getattr(self, "_radar_nexrad_count", 24)
+        return (f"Unidata Level III · {icao} · "
+                f"{self._nexrad_product_label(code)} ({code}) · last {n} scans")
+
+    def _radar_boot_stages(self):
+        """The Radar page's share of the splash, in prewarm_imagery's stage
+        shape: (status line, panel, cap, bar milestone, detail line).
+
+        The mosaic map warms whatever the mode — it is one flip away, and its
+        fetch is a few tiles — but it is only WAITED on when it is what the
+        page opens on. In NEXRAD mode, the primary, the page opens on the
+        site pane, so that is what starts here and what the splash holds
+        for: the sector maps' rule (the tab should open on the picture, not
+        on "loading…") applied to the occupant the reader will actually see.
+        Its first frame is a subprocess render: the process spends ~10 s on
+        its imports, the day's directory listing and the warnings fetch
+        before it can speak even a CACHED scan (measured 2026-09-09), and a
+        cold site's first render is ~30. So the leash is the satellite's
+        10 s — a relaunch's cached replay lands inside it, a cold site never
+        will — and what has not landed when it runs out finishes behind the
+        open window. prewarm_imagery's 12 s ceiling bounds the whole thing.
+        """
+        mosaic = getattr(self, "radar_map_panel", None)
+        viewer = getattr(self, "nexrad_viewer", None)
+        if getattr(self, "_radar_mode", "nexrad") != "nexrad" or viewer is None:
+            return [("Fetching live radar echoes…", mosaic, 6.0, 0.97,
+                     self._radar_boot_detail)]
+        pane = types.SimpleNamespace(warm=self._nexrad_boot_warm,
+                                     imagery_landed=self._nexrad_panel_landed)
+        return [(None, mosaic, 0.0, None, None),         # warmed, not waited on
+                ("Fetching live NEXRAD scans…", pane, 10.0, 0.97,
+                 self._nexrad_boot_detail)]
+
+    def _nexrad_boot_warm(self):
+        """Start the site pane's first load while the splash is up — the
+        sector maps' warm(), for the Radar page's primary occupant. The only
+        caller that may spawn a render for a pane nobody can see yet."""
+        self._nexrad_panel_reload(warm=True)
+
+    def _nexrad_panel_landed(self):
+        """True once the pane has its first scan — or the render has come
+        and gone with none: the splash must not wait out its leash on a feed
+        with nothing to give (the sector maps' _settle_imagery)."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None:
+            return True
+        return (viewer.frame_count() > 0
+                or getattr(self, "_nexrad_proc", None) is None)
 
     # ---- embedded panel <-> card wiring (Satellite & Radar tab) ----
     def _sync_sat_panel(self):
@@ -28968,41 +29477,95 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                    "--out", out]
             self._spawn_job(cmd, output_image_name=out)
 
-    def _nexrad_panel_reload(self, force=False):
+    def _nexrad_panel_reload(self, force=False, warm=False):
         """Load the rail's picked site/product/count into the NEXRAD pane —
         the COD click. No job, no output file: radar_nexrad.py --panel
         renders into the shared cache and narrates PANEL_FRAME lines; the
         pane draws them as they land.
 
         Held while the pane cannot be seen (hidden tab, mosaic mode, the
-        window still building): the pane's first show fires this again, so
-        a session never pays for a render nobody is looking at."""
+        window still building): the pane's next show fires this again, so
+        a session never pays for a render nobody is looking at. The one
+        exception is `warm`, the boot splash's call (_nexrad_boot_warm):
+        the sector maps start their first fetch there too, and for the same
+        reason — the page should open on the scans, not on "loading…".
+
+        This is also the pane's every-show hook, so it loads the way the
+        sector maps' showEvent does: already showing exactly this and the
+        load is fresh, nothing; already showing it but past the stale mark,
+        a catch-up (_nexrad_panel_refresh — newer scans onto the loop, the
+        picture staying up); the same load still in flight (a warm the
+        first show has just caught up with), left to land."""
         viewer = getattr(self, "nexrad_viewer", None)
         if viewer is None:
             return
         if getattr(self, "_radar_mode", "nexrad") != "nexrad":
             return
-        if not viewer.isVisible():
-            self._nexrad_panel_sig = None    # stale — reload on first show
-            return
         icao = self.radar_site.currentText().split("—")[0].strip().upper()
-        if icao not in NEXRAD_SITES:
-            viewer.set_status("pick a site")
-            return
         code = getattr(self, "_radar_nexrad_prod", "N0B")
         n = getattr(self, "_radar_nexrad_count", 24)
         wwa = self.radar_nexrad_wwa.isChecked()
         sig = (icao, code, n, wwa)
-        if not force and sig == self._nexrad_panel_sig and viewer.frame_count():
-            return                           # already showing exactly this
+        in_flight = (sig == self._nexrad_panel_sig
+                     and getattr(self, "_nexrad_proc", None) is not None)
+        if not viewer.isVisible() and not warm:
+            # A warm of this very selection is left to land; anything else
+            # is forgotten, so the next show reloads.
+            if not in_flight:
+                self._nexrad_panel_sig = None
+            return
+        if icao not in NEXRAD_SITES:
+            viewer.set_status("pick a site")
+            return
+        if not force and sig == self._nexrad_panel_sig:
+            if in_flight:
+                return                       # this very load is on its way
+            if viewer.frame_count():
+                if viewer.stale():
+                    self._nexrad_panel_refresh()
+                return                       # already showing exactly this
+        # Only the site and the product change what ground the scans cover;
+        # the count and the warnings switch re-render the same window, and the
+        # pane keeps the reader's zoom across those (NexradSiteViewer.begin).
+        prev = self._nexrad_panel_sig
         self._nexrad_panel_sig = sig
         self._nexrad_stop_proc()
-        label = dict((c, f"{sec.split(':')[0]}")
-                     for sec, entries in self.NEXRAD_PRODUCT_MENU
-                     for c, _b in entries)[code]
-        viewer.begin(f"{icao} · {label} ({code}) · last {n} scans")
+        viewer.begin(f"{icao} · {self._nexrad_product_label(code)} ({code}) · "
+                     f"last {n} scans", depth=n,
+                     new_ground=prev is None or prev[:2] != sig[:2])
         viewer.set_fps(self._nexrad_fps_value())
+        self._nexrad_spawn(icao, code, n, wwa)
 
+    def _nexrad_panel_refresh(self):
+        """Newer scans onto the loop already up — the sector maps' auto-
+        reload (sector_map._MapImageryMixin._auto_refresh), for the site
+        pane. The pane's own clock calls this every five minutes while it is
+        on screen, and a show past the stale mark calls it once. Nothing is
+        cleared: the renderer replays the scans it has from cache (the pane
+        holds those already and ignores them) and draws only the new ones,
+        and the loop is trimmed back to the rail's count when it is done.
+        Never stacked on a render in flight, and never a substitute for a
+        load: a pane with nothing up yet takes the plain load instead."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if viewer is None or getattr(self, "_radar_mode", "nexrad") != "nexrad":
+            return
+        if not viewer.isVisible() or getattr(self, "_nexrad_proc", None) is not None:
+            return
+        sig = self._nexrad_panel_sig
+        if sig is None or not viewer.frame_count():
+            self._nexrad_panel_reload()
+            return
+        icao, code, n, wwa = sig
+        viewer.refresh()
+        self._nexrad_spawn(icao, code, n, wwa)
+
+    def _nexrad_product_label(self, code):
+        return dict((c, f"{sec.split(':')[0]}")
+                    for sec, entries in self.NEXRAD_PRODUCT_MENU
+                    for c, _b in entries).get(code, code)
+
+    def _nexrad_spawn(self, icao, code, n, wwa):
+        """The --panel process for one selection; its lines feed the pane."""
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(self._on_nexrad_panel_output)
@@ -29063,11 +29626,17 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 viewer.finish()
 
     def _on_nexrad_panel_finished(self, _code=0, _status=None):
+        self._nexrad_proc = None
         viewer = getattr(self, "nexrad_viewer", None)
-        if viewer is not None and viewer.frame_count() == 0:
+        if viewer is None:
+            return
+        if viewer.frame_count() == 0:
             viewer.set_status("nothing came back — feed down, or the "
                               "product is idle at this site")
-        self._nexrad_proc = None
+        elif not viewer.done():
+            # A render that died before its PANEL_DONE (killed, crashed)
+            # still settles what landed -- a catch-up must trim either way.
+            viewer.finish()
 
     def _run_radar_world(self, region, extent=None, label=None):
         """Spawn radar_world.py (RainViewer worldwide composite). Reflectivity

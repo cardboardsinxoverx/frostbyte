@@ -6,7 +6,7 @@ A QGraphicsScene map picker modeled on College of DuPage's satellite/radar
 pages: a themed basemap with every sector drawn as a translucent box; hovering
 a box lights it up (name + bounds in the readout bar), left-click selects it,
 right-click lists every overlapping sector under the cursor (the SPC boxes
-stack heavily), wheel zooms, middle-drag pans.
+stack heavily), scroll zooms, drag pans.
 
 The satellite + radar pickers also exist as always-on embedded panels
 (SatSectorMapPanel / RadarMapPanel) for the GUI's Satellite & Radar tab:
@@ -725,11 +725,23 @@ class SectorBoxItem(QGraphicsRectItem):
         self.owner.on_hover(None)
         super().hoverLeaveEvent(ev)
 
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.owner.on_pick(self.key, self.label)
-        else:
-            super().mousePressEvent(ev)
+    def activate(self, scene_pos=None):
+        """A click landed on this box. Named rather than left in
+        mousePressEvent because a press is no longer a click: the view holds
+        every left press until the release says whether the hand travelled
+        (see SectorMapView.mousePressEvent), so that a drag can pan the map
+        instead of picking whatever it started over.
+
+        `scene_pos` is where the click landed. Most targets do not care -- the
+        box IS the answer -- but the full-panel catchers are nothing but the
+        position, so every activate() takes it and most ignore it.
+
+        There is deliberately no mousePressEvent left on any of these items.
+        The view no longer forwards a left press to the scene at all, so one
+        would be unreachable code that fires a SECOND pick the day anybody
+        restores the forwarding.
+        """
+        self.owner.on_pick(self.key, self.label)
 
     def readout_text(self):
         return f"{self.label}   —   {fmt_extent(self.extent)}"
@@ -786,11 +798,9 @@ class RegionBoxItem(QGraphicsRectItem):
         self.owner.on_hover(None)
         super().hoverLeaveEvent(ev)
 
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.owner.enter_region(self.name)
-        else:
-            super().mousePressEvent(ev)
+    def activate(self, scene_pos=None):
+        """A click landed on this region tile — see SectorBoxItem.activate."""
+        self.owner.enter_region(self.name)
 
     def readout_text(self):
         return (f"{self.name}   —   {self.count} sectors   ·   "
@@ -908,11 +918,10 @@ class StationDotItem(QGraphicsEllipseItem):
         self.owner.on_hover(None)
         super().hoverLeaveEvent(ev)
 
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.owner.on_pick(self.key, self.label)
-        else:
-            super().mousePressEvent(ev)
+    def activate(self, scene_pos=None):
+        """A click landed here — see SectorBoxItem.activate for why a press
+        is no longer a click."""
+        self.owner.on_pick(self.key, self.label)
 
     def readout_text(self):
         ns = "S" if self.lat < 0 else "N"
@@ -974,11 +983,10 @@ class MesoFootprintItem(QGraphicsPolygonItem):
         self.set_hot(False); self.owner.on_hover(None)
         super().hoverLeaveEvent(ev)
 
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.owner.on_pick(self.key, self.label)
-        else:
-            super().mousePressEvent(ev)
+    def activate(self, scene_pos=None):
+        """A click landed here — see SectorBoxItem.activate for why a press
+        is no longer a click."""
+        self.owner.on_pick(self.key, self.label)
 
     def readout_text(self):
         clat, clon = self.center
@@ -1442,20 +1450,29 @@ class MapPanel:
 
 
 class SectorMapView(QGraphicsView):
-    """Fit-to-window view with wheel zoom, middle-drag pan, and a right-click
+    """Fit-to-window view with wheel zoom, drag-to-pan, and a right-click
     menu listing every sector box under the cursor (smallest first)."""
 
     # True while the view sits at the fitted default, False once a wheel zoom
-    # or a middle-drag pan has moved it. The Fit button rides this: refitting
+    # or a drag has moved it. The Fit button rides this: refitting
     # an already-fitted view is a no-op, and a button that silently does
     # nothing reads as broken, so it grays out instead.
     fitChanged = pyqtSignal(bool)
+
+    # How far a press may travel and still be a click rather than a drag.
+    # The live sky's number (fb_live_sky._SkyView.mouseReleaseEvent), because
+    # it is the same judgement about the same hand.
+    _CLICK_SLOP = 4.0
 
     def __init__(self, scene, owner):
         super().__init__(scene)
         self.owner = owner
         self._panning = False
         self._pan_last = QPointF()
+        # A left press being held while we find out whether it is a click or
+        # the start of a pan. See mousePressEvent.
+        self._press_at = None
+        self._press_dragged = False
         self._fitted = False
         # False until the view has been shown once; see showEvent.
         self._shown_once = False
@@ -1477,6 +1494,15 @@ class SectorMapView(QGraphicsView):
         # and that is exactly when it matters: giving the map the whole tab
         # used to push the zone you were watching off toward one edge.
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        # NO SCROLL BARS. They were how you moved a zoomed map, and they are
+        # the wrong instrument for it: a bar moves one axis at a time, it is
+        # nowhere near the thing you are looking at, and it appears only once
+        # you are already lost. The map itself is the handle now — drag it —
+        # so the bars are hidden and the fourteen pixels they were taking go
+        # back to the weather. The scroll RANGE is untouched and still does
+        # all the bounding (see _pin_scene_rect); only the widgets are gone.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
     _FIT_MARGIN = 8           # breathing room fit_all leaves around the scene
 
@@ -1632,12 +1658,26 @@ class SectorMapView(QGraphicsView):
             self._rubber.setZValue(1e12)
             self.scene().addItem(self._rubber)
             return
+        if ev.button() == Qt.MouseButton.LeftButton:
+            # HELD, NOT FORWARDED. A left press on this map used to go
+            # straight through to whatever box was under it, which picked
+            # that sector on the way DOWN -- so the button was spent before
+            # the hand had moved, and dragging the map was left to the scroll
+            # bars. The press is kept here instead: travel past _CLICK_SLOP
+            # makes it a pan, a release inside it makes it a click, and only
+            # then does the box under the ORIGINAL press get told (see
+            # mouseReleaseEvent). Nothing else on the scene can act on a press
+            # it never receives, which is the point.
+            self._pin_scene_rect()
+            self._press_at = ev.position()
+            self._press_dragged = False
+            return
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
         # Before the rubber-band and pan branches below, both of which return
         # early: the boxes must keep up with the cursor during a shift-drag and
-        # a middle-drag pan too.
+        # a pan too, on either button.
         self._hover_boxes(self.mapToScene(ev.pos()))
         if self._rubber is not None:
             r = QRectF(self._rubber_a, self.mapToScene(ev.pos())).normalized()
@@ -1647,13 +1687,43 @@ class SectorMapView(QGraphicsView):
         if self._panning:
             d = ev.position() - self._pan_last
             self._pan_last = ev.position()
-            self._set_fitted(False)
-            self.horizontalScrollBar().setValue(
-                self.horizontalScrollBar().value() - int(d.x()))
-            self.verticalScrollBar().setValue(
-                self.verticalScrollBar().value() - int(d.y()))
+            self._pan_by(d)
+            return
+        if self._press_at is not None:
+            d = ev.position() - self._press_at
+            if not self._press_dragged:
+                if abs(d.x()) + abs(d.y()) <= self._CLICK_SLOP:
+                    return              # still might be a click; wait
+                # The drag starts HERE, and it starts from the press, not from
+                # wherever _pan_last was left by the last gesture -- seeded
+                # from a stale point the first delta is an absolute screen
+                # position and the map leaps off the pane.
+                self._press_dragged = True
+                self._pan_last = self._press_at
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._pan_by(ev.position() - self._pan_last)
+            self._pan_last = ev.position()
             return
         super().mouseMoveEvent(ev)
+
+    def _pan_by(self, d):
+        """Slide the view by a mouse delta. Shared by the left-drag and the
+        middle-drag, which are the same gesture on two buttons.
+
+        Only a pan that actually MOVED something counts as leaving the fit.
+        At the fitted view the scroll range is exactly zero (_pin_scene_rect),
+        so a drag across a fitted map slides nothing -- and marking that view
+        un-fitted anyway lit ⤢ Fit with nothing to undo and switched off the
+        refit that showEvent and resizeEvent do while fitted. Harmless while
+        panning was a middle-button rarity; on the primary button it would
+        happen to every stray drag.
+        """
+        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+        was = (h.value(), v.value())
+        h.setValue(was[0] - int(d.x()))
+        v.setValue(was[1] - int(d.y()))
+        if (h.value(), v.value()) != was:
+            self._set_fitted(False)
 
     def mouseReleaseEvent(self, ev):
         if self._rubber is not None and ev.button() == Qt.MouseButton.LeftButton:
@@ -1666,7 +1736,68 @@ class SectorMapView(QGraphicsView):
             self._panning = False
             self.unsetCursor()
             return
+        if self._press_at is not None and ev.button() == Qt.MouseButton.LeftButton:
+            at, dragged = self._press_at, self._press_dragged
+            self._press_at, self._press_dragged = None, False
+            self._pan_last = QPointF()
+            self.unsetCursor()
+            if dragged:
+                # A PAN IS NOT A DWELL. The hover drill is armed by the cursor
+                # coming to rest on a box, and it was armed before the button
+                # went down -- no hover events reach the scene during a drag,
+                # so nothing disarms it on the way. Letting it stand means the
+                # map drills into whatever the hand happened to finish over,
+                # about half a second later, throwing the pan away.
+                cancel = getattr(self.owner, "cancel_hover_preview", None)
+                if callable(cancel):
+                    cancel()
+            else:
+                self._activate_at(at)
+            return
         super().mouseReleaseEvent(ev)
+
+    def _target_at(self, pos):
+        """The topmost thing under `pos` that a click can act on, or None.
+
+        Asked of the SCENE rather than of itemAt, and by capability rather
+        than by type: the map is layered with things that are not targets --
+        the drape, the geography, the graticule, the data bar -- and the
+        answer wanted is the first item that has somewhere to go. Scene order
+        is descending z, which is what puts the smallest sector of a stack on
+        top, the same COD behaviour the right-click menu preserves.
+        """
+        scene = self.scene()
+        if scene is None:
+            return None
+        for it in scene.items(self.mapToScene(pos.toPoint())):
+            if callable(getattr(it, "activate", None)):
+                return it
+        return None
+
+    def _activate_at(self, pos):
+        """Tell the topmost target under `pos` that it was clicked."""
+        it = self._target_at(pos)
+        if it is not None:
+            it.activate(self.mapToScene(pos.toPoint()))
+
+    def mouseDoubleClickEvent(self, ev):
+        """Double-click the MAP to fit it again -- the house reset, and the
+        same thing the ⤢ Fit button does.
+
+        Only off a target: a double-click that lands on a sector has already
+        picked it on the first click, and throwing the zoom away underneath
+        that pick would undo the framing it was picked FROM.
+
+        Never forwarded to the scene either way. QGraphicsItem's default
+        double-click handler re-runs mousePressEvent, and the items still have
+        one, so passing this down would pick the box a second time.
+        """
+        if ev.button() == Qt.MouseButton.LeftButton:
+            if self._target_at(ev.position()) is None:
+                self.fit_all()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
 
     def enterEvent(self, ev):
         """Cursor arrived on the map widget. mouseMoveEvent would catch this a
@@ -1957,8 +2088,8 @@ class MapPlayerControls(QFrame):
 # Dialog core
 # ---------------------------------------------------------------------------
 _HINT = ("Hover a sector to light it up · click to select · right-click for "
-         "overlapping sectors and what's under the point · wheel zooms, "
-         "middle-drag pans")
+         "overlapping sectors and what's under the point · scroll to "
+         "zoom, drag to pan")
 
 
 class _BaseMapDialog(QDialog):
@@ -2113,7 +2244,8 @@ class _BaseMapDialog(QDialog):
         self.fit_btn.setEnabled(False)
         self.fit_btn.setToolTip(
             "Reset the map to fit the pane.\nGrayed out while the map is "
-            "already fitted — wheel zooms, middle-drag pans.")
+            "already fitted — scroll to zoom, drag to pan, or "
+            "double-click the map.")
         self.fit_btn.clicked.connect(self.view.fit_all)
         self.view.fitChanged.connect(
             lambda fitted: self.fit_btn.setEnabled(not fitted))
@@ -6825,7 +6957,7 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self.picked_world = False
         self._hint = ("Hover a sector · click to select · right-click for "
                       "overlapping sectors · SHIFT-drag draws a custom box · "
-                      "wheel zooms, middle-drag pans")
+                      "scroll to zoom, drag to pan")
         self.readout.setText(self._hint)
         regions = load_radar_regions()
         world = load_world_radar_regions()
@@ -8133,6 +8265,19 @@ class _EmbeddedMixin:
             if t is not None:
                 t.stop()
 
+    def cancel_hover_preview(self):
+        """Forget any armed dwell-drill. Called by the view when a drag ends
+        (SectorMapView.mouseReleaseEvent): the pointer finishing at rest over
+        a box is an artifact of where the hand stopped panning, not somebody
+        asking to go into that sector."""
+        self._hover_want = None
+        t = getattr(self, "_hover_preview_timer", None)
+        if t is not None:
+            try:
+                t.stop()
+            except RuntimeError:
+                pass                    # torn down under a queued timer
+
     def _hover_preview_fire(self):
         """The cursor has been still on a box long enough to mean it."""
         want = getattr(self, "_hover_want", None)
@@ -8572,7 +8717,7 @@ class StationMapDialog(_BaseMapDialog):
         self.mode = ("observed" if str(mode).lower().startswith("o")
                      else "forecast")
         self._hint = ("Hover a site for its station · click to select · "
-                      "wheel zooms (dots stay put), middle-drag pans")
+                      "scroll to zoom (dots stay put), drag to pan")
         self.readout.setText(self._hint)
         self.generate_chk.setText("Plot immediately on pick")
         self._tags_on = True
@@ -8948,11 +9093,13 @@ class _HoverCatcher(QGraphicsRectItem):
     def hoverLeaveEvent(self, ev):
         self.owner._on_catcher_leave()
 
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.owner._on_catcher_click(ev.scenePos())
-        else:
-            super().mousePressEvent(ev)
+    def activate(self, scene_pos=None):
+        """The click surface of the maps that pick a POINT rather than a box
+        (the route builder, the nearest-station and river-gauge pickers).
+        There is no target to hit here -- the catcher is the whole panel -- so
+        the position is the entire answer, and it has to arrive from the view
+        because the item itself never sees the press any more."""
+        self.owner._on_catcher_click(scene_pos)
 
 
 # ---------------------------------------------------------------------------
@@ -9044,7 +9191,7 @@ class NearestStationDialog(_BaseMapDialog, _NearestAirportMixin):
                  gen_label="Generate immediately on pick"):
         super().__init__(parent, title)
         self._hint = ("Move the cursor — the nearest station lights up · "
-                      "click to select it · wheel zooms, middle-drag pans")
+                      "click to select it · scroll to zoom, drag to pan")
         self.readout.setText(self._hint)
         self.generate_chk.setText(gen_label)
         self.top_row.addWidget(QLabel(
@@ -9120,7 +9267,7 @@ class RouteMapDialog(_BaseMapDialog, _NearestAirportMixin):
         self._wp_items = []
         self._hint = ("Click to add waypoints (snaps to airports within "
                       "15 km) · ↶ removes the last · ✓ Use route when done"
-                      " · wheel zooms, middle-drag pans")
+                      " · scroll to zoom, drag to pan")
         self.readout.setText(self._hint)
         self.generate_chk.setText("Generate on Use route")
         self.top_row.addWidget(QLabel("Great-circle legs between waypoints — "
@@ -9295,9 +9442,8 @@ class StateMapDialog(_BaseMapDialog):
                     part.set_hot(False)
                 s.owner.on_hover(None)
 
-            def mousePressEvent(s, ev):
-                if ev.button() == Qt.MouseButton.LeftButton:
-                    s.owner.on_pick(s.key, s.label)
+            def activate(s, scene_pos=None):
+                s.owner.on_pick(s.key, s.label)
 
             def readout_text(s):
                 return s.label
@@ -9354,7 +9500,7 @@ class GaugeMapDialog(_BaseMapDialog):
         import numpy as np
         self._np = np
         self._hint = ("Move the cursor — the nearest river gauge lights up · "
-                      "click to select it · wheel zooms, middle-drag pans")
+                      "click to select it · scroll to zoom, drag to pan")
         self.readout.setText("Loading river gauges…")
         self.generate_chk.setText("Plot immediately on pick")
         self.side_scroll.setVisible(False)

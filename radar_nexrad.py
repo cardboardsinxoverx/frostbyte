@@ -433,7 +433,7 @@ STYLES = ("simple", "tv")
 
 
 def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
-               counties=True, style="simple", dpi=140):
+               counties=True, style="simple", dpi=140, view_km=None):
     """One NIDS file -> one PPI frame.
 
     style 'simple' (the default — Evan: "just keep the bottom bar, all the
@@ -458,10 +458,17 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     # local view. Super-res reflectivity carries data to 460 km, but framed
     # at that radius the weather is a patch in the middle of the plate; the
     # far gates are clipped by the axes, exactly as COD crops them.
-    max_km = 230.0
-    if decoded['kind'] == 'radial':
-        max_km = float(decoded['rng'][-1])
-    view_km = min(max_km, 300.0)
+    # `view_km` may be dictated by the caller so that every frame of a loop
+    # draws the same window. It has to be: a file with no radial packet has no
+    # range to read and falls back to the 230 km below, and a loop that mixes
+    # that with its neighbours' 300 km is the same 1150 px showing different
+    # ground. Nobody could see it while each frame was shown whole; a shared
+    # zoom lands the odd frame somewhere else entirely.
+    if view_km is None:
+        max_km = 230.0
+        if decoded['kind'] == 'radial':
+            max_km = float(decoded['rng'][-1])
+        view_km = min(max_km, 300.0)
     extent_deg = _degree_extent(lat, lon, view_km)
 
     proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)
@@ -760,6 +767,7 @@ def panel(icao, code, n, wwa=True, counties=True):
         return 0
 
     _say("PANEL_NOTE", f"fetching {len(files)} scans…")
+    panel_view_km = None
     paths = {}
     with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
         futs = {ex.submit(download_nids, url, fn, icao, code): i
@@ -801,9 +809,15 @@ def panel(icao, code, n, wwa=True, counties=True):
     for k, (valid, nids, out) in enumerate(reversed(todo)):
         _say("PANEL_NOTE", f"rendering {k + 1}/{len(todo)}…")
         tmp = out + ".tmp.png"
+        # The window is settled by the first scan that can name one and then
+        # imposed on the rest, so the frames of one loop are registered pixel
+        # for pixel and a zoom means the same place on all of them.
+        if panel_view_km is None:
+            panel_view_km = _panel_window_km(nids)
         try:
             render_ppi(nids, icao, code, tmp, wwa=wwa, wwa_alerts=wwa_alerts,
-                       counties=counties, style="simple", dpi=PANEL_DPI)
+                       counties=counties, style="simple", dpi=PANEL_DPI,
+                       view_km=panel_view_km)
             os.replace(tmp, out)
         except Exception as e:                           # noqa: BLE001
             log.warning("panel frame failed (%s); skipping.", e)
@@ -816,6 +830,19 @@ def panel(icao, code, n, wwa=True, counties=True):
     _prune_cache(panel_dir(icao, code))
     _say("PANEL_DONE", served)
     return served
+
+
+def _panel_window_km(nids_path):
+    """The display radius a loop should share, read off one scan, or None to
+    let render_ppi decide per file. None on anything unreadable: a window is
+    a nicety and a render is not, so this never costs a frame."""
+    try:
+        decoded = read_level3(nids_path)
+        if decoded.get('kind') == 'radial':
+            return min(float(decoded['rng'][-1]), 300.0)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("panel window undecided (%s); per-frame ranges.", e)
+    return None
 
 
 def _panel_vwp(icao, n):

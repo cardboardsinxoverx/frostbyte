@@ -174,3 +174,212 @@ def test_nothing_new_is_wider_than_the_rail():
     from PyQt6.QtWidgets import QWidget
     for w in [win.radar_card] + win.radar_card.findChildren(QWidget):
         assert w.minimumWidth() <= usable, (w, w.minimumWidth())
+
+
+# ---------------------------------------------------------------------------
+# Loading, the sector maps' way. Evan: "make the radar imagery load in the
+# radar tab like the satellite imagery does." The satellite page's flat map
+# starts its fetch under the boot splash, refetches on its own while it is on
+# screen, and catches up when it comes back stale; the mosaic map behind the
+# NEXRAD pane always did the same, but the pane that actually fronts the
+# Radar page did none of it. Now it does all three.
+# ---------------------------------------------------------------------------
+from PyQt6.QtCore import QProcess                               # noqa: E402
+
+
+class _NoSpawn(QProcess):
+    """A QProcess that records its start and never runs — the plumbing
+    (begin, the signature, the in-flight guard) is what these tests are
+    about, not a 30-second Level III render off Unidata."""
+    started = []
+
+    def start(self, program=None, args=None, *_rest):
+        _NoSpawn.started.append([str(program)] + [str(a) for a in (args or [])])
+
+
+def _nexrad_reset(win):
+    win._nexrad_stop_proc()
+    win._nexrad_proc = None
+    win._nexrad_panel_sig = None
+    win.nexrad_viewer.begin("", depth=0)
+    win._set_radar_mode("nexrad", save=False)
+
+
+def test_the_splash_starts_the_site_pane_like_the_sector_maps():
+    """In NEXRAD mode the Radar page opens on the site pane, so that is
+    what the boot warms and waits on — the mosaic behind it still warms
+    (one flip away) but nobody holds the splash for a map they will not
+    see. A warm is the ONE caller allowed to spawn for a hidden pane, and
+    the pane's first show must then leave that render alone rather than
+    kill and restart it."""
+    win = window()
+    real = frostbyte_gui.QProcess
+    frostbyte_gui.QProcess = _NoSpawn
+    _NoSpawn.started.clear()
+    try:
+        _nexrad_reset(win)
+        assert not win.nexrad_viewer.isVisible()     # the window is never shown
+        stages = win._radar_boot_stages()
+        waited = [s for s in stages if s[0] is not None]
+        assert len(waited) == 1 and "NEXRAD" in waited[0][0]
+        assert waited[0][1].imagery_landed() is True, \
+            "nothing spawned yet, so there is nothing to wait for"
+        warmed_not_waited = [s for s in stages if s[0] is None]
+        assert warmed_not_waited and warmed_not_waited[0][1] is win.radar_map_panel
+        detail = waited[0][4]()
+        assert "Unidata" in detail and win._radar_nexrad_prod in detail
+
+        for _text, panel, _cap, _upto, _detail in stages:
+            if panel is not None and panel is not win.radar_map_panel:
+                panel.warm()
+        assert _NoSpawn.started, "the warm did not start the render"
+        cmd = _NoSpawn.started[-1]
+        assert cmd[1].endswith("radar_nexrad.py") and "--panel" in cmd
+        assert win._nexrad_proc is not None
+        assert win._nexrad_panel_sig is not None
+        assert waited[0][1].imagery_landed() is False, \
+            "the splash must hold for the first scan"
+        assert win.nexrad_viewer._depth == win._radar_nexrad_count
+
+        # The first show (and a mid-warm rail restore) catch up with a
+        # warm in flight and leave it be.
+        n = len(_NoSpawn.started)
+        win._nexrad_panel_reload(warm=True)
+        win._nexrad_panel_reload()
+        assert len(_NoSpawn.started) == n, "the warm was restarted"
+        assert win._nexrad_panel_sig is not None, \
+            "a hidden-pane call forgot the warm that is landing"
+
+        # The first scan landing is what the splash was waiting for.
+        win.nexrad_viewer.add_frame("2026-09-09T14:30:00", "/nowhere/a.png")
+        assert waited[0][1].imagery_landed() is True
+    finally:
+        frostbyte_gui.QProcess = real
+        _nexrad_reset(win)
+
+
+def test_in_mosaic_mode_the_splash_waits_on_the_mosaic_as_before():
+    win = window()
+    try:
+        win._set_radar_mode("mosaic", save=False)
+        stages = win._radar_boot_stages()
+        assert len(stages) == 1
+        assert stages[0][1] is win.radar_map_panel and "echoes" in stages[0][0]
+    finally:
+        win._set_radar_mode("nexrad", save=False)
+
+
+def test_a_catch_up_adds_new_scans_without_clearing_the_loop():
+    """The sector maps' auto-reload, in the pane's terms: the picture stays
+    up while the renderer runs, a scan already held is not re-added, the
+    newer ones extend the loop, and finish() trims the oldest so the loop is
+    still the count the rail asked for."""
+    v = frostbyte_gui.NexradSiteViewer()
+    v.begin("KFFC · Reflectivity (N0B) · last 3 scans", depth=3)
+    for i in range(3):
+        v.add_frame(f"2026-09-09T14:0{i}:00", f"/nowhere/{i}.png")
+    v.finish()
+    assert v.frame_count() == 3 and v._idx == 2 and v.done()
+    v.refresh()
+    assert v.frame_count() == 3, "a catch-up blanked the pane"
+    assert not v.done()
+    v.add_frame("2026-09-09T14:01:00", "/nowhere/1.png")     # replayed from cache
+    assert v.frame_count() == 3
+    v.add_frame("2026-09-09T14:03:00", "/nowhere/3.png")     # the new scan
+    assert v.frame_count() == 4
+    assert v._frames[v._idx][1] == "/nowhere/3.png", "the display did not follow the newest scan"
+    v.finish()
+    assert [p for _t, p in v._frames] == ["/nowhere/1.png", "/nowhere/2.png",
+                                          "/nowhere/3.png"]
+    assert v._idx == 2 and v.done()
+    assert "/nowhere/0.png" not in v._pix
+
+
+def test_a_parked_reader_stays_on_their_scan_through_a_catch_up():
+    v = frostbyte_gui.NexradSiteViewer()
+    v.begin("t", depth=3)
+    for i in range(3):
+        v.add_frame(f"2026-09-09T14:0{i}:00", f"/nowhere/{i}.png")
+    v._scrubbed(1)                                   # stopped on the middle scan
+    assert v._parked and v._idx == 1
+    v.refresh()
+    v.add_frame("2026-09-09T14:03:00", "/nowhere/3.png")
+    assert v._frames[v._idx][1] == "/nowhere/1.png", "a new scan yanked them off it"
+    v.finish()                                       # trims /0 away; /1 survives
+    assert v._frames[v._idx][1] == "/nowhere/1.png"
+    v.refresh()
+    v.add_frame("2026-09-09T14:04:00", "/nowhere/4.png")
+    v.finish()                                       # now /1 is gone too
+    assert v._frames[v._idx][1] == "/nowhere/2.png", \
+        "the nearest surviving scan is the oldest, not the newest"
+    v._toggle_play()                                 # playing unparks
+    assert not v._parked
+
+
+def test_the_pane_keeps_its_own_clock_only_while_it_is_on_screen():
+    """sector_map's _AUTO_REFRESH_S, on the pane: the timer starts on show
+    and stops on hide, so a hidden tab costs nothing."""
+    v = frostbyte_gui.NexradSiteViewer()
+    ticks = []
+    v.on_tick = lambda: ticks.append(1)
+    assert v._AUTO_REFRESH_S == 300.0 and v._STALE_S == 300.0
+    assert not v._auto_timer.isActive()
+    v.show()
+    try:
+        assert v._auto_timer.isActive()
+        assert v._auto_timer.interval() == 300_000
+        v._tick()
+        assert ticks == [1]
+        v.hide()
+        assert not v._auto_timer.isActive()
+        v._tick()
+        assert ticks == [1], "a hidden pane asked the feed"
+    finally:
+        v.hide()
+        v.deleteLater()
+
+
+def test_a_stale_loop_is_caught_up_on_show_and_on_the_tick():
+    """The sector maps' showEvent rule: back on screen past the stale mark,
+    the loop is refreshed in place — the same selection, no begin(), the
+    frames still up. Fresh, nothing happens; and a catch-up never stacks on
+    a render that is still running."""
+    win = window()
+    real = frostbyte_gui.QProcess
+    frostbyte_gui.QProcess = _NoSpawn
+    _NoSpawn.started.clear()
+    v = win.nexrad_viewer
+    try:
+        _nexrad_reset(win)
+        v.isVisible = lambda: True                   # the pane is on screen
+        win._nexrad_panel_reload()                   # the first show's load
+        assert len(_NoSpawn.started) == 1
+        win._on_nexrad_panel_finished()              # ...lands nothing yet
+        v.add_frame("2026-09-09T14:30:00", "/nowhere/a.png")
+        v.finish()
+        sig = win._nexrad_panel_sig
+
+        win._nexrad_panel_reload()                   # fresh: nothing
+        win._nexrad_panel_refresh()                  # fresh, by the tick: still a check
+        assert len(_NoSpawn.started) == 2
+        assert v.frame_count() == 1, "the tick blanked the loop"
+        assert win._nexrad_panel_sig == sig
+        win._nexrad_panel_refresh()                  # a render in flight: never stacked
+        assert len(_NoSpawn.started) == 2
+        win._on_nexrad_panel_finished()
+
+        v._loaded_at = 0.0                           # an hour on another tab
+        assert v.stale()
+        win._nexrad_panel_reload()                   # the show hook
+        assert len(_NoSpawn.started) == 3
+        assert v.frame_count() == 1 and v._refreshing
+        assert v._title.startswith(sig[0]), "the catch-up renamed the loop"
+        win._on_nexrad_panel_finished()              # died without PANEL_DONE
+        assert v.done() and not v._refreshing, "what landed was not settled"
+    finally:
+        frostbyte_gui.QProcess = real
+        try:
+            del v.isVisible
+        except AttributeError:
+            pass
+        _nexrad_reset(win)

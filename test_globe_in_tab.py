@@ -304,15 +304,19 @@ def test_the_splash_waits_for_the_storm_globe(win):
     """Evan: build the globe during the splash. The Tropical tab's map IS
     this page now, so a splash that closes before it has painted opens the
     tab on a blank rectangle with 'building the SST field' over it."""
-    saved = (win.sat_map_panel, win.radar_map_panel, win._meso)
-    # The imagery and mesoanalysis warm-ups are real network work; this test
-    # is about the globe, so they are stood down for it.
-    win.sat_map_panel = win.radar_map_panel = win._meso = None
+    saved = (win.sat_map_panel, win.radar_map_panel, win.nexrad_viewer,
+             win._meso)
+    # The imagery and mesoanalysis warm-ups are real network work (the
+    # NEXRAD pane's is a Level III render in a subprocess); this test is
+    # about the globe, so they are stood down for it.
+    win.sat_map_panel = win.radar_map_panel = win.nexrad_viewer = None
+    win._meso = None
     boot = _Boot()
     try:
         win.prewarm_imagery(boot)
     finally:
-        win.sat_map_panel, win.radar_map_panel, win._meso = saved
+        (win.sat_map_panel, win.radar_map_panel, win.nexrad_viewer,
+         win._meso) = saved
     globe_waits = [w for w in boot.waits if "storm globe" in w["text"].lower()]
     assert globe_waits, [w["text"] for w in boot.waits]
     w = globe_waits[0]
