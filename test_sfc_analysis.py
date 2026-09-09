@@ -1,0 +1,1027 @@
+"""The HAND surface analysis: fronts, tropical waves, the ITCZ, over the globe.
+
+THE RULES THESE PIN.
+
+1. The fronts are the ANALYSIS, not the Day 1 forecast chart. weather_maps'
+   ArcGIS feed is a forecast product whose own extent stops at 10N; this layer
+   reads the coded surface bulletin, which is the unified analysis WPC, OPC,
+   NHC/TAFB and HFO drew together, and it reaches the tropics.
+
+2. Nothing is invented. A tropical wave is drawn where TAFB said its axis was
+   and over the band TAFB said it spanned -- and where the desk stated only one
+   end, that end is marked open and drawn faded rather than squared off at a
+   latitude nobody wrote.
+
+3. The prose is read one sentence at a time. Every TWD paragraph carries the
+   axis and then the convection around it, in the same words; reading one
+   sentence too far turns a basin-long wave into a five-degree stub sitting
+   inside its own thunderstorms.
+
+4. Colours come off the wire, and the wire's colours are the CHARTS'. The globe
+   and the drawn surface chart must not disagree about what blue means, so the
+   palette is pinned against weather_maps here rather than hand-copied and
+   left to drift.
+
+Three layers of test, the split test_globe_overlays.py uses: BUILDER (Python,
+no network), VIEWER (the emitted page under node), PANEL (the Qt switch,
+offscreen).
+"""
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+import fb_sfc_analysis as SA
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HEADLESS = os.path.join(HERE, "gui_web", "fb_headless.js")
+
+
+@pytest.fixture(autouse=True)
+def _keep_the_apps_cache_out_of_this(monkeypatch, tmp_path):
+    """No test writes the app's own cache. A built analysis is kept on disk
+    for twenty minutes, so a half-fixture parked there by a test run would
+    be the next globe's surface analysis -- fronts from September the 9th
+    over whatever the reader opens tomorrow."""
+    monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc_cache.json"))
+
+
+# ---------------------------------------------------------------------------
+# Fixtures: real products, trimmed. Verbatim bytes, because the whole subject
+# here is whether these exact shapes read -- a paraphrased bulletin would
+# test the paraphrase.
+# ---------------------------------------------------------------------------
+CODSUS_02 = """000
+ASUS02 KWBC 090600
+CODSUS
+
+CODED SURFACE FRONTAL POSITIONS
+NWS WEATHER PREDICTION CENTER COLLEGE PARK MD
+323 AM EDT WED SEP 09 2026
+
+VALID 090906Z
+HIGHS 1022 3851065 1018 4120910 1029 4411103 1028 4621139 1020 3571122 1019
+7080969 1026 4381189
+LOWS 1016 3921095 1016 4201045 1014 3751016 1012 3930964 1008 3421144 1013
+4610967 1000 6751331
+COLD 5080886 4710906 4470932 4280960
+OCFNT 5580889 5310879 5070886
+STNRY 5390824 5400825 5570855 5660883 5620902 5520917
+COLD 5520917 5300932 5110950 4980975
+WARM 4480786 4680798 5130807 5270814 5380826
+TROF 4010934 3980916 4080895 4250888
+STNRY 3920674 3920674 3970697 4030708 4140719
+"""
+
+# The same analysis in the whole-degree coding. Same hour, same features --
+# which is exactly why it is a FALLBACK and never a supplement.
+CODSUS_01 = """000
+ASUS01 KWBC 090724
+CODSUS
+
+CODED SURFACE FRONTAL POSITIONS
+NWS WEATHER PREDICTION CENTER COLLEGE PARK MD
+323 AM EDT WED SEP 09 2026
+
+VALID 090906Z
+HIGHS 1022 38106 1018 4191 1029 44110
+COLD 5189 4791 4593 4396
+"""
+
+TWD_ATL = """000
+AXNT20 KNHC 090830
+TWDAT
+
+Tropical Weather Discussion
+NWS National Hurricane Center Miami FL
+1215 UTC Wed Sep 9 2026
+
+Tropical Weather Discussion for North America, Central America
+Gulf of America, Caribbean Sea, northern sections of South
+America, and Atlantic Ocean to the African coast from the
+Equator to 31N. The following information is based on satellite
+imagery, weather observations, radar and meteorological analysis.
+
+Based on 0600 UTC surface analysis and satellite imagery through
+0830 UTC.
+
+...TROPICAL WAVES...
+
+A tropical wave has its axis near 20W north of 03N, moving
+westward at 10 to 15 kt. Scattered moderate and isolated strong
+convection is noted from 10N to 17N and E of 23W.
+
+A tropical wave has its axis near 53W from 02N to 18N, moving
+westward at about 15 to 20 kt. Scattered showers are noted along
+the wave axis.
+
+A central Atlantic tropical wave has its axis near 64W from 19N
+southward, moving westward at 10 to 15 kt. Scattered moderate
+convection is noted from 10N to 16N between 60W and 64W.
+
+...MONSOON TROUGH/ITCZ...
+
+The monsoon trough enters the Atlantic near 20N17W, and continues
+southwestward to 10N32W. The ITCZ continues from 10N32W to
+09N51W. Aside from convection noted in the tropical waves section
+above, scattered moderate and isolated strong convection is noted
+from 05N to 10N between 33W and 40W.
+
+...GULF OF AMERICA...
+
+A stationary front extends across the eastern waters.
+"""
+
+TWD_EPAC = """000
+AXPZ20 KNHC 090948
+TWDEP
+
+Tropical Weather Discussion
+NWS National Hurricane Center Miami FL
+1005 UTC Wed Sep 9 2026
+
+Tropical Weather Discussion for the eastern Pacific Ocean from
+03.4S to 30N, east of 120W including the Gulf of California, and
+from the Equator to 30N, between 120W and 140W.
+
+Based on 0600 UTC surface analysis and satellite imagery through
+0930 UTC.
+
+...TROPICAL WAVES...
+
+A tropical wave is along 84W north of 03N through Costa Rica,
+Nicaragua and E Honduras. The wave is moving westward at 10 to
+15 kt. Scattered moderate to strong convecton is from 02N to 08N
+E of 90W.
+
+...INTERTROPICAL CONVERGENCE ZONE/MONSOON TROUGH...
+
+The monsoon trough axis extends from 09N85W to 07N100W to Invest
+EP96 1007 mb low pressure near 16N112W to 13N127W and beyond
+09N140W. Scattered moderate isolated strong convection is active
+from 12N to 18N between 122W and 131W, and from 01N to 09N W of
+125W.
+"""
+
+# WFO Guam writes the west Pacific monsoon trough by ISLAND, which is why
+# AXPQ20 is not in TWD_WMO. The parser has to come back empty on it rather
+# than turning the one stray coordinate into a line.
+TWD_GUAM = """000
+AXPQ20 PGUM 090110
+TWDPQ
+
+Tropical Weather Discussion for the Western North Pacific between
+the Equator and 25N from 130E to 180.
+
+...OTHER WEATHER SYSTEMS...
+
+MONSOON TROUGH...
+The monsoon trough enters our Area of Responsibility (AOR) near
+13N130E, extending both northeast and out of our region, as well
+as southeast through Yap. From there, the trough turns west-
+northwest through Chuuk, Pohnpei, and Kosrae, and then west
+through Majuro and past the Dateline.
+"""
+
+
+def _issued(text):
+    """The issuance datetime the API would have handed us with `text` --
+    day and time off the WMO header, which is where they agree."""
+    from datetime import datetime, timezone
+    hdr = text.split("\n")[1].split()[-1]
+    return datetime(2026, 9, int(hdr[:2]), int(hdr[2:4]), int(hdr[4:6]),
+                    tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# The coded surface bulletin
+# ---------------------------------------------------------------------------
+def test_the_two_codings_decode_to_the_same_analysis():
+    """ASUS02 codes tenths of a degree and ASUS01 the same features rounded
+    to whole ones. Both have to read, and they have to AGREE -- which is why
+    one is a fallback for the other and never an addition to it."""
+    hi = SA.parse_codsus(CODSUS_02)
+    lo = SA.parse_codsus(CODSUS_01)
+    assert hi["centers"][0] == {"kind": "H", "lon": -106.5, "lat": 38.5,
+                                "mb": 1022}
+    assert lo["centers"][0] == {"kind": "H", "lon": -106.0, "lat": 38.0,
+                                "mb": 1022}
+    cold_hi = [f for f in hi["fronts"] if f["kind"] == "cold"][0]
+    cold_lo = [f for f in lo["fronts"] if f["kind"] == "cold"][0]
+    assert cold_hi["pts"][0] == [-88.6, 50.8]
+    assert cold_lo["pts"][0] == [-89.0, 51.0]
+
+
+def test_every_front_family_the_bulletin_codes_arrives():
+    got = SA.parse_codsus(CODSUS_02)
+    kinds = sorted({f["kind"] for f in got["fronts"]})
+    assert kinds == ["cold", "ocfnt", "stnry", "trof", "warm"]
+    assert all(len(f["pts"]) >= 2 for f in got["fronts"])
+    assert len(got["fronts"]) == 7
+
+
+def test_a_wrapped_pressure_pair_is_not_two_phantom_centres():
+    """ASUS02 runs its HIGHS list past the line width and picks it up in
+    column 1: '... 1023 3841067 1017' / '4130915 1018 ...'. Read a line at a
+    time and that trailing 1017 has no point to pair with, so it decodes as
+    a centre of its own at 10N 17W -- four phantom systems in the middle of
+    the Atlantic, which is what the first cut drew."""
+    got = SA.parse_codsus(CODSUS_02)
+    assert len(got["centers"]) == 14, [c for c in got["centers"]]
+    assert all("mb" in c for c in got["centers"]), \
+        "a centre with no pressure is half a pair read as a whole one"
+    assert not [c for c in got["centers"]
+                if abs(c["lat"] - 10.0) < 0.01 and c["lon"] > -30.0]
+
+
+def test_the_shared_vertex_where_two_fronts_meet_is_not_a_zero_length_step():
+    """A stationary front handing off to a cold front writes the shared point
+    twice. A zero-length segment is a wasted pip on every symbol the browser
+    walks."""
+    got = SA.parse_codsus(CODSUS_02)
+    st = [f for f in got["fronts"] if f["kind"] == "stnry"][-1]
+    assert st["pts"][0] == [-67.4, 39.2]
+    assert len(st["pts"]) == 4, "the repeated vertex survived"
+    assert st["pts"][1] == [-69.7, 39.7], "the wrong vertex was dropped"
+
+
+def test_the_valid_hour_is_the_bulletins_and_the_date_is_the_issuances():
+    """'VALID 090906Z' -- the first four digits are not unambiguous from one
+    issuance (on 9 September every reading is 0909, whichever pair is the
+    day). The analysis HOUR is, and the date the API already told us."""
+    got = SA.parse_codsus(CODSUS_02, _issued(CODSUS_02))
+    assert got["valid"].hour == 6 and got["valid"].day == 9
+    assert SA._stamp(got["valid"]) == "06Z 9 Sep"
+
+
+def test_an_analysis_hour_ahead_of_its_own_bulletin_steps_back_a_day():
+    """A 23Z analysis carried by an 0100Z bulletin is yesterday's 23Z. The
+    alternative is a surface chart stamped twenty-two hours in the future."""
+    from datetime import datetime, timezone
+    issued = datetime(2026, 9, 9, 1, 0, tzinfo=timezone.utc)
+    at = SA._codsus_valid("VALID 090923Z\n", issued)
+    assert (at.day, at.hour) == (8, 23)
+
+
+def test_a_bulletin_that_will_not_read_keeps_the_issuance_rather_than_guess():
+    from datetime import datetime, timezone
+    issued = datetime(2026, 9, 9, 1, 0, tzinfo=timezone.utc)
+    assert SA._codsus_valid("no valid line here", issued) == issued
+
+
+# ---------------------------------------------------------------------------
+# TAFB: the waves and the belt
+# ---------------------------------------------------------------------------
+def test_a_wave_band_is_read_from_the_axis_sentence_and_not_the_convection():
+    """"...axis near 20W north of 03N, moving westward. Scattered convection
+    is noted from 10N to 17N" is a wave from 3N to the top of the domain with
+    weather in its middle -- not a wave from 10N to 17N."""
+    waves = SA.parse_waves(TWD_ATL, "atlantic")
+    by_lon = {w["lon"]: w for w in waves}
+    assert sorted(by_lon) == [-64.0, -53.0, -20.0]
+    assert (by_lon[-20.0]["lat0"], by_lon[-20.0]["lat1"]) == (3.0, 31.0)
+
+
+def test_a_wave_written_with_both_ends_is_drawn_between_them_and_closed():
+    w = {x["lon"]: x for x in SA.parse_waves(TWD_ATL, "atlantic")}[-53.0]
+    assert (w["lat0"], w["lat1"]) == (2.0, 18.0)
+    assert "open" not in w, "TAFB stated both ends; nothing here is open"
+
+
+def test_an_unstated_end_runs_to_the_analyzed_domain_and_says_it_is_open():
+    """'north of 03N' has no top, and TAFB's top is the edge of the area
+    TAFB analyzes -- read out of the discussion's own opening sentence, not
+    assumed. The end is flagged so the viewer can fade it instead of drawing
+    a terminus nobody wrote."""
+    atl = {w["lon"]: w for w in SA.parse_waves(TWD_ATL, "atlantic")}
+    assert atl[-20.0]["open"] == "n" and atl[-20.0]["lat1"] == 31.0
+    assert atl[-64.0]["open"] == "s" and atl[-64.0]["lat0"] == 0.0
+    epac = {w["lon"]: w for w in SA.parse_waves(TWD_EPAC, "epac")}
+    # ...and the East Pacific desk's own domain is 03.4S to 30N, not 31N
+    assert epac[-84.0]["open"] == "n" and epac[-84.0]["lat1"] == 30.0
+
+
+def test_the_belt_splits_where_the_desk_splits_it():
+    """The Atlantic monsoon trough hands off to the ITCZ at a shared vertex,
+    and the chart draws two labelled lines. So does this."""
+    belts = SA.parse_itcz(TWD_ATL, "atlantic")
+    kinds = [b["kind"] for b in belts]
+    assert kinds == ["monsoon", "itcz"]
+    assert all(b["src"] == "tafb" for b in belts), \
+        "a desk's line has to be tellable from a detected one"
+    assert belts[0]["pts"] == [[-17.0, 20.0], [-32.0, 10.0]]
+    assert belts[1]["pts"] == [[-32.0, 10.0], [-51.0, 9.0]]
+
+
+def test_the_belt_runs_through_the_low_the_desk_ran_it_through():
+    """"...to 07N100W to Invest EP96 1007 mb low pressure near 16N112W to
+    13N127W..." is one chain. The low is a vertex of the trough because TAFB
+    wrote it as one."""
+    belts = SA.parse_itcz(TWD_EPAC, "epac")
+    assert len(belts) == 1 and belts[0]["kind"] == "monsoon"
+    assert belts[0]["pts"] == [[-85.0, 9.0], [-100.0, 7.0], [-112.0, 16.0],
+                               [-127.0, 13.0], [-140.0, 9.0]]
+
+
+def test_convection_prose_contributes_no_positions():
+    """"from 05N to 10N between 33W and 40W" is four bare coordinates and not
+    one position. Requiring both halves of a fix is what keeps the weather
+    around the belt out of the belt."""
+    belts = SA.parse_itcz(TWD_ATL, "atlantic")
+    for b in belts:
+        for p in b["pts"]:
+            assert not (p[0] in (-33.0, -40.0) and p[1] in (5.0, 10.0))
+
+
+def test_the_valid_time_is_the_chart_the_discussion_read_not_its_own_clock():
+    """TAFB writes AXNT20 at 0830Z off the 0600Z analysis. Stamping the waves
+    08Z would put them ninety minutes ahead of the fronts beside them."""
+    at = SA.twd_valid(TWD_ATL, _issued(TWD_ATL))
+    assert (at.hour, at.minute) == (6, 0)
+    assert SA._stamp(at) == "06Z 9 Sep"
+
+
+def test_the_west_pacific_discussion_yields_nothing_rather_than_islands():
+    """WFO Guam writes its trough as 'through Chuuk, Pohnpei, and Kosrae'. A
+    parser that turned island names into a polyline would be inventing
+    positions, so AXPQ20 is not read at all -- and even handed to the parser
+    it produces no line from its one stray coordinate."""
+    assert "AXPQ20" not in SA.TWD_WMO
+    assert SA.parse_itcz(TWD_GUAM, "wpac") == []
+    assert SA.parse_waves(TWD_GUAM, "wpac") == []
+
+
+# ---------------------------------------------------------------------------
+# The belt where no desk analyzes it
+# ---------------------------------------------------------------------------
+def _box_lons(box):
+    """A detector box's longitude span in SIGNED degrees, as one or two
+    intervals -- two when it crosses the antimeridian."""
+    w, e = box[0], box[1]
+    if e <= 180.0:
+        return [(w, e)]
+    return [(w, 180.0), (-180.0, e - 360.0)]
+
+
+def test_the_detector_boxes_do_not_overlap_the_desks():
+    """Two magenta lines through one ITCZ is worse than one, and a reader
+    would have no way to tell which was drawn and which was computed. So the
+    detector starts where TAFB stops -- 140W in the Pacific, and below the
+    equator where the desks do not claim."""
+    for basin, box in SA.DETECTOR_BOXES:
+        for lo, hi in _box_lons(box):
+            for name, dom in SA.TAFB_DOMAINS:
+                lon_hit = lo < dom[1] and hi > dom[0]
+                lat_hit = box[2] < dom[3] and box[3] > dom[2]
+                assert not (lon_hit and lat_hit), \
+                    f"{basin} {box} overlaps the {name} desk {dom}"
+
+
+def test_the_detector_boxes_reach_the_belt_the_desks_leave_out():
+    """The complement has to actually be covered, or the point of the
+    exercise is lost: the Indian Ocean, both sides of the dateline, and the
+    southern hemisphere all have to fall inside a box."""
+    def covered(lon, lat):
+        for _b, box in SA.DETECTOR_BOXES:
+            if not (box[2] <= lat <= box[3]):
+                continue
+            for lo, hi in _box_lons(box):
+                if lo <= lon <= hi:
+                    return True
+        return False
+
+    assert covered(75.0, 12.0), "the Indian Ocean monsoon trough"
+    assert covered(150.0, 8.0), "the west Pacific"
+    assert covered(-170.0, 6.0), "the central Pacific, past the dateline"
+    assert covered(-150.0, 5.0), "the belt between the dateline and 140W"
+    assert covered(170.0, -10.0), "the SPCZ"
+    assert covered(80.0, -12.0), "the south Indian convergence"
+
+
+def test_a_box_across_the_seam_is_handed_over_as_a_monotonic_mesh():
+    """locate_itcz walks the mesh one meridian at a time and spans its axis
+    between the frame's first and last longitude. A box rolled the wrong way
+    round the 0/360 seam would hand it a frame that runs backwards."""
+    import numpy as np
+    lon1d = np.arange(0.0, 360.0, 0.25)
+    lat1d = np.arange(30.0, -30.25, -0.25)
+    u = np.zeros((lat1d.size, lon1d.size))
+    cut = SA._submesh(lon1d, lat1d, u, u, (145.0, 240.0, -25.0, 0.0))
+    lons = cut[0][0]
+    assert np.all(np.diff(lons) > 0), "the sub-mesh runs backwards"
+    assert lons.min() <= 145.0 and lons.max() >= 240.0
+    assert cut[1][:, 0].min() <= -25.0 and cut[1][:, 0].max() >= 0.0
+
+
+def test_an_axis_across_the_dateline_is_cut_there_for_the_wire():
+    """A single polyline that jumps from 179.9 to -179.9 draws correctly on
+    the sphere and runs off the edge of the flat map. Two runs draw
+    correctly on both."""
+    import numpy as np
+    xs = np.arange(150.0, 210.0, 0.5)       # 150E across the antimeridian
+    ys = np.full(xs.shape, 8.0)
+    runs = SA._wrap_runs(xs, ys)
+    assert len(runs) == 2, [len(r) for r in runs]
+    assert max(p[0] for p in runs[0]) <= 180.0
+    assert min(p[0] for p in runs[1]) >= -180.0
+    assert all(-180.0 <= p[0] <= 180.0 for r in runs for p in r)
+
+
+def test_a_belt_that_does_not_cross_the_seam_stays_one_run():
+    import numpy as np
+    xs = np.arange(60.0, 100.0, 0.5)
+    runs = SA._wrap_runs(xs, np.full(xs.shape, 12.0))
+    assert len(runs) == 1 and len(runs[0]) > 10
+
+
+def test_the_detector_reads_a_reversal_and_says_the_line_is_the_models():
+    """A monsoon reversal put into a synthetic 850 mesh -- westerlies south
+    of 12N, easterlies north of it -- comes back as a run tagged `gfs`, so
+    the viewer can draw it apart from what a forecaster drew."""
+    import numpy as np
+    lon1d = np.arange(0.0, 360.0, 0.25)
+    lat1d = np.arange(30.0, -30.25, -0.25)
+    lon2d, lat2d = np.meshgrid(lon1d, lat1d)
+    u = np.where(lat2d < 12.0, 8.0, -8.0)
+    v = np.zeros_like(u)
+    runs, at = SA.detect_itcz(mesh=(lon1d, lat1d, u, v, None),
+                              boxes=(("north indian",
+                                      (40.0, 105.0, 0.0, 25.0)),))
+    assert runs, "a textbook reversal produced no axis"
+    for r in runs:
+        assert r["src"] == "gfs" and r["kind"] == "itcz"
+        assert r["basin"] == "north indian"
+        lats = [p[1] for p in r["pts"]]
+        assert 10.0 < sum(lats) / len(lats) < 14.0, lats[:5]
+    assert at is None
+
+
+def test_a_dead_grib_leaves_the_hand_analysis_standing(monkeypatch):
+    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
+    runs, at = SA.detect_itcz()
+    assert runs == [] and at is None
+
+
+def test_the_detector_can_be_left_out_entirely(monkeypatch):
+    """--no-detector, and the panel's own way of asking for the hand
+    analysis alone: no GRIB is fetched at all."""
+    asked = []
+    monkeypatch.setattr(SA, "_gfs_850",
+                        lambda **k: asked.append(1) or None)
+    monkeypatch.setattr(SA, "latest_product",
+                        lambda wmo, timeout=20:
+                        (CODSUS_02, _issued(CODSUS_02))
+                        if wmo == "ASUS02" else (None, None))
+    got = SA.analysis(want_storms=False, want_model=False, fresh_s=0)
+    assert asked == [], "a caller that said no still paid for a GRIB"
+    assert got["fronts"] and got["itcz"] == []
+
+
+def test_an_unposted_run_is_walked_back_rather_than_decoded(monkeypatch):
+    """NOMADS answers an unposted cycle with a short HTML notice on a 200.
+    Handing that to cfgrib is a corrupt-file traceback; the fix is to check
+    that what came back is a GRIB before believing it."""
+    seen = []
+
+    class _R:
+        status_code = 200
+        content = b"<html>data file is not present</html>"
+
+    def fake_get(url, params=None, **kw):
+        seen.append(params["dir"])
+        return _R()
+
+    monkeypatch.setattr(SA.requests, "get", fake_get)
+    from datetime import datetime, timezone
+    at = datetime(2026, 9, 9, 11, 30, tzinfo=timezone.utc)
+    assert SA._gfs_850(now=at) is None
+    assert len(seen) == SA.GFS_CYCLES_BACK
+    assert seen[0].endswith("/06/atmos"), seen[0]
+    assert seen[1].endswith("/00/atmos"), seen[1]
+
+
+# ---------------------------------------------------------------------------
+# The palette, pinned against the charts
+# ---------------------------------------------------------------------------
+def test_the_front_palette_is_the_surface_charts_own():
+    """A TRIPWIRE, the same family test_meso_global uses on the upper-air
+    triples: the colours here are copies of weather_maps' own front styling,
+    and a retuned chart has to break this test rather than let the globe and
+    the chart drift into disagreeing about what blue means."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.colors as mcolors
+    import weather_maps as wm
+
+    def hexof(name):
+        return mcolors.to_hex(name).upper()
+
+    src = open(os.path.join(HERE, "weather_maps.py"), encoding="utf-8").read()
+    assert "if 'COLD' in ft: return front(ColdFront, 'blue'" in src
+    assert "elif 'WARM' in ft: return front(WarmFront, 'red'" in src
+    assert "elif 'OCCL' in ft: return front(OccludedFront, 'purple'" in src
+    assert "return dashed('#FF8C00')" in src
+    assert SA.FRONT_COLORS["cold"] == hexof("blue")
+    assert SA.FRONT_COLORS["warm"] == hexof("red")
+    assert SA.FRONT_COLORS["stnry"] == hexof("red")
+    assert SA.STNRY_ALT == hexof("blue")
+    assert SA.FRONT_COLORS["ocfnt"] == hexof("purple")
+    assert SA.FRONT_COLORS["trof"] == "#FF8C00"
+    assert SA.CENTER_COLORS == {"H": hexof("blue"), "L": hexof("red")}
+    assert SA.ITCZ_COLOR == wm.ITCZ_COLOR
+    assert SA.ITCZ_DASHES == wm._itcz_dashes()
+
+
+# ---------------------------------------------------------------------------
+# The storm symbols
+# ---------------------------------------------------------------------------
+def test_the_symbol_reads_the_wind_and_the_class_and_the_stronger_wins():
+    """NHC ships an intensity and the NRL catalog sometimes ships only a
+    class. A system is not demoted because the feed that found it is the one
+    with less to say about it."""
+    assert SA.symbol_for(95, "HU") == "hu"
+    assert SA.symbol_for(45, "TS") == "ts"
+    assert SA.symbol_for(25, "TD") == "td"
+    assert SA.symbol_for(0, "TY") == "hu", "a class with no wind still counts"
+    assert SA.symbol_for(70, "") == "hu", "a wind with no class still counts"
+    assert SA.symbol_for(0, "DB") == "td"
+    assert SA.symbol_for(None, None) == "td"
+
+
+def test_the_symbols_are_the_drawn_products_own_artwork():
+    """The same three PNGs tropical_outlook_atl stamps -- scaled, not
+    redrawn. An approximation of a logo is a different logo."""
+    import base64
+    import io
+    from PIL import Image
+    SA._SYM_CACHE = None
+    try:
+        got = SA.symbols(px=32)
+    finally:
+        SA._SYM_CACHE = None
+    assert sorted(got) == ["hu", "td", "ts"]
+    for key, b64 in got.items():
+        im = Image.open(io.BytesIO(base64.b64decode(b64)))
+        assert im.height == 32
+        src = Image.open(os.path.join(HERE, "icons", SA.SYMBOL_FILES[key]))
+        assert abs(im.width / im.height - src.width / src.height) < 0.05
+
+
+# ---------------------------------------------------------------------------
+# The wire
+# ---------------------------------------------------------------------------
+def test_a_dead_feed_leaves_every_other_family_standing(monkeypatch):
+    """Four independent products behind one switch. TAFB going quiet must not
+    take the fronts off the map, and a coded bulletin that will not fetch must
+    not take the tropics off it."""
+    def only_codsus(wmo, timeout=20):
+        if wmo == "ASUS02":
+            return CODSUS_02, _issued(CODSUS_02)
+        raise RuntimeError("upstream is down")
+
+    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
+    monkeypatch.setattr(SA, "latest_product", only_codsus)
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    assert got["fronts"] and got["centers"]
+    assert got["waves"] == [] and got["itcz"] == []
+    assert "ASUS02" in got["source"] and "TAFB" not in got["source"]
+
+
+def test_the_whole_analysis_ships_one_shape_with_every_key_present(monkeypatch):
+    """An empty list is an ANSWER -- 'the desks drew none' -- and the viewer
+    reads it differently from a missing key. So every family is always there."""
+    def fake(wmo, timeout=20):
+        return ({"ASUS02": (CODSUS_02, _issued(CODSUS_02)),
+                 "AXNT20": (TWD_ATL, _issued(TWD_ATL)),
+                 "AXPZ20": (TWD_EPAC, _issued(TWD_EPAC))}
+                .get(wmo, (None, None)))
+
+    monkeypatch.setattr(SA, "latest_product", fake)
+    got = SA.analysis(want_storms=False, want_model=False, fresh_s=0)
+    assert set(got) >= {"fronts", "centers", "waves", "itcz", "storms",
+                        "sym", "valid", "tafb", "model", "source", "colors"}
+    assert len(got["waves"]) == 4 and len(got["itcz"]) == 3
+    # the two clocks, kept apart: the bulletin's hour and the chart TAFB read
+    assert got["valid"] == "06Z 9 Sep" and got["tafb"] == "06Z 9 Sep"
+    assert json.dumps(got)          # it has to survive the wire
+
+
+def test_a_recent_build_is_reused_rather_than_refetched(monkeypatch,
+                                                        tmp_path):
+    """The overlay bundle rebuilds every five minutes because radar does.
+    This product moves every three HOURS, and the builder is a fresh
+    subprocess each time -- so the reuse has to live on disk or it never
+    happens at all."""
+    calls = []
+
+    def fake(wmo, timeout=20):
+        calls.append(wmo)
+        return ({"ASUS02": (CODSUS_02, _issued(CODSUS_02))}
+                .get(wmo, (None, None)))
+
+    monkeypatch.setattr(SA, "latest_product", fake)
+    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
+    monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc.json"))
+    first = SA.analysis(want_storms=False)
+    assert calls, "the first build has nothing to reuse"
+    calls.clear()
+    again = SA.analysis(want_storms=False)
+    assert calls == [], "a fresh build on disk was refetched anyway"
+    assert again["fronts"] == first["fronts"]
+    SA.analysis(want_storms=False, fresh_s=0)
+    assert calls, "--now has to reach the wire"
+
+
+def test_a_corrupt_cache_costs_one_fetch_and_not_a_traceback(monkeypatch,
+                                                             tmp_path):
+    bad = tmp_path / "sfc.json"
+    bad.write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(SA, "CACHE_FILE", str(bad))
+    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
+    monkeypatch.setattr(SA, "latest_product",
+                        lambda wmo, timeout=20:
+                        (CODSUS_02, _issued(CODSUS_02))
+                        if wmo == "ASUS02" else (None, None))
+    assert SA.analysis(want_storms=False)["fronts"]
+
+
+def test_the_bundle_carries_the_layer_and_a_failure_is_a_dead_switch(
+        monkeypatch):
+    import fb_globe_overlays as GO
+    assert "sfc" in GO.WANTS
+    monkeypatch.setattr(SA, "analysis",
+                        lambda **k: (_ for _ in ()).throw(RuntimeError("x")))
+    got = GO.bundle(want=("sfc",))
+    assert got["sfc"] is None, "a failed fetch is a dead switch, not a gap"
+
+
+# ---------------------------------------------------------------------------
+# The viewer, censused under node
+# ---------------------------------------------------------------------------
+def _node():
+    return shutil.which("node") or shutil.which("nodejs")
+
+
+@pytest.fixture(scope="module")
+def page(tmp_path_factory):
+    """A plain mesoanalysis page -- one global wind tile, no storms."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import numpy as np
+    import fb_meso_web
+    lon = np.arange(-180, 180, 4.0)
+    lat = np.arange(-80, 80, 4.0)
+    gx, gy = np.meshgrid(lon, lat)
+    u = 20 + 30 * np.cos(np.radians(gy * 2))
+    t = fb_meso_web.tile(gx, gy, u, np.zeros_like(u), name="Global",
+                         source="fixture", step_deg=4.0)
+    out = tmp_path_factory.mktemp("sfc")
+    return fb_meso_web.emit(str(out), "sfc", [t],
+                            meta={"title": "Surface fixture",
+                                  "source": "fixture", "valid": "09 Sep 06Z"})
+
+
+def _wire():
+    """The bundle the viewer tests drive, built by the real parsers off the
+    real fixtures -- so a parse that changes shape breaks the drawing tests
+    too, instead of leaving them agreeing with a hand-written stub."""
+    coded = SA.parse_codsus(CODSUS_02, _issued(CODSUS_02))
+    waves = (SA.parse_waves(TWD_ATL, "atlantic")
+             + SA.parse_waves(TWD_EPAC, "epac"))
+    belts = (SA.parse_itcz(TWD_ATL, "atlantic")
+             + SA.parse_itcz(TWD_EPAC, "epac"))
+    # ...plus the detector's half, which the viewer has to draw and label
+    # apart from TAFB's. Two runs because the Pacific belt crosses the
+    # dateline and the wire cuts it there (see _wrap_runs).
+    belts = belts + [
+        {"kind": "itcz", "src": "gfs", "basin": "west pacific",
+         "pts": [[140.0, 9.0], [160.0, 10.5], [179.9, 11.0]]},
+        {"kind": "itcz", "src": "gfs", "basin": "west pacific",
+         "pts": [[-179.9, 11.0], [-160.0, 9.5], [-141.0, 7.0]]},
+    ]
+    return {"fronts": coded["fronts"], "centers": coded["centers"],
+            "waves": waves, "itcz": belts,
+            "storms": [{"id": "AL072026", "name": "GABRIELLE", "lon": -52.0,
+                        "lat": 21.0, "vmax": 95, "mslp": 962, "cls": "HU",
+                        "invest": False, "sym": "hu"}],
+            "sym": {"hu": "AAAA", "ts": "BBBB", "td": "CCCC"},
+            "valid": "06Z 9 Sep", "tafb": "06Z 9 Sep",
+            "model": "06Z 9 Sep", "source": "fixture",
+            "colors": {"front": dict(SA.FRONT_COLORS),
+                       "stnry_alt": SA.STNRY_ALT,
+                       "center": dict(SA.CENTER_COLORS),
+                       "wave": SA.WAVE_COLOR, "itcz": SA.ITCZ_COLOR,
+                       "itcz_dash": list(SA.ITCZ_DASHES)}}
+
+
+def _run(page, script, width=1280, height=800):
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    global.Image = function () {
+      var self = this;
+      this.onload = null; this.onerror = null;
+      this.width = 64; this.height = 64;
+      Object.defineProperty(this, 'src', {set: function () {
+        if (self.onload) self.onload();
+      }});
+    };
+    const r = H.run(fs.readFileSync(%s, 'utf8'),
+                    {width: %d, height: %d});
+    const SFC = %s;
+    function reset() { r.el('cv')._ctx.ops.length = 0; }
+    function ops() { return r.ops('cv'); }
+    function strokes(color) {
+      return ops().filter(o => o.op === 'stroke' && o.stroke === color).length;
+    }
+    function fills(color) {
+      return ops().filter(o => o.op === 'fill' && o.fill === color).length;
+    }
+    function texts() {
+      return ops().filter(o => o.op === 'fillText').map(o => String(o.args[0]));
+    }
+    function rack() {
+      var m = r.el('lay').innerHTML.match(/data-k="([a-z0-9]+)"/g) || [];
+      return m.map(x => x.slice(8, -1));
+    }
+    function on(keys) { keys.forEach(k => r.window.FB_LAYER(k, true)); }
+    %s
+    """ % (json.dumps(HEADLESS), json.dumps(str(page)), width, height,
+           json.dumps(_wire()), script)
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_the_rack_grows_five_rows_off_one_fetch(page):
+    """One question at the panel's altitude, five at the map's: a reader who
+    wants the tropical waves without a hemisphere of fronts unticks four."""
+    got = _run(page, """
+      const before = rack();
+      r.window.FB_OVERLAY({sfc: SFC});
+      console.log(JSON.stringify({before: before, after: rack(),
+                                  state: r.window.FB_OVERLAY_STATE()}));
+    """)
+    assert "fronts" not in got["before"]
+    assert got["after"][-5:] == ["fronts", "hl", "waves", "itcz", "tcsym"]
+    assert got["state"]["sfc"] == "06Z 9 Sep"
+
+
+def test_a_dead_analysis_feed_gets_a_dead_row_not_a_missing_one(page):
+    """'TAFB analyzed no waves today' and 'the fetch died' are different
+    facts, and the reader has to be able to tell them apart."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: null});
+      var m = r.el('lay').innerHTML.match(
+                /class="dead"[^>]*data-k="([a-z]+)"/g) || [];
+      console.log(JSON.stringify({dead: m.map(x => x.match(
+                    /data-k="([a-z]+)"/)[1]),
+                  state: r.window.FB_OVERLAY_STATE()}));
+    """)
+    assert set(got["dead"]) >= {"fronts", "hl", "waves", "itcz", "tcsym"}
+    assert got["state"]["sfc"] == "dead"
+
+
+def test_the_fronts_draw_in_the_charts_colours_and_stop_when_switched_off(
+        page):
+    """Blue cold, red warm, purple occluded, orange dashed trough -- and the
+    pips are FILLED, which is the whole difference between a front and a
+    line the same colour."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['fronts']);
+      reset(); r.window.FB_BENCH(1);
+      const lit = {blue: strokes('#0000FF'), red: strokes('#FF0000'),
+                   purple: strokes('#800080'), trof: strokes('#FF8C00'),
+                   pips: fills('#0000FF') + fills('#FF0000')
+                         + fills('#800080')};
+      r.window.FB_LAYER('fronts', false);
+      reset(); r.window.FB_BENCH(1);
+      console.log(JSON.stringify({lit: lit,
+        off: strokes('#0000FF') + strokes('#FF0000') + strokes('#800080')
+             + strokes('#FF8C00')}));
+    """)
+    assert got["lit"]["blue"] and got["lit"]["red"]
+    assert got["lit"]["purple"] and got["lit"]["trof"]
+    assert got["lit"]["pips"] > 10, "the fronts came out as plain lines"
+    assert got["off"] == 0, "a switched-off layer is still on the map"
+
+
+def test_a_wave_with_an_unstated_end_is_drawn_faded_over_that_run(page):
+    """The wave is really there and the desk really did not say where it
+    stops. A solid terminus would claim something nobody wrote."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['waves']);
+      reset(); r.window.FB_BENCH(1);
+      console.log(JSON.stringify({
+        solid: strokes('#FFE300'),
+        faded: ops().filter(o => o.op === 'stroke' &&
+                 /255,\\s*227,\\s*0/.test(String(o.stroke))).length,
+        labels: texts().filter(t => t === 'TROPICAL WAVE').length}));
+    """)
+    assert got["faded"], "an open-ended wave drew solid to a latitude nobody set"
+    assert got["solid"], "the stated run of an open wave never drew"
+    assert got["labels"] >= 3
+
+
+def test_the_belt_wears_the_wmo_dash_and_says_which_half_it_is(page):
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['itcz']);
+      reset(); r.window.FB_BENCH(1);
+      const dash = ops().filter(o => o.op === 'setLineDash' &&
+                     (o.args[0] || []).length === 6).length;
+      console.log(JSON.stringify({dash: dash, rose: strokes('#FF2E9A'),
+                                  labels: texts().filter(
+                                    t => /ITCZ|MONSOON/.test(t))}));
+    """)
+    assert got["dash"] and got["rose"]
+    assert "ITCZ" in got["labels"] and "MONSOON TROUGH" in got["labels"]
+
+
+def test_the_detected_belt_is_drawn_and_named_apart_from_the_desks(page):
+    """Same feature, same colour, same WMO dash -- and a thinner line with
+    "(GFS)" on it, because a diagnosis is a weaker claim than an analysis
+    and the map has to let the reader see which one they are reading."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['itcz']);
+      reset(); r.window.FB_BENCH(1);
+      const lab = texts().filter(t => /ITCZ|MONSOON/.test(t));
+      const rose = ops().filter(o => o.op === 'stroke' &&
+                     o.stroke === '#FF2E9A').map(o => o.lw);
+      console.log(JSON.stringify({labels: lab, widths: rose}));
+    """)
+    assert "ITCZ (GFS)" in got["labels"], got["labels"]
+    assert "ITCZ" in got["labels"] and "MONSOON TROUGH" in got["labels"]
+    # the detected runs stroke thinner than the analyzed ones
+    assert len(set(got["widths"])) == 2, got["widths"]
+
+
+def test_the_detected_half_can_be_switched_off_under_the_belt(page):
+    """One layer, one setting inside it -- the SPC outlook's day-rung rule.
+    A reader who wants only what a forecaster drew unticks the rung and the
+    analyzed runs stay."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['itcz']);
+      const withDet = rack();
+      reset(); r.window.FB_BENCH(1);
+      const bothLabels = texts().filter(t => /ITCZ|MONSOON/.test(t));
+      r.window.FB_LAYER('itczgfs', false);
+      reset(); r.window.FB_BENCH(1);
+      const handLabels = texts().filter(t => /ITCZ|MONSOON/.test(t));
+      r.window.FB_LAYER('itcz', false);
+      console.log(JSON.stringify({rack: withDet, both: bothLabels,
+                                  hand: handLabels, folded: rack()}));
+    """)
+    assert "itczgfs" in got["rack"], got["rack"]
+    assert "ITCZ (GFS)" in got["both"]
+    assert "ITCZ (GFS)" not in got["hand"], "the detector kept drawing"
+    assert "MONSOON TROUGH" in got["hand"], "the analysis went with it"
+    assert "itczgfs" not in got["folded"], \
+        "the rung stayed open under a switched-off belt"
+
+
+def test_the_hover_says_which_line_it_is(page):
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['itcz']);
+      console.log(JSON.stringify({
+        desk: r.window.FB_SFC_AT(-42, 9.5),
+        model: r.window.FB_SFC_AT(160, 10.5)}));
+    """)
+    assert got["desk"] == "ITCZ (TAFB)"
+    assert "GFS 850 hPa" in got["model"] and "not analyzed" in got["model"]
+
+
+def test_the_key_line_names_the_models_hour_only_where_the_model_draws(page):
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['fronts']);
+      const fronts = r.el('keys').innerHTML;
+      on(['itcz']);
+      const belt = r.el('keys').innerHTML;
+      r.window.FB_LAYER('itczgfs', false);
+      console.log(JSON.stringify({fronts: fronts, belt: belt,
+                                  hand: r.el('keys').innerHTML}));
+    """)
+    assert "GFS 850 hPa" not in got["fronts"]
+    assert "GFS 850 hPa 06Z 9 Sep" in got["belt"]
+    assert "GFS 850 hPa" not in got["hand"]
+
+
+def test_a_bundle_built_before_the_detector_is_read_as_the_desks(page):
+    """A run with no `src` came off a wire that predates this, and it is
+    TAFB's. The twenty-minute cache means one really can arrive."""
+    got = _run(page, """
+      const old = JSON.parse(JSON.stringify(SFC));
+      old.itcz = old.itcz.filter(z => z.src !== 'gfs')
+                         .map(function (z) { delete z.src; return z; });
+      r.window.FB_OVERLAY({sfc: old});
+      on(['itcz']);
+      r.window.FB_LAYER('itczgfs', false);
+      reset(); r.window.FB_BENCH(1);
+      console.log(JSON.stringify({labels: texts().filter(
+        t => /ITCZ|MONSOON/.test(t))}));
+    """)
+    assert "MONSOON TROUGH" in got["labels"], \
+        "an unlabelled run was taken for the detector's and hidden"
+
+
+def test_the_centres_stamp_blue_h_and_red_l(page):
+    """The letter IS the centre, so its colour is the claim: a red H would
+    read as a low to anyone who has ever opened a surface chart."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['hl']);
+      reset(); r.window.FB_BENCH(1);
+      function letter(ch) {
+        return ops().filter(o => o.op === 'fillText' && o.args[0] === ch)
+                    .map(o => String(o.fill));
+      }
+      console.log(JSON.stringify({H: letter('H'), L: letter('L')}));
+    """)
+    assert got["H"] and set(got["H"]) == {"#0000FF"}
+    assert got["L"] and set(got["L"]) == {"#FF0000"}
+
+
+def test_a_live_storm_blits_the_products_own_symbol(page):
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['tcsym']);
+      reset(); r.window.FB_BENCH(1);
+      console.log(JSON.stringify({
+        images: ops().filter(o => o.op === 'drawImage').length,
+        named: texts().filter(t => t === 'GABRIELLE').length}));
+    """)
+    assert got["images"] >= 1 and got["named"] == 1
+
+
+def test_the_hover_names_what_the_analyst_drew(page):
+    """A front is hovered by putting the cursor ON it -- distance to the
+    line, not containment, because a line has no inside."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['fronts', 'waves', 'itcz', 'tcsym']);
+      console.log(JSON.stringify({
+        wave: r.window.FB_SFC_AT(-53, 10),
+        belt: r.window.FB_SFC_AT(-42, 9.5),
+        cold: r.window.FB_SFC_AT(-88.6, 50.8),
+        storm: r.window.FB_SFC_AT(-52, 21),
+        empty: r.window.FB_SFC_AT(70, -55)}));
+    """)
+    assert got["wave"].startswith("Tropical wave")
+    assert "ITCZ" in got["belt"]
+    assert got["cold"] == "Cold front"
+    assert "GABRIELLE" in got["storm"] and "95 kt" in got["storm"]
+    assert got["empty"] is None
+
+
+def test_a_layer_that_is_off_is_not_hovered_either(page):
+    """The readout answers for what is ON THE MAP. Naming a front nobody can
+    see is the map claiming a line it did not draw."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      console.log(JSON.stringify({off: r.window.FB_SFC_AT(-88.6, 50.8)}));
+    """)
+    assert got["off"] is None
+
+
+def test_the_key_line_carries_both_clocks(page):
+    """The coded bulletin is 3-hourly and TAFB writes off the 6-hourly
+    chart, so the fronts and the waves beside them are routinely different
+    hours. A map that showed one time would invite dating the other by it."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['fronts']);
+      const fronts = r.el('keys').innerHTML;
+      on(['waves']);
+      console.log(JSON.stringify({fronts: fronts,
+                                  both: r.el('keys').innerHTML}));
+    """)
+    assert "surface analysis 06Z 9 Sep" in got["fronts"]
+    assert "TAFB" not in got["fronts"], \
+        "the waves were credited before they were switched on"
+    assert "TAFB 06Z 9 Sep" in got["both"]
+
+
+# ---------------------------------------------------------------------------
+# The panel
+# ---------------------------------------------------------------------------
+def test_the_switch_opens_off_and_drives_five_viewer_layers():
+    """A switch that starts on is a switch that fetches for someone who
+    never asked -- and one gesture at the panel has to arm all five families
+    on the map, or the reader ticks a box and nothing appears."""
+    import fb_mapwin
+    import fb_globe_overlays as GO
+    assert fb_mapwin.MesoPanel.OVERLAY_LAYERS["sfc"] == (
+        "fronts", "hl", "waves", "itcz", "tcsym")
+    assert set(fb_mapwin.MesoPanel.OVERLAY_LAYERS) == set(GO.WANTS)

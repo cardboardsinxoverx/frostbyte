@@ -12,15 +12,16 @@ globe payload would peg the freshest data in the suite to the staleness of
 the slowest, and would re-emit a 20 MB page to move a thunderstorm warning.
 
 So the overlays travel on their OWN wire and their own clock. This module
-answers the three questions a mesoanalysis wants a picture for --
+answers the four questions a mesoanalysis wants drawn over the model --
 
     what do the clouds look like        satellite()
     where is it actually raining        radar()
     what has the NWS got out            nws()
+    what did the ANALYST draw           sfc()
 
 -- as one JSON bundle the loaded viewer takes through window.FB_OVERLAY,
 without rebuilding or reloading the page under it. The panel's switches
-drive which of the three are asked for; the launcher re-asks on a short
+drive which of the four are asked for; the launcher re-asks on a short
 timer (see frostbyte_gui._globe_overlay_tick).
 
 Nothing here is new meteorology, and that is deliberate. Every pixel and
@@ -43,6 +44,14 @@ from:
                 shipped as GEOMETRY rather than as a picture, so the
                 browser draws them at whatever zoom you are at and the
                 hover can name the one under the cursor.
+    analysis    fb_sfc_analysis -- the WPC/OPC/NHC unified surface
+                analysis out of its own coded bulletin, plus TAFB's
+                tropical wave axes and ITCZ / monsoon trough read from
+                the Tropical Weather Discussions, in the drawn charts'
+                own front colors; and, over the basins no desk
+                publishes, weather_maps.locate_itcz reading a global
+                GFS 850 hPa analysis -- the sector charts' own detector,
+                shipped apart from the hand analysis and labelled apart
 
 Wire format
 -----------
@@ -56,6 +65,13 @@ Wire format
                "watches": [...], "mcds": [...], "mpds": [...],
                "outlooks": [{day, cat, label, color, rank, valid, rings}],
                "valid": "...", "extent": [...]},
+     "sfc":   {"fronts": [{kind, pts:[[lon,lat]..]}], "centers": [...],
+               "waves": [{lon, lat0, lat1, open}],
+               "itcz": [{kind, pts, src: "tafb"|"gfs"}],
+               "storms": [...], "sym": {hu/ts/td: <b64 png>},
+               "colors": {...}, "valid": "09Z 9 Sep",
+               "tafb": "06Z 9 Sep", "model": "06Z 9 Sep",
+               "source": "..."},
      "built": "2026-09-05T20:44:00Z"}
 
 Any of the three may be absent (not asked for) or None (asked for and the
@@ -3497,20 +3513,40 @@ def nws(extent=None, timeout=25, statements=True):
 # ---------------------------------------------------------------------------
 # The bundle
 # ---------------------------------------------------------------------------
-WANTS = ("sat", "radar", "nws")
+WANTS = ("sat", "radar", "nws", "sfc")
+
+
+def sfc(timeout=25):
+    """The hand surface analysis -- fronts, tropical waves, the ITCZ /
+    monsoon trough, the live tropical cyclones -- as geometry, plus the
+    detected belt over the basins no desk publishes coordinates for.
+
+    A thin wrapper on fb_sfc_analysis for the same reason `nws` is one on
+    wwa_overlay: the parsing is its own subject with its own tests, and this
+    module's job is to put layers on one wire. Unlike the raster halves it
+    ignores `focus` entirely -- forty kilobytes of polyline is already crisp
+    at every zoom the page has.
+
+    The detector half costs a global GFS 850 hPa GRIB (about 1.9 MB) and the
+    weather_maps import, which is why fb_sfc_analysis keeps its build on
+    disk for twenty minutes rather than paying that on the bundle's own
+    five-minute rota.
+    """
+    import fb_sfc_analysis
+    return fb_sfc_analysis.analysis(timeout=timeout)
 
 
 def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
            sat_ppd=SAT_PPD, radar_ppd=RADAR_PPD, focus=None,
            sat_mode=SAT_MODE_CLOUD, frames=1, frame_cache=None,
            focus_max_level=None, focus_cached_only=False, frame_stride=1):
-    """The three overlays as one wire object. A layer that was not asked
+    """The four overlays as one wire object. A layer that was not asked
     for is ABSENT; one that was asked for and failed is None. The viewer
     reads the difference -- no switch versus a dead switch.
 
     `focus` is the box the reader is actually looking at. The raster layers
-    add a second, much finer sheet over it; the hazards ignore it, being
-    geometry that is already crisp at any zoom.
+    add a second, much finer sheet over it; the hazards and the surface
+    analysis ignore it, being geometry that is already crisp at any zoom.
 
     `sat_mode` is which satellite the bundle carries: the mesoanalysis
     globe's translucent cloud veil (the default), or the Satellite & Radar
@@ -3571,6 +3607,12 @@ def bundle(extent=None, want=WANTS, sat_product=SAT_DEFAULT_PRODUCT,
         except Exception as e:                                 # noqa: BLE001
             log.warning("overlay: NWS hazards failed (%s)", e)
             out["nws"] = None
+    if "sfc" in want:
+        try:
+            out["sfc"] = sfc()
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("overlay: surface analysis failed (%s)", e)
+            out["sfc"] = None
     return out
 
 
@@ -3581,7 +3623,7 @@ def main(argv=None):
                     "bundle as JSON.")
     ap.add_argument("out", help="where to write the JSON bundle")
     ap.add_argument("--want", default=",".join(WANTS),
-                    help="comma list of sat,radar,nws (default: all three)")
+                    help="comma list of sat,radar,nws,sfc (default: all four)")
     ap.add_argument("--extent", nargs=4, type=float,
                     metavar=("W", "E", "S", "N"),
                     help="lon/lat box (default: the world)")
@@ -3733,22 +3775,39 @@ def main(argv=None):
     _write(data)
     if a.stage and a.focus:
         print("STAGE fine " + a.out, flush=True)
+    def _census(v):
+        """One layer, counted in ITS OWN units. Three shapes ride this
+        bundle and they have nothing in common to count: a raster layer is
+        sheets and kilobytes, the hazards are polygons per feed, and the
+        hand analysis is lines per family. Told apart by the shape itself,
+        so a layer added later either declares one or says so."""
+        if "sheets" in v:
+            return (" + ".join(f"{sh['source'] or 'sheet'} "
+                               f"{len(sh['img']) // 1024} KB"
+                               for sh in v["sheets"])
+                    + (f" + {len(v['frames'])} back frames"
+                       if v.get("frames") else ""))
+        if "fronts" in v:
+            belt = v.get("itcz", []) or []
+            det = sum(1 for z in belt if z.get("src") == "gfs")
+            return (f"{len(v.get('fronts', []))} fronts/troughs, "
+                    f"{len(v.get('centers', []))} centers, "
+                    f"{len(v.get('waves', []))} tropical waves, "
+                    f"{len(belt) - det} ITCZ runs analyzed"
+                    + (f" + {det} detected" if det else "") + ", "
+                    f"{len(v.get('storms', []))} storms"
+                    + (f" · {v['valid']}" if v.get("valid") else ""))
+        return (f"{len(v.get('alerts', []))} alerts, "
+                f"{len(v.get('watches', []))} watches, "
+                f"{len(v.get('mcds', []))} MD, "
+                f"{len(v.get('mpds', []))} MPD, "
+                f"{len(v.get('outlooks', []))} outlook bands")
+
     for k in WANTS:
         v = data.get(k, "absent")
         log.info("%s: %s", k,
                  "not asked" if v == "absent" else
-                 "unavailable" if v is None else
-                 ((" + ".join(f"{sh['source'] or 'sheet'} "
-                              f"{len(sh['img']) // 1024} KB"
-                              for sh in v["sheets"])
-                   + (f" + {len(v['frames'])} back frames"
-                      if v.get("frames") else ""))
-                  if "sheets" in v else
-                  f"{len(v.get('alerts', []))} alerts, "
-                  f"{len(v.get('watches', []))} watches, "
-                  f"{len(v.get('mcds', []))} MD, "
-                  f"{len(v.get('mpds', []))} MPD, "
-                  f"{len(v.get('outlooks', []))} outlook bands"))
+                 "unavailable" if v is None else _census(v))
     log.info("wrote %s (%.1f MB)", a.out, os.path.getsize(a.out) / 1e6)
     return 0
 

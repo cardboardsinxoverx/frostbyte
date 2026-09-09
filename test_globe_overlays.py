@@ -1172,7 +1172,8 @@ def test_a_layer_that_failed_upstream_gets_a_dead_row(page):
     """)
     assert "radar" in got["dead"] and "sat" not in got["dead"]
     assert "wwa" not in got["rows"], "a layer nobody asked for grew a switch"
-    assert got["state"] == {"sat": "20:20 UTC", "radar": "dead", "nws": "off"}
+    assert got["state"] == {"sat": "20:20 UTC", "radar": "dead", "nws": "off",
+                            "sfc": "off"}
 
 
 def test_the_hazards_draw_in_their_own_colours_and_stop_when_switched_off(page):
@@ -1716,7 +1717,7 @@ def test_every_overlay_switch_opens_off(panel):
     """Each is a live network fetch on a short rota. A switch that starts on
     is a switch that fetches for someone who never asked."""
     assert panel.overlay_wanted() == ()
-    for name in ("globe_sat", "globe_radar", "globe_nws"):
+    for name in ("globe_sat", "globe_radar", "globe_nws", "globe_sfc"):
         assert not getattr(panel, name).isChecked(), name
 
 

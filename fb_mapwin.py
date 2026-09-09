@@ -1236,7 +1236,7 @@ class MesoPanel(QWidget):
             [self.fit_btn, self.collapse_btn, self.popout_btn]))
 
         # --- the live layers themselves ------------------------------------
-        # Isotherms rides the same window.FB_LAYER road as the three
+        # Isotherms rides the same window.FB_LAYER road as the four
         # overlays; ON by default because turning it off costs NOTHING (the
         # lines are already in the page), where the overlays are OFF by
         # default because each is a live network fetch on a short rota, and
@@ -1317,10 +1317,44 @@ class MesoPanel(QWidget):
         self.globe_nws.toggled.connect(
             lambda on: self._on_overlay_toggled("nws", on))
 
+        self.globe_sfc = QCheckBox("\u3030 Surface analysis")
+        self.globe_sfc.setChecked(False)
+        self.globe_sfc.setToolTip(
+            "Overlay the HAND ANALYSIS — what a forecaster drew, over "
+            "what the model computed.\n\n"
+            "The fronts are the real thing and not the Day 1 forecast "
+            "chart: the WPC / OPC / NHC unified surface analysis out of its "
+            "own coded bulletin, every three hours, hemispheric — cold, "
+            "warm, stationary and occluded fronts with their pips, troughs "
+            "dashed, and the analyzed H / L centers with their pressures, "
+            "all in the surface chart's own colors.\n\n"
+            "The tropics come from TAFB's Tropical Weather Discussions, "
+            "because the wave axes and the convergence belt are coded "
+            "nowhere else: every tropical wave axis the Atlantic and East "
+            "Pacific desks analyzed, and the ITCZ / monsoon trough in the "
+            "WMO dash the charts draw it in. An end TAFB did not state is "
+            "drawn faded rather than squared off.\n\n"
+            "Past 140W, across the Indian Ocean and south of the equator "
+            "no desk publishes the belt at all \u2014 so there it is "
+            "DETECTED instead, by the same weather_maps code the sector "
+            "charts' --itcz flag uses, reading a global GFS 850 hPa "
+            "analysis. Those runs wear a finer dash and say \u201cITCZ "
+            "(GFS)\u201d, because where a forecaster drew the line and "
+            "where the model's wind field puts it are not the same claim. "
+            "Untick the rung under the belt on the rack for the hand "
+            "analysis alone.\n\n"
+            "Live systems ride too, wearing the same hurricane / storm / "
+            "depression symbols the drawn tropical products stamp.\n\n"
+            "Hover a line and the readout names it. The rack on the map "
+            "splits the five families if you want only one of them.")
+        self.globe_sfc.toggled.connect(
+            lambda on: self._on_overlay_toggled("sfc", on))
+
         lg.addWidget(self.globe_iso, 0, 0)
         lg.addWidget(self.globe_sat, 0, 1)
         lg.addWidget(self.globe_radar, 1, 0)
         lg.addWidget(self.globe_nws, 1, 1)
+        lg.addWidget(self.globe_sfc, 2, 0, 1, 2)
         return strip
 
     def _build_extras(self):
@@ -3175,13 +3209,18 @@ class MesoPanel(QWidget):
     # convective outlook) because it is one question at the panel's altitude
     # -- "show me the hazards" -- and four at the map's, where a reader who
     # wants only the watch boxes can untick the others on the rack without
-    # the panel arguing back.
+    # the panel arguing back. The surface-analysis switch drives FIVE on the
+    # same principle: one fetch, one question ("show me what the desks
+    # drew"), and fronts / centers / waves / ITCZ / storms separable on the
+    # rack for a reader who wants the tropics without the mid-latitudes.
     OVERLAY_LAYERS = {"sat": ("sat",), "radar": ("radar",),
-                      "nws": ("wwa", "spcww", "disc", "otlk")}
+                      "nws": ("wwa", "spcww", "disc", "otlk"),
+                      "sfc": ("fronts", "hl", "waves", "itcz", "tcsym")}
 
     def _overlay_switch(self, key):
         return getattr(self, {"sat": "globe_sat", "radar": "globe_radar",
-                              "nws": "globe_nws"}[key], None)
+                              "nws": "globe_nws", "sfc": "globe_sfc"}[key],
+                       None)
 
     def overlay_wanted(self):
         """Which overlay layers the panel is asking for, as a tuple in
@@ -3189,7 +3228,7 @@ class MesoPanel(QWidget):
         whether anything wants fetching at all -- a globe nobody is
         overlaying must not touch the network."""
         out = []
-        for key in ("sat", "radar", "nws"):
+        for key in ("sat", "radar", "nws", "sfc"):
             sw = self._overlay_switch(key)
             if sw is not None and sw.isChecked():
                 out.append(key)
@@ -3304,7 +3343,7 @@ class MesoPanel(QWidget):
         return True
 
     def _push_globe_overlay_layers(self):
-        """The three switches as the viewer's layer flags. Pushed after the
+        """The four switches as the viewer's layer flags. Pushed after the
         bundle, and again after every payload swap: the viewer keeps the
         bundle across a swap (the weather does not change because you
         changed level), but a page that has just LOADED starts with every

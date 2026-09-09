@@ -266,6 +266,20 @@
                questions and a pair of keys beats three fake layers. */
             sat: false, radar: false, wwa: false, spcww: false, disc: false,
             otlk: false, otlkday: 1,
+            /* the HAND surface analysis (OV.sfc): the coded fronts and
+               troughs, TAFB's tropical wave axes, the ITCZ / monsoon
+               trough, the analyzed H/L centers, and the live systems in
+               NHC's own symbols. Five switches off one fetch, the same
+               split the NWS bundle's four get and for the same reason --
+               one question at the panel's altitude, five at the map's. */
+            fronts: false, waves: false, itcz: false, hl: false,
+            tcsym: false,
+            /* ...and, under the belt, whether the DETECTED half of it
+               draws. On by default because the belt switch is the ask and
+               the detector is what makes it answer outside TAFB's two
+               basins -- a reader who wants the analysis alone unticks it
+               (see the rack's nested row). */
+            itczgfs: true,
             /* play the raster layers' back frames, where a bundle ships
                them (see "the loop" above ovSheets0) */
             loop: false,
@@ -2514,7 +2528,6 @@
   function drawHazards(vspan) {
     var N = OV && OV.nws;
     if (!N) return;
-    _chipBoxes = [];                   /* one occupancy list per frame */
     var lw = vspan > 120 ? 1.0 : vspan > 40 ? 1.4 : 1.8;
     var fa = hzFillAlpha(vspan);
     /* The SPC categorical outlook first, UNDER everything: it is the day's
@@ -2843,6 +2856,471 @@
       ctx.stroke();
     }
     ctx.lineCap = "butt";
+  }
+
+  /* ---- the HAND surface analysis --------------------------------------
+     What a forecaster DREW, over what the model computed.
+
+     Five families off one wire (fb_sfc_analysis, through OV.sfc):
+
+       fronts   the WPC/OPC/NHC unified surface analysis out of its own
+                coded bulletin -- cold, warm, stationary, occluded and
+                troughs, hemispheric, every three hours
+       waves    TAFB's tropical wave axes, read out of the Tropical
+                Weather Discussions because they are coded nowhere
+       itcz     the ITCZ / monsoon trough, from the same discussions
+       hl       the analyzed pressure centers
+       tcsym    every live system, wearing the SAME symbol PNGs the drawn
+                tropical outlook charts stamp
+
+     GEOMETRY, like the hazards and for the same reason: a front has to
+     stay a crisp line with crisp pips when you scroll into the Gulf, and
+     the reader has to be able to hover it and be told what it is.
+
+     COLORS COME OFF THE WIRE. Not one hex here is a decision this page
+     made -- fb_sfc_analysis ships the charts' own front palette, and its
+     tests pin that palette against weather_maps. The globe and the
+     surface chart cannot disagree about what blue means. */
+
+  /* Walk a lon/lat polyline in SCREEN pixels, stopping every `step` px and
+     handing the callback the stop and the unit tangent there.
+
+     Pixels rather than degrees, because a front symbol is a fixed size on
+     the page: spacing the pips by arc length would crowd them to a smear
+     at world zoom and strand them a screen apart in a sector. Same
+     decision strokeZigzag already makes for the ridge axes, and the same
+     reason. Runs are broken at the limb and at the flat seam exactly as
+     strokePts breaks them, so nothing is placed on a segment that does
+     not exist. */
+  function walkPx(pts, step, cb) {
+    var lp = null, rem = step * 0.5, n = 0;
+    for (var j = 0; j < pts.length; j++) {
+      var p = PT(pts[j][0], pts[j][1]);
+      var brk = !p[2] || (mode === "flat" && j &&
+                          Math.abs(pts[j][0] - pts[j - 1][0]) > 180);
+      if (brk || !lp) {
+        lp = p[2] ? p : null;
+        rem = step * 0.5;
+        continue;
+      }
+      var dx = p[0] - lp[0], dy = p[1] - lp[1], d = Math.hypot(dx, dy);
+      if (d < 1e-6) { lp = p; continue; }
+      var ux = dx / d, uy = dy / d, t = rem;
+      while (t <= d) {
+        cb(lp[0] + ux * t, lp[1] + uy * t, ux, uy, n++,
+           lp[0] + ux * (t - step), lp[1] + uy * (t - step));
+        t += step;
+      }
+      rem = t - d;
+      lp = p;
+    }
+  }
+
+  /* WHICH SIDE the pips go on: the left of the direction of travel, in MAP
+     sense (x east, y north). That is the convention the coded bulletin is
+     written to -- WPC orders a front's vertices so its symbols fall on the
+     advancing side -- and it checks out on today's chart both ways round:
+     a Kansas cold front coded east-to-west points its triangles south, and
+     an occlusion coded outward from its low points them along the run.
+
+     Canvas y grows DOWNWARD, so the map's left normal (-dy, dx) becomes
+     (sy, -sx) on screen. Deriving it here once is what keeps every symbol
+     below from having to think about it. */
+  function pipNormal(ux, uy) { return [uy, -ux]; }
+
+  function pipTriangle(x, y, ux, uy, s, color) {
+    var nn = pipNormal(ux, uy);
+    ctx.beginPath();
+    ctx.moveTo(x - ux * s, y - uy * s);
+    ctx.lineTo(x + nn[0] * s * 1.25, y + nn[1] * s * 1.25);
+    ctx.lineTo(x + ux * s, y + uy * s);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.lineWidth = 0.9;
+    ctx.strokeStyle = "rgba(0,0,0,.85)";
+    ctx.stroke();
+  }
+
+  function pipBulge(x, y, ux, uy, s, color) {
+    /* The half of the circle lying on the normal side. The tangent's angle
+       is a; the normal points at a - 90 deg on a y-down canvas, so the
+       semicircle runs a - PI to a and passes through it. */
+    var a = Math.atan2(uy, ux);
+    ctx.beginPath();
+    ctx.arc(x, y, s, a - Math.PI, a, false);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.lineWidth = 0.9;
+    ctx.strokeStyle = "rgba(0,0,0,.85)";
+    ctx.stroke();
+  }
+
+  /* Bold text with a black halo -- draw_itcz's own label treatment, which
+     is the suite-wide one for ink that has to survive any fill under it. */
+  function sfcLabel(x, y, text, color, px, declutter) {
+    ctx.font = "bold " + (px || 10) +
+               "px 'DejaVu Sans','Segoe UI',sans-serif";
+    /* A NAME may be nudged to find clear space; a SYMBOL may not. The wave
+       and belt labels ride the same occupancy list the hazard chips use, so
+       four Atlantic waves in the same ten degrees stack instead of piling
+       into one smear -- but an H is not a label of a centre, it IS the
+       centre, and moving it would put the analyzed high somewhere it is
+       not. Hence the flag rather than always. */
+    if (declutter) {
+      var dw = ctx.measureText(text).width + 4;
+      var dy = chipSpot(x, y, dw, (px || 10) + 4);
+      if (dy === null) return false;
+      y = dy;
+    }
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = 3.2;
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "rgba(0,0,0,.92)";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    return true;
+  }
+
+  /* A wave axis is one meridian segment, and it has to be SAMPLED before
+     it can be projected: two endpoints joined on the sphere would cut a
+     chord through the planet instead of following the meridian. Half a
+     degree is finer than any pixel the page can show. */
+  function waveLine(w) {
+    var out = [], y = w.lat0;
+    while (y < w.lat1) { out.push([w.lon, y]); y += 0.5; }
+    out.push([w.lon, w.lat1]);
+    return out;
+  }
+
+  /* The TC symbol PNGs, decoded once each. Same contract as OVIMG: a
+     redraw never waits on a decode, and the map repaints when the picture
+     lands. */
+  var SFCIMG = {};
+  function sfcDecode() {
+    var S = OV && OV.sfc, k;
+    if (!S || !S.sym) { SFCIMG = {}; return; }
+    for (k in S.sym) {
+      if (!S.sym[k]) continue;
+      if (SFCIMG[k] && SFCIMG[k]._fbSrc === S.sym[k].length) continue;
+      (function (key, b64) {
+        var im = new Image();
+        im._fbSrc = b64.length;
+        im.onload = function () { SFCIMG[key] = im; draw(); };
+        im.src = "data:image/png;base64," + b64;
+      })(k, S.sym[k]);
+    }
+  }
+
+  function drawSfc(vspan) {
+    var S = OV && OV.sfc;
+    if (!S) return;
+    /* SAVED, because this layer changes the cap, the join, the dash and the
+       font, and what runs after it (the tropical layer, the terminator, the
+       sketch) inherits whatever the frame's earlier passes had set. Leaving
+       a round cap or a live dash array behind is the kind of bug that shows
+       up two layers away from its cause. */
+    ctx.save();
+    var C = S.colors || {}, FC = C.front || {}, i;
+    /* One weight ladder for the whole layer, on the same zoom breaks the
+       hazards use: a world frame wants a thinner line than a sector. */
+    var lw = vspan > 120 ? 1.6 : vspan > 40 ? 2.1 : 2.6;
+    var pip = vspan > 120 ? 4.4 : vspan > 40 ? 5.6 : 7.0;
+    var step = pip * 3.4;
+    ctx.lineCap = "butt";
+    ctx.lineJoin = "round";
+
+    /* --- fronts and troughs ------------------------------------------- */
+    if (LY.fronts) {
+      for (i = 0; i < (S.fronts || []).length; i++) {
+        var F = S.fronts[i], pts = inFrame(F.pts);
+        if (!pts || pts.length < 2) continue;
+        var col = FC[F.kind] || "#FFFFFF";
+        if (F.kind === "trof") {
+          /* the chart's dashed trough: no symbols, and the dash is what
+             distinguishes it from a front at a glance */
+          ctx.setLineDash([7, 5]);
+          ctx.beginPath(); strokePts(pts);
+          ctx.lineWidth = lw + 2.0;
+          ctx.strokeStyle = "rgba(0,0,0,.75)";
+          ctx.stroke();
+          ctx.lineWidth = lw;
+          ctx.strokeStyle = col;
+          ctx.stroke();
+          ctx.setLineDash([]);
+          continue;
+        }
+        /* the base line, cased in black exactly as the charts case it */
+        ctx.beginPath(); strokePts(pts);
+        ctx.lineWidth = lw + 2.2;
+        ctx.strokeStyle = "rgba(0,0,0,.8)";
+        ctx.stroke();
+        ctx.lineWidth = lw;
+        ctx.strokeStyle = col;
+        ctx.stroke();
+        /* A STATIONARY front's line is half red and half blue, and the
+           halves have to line up with the symbols they carry -- red
+           bulges over the red runs, blue triangles under the blue ones.
+           Both come out of the same walk, so they cannot drift apart. */
+        if (F.kind === "stnry") {
+          var alt = C.stnry_alt || "#0000FF";
+          ctx.beginPath();
+          walkPx(pts, step, function (x, y, ux, uy, n, px, py) {
+            if (n % 2) { ctx.moveTo(px, py); ctx.lineTo(x, y); }
+          });
+          ctx.lineWidth = lw;
+          ctx.strokeStyle = alt;
+          ctx.stroke();
+        }
+        walkPx(pts, step, function (x, y, ux, uy, n) {
+          if (F.kind === "cold") pipTriangle(x, y, ux, uy, pip, col);
+          else if (F.kind === "warm") pipBulge(x, y, ux, uy, pip, col);
+          else if (F.kind === "ocfnt") {
+            /* an occlusion wears both, alternating, on ONE side */
+            if (n % 2) pipTriangle(x, y, ux, uy, pip, col);
+            else pipBulge(x, y, ux, uy, pip, col);
+          } else if (F.kind === "stnry") {
+            /* ...and a stationary front wears them on OPPOSITE sides:
+               the warm bulges on the normal, the cold triangles on the
+               far side, which is the whole visual of "neither is
+               winning". The flipped tangent flips the normal with it. */
+            if (n % 2) pipTriangle(x, y, -ux, -uy, pip,
+                                   C.stnry_alt || "#0000FF");
+            else pipBulge(x, y, ux, uy, pip, col);
+          }
+        });
+      }
+    }
+
+    /* --- the ITCZ / monsoon trough ------------------------------------
+       In the WMO pattern the drawn charts use (weather_maps._itcz_dashes,
+       shipped on the wire): long dash, gap, dot, gap, dot, gap, with the
+       dots rendered by a round cap on a zero-length "on" run. */
+    if (LY.itcz) {
+      var zc = C.itcz || "#FF2E9A";
+      var dash = (C.itcz_dash || [14, 5, 0.1, 5, 0.1, 5]).slice();
+      for (i = 0; i < (S.itcz || []).length; i++) {
+        var Z = S.itcz[i], zp = inFrame(Z.pts);
+        if (!zp || zp.length < 2) continue;
+        /* WHERE THE LINE CAME FROM. TAFB's runs are what a forecaster drew;
+           the rest are weather_maps' detector reading a GFS 850 hPa wind
+           field over the basins no desk publishes coordinates for. Same
+           feature, same colour, same WMO dash -- and a THINNER line with
+           "(GFS)" on the label, because a diagnosis is a weaker claim than
+           an analysis and the map has to let the reader see which one they
+           are looking at. A run with no `src` is one a bundle built before
+           the detector existed, and it is TAFB's. */
+        var det = Z.src === "gfs";
+        if (det && !LY.itczgfs) continue;
+        ctx.lineCap = "round";
+        /* The detected run wears the SAME WMO pattern at 0.7 scale --
+           weather_maps' own itcz_legend_handle scales it exactly that way
+           for the key. A finer dash is a visible difference at any zoom
+           without thinning the rose to a hair, which is what a
+           width-only distinction did: 1.2 px of magenta inside a 4 px
+           black casing reads as a black line. */
+        ctx.setLineDash(det ? dash.map(function (d) { return d * 0.7; })
+                            : dash);
+        ctx.beginPath(); strokePts(zp);
+        /* THREE passes, where the fronts take two, and for a reason the
+           fronts do not have. The belt's rose IS a magenta, and the
+           isotach ramp this page can be showing runs into magenta over
+           exactly the latitudes the ITCZ lives at -- a wind-speed globe
+           put a rose line on a rose background and left the reader with
+           the black casing to find it by. White outside the black is the
+           suite's own answer to ink that has to survive any fill (the
+           isobars' NCEP casing, sfcLabel's halo): whatever is underneath,
+           one of the three edges reads. */
+        ctx.lineWidth = lw + (det ? 4.0 : 4.8);
+        ctx.strokeStyle = "rgba(255,255,255,.55)";
+        ctx.stroke();
+        ctx.lineWidth = lw + (det ? 2.6 : 3.4);
+        ctx.strokeStyle = "rgba(0,0,0,.85)";
+        ctx.stroke();
+        ctx.lineWidth = lw + (det ? 0.2 : 0.6);
+        ctx.strokeStyle = zc;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.lineCap = "butt";
+        /* Named at its own middle, at EVERY zoom. draw_itcz labels its
+           axis on the printed chart and TAFB labels it on theirs, because
+           an unlabelled magenta line across a basin reads as a mystery --
+           and the whole point of a world view is that the belt is legible
+           at basin scale. The declutter is what keeps a stack of them from
+           becoming a smear. */
+        var zm = zp[Math.floor(zp.length / 2)];
+        var zq = PT(frameLon(zm[0]), zm[1]);
+        if (zq[2])
+          sfcLabel(zq[0], zq[1] - 9,
+                   det ? "ITCZ (GFS)"
+                       : Z.kind === "monsoon" ? "MONSOON TROUGH" : "ITCZ",
+                   zc, 10, true);
+      }
+    }
+
+    /* --- the tropical waves -------------------------------------------
+       Drawn as the meridian segment TAFB wrote and no more. An end the
+       discussion did not state (see fb_sfc_analysis.parse_waves) is drawn
+       FADED rather than square: the wave is really there, and the desk
+       really did not say where it stops, and a solid terminus would claim
+       something nobody wrote. */
+    if (LY.waves) {
+      var wc = C.wave || "#FFE300";
+      for (i = 0; i < (S.waves || []).length; i++) {
+        var Wv = S.waves[i], open = Wv.open || "";
+        var full = inFrame(waveLine(Wv));
+        /* the stated run: the whole axis, minus whichever ends are open */
+        var solid = {lon: Wv.lon,
+                     lat0: open.indexOf("s") >= 0 ? Wv.lat0 + 2.0 : Wv.lat0,
+                     lat1: open.indexOf("n") >= 0 ? Wv.lat1 - 2.0 : Wv.lat1};
+        ctx.beginPath(); strokePts(full);
+        ctx.lineWidth = lw + 3.0;
+        ctx.strokeStyle = "rgba(0,0,0,.8)";
+        ctx.stroke();
+        ctx.lineWidth = lw + 1.2;
+        ctx.strokeStyle = open ? hexA(wc, 0.45) : wc;
+        ctx.stroke();
+        if (open && solid.lat1 > solid.lat0) {
+          ctx.beginPath(); strokePts(inFrame(waveLine(solid)));
+          ctx.lineWidth = lw + 1.2;
+          ctx.strokeStyle = wc;
+          ctx.stroke();
+        }
+        /* At the TOP of the STATED run, where TAFB sets "TROPCL WAVE" on
+           the printed chart -- and not at the axis midpoint, which is a
+           horizontal label laid across the busiest part of a vertical
+           line. On an open-north wave that is the top of the solid run,
+           so the name still lands on the piece the desk actually
+           analyzed rather than out in the faded extension. */
+        var wq = PT(frameLon(Wv.lon), solid.lat1 > solid.lat0
+                                      ? solid.lat1 : Wv.lat1);
+        if (wq[2]) sfcLabel(wq[0], wq[1] - 9, "TROPICAL WAVE", wc, 9, true);
+      }
+    }
+
+    /* --- the analyzed centers ------------------------------------------
+       Blue H, red L -- fetch_and_plot_wpc_pressure_centers' own two
+       colors, off the wire. The millibar value rides under the letter
+       where the chart puts it, and drops out at world zoom where a
+       hemisphere of four-digit numbers is texture rather than data. */
+    if (LY.hl) {
+      var CC = C.center || {H: "#0000FF", L: "#FF0000"};
+      for (i = 0; i < (S.centers || []).length; i++) {
+        var K = S.centers[i], kq = PT(frameLon(K.lon), K.lat);
+        if (!kq[2]) continue;
+        sfcLabel(kq[0], kq[1], K.kind, CC[K.kind] || "#FFFFFF",
+                 vspan > 120 ? 15 : 19);
+        if (K.mb && vspan < 120)
+          sfcLabel(kq[0], kq[1] + 14, String(K.mb),
+                   CC[K.kind] || "#FFFFFF", 10);
+      }
+    }
+
+    /* --- the live systems, as NHC's own symbols ------------------------
+       The PNGs the drawn tropical products stamp, shipped down the wire
+       and blitted here. A glyph that has not decoded yet (or artwork that
+       is missing) falls back to a ringed dot rather than leaving the
+       storm off the map. */
+    if (LY.tcsym) {
+      for (i = 0; i < (S.storms || []).length; i++) {
+        var st = S.storms[i], sq = PT(frameLon(st.lon), st.lat);
+        if (!sq[2]) continue;
+        var im = SFCIMG[st.sym];
+        var h = vspan > 120 ? 22 : vspan > 40 ? 28 : 34;
+        if (im && im.width) {
+          var w2 = h * im.width / im.height;
+          ctx.save();
+          ctx.shadowColor = "rgba(0,0,0,.85)";
+          ctx.shadowBlur = 4;
+          ctx.drawImage(im, sq[0] - w2 / 2, sq[1] - h / 2, w2, h);
+          ctx.restore();
+        } else {
+          ctx.beginPath();
+          ctx.arc(sq[0], sq[1], h * 0.3, 0, Math.PI * 2);
+          ctx.lineWidth = 2.6; ctx.strokeStyle = "rgba(0,0,0,.85)";
+          ctx.stroke();
+          ctx.lineWidth = 1.6; ctx.strokeStyle = "#E01B2E";
+          ctx.stroke();
+        }
+        if (st.name)
+          sfcLabel(sq[0], sq[1] + h * 0.72,
+                   st.invest ? st.id : st.name, "#FFFFFF", 9, true);
+      }
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  /* What the analysis says at a point, for the readout. Geometry rather
+     than polygons, so the test is DISTANCE to the line and not
+     containment: a front is hovered by putting the cursor on it. The
+     tolerance is in degrees and scales with the view, so it is about a
+     finger's width on screen at any zoom. */
+  function sfcAt(lon, lat) {
+    var S = OV && OV.sfc;
+    if (!S) return null;
+    var tol = Math.max(0.25, spanNow() / 90), best = null, bd = tol, i, j;
+    function near(pts, label) {
+      for (j = 1; j < pts.length; j++) {
+        var d = segDist(lon, lat, pts[j - 1], pts[j]);
+        if (d < bd) { bd = d; best = label; }
+      }
+    }
+    if (LY.fronts)
+      for (i = 0; i < (S.fronts || []).length; i++)
+        near(S.fronts[i].pts, SFC_NAMES[S.fronts[i].kind] || "front");
+    if (LY.itcz)
+      for (i = 0; i < (S.itcz || []).length; i++) {
+        var Zh = S.itcz[i];
+        if (Zh.src === "gfs") {
+          /* the detector cannot tell a monsoon trough from an ITCZ, and
+             weather_maps' own chart label says so -- so the readout says
+             so too, and says which model it read */
+          if (LY.itczgfs)
+            near(Zh.pts, "ITCZ / monsoon trough  \u00b7  GFS 850 hPa "
+                         + "detector, not analyzed");
+        } else {
+          near(Zh.pts, Zh.kind === "monsoon"
+                       ? "Monsoon trough (TAFB)" : "ITCZ (TAFB)");
+        }
+      }
+    if (LY.waves)
+      for (i = 0; i < (S.waves || []).length; i++)
+        near(waveLine(S.waves[i]),
+             "Tropical wave  ·  axis " +
+             Math.abs(S.waves[i].lon).toFixed(0) +
+             (S.waves[i].lon < 0 ? "W" : "E"));
+    if (LY.tcsym)
+      for (i = 0; i < (S.storms || []).length; i++) {
+        var st = S.storms[i];
+        var d = Math.hypot(lon - st.lon, lat - st.lat);
+        if (d < bd) {
+          bd = d;
+          best = (st.name || st.id) + "  ·  " + st.vmax + " kt" +
+                 (st.mslp ? "  ·  " + st.mslp + " mb" : "");
+        }
+      }
+    return best;
+  }
+  var SFC_NAMES = {cold: "Cold front", warm: "Warm front",
+                   stnry: "Stationary front", ocfnt: "Occluded front",
+                   trof: "Trough"};
+  /* Point-to-segment distance in degrees. Longitude is scaled by cos(lat)
+     so a hover near the pole does not have to be a hundred times closer in
+     longitude than in latitude to count as on the line. */
+  function segDist(lon, lat, a, b) {
+    var k = Math.max(0.15, Math.cos(lat * DEG));
+    var ax = (a[0] - lon) * k, ay = a[1] - lat;
+    var bx = (b[0] - lon) * k, by = b[1] - lat;
+    var dx = bx - ax, dy = by - ay, dd = dx * dx + dy * dy;
+    var t = dd < 1e-12 ? 0 : -(ax * dx + ay * dy) / dd;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(ax + t * dx, ay + t * dy);
   }
 
   /* The wind field's own footprint: the 34 / 50 / 64 kt quadrant radii off
@@ -3622,6 +4100,35 @@
         for (q = 1; q <= 3; q++)
           rows.push(["radio", "otlkday", String(q), "Day " + q, od[q]]);
     }
+    /* The hand analysis: five rows off one fetch, each counted off what
+       the desks actually drew. A basin with no wave in it gets a DEAD
+       "Tropical waves" row, not a missing one -- "TAFB analyzed none
+       today" and "the discussion would not fetch" are different facts and
+       the reader has to be able to tell them apart. */
+    if ("sfc" in OV) {
+      var A = OV.sfc;
+      rows.push(["grp", "Surface analysis"]);
+      rows.push(["check", "fronts", null,
+                 A ? "Fronts · troughs" : "Fronts (unavailable)",
+                 A ? (A.fronts || []).length : 0]);
+      rows.push(["check", "hl", null, "Pressure centers (H / L)",
+                 A ? (A.centers || []).length : 0]);
+      rows.push(["check", "waves", null, "Tropical waves (TAFB)",
+                 A ? (A.waves || []).length : 0]);
+      var ZR = (A && A.itcz) || [];
+      var ZG = ZR.filter(function (z) { return z.src === "gfs"; }).length;
+      rows.push(["check", "itcz", null, "ITCZ / monsoon trough",
+                 A ? ZR.length : 0]);
+      /* the detected half unfolds UNDER the belt switch and only while it
+         is on -- the SPC outlook's day-rung rule: one layer's setting is
+         not a second layer, and a setting for something switched off is
+         rack noise about nothing */
+      if (ZG && LY.itcz)
+        rows.push(["check", "itczgfs", null,
+                   "\u00b7 GFS detector, where no desk analyzes", ZG]);
+      rows.push(["check", "tcsym", null, "\u{1F300} Tropical cyclones",
+                 A ? (A.storms || []).length : 0]);
+    }
     return rows;
   }
 
@@ -3873,9 +4380,10 @@
     if (key === "fill") {
       COMP = null; COMPn = -1;   /* the sheet is painted per fill state */
     }
-    if (key === "otlk") {
-      /* the day rung unfolds under the switch only while it is on, so the
-         rack is rebuilt rather than resynced -- the Isotherms row's rule */
+    if (key === "otlk" || key === "itcz") {
+      /* the day rung (and the belt's detector rung) unfolds under its
+         switch only while that is on, so the rack is rebuilt rather than
+         resynced -- the Isotherms row's rule */
       buildRack();
     }
     if (key === "loop" ||
@@ -3887,7 +4395,12 @@
     if (key === "sectors" && !LY.sectors) SEC_HOVER = null;
     if (key === "sat" || key === "radar" || key === "wwa" ||
         key === "spcww" || key === "disc" || key === "otlk" ||
-        key === "roads" || key === "fill" || key === "loop") {
+        key === "roads" || key === "fill" || key === "loop" ||
+        /* the hand analysis carries two stamps of its own (the coded
+           bulletin's hour and TAFB's), and they belong on the key line
+           only while something that reads them is switched on */
+        key === "fronts" || key === "hl" || key === "waves" ||
+        key === "itcz" || key === "itczgfs") {
       setKeys();
       rackTopSoon();
     }
@@ -4424,10 +4937,17 @@
        polygon is context for the field, not a replacement for it, so the
        isobars and the jet work still cross it -- which is also where the
        drawn WWA chart puts them (zorder 6, below every contour). */
+    /* One label-occupancy list per frame, cleared HERE rather than inside
+       drawHazards: that reset sat behind an early return for a bundle with
+       no hazards in it, so a page showing sector boxes or the hand analysis
+       and nothing else accumulated every label rectangle it had ever drawn
+       and, a few hundred frames in, could no longer find room for any of
+       them. Every chip placer runs after this line. */
+    _chipBoxes = [];
     drawHazards(vspan);
     /* AFTER the hazards, deliberately: chip() places labels against the
-       occupancy list drawHazards resets, so drawing first would have the
-       warning chips land on top of the sector names. */
+       occupancy list, so drawing first would have the warning chips land on
+       top of the sector names. */
     drawSectors(vspan);
 
     /* height contours / isobars — the chart's own ladder as geometry,
@@ -4933,6 +5453,11 @@
         }
       }
     }
+    /* the hand analysis, over the model that was computed: a front is
+       drawn ACROSS the isobars on every surface chart ever printed, and
+       for the reason the chart does it -- the analyst's line is the
+       answer and the field under it is the working. */
+    drawSfc(vspan);
     /* the tropical layer, over every field and every contour: on a storm
        page the systems ARE the subject and nothing may be drawn across
        them. Inert on a mesoanalysis payload. */
@@ -5597,9 +6122,14 @@
        the atmosphere is doing at this point, and the warning over it is
        the consequence, not the reading. */
     var hz = hazardAt(lon, lat);
+    /* ...and what the ANALYST drew here. Its own mark, because a front is
+       not a hazard: the pencil says a forecaster put this line on the map,
+       the triangle says the NWS has something out over it. */
+    var an = sfcAt(lon, lat);
+    var tail = (an ? "        \u270f " + an : "") +
+               (hz ? "        \u26a0 " + hz : "");
     if (!s) {
-      hud.textContent = fmtLat(lat) + "  " + fmtLon(lon) +
-                        (hz ? "        \u26a0 " + hz : "");
+      hud.textContent = fmtLat(lat) + "  " + fmtLon(lon) + tail;
       return;
     }
     var wind = "";
@@ -5621,8 +6151,7 @@
       /* WHICH product answered — 44 kt from RAP and 44 kt from GFS are
          not the same claim, and the map must not hide which one it is. */
       (s.name ? "        " + s.name : "") +
-      (s.source ? "  ·  " + s.source : "") +
-      (hz ? "        \u26a0 " + hz : "");
+      (s.source ? "  ·  " + s.source : "") + tail;
   });
 
   var drag = null;
@@ -6585,6 +7114,20 @@
           break;
         }
     }
+    /* The hand analysis has TWO clocks and says both: the coded bulletin
+       is a 3-hourly product and TAFB writes its discussion off the
+       6-hourly chart, so on a typical frame the fronts are three hours
+       newer than the waves beside them. A map that showed one time would
+       be inviting the reader to date the other from it. */
+    if ((LY.fronts || LY.hl) && OV.sfc && OV.sfc.valid)
+      bits.push("surface analysis " + OV.sfc.valid);
+    if ((LY.waves || LY.itcz) && OV.sfc && OV.sfc.tafb)
+      bits.push("TAFB " + OV.sfc.tafb);
+    /* ...and a THIRD clock where the belt is detected rather than drawn:
+       that half is a model analysis hour, and it is not TAFB's. */
+    if (LY.itcz && LY.itczgfs && OV.sfc && OV.sfc.model
+        && (OV.sfc.itcz || []).some(function (z) { return z.src === "gfs"; }))
+      bits.push("GFS 850 hPa " + OV.sfc.model);
     return bits.length ? "<br>" + bits.join(" · ") : "";
   }
 
@@ -6955,8 +7498,8 @@
   window.FB_OVERLAY = function (bundle) {
     OV = bundle || null;
     OVPX = null; OVSIG = "";
-    if (!OV) OVIMG = {};
-    else ovDecode();
+    if (!OV) { OVIMG = {}; SFCIMG = {}; }
+    else { ovDecode(); sfcDecode(); }
     /* a fresh bundle while the loop plays keeps playing with the new
        frames; one that stopped shipping them stops the clock */
     loopArm();
@@ -6969,7 +7512,7 @@
      (asked for, upstream had nothing) or the frame's own valid time. */
   function ovState() {
     var out = {};
-    var keys = ["sat", "radar", "nws"];
+    var keys = ["sat", "radar", "nws", "sfc"];
     for (var i = 0; i < keys.length; i++) {
       var k = keys[i];
       if (!OV || !(k in OV)) out[k] = "off";
@@ -7018,6 +7561,10 @@
      has no pointer, and anything that wants to ask the map a question
      without driving a mouse across it. */
   window.FB_HAZARD_AT = function (lon, lat) { return hazardAt(lon, lat); };
+  /* The same door for the hand analysis: what did the forecaster draw at
+     this point. Reads the LAYER SWITCHES like the readout does, so a test
+     (or the panel) gets the same answer the hover would give. */
+  window.FB_SFC_AT = function (lon, lat) { return sfcAt(lon, lat); };
   /* FLY THE CAMERA TO A LON/LAT BOX — the launcher's voice when a sector
      is picked on the Satellite & Radar tab's flat maps: the globe turns to
      face that ground and stands close enough that it fills the pane, so

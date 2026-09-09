@@ -1,0 +1,1106 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+The HAND surface analysis, as geometry — fronts, tropical waves, the ITCZ.
+
+Why this exists
+---------------
+FrostByte already draws fronts, and has since the beginning: weather_maps'
+fetch_and_plot_wpc_fronts stamps them on the surface chart. But that feed is
+the WPC *National Forecast Chart* ArcGIS service (outlooks/natl_fcst_wx_chart,
+"Day 1 Fronts"), and it is two things it does not say it is:
+
+  * a FORECAST, not the analysis -- which is why the caller refuses to draw it
+    at F000 archive hours or at any forecast hour, and
+  * CONUS-shaped: the service's own fullExtent is 10N-91N, 150.6W-2.2W. Nothing
+    south of 10N exists in it at all.
+
+So the deep tropics -- the half of the chart a forecaster actually opens the
+TAFB surface analysis for -- have never been drawn here. That chart carries
+three families this module adds:
+
+  TROPICAL WAVES   the easterly-wave axes TAFB analyzes, one per wave
+  ITCZ / MONSOON   the convergence belt, drawn as one line across the basin
+  FRONTS           the real ANALYSIS, hemispheric, not the Day 1 forecast
+
+Where the NHC gets them
+-----------------------
+Evan asked, looking at the 06Z TAFB chart: "idk where the NHC gets them here."
+
+The answer is that TAFB does not get them from anywhere -- TAFB *is* one of
+the four desks that draw them. The chart is the UNIFIED SURFACE ANALYSIS, a
+single hand analysis stitched every six hours by WPC (North America), OPC (the
+open Atlantic and Pacific), NHC/TAFB (the tropics) and HFO (Hawaii). The
+picture is the deliverable, but the vertices survive in two text products, and
+those are what this module reads:
+
+  ASUS02 KWBC (CODSUS)  the coded surface bulletin -- the whole unified
+                        analysis as lat/lon polylines, in TENTHS of a degree,
+                        every three hours. HIGHS / LOWS / COLD / WARM / STNRY /
+                        OCFNT / TROF. ASUS01 is the same bulletin rounded to
+                        whole degrees, kept here as the fallback.
+
+  AXNT20 / AXPZ20       the TAFB Tropical Weather Discussions. The wave axes
+                        and the ITCZ / monsoon trough are not coded anywhere;
+                        they are written in prose, and the prose is regular
+                        enough to read: "A tropical wave has its axis near 53W
+                        from 02N to 18N", "The ITCZ continues from 10N32W to
+                        09N51W."
+
+The third TWD, AXPQ20 from WFO Guam, is deliberately NOT read. It writes the
+west Pacific monsoon trough by island -- "through Chuuk, Pohnpei, and Kosrae"
+-- and a parser that turned island names into a polyline would be inventing
+positions rather than reading them.
+
+...and the basins nobody analyzes
+---------------------------------
+Between them TAFB's two discussions cover the Atlantic to the African coast
+and the East Pacific out to 140W, north of the equator. That is a third of
+the belt. The rest of it -- the Indian Ocean monsoon trough, the west and
+central Pacific, the southern-hemisphere branches -- is drawn by no desk that
+publishes coordinates, and a globe that simply stopped at 140W would be
+telling the reader the belt stops there.
+
+So where no desk analyzes, the belt is DETECTED, by the suite's own
+weather_maps.locate_itcz -- the zonal-wind reversal and the trade confluence
+in an 850 hPa mesh, the same code and the same thresholds the sector charts'
+--itcz flag draws. It runs on one global GFS 0.25 deg analysis of u/v at
+850 hPa, per basin box, and its output is kept apart from TAFB's on the wire
+(`src`: "tafb" or "gfs") and labelled apart on the map. The two are not the
+same claim: one is where a forecaster put the line and the other is where the
+model's wind field says it is, and when they disagree the analyst is the one
+who saw the scatterometer. The boxes deliberately do not overlap TAFB's --
+two lines for one belt is worse than one.
+
+Kept dependency-light on the paths that can be: `requests`, `re` and the
+standard library. The detector's weather_maps import and its GRIB decode are
+lazy, inside the one function that needs them, so a caller that wants only
+the fronts and the waves never pays for the plotting stack.
+"""
+
+import base64
+import io
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+
+import requests
+
+log = logging.getLogger("fb_sfc_analysis")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# NWS asks every client to send a descriptive User-Agent with contact info --
+# wwa_overlay's own _UA, worded for this fetch.
+_UA = "FrostByte-WX/1.0 (surface analysis overlay; usmclane92@gmail.com)"
+
+API = "https://api.weather.gov"
+# Where a built analysis is kept between fetches, and for how long.
+#
+# The overlay bundle is rebuilt on a FIVE MINUTE rota, because radar is two
+# minutes old at worst and a warning is issued the moment it is issued. This
+# layer is not on that clock at all: the coded bulletin is a three-hourly
+# product and TAFB writes four discussions a day. Refetching it every five
+# minutes would be seven requests to api.weather.gov an hour for eighty-four
+# copies of the same analysis.
+#
+# So it lands on disk and is reused for twenty minutes -- the same window
+# frostbyte_gui gives the storm globe (STORM_GLOBE_FRESH_S) and for the same
+# reason: the map cannot be more than twenty minutes late to a product that
+# only moves every three hours, and that is not a difference a reader can
+# see. The builder runs in a fresh SUBPROCESS every time, so the cache has to
+# outlive the process; a module-level memo would never be hit.
+CACHE_FILE = os.path.join(HERE, "cache", "sfc_analysis.json")
+CACHE_FRESH_S = 20 * 60
+# The coded surface bulletin, best precision first. ASUS02 codes every vertex
+# in tenths of a degree (7 digits: LLLGGGG); ASUS01 is the same analysis
+# rounded to whole degrees (4-5 digits: LLGG or LLGGG). Same VALID hour, same
+# feature list -- so ASUS01 is a fallback, never a supplement, and mixing them
+# would draw the same front twice a tenth of a degree apart.
+CODSUS_WMO = ("ASUS02", "ASUS01")
+# TAFB's two. Order is display order, not preference: both are read.
+TWD_WMO = ("AXNT20", "AXPZ20")
+
+# ---------------------------------------------------------------------------
+# The palette
+# ---------------------------------------------------------------------------
+# One decision, held here, shipped ON THE WIRE -- the browser never names a
+# color of its own, exactly as fb_globe_overlays.nws ships wwa_overlay's alert
+# colors rather than letting the page invent them.
+#
+# These are COPIES of the drawn charts' own choices (weather_maps'
+# fetch_and_plot_wpc_fronts get_style, and ITCZ_COLOR), not a re-tune: the
+# globe and the surface chart must not disagree about what blue means.
+# test_sfc_analysis pins every one of them against weather_maps, so a retuned
+# chart breaks the TEST rather than the map.
+FRONT_COLORS = {
+    "cold":  "#0000FF",     # matplotlib 'blue'
+    "warm":  "#FF0000",     # matplotlib 'red'
+    "stnry": "#FF0000",     # red half, blue half -- see STNRY_ALT
+    "ocfnt": "#800080",     # matplotlib 'purple'
+    "trof":  "#FF8C00",     # the chart's dashed trough
+}
+STNRY_ALT = "#0000FF"       # the blue half of a stationary front
+# The H / L stamps, in fetch_and_plot_wpc_pressure_centers' own two colors.
+CENTER_COLORS = {"H": "#0000FF", "L": "#FF0000"}
+# The chart's tropical-wave yellow and ITCZ rose-magenta. ITCZ_COLOR's own
+# comment in weather_maps names both, and names them as the two that have to
+# stay clear of the fronts (blue/red/purple) and the troughs (orange).
+WAVE_COLOR = "#FFE300"
+ITCZ_COLOR = "#FF2E9A"
+# weather_maps._itcz_dashes at scale 1: the WMO ITCZ pattern -- long dash,
+# gap, dot, gap, dot, gap. Shipped so the browser strokes the same line the
+# charts do instead of guessing at a dash array.
+ITCZ_DASHES = (14.0, 5.0, 0.1, 5.0, 0.1, 5.0)
+
+# The TC symbols the drawn tropical products use (tropical_outlook_atl's
+# icon_dir set). Shipped as base64 PNGs so the page draws Evan's own artwork
+# rather than a canvas approximation of it.
+SYMBOL_FILES = {"hu": "hurricane.png",
+                "ts": "tropical_storm.png",
+                "td": "tropical_depression.png"}
+# How tall a symbol travels. It is drawn at ~26 CSS px, so 64 covers a 2x
+# display with room to spare and costs about 2 KB of base64 each -- against a
+# bundle whose satellite sheet is measured in megabytes, three of these are
+# free.
+SYMBOL_PX = 64
+
+
+# ---------------------------------------------------------------------------
+# Fetching text products
+# ---------------------------------------------------------------------------
+def _get_json(url, timeout=20):
+    r = requests.get(url, timeout=timeout, headers={"User-Agent": _UA})
+    r.raise_for_status()
+    return r.json()
+
+
+# One listing per product CODE per process. Three products are read and two
+# of them (AXNT20, AXPZ20) share the TWD listing, so without this the
+# builder asks api.weather.gov for the same index twice in the same second.
+_INDEX = {}
+
+
+def _index(kind, timeout=20):
+    if kind not in _INDEX:
+        _INDEX[kind] = _get_json(f"{API}/products/types/{kind}",
+                                 timeout=timeout)
+    return _INDEX[kind]
+
+
+def latest_product(wmo, timeout=20):
+    """The newest issuance of one WMO product, as (text, issued datetime).
+
+    api.weather.gov indexes text products by their four-letter code (COD for
+    the coded bulletins, TWD for the discussions) and then by WMO collective
+    id, so this is two calls: list, then fetch the newest matching header.
+    Returns (None, None) when the office has not issued one, which is a real
+    answer -- TAFB writes AXNT20 four times a day and there are hours with
+    nothing newer to read.
+    """
+    kind = "COD" if wmo.startswith("ASUS") else "TWD"
+    idx = _index(kind, timeout=timeout)
+    for p in idx.get("@graph", []):
+        if str(p.get("wmoCollectiveId", "")).upper() != wmo:
+            continue
+        doc = _get_json(f"{API}/products/{p['id']}", timeout=timeout)
+        return doc.get("productText") or "", _iso(p.get("issuanceTime"))
+    return None, None
+
+
+def _iso(s):
+    """An API timestamp as an aware UTC datetime, or None."""
+    try:
+        return datetime.fromisoformat(str(s)).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _stamp(dt):
+    """A datetime worded the way the drawn charts word an analysis hour:
+    '09Z 9 Sep'. Same shape fb_globe_overlays._spc_stamp produces for the
+    outlooks, so the globe's key line reads in one voice."""
+    return f"{dt:%H}Z {dt.day} {dt:%b}" if dt else ""
+
+
+# ---------------------------------------------------------------------------
+# The coded surface bulletin
+# ---------------------------------------------------------------------------
+CODSUS_KINDS = {"COLD": "cold", "WARM": "warm", "STNRY": "stnry",
+                "OCFNT": "ocfnt", "TROF": "trof"}
+CODSUS_CENTERS = {"HIGHS": "H", "LOWS": "L"}
+
+
+def _codsus_point(tok):
+    """One coded vertex as (lon, lat), or None.
+
+    Two codings, told apart by length, because the two bulletins use two:
+
+        7 digits  ASUS02, tenths:        '3880973' -> 38.8N  97.3W
+        4-5       ASUS01, whole degrees: '38097' -> 38N 97W, '4191' -> 41N 91W
+
+    Latitude is north and longitude is WEST throughout: the unified analysis
+    runs from the dateline east to the African coast and the bulletin has no
+    hemisphere flag, so a token is only ever a northern, western point. A
+    value that cannot be one is refused rather than folded onto the map
+    somewhere plausible.
+    """
+    tok = str(tok).strip()
+    if not tok.isdigit():
+        return None
+    if len(tok) == 7:
+        lat, lon = int(tok[:3]) / 10.0, int(tok[3:]) / 10.0
+    elif len(tok) in (4, 5):
+        lat, lon = float(int(tok[:2])), float(int(tok[2:]))
+    else:
+        return None
+    if lat > 90.0 or lon > 180.0:
+        return None
+    return (-lon, lat)
+
+
+def _codsus_valid(text, issued):
+    """When the bulletin's analysis is valid, as a datetime.
+
+    The VALID line is `VALID 090909Z`, and its first four digits are NOT
+    unambiguous from one issuance: on 9 September every sample reads 0909,
+    whichever pair is the day. What IS unambiguous is the last pair -- the
+    analysis hour, 03 / 06 / 09 / ... -- and the date the API already told us
+    the product was issued on. So the hour comes from the bulletin and the
+    date from the issuance, stepped back a day when that would put the
+    analysis in the future of the product that carries it.
+
+    An analysis stamped an hour it cannot have is worse than one stamped
+    nothing, so a VALID line that will not read leaves the caller with the
+    issuance time and says so by returning it unchanged.
+    """
+    m = re.search(r"^VALID\s+(\d{6})Z?\s*$", text or "", re.M)
+    if not m or issued is None:
+        return issued
+    hour = int(m.group(1)[4:6])
+    if hour > 23:
+        return issued
+    at = issued.replace(hour=hour, minute=0, second=0, microsecond=0)
+    return at - timedelta(days=1) if at > issued else at
+
+
+def parse_codsus(text, issued=None):
+    """The coded surface bulletin as geometry.
+
+    Returns {"fronts": [...], "centers": [...], "valid": datetime|None}.
+
+    Line shapes:
+
+        HIGHS 1029 4591141 1030 4421106 ...     pressure, point, pressure, ...
+        COLD  3790998 3701013 3741041           a polyline, one front
+
+    HIGHS / LOWS alternate strictly, and they have to be read by POSITION
+    rather than by token length: '1029' is a four-digit pressure and, in the
+    ASUS01 coding, '1029' is also a perfectly good vertex at 10N 29W.
+
+    ASUS02 WRAPS: a long HIGHS run continues on the next line with no keyword
+    on it. A line of bare numbers is therefore a continuation of whatever
+    section it follows, which is also why a front is accumulated until the
+    next keyword rather than closed at the newline.
+    """
+    fronts, centers = [], []
+    mode, buf = None, []
+
+    def flush():
+        """One finished section -- keyword line plus every line that wrapped
+        off it -- read as a whole.
+
+        BUFFERED rather than read line by line, because the wrap lands mid
+        pair: ASUS02 ends a HIGHS line on a bare '1017' and opens the next
+        with the point that millibar reading belongs to. Read a line at a
+        time and that pressure has no point to pair with, so it decodes as a
+        centre of its own at 10N 17W -- four phantom highs and lows in the
+        middle of the Atlantic, which is exactly what the first cut drew.
+        """
+        if not mode or not buf:
+            return
+        if mode in ("H", "L"):
+            # pressure / point / pressure / point. Exact in the ASUS02
+            # coding, where a point is always seven digits and can never be
+            # mistaken for a millibar reading; ASUS01's four-digit points
+            # could be, so the pairing is anchored at the keyword and a
+            # token only counts as a pressure when what follows it reads as
+            # a position.
+            i = 0
+            while i < len(buf):
+                mb = None
+                if (len(buf[i]) <= 4 and buf[i].isdigit()
+                        and 900 <= int(buf[i]) <= 1090
+                        and i + 1 < len(buf)
+                        and _codsus_point(buf[i + 1]) is not None):
+                    mb, pt = int(buf[i]), _codsus_point(buf[i + 1])
+                    i += 2
+                else:
+                    pt = _codsus_point(buf[i])
+                    i += 1
+                if pt is None:
+                    continue
+                centers.append({"kind": mode, "lon": round(pt[0], 2),
+                                "lat": round(pt[1], 2),
+                                **({"mb": mb} if mb else {})})
+            return
+        pts = []
+        for t in buf:
+            pt = _codsus_point(t)
+            if pt is None:
+                continue
+            p = [round(pt[0], 2), round(pt[1], 2)]
+            # The bulletin repeats a vertex where two features meet (a
+            # stationary front handing off to a cold front writes the shared
+            # point twice). A zero-length segment is a wasted pip on every
+            # front symbol the browser walks, so it never reaches the wire.
+            if not pts or pts[-1] != p:
+                pts.append(p)
+        if len(pts) >= 2:
+            fronts.append({"kind": mode, "pts": pts})
+
+    for raw in (text or "").splitlines():
+        toks = raw.split()
+        if not toks:
+            continue
+        head = toks[0].upper()
+        if head in CODSUS_KINDS or head in CODSUS_CENTERS:
+            flush()
+            mode = CODSUS_KINDS.get(head) or CODSUS_CENTERS[head]
+            buf = toks[1:]
+        elif mode is not None and all(t.isdigit() for t in toks):
+            # A WRAPPED continuation. ASUS02 runs a long list past the line
+            # width and picks it up in column 1 with no keyword, so a line of
+            # bare numbers belongs to whatever section it follows -- there is
+            # nothing else it could belong to.
+            buf += toks
+        else:
+            flush()
+            mode, buf = None, []
+    flush()
+    return {"fronts": fronts, "centers": centers,
+            "valid": _codsus_valid(text, issued)}
+
+
+# ---------------------------------------------------------------------------
+# The TAFB discussions: tropical waves, and the ITCZ / monsoon trough
+# ---------------------------------------------------------------------------
+# A section header in a TWD is its own line, dotted at both ends:
+#     ...TROPICAL WAVES...
+_SECTION = re.compile(r"^\s*\.\.\.\s*(.+?)\s*\.\.\.\s*$", re.M)
+# "20N17W", "09N 51W", "03.4S140W" -- a full position, both halves present.
+# Both halves are REQUIRED, which is exactly what keeps the convection prose
+# out: "from 05N to 10N between 33W and 40W" carries four bare coordinates and
+# not one position, so it contributes nothing.
+_POS = re.compile(r"\b(\d{1,2}(?:\.\d)?)\s*([NS])\s*(\d{1,3}(?:\.\d)?)\s*([EW])\b",
+                  re.I)
+# The axis of a wave: "has its axis near 53W", "is along 84W", "axis along 98W".
+_AXIS = re.compile(r"\b(?:axis|wave)\s+(?:is\s+)?(?:near|along|at)\s+"
+                   r"(\d{1,3}(?:\.\d)?)\s*([EW])\b", re.I)
+# The domain sentence every TWD opens with: "from the Equator to 31N",
+# "from 03.4S to 30N". It is what a wave written only as "north of 03N" is
+# drawn UP to, so it is read rather than assumed.
+_DOMAIN = re.compile(r"\bfrom\s+(?:the\s+)?(equator|\d{1,2}(?:\.\d)?\s*[NS])"
+                     r"\s+(?:and\s+)?to\s+(\d{1,2}(?:\.\d)?)\s*([NS])", re.I)
+
+
+def _signed(val, hemi):
+    v = float(val)
+    return -v if hemi.upper() in ("S", "W") else v
+
+
+def _lat(txt):
+    m = re.match(r"\s*(\d{1,2}(?:\.\d)?)\s*([NS])\s*$", txt or "", re.I)
+    return _signed(m.group(1), m.group(2)) if m else None
+
+
+def _sections(text):
+    """A TWD split into {section header (upper): body}. The preamble -- the
+    domain sentence, which is not under any header -- rides under ''."""
+    out, marks = {}, list(_SECTION.finditer(text or ""))
+    out[""] = (text or "")[:marks[0].start()] if marks else (text or "")
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        key = m.group(1).upper()
+        # A TWD can repeat a header (the Guam product writes MONSOON
+        # TROUGH... twice); keep both bodies rather than the last one.
+        out[key] = out.get(key, "") + "\n" + text[m.end():end]
+    return out
+
+
+def _domain(text, fallback=(0.0, 31.0)):
+    """(south, north) of the basin this discussion covers, from its own
+    opening sentence. A wave written as 'north of 03N' with no top is drawn
+    to the top of the domain that analyzed it -- which is a real edge, not a
+    guess: TAFB stops at 31N in the Atlantic because that is where its
+    responsibility stops."""
+    m = _DOMAIN.search(text or "")
+    if not m:
+        return fallback
+    lo = 0.0 if m.group(1).lower() == "equator" else (_lat(m.group(1)) or 0.0)
+    hi = _signed(m.group(2), m.group(3))
+    return (min(lo, hi), max(lo, hi))
+
+
+def parse_waves(text, basin=""):
+    """The tropical-wave axes in one TWD.
+
+    Every wave gets its own paragraph, and every paragraph names one axis
+    longitude and (nearly always) the latitude band it was analyzed over:
+
+        "A tropical wave has its axis near 20W north of 03N"
+        "A tropical wave has its axis near 53W from 02N to 18N"
+        "A central Atlantic tropical wave has its axis near 64W from 19N
+         southward"
+        "A central western tropical wave has its axis near 84W, south of 19N"
+
+    The axis is drawn as the meridional segment the text describes and NOT
+    tilted, because a tilt is exactly what the text does not say. TAFB's own
+    chart draws these waves leaning; one longitude is what survives into
+    prose, and inventing the lean would be drawing something nobody wrote.
+
+    THE BAND IS READ OUT OF THE AXIS SENTENCE ALONE, and this matters: the
+    next sentence is nearly always about the convection, and it is written
+    in the same words. "A tropical wave has its axis near 20W north of 03N,
+    moving westward... Scattered moderate convection is noted from 10N to
+    17N" is a wave from 3N to the top of the domain with a burst of weather
+    in its middle -- read one sentence too far and it becomes a five-degree
+    stub sitting inside its own thunderstorms, which is what the first cut
+    drew for three of the four Atlantic waves.
+
+    An end the desk did not state is drawn to the edge of the domain it
+    analyzed and marked OPEN, so the viewer can fade that run rather than
+    claim a terminus TAFB never wrote. `open` is "n", "s" or "ns".
+    """
+    sec = ""
+    for key, body in _sections(text).items():
+        if "TROPICAL WAVE" in key:
+            sec += "\n" + body
+    if not sec.strip():
+        return []
+    south, north = _domain(_sections(text).get("", ""))
+    out = []
+    for para in re.split(r"\n\s*\n", sec):
+        flat = " ".join(para.split())
+        if not flat:
+            continue
+        m = _AXIS.search(flat)
+        if not m:
+            continue
+        lon = _signed(m.group(1), m.group(2))
+        # ...to the end of the AXIS SENTENCE, no further. A period that is
+        # followed by whitespace ends a sentence; one inside "03.4S" is not,
+        # and the lookahead is what tells them apart.
+        tail = re.split(r"\.(?=\s|$)", flat[m.end():])[0]
+        lo, hi = south, north
+        open_end = "ns"
+        span = re.search(r"\bfrom\s+(\d{1,2}(?:\.\d)?\s*[NS])\s+to\s+"
+                         r"(\d{1,2}(?:\.\d)?\s*[NS])", tail, re.I)
+        if span:
+            a, b = _lat(span.group(1)), _lat(span.group(2))
+            if a is not None and b is not None:
+                lo, hi = min(a, b), max(a, b)
+                open_end = ""
+        else:
+            nof = re.search(r"\bnorth(?:ward)?\s+of\s+(\d{1,2}(?:\.\d)?\s*[NS])",
+                            tail, re.I)
+            sof = re.search(r"\bsouth(?:ward)?\s+of\s+(\d{1,2}(?:\.\d)?\s*[NS])",
+                            tail, re.I)
+            frm = re.search(r"\bfrom\s+(\d{1,2}(?:\.\d)?\s*[NS])\s+"
+                            r"(north|south)ward", tail, re.I)
+            if frm and _lat(frm.group(1)) is not None:
+                v = _lat(frm.group(1))
+                northward = frm.group(2).lower() == "north"
+                lo, hi = (v, north) if northward else (south, v)
+                open_end = "n" if northward else "s"
+            elif nof and (_lat(nof.group(1)) is not None):
+                lo, open_end = _lat(nof.group(1)), "n"
+            elif sof and (_lat(sof.group(1)) is not None):
+                hi, open_end = _lat(sof.group(1)), "s"
+        if hi - lo < 0.5:
+            continue                      # a band that thin is a misparse
+        out.append({"lon": round(lon, 2), "lat0": round(min(lo, hi), 2),
+                    "lat1": round(max(lo, hi), 2), "basin": basin,
+                    **({"open": open_end} if open_end else {}),
+                    "text": flat[:400]})
+    return out
+
+
+def parse_itcz(text, basin=""):
+    """The ITCZ / monsoon trough chain in one TWD.
+
+    The section is a couple of sentences carrying a run of positions:
+
+        "The monsoon trough enters the Atlantic near 20N17W, and continues
+         southwestward to 10N32W. The ITCZ continues from 10N32W to 09N51W."
+
+    Read SENTENCE BY SENTENCE, and only sentences that actually name the
+    feature: the same section also describes the convection along the belt,
+    and a sentence about showers is not a position report. Which of the two
+    names a sentence uses decides which kind the run is, so the Atlantic's
+    monsoon trough and the ITCZ it hands off to arrive as two lines that
+    happen to share a vertex -- the way the chart draws them, with two
+    labels.
+    """
+    sec = ""
+    for key, body in _sections(text).items():
+        if any(w in key for w in ("ITCZ", "INTERTROPICAL", "MONSOON")):
+            sec += "\n" + body
+    if not sec.strip():
+        return []
+    runs = []
+    for sentence in re.split(r"(?<=[.])\s+", " ".join(sec.split())):
+        up = sentence.upper()
+        if "MONSOON TROUGH" in up:
+            kind = "monsoon"
+        elif "ITCZ" in up or "INTERTROPICAL" in up:
+            kind = "itcz"
+        else:
+            continue
+        pts = []
+        for m in _POS.finditer(sentence):
+            lat = _signed(m.group(1), m.group(2))
+            lon = _signed(m.group(3), m.group(4))
+            if abs(lat) > 40.0:
+                continue     # not a belt position; the section names lows too
+            p = [round(lon, 2), round(lat, 2)]
+            if not pts or pts[-1] != p:
+                pts.append(p)
+        if len(pts) >= 2:
+            # `src` is what the viewer draws the difference with. TAFB's
+            # line is where a forecaster PUT the belt; the detector's is
+            # where the model's wind field says it is, and a map that let
+            # the two wear the same label would be flattening the
+            # difference between an analysis and a diagnosis.
+            runs.append({"kind": kind, "pts": pts, "basin": basin,
+                         "src": "tafb", "text": sentence[:400]})
+    return runs
+
+
+def twd_valid(text, issued=None):
+    """WHEN a discussion's positions are for, as a datetime.
+
+    Not the issuance: TAFB writes AXNT20 at 0830Z off the 0600Z chart, and
+    stamping the waves 08Z would put them an hour and a half ahead of the
+    fronts beside them on the same map. Every TWD says which analysis it
+    read, in its own second paragraph -- "Based on 0600 UTC surface analysis
+    and satellite imagery through 0830 UTC" -- so that is the hour that
+    travels. Falls back to the issuance when the sentence is missing.
+    """
+    m = re.search(r"\bBased\s+on\s+(\d{4})\s*UTC\s+surface\s+analysis",
+                  text or "", re.I)
+    if not m or issued is None:
+        return issued
+    hh, mm = int(m.group(1)[:2]), int(m.group(1)[2:])
+    if hh > 23 or mm > 59:
+        return issued
+    at = issued.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    return at - timedelta(days=1) if at > issued else at
+
+
+def tafb(timeout=20):
+    """TAFB's two discussions, read. Returns (waves, itcz, valid, issued_by).
+
+    A basin whose product will not fetch is skipped with a log line and the
+    other still ships: half the tropics analyzed beats none of it.
+    """
+    waves, belts, newest, got = [], [], None, []
+    for wmo in TWD_WMO:
+        basin = "atlantic" if wmo == "AXNT20" else "epac"
+        try:
+            text, issued = latest_product(wmo, timeout=timeout)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: %s unavailable (%s)", wmo, e)
+            continue
+        if not text:
+            continue
+        waves += parse_waves(text, basin)
+        belts += parse_itcz(text, basin)
+        got.append(wmo)
+        at = twd_valid(text, issued)
+        if at and (newest is None or at > newest):
+            newest = at
+    return waves, belts, newest, got
+
+
+# ---------------------------------------------------------------------------
+# The belt where no desk analyzes it
+# ---------------------------------------------------------------------------
+# The boxes weather_maps.locate_itcz is run over, in the GFS's own 0-360
+# longitude frame (a box past 360 wraps the seam and is rolled into a
+# monotonic sub-mesh before it is handed over).
+#
+# THEY DO NOT OVERLAP TAFB. AXNT20 owns the Atlantic from the Equator to 31N
+# out to the African coast; AXPZ20 owns the East Pacific east of 140W. Draw a
+# detected line through either and the reader gets two lines for one belt and
+# no way to tell which is which -- so the detector starts where the desks
+# stop, at 140W in the Pacific and below the equator everywhere.
+#
+# The boxes are also basin-shaped rather than one 300-degree band, because
+# locate_itcz carries its axis edge to edge of the frame it is given
+# (ITCZ_SPAN_FRAME): one global call would run a single line through the
+# Maritime Continent and out the other side, which is not what a monsoon
+# trough and an ITCZ two basins apart are.
+#
+# No SOUTH ATLANTIC box. The Atlantic belt stays on TAFB's side of the equator
+# nearly all year, and the feature that does live there -- the South Atlantic
+# Convergence Zone -- is a steeply tilted band off Brazil that this detector's
+# own ITCZ_MAX_TILT gate exists to reject. A box that reliably finds nothing
+# is a box that teaches the reader nothing.
+DETECTOR_BOXES = (
+    ("north indian",  (40.0, 105.0, 0.0, 25.0)),
+    ("west pacific",  (105.0, 220.0, 0.0, 25.0)),
+    ("south indian",  (40.0, 120.0, -25.0, 0.0)),
+    ("south pacific", (145.0, 240.0, -25.0, 0.0)),
+)
+# What the boxes above are the complement OF: TAFB's two domains, in signed
+# longitude, straight out of the discussions' own opening sentences --
+#
+#   AXNT20  "...Atlantic Ocean to the African coast from the Equator to 31N"
+#   AXPZ20  "...from 03.4S to 30N, east of 120W ... and from the Equator to
+#            30N, between 120W and 140W"
+#
+# -- which is why the East Pacific needs two rectangles: south of the equator
+# the desk only claims east of 120W, and the strip between 120W and 140W
+# below the line is a gap the detector is meant to fill.
+#
+# Held here so test_sfc_analysis can pin the non-overlap. Widen a detector box
+# without meaning to and the test says so, rather than a reader discovering it
+# as two magenta lines through one ITCZ.
+TAFB_DOMAINS = (
+    ("atlantic", (-100.0, 20.0, 0.0, 31.0)),
+    ("epac south of the line", (-120.0, -75.0, -3.4, 0.0)),
+    ("epac", (-140.0, -75.0, 0.0, 30.0)),
+)
+# NOMADS' GRIB filter, which is the cheapest global 850 hPa u/v there is:
+# two fields on the 0.25 deg grid, about 1.9 MB and under two seconds. The
+# suite's usual road for GFS is UCAR's THREDDS NCSS, and it is the wrong one
+# here -- a global isobaric subset through NCSS is an order of magnitude more
+# bytes for a field this layer smooths at sigma 5 anyway.
+#
+# 0.25 deg and not the 1 deg file, deliberately: ITCZ_SMOOTH_SIG is in GRID
+# CELLS, and every threshold in locate_itcz was tuned against the quarter-
+# degree meshes the sector charts feed it. On a 1 deg grid the same sigma is
+# a five-degree smear, and the detector would be answering a different
+# question than the one its tests pin.
+GFS_FILTER = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
+GFS_CYCLES_BACK = 4          # how far back to look for a posted f000
+ITCZ_LEVEL_HPA = 850
+
+
+def _gfs_850(timeout=60, now=None):
+    """One global GFS 0.25 deg analysis of u/v at 850 hPa.
+
+    Returns (lon1d, lat1d, u, v, valid) or None. The newest posted cycle
+    wins: NOMADS puts f000 up within a few hours of run time, so this walks
+    back six hours at a time until a file that actually starts with "GRIB"
+    comes back -- an unposted run answers with a short HTML notice on a 200,
+    which would otherwise reach cfgrib as a corrupt file.
+    """
+    import numpy as np
+    import tempfile
+    import xarray as xr
+    at = (now or datetime.now(timezone.utc)).replace(
+        minute=0, second=0, microsecond=0)
+    at -= timedelta(hours=at.hour % 6)
+    for _ in range(GFS_CYCLES_BACK):
+        params = {
+            "dir": f"/gfs.{at:%Y%m%d}/{at:%H}/atmos",
+            "file": f"gfs.t{at:%H}z.pgrb2.0p25.f000",
+            "var_UGRD": "on", "var_VGRD": "on",
+            f"lev_{ITCZ_LEVEL_HPA}_mb": "on",
+        }
+        try:
+            r = requests.get(GFS_FILTER, params=params, timeout=timeout,
+                             headers={"User-Agent": _UA})
+            body = r.content if r.status_code == 200 else b""
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: GFS %s fetch failed (%s)", at, e)
+            body = b""
+        if not body.startswith(b"GRIB"):
+            at -= timedelta(hours=6)
+            continue
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".grb2",
+                                             delete=False) as fh:
+                fh.write(body)
+                tmp = fh.name
+            # indexpath off: cfgrib writes a .idx beside the file otherwise,
+            # and this file is a temporary nobody will read twice.
+            ds = xr.open_dataset(tmp, engine="cfgrib",
+                                 backend_kwargs={"indexpath": ""})
+            out = (np.asarray(ds.longitude.values, dtype="float64"),
+                   np.asarray(ds.latitude.values, dtype="float64"),
+                   np.asarray(ds["u"].values, dtype="float64"),
+                   np.asarray(ds["v"].values, dtype="float64"), at)
+            ds.close()
+            return out
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: GFS %s would not decode (%s)",
+                        at, e)
+            at -= timedelta(hours=6)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+    log.warning("surface analysis: no posted GFS 850 hPa analysis in the "
+                "last %d cycles", GFS_CYCLES_BACK)
+    return None
+
+
+def _submesh(lon1d, lat1d, u, v, box, pad=1.0):
+    """The global grid cut to one box, as a MONOTONIC lon/lat mesh.
+
+    Monotonic matters: locate_itcz walks the mesh one meridian at a time and
+    spans its axis between the frame's first and last longitude, so a box
+    that straddles the 0/360 seam has to be rolled into a continuous frame
+    (310..375, say) rather than handed over as two ends of an array. The
+    extent it is given is in that same frame, which also keeps it out of
+    locate_itcz's own signed-frame wrap -- every box here starts positive.
+    """
+    import numpy as np
+    w, e, s, n = box
+    if e <= 360.0:
+        cols = np.where((lon1d >= w - pad) & (lon1d <= e + pad))[0]
+        lons = lon1d[cols]
+    else:
+        cols = np.r_[np.where(lon1d >= w - pad)[0],
+                     np.where(lon1d <= e - 360.0 + pad)[0]]
+        lons = lon1d[cols].copy()
+        lons[lons < w - pad] += 360.0
+    rows = np.where((lat1d >= s - pad) & (lat1d <= n + pad))[0]
+    if cols.size < 8 or rows.size < 8:
+        return None
+    lon2d, lat2d = np.meshgrid(lons, lat1d[rows])
+    return lon2d, lat2d, u[np.ix_(rows, cols)], v[np.ix_(rows, cols)]
+
+
+def _wrap_runs(xs, ys, tol=0.02):
+    """One detected axis as wire polylines in -180..180, CUT AT THE DATELINE.
+
+    The Pacific box runs 105E to 140W, so its axis crosses the antimeridian
+    -- and a single polyline that jumps from 179.9 to -179.9 draws correctly
+    on the sphere and runs off the edge of the flat map. Two runs draw
+    correctly on both. Thinned on the way out at the same 0.02 deg the
+    hazards and the contour tracer use: about two kilometres, under a pixel
+    at any zoom this page reaches.
+    """
+    import numpy as np
+    xw = ((np.asarray(xs, dtype="float64") + 180.0) % 360.0) - 180.0
+    yw = np.asarray(ys, dtype="float64")
+    runs, start = [], 0
+    for i in range(1, xw.size):
+        if abs(xw[i] - xw[i - 1]) > 180.0:
+            runs.append((start, i))
+            start = i
+    runs.append((start, xw.size))
+    out = []
+    for a, b in runs:
+        pts = [[round(float(x), 2), round(float(y), 2)]
+               for x, y in zip(xw[a:b], yw[a:b])]
+        # Straight decimation by distance, kept simple: the detector already
+        # hands back at most ~300 vertices per axis (its own `step`), and
+        # the line it draws is smooth by construction (gaussian_filter1d at
+        # ITCZ_SPAN_SMOOTH_DEG), so there is no kink here for a
+        # Douglas-Peucker to be protecting.
+        keep = []
+        for p in pts:
+            if not keep or abs(p[0] - keep[-1][0]) > tol \
+                    or abs(p[1] - keep[-1][1]) > tol:
+                keep.append(p)
+        if len(keep) >= 2:
+            out.append(keep)
+    return out
+
+
+def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
+    """The convergence belt where no desk publishes one, as wire runs.
+
+    Returns (runs, valid). `mesh` takes an already-fetched
+    (lon1d, lat1d, u, v, valid) tuple, which is how the tests drive this
+    without the network.
+
+    weather_maps is imported HERE and not at module scope: it carries
+    cartopy and the whole plotting stack, and a caller that wants the fronts
+    and the waves must not pay for it.
+    """
+    got = mesh if mesh is not None else _gfs_850(timeout=timeout)
+    if got is None:
+        return [], None
+    lon1d, lat1d, u, v, valid = got
+    try:
+        import weather_maps as wm
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: the ITCZ detector needs "
+                    "weather_maps (%s)", e)
+        return [], None
+    out = []
+    for basin, box in boxes:
+        cut = _submesh(lon1d, lat1d, u, v, box)
+        if cut is None:
+            continue
+        try:
+            axes = wm.locate_itcz(cut[0], cut[1], cut[2], cut[3],
+                                  extent=list(box))
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: ITCZ detector failed over %s "
+                        "(%s)", basin, e)
+            continue
+        for xs, ys in axes or []:
+            for pts in _wrap_runs(xs, ys):
+                # kind stays "itcz": the detector cannot tell a monsoon
+                # trough from an ITCZ and weather_maps' own label says so
+                # ("ITCZ / MONSOON TROUGH"). What it CAN say is where the
+                # line came from, and that is what `src` carries.
+                out.append({"kind": "itcz", "pts": pts, "basin": basin,
+                            "src": "gfs"})
+    log.info("surface analysis: detector drew %d belt run(s) over %d basins",
+             len(out), len(boxes))
+    return out, valid
+
+
+# ---------------------------------------------------------------------------
+# The tropical cyclone symbols
+# ---------------------------------------------------------------------------
+# The ATCF class letters that mean "hurricane strength" and "storm strength"
+# whatever the wind field on the feed says. Both readings are consulted and
+# the STRONGER wins: NHC ships an intensity and NRL sometimes ships only a
+# class, and a system is not demoted because the feed that found it is the
+# one with less to say about it.
+HU_CLS = ("HU", "TY", "STY", "MH")
+TS_CLS = ("TS", "STS", "SS")
+
+
+def symbol_for(vmax_kt, cls=""):
+    """'hu' / 'ts' / 'td' -- which glyph a system wears.
+
+    The thresholds are the ones every NHC product uses: 34 kt to tropical
+    storm, 64 kt to hurricane.
+    """
+    try:
+        v = float(vmax_kt or 0)
+    except (TypeError, ValueError):
+        v = 0.0
+    c = str(cls or "").upper()
+    if v >= 64 or c in HU_CLS:
+        return "hu"
+    if v >= 34 or c in TS_CLS:
+        return "ts"
+    return "td"
+
+
+_SYM_CACHE = None
+
+
+def symbols(px=SYMBOL_PX):
+    """The three TC glyphs as base64 PNG, keyed 'hu' / 'ts' / 'td'.
+
+    The SAME files the drawn tropical outlook charts stamp
+    (tropical_outlook_atl's icon_dir set), scaled down here rather than
+    redrawn in canvas: the globe and the outlook must not disagree about what
+    a hurricane looks like, and an approximation of a logo is a different
+    logo. Missing artwork is not an error -- the glyph is simply absent and
+    the browser falls back to its own dot.
+    """
+    global _SYM_CACHE
+    if _SYM_CACHE is not None:
+        return _SYM_CACHE
+    out = {}
+    try:
+        from PIL import Image
+    except ImportError:                                        # noqa: BLE001
+        log.warning("surface analysis: Pillow missing, no storm symbols")
+        _SYM_CACHE = out
+        return out
+    for key, name in SYMBOL_FILES.items():
+        path = os.path.join(HERE, "icons", name)
+        try:
+            im = Image.open(path).convert("RGBA")
+            w = max(1, int(round(im.width * px / float(im.height))))
+            im = im.resize((w, px), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG", optimize=True)
+            out[key] = base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: symbol %s unreadable (%s)", name, e)
+    _SYM_CACHE = out
+    return out
+
+
+def storms(timeout=25):
+    """Every system being advised on right now, as symbol positions.
+
+    fb_storm_globe.active_systems is the app's ONE answer to "what is live" --
+    NHC's CurrentStorms for AL/EP/CP, the NRL tcweb catalog for the JTWC
+    basins, NHC winning any duplicate. Reused rather than re-fetched so the
+    surface analysis cannot show a storm the storm globe has dropped.
+    """
+    try:
+        import fb_storm_globe
+        live = fb_storm_globe.active_systems(timeout=timeout) or []
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: storm list unavailable (%s)", e)
+        return []
+    out = []
+    for s in live:
+        lon, lat = s.get("lon"), s.get("lat")
+        if lon is None or lat is None:
+            continue
+        out.append({
+            "id": s.get("id", ""), "name": s.get("name", ""),
+            "lon": round(float(lon), 2), "lat": round(float(lat), 2),
+            "vmax": int(s.get("vmax") or 0),
+            "mslp": int(s.get("mslp") or 0),
+            "cls": s.get("cls", ""),
+            "invest": bool(s.get("invest")),
+            "sym": symbol_for(s.get("vmax"), s.get("cls")),
+        })
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The wire
+# ---------------------------------------------------------------------------
+def analysis(timeout=25, want_storms=True, want_model=True,
+             fresh_s=CACHE_FRESH_S):
+    """The whole hand analysis as one wire object, off disk when a recent
+    build is already there (see CACHE_FRESH_S) and freshly otherwise.
+
+    `fresh_s=0` forces the fetch -- what the CLI's --now does, and what a
+    caller wants when it is checking whether a new issuance has landed.
+    `want_model=False` leaves the detected belt out, so a caller can have
+    the hand analysis alone without paying for a GRIB.
+    """
+    got = _cached(fresh_s)
+    if got is not None:
+        return got
+    got = _build(timeout=timeout, want_storms=want_storms,
+                 want_model=want_model)
+    _keep(got)
+    return got
+
+
+def _cached(fresh_s):
+    """The last build, if it is younger than `fresh_s`. Any failure to read
+    it is simply a miss: a corrupt cache costs one fetch, never a traceback
+    on the overlay path."""
+    if fresh_s <= 0:
+        return None
+    try:
+        if time.time() - os.path.getmtime(CACHE_FILE) > fresh_s:
+            return None
+        with open(CACHE_FILE, encoding="utf-8") as fh:
+            got = json.load(fh)
+        return got if isinstance(got, dict) and "fronts" in got else None
+    except (OSError, ValueError):
+        return None
+
+
+def _keep(got):
+    try:
+        os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
+        with open(CACHE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(got, fh)
+    except (OSError, TypeError, ValueError) as e:               # noqa: BLE001
+        log.warning("surface analysis: cache not written (%s)", e)
+
+
+def _build(timeout=25, want_storms=True, want_model=True):
+    """The fetch itself.
+
+    Every family is independent and every one degrades on its own: a coded
+    bulletin that will not fetch leaves the waves and the ITCZ standing, and
+    a TAFB outage leaves the fronts. The keys are always present, so the
+    viewer can tell "the desk drew none" from "the fetch died" the way the
+    rest of the overlay bundle lets it -- an empty list is an answer.
+    """
+    out = {"fronts": [], "centers": [], "waves": [], "itcz": [],
+           "storms": [], "sym": {}, "valid": "", "tafb": "", "model": "",
+           "source": "",
+           "colors": {"front": dict(FRONT_COLORS), "stnry_alt": STNRY_ALT,
+                      "center": dict(CENTER_COLORS),
+                      "wave": WAVE_COLOR, "itcz": ITCZ_COLOR,
+                      "itcz_dash": list(ITCZ_DASHES)}}
+    src = []
+    for wmo in CODSUS_WMO:
+        try:
+            text, issued = latest_product(wmo, timeout=timeout)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: %s unavailable (%s)", wmo, e)
+            continue
+        if not text:
+            continue
+        coded = parse_codsus(text, issued)
+        if not coded["fronts"] and not coded["centers"]:
+            continue
+        out["fronts"] = coded["fronts"]
+        out["centers"] = coded["centers"]
+        out["valid"] = _stamp(coded["valid"])
+        src.append(f"WPC/OPC/NHC unified surface analysis ({wmo})")
+        break               # ASUS01 is ASUS02 rounded off, never an addition
+    waves, belts, tafb_at, tafb_got = tafb(timeout=timeout)
+    out["waves"], out["itcz"] = waves, belts
+    out["tafb"] = _stamp(tafb_at)
+    if tafb_got:
+        src.append("NHC TAFB tropical weather discussion ("
+                   + " · ".join(tafb_got) + ")")
+    if want_model:
+        # LAST, and appended rather than merged: TAFB's runs stay first in
+        # the list so the viewer paints the analysis over the diagnosis
+        # anywhere the boxes ever come to touch.
+        try:
+            runs, at = detect_itcz(timeout=timeout)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: ITCZ detector unavailable (%s)",
+                        e)
+            runs, at = [], None
+        out["itcz"] = out["itcz"] + runs
+        out["model"] = _stamp(at)
+        if runs:
+            src.append(f"GFS 0.25° {ITCZ_LEVEL_HPA} hPa ITCZ detector "
+                       "where no desk analyzes")
+    if want_storms:
+        out["storms"] = storms(timeout=timeout)
+        if out["storms"]:
+            out["sym"] = symbols()
+    out["source"] = " · ".join(src)
+    return out
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(
+        description="The hand surface analysis (fronts, tropical waves, "
+                    "ITCZ / monsoon trough) as JSON geometry.")
+    ap.add_argument("out", nargs="?", help="write here instead of stdout")
+    ap.add_argument("--no-storms", action="store_true",
+                    help="skip the live tropical cyclone symbols")
+    ap.add_argument("--no-detector", action="store_true",
+                    help="the hand analysis alone: no GFS-detected belt "
+                         "over the basins no desk publishes")
+    ap.add_argument("--now", action="store_true",
+                    help="fetch rather than reuse the build on disk, "
+                         f"however young it is (default: reuse for "
+                         f"{CACHE_FRESH_S // 60} min)")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(levelname)s %(name)s: %(message)s")
+    blob = json.dumps(analysis(want_storms=not a.no_storms,
+                               want_model=not a.no_detector,
+                               fresh_s=0 if a.now else CACHE_FRESH_S))
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(blob)
+    else:
+        print(blob)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
