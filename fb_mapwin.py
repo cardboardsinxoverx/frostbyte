@@ -3216,6 +3216,18 @@ class MesoPanel(QWidget):
     OVERLAY_LAYERS = {"sat": ("sat",), "radar": ("radar",),
                       "nws": ("wwa", "spcww", "disc", "otlk"),
                       "sfc": ("fronts", "hl", "waves", "itcz", "tcsym")}
+    # What the status line says while a switch's fetch is in flight. HERE,
+    # beside the layers it belongs to, because it used to be an anonymous
+    # dict literal inside _on_overlay_toggled indexed with [key] -- so
+    # adding a fourth switch wired the layers, wired the checkbox, wired the
+    # want list, and still put a KeyError traceback on screen the first time
+    # anyone ticked it. test_mapwin pins the two dicts to the same keys.
+    OVERLAY_STATUS = {
+        "sat": "\U0001f6f0 Satellite: draping the live mosaic…",
+        "radar": "\U0001f4e1 Radar: draping live reflectivity…",
+        "nws": "⚠ NWS: fetching active hazards…",
+        "sfc": "〰 Surface analysis: reading the coded fronts and TAFB…",
+    }
 
     def _overlay_switch(self, key):
         return getattr(self, {"sat": "globe_sat", "radar": "globe_radar",
@@ -3282,7 +3294,7 @@ class MesoPanel(QWidget):
             cb(None)
 
     def _on_overlay_toggled(self, key, on):
-        """One of the three overlay switches moved.
+        """One of the overlay switches moved.
 
         Two things have to happen and they are on different clocks. The
         LAYER flips immediately -- the page already holds the bundle, so
@@ -3308,10 +3320,12 @@ class MesoPanel(QWidget):
         if on and callable(ask):
             ask()
         if on:
-            self.status.setText(
-                {"sat": "\U0001f6f0 Satellite: draping the live mosaic…",
-                 "radar": "\U0001f4e1 Radar: draping live reflectivity…",
-                 "nws": "⚠ NWS: fetching active hazards…"}[key])
+            # .get, not [key]: a switch with no line of its own is a missing
+            # sentence, and a missing sentence is not worth a traceback over
+            # a layer that has already been turned on correctly.
+            said = self.OVERLAY_STATUS.get(key)
+            if said:
+                self.status.setText(said)
 
     def _push_globe_overlay(self, force=False):
         """Hand the launcher's overlay bundle to the loaded viewer.

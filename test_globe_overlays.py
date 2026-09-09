@@ -1752,6 +1752,32 @@ def sent(panel, monkeypatch):
     return seen
 
 
+def test_every_switch_survives_being_ticked(panel, sent):
+    """A tripwire, and it is here because the fourth switch did not.
+
+    _on_overlay_toggled used to index an anonymous three-key dict of status
+    lines with [key], so adding the surface-analysis switch wired the
+    layers, the checkbox and the want list correctly and still put
+    `KeyError: 'sfc'` on screen the first time Evan ticked it -- every
+    other test in this file drove the layers or the wants and none of them
+    drove the GESTURE for a key other than nws.
+
+    So: every key the panel knows about goes through the real handler, and
+    the two per-key tables have to agree on their keys.
+    """
+    import fb_mapwin
+    assert set(fb_mapwin.MesoPanel.OVERLAY_STATUS) == \
+        set(fb_mapwin.MesoPanel.OVERLAY_LAYERS)
+    for key, layers in fb_mapwin.MesoPanel.OVERLAY_LAYERS.items():
+        for on in (True, False):
+            del sent[:]
+            panel._on_overlay_toggled(key, on)
+            for layer in layers:
+                want = "'%s', %s" % (layer, "true" if on else "false")
+                assert [j for j in sent if want in j], (key, layer, on)
+    assert panel.status.text()
+
+
 def test_a_switch_drives_the_viewers_layers_not_a_rebuild(panel, sent):
     """The page already holds the bundle when a switch flips, so this is a
     repaint. Anything that re-ran the engine here would make an overlay cost
