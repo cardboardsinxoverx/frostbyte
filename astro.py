@@ -721,8 +721,16 @@ GLOW_REQUIRE_ALL_UP = False
 # On-figure size of the Moon / Sun glyphs (tweak to taste). The Sun is
 # drawn at the SAME zoom as the Moon, so the two discs are identical in
 # size -- important when a body straddles the horizon.
-# Was 0.42 -- reduced so the Moon doesn't dominate the sky panel.
-MOON_ZOOM = 0.27
+# These are SYMBOLS, not a scale drawing: the real Sun and Moon are half a
+# degree across, which on this dome is three pixels -- too small to carry a
+# phase, an eclipse bite or a click target. So the disc is deliberately
+# exaggerated, and the only question is by how much. Was 0.42, then 0.27
+# (~18.6 deg of drawn altitude, ~35x life), which read as a balloon parked on
+# the sky and swamped the planets beside it. 0.15 puts the disc near 10 deg --
+# still the biggest thing in the sky, as it should be, but in proportion to the
+# markers around it. Anything under ~0.11 and the Moon shrinks below Jupiter's
+# marker and stops reading as the Moon at all.
+MOON_ZOOM = 0.15
 
 # Fixed half-width of the glyph images, in disc-radii. Keeping this
 # constant (instead of shrinking it when there's no glow) guarantees the
@@ -735,8 +743,12 @@ GLYPH_SPAN = 2.2
 # panel, measured from the figure geometry (figsize, GridSpec, MOON_ZOOM, the
 # -90..90 y-range). Used to decide when "part of the disc is above the horizon"
 # so a rising/setting Moon can be shown at full opacity rather than ghosted.
-# If the figure layout or MOON_ZOOM changes, re-measure this.
-GLYPH_ALT_RADIUS_DEG = 9.3
+# If the figure layout or MOON_ZOOM changes, re-measure this: it is strictly
+# proportional to MOON_ZOOM, since OffsetImage scales the bitmap linearly and
+# nothing else about the panel moves. Re-measured at MOON_ZOOM 0.15 -- the disc
+# comes out 4.90 deg, and this keeps the same slim margin over the measurement
+# that 9.3 kept over 8.81 at 0.27.
+GLYPH_ALT_RADIUS_DEG = 5.2
 
 # --- True-to-life glyph sizing -------------------------------------------------
 # The Sun and Moon are NOT a fixed size in the sky: both orbits are ellipses, so
@@ -773,7 +785,11 @@ def _angular_zoom(size_arcsec):
 # ALTITUDE (not azimuth): maximal at/below the horizon, easing to 1.0 by
 # HORIZON_ENLARGE_FADE_DEG via a cosine falloff. HORIZON_ENLARGE is the extra
 # fraction at the horizon (0 disables; ~0.4 = +40%; push toward 0.8 for drama).
-HORIZON_ENLARGE = 1.0
+# Held at 0.35: the illusion is worth keeping -- a setting Sun that does not
+# swell looks wrong to anyone who has watched one -- but 1.0 DOUBLED the disc,
+# and since a body below the horizon is pinned at the maximum, every night the
+# panel carried two ghost blobs the size of the twilight band.
+HORIZON_ENLARGE = 0.35
 HORIZON_ENLARGE_FADE_DEG = 32.0
 
 
@@ -2023,7 +2039,7 @@ def make_sky_image(sun_alt_deg, sun_plot_az_deg, width=361, height=181,
 
     # --- Solar-eclipse modifiers -------------------------------------------
     # The eclipse can only change a sky the Sun still lights. Detection runs
-    # down to ECLIPSE_ALT_FLOOR_DEG (~-18.6 deg) so a setting eclipsed GLYPH
+    # down to ECLIPSE_ALT_FLOOR_DEG (~-7 deg) so a setting eclipsed GLYPH
     # keeps its bite, but with the Sun well below the horizon the sky above is
     # ordinary twilight/night already -- an eclipse happening behind the Earth
     # must not repaint a dark sky as eclipse twilight (on 2026-08-12 that
@@ -2474,7 +2490,11 @@ def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
     if eclipse_callout is not None:
         try:
             _eaz, _ealt, _etxt, _eec = eclipse_callout
-            _calt = _ealt + 12.0 if _ealt <= 76.0 else _ealt - 12.0
+            # Clear of the disc by a fixed pad rather than a fixed distance, so
+            # the chip keeps hugging the glyph at whatever MOON_ZOOM is set to.
+            _eoff = GLYPH_ALT_RADIUS_DEG + 2.7
+            _calt = (_ealt + _eoff if _ealt <= 90.0 - (_eoff + 2.0)
+                     else _ealt - _eoff)
             _ex, _ey = _dome_xy(_eaz, _calt)
             ax.text(_ex, _ey, _etxt, fontsize=7.5, ha="center", va="center",
                     color="white", weight="bold", zorder=7.5,
@@ -4546,8 +4566,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             if _ecl_glyph_pos is None:
                 return False
             daz = abs((az_plot - _ecl_glyph_pos[0] + 180.0) % 360.0 - 180.0)
-            return (daz < 16.0 * pad
-                    and abs(alt_deg - _ecl_glyph_pos[1]) < 9.0 * pad)
+            return (daz < GLYPH_ALT_RADIUS_DEG * 1.72 * pad
+                    and abs(alt_deg - _ecl_glyph_pos[1]) < GLYPH_ALT_RADIUS_DEG * pad)
 
         # Shared eclipse-callout content -- (text, edge colour) or None --
         # consumed by BOTH the rectangle panel and the polar dome, so the two
@@ -4881,8 +4901,10 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             if _ecl_callout and _ecl_glyph_pos is not None:
                 _ecl_txt, _ecl_ec = _ecl_callout
                 _ecl_x, _ecl_y = _ecl_glyph_pos
-                _above = _ecl_y < 68.0
-                _ecl_dy, _ecl_va = (11.5, 'bottom') if _above else (-11.5, 'top')
+                _eoff = GLYPH_ALT_RADIUS_DEG + 2.2      # pad past the disc
+                _above = _ecl_y < 90.0 - (_eoff + 10.5)
+                _ecl_dy, _ecl_va = ((_eoff, 'bottom') if _above
+                                    else (-_eoff, 'top'))
                 ax1.text(_ecl_x, _ecl_y + _ecl_dy, _ecl_txt, fontsize=9.5,
                          ha='center', va=_ecl_va, color='white', weight='bold',
                          bbox=dict(boxstyle='round,pad=0.32', fc=GLASS_FILL,
