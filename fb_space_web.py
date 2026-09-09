@@ -132,6 +132,111 @@ def sun_track(t0=None, span_h=SUN_SPAN_H, step_min=SUN_STEP_MIN):
 
 
 # ====================================================================
+# WHAT IS COMING, AS OPPOSED TO WHAT IS HERE
+# ====================================================================
+# THE ONE THING THE OVAL CANNOT TELL YOU. OVATION is a nowcast, and it is
+# already driven by the solar wind — so putting Bz beside it as a second
+# opinion would be double-counting the same measurement. What the wind adds
+# is TIME: it is measured at L1, a million and a half kilometres upstream,
+# and SWPC publishes both when it was measured and when it will arrive.
+# Right now that gap is around fifty minutes. So this answers "is it about
+# to get better or worse", which the oval structurally cannot.
+#
+# The index is the NEWELL COUPLING FUNCTION (Newell et al. 2007),
+#
+#     dPhi_MP/dt  =  v^(4/3) . Bt^(2/3) . sin^(8/3)(theta_c / 2)
+#
+# and it is used here rather than Bz alone for a specific reason: it is the
+# same quantity OVATION is driven by. So "the coupling is climbing" is a
+# statement about the model's own input, not a parallel forecast of our own
+# invention — and Bz alone would miss both a fast stream with a weak field
+# and a slow one with a strong one.
+SWPC_PROPAGATED = "/products/geospace/propagated-solar-wind.json"
+
+# How far back the trend is measured. An hour is long enough to see a real
+# turn and short enough that a turn does not get averaged away by the calm
+# that preceded it.
+LEAD_TREND_MIN = 60
+
+
+def solar_wind_lead():
+    """The solar wind at L1, when it lands, and which way the coupling is
+    going. None when the feed does not answer.
+
+    Never fatal, like every other feed on these pages: a sky with no
+    forecast line on it is still a sky.
+    """
+    import space_wx
+    try:
+        d = space_wx._swx_get_json(SWPC_PROPAGATED)
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("solar wind: %s", e)
+        return None
+    if not d or not isinstance(d[0], list):
+        return None
+    hdr = [str(c).strip() for c in d[0]]
+    ix = {c: i for i, c in enumerate(hdr)}
+    need = ("time_tag", "speed", "density", "by", "bz", "bt",
+            "propagated_time_tag")
+    if any(c not in ix for c in need):
+        logger.info("solar wind: the feed's columns moved (%s)", hdr)
+        return None
+
+    def _num(row, key):
+        try:
+            v = float(row[ix[key]])
+            return v if np.isfinite(v) else None
+        except Exception:                                      # noqa: BLE001
+            return None
+
+    rows = []
+    for r in d[1:]:
+        t = space_wx._swx_iso(r[ix["time_tag"]])
+        ta = space_wx._swx_iso(r[ix["propagated_time_tag"]])
+        v = _num(r, "speed"); by = _num(r, "by"); bz = _num(r, "bz")
+        if t is None or v is None or by is None or bz is None:
+            continue
+        rows.append({"t": t, "arr": ta, "v": v, "by": by, "bz": bz,
+                     "bt": _num(r, "bt"), "n": _num(r, "density")})
+    if not rows:
+        return None
+
+    def coupling(r):
+        """Newell 2007, in its own arbitrary units. The clock angle is
+        measured from NORTHWARD, so a due-south field is pi and drives
+        hardest — which is the whole asymmetry the sin^(8/3) encodes."""
+        theta = np.arctan2(r["by"], r["bz"])
+        bt = np.hypot(r["by"], r["bz"])
+        return (abs(r["v"]) ** (4.0 / 3.0) * bt ** (2.0 / 3.0)
+                * abs(np.sin(theta / 2.0)) ** (8.0 / 3.0))
+
+    now_c = coupling(rows[-1])
+    cutoff = rows[-1]["t"] - timedelta(minutes=LEAD_TREND_MIN)
+    prior = [coupling(r) for r in rows if r["t"] < cutoff] or \
+            [coupling(r) for r in rows[:max(1, len(rows) // 2)]]
+    base = float(np.mean(prior))
+    last = rows[-1]
+    lead = None
+    if last["arr"] is not None:
+        lead = (last["arr"] - datetime.now(timezone.utc)).total_seconds() / 60.0
+    return {
+        "bz": round(last["bz"], 2),
+        "bt": round(last["bt"], 2) if last["bt"] is not None else None,
+        "speed": round(last["v"], 0),
+        "density": round(last["n"], 2) if last["n"] is not None else None,
+        "coupling": round(float(now_c), 1),
+        "baseline": round(base, 1),
+        # >1 rising, <1 easing. Guarded against a dead-calm baseline, where
+        # a ratio is meaningless and any south turn is a big one.
+        "trend": round(float(now_c / base), 2) if base > 1e-6 else None,
+        "measured": last["t"].strftime("%d %b %H%MZ"),
+        "arrives": (last["arr"].strftime("%d %b %H%MZ")
+                    if last["arr"] is not None else None),
+        "lead_min": round(lead) if lead is not None else None,
+    }
+
+
+# ====================================================================
 # THE FIELD LAYERS
 # ====================================================================
 def aurora_tile():

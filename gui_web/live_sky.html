@@ -52,6 +52,18 @@ main{position:relative}
 }
 #where b{color:var(--ink); font-variant-numeric:tabular-nums}
 #card{flex:1 1 auto; overflow-y:auto; padding:8px 10px}
+/* ---------- what is still upstream ---------- */
+#wind{
+  border-top:1px solid var(--rule); padding:7px 10px; font-size:11.5px;
+  background:rgba(0,0,0,.18);
+}
+#wind h4{margin:0 0 3px; font-size:10.5px; letter-spacing:.6px;
+  text-transform:uppercase; color:var(--dim); font-weight:600}
+#wind .verdict{font-weight:700; font-size:12.5px; margin-bottom:3px}
+#wind .nums{display:flex; flex-wrap:wrap; gap:2px 12px; color:var(--dim);
+  font-variant-numeric:tabular-nums}
+#wind .nums b{color:var(--ink); font-weight:700}
+#wind .when{color:var(--faint); margin-top:3px; font-size:10.5px}
 #card h3{margin:0 0 4px; font-size:13px}
 .rd{display:flex; justify-content:space-between; gap:10px; font-size:12px;
     padding:1px 0}
@@ -126,6 +138,7 @@ main{position:relative}
     <button class="btn on" data-layer="lines">Constellations</button>
     <button class="btn on" data-layer="dso">Deep sky</button>
     <button class="btn on" data-layer="ecliptic">Ecliptic</button>
+    <button class="btn on" data-layer="aurora">Aurora</button>
     <button class="btn on" data-layer="planets">Planets</button>
     <button class="btn on" data-layer="labels">Labels</button>
     <button class="btn on" data-layer="ground">Ground</button>
@@ -144,6 +157,7 @@ main{position:relative}
         <span id="suninfo"></span>
       </div>
       <div id="earthwrap"><canvas id="earthcv"></canvas></div>
+      <div id="wind"></div>
       <div id="card">
         <h3 id="c-name">Click a body</h3>
         <div id="c-body"><span class="muted">Nothing selected.</span></div>
@@ -192,7 +206,7 @@ var OBS = (D.observer && isFinite(D.observer.lat) && isFinite(D.observer.lon))
 var LOOK = {az: 180, alt: 20, fov: 75}; /* the horizon camera */
 var MODE = "horizon";
 var LY = {stars: true, lines: true, dso: true, planets: true,
-          labels: true, ground: true, ecliptic: true};
+          labels: true, ground: true, ecliptic: true, aurora: true};
 var SEL = null;                         /* the body the card describes */
 
 /* =====================================================================
@@ -414,6 +428,10 @@ function drawSky() {
      all have to sit ON it rather than in it */
   drawField(t, o, nf);
   if (LY.stars) drawStars(t, o, nf);
+  /* OVER the stars, because a curtain is between you and them -- but it is
+     additive and mostly transparent, so they show through it exactly as
+     they do in a photograph of one. */
+  drawAurora(t, o);
   if (LY.lines) drawAsterisms(t, o, nf);
   if (LY.dso) drawDSO(t, o, nf);
   drawBodies(t, o);
@@ -595,6 +613,209 @@ function drawField(t, o, nf) {
     ctx.globalAlpha = Math.min(0.92, 0.34 + 0.50 * lift);
     ctx.fill();
   }
+  ctx.restore();
+}
+
+/* =====================================================================
+   THE AURORA, ON THE HORIZON.
+
+   THE ONE IDEA THIS LAYER IS BUILT ON: the aurora is not on the map, it is
+   a hundred kilometres above it. That is the whole reason it can be drawn
+   here at all, and the reason a photographer in North Dakota can shoot an
+   oval whose FOOTPRINT is over Manitoba — six hundred kilometres of ground
+   away, but only ten degrees down the sky, because the emission is up in
+   the thermosphere. Project the oval at ground level instead and the same
+   aurora is below the horizon and invisible.
+
+   So every cell is lifted to its real height and projected from where the
+   reader is STANDING: the vector from the observer's position on the
+   surface to the emission's position 100-250 km up, resolved in the
+   observer's own east/north/up frame. No sidereal time in it — observer
+   and oval are both fixed to the Earth, so this is pure geometry in the
+   Earth-fixed frame, unlike everything else on this page.
+
+   WHY IT LOOKS BRIGHTEST LOW, WITHOUT ANY CODE SAYING SO. Cells far to the
+   north pile into a few degrees just above the horizon while cells
+   overhead spread across the whole sky, so the same additive draw stacks
+   many distant cells into a bright band and spreads near ones thin. That
+   is real limb brightening — you are looking along the sheet rather than
+   through it — and it falls out of the projection rather than being
+   painted on.
+
+   WHAT IS DATA AND WHAT IS RENDERING. The footprint and the probability
+   are OVATION's. The 100-250 km vertical extent is real physics (green
+   557.7 nm oxygen peaks near 100-150 km, red 630 nm comes from thinner air
+   above 200), and it is what makes this read as something you are standing
+   under rather than a painted stripe. What it does NOT have is structure:
+   OVATION gives one number per cell, so there are no rays, no folds and no
+   curtain edges here, and inventing them would be drawing something nobody
+   measured.
+   ===================================================================== */
+var RE_KM = 6371.0;
+var AUR = null;
+(function prepAurora() {
+  var A = D.aurora;
+  if (!A || !A.lat || !A.lat.length) return;
+  var n = A.lat.length;
+  AUR = {n: n, lat: A.lat, lon: A.lon, p: A.p,
+         base: A.base_km, top: A.top_km,
+         half: (A.step || 2) / 2,
+         kp: A.kp, valid: A.valid, stale: A.stale};
+})();
+
+/* One emission point, from the observer, in az/alt. Earth-fixed vectors:
+   the target lifted to `h`, minus the observer on the surface, resolved in
+   the observer's east/north/up basis. */
+function auroraAltAz(lat, lon, h, o, out) {
+  var la = lat * DEG, lo = lon * DEG;
+  var r = RE_KM + h;
+  var cl = Math.cos(la);
+  var tx = r * cl * Math.cos(lo), ty = r * cl * Math.sin(lo),
+      tz = r * Math.sin(la);
+  var pa = o.lat * DEG, po = o.lon * DEG;
+  var cp = Math.cos(pa), sp = Math.sin(pa);
+  var cq = Math.cos(po), sq = Math.sin(po);
+  var ox = RE_KM * cp * cq, oy = RE_KM * cp * sq, oz = RE_KM * sp;
+  var vx = tx - ox, vy = ty - oy, vz = tz - oz;
+  /* the observer's own frame */
+  var ux = cp * cq, uy = cp * sq, uz = sp;                   /* up    */
+  var nx = -sp * cq, ny = -sp * sq, nz = cp;                 /* north */
+  var ex = -sq, ey = cq;                                     /* east  */
+  var u = vx * ux + vy * uy + vz * uz;
+  var nn = vx * nx + vy * ny + vz * nz;
+  var ee = vx * ex + vy * ey;
+  var horiz = Math.sqrt(nn * nn + ee * ee);
+  out[0] = ((Math.atan2(ee, nn) * RAD) % 360 + 360) % 360;   /* az  */
+  out[1] = Math.atan2(u, horiz) * RAD;                       /* alt */
+  return out;
+}
+
+/* HOW MANY ALPHA STOPS the curtain is bucketed into. Same trick the star
+   field uses and for the same reason: one fill per bucket instead of one
+   per cell, which is six thousand fills a frame otherwise. */
+var AUR_STOPS = 7;
+var _aurA = [0, 0], _aurB = [0, 0], _aurC = [0, 0], _aurD = [0, 0];
+var _aurCv = null;                     /* the offscreen pass; see drawAurora */
+
+function drawAurora(t, o) {
+  if (!AUR || !LY.aurora) return;
+  /* DAYLIGHT ENDS IT. The oval is there in the daytime and you cannot see
+     a bit of it; drawing it over a blue sky would be asserting something
+     false about what is visible. Faded in across civil twilight rather
+     than switched, because that is how it actually comes out. */
+  var sa = sunAlt(t, o);
+  if (sa > 0) return;
+  var dark = Math.min(1, -sa / 12);
+  if (dark <= 0.02) return;
+  /* AND SO DOES SCRUBBING AWAY FROM THE NOWCAST. There is ONE oval on the
+     wire, valid at one time — it does not travel with the rail. Rather
+     than let the page quietly claim to know where the oval will be at
+     three tomorrow morning, the layer fades out as the clock leaves the
+     hour it was built for. */
+  var age = Math.abs(t - CK.now) / 3600;
+  if (age > 3) return;
+  var recency = age <= 1 ? 1 : 1 - (age - 1) / 2;
+
+  var lower = [], upper = [], fade = [], k;
+  for (k = 0; k < AUR_STOPS; k++) {
+    lower.push([]); upper.push([]); fade.push([]);
+  }
+  var mid = (AUR.base + AUR.top) / 2;
+  for (var i = 0; i < AUR.n; i++) {
+    var la = AUR.lat[i], lo = AUR.lon[i], h = AUR.half;
+    /* the cell's two vertical edges, at the base and at the top: four
+       points, one quad -- drawn as two stacked bands so the green floor
+       and the thin red top can be different colours without a per-cell
+       gradient object */
+    auroraAltAz(la, lo - h, AUR.base, o, _aurA);
+    auroraAltAz(la, lo + h, AUR.base, o, _aurB);
+    if (_aurA[1] < -6 && _aurB[1] < -6) continue;   /* wholly below */
+    auroraAltAz(la, lo - h, AUR.top, o, _aurC);
+    auroraAltAz(la, lo + h, AUR.top, o, _aurD);
+    if (_aurC[1] < -2 && _aurD[1] < -2) continue;
+    var pa = project(_aurA[0], _aurA[1]), pb = project(_aurB[0], _aurB[1]);
+    var pc = project(_aurC[0], _aurC[1]), pd = project(_aurD[0], _aurD[1]);
+    if (!pa[2] || !pb[2] || !pc[2] || !pd[2]) continue;
+    /* the wrap guard every projected polygon on this page needs: two
+       corners either side of the camera's back both land on the frame */
+    if (Math.abs(pb[0] - pa[0]) > W * 0.4) continue;
+    if (Math.max(pa[0], pb[0]) < -40 || Math.min(pa[0], pb[0]) > W + 40)
+      continue;
+    /* PROBABILITY STRAIGHT ONTO BRIGHTNESS, and not stretched.
+
+       This had a 2.2x on it, which put a QUIET night's 22 % into bucket 3
+       of 6 -- over half brightness for a sky where you would see nothing.
+       OVATION's number is the chance of seeing the aurora, so the honest
+       mapping is the linear one: 20 % is a rumour near the horizon, 90 %
+       is the thing people drive north for, and the gap between them is
+       most of what this layer is for saying. */
+    var b = Math.min(AUR_STOPS - 1,
+                     Math.floor(AUR.p[i] / 100 * AUR_STOPS));
+    /* the mid points, so the two bands meet */
+    var mxa = (pa[0] + pc[0]) / 2, mya = (pa[1] + pc[1]) / 2;
+    var mxb = (pb[0] + pd[0]) / 2, myb = (pb[1] + pd[1]) / 2;
+    lower[b].push([pa[0], pa[1], pb[0], pb[1], mxb, myb, mxa, mya]);
+    upper[b].push([mxa, mya, mxb, myb, pd[0], pd[1], pc[0], pc[1]]);
+    /* AND A FEATHER ABOVE IT. The 630 nm emission does not stop at 250 km,
+       it thins out — so the top band is extended half as far again at a
+       fraction of the alpha, and the blur carries it the rest of the way.
+       Without it the curtain ends on a straight line across the sky, which
+       is the one thing that reads as obviously drawn. */
+    fade[b].push([pc[0], pc[1], pd[0], pd[1],
+                  pd[0] + (pd[0] - mxb) * 0.55, pd[1] + (pd[1] - myb) * 0.55,
+                  pc[0] + (pc[0] - mxa) * 0.55, pc[1] + (pc[1] - mya) * 0.55]);
+  }
+  /* DRAWN OFFSCREEN AND BLURRED ON THE WAY BACK.
+
+     Straight to the canvas, this came out as a quilt: a hard-edged quad
+     per cell, stacked additively, shows every seam where two cells meet
+     and every step between alpha buckets, and it ended at 250 km with a
+     ruler-straight edge across the sky. None of which an aurora has.
+
+     A half-resolution offscreen pass plus a blur fixes all three at once
+     and is the honest tool for it rather than a cosmetic one — the thing
+     being drawn IS diffuse, the grid is 2 degrees where the real emission
+     has structure far finer, and pretending to a sharpness the data does
+     not have would be the misleading choice. Half resolution also makes
+     the whole layer a quarter of the fill it was. */
+  var aw = Math.max(2, Math.ceil(W / 2)), ah = Math.max(2, Math.ceil(H2 / 2));
+  if (!_aurCv) _aurCv = document.createElement("canvas");
+  if (_aurCv.width !== aw || _aurCv.height !== ah) {
+    _aurCv.width = aw; _aurCv.height = ah;
+  }
+  var g = _aurCv.getContext("2d");
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, aw, ah);
+  g.globalCompositeOperation = "lighter";
+  function paint(sets, color, scale) {
+    for (var q = 0; q < sets.length; q++) {
+      var arr = sets[q];
+      if (!arr.length) continue;
+      g.beginPath();
+      for (var m = 0; m < arr.length; m++) {
+        var v = arr[m];
+        g.moveTo(v[0] / 2, v[1] / 2); g.lineTo(v[2] / 2, v[3] / 2);
+        g.lineTo(v[4] / 2, v[5] / 2); g.lineTo(v[6] / 2, v[7] / 2);
+        g.closePath();
+      }
+      g.fillStyle = color;
+      g.globalAlpha = Math.min(0.85,
+        (0.012 + 0.100 * (q / (AUR_STOPS - 1))) * scale * dark * recency);
+      g.fill();
+    }
+  }
+  paint(lower, "rgb(74,222,128)", 1.0);      /* 557.7 nm oxygen green */
+  paint(upper, "rgb(226,88,110)", 0.42);     /* the thin 630 nm red top */
+  paint(fade, "rgb(200,84,120)", 0.16);      /* ...thinning out above it */
+  ctx.save();
+  /* ADDITIVE, because that is what light does and because it is what makes
+     the stacking above read as brightness rather than as opacity. */
+  ctx.globalCompositeOperation = "lighter";
+  try {
+    ctx.filter = "blur(5px)";
+  } catch (e) { /* no filter support: the quilt, but still the right shape */ }
+  ctx.drawImage(_aurCv, 0, 0, W, H2);
+  ctx.filter = "none";
   ctx.restore();
 }
 
@@ -1135,6 +1356,77 @@ function renderUpNext() {
 }
 
 /* =====================================================================
+   WHAT IS STILL UPSTREAM.
+
+   The one question the oval structurally cannot answer. OVATION is a
+   nowcast AND it is already driven by the solar wind, so a Bz reading
+   beside it is not a second opinion — it is the same measurement, arriving
+   earlier. The value is entirely in the TIME: this is measured at L1, a
+   million and a half kilometres out, and SWPC publishes both when it was
+   measured and when it lands. Tonight that gap is about fifty minutes.
+
+   The index is Newell coupling, which is what OVATION itself is driven by,
+   so "climbing" is a statement about the model's own input rather than a
+   rival forecast. Bz alone would miss a fast stream with a weak field and
+   a slow one with a strong one, both of which this gets right.
+   ===================================================================== */
+function renderWind() {
+  var el = document.getElementById("wind");
+  var w = D.wind;
+  if (!w) {
+    el.innerHTML = '<h4>Upstream</h4><span class="muted">' +
+                   "the L1 feed did not answer</span>";
+    return;
+  }
+  /* THE VERDICT IS ABOUT THE TREND, not the level. "Bz is south" is a fact
+     the oval already contains; "the coupling has doubled in the last hour"
+     is the half-hour of warning, and it is the only thing here the map
+     cannot say for itself. */
+  var tr = w.trend, south = w.bz < 0;
+  var verdict, ink;
+  if (tr === null || tr === undefined) {
+    verdict = south ? "Bz south — quiet baseline" : "Bz north — quiet";
+    ink = "#9fb3c8";
+  } else if (tr >= 2.0 && south) {
+    verdict = "Coupling climbing hard — the oval should widen";
+    ink = "#6BCB77";
+  } else if (tr >= 1.3 && south) {
+    verdict = "Coupling rising — worth watching";
+    ink = "#ffd166";
+  } else if (tr <= 0.6) {
+    verdict = "Coupling easing — the oval should pull back";
+    ink = "#9fb3c8";
+  } else {
+    verdict = south ? "Steady, Bz weakly south" : "Steady, Bz north";
+    ink = "#9fb3c8";
+  }
+  function n(v, u, nd) {
+    return v === null || v === undefined ? "—"
+      : "<b>" + (nd === 0 ? Math.round(v) : v.toFixed(nd === undefined ? 1 : nd))
+        + "</b>" + (u || "");
+  }
+  el.innerHTML =
+    "<h4>Upstream · " +
+    (w.lead_min !== null && w.lead_min !== undefined
+       ? (w.lead_min > 0 ? "arriving in " + w.lead_min + " min"
+                         : "landing now")
+       : "at L1") + "</h4>" +
+    '<div class="verdict" style="color:' + ink + '">' + FB.esc(verdict) +
+    "</div>" +
+    '<div class="nums">' +
+    "<span>Bz " + n(w.bz, " nT") + (south ? " S" : " N") + "</span>" +
+    "<span>Bt " + n(w.bt, " nT") + "</span>" +
+    "<span>" + n(w.speed, " km/s", 0) + "</span>" +
+    "<span>" + n(w.density, " p/cm³") + "</span>" +
+    "<span>coupling " +
+      (tr === null || tr === undefined ? "—"
+        : "<b>" + tr.toFixed(2) + "×</b> the hour") + "</span>" +
+    "</div>" +
+    '<div class="when">measured at L1 ' + FB.esc(w.measured || "?") +
+    (w.arrives ? " · reaches Earth " + FB.esc(w.arrives) : "") + "</div>";
+}
+
+/* =====================================================================
    THE RAIL -- the same idiom the Space & Astro globe wears, and the same
    daylight strip: the Sun's altitude across the window AT THE OBSERVER,
    so you can see where tonight is before you drag into it.
@@ -1439,6 +1731,7 @@ document.getElementById("status").textContent =
     if (pick.kind) SEL = pick.name;
   }
 })();
+renderWind();
 setMode("horizon");
 FB.onResize(redraw);
 })(); }

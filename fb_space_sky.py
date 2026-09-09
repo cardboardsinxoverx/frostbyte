@@ -256,6 +256,95 @@ def _apparent(ephem, obs, ra_h, dec_deg):
     return (float(st.g_ra) * 12.0 / np.pi, float(st.g_dec) * 180.0 / np.pi)
 
 
+# WHERE THE AURORA ACTUALLY IS, in kilometres above the ground.
+#
+# This is the whole reason the oval can be drawn on a horizon at all. The
+# emission is not on the map, it is a hundred kilometres up — which is why
+# a photographer in North Dakota can shoot an oval whose FOOTPRINT is over
+# Manitoba, six hundred kilometres away, and get a green band sitting on
+# their northern horizon. Put the emission on the ground instead and the
+# same oval would be below the horizon and invisible, which is the failure
+# this constant exists to avoid.
+#
+# The band is real physics rather than a look: green 557.7 nm atomic oxygen
+# peaks near 100-150 km, and the red 630 nm line comes from thinner air
+# above it, 200 km and up. So a curtain has genuine vertical extent, and
+# drawing it as a sheet at one height is what makes an aurora look like a
+# painted stripe instead of something you are standing under.
+AURORA_BASE_KM = 100.0
+AURORA_TOP_KM = 250.0
+
+# The faintest OVATION probability worth shipping. Below a couple of percent
+# the grid is a haze of ones and zeros over most of the planet, and it costs
+# wire and draw calls to say "no aurora here" in eight thousand places.
+AURORA_MIN_P = 3.0
+
+# How finely the oval travels. OVATION is a 1-degree grid; the page draws a
+# curtain segment per cell, and at high latitude 1 degree of longitude is a
+# few tens of kilometres — far finer than a curtain's own structure and far
+# finer than anything this projection resolves. Every 2nd longitude halves
+# the payload and the draw for no visible difference.
+AURORA_LON_STEP = 2
+
+
+def aurora_oval():
+    """The OVATION oval as a sparse list, or None.
+
+    Sparse because it IS sparse: the auroral oval is a ring a few degrees
+    wide and the rest of the 181x360 grid is zero. Shipping the whole array
+    would be 65,160 numbers to describe a few thousand that matter.
+
+    NEVER FATAL. This is the one thing on the page that needs a network, and
+    a sky with no aurora on it is still a sky — the page simply does not
+    draw the layer, exactly as it does not draw a star catalogue that was
+    never baked.
+    """
+    try:
+        import space_wx
+        d = space_wx.fetch_ovation()
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("live sky: no aurora (%s)", e)
+        return None
+    if d is None:
+        return None
+    prob = np.asarray(d["prob"], dtype="float64")          # (181, 360)
+    lats, lons, ps = [], [], []
+    for j in range(prob.shape[0]):
+        row = prob[j]
+        for i in range(0, prob.shape[1], AURORA_LON_STEP):
+            v = row[i]
+            if v < AURORA_MIN_P:
+                continue
+            lats.append(j - 90)                            # row 0 is -90
+            # the feed runs 0..359; the page works in -180..180
+            lons.append(i if i <= 180 else i - 360)
+            ps.append(int(round(v)))
+    if not ps:
+        # A genuinely quiet planet. Shipped as an EMPTY oval rather than as
+        # None, so the page can tell "no aurora tonight" from "the feed did
+        # not answer" -- and say so.
+        logger.info("live sky: the oval is quiet")
+    kp = None
+    try:
+        kp = space_wx.fetch_kp()
+    except Exception:                                          # noqa: BLE001
+        pass
+    return {"lat": lats, "lon": lons, "p": ps,
+            "base_km": AURORA_BASE_KM, "top_km": AURORA_TOP_KM,
+            "step": AURORA_LON_STEP,
+            "kp": (round(float(kp), 2) if kp is not None else None),
+            "valid": _stamp(d.get("fcst_dt")),
+            "stale": bool(d.get("stale"))}
+
+
+def _stamp(dt):
+    """A feed's valid time in the suite's stamp form, or ''."""
+    try:
+        return dt.strftime("%d %b %Y %H%MZ")
+    except Exception:                                          # noqa: BLE001
+        return ""
+
+
 def _unwrap(vals, period):
     """A cyclic series made monotonic so the page can interpolate it.
 
@@ -460,8 +549,16 @@ def sky_payload(t0=None, progress=None, location=None):
                     "short": v[5]})
 
     if progress:
-        progress(0.80, "Computing the terminator…")
+        progress(0.78, "Fetching the auroral oval…")
+    aurora = aurora_oval()
+
     import fb_space_web
+    if progress:
+        progress(0.82, "Reading the solar wind at L1…")
+    wind = fb_space_web.solar_wind_lead()
+
+    if progress:
+        progress(0.85, "Computing the terminator…")
     where = resolve(location)
     return fb_web_assets.clean({
         "meta": {
@@ -485,6 +582,10 @@ def sky_payload(t0=None, progress=None, location=None):
         "stars": stars,
         "asterisms": lines,
         "field": field,
+        "aurora": aurora,
+        # What is still upstream — the half-hour of warning the oval itself
+        # cannot give. See fb_space_web.solar_wind_lead.
+        "wind": wind,
         "ecliptic": ecl,
         "dso": dso,
         # The subsolar track the globe half draws its terminator from — the

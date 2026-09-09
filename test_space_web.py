@@ -314,6 +314,196 @@ def test_a_missing_catalogue_degrades_to_the_named_stars(tmp_path):
         ephem, o, catalog=str(tmp_path / "nope.npz")) is None
 
 
+# ---------------------------------------------------------------------------
+# The aurora, projected onto a horizon
+# ---------------------------------------------------------------------------
+def test_the_oval_travels_sparse_and_placed(sky):
+    """The oval IS sparse — a ring a few degrees wide on a 181x360 grid — so
+    shipping the whole array would be 65,160 numbers to describe the few
+    thousand that matter."""
+    a = sky.get("aurora")
+    if a is None:
+        pytest.skip("OVATION did not answer")
+    assert len(a["lat"]) == len(a["lon"]) == len(a["p"])
+    assert len(a["p"]) < 65160 / 2, "the oval is not being shipped sparsely"
+    assert all(-90 <= v <= 90 for v in a["lat"])
+    # the page works in -180..180; the feed publishes 0..359
+    assert all(-180 <= v <= 180 for v in a["lon"])
+    import fb_space_sky
+    assert min(a["p"]) >= fb_space_sky.AURORA_MIN_P - 1
+
+
+def test_the_emission_is_shipped_at_altitude(sky):
+    """THE WHOLE LAYER RESTS ON THIS. The aurora is not on the map, it is a
+    hundred kilometres above it — which is why a photographer in North
+    Dakota can shoot an oval whose footprint is over Manitoba. Ship it at
+    ground level and the same aurora is below the horizon and invisible."""
+    a = sky.get("aurora")
+    if a is None:
+        pytest.skip("OVATION did not answer")
+    assert 90 <= a["base_km"] <= 130, a["base_km"]
+    assert 200 <= a["top_km"] <= 400, a["top_km"]
+    assert a["top_km"] > a["base_km"]
+
+
+def _altaz(lat, lon, h, olat, olon):
+    """The page's own projection, in Python: the emission lifted to `h`,
+    minus the observer on the surface, in the observer's east/north/up
+    frame. Earth-fixed, so no sidereal time enters it."""
+    RE = 6371.0
+    la, lo = np.radians(lat), np.radians(lon)
+    r = RE + h
+    t = np.array([r * np.cos(la) * np.cos(lo), r * np.cos(la) * np.sin(lo),
+                  r * np.sin(la)])
+    pa, po = np.radians(olat), np.radians(olon)
+    up = np.array([np.cos(pa) * np.cos(po), np.cos(pa) * np.sin(po),
+                   np.sin(pa)])
+    north = np.array([-np.sin(pa) * np.cos(po), -np.sin(pa) * np.sin(po),
+                      np.cos(pa)])
+    east = np.array([-np.sin(po), np.cos(po), 0.0])
+    v = t - RE * up
+    return (np.degrees(np.arctan2(v @ east, v @ north)) % 360,
+            np.degrees(np.arctan2(v @ up, np.hypot(v @ north, v @ east))))
+
+
+def test_altitude_is_what_lifts_the_oval_over_the_horizon():
+    """The claim, measured. An oval footprint 600 km north of the observer
+    is below the horizon at ground level and ~8 degrees UP at 110 km, which
+    is the difference between drawing nothing and drawing the photograph
+    everybody posts."""
+    olat, olon = 48.26, -101.28          # Minot, ND
+    far_lat = olat + 5.4                 # ~600 km north
+    _, alt_ground = _altaz(far_lat, olon, 0.0, olat, olon)
+    _, alt_high = _altaz(far_lat, olon, 110.0, olat, olon)
+    assert alt_ground < 0, alt_ground
+    assert 4 < alt_high < 15, alt_high
+
+
+def test_the_far_side_of_the_planet_is_not_drawn():
+    """Sanity on the same projection: an oval cell over Siberia is not
+    visible from North Dakota at any emission height this layer uses."""
+    _, alt = _altaz(65.0, 100.0, 250.0, 48.26, -101.28)
+    assert alt < -20, alt
+
+
+def test_the_oval_thins_the_longitude_it_ships():
+    import fb_space_sky
+    a = sky_oval_or_skip()
+    lons = sorted(set(a["lon"]))
+    if len(lons) < 3:
+        pytest.skip("too few cells to see the stride")
+    gaps = {b - a2 for a2, b in zip(lons, lons[1:])}
+    assert min(gaps) >= fb_space_sky.AURORA_LON_STEP, sorted(gaps)[:4]
+
+
+def sky_oval_or_skip():
+    import fb_space_sky
+    a = fb_space_sky.aurora_oval()
+    if a is None:
+        pytest.skip("OVATION did not answer")
+    return a
+
+
+def test_the_page_draws_it_and_can_switch_it_off():
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("function drawAurora(", "function auroraAltAz(",
+                 "prepAurora", 'data-layer="aurora"', "LY.aurora"):
+        assert hook in src, hook
+    # it must not be drawn over a daylit sky, and must not travel with the
+    # rail -- there is ONE oval on the wire, valid at one time
+    assert "if (sa > 0) return;" in src
+    assert "recency" in src
+
+
+# ---------------------------------------------------------------------------
+# What is still upstream -- the only thing the oval cannot say for itself
+# ---------------------------------------------------------------------------
+def test_the_wind_is_measured_upstream_and_says_when_it_lands():
+    """THE POINT OF THE LAYER IS THE CLOCK, not the numbers. OVATION is
+    already driven by the solar wind, so Bz beside the oval is the same
+    measurement — its value is that it is read at L1 and arrives at Earth
+    the better part of an hour later.
+
+    Pinned because it is easy to lose: SWPC also publishes a PROPAGATED
+    series whose stamps are already shifted to Earth, and building this on
+    that one would leave a panel headed "arriving in" that was showing
+    something eight minutes in the past."""
+    import fb_space_web
+    w = fb_space_web.solar_wind_lead()
+    if w is None:
+        pytest.skip("the L1 feed did not answer")
+    assert w["measured"] and w["arrives"]
+    assert w["lead_min"] is not None
+    # L1 is ~1.5e6 km out; at 300-800 km/s that is roughly 30-90 minutes,
+    # and what is left of it by the time the feed publishes is less again.
+    assert -15 < w["lead_min"] < 90, w["lead_min"]
+
+
+def test_the_index_is_the_one_ovation_is_driven_by():
+    """Newell coupling rather than Bz alone, so 'the coupling is climbing'
+    is a statement about the model's own input and not a rival forecast of
+    our own. Bz alone would also miss a fast stream with a weak field and a
+    slow one with a strong one."""
+    import fb_space_web
+    w = fb_space_web.solar_wind_lead()
+    if w is None:
+        pytest.skip("the L1 feed did not answer")
+    assert w["coupling"] > 0 and w["baseline"] > 0
+    assert w["trend"] is None or 0 < w["trend"] < 100
+    for k in ("bz", "bt", "speed", "density"):
+        assert k in w
+
+
+def test_the_coupling_function_is_the_published_one():
+    """v^(4/3) . Bt^(2/3) . sin^(8/3)(theta/2), with the clock angle
+    measured from NORTHWARD — so a due-south field drives hardest and a
+    northward one drives not at all. Getting the angle's zero wrong flips
+    the whole thing and is invisible in a single number."""
+    def newell(v, by, bz):
+        theta = np.arctan2(by, bz)
+        bt = np.hypot(by, bz)
+        return v ** (4 / 3) * bt ** (2 / 3) * abs(np.sin(theta / 2)) ** (8 / 3)
+
+    # due north drives nothing; due south drives hardest; equal |B| between
+    north = newell(400.0, 0.0, 5.0)
+    south = newell(400.0, 0.0, -5.0)
+    assert north < south / 100, (north, south)
+    # and a faster stream with the same field couples harder
+    assert newell(700.0, 0.0, -5.0) > south
+
+
+def test_a_dead_l1_feed_leaves_the_sky_alone(monkeypatch):
+    """Never fatal, like every other feed on these pages."""
+    import fb_space_web
+    import space_wx
+    monkeypatch.setattr(space_wx, "_swx_get_json",
+                        lambda *a, **k: None, raising=True)
+    assert fb_space_web.solar_wind_lead() is None
+
+
+def test_a_feed_whose_columns_moved_is_refused(monkeypatch):
+    """The row layout is read by NAME off the header, and a feed that has
+    been reshaped must come back as nothing rather than as numbers read out
+    of the wrong columns."""
+    import fb_space_web
+    import space_wx
+    monkeypatch.setattr(space_wx, "_swx_get_json",
+                        lambda *a, **k: [["time_tag", "speed"], ["x", 1]],
+                        raising=True)
+    assert fb_space_web.solar_wind_lead() is None
+
+
+def test_the_sky_page_shows_what_is_coming():
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("function renderWind(", 'id="wind"', "D.wind",
+                 "lead_min", "coupling"):
+        assert hook in src, hook
+
+
 def test_the_ecliptic_reaches_the_obliquity(sky):
     """A PyEphem angle passed as a string is read as DEGREES and as a float
     as RADIANS; getting that backwards built an ecliptic that reached 2.5
