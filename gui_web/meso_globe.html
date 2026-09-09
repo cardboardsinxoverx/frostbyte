@@ -3211,7 +3211,9 @@
     if (LY.hl) {
       var CC = C.center || {H: "#0000FF", L: "#FF0000"};
       for (i = 0; i < (S.centers || []).length; i++) {
-        var K = S.centers[i], kq = PT(frameLon(K.lon), K.lat);
+        var K = S.centers[i];
+        if (K.kind === "L" && tcSymbolAt(K.lon, K.lat)) continue;
+        var kq = PT(frameLon(K.lon), K.lat);
         if (!kq[2]) continue;
         sfcLabel(kq[0], kq[1], K.kind, CC[K.kind] || "#FFFFFF",
                  vspan > 120 ? 15 : 19);
@@ -3248,12 +3250,58 @@
           ctx.stroke();
         }
         if (st.name)
+          /* ...and NHC's own central pressure with it, because the L
+             stamps that used to carry a number here are suppressed under
+             this glyph. An invest usually has no pressure and simply says
+             nothing rather than "0 mb". */
           sfcLabel(sq[0], sq[1] + h * 0.72,
-                   st.invest ? st.id : st.name, "#FFFFFF", 9, true);
+                   (st.invest ? st.id : st.name)
+                   + (st.mslp ? "  \u00b7  " + st.mslp + " mb" : ""),
+                   "#FFFFFF", 9, true);
       }
     }
     ctx.setLineDash([]);
     ctx.restore();
+  }
+
+  /* IS A TROPICAL CYCLONE SYMBOL ALREADY STANDING HERE?
+
+     Three things mark a tropical low on the Surface Analysis globe and
+     they do not know about each other: the payload's own field-derived
+     pressure centres (fb_meso_global._pressure_centers, on the MSLP
+     blend), the coded bulletin's analysed ones, and NHC's symbol. With
+     all of them up, Lowell wore a red L from the model, a red L from the
+     analyst and the storm glyph -- three marks and two different
+     pressures for one system (Evan: "get rid of the double stamps for the
+     tropical lows, keep the tropical symbols").
+
+     THE SYMBOL WINS. It says what the system IS -- hurricane, storm,
+     depression -- where a letter only says there is a low there, and it
+     is the mark the printed tropical products use. The number is not lost
+     with the letters: the storm carries NHC's own central pressure, which
+     is a better answer than either L was. The model's minimum is a
+     smoothed grid point (1004 mb where the advisory said 981), and the
+     coded bulletin often has no centre there at all.
+
+     DEGREES, not pixels, so the decision does not change as you zoom: a
+     mark that appears on the way in would be the map claiming something
+     new about the same low. Two degrees is inside any tropical cyclone's
+     own circulation and well outside a separate system.
+
+     Highs are untouched -- a ridge beside a storm is a different feature
+     and the reader wants both. */
+  var TC_STAMP_DEG = 2.0;
+  function tcSymbolAt(lon, lat) {
+    var S = OV && OV.sfc;
+    if (!S || !LY.tcsym) return null;
+    var k = Math.max(0.15, Math.cos(lat * DEG));
+    for (var q = 0; q < (S.storms || []).length; q++) {
+      var st = S.storms[q];
+      var dx = st.lon - lon;
+      if (dx > 180) dx -= 360; else if (dx < -180) dx += 360;
+      if (Math.hypot(dx * k, st.lat - lat) <= TC_STAMP_DEG) return st;
+    }
+    return null;
   }
 
   /* What the analysis says at a point, for the readout. Geometry rather
@@ -5316,10 +5364,14 @@
       }
     }
     /* H / L pressure centers — the surface chart's own field-derived
-       stamps, blue highs and red lows with the central value beneath */
+       stamps, blue highs and red lows with the central value beneath.
+       A LOW under a tropical cyclone symbol sits this one out: see
+       tcSymbolAt for why the glyph is the better mark and where the
+       pressure goes instead. */
     for (var pc = 0; pc < T.length; pc++) {
       var PC = T[pc].centers || [];
       for (var ci = 0; ci < PC.length; ci++) {
+        if (PC[ci].k === "L" && tcSymbolAt(PC[ci].lon, PC[ci].lat)) continue;
         var cp2 = PT(PC[ci].lon, PC[ci].lat);
         if (!cp2[2]) continue;
         var isH = PC[ci].k === "H";

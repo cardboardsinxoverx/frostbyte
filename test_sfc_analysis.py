@@ -716,6 +716,35 @@ def _wire():
                        "itcz_dash": list(SA.ITCZ_DASHES)}}
 
 
+@pytest.fixture(scope="module")
+def stamped(tmp_path_factory):
+    """A page whose PAYLOAD already carries H/L centres of its own -- what
+    the Surface Analysis globe ships (fb_meso_global._pressure_centers on
+    the MSLP blend). The double-stamp tests need both stamp paths in one
+    frame, which the plain fixture has only one of."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import numpy as np
+    import fb_meso_web
+    lon = np.arange(-180, 180, 4.0)
+    lat = np.arange(-80, 80, 4.0)
+    gx, gy = np.meshgrid(lon, lat)
+    u = np.full(gx.shape, 20.0)
+    t = fb_meso_web.tile(
+        gx, gy, u, np.zeros_like(u), name="Global", source="fixture",
+        step_deg=4.0,
+        # one right on top of the fixture's storm, one well clear of it,
+        # and a HIGH on top of it too -- a ridge beside a storm is a
+        # different feature and has to survive
+        centers=[{"k": "L", "lon": -52.4, "lat": 21.3, "mb": 1004},
+                 {"k": "L", "lon": -30.0, "lat": 45.0, "mb": 992},
+                 {"k": "H", "lon": -52.0, "lat": 21.0, "mb": 1024}])
+    out = tmp_path_factory.mktemp("sfcstamp")
+    return fb_meso_web.emit(str(out), "sfcstamp", [t],
+                            meta={"title": "Stamp fixture",
+                                  "source": "fixture", "valid": "09 Sep 06Z"})
+
+
 def _run(page, script, width=1280, height=800):
     node = _node()
     if node is None:
@@ -960,9 +989,75 @@ def test_a_live_storm_blits_the_products_own_symbol(page):
       reset(); r.window.FB_BENCH(1);
       console.log(JSON.stringify({
         images: ops().filter(o => o.op === 'drawImage').length,
-        named: texts().filter(t => t === 'GABRIELLE').length}));
+        named: texts().filter(t => /^GABRIELLE/.test(t))}));
     """)
-    assert got["images"] >= 1 and got["named"] == 1
+    # the label carries NHC's own central pressure, because the L stamps
+    # that used to carry a number here are suppressed under the glyph
+    assert got["images"] >= 1
+    assert got["named"] == ["GABRIELLE  \u00b7  962 mb"], got["named"]
+
+
+def test_a_tropical_low_is_stamped_once_and_the_symbol_is_the_mark(stamped):
+    """The payload stamps a red L from the MSLP field, the coded bulletin
+    stamps another from the analysis, and NHC's glyph marks the same
+    system -- three marks and two pressures for one storm. The glyph wins;
+    a HIGH beside the storm is a different feature and stays."""
+    got = _run(stamped, """
+      const wire = JSON.parse(JSON.stringify(SFC));
+      // a coded low right under the fixture's storm, and one well clear
+      wire.centers = [{kind: 'L', lon: -51.8, lat: 20.7, mb: 1002},
+                      {kind: 'L', lon: -30.0, lat: 45.0, mb: 992}];
+      r.window.FB_OVERLAY({sfc: wire});
+      on(['hl', 'tcsym']);
+      reset(); r.window.FB_BENCH(1);
+      function letters(ch) {
+        return ops().filter(o => o.op === 'fillText' && o.args[0] === ch)
+                    .length;
+      }
+      const withSym = {L: letters('L'), H: letters('H'),
+                       name: texts().filter(t => /GABRIELLE/.test(t))};
+      r.window.FB_LAYER('tcsym', false);
+      reset(); r.window.FB_BENCH(1);
+      console.log(JSON.stringify({withSym: withSym,
+                                  noSym: {L: letters('L'),
+                                          H: letters('H')}}));
+    """)
+    # away from the storm: one payload L + one coded L, both still drawn
+    assert got["withSym"]["L"] == 2, got["withSym"]
+    # ...and the two that sat on the storm are gone, while the high stays
+    assert got["noSym"]["L"] == 4, got["noSym"]
+    assert got["withSym"]["H"] == got["noSym"]["H"] == 1
+    # the number the letters carried is not lost
+    assert got["withSym"]["name"] == ["GABRIELLE  ·  962 mb"], \
+        got["withSym"]["name"]
+
+
+def test_a_low_nowhere_near_a_storm_is_untouched(stamped):
+    """The suppression is two degrees, not a basin: an analyzed low four
+    and a half degrees from a storm is a different low and keeps its
+    stamp. Counted by the COLOUR of the letter -- the coded centres wear
+    the chart's #FF0000 and the payload's field-derived ones their own
+    #ff5252, so the two stamp paths can be told apart in one census."""
+    got = _run(stamped, """
+      function codedL() {
+        return ops().filter(o => o.op === 'fillText' && o.args[0] === 'L'
+                            && String(o.fill) === '#FF0000').length;
+      }
+      const near = JSON.parse(JSON.stringify(SFC));
+      near.centers = [{kind: 'L', lon: -51.9, lat: 21.4, mb: 1002}];
+      r.window.FB_OVERLAY({sfc: near});
+      on(['hl', 'tcsym']);
+      reset(); r.window.FB_BENCH(1);
+      const onTop = codedL();
+      const far = JSON.parse(JSON.stringify(SFC));
+      far.centers = [{kind: 'L', lon: -52.0, lat: 25.5, mb: 1002}];
+      r.window.FB_OVERLAY({sfc: far});
+      on(['hl', 'tcsym']);
+      reset(); r.window.FB_BENCH(1);
+      console.log(JSON.stringify({onTop: onTop, clear: codedL()}));
+    """)
+    assert got["onTop"] == 0, "the low under the storm kept its letter"
+    assert got["clear"] == 1, "a separate low four degrees away lost its"
 
 
 def test_the_hover_names_what_the_analyst_drew(page):
