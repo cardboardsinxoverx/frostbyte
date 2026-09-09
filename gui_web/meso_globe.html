@@ -280,6 +280,9 @@
                basins -- a reader who wants the analysis alone unticks it
                (see the rack's nested row). */
             itczgfs: true,
+            /* ...and the same rung under the fronts, for the basins no
+               desk analyzes at all */
+            frontsgfs: true,
             /* play the raster layers' back frames, where a bundle ships
                them (see "the loop" above ovSheets0) */
             loop: false,
@@ -2928,21 +2931,29 @@
      below from having to think about it. */
   function pipNormal(ux, uy) { return [uy, -ux]; }
 
-  function pipTriangle(x, y, ux, uy, s, color) {
+  /* A pip is FILLED on an analyzed front and HOLLOW on a detected one: the
+     classic weak-claim symbol, and the one distinction that survives every
+     zoom -- a thinner line does not, and a label per front is clutter. */
+  var PIP_HOLLOW = "rgba(8,11,16,.55)";
+  function pipInk(color, hollow) {
+    ctx.fillStyle = hollow ? PIP_HOLLOW : color;
+    ctx.fill();
+    ctx.lineWidth = hollow ? 1.3 : 0.9;
+    ctx.strokeStyle = hollow ? color : "rgba(0,0,0,.85)";
+    ctx.stroke();
+  }
+
+  function pipTriangle(x, y, ux, uy, s, color, hollow) {
     var nn = pipNormal(ux, uy);
     ctx.beginPath();
     ctx.moveTo(x - ux * s, y - uy * s);
     ctx.lineTo(x + nn[0] * s * 1.25, y + nn[1] * s * 1.25);
     ctx.lineTo(x + ux * s, y + uy * s);
     ctx.closePath();
-    ctx.fillStyle = color;
-    ctx.fill();
-    ctx.lineWidth = 0.9;
-    ctx.strokeStyle = "rgba(0,0,0,.85)";
-    ctx.stroke();
+    pipInk(color, hollow);
   }
 
-  function pipBulge(x, y, ux, uy, s, color) {
+  function pipBulge(x, y, ux, uy, s, color, hollow) {
     /* The half of the circle lying on the normal side. The tangent's angle
        is a; the normal points at a - 90 deg on a y-down canvas, so the
        semicircle runs a - PI to a and passes through it. */
@@ -2950,11 +2961,7 @@
     ctx.beginPath();
     ctx.arc(x, y, s, a - Math.PI, a, false);
     ctx.closePath();
-    ctx.fillStyle = color;
-    ctx.fill();
-    ctx.lineWidth = 0.9;
-    ctx.strokeStyle = "rgba(0,0,0,.85)";
-    ctx.stroke();
+    pipInk(color, hollow);
   }
 
   /* Bold text with a black halo -- draw_itcz's own label treatment, which
@@ -3041,6 +3048,13 @@
         var F = S.fronts[i], pts = inFrame(F.pts);
         if (!pts || pts.length < 2) continue;
         var col = FC[F.kind] || "#FFFFFF";
+        /* WHERE THE LINE CAME FROM -- the belt's rule, on the fronts. A
+           run tagged gfs is forecast_maps' detector reading the GFS over
+           the basins no desk analyzes: same colours, same pips, HOLLOW,
+           and a hair thinner. */
+        var detF = F.src === "gfs";
+        if (detF && !LY.frontsgfs) continue;
+        var flw = detF ? Math.max(1.0, lw - 0.6) : lw;
         if (F.kind === "trof") {
           /* the chart's dashed trough: no symbols, and the dash is what
              distinguishes it from a front at a glance */
@@ -3057,10 +3071,10 @@
         }
         /* the base line, cased in black exactly as the charts case it */
         ctx.beginPath(); strokePts(pts);
-        ctx.lineWidth = lw + 2.2;
+        ctx.lineWidth = flw + 2.2;
         ctx.strokeStyle = "rgba(0,0,0,.8)";
         ctx.stroke();
-        ctx.lineWidth = lw;
+        ctx.lineWidth = flw;
         ctx.strokeStyle = col;
         ctx.stroke();
         /* A STATIONARY front's line is half red and half blue, and the
@@ -3073,25 +3087,25 @@
           walkPx(pts, step, function (x, y, ux, uy, n, px, py) {
             if (n % 2) { ctx.moveTo(px, py); ctx.lineTo(x, y); }
           });
-          ctx.lineWidth = lw;
+          ctx.lineWidth = flw;
           ctx.strokeStyle = alt;
           ctx.stroke();
         }
         walkPx(pts, step, function (x, y, ux, uy, n) {
-          if (F.kind === "cold") pipTriangle(x, y, ux, uy, pip, col);
-          else if (F.kind === "warm") pipBulge(x, y, ux, uy, pip, col);
+          if (F.kind === "cold") pipTriangle(x, y, ux, uy, pip, col, detF);
+          else if (F.kind === "warm") pipBulge(x, y, ux, uy, pip, col, detF);
           else if (F.kind === "ocfnt") {
             /* an occlusion wears both, alternating, on ONE side */
-            if (n % 2) pipTriangle(x, y, ux, uy, pip, col);
-            else pipBulge(x, y, ux, uy, pip, col);
+            if (n % 2) pipTriangle(x, y, ux, uy, pip, col, detF);
+            else pipBulge(x, y, ux, uy, pip, col, detF);
           } else if (F.kind === "stnry") {
             /* ...and a stationary front wears them on OPPOSITE sides:
                the warm bulges on the normal, the cold triangles on the
                far side, which is the whole visual of "neither is
                winning". The flipped tangent flips the normal with it. */
             if (n % 2) pipTriangle(x, y, -ux, -uy, pip,
-                                   C.stnry_alt || "#0000FF");
-            else pipBulge(x, y, ux, uy, pip, col);
+                                   C.stnry_alt || "#0000FF", detF);
+            else pipBulge(x, y, ux, uy, pip, col, detF);
           }
         });
       }
@@ -3320,8 +3334,19 @@
       }
     }
     if (LY.fronts)
-      for (i = 0; i < (S.fronts || []).length; i++)
-        near(S.fronts[i].pts, SFC_NAMES[S.fronts[i].kind] || "front");
+      for (i = 0; i < (S.fronts || []).length; i++) {
+        var Fh = S.fronts[i], fname = SFC_NAMES[Fh.kind] || "front";
+        if (Fh.src === "gfs") {
+          /* the detector's line says so, and which model it read */
+          if (LY.frontsgfs)
+            near(Fh.pts, fname + "  \u00b7  GFS 850 hPa detector, not analyzed");
+        } else {
+          /* a feature filled in from an older issuance says its own hour:
+             the reader is told this front is the 06Z desk's, beside 09Z
+             ones */
+          near(Fh.pts, fname + (Fh.at ? "  \u00b7  " + Fh.at : ""));
+        }
+      }
     if (LY.itcz)
       for (i = 0; i < (S.itcz || []).length; i++) {
         var Zh = S.itcz[i];
@@ -4156,9 +4181,16 @@
     if ("sfc" in OV) {
       var A = OV.sfc;
       rows.push(["grp", "Surface analysis"]);
+      var FR = (A && A.fronts) || [];
+      var FG = FR.filter(function (f) { return f.src === "gfs"; }).length;
       rows.push(["check", "fronts", null,
                  A ? "Fronts · troughs" : "Fronts (unavailable)",
-                 A ? (A.fronts || []).length : 0]);
+                 A ? FR.length : 0]);
+      /* the detected fronts' rung, the belt's rule: under the switch, and
+         only while it is on */
+      if (FG && LY.fronts)
+        rows.push(["check", "frontsgfs", null,
+                   "\u00b7 GFS detector, where no desk analyzes", FG]);
       rows.push(["check", "hl", null, "Pressure centers (H / L)",
                  A ? (A.centers || []).length : 0]);
       rows.push(["check", "waves", null, "Tropical waves (TAFB)",
@@ -4428,7 +4460,7 @@
     if (key === "fill") {
       COMP = null; COMPn = -1;   /* the sheet is painted per fill state */
     }
-    if (key === "otlk" || key === "itcz") {
+    if (key === "otlk" || key === "itcz" || key === "fronts") {
       /* the day rung (and the belt's detector rung) unfolds under its
          switch only while that is on, so the rack is rebuilt rather than
          resynced -- the Isotherms row's rule */
@@ -4448,7 +4480,7 @@
            bulletin's hour and TAFB's), and they belong on the key line
            only while something that reads them is switched on */
         key === "fronts" || key === "hl" || key === "waves" ||
-        key === "itcz" || key === "itczgfs") {
+        key === "itcz" || key === "itczgfs" || key === "frontsgfs") {
       setKeys();
       rackTopSoon();
     }
@@ -7215,13 +7247,22 @@
        newer than the waves beside them. A map that showed one time would
        be inviting the reader to date the other from it. */
     if ((LY.fronts || LY.hl) && OV.sfc && OV.sfc.valid)
-      bits.push("surface analysis " + OV.sfc.valid);
+      /* ...and, when the newest bulletin was a reduced one, the hour of
+         the issuance that filled the ground beyond its reach -- the
+         eastern Atlantic on an off-hour build is still the last main-hour
+         analysis, and the line says so rather than dating it by the
+         North American half. */
+      bits.push("surface analysis " + OV.sfc.valid
+                + (OV.sfc.valid_fill
+                   ? " (" + OV.sfc.valid_fill + " beyond)" : ""));
     if ((LY.waves || LY.itcz) && OV.sfc && OV.sfc.tafb)
       bits.push("TAFB " + OV.sfc.tafb);
     /* ...and a THIRD clock where the belt is detected rather than drawn:
        that half is a model analysis hour, and it is not TAFB's. */
-    if (LY.itcz && LY.itczgfs && OV.sfc && OV.sfc.model
-        && (OV.sfc.itcz || []).some(function (z) { return z.src === "gfs"; }))
+    var isGfs = function (z) { return z.src === "gfs"; };
+    if (OV.sfc && OV.sfc.model && (
+          (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
+          (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))
       bits.push("GFS 850 hPa " + OV.sfc.model);
     return bits.length ? "<br>" + bits.join(" · ") : "";
   }

@@ -121,6 +121,28 @@ CACHE_FRESH_S = 20 * 60
 # feature list -- so ASUS01 is a fallback, never a supplement, and mixing them
 # would draw the same front twice a tenth of a degree apart.
 CODSUS_WMO = ("ASUS02", "ASUS01")
+# THE BULLETIN'S DOMAIN ALTERNATES, and this is the whole reason more than
+# one issuance is read. At the main synoptic hours (00/06/12/18Z) it carries
+# the hemispheric unified analysis -- 180W to Greenwich, the equator to the
+# pole, ~112 lines. The off-hour updates (03/09/15/21Z) re-analyze North
+# America and the adjacent oceans only: today's 09Z ran 162W to 26W and
+# 19N to 82N in 71 lines, and "newest wins" halved the map every other
+# issuance, with the Atlantic fronts dying in mid-ocean.
+#
+# That is also how the real product is read at a desk: at 09Z North America
+# has a 09Z analysis and the eastern Atlantic still has the 06Z one, because
+# nobody re-drew it. So the newest issuance is taken for the ground it
+# covers and the most recent one that reached further fills the rest, each
+# feature carrying its own hour (see fill_beyond).
+CODSUS_BACK = 4            # issuances read, newest first: 12 hours of them
+# How far past the newest bulletin's own features its analyzed ground is
+# taken to extend. A feature from the older issuance inside that reach is
+# NOT filled in -- the newest desk analyzed there and chose not to draw it
+# -- and one that crosses the seam is clipped at it. Five degrees is a
+# guess at where a reduced-domain analysis stops looking, made in the
+# conservative direction: too wide costs a stale front three hours near
+# the seam, too narrow resurrects one the newer analysis dissolved.
+CODSUS_SEAM_DEG = 5.0
 # TAFB's two. Order is display order, not preference: both are read.
 TWD_WMO = ("AXNT20", "AXPZ20")
 
@@ -191,24 +213,36 @@ def _index(kind, timeout=20):
     return _INDEX[kind]
 
 
-def latest_product(wmo, timeout=20):
-    """The newest issuance of one WMO product, as (text, issued datetime).
+def products(wmo, timeout=20, back=1):
+    """Up to `back` issuances of one WMO product, NEWEST FIRST, each as
+    (text, issued datetime).
 
     api.weather.gov indexes text products by their four-letter code (COD for
     the coded bulletins, TWD for the discussions) and then by WMO collective
-    id, so this is two calls: list, then fetch the newest matching header.
-    Returns (None, None) when the office has not issued one, which is a real
-    answer -- TAFB writes AXNT20 four times a day and there are hours with
-    nothing newer to read.
+    id, so this is one listing and then a fetch per issuance wanted. The
+    listing is already newest-first, which is what makes "the most recent
+    issuance that reached further" a simple walk down it.
     """
     kind = "COD" if wmo.startswith("ASUS") else "TWD"
     idx = _index(kind, timeout=timeout)
+    out = []
     for p in idx.get("@graph", []):
         if str(p.get("wmoCollectiveId", "")).upper() != wmo:
             continue
         doc = _get_json(f"{API}/products/{p['id']}", timeout=timeout)
-        return doc.get("productText") or "", _iso(p.get("issuanceTime"))
-    return None, None
+        out.append((doc.get("productText") or "", _iso(p.get("issuanceTime"))))
+        if len(out) >= back:
+            break
+    return out
+
+
+def latest_product(wmo, timeout=20):
+    """The newest issuance of one WMO product, as (text, issued datetime).
+    Returns (None, None) when the office has not issued one, which is a real
+    answer -- TAFB writes AXNT20 four times a day and there are hours with
+    nothing newer to read."""
+    got = products(wmo, timeout=timeout, back=1)
+    return got[0] if got else (None, None)
 
 
 def _iso(s):
@@ -383,6 +417,77 @@ def parse_codsus(text, issued=None):
     flush()
     return {"fronts": fronts, "centers": centers,
             "valid": _codsus_valid(text, issued)}
+
+
+def _reach(coded, pad=CODSUS_SEAM_DEG):
+    """The box a bulletin's own features span, padded out to the ground it
+    is taken to have analyzed -- (w, e, s, n) in signed longitude, or None
+    for a bulletin with nothing in it. The features are the only statement
+    of the domain the product makes; there is no header line for it."""
+    xs = ([p[0] for f in coded["fronts"] for p in f["pts"]]
+          + [c["lon"] for c in coded["centers"]])
+    ys = ([p[1] for f in coded["fronts"] for p in f["pts"]]
+          + [c["lat"] for c in coded["centers"]])
+    if not xs:
+        return None
+    return (min(xs) - pad, max(xs) + pad, min(ys) - pad, max(ys) + pad)
+
+
+def fill_beyond(newest, older):
+    """The newest bulletin, plus whatever an older one drew BEYOND its reach.
+
+    Returns (coded, filled_from): the merged {"fronts", "centers", "valid"}
+    and the valid time of the issuance that filled it, or None when nothing
+    was filled -- which is the normal case at a main synoptic hour, where
+    the newest bulletin is the hemispheric one and reaches everywhere.
+
+    Walks `older` newest-first and stops at the FIRST issuance that adds
+    anything: the hemispheric issuances cover the world, so one fill is the
+    whole fill, and reading on would only stack a third hour's features
+    against the second's.
+
+    A front that crosses the seam is CLIPPED there rather than kept or
+    dropped whole. Kept whole, its inner part would run through ground the
+    newer desk re-analyzed and chose to draw differently -- a stale front
+    beside a fresh one. Dropped whole, its outer part would vanish for
+    three hours from ground nobody re-analyzed at all. A front that stops
+    at the seam is the honest reading of both facts, and its hour is on
+    it for the hover.
+    """
+    fronts = list(newest["fronts"])
+    centers = list(newest["centers"])
+    merged = {"fronts": fronts, "centers": centers, "valid": newest["valid"]}
+    box = _reach(newest)
+    if box is None:
+        return merged, None
+
+    def outside(lon, lat):
+        return not (box[0] <= lon <= box[1] and box[2] <= lat <= box[3])
+
+    for old in older:
+        stamp = _stamp(old.get("valid"))
+        tag = {"at": stamp} if stamp else {}
+        added = 0
+        for f in old["fronts"]:
+            run = []
+            for p in list(f["pts"]) + [None]:
+                if p is not None and outside(p[0], p[1]):
+                    run.append(p)
+                    continue
+                if len(run) >= 2:
+                    fronts.append({"kind": f["kind"], "pts": run, **tag})
+                    added += 1
+                run = []
+        for c in old["centers"]:
+            if outside(c["lon"], c["lat"]):
+                centers.append({**c, **tag})
+                added += 1
+        if added:
+            log.info("surface analysis: %d feature(s) filled in from the %s "
+                     "issuance beyond the newest one's reach", added,
+                     stamp or "older")
+            return merged, old.get("valid")
+    return merged, None
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +780,28 @@ TAFB_DOMAINS = (
     ("epac south of the line", (-120.0, -75.0, -3.4, 0.0)),
     ("epac", (-140.0, -75.0, 0.0, 30.0)),
 )
+# Where the FRONTS are detected: the complement of the coded bulletin, which
+# runs 180W to Greenwich, the equator to the pole. So: everything east of
+# Greenwich in the north, and the whole southern hemisphere -- where, it
+# turned out, nobody publishes a surface analysis as anything but a picture
+# (DWD, JMA, the Met Office and BoM all ship PNGs and radiofax; the NWS API
+# carries exactly one coded analysis and it is KWBC's). The southern boxes
+# stop at 10S and the northern start at 10N: forecast_maps refuses fronts
+# equatorward of FRONT_LAT_MIN anyway, and the belt there is the ITCZ
+# layer's. Same 0-360 frame and the same seam handling as DETECTOR_BOXES.
+FRONT_BOXES = (
+    ("europe & africa",     (0.0, 90.0, 10.0, 80.0)),
+    ("asia & west pacific", (90.0, 180.0, 10.0, 80.0)),
+    ("south atlantic",      (280.0, 380.0, -70.0, -10.0)),
+    ("south indian",        (20.0, 100.0, -70.0, -10.0)),
+    ("australia",           (100.0, 180.0, -70.0, -10.0)),
+    ("south pacific",       (180.0, 280.0, -70.0, -10.0)),
+)
+# forecast_maps' words for a front, translated to the bulletin's, so the
+# viewer draws a detected stationary front with the same pips it gives an
+# analyzed STNRY.
+FRONT_KIND_WIRE = {"cold": "cold", "warm": "warm", "stationary": "stnry",
+                   "occluded": "ocfnt"}
 # NOMADS' GRIB filter, which is the cheapest global 850 hPa u/v there is:
 # two fields on the 0.25 deg grid, about 1.9 MB and under two seconds. The
 # suite's usual road for GFS is UCAR's THREDDS NCSS, and it is the wrong one
@@ -691,14 +818,18 @@ GFS_CYCLES_BACK = 4          # how far back to look for a posted f000
 ITCZ_LEVEL_HPA = 850
 
 
-def _gfs_850(timeout=60, now=None):
-    """One global GFS 0.25 deg analysis of u/v at 850 hPa.
+def _gfs_fields(timeout=60, now=None):
+    """One global GFS 0.25 deg analysis: u, v, T and RH at 850 hPa and the
+    mean-sea-level pressure -- everything BOTH detectors read, in one
+    request of about 4.6 MB.
 
-    Returns (lon1d, lat1d, u, v, valid) or None. The newest posted cycle
-    wins: NOMADS puts f000 up within a few hours of run time, so this walks
-    back six hours at a time until a file that actually starts with "GRIB"
-    comes back -- an unposted run answers with a short HTML notice on a 200,
-    which would otherwise reach cfgrib as a corrupt file.
+    Returns {"lon", "lat", "u", "v", "t", "rh", "prmsl", "valid"} or None;
+    lat is the GFS's own north-to-south order, which both detectors accept.
+    The newest posted cycle wins: NOMADS puts f000 up within a few hours of
+    run time, so this walks back six hours at a time until a file that
+    actually starts with "GRIB" comes back -- an unposted run answers with
+    a short HTML notice on a 200, which would otherwise reach cfgrib as a
+    corrupt file.
     """
     import numpy as np
     import tempfile
@@ -710,8 +841,9 @@ def _gfs_850(timeout=60, now=None):
         params = {
             "dir": f"/gfs.{at:%Y%m%d}/{at:%H}/atmos",
             "file": f"gfs.t{at:%H}z.pgrb2.0p25.f000",
-            "var_UGRD": "on", "var_VGRD": "on",
-            f"lev_{ITCZ_LEVEL_HPA}_mb": "on",
+            "var_UGRD": "on", "var_VGRD": "on", "var_TMP": "on",
+            "var_RH": "on", "var_PRMSL": "on",
+            f"lev_{ITCZ_LEVEL_HPA}_mb": "on", "lev_mean_sea_level": "on",
         }
         try:
             r = requests.get(GFS_FILTER, params=params, timeout=timeout,
@@ -730,14 +862,24 @@ def _gfs_850(timeout=60, now=None):
                 fh.write(body)
                 tmp = fh.name
             # indexpath off: cfgrib writes a .idx beside the file otherwise,
-            # and this file is a temporary nobody will read twice.
-            ds = xr.open_dataset(tmp, engine="cfgrib",
-                                 backend_kwargs={"indexpath": ""})
-            out = (np.asarray(ds.longitude.values, dtype="float64"),
-                   np.asarray(ds.latitude.values, dtype="float64"),
-                   np.asarray(ds["u"].values, dtype="float64"),
-                   np.asarray(ds["v"].values, dtype="float64"), at)
-            ds.close()
+            # and this file is a temporary nobody will read twice. Two
+            # opens, because cfgrib refuses to put an isobaric level and a
+            # mean-sea-level field in one dataset.
+            iso = xr.open_dataset(tmp, engine="cfgrib", backend_kwargs={
+                "indexpath": "",
+                "filter_by_keys": {"typeOfLevel": "isobaricInhPa"}})
+            msl = xr.open_dataset(tmp, engine="cfgrib", backend_kwargs={
+                "indexpath": "",
+                "filter_by_keys": {"typeOfLevel": "meanSea"}})
+            f64 = lambda a: np.asarray(a, dtype="float64")   # noqa: E731
+            out = {"lon": f64(iso.longitude.values),
+                   "lat": f64(iso.latitude.values),
+                   "u": f64(iso["u"].values), "v": f64(iso["v"].values),
+                   "t": f64(iso["t"].values), "rh": f64(iso["r"].values),
+                   "prmsl": f64(msl["prmsl"].values) / 100.0,   # Pa -> hPa
+                   "valid": at}
+            iso.close()
+            msl.close()
             return out
         except Exception as e:                                 # noqa: BLE001
             log.warning("surface analysis: GFS %s would not decode (%s)",
@@ -752,6 +894,37 @@ def _gfs_850(timeout=60, now=None):
     log.warning("surface analysis: no posted GFS 850 hPa analysis in the "
                 "last %d cycles", GFS_CYCLES_BACK)
     return None
+
+
+def _gfs_850(timeout=60, now=None):
+    """The ITCZ detector's mesh, (lon1d, lat1d, u, v, valid) -- the same
+    fetch as _gfs_fields, in the shape locate_itcz's caller was written to.
+    Kept as the seam the ITCZ tests drive."""
+    got = _gfs_fields(timeout=timeout, now=now)
+    if got is None:
+        return None
+    return got["lon"], got["lat"], got["u"], got["v"], got["valid"]
+
+
+def _cut(lon1d, lat1d, box, fields, pad=1.0):
+    """The global grid cut to one box as a MONOTONIC lon/lat mesh, plus each
+    of `fields` cut the same way. See _submesh for why monotonic matters."""
+    import numpy as np
+    w, e, s, n = box
+    if e <= 360.0:
+        cols = np.where((lon1d >= w - pad) & (lon1d <= e + pad))[0]
+        lons = lon1d[cols]
+    else:
+        cols = np.r_[np.where(lon1d >= w - pad)[0],
+                     np.where(lon1d <= e - 360.0 + pad)[0]]
+        lons = lon1d[cols].copy()
+        lons[lons < w - pad] += 360.0
+    rows = np.where((lat1d >= s - pad) & (lat1d <= n + pad))[0]
+    if cols.size < 8 or rows.size < 8:
+        return None
+    lon2d, lat2d = np.meshgrid(lons, lat1d[rows])
+    ix = np.ix_(rows, cols)
+    return (lon2d, lat2d) + tuple(f[ix] for f in fields)
 
 
 def _submesh(lon1d, lat1d, u, v, box, pad=1.0):
@@ -863,6 +1036,58 @@ def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
     log.info("surface analysis: detector drew %d belt run(s) over %d basins",
              len(out), len(boxes))
     return out, valid
+
+
+def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
+    """Fronts where no desk publishes any, as wire polylines tagged gfs.
+
+    forecast_maps._locate_fronts -- the sector charts' own synthesized
+    fronts, rebuilt on 9 Sep 2026 against the coded bulletin (see the note
+    above its FRONT_* constants) -- run per basin box on the same GFS
+    analysis the ITCZ detector reads. `mesh` takes an already-fetched
+    _gfs_fields dict, which is how the tests drive this without the
+    network. Returns (runs, valid).
+
+    forecast_maps is imported HERE, not at module scope: it carries cartopy
+    and the plotting stack, and a caller that wants the hand analysis alone
+    must not pay for it.
+    """
+    got = mesh if mesh is not None else _gfs_fields(timeout=timeout)
+    if got is None:
+        return [], None
+    try:
+        import forecast_maps as FM
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: the front detector needs "
+                    "forecast_maps (%s)", e)
+        return [], None
+    out = []
+    for basin, box in boxes:
+        cut = _cut(got["lon"], got["lat"], box,
+                   (got["u"], got["v"], got["t"], got["rh"], got["prmsl"]))
+        if cut is None:
+            continue
+        lon2d, lat2d, u, v, t, rh, p = cut
+        try:
+            fronts = FM._locate_fronts(lon2d, lat2d, u, v, t, rh, mslp=p,
+                                       extent=list(box))
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: front detector failed over %s "
+                        "(%s)", basin, e)
+            continue
+        for kind, xs, ys in fronts:
+            wire_kind = FRONT_KIND_WIRE.get(kind)
+            if not wire_kind:
+                continue
+            # Cut at the dateline like the belt is, and thinned the same
+            # way. The vertex ORDER is the front's orientation (the pips go
+            # on the left of travel), and a run keeps its order.
+            for pts in _wrap_runs(xs, ys):
+                out.append({"kind": wire_kind, "pts": pts, "basin": basin,
+                            "src": "gfs"})
+    log.info("surface analysis: detector drew %d front run(s) over %d "
+             "basins", len(out), len(boxes))
+    return out, got["valid"]
 
 
 # ---------------------------------------------------------------------------
@@ -1021,8 +1246,8 @@ def _build(timeout=25, want_storms=True, want_model=True):
     rest of the overlay bundle lets it -- an empty list is an answer.
     """
     out = {"fronts": [], "centers": [], "waves": [], "itcz": [],
-           "storms": [], "sym": {}, "valid": "", "tafb": "", "model": "",
-           "source": "",
+           "storms": [], "sym": {}, "valid": "", "valid_fill": "",
+           "tafb": "", "model": "", "source": "",
            "colors": {"front": dict(FRONT_COLORS), "stnry_alt": STNRY_ALT,
                       "center": dict(CENTER_COLORS),
                       "wave": WAVE_COLOR, "itcz": ITCZ_COLOR,
@@ -1030,19 +1255,25 @@ def _build(timeout=25, want_storms=True, want_model=True):
     src = []
     for wmo in CODSUS_WMO:
         try:
-            text, issued = latest_product(wmo, timeout=timeout)
+            issues = [(t, i) for t, i in
+                      products(wmo, timeout=timeout, back=CODSUS_BACK) if t]
         except Exception as e:                                 # noqa: BLE001
             log.warning("surface analysis: %s unavailable (%s)", wmo, e)
             continue
-        if not text:
+        if not issues:
             continue
-        coded = parse_codsus(text, issued)
-        if not coded["fronts"] and not coded["centers"]:
+        newest = parse_codsus(*issues[0])
+        if not newest["fronts"] and not newest["centers"]:
             continue
+        older = [parse_codsus(t, i) for t, i in issues[1:]]
+        coded, filled_from = fill_beyond(newest, older)
         out["fronts"] = coded["fronts"]
         out["centers"] = coded["centers"]
-        out["valid"] = _stamp(coded["valid"])
-        src.append(f"WPC/OPC/NHC unified surface analysis ({wmo})")
+        out["valid"] = _stamp(newest["valid"])
+        out["valid_fill"] = _stamp(filled_from) if filled_from else ""
+        src.append(f"WPC/OPC/NHC unified surface analysis ({wmo})"
+                   + (f", {out['valid_fill']} beyond the newest issuance's "
+                      "reach" if out["valid_fill"] else ""))
         break               # ASUS01 is ASUS02 rounded off, never an addition
     waves, belts, tafb_at, tafb_got = tafb(timeout=timeout)
     out["waves"], out["itcz"] = waves, belts
@@ -1051,20 +1282,34 @@ def _build(timeout=25, want_storms=True, want_model=True):
         src.append("NHC TAFB tropical weather discussion ("
                    + " · ".join(tafb_got) + ")")
     if want_model:
-        # LAST, and appended rather than merged: TAFB's runs stay first in
-        # the list so the viewer paints the analysis over the diagnosis
-        # anywhere the boxes ever come to touch.
+        # LAST, and appended rather than merged: the desks' features stay
+        # first in every list so the viewer paints the analysis over the
+        # diagnosis anywhere the boxes ever come to touch. ONE fetch feeds
+        # both detectors.
         try:
-            runs, at = detect_itcz(timeout=timeout)
+            mesh = _gfs_fields(timeout=timeout)
         except Exception as e:                                 # noqa: BLE001
-            log.warning("surface analysis: ITCZ detector unavailable (%s)",
-                        e)
-            runs, at = [], None
-        out["itcz"] = out["itcz"] + runs
-        out["model"] = _stamp(at)
-        if runs:
-            src.append(f"GFS 0.25° {ITCZ_LEVEL_HPA} hPa ITCZ detector "
-                       "where no desk analyzes")
+            log.warning("surface analysis: GFS fields unavailable (%s)", e)
+            mesh = None
+        belts, fronts = [], []
+        if mesh is not None:
+            try:
+                belts, _at = detect_itcz(mesh=(mesh["lon"], mesh["lat"],
+                                               mesh["u"], mesh["v"],
+                                               mesh["valid"]))
+            except Exception as e:                             # noqa: BLE001
+                log.warning("surface analysis: ITCZ detector failed (%s)", e)
+            try:
+                fronts, _at = detect_fronts(mesh=mesh)
+            except Exception as e:                             # noqa: BLE001
+                log.warning("surface analysis: front detector failed (%s)",
+                            e)
+            out["model"] = _stamp(mesh["valid"])
+        out["itcz"] = out["itcz"] + belts
+        out["fronts"] = out["fronts"] + fronts
+        if belts or fronts:
+            src.append(f"GFS 0.25° {ITCZ_LEVEL_HPA} hPa detectors "
+                       "(ITCZ, fronts) where no desk analyzes")
     if want_storms:
         out["storms"] = storms(timeout=timeout)
         if out["storms"]:
@@ -1082,8 +1327,8 @@ def main(argv=None):
     ap.add_argument("--no-storms", action="store_true",
                     help="skip the live tropical cyclone symbols")
     ap.add_argument("--no-detector", action="store_true",
-                    help="the hand analysis alone: no GFS-detected belt "
-                         "over the basins no desk publishes")
+                    help="the hand analysis alone: no GFS-detected belt or "
+                         "fronts over the basins no desk publishes")
     ap.add_argument("--now", action="store_true",
                     help="fetch rather than reuse the build on disk, "
                          f"however young it is (default: reuse for "

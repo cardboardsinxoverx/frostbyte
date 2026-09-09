@@ -75,6 +75,24 @@ TROF 4010934 3980916 4080895 4250888
 STNRY 3920674 3920674 3970697 4030708 4140719
 """
 
+# An OFF-HOUR issuance, the 09Z shape: North America re-analyzed, the rest
+# of the hemisphere not looked at. Two features, both well inside the 06Z
+# bulletin above, so its padded reach (CODSUS_SEAM_DEG) runs 110W-95W and
+# 35N-50N and everything the 06Z drew outside that box is ground this one
+# never covered.
+CODSUS_REDUCED = """000
+ASUS02 KWBC 090900
+CODSUS
+
+CODED SURFACE FRONTAL POSITIONS
+NWS WEATHER PREDICTION CENTER COLLEGE PARK MD
+603 AM EDT WED SEP 09 2026
+
+VALID 090909Z
+HIGHS 1022 4001050
+COLD 4501000 4401020 4301040
+"""
+
 # The same analysis in the whole-degree coding. Same hour, same features --
 # which is exactly why it is a FALLBACK and never a supplement.
 CODSUS_01 = """000
@@ -186,6 +204,19 @@ through Majuro and past the Dateline.
 """
 
 
+
+
+def _as_products(fn):
+    """A (text, issued)-returning fake, adapted to the `products` seam every
+    fetch now goes through: latest_product is products(back=1)[0], and the
+    coded-bulletin road reads several issuances -- a fake that answers one
+    is a fake that answers the newest, with nothing older behind it."""
+    def fake(wmo, timeout=20, back=1):
+        text, issued = fn(wmo, timeout=timeout)
+        return [(text, issued)] if text else []
+    return fake
+
+
 def _issued(text):
     """The issuance datetime the API would have handed us with `text` --
     day and time off the WMO header, which is where they agree."""
@@ -269,6 +300,105 @@ def test_a_bulletin_that_will_not_read_keeps_the_issuance_rather_than_guess():
     from datetime import datetime, timezone
     issued = datetime(2026, 9, 9, 1, 0, tzinfo=timezone.utc)
     assert SA._codsus_valid("no valid line here", issued) == issued
+
+
+# ---------------------------------------------------------------------------
+# The bulletin's domain alternates; the newest issuance is filled beyond
+# its reach from the last one that looked further
+# ---------------------------------------------------------------------------
+def _fill_fixture():
+    newest = SA.parse_codsus(CODSUS_REDUCED, _issued(CODSUS_REDUCED))
+    older = SA.parse_codsus(CODSUS_02, _issued(CODSUS_02))
+    return newest, older
+
+
+def test_a_reduced_issuance_is_filled_from_the_last_one_that_reached_further():
+    """The 09Z bulletin re-analyzes North America; the eastern Atlantic and
+    the Arctic still have the 06Z analysis because nobody re-drew them. So
+    the map keeps the 09Z features where 09Z looked and takes 06Z's beyond,
+    and every filled feature says which hour it is."""
+    newest, older = _fill_fixture()
+    merged, filled_from = SA.fill_beyond(newest, [older])
+    assert filled_from == older["valid"]
+    kinds = [f["kind"] for f in merged["fronts"]]
+    # the newest's own front first, unstamped -- it IS the analysis hour
+    assert kinds[0] == "cold" and "at" not in merged["fronts"][0]
+    filled = [f for f in merged["fronts"] if f.get("at")]
+    assert filled, "nothing came in from beyond the newest's reach"
+    assert {f["at"] for f in filled} == {"06Z 9 Sep"}
+    # the 06Z stationary front at 39N 67-72W is far east of the reach: whole
+    east = [f for f in filled if f["kind"] == "stnry"
+            and all(p[0] > -75.0 for p in f["pts"])]
+    assert east and len(east[0]["pts"]) == 4
+
+
+def test_a_feature_inside_the_newest_reach_is_not_brought_back():
+    """The 06Z high at 38.5N 106.5W sits inside the 09Z reach. The 09Z desk
+    analyzed that ground and drew its own high; resurrecting the older one
+    beside it would be two highs for one ridge."""
+    newest, older = _fill_fixture()
+    merged, _ = SA.fill_beyond(newest, [older])
+    highs = [c for c in merged["centers"] if c["kind"] == "H"]
+    # the newest's own high, unstamped, and never the 06Z one at 106.5W
+    own = [c for c in highs if "at" not in c]
+    assert len(own) == 1 and own[0]["lon"] == -105.0
+    assert not any(abs(c["lon"] + 106.5) < 0.01 for c in highs), \
+        "the older high inside the reach was resurrected"
+    # ...while the 06Z highs and lows outside the reach do come in, stamped
+    assert all(c.get("at") == "06Z 9 Sep" for c in highs if c is not own[0])
+    assert any(c.get("at") and c["lat"] > 60.0
+               for c in merged["centers"] if c["kind"] == "L")
+
+
+def test_a_front_across_the_seam_is_clipped_at_it():
+    """Kept whole, the inner part runs through re-analyzed ground; dropped
+    whole, the outer part vanishes for three hours. Clipped, both facts are
+    told: the 06Z cold front from 55.2N to 49.8N crosses the 50N edge of the
+    reach, and only its three outer vertices ride."""
+    newest, older = _fill_fixture()
+    merged, _ = SA.fill_beyond(newest, [older])
+    clipped = [f for f in merged["fronts"] if f.get("at") and f["kind"] == "cold"
+               and abs(f["pts"][0][1] - 55.2) < 0.01]
+    assert clipped, "the seam-crossing front was dropped whole"
+    assert [p[1] for p in clipped[0]["pts"]] == [55.2, 53.0, 51.1]
+
+
+def test_a_hemispheric_issuance_fills_nothing():
+    """At a main synoptic hour the newest bulletin reaches everywhere, and
+    an older reduced one has nothing to add -- so nothing is added, and the
+    key line has no second hour to show."""
+    older, newest = _fill_fixture()          # the 06Z one is the newest here
+    merged, filled_from = SA.fill_beyond(newest, [older])
+    assert filled_from is None
+    assert not any(f.get("at") for f in merged["fronts"])
+    assert len(merged["fronts"]) == len(newest["fronts"])
+
+
+def test_the_fill_stops_at_the_first_issuance_that_adds_anything():
+    """The hemispheric issuances cover the world, so one fill is the whole
+    fill. Reading on would stack a third hour against the second."""
+    newest, older = _fill_fixture()
+    third = SA.parse_codsus(CODSUS_02.replace("VALID 090906Z", "VALID 090900Z"),
+                            _issued(CODSUS_02))
+    merged, filled_from = SA.fill_beyond(newest, [older, third])
+    assert filled_from == older["valid"]
+    assert {f["at"] for f in merged["fronts"] if f.get("at")} == {"06Z 9 Sep"}
+
+
+def test_the_build_reads_several_issuances_and_stamps_both_hours(monkeypatch):
+    def fake(wmo, timeout=20, back=1):
+        if wmo != "ASUS02":
+            return []
+        return [(CODSUS_REDUCED, _issued(CODSUS_REDUCED)),
+                (CODSUS_02, _issued(CODSUS_02))][:back]
+
+    monkeypatch.setattr(SA, "products", fake)
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: None)
+    got = SA.analysis(want_storms=False, want_model=False, fresh_s=0)
+    assert got["valid"] == "09Z 9 Sep"
+    assert got["valid_fill"] == "06Z 9 Sep"
+    assert "06Z 9 Sep beyond" in got["source"]
+    assert any(f.get("at") == "06Z 9 Sep" for f in got["fronts"])
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +588,80 @@ def test_the_detector_reads_a_reversal_and_says_the_line_is_the_models():
     assert at is None
 
 
+def _front_mesh():
+    """A GFS-shaped global grid (0.25 deg, latitude NORTH-TO-SOUTH) carrying
+    one textbook Southern Ocean cold front at 40S across the south pacific
+    box: warm air to the north, a cyclonic (clockwise) shear across it, a
+    southerly blowing the cold air north. With a meander, because the
+    detector rightly refuses a dead-straight line."""
+    import numpy as np
+    lon = np.arange(0.0, 360.0, 0.25)
+    lat = np.arange(90.0, -90.25, -0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    axis = -40.0 + 1.5 * np.sin(2.0 * np.pi * gx / 20.0)
+    step = np.tanh((gy - axis) / 1.5)
+    t = 283.0 + 8.0 * step                    # warmer north
+    u = 6.0 * step                            # du/dy > 0: cyclonic down there
+    v = np.full(gx.shape, 5.0)                # southerly: cold advection
+    rh = np.full(gx.shape, 60.0)
+    p = np.full(gx.shape, 1016.0)
+    return {"lon": lon, "lat": lat, "u": u, "v": v, "t": t, "rh": rh,
+            "prmsl": p, "valid": None}
+
+
+def test_the_front_boxes_never_enter_the_coded_bulletins_domain():
+    """The bulletin runs 180W to Greenwich, equator to pole. A detected
+    front inside that would be a second line beside an analyst's, and the
+    reader would have no way to tell which was which."""
+    for basin, (w, e, s, n) in SA.FRONT_BOXES:
+        if n > 0.0:
+            # a northern box has to sit entirely east of Greenwich
+            assert 0.0 <= w < e <= 180.0, (basin, w, e)
+        else:
+            assert n <= -10.0, (basin, n)
+
+
+def test_a_southern_front_is_detected_and_says_it_is_the_models():
+    runs, at = SA.detect_fronts(mesh=_front_mesh(),
+                                boxes=(("south pacific",
+                                        (180.0, 280.0, -70.0, -10.0)),))
+    assert runs, "a textbook Southern Ocean cold front was not found"
+    for r in runs:
+        assert r["src"] == "gfs" and r["basin"] == "south pacific"
+        assert r["kind"] in ("cold", "warm", "stnry", "ocfnt"), r["kind"]
+        assert all(-180.0 <= p[0] <= 180.0 for p in r["pts"])
+        assert abs(sum(p[1] for p in r["pts"]) / len(r["pts"]) + 40.0) < 2.5
+    assert {r["kind"] for r in runs} == {"cold"}
+    assert at is None
+
+
+def test_a_detected_front_is_oriented_with_the_warm_air_on_its_left():
+    """The pips go on the left of travel, on the charts and on the globe
+    alike, and a cold front's point into the warm air -- north of the line
+    down there. So the run has to travel EAST."""
+    runs, _ = SA.detect_fronts(mesh=_front_mesh(),
+                               boxes=(("south pacific",
+                                       (180.0, 280.0, -70.0, -10.0)),))
+    for r in runs:
+        assert r["pts"][-1][0] > r["pts"][0][0], r["pts"][:2]
+
+
+def test_the_build_fetches_the_gfs_once_for_both_detectors(monkeypatch):
+    calls = []
+
+    def fake_fields(**k):
+        calls.append(1)
+        return _front_mesh()
+
+    monkeypatch.setattr(SA, "_gfs_fields", fake_fields)
+    monkeypatch.setattr(SA, "products", lambda wmo, timeout=20, back=1: [])
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    assert calls == [1], "one GRIB feeds both detectors"
+    assert any(f.get("src") == "gfs" for f in got["fronts"])
+
+
 def test_a_dead_grib_leaves_the_hand_analysis_standing(monkeypatch):
-    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: None)
     runs, at = SA.detect_itcz()
     assert runs == [] and at is None
 
@@ -468,12 +670,11 @@ def test_the_detector_can_be_left_out_entirely(monkeypatch):
     """--no-detector, and the panel's own way of asking for the hand
     analysis alone: no GRIB is fetched at all."""
     asked = []
-    monkeypatch.setattr(SA, "_gfs_850",
+    monkeypatch.setattr(SA, "_gfs_fields",
                         lambda **k: asked.append(1) or None)
-    monkeypatch.setattr(SA, "latest_product",
-                        lambda wmo, timeout=20:
-                        (CODSUS_02, _issued(CODSUS_02))
-                        if wmo == "ASUS02" else (None, None))
+    monkeypatch.setattr(SA, "products", _as_products(
+        lambda wmo, timeout=20: (CODSUS_02, _issued(CODSUS_02))
+        if wmo == "ASUS02" else (None, None)))
     got = SA.analysis(want_storms=False, want_model=False, fresh_s=0)
     assert asked == [], "a caller that said no still paid for a GRIB"
     assert got["fronts"] and got["itcz"] == []
@@ -581,8 +782,8 @@ def test_a_dead_feed_leaves_every_other_family_standing(monkeypatch):
             return CODSUS_02, _issued(CODSUS_02)
         raise RuntimeError("upstream is down")
 
-    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
-    monkeypatch.setattr(SA, "latest_product", only_codsus)
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: None)
+    monkeypatch.setattr(SA, "products", _as_products(only_codsus))
     got = SA.analysis(want_storms=False, fresh_s=0)
     assert got["fronts"] and got["centers"]
     assert got["waves"] == [] and got["itcz"] == []
@@ -598,7 +799,7 @@ def test_the_whole_analysis_ships_one_shape_with_every_key_present(monkeypatch):
                  "AXPZ20": (TWD_EPAC, _issued(TWD_EPAC))}
                 .get(wmo, (None, None)))
 
-    monkeypatch.setattr(SA, "latest_product", fake)
+    monkeypatch.setattr(SA, "products", _as_products(fake))
     got = SA.analysis(want_storms=False, want_model=False, fresh_s=0)
     assert set(got) >= {"fronts", "centers", "waves", "itcz", "storms",
                         "sym", "valid", "tafb", "model", "source", "colors"}
@@ -621,8 +822,8 @@ def test_a_recent_build_is_reused_rather_than_refetched(monkeypatch,
         return ({"ASUS02": (CODSUS_02, _issued(CODSUS_02))}
                 .get(wmo, (None, None)))
 
-    monkeypatch.setattr(SA, "latest_product", fake)
-    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
+    monkeypatch.setattr(SA, "products", _as_products(fake))
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: None)
     monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc.json"))
     first = SA.analysis(want_storms=False)
     assert calls, "the first build has nothing to reuse"
@@ -639,11 +840,10 @@ def test_a_corrupt_cache_costs_one_fetch_and_not_a_traceback(monkeypatch,
     bad = tmp_path / "sfc.json"
     bad.write_text("{not json", encoding="utf-8")
     monkeypatch.setattr(SA, "CACHE_FILE", str(bad))
-    monkeypatch.setattr(SA, "_gfs_850", lambda **k: None)
-    monkeypatch.setattr(SA, "latest_product",
-                        lambda wmo, timeout=20:
-                        (CODSUS_02, _issued(CODSUS_02))
-                        if wmo == "ASUS02" else (None, None))
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: None)
+    monkeypatch.setattr(SA, "products", _as_products(
+        lambda wmo, timeout=20: (CODSUS_02, _issued(CODSUS_02))
+        if wmo == "ASUS02" else (None, None)))
     assert SA.analysis(want_storms=False)["fronts"]
 
 
@@ -701,13 +901,20 @@ def _wire():
         {"kind": "itcz", "src": "gfs", "basin": "west pacific",
          "pts": [[-179.9, 11.0], [-160.0, 9.5], [-141.0, 7.0]]},
     ]
-    return {"fronts": coded["fronts"], "centers": coded["centers"],
+    # ...and one DETECTED front, forecast_maps' reading of the GFS over a
+    # basin no desk analyzes -- the viewer has to draw it apart from the
+    # analysts' (hollow pips), name it apart, and fold it under its rung.
+    fronts = coded["fronts"] + [
+        {"kind": "cold", "src": "gfs", "basin": "south pacific",
+         "pts": [[-150.0, -45.0], [-146.0, -43.0], [-142.0, -41.0],
+                 [-138.0, -39.5]]}]
+    return {"fronts": fronts, "centers": coded["centers"],
             "waves": waves, "itcz": belts,
             "storms": [{"id": "AL072026", "name": "GABRIELLE", "lon": -52.0,
                         "lat": 21.0, "vmax": 95, "mslp": 962, "cls": "HU",
                         "invest": False, "sym": "hu"}],
             "sym": {"hu": "AAAA", "ts": "BBBB", "td": "CCCC"},
-            "valid": "06Z 9 Sep", "tafb": "06Z 9 Sep",
+            "valid": "06Z 9 Sep", "valid_fill": "", "tafb": "06Z 9 Sep",
             "model": "06Z 9 Sep", "source": "fixture",
             "colors": {"front": dict(SA.FRONT_COLORS),
                        "stnry_alt": SA.STNRY_ALT,
@@ -932,9 +1139,14 @@ def test_the_hover_says_which_line_it_is(page):
 
 
 def test_the_key_line_names_the_models_hour_only_where_the_model_draws(page):
+    """The model's hour belongs on the key line only while a DETECTED line
+    is on the map. Two rungs can put one there -- the belt's and the
+    fronts' -- so this drives the belt's with the fronts' held off, and the
+    stamp has to come and go with it alone."""
     got = _run(page, """
       r.window.FB_OVERLAY({sfc: SFC});
       on(['fronts']);
+      r.window.FB_LAYER('frontsgfs', false);
       const fronts = r.el('keys').innerHTML;
       on(['itcz']);
       const belt = r.el('keys').innerHTML;
@@ -945,6 +1157,73 @@ def test_the_key_line_names_the_models_hour_only_where_the_model_draws(page):
     assert "GFS 850 hPa" not in got["fronts"]
     assert "GFS 850 hPa 06Z 9 Sep" in got["belt"]
     assert "GFS 850 hPa" not in got["hand"]
+
+
+def test_a_detected_front_is_drawn_hollow_and_named_as_the_models(page):
+    """Same colours, same pips, HOLLOW: the classic weak-claim symbol, and
+    the one distinction that survives every zoom. The hover says which
+    model drew it, and the rung under Fronts takes it off alone."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['fronts']);
+      reset(); r.window.FB_BENCH(1);
+      const hollow = fills('rgba(8,11,16,.55)');
+      const solid = fills('#0000FF');
+      const rackOn = rack();
+      const named = r.window.FB_SFC_AT(-146.0, -43.0);
+      r.window.FB_LAYER('frontsgfs', false);
+      reset(); r.window.FB_BENCH(1);
+      const hollowOff = fills('rgba(8,11,16,.55)');
+      const namedOff = r.window.FB_SFC_AT(-146.0, -43.0);
+      const solidOff = fills('#0000FF');
+      r.window.FB_LAYER('fronts', false);
+      console.log(JSON.stringify({hollow: hollow, solid: solid, rack: rackOn,
+                                  named: named, hollowOff: hollowOff,
+                                  namedOff: namedOff, solidOff: solidOff,
+                                  folded: rack()}));
+    """)
+    assert got["hollow"] > 0, "the detected front's pips were filled solid"
+    assert got["solid"] > 0, "the analysts' cold fronts lost their pips"
+    assert "frontsgfs" in got["rack"]
+    assert got["named"] == "Cold front  \u00b7  GFS 850 hPa detector, not analyzed"
+    assert got["hollowOff"] == 0, "the rung did not take the detector off"
+    assert got["namedOff"] is None
+    assert got["solidOff"] > 0, "the rung took the analysts' fronts with it"
+    assert "frontsgfs" not in got["folded"], \
+        "the rung stayed open under a switched-off Fronts"
+
+
+def test_the_detected_fronts_put_the_models_hour_on_the_key_line(page):
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: SFC});
+      on(['fronts']);
+      const withDet = r.el('keys').innerHTML;
+      r.window.FB_LAYER('frontsgfs', false);
+      console.log(JSON.stringify({withDet: withDet,
+                                  hand: r.el('keys').innerHTML}));
+    """)
+    assert "GFS 850 hPa 06Z 9 Sep" in got["withDet"]
+    assert "GFS 850 hPa" not in got["hand"]
+
+
+def test_the_key_line_and_the_hover_carry_the_filled_in_hour(page):
+    """A 09Z build over a 06Z-filled Atlantic has two analysis hours on it,
+    and the map says both: the key line names the second, and hovering a
+    filled-in front names its own."""
+    got = _run(page, """
+      const wire = JSON.parse(JSON.stringify(SFC));
+      wire.valid = '09Z 9 Sep'; wire.valid_fill = '06Z 9 Sep';
+      wire.fronts.push({kind: 'cold', at: '06Z 9 Sep',
+                        pts: [[-30.0, 40.0], [-28.0, 42.0], [-26.0, 44.0]]});
+      r.window.FB_OVERLAY({sfc: wire});
+      on(['fronts']);
+      console.log(JSON.stringify({keys: r.el('keys').innerHTML,
+                                  filled: r.window.FB_SFC_AT(-28.0, 42.0),
+                                  own: r.window.FB_SFC_AT(-88.6, 50.8)}));
+    """)
+    assert "surface analysis 09Z 9 Sep (06Z 9 Sep beyond)" in got["keys"]
+    assert got["filled"] == "Cold front  \u00b7  06Z 9 Sep"
+    assert got["own"] == "Cold front"
 
 
 def test_a_bundle_built_before_the_detector_is_read_as_the_desks(page):

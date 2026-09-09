@@ -3790,7 +3790,13 @@ def main(argv=None):
         if "fronts" in v:
             belt = v.get("itcz", []) or []
             det = sum(1 for z in belt if z.get("src") == "gfs")
-            return (f"{len(v.get('fronts', []))} fronts/troughs, "
+            fr = v.get("fronts") or []
+            fill = sum(1 for f in fr if f.get("at"))
+            detf = sum(1 for f in fr if f.get("src") == "gfs")
+            return (f"{len(fr) - detf} fronts/troughs"
+                    + (f" ({fill} from {v['valid_fill']})"
+                       if fill and v.get("valid_fill") else "")
+                    + (f" + {detf} detected" if detf else "") + ", "
                     f"{len(v.get('centers', []))} centers, "
                     f"{len(v.get('waves', []))} tropical waves, "
                     f"{len(belt) - det} ITCZ runs analyzed"
