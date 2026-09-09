@@ -25879,8 +25879,9 @@ class WeatherLauncherApp(QMainWindow):
             "The sky as a page: a first-person HORIZON you pan with the "
             "mouse (drag to look around, scroll to zoom) or the whole-sky "
             "DOME, an earth beside it you click to move the observer, and "
-            "one time rail that drives both. Ignores the Location box — the "
-            "observer is set on the globe.")
+            "one time rail that drives both. It opens on the Location box "
+            "and re-aims when you change it; from there the earth is the "
+            "picker.")
         r.addWidget(skyweb_b)
         self._specialty_named_rows["astro"] = r.parentWidget()
 
