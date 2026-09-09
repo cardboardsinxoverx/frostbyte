@@ -55,6 +55,32 @@ import fb_pickmap_geo as geo
 GROUND_TOP = "#0a1826"
 GROUND_MID = "#08131f"
 COAST_INK = "#3a556e"
+# INLAND REFERENCE, IN ITS OWN HAND. Once the wheel is deep enough to be over
+# one state, a coastline three states away places nothing -- so the state and
+# province borders come in (Evan, 2026-09-09: "add the state borders"). They
+# are drawn DASHED and in a cooler, lighter ink than the shore because they
+# are a different KIND of line: a coastline is where the world ends and a
+# state line is an agreement about it, and a map that draws both in one hand
+# is a map where Lake Michigan and the Illinois line read the same. The bake
+# is the inland boundary only (fb_pickmap_geo._STATE_FILE), so nothing here
+# retraces a shore in the other style.
+STATE_INK = "#7d93a8"
+STATE_DASH = (5.0, 4.0)         # on, off — in pen widths, so px at width 1
+# What the layer costs to earn, in PIXELS PER DEGREE like everything else
+# here that has to mean the same thing in a strip and a full pane (see
+# STATION_PX_PER_DEG, GLOBE_MAX_PX_PER_DEG). Twenty is the whole country
+# across a wide pane -- the framing the surface chart itself is drawn at,
+# which is the point of comparison Evan named -- and a few states across a
+# short one. Wider than that and it is every province on earth, which is a
+# hairnet over the continents and, measured, 90 ms a repaint.
+STATE_PX_PER_DEG = 20.0
+# ...and the ink budget that goes with it. The gate above says a degree has
+# room to be read; this says the frame is not asking for more line than a
+# drag can carry. It binds where the gate cannot: at a fixed pixels per
+# degree a 4K pane holds twice the ground a laptop does, so the same zoom
+# that costs 7 ms there costs 90 here. 16,000 vertices is about 9 ms of
+# path building, measured -- the layer stays a layer, not a stall.
+STATE_MAX_VERTS = 16000
 CYAN = (0, 191, 255)
 AMBER = (255, 176, 32)
 DIM = (157, 179, 201)
@@ -67,7 +93,22 @@ GLOBE_FLY_MS = 420      # how long the globe takes to glide to a new framing
 DISC_R = 15
 DOT_R = 5
 DRAG_PX = 4             # movement before a click becomes a pan
-MAX_ZOOM = 8
+MAX_ZOOM = 8            # flat frame: deepest the wheel goes, in full views
+# HOW CLOSE THE GLOBE LETS YOU STAND. The flat frame's cap is a multiple of
+# its own extent; a sphere has no extent to be a multiple of, and eight
+# whole-earth widths bottomed the wheel out around 34 deg across a wide pane
+# -- which is where the station models start being useful rather than where
+# they run out (Evan, 2026-09-09: "allow this to zoom in further like the
+# sfc chart"). So the globe's ceiling is written in PIXELS PER DEGREE
+# instead: the same unit the models are gated in, and the only one that
+# means the same thing in a 330 px strip and a full pane. At 320 px/deg a
+# wide pane holds a metro and the ring of fields around it -- about a state
+# sector of the drawn surface chart, with room for every one of them to wear
+# a model. It doubles as the painter's own safety rail: the disc's radius is
+# px/deg * 180/pi, so nothing on the sphere projects past ~18,300 px, well
+# inside the raster engine's coordinate limit (where whole paths vanish
+# rather than clip).
+GLOBE_MAX_PX_PER_DEG = 320.0
 ASPECT = 0.42           # map height as a fraction of its width
 
 # --- station models --------------------------------------------------------
@@ -104,6 +145,19 @@ def _esc(text):
     it goes through here rather than being trusted as markup."""
     return (str(text).replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;"))
+
+
+def _grat_ticks(a, b, step, closed=True):
+    """The multiples of `step` inside [a, b] — the graticule's own lines for
+    a window that no longer starts on a round number. `closed=False` drops
+    the far end, so a full turn of longitude does not draw the antimeridian
+    at both -180 and +180."""
+    out = []
+    t = math.ceil(a / step - 1e-9) * step
+    while (t <= b + 1e-9) if closed else (t < b - 1e-9):
+        out.append(t)
+        t += step
+    return out
 
 
 def _line(color, name, tip):
@@ -590,6 +644,22 @@ class PickMap(QWidget):
         return (r.center().x(), r.center().y(),
                 0.49 * min(r.width(), r.height()) * self._gzoom)
 
+    def _globe_zoom_cap(self, r):
+        """Deepest zoom this panel allows: where a degree is worth
+        GLOBE_MAX_PX_PER_DEG pixels. Read from the frame rather than fixed,
+        because the same zoom NUMBER is a different closeness in a 330 px
+        strip and a full pane — what the wheel should stop at is how big the
+        ground has got, which is the same question in both.
+
+        A frame with no size is a panel that has not been laid out yet, and
+        the whole globe is the safe answer for it: the first wheel notch
+        after layout gets the real ceiling, where letting it through
+        unclamped would leave a sphere too big to paint."""
+        base = 0.49 * min(r.width(), r.height()) * math.pi / 180.0
+        if base <= 1e-9:
+            return 1.0
+        return max(1.0, GLOBE_MAX_PX_PER_DEG / base)
+
     def _project(self, lon, lat, r):
         """(x, y, visible) — orthographic, centered on (_glat, _glon).
         `visible` is the front-hemisphere test; the far side projects to
@@ -652,7 +722,8 @@ class PickMap(QWidget):
         ms = GLOBE_FLY_MS if ms is None else ms
         lat = max(-88.0, min(88.0, float(lat)))
         lon = ((float(lon) + 180.0) % 360.0) - 180.0
-        zoom = max(1.0, min(float(MAX_ZOOM), float(zoom)))
+        zoom = max(1.0, min(self._globe_zoom_cap(self._map_rect()),
+                            float(zoom)))
         if ms <= 0:
             self._stop_fly()
             self._glat, self._glon, self._gzoom = lat, lon, zoom
@@ -769,6 +840,19 @@ class PickMap(QWidget):
         if span > 30:
             return 5
         return 2
+
+    def _globe_grat_step(self, span):
+        """Graticule interval for a globe showing `span` degrees, never
+        coarser than the mode asked for. The flat frame has always refined
+        its mesh as the view tightened; the globe could not, because until
+        the wheel went deep there was nothing below 30 deg to refine for."""
+        for edge, step in ((180.0, 30.0), (80.0, 15.0), (30.0, 5.0),
+                           (8.0, 2.0), (3.0, 1.0), (1.2, 0.5)):
+            if span > edge:
+                break
+        else:
+            step = 0.2
+        return min(float(self._grat or 30), step)
 
     def _clamp_view(self):
         sx = self._view[1] - self._view[0]
@@ -967,11 +1051,11 @@ class PickMap(QWidget):
             if not step:
                 return
             self._stop_fly()
+            r = self._map_rect()
             z = self._gzoom * (1.25 if step > 0 else 0.8)
-            z = max(1.0, min(float(MAX_ZOOM), z))
+            z = max(1.0, min(self._globe_zoom_cap(r), z))
             if abs(z - self._gzoom) < 1e-6:
                 return
-            r = self._map_rect()
             # Anchor under the cursor, the Google-Earth gesture: whatever
             # point the wheel turned over stays under the wheel.
             before = self._unproject(e.position().x(), e.position().y(), r)
@@ -1092,6 +1176,9 @@ class PickMap(QWidget):
             self._label_keys = None
             self._paint_graticule(p, r)
             if self._coast:
+                # Under the shore, so where a border runs down a river to
+                # the sea the coastline is the line that survives.
+                self._paint_states(p, r, tuple(self._view))
                 self._paint_coast(p, r)
             if self._context:
                 self._paint_context(p, r)
@@ -1143,20 +1230,50 @@ class PickMap(QWidget):
         # the charts, nothing clips for a QPainter, and the whole 10m world
         # rebuilt per repaint is 348 ms of Python, which is a map that lags
         # under the cursor.
-        p.setPen(QPen(QColor(COAST_INK), 1))
-        path = QPainterPath()
         coast, _n = geo.coast_for_view(self._view)
-        for lons, lats in coast:
+        p.strokePath(self._flat_path(coast, r), QPen(QColor(COAST_INK), 1))
+
+    def _state_pen(self):
+        """The borders' own hand: a fine dash, cooler than the shore."""
+        pen = QPen(QColor(STATE_INK), 1.0)
+        pen.setStyle(Qt.PenStyle.CustomDashLine)
+        pen.setDashPattern(list(STATE_DASH))
+        return pen
+
+    def _paint_states(self, p, r, box):
+        """The state and province borders inside `box`, or nothing at all.
+
+        Gated on how much room a degree has rather than on the zoom NUMBER,
+        which means the same thing in either projection and at any panel
+        size. Culled by the geometry module the way the coastline is: the
+        world's inland borders are a quarter of a million vertices, and
+        this is a layer that only ever wants the few dozen runs in
+        frame."""
+        if self._px_per_deg(r) < STATE_PX_PER_DEG:
+            return
+        lines, verts = self._cull_lines(box, geo.state_lines_for_view)
+        if not lines or verts > STATE_MAX_VERTS:
+            return
+        if self._proj == "globe":
+            p.strokePath(self._lines_path(lines, r), self._state_pen())
+        else:
+            p.strokePath(self._flat_path(lines, r), self._state_pen())
+
+    def _flat_path(self, lines, r):
+        """One QPainterPath for a stack of geographic polylines on the flat
+        frame, with the dateline guard every layer here needs: a >180 deg
+        jump breaks the stroke instead of drawing a line back across the
+        whole map."""
+        path = QPainterPath()
+        for lons, lats in lines:
             path.moveTo(self._lon2x(lons[0], r), self._lat2y(lats[0], r))
             for j in range(1, len(lons)):
                 pt = QPointF(self._lon2x(lons[j], r), self._lat2y(lats[j], r))
-                # dateline guard: break the stroke on a >180 deg jump rather
-                # than drawing a line back across the whole map
                 if abs(lons[j] - lons[j - 1]) > 180:
                     path.moveTo(pt)
                 else:
                     path.lineTo(pt)
-        p.strokePath(path, p.pen())
+        return path
 
     def _paint_context(self, p, r):
         """The furniture polylines, coast-style but fainter. The FIR bake
@@ -1200,37 +1317,81 @@ class PickMap(QWidget):
 
     def _lines_path(self, lines, r):
         """One QPainterPath for a stack of geographic polylines on the
-        globe, array-projected."""
+        globe, array-projected.
+
+        A line with no point on the front face is skipped outright. That is
+        not a guess about what is on screen -- _arr_path lifts the pen over
+        every back-face point, so such a line contributes nothing to the
+        path either way. It is the FIR bake, whose far half is half the
+        world's worth of segments to walk on every repaint of a globe that
+        has zoomed past them."""
         path = QPainterPath()
         for lons, lats in lines:
             xs, ys, vis = self._project_arr(lons, lats, r)
+            if not vis.any():
+                continue
             self._arr_path(path, xs, ys, vis)
         return path
 
-    def _globe_coast(self):
-        """The coastline for the current spin/zoom — the same scale rule the
-        flat map uses (coarse on a whole disc, finer as the wheel comes in),
-        with the cull box split at the antimeridian so a Pacific-facing spin
-        does not lose half its shore."""
-        span = 360.0 / self._gzoom
-        if span > 150.0:
-            return geo.coast_at("110m")
-        w, e = self._glon - span / 2.0, self._glon + span / 2.0
-        s = max(-90.0, self._glat - span / 3.0)
-        n = min(90.0, self._glat + span / 3.0)
+    def _globe_view_box(self, r, pad=1.25):
+        """(w, e, s, n) — what the front of the sphere actually shows in
+        this frame, padded, unwrapped, and (-180, 180, -90, 90) once that is
+        most of a hemisphere.
+
+        Read off the FRAME rather than off a fraction of the sphere's span:
+        a wide pane shows far more longitude than a square one at the same
+        zoom, and a box that assumed the square dropped the coastline down
+        both edges. Near the middle of the disc the projection is close
+        enough to linear for pixels/degree to be the whole story; the pad is
+        what covers the rest, and it only ever costs a few polylines that
+        turn out to be off screen."""
+        ppd = self._globe_geom(r)[2] * math.pi / 180.0
+        if ppd <= 1e-9:
+            return (-180.0, 180.0, -90.0, 90.0)
+        dlat = pad * (r.height() / 2.0) / ppd
+        # Meridians crowd towards the poles, so a degree of longitude is
+        # worth cos(lat) of one at the equator -- taken at the far edge of
+        # the box, which is where they are tightest.
+        edge = min(85.0, abs(self._glat) + dlat)
+        dlon = pad * (r.width() / 2.0) / ppd / max(0.09, math.cos(
+            math.radians(edge)))
+        if dlon >= 175.0 or dlat >= 85.0:
+            return (-180.0, 180.0, -90.0, 90.0)
+        return (self._glon - dlon, self._glon + dlon,
+                max(-90.0, self._glat - dlat), min(90.0, self._glat + dlat))
+
+    @staticmethod
+    def _seam_boxes(box):
+        """`box` split at the antimeridian if it runs past it, so a
+        dateline-facing view can be answered by bakes indexed in
+        -180..180 — otherwise a Pacific spin loses half its geography."""
+        w, e, s, n = box
         if w < -180.0:
-            boxes = ((-180.0, e, s, n), (w + 360.0, 180.0, s, n))
-        elif e > 180.0:
-            boxes = ((w, 180.0, s, n), (-180.0, e - 360.0, s, n))
-        else:
-            boxes = ((w, e, s, n),)
-        out, seen = [], set()
-        for b in boxes:
-            for line in geo.coast_for_view(b)[0]:
+            return ((-180.0, e, s, n), (w + 360.0, 180.0, s, n))
+        if e > 180.0:
+            return ((w, 180.0, s, n), (-180.0, e - 360.0, s, n))
+        return ((w, e, s, n),)
+
+    def _cull_lines(self, box, reader):
+        """(polylines, vertex_count) from `reader(box)` over every box the
+        seam split produced, each line taken once."""
+        out, seen, count = [], set(), 0
+        for b in self._seam_boxes(box):
+            for line in reader(b)[0]:
                 if id(line) not in seen:
                     seen.add(id(line))
                     out.append(line)
-        return out
+                    count += len(line[0])
+        return tuple(out), count
+
+    def _globe_coast(self, r):
+        """The coastline for the current spin/zoom — the same scale rule the
+        flat map uses (coarse on a whole disc, finer as the wheel comes in),
+        culled to the frame and split at the antimeridian."""
+        box = self._globe_view_box(r)
+        if box[1] - box[0] > 150.0:
+            return geo.coast_at("110m")
+        return self._cull_lines(box, geo.coast_for_view)[0]
 
     def _globe_label_keys(self, r):
         """Which boxes may draw their label this frame.
@@ -1270,28 +1431,46 @@ class PickMap(QWidget):
         p.drawEllipse(QPointF(cx, cy), R, R)
         p.save()
         p.setClipPath(disc, Qt.ClipOperation.IntersectClip)
-        step = self._grat or 30
-        lat_run = np.arange(-88.0, 88.01, 2.0)
-        lon_run = np.arange(-180.0, 180.01, 2.0)
+        # THE MESH FOLLOWS THE ZOOM, the way the flat frame's always has: a
+        # 30 deg graticule on a view five degrees across is no graticule at
+        # all, and a mesh sampled every two degrees is a chord once the zoom
+        # has made two degrees a screenful. Both the interval and the
+        # sampling come off the span, and the runs are cut to the window in
+        # front of the camera -- a deep globe should not project the far side
+        # of the world to draw four lines.
+        span = 360.0 / max(self._gzoom, 1e-6)
+        step = self._globe_grat_step(span)
+        if span >= 150.0:
+            lo0, lo1, la0, la1, run, closed = -180.0, 180.0, -88.0, 88.0, \
+                2.0, False
+        else:
+            lo0, lo1 = self._glon - span, self._glon + span
+            la0 = max(-88.0, self._glat - span)
+            la1 = min(88.0, self._glat + span)
+            run, closed = max(0.02, min(2.0, span / 60.0)), True
+        lat_run = np.arange(la0, la1 + 1e-9, run)
+        lon_run = np.arange(lo0, lo1 + 1e-9, run)
         grat = QPainterPath()
-        for lon in range(-180, 180, step):
+        for lon in _grat_ticks(lo0, lo1, step, closed):
             xs, ys, vis = self._project_arr(
                 np.full_like(lat_run, float(lon)), lat_run, r)
             self._arr_path(grat, xs, ys, vis)
-        for lat in range(-90 + step, 90, step):
-            if lat == 0:
+        for lat in _grat_ticks(la0, la1, step):
+            if abs(lat) < 1e-9 or abs(lat) >= 90.0:
                 continue
             xs, ys, vis = self._project_arr(
                 lon_run, np.full_like(lon_run, float(lat)), r)
             self._arr_path(grat, xs, ys, vis)
         p.strokePath(grat, QPen(_c(CYAN, 0.07), 1))
-        eq = QPainterPath()
-        xs, ys, vis = self._project_arr(
-            lon_run, np.zeros_like(lon_run), r)
-        self._arr_path(eq, xs, ys, vis)
-        p.strokePath(eq, QPen(_c(CYAN, 0.13), 1))
+        if la0 <= 0.0 <= la1:
+            eq = QPainterPath()
+            xs, ys, vis = self._project_arr(
+                lon_run, np.zeros_like(lon_run), r)
+            self._arr_path(eq, xs, ys, vis)
+            p.strokePath(eq, QPen(_c(CYAN, 0.13), 1))
         if self._coast:
-            p.strokePath(self._lines_path(self._globe_coast(), r),
+            self._paint_states(p, r, self._globe_view_box(r))
+            p.strokePath(self._lines_path(self._globe_coast(r), r),
                          QPen(QColor(COAST_INK), 1))
         if self._context:
             p.strokePath(self._lines_path(self._context, r),

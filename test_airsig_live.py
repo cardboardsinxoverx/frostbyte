@@ -15,6 +15,7 @@ THE PROBLEMS THESE PIN.
 3. A hazard click aims the AIR/SIGMET row — region AND hazard filter — so
    the map's promise ("click to set up this chart") is the click's behavior.
 """
+import math
 import os
 
 import pytest
@@ -22,7 +23,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt            # noqa: E402
-from PyQt6.QtGui import QMouseEvent                             # noqa: E402
+from PyQt6.QtGui import QColor, QMouseEvent                     # noqa: E402
 from PyQt6.QtWidgets import QApplication, QComboBox             # noqa: E402
 
 import fb_airsig_live as live                                   # noqa: E402
@@ -663,6 +664,102 @@ def test_the_wheel_zooms_anchored_under_the_cursor():
     assert abs(after[0] - before[0]) < 0.5 and abs(after[1] - before[1]) < 0.5
 
 
+def _spin_in(m, notches=60):
+    """Turn the wheel in until it stops moving — where the ceiling is."""
+    r = m._map_rect()
+    pos = QPointF(r.center().x(), r.center().y())
+    for _ in range(notches):
+        m.wheelEvent(_Wheel(pos, 120))
+    return m._gzoom
+
+
+def _px_per_deg(m):
+    return m._globe_geom(m._map_rect())[2] * math.pi / 180.0
+
+
+def test_the_wheel_goes_deep_enough_to_tell_two_airports_apart():
+    """Evan, 2026-09-09: "allow this to zoom in further like the sfc chart".
+    The old ceiling was eight whole-earth widths, which on this panel is a
+    view a third of the world across — a scale at which the models have only
+    just appeared and a metro is still one plot. The wheel now runs until a
+    degree is worth GLOBE_MAX_PX_PER_DEG pixels, which is many times the
+    scale that earns a station model at all."""
+    m = _globe_map()
+    z = _spin_in(m)
+    assert z > 8.0 * 4, "the wheel still bottoms out near the old cap"
+    assert _px_per_deg(m) == pytest.approx(pm.GLOBE_MAX_PX_PER_DEG, rel=0.02)
+    assert _px_per_deg(m) > 6 * pm.STATION_PX_PER_DEG
+    # and one more notch changes nothing, so the ceiling is a stop and not
+    # a number the readout keeps counting past
+    r = m._map_rect()
+    m.wheelEvent(_Wheel(QPointF(r.center().x(), r.center().y()), 120))
+    assert m._gzoom == pytest.approx(z)
+
+
+def test_the_ceiling_is_the_same_closeness_in_any_panel():
+    """The panel is a 330 px strip above the tabs in one window and a full
+    column beside a rail in another. A ceiling written as a zoom NUMBER
+    means two different closenesses in those two; written in pixels per
+    degree it means the same one."""
+    strip, pane = _globe_map(), _globe_map()
+    strip.resize(900, 330)
+    pane.resize(1550, 900)
+    _spin_in(strip)
+    _spin_in(pane)
+    assert strip._gzoom != pytest.approx(pane._gzoom, rel=0.05), \
+        "the two panels reached the same zoom number, so one of them is wrong"
+    assert _px_per_deg(strip) == pytest.approx(_px_per_deg(pane), rel=0.02)
+
+
+def test_the_deep_globe_stays_inside_the_painters_reach():
+    """The disc's radius grows with the wheel, and a QPainterPath whose
+    coordinates run past the raster engine's limit is not clipped, it is
+    dropped. The ceiling is what keeps the sphere inside it."""
+    m = _globe_map()
+    m.resize(2560, 1440)
+    _spin_in(m)
+    assert m._globe_geom(m._map_rect())[2] < 30000
+
+
+def test_a_flight_cannot_be_sent_past_the_ceiling(monkeypatch):
+    _cut(monkeypatch)
+    m = _globe_map()
+    m.fly_to(30.0, -90.0, 5000.0)
+    assert _px_per_deg(m) == pytest.approx(pm.GLOBE_MAX_PX_PER_DEG, rel=0.02)
+
+
+def test_the_mesh_refines_as_the_globe_closes_in():
+    """A 30 deg graticule on a view four degrees across is no graticule at
+    all. The interval follows the span the way the flat frame's always
+    has — and never gets coarser than the mode asked for."""
+    m = _globe_map()
+    m._grat = 30
+    steps = [m._globe_grat_step(span) for span in (360, 100, 40, 20, 5, 2)]
+    assert steps == sorted(steps, reverse=True), steps
+    assert steps[0] == 30 and steps[-1] < 1
+    m._grat = 10
+    assert m._globe_grat_step(360) == 10, "a mode's own interval still leads"
+
+
+def test_the_cull_box_covers_what_the_frame_shows():
+    """The coastline is read for a box, and a box narrower than the frame is
+    a shore that stops before the edge of the map. Measured against what the
+    frame actually spans, which on a wide pane is much more longitude than
+    the sphere's span/2 the box used to assume."""
+    m = _globe_map()
+    m.resize(1550, 660)
+    m._gzoom = 30.0
+    r = m._map_rect()
+    w, e, s, n = m._globe_view_box(r)
+    ppd = _px_per_deg(m)
+    assert e - w >= r.width() / ppd, "the box is narrower than the frame"
+    assert n - s >= r.height() / ppd, "the box is shorter than the frame"
+    # and the shore that comes back reaches both edges of the frame
+    lons = [lon for lons, _lats in m._globe_coast(r) for lon in lons]
+    assert min(lons) < m._glon - r.width() / ppd / 2.0
+    assert max(lons) > m._glon + r.width() / ppd / 2.0
+
+
 def test_double_click_resets_the_framing(monkeypatch):
     monkeypatch.setattr(pm, "GLOBE_FLY_MS", 0)
     m = _globe_map()
@@ -973,6 +1070,125 @@ def test_context_lines_paint_and_the_dateline_copy_paints():
         "the -360° copy did not paint west of the seam"
     m.set_context_lines(())
     assert _diff_pixels(before, m.grab().toImage()) == 0, "clear clears"
+
+
+# ---------------------------------------------------------------------------
+# the state / province borders
+# ---------------------------------------------------------------------------
+def test_the_state_bake_is_the_inland_boundary_only():
+    """Natural Earth's LINES layer, not its polygons. The polygons retrace
+    the shore around every seaboard state, and this layer is drawn in a
+    hand that is deliberately not the coastline's -- rebuilt off the
+    polygons, every coast in the country would grow a dashed copy of
+    itself. South Florida is the check that fails first: all coastline,
+    no state line."""
+    lines = geo.state_lines()
+    assert 3000 < len(lines) < 5000, f"{len(lines)} runs"
+    verts = sum(len(a) for a, _b in lines)
+    assert 200000 < verts < 320000, f"{verts} vertices"
+    assert geo.state_lines_for_view((-82.5, -80.0, 25.5, 28.5)) == ((), 0)
+    got, n = geo.state_lines_for_view((-85.0, -81.0, 30.0, 31.5))
+    assert got and n > 20, "the Florida-Georgia line went missing"
+    assert lines is geo.state_lines(), "read once, kept"
+
+
+def test_a_missing_state_bake_is_an_empty_tuple(monkeypatch):
+    """Same degrade rule as the FIR furniture: a map with no inland borders,
+    never an exception in a paint path."""
+    monkeypatch.setattr(geo, "_STATE_LINE_CACHE", {}, raising=False)
+    monkeypatch.setattr(geo, "_STATE_BOXES", {}, raising=False)
+    monkeypatch.setattr(geo, "_STATE_FILE", "does_not_exist.npz")
+    assert geo.state_lines() == ()
+    assert geo.state_lines_for_view((-100.0, -90.0, 30.0, 40.0)) == ((), 0)
+
+
+def test_the_borders_are_not_drawn_in_the_coastlines_hand():
+    """Evan, 2026-09-09: "make them look different than the others". A
+    coastline is the ground and a state line is an agreement about it;
+    drawn in one hand the map cannot say which of the two it is showing."""
+    m = _globe_map()
+    pen = m._state_pen()
+    assert pen.style() != Qt.PenStyle.SolidLine, "solid, like the shore"
+    assert pen.dashPattern() == list(pm.STATE_DASH)
+    assert pen.color() != QColor(pm.COAST_INK)
+    # Lighter, too: a dash in the shore's own ink reads as a coastline that
+    # has lost half its pixels rather than as a different kind of line.
+    assert pen.color().lightness() > QColor(pm.COAST_INK).lightness()
+
+
+def test_the_borders_come_in_with_the_zoom_and_not_before(monkeypatch):
+    """A hairnet of the world's boundaries over a whole-earth disc says
+    nothing. The same lines under a tight view are the only thing on the
+    map that says which state you are over."""
+    m = _globe_map()
+    m._glat, m._glon = 34.0, -92.0        # Arkansas: borders on every side
+    gate = pm.STATE_PX_PER_DEG
+
+    def shot(z, px):
+        m._gzoom = z
+        monkeypatch.setattr(pm, "STATE_PX_PER_DEG", px)
+        return m.grab().toImage()
+
+    assert m._px_per_deg(m._map_rect()) < gate, "the panel starts too close"
+    assert _diff_pixels(shot(1.0, gate), shot(1.0, 1e9)) == 0, \
+        "borders drawn on a whole globe"
+    assert _diff_pixels(shot(20.0, gate), shot(20.0, 1e9)) > 0, \
+        "zoomed in and still no borders"
+
+
+def test_a_dateline_view_keeps_the_borders_on_both_sides():
+    """A globe facing the antimeridian asks for a box that runs past 180,
+    and no bake indexed in -180..180 can answer for it whole. Split, it
+    can. Samoa carries the only admin-1 boundary east of the seam, which
+    makes it the entire test."""
+    m = _globe_map()
+    box = (170.0, 190.0, -20.0, -8.0)
+    raw = geo.state_lines_for_view(box)[0]
+    split = m._cull_lines(box, geo.state_lines_for_view)[0]
+    assert len(split) > len(raw) + 10, (len(raw), len(split))
+
+
+def test_the_borders_have_an_ink_budget(monkeypatch):
+    """The gate says a degree has room to be read; it cannot say how much
+    ground the pane is holding. At a fixed pixels per degree a 4K pane holds
+    twice what a laptop does, and the whole world's boundaries are 90 ms a
+    repaint — measured. The budget is what catches that."""
+    m = _globe_map()
+    m.resize(2560, 1400)
+    m._glat, m._glon = 38.0, -97.0
+    m._gzoom = 3.0
+    r = m._map_rect()
+    assert m._px_per_deg(r) >= pm.STATE_PX_PER_DEG, \
+        "the pixels-per-degree gate would have caught this on its own"
+    assert geo.state_lines_for_view(m._globe_view_box(r))[1] \
+        > pm.STATE_MAX_VERTS
+    over = m.grab().toImage()
+    monkeypatch.setattr(pm, "STATE_PX_PER_DEG", 1e9)
+    assert _diff_pixels(over, m.grab().toImage()) == 0, \
+        "the budget was blown and the layer drew anyway"
+
+
+def test_the_flat_frame_draws_them_too(monkeypatch):
+    """One rule, both projections -- these are furniture, not a globe
+    trick."""
+    m = _aviation_map([])
+    m.set_extent((-100.0, -84.0, 30.0, 40.0))
+    assert m._px_per_deg(m._map_rect()) >= pm.STATE_PX_PER_DEG
+    on = m.grab().toImage()
+    monkeypatch.setattr(pm, "STATE_PX_PER_DEG", 1e9)
+    assert _diff_pixels(on, m.grab().toImage()) > 0
+
+
+def test_a_picker_that_asked_for_no_geography_gets_no_borders(monkeypatch):
+    """The State Maps picker fills its own states as pickable shapes and
+    passes coast=False. A second set of boundaries over those fills is
+    noise it explicitly did not order."""
+    m = pm.PickMap((-100.0, -84.0, 30.0, 40.0), coast=False)
+    m.resize(900, 380)
+    assert m._px_per_deg(m._map_rect()) >= pm.STATE_PX_PER_DEG
+    on = m.grab().toImage()
+    monkeypatch.setattr(pm, "STATE_PX_PER_DEG", 1e9)
+    assert _diff_pixels(on, m.grab().toImage()) == 0
 
 
 def test_the_fir_furniture_rides_only_the_aviation_mode():
