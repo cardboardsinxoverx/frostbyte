@@ -267,11 +267,12 @@ fine from \uikey{Run now}. A batch remembers a \emph{run}; a preset remembers a
 
 \subsection{About, updates, and diagnostics}
 
-The last panel names the version you are running and holds two housekeeping tools.
+The last panel names the version you are running and holds three housekeeping tools.
 
 \begin{optbox}[Version, updates, diagnostics]
 \begin{tabularx}{\linewidth}{@{}lX@{}}
 \textbf{Update check} & This beta is not code-signed, so no app store or updater will ever tell you a new build landed. FrostByte can read its own releases page instead---at startup, if you leave the switch on, or on demand with \uikey{Check now}---and link you to it. It never downloads or installs anything on its own, and it stays silent rather than claiming you are up to date on a check it could not complete.\\
+\textbf{Restart} & \uikey{Restart FrostByte} (or \uikey{Ctrl+Shift+R}) closes the app and opens it again on whatever build is on disk at that moment. It is the step after installing an update: FrostByte reads its code once, when it starts, so a new \texttt{.deb} or \texttt{.exe} installed over the top---or a fresh build of a development tree---changes nothing in the window you are looking at until it is restarted. Your settings, presets and rendered maps are kept, and so is the session: the pickers, the popped-out maps and the recent products all come back the way you left them. Jobs still running are stopped, and it says how many before it does anything.\\
 \textbf{Diagnostics} & \uikey{Export diagnostics\dots} collects what someone would need to work out what went wrong---your version, this machine's setup, your settings, and the logs of the jobs open in the app---into one zip file. API keys are replaced with a note that a key was present. Nothing is uploaded: you choose where the file goes and who sees it.\\
 \end{tabularx}
 \end{optbox}

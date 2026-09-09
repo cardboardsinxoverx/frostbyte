@@ -10,6 +10,11 @@ setlocal
 set "ROOT=%~dp0"
 set "ENV=%ROOT%env"
 set "FROSTBYTE_HOME=%ROOT%app"
+REM How the app restarts itself into a newly-installed build: fb_relaunch
+REM re-runs THIS file rather than pythonw.exe, so the PATH and eccodes
+REM exports below are rebuilt by the new build instead of being inherited
+REM from this one.
+set "FROSTBYTE_LAUNCHER=%~f0"
 set "PYTHONNOUSERSITE=1"
 
 REM Force UTF-8 for the interpreter + all child products. Windows' legacy

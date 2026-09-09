@@ -132,6 +132,13 @@ try:
     import fb_diag
 except Exception:
     fb_diag = None
+# Restarting into a build that landed underneath us. Guarded like the rest —
+# without it the Settings card's Restart button disables itself and says why,
+# which is the same shape as every other optional feature here.
+try:
+    import fb_relaunch
+except Exception:
+    fb_relaunch = None
 try:
     import fb_school_export
 except Exception:
@@ -11160,6 +11167,8 @@ class WeatherLauncherApp(QMainWindow):
                  self._open_output_folder),
                 ("Ctrl+Shift+O", "Open the folder for the product on screen",
                  self._open_parent_product_folder),
+                ("Ctrl+Shift+R", "Restart FrostByte — reopens it on whatever "
+                 "build is on disk, keeping the session", self._restart_app),
             ]),
             ("Help", [
                 ("F1", "This list", self._show_shortcuts),
@@ -21422,6 +21431,38 @@ class WeatherLauncherApp(QMainWindow):
         self.update_status_label.setObjectName("Muted")
         uv.addWidget(self.update_status_label)
 
+        # Restart lives HERE rather than on the ribbon, because this is the
+        # card that already tells the story it belongs to: FrostByte cannot
+        # install its own updates, so the user goes and installs one — and then
+        # has a running app that is still the old build. This is the missing
+        # last step, one control away from the check that told them to go.
+        rdesc = QLabel(
+            "\nInstalled a new build — a .deb, an .exe, or a fresh build of "
+            "the dev tree? The copy you're looking at is still the old one: "
+            "FrostByte reads its code once, when it starts. This closes it and "
+            "opens it again from what's on disk now, keeping the session — your "
+            "pickers, your popped-out maps, your recent products all come back "
+            "the way you left them. It's also the quickest way out of a run "
+            "that has wedged something.")
+        rdesc.setWordWrap(True)
+        rdesc.setObjectName("Muted")
+        uv.addWidget(rdesc)
+        rrow = _hrow(uv)
+        self.restart_btn = _btn("\u27f3  Restart FrostByte", self._restart_app,
+                                width=190)
+        self.restart_btn.setEnabled(fb_relaunch is not None)
+        self.restart_btn.setToolTip(
+            "Close and reopen FrostByte, loading whatever build is on disk "
+            "now.  (Ctrl+Shift+R)")
+        rrow.addWidget(self.restart_btn)
+        rrow.addStretch(1)
+        self.restart_status = QLabel(
+            f"Starts: {fb_relaunch.describe()}" if fb_relaunch is not None
+            else "Unavailable in this build — quit and start it again by hand.")
+        self.restart_status.setObjectName("Faint")
+        self.restart_status.setWordWrap(True)
+        uv.addWidget(self.restart_status)
+
         ddesc = QLabel(
             "\nIf something goes wrong and you want to report it, this collects "
             "what someone would need to work out why — your version, this "
@@ -22112,6 +22153,92 @@ class WeatherLauncherApp(QMainWindow):
 
     def _check_updates_clicked(self):
         self._start_update_check(announce=True)
+
+    # --- restart ------------------------------------------------------------
+    def _live_job_count(self):
+        """How many spawned jobs are still running — the cost of restarting."""
+        n = 0
+        for r in list(getattr(self, "_runners", ()) or ()):
+            p = getattr(r, "process", None)
+            if p is not None and p.poll() is None:
+                n += 1
+        return n
+
+    def _restart_app(self):
+        """Close FrostByte the ordinary way and start it again from disk.
+
+        The point is the SECOND half: Python loaded its modules at launch and
+        holds them for the life of the process, so a new .deb, a new .exe, or a
+        pulled dev tree changes nothing at all until the app is stopped and
+        started. Doing that by hand costs the session; doing it here does not,
+        because the close this triggers is the same close that saves the
+        pickers, the popped-out maps and the recent products, and the new
+        instance restores them on the way up.
+
+        Nothing is spawned from here. See _queue_restart at the bottom of this
+        file for why the launch has to wait until Qt is down.
+        """
+        if fb_relaunch is None:
+            self._error("This build has no fb_relaunch module, so FrostByte "
+                        "cannot restart itself. Quit and start it again the "
+                        "way you normally do.")
+            return
+        try:
+            cmd = fb_relaunch.command()
+        except Exception as e:                            # noqa: BLE001
+            self._error(f"Could not work out how to start FrostByte again:\n{e}")
+            return
+
+        lines = [f"FrostByte will close and start again from:\n{fb_relaunch.describe()}"]
+        bumped = fb_relaunch.newer_build_on_disk()
+        if bumped:
+            was, now = bumped
+            lines.append(f"A newer build is already installed — {now} is on "
+                         f"disk, and this window is still running {was}. "
+                         f"Restarting is what picks it up.")
+        else:
+            # Deliberately not "you are up to date": a dev-tree build or a
+            # reinstall of the same version changes the code without moving
+            # VERSION, and this button is exactly how you load that.
+            lines.append("Whatever is on disk right now is what starts — a "
+                         "new .deb or .exe installed over the top, or a fresh "
+                         "build of the dev tree.")
+        lines.append("Your settings, pickers, presets and rendered maps are "
+                     "kept; the app comes back set up the way it is now.")
+        live = self._live_job_count()
+        if live:
+            lines.append(f"⚠  {live} job{'' if live == 1 else 's'} still "
+                         f"running. Restarting stops "
+                         f"{'it' if live == 1 else 'them'} — anything already "
+                         f"written stays, the rest is not finished.")
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Restart FrostByte")
+        box.setText("Restart FrostByte?")
+        box.setInformativeText("\n\n".join(lines))
+        go = box.addButton("Restart now", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+
+        # Queue FIRST, close SECOND, and undo the queue if the close is refused
+        # — closeEvent can still veto (it asks before abandoning a folder move),
+        # and a queued restart left behind after a cancelled close would relaunch
+        # the app the next time the user quit it for real.
+        _queue_restart(cmd)
+        if not self.close():
+            _queue_restart(None)
+            self._flash_status("Restart cancelled — FrostByte is still running.")
+            return
+        # The window is down and torn down. quit() rather than trusting
+        # quitOnLastWindowClosed: a product window left open is a top-level
+        # window of its own, and the event loop has to return for the relaunch
+        # at the bottom of __main__ to happen at all.
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     # --- diagnostics bundle -------------------------------------------------
     def _collect_job_logs(self):
@@ -28897,6 +29024,42 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         self._spawn_job([sys.executable, script, "check", storm, "--list"])
 
 
+# --- Restart, queued -------------------------------------------------------
+# The Restart button cannot start the new FrostByte itself. The GUI holds a
+# persistent on-disk QWebEngineProfile and Chromium locks that directory, so a
+# second instance started while this one is still up is two processes fighting
+# over one profile. The button therefore only WRITES DOWN the command and asks
+# the window to close; the spawn happens below, after app.exec() has returned
+# and Qt is down, which is the first moment there is nothing left to overlap
+# with. Going out through the ordinary close is also what carries the session
+# across — closeEvent is where the pickers, the popped-out maps and the recent
+# products are saved, and the new instance restores all of it on launch.
+_PENDING_RESTART = None
+
+
+def _queue_restart(cmd):
+    global _PENDING_RESTART
+    _PENDING_RESTART = list(cmd) if cmd else None
+
+
+def _run_queued_restart():
+    """Start the queued relaunch, if the user asked for one. Called once, from
+    the bottom of __main__, and deliberately last: anything that raises here
+    leaves the user with no FrostByte at all, so it reports and moves on."""
+    cmd = _PENDING_RESTART
+    if not cmd:
+        return False
+    try:
+        fb_relaunch.spawn(cmd)
+        return True
+    except Exception as e:                                # noqa: BLE001
+        # No window left to put a dialog in. stderr is where the launchers and
+        # the dev-tree console are both looking.
+        print(f"[FrostByte] restart failed: {e}\n"
+              f"    start it again yourself: {' '.join(cmd)}", file=sys.stderr)
+        return False
+
+
 if __name__ == "__main__":
     missing = [f for k, f in SCRIPT_FILES.items() if not os.path.exists(f)]
     if missing:
@@ -28970,9 +29133,21 @@ if __name__ == "__main__":
     # Fired after show() and off the GUI thread, so a slow or unreachable
     # GitHub can never delay the window appearing. Reports only when there is
     # actually a newer release; silent otherwise, including on failure.
+    # Came up from the Restart button rather than from a launcher. Say so, and
+    # name the version: confirming the new build actually loaded is the entire
+    # reason anyone presses that button.
+    if fb_relaunch is not None and fb_relaunch.took_restart_marker():
+        _ver = (fb_version.version() if fb_version else None) or "an unknown version"
+        QTimer.singleShot(600, lambda: win._flash_status(
+            f"FrostByte restarted — now running {_ver}.", 8))
     if getattr(win, "update_check_enabled", False):
         try:
             win._start_update_check(announce=False)
         except Exception as _e:                          # noqa: BLE001
             print(f"update check skipped: {_e}")
-    sys.exit(app.exec())
+    _rc = app.exec()
+    # Qt is down, the web profile's lock is released and every job has been
+    # killed by closeEvent — the one safe moment to hand the machine to the
+    # next FrostByte. No-op unless the Restart button queued one.
+    _run_queued_restart()
+    sys.exit(_rc)

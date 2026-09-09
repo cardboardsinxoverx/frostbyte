@@ -13,6 +13,9 @@ PREFIX="$(dirname "$BIN")"
 
 # App source + assets are shipped under the prefix (see construct.yaml extra_files).
 export FROSTBYTE_HOME="${FROSTBYTE_HOME:-$PREFIX/share/frostbyte}"
+# See packaging/linux/frostbyte: fb_relaunch restarts through the
+# launcher, so the launcher has to say where it is.
+export FROSTBYTE_LAUNCHER="$BIN/frostbyte"
 
 # Isolation: ignore ~/.local site-packages (also passed as `python -s` below).
 export PYTHONNOUSERSITE=1

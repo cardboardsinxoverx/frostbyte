@@ -10,6 +10,9 @@ REM This .bat is installed at <prefix>\Scripts\frostbyte.bat -> PREFIX=<prefix>
 set "PREFIX=%~dp0.."
 
 if not defined FROSTBYTE_HOME set "FROSTBYTE_HOME=%PREFIX%\share\frostbyte"
+REM See packaging\windows\launch.bat: fb_relaunch restarts through the
+REM launcher, so the launcher has to say where it is.
+set "FROSTBYTE_LAUNCHER=%~f0"
 
 REM Isolation: ignore %APPDATA%\Python user site-packages (also -s below).
 set "PYTHONNOUSERSITE=1"
