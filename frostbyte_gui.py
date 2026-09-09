@@ -1172,9 +1172,12 @@ PLAIN_ENGLISH = {
     "Snow (Depth & Water)": "Snowpack: how deep the snow is and how much water it holds.",
     "Astronomy (Sun & Moon)": "Sunrise, sunset, moon phase, twilight and night-sky info for a location.",
     "Live Sky (animated dome)": "The sky over a location, moving as time passes — real time or sped up.",
+    "Sky Horizon & Dome (web)": "The same sky as a page you can move around in: a first-person horizon, the whole-sky dome, and an earth you click to put yourself somewhere else.",
     "Sun / Day-Night World Map": "A world map showing where it's day and night right now.",
     "Space Weather / Aurora": "Aurora (northern lights) forecast and solar/geomagnetic conditions.",
+    "Aurora & HF Globe (web)": "Aurora, usable frequencies (MUF/foF2) and radio blackout as switchable layers on one spinnable globe.",
     "Space Weather Dashboard": "Solar wind, Kp index and other space-weather gauges at a glance.",
+    "Space Weather Dashboard (web)": "The same feeds on one shared clock — X-ray, Kp, solar wind and protons lined up so a flare and what followed it read as one event.",
     "HF Radio Propagation": "Shortwave/ham-radio propagation — usable frequencies (MUF/foF2) and blackouts.",
     "Polar Chart (Antarctic)": "Round South-Polar view of Antarctic weather.",
     "Polar Chart (Arctic)": "Round North-Polar view of Arctic weather.",
@@ -1257,8 +1260,15 @@ PRODUCT_SYNONYMS = {
     "Astronomy (Sun & Moon)": ["sunrise", "sunset", "moon", "twilight", "night sky", "golden hour"],
     "Live Sky (animated dome)": ["live", "animated", "animation", "real time", "moving",
                                  "planetarium", "sky dome", "time lapse"],
+    "Sky Horizon & Dome (web)": ["horizon", "first person", "stargazing", "planetarium",
+                                 "star chart", "constellations", "what am i looking at",
+                                 "sky page", "interactive sky", "web"],
     "Sun / Day-Night World Map": ["daylight", "day night", "terminator", "sunrise", "sunset"],
     "Space Weather / Aurora": ["aurora", "northern lights", "solar storm", "kp", "geomagnetic"],
+    "Aurora & HF Globe (web)": ["aurora", "northern lights", "globe", "spinnable",
+                                "terminator", "muf", "fof2", "drap", "blackout", "web"],
+    "Space Weather Dashboard (web)": ["solar wind", "kp", "x-ray", "flare", "protons",
+                                      "bz", "one clock", "timeline", "web"],
     "HF Radio Propagation": ["ham radio", "shortwave", "propagation", "muf", "bands"],
     "Ocean Waves (GFS-Wave)": ["waves", "swell", "surf", "marine", "seas"],
     "Bathymetry (Seabed Depth)": ["depth", "seabed", "bathymetry", "sea floor",
@@ -4918,6 +4928,7 @@ class SpaceViewPanel(QWidget):
         self._pending = None       # (kind, location) asked for mid-build
         self._out = ""             # the builder's narration, part-read
         self._home = None          # where it sits when popped out
+        self._kept = set()         # kinds already copied into the output tree
         self._stub = None
         self._geo = None
         self._popsize = (1280, 860)
@@ -4940,6 +4951,29 @@ class SpaceViewPanel(QWidget):
         self._refresh.clicked.connect(lambda: self.show_page(self._kind,
                                                              force=True))
         bar.addWidget(self._refresh)
+        # WHAT MAKES ONE OF THESE A PRODUCT RATHER THAN A PREVIEW.
+        #
+        # The pages are built into the preview scratch, which the 3-day sweep
+        # takes. That is right for a nowcast you glanced at and wrong for one
+        # you want to keep, and until now this panel had no way to say which
+        # -- so every sky, globe and dashboard it built was on a timer nobody
+        # could see. Same button, same wording and the same _keep_preview the
+        # stitched globe's window uses, so a kept page lands in the output
+        # tree at <product>/<date>/<name> and is indistinguishable from one a
+        # pre-preview build wrote.
+        #
+        # It is a WHOLE product when it lands, too: these pages are
+        # self-contained by construction (fb_web_assets bakes the CSS, the JS
+        # and the coastlines in), so the copy in the output folder opens on a
+        # machine that has never heard of FrostByte.
+        self._keep_btn = QPushButton("💾 Save")
+        self._keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._keep_btn.setToolTip(
+            "Copy this page into your output folder, where it becomes a "
+            "product you own. Until then it lives in the preview scratch, "
+            f"which is swept after {PREVIEW_KEEP_DAYS} days.")
+        self._keep_btn.clicked.connect(self._keep_clicked)
+        bar.addWidget(self._keep_btn)
         self._pop_btn = QPushButton("⧉ Enlarge")
         self._pop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pop_btn.setToolTip(
@@ -4963,6 +4997,37 @@ class SpaceViewPanel(QWidget):
             pass
         self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         lay.addWidget(self._view, 1)
+
+    # -- keeping one ------------------------------------------------------
+    def _keep_clicked(self):
+        """Promote the page on screen out of the scratch and into the tree."""
+        rec = self._built.get(self._kind)
+        owner = self._owner
+        if not rec or owner is None or not hasattr(owner, "_keep_preview"):
+            return
+        try:
+            dst = owner._keep_preview(rec["path"])
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("space view: keep failed (%s)", e)
+            self.status.setText(f"could not save — {e}")
+            return
+        self._kept.add(self._kind)
+        self._sync_keep()
+        # WHERE IT WENT, said out loud. A save with no feedback but a greyed
+        # button leaves the reader hunting the output tree for a file they
+        # are not certain was written.
+        self.status.setText("saved · " + os.path.dirname(dst))
+
+    def _sync_keep(self):
+        """Reflect whether the page on screen is already in the output tree.
+
+        Per PAGE, not per panel: the three are separate products and saving
+        the dashboard says nothing about the globe. A page offered a save it
+        does not need would imply it is at risk when it is not."""
+        saved = self._kind in self._kept
+        have = self._built.get(self._kind) is not None
+        self._keep_btn.setText("✓ Saved" if saved else "💾 Save")
+        self._keep_btn.setEnabled(have and not saved)
 
     # -- in the tab, or in a window ---------------------------------------
     @property
@@ -5177,6 +5242,12 @@ class SpaceViewPanel(QWidget):
                 "path": path, "at": time.time(),
                 "for": ((round(self._want[0], 3), round(self._want[1], 3))
                         if self._want else None)}
+            # A REBUILD IS A NEW DOCUMENT. The file on disk has been
+            # overwritten with a different hour, so whatever was saved
+            # earlier is not what is on screen now and the button has to
+            # come back -- otherwise "✓ Saved" would be describing a page
+            # that no longer exists.
+            self._kept.discard(kind)
             self._load(path, kind, self._want)
         if self._pending is not None:
             # Asked for something else while this was running. Take the LAST
@@ -5194,6 +5265,7 @@ class SpaceViewPanel(QWidget):
         self.status.setText(
             (where[2] if (where and spec["located"]) else spec["label"]) +
             hint.get(kind, ""))
+        self._sync_keep()
         try:
             self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
         except Exception as e:                                 # noqa: BLE001
@@ -10851,9 +10923,19 @@ class WeatherLauncherApp(QMainWindow):
             ("Snow (Depth & Water)", "Specialty Plots", "snow_product", "on_run_snow"),
             ("Astronomy (Sun & Moon)", "Specialty Plots", "astro_loc", "on_run_astro"),
             ("Live Sky (animated dome)", "Specialty Plots", "astro_loc", "on_run_live_sky"),
+            # The Space & Astro tab's own three pages (SpaceViewPanel). They end
+            # in a page rather than a file, exactly as Live Sky above does, so
+            # they are indexed on the same terms: a searchable product anchored
+            # on the row whose button pushes it. The sky page is the located one
+            # -- it is built for whatever the Astro row's box holds -- so its
+            # anchor is a picker the reveal genuinely arms; the other two read no
+            # picker at all and anchor on their row to put the button on screen.
+            ("Sky Horizon & Dome (web)", "Specialty Plots", "astro_loc", "on_run_space_sky"),
             ("Sun / Day-Night World Map", "Specialty Plots", "astro_loc", "on_run_sun_map"),
             ("Space Weather / Aurora", "Specialty Plots", "spacewx_product", "on_run_space_wx"),
+            ("Aurora & HF Globe (web)", "Specialty Plots", "spacewx_product", "on_run_space_globe"),
             ("Space Weather Dashboard", "Specialty Plots", "spacewx_chart", "on_run_space_wx_chart"),
+            ("Space Weather Dashboard (web)", "Specialty Plots", "spacewx_chart", "on_run_space_dash"),
             ("HF Radio Propagation", "Specialty Plots", "radiohf_product", "on_run_radio_hf"),
             # Anchored on the Products view; _reveal_subtabs raises the inner
             # Mesoanalysis sub-tab holding the anchor, so plain tab names work.
@@ -10917,6 +10999,7 @@ class WeatherLauncherApp(QMainWindow):
         "CFS ENSO / Point Outlook": "cfs_meteo_loc",
         "Astronomy (Sun & Moon)": "astro_loc",
         "Live Sky (animated dome)": "astro_loc",
+        "Sky Horizon & Dome (web)": "astro_loc",
         "Sun / Day-Night World Map": "astro_loc",
         "Single River Gauge": "hydro_gauge_loc",
         "Bathymetry (Seabed Depth)": "bathy_loc",
@@ -11024,6 +11107,12 @@ class WeatherLauncherApp(QMainWindow):
         "on_run_sun_map":       "Sun / Day-Night World Map",
         "on_run_space_wx":      "Space Weather / Aurora",
         "on_run_space_wx_chart": "Space Weather Dashboard",
+        # Space & Astro's three pages. Pushing a view into the tab is a run --
+        # it is what those buttons are FOR -- so it files like one, and the
+        # chip lands the reader back on the row that pushed it.
+        "on_run_space_sky":     "Sky Horizon & Dome (web)",
+        "on_run_space_globe":   "Aurora & HF Globe (web)",
+        "on_run_space_dash":    "Space Weather Dashboard (web)",
         "on_run_radio_hf":      "HF Radio Propagation",
         "on_run_gfswave":       "Ocean Waves (GFS-Wave)",
         "on_run_bathy":         "Bathymetry (Seabed Depth)",

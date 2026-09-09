@@ -69,11 +69,22 @@ def _stub_builds():
     leaves a QProcess running past the end of the run.
     """
     def _fake(self, kind, loc, where):
+        """Stand in for the SUBPROCESS, not for what happens after it.
+
+        The first cut stopped at recording the build, which quietly skipped
+        everything _done does when a real one lands -- so the Save button
+        was never resynced and the tests were asking about a panel state
+        production never reaches. A double that short-circuits the code
+        under test is a double that passes when the code is broken.
+        """
         _BUILDS.append((kind, loc, where))
+        path = "/tmp/not-a-real-page.html"
         self._built[kind] = {
-            "path": "/tmp/not-a-real-page.html", "at": time.time(),
+            "path": path, "at": time.time(),
             "for": ((round(where[0], 3), round(where[1], 3))
                     if where else None)}
+        self._kept.discard(kind)
+        self._load(path, kind, where)
 
     real = G.SpaceViewPanel._build
     G.SpaceViewPanel._build = _fake
@@ -338,6 +349,91 @@ def test_the_location_box_does_not_move_a_global_page(win, no_real_builds):
     win.astro_loc.setText("KSEA")
     panel.aim()
     assert len(_BUILDS) == n, "the globe rebuilt for a location change"
+
+
+# ---------------------------------------------------------------------------
+# Keeping one -- the difference between a preview and a product
+# ---------------------------------------------------------------------------
+def test_a_page_can_be_kept_and_says_where_it_went(win, no_real_builds,
+                                                   tmp_path, monkeypatch):
+    """These are built into the preview scratch, which the sweep takes. The
+    save is what turns one into a product, and it has to say where it put
+    it — a greyed button alone leaves the reader hunting the output tree
+    for a file they are not sure was written."""
+    panel = win._sky_panel
+    panel.show_page("globe", force=True)
+    seen = {}
+
+    def _fake_keep(path):
+        seen["path"] = path
+        return str(tmp_path / "space" / "20260909" / "space_astro_globe.html")
+
+    monkeypatch.setattr(win, "_keep_preview", _fake_keep, raising=False)
+    assert panel._keep_btn.isEnabled(), "nothing offered to save"
+    panel._keep_clicked()
+    assert seen.get("path"), "the keep was never called"
+    assert panel._keep_btn.text().startswith("✓")
+    assert not panel._keep_btn.isEnabled()
+    assert "saved" in panel.status.text()
+    assert str(tmp_path) in panel.status.text(), "it did not say where"
+
+
+def test_saved_is_tracked_per_page(win, no_real_builds, monkeypatch):
+    """Three separate products. Saving the dashboard says nothing about the
+    globe, and a shared flag would tell the reader the globe was safe when
+    it was still in the scratch."""
+    panel = win._sky_panel
+    monkeypatch.setattr(win, "_keep_preview", lambda p: "/tmp/x.html",
+                        raising=False)
+    panel.show_page("globe", force=True)
+    panel._keep_clicked()
+    assert panel._keep_btn.text().startswith("✓")
+    panel.show_page("swx", force=True)
+    assert panel._keep_btn.text().startswith("💾"), \
+        "the dashboard inherited the globe's saved state"
+    assert panel._keep_btn.isEnabled()
+    panel.show_page("globe")            # back to the kept one
+    assert panel._keep_btn.text().startswith("✓")
+
+
+def test_a_rebuild_makes_it_savable_again(win, no_real_builds, monkeypatch):
+    """A rebuild overwrites the file with a different hour, so what was
+    saved is not what is on screen — "✓ Saved" would be describing a page
+    that no longer exists."""
+    panel = win._sky_panel
+    monkeypatch.setattr(win, "_keep_preview", lambda p: "/tmp/x.html",
+                        raising=False)
+    panel.show_page("swx", force=True)
+    panel._keep_clicked()
+    assert panel._keep_btn.text().startswith("✓")
+    panel.show_page("swx", force=True)          # a new build of the same page
+    assert panel._keep_btn.text().startswith("💾"), \
+        "a rebuilt page still claimed to be saved"
+
+
+def test_a_failed_keep_does_not_claim_success(win, no_real_builds,
+                                              monkeypatch):
+    panel = win._sky_panel
+    panel.show_page("sky", force=True)
+
+    def _boom(path):
+        raise OSError("the output folder is read-only")
+
+    monkeypatch.setattr(win, "_keep_preview", _boom, raising=False)
+    panel._keep_clicked()
+    assert panel._keep_btn.text().startswith("💾"), "it claimed to be saved"
+    assert panel._keep_btn.isEnabled()
+    assert "could not save" in panel.status.text()
+
+
+def test_nothing_to_save_before_anything_is_built(win):
+    """The button must not offer to keep a page that does not exist."""
+    panel = G.SpaceViewPanel(win)
+    try:
+        panel._sync_keep()
+        assert not panel._keep_btn.isEnabled()
+    finally:
+        panel.deleteLater()
 
 
 # ---------------------------------------------------------------------------
