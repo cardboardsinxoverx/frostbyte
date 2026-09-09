@@ -1,0 +1,262 @@
+"""The Space & Astro tab's map IS the sky, over the reader's own spot.
+
+Evan: "one of them should default as the view in the GUI, not just a window
+for it... make this the default view in the GUI for the users location."
+
+That is the shape Tropical already has — its map is the storm globe — and
+this is the second tab to take it. What the default costs is the picker it
+replaces, which answered two things the sky does not (which aurora
+hemisphere, and click-to-fill the location box), so the swap back is tested
+here too.
+
+WHAT THESE PIN.
+
+1. THE SKY OWNS THE MAP SLOT, and the shared picker is parked rather than
+   stacked under it. Two world maps in one column is what _rehome_specialty
+   _map's Tropical branch exists to prevent, and this walks the same path.
+
+2. THE SWAP GOES BOTH WAYS. The picker is shared by eight sub-tabs, so it
+   cannot carry a button that means something on only one of them — the
+   🗺 Picker / 🔭 Sky control lives beside "Hide map" and has to survive
+   being pressed twice.
+
+3. IT FOLLOWS THE LOCATION BOX. The sky is over wherever the Astro row is
+   pointed, without a second control to keep in step.
+
+4. ARRIVING AT THE TAB IS CHEAP. aim() runs on every rehome, and a rebuild
+   costs a subprocess and a 10 MB page — so the same spot inside the
+   freshness window must not start one.
+
+5. NOTHING BUILDS A WEB VIEW DURING CONSTRUCTION. _apply_specialty_mode
+   fires while the sub-tabs are still being added; building a QWebEngineView
+   there aborts the process, and would make every GUI test that merely
+   stands a launcher up pay for a page it never looks at.
+"""
+# Import order is load-bearing — see test_globe_in_tab.py's header: QtWebEngine
+# has to be imported before a QApplication exists, so the platform is set, the
+# app module is imported, and only THEN is the QApplication made.
+import os
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest                                                  # noqa: E402
+
+import frostbyte_gui as G                                      # noqa: E402
+from PyQt6.QtCore import QProcess                              # noqa: E402
+from PyQt6.QtWidgets import QApplication                       # noqa: E402
+
+app = QApplication.instance() or QApplication(["frostbyte-tests"])
+
+pytestmark = pytest.mark.skipif(
+    not G.HAVE_WEBENGINE, reason="the embedded sky needs QtWebEngine")
+
+_win = None
+TAB = "Space & Astro"
+_BUILDS = []
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _stub_builds():
+    """Stub the build BEFORE the launcher exists, not after.
+
+    A real build is a subprocess and a 10 MB page, and these tests are about
+    WHERE the panel goes and WHEN it decides to rebuild -- not about the
+    page. The ordering is the load-bearing part: _enable_tropical_globe
+    rehomes the map, and if the restored sub-tab is already Space & Astro
+    that is itself enough to start one. Patching in a function-scoped
+    fixture that depends on `win` is too late by exactly that much, and
+    leaves a QProcess running past the end of the run.
+    """
+    def _fake(self, loc, where):
+        _BUILDS.append((loc, where))
+        self._path = "/tmp/not-a-real-page.html"
+        self._built_for = ((round(where[0], 3), round(where[1], 3))
+                           if where else None)
+        self._built_at = time.time()
+
+    real = G.LiveSkyPanel._build
+    G.LiveSkyPanel._build = _fake
+    yield
+    G.LiveSkyPanel._build = real
+
+
+@pytest.fixture(scope="module")
+def win(_stub_builds):
+    global _win
+    if _win is None:
+        _win = G.WeatherLauncherApp()
+        _win._update_config = lambda **kv: None   # never write real settings
+        _win._enable_tropical_globe()             # the "window is up" gate
+        QApplication.processEvents()
+    return _win
+
+
+@pytest.fixture(autouse=True)
+def no_real_builds(win):
+    """The builds THIS test asked for, and a tab that starts on the sky."""
+    win._space_sky_wanted = True
+    del _BUILDS[:]
+    yield _BUILDS
+
+
+def _goto(win, name=TAB):
+    win._specialty_goto(name)
+    QApplication.processEvents()
+    return win._sub_tab_name(win.specialty_subtabs)
+
+
+# ---------------------------------------------------------------------------
+# Rule 1 -- the sky owns the map slot
+# ---------------------------------------------------------------------------
+def test_the_tab_opens_on_the_sky(win):
+    assert _goto(win) == TAB
+    panel = getattr(win, "_sky_panel", None)
+    assert panel is not None, "no sky panel was built for Space & Astro"
+    host = win._specialty_rail_hosts.get(TAB)
+    assert host is not None
+    assert panel.parentWidget() is host, "the sky is not in the tab's map slot"
+
+
+def test_the_shared_picker_is_parked_not_stacked(win):
+    _goto(win)
+    # the hub strip above the tabs is where the picker goes to be out of the
+    # way, and it stays hidden -- see _rehome_specialty_map's globe branch
+    assert not win._specialty_card.isVisible()
+    picker = win._specialty_panel
+    host = win._specialty_rail_hosts.get(TAB)
+    assert picker.parentWidget() is not host, "two world maps in one column"
+
+
+def test_another_tab_still_gets_the_picker(win):
+    """The sky is one tab's map, not a global swap — the other seven keep
+    the picker they have always had."""
+    assert _goto(win, "Climate") == "Climate"
+    host = win._specialty_rail_hosts.get("Climate")
+    assert win._specialty_panel.parentWidget() is host
+    panel = getattr(win, "_sky_panel", None)
+    if panel is not None:
+        assert panel.parentWidget() is not host
+
+
+# ---------------------------------------------------------------------------
+# Rule 2 -- the swap goes both ways
+# ---------------------------------------------------------------------------
+def test_the_picker_can_be_asked_for_and_given_back(win):
+    _goto(win)
+    host = win._specialty_rail_hosts.get(TAB)
+    panel = win._sky_panel
+
+    win._space_sky_wanted = False              # what the 🗺 Picker button sets
+    win._rehome_specialty_map()
+    QApplication.processEvents()
+    assert win._specialty_panel.parentWidget() is host, \
+        "asking for the picker did not bring it back"
+    assert panel.parentWidget() is not host, \
+        "the sky stayed on the host and would sit over the picker"
+
+    win._space_sky_wanted = True
+    win._rehome_specialty_map()
+    QApplication.processEvents()
+    assert panel.parentWidget() is host, "the sky did not come back"
+    assert win._specialty_panel.parentWidget() is not host
+
+
+# ---------------------------------------------------------------------------
+# Rules 3 and 4 -- it follows the location box, and arriving is cheap
+# ---------------------------------------------------------------------------
+def test_it_is_built_for_the_location_box(win, no_real_builds):
+    _goto(win)
+    panel = win._sky_panel
+    win.astro_loc.setText("KJFK")
+    panel.aim(force=True)
+    assert no_real_builds, "no build was asked for"
+    loc, where = no_real_builds[-1]
+    assert loc == "KJFK"
+    assert where is not None and abs(where[0] - 40.6) < 1.0, where
+
+
+def test_arriving_again_does_not_rebuild(win, no_real_builds):
+    _goto(win)
+    panel = win._sky_panel
+    win.astro_loc.setText("KVPC")
+    panel.aim(force=True)
+    n = len(no_real_builds)
+    for _ in range(3):
+        panel.aim()                    # what every rehome does
+    assert len(no_real_builds) == n, "arriving at the tab rebuilt the page"
+
+
+def test_a_new_location_does_rebuild(win, no_real_builds):
+    _goto(win)
+    panel = win._sky_panel
+    win.astro_loc.setText("KVPC")
+    panel.aim(force=True)
+    n = len(no_real_builds)
+    win.astro_loc.setText("KSEA")
+    panel.aim()
+    assert len(no_real_builds) == n + 1, "moving the observer did not rebuild"
+
+
+def test_a_stale_page_rebuilds(win, no_real_builds):
+    _goto(win)
+    panel = win._sky_panel
+    win.astro_loc.setText("KVPC")
+    panel.aim(force=True)
+    n = len(no_real_builds)
+    # the payload's clock window still COVERS now; what has rotted is where
+    # "now" sits on the rail, which is what the age check is about
+    panel._built_at = time.time() - G.LiveSkyPanel.MAX_AGE_S - 1
+    panel.aim()
+    assert len(no_real_builds) == n + 1, "a stale page was left on screen"
+
+
+def test_one_build_at_a_time(win, no_real_builds):
+    """A reader tabbing through airport codes must not queue six builds."""
+    _goto(win)
+    panel = win._sky_panel
+    panel._proc = QProcess(panel)      # pretend a build is running
+    try:
+        n = len(no_real_builds)
+        panel.aim("KORD", force=True)
+        panel.aim("KDEN", force=True)
+        assert len(no_real_builds) == n, "a second build started"
+        assert panel._pending == "KDEN", "only the LAST ask should survive"
+    finally:
+        panel._proc = None
+
+
+def test_a_build_that_cannot_start_releases_the_guard(win):
+    """QProcess emits errorOccurred and NOT finished when a process fails to
+    start, so the one-at-a-time guard has to be released from there too --
+    otherwise a missing interpreter costs the tab its map for the rest of
+    the session, and nothing ever tries again."""
+    _goto(win)                      # the panel is made on first arrival
+    panel = win._sky_panel
+    # a REAL QProcess, never started: the guard's teardown calls deleteLater
+    # on whatever is in _proc, and a stand-in that cannot would be testing
+    # the stand-in
+    panel._proc = QProcess(panel)
+    panel._pending = "KORD"
+    panel._failed_to_start()
+    assert panel._proc is None, "the guard latched on"
+    assert panel._pending is None
+    # ...and the panel can build again
+    n = len(_BUILDS)
+    panel.aim("KVPC", force=True)
+    assert len(_BUILDS) == n + 1
+
+
+# ---------------------------------------------------------------------------
+# Rule 5 -- not during construction
+# ---------------------------------------------------------------------------
+def test_nothing_is_built_before_the_window_is_up(win, monkeypatch):
+    """The gate the storm globe uses, on the sky too: _apply_specialty_mode
+    fires while the sub-tab strip is still being filled."""
+    monkeypatch.setattr(win, "_globe_tab_ready", False, raising=False)
+    assert win._space_sky_host(TAB) is False
+
+
+def test_only_space_and_astro_gets_it(win):
+    for other in ("Climate", "Tropical", "Aviation", "Snow"):
+        assert win._space_sky_host(other) is False

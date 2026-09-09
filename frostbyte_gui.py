@@ -4854,6 +4854,194 @@ class StormGlobeWindow(QWidget):
         super().closeEvent(ev)
 
 
+class LiveSkyPanel(QWidget):
+    """The Space & Astro tab's map: the sky over the user's own spot.
+
+    THE TAB'S MAP IS THE SKY NOW, the way Tropical's is the storm globe and
+    Satellite & Radar's is the imagery globe. The shared picker's job on
+    this tab was to answer "where" — click to set the Astro location, click
+    a pole for the aurora disc — and this answers it with the actual sky
+    over that spot, an earth beside it you can drag the observer around on,
+    and a rail that runs the whole thing forward a day. The picker is one
+    button away (the rail's 🗺 Picker toggle, beside Hide map) for the two
+    things it still does better: naming an aurora hemisphere, and filling
+    the location box without typing.
+
+    WHY IT IS CHEAP ENOUGH TO BE THE DEFAULT. The page is SELF-CONTAINED and
+    static once built: no overlay wire, no refresh loop, no subprocess left
+    running — which is the whole difference from the two globes above, both
+    of which carry live raster layers on their own clocks. What it costs is
+    one build (a couple of seconds, mostly writing 10 MB of coastlines) and
+    then a file:// load. So it is built LAZILY on first arrival and reused
+    until it goes stale. It also needs no NETWORK: ephem, the star catalogue
+    and the coastlines are all on disk, which is a thing none of the other
+    three embedded maps can say.
+
+    WHAT MAKES IT STALE. The payload's clock window runs ±24 h about the
+    build, so an old page still DRAWS correctly — what rots is where "now"
+    sits on the rail. An hour is the tolerance: past that the rail's now
+    mark is visibly wrong, and the rebuild is cheap.
+    """
+
+    # How old the built page may be before arriving at the tab rebuilds it.
+    # See the class note: the page stays correct much longer than this, it
+    # just stops being about NOW.
+    MAX_AGE_S = 3600
+
+    def __init__(self, owner=None):
+        super().__init__()
+        self._owner = owner
+        self._proc = None          # the build, when one is running
+        self._path = ""            # the page on screen
+        self._built_for = None     # (lat, lon) it was built for
+        self._built_at = 0.0
+        self._pending = None       # a location asked for mid-build
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(8, 4, 8, 4)
+        self.status = QLabel("starting…")
+        self.status.setObjectName("Muted")
+        bar.addWidget(self.status)
+        bar.addStretch(1)
+        self._refresh = QPushButton("⟳ Now")
+        self._refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh.setToolTip(
+            "Rebuild the sky for this instant. The page already covers ±24 h "
+            "on its own rail — this is for when it has been open long enough "
+            "that 'now' has moved off it.")
+        self._refresh.clicked.connect(lambda: self.aim(self._loc_text(),
+                                                       force=True))
+        bar.addWidget(self._refresh)
+        lay.addLayout(bar)
+
+        self._view = QWebEngineView()
+        _prof = _fb_web_profile()
+        if _prof is not None and QWebEnginePage is not None:
+            self._page = QWebEnginePage(_prof, self._view)
+            self._view.setPage(self._page)
+        try:
+            # The meso pane's white-flash cure: an empty QWebEngineView
+            # paints white until the document it holds has a background.
+            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                      # noqa: BLE001
+            pass
+        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        lay.addWidget(self._view, 1)
+
+    # -- what it is looking at ---------------------------------------------
+    def _loc_text(self):
+        """The Astro row's location box, which is the tab's idea of 'here'.
+
+        Read fresh every time rather than cached: it is the same field the
+        Astro / Live Sky / Sun Map rows run on, so the sky follows whatever
+        the reader last typed there without a second control to keep in
+        step."""
+        w = getattr(self._owner, "astro_loc", None)
+        try:
+            return (w.text() or "").strip() if w is not None else ""
+        except RuntimeError:
+            return ""
+
+    def aim(self, location=None, force=False):
+        """Point the panel at `location`, building the page if it must.
+
+        Cheap when nothing has moved: the same spot inside the freshness
+        window is already on screen, and arriving at the tab must not cost a
+        rebuild every time.
+        """
+        if not HAVE_WEBENGINE:
+            return
+        loc = (location or self._loc_text() or "").strip()
+        where = None
+        try:
+            import fb_space_sky
+            where = fb_space_sky.resolve(loc)
+        except Exception as e:                                 # noqa: BLE001
+            logging.info("live sky: %s", e)
+        key = (round(where[0], 3), round(where[1], 3)) if where else None
+        fresh = (time.time() - self._built_at) < self.MAX_AGE_S
+        if (not force and self._path and key == self._built_for and fresh):
+            return
+        if self._proc is not None:
+            self._pending = loc          # one build at a time; see _done
+            return
+        self._build(loc, where)
+
+    def _build(self, loc, where):
+        from PyQt6.QtCore import QProcess
+        script = SCRIPT_FILES.get("space_sky")
+        if not (script and os.path.exists(script)):
+            self.status.setText("fb_space_sky.py not found")
+            return
+        out_dir = os.path.join(PREVIEW_ROOT, "space",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            self.status.setText(f"cannot write the preview dir ({e})")
+            return
+        self.status.setText(
+            "building the sky over " + (where[2] if where else "here") + "…")
+        proc = QProcess(self)
+        self._proc = proc
+        self._want = where
+        args = [os.path.abspath(script), out_dir]
+        if loc:
+            args.append(loc)
+        proc.finished.connect(lambda code, _st: self._done(code, out_dir))
+        # A process that fails to START emits errorOccurred and NOT finished,
+        # so without this the one-build-at-a-time guard latches on forever
+        # and the panel never builds again -- a missing interpreter would
+        # cost the tab its map for the rest of the session.
+        proc.errorOccurred.connect(lambda _e: self._failed_to_start())
+        proc.start(sys.executable, args)
+
+    def _failed_to_start(self):
+        """The build never ran. Release the guard so the next ask can try."""
+        if self._proc is None:
+            return                      # finished() got here first
+        try:
+            self._proc.deleteLater()
+        except RuntimeError:
+            pass
+        self._proc = None
+        self._pending = None
+        self.status.setText("the sky build could not start — see the Engine log")
+        logging.warning("live sky: the build process failed to start")
+
+    def _done(self, code, out_dir):
+        proc, self._proc = self._proc, None
+        try:
+            proc.deleteLater()
+        except RuntimeError:
+            pass                        # the C++ half went first
+        path = os.path.join(out_dir, "live_sky.html")
+        if code != 0 or not os.path.exists(path):
+            self.status.setText("the sky build failed — see the Engine log")
+            logging.warning("live sky: build exited %s", code)
+            return
+        self._path = path
+        self._built_for = ((round(self._want[0], 3), round(self._want[1], 3))
+                           if self._want else None)
+        self._built_at = time.time()
+        self.status.setText(
+            (self._want[2] if self._want else "the sky") +
+            " · drag to look around · click the earth to move")
+        try:
+            self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("live sky: load failed (%s)", e)
+        if self._pending is not None:
+            # A location was typed while this build was running. Take the
+            # LAST one asked for and nothing in between -- a reader tabbing
+            # through airport codes must not queue six builds.
+            nxt, self._pending = self._pending, None
+            self.aim(nxt, force=True)
+
+
 class SatRadGlobePanel(QWidget):
     """The Satellite & Radar tab's globe: the mesoanalysis pane's idea,
     applied to the imagery tab.
@@ -23949,6 +24137,46 @@ class WeatherLauncherApp(QMainWindow):
             win.show()
         return True
 
+    def _space_sky_host(self, name):
+        """Put the Live Sky in the Space & Astro tab, built on first arrival.
+
+        The second sub-tab whose map wants to BE something (Tropical was the
+        first, and this follows its shape exactly). The picker's job here was
+        to answer "where"; the sky answers it with what is actually over that
+        spot, and carries its own earth to move the observer on.
+
+        Returns True when the sky owns this tab's map host, so the caller
+        knows not to send the shared picker into it as well. False whenever
+        the reader has asked for the picker back — that flag is the one thing
+        that overrides the default.
+        """
+        if name != "Space & Astro" or not HAVE_WEBENGINE:
+            return False
+        if not getattr(self, "_space_sky_wanted", True):
+            return False              # the reader asked for the picker
+        if not getattr(self, "_globe_tab_ready", False):
+            # Same gate the storm globe uses, for the same reason: nothing
+            # may build a QWebEngineView while the launcher is still being
+            # constructed (_apply_specialty_mode fires during setup), and no
+            # GUI test that merely stands a launcher up should pay for a
+            # 10 MB page and a web process it never looks at.
+            return False
+        host = self._specialty_rail_hosts.get("Space & Astro")
+        if host is None:
+            return False
+        panel = getattr(self, "_sky_panel", None)
+        if panel is None:
+            panel = self._sky_panel = LiveSkyPanel(self)
+        if panel.parentWidget() is not host:
+            host.layout().addWidget(panel, 1)
+            panel.show()
+        # Arriving at the tab is what aims it. Cheap when nothing moved --
+        # aim() returns immediately for the same spot inside its freshness
+        # window -- and it is what makes the sky follow the Astro row's
+        # location box without a second control to keep in step.
+        panel.aim()
+        return True
+
     def _rehome_specialty_map(self):
         """Put the hub map where the current sub-tab wants it.
 
@@ -23968,8 +24196,24 @@ class WeatherLauncherApp(QMainWindow):
         if panel is None or card is None:
             return
         name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
-        globe = self._tropical_globe_host(name)
+        globe = self._tropical_globe_host(name) or self._space_sky_host(name)
         host = self._specialty_rail_hosts.get(name)
+        # ...and where the sky is NOT owning Space & Astro (the reader asked
+        # for the picker back), the panel has to come off the host or it
+        # would sit above the picker it was swapped for.
+        sky = getattr(self, "_sky_panel", None)
+        if sky is not None and (name != "Space & Astro" or not globe):
+            try:
+                # hide() as well as setParent(None). Qt does hide a widget as
+                # part of reparenting it to nothing, but a parentless VISIBLE
+                # widget is a top-level WINDOW -- and a stray sky window
+                # popping up behind the launcher every time you leave the tab
+                # is not a failure worth relying on documented behaviour to
+                # avoid. It is re-shown by _space_sky_host on the way back.
+                sky.setParent(None)
+                sky.hide()
+            except RuntimeError:
+                pass
         if globe:
             # Tropical's map IS the storm globe now. Sending the picker into
             # the same host would stack two world maps in one column, so it
@@ -24065,6 +24309,31 @@ class WeatherLauncherApp(QMainWindow):
         _held["b"] = tog
         tog.setToolTip("Hide the map and give the whole tab to the controls")
         left.addWidget(tog, 0)
+        # SPACE & ASTRO'S MAP IS THE SKY, and this is the way back to the
+        # picker. A page-level control, so it sits beside Hide map rather
+        # than inside either view: the picker is shared by eight sub-tabs
+        # and cannot grow a button that means something on only one of
+        # them, and a button inside the sky panel would disappear with the
+        # thing it is meant to bring back.
+        if name == "Space & Astro":
+            _sw = {}
+
+            def _swap(_=False):
+                self._space_sky_wanted = not getattr(
+                    self, "_space_sky_wanted", True)
+                b = _sw.get("b")
+                if b is not None:
+                    b.setText("🗺 Picker" if self._space_sky_wanted
+                              else "🔭 Sky")
+                self._rehome_specialty_map()
+
+            swap = _btn("🗺 Picker", _swap, width=92, kind="outline")
+            swap.setToolTip(
+                "Swap the sky for the shared picker — the aurora hemisphere "
+                "discs and click-to-set-location. Press it again to come "
+                "back to the sky.")
+            _sw["b"] = swap
+            left.addWidget(swap, 0)
         self._specialty_rail_hosts[name] = host
         self._specialty_rail_cards[name] = card
         return col
@@ -24956,6 +25225,12 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(_bold("Astro"))
         self.astro_loc = _entry("ICAO or Lat/Lon (e.g., 34.1/-84.8)"); r.addWidget(self.astro_loc)
         _LazyCompleter(self.astro_loc, _world_airport_items, self)
+        # The tab's map is the sky over this spot, so it follows this box.
+        # editingFinished and not textChanged: the latter fires on every
+        # keystroke and would spawn a build per character of "KVPC".
+        self.astro_loc.editingFinished.connect(
+            lambda: (getattr(self, "_sky_panel", None)
+                     and self._sky_panel.aim()))
         self.astro_date = _entry("Date YYYYMMDD (opt)", width=150); r.addWidget(self.astro_date)
         self._wire_date_entry(self.astro_date, "%Y%m%d")
         r.addWidget(self._date_btn(self.astro_date, "%Y%m%d"))

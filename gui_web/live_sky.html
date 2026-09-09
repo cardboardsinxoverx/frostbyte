@@ -180,7 +180,15 @@ if (!D) { /* FB.payload has put the error on the page */ } else {
 var DEG = Math.PI / 180, RAD = 180 / Math.PI;
 var CK = D.clock;
 var T = CK.now;                         /* the instant on screen */
-var OBS = {lat: 34.1, lon: -84.8};      /* moved by clicking the earth */
+/* WHERE THE PAGE OPENS. The builder puts the reader's own location here
+   when it was given one, and the fallback is only for a page built without
+   one -- it is not a default anybody should be looking at. Nothing in the
+   astronomy depends on this: the payload is RA/Dec and answers for the
+   whole planet, so this is a camera position and the earth pane can move
+   it anywhere. */
+var OBS = (D.observer && isFinite(D.observer.lat) && isFinite(D.observer.lon))
+  ? {lat: +D.observer.lat, lon: +D.observer.lon}
+  : {lat: 34.1, lon: -84.8};
 var LOOK = {az: 180, alt: 20, fov: 75}; /* the horizon camera */
 var MODE = "horizon";
 var LY = {stars: true, lines: true, dso: true, planets: true,
@@ -1203,9 +1211,15 @@ function redraw() {
   renderCard();
   renderUpNext();
   railSync();
+  var ll = Math.abs(OBS.lat).toFixed(2) + "°" + (OBS.lat >= 0 ? "N" : "S") +
+           "  " + Math.abs(OBS.lon).toFixed(2) + "°" + (OBS.lon >= 0 ? "E" : "W");
+  /* the NAME while the pin is still where the builder put it, and the
+     bare lat/lon once the reader has dragged it somewhere that has none */
+  var home = D.observer &&
+             Math.abs(OBS.lat - D.observer.lat) < 1e-6 &&
+             Math.abs(OBS.lon - D.observer.lon) < 1e-6;
   document.getElementById("obs").textContent =
-    Math.abs(OBS.lat).toFixed(2) + "°" + (OBS.lat >= 0 ? "N" : "S") +
-    "  " + Math.abs(OBS.lon).toFixed(2) + "°" + (OBS.lon >= 0 ? "E" : "W");
+    (home && D.observer.label ? D.observer.label + "   " : "") + ll;
   var sa = sunAlt(T, OBS);
   document.getElementById("suninfo").textContent =
     "Sun " + sa.toFixed(1) + "° " +

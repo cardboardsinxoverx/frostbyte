@@ -278,12 +278,37 @@ def _unwrap(vals, period):
     return out
 
 
-def sky_payload(t0=None, progress=None):
+def resolve(location=None):
+    """`location` as (lat, lon, label), or None.
+
+    Through astro.resolve_location, so an ICAO, a place name and a
+    "34.1/-84.8" pair all mean here what they mean in every other row of
+    the tab -- and so a location that does not resolve fails the same way.
+    """
+    if not location:
+        return None
+    try:
+        import astro
+        lat, lon, label, _slug = astro.resolve_location(location)
+        return float(lat), float(lon), str(label)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: cannot resolve %r (%s)", location, e)
+        return None
+
+
+def sky_payload(t0=None, progress=None, location=None):
     """Every moving thing in RA/Dec across the window, plus the fixed sky.
 
-    Nothing here knows where the observer is, which is the point: this same
-    payload answers for every spot on the planet, and the page is what
-    turns it into a horizon.
+    NOTHING IN THE ASTRONOMY KNOWS WHERE THE OBSERVER IS, which is the
+    point: this same payload answers for every spot on the planet, and the
+    page is what turns it into a horizon.
+
+    `location` therefore does not change one number here. It sets where the
+    page OPENS -- the pin the earth starts with and the horizon the first
+    frame is drawn for -- and the reader can still drag it anywhere. That
+    separation is worth keeping: it means the tab can open on the user's own
+    sky without the payload becoming specific to it, and a page mailed to
+    someone else is still a page about the whole planet.
     """
     import ephem
     times, clock = _grid(t0)
@@ -437,14 +462,21 @@ def sky_payload(t0=None, progress=None):
     if progress:
         progress(0.80, "Computing the terminator…")
     import fb_space_web
+    where = resolve(location)
     return fb_web_assets.clean({
         "meta": {
-            "title": "Live Sky — the dome and the earth on one clock",
+            "title": ("Live Sky — " + where[2] if where
+                      else "Live Sky — the dome and the earth on one clock"),
             "subtitle": ("Positions by PyEphem · star, asterism and deep-sky "
                          "catalogs from astro.py · click the earth to move "
                          "the observer"),
             "stamp": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
         },
+        # Where the page OPENS, not what it is about -- see the docstring.
+        # Absent when nothing resolved, and the page keeps its own default
+        # rather than being handed a lat/lon nobody asked for.
+        "observer": ({"lat": round(where[0], 4), "lon": round(where[1], 4),
+                      "label": where[2]} if where else None),
         "theme": fb_meso_web.theme(),
         "clock": clock,
         "sun": sun,
@@ -462,13 +494,13 @@ def sky_payload(t0=None, progress=None):
     })
 
 
-def emit(out_dir, basename=BASENAME, t0=None, progress=None):
+def emit(out_dir, basename=BASENAME, t0=None, progress=None, location=None):
     """Write `<out_dir>/<basename>.html` and return the path."""
     os.makedirs(out_dir, exist_ok=True)
     return fb_web_assets.bake(
         os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
         os.path.join(out_dir, basename + ".html"),
-        sky_payload(t0, progress), "__FB_SKY_DATA__",
+        sky_payload(t0, progress, location), "__FB_SKY_DATA__",
         assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
                 "__FB_BORDERS_JS__": fb_web_assets.borders_js()})
 
@@ -476,6 +508,7 @@ def emit(out_dir, basename=BASENAME, t0=None, progress=None):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     _out = sys.argv[1] if len(sys.argv) > 1 else "."
+    _loc = sys.argv[2] if len(sys.argv) > 2 else None
 
     def _say(f, msg):
         print(f"PROGRESS {f:.2f} {msg}", flush=True)
@@ -491,4 +524,4 @@ if __name__ == "__main__":
         print("\U0001f310 Interactive: " + path, flush=True)
         return path
 
-    _done(emit(_out, progress=_say))
+    _done(emit(_out, progress=_say, location=_loc))
