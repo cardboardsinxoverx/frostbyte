@@ -25,6 +25,7 @@ BUFKIT field is not the same string. The join is the payload's own `icao`;
 getting that wrong is a map where the models silently stop appearing.
 """
 import os
+import time
 
 import pytest
 
@@ -38,10 +39,18 @@ import fb_pickmap as pm                                     # noqa: E402
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
 
-# One real AWC record, trimmed to the fields the model draws.
+# One real AWC record, trimmed to the fields the model draws. Only the two
+# clock fields are ours: [fetch_obs] drops a report older than three hours,
+# so a hardcoded observation time makes this record stale the day after it is
+# written and takes every test that expects it to SURVIVE the freshness
+# filter down with it. Pinning them to the clock at import keeps the fixture
+# a fresh report on any day; everything else is the record as it arrived, and
+# the decode tests assert against those values.
+_OBS_TIME = int(time.time()) - 1500             # a SPECI, 25 minutes old
 PHLI = {
-    "icaoId": "PHLI", "obsTime": 1788852300,
-    "reportTime": "2026-09-08T07:25:00.000Z",
+    "icaoId": "PHLI", "obsTime": _OBS_TIME,
+    "reportTime": time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                                time.gmtime(_OBS_TIME)),
     "temp": 26.1, "dewp": 24.4, "wdir": 130, "wspd": 48, "wgst": 63,
     "visib": 3, "altim": 998.1, "wxString": "-RA BR", "lat": 21.9805,
     "lon": -159.3386, "elev": 32, "name": "Lihue Arpt, HI, US",
@@ -175,7 +184,6 @@ def test_a_stale_report_is_dropped_rather_than_drawn(monkeypatch):
 
 
 def test_the_freshest_report_per_station_is_the_one_kept(monkeypatch):
-    import time
     now = int(time.time())
     rows = [dict(PHLI, obsTime=now - 3000, temp=10.0),
             dict(PHLI, obsTime=now - 120, temp=20.0)]
