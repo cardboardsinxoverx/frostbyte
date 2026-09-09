@@ -240,7 +240,9 @@ def test_the_map_can_still_be_hidden(win):
     btns = [b for b in page.findChildren(QPushButton)
             if b.text() in ("Hide map", "Show map")]
     assert btns, "no map toggle on a rail tab"
-    tog, host = btns[0], win._specialty_rail_hosts["Tropical"]
+    # the PANE, not the view inside it: the map area grew a Generate bar
+    # under the map (see _build_specialty_rail), and Hide map takes both
+    tog, host = btns[0], win._specialty_rail_panes["Tropical"]
     assert not host.isHidden()
     tog.click()
     assert host.isHidden(), "Hide map did not hide the map"
@@ -277,7 +279,7 @@ def _toggle_btn(win, name):
     page = win.specialty_subtabs.currentWidget()
     btn = [b for b in page.findChildren(QPushButton)
            if b.text() in ("Hide map", "Show map")][0]
-    if win._specialty_rail_hosts[name].isHidden():
+    if win._specialty_rail_panes[name].isHidden():
         btn.click()
         QApplication.processEvents()
     return btn
@@ -340,7 +342,7 @@ def test_the_wide_layout_keeps_the_form(win):
 def test_the_toggle_round_trips_on_every_tab(win):
     for name in ALL:
         tog = _toggle_btn(win, name)
-        host = win._specialty_rail_hosts[name]
+        host = win._specialty_rail_panes[name]
         assert not host.isHidden(), name
         tog.click()
         QApplication.processEvents()

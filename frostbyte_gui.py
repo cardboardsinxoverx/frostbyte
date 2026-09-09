@@ -933,6 +933,17 @@ def build_stylesheet():
        the card — the range slider's line is 185px of slider in a 254px row,
        and the other 69px read as a mystery box. */
     QWidget#Row {{ background: transparent; }}
+    /* THE ROW THE GENERATE UNDER THE DISPLAY WILL RUN. Its button moved out
+       from beside it, so the row has to say for itself that it is the one
+       selected -- otherwise the reader is matching a button's text against
+       four look-alike rows. A left rule and a wash rather than a border: a
+       border would move every field in the row by a pixel as the selection
+       changed, which reads as the layout twitching. */
+    QWidget#Row[activeRow="true"] {{
+        background: rgba(0, 191, 255, 0.10);
+        border-left: 3px solid {C('cyan')};
+    }}
+    QWidget#Row[activeRow="false"] {{ border-left: 3px solid transparent; }}
     /* Section header accent tick + card-level plain-English hint. */
     QFrame#AccentTick {{ background-color: {C('cyan')}; border-radius: 1px; }}
     QLabel#SectionHint {{ color: {C('text_faint')}; font-size: 11px; }}
@@ -24852,6 +24863,100 @@ class WeatherLauncherApp(QMainWindow):
             panel.raise_()
             panel.activateWindow()
 
+    # ------------------------------------------------------------------
+    # Generate, moved out from under the rail
+    # ------------------------------------------------------------------
+    # A Generate in the sidebar is a button whose result appears somewhere
+    # else. Under the product display it is a button beside the thing it
+    # makes, which is what Evan asked for -- and it means ONE button in ONE
+    # place rather than one per row scattered down a column.
+    #
+    # The rows keep their inputs; what they lose is their button. Clicking
+    # a row makes it the active one, and the bar's Generate says which row
+    # it will run so the pairing is never a guess.
+    def _register_run_row(self, tab, row, label, handler):
+        """Say that `row`'s Generate lives under the display now."""
+        if row is None:
+            return
+        self._run_rows.setdefault(tab, []).append((row, label, handler))
+        row.installEventFilter(self)
+        for kid in row.findChildren(QWidget):
+            # A click on a LABEL inside the row is still a click on the row.
+            # Fields and combos are left alone -- an event filter that ate
+            # their presses would break typing in them.
+            if isinstance(kid, QLabel):
+                kid.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.MouseButtonPress:
+            for tab, rows in getattr(self, "_run_rows", {}).items():
+                for i, (row, _lab, _fn) in enumerate(rows):
+                    if obj is row or (row is not None
+                                      and row.isAncestorOf(obj)):
+                        self._set_active_run_row(tab, i)
+                        return False        # never consume; the row still works
+        return super().eventFilter(obj, ev)
+
+    def _set_active_run_row(self, tab, idx):
+        rows = self._run_rows.get(tab) or []
+        if not (0 <= idx < len(rows)):
+            return
+        self._active_run_row[tab] = idx
+        for i, (row, _lab, _fn) in enumerate(rows):
+            if row is None:
+                continue
+            row.setProperty("activeRow", i == idx)
+            # A dynamic property does not restyle by itself.
+            row.style().unpolish(row)
+            row.style().polish(row)
+        self._sync_run_bar(tab)
+
+    def _sync_run_bar(self, tab):
+        """Point the bar's button at whichever row is active."""
+        bar = self._specialty_action_bars.get(tab)
+        rows = self._run_rows.get(tab) or []
+        if bar is None or not rows:
+            return
+        widget, _lay = bar
+        btn = getattr(self, "_run_btns", {}).get(tab)
+        if btn is None:
+            return
+        idx = self._active_run_row.get(tab, 0)
+        idx = idx if 0 <= idx < len(rows) else 0
+        btn.setText("⟳ Generate " + rows[idx][1])
+        widget.show()
+
+    def _run_active_row(self, tab):
+        rows = self._run_rows.get(tab) or []
+        if not rows:
+            return
+        idx = self._active_run_row.get(tab, 0)
+        idx = idx if 0 <= idx < len(rows) else 0
+        rows[idx][2]()
+
+    def _build_run_bar(self, tab):
+        """The Generate that lives under the product display."""
+        bar = self._specialty_action_bars.get(tab)
+        rows = self._run_rows.get(tab) or []
+        if bar is None or not rows:
+            return
+        _widget, lay = bar
+        btn = _btn("⟳ Generate", lambda _=False, t=tab: self._run_active_row(t),
+                   width=190)
+        btn.setToolTip(
+            "Make the product for the row highlighted in the rail. Click a "
+            "different row to point this at it — the button always says "
+            "which one it will run.")
+        if not hasattr(self, "_run_btns"):
+            self._run_btns = {}
+        self._run_btns[tab] = btn
+        lay.addWidget(btn, 0)
+        hint = QLabel("the highlighted row in the rail")
+        hint.setObjectName("Muted")
+        lay.addWidget(hint, 0)
+        lay.addStretch(1)
+        self._set_active_run_row(tab, 0)
+
     def _rehome_specialty_map(self):
         """Put the hub map where the current sub-tab wants it.
 
@@ -24872,6 +24977,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         name = self._sub_tab_name(getattr(self, "specialty_subtabs", None))
         globe = self._tropical_globe_host(name) or self._space_sky_host(name)
+        # the VIEW: the picker is parented beside the map, never over the
+        # Generate bar under it
         host = self._specialty_rail_hosts.get(name)
         # ...and where the sky is NOT owning Space & Astro (the reader asked
         # for the picker back), the panel has to come off the host or it
@@ -24965,9 +25072,30 @@ class WeatherLauncherApp(QMainWindow):
         # is one panel for all eight sub-tabs, so it MOVES rather than being
         # duplicated -- fb_pickmap is a QPainter widget (it left QWebEngine
         # deliberately), so reparenting it costs nothing and reloads nothing.
+        # THE HOST IS NOW TWO THINGS: the view, and the bar under it.
+        #
+        # Evan: "I don't need a confusing Generate button anymore in the
+        # sidebar either, that should be placed under the display of the
+        # product in the GUI." A Generate in the rail is a button whose
+        # result appears somewhere else; under the display it is a button
+        # beside the thing it makes. The bar stays put whatever is in the
+        # view above it -- the picker, one of the web pages, or a docked
+        # product -- so the control does not move around under the reader.
         host = QWidget()
-        hv = QVBoxLayout(host)
+        houter = QVBoxLayout(host)
+        houter.setContentsMargins(0, 0, 0, 0)
+        houter.setSpacing(0)
+        view = QWidget()
+        hv = QVBoxLayout(view)
         hv.setContentsMargins(0, 0, 0, 0)
+        houter.addWidget(view, 1)
+        actions = QWidget()
+        av = QHBoxLayout(actions)
+        av.setContentsMargins(PAD_M, PAD_S, PAD_M, PAD_S)
+        av.setSpacing(PAD_S)
+        self._specialty_action_bars[name] = (actions, av)
+        houter.addWidget(actions, 0)
+        actions.hide()          # shown only where a tab has registered rows
         outer.addWidget(host, 1)
         # The button has to exist before the handler can rename it and the
         # handler before _btn can bind it, so the handler reaches its own
@@ -25009,7 +25137,10 @@ class WeatherLauncherApp(QMainWindow):
                 "back to the sky.")
             _sw["b"] = swap
             left.addWidget(swap, 0)
-        self._specialty_rail_hosts[name] = host
+        # The map, the web pages and any docked product go in the VIEW; the
+        # action bar is not something they may cover.
+        self._specialty_rail_hosts[name] = view
+        self._specialty_rail_panes[name] = host
         self._specialty_rail_cards[name] = card
         return col
 
@@ -25034,7 +25165,9 @@ class WeatherLauncherApp(QMainWindow):
         """
         card = self._specialty_rail_cards.get(name)
         rail = self._specialty_rail_scrolls.get(name)
-        host = self._specialty_rail_hosts.get(name)
+        # the PANE: Hide map takes the Generate bar with it
+        host = (self._specialty_rail_panes.get(name)
+                or self._specialty_rail_hosts.get(name))
         outer = self._specialty_rail_outers.get(name)
         if card is None or rail is None or host is None:
             return
@@ -25259,7 +25392,28 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
                                      "Windrose", "Space & Astro", "Climate",
                                      "Hydrology", "Snow")
+        # TWO REGISTRIES, and the difference matters.
+        #
+        #   _specialty_rail_hosts  where the map, the web pages and any
+        #                          docked product get PARENTED. It keeps
+        #                          that meaning, which is what every caller
+        #                          and every test already uses it for.
+        #   _specialty_rail_panes  that, plus the Generate bar under it.
+        #                          This is what Hide map shows and hides --
+        #                          hiding only the view would leave a
+        #                          Generate bar floating over an empty
+        #                          column.
+        #
+        # Docking targets the host and not the pane, because dock() hides
+        # the other occupants of whatever it is put into, and the Generate
+        # bar is not something a product may cover.
         self._specialty_rail_hosts = {}
+        self._specialty_rail_panes = {}
+        self._specialty_action_bars = {}
+        # Rows whose Generate has moved under the product display:
+        # tab -> [(row widget, label, handler), ...]. See _wire_run_rows.
+        self._run_rows = {}
+        self._active_run_row = {}
         self._specialty_rail_cards = {}
         self._specialty_rail_scrolls = {}
         self._specialty_rail_outers = {}
@@ -25920,7 +26074,7 @@ class WeatherLauncherApp(QMainWindow):
             "saved: press 💾 in the viewer, or turn this off, to get a file.")
         r.addWidget(self.astro_interactive)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_astro, width=60))
+        # Generate lives under the product display now (see _build_run_bar).
         # The same sky, running: one dome panel on a clock instead of a poster
         # of one instant. Ignores the Date/Time boxes — it opens on now, and the
         # window's own transport is what moves it.
@@ -25956,6 +26110,8 @@ class WeatherLauncherApp(QMainWindow):
             "picker.")
         r.addWidget(skyweb_b)
         self._specialty_named_rows["astro"] = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(), "Astro",
+                               self.on_run_astro)
 
         spacewx.addWidget(_section_header(
             "Space Weather & Radio",
@@ -25974,7 +26130,6 @@ class WeatherLauncherApp(QMainWindow):
         self.spacewx_lon0 = _entry("Lon at top (dflt auto)", width=150)
         r.addWidget(self.spacewx_lon0)
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_space_wx, width=60))
         # The polar discs, on a sphere you can spin off. The same OVATION
         # grid the PNG projects — plus MUF, foF2 and D-RAP as switchable
         # layers over the same coastlines, because "is the aurora coming"
@@ -25990,6 +26145,8 @@ class WeatherLauncherApp(QMainWindow):
             "boxes: the camera is the picker.")
         r.addWidget(aurora_globe_b)
         self._specialty_aurora_row = r.parentWidget()
+        self._register_run_row("Space & Astro", r.parentWidget(),
+                               "Aurora disc", self.on_run_space_wx)
 
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
         r = _hrow(spacewx, flow=True)
@@ -25999,7 +26156,8 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(QLabel("swx = solar-wind/Kp/X-ray dashboard · "
                            "bands = HF band conditions"))
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_space_wx_chart, width=60))
+        self._register_run_row("Space & Astro", r.parentWidget(),
+                               "Space weather", self.on_run_space_wx_chart)
         swxweb_b = _btn("📈 Dashboard (web)", self.on_run_space_dash,
                         width=156, kind="outline")
         swxweb_b.setToolTip(
@@ -26019,7 +26177,9 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(QLabel("muf/fof2 = usable freq · drap = HF blackout · "
                            "grayline = terminator DX"))
         r.addStretch(1)
-        r.addWidget(_btn("Generate", self.on_run_radio_hf, width=60))
+        self._register_run_row("Space & Astro", r.parentWidget(),
+                               "HF propagation", self.on_run_radio_hf)
+        self._build_run_bar("Space & Astro")
 
         # --- Climate & Teleconnections (the slow modes that steer weeks-seasons)
         clim = sub_pages["Climate"]

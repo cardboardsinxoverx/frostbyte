@@ -760,6 +760,88 @@ def test_surface_leaves_a_docked_window_where_it_is(win, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Generate, moved out from under the rail
+# ---------------------------------------------------------------------------
+def test_the_rows_no_longer_carry_their_own_generate(win):
+    """Evan: "I don't need a confusing Generate button anymore in the
+    sidebar." A Generate in the rail is a button whose result appears
+    somewhere else."""
+    _goto(win)
+    from PyQt6.QtWidgets import QPushButton
+    rows = win._run_rows.get(TAB) or []
+    assert rows, "no rows were registered"
+    for row, label, _fn in rows:
+        strays = [b for b in row.findChildren(QPushButton)
+                  if b.text().strip() == "Generate"]
+        assert not strays, f"{label} still has a Generate in the rail"
+
+
+def test_one_generate_under_the_display_says_what_it_runs(win):
+    _goto(win)
+    btn = win._run_btns[TAB]
+    bar, _lay = win._specialty_action_bars[TAB]
+    assert not bar.isHidden(), "the action bar never showed"
+    rows = win._run_rows[TAB]
+    for i, (_row, label, _fn) in enumerate(rows):
+        win._set_active_run_row(TAB, i)
+        assert btn.text() == "⟳ Generate " + label, btn.text()
+
+
+def test_clicking_a_row_points_the_button_at_it(win):
+    """Clicking anywhere in a row makes it the active one — that is the
+    whole of the selection, and it must never eat the click, or the fields
+    inside the row would stop working."""
+    from PyQt6.QtCore import QEvent, QPointF, Qt as _Qt
+    from PyQt6.QtGui import QMouseEvent
+    _goto(win)
+    rows = win._run_rows[TAB]
+    target = len(rows) - 1
+    row = rows[target][0]
+    ev = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(4, 4),
+                     _Qt.MouseButton.LeftButton, _Qt.MouseButton.LeftButton,
+                     _Qt.KeyboardModifier.NoModifier)
+    consumed = win.eventFilter(row, ev)
+    assert consumed is False, "the row swallowed the click"
+    assert win._active_run_row[TAB] == target
+    assert win._run_btns[TAB].text().endswith(rows[target][1])
+
+
+def test_the_active_row_is_the_only_one_marked(win):
+    _goto(win)
+    rows = win._run_rows[TAB]
+    win._set_active_run_row(TAB, 2)
+    marked = [i for i, (row, _l, _f) in enumerate(rows)
+              if row.property("activeRow")]
+    assert marked == [2], marked
+
+
+def test_the_button_runs_the_active_rows_handler(win, monkeypatch):
+    _goto(win)
+    rows = win._run_rows[TAB]
+    fired = []
+    patched = [(r, l, (lambda i=i: fired.append(i)))
+               for i, (r, l, _f) in enumerate(rows)]
+    monkeypatch.setitem(win._run_rows, TAB, patched)
+    for i in range(len(patched)):
+        win._set_active_run_row(TAB, i)
+        win._run_active_row(TAB)
+    assert fired == list(range(len(patched))), fired
+
+
+def test_the_generate_bar_is_not_something_a_product_covers(win, tmp_path):
+    """dock() hides the other occupants of what it is put into, so the bar
+    lives OUTSIDE the view — a product must not be able to cover the control
+    that makes the next one."""
+    _goto(win)
+    bar, _lay = win._specialty_action_bars[TAB]
+    win._route_preview_batch([_png(tmp_path, "cover.png")], "Astro")
+    QApplication.processEvents()
+    assert win._product_win.docked
+    assert not bar.isHidden(), "the product covered the Generate bar"
+    win._product_win._back_to_host()
+
+
+# ---------------------------------------------------------------------------
 # Rule 5 -- not during construction
 # ---------------------------------------------------------------------------
 def test_nothing_is_built_before_the_window_is_up(win, monkeypatch):
