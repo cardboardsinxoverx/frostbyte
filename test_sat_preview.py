@@ -359,11 +359,11 @@ def test_an_unarmed_pick_drills_into_the_zone():
     assert panel._geo_panel.ppd > region_ppd        # the whole point
     # The sector the frame IS is no longer a box on it: as a target it only ever
     # lit the box you were standing in, and on a frame that is 86% one sector it
-    # swallowed the cursor everywhere. Its edge is still drawn — that is where
-    # Generate crops, inside the frame's padding — just not as a target.
+    # swallowed the cursor everywhere. Nor is its edge drawn any more — over
+    # live imagery a rectangle inside the frame reads as something IN the
+    # weather. What says where you are is the graticule.
     assert panel._box_item("composite_se") is None
-    assert panel._frame_outline is not None
-    assert not isinstance(panel._frame_outline, sector_map.SectorBoxItem)
+    assert not panel._geo_panel._grat_items[1].path().isEmpty()
     # It still counts as shown by this page, which is what keeps a sync from
     # bouncing straight back out of the frame.
     assert panel._drawn_keys == {"composite_se"}
@@ -487,10 +487,9 @@ def test_an_unarmed_radar_pick_drills_into_the_cell_that_was_clicked():
     assert panel._main.ppd > index_ppd
     assert "drilled in" in panel.crumb.text()
     assert "drilled in" in panel.preview_cap.text()
-    # The cell's own bounds are drawn as an edge — a quadrant cell is in no
-    # catalog, so this is the only place --extent's box is shown — and it is not
-    # a target on the frame it defines.
-    assert panel._frame_outline is not None
+    # A quadrant cell is a target nowhere on the frame it defines — and gets
+    # no edge of its own there either; the crumb says the loop is fetched at
+    # this cell's own extent and the degree labels say where that is.
     assert panel._box_item(key) is None
     # A 3x3 of a 3x3 cell is not a view anyone asked for.
     assert not panel.grid_combo.isEnabled()

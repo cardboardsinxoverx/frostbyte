@@ -5383,7 +5383,11 @@ class SatRadGlobePanel(QWidget):
         self._prewarm = None         # the background globe warm, if running
         self._frames_have = 1        # how many frames that bundle carries
         self._stride_have = 1        # ...and how many buckets apart they sit
+        self._loop_cap = None        # an ask the feed already said it can't fill
+        self._loop_page = None       # the page's own FB_LOOP_STATE, last read
+        self._loop_pass = 0          # chained build passes since the ask moved
         self._sector_blob = None     # the box set the page was last handed
+        self._more_sig = None        # ...and which tail it was streamed
         self._product_have = ""      # which imagery that bundle wears
         self._settle = 0             # polls the view has held still for
         self._settle_box = None
@@ -5623,8 +5627,16 @@ class SatRadGlobePanel(QWidget):
             return
         self._stamp = None           # a fresh page holds nothing
         self._sector_blob = None     # ...including the boxes
+        self._more_sig = None        # ...and none of the streamed tail
         self.status.setText("🌍 Fetching the live sky…")
         self._push_bundle()
+        # The tail, again. _push_more_frames streams only when its
+        # signature has moved, and that signature includes `_stamp` --
+        # which the push above recomputes to the same hash of the same
+        # blob, so a reloaded page used to be handed the embedded newest
+        # eight frames and nothing else, and a 96-frame loop came back
+        # from a reload as an eight-frame one until the next fetch.
+        self._push_more_frames()
         self._push_layers()
         ask = getattr(self._owner, "_push_satrad_sectors", None)
         if ask is not None:
@@ -5677,6 +5689,109 @@ class SatRadGlobePanel(QWidget):
         (All/2n/4n/6n/12n), NEXLAB's second knob."""
         v = getattr(self._owner, "_satrad_loop_stride", 1)
         return int(v) if v in (1, 2, 4, 6, 12) else 1
+
+    def fps_wanted(self):
+        """How fast the loop should play -- the rail's - / + speed row, in
+        frames per second. The flat loop player's own control and its own
+        default, which is what Evan asked for ("like the flat loop player,
+        with the settings in the rail")."""
+        try:
+            n = int(getattr(self._owner, "_satrad_loop_fps", 10))
+        except (TypeError, ValueError):
+            n = 10
+        return max(1, min(30, n))
+
+    def loop_sig(self, box=None):
+        """WHAT THE LOOP IS, in the terms the page has to agree with.
+
+        Three facts decide whether a frame the page is already holding
+        belongs to the animation being asked for: which imagery it wears,
+        how many buckets apart the frames sit, and -- when the reader has
+        zoomed -- which box the fine halves were built for. Move any one of
+        them and every frame on the page is the wrong frame, so the page
+        stops the clock, holds on the sharp live sky and counts the new
+        ones in rather than playing a lap that mixes the Sandwich with
+        GeoColor, or a sharpened frame with a blurry one.
+
+        The focus rides ROUNDED TO THE HALF DEGREE because it exists to be
+        compared and not to aim anything. The pointer clock re-reads the
+        camera four times a second and the box moves in the third decimal
+        while the reader is doing nothing at all; a signature that
+        sensitive would stop the loop for a mouse wheel nobody turned. The
+        page's own match runs to 0.51 degrees, which is this rounding plus
+        the width of it."""
+        focus = None
+        if box:
+            try:
+                focus = [round(float(v) * 2.0) / 2.0 for v in box[:4]]
+            except (TypeError, ValueError):
+                focus = None
+        return {"product": self.product_wanted(),
+                "stride": self.stride_wanted(),
+                "focus": focus}
+
+    def loop_expect(self, box=None):
+        """Tell the page how many frames are coming, and what they are.
+
+        The gate -- "do not play until it is fully loaded" -- is the page's
+        to keep, but only the panel knows what was ASKED for: the dial is
+        on the rail and the fetch is the panel's. So the number has to
+        arrive BEFORE the frames do, or the page starts the clock on the
+        first two that decode and the reader watches a two-frame flicker
+        while the other ten build.
+
+        It is also the sentence that opts this pane in. A page that has
+        never been told what to expect keeps the old ungated behavior on
+        purpose: the mesoanalysis globe and every saved globe fly this same
+        viewer, they never speak this door, and they must not inherit a
+        gate nobody asked them for.
+
+        The number is the dial's -- UNLESS the feed has already said it
+        cannot fill that for this bucket. A cap the tick is honoring has to
+        be honored here too, or the twenty-second layer re-push would
+        quietly promise twelve frames again and put the page back to
+        holding out for sky that does not exist."""
+        n = self.frames_wanted()
+        if (n > 1 and self._loop_cap is not None
+                and self._loop_cap == self._loop_key()):
+            n = max(1, self._frames_have)
+        return self._run_js(
+            "window.FB_LOOP_EXPECT && window.FB_LOOP_EXPECT(%d, %s);"
+            % (n, json.dumps(self.loop_sig(box), separators=(",", ":"))))
+
+    def set_fps(self, n=None):
+        """Push the playback speed at the page, and push it HARD.
+
+        The layer flags go soft because the rack drawn on the map is
+        allowed to argue with the panel and a twenty-second timer must not
+        argue back. Speed has no such conversation -- the rail's - / + row
+        is the only thing in the app that sets it -- so the page takes the
+        number as given, every time it is offered."""
+        n = self.fps_wanted() if n is None else max(1, min(30, int(n)))
+        return self._run_js(
+            "window.FB_LOOP_SPEED && window.FB_LOOP_SPEED(%d);" % n)
+
+    def _loop_key(self):
+        """WHICH loop is being asked for right now, as one comparable
+        thing.
+
+        Its only job is to answer "is this still the same ask the feed
+        already told us it could not fill?", which is why the anchor bucket
+        rides in it: a cap recorded against 14:20 expires by itself the
+        moment the clock rolls into 14:30 and there is genuinely a new
+        frame to go and get. Without that the panel would either refetch a
+        loop the feed cannot deepen every twenty seconds forever, or stop
+        asking for good."""
+        anchor = None
+        try:
+            import fb_globe_overlays as GO
+            anchor = GO._loop_anchor()
+        except Exception:                                    # noqa: BLE001
+            anchor = None
+        sig = self.loop_sig(self._focus)
+        return (anchor, self.frames_wanted(), self.stride_wanted(),
+                self.product_wanted(),
+                tuple(sig["focus"]) if sig["focus"] else None)
 
     def boot_fetch(self):
         """The splash's voice: start the first sky fetch even though the
@@ -5756,9 +5871,21 @@ class SatRadGlobePanel(QWidget):
         # "The loop was off when this was built" is not an answer to "play
         # me the loop" -- frames wanted but not carried is stale however
         # young the file, the same rule the missing-layer test applies.
+        #
+        # ...UNLESS THE FEED HAS ALREADY SAID NO. A loop short of its dial
+        # is normally a loop still being built, and the thing to do about
+        # it is fetch again; but a pass that built NOTHING and still came
+        # back short is a feed that has no more sky to give -- the bird was
+        # off, the archive stops there, the buckets are simply not on the
+        # server -- and asking it the identical question every twenty
+        # seconds until the reader closes the tab is not persistence, it is
+        # a spin. _loop_cap remembers exactly which ask was refused, anchor
+        # bucket and all, so the moment the clock rolls into a new scan the
+        # key stops matching and the panel goes and looks again.
         stale = (age >= GLOBE_OVERLAY_REFRESH_S) \
             or bool(set(want) - set(self._have)) \
-            or (self.frames_wanted() > self._frames_have) \
+            or (self.frames_wanted() > self._frames_have
+                and self._loop_cap != self._loop_key()) \
             or (self.stride_wanted() != getattr(self, "_stride_have", 1)) \
             or (self.product_wanted() != self._product_have)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -5894,6 +6021,15 @@ class SatRadGlobePanel(QWidget):
                    pr=self.product_wanted(), sd=self.stride_wanted():
                 self._fetch_done(w, code, b, fr, pr, sd))
         self._proc = proc
+        if frames > 1:
+            # THE PAGE HAS TO KNOW WHAT IS COMING BEFORE THE FIRST BUNDLE
+            # LANDS. The builder stages its answer -- the live sky first,
+            # the back frames behind it -- and every stage that arrives
+            # arms the loop again; a page still believing the last ask
+            # would start the clock on the two frames it can see and play
+            # a flicker for the length of the build. Told first, it holds
+            # on the live sky and counts them in.
+            self.loop_expect(box)
         proc.start(sys.executable, argv)
         # Say WHICH pass this is. A focused refetch is the one the reader
         # is waiting on after a zoom, and "fetching the live sky" for the
@@ -5955,8 +6091,13 @@ class SatRadGlobePanel(QWidget):
             line, self._out_buf = self._out_buf.split("\n", 1)
             line = line.strip()
             if line.startswith("STAGE coarse "):
+                # Additive only, and silent when it had nothing to add —
+                # at world scale the cached tiles ARE what the page is
+                # already wearing, and "sharpening the view" over a view
+                # that did not change is the line Evan was reading while
+                # the picture jumped underneath it.
                 if self._adopt_stage(line.split(" ", 2)[2], want, box,
-                                     frames):
+                                     frames, kind="coarse"):
                     self.status.setText(
                         "🔎 Sharpening the view — showing what is already "
                         "built…")
@@ -5966,7 +6107,7 @@ class SatRadGlobePanel(QWidget):
                 # stage), so the reader is looking at a clear CURRENT sky
                 # while the animation deepens.
                 if self._adopt_stage(line.split(" ", 2)[2], want, box,
-                                     frames):
+                                     frames, kind="live"):
                     self.status.setText(
                         "🌍 Live view up — building the loop behind it…")
 
@@ -6047,43 +6188,103 @@ class SatRadGlobePanel(QWidget):
         except Exception:                                    # noqa: BLE001
             pass
 
-    def _adopt_stage(self, path, want, box, frames):
-        """Push the coarse bundle the builder just announced, MERGED over
-        whatever the page already holds. Merged, because the coarse stage
-        is partial by design (satellite only, and only when something was
-        cached): pushed alone mid-session it would blank the radar and the
-        hazards for the seconds until the fine bundle lands.
+    @staticmethod
+    def _sheet_place(sheet):
+        """Where a sheet lands, as a comparable key. Extents ride the wire
+        rounded to four decimals; three is coarse enough that a tile is
+        still recognised as the same tile whichever pass built it, and
+        fine enough that no two of the pyramid's boxes can collide."""
+        ext = (sheet or {}).get("extent") or ()
+        try:
+            return tuple(round(float(v), 3) for v in ext)
+        except (TypeError, ValueError):
+            return tuple(str(v) for v in ext)
+
+    def _adopt_stage(self, path, want, box, frames, kind="live"):
+        """Push the bundle a build STAGE just announced, merged over
+        whatever the page already holds. Merged, because a stage is
+        partial by design -- satellite only, and the coarse one only when
+        something was already cached -- so pushed alone mid-session it
+        would blank the radar and the hazards for the seconds until the
+        fine bundle lands.
+
+        THE TWO STAGES MERGE DIFFERENTLY, and that is what `kind` is for.
+        The live stage is the sharp current sky and replaces the layers it
+        carries, as both stages always did. The COARSE stage is ADDITIVE
+        ONLY: its whole job is to sharpen the box in view out of tiles
+        that are already on disk, so it may APPEND a sheet over ground the
+        page has nothing finer for and it may not touch anything else --
+        and when it has nothing to add, which is every world-scale fetch,
+        it pushes NOTHING AT ALL.
+
+        That is the panel's half of "it changes like this" (Evan, on first
+        open). Every push starts the page decoding its sheets, and the
+        page repaints on each one as it lands: a two-dozen-sheet bundle is
+        a repaint cascade several seconds long. Three stages per fetch
+        meant three cascades, and the coarse one was usually restarting
+        the whole thing to draw the picture the page was already wearing.
+        A merge that can only ever ADD ground is a merge that cannot jolt.
+
+        A page holding nothing, or one wearing the other imagery product,
+        takes the coarse bundle whole instead -- there is no picture worth
+        preserving, so the cached tiles are pure gain.
+
+        FRAMES ARE NOT KEPT HERE ANY MORE. The page merges its own frame
+        list by bucket now (see FB_OVERLAY), which is the only place it
+        can be done correctly: the long tail streams in through
+        FB_FRAMES_MORE and was never in this blob to begin with, so the
+        frame-keeping that used to live here preserved the embedded newest
+        few and let the reader watch the rest of the loop vanish on every
+        refresh. `_frames_have` is left alone for the same reason -- it
+        means "frames on the page", and a stage that has built none of
+        them is not an answer to how many there are. (`frames` stays in
+        the signature because it is what the fetch ASKED for, which the
+        call sites still know and this method no longer decides anything
+        with.)
 
         Deliberately does NOT move `_focus`: the view has not been fully
         served yet, and letting the drift test think it has would leave
         the fine tiles unfetched if the reader nudged the camera."""
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                coarse = json.load(fh)
+                stage = json.load(fh)
         except (OSError, ValueError):
             return False
-        if not isinstance(coarse, dict) or not coarse.get("sat"):
+        if not isinstance(stage, dict) or not stage.get("sat"):
             return False
-        merged = coarse
+        page = None
         if self._blob:
             try:
-                merged = json.loads(self._blob.replace("<\\/", "</"))
-                for k, v in coarse.items():
-                    old = merged.get(k)
-                    if (isinstance(v, dict) and isinstance(old, dict)
-                            and "frames" not in v and old.get("frames")):
-                        # A staged bundle carries no back frames — it is
-                        # the live sky, ahead of the loop pass. The frames
-                        # already on the page keep playing under the new
-                        # live sheet rather than the loop stopping dead
-                        # until the fine bundle lands.
-                        v = dict(v, frames=old["frames"])
-                    merged[k] = v
+                page = json.loads(self._blob.replace("<\\/", "</"))
             except ValueError:
-                merged = coarse
+                page = None
+            if not isinstance(page, dict):
+                page = None
+        if page is None:
+            merged = stage
+        elif kind == "coarse":
+            sat, fresh = page.get("sat"), stage.get("sat") or {}
+            if (not isinstance(sat, dict)
+                    or sat.get("product") != fresh.get("product")):
+                merged = stage          # a different picture: take it whole
+            else:
+                held = {self._sheet_place(sh)
+                        for sh in (sat.get("sheets") or ())}
+                add = [sh for sh in (fresh.get("sheets") or ())
+                       if self._sheet_place(sh) not in held]
+                if not add:
+                    # Nothing sharper than what is already on screen. Say
+                    # so, so the caller does not narrate a stage that had
+                    # nothing to show either.
+                    return False
+                merged = dict(page)
+                merged["sat"] = dict(
+                    sat, sheets=list(sat.get("sheets") or ()) + add)
+        else:
+            merged = dict(page)
+            merged.update(stage)
         self._blob = json.dumps(
             merged, separators=(",", ":")).replace("</", "<\\/")
-        self._frames_have = max(1, int(frames))
         return bool(self._push_bundle())
 
     def _fetch_done(self, want, code, box=None, frames=1, product="",
@@ -6115,20 +6316,92 @@ class SatRadGlobePanel(QWidget):
         # the enclosing element early.
         self._blob = blob.replace("</", "<\\/")
         self._have = tuple(want)
-        self._frames_have = max(1, int(frames))
         self._stride_have = max(1, int(stride))
         if product:
             self._product_have = product
         self._focus = list(box) if box else None
+        want_n = max(1, int(frames))
+        # HOW MANY FRAMES CAME BACK -- off the bundle, never off the ask.
+        # The builder makes at most a handful of uncached buckets per run,
+        # so a deep dial comes back short on purpose and says so in
+        # sat.loop {want, have, built}. Believing the ask instead is the
+        # bug that made a nine-of-twenty-four loop look finished to the
+        # staleness test, which then declined to fetch the other fifteen
+        # until the whole bundle aged out five minutes later.
+        try:
+            data = json.loads(blob)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        loop = (data.get("sat") or {}).get("loop")
+        if not isinstance(loop, dict):
+            loop = None
+        prev_have = self._frames_have or 1     # what the last pass left here
+        try:
+            self._frames_have = max(1, int(loop["have"])) if loop else None
+        except (KeyError, TypeError, ValueError):
+            self._frames_have = None
+        if self._frames_have is None:
+            # No sat.loop to read it off. Either the imagery layer is
+            # switched off and the loop is the radar's alone, or the bundle
+            # came from a builder older than the field. Count what the
+            # bundle actually CARRIES instead -- _adopt's own rule, and the
+            # same question asked a cruder way, which is much better than
+            # answering one and never asking the feed for the rest.
+            self._frames_have = 1
+            for k in ("sat", "radar"):
+                fr = (data.get(k) or {}).get("frames") or []
+                self._frames_have = max(self._frames_have, len(fr) + 1)
+        note = ""
+        if want_n > 1 and self._frames_have < want_n:
+            # WHAT ENDS THE CHAIN IS FRAMES GAINED, not budget spent.
+            # `built` counts buckets the builder STARTED: _imagery_frames
+            # spends the turn before it knows whether the mosaic will
+            # answer, and a bucket the feed has nothing for still costs
+            # one. So over a feed that has genuinely run out, `built`
+            # comes back at the full budget every single pass, and
+            # chaining on it would refetch the whole planet once a second
+            # for as long as the tab was open. A pass that left the loop
+            # no deeper than it found it IS the feed saying it has no
+            # more, however much work it did to say so.
+            if self._frames_have > prev_have:
+                # CHAIN THE PASSES, BACK TO BACK. This is what bounds the
+                # wait. The builder's per-run budget is eight uncached
+                # buckets and the panel only refetched when the bundle had
+                # aged five minutes, so a ninety-six frame loop took over
+                # an hour to fill and played partial the whole way; the
+                # dial's twelve is two passes cold and one warm when the
+                # next pass starts a second later instead of five minutes
+                # later.
+                self._loop_pass += 1
+                QTimer.singleShot(1000, self.wake)
+                note = ("▶ Building the loop… %d/%d (pass %d)"
+                        % (self._frames_have, want_n, self._loop_pass))
+            else:
+                # Short AND no deeper than last time: the sky simply is
+                # not there to be had. Cap the ask at what exists so the
+                # page stops
+                # holding out for frames that are never coming and plays
+                # what it has, and remember the refusal so the tick stops
+                # asking until the bucket rolls.
+                self._loop_cap = self._loop_key()
+                self.loop_expect(self._focus)      # ...at what exists
+                note = ("▶ %d of %d frames — the feed has no more"
+                        % (self._frames_have, want_n))
+        else:
+            self._loop_pass = 0
         self._push_bundle()
         self._push_layers()
         self._push_more_frames()
         logging.info("satrad globe: %s ready (%.1f MB%s)", ",".join(want),
                      len(blob) / 1e6,
-                     f", {frames} frames" if frames > 1 else "")
-        self.status.setText("🌍 Live · " + ", ".join(want)
-                            + (" · looping" if frames > 1
-                               and self.sw_loop.isChecked() else ""))
+                     f", {self._frames_have}/{want_n} frames"
+                     if want_n > 1 else "")
+        self.status.setText(note or ("🌍 Live · " + ", ".join(want)
+                                     + (" · looping" if want_n > 1
+                                        and self.sw_loop.isChecked()
+                                        else "")))
 
     # -- pushing into the page ----------------------------------------------
     def _run_js(self, js, cb=None):
@@ -6171,11 +6444,20 @@ class SatRadGlobePanel(QWidget):
         # The pick AND the mode in one evaluation: the page leaves the
         # chooser on its own (a pick, or Esc), and a button still claiming
         # a mode that is over is worse than no button.
+        #
+        # The loop's own state rides along for the same reason it is polled
+        # at all: it is a few bytes on a question that is already being
+        # asked, and it is the only honest source for the status line. The
+        # panel knows what it asked for and what the builder answered; only
+        # the PAGE knows how many of those frames have decoded and rendered
+        # for the view actually on screen, and that is the number the
+        # reader is waiting on.
         self._run_js(
             "JSON.stringify({pick: window.FB_TAKE_SECTOR ? "
             "(window.FB_TAKE_SECTOR() || null) : null, on: !!(window.FB_LAYER "
             "&& window.FB_LAYER().sectors), play: !!(window.FB_TAKE_PLAY "
-            "&& window.FB_TAKE_PLAY())})", self._sector_picked)
+            "&& window.FB_TAKE_PLAY()), loop: window.FB_LOOP_STATE ? "
+            "window.FB_LOOP_STATE() : null})", self._sector_picked)
 
     def _on_sectors_toggled(self, on):
         """The chooser button. The page owns the mode — it also leaves it
@@ -6191,6 +6473,9 @@ class SatRadGlobePanel(QWidget):
             rec = json.loads(text or "null") or {}
         except (TypeError, ValueError):
             return
+        loop = rec.get("loop")
+        self._loop_page = loop if isinstance(loop, dict) else None
+        self._loop_status()
         # Follow the page's mode, whichever way it moved it — a pick and an
         # Esc both leave the chooser, and neither goes through the button.
         on = bool(rec.get("on"))
@@ -6208,6 +6493,83 @@ class SatRadGlobePanel(QWidget):
         fn = getattr(self._owner, "_on_globe_sector_pick", None)
         if fn is not None:
             fn(got)
+
+    def _loop_status(self):
+        """The status line for the loop, READ OFF THE PAGE rather than
+        guessed.
+
+        The line used to be the panel's own arithmetic, and the panel is
+        the one party that cannot know: it counts what the builder said it
+        wrote, while the reader is looking at a globe that is still
+        decoding those sheets and rendering them for this view. So the bar
+        said "looping" over a loop that had not started, and counted
+        frames the page had thrown away for belonging to another zoom.
+        FB_LOOP_STATE answers in the page's own terms -- how many frames
+        match the view being shown, how many of those are rendered, and
+        whether the clock is actually running.
+
+        Silent unless there is a loop to talk about. A page that was never
+        told to expect frames, or told to expect one, is every other thing
+        this pane does, and the fetch's own narration owns the line
+        there."""
+        st = self._loop_page
+        if not isinstance(st, dict):
+            return
+        try:
+            want = int(st.get("want") or 0)
+            have = int(st.get("have") or 0)
+            rendered = int(st.get("rendered") or 0)
+            fps = int(st.get("fps") or self.fps_wanted())
+        except (TypeError, ValueError):
+            return
+        if want <= 1:
+            return
+        dial = self.frames_wanted()
+        if (self._loop_cap is not None and have < dial
+                and self._loop_cap == self._loop_key()):
+            # A capped loop PLAYS -- it just says what it is. Reading the
+            # page's `want` here would report the trimmed ask back to the
+            # reader as if it were the one they set.
+            self.status.setText("▶ %d of %d frames — the feed has no more"
+                                % (have, dial))
+        elif st.get("playing"):
+            self.status.setText("▶ Looping · %d frames · %d fps"
+                                % (have, fps))
+        elif have < want:
+            # The pass number is the panel's own and worth keeping beside
+            # the page's count: it is the difference between a loop that
+            # is filling and one that has stopped filling.
+            self.status.setText(
+                "▶ Building the loop… %d/%d" % (have, want)
+                + (" (pass %d)" % self._loop_pass if self._loop_pass else ""))
+        elif rendered < want:
+            self.status.setText("▶ Rendering the loop… %d/%d"
+                                % (rendered, want))
+
+    def _loop_state_read(self, text):
+        """FB_LOOP_STATE, parsed -- the page's own count, reconciled onto
+        `_frames_have`.
+
+        `_frames_have` means "frames on the page", and after a tail stream
+        the page is the only thing that knows: the bundle carried the
+        newest few, the rest went over in chunks, and any bucket the
+        builder has not made yet was simply skipped on the way past. Left
+        at what the bundle said, the panel would believe a half-streamed
+        loop was whole and never ask for the rest."""
+        try:
+            st = json.loads(text or "null")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(st, dict):
+            return                      # a page too old to have the door
+        self._loop_page = st
+        try:
+            have = int(st.get("have") or 0)
+        except (TypeError, ValueError):
+            return
+        if have > 0:
+            self._frames_have = have
+        self._loop_status()
 
     def _push_bundle(self, force=False):
         if not self._blob:
@@ -6229,10 +6591,12 @@ class SatRadGlobePanel(QWidget):
         buckets go over in small chunks through FB_FRAMES_MORE, each
         chunk pushed from the previous one's callback so the render
         process is never handed a queue of hundred-megabyte strings. The
-        page dedupes by stamp, so a re-stream after a reload costs
-        nothing. Buckets not built yet are simply skipped: the builder's
-        per-run budget fills them across the coming refreshes and the
-        loop deepens as they land."""
+        page dedupes by BUCKET -- not by the stamp it used to, which two
+        world sheets can share on a quiet feed -- so a re-stream after a
+        reload costs nothing, and _load_done asks for exactly that.
+        Buckets not built yet are simply skipped: the builder's per-run
+        budget fills them across the coming refreshes and the loop
+        deepens as they land."""
         import fb_globe_overlays as GO
         from datetime import timedelta
         want = self.frames_wanted()
@@ -6260,6 +6624,13 @@ class SatRadGlobePanel(QWidget):
                 if sent:
                     logging.info("satrad globe: streamed %d older loop "
                                  "frames", sent)
+                # ...and now ask the page what it actually ended up with.
+                # Buckets the builder has not made yet were skipped on the
+                # way past, and the page drops any frame that belongs to
+                # another zoom, so the count that matters is the page's.
+                self._run_js(
+                    "JSON.stringify(window.FB_LOOP_STATE ? "
+                    "window.FB_LOOP_STATE() : null)", self._loop_state_read)
                 return
             chunk = []
             while idx < len(buckets) and len(chunk) < CH:
@@ -6280,7 +6651,17 @@ class SatRadGlobePanel(QWidget):
     def _read_cached_frame(self, tag, bucket):
         """One loop bucket off the frame cache, world sheet plus -- when
         it was built for the box in view -- its fine sheet. None when the
-        bucket has not been built yet."""
+        bucket has not been built yet.
+
+        A streamed frame is stamped with the BUCKET it belongs to, exactly
+        as the builder stamps the ones it embeds. The page keys frames by
+        bucket now -- it has to, because two live world sheets on a quiet
+        feed can share a `valid` and one of them was being deduped away --
+        so a tail frame that arrived without one could not be told apart
+        from any other frame the page already held. And when the fine half
+        rode, the box it was built for rides with it as `focus`: that is
+        how the page knows which frames are sharp for the view it is
+        showing and which are still the world sheet under a zoom."""
         cache = self._frame_cache_dir()
         try:
             with open(os.path.join(cache, "sat_%s_%s.json" % (tag, bucket)),
@@ -6291,7 +6672,8 @@ class SatRadGlobePanel(QWidget):
         fr = rec.get("frame")
         if not fr or not fr.get("sheets"):
             return None
-        out = {"valid": fr.get("valid", ""), "sheets": list(fr["sheets"])}
+        out = {"valid": fr.get("valid", ""), "bucket": bucket,
+               "sheets": list(fr["sheets"])}
         cur = self._focus
         if cur:
             try:
@@ -6306,6 +6688,7 @@ class SatRadGlobePanel(QWidget):
                     out["sheets"] = out["sheets"] + list(fr2["sheets"])
                     out["valid"] = max(out["valid"],
                                        fr2.get("valid", ""))
+                    out["focus"] = [round(float(v), 3) for v in box[:4]]
             except (OSError, ValueError, TypeError):
                 pass
         return out
@@ -6342,6 +6725,18 @@ class SatRadGlobePanel(QWidget):
                              "true);" % (layer, on))
         self._run_js("window.FB_LAYER && window.FB_LAYER('loop', %s, true);"
                      % ("true" if self.sw_loop.isChecked() else "false"))
+        # The re-arm above says "play frames"; it does not say HOW MANY,
+        # and a page that reloaded under a running panel would otherwise
+        # be armed with no idea what it is waiting for and start the clock
+        # on whatever had decoded. Same reason the flags are re-pushed at
+        # all: a freshly loaded page holds nothing.
+        if self.sw_loop.isChecked():
+            self.loop_expect(self._focus)
+        # The speed goes every time, loop or no loop. It is one number,
+        # it is never a reason to fetch anything, and the alternative is a
+        # page playing at its own default because the only push it would
+        # have got was skipped while the switch was off.
+        self.set_fps()
 
     def _on_loop_toggled(self, on):
         """The loop switch moved. The layer flips now (a page already
@@ -6351,12 +6746,27 @@ class SatRadGlobePanel(QWidget):
         self._run_js("window.FB_LAYER && window.FB_LAYER('loop', %s);"
                      % ("true" if on else "false"))
         if on:
+            # The ask before the fetch: the flag above may have started a
+            # page that already holds frames, and it has to know how many
+            # of them the dial is actually asking for before it decides
+            # that is enough to play.
+            self.loop_expect(self._focus)
             self.wake()
             if self._frames_have < self.frames_wanted():
                 self.status.setText(
                     "▶ Building the last hour of sky — the first loop "
                     "fetch takes a few minutes; it plays as soon as the "
                     "frames land.")
+        else:
+            # Off is an ask too. One frame means the next bundle drops the
+            # frames it carries instead of merging them, so a loop turned
+            # off does not quietly deepen in the background against a
+            # switch that says it is not wanted. The pass count and the
+            # feed's refusal go with it: switching the loop off and back
+            # on is a reader saying "try again", and it should.
+            self._run_js("window.FB_LOOP_EXPECT && window.FB_LOOP_EXPECT(1);")
+            self._loop_pass = 0
+            self._loop_cap = None
 
     def teardown(self):
         """Reap this panel's subprocesses on app close — the launcher's own
@@ -18910,13 +19320,81 @@ class WeatherLauncherApp(QMainWindow):
             grp_s.addButton(b)
             srow.addWidget(b)
             self._loop_stride_btns[sv] = b
+        # ...and the third dial, which is not a dial: HOW FAST the frames
+        # go past. Evan asked for the globe's loop to be "like the flat
+        # loop player, with the settings in the rail", so this is that
+        # player's own control -- a minus, the number, a plus -- and its
+        # own default of ten. Rungs would have been fewer clicks and the
+        # wrong shape: a reader tuning an animation is nudging it until it
+        # reads right, not choosing from a menu of five speeds.
+        #
+        # It is the one control here that never buys a fetch. Frames and
+        # interval change what the bundle has to CONTAIN, so they mark it
+        # stale; speed changes only how the page plays what it already
+        # holds, and a fetch fired by a speed button would be a bug (see
+        # _set_satrad_loop).
+        lop = _bold("Choose Animation Speed:")
+        lop.setProperty("nexband", True)
+        v.addWidget(lop)
+        prow = _hrow(v, flow=True)
+        fps_tip = ("Frames per second the globe loop plays at; the hold on "
+                   "the newest frame scales with it.")
+        self._loop_fps_label = QLabel(
+            "%d fps" % int(getattr(self, "_satrad_loop_fps", 10)))
+        # Tabular figures so 9 fps and 10 fps are the same width: the label
+        # sits between two buttons, and proportional digits walk them left
+        # and right by a pixel or two on every click.
+        try:
+            fnt = self._loop_fps_label.font()
+            fnt.setFeature(QFont.Tag("tnum"), 1)
+            self._loop_fps_label.setFont(fnt)
+        except Exception:                                    # noqa: BLE001
+            pass
+        self._loop_fps_label.setMinimumWidth(52)
+        self._loop_fps_label.setToolTip(fps_tip)
+
+        def _fps_btn(text, step):
+            b = QPushButton(text)
+            b.setMinimumWidth(38)
+            b.setToolTip(fps_tip)
+            # Read the current value at CLICK time, not at build time: the
+            # buttons are relative and the value moves under them.
+            b.clicked.connect(
+                lambda _c=False, st=step:
+                    self._set_satrad_loop(
+                        fps=int(getattr(self, "_satrad_loop_fps", 10)) + st))
+            return b
+
+        prow.addWidget(_fps_btn("−", -1))
+        prow.addWidget(self._loop_fps_label)
+        prow.addWidget(_fps_btn("+", 1))
 
         self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
         self._on_sat_change()
 
-    def _set_satrad_loop(self, frames=None, stride=None):
-        """One of the rail's loop dials clicked: remember it, and wake the
-        globe panel so its staleness check can buy the deeper fetch."""
+    def _set_satrad_loop(self, frames=None, stride=None, fps=None):
+        """One of the rail's loop controls moved: remember it, and tell the
+        globe.
+
+        TWO KINDS OF CONTROL, and the difference is the whole method. Frames
+        and interval describe what the bundle has to CONTAIN, so they change
+        what a fetch would answer: the panel is told what to expect and then
+        woken, and its own staleness check buys the deeper build. Speed
+        describes only how the page plays what it is already holding, so it
+        goes straight at the page and RETURNS WITHOUT WAKING ANYTHING -- a
+        fetch fired by tapping + on an animation would rebuild an hour of
+        satellite to play the same frames slightly faster."""
+        if fps is not None:
+            n = max(1, min(30, int(fps)))
+            self._satrad_loop_fps = n
+            self._update_config(satrad_loop_fps=n)
+            lab = getattr(self, "_loop_fps_label", None)
+            if lab is not None:
+                lab.setText("%d fps" % n)
+            pane = getattr(self, "satrad_globe", None)
+            if pane is not None:
+                pane.set_fps(n)
+            return
         if frames is not None:
             self._satrad_loop_frames = int(frames)
             self._update_config(satrad_loop_frames=int(frames))
@@ -18925,6 +19403,11 @@ class WeatherLauncherApp(QMainWindow):
             self._update_config(satrad_loop_stride=int(stride))
         pane = getattr(self, "satrad_globe", None)
         if pane is not None:
+            # The ask first, the wake second. A page mid-loop has to hear
+            # that the shape moved before the next bundle lands on it, or
+            # it keeps playing the old lap and decides the new frames are
+            # surplus.
+            pane.loop_expect(pane._focus)
             pane.wake()
 
     # The COD NEXRAD product menu, band for band (weather.cod.edu/satrad/
@@ -21301,6 +21784,16 @@ class WeatherLauncherApp(QMainWindow):
         except (TypeError, ValueError):
             ls = 1
         self._satrad_loop_stride = ls if ls in (1, 2, 4, 6, 12) else 1
+        # ...and how fast it plays. The flat loop player's range and the
+        # flat loop player's default, because that is the control this one
+        # was asked to be. Clamped rather than rung-checked: it is a
+        # continuous nudge, so any whole number in range is a real answer
+        # and only nonsense from a hand-edited file has to be caught.
+        try:
+            lfps = int(data.get("satrad_loop_fps", 10))
+        except (TypeError, ValueError):
+            lfps = 10
+        self._satrad_loop_fps = max(1, min(30, lfps))
         # Check the releases page for a newer build at startup. On by default:
         # the beta is unsigned, so it is in no store and nothing else will ever
         # tell a user a fix shipped. One unauthenticated GET, no user data, and

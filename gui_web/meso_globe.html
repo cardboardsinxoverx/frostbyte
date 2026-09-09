@@ -34,6 +34,12 @@
                     border:1px solid rgba(0,191,255,.35); border-radius:4px;
                     line-height:1; padding:4px 9px; cursor:pointer; }
   #animbar button:hover { background:#15455c; }
+  /* ▶ while the loop is still building: dim, and it does not light up
+     under the pointer either -- a button that answers a hover answers a
+     click, and this one has nothing to do until the last frame is in */
+  #animbar button:disabled,
+  #animbar button:disabled:hover { background:#0f2a3a; opacity:.42;
+                                   cursor:default; }
   /* THE TIME RAIL -- the animation bar's idiom, one floor up, for the one
      thing on this viewer that is continuous rather than a frame index.
      The loop bar steps between pictures that exist; this slides a
@@ -137,6 +143,14 @@
   #lay .sub { margin:1px 0 3px 16px; padding-left:7px;
               border-left:1px solid rgba(0,191,255,.22); }
   #lay .sub label { font-size:10px; }
+  /* the fill's opacity slider: a row under the switch, not a switch */
+  #lay .rng { display:flex; align-items:center; gap:6px; padding:1px 0 3px 18px;
+              color:#c7d6e4; white-space:nowrap; user-select:none; }
+  #lay .rng .rl { color:#7f97ad; font-size:10px; }
+  #lay .rng input { flex:1 1 72px; width:72px; margin:0; height:10px;
+                    accent-color:#41E4FF; cursor:ew-resize; }
+  #lay .rng .rv { color:#7f97ad; font-size:10px; min-width:30px;
+                  text-align:right; font-variant-numeric:tabular-nums; }
   /* The sketch bar. The analyst's pencil: collapsed it is one quiet button
      on the left edge; armed it opens into the tool column. Left-middle
      because every other corner is spoken for (title top-left, rack and
@@ -211,6 +225,7 @@
 <script>__FB_BORDERS_JS__</script>
 <script>__FB_COUNTIES_JS__</script>
 <script>__FB_ROADS_JS__</script>
+<script>__FB_CITIES_JS__</script>
 <script>
 /* FrostByte global mesoanalysis — the field is DATA in this page, not a
    picture of data. Pan and zoom are canvas transforms over an array that is
@@ -299,7 +314,17 @@
             sectors: false,
             /* the product's own fill. On, obviously: it is the product.
                Off is what makes the satellite readable -- see fieldRGBA. */
-            fill: true};
+            fill: true,
+            /* HOW SOLID the fill sits over the ground, 0.1..1, a MULTIPLIER
+               on the chart's own contourf alpha (1 = as the chart draws
+               it). A slider on the rack rather than a switch, because the
+               reader wants the field AND the borders under it and how much
+               of each is a matter of degree (Evan: "so it can contrast with
+               the borders"). Remembered per product -- see fillAStore. */
+            fillA: 1,
+            /* the world's cities, Natural Earth's populated places thinned
+               by rank as the frame widens -- see drawCities */
+            cities: true};
 
   /* ---- the LIVE overlays ------------------------------------------------
      What the sky and the NWS are doing RIGHT NOW, over whatever analysis
@@ -330,10 +355,39 @@
        gives the drawn charts. Geometry rather than a picture so a
        warning box stays a crisp box at any zoom and the hover can name
        the one under the cursor. */
-  var OV = null;              /* the bundle as it arrived */
-  var OVIMG = {};             /* key -> decoded Image, once each */
+  var OV = null;              /* the bundle now ON the map */
+  var OVIMG = {};             /* image id -> decoded Image, once each */
   var OVPX = null;            /* the composited raster sheet, as pixels */
   var OVSIG = "";             /* what OVPX was built from, to rebuild on change */
+  /* ...and the bundle that is still DECODING, which is a different thing.
+
+     A bundle is not one picture, it is up to twenty-five of them, and a
+     browser decodes each on its own schedule. The first cut installed the
+     bundle first and repainted on every Image.onload, which meant a fetch
+     landed as twenty-five to forty repaints spread over several seconds --
+     each one a full frame of the globe -- and the three stages of a single
+     focused fetch each restarted that cascade. Evan watched it and asked
+     whether the page was trying to play a loop: "it changes like this". It
+     was not. It was one picture arriving in pieces, in public.
+
+     So a push now STAGES. The incoming bundle sits in OV_NEXT while its
+     images decode into OVIMG, the map goes on showing what it was showing,
+     and the swap happens once -- one repaint, everything sharp at the same
+     instant. The map is never caught wearing half of one bundle and half of
+     another, which is also what makes the content keys in ovDecode worth
+     having: an image can only ever be drawn at the extent it was built for.
+
+     Three ways out of the staging room, and a bundle takes whichever comes
+     first: every LIVE sheet has its Image (the ordinary case, and under the
+     node harness -- whose Image stub fires onload the moment src is set --
+     the only one); the deadline below, because a sheet that 404s or a
+     decoder that wedges must not cost the reader a fresh picture forever;
+     or immediately, because there was nothing to decode at all (a warnings-
+     only or fronts-only bundle, or a null clearing the wire). */
+  var OV_NEXT = null;         /* staged, decoding, not yet on the map */
+  var OV_STAGE_T = null;      /* the deadline timer for the stage */
+  var OV_DECODING = null;     /* the bundle ovDecode is walking right now */
+  var OV_COMMIT_DEADLINE_MS = 3000;
   /* How much of the map each raster overlay covers where it HAS something
      to draw. Both layers are already transparent over ground they say
      nothing about -- the cloud sheet fades out as the scene warms, the
@@ -887,17 +941,170 @@
      frame and a longer hold on "now" -- the satellite-bar rhythm every
      forecaster's thumb knows. Frames are aligned from the END, so a layer
      with fewer of them still lands on "now" together with the others. */
-  var LOOP = {i: -1, n: 0, timer: null};
-  var LOOP_DWELL_MS = 450, LOOP_HOLD_MS = 1400;
+  var LOOP = {i: -1, n: 0, timer: null,
+              /* ...and everything from `want` down is THE GATE. Evan's two
+                 sentences: "I want the loop on the globe to not play until
+                 it is fully loaded", and "a frame can't loop until it's
+                 clear". The clock used to start the instant a second frame
+                 existed, so a twelve-frame ask played a two-frame flicker
+                 for the minute the other ten took to build, and the first
+                 lap drew whatever had not decoded yet as bare relief.
 
-  /* A layer's LIVE sheets, coarsest first. Accepts the single-picture
-     shape a page baked before the layer grew insets still carries. */
-  function ovSheets0(k) {
-    var L = OV && OV[k];
+                 want   how many frames the DIAL asked for, live sky
+                        included -- the panel's word, through
+                        FB_LOOP_EXPECT, and 0 until it speaks. Zero is the
+                        whole of the old behavior: see loopArm.
+                 sig    what loop that was, serialized -- product, stride,
+                        and the box the fine halves were built for. Move
+                        any of the three and every frame on the page is
+                        the wrong frame.
+                 focus  that signature's box, parsed out, because the
+                        per-frame match runs against it several times a
+                        second.
+                 gate   is the clock being HELD? (Not "is it stopped" --
+                        a paused loop is not gated, it is paused.)
+                 cap    what the FEED can actually give, when it has
+                        already said it has no more; 0 for no cap. A loop
+                        the sky cannot fill has to play what exists rather
+                        than hold forever on frames that will never be
+                        built.
+                 fps, drawMs  playback speed and what a step actually
+                        costs, which is the honest input to it.
+                 at     when the NEXT step falls due, on the page's own
+                        clock -- so a step that fired late is paid for out
+                        of the next dwell rather than added to the lap.
+                 rehome the bucket a playing loop was reading when a
+                        refresh started merging under it, held between
+                        ovMergeFrames and ovCommit so the playhead lands
+                        back on its own frame rather than a neighbour's. */
+              want: 0, sig: "", focus: null, gate: false, drift: false,
+              fps: 10, drawMs: 0, cap: 0, at: 0, rehome: ""};
+  /* ---- the two bitmap caches -------------------------------------------
+     WHY A SHORTER TIMER WAS NEVER GOING TO BE THE ANSWER. Measured on this
+     page with a real bundle (headless Chrome, real clock, 1600x900): a
+     settled frame costs about 150 ms at world scale and 355 ms zoomed, of
+     which the software raster of the vector ink -- coastlines, borders,
+     the graticule and its numbers, the labels -- is a steady ~55 ms, and
+     it is the SAME ink on every step of the lap. Forty-eight frames at the
+     old 120 ms dwell therefore played at 4.2 fps at world scale and 2.4
+     zoomed. The timer was never the slow part, so shortening it only ever
+     queued frames that arrived late.
+
+     So a loop step stops re-deriving what a loop step cannot change. The
+     camera is still, the layers are still, the theme is still; the one
+     thing moving is which sheets the sky is read from. Two bitmaps come
+     out of that:
+
+       frames  one canvas per FRAME -- the projected disc with the sky and
+               the echoes already composited into it -- keyed by the ids
+               of the sheets that made it. Content keys, never LOOP.i: a
+               chunk of tail prepended in front of the playhead renumbers
+               every frame behind it, and a cache keyed by index would
+               hand frame 4 frame 7's picture.
+       ink     one canvas for everything drawn OVER the disc that does not
+               depend on which frame is showing at all -- which, on this
+               page, is nearly all of the line work.
+
+     `sig` is the camera and the layer state those bitmaps were made for.
+     Every field of it changes what a frame looks like, so when it moves
+     the cache is thrown away rather than patched (viewSig).
+
+     With both of them hot a step is two drawImage calls -- 1 to 2 ms
+     measured, against 112 -- and 30 fps is limited by nothing but the
+     timer. That is the whole of the smoothness fix; the rest is
+     bookkeeping.
+
+     MEMORY IS THE PRICE, and it is not small: a frame at 1600x900 is
+     5.76 MB, so 24 frames is 138 MB and 96 is 553. LC_BUDGET_BYTES is the
+     ceiling on the lot and `scale` is how it is met -- the discs are kept
+     smaller and blitted back up, which costs sharpness the screen mostly
+     cannot show anyway (see lcScale). Nothing is ever evicted to make
+     room, either: a cache that drops the frame it is about to need has
+     traded a smooth loop for a stutter AND a memory graph. It is emptied
+     whole or not at all -- when the camera moves, when the loop is
+     switched off, and when the reader deepens the loop past the scale
+     these were sized at. */
+  var LC_BUDGET_BYTES = 256 * 1024 * 1024;
+  var LC = {sig: "", frames: new Map(), ink: null, inkCv: null,
+            /* is a loop STEP being drawn right now? draw() reads it to
+               know whether it may take the ink shortcut, and every draw
+               that is NOT a step throws the ink away -- see the
+               invalidation note there. */
+            tick: false,
+            /* did the last step come off the bitmaps? the dwell's floor */
+            hit: false,
+            /* the one-frame-per-task build's pending timer, and the scale
+               the discs are being kept at */
+            building: null, scale: 1,
+            /* what the discs are actually costing, and how many frames
+               the scale in force was worked out for */
+            bytes: 0, n: 0,
+            /* a drag stopped the clock and owes it a restart on settle */
+            resume: false};
+
+  /* ---- how fast it plays -----------------------------------------------
+     Evan, on the globe's loop beside the flat player's: "smoother, with
+     more fps". The old rhythm was two constants and a rule of thumb --
+     450 ms a frame, 120 for a loop longer than 24, 1400 on the newest one
+     -- and not one of the three was reachable from the rail.
+
+     What replaced them is one number the reader sets (LOOP.fps, 1 to 30,
+     through FB_LOOP_SPEED) and two functions that say what it costs. The
+     dwell is the ask FLOORED BY WHAT A STEP ACTUALLY TAKES: asking for 30
+     fps on a page that needs 112 ms to draw a frame does not buy 30 fps,
+     it buys a queue of timers firing late and a loop that stutters
+     instead of playing slowly. Once the caches are hot a step is a blit
+     and the floor drops out from under itself, which is what those caches
+     are for.
+
+     The hold on the newest frame is THREE DWELLS, clamped: the beat every
+     satellite bar has, the pause that says "this one is now and the rest
+     is history". It has to stay long enough to read at 30 fps and short
+     enough not to feel like a stall at 2, and it is deliberately not a
+     second control -- two dials for one rhythm is how you get a loop
+     nobody can make look right. */
+  function loopDwell() {
+    var ask = 1000 / Math.max(1, Math.min(30, LOOP.fps || 10));
+    /* the floor is lifted only when the last step came off the bitmaps:
+       LOOP.drawMs then measures a blit, and adding it back would be the
+       page throttling itself against its own success */
+    return Math.max(ask, LC.hit ? 0 : (LOOP.drawMs || 0) + 4);
+  }
+  function loopHold() {
+    return Math.max(700, Math.min(1400, 3 * loopDwell()));
+  }
+
+  /* WHAT A REAL ZOOM DOES TO A RUNNING LOOP. Both of Evan's rules point
+     the same way -- a frame built for the old box is not clear for the new
+     one, so the loop holds on the sharp live sky and counts the sharpened
+     frames in rather than playing an hour of blur. Written as a constant
+     because the other answer (keep playing the coarse frames, sharpen them
+     underneath) is defensible and someone will want to try it. */
+  var LOOP_HOLD_ON_DRIFT = true;
+
+  /* The clock, in milliseconds, from wherever this page is running. Under
+     the node harness `globalThis` is the stubbed window and has no
+     performance of its own, so this is asked for by bare name and guarded
+     rather than reached for through an object. */
+  function loopNow() {
+    return typeof performance !== "undefined" && performance.now
+      ? performance.now() : Date.now();
+  }
+
+  /* A layer's LIVE sheets in ANY bundle, coarsest first. Accepts the
+     single-picture shape a page baked before the layer grew insets still
+     carries. Takes the bundle rather than reading OV because the staging
+     room needs to ask the same question of a bundle that is not on the map
+     yet: "which of your sheets still owe me an Image". */
+  function ovSheetsOf(B, k) {
+    var L = B && B[k];
     if (!L) return [];
     if (L.sheets && L.sheets.length) return L.sheets;
     return L.img ? [L] : [];
   }
+
+  /* The committed bundle's, which is what every drawing path wants. */
+  function ovSheets0(k) { return ovSheetsOf(OV, k); }
 
   /* Every frame of a layer, oldest first, the live sheets last -- or null
      for a layer with nothing to play. */
@@ -907,19 +1114,48 @@
     return L.frames.concat([{sheets: ovSheets0(k), valid: L.valid || ""}]);
   }
 
-  function loopFrameCount() {
-    var n = 0;
-    for (var i = 0; i < OV_KEYS.length; i++) {
-      var fr = ovFrames(OV_KEYS[i]);
-      if (fr && LY[OV_KEYS[i]]) n = Math.max(n, fr.length);
-    }
-    return n;
+  /* WHICH BUCKET A FRAME IS, and it is the bucket rather than the stamp.
+     Two consecutive scans can carry the same `valid` on a quiet feed -- the
+     ten-minute bucket they were built from cannot -- and a frame list that
+     identifies frames by stamp silently drops one of the pair. `valid` is
+     still the fallback, for every bundle built before the builder started
+     stamping buckets and for the meso pane, which does not build frames at
+     all. */
+  function frameKey(f) {
+    return (f && (f.bucket || f.valid)) || "";
+  }
+  function frameCmp(a, b) {
+    var ka = frameKey(a), kb = frameKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
   }
 
-  function loopIdx(fr) {
-    var idx = fr.length - (LOOP.n - LOOP.i);
+  /* HOW MANY STEPS A LAP IS, and it is one layer's answer rather than the
+     longest. It used to be the max over every layer that was on, which
+     reads as generous and is not: radar is a two-minute feed and satellite
+     a ten-minute one, so a radar loop routinely carries three times the
+     frames, and the surplus steps left the satellite parked on its oldest
+     frame -- an hour-old sky under a live echo, which is the one thing a
+     loop must never assert. So the FIRST layer in paint order that has
+     frames sets the count (the sky, where there is one), and every other
+     layer aligns from the END through loopIdx exactly as before. */
+  function loopLayer() {
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i];
+      if (!LY[k]) continue;
+      if (ovFrames(k)) return k;
+    }
+    return null;
+  }
+  function loopFrameCount() {
+    var k = loopLayer();
+    return k ? ovFrames(k).length : 0;
+  }
+
+  function loopIdxAt(fr, i, n) {
+    var idx = fr.length - (n - i);
     return idx < 0 ? 0 : idx;
   }
+  function loopIdx(fr) { return loopIdxAt(fr, LOOP.i, LOOP.n); }
 
   /* A layer's sheets as DRAWN: the active loop frame's while the loop is
      running, the live ones otherwise. */
@@ -946,7 +1182,248 @@
 
   function loopStop() {
     if (LOOP.timer) { clearTimeout(LOOP.timer); LOOP.timer = null; }
+    /* the next step's target belongs to the run that was stopped: a loop
+       restarted a minute later must not owe a beat to the one before it */
+    LOOP.at = 0;
     if (LOOP.i !== -1) { LOOP.i = -1; OVPX = null; OVSIG = ""; }
+  }
+
+  /* ---- what "fully loaded" means ---------------------------------------
+     Three conditions, and the loop plays when all three are met for every
+     frame the dial asked for: the frame is HERE (on the page, and built
+     for the view being shown), it has DECODED (every sheet of it is a
+     picture, not a base64 string), and it is RENDERED (drawn once for this
+     camera, so the first lap is not also the slowest one).
+
+     They are counted separately rather than rolled into one boolean
+     because the reader is told which of the three is still running -- the
+     difference between "the sky is still being fetched" and "your machine
+     is still drawing it" is the difference between waiting on a network
+     and waiting on nothing. */
+
+  /* Does this frame belong to the view the loop is being asked for? Only
+     the zoomed case can answer no: a frame's `focus` is the box its FINE
+     half was built for, so a frame carrying the old box is the old zoom's
+     picture and counting it would let the loop play blur.
+
+     0.51 degrees because the panel rounds the box to the half degree
+     before it signs it -- this is that rounding plus the width of it, so
+     the same view never disagrees with itself.
+
+     The LIVE frame always belongs: it is the sky as fetched a moment ago,
+     for the box in view, and it is what the map is holding on while the
+     rest of the loop fills. */
+  function frameInFocus(f, live) {
+    /* ...and a page nobody has told what to expect does not filter frames
+       at all. LOOP.want at nought is the whole of the old behavior, and a
+       stale box left over from some earlier ask must not be able to hide
+       frames from a globe that never asked for a gate. */
+    if (live || LOOP.want <= 1) return true;
+    var want = LOOP.focus;
+    if (!want) return true;         /* world view: every frame is in view */
+    var got = f && f.focus;
+    if (!got || got.length < 4) return false;
+    for (var i = 0; i < 4; i++)
+      if (!(Math.abs(Number(got[i]) - Number(want[i])) <= 0.51)) return false;
+    return true;
+  }
+
+  /* Has every sheet this step will draw got its picture? Asked across ALL
+     the layers that are on, not just the one that sets the count: a step
+     draws the sky AND the echoes over it, and half a step is a frame with
+     a hole in it. */
+  function frameDecoded(i) {
+    /* ...and with no back frames at all the live sheets are frame zero of
+       a one-frame loop, which is exactly what loopTally asks about while
+       the first fetch is still out */
+    var n = loopFrameCount() || 1;
+    for (var q = 0; q < OV_KEYS.length; q++) {
+      var k = OV_KEYS[q];
+      if (!LY[k]) continue;
+      var fr = ovFrames(k);
+      var sheets = fr ? ((fr[loopIdxAt(fr, i, n)] || {}).sheets || [])
+                      : ovSheets0(k);
+      for (var j = 0; j < sheets.length; j++) {
+        var sh = sheets[j];
+        if (!sh || !sh.img) continue;
+        if (!(sh._fbId && OVIMG[sh._fbId])) return false;
+      }
+    }
+    return true;
+  }
+
+  /* WHAT THE BITMAPS WERE MADE FOR -- the camera, the layers, the theme,
+     and the bundle they came out of, in one string.
+
+     Every field here is something that changes what a cached disc looks
+     like, and the point of stating them all is that a MISS IS SAFE and a
+     stale hit is not: draw the wrong disc and the reader gets an hour-old
+     sky at the wrong zoom with no way to tell.
+
+     mode, P.lon0, P.nrim and P.srim are in it because drawOrthoField
+     serves the polar discs too, off the very same code path (`pm` and
+     _prA below) -- leave them out and pressing N over a running loop
+     paints the equatorial disc it had already drawn into the polar frame.
+     COMPn and OV.built are the two ways the PICTURES can move under a
+     still camera: a tile finishing its decode rebuilds the composite
+     sheet, and a fresh bundle is a fresh sky. */
+  function viewSig() {
+    return [mode, O.clon, O.clat, O.R, P.lon0, P.nrim, P.srim, W, H,
+            LY.sat ? 1 : 0, LY.radar ? 1 : 0,
+            ovAlpha("sat"), ovAlpha("radar"),
+            LY.fill ? 1 : 0, LY.fillA, LY.env, COMPn,
+            BARE_RELIEF ? 1 : 0, TH ? TH.bg : "",
+            (OV && OV.built) || ""].join("|");
+  }
+
+  /* WHAT A CACHED DISC IS CALLED: the ids of the sheets that were drawn
+     into it, in the order they were drawn. ovImgId already makes those ids
+     out of the picture's own content, so this is a content key twice over
+     -- two frames drawn from the same sheets ARE the same picture, and a
+     frame whose sheets moved cannot reach the disc built from the old
+     ones. Never the index: FB_FRAMES_MORE prepends the tail in chunks and
+     renumbers everything behind the playhead as it goes.
+
+     The walk is frameDecoded's, deliberately: the same sheets, from the
+     same layers, aligned from the end the same way. If those two ever
+     disagreed the gate would count a frame ready that the cache had never
+     heard of. */
+  function frameCacheKeyAt(i) {
+    var n = loopFrameCount() || 1, bits = [];
+    for (var q = 0; q < OV_KEYS.length; q++) {
+      var k = OV_KEYS[q];
+      if (!LY[k]) continue;
+      var fr = ovFrames(k);
+      var sheets = fr ? ((fr[loopIdxAt(fr, i, n)] || {}).sheets || [])
+                      : ovSheets0(k);
+      for (var j = 0; j < sheets.length; j++)
+        bits.push((sheets[j] && sheets[j]._fbId) || "?");
+    }
+    return bits.join(",");
+  }
+
+  /* IS THIS FRAME'S DISC ALREADY DRAWN for the camera as it stands? The
+     third of the gate's three conditions, and the one Evan's second
+     sentence is about -- "a frame can't loop until it's clear". A frame
+     that has arrived and decoded still costs 112 ms the first time it is
+     projected, so a loop allowed to start on the decode plays its first
+     lap at four frames a second and its second at thirty. Waiting for the
+     drawing is what makes the first lap look like the tenth.
+
+     It is one function rather than an inline test so that the cache lands
+     in ONE place: everything that asks whether a frame is ready comes
+     through here. */
+  function frameRendered(i) {
+    if (i < 0 || !LC.frames.size) return false;
+    if (LC.sig !== viewSig()) return false;
+    return LC.frames.has(frameCacheKeyAt(i));
+  }
+
+  /* CAN THIS FRAME BE DRAWN AT ALL -- in view and decoded. What the clock
+     steps onto, so a lap can never draw a frame the reader would see as
+     bare relief, and never a frame built for a box they have zoomed away
+     from.
+
+     Deliberately NOT the same question as frameReady below. A frame that
+     has decoded but never been projected is slow, not blank, and the
+     clock has to be allowed to draw it: a page that was never told to
+     expect a loop (the Mesoanalysis globe, every saved globe) has no gate
+     to run the build for it, and a step that refused every unrendered
+     frame would leave those pages holding a loop they could never start.
+     Drawing one is also what PUTS it in the cache (see the aim at the top
+     of loopTick), so an ungated loop's first lap pays for its second and
+     the two answers converge on their own. */
+  function framePresent(i) {
+    var k = loopLayer();
+    if (k) {
+      var fr = ovFrames(k);
+      if (!frameInFocus(fr[i], i === fr.length - 1)) return false;
+    }
+    return frameDecoded(i);
+  }
+
+  /* The whole test, per frame -- in view, decoded, AND rendered. This is
+     the GATE's question: may the clock start? The lap and the count the
+     bar is showing are then the same set of frames, which is the only way
+     the two can stop disagreeing in front of the reader. */
+  function frameReady(i) {
+    return framePresent(i) && frameRendered(i);
+  }
+
+  /* The three counts, in one walk of the frames the loop would play.
+     `have` is the count the panel's status line reads back, so it counts
+     the frames that belong to THIS view rather than every frame on the
+     page -- a page holding twelve frames of the old zoom and one of the
+     new one has one frame, and saying twelve would be a lie the reader
+     could see. */
+  function loopTally() {
+    var out = {have: 0, decoded: 0, rendered: 0, n: 0};
+    var k = loopLayer();
+    if (!k) {
+      /* No back frames yet -- but the live sky IS the newest frame of the
+         loop being asked for, and the builder counts it that way, so the
+         page counts it that way too. Reporting nought would have the panel
+         say "Building the loop… 0/12" over a picture the reader is
+         looking at. */
+      for (var q = 0; q < OV_KEYS.length; q++) {
+        if (!LY[OV_KEYS[q]] || !ovSheets0(OV_KEYS[q]).length) continue;
+        out.n = out.have = 1;
+        if (frameDecoded(0)) out.decoded = 1;
+        if (frameRendered(0)) out.rendered = 1;
+        break;
+      }
+      return out;
+    }
+    var fr = ovFrames(k);
+    out.n = fr.length;
+    for (var i = 0; i < fr.length; i++) {
+      if (!frameInFocus(fr[i], i === fr.length - 1)) continue;
+      out.have++;
+      if (frameDecoded(i)) out.decoded++;
+      if (frameRendered(i)) out.rendered++;
+    }
+    return out;
+  }
+  function loopHave() { return loopTally().have; }
+  /* How many of them are DRAWN for this camera -- not "everything the
+     page holds", which is what `have` is. The two are far apart for the
+     second or two after a bundle lands, and the bar says which of the two
+     it is waiting on. */
+  function framesRendered() { return loopTally().rendered; }
+
+  /* MAY THE CLOCK START? The gate proper.
+
+     A page that was never told what to expect (LOOP.want === 0) says yes
+     to everything, which is the whole of the old behavior: the
+     Mesoanalysis globe, every saved globe and every page baked before this
+     work fly this same viewer and none of them has a panel to speak the
+     door. They are not opted into a gate nobody asked them for.
+
+     A capped loop plays what exists. When the feed has told the panel it
+     has no more sky for this bucket, holding out for frames that will
+     never be built is not patience, it is a dead bar. */
+  function loopFull(t) {
+    if (LOOP.want <= 1) return true;
+    t = t || loopTally();
+    if (LOOP.cap > 1 && t.have >= LOOP.cap) return true;
+    return t.have >= LOOP.want && t.decoded >= LOOP.want
+           && t.rendered >= LOOP.want;
+  }
+  /* Is the clock being HELD right now -- as against merely stopped? What
+     ▶ consults before deciding it has nothing to do. */
+  function loopGated() {
+    return LOOP.want > 1 && !LOOP.timer && !loopFull();
+  }
+
+  /* The next frame that can actually be drawn, walking forward from `from`
+     and wrapping. -1 when the loop holds nothing drawable at all, which is
+     a beat to wait rather than a frame to skip. */
+  function loopNextReady(from, n) {
+    for (var s = 1; s <= n; s++) {
+      var i = (((from + s) % n) + n) % n;
+      if (framePresent(i)) return i;
+    }
+    return -1;
   }
 
   function loopTick() {
@@ -956,29 +1433,445 @@
       setKeys(); draw();
       return;
     }
-    LOOP.i = (LOOP.i + 1) % LOOP.n;
+    /* POINT THE CACHE AT THE CAMERA before anything is drawn for it. A
+       gated loop arrives here already aimed, by loopPrepare -- but a page
+       that was never told to expect a loop (a saved globe, the
+       Mesoanalysis pane) has no gate to run that for it, and a resize
+       moves the camera under a running loop with nothing else to notice.
+       Aiming here is what makes every step it draws worth keeping, so an
+       ungated loop's second lap is a lap of blits. */
+    if (LC.sig !== viewSig()) lcAim();
+    /* NEVER A BLANK FRAME. The step used to be (i + 1) % n and the first
+       lap of a fresh loop drew the frames that had not decoded yet as bare
+       relief -- a globe with the sky missing, once per undecoded bucket,
+       which reads as a fault in the imagery rather than as a page that is
+       still loading. Skipping them costs a shorter lap for a few seconds
+       and asserts nothing untrue. */
+    var next = loopNextReady(LOOP.i, LOOP.n);
+    if (next < 0) {
+      /* nothing drawable yet: come back on the next beat rather than
+         stopping, because the decodes that will fix this are in flight */
+      LOOP.timer = setTimeout(loopTick, loopDwell());
+      return;
+    }
+    LOOP.i = next;
     OVPX = null; OVSIG = "";
     setKeys();
-    draw();
-    /* a long loop plays FASTER per frame -- NEXLAB's rhythm: 96 frames
-       at the six-frame dwell would be a forty-second lap */
-    LOOP.timer = setTimeout(
-        loopTick, LOOP.i === LOOP.n - 1 ? LOOP_HOLD_MS
-                  : (LOOP.n > 24 ? 120 : LOOP_DWELL_MS));
+    /* WHAT A STEP COSTS, measured rather than assumed: it is the number
+       the speed control has to respect (a page that cannot draw a frame in
+       33 ms cannot play 30 fps, and pretending otherwise just queues
+       timers), and the number the panel reports when someone asks why the
+       loop is not as smooth as the flat player. */
+    var t0 = loopNow();
+    LC.tick = true;              /* draw() may take the ink shortcut */
+    LC.hit = false;              /* ...and the disc cache says if it did */
+    try { draw(); } finally { LC.tick = false; }
+    LOOP.drawMs = Math.round((loopNow() - t0) * 10) / 10;
+    /* WHEN THE NEXT STEP IS DUE, against the clock rather than against
+       "now plus a dwell". setTimeout is a floor, not a promise: it fires
+       late by whatever else the main thread was doing, and a loop that
+       measures its next delay from the moment the late one arrived drifts
+       further behind on every step -- 30 fps asked for, 24 delivered, and
+       nothing in the code saying so. Targets absorb that. When the page
+       falls so far behind that the target is already past, it SNAPS to
+       the clock instead of firing a burst of zero-delay steps trying to
+       catch up: a loop that has lost a beat should look slow for one
+       frame, never fast for three. */
+    var due = LOOP.i === LOOP.n - 1 ? loopHold() : loopDwell();
+    var t1 = loopNow();
+    LOOP.at = (LOOP.at || t1) + due;
+    if (LOOP.at < t1) LOOP.at = t1 + due;
+    LOOP.timer = setTimeout(loopTick, Math.max(0, LOOP.at - t1));
   }
 
   /* (Re)start or stop the clock to match LY.loop and what the bundle
      carries. Safe wherever state moved: the switch, a fresh bundle, a
-     raster layer toggled while playing. */
+     raster layer toggled while playing.
+
+     AND IT IS WHERE THE GATE IS EVALUATED -- every one of them. There is
+     no "start the loop" event on this page: frames arrive on a bundle, on
+     a streamed chunk, on a decode landing seconds later, on the dial
+     moving, and the loop is supposed to start ON ITS OWN the moment the
+     last of them is in ("nobody has to click anything"). So every one of
+     those paths already calls loopArm, and the question they all ask is
+     asked in exactly one place.
+
+     It only ever STARTS a clock. A loop already playing is left alone
+     however the counts move -- turning the dial up deepens a running loop
+     rather than stopping it -- and stopping is the business of loopStop,
+     which the sentences that mean "stop" call directly. */
   function loopArm() {
+    loopArmGate();
+    /* the rack's row counts frames too, and this is the one place that
+       knows they moved -- it rebuilds only if the sentence changed */
+    rackLoopSync();
+  }
+  function loopArmGate() {
     if (!LY.loop || loopFrameCount() < 2) {
       var was = LOOP.i !== -1;
       loopStop();
       LOOP.n = 0;
+      /* still owed frames, so the bar goes on counting rather than
+         falling back to "click ▶" for a loop that is already coming */
+      LOOP.gate = LY.loop && LOOP.want > 1;
       if (was) { setKeys(); draw(); }
       return;
     }
-    if (!LOOP.timer) { LOOP.i = -1; loopTick(); }
+    if (LOOP.timer) {
+      LOOP.gate = false;
+      /* A LOOP THAT IS ALREADY PLAYING is never stopped from here -- but
+         a refresh has just handed it buckets the cache has never seen, and
+         the lap should not be what pays for drawing them. The build runs
+         behind the running clock; the frames it gets to first are blits by
+         the time the playhead reaches them. */
+      if (LOOP.want > 1 && !loopFull()) loopPrepare();
+      return;
+    }
+    if (LOOP.want > 1 && !loopFull()) {
+      /* HELD. The map is on the live sheets and stays there -- they are
+         the sharp ones, and the alternative is parking on a half-built
+         loop's newest frame, which after a zoom is the blur the reader
+         just zoomed away from. Nothing needs moving to make that so: the
+         playhead is already at -1, because every sentence that means
+         "stop" calls loopStop, and this one only ever means "start".
+
+         The exception is a reader who has SCRUBBED onto a frame while the
+         rest of the loop builds. Reading a single frame is not playing,
+         it is allowed, and taking the frame back off them on the next
+         decode would be the page arguing with a gesture. */
+      LOOP.gate = true;
+      /* ...and the third condition is the one the page can do something
+         about by itself: the frames that ARE here get drawn, one per
+         task, while the rest of them arrive. By the time the last bundle
+         lands most of the loop is already a bitmap and the gate opens on
+         the next frame rather than on the next second. */
+      loopPrepare();
+      AB_SIG = ""; animBarSync();
+      return;
+    }
+    LOOP.gate = false;
+    LOOP.drift = false;
+    LOOP.i = -1;
+    loopTick();
+  }
+
+  /* ---- drawing the loop before it plays --------------------------------
+     ONE FRAME PER TASK, and that is the whole design of it. Projecting
+     twelve frames takes a second and a half at world scale and four
+     seconds zoomed in; done in one pass the pane is frozen for all of it,
+     the reader's spin does not answer, and the app looks hung at exactly
+     the moment it is working hardest. Done a frame at a time through
+     setTimeout, every frame is a yield: the globe still spins, the rack
+     still answers, and the bar counts up.
+
+     It abandons on the first sign that the camera has moved -- a pointer
+     down, a wheel burst still settling, a signature that no longer
+     matches -- because a disc drawn for a camera nobody is looking
+     through any more is pure waste, and the settle draw will start the
+     build again from where it is. */
+
+  /* Point the cache at the camera as it stands, throwing away anything
+     that belonged to a different one, and say whether there is a loop
+     here worth caching at all. */
+  function lcAim() {
+    if (!LY.loop || mode === "flat" || loopFrameCount() < 2) return false;
+    W = cv.width; H = cv.height;
+    var sig = viewSig();
+    if (sig !== LC.sig) {
+      LC.sig = sig;
+      LC.frames.clear();
+      LC.bytes = 0;
+      LC.ink = null;
+    }
+    /* THE SCALE, and the budget with it. It is a function of how many
+       frames there are, so it is settled when the cache is empty and then
+       left alone -- re-deciding it mid-lap would leave half the loop at
+       one resolution and half at the other, which reads as the picture
+       softening as it plays.
+
+       The one thing that HAS to move it is the reader deepening the loop:
+       a cache sized for twelve frames would run four times past the
+       budget at ninety-six. That is the one case worth starting again
+       for, and it is the cheapest possible moment to do it -- the gate is
+       holding for the new frames anyway, so nothing on screen is lost. */
+    var n = loopFrameCount();
+    if (!LC.frames.size) { LC.scale = lcScale(); LC.n = n; }
+    else if (n > LC.n) {
+      var want = lcScale();
+      if (want < LC.scale - 0.01) {
+        LC.frames.clear();
+        LC.bytes = 0;
+        LC.ink = null;
+        LC.scale = want;
+      }
+      LC.n = n;
+    }
+    return true;
+  }
+
+  /* Every disc no frame of the loop can reach any more. A five-minute
+     refresh rebuilds a bucket from finer tiles and the frame's sheet ids
+     move with it, so the disc drawn from the old ones is unreachable and
+     would otherwise sit there for the life of the page -- five megabytes
+     a frame, which is not a leak anybody notices until the machine
+     swaps. */
+  function lcPrune() {
+    var n = loopFrameCount();
+    if (n < 2) return;
+    var keep = Object.create(null), i;
+    for (i = 0; i < n; i++) keep[frameCacheKeyAt(i)] = 1;
+    var drop = [];
+    LC.frames.forEach(function (v, k) { if (!keep[k]) drop.push(k); });
+    for (i = 0; i < drop.length; i++) {
+      var e = LC.frames.get(drop[i]);
+      LC.bytes -= (e && e.cv) ? e.cv.width * e.cv.height * 4 : 0;
+      LC.frames.delete(drop[i]);
+    }
+    if (LC.bytes < 0) LC.bytes = 0;
+  }
+
+  /* WHAT THE BUILD STILL OWES, at this camera: a frame index to project,
+     -1 for "only the ink is missing", -2 for "nothing".
+
+     It starts at the playhead and wraps, so the frames that are about to
+     be shown are drawn first -- a loop that starts before the build has
+     reached the far side of the lap still plays its first steps off the
+     cache. */
+  function lcOwes() {
+    if (!LY.loop || mode === "flat") return -2;
+    var n = loopFrameCount();
+    if (n < 2 || LC.sig !== viewSig()) return -2;
+    var start = LOOP.i >= 0 ? LOOP.i : 0;
+    for (var s = 0; s < n; s++) {
+      var i = (start + s) % n;
+      if (framePresent(i) && !LC.frames.has(frameCacheKeyAt(i))) return i;
+    }
+    return LC.ink ? -2 : -1;
+  }
+
+  /* Project one frame into the cache without disturbing what is on the
+     screen. The playhead is moved for the length of the call because that
+     is what decides which sheets ovSheets hands out, and the pixel stack
+     is dropped on both sides of it: OVPX is built for whichever frame is
+     active, and leaving frame -7's pixels behind would have the next real
+     draw read the wrong sky. */
+  function lcRender(i) {
+    var holdI = LOOP.i, holdN = LOOP.n;
+    LOOP.i = i;
+    LOOP.n = loopFrameCount();
+    OVPX = null; OVSIG = "";
+    try {
+      drawOrthoField(1, true);
+    } finally {
+      LOOP.i = holdI; LOOP.n = holdN;
+      OVPX = null; OVSIG = "";
+    }
+  }
+
+  /* The line work, once, into a canvas of its own. ctx is restored here
+     rather than inside drawInk for the reason drawInk gives: a throw in
+     the middle of the body would otherwise leave the page drawing into a
+     bitmap nobody is looking at. */
+  function lcInk() {
+    var c = LC.inkCv || (LC.inkCv = document.createElement("canvas"));
+    if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+    var hold = ctx;
+    try {
+      drawInk(c);
+      LC.ink = c;
+    } catch (e) {
+      ctx = hold;
+      LC.ink = null;
+    }
+  }
+
+  /* One task's worth. False when there was nothing left to do -- and,
+     just as importantly, false when the task did not take, because
+     lcOwes asks the same question every time and a frame that cannot be
+     kept would be asked for forever. A build that gives up here costs a
+     slower lap; one that spins costs the machine. */
+  function lcBuildOne() {
+    var owed = lcOwes();
+    if (owed === -2) return false;
+    syncProj();                /* the camera's trig, as any frame wants it */
+    if (owed >= 0) {
+      var was = LC.frames.size;
+      lcRender(owed);
+      return LC.frames.size > was;
+    }
+    lcInk();
+    return !!LC.ink;
+  }
+
+  function buildStep() {
+    LC.building = null;
+    /* the camera is moving: the settle draw re-prepares, and until then
+       every frame this would draw is a frame for a view that is already
+       gone */
+    if (dragQuality !== 1 || _fineT) return;
+    if (lcBuildOne()) {
+      LC.building = setTimeout(buildStep, 0);
+      return;
+    }
+    /* DONE. Every frame that is here is a bitmap, and the third of the
+       gate's three conditions has just been met for the last of them --
+       so this is where a loop that has been counting up starts playing,
+       with nobody clicking anything.
+
+       Only a GATE is opened here, never a pause: a reader who pressed ❚❚
+       and then watched the last frames draw has not asked for the loop
+       back. What they get is a ▶ that comes live again, which is
+       animBarSync's business. */
+    lcPrune();
+    AB_SIG = "";
+    if (LOOP.gate) loopArm();
+    else animBarSync();
+  }
+
+  /* Draw the loop ahead of the clock. Called wherever the camera has just
+     come to rest (the mouseup, the wheel's settle, FB_AIM) and wherever
+     the gate is holding for want of rendered frames. */
+  function loopPrepare() {
+    if (LC.building) { clearTimeout(LC.building); LC.building = null; }
+    if (!lcAim()) return;
+    lcPrune();
+    /* nothing owed means nothing scheduled, and that is not an
+       optimization: buildStep finishes by re-arming the loop, loopArm
+       comes back here, and a task queued for a build with no work left
+       would be a timer feeding itself forever */
+    if (lcOwes() === -2) return;
+    LC.building = setTimeout(buildStep, 0);
+  }
+
+  /* THE SAME BUILD, SYNCHRONOUSLY -- what FB_LOOP_BUILD is. Two callers
+     cannot wait for a timer: the print path renders one frame and
+     photographs it, and the node harness drains queued timers in a loop,
+     which would run a loop's clock two hundred steps rather than build it
+     once. Returns how many tasks it ran. */
+  function loopBuildSteps(maxSteps) {
+    if (LC.building) { clearTimeout(LC.building); LC.building = null; }
+    if (!lcAim()) return 0;
+    var lim = maxSteps > 0 ? Math.round(maxSteps) : 512;
+    var did = 0;
+    while (did < lim && lcBuildOne()) did++;
+    lcPrune();
+    return did;
+  }
+
+  /* A DRAG OR A WHEEL BURST MID-LOOP. The clock stops for the length of
+     the gesture and the frame in hand follows the pointer through the
+     ordinary drag path -- the reader is spinning a globe, not scrubbing a
+     loop, and a planet that keeps flicking through an hour of sky while
+     they turn it is unreadable. The settle draw prepares the cache for
+     wherever they landed and starts the clock again exactly where it
+     left off. */
+  function loopSuspend() {
+    if (LC.building) { clearTimeout(LC.building); LC.building = null; }
+    if (!LOOP.timer) return;
+    loopPause();
+    LC.resume = true;
+  }
+  function loopResume() {
+    if (!LC.resume) return;
+    LC.resume = false;
+    if (!LY.loop || LOOP.timer || loopFrameCount() < 2) return;
+    /* the clock, not a step: the settle has just drawn the frame that was
+       in the reader's hand at full quality, and stepping off it the
+       instant they let go would throw that frame away before they had
+       seen it. It is also NOT loopArm, which would rewind the playhead to
+       the top of the lap -- the loop carries on from where it stood. */
+    LOOP.at = 0;
+    LOOP.timer = setTimeout(loopTick, loopDwell());
+  }
+
+  /* Everything the cache holds, gone: the loop switched off, and holding
+     half a gigabyte of a picture nobody asked for is not a cache, it is a
+     leak with a plan. */
+  function lcClear() {
+    if (LC.building) { clearTimeout(LC.building); LC.building = null; }
+    LC.frames.clear();
+    LC.bytes = 0;
+    LC.n = 0;
+    LC.ink = null;
+    LC.sig = "";
+    LC.hit = false;
+    LC.resume = false;
+  }
+
+  /* Turn the dial DOWN: drop the oldest frames until the loop is the depth
+     that was asked for, and keep playing through it. The playhead stays on
+     the frame it was on rather than the index it was on -- FB_FRAMES_MORE's
+     rule, running the other way. */
+  function loopTrim(want) {
+    if (!OV || want <= 1) return;
+    var keep = want - 1, i, k = loopLayer();
+    var fr0 = k ? ovFrames(k) : null;
+    var cur = (LOOP.i >= 0 && fr0) ? frameKey(fr0[loopIdx(fr0)]) : "";
+    var cut = false;
+    for (i = 0; i < OV_KEYS.length; i++) {
+      var L = OV[OV_KEYS[i]];
+      if (!L || !L.frames || L.frames.length <= keep) continue;
+      L.frames = L.frames.slice(L.frames.length - keep);
+      cut = true;
+    }
+    if (!cut) return;
+    LOOP.n = loopFrameCount();
+    if (cur) {
+      var fr1 = k ? ovFrames(k) : null, at = -1;
+      if (fr1) for (i = 0; i < fr1.length; i++)
+        if (frameKey(fr1[i]) === cur) { at = i; break; }
+      /* the frame it was standing on may be one of the ones just dropped,
+         and then the honest answer is the oldest frame that survived */
+      LOOP.i = at >= 0 ? at : 0;
+    }
+    ovPrune();
+    OVPX = null; OVSIG = "";
+    AB_SIG = "";
+    buildRack();       /* the rack row counts frames */
+    setKeys(); draw();
+  }
+
+  /* ---- the rack's loop row ---------------------------------------------
+     How many frames the BUNDLE carries, layers on or off. The row exists
+     to tell a reader there is something to switch on, so it is counted off
+     the wire rather than off loopFrameCount, which also asks whether the
+     layers are on. */
+  function loopBundleFrames() {
+    var nfr = 0;
+    for (var q = 0; q < OV_KEYS.length; q++) {
+      var L = OV && OV[OV_KEYS[q]];
+      if (L && L.frames && L.frames.length)
+        nfr = Math.max(nfr, L.frames.length + 1);
+    }
+    return nfr;
+  }
+  /* ...and what the row SAYS. While the loop is still filling it says so
+     in the same have/want the bar and the panel's status line say it in: a
+     row reading "▶ Loop · 3 frames" beside a bar counting up to twelve is
+     two answers to one question, and the rack's is the one under the
+     reader's pointer when they wonder whether to turn it on. */
+  function loopRowLabel(nfr) {
+    var txt = nfr + " frames";
+    if (LOOP.want > 1 && loopLayer()) {
+      var have = loopHave();
+      if (have < LOOP.want || !loopFull())
+        txt = have + "/" + LOOP.want + " frames";
+    }
+    return "▶ Loop · " + txt;
+  }
+  var RACK_LOOP_LAB = "";
+  /* Rebuild the rack ONLY when that sentence has actually changed. The
+     count moves on every frame that lands, and the panel re-states the ask
+     every twenty seconds whether anything moved or not -- rebuilding the
+     rack's markup on either of those would throw away the row the reader's
+     pointer is resting on, for a string that reads the same. */
+  function rackLoopSync() {
+    /* ...and a page that was never told to expect a loop is not asked to
+       pay for this at all: its row has no have/want in it to go stale, and
+       its rack is rebuilt by the bundle exactly as it always was */
+    if (LOOP.want <= 1) return;
+    var nfr = loopBundleFrames();
+    if ((nfr > 1 ? loopRowLabel(nfr) : "") !== RACK_LOOP_LAB) buildRack();
   }
 
   /* ---- the animation bar ----------------------------------------------
@@ -998,6 +1891,7 @@
   }
   function loopPause() {
     if (LOOP.timer) { clearTimeout(LOOP.timer); LOOP.timer = null; }
+    LOOP.at = 0;                 /* and it resumes on its own beat */
   }
   function loopShow(i) {
     var n = loopFrameCount();
@@ -1034,19 +1928,57 @@
     if (LY.radar && OV.radar && ovValid("radar"))
       bits.push("RADAR " + ovValid("radar").toUpperCase());
     var top = bits.join("  |  ");
+    /* THE BAR WHILE THE LOOP IS STILL BUILDING. The old bar had two things
+       to say -- "building" and "click play" -- and said the first of them
+       for as long as the sky took to arrive, with no number in it and a ▶
+       that looked live and did nothing. A reader watching that has no way
+       to tell a loop three frames from done from one that has stalled.
+
+       So while the gate is closed the count reads have/want, the hint says
+       which of the three stages is still running, and ▶ is disabled and
+       says why. Nothing here asks the reader to do anything: the loop
+       starts on its own the moment the last frame is in. */
+    var told = LOOP.want > 1;
+    var t = told ? loopTally() : null;
+    var gated = told && !playing && !loopFull(t);
+    var capped = told && LOOP.cap > 1 && LOOP.cap < LOOP.want
+                 && t.have >= LOOP.cap;
     var hint = "";
-    if (n < 2)
+    if (capped)
+      /* the feed's own answer, said plainly rather than counted forever:
+         a loop the sky cannot fill plays what exists */
+      hint = t.have + " of " + LOOP.want + " frames — the feed has no more";
+    else if (gated)
+      hint = LOOP.drift
+        ? "Sharpening the loop for this view… " + t.have + "/" + LOOP.want
+        : (t.have < LOOP.want
+             ? "Building the loop… " + t.have + "/" + LOOP.want
+             : "Rendering the loop… "
+               + Math.min(t.decoded, framesRendered())
+               + "/" + LOOP.want);
+    else if (n < 2)
       hint = LY.loop ? "Building the loop…"
                      : "Click ▶ to build and play the loop";
     else if (!playing && LOOP.i < 0)
       hint = "Move Slider or Click Play to Animate";
-    var sig = [top, n, idx, playing, hint].join("|");
+    var count = gated ? (t.have + "/" + LOOP.want)
+                      : (n >= 2 ? (idx + 1) + "/" + n : "live");
+    var sig = [top, n, idx, playing, hint, count, gated].join("|");
     if (sig === AB_SIG) return;
     AB_SIG = sig;
     abEl("animtop").textContent = top;
     abEl("animhint").textContent = hint;
-    abEl("animcount").textContent = n >= 2 ? (idx + 1) + "/" + n : "live";
+    abEl("animcount").textContent = count;
     abEl("animplay").textContent = playing ? "❚❚" : "▶";
+    /* ▶ is off while the gate is closed, and says so on hover. Pressing it
+       cannot help -- there is nothing to play that is not already coming --
+       and a live-looking button that ignores a click is worse than a dim
+       one that explains itself. */
+    var pb = abEl("animplay");
+    pb.disabled = gated;
+    pb.title = gated
+      ? "The loop starts by itself as soon as every frame is in"
+      : "play / pause";
     var th = abEl("animthumb"), tr = abEl("animtrack");
     if (n >= 2) {
       th.style.display = "block";
@@ -1081,6 +2013,13 @@
         AB_SIG = ""; animBarSync();
         return;
       }
+      /* ...and once there ARE frames but not yet all of them, ▶ has
+         nothing to offer: the loop is already coming and will start
+         itself. Deliberately AFTER the branch above, which is not a play
+         button at all -- it is how a reader with no frames on the wire
+         asks the panel to go and build some, and that has to keep
+         working while the gate is closed. */
+      if (loopGated()) { AB_SIG = ""; animBarSync(); return; }
       if (LOOP.timer) loopPause();
       else if (LY.loop) loopTick();
       else rackSet("loop", true);
@@ -1099,24 +2038,58 @@
     var v = PLAY_REQ; PLAY_REQ = false; return v;
   };
   /* A long loop's tail: the bundle carries the newest frames and the
-     panel streams the OLDER cached buckets here in chunks, oldest-last
-     within each call, prepended in front of what is playing. Deduped by
-     stamp so a re-poll cannot double a frame. Returns how many frames
-     the layer now holds, which is what the panel reads to know it is
-     done. */
+     panel streams the OLDER cached buckets here in chunks, prepended in
+     front of what is playing. Deduped by BUCKET so a re-poll cannot double
+     a frame. Returns how many frames the layer now holds, which is what
+     the panel reads to know it is done.
+
+     THE LIST IS SORTED, not merely prepended, and that is the whole of the
+     fix here. The tail arrives in chunks of four and the chunks do not
+     arrive in order -- a 24-frame loop played 11:10, 11:20, 11:30, 11:40,
+     10:30, 10:40, which is a loop only in the sense that it comes back
+     around. Time is the one thing an animation asserts, so the frames are
+     put in time order every time the list changes and nothing downstream
+     has to know how they got here.
+
+     And the playhead stays on the FRAME it was on rather than the index it
+     was on: inserting four older frames in front of a running loop used to
+     jump it four steps back into the past. Counting how many landed before
+     the current bucket and shifting LOOP.i by that is the same frame, one
+     lap later. */
   window.FB_FRAMES_MORE = function (k, older) {
     if (!OV || !OV[k] || !older || !older.length) return -1;
-    var L = OV[k];
+    var L = OV[k], i;
     var have = {};
     (L.frames || []).forEach(function (f) {
-      have[(f && f.valid) || ""] = 1;
+      if (f) have[frameKey(f)] = 1;
     });
-    older = older.filter(function (f) {
-      return f && f.sheets && !have[f.valid || ""];
-    });
-    if (older.length) {
-      L.frames = older.concat(L.frames || []);
-      ovDecode();
+    var add = [];
+    for (i = 0; i < older.length; i++) {
+      var f = older[i];
+      if (!f || !f.sheets) continue;
+      var key = frameKey(f);
+      if (have[key]) continue;
+      have[key] = 1;
+      add.push(f);
+    }
+    if (add.length) {
+      /* where the playhead is standing, BY BUCKET, before the list moves
+         under it -- read from this layer's own frames, since the shift is
+         this layer's insertion count */
+      var fr0 = ovFrames(k);
+      var cur = (LOOP.i >= 0 && fr0) ? frameKey(fr0[loopIdx(fr0)]) : "";
+      L.frames = add.concat(L.frames || []);
+      L.frames.sort(frameCmp);
+      if (cur) {
+        var shift = 0;
+        for (i = 0; i < add.length; i++)
+          if (frameKey(add[i]) < cur) shift++;
+        LOOP.i += shift;
+        /* ...and the lap is longer by what arrived, or loopIdx reads the
+           new index against the old length and lands a frame early */
+        LOOP.n = loopFrameCount();
+      }
+      ovDecode(OV);
       loopArm();
       AB_SIG = "";
       setKeys(); draw();
@@ -1139,43 +2112,113 @@
     return bits.join("|") + "|f:" + (LY.loop ? LOOP.i : "-");
   }
 
-  function ovDecode() {
-    /* One Image per SHEET, decoded once and kept until that sheet's frame
-       is replaced. A redraw must never wait on a decode -- the map paints
-       without the overlay and repaints itself when the picture lands.
-       Loop frames decode here too, up front, so ▶ is instant. Every
-       sheet is tagged with its own image id (_fbId): the active frame
-       decides WHICH sheets draw, and the old positional key would have
-       handed frame -3 the live frame's pixels. */
+  /* WHAT AN IMAGE IS CALLED, and it is what the picture IS rather than
+     where it sat in a list. The old key was the layer plus the sheet's
+     position, which is a promise the wire never made: a zoom ships a new
+     set of sheets at new extents, and until each decode landed the page
+     drew the PREVIOUS tile's pixels inside the new tile's rectangle --
+     sharp-edged patches of the wrong ground, which is the other half of
+     what Evan saw when the view "changes like this".
+
+     Keyed by content instead, an old image simply cannot be reached from a
+     new sheet: the id carries the bucket, the ground and the byte count, so
+     a hit means the very same picture and a miss means no picture yet.
+
+     ONE formula for live sheets and for frame sheets, and that is the half
+     of this worth arguing about. A frame keyed as "this layer's frame at
+     this bucket, sheet number two" is positional again in everything but
+     name: rebuild that bucket with a finer tile over a new focus box and
+     sheet number two is a different picture at a different extent, reusing
+     the old one's pixels -- the very fault this is here to close, one level
+     down. Content is content wherever it sits. It also makes the reuse
+     free that the atomic commit most wants: on a refresh the live sheets
+     become back frame N-1 UNCHANGED, and under one formula their id does
+     not change either, so the largest pictures in the bundle are a lookup
+     rather than a decode.
+
+     The time key prefers the sheet's own bucket, then the FRAME's -- not
+     the sheet's wall-clock stamp, which two consecutive scans can share on
+     a quiet feed and which would collide two frames into one picture. */
+  function ovImgId(k, sh, frame) {
+    var t = sh.bucket || (frame ? frameKey(frame) : "") || sh.valid || "";
+    return k + "#" + t + "#" + (sh.extent || []).join(",")
+           + "#" + sh.img.length;
+  }
+
+  function ovDecode(B) {
+    /* One Image per SHEET, decoded once and kept until nothing references
+       it. A redraw must never wait on a decode -- the map paints without
+       the overlay and repaints itself when the picture lands. Loop frames
+       decode here too, up front, so ▶ is instant. Every sheet is tagged
+       with its own image id (_fbId): the active frame decides WHICH sheets
+       draw, and the old positional key would have handed frame -3 the live
+       frame's pixels.
+
+       B is the bundle being decoded, which is NOT always the one on the
+       map: a push decodes into the staging room while the committed bundle
+       goes on drawing (see OV_NEXT). Whose bundle it is decides what an
+       arriving picture does -- settle the stage, repaint the map, or
+       nothing at all, for an image whose bundle was superseded while it
+       was still on the wire. */
+    B = B || OV;
+    var was = OV_DECODING;
+    OV_DECODING = B;
     for (var i = 0; i < OV_KEYS.length; i++) {
       var k = OV_KEYS[i];
-      var groups = [[k + "#", ovSheets0(k)]];
-      var L = OV && OV[k];
+      var groups = [[null, ovSheetsOf(B, k)]];
+      var L = B && B[k];
       var fr = (L && L.frames) || [];
       for (var fi = 0; fi < fr.length; fi++)
-        /* keyed by the frame's own STAMP, not its position: a long loop
-           arrives in installments PREPENDED at the front
-           (FB_FRAMES_MORE), and positional keys would re-decode every
-           frame each time the indices shifted under them */
-        groups.push([k + "#f" + ((fr[fi] || {}).valid || fi) + "#",
-                     (fr[fi] || {}).sheets || []]);
+        groups.push([fr[fi] || {}, (fr[fi] || {}).sheets || []]);
       for (var g = 0; g < groups.length; g++) {
-        var pre = groups[g][0], sheets = groups[g][1];
+        var frame = groups[g][0], sheets = groups[g][1];
         for (var j = 0; j < sheets.length; j++) {
-          (function (id, sh) {
-            if (!sh || !sh.img) { delete OVIMG[id]; return; }
+          (function (sh, id, frame) {
+            if (!sh || !sh.img) { if (sh) sh._fbId = null; return; }
             sh._fbId = id;
-            var have = OVIMG[id];
-            if (have && have._fbValid === (sh.valid || "") &&
-                have._fbSrc === sh.img.length) return;
+            /* the id IS the content, so a hit is the same picture and
+               there is nothing left to check */
+            if (OVIMG[id]) return;
             var im = new Image();
-            im._fbValid = sh.valid || "";
-            im._fbSrc = sh.img.length;
             im.onload = function () {
               OVIMG[id] = im;
-              OVPX = null; OVSIG = "";    /* the stack predates this picture */
-              draw();
+              if (B === OV_NEXT) {
+                /* still staging: NOTHING is repainted until the whole
+                   bundle is ready. While the walk that queued this is
+                   still running, that walk settles the stage itself -- a
+                   synchronous decoder (the node harness) would otherwise
+                   commit the moment the last LIVE sheet landed and leave
+                   the frames behind it repainting one by one. */
+                if (OV_DECODING !== B) ovStageSettle();
+                return;
+              }
+              if (B !== OV) return;      /* superseded while it decoded */
+              OVPX = null; OVSIG = "";   /* the stack predates this picture */
+              /* A DECODE IS A GATE EVENT. The last picture a twelve-frame
+                 loop is waiting for arrives here, seconds after the bundle
+                 that carried it committed, and nothing else on the page
+                 will notice: this is where the loop starts itself. Guarded
+                 on the panel having spoken, so a page that never heard of
+                 a gate does not pay for one image at a time. */
+              if (LOOP.want > 1 && LY.loop && !LOOP.timer) {
+                loopArm();
+                if (LOOP.timer) return;   /* the first frame is drawn */
+                /* ...and while the gate is still shut the map is holding
+                   on the LIVE sky, so a BACK FRAME's picture landing has
+                   changed nothing anybody can see -- only the count. A
+                   twelve-frame loop repainting the whole globe once per
+                   frame for pictures that are not on it is the same cost
+                   the staged commit was built to stop paying. */
+                if (frame && LOOP.i < 0) {
+                  AB_SIG = ""; animBarSync();
+                  return;
+                }
+              }
+              if (OV_DECODING !== B) draw();
             };
+            /* A picture that never arrives is what the commit deadline is
+               for; there is nothing useful to do here but let go of the
+               id, so a later push carrying the same bytes tries again. */
             im.onerror = function () { delete OVIMG[id]; };
             /* PNG's base64 opens "iVBORw0"; WebP is a RIFF container and
                opens "UklGR". SNIFFED rather than declared, because the
@@ -1185,9 +2228,150 @@
             im.src = "data:image/"
                      + (sh.img.charAt(0) === "U" ? "webp" : "png")
                      + ";base64," + sh.img;
-          })(pre + j, sheets[j]);
+          })(sheets[j],
+             sheets[j] && sheets[j].img
+               ? ovImgId(k, sheets[j], frame) : "", frame);
         }
       }
+    }
+    OV_DECODING = was;
+  }
+
+  /* ---- the staging room ------------------------------------------------
+     Everything between "a bundle arrived" and "the map is wearing it".  */
+
+  /* Has the staged bundle got every LIVE sheet it needs? Frames are
+     deliberately not counted: a 24-frame loop is two hundred pictures and
+     holding the fresh sky back until the last of them decodes would trade
+     one stutter for a minute of staleness. The frames are what the loop
+     gate (built on top of this) waits for; the live sky is what the map
+     is showing the moment the commit lands. */
+  function ovStageReady() {
+    if (!OV_NEXT) return true;
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var sh = ovSheetsOf(OV_NEXT, OV_KEYS[i]);
+      for (var j = 0; j < sh.length; j++) {
+        if (!sh[j] || !sh[j].img) continue;
+        if (!(sh[j]._fbId && OVIMG[sh[j]._fbId])) return false;
+      }
+    }
+    return true;
+  }
+
+  function ovStageSettle() {
+    if (OV_NEXT && ovStageReady()) ovCommit();
+  }
+
+  /* Every image no sheet of the committed bundle points at any more. Run
+     after each commit, because content keys mean nothing overwrites
+     anything: a refresh whose world sheet moved on leaves the old one
+     addressable forever otherwise, and a 24-frame loop's worth of those is
+     hundreds of megabytes of decoded pixels nobody can draw. */
+  function ovPrune() {
+    var keep = {}, i, j;
+    function mark(sheets) {
+      for (var q = 0; q < sheets.length; q++)
+        if (sheets[q] && sheets[q]._fbId) keep[sheets[q]._fbId] = 1;
+    }
+    for (i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i];
+      mark(ovSheetsOf(OV, k));
+      var fr = (OV && OV[k] && OV[k].frames) || [];
+      for (j = 0; j < fr.length; j++) mark((fr[j] || {}).sheets || []);
+    }
+    for (var id in OVIMG) if (!keep[id]) delete OVIMG[id];
+  }
+
+  /* THE SWAP. One repaint, everything on it built from the same bundle. */
+  function ovCommit() {
+    if (OV_STAGE_T) { clearTimeout(OV_STAGE_T); OV_STAGE_T = null; }
+    OV = OV_NEXT;
+    OV_NEXT = null;
+    OVPX = null; OVSIG = "";
+    if (!OV) { OVIMG = {}; SFCIMG = {}; }
+    else { sfcDecode(); ovPrune(); }
+    /* ...and put the playhead back on the frame it was reading, now that
+       the merged list is the one in play (ovMergeFrames wrote the bucket
+       down). The frame may have been trimmed off the old end while the
+       reader watched it, in which case the oldest survivor is where the
+       lap now starts -- the same fallback loopTrim uses for the dial. */
+    if (LOOP.rehome) {
+      var rk = loopLayer(), rfr = rk && ovFrames(rk), r;
+      if (rfr) {
+        LOOP.n = loopFrameCount();
+        for (r = 0; r < rfr.length; r++)
+          if (frameKey(rfr[r]) === LOOP.rehome) break;
+        LOOP.i = r < rfr.length ? r : 0;
+      }
+      LOOP.rehome = "";
+    }
+    /* a fresh bundle while the loop plays keeps playing with the new
+       frames; one that stopped shipping them stops the clock */
+    loopArm();
+    setKeys();
+    buildRack();
+    draw();
+  }
+
+  /* WHOSE FRAMES SURVIVE A REFRESH, once the panel has told the page how
+     deep a loop it wants (LOOP.want; until then this does nothing at all
+     and a bundle replaces the frame list exactly as it always has, which
+     is what keeps the Mesoanalysis globe and every saved globe on their
+     old behavior).
+
+     The five-minute refresh used to replace the list wholesale: a tail the
+     panel had spent ten minutes streaming vanished and had to stream
+     again, and a loop parked on a frame lost the frame. Merging by bucket
+     instead means a refresh ADDS the new sky and keeps everything already
+     paid for; the incoming build wins any bucket both carry, because it
+     was built later from the same hour and may have earned finer tiles.
+     Trimmed from the old end to the depth the dial asked for, so turning
+     the dial down is what drops frames rather than a refresh. */
+  function ovMergeFrames(next) {
+    var want = LOOP.want || 0;
+    if (!next || want <= 1 || !OV) return;
+    /* WHERE THE PLAYHEAD IS STANDING, by bucket, before the list moves
+       under it. A refresh both prepends the new sky and trims the old
+       end, so the frame at index i afterwards is generally NOT the frame
+       that was there before -- a loop that took a refresh mid-lap used to
+       jump a frame and read as a stutter. Recorded here rather than acted
+       on, because the commit has not happened yet: OV is still the old
+       bundle, and a staging decode can repaint from it before it does.
+       ovCommit spends this once the new list is actually installed. */
+    if (LOOP.timer && LOOP.i >= 0) {
+      var lk = loopLayer(), lfr = lk && ovFrames(lk);
+      LOOP.rehome = lfr ? frameKey(lfr[loopIdx(lfr)]) : "";
+    }
+    for (var i = 0; i < OV_KEYS.length; i++) {
+      var k = OV_KEYS[i];
+      var L = next[k];
+      if (!L) continue;
+      var mine = (OV[k] && OV[k].frames) || [];
+      var inc = L.frames || [];
+      if (!mine.length && !inc.length) continue;
+      var all = inc.concat(mine), seen = {}, out = [];
+      for (var j = 0; j < all.length; j++) {
+        var f = all[j];
+        if (!f || !f.sheets) continue;
+        var key = frameKey(f);
+        if (seen[key]) continue;
+        seen[key] = 1;
+        out.push(f);
+      }
+      out.sort(frameCmp);
+      /* Nothing at or after the incoming live sky is a back frame any
+         more -- the live sheets ARE the newest frame. Guarded on the two
+         keys being the same shape, because a bundle whose frames carry
+         buckets and whose live layer carries only a wall-clock stamp
+         would otherwise compare "202609061140" against "12:10 UTC" and
+         throw the loop away. */
+      var anchor = (L.bucket || L.valid) || "";
+      if (anchor) out = out.filter(function (f) {
+        var key = frameKey(f);
+        return !(key.length === anchor.length && key >= anchor);
+      });
+      if (out.length > want - 1) out = out.slice(out.length - (want - 1));
+      L.frames = out;
     }
   }
 
@@ -1461,19 +2645,29 @@
       /* the terrain is the GROUND, so the fill goes on top of it, at the
          alpha its own contourf uses on the drawn chart */
       var grd = reliefAt(lon, lat);
+      /* The chart's own fill alpha where the tile carries one (thickness
+         runs 0.60). The wind fills have no fmeta -- they ride the wind
+         ramp -- and the drawn chart puts them down at 0.90, which leaves
+         barely a tenth of the ground showing. Evan: lower it so the
+         terrain shows. 0.72 keeps the isotach colours reading as
+         themselves while the relief stays legible under them.
+         ...times the rack's own slider (LY.fillA), which is how the reader
+         thins the fill further until the borders under it read. */
+      var fa = ((tt.fmeta && tt.fmeta.alpha != null) ? tt.fmeta.alpha
+                                                     : FILL_ALPHA) * LY.fillA;
       if (grd >= 0) {
-        /* The chart's own fill alpha where the tile carries one (thickness
-           runs 0.60). The wind fills have no fmeta -- they ride the wind
-           ramp -- and the drawn chart puts them down at 0.90, which leaves
-           barely a tenth of the ground showing. Evan: lower it so the
-           terrain shows. 0.72 keeps the isotach colours reading as
-           themselves while the relief stays legible under them. */
-        var fa = (tt.fmeta && tt.fmeta.alpha != null) ? tt.fmeta.alpha
-                                                      : FILL_ALPHA;
         var ga = (1 - fa) * grd;                 /* gray: R = G = B */
         col = [col[0] * fa + ga,
                col[1] * fa + ga,
                col[2] * fa + ga, 255];
+      } else if (LY.fillA < 1) {
+        /* no ground under this pixel (the relief has not decoded yet, or
+           the pixel is off its sheet): a thinned fill shows the page's own
+           background there, which is what bare ground shows too */
+        var bgc = bgRGB(), fb0 = 1 - LY.fillA;
+        col = [col[0] * LY.fillA + bgc[0] * fb0,
+               col[1] * LY.fillA + bgc[1] * fb0,
+               col[2] * LY.fillA + bgc[2] * fb0, 255];
       }
       /* boxology (thickness): the chart's flat warm/cold advection boxes,
          alpha deepening as the box tightens, composited over the fill and
@@ -1527,15 +2721,24 @@
   /* The ground alone: the relief at the weight a bare page draws it, sea
      left dark. Shared by the storm globe's terrain option and by the fill
      switch above, so "no field" looks the same however you got there. */
+  var _bgHex = null, _bgRGB = [8, 19, 31];
+  function bgRGB() {
+    var b0 = TH ? TH.bg : "#08131f";
+    if (b0 !== _bgHex) {
+      var bn = parseInt(b0.slice(1), 16);
+      _bgHex = b0;
+      _bgRGB = [(bn >> 16) & 255, (bn >> 8) & 255, bn & 255];
+    }
+    return _bgRGB;
+  }
   function groundRGBA(lon, lat) {
     var g0 = reliefAt(lon, lat);
     if (g0 < 0) return null;
-    var b0 = TH ? TH.bg : "#08131f";
-    var bn = parseInt(b0.slice(1), 16);
+    var bg = bgRGB();
     var f2 = 0.62;                  /* how much ground, how much night */
-    return [((bn >> 16) & 255) * (1 - f2) + g0 * f2,
-            ((bn >> 8) & 255) * (1 - f2) + g0 * f2,
-            (bn & 255) * (1 - f2) + g0 * f2, 255];
+    return [bg[0] * (1 - f2) + g0 * f2,
+            bg[1] * (1 - f2) + g0 * f2,
+            bg[2] * (1 - f2) + g0 * f2, 255];
   }
   var _flatCv = document.createElement("canvas");
   function drawFlatField(step) {
@@ -2030,8 +3233,9 @@
   function composite() {
     var n = 0;
     for (var i = 0; i < T.length; i++) if (T[i].ready && T[i].cv) n++;
-    if (COMP && n === COMPn && COMPfill === LY.fill) return COMP;
-    COMPfill = LY.fill;
+    var fillSig = LY.fill + ":" + LY.fillA;
+    if (COMP && n === COMPn && COMPfill === fillSig) return COMP;
+    COMPfill = fillSig;
     var c = document.createElement("canvas");
     /* 0.125°/px: fine enough that the 0.1° regional insets survive onto
        the sphere instead of being averaged back down to the base */
@@ -2062,19 +3266,167 @@
          data rather than as the sub-pixel it is */
       var yTop = e[3] >= 88.5 ? 0 : (90 - e[3]) / 180 * c.height;
       var yBot = e[2] <= -88.5 ? c.height : (90 - e[2]) / 180 * c.height;
-      g.drawImage(t.cv,
-                  (e[0] + 180) / 360 * c.width, yTop,
-                  (e[1] - e[0]) / 360 * c.width, yBot - yTop);
+      var xL = (e[0] + 180) / 360 * c.width;
+      var wT = (e[1] - e[0]) / 360 * c.width;
+      if (t.img) {
+        /* a rendered chart is a picture: blitted as it is, no ground
+           under it and no alpha over it (see paintField) */
+        g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
+        continue;
+      }
+      /* THE GROUND UNDER THE FILL, on the sheet as well. fieldRGBA blends
+         every painted pixel with the relief at the chart's alpha, and this
+         sheet used to lay the tile down opaque -- so the drag frame and
+         the world-scale sphere showed a solid fill the settled zoomed
+         frame did not, and the opacity slider moved nothing up there.
+         Clipped to the tile: outside it an un-built region still reads as
+         absent. Bare pages already painted the relief across the whole
+         sheet above, so only the tile's alpha is new there. */
+      var fa2 = ((t.fmeta && t.fmeta.alpha != null) ? t.fmeta.alpha
+                                                    : FILL_ALPHA) * LY.fillA;
+      g.save();
+      g.beginPath(); g.rect(xL, yTop, wT, yBot - yTop); g.clip();
+      if (!BARE_RELIEF) {
+        var bgc2 = bgRGB();
+        g.fillStyle = "rgb(" + bgc2[0] + "," + bgc2[1] + "," + bgc2[2] + ")";
+        g.fillRect(xL, yTop, wT, yBot - yTop);
+        if (RELIEF_IMG) {
+          var re = RELIEF_EX || [-180, 180, -90, 90];
+          try {
+            g.drawImage(RELIEF_IMG,
+                        (re[0] + 180) / 360 * c.width,
+                        (90 - re[3]) / 180 * c.height,
+                        (re[1] - re[0]) / 360 * c.width,
+                        (re[3] - re[2]) / 180 * c.height);
+          } catch (e2) { /* a picture that never decoded: bare bg */ }
+        }
+      }
+      g.globalAlpha = fa2;
+      g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
+      g.globalAlpha = 1;
+      g.restore();
     }
     COMP = {px: g.getImageData(0, 0, c.width, c.height)};
     COMPn = n;
+    _compCv = c;
     return COMP;
   }
+  /* the sheet's own canvas, for the harness: the only way a test can read
+     what alpha a tile landed on it at (the ImageData is opaque to it) */
+  var _compCv = null;
+  window.FB_SHEET = function () { composite(); return _compCv; };
   var _discCv = document.createElement("canvas");
   /* the drag frame's per-pixel scratch, for the same no-garbage reason
      _ovS exists */
   var _sheetPx = [0, 0, 0, 255];
-  function drawOrthoField(step) {
+  /* ...and the disc's own buffer, kept between frames for that same
+     reason one size up: this one is dw*dh*4 bytes -- five megabytes at
+     world scale on a big pane -- and a loop step was minting a fresh one
+     thirty times a second. Cleared rather than trusted, because the pixel
+     loop SKIPS everything off the disc and everything the field has no
+     answer for, and a reused buffer would show the last frame's sky
+     through both kinds of hole. */
+  var _discPx = null;
+
+  /* The rim: the hard edge that makes a disc a disc, and the one piece of
+     drawOrthoField the cached path still has to draw for itself -- it is
+     stroked at O.R on the visible canvas, while what the cache holds is
+     the bounding box of the projected pixels. */
+  function orthoRim() {
+    ctx.beginPath();
+    ctx.arc(W / 2, H / 2, O.R, 0, 6.2832);
+    ctx.strokeStyle = TH ? hexA(TH.accent, 0.45) : "rgba(140,180,215,.45)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+
+  /* HOW BIG THE CACHED DISCS ARE ALLOWED TO BE, in two limits and the
+     smaller wins.
+
+     The budget first: 96 frames of a 1600x900 pane is 553 MB of decoded
+     pixels on top of the ~1.6 GB this renderer already holds, which is
+     not a trade anybody agreed to. Storing each disc at `scale` and
+     blitting it back up costs sharpness in proportion; solving
+     n * (W*scale) * (H*scale) * 4 = budget for scale is the square root
+     below.
+
+     Then the pictures themselves. There is nothing to be gained by
+     keeping a disc finer than the sheets it was drawn from: at world
+     scale the sky is a few pixels a degree and the screen is fewer, so
+     half-size discs are indistinguishable from full-size ones and cost a
+     quarter of the memory. 1.5x leaves room for the projection's own
+     stretch near the limb, where a degree of ground is worth rather more
+     pixels than it is at the centre. */
+  function lcScale() {
+    var n = Math.max(1, loopFrameCount());
+    var s = Math.min(1, Math.sqrt(LC_BUDGET_BYTES
+                                  / Math.max(1, n * Math.max(1, W)
+                                                * Math.max(1, H) * 4)));
+    var screenPPD = (2 * O.R) / 180;
+    var recs = ovSheet(), finest = 0;
+    if (recs) {
+      for (var q = 0; q < OV_KEYS.length; q++) {
+        var list = recs[OV_KEYS[q]] || [];
+        for (var j = 0; j < list.length; j++) {
+          var span = Math.abs(list[j].ex[1] - list[j].ex[0]);
+          if (span > 0) finest = Math.max(finest, list[j].w / span);
+        }
+      }
+    }
+    if (finest > 0 && screenPPD > 0)
+      s = Math.min(s, 1.5 * finest / screenPPD);
+    /* a floor, because a disc kept at a twentieth of its size is not a
+       cheap frame, it is a different picture */
+    return Math.max(0.2, Math.min(1, s));
+  }
+
+  /* Keep what was just projected, at whatever scale the budget allows.
+     Copied out of _discCv rather than rendered into the cache canvas
+     directly: the pixel loop writes one ImageData and putImageData does
+     not scale, so the scaling has to be a drawImage of the finished
+     disc. */
+  function lcKeep(key, dw, dh, bx0, by0, bw, bh) {
+    if (LC.frames.has(key)) return;
+    var s = Math.max(0.05, Math.min(1, LC.scale || 1));
+    var cw = Math.max(1, Math.round(dw * s));
+    var ch = Math.max(1, Math.round(dh * s));
+    var c = document.createElement("canvas");
+    c.width = cw; c.height = ch;
+    var g = c.getContext("2d");
+    g.imageSmoothingEnabled = true;
+    g.drawImage(_discCv, 0, 0, cw, ch);
+    /* the box goes with it: a disc is drawn back exactly where it was
+       projected, and the camera that decided that is in LC.sig */
+    LC.frames.set(key, {cv: c, bx0: bx0, by0: by0, bw: bw, bh: bh});
+    LC.bytes += cw * ch * 4;
+  }
+
+  /* `into` is the build's door: TRUE means project this frame for the
+     cache and put nothing on the screen, which is what lets the loop be
+     drawn ahead of time under a page the reader is still looking at. */
+  function drawOrthoField(step, into) {
+    /* THE FRAME CACHE, first door. A settled loop step at a camera the
+       cache was built for is two drawImage calls and nothing else --
+       measured at 1 to 2 ms against 112 for the projection it replaces,
+       which is the whole of "smoother, with more fps".
+
+       Every condition here is a way the cached disc could be the wrong
+       picture: a drag frame (step > 1) is a different quality, PRINTING
+       drops the chrome, and a page not on a loop frame is showing the
+       live sky. LC.sig covers the rest -- see viewSig. */
+    var lcKey = null;
+    if (step === 1 && !PRINTING && LY.loop && LOOP.i >= 0 && LOOP.n > 1
+        && LC.sig === viewSig()) {
+      lcKey = frameCacheKeyAt(LOOP.i);
+      var lcHit = LC.frames.get(lcKey);
+      if (lcHit && !into) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(lcHit.cv, lcHit.bx0, lcHit.by0, lcHit.bw, lcHit.bh);
+        orthoRim();
+        LC.hit = true;         /* the dwell's floor may come off */
+        return;
+      }
+    }
     /* Drag frames (step > 1) sample the pre-blended composite sheet — a
        cheap lookup, fluid spin. The settled full-quality frame samples
        the FIELD by value instead (fieldRGBA), so the sphere and the polar
@@ -2135,8 +3487,13 @@
     var dh = Math.max(2, Math.ceil(bh / step));
     _discCv.width = dw; _discCv.height = dh;
     var og = _discCv.getContext("2d");
-    var img = og.createImageData(dw, dh);
+    /* one buffer per size, kept across frames -- see _discPx. Zeroed
+       every time, because the loop below leaves untouched whatever it has
+       no answer for. */
+    var img = (_discPx && _discPx.width === dw && _discPx.height === dh)
+              ? _discPx : (_discPx = og.createImageData(dw, dh));
     var d = img.data;
+    d.fill(0);
     var f0 = O.clat * DEG, sf = Math.sin(f0), cf = Math.cos(f0);
     var lon0 = O.clon * DEG;
     /* one inverse per pixel: the sphere, or the stereographic discs the
@@ -2206,13 +3563,20 @@
       }
     }
     og.putImageData(img, 0, 0);
+    /* THE FRAME CACHE, second door. Whatever was just projected is worth
+       keeping if this is a loop step at a camera the cache belongs to --
+       lcKey is non-null on exactly those frames, and it is the same key
+       the first door looked the miss up under. That includes the ordinary
+       playing lap, which is how an ungated loop (a saved globe, the
+       Mesoanalysis page) pays for its cache one frame at a time and comes
+       back round smooth. */
+    if (lcKey) lcKeep(lcKey, dw, dh, bx0, by0, bw, bh);
+    /* built for the cache and for nothing else: the reader is looking at
+       another frame entirely while this one is drawn behind it */
+    if (into) return;
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(_discCv, bx0, by0, bw, bh);
-    ctx.beginPath();
-    ctx.arc(W / 2, H / 2, R, 0, 6.2832);
-    ctx.strokeStyle = TH ? hexA(TH.accent, 0.45) : "rgba(140,180,215,.45)";
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
+    orthoRim();
   }
 
   var dragQuality = 1;      /* 2 while the pointer is down: quarter work */
@@ -3455,6 +4819,77 @@
     if (dashed) ctx.setLineDash([]);
   }
 
+  /* ---- the world's cities ----------------------------------------------
+     CITIES is Natural Earth's populated places -- [name, lon, lat, rank,
+     pop, capital] -- 7,300 of them, sorted by rank then population at bake
+     time (fb_web_assets.cities_js). Thinned by NE's own SCALERANK as the
+     frame widens: a world view names the megacities and the capitals, a
+     sector the regional hubs, a tight zoom every town in the set. That
+     ladder is NE's judgement of which places a map at that scale labels,
+     which is exactly the question.
+
+     Every name is placed against the chip occupancy list (chipSpot's
+     rule: a label with no room is absent, not piled), to the right of its
+     dot first and to the left second. The dot draws either way -- a town
+     that lost its name to a warning chip is still where it is. White ink
+     in a black casing, the roads' own treatment, so a name survives a
+     bright fill and a dark ocean alike. */
+  function cityRank(vspan) {
+    return vspan > 200 ? 1 : vspan > 120 ? 2 : vspan > 60 ? 3
+         : vspan > 30 ? 4 : vspan > 15 ? 6 : vspan > 7 ? 7
+         : vspan > 3 ? 8 : 10;
+  }
+  function drawCities(vspan) {
+    if (!LY.cities || typeof CITIES === "undefined" || !CITIES.length)
+      return;
+    var maxRank = cityRank(vspan);
+    ctx.save();
+    ctx.font = "10px 'DejaVu Sans','Segoe UI',sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    var h = 12, placed = 0;
+    for (var i = 0; i < CITIES.length; i++) {
+      var c = CITIES[i];
+      if (c[3] > maxRank) break;          /* sorted by rank: nothing after */
+      var p = PT(frameLon(c[1]), c[2]);
+      if (!p[2]) continue;
+      var x = p[0], y = p[1];
+      if (x < -4 || x > W + 4 || y < -4 || y > H + 4) continue;
+      var cap = !!c[5], r = cap ? 3.2 : 2.3;
+      /* the dot: black ring, white (a capital: gold) core */
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 6.2832);
+      ctx.fillStyle = cap ? "#ffe14d" : "#ffffff";
+      ctx.strokeStyle = "rgba(0,0,0,.85)";
+      ctx.lineWidth = 1.2;
+      ctx.fill(); ctx.stroke();
+      if (placed >= 600) continue;        /* a frame's worth of names */
+      var w = ctx.measureText(c[0]).width + 4;
+      /* right of the dot, then left of it; the box is where the text is */
+      var side = 1, ok = false, bx = 0, j;
+      for (var s = 0; s < 2 && !ok; s++, side = -1) {
+        bx = x + side * (r + 3 + w / 2);
+        ok = true;
+        for (j = 0; j < _chipBoxes.length; j++) {
+          var B = _chipBoxes[j];
+          if (Math.abs(bx - B[0]) < (w + B[2]) / 2 &&
+              Math.abs(y - B[1]) < (h + B[3]) / 2) { ok = false; break; }
+        }
+      }
+      if (!ok) continue;
+      _chipBoxes.push([bx, y, w, h]);
+      placed++;
+      ctx.textAlign = "center";
+      ctx.font = (cap ? "bold " : "") + "10px 'DejaVu Sans','Segoe UI',sans-serif";
+      ctx.lineWidth = 2.6; ctx.strokeStyle = "rgba(0,0,0,.8)";
+      ctx.strokeText(c[0], bx, y);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(c[0], bx, y);
+      if (cap) ctx.font = "10px 'DejaVu Sans','Segoe UI',sans-serif";
+    }
+    ctx.restore();
+  }
+
   function drawStorms(vspan) {
     if (!SG) return;
     var i, j, st, p;
@@ -4065,6 +5500,11 @@
      tell them apart. */
   function overlayRows() {
     var rows = [], n, q;
+    /* cleared up front, set again below if this bundle has a loop row:
+       the rack is rebuilt from here whenever that row's sentence changes,
+       and a label left standing over a bundle that no longer carries
+       frames would ask for a rebuild on every arm forever */
+    RACK_LOOP_LAB = "";
     /* The MAP group: what the page itself can switch, live bundle or not.
        Roads is baked into every viewer rather than fetched, and the fill
        is the product's own colour -- but both are the same kind of thing
@@ -4110,17 +5550,29 @@
         if (!D.tiles[q].img) painted++;
       if (!envs.length)
         rows.push(["check", "fill", null, "Field fill", painted]);
+      /* the fill's WEIGHT, under whichever control switches it and only
+         while something is painted -- the SPC day rung's rule: one layer's
+         setting is not a second layer, and a slider for a fill that is
+         off (or a field that is terrain) is rack noise about nothing */
+      if (painted && (envs.length ? effEnv() !== "none" : LY.fill))
+        rows.push(["range", "fillA", null, "Opacity", 1]);
       if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS))
         rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
+      if (typeof CITIES !== "undefined" && CITIES.length)
+        rows.push(["check", "cities", null, "Cities", 1]);
       /* only where an instrument has actually pushed boxes: a page nobody
          handed a sector set has no switch, not a dead one */
       if (SEC && SEC.boxes && SEC.boxes.length)
         rows.push(["check", "sectors", null,
                    "▦ " + (SEC.label || "Choose a sector"),
                    SEC.boxes.length]);
-    } else if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS)) {
-      rows.push(["grp", "Map"]);
-      rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
+    } else {
+      var mrows = [];
+      if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS))
+        mrows.push(["check", "roads", null, "Roads (zoom in)", 1]);
+      if (typeof CITIES !== "undefined" && CITIES.length)
+        mrows.push(["check", "cities", null, "Cities", 1]);
+      if (mrows.length) rows = rows.concat([["grp", "Map"]], mrows);
     }
     if (!OV) return rows;
     rows.push(["grp", "Live overlay"]);
@@ -4142,15 +5594,11 @@
        off the bundle rather than loopFrameCount, which also asks whether
        the layers are ON -- the row is how you'd find out there are frames
        to turn them on FOR. */
-    var nfr = 0;
-    for (q = 0; q < OV_KEYS.length; q++) {
-      var Lq = OV[OV_KEYS[q]];
-      if (Lq && Lq.frames && Lq.frames.length)
-        nfr = Math.max(nfr, Lq.frames.length + 1);
+    var nfr = loopBundleFrames();
+    if (nfr > 1) {
+      RACK_LOOP_LAB = loopRowLabel(nfr);
+      rows.push(["check", "loop", null, RACK_LOOP_LAB, 1]);
     }
-    if (nfr > 1)
-      rows.push(["check", "loop", null,
-                 "▶ Loop · " + nfr + " frames", 1]);
     var N = OV.nws;
     if ("nws" in OV) {
       rows.push(["check", "wwa", null, "Watches / warnings",
@@ -4244,6 +5692,9 @@
     ];
     for (i = 0; i < envs.length; i++)
       rows.push(["radio", "env", envs[i][0], envs[i][1], 1]);
+    /* the fill's weight, under the radio that chose it, while one is up */
+    if (envs.length && effEnv() !== "none")
+      rows.push(["range", "fillA", null, "Opacity", 1]);
     /* Only the fields that actually SHIP isolines get the switch; a
        shear map has no isotherms and never claimed to. */
     var nIso = 0, isoName = "Contours";
@@ -4324,6 +5775,19 @@
       var r = rows[i];
       if (r[0] === "grp") { html.push('<div class="grp">' + r[1] + "</div>"); continue; }
       var key = r[1], val = r[2], label = r[3], n = r[4];
+      if (r[0] === "range") {
+        /* A SLIDER, not a switch: `data-r` rather than `data-k`, so nothing
+           that enumerates the rack's switches counts it as one. The wheel
+           works on it too (Evan: "scrollable"), five points a tick. */
+        var pct = rangePct(key);
+        html.push('<div class="rng" data-r="' + key + '" title="' + label +
+                  ' of the fill: drag, or scroll over it">' +
+                  '<span class="rl">' + label + '</span>' +
+                  '<input type="range" min="10" max="100" step="5" value="' +
+                  pct + '">' +
+                  '<span class="rv">' + pct + '%</span></div>');
+        continue;
+      }
       /* Radios group by their KEY: env came first, the outlook's day rung
          second, and hardcoding name="env" put a day click in the
          environment group where it unchecked the field. */
@@ -4383,6 +5847,32 @@
                   ? lab.getAttribute("data-v") : !!ev.target.checked);
       });
     }
+    var rngs = el.querySelectorAll(".rng");
+    for (i = 0; i < rngs.length; i++) wireRange(rngs[i]);
+  }
+
+  /* the slider's value as the rack shows it: whole percent, 10..100 */
+  function rangePct(key) {
+    var v = LY[key];
+    if (typeof v !== "number" || !(v === v)) v = 1;
+    return Math.round(Math.max(0.1, Math.min(1, v)) * 100);
+  }
+  function wireRange(row) {
+    var key = row.getAttribute("data-r");
+    var inp = row.querySelector("input");
+    if (!inp) return;
+    inp.addEventListener("input", function () {
+      rackSet(key, parseInt(inp.value, 10) / 100);
+    });
+    /* the wheel over the row nudges it; stopped here so the globe under
+       the rack does not zoom with every notch */
+    row.addEventListener("wheel", function (ev) {
+      if (ev.preventDefault) ev.preventDefault();
+      if (ev.stopPropagation) ev.stopPropagation();
+      var cur = rangePct(key);
+      rackSet(key, Math.max(10, Math.min(100, cur + (ev.deltaY < 0 ? 5 : -5)))
+                   / 100);
+    }, {passive: false});
   }
 
   /* Which layer keys the READER has set from the rack since the page
@@ -4450,7 +5940,40 @@
       draw();
       return;
     }
+    if (key === "fillA") {
+      /* A NUMBER among booleans, for otlkday's reason. Snapped to the
+         slider's own five-point steps so a wheel nudge and a drag land on
+         the same values, and the per-product shelf keeps it. */
+      var fa = parseFloat(val);
+      if (!(fa === fa)) return;
+      fa = Math.max(0.1, Math.min(1, Math.round(fa * 20) / 20));
+      if (fa === LY.fillA) return;
+      LY.fillA = fa;
+      COMP = null; COMPn = -1;   /* the sheet is painted per fill weight */
+      fillASave();
+      syncRack();
+      draw();
+      return;
+    }
     if (!(key in LY)) return;
+    /* A SWITCH THAT IS ALREADY WHERE YOU ARE PUTTING IT IS NOT A GESTURE.
+       Everything below this line is the cost of a layer CHANGING -- the key
+       plate resized, the rack rebuilt, the loop clock re-armed, a full
+       frame of the globe redrawn -- and the panel re-pushes all seven of
+       its flags every twenty seconds whether the reader touched anything or
+       not. Seven unchanged flags bought seven full redraws, a second and a
+       half of the pane locking up on a rota nobody asked for, and the loop
+       re-arm inside it restarted a loop the reader had paused or scrubbed
+       within twenty seconds of them pausing it.
+
+       Note this cannot disturb the soft/hard rule above it in FB_LAYER: the
+       mark is set and cleared there, not here, and the only thing a soft
+       re-push of an already-true flag had left to do was call loopArm --
+       which FB_OVERLAY and FB_FRAMES_MORE call themselves the moment there
+       is anything new to arm. The rack is still resynced, because the one
+       thing that CAN be out of step when the value is not is the checkbox
+       drawn for it. */
+    if (LY[key] === !!val) { syncRack(); return; }
     LY[key] = !!val;
     /* An overlay switch changes what the key line has to caveat -- the
        satellite's stamp belongs there only while the satellite is up --
@@ -4460,16 +5983,19 @@
     if (key === "fill") {
       COMP = null; COMPn = -1;   /* the sheet is painted per fill state */
     }
-    if (key === "otlk" || key === "itcz" || key === "fronts") {
-      /* the day rung (and the belt's detector rung) unfolds under its
-         switch only while that is on, so the rack is rebuilt rather than
-         resynced -- the Isotherms row's rule */
+    if (key === "otlk" || key === "itcz" || key === "fronts" ||
+        key === "fill") {
+      /* the day rung (and the belt's detector rung, and the fill's
+         opacity slider) unfolds under its switch only while that is on,
+         so the rack is rebuilt rather than resynced -- the Isotherms
+         row's rule */
       buildRack();
     }
     if (key === "loop" ||
         ((key === "sat" || key === "radar") && LY.loop)) {
       /* the loop clock follows the switch, and follows a raster layer
          toggled mid-play -- the frame count is per LIVE layer */
+      if (key === "loop" && !LY.loop) lcClear();
       loopArm();
     }
     if (key === "sectors" && !LY.sectors) SEC_HOVER = null;
@@ -4505,15 +6031,64 @@
         : !!LY[key];
       lab.className = inp.checked ? "" : "off";
     }
+    var rg = el.querySelectorAll(".rng");
+    for (var q2 = 0; q2 < rg.length; q2++) {
+      var pct = rangePct(rg[q2].getAttribute("data-r"));
+      var ri = rg[q2].querySelector("input"), rv = rg[q2].querySelector(".rv");
+      if (ri && parseInt(ri.value, 10) !== pct) ri.value = pct;
+      if (rv) rv.textContent = pct + "%";
+    }
+  }
+
+  /* ---- the fill weight's shelf ---------------------------------------
+     Per PRODUCT, in localStorage where the embed provides one (the
+     sketch's own store): a thickness map read at 60% is still wanted at
+     60% after the rota rebuilds the page, and the surface analysis you
+     read at full weight is not asked to follow it. Keyed on the payload's
+     title, which is the product's name on every page the panel builds;
+     a page with no title shares one shelf per page kind. */
+  function fillAKey() {
+    if (D && D.meta && D.meta.title) return String(D.meta.title);
+    return SG ? "storm" : "field";
+  }
+  function fillAStore() {
+    var st = _skStore();
+    if (!st) return null;
+    try { return JSON.parse(st.getItem("fb_fill_alpha") || "{}") || {}; }
+    catch (e) { return {}; }
+  }
+  function fillASave() {
+    var st = _skStore(), m = fillAStore();
+    if (!st || !m) return;
+    try {
+      m[fillAKey()] = LY.fillA;
+      st.setItem("fb_fill_alpha", JSON.stringify(m));
+    } catch (e) { /* a full or sealed store never breaks the slider */ }
+  }
+  function fillARestore() {
+    var m = fillAStore();
+    var v = m ? m[fillAKey()] : null;
+    if (typeof v !== "number" || !(v === v)) return;
+    LY.fillA = Math.max(0.1, Math.min(1, Math.round(v * 20) / 20));
   }
 
   function drawCoarseThenFine() {
+    /* a wheel burst is a camera move, so the loop's clock and its build
+       both stand down until the wheel rests -- see loopSuspend */
+    loopSuspend();
     var hold = dragQuality;
     dragQuality = Math.max(2, hold);
     draw();
     dragQuality = hold;
     if (_fineT) clearTimeout(_fineT);
-    _fineT = setTimeout(function () { _fineT = null; draw(); }, 140);
+    _fineT = setTimeout(function () {
+      _fineT = null;
+      draw();
+      /* the settled frame is the one the cache is built from: this camera
+         is where the reader stopped */
+      loopPrepare();
+      loopResume();
+    }, 140);
   }
 
   /* ================= THE TERMINATOR =====================================
@@ -4816,6 +6391,105 @@
       }
     }
 
+    /* A LOOP STEP STOPS HERE, when it can.
+
+       Everything below this line -- the terminator, the graticule and its
+       numbers, the coastlines, the borders, the counties, the warnings,
+       the fronts, the labels -- is drawn from the same geometry into the
+       same camera on every frame of a lap. Measured on this page it is
+       ~55 ms of software raster per step, unchanged step to step, and it
+       was most of what made a twelve-frame loop feel like a slideshow.
+
+       So it is drawn ONCE per camera into LC.ink and blitted from there,
+       and a loop step is the disc bitmap plus that one blit.
+
+       INVALIDATION IS THE OTHER HALF, and it is by construction rather
+       than by signature: any draw that is not a loop step throws the ink
+       away. A hover that lit a sector box, a layer switched, a storm
+       picked, a new bundle, a spin -- every one of them comes through
+       draw() with LC.tick false, and the next step pays one ~60 ms rebuild
+       for it. That is cheaper to be sure of than a list of twenty flags
+       that has to be right forever, and hover only calls draw() when the
+       box under the cursor actually changes, so it is not even often.
+
+       The SKETCH is deliberately outside the bitmap: the analyst's pencil
+       is live ink over a running loop, and freezing it into the cache
+       would mean a stroke drawn mid-lap did not appear until the lap
+       ended. */
+    if (LC.tick) {
+      if (!LC.ink) {
+        /* THE HITCH, and it is once. Something drew for a reason of its
+           own since the last step -- a layer switched, a sector lit under
+           the cursor -- so the ink has to be made again, and it is made
+           INTO the bitmap rather than onto the screen: one step pays the
+           ~60 ms and every step after it is the blit below. Doing it the
+           other way round (draw to the screen now, cache it later) leaves
+           a loop that has been invalidated once paying for it forever,
+           because nothing else on this page ever comes back to build an
+           ink nobody asked for. */
+        LC.hit = false;
+        lcInk();
+      }
+      if (LC.ink) {
+        ctx.drawImage(LC.ink, 0, 0);
+        drawSketchOver();
+        drawColorbar();
+        drawOvKeys();
+        drawWatermark();
+        animBarSync();
+        trDayStrip();
+        return;
+      }
+      LC.hit = false;         /* the ink canvas would not take it */
+    } else {
+      LC.ink = null;
+    }
+
+    drawInk(null);
+
+    drawColorbar();
+    drawOvKeys();
+    drawWatermark();
+    animBarSync();
+    trDayStrip();
+  }
+
+  /* The pencil, over whichever way the ink got onto the canvas. It clips
+     with the disc exactly as it does on a full frame -- an annotation is
+     allowed to be read across anything on the map, and across nothing off
+     it. */
+  function drawSketchOver() {
+    var clip = mode !== "flat";
+    if (clip) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(W / 2, H / 2, O.R + 1.5, 0, 6.2832);
+      ctx.clip();
+    }
+    drawSketch();
+    if (clip) ctx.restore();
+  }
+
+  /* ---- the ink ---------------------------------------------------------
+     Everything over the field and under the chrome, and it is the whole of
+     the old draw() from here down -- moved rather than rewritten, so that
+     what a loop step blits and what a full frame draws cannot drift apart.
+
+     `target` is a canvas to draw into INSTEAD of the screen, which is how
+     the cache is filled: ctx is a closure variable, so it is swapped for
+     the target's context, the body runs against it unchanged, and it is
+     put back at the end. The one thing the body must not do is throw --
+     ctx would stay swapped and the page would draw into a bitmap nobody
+     looks at -- so the build wraps its call and restores ctx if it does
+     (see lcInk). */
+  function drawInk(target) {
+    var hold = ctx;
+    if (target) {
+      ctx = target.getContext("2d");
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+    }
+
     /* THE NIGHT GOES OVER THE FIELD AND UNDER EVERYTHING ELSE. Over,
        because a fill that ignored the terminator would say the aurora is
        equally readable at local noon; under, because coastlines, the
@@ -5019,6 +6693,17 @@
        Black under white, the charts' own treatment (sat.draw_major_roads
        _intl: a 1.0 px black casing under a 0.5 px white line), so a road
        survives both a dark ocean and a bright fill. */
+    /* ...and the REST of the net (ROADS2: everything Natural Earth ranks
+       below the trunk tier, ferries and tracks aside), one zoom tighter
+       and a weight lighter, under the trunks. The trunk tier alone left
+       most of the planet bare -- 53 roads in the whole Middle East, none
+       in Central Asia's interior -- because "Major Highway" is a class
+       Natural Earth mostly assigned in North America and Europe. See
+       fb_web_assets.roads_js for the split. */
+    if (LY.roads && typeof ROADS2 !== "undefined" && vspan < 12) {
+      strokeLines("ROADS2", ROADS2, "rgba(0,0,0,.55)", 1.3);
+      strokeLines("ROADS2", ROADS2, "rgba(255,255,255,.62)", 0.6);
+    }
     if (LY.roads && typeof ROADS !== "undefined" && vspan < 24) {
       strokeLines("ROADS", ROADS, "rgba(0,0,0,.75)", 1.9);
       strokeLines("ROADS", ROADS, "rgba(255,255,255,.82)", 0.9);
@@ -5589,18 +7274,18 @@
        page the systems ARE the subject and nothing may be drawn across
        them. Inert on a mesoanalysis payload. */
     drawStorms(vspan);
+    /* the world's cities, last of the labels: they take whatever room the
+       warnings, the sectors and the systems left (one occupancy list) */
+    drawCities(vspan);
     /* where the Sun is straight up, over the map and under the ink */
     drawSubsolar();
     /* the analyst's ink, over everything: an annotation exists to be read
-       across whatever it was drawn about, and it clips with the disc */
-    drawSketch();
+       across whatever it was drawn about, and it clips with the disc.
+       Never into the cache: see the sketch note in draw(). */
+    if (!target) drawSketch();
 
     if (clipped) ctx.restore();
-    drawColorbar();
-    drawOvKeys();
-    drawWatermark();
-    animBarSync();
-    trDayStrip();
+    ctx = hold;
   }
 
   /* ---- the overlay colorbars ------------------------------------------
@@ -6293,11 +7978,20 @@
     drag.x0 = drag.px; drag.y0 = drag.py;
     _dragged = false;
     dragQuality = 2;
+    /* AFTER the sketch tool has had its say: a press the pencil claimed
+       never reaches the mouseup below that would start the clock again */
+    loopSuspend();
     cv.style.cursor = "grabbing";
   });
   window.addEventListener("mouseup", function () {
     if (sketchUp()) { _skCursor(); return; }
-    if (drag) { drag = null; dragQuality = 1; draw(); }
+    if (drag) {
+      drag = null; dragQuality = 1; draw();
+      /* the spin has landed: draw the loop for where it landed, then hand
+         the clock back */
+      loopPrepare();
+      loopResume();
+    }
     cv.style.cursor = "crosshair";
   });
   /* THE PICK. A click on a system leaves its id where the launcher's poll
@@ -7489,6 +9183,9 @@
        gone off the board (see selStorm). */
     renderVitals();
     BARE_RELIEF = !!(D.meta && D.meta.bare_relief);
+    /* the fill weight this product was last read at (a baked page's own
+       record, below, wins over it) */
+    fillARestore();
     /* The subsolar track, if the builder shipped one. The clock opens on
        the instant the page was BUILT for rather than on the reader's wall
        clock: the fields are a nowcast valid then, and a terminator drawn
@@ -7548,6 +9245,12 @@
     if (D.overlays) {
       OV = D.overlays;
       OVPX = null; OVSIG = "";
+      /* A BAKED bundle is the last word, so anything still decoding in the
+         staging room is abandoned rather than allowed to commit over it a
+         moment later. This is the saved-globe path, where the picture in
+         the file IS the product. */
+      OV_NEXT = null;
+      if (OV_STAGE_T) { clearTimeout(OV_STAGE_T); OV_STAGE_T = null; }
       /* A baked bundle carries WHICH LAYERS WERE SHOWING when the page was
          saved (see fb_mapwin._write_baked), because a saved globe of a
          warned squall line that opens with the warnings switched off is not
@@ -7571,11 +9274,24 @@
              never had a say in it. */
           if (ok === "env" || ok === "otlkday" || ok === "sectors" ||
               !LY.hasOwnProperty(ok)) continue;
+          /* `cities` for `sectors`' reason: geography, not a live overlay,
+             and a page baked before the row existed would open with the
+             names off. And only FLAGS are flattened: the fill weight
+             (fillA) and the forecast-dot label (fcstlbl) are a number and
+             a string among the booleans, and `on` never listed them --
+             flattened, the weight came back false and every tile landed
+             on the sheet at alpha zero (a white planet). */
+          if (ok === "cities" || typeof LY[ok] !== "boolean") continue;
           LY[ok] = OV.on.indexOf(ok) >= 0;
         }
       }
       if (OV.otlkday >= 1 && OV.otlkday <= 3) LY.otlkday = OV.otlkday;
-      ovDecode();
+      /* the fill weight rides the bundle by name for the day's reason: a
+         value among flags, and a page saved with the fill thinned to show
+         the borders has to open that way */
+      if (typeof OV.fillA === "number" && OV.fillA > 0 && OV.fillA <= 1)
+        LY.fillA = Math.round(OV.fillA * 20) / 20;
+      ovDecode(OV);
       loopArm();      /* a page saved mid-loop opens playing */
     }
     applyChrome();
@@ -7618,6 +9334,17 @@
   /* The rack's own gesture, for the callers with no pointer to click a
      rack row with -- the same readers FB_LAYER serves. */
   window.FB_RACK = function (key, val) { rackSet(key, val); return LY; };
+  /* PAINT ME A FRAME. Nothing about the map changes; the map is simply
+     drawn again, now.
+
+     It exists because "set this layer" and "paint a frame I can read"
+     used to be the same sentence by accident: every FB_LAYER push
+     repainted, so a caller wanting a frame said FB_LAYER("fill", true)
+     over a fill that was already on and got one for free. A switch that
+     is already where you are putting it is not a gesture (see setLayer),
+     and once a redundant push costs nothing, the callers that were really
+     asking for a repaint have to ask for one. */
+  window.FB_DRAW = function () { draw(); };
   window.FB_BOX = function (on) {
     on = !!on;
     if (on === FB_BOX_ON) return;
@@ -7630,18 +9357,32 @@
      null clears them. Returns what is now installed, so a caller (or a
      test) can read back which layers actually arrived rather than which
      ones it asked for -- "radar was requested and the mosaics were down"
-     and "radar is off" have to stay different answers. */
+     and "radar is off" have to stay different answers.
+
+     STAGED, then committed whole -- see OV_NEXT. The bundle does not reach
+     the map until its live sheets have decoded (or the deadline runs out,
+     or there was nothing to decode), so a push is ONE repaint rather than
+     one per picture, and a bundle that is superseded while it is still
+     decoding never reaches the map at all. What comes back is therefore
+     the state of what is COMMITTED: on the first fetch of a cold page the
+     answer arrives a beat later than the push, which is the honest answer
+     rather than a promise. */
   window.FB_OVERLAY = function (bundle) {
-    OV = bundle || null;
-    OVPX = null; OVSIG = "";
-    if (!OV) { OVIMG = {}; SFCIMG = {}; }
-    else { ovDecode(); sfcDecode(); }
-    /* a fresh bundle while the loop plays keeps playing with the new
-       frames; one that stopped shipping them stops the clock */
-    loopArm();
-    setKeys();
-    buildRack();
-    draw();
+    var next = bundle || null;
+    /* a newer bundle supersedes whatever was still decoding: the reader
+       wants the newest sky, not the one that started first */
+    if (OV_STAGE_T) { clearTimeout(OV_STAGE_T); OV_STAGE_T = null; }
+    OV_NEXT = next;
+    if (!next) { ovCommit(); return ovState(); }
+    ovMergeFrames(next);
+    ovDecode(next);
+    if (ovStageReady()) ovCommit();
+    else OV_STAGE_T = setTimeout(function () {
+      OV_STAGE_T = null;
+      /* the deadline: a sheet that 404s, a decoder that wedges, or simply
+         a slow machine must not cost the reader the picture entirely */
+      if (OV_NEXT) ovCommit();
+    }, OV_COMMIT_DEADLINE_MS);
     return ovState();
   };
   /* What the page currently holds, per layer: "off" (no switch), "dead"
@@ -7658,6 +9399,196 @@
     return out;
   }
   window.FB_OVERLAY_STATE = ovState;
+
+  /* ---- the loop gate, from outside the page ----------------------------
+     "I want the loop on the globe to not play until it is fully loaded."
+
+     The page can see when a frame has arrived and when it has decoded. It
+     cannot see how many were ASKED for -- the dial is on the rail and the
+     fetch is the panel's -- so the number has to come through a door, and
+     it has to come BEFORE the frames do or the clock starts on the first
+     two that land and the reader watches a flicker while the other ten
+     build.
+
+     These four doors are also the whole of the opt-in. A page that never
+     hears FB_LOOP_EXPECT keeps LOOP.want at nought and behaves exactly as
+     it always has: the Mesoanalysis globe, every globe saved to a file and
+     every page baked before this work fly this same viewer, and none of
+     them has a panel to speak. */
+
+  /* The signature, canonicalized. Takes the panel's object or the string
+     of it, because a door that is read from a Qt runJavaScript, from a
+     test and from the page's own re-arm should not care which. */
+  function loopSigStr(sig) {
+    if (sig === null || sig === undefined) return "";
+    if (typeof sig === "string") return sig;
+    try { return JSON.stringify(sig); } catch (e) { return String(sig); }
+  }
+  function loopSigFocus(sig) {
+    var o = sig;
+    if (typeof o === "string") {
+      try { o = JSON.parse(o); } catch (e) { return null; }
+    }
+    var f = o && o.focus;
+    return (f && f.length >= 4) ? [Number(f[0]), Number(f[1]),
+                                   Number(f[2]), Number(f[3])] : null;
+  }
+  /* Did only the BOX move? A product change or a stride change makes every
+     frame on the page wrong for a reason the reader chose; a box change is
+     the reader zooming, and the loop that was playing was fine a second
+     ago. They read differently on the bar, so they are told apart here. */
+  function loopSigDrift(a, b) {
+    var x = a, y = b;
+    try {
+      if (typeof x === "string") x = JSON.parse(x);
+      if (typeof y === "string") y = JSON.parse(y);
+    } catch (e) { return false; }
+    if (!x || !y) return false;
+    return x.product === y.product && String(x.stride) === String(y.stride);
+  }
+
+  /* HOW DEEP A LOOP IS COMING, and what loop it is.
+       n    frames the dial asked for, the live sky included. 1 or 0 means
+            "no loop": the next bundle drops the frames it carries rather
+            than merging them, so a loop switched off does not quietly go
+            on deepening in the background.
+       sig  {product, stride, focus|null}, or the string of it. Omit it and
+            the page keeps the signature it has -- which is what "the loop
+            is off now" wants to say and nothing more.
+       cap  what the FEED can give, when it has already said it has no
+            more (0 = no cap). Re-asserted on every call rather than
+            remembered, because the panel recomputes it on every push and a
+            page holding a stale cap would open the gate early. */
+  window.FB_LOOP_EXPECT = function (n, sig, cap) {
+    n = Math.max(0, Math.round(Number(n) || 0));
+    LOOP.cap = Math.max(0, Math.round(Number(cap) || 0));
+    var told = !(sig === null || sig === undefined);
+    var s = told ? loopSigStr(sig) : LOOP.sig;
+    var moved = told && s !== LOOP.sig;
+    var drift = moved && LOOP.sig && loopSigDrift(LOOP.sig, s);
+    LOOP.sig = s;
+    LOOP.focus = told ? loopSigFocus(sig) : LOOP.focus;
+    if (moved && (LOOP_HOLD_ON_DRIFT || !drift)) {
+      /* A DIFFERENT LOOP, so the one that is playing is the wrong one.
+         Both of Evan's rules land here -- the frames on the page were
+         built for the old box and "a frame can't loop until it's clear",
+         so the map holds on the sharp live sky and counts the sharpened
+         frames in rather than playing an hour of blur under a zoom.
+         LOOP_HOLD_ON_DRIFT is what makes that a choice: turn it off and a
+         zoom keeps playing the coarse frames while the fine ones build. */
+      var wasOn = LOOP.timer || LOOP.i !== -1;
+      loopStop();
+      LOOP.gate = n > 1;
+      LOOP.drift = !!drift;
+      /* ...and the map has to be REPAINTED back to the live sky, not
+         merely told to be. loopStop moves the playhead; the picture on
+         the canvas is still the frame that was showing until something
+         draws, and loopArm below has nothing left to notice. */
+      if (wasOn) { setKeys(); draw(); }
+    } else if (n > 1 && n < LOOP.want) {
+      /* THE DIAL TURNED DOWN. Trim from the old end and keep playing: the
+         reader asked for a shorter loop, not for the loop to stop. */
+      loopTrim(n);
+    }
+    /* ...and the dial turned UP is the case with nothing to do at all.
+       The loop goes on playing at the depth it has while the new frames
+       build, deepening as they land -- stopping a good loop to wait for a
+       better one is the very thing the gate exists to avoid. */
+    LOOP.want = n;
+    /* "No loop" is the ungated page again, and it has to be ALL the way
+       back: a box left standing here would go on quietly deciding which
+       frames a page with no gate is allowed to play. */
+    if (n <= 1) {
+      LOOP.gate = false; LOOP.drift = false; LOOP.focus = null;
+    }
+    loopArm();                 /* ...which resyncs the rack's row */
+    AB_SIG = "";
+    animBarSync();
+    return loopState();
+  };
+
+  /* Back to never having been told. The ungated behavior is not a mode
+     with a switch on it -- it is the absence of an ask -- so this is how a
+     caller puts the page back to it. */
+  window.FB_LOOP_RESET = function () {
+    LOOP.want = 0; LOOP.sig = ""; LOOP.focus = null;
+    LOOP.gate = false; LOOP.drift = false; LOOP.cap = 0;
+    loopArm();
+    AB_SIG = "";
+    animBarSync();
+    return loopState();
+  };
+
+  /* WHAT THE PAGE ACTUALLY HAS, in the page's own terms. The panel's
+     status line is written from this rather than from what the builder
+     said it wrote, because the builder is the one party that cannot know:
+     it counts files while the reader is looking at a globe that is still
+     decoding them, and it counts frames the page has thrown away for
+     belonging to another zoom. */
+  function loopState() {
+    var t = loopTally();
+    return {want: LOOP.want, have: t.have, decoded: t.decoded,
+            rendered: t.rendered, playing: !!LOOP.timer,
+            idx: LOOP.i, gate: !!loopGated(), sig: LOOP.sig,
+            drift: !!LOOP.drift, cap: LOOP.cap,
+            fps: LOOP.fps, fpsEff: loopFpsEff(), drawMs: LOOP.drawMs,
+            /* the rhythm as the page will actually play it, and what it
+               has drawn ahead to play it with -- the two questions anyone
+               debugging "why is it not smooth" asks next */
+            dwell: Math.round(loopDwell()), hold: Math.round(loopHold()),
+            cached: LC.frames.size, ink: !!LC.ink,
+            /* what those bitmaps cost, in megabytes, against the 256 the
+               budget allows -- the number anybody asking "is this cache
+               eating the machine" wants, without a profiler */
+            cacheMB: Math.round(LC.bytes / 104857.6) / 10};
+  }
+  /* What the page can actually SUSTAIN, as against what it was asked for.
+     A step that takes 90 ms cannot be played at 30 fps however short the
+     timer is set, and the honest thing to report is the smaller of the
+     two rather than the dial -- which is exactly what the dwell already
+     works out, so it is asked rather than worked out a second time. */
+  function loopFpsEff() {
+    return Math.round(10000 / Math.max(1, loopDwell())) / 10;
+  }
+  window.FB_LOOP_STATE = loopState;
+
+  /* RENDER THE LOOP, SYNCHRONOUSLY, up to maxSteps tasks of it (a frame
+     each, and one for the ink; omit the number for the lot).
+
+     A door rather than a timer because two callers cannot wait: FB_PRINT
+     renders one frame and photographs it, and the node harness's settle()
+     drains every queued timer in a loop, which would run a loop's clock
+     two hundred steps rather than build it once. Both need to say "do the
+     work now" and be able to ask what happened -- so the answer is the
+     loop's whole state, `rendered` included.
+
+     Nobody in the app calls this on the ordinary road. The progressive
+     build behind loopPrepare is what the reader gets, precisely so that
+     the pane keeps answering while it runs. */
+  window.FB_LOOP_BUILD = function (maxSteps) {
+    loopBuildSteps(maxSteps === undefined ? 0 : maxSteps);
+    loopArm();
+    return loopState();
+  };
+
+  /* HOW FAST, from the rail's minus and plus. 1 to 30, clamped rather
+     than refused: the rail clamps too, and a door that throws on a number
+     the reader could not have typed is a door that fails at the wrong
+     end.
+
+     It is playback and nothing else. It starts no fetch, moves no frame,
+     and deliberately does not restart a paused loop -- the reader who
+     paused on a frame and then changed the speed asked for one of those
+     things, not both. The clock picks the new dwell up on its next step,
+     which at 10 fps is a tenth of a second away. */
+  window.FB_LOOP_SPEED = function (fps) {
+    var n = Math.round(Number(fps));
+    if (!(n === n)) return loopState();     /* not a number: say nothing */
+    LOOP.fps = Math.max(1, Math.min(30, n));
+    AB_SIG = "";
+    animBarSync();
+    return loopState();
+  };
   /* What a frame costs, in milliseconds, at whatever the camera is on now.
      A door rather than a note in a commit message: the drawing cost of this
      page is a real engineering quantity that has been wrong before (a world
@@ -7738,6 +9669,10 @@
     O.R = Math.max(orthoFitR(),
                    Math.min(W / (dlon * DEG), H / (dlat * DEG)) / MARGIN);
     draw();
+    /* the panel aims this page at a sector and then leaves it alone, so
+       the aim IS the settle: whatever loop is on the page is redrawn for
+       the new camera from here */
+    loopPrepare();
     return {mode: mode, span: spanNow()};
   };
   /* WHERE THE READER IS LOOKING, as a lon/lat box.

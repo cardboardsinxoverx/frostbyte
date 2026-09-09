@@ -3612,13 +3612,19 @@ class MesoPanel(QWidget):
         day = lyr.get("otlkday")
         day = int(day) if isinstance(day, (int, float)) and 1 <= day <= 3 \
             else None
+        # The fill's weight, for the day's reason: a number among flags.
+        # Only when it was thinned -- full weight is what a page opens at.
+        fa = lyr.get("fillA")
+        fa = float(fa) if isinstance(fa, (int, float)) and 0 < fa < 1 \
+            else None
         body = blob.strip()
         if not (body.startswith("{") and body.endswith("}")):
             return
         inner = body[1:-1].strip()
         bundle = "{" + (inner + "," if inner else "") \
                  + '"on":' + json.dumps(on) \
-                 + (',"otlkday":%d' % day if day else "") + "}"
+                 + (',"otlkday":%d' % day if day else "") \
+                 + (',"fillA":%g' % fa if fa is not None else "") + "}"
         try:
             with open(kept, "r", encoding="utf-8") as fh:
                 html = fh.read()

@@ -523,12 +523,20 @@ def _tile_newest(cache_dir, tag, z, tx, ty, box, ppd):
     except OSError:
         return None
     for path in reversed(names):          # the bucket sorts as a timestamp
-        rec = _frame_cache_read(cache_dir,
-                                os.path.basename(path)[:-len(".json")],
-                                box, ppd)
+        stem = os.path.basename(path)[:-len(".json")]
+        rec = _frame_cache_read(cache_dir, stem, box, ppd)
         if rec is not None:
             sh = (rec.get("sheets") or [None])[0]
             if sh is not None:
+                # WHICH SCAN THIS IS, said out loud. The bucket lives in the
+                # file name and nowhere inside the record, which was fine
+                # while the viewer keyed its sheets by where they sat on the
+                # globe -- and is not fine now that it keys them by what
+                # they contain, so that a tile from a new scan is never
+                # drawn as if it were the old one. Stamped here off the name
+                # we just read, so a tile the warm cached weeks ago still
+                # ships with its scan on it.
+                sh["bucket"] = stem.rsplit("_", 1)[-1]
                 return sh
     return None
 
@@ -1983,6 +1991,11 @@ def _build_focus_tile(name, box, ppd, mosaic, fits, cov, ext, cache_dir,
                 gray=not imagery, photo=imagery)
     if sh is None:
         return None
+    # The tile's own name ends in the scan bucket it was built against, and
+    # that is the one thing about it the viewer cannot work out for itself
+    # -- see _tile_newest, which stamps the cached ones off the same
+    # trailing field for the same reason.
+    sh["bucket"] = name.rsplit("_", 1)[-1]
     _frame_cache_write(cache_dir, name, box, ppd,
                        {"valid": sh.get("valid", ""), "sheets": [sh]})
     return sh
@@ -2147,6 +2160,7 @@ def _focus_pyramid(focus, ext, cov, mosaic, native, cache_dir, bucket,
             if hit is not None:
                 sh = (hit.get("sheets") or [None])[0]
                 if sh is not None:
+                    sh["bucket"] = bucket     # the name's own trailing field
                     have.append(sh)
                     continue
             need.append((name, box))
@@ -2321,6 +2335,13 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
     absent until the next refresh builds the next few -- the loop
     DEEPENS across the session's own rota instead of pinning one fetch
     for an hour. Cached buckets always ride, however many.
+
+    Returns (frames, report), where the report is {want, have, built}: what
+    the dial asked for, how many buckets are ready, and how many of them
+    this pass paid for. The caller cannot count any of that off the frames
+    it gets back -- only the newest FRAME_EMBED_MAX ride the bundle -- and
+    the panel needs all three to know whether to chain another pass, sit
+    still because the feed has no more to give, or start playing.
     """
     anchor = _loop_anchor()
     stride = max(1, int(stride or 1))
@@ -2352,6 +2373,15 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                 continue
             frame = {"valid": sh["valid"], "sheets": [sh]}
             _frame_cache_write(cache_dir, name, extent, ppd, frame)
+        # A FRAME IS ITS BUCKET, not its valid stamp. The stamp is whatever
+        # the birds published and on a quiet feed two frames wear the same
+        # one -- two live world sheets already do -- and the viewer merges,
+        # dedupes and re-sorts frames across refreshes and streamed chunks
+        # by that identity: keyed on the stamp, one of a matching pair
+        # silently vanished from the loop. Stamped from the loop variable
+        # rather than read back off the record, because a bucket cached
+        # before any of this exists has nothing in it to read.
+        frame["bucket"] = bucket
         if focus is not None and focus_ppd:
             fname = "satf_%s_%s" % (tag, bucket)
             ffr = _frame_cache_read(cache_dir, fname, focus, focus_ppd)
@@ -2370,8 +2400,17 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
                     _frame_cache_write(cache_dir, fname, focus, focus_ppd,
                                        ffr)
             if ffr is not None:
+                # ...and WHICH BOX the fine half was built over. A frame
+                # carrying only the world sheet matches no view in
+                # particular and says nothing; one that rode a fine sheet
+                # is sharp for exactly this box and blocky anywhere else,
+                # which is what lets the page tell a loop that is ready for
+                # the view in front of the reader from one built for where
+                # they used to be looking.
                 frame = {"valid": max(frame.get("valid", ""),
                                       ffr.get("valid", "")),
+                         "bucket": bucket,
+                         "focus": [round(float(v), 3) for v in focus],
                          "sheets": list(frame["sheets"]) + ffr["sheets"]}
         frames[bucket] = frame
     out = [frames[t.strftime("%Y%m%d%H%M")] for t in targets
@@ -2380,7 +2419,7 @@ def _imagery_frames(extent, ppd, n_back, birds=None, max_tiles=12,
         log.info("imagery frames: %d of %d buckets ready; the rest build "
                  "across the coming refreshes", len(out), len(targets))
     _frame_cache_prune(cache_dir)
-    return out
+    return out, {"want": len(targets), "have": len(out), "built": built}
 
 
 def _focus_frame(focus, focus_ppd, target, birds, max_tiles, product,
@@ -2652,10 +2691,16 @@ def _world_newest(cache_dir, tag, ext, ppd):
     except OSError:
         return None
     for path in reversed(names):
-        rec = _frame_cache_read(cache_dir,
-                                os.path.basename(path)[:-len(".json")],
-                                ext, ppd)
+        stem = os.path.basename(path)[:-len(".json")]
+        rec = _frame_cache_read(cache_dir, stem, ext, ppd)
         if rec is not None and rec.get("cov"):
+            sh = (rec.get("sheets") or [None])[0]
+            if sh is not None:
+                # The one place an OLDER bucket can reach the wire as the
+                # live world sheet, so it is also the one place the stamp
+                # cannot be taken from the current anchor: it comes off the
+                # file name, which is the only record of which scan this is.
+                sh["bucket"] = stem.rsplit("_", 1)[-1]
             return rec
     return None
 
@@ -2682,7 +2727,8 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
     """
     if tag is None:
         tag = "img" if imagery else "cloud"
-    name = "world_%s_%s" % (tag, _loop_anchor().strftime("%Y%m%d%H%M"))
+    bucket = _loop_anchor().strftime("%Y%m%d%H%M")
+    name = "world_%s_%s" % (tag, bucket)
     hit = _frame_cache_read(cache_dir, name, ext, ppd)
     if hit is None and any_bucket:
         hit = _world_newest(cache_dir, tag, ext, ppd)
@@ -2698,6 +2744,12 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
             fits = {str(k): tuple(float(x) for x in v)
                     for k, v in (hit.get("fits") or {}).items()
                     if isinstance(v, (list, tuple)) and len(v) == 2}
+            # A record read under this bucket's own name IS this bucket;
+            # one the fallback stage dug out of an older file has already
+            # been stamped with the bucket it really is (_world_newest), and
+            # setdefault is what keeps that truth rather than overwriting it
+            # with the clock.
+            world.setdefault("bucket", bucket)
             return world, got, list(hit.get("stamps") or []), fits, cov
     if any_bucket:
         # The fallback stage never builds. If there is nothing cached at
@@ -2719,6 +2771,9 @@ def _world_pass(ext, ppd, mosaic, src_of, imagery, cache_dir, max_tiles,
                             "stamps": stamps, "cov": _cov_pack(cov),
                             "fits": {k: list(v)
                                      for k, v in (fits or {}).items()}})
+        world["bucket"] = bucket        # AFTER the write: the record is
+                                        # keyed by bucket already, and the
+                                        # stamp is for the wire
     return world, got, stamps, fits, cov
 
 
@@ -2853,7 +2908,15 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
             key = _sandwich_colorbar()
             if key:
                 out["key"] = key
-        if frames and int(frames) > 1:
+        if frames and int(frames) > 1 and not focus_cached_only:
+            # ...but NEVER ON THE CACHE-ONLY PASS. That stage's whole job is
+            # to be on screen in well under a second out of tiles already on
+            # disk, and a loop ask was making it wait on the network build
+            # of the back buckets first -- the instant stage held hostage to
+            # the slow one, which is the exact thing splitting them in two
+            # was meant to stop. The frames ride the fine bundle behind it,
+            # by which time the reader is already looking at something.
+            #
             # The loop follows the zoom: each back bucket gets a fine sheet
             # over the focus box too, at the frame budget's own resolution,
             # skipped when the view barely outzooms the world frame anyway.
@@ -2863,18 +2926,40 @@ def satellite(extent=None, product=SAT_DEFAULT_PRODUCT, ppd=SAT_PPD,
                 fppd = min(IMAGERY_NATIVE_PPD, FRAME_FOCUS_PX / span)
                 if fppd < 1.5 * ppd:
                     fppd = None
-            back = _imagery_frames(ext, ppd, int(frames) - 1, birds=birds,
-                                   max_tiles=max_tiles, product=product,
-                                   cache_dir=frame_cache, tag=tag,
-                                   focus=fx if fppd else None,
-                                   focus_ppd=fppd,
-                                   focus_tiles=focus_tiles, cov=cov,
-                                   fits=fits, stride=frame_stride)
+            back, report = _imagery_frames(
+                ext, ppd, int(frames) - 1, birds=birds,
+                max_tiles=max_tiles, product=product,
+                cache_dir=frame_cache, tag=tag,
+                focus=fx if fppd else None,
+                focus_ppd=fppd,
+                focus_tiles=focus_tiles, cov=cov,
+                fits=fits, stride=frame_stride)
             if back:
                 # A LONG loop does not all ride the bundle: the newest
                 # FRAME_EMBED_MAX come here and the panel streams the
                 # older cached buckets onto the page behind them.
                 out["frames"] = back[-FRAME_EMBED_MAX:]
+            # THE LOOP REPORT, which is the only honest answer to "how far
+            # along is this loop". Nobody downstream can count it off the
+            # bundle: only the newest few frames are in there, the rest are
+            # streamed off the cache afterwards, and a pass that built
+            # nothing at all looks exactly like a pass that had everything
+            # already. So the builder says it plainly -- how many the dial
+            # asked for, how many exist, how many this pass paid to build --
+            # and the panel reads that to decide whether to chain another
+            # pass, to stop asking because the feed has no more to give, or
+            # to let the page start playing. `have` counts the LIVE sheets
+            # as the newest frame, because that is what the page plays them
+            # as; `focus` is the box the fine halves were built over, or
+            # None when the frames are world-only and match no view.
+            out["loop"] = {
+                "want": int(frames),
+                "have": report["have"] + 1,
+                "built": report["built"],
+                "anchor": _loop_anchor().strftime("%Y%m%d%H%M"),
+                "stride": max(1, int(frame_stride or 1)),
+                "focus": ([round(float(v), 3) for v in fx]
+                          if fppd else None)}
         return out
     return {"label": "Cloud tops (IR window)",
             "valid": max(stamps) if stamps else "",
@@ -3107,7 +3192,24 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
     -3's echoes and frame -3's cloud are the same minute of sky. Cached
     per bucket like the imagery's. A bucket where neither half answered is
     absent rather than empty: "no data for that minute" must not read as
-    "clear worldwide"."""
+    "clear worldwide".
+
+    Budgeted exactly as the imagery frames are: at most FRAME_BUILD_BUDGET
+    uncached buckets per call, and the ones it spends that budget on are
+    the NEWEST it is missing, the rest left for the coming refreshes to
+    deepen. Radar was the unbudgeted half, which on a 96-frame dial meant
+    one fetch sat there pulling ninety-five worldwide composites while the
+    satellite -- whose own budget had long since returned -- was on the
+    page waiting for it. Newest for the second reason as well: the
+    satellite is filling its buckets from that same end, so the two halves
+    of a frame land together rather than a loop apart.
+
+    CHOSEN newest first and then BUILT oldest first, which is not
+    pedantry. Which buckets to spend the budget on is a question about the
+    loop; the order the fetches go out in is a question about the feed,
+    and RainViewer's manifest is a timeline -- walking it forwards is how
+    every other reader of it walks it, and it keeps a torn slot's
+    neighbours either side of it rather than scattered through the pass."""
     import radar_world as RW
     host, past = None, []
     if world:
@@ -3117,48 +3219,64 @@ def _radar_frames(extent, ppd, mrms_ppd, n_back, world=True, mrms=True,
             past = (man.get("radar") or {}).get("past") or []
         except Exception as e:                                 # noqa: BLE001
             log.warning("radar frames: manifest unavailable (%s)", e)
-    out = []
     anchor = _loop_anchor()
     stride = max(1, int(stride or 1))
-    for i in range(n_back, 0, -1):
-        target = anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
-        name = "radar_" + target.strftime("%Y%m%d%H%M")
-        frame = _frame_cache_read(cache_dir, name, extent, ppd)
-        if frame is None:
-            sheets, stamps = [], []
-            if host and past:
-                epoch = int(target.replace(tzinfo=timezone.utc).timestamp())
-                near = min(past,
-                           key=lambda f: abs(int(f.get("time", 0)) - epoch))
-                if abs(int(near.get("time", 0)) - epoch) \
-                        <= LOOP_STEP_MIN * 60:
-                    try:
-                        got = _rainviewer_sheet(extent, ppd,
-                                                pick=(host, near))
-                    except Exception as e:                     # noqa: BLE001
-                        log.warning("radar frames: %s worldwide failed "
-                                    "(%s)", name, e)
-                        got = None
-                    if got is not None:
-                        arr, box, ts = got
-                        sh = _sheet(arr, box, ts, "RainViewer worldwide",
-                                    quantize=True)
-                        if sh is not None:
-                            sheets.append(sh)
-                            stamps.append(ts)
-            if mrms:
-                for arr, box, ts, srcname in _mrms_frame_sheets(
-                        extent, target, mrms_ppd):
-                    sh = _sheet(arr, box, ts, srcname, quantize=True)
+    targets = [anchor - timedelta(minutes=LOOP_STEP_MIN * stride * i)
+               for i in range(n_back, 0, -1)]        # oldest first
+    frames, todo = {}, []
+    for target in reversed(targets):                 # newest first
+        bucket = target.strftime("%Y%m%d%H%M")
+        frame = _frame_cache_read(cache_dir, "radar_" + bucket, extent, ppd)
+        if frame is not None:
+            frames[bucket] = frame       # cached buckets always ride
+        elif len(todo) < FRAME_BUILD_BUDGET:
+            todo.append(target)          # ...and these are this pass's few
+    for target in sorted(todo):                      # oldest first again
+        bucket = target.strftime("%Y%m%d%H%M")
+        name = "radar_" + bucket
+        sheets, stamps = [], []
+        if host and past:
+            epoch = int(target.replace(tzinfo=timezone.utc).timestamp())
+            near = min(past,
+                       key=lambda f: abs(int(f.get("time", 0)) - epoch))
+            if abs(int(near.get("time", 0)) - epoch) <= LOOP_STEP_MIN * 60:
+                try:
+                    got = _rainviewer_sheet(extent, ppd, pick=(host, near))
+                except Exception as e:                         # noqa: BLE001
+                    log.warning("radar frames: %s worldwide failed (%s)",
+                                name, e)
+                    got = None
+                if got is not None:
+                    arr, box, ts = got
+                    sh = _sheet(arr, box, ts, "RainViewer worldwide",
+                                quantize=True)
                     if sh is not None:
                         sheets.append(sh)
-                        if ts:
-                            stamps.append(str(ts))
-            if not sheets:
-                continue
-            frame = {"valid": max(stamps) if stamps else "",
-                     "sheets": sheets}
-            _frame_cache_write(cache_dir, name, extent, ppd, frame)
+                        stamps.append(ts)
+        if mrms:
+            for arr, box, ts, srcname in _mrms_frame_sheets(
+                    extent, target, mrms_ppd):
+                sh = _sheet(arr, box, ts, srcname, quantize=True)
+                if sh is not None:
+                    sheets.append(sh)
+                    if ts:
+                        stamps.append(str(ts))
+        if not sheets:
+            continue
+        frame = {"valid": max(stamps) if stamps else "", "sheets": sheets}
+        _frame_cache_write(cache_dir, name, extent, ppd, frame)
+        frames[bucket] = frame
+    out = []
+    for t in targets:
+        bucket = t.strftime("%Y%m%d%H%M")
+        frame = frames.get(bucket)
+        if frame is None:
+            continue
+        # Its bucket rides it, the imagery frames' identity for the imagery
+        # frames' reason: the page merges and dedupes both layers' frames by
+        # this field, and two radar composites ten minutes apart on a quiet
+        # night can easily wear the same stamp.
+        frame["bucket"] = bucket
         out.append(frame)
     _frame_cache_prune(cache_dir)
     return out
@@ -3246,7 +3364,15 @@ def radar(extent=None, ppd=RADAR_PPD, world=True, mrms=True,
                              world=world, mrms=mrms, cache_dir=frame_cache,
                              stride=frame_stride)
         if back:
-            out["frames"] = back
+            # CAPPED LIKE THE SATELLITE'S, and for a reason that only shows
+            # up when the two disagree. The viewer aligns radar from the END
+            # of its list, so a dial deep enough to give radar more frames
+            # than the satellite had left the satellite FROZEN on its oldest
+            # frame for the surplus steps while the echoes moved underneath
+            # it -- a loop that reads as a rendering fault and is really an
+            # off-by-a-few. min() rather than the ceiling alone, because a
+            # six-frame loop must still ship five back frames and not eight.
+            out["frames"] = back[-min(int(frames) - 1, FRAME_EMBED_MAX):]
     return out
 
 
@@ -3773,6 +3899,19 @@ def main(argv=None):
             log.warning("the live stage failed (%s)", e)
     data = bundle(**kw)
     _write(data)
+    loop = (data.get("sat") or {}).get("loop")
+    if loop:
+        # SPOKEN ALOUD ON STDOUT, for the reason the warm's WARM lines are:
+        # something is listening. "How far along is this loop" cannot be
+        # counted off the file that was just written -- only the newest few
+        # frames ride it and the rest are streamed off the cache afterwards
+        # -- and a pass that built nothing because the feed has nothing
+        # more to give looks, from the outside, exactly like a pass that
+        # found everything already cached. The builder is the only thing
+        # that can tell those apart, so it says so: have, want, built.
+        print("FRAMES %d %d %d" % (int(loop.get("have") or 0),
+                                   int(loop.get("want") or 0),
+                                   int(loop.get("built") or 0)), flush=True)
     if a.stage and a.focus:
         print("STAGE fine " + a.out, flush=True)
     def _census(v):

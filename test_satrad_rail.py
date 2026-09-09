@@ -12,6 +12,7 @@ The sector list is part of "every control", which is why it moves out from
 beside the map — a map with a rail on each side is the one layout worse than
 either. The panel still owns the list; only the widget moves.
 """
+import json
 import os
 
 from PyQt6.QtCore import QTimer, QEventLoop
@@ -175,3 +176,109 @@ def test_a_caption_starts_its_line():
     assert lay.heightForWidth(200) == 20            # both fit on one line
     lay.set_break_before(lay.itemAt(1).widget())
     assert lay.heightForWidth(200) == 20 + lay.spacing() + 20
+
+
+# --- the globe loop's third dial ------------------------------------------
+def _band(win, text):
+    """The rail's COD-style band label with this text, and its index in the
+    satellite card's own column."""
+    card = win.sat_card
+    for lab in card.findChildren(QLabel):
+        if lab.text() == text:
+            return lab, card.layout().indexOf(lab)
+    raise AssertionError("no %r band in the satellite rail" % text)
+
+
+def test_the_rail_carries_an_animation_speed_row():
+    """Evan asked for the globe's loop to be "like the flat loop player,
+    with the settings in the rail", so the speed control is that player's
+    own -- a minus, the number, a plus -- and it sits under the two dials
+    that decide what the loop CONTAINS, because it is the one that decides
+    only how fast what is already there goes past.
+
+    QPushButtons and a QLabel on purpose: picker-state round-trips combos,
+    checkboxes and line edits by layout path, so this row adds no saved
+    paths and settings.json's satrad_loop_fps is its whole persistence. A
+    QLineEdit here would enroll itself in that state by accident."""
+    win = window()
+    _, interval = _band(win, "Choose Frame Interval:")
+    speed, at = _band(win, "Choose Animation Speed:")
+    assert at > interval, "the speed row landed above the dials it follows"
+
+    row = win._loop_fps_label.parentWidget()
+    assert win.sat_card.layout().indexOf(row) == at + 1, \
+        "the − / + row is not under its own band"
+    kids = [row.layout().itemAt(i).widget()
+            for i in range(row.layout().count())]
+    assert [k.text() for k in kids] == ["−", win._loop_fps_label.text(), "+"]
+    assert kids[1] is win._loop_fps_label
+    assert win._loop_fps_label.minimumWidth() >= 52, \
+        "the number is free to jump the buttons around as it changes width"
+    for k in kids:
+        assert "Frames per second" in k.toolTip()
+
+
+def test_the_speed_buttons_write_the_number_and_reach_the_page():
+    """One click, three places: the launcher's own memory, settings.json so
+    it survives a relaunch, and the page -- through the panel's real
+    set_fps, so this pins the whole road and not just the first step.
+
+    It must NOT wake the globe. Frames and interval change what a bundle
+    has to contain and so mark it stale; speed changes only playback, and
+    a fetch fired by tapping + would rebuild an hour of satellite to play
+    the same frames slightly faster."""
+    win = window()
+
+    class _Pane:
+        """The globe panel's speed door, and nothing else -- the real
+        method, over a recording page."""
+        set_fps = frostbyte_gui.SatRadGlobePanel.set_fps
+
+        def __init__(self):
+            self.js = []
+            self.woke = 0
+
+        def _run_js(self, js, cb=None):
+            self.js.append(js)
+            return True
+
+        def wake(self):
+            self.woke += 1
+
+    was, pane = win._satrad_loop_fps, _Pane()
+    had = getattr(win, "satrad_globe", None)
+    win.satrad_globe = pane
+    try:
+        win._satrad_loop_fps = 10
+        win._loop_fps_label.setText("10 fps")
+        row = win._loop_fps_label.parentWidget()
+        minus, plus = (row.layout().itemAt(0).widget(),
+                       row.layout().itemAt(2).widget())
+
+        plus.click()
+        assert win._satrad_loop_fps == 11
+        assert win._loop_fps_label.text() == "11 fps"
+        assert pane.js and "FB_LOOP_SPEED(11)" in pane.js[-1], \
+            "the new speed never reached the page"
+        assert pane.woke == 0, "a speed button bought a satellite fetch"
+        with open(win._config_path(), encoding="utf-8") as fh:
+            assert json.load(fh)["satrad_loop_fps"] == 11
+
+        minus.click()
+        minus.click()
+        assert win._satrad_loop_fps == 9 and win._loop_fps_label.text() \
+            == "9 fps"
+
+        # The ends hold: the page's range is 1..30, and holding − down at
+        # the bottom must not walk it into a stopped clock.
+        win._satrad_loop_fps = 1
+        minus.click()
+        assert win._satrad_loop_fps == 1
+        win._satrad_loop_fps = 30
+        plus.click()
+        assert win._satrad_loop_fps == 30
+    finally:
+        win.satrad_globe = had
+        win._satrad_loop_fps = was
+        win._update_config(satrad_loop_fps=was)
+        win._loop_fps_label.setText("%d fps" % was)

@@ -8,7 +8,7 @@ map panel they are drawn on, and they are visible only while the cursor is
 over THAT panel.
 """
 import pytest
-from PyQt6.QtCore import QPointF
+from PyQt6.QtCore import Qt, QPointF
 from PyQt6.QtWidgets import QApplication, QGraphicsRectItem
 
 import sector_map
@@ -112,10 +112,11 @@ def test_a_box_belongs_to_the_panel_holding_it(sat):
 
 
 # --- what must NOT be hidden ----------------------------------------------
-def test_the_drilled_in_frame_outline_survives():
-    """The dotted edge on a drilled-in frame is where Generate actually crops,
-    not a target to aim at (add_frame_outline takes no hover and no click), so
-    it has no business disappearing with the boxes."""
+def test_a_drilled_in_frame_draws_no_box_of_its_own():
+    """The sector you drilled INTO gets no outline. It used to get a dotted
+    rectangle inset in the frame's padding, on the argument that it marked
+    where Generate crops; over live imagery it read as something IN the
+    weather. Nothing but the degree labels is left on a drilled-in frame."""
     rad = _quiet(sector_map.RadarMapPanel())
     _kept.append(rad)
     rad.show()
@@ -123,11 +124,33 @@ def test_the_drilled_in_frame_outline_survives():
     assert rad.enter_zoom("chase"), "could not drill in — test proves nothing"
     app.processEvents()
 
-    outline = rad._frame_outline
-    assert isinstance(outline, QGraphicsRectItem)
+    assert rad._box_item("chase") is None
+    assert not [i for i in rad.scene.items()
+                if isinstance(i, QGraphicsRectItem)
+                and i.pen().style() == Qt.PenStyle.DotLine]
+
+
+def test_the_graticule_survives_the_boxes_hiding():
+    """The graticule is not a target to aim at, so it has no business
+    disappearing with the boxes when the cursor leaves the map. Its lines are
+    DASHED, which is what keeps them reading as scaffolding rather than as one
+    more thing drawn in the weather."""
+    rad = _quiet(sector_map.RadarMapPanel())
+    _kept.append(rad)
+    rad.show()
+    app.processEvents()
+    assert rad.enter_zoom("chase"), "could not drill in — test proves nothing"
+    app.processEvents()
+
+    wrap, dash, halo, ink = rad._main._grat_items
+    assert not dash.path().isEmpty(), "no meridians or parallels drawn"
+    assert not ink.path().isEmpty(), "no degrees written"
+    assert dash.pen().style() != Qt.PenStyle.SolidLine
+    assert dash.pen().dashPattern() == wrap.pen().dashPattern()
     rad._hover_boxes_update(None)
-    assert outline.isVisible()
-    assert not isinstance(outline, _HIDEABLE)
+    for it in (wrap, dash, halo, ink):
+        assert it.isVisible()
+        assert not isinstance(it, _HIDEABLE)
 
 
 def test_hiding_boxes_does_not_move_the_view(sat):

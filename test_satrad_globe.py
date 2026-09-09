@@ -2073,6 +2073,17 @@ def test_the_loop_switch_buys_a_frames_fetch(panel, started, sent, tmp_path,
         assert "--frame-cache" in argv
         assert argv[argv.index("--frame-cache") + 1].endswith("satrad_frames")
         panel._proc = None
+        # ...and the BUNDLE answers how many frames there are, not the ask.
+        # The builder makes a handful of uncached buckets per run, so a deep
+        # loop comes back short on purpose and says so in sat.loop; believing
+        # the ask instead is what let a nine-of-twenty-four fetch look
+        # finished to the tick above.
+        p.write_text(json.dumps({
+            "sat": {"label": "sky", "product": panel.product_wanted(),
+                    "sheets": [],
+                    "loop": {"want": panel.LOOP_FRAMES,
+                             "have": panel.LOOP_FRAMES, "built": 2}},
+            "radar": {"label": "echoes", "sheets": []}}))
         panel._fetch_done(("sat", "radar"), 0, None, panel.LOOP_FRAMES)
         assert panel._frames_have == panel.LOOP_FRAMES
         del started[:]

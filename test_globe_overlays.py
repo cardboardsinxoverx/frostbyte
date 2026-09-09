@@ -1158,8 +1158,112 @@ def test_the_rack_opens_on_a_mesoanalysis_page(page):
       console.log(JSON.stringify({before: before, after: rack()}));
     """)
     assert "fill" in got["before"] and "roads" in got["before"]
-    assert got["after"] == ["fill", "roads", "sat", "radar", "wwa",
+    assert got["after"] == ["fill", "roads", "cities", "sat", "radar", "wwa",
                             "spcww", "disc", "otlk"]
+
+
+def test_the_fill_has_a_weight_and_it_lives_under_its_switch(page):
+    """The fill is not on or off only: the reader wants the field AND the
+    borders under it, and how much of each is a matter of degree. So the
+    rack carries a slider -- a `data-r` row, not a `data-k` switch, so the
+    census above does not count it as a layer -- and it unfolds under the
+    Field fill switch only while that is on (the SPC day rung's rule)."""
+    got = _run(page, """
+      function slider() {
+        var m = r.el('lay').innerHTML.match(/data-r="fillA"[^>]*>[^]*?value="([0-9]+)"/);
+        return m ? parseInt(m[1], 10) : null;
+      }
+      const shown = slider();
+      r.window.FB_LAYER('fillA', 0.6);
+      // the live row follows through the input's value PROPERTY (syncRack),
+      // which this harness's stored-not-parsed innerHTML cannot show; the
+      // markup is read again below, after the fill toggle rebuilds the rack
+      const ly = r.window.FB_LAYER().fillA;
+      r.window.FB_LAYER('fill', false);
+      const folded = slider();
+      r.window.FB_LAYER('fill', true);
+      const back = slider();
+      // clamped and snapped: the wheel and the drag land on the same rungs
+      r.window.FB_LAYER('fillA', 0.007);
+      const floor = r.window.FB_LAYER().fillA;
+      r.window.FB_LAYER('fillA', 3);
+      const ceil = r.window.FB_LAYER().fillA;
+      r.window.FB_LAYER('fillA', 'nonsense');
+      const still = r.window.FB_LAYER().fillA;
+      console.log(JSON.stringify({shown, ly, folded, back, floor, ceil, still}));
+    """)
+    assert got["shown"] == 100, "the slider opens at the chart's own weight"
+    assert got["ly"] == 0.6
+    assert got["folded"] is None, "a slider for a fill switched off is rack noise"
+    assert got["back"] == 60, "the weight was forgotten when the fill came back"
+    assert got["floor"] == 0.1 and got["ceil"] == 1
+    assert got["still"] == 1, "a non-number moved the weight"
+
+
+def test_a_thinner_fill_paints_the_sheet_thinner(page):
+    """The world sheet (composite) is what the sphere samples at world scale
+    and on every drag frame. Every tile lands on it at the chart's own
+    alpha times the slider -- the settled zoomed frame blends the same way
+    by value (fieldRGBA) -- so the slider moves the picture up there too,
+    rather than only once the reader zooms in far enough for the value
+    path. Read off the sheet's own recorder: the tile blit's alpha."""
+    got = _run(page, """
+      function tileAlpha() {
+        // the sheet is an offscreen canvas rebuilt per fill weight; its
+        // last blit is the tile, laid down after the ground under it
+        var c = r.window.FB_SHEET();
+        var blits = c._ctx.ops.filter(o => o.op === 'drawImage');
+        return blits.length ? blits[blits.length - 1].alpha : null;
+      }
+      r.window.FB_LAYER('fillA', 1);
+      const full = tileAlpha();
+      r.window.FB_LAYER('fillA', 0.5);
+      const half = tileAlpha();
+      console.log(JSON.stringify({full, half}));
+    """)
+    assert got["full"] is not None and got["half"] is not None
+    assert abs(got["half"] - got["full"] / 2) < 1e-6, got
+
+
+def test_the_world_names_its_cities(page):
+    """Natural Earth's populated places ride the bake and the page names
+    them, thinned by NE's own rank as the frame widens: a world view names
+    the megacities and the capitals and not the county seats. A switch on
+    the rack takes them off."""
+    got = _run(page, """
+      reset(); r.window.FB_DRAW();
+      const named = texts();
+      reset(); r.window.FB_LAYER('cities', false);
+      const off = texts();
+      console.log(JSON.stringify({named, off}));
+    """)
+    html = open(page, encoding="utf-8").read()
+    i = html.index("var CITIES = ") + len("var CITIES = ")
+    rows = json.loads(html[i:html.index("</script>", i)].strip().rstrip(";"))
+    assert len(rows) > 7000, "the populated places did not ride the bake"
+    assert rows[0][0] == "Tokyo" and rows[0][3] == 0, \
+        "the list is not sorted rank-first, biggest-first"
+    # the globe opens facing home: Tokyo is on the far side, London is not
+    assert "New York" in got["named"] and "London" in got["named"]
+    assert "Tokyo" not in got["named"], "a city on the far side of the planet"
+    # a rank-7 town has no place on a world view
+    assert "Tallahassee" not in got["named"]
+    assert "New York" not in got["off"] and "London" not in got["off"]
+
+
+def test_the_road_net_ships_in_two_tiers(regional):
+    """The trunk tier alone left most of the planet bare: 'Major Highway'
+    is a class Natural Earth assigned mostly in North America and Europe.
+    The rest of the net ships as a second layer, held to a tighter zoom
+    and drawn a weight lighter, under the trunks."""
+    html = open(regional, encoding="utf-8").read()
+    assert "var ROADS2 = [[" in html, "the second tier is not on the page"
+    i = html.index("var ROADS2 = ") + len("var ROADS2 = ")
+    n2 = html[i:html.index("</script>", i)].count("],[")
+    j = html.index("var ROADS = ") + len("var ROADS = ")
+    n1 = html[j:html.index("var ROADS2", j)].count("],[")
+    assert n2 > n1 > 5000, (n1, n2)
+    assert 'strokeLines("ROADS2", ROADS2' in html and "vspan < 12" in html,         "the second tier lost its tighter zoom gate"
 
 
 def test_a_layer_that_failed_upstream_gets_a_dead_row(page):
@@ -1404,10 +1508,10 @@ def test_two_boxes_on_the_same_weather_do_not_stack_their_numbers(regional):
                      rings: B.nws.watches[0].rings}];
       r.window.FB_OVERLAY(B);
       r.window.FB_LAYER('spcww', true); r.window.FB_LAYER('disc', true);
-      // Both on, THEN one clean frame: every FB_LAYER call repaints, so a
-      // census taken across the two switch-on frames counts the first one's
-      // chips as well.
-      reset(); r.window.FB_LAYER('disc', true);
+      // Both on, THEN one clean frame: a census taken across the two
+      // switch-on frames would count the first one's chips as well, so
+      // FB_DRAW paints a frame of its own to count.
+      reset(); r.window.FB_DRAW();
       const spots = ops().filter(o => o.op === 'fillText' &&
                                  /^(WW|MD) /.test(String(o.args[0])));
       console.log(JSON.stringify({n: spots.length,
@@ -1481,7 +1585,7 @@ def test_the_geography_is_culled_and_stridden(page):
     Bounded on BOTH sides: a viewer that drew nothing would also score
     well."""
     got = _run(page, """
-      reset(); r.window.FB_LAYER('fill', true);
+      reset(); r.window.FB_DRAW();
       const path = ops().filter(o => o.op === 'moveTo' || o.op === 'lineTo');
       console.log(JSON.stringify({n: path.length}));
     """)
@@ -1533,8 +1637,8 @@ def test_a_product_swap_does_not_take_the_overlays_off_the_map(page):
       fresh.meta.title = 'Another product';
       r.window.FB_LOAD(fresh);
       // FB_LAYER with no key reads state without repainting, so the census
-      // below needs a frame of its own: re-assert the layer.
-      reset(); r.window.FB_LAYER('wwa', true);
+      // below needs a frame of its own: FB_DRAW paints one.
+      reset(); r.window.FB_DRAW();
       console.log(JSON.stringify({
         before: before, after: r.window.FB_OVERLAY_STATE(),
         layers: {wwa: r.window.FB_LAYER().wwa, sat: r.window.FB_LAYER().sat},
@@ -1568,9 +1672,9 @@ def test_a_baked_bundle_opens_on_the_layers_it_was_saved_with(page):
     got = _run(page, """
       const p = JSON.parse(JSON.stringify(r.FB.payload('fb-data')));
       p.overlays = Object.assign({}, BUNDLE, {on: ['sat', 'wwa', 'otlk'],
-                                              otlkday: 2});
+                                              otlkday: 2, fillA: 0.45});
       r.window.FB_LOAD(p);
-      reset(); r.window.FB_LAYER('wwa', true);
+      reset(); r.window.FB_DRAW();
       console.log(JSON.stringify({ly: r.window.FB_LAYER(),
                                   warn: strokes('#FF0000'),
                                   d2: strokes('#66A366')}));
@@ -1578,6 +1682,7 @@ def test_a_baked_bundle_opens_on_the_layers_it_was_saved_with(page):
     assert got["ly"]["sat"] is True and got["ly"]["wwa"] is True
     assert got["ly"]["radar"] is False and got["ly"]["spcww"] is False
     assert got["ly"]["fill"] is False, "the saved fill state was ignored"
+    assert got["ly"]["fillA"] == 0.45, "the saved fill weight was ignored"
     assert got["warn"] == 1
     # The outlook DAY is a value among flags: a globe saved showing
     # tomorrow's outlook must not open showing today's, and the flag
@@ -1609,7 +1714,7 @@ def test_the_fill_switch_takes_the_colorbar_with_it(page):
     colour out of the way. A ladder of colours nothing on the map is wearing
     is not a legend."""
     got = _run(page, """
-      reset(); r.window.FB_LAYER('fill', true);
+      reset(); r.window.FB_DRAW();
       const on = ops().filter(o => o.op === 'fillText')
                       .map(o => String(o.args[0])).join('|');
       reset(); r.window.FB_LAYER('fill', false);
@@ -1864,7 +1969,7 @@ def test_a_saved_globe_carries_what_was_on_it(panel, tmp_path):
                                "watches": [], "mcds": [], "mpds": []}})
     panel._write_baked(kept, blob,
                        json.dumps({"sat": True, "wwa": True, "fill": False,
-                                   "otlk": True, "otlkday": 2,
+                                   "otlk": True, "otlkday": 2, "fillA": 0.55,
                                    "env": "sst"}))
     html = open(kept, encoding="utf-8").read()
     i = html.index(panel._DATA_TAG) + len(panel._DATA_TAG)
@@ -1874,6 +1979,8 @@ def test_a_saved_globe_carries_what_was_on_it(panel, tmp_path):
         "the outlook day leaked into the flag list, or a flag was lost"
     assert data["overlays"]["otlkday"] == 2, \
         "a globe saved showing tomorrow's outlook would open on today's"
+    assert data["overlays"]["fillA"] == 0.55, \
+        "a globe saved with the fill thinned would open at full weight"
     assert data["tiles"] and data["meta"]["title"] == "T"
 
 

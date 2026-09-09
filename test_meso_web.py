@@ -399,6 +399,44 @@ def test_political_borders_ride_the_bake():
     assert len(b0[0]) == 2 and len(b0[0][0]) >= 2     # [[lons],[lats]]
 
 
+def test_the_cities_ride_the_bake_rank_first():
+    """Natural Earth's populated places, as the rows the viewer labels
+    from -- sorted by NE's scalerank then by population, because the
+    viewer walks the list and stops at the first rank its zoom does not
+    earn. A capital is flagged; the diacritics stay."""
+    import fb_web_assets
+    js = fb_web_assets.cities_js()
+    assert js.startswith("var CITIES = ")
+    rows = json.loads(js[len("var CITIES = "):-1])
+    assert len(rows) > 7000, "the populated places did not bake"
+    ranks = [c[3] for c in rows]
+    assert ranks == sorted(ranks), "not rank-first"
+    assert rows[0][0] == "Tokyo" and rows[0][5] == 1
+    names = {c[0] for c in rows}
+    assert "São Paulo" in names and "Riyadh" in names
+    assert all(len(c) == 6 and -180 <= c[1] <= 180 and -90 <= c[2] <= 90
+               for c in rows)
+
+
+def test_the_roads_bake_in_two_tiers_the_world_over():
+    """The trunk tier is cut on Natural Earth's own scalerank (plus every
+    road it classes major), not on the major classes alone -- those exist
+    mostly in North America and Europe, and the Middle East had 53 roads.
+    The rest of the net rides as ROADS2."""
+    import fb_web_assets
+    js = fb_web_assets.roads_js()
+    m = re.match(r"var ROADS = (.*?);\nvar ROADS2 = (.*?);$", js, re.S)
+    assert m, "the two tiers are not on the wire"
+    r1, r2 = json.loads(m.group(1)), json.loads(m.group(2))
+    assert len(r1) > 15000 and len(r2) > len(r1)
+
+    def mid_east(lines):
+        return sum(1 for l in lines
+                   if 25 < l[0][0] < 65 and 10 < l[1][0] < 45)
+    assert mid_east(r1) > 1000, "the trunk tier is still North America's"
+    assert mid_east(r2) > 1000
+
+
 def test_state_lines_wait_for_the_zoom_that_earns_them():
     """Countries draw at every zoom; states/provinces only once the span
     tightens past 70° — at world scale they are noise laid over the jet,

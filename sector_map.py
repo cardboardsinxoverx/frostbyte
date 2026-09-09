@@ -459,32 +459,17 @@ def zoom_is_worth_it(box, frame, thresh=0.85):
                 and (box[3] - box[2]) >= thresh * (frame[3] - frame[2]))
 
 
-def add_frame_outline(scene, panel, box, label=None):
-    """Draw `box` as a plain edge on a drilled-in frame.
-
-    The sector you drilled INTO must not be a box on its own page. As a
-    SectorBoxItem it was a hover-and-click target for the view you were already
-    standing in -- clicking it lit the box under your feet and nothing else --
-    and on a frame that is 86% one sector it swallowed the cursor everywhere.
-
-    The edge stays, because it is not decoration: the frame is padded around the
-    box (zoom_frame), so this dotted line is where Generate actually crops. It
-    takes no hover, no click and no selection fill, and it sits under the boxes
-    that ARE targets (a smaller sector fully inside this one).
-    """
-    item = QGraphicsRectItem(panel.rect_for(box))
-    c = QColor(PAL["cyan"]); c.setAlpha(120)
-    pen = QPen(c); pen.setWidthF(1.0); pen.setCosmetic(True)
-    pen.setStyle(Qt.PenStyle.DotLine)
-    item.setPen(pen)
-    item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-    item.setZValue(3.9e6)
-    if label:
-        item.setToolTip(f"{label}\n{fmt_extent(list(box))}\n"
-                        f"the frame this view is built around — Generate "
-                        f"renders exactly this box")
-    scene.addItem(item)
-    return item
+# The sector you drilled INTO is not a box on its own page. As a SectorBoxItem
+# it was a hover-and-click target for the view you were already standing in --
+# clicking it lit the box under your feet and nothing else -- and on a frame
+# that is 86% one sector it swallowed the cursor everywhere.
+#
+# Its edge used to be drawn anyway, as a dotted rectangle inset in the frame's
+# padding, on the argument that it is where Generate actually crops. It isn't
+# worth it: over live imagery that rectangle reads as something IN the weather,
+# and a line the picture didn't put there is worse than an unmarked crop. The
+# crumb already says the loop is fetched at this sector's own extent, and the
+# graticule now says where every edge on screen is.
 
 
 def group_sectors_by_region(geo, regions=None):
@@ -1013,6 +998,33 @@ def fmt_extent(e):
     return f"{lon(e[0])}–{lon(e[1])}, {lat(e[2])}–{lat(e[3])}"
 
 
+# Graticule labels. Same shape as fmt_extent's, with the two cases an extent
+# corner never lands on spelled out: the prime meridian and the equator take no
+# hemisphere (0°E is a compass reading, not a place), and ±180 is one line, so
+# it is named for the meridian it is rather than for the side you approached
+# it from.
+def _lon_label(v):
+    w = ((v + 180.0) % 360.0) - 180.0
+    if abs(w) < 1e-6:
+        return "0°"
+    if abs(abs(w) - 180.0) < 1e-6:
+        return "180°"
+    return f"{abs(w):g}°{'W' if w < 0 else 'E'}"
+
+
+def _lat_label(v):
+    if abs(v) < 1e-6:
+        return "0°"
+    return f"{abs(v):g}°{'S' if v < 0 else 'N'}"
+
+
+def _grat_ink(alpha):
+    """The theme cyan at `alpha` -- the graticule's own weight of it."""
+    c = QColor(PAL["cyan"])
+    c.setAlpha(alpha)
+    return c
+
+
 # The data bar's one line, in the products' own words. Deliberately a COPY of
 # fb_databar.bar_text rather than an import: fb_databar pulls matplotlib in at
 # module scope, and the GUI must not pay a matplotlib import to open a window.
@@ -1091,6 +1103,8 @@ class MapPanel:
         # data bar (set_databar): the strip along the map's foot
         self._bar_items = None
         self._bar_line = ""
+        # graticule labels (_lay_graticule): the degrees around the margin
+        self._grat_items = None
         # Set True when a rebuild supersedes this panel: an in-flight async
         # basemap render then no-ops instead of painting a stale-extent pixmap
         # or touching scene items that scene.clear() has already deleted.
@@ -1135,6 +1149,7 @@ class MapPanel:
         for key, (label, box) in boxes.items():
             scene.addItem(SectorBoxItem(key, label, box,
                                         self.rect_for(box), owner))
+        self._lay_graticule()
         # A scene rebuild always builds panels, so this one hook catches every
         # one of them: the fresh boxes default to visible, and the dialog
         # re-decides from where the cursor actually is.
@@ -1224,6 +1239,7 @@ class MapPanel:
             self._loading = None
         # A cold-cache basemap can land AFTER the imagery (the fetch is fast when
         # the tiles are warm); re-place it against the now-final pixel size.
+        self._lay_graticule()
         if self._img_qimg is not None:
             self._apply_imagery()
 
@@ -1321,6 +1337,7 @@ class MapPanel:
             # every time the panel is re-laid out.
             self._bar_line = line
             self._place_databar()
+            self._lay_graticule()       # the bottom row of degrees moves up
         except RuntimeError:                    # scene.clear() got there first
             self._bar_items = None
 
@@ -1331,6 +1348,7 @@ class MapPanel:
                 self.scene.removeItem(it)
             except RuntimeError:
                 pass
+        self._lay_graticule()
 
     def _build_databar(self):
         f = QFont("DejaVu Sans Mono")
@@ -1419,6 +1437,177 @@ class MapPanel:
             Qt.TransformationMode.SmoothTransformation))
         self._lines_item.setPos(self.x0, self.y0)
         self._lines_item.setZValue(-9.0e8)        # imagery < lines < boxes
+
+    # -- the graticule -----------------------------------------------------
+    # WHERE YOU ARE, IN DEGREES.
+    #
+    # The basemap under the drape carries its own 10 deg grid, but the drape
+    # buries it, so this is the one that goes back on top with the geography:
+    # a dashed meridian and parallel at every labelled tick, and the number at
+    # both ends of each.
+    #
+    # DASHED, AND UNDERWEIGHT ON PURPOSE. The graticule is the only line on
+    # this map that is not a thing -- no coast, no border, no sector edge --
+    # so it has to read as scaffolding rather than as geography, and a broken
+    # line at half the coastline's weight is how a chart says that. It is the
+    # same reason the drilled-in frame's old solid rectangle had to go: an
+    # unbroken line over live imagery reads as something IN the weather.
+    #
+    # Each line stops short of the margins it is labelled in, so the numbers
+    # sit at the ends of their own line instead of on top of it, and a tick
+    # whose label will not fit gets neither -- a line nobody can name is just
+    # something else drawn over the picture.
+    #
+    # The type is CONTOUR_LABEL_FS, the 8 pt the upper-air charts set their
+    # decameter labels in: FrostByte's size for a number annotating somebody
+    # else's field, normal weight, in the thin dark halo those carry for the
+    # same reason the geography is wrapped in black -- nothing at one
+    # brightness survives both night ocean and an overshooting top. The dashes
+    # take a wrap of their own, softer, and they are part-transparent where
+    # the numbers are not.
+    _GRAT_PT = 8.0
+    _GRAT_PAD = 5.0          # scene px in from the frame's edge
+    _GRAT_MIN_PX = 105.0     # closest two labels on one axis may be set
+    _GRAT_HALO = 1.6         # the halo's stroke, in the same scene px
+    _GRAT_DASH = (4, 5)      # on, off -- in multiples of the pen's own width
+    # ...and the smallest frame that gets any. The OCONUS insets under the
+    # CONUS map are 240 px wide and carry one or two ticks per axis: on a
+    # locator that size the numbers are furniture around a picture too small
+    # to read a position off anyway. Every full panel -- index, region, and
+    # every drilled-in frame (zoom_ppd targets 1200 px) -- clears it.
+    _GRAT_MIN_W = 360.0
+    # Degrees between labels. Whole numbers only: a graticule reading 2.5 deg
+    # is a grid nobody navigates on, and the half-degree rung is there for the
+    # meso floaters, whose frames are a couple of degrees across.
+    _GRAT_STEPS = (0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0)
+
+    def _grat_step(self):
+        """Degrees between labels for this panel's scale. The coarsest rung is
+        the fallback, so a whole-world frame still gets numbered."""
+        for step in self._GRAT_STEPS:
+            if step * self.ppd >= self._GRAT_MIN_PX:
+                return step
+        return self._GRAT_STEPS[-1]
+
+    @staticmethod
+    def _grat_ticks(a, b, step):
+        """The multiples of `step` inside [a, b] -- the frame does not start on
+        a round number (zoom_frame pads it off one), so the labels cannot be
+        counted from its edge."""
+        out, t = [], math.ceil(a / step - 1e-9) * step
+        while t <= b + 1e-9:
+            out.append(round(t, 6))
+            t += step
+        return out
+
+    def _lay_graticule(self):
+        """(Re)build the grid and its labels for this panel.
+
+        Rebuilt outright rather than nudged: the whole graticule is two painter
+        paths in four items (each wrapped in black, the way _add_geo_lines
+        wraps the geography -- matplotlib's withStroke, which
+        QGraphicsSimpleTextItem cannot do), so re-laying it when the data bar
+        arrives and takes the bottom 24 px costs two paths.
+        """
+        if self._cancelled:
+            return
+        f = QFont()
+        f.setPointSizeF(self._GRAT_PT)
+        fm = QFontMetricsF(f)
+        pad, step = self._GRAT_PAD, self._grat_step()
+        lon0, lon1, lat0, lat1 = self.extent
+        left, right = self.x0, self.x0 + self.width
+        top = self.y0
+        # The data bar owns the foot of the frame when there is one.
+        bot = self.y0 + self.height - (self._BAR_H if self._bar_items else 0.0)
+        room = (self.width >= self._GRAT_MIN_W
+                and bot - top >= 4 * fm.height())
+        lons = self._grat_ticks(lon0, lon1, step) if room else ()
+        lats = self._grat_ticks(lat0, lat1, step) if room else ()
+        # The margins the numbers are set in: the corners belong to the
+        # latitude columns, and a tick whose label would land in somebody
+        # else's margin is dropped -- line and number both.
+        gutter = pad + max([fm.horizontalAdvance(_lat_label(v))
+                            for v in lats] or [0.0]) + pad
+        band = pad + fm.height() + pad
+        half = fm.height() / 2
+
+        cols, rows = [], []
+        for v in lons:
+            text = _lon_label(v)
+            w = fm.horizontalAdvance(text)
+            x = self.x0 + (v - lon0) * self.ppd
+            if x - w / 2 >= left + gutter and x + w / 2 <= right - gutter:
+                cols.append((x, w, text))
+        for v in lats:
+            y = self.y0 + (lat1 - v) * self.ppd
+            if y - half >= top + band and y + half <= bot - band:
+                rows.append((y, _lat_label(v)))
+
+        grid, text = QPainterPath(), QPainterPath()
+        for x, w, label in cols:
+            grid.moveTo(x, top + band)
+            grid.lineTo(x, bot - band)
+            text.addText(x - w / 2, top + pad + fm.ascent(), f, label)
+            text.addText(x - w / 2, bot - pad - fm.descent(), f, label)
+        for y, label in rows:
+            grid.moveTo(left + gutter, y)
+            grid.lineTo(right - gutter, y)
+            base = y + (fm.ascent() - fm.descent()) / 2
+            text.addText(left + pad, base, f, label)
+            text.addText(right - pad - fm.horizontalAdvance(label), base,
+                         f, label)
+
+        if text.isEmpty() and self._grat_items is None:
+            return
+        try:
+            if self._grat_items is None:
+                self._grat_items = self._build_graticule()
+            wrap, dash, halo, ink = self._grat_items
+            for it in (wrap, dash):
+                it.setPath(grid)
+            for it in (halo, ink):
+                it.setPath(text)
+        except RuntimeError:                    # scene.clear() got there first
+            self._grat_items = None
+
+    def _build_graticule(self):
+        """The four scene items the graticule is drawn with, back to front:
+        the dashes in their black wrap, then the numbers in theirs. All of it
+        rides over the imagery and the geography and under the sector boxes,
+        which are what the user is aiming with and what nothing may cover."""
+        def _dashed(color, width):
+            pen = QPen(color, width)
+            pen.setCosmetic(True)      # hairline at any zoom, like the boxes
+            pen.setDashPattern(list(self._GRAT_DASH))
+            item = self.scene.addPath(QPainterPath())
+            item.setPen(pen)
+            item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            return item
+
+        # BOTH ARE PART-TRANSPARENT, which is the whole difference between a
+        # grid you can consult and a grid you have to look past. The dash is
+        # the theme cyan at well under half strength; the wrap is what holds
+        # it against a cloud top -- a touch wider, in the SAME pattern, so it
+        # stays a shadow behind each stroke instead of filling the gaps back
+        # in -- and it is softer again than the geography's, which is opaque
+        # black on purpose. Weather first: the numbers keep full strength, the
+        # lines between them do not.
+        wrap = _dashed(QColor(0, 0, 0, 80), 1.9)
+        dash = _dashed(_grat_ink(110), 1.0)
+        halo = self.scene.addPath(QPainterPath())
+        hp = QPen(QColor(0, 0, 0, 205), self._GRAT_HALO)
+        hp.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        hp.setCapStyle(Qt.PenCapStyle.RoundCap)
+        halo.setPen(hp)
+        halo.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        ink = self.scene.addPath(QPainterPath())
+        ink.setPen(QPen(Qt.PenStyle.NoPen))
+        ink.setBrush(QBrush(QColor(PAL["cyan"])))
+        for it, z in ((wrap, -8.78e7), (dash, -8.76e7),
+                      (halo, -8.72e7), (ink, -8.70e7)):
+            it.setZValue(z)
+        return (wrap, dash, halo, ink)
 
     def scene_rect(self):
         """This panel's own footprint in scene coordinates -- what counts as
@@ -4764,9 +4953,66 @@ def _eumetview_getmap(layer, extent, out_w, out_h, when, timeout=60,
 _eumetview_cov = {}
 
 
+# What "daylit" means to the night-fill gate in _eumetview_frame: cos(solar
+# zenith) above 0.17 is the sun better than nine degrees up -- clear of civil
+# twilight, clear of the terminator's own smear, ground the visible-light layer
+# genuinely has something to show. Coarse on purpose. The question it settles is
+# never "is this pixel lit" but "is this box the night side", and solar geometry
+# over half a planet is smooth enough that 24x24 samples put the terminator
+# inside one cell -- a fifth of the tolerance either test below carries anyway.
+_EUMETVIEW_LIT_COS = 0.17
+_EUMETVIEW_LIT_GRID = 24
+
+
+def _eumetview_daylight(extent, when):
+    """Where the sun is up over `extent` at `when` (naive UTC), as a
+    _EUMETVIEW_LIT_GRID square of booleans, or None if the almanac can't be
+    reached.
+
+    Row 0 is the NORTH edge, column 0 the WEST one, because this grid exists to
+    be laid over a GetMap raster and that is the corner GeoServer starts its
+    image at. Sampled at cell centres, so the grid describes the box it covers
+    rather than its corners.
+
+    sat.py owns the solar geometry for the whole suite (sat._solar_zenith_cos,
+    the same NOAA approximation the terminator on the globe and the day/night
+    strip are drawn from), and it is imported lazily here the way every other
+    sat call in this module is: the picker has to come up on a machine where a
+    heavyweight import is still warming, and a map is worth drawing even when
+    the almanac isn't there. No almanac means None, and the caller falls back to
+    the behaviour it had before this gate existed."""
+    try:
+        import numpy as _np
+        import sat as _sat
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        n = _EUMETVIEW_LIT_GRID
+        step = (_np.arange(n) + 0.5) / n
+        lon = lon0 + (lon1 - lon0) * step
+        lat = lat1 - (lat1 - lat0) * step
+        return (_sat._solar_zenith_cos(lat[:, None], lon[None, :], when)
+                > _EUMETVIEW_LIT_COS)
+    except Exception:
+        return None
+
+
+def _eumetview_lit_like(lit, shape):
+    """`lit` blown up to a raster's own (h, w), nearest neighbour.
+
+    Nearest rather than interpolated because the answer is a boolean and the
+    only cell that could sensibly be smoothed is the one the terminator runs
+    through -- one cell in twenty-four, against a threshold of a quarter."""
+    import numpy as _np
+    h, w = int(shape[0]), int(shape[1])
+    n = lit.shape[0]
+    iy = _np.minimum(_np.arange(h) * n // max(h, 1), n - 1)
+    ix = _np.minimum(_np.arange(w) * n // max(w, 1), n - 1)
+    return lit[iy[:, None], ix[None, :]]
+
+
 def _eumetview_frame(cfg, extent, out_w, out_h, when, cache_only=False):
     """One slot as a single day/night image: the visible-light layer with the IR
-    window filled in wherever it has nothing to show. Returns (rgba, label).
+    window filled in wherever it has nothing to show. Returns (rgba, label), or
+    None for a slot the visible layer failed on over daylit ground.
 
     This is what MTG's GeoColour does internally and what MSG/IODC has no
     equivalent of — without it the IODC map goes transparent along the
@@ -4782,12 +5028,71 @@ def _eumetview_frame(cfg, extent, out_w, out_h, when, cache_only=False):
         dark = (arr[..., 3] == 0) | (arr[..., :3].max(axis=2) < 14)
         if dark.mean() <= 0.02:
             return arr, day_lbl                  # all daylight, no IR needed
+    # THE NIGHT FILL IS FOR NIGHT. Both of the branches below used to hand back
+    # an IR picture for ground the sun was standing over, and that is how a
+    # black rectangle ends up on Arabia at two in the afternoon: GeoServer
+    # answered the IODC natural-colour GetMap with an error page for the 12:45,
+    # 13:30 and 14:15 slots (2026-09-09), this returned the 10.8 um window
+    # outright, the walk accepted it -- coverage is judged on the composite,
+    # which the fill has by then made complete -- the tile writer dropped the
+    # night half of the label, and the globe served that invented night sky as
+    # the newest thing at its place for six hours, beside tiles that were lit.
+    # The same slot rebuilt twelve minutes later measured 94 mean luma over
+    # Arabia against the dark one's 14.
+    #
+    # So ask the almanac before filling. Where the sun is up, a visible layer
+    # that is missing or holed is a TORN SLOT rather than nightfall, and the
+    # honest answer is no frame at all: _eumetview_walk steps back a slot (eight
+    # of them, two hours of Meteosat) and fb_globe_overlays._eumet_frame_at back
+    # three, and both already `continue` past a None. If every slot in reach is
+    # torn the bird drops out of that pass entirely, which is the trade worth
+    # making -- the neighbouring disk's stale-but-lit limb beats a sky this
+    # function made up.
+    #
+    # Both tests below hang off the same precondition -- a tenth of the box in
+    # daylight -- and that floor is doing work in the second one as well as the
+    # first. Under a sliver of daylight the fraction it measures is divided by
+    # almost nothing, and a sliver is exactly where the visible layer is
+    # weakest: ten degrees of sun over ocean can land under the threshold that
+    # calls a pixel dark all by itself. Refusing there would walk the bird
+    # backwards into imagery two hours old to escape a wedge of terminator.
+    lit = _eumetview_daylight(extent, when)
+    daylit = lit is not None and float(lit.mean()) > 0.10
+    if daylit and arr is None:
+        # Nothing came back for the visible layer at all -- the reported case,
+        # GeoServer answering the RGB in XML. After dark that is ordinary and
+        # the fill is the whole point; over daylight it is a failed request,
+        # and the fill is not even asked for.
+        return None
     ir = _eumetview_getmap(night, extent, out_w, out_h, when,
                            cache_only=cache_only)
     if ir is None:
+        # No fill either, so nothing can be invented: whatever the visible
+        # layer gave, holes and all, goes back as itself for the walk's
+        # coverage test to judge.
         return (arr, day_lbl) if arr is not None else None
     if arr is None:
         return ir, night_lbl
+    if daylit:
+        # And the same rule again for a frame that came back holed rather than
+        # missing -- granule-shaped gaps, which is what a slot still being
+        # ingested looks like, and which the fill turns into rectangles of
+        # night at noon.
+        #
+        # Counted over the pixels the fill would ACTUALLY paint, which is where
+        # this departs from a plain (dark & lit) fraction: `dark` is true of
+        # empty space too, and these windows are a disk's bounding box, so a
+        # perfectly healthy frame is a fifth transparent before anything goes
+        # wrong (a circle fills pi/4 of its own box; cached IODC windows here
+        # measure 0.19 to 0.25 empty). Space gets no IR, cannot read as an
+        # invented night, and must not count against the frame -- but a hole in
+        # the middle of the disk gets filled, so it does.
+        fill = dark & (ir[..., 3] > 0)
+        lit_px = _eumetview_lit_like(lit, dark.shape)
+        dark_lit = (float((fill & lit_px).sum())
+                    / max(float(lit_px.sum()), 1.0))
+        if dark_lit > 0.25:
+            return None
     out = arr.copy()
     out[dark] = ir[dark]
     return out, (night_lbl if dark.mean() > 0.98
@@ -6228,7 +6533,6 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         self._clear_side()
         self._side_buttons = {}
         self._geo_panel = None
-        self._frame_outline = None    # the drilled-into sector's own edge
 
         geo, side = {}, []
         for label, key in info.get("sectors", {}).items():
@@ -6258,12 +6562,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
         boxes = {}
         if self._zoom is not None:
             extent = zoom_frame(self._zoom[2])
-            # Only what fits ENTIRELY in this frame rides on it, and never the
-            # sector the frame IS (add_frame_outline draws its edge instead). A
-            # neighbor hanging over the edge would drag the scene bounds — and
-            # the fit with them — back out past the sector you drilled into; the
-            # side list still carries the whole level, so the one next door is
-            # one click away either way.
+            # Only what fits ENTIRELY in this frame rides on it, and never
+            # the sector the frame IS — its edge is the frame's own edge, give
+            # or take the padding. A neighbor hanging over that edge would drag
+            # the scene bounds — and the fit with them — back out past the
+            # sector you drilled into; the side list still carries the whole
+            # level, so the one next door is one click away either way.
             boxes = {k: v for k, v in geo.items()
                      if k != self._zoom[0]
                      and _box_frac_inside(v[1], extent) >= 0.999}
@@ -6283,10 +6587,6 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # asks _drawn_keys (see SatSectorMapPanel.show_sector).
             self._drawn_keys = set(boxes) | (
                 {self._zoom[0]} if self._zoom is not None else set())
-            self._frame_outline = (
-                add_frame_outline(self.scene, self._geo_panel, self._zoom[2],
-                                  self._zoom[1])
-                if self._zoom is not None else None)
             if not self._region and self._zoom is None:
                 for name, members in self._regions.items():
                     rext = region_extent(members, pad=0.0)
@@ -7100,23 +7400,19 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         self.scene.clear()
         self._quad_items, self._quads, self._quad_labels = [], {}, {}
         self._inset_panels = []
-        self._frame_outline = None
 
         if self._zoom is not None:
             extent = zoom_frame(self._zoom[2])
             # Same rule as the satellite side: only boxes that fit ENTIRELY in
             # the frame ride on it, so the fit stays on the box drilled into,
-            # and never the box the frame IS — target or not, a drawn box and a
-            # quadrant cell are not in the catalog anyway, so the outline below
-            # is the only place their exact bounds are shown.
+            # and never the box the frame IS — it is the frame, give or take
+            # the padding, and the graticule says where its edges are.
             boxes = {k: (self._labels.get(k, k), list(b))
                      for k, b in self._all_boxes.items()
                      if k != self._zoom[0]
                      and _box_frac_inside(b, extent) >= 0.999}
             self._main = MapPanel(self.scene, self, extent, boxes,
                                   zoom_ppd(extent))
-            self._frame_outline = add_frame_outline(
-                self.scene, self._main, self._zoom[2], self._zoom[1])
         elif self._region:
             members = self._regions[self._region]
             extent = self._region_frame(members)

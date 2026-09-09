@@ -504,7 +504,8 @@ def write_viewer(data, out_path, template=None):
                 "__FB_LAKES_JS__": fb_web_assets.lakes_js(),
                 "__FB_RIVERS_JS__": fb_web_assets.rivers_js(),
                 "__FB_COUNTIES_JS__": fb_web_assets.counties_js(),
-                "__FB_ROADS_JS__": fb_web_assets.roads_js()})
+                "__FB_ROADS_JS__": fb_web_assets.roads_js(),
+                "__FB_CITIES_JS__": fb_web_assets.cities_js()})
 
 
 def emit(out_dir, basename, tiles, meta=None, overlays=None):

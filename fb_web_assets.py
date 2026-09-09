@@ -241,46 +241,141 @@ def counties_js():
 _roads_memo = None
 
 
-def roads_js():
-    """Major roads as JS `var ROADS = [...]`, same [[lons],[lats]] shape as
-    COAST — Natural Earth 10m `roads`, filtered to the MAJOR classes.
+# The trunk tier: Natural Earth's own top scaleranks, plus everything it
+# classes as a major highway / beltway / expressway whatever the rank.
+ROAD_TRUNK_RANK = 5
+_ROAD_SKIP_TYPES = ("Ferry Route", "Ferry, seasonal", "Track")
 
-    The same subset sat.draw_major_roads_intl draws on the international
-    satellite sectors: type Major Highway or Beltway, plus anything flagged
-    expressway. That filter is the whole reason this layer is affordable —
-    the full 10m road net is 56,600 polylines and about 3.9 MB on the wire,
-    against 10,100 and 585 KB for the major classes, and at any zoom a globe
-    is read at the difference between the two is a gray mesh over the field
-    rather than the road you were looking for. The charts made the same call
-    overseas years ago; this is that call, ported.
+
+def _road_is_trunk(attrs):
+    if attrs.get("type") in ("Major Highway", "Beltway"):
+        return True
+    if attrs.get("expressway") == 1:
+        return True
+    rank = attrs.get("scalerank")
+    return isinstance(rank, (int, float)) and rank <= ROAD_TRUNK_RANK
+
+
+def roads_js():
+    """The road net as JS, in two tiers, same [[lons],[lats]] shape as COAST
+    — Natural Earth 10m `roads`:
+
+      var ROADS  = [...]   the TRUNKS: NE's scalerank 0-5, plus every road
+                           classed Major Highway / Beltway / expressway
+      var ROADS2 = [...]   the REST of the net (ferry routes and tracks
+                           left out), at a coarser simplification
+
+    The first cut shipped the major classes alone — the subset
+    sat.draw_major_roads_intl draws on the international satellite sectors
+    — on the argument that the full net is a gray mesh over the field. True
+    at the zoom the viewer gates the layer to, and false about where those
+    classes exist: "Major Highway" is a class Natural Earth assigned mostly
+    in North America and Europe. The Middle East had 53 roads in it, South
+    America 264, and a reader zoomed on Riyadh got a road layer that drew
+    nothing (Evan: "make the road overlay global too"). NE's own scalerank
+    is the worldwide judgement of what a map at a given scale shows, so the
+    trunk tier is cut on that, and the rest ships as a second layer the
+    viewer holds off to a tighter zoom and draws a weight lighter.
+
+    On the wire: the trunks are about 20,000 polylines and 1.1 MB; the rest
+    about 36,000 and 1.5 MB at 0.03°, against 3.9 MB for the whole net at
+    the trunks' 0.01°. A road you zoom in on to find is still a road at
+    three hundredths of a degree.
 
     US Interstates are NOT swapped in over CONUS the way the charts swap the
-    TIGER file in. Natural Earth carries the Interstates in this same major
-    set, so the road you look for is on the map either way, and shipping a
+    TIGER file in. Natural Earth carries the Interstates in the trunk set,
+    so the road you look for is on the map either way, and shipping a
     second national net to sharpen it would cost more than the whole layer.
 
-    Never fatal: a missing shapefile cache yields an empty array and a
+    Never fatal: a missing shapefile cache yields two empty arrays and a
     logged warning — same degrade rule as borders_js."""
     global _roads_memo
     if _roads_memo is not None:
         return _roads_memo
     import logging
-    roads = []
+    trunks, rest = [], []
     try:
         import cartopy.io.shapereader as shpreader
         path = shpreader.natural_earth(resolution="10m", category="cultural",
                                        name="roads")
-        keep = [r.geometry for r in shpreader.Reader(path).records()
-                if r.geometry is not None
-                and (r.attributes.get("type") in ("Major Highway", "Beltway")
-                     or r.attributes.get("expressway") == 1)]
-        roads = _lines_from_geoms(keep, 0.01, 2)
+        keep_t, keep_r = [], []
+        for r in shpreader.Reader(path).records():
+            if r.geometry is None:
+                continue
+            if r.attributes.get("type") in _ROAD_SKIP_TYPES:
+                continue
+            (keep_t if _road_is_trunk(r.attributes) else keep_r).append(r.geometry)
+        trunks = _lines_from_geoms(keep_t, 0.01, 2)
+        rest = _lines_from_geoms(keep_r, 0.03, 2)
     except Exception as e:                                     # noqa: BLE001
         logging.warning("roads_js: no road geometry for the viewer (%s) — "
                         "the map ships without them", e)
     _roads_memo = ("var ROADS = "
-                   + json.dumps(roads, separators=(",", ":")) + ";")
+                   + json.dumps(trunks, separators=(",", ":")) + ";\n"
+                   + "var ROADS2 = "
+                   + json.dumps(rest, separators=(",", ":")) + ";")
     return _roads_memo
+
+
+_cities_memo = None
+
+
+def city_rows():
+    """Natural Earth 10m `populated_places` as rows the viewer labels from:
+    [name, lon, lat, rank, pop, capital] — rank is NE's SCALERANK (0 = the
+    places a world map names, 10 = the ones only a town map does), pop its
+    POP_MAX, capital 1 for a national capital. Sorted by rank then by
+    population, descending, so the viewer walks the list and stops at the
+    first rank its zoom does not earn (meso_globe.html drawCities).
+
+    Names are NE's plain NAME (with its diacritics), not the ASCII fold:
+    the page is UTF-8 and São Paulo is spelled São Paulo."""
+    import cartopy.io.shapereader as shpreader
+    path = shpreader.natural_earth(resolution="10m", category="cultural",
+                                   name="populated_places")
+    rows = []
+    for r in shpreader.Reader(path).records():
+        a = r.attributes
+        name = a.get("NAME") or a.get("NAMEASCII")
+        if not name or r.geometry is None:
+            continue
+        lon, lat = r.geometry.x, r.geometry.y
+        try:
+            rank = int(a.get("SCALERANK", 10))
+        except (TypeError, ValueError):
+            rank = 10
+        try:
+            pop = int(a.get("POP_MAX") or 0)
+        except (TypeError, ValueError):
+            pop = 0
+        # NE carries the odd doubled space ("Washington,  D.C.")
+        name = " ".join(str(name).split())
+        rows.append([name, round(float(lon), 2), round(float(lat), 2),
+                     rank, pop, 1 if a.get("ADM0CAP") else 0])
+    rows.sort(key=lambda c: (c[3], -c[4], c[0]))
+    return rows
+
+
+def cities_js():
+    """The world's cities as JS `var CITIES = [...]` (see city_rows). About
+    7,300 places and 260 KB on the wire — the whole set, with the viewer's
+    rank gate deciding which of them a given zoom names.
+
+    Never fatal: a missing shapefile cache yields an empty array and a
+    logged warning — same degrade rule as borders_js."""
+    global _cities_memo
+    if _cities_memo is not None:
+        return _cities_memo
+    import logging
+    rows = []
+    try:
+        rows = city_rows()
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("cities_js: no populated places for the viewer "
+                        "(%s) — the map ships without them", e)
+    _cities_memo = ("var CITIES = "
+                    + json.dumps(rows, separators=(",", ":")) + ";")
+    return _cities_memo
 
 
 def coastline_js():
