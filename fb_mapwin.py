@@ -1251,7 +1251,7 @@ class MesoPanel(QWidget):
         self.globe_iso.setChecked(True)
         self.globe_iso.setToolTip(
             "Surface Analysis globe: draw the chart's own 5 \u00b0F "
-            "isotherms over the temperature fill, each line in the colour "
+            "isotherms over the temperature fill, each line in the color "
             "its value has on the colorbar. Turn them off for a clean read "
             "of the isobars alone \u2014 instant either way, the lines are "
             "already in the page. Other parameters have none and ignore "
@@ -1266,13 +1266,13 @@ class MesoPanel(QWidget):
             "Drape live CLOUD over the analysis — the IR window channel in "
             "the suite's own enhancement, transparent where the scene is "
             "warm, so the field and the terrain underneath keep reading. "
-            "Cold tops come through solid and coloured; the ground does not "
+            "Cold tops come through solid and colored; the ground does not "
             "come through at all.\n\n"
             "All five geostationary birds, so the ring is complete. "
             "GOES-19, GOES-18 and Himawari come off CIRA SLIDER as "
             "calibrated counts and are read straight as temperature; the "
             "two Meteosats come off EUMETView as a rendering with no counts "
-            "in it, and are fitted onto their neighbours' temperatures over "
+            "in it, and are fitted onto their neighbors' temperatures over "
             "the ground they share — so the whole mosaic is one scale in "
             "one enhancement.\n\n"
             "A single window channel has no clear-sky reference, so low "
@@ -1303,7 +1303,7 @@ class MesoPanel(QWidget):
         self.globe_nws.setChecked(False)
         self.globe_nws.setToolTip(
             "Overlay what the National Weather Service has out right now: "
-            "every active watch, warning and advisory in its own colour, "
+            "every active watch, warning and advisory in its own color, "
             "the SPC's watch boxes, the SPC / WPC mesoscale discussions, "
             "and the SPC categorical convective outlook (Day 1–3 on the "
             "rack) — the same polygons and the same palette the WWA, "

@@ -3442,7 +3442,7 @@ class DiscussionReviewDialog(QDialog):
         if not self.edited:
             self.reply.setVisible(True)
             self.reply.setStyleSheet(f"color:{C('danger')};")
-            self.reply.setText("No labelled sections found — nothing to render.")
+            self.reply.setText("No labeled sections found — nothing to render.")
             return
         self.approved = True
         self.accept()
@@ -18163,7 +18163,7 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_style.setToolTip(
             "How the saved satellite product is drawn.\n"
             "Broadcast (TV) — the full plate: banner and emblem over the map, "
-            "colour scale under it. The plain picture is saved beside it as "
+            "color scale under it. The plain picture is saved beside it as "
             "<name>_plain either way.\n"
             "Simple — the plain picture IS the product: imagery, a thin "
             "graticule, a slim scale up the right edge and the data bar along "
@@ -22667,7 +22667,7 @@ class WeatherLauncherApp(QMainWindow):
         _queue_restart(cmd)
         if not self.close():
             _queue_restart(None)
-            self._flash_status("Restart cancelled — FrostByte is still running.")
+            self._flash_status("Restart canceled — FrostByte is still running.")
             return
         # The window is down and torn down. quit() rather than trusting
         # quitOnLastWindowClosed: a product window left open is a top-level
