@@ -3106,6 +3106,15 @@
           var frp = st.fcst[fri];
           if (frp.lat === null || frp.lon === null) continue;
           if (!frp.radii || !Object.keys(frp.radii).length) continue;
+          /* HOUR 0 IS NOT A FORECAST. The payload now starts the official
+             track at the storm's own fix, so tau 0 sits under the glyph --
+             and its rings would be a dashed copy of the ANALYZED wind
+             field already drawn there, two sets of near-identical arcs
+             beating against each other around the centre. The analysis
+             wins; the dashed hour-0 ring is only drawn when the analyzed
+             one is switched off or missing. */
+          if (!frp.tau && LY.radii && st.radii &&
+              (st.radii["34"] || st.radii["50"] || st.radii["64"])) continue;
           drawRadii(frp, true);
         }
     }
@@ -3189,6 +3198,17 @@
   function agencyOf(st) {
     return (st && st.agency) || "the warning agency";
   }
+
+  /* WHEN the marker is for: "08/09Z" off the feed's own advisory stamp.
+     A position with no hour on it invites the reader to assume it shares
+     one with the field underneath, and on a fast storm those are three
+     hours and fifty miles apart. */
+  function fixWhen(st) {
+    var t = st && st.fix_t;
+    if (!t) return "";
+    var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(t);
+    return m ? m[3] + "/" + m[4] + m[5] + "Z" : "";
+  }
   function wroteWhat(st) {
     if (st.invest) return "the basin outlook";
     if (st.agency === "JTWC") return "the JTWC warning";
@@ -3235,7 +3255,8 @@
                ? st.mdir + " at " + st.mkt.toFixed(0) + " kt"
                : "stationary");
     if (st.lat !== null && st.lon !== null)
-      h += row("POSITION", fmtLat(st.lat) + " " + fmtLon(st.lon));
+      h += row("POSITION", fmtLat(st.lat) + " " + fmtLon(st.lon) +
+                           (fixWhen(st) ? "  \u00b7  " + fixWhen(st) : ""));
     var tail = [st.id];
     if (st.cycle) tail.push(st.cycle);
     if (st.agency) tail.push(st.agency);
@@ -3275,7 +3296,8 @@
     if (st.mslp) bits.push(st.mslp.toFixed(0) + " mb");
     if (st.mdir && st.mkt) bits.push("moving " + st.mdir + " " +
                                      st.mkt.toFixed(0) + " kt");
-    bits.push(fmtLat(st.lat) + " " + fmtLon(st.lon));
+    bits.push(fmtLat(st.lat) + " " + fmtLon(st.lon) +
+              (fixWhen(st) ? " at " + fixWhen(st) : ""));
     if (st.agency) bits.push(st.agency);
     /* A system in the NRL worldwide list but NOT in its own agency's active
        list is one nobody is advising — which is the whole explanation for
@@ -3286,7 +3308,16 @@
     if (st.fcst && st.fcst.length) extra.push("forecast to " +
         st.fcst[st.fcst.length - 1].tau + " h");
     if (st.cone && st.cone.length)
-      extra.push(st.cone_src === "NHC" ? "NHC cone" : "cone (approx.)");
+      extra.push(st.cone_src === "NHC"
+                 /* A cone drawn from an older advisory than the fix under
+                    the glyph. NHC posts a GIS package with every advisory,
+                    intermediates included, so this is rare -- and when the
+                    cone visibly trails the storm the map has to say which
+                    of the two is old. */
+                 ? "NHC cone" + (st.cone_lag_nm
+                    ? " \u2014 previous advisory, " + st.cone_lag_nm +
+                      " nm behind the fix" : "")
+                 : "cone (approx.)");
     if (st.r34 && st.r34.length)
       extra.push("34 kt envelope — cone + " +
                  (st.r34_src === "persist" ? "persisted" : "forecast") +

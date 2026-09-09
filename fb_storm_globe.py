@@ -311,6 +311,12 @@ def active_systems(timeout=25, advised_only=True):
                 "vmax": _f(s.get("vmax_kt"), 0), "mslp": _f(s.get("mslp_mb"), 0),
                 "mdir": s.get("movement_dir"), "mkt": _f(s.get("movement_kt"), 0),
                 "adv": str(s.get("advisory") or ""),
+                # WHEN that position is for. The advisory runs on threes and
+                # the b-deck is written on sixes, so the marker is routinely
+                # a fix newer than the track under it and the fills beside
+                # it -- a map that draws three different hours as one owes
+                # the reader the hours.
+                "fix_t": str(s.get("last_update") or ""),
                 # Where NHC's own words live. Carried on the wire so a
                 # right-click on the map can go straight to them instead of
                 # re-asking CurrentStorms for a URL it already had.
@@ -340,7 +346,7 @@ def active_systems(timeout=25, advised_only=True):
                 "cls": s.get("type") or "",
                 "lat": _f(s.get("lat")), "lon": _f(s.get("lon")),
                 "vmax": _f(s.get("vmax"), 0), "mslp": None,
-                "mdir": None, "mkt": None, "adv": "",
+                "mdir": None, "mkt": None, "adv": "", "fix_t": "",
                 "adv_url": "", "disc_url": "",
                 "invest": num >= 90,
             })
@@ -847,6 +853,28 @@ def _swept_cone(fcst, basin):
     return _sweep(pts, tau_at, lambda _i, tau, _b: radius(tau))
 
 
+def _iso_utc(txt):
+    """An aware UTC datetime out of NHC's `lastUpdate`, or None.
+
+    The feed writes "2026-09-08T09:00:00.000Z", which is not a form
+    fromisoformat took before 3.11 -- and the whole point of the stamp is to
+    be COMPARED with a deck cycle, so a silent parse failure would quietly
+    hand every argument back to the feed.
+    """
+    t = (txt or "").strip()
+    if not t:
+        return None
+    t = t.replace("Z", "+00:00")
+    try:
+        d = datetime.fromisoformat(t)
+    except ValueError:
+        try:
+            d = datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
 def _hours_since(when):
     """Hours between `when` (aware UTC) and now, or None."""
     if when is None:
@@ -1045,6 +1073,102 @@ def _drop_overtaken(fcst, moved):
     return out if len(out) >= 2 else fcst
 
 
+# How far the marker may sit from the deck before the two are treated as
+# different claims about where the storm is. Under this they are the same
+# fix, differently rounded -- both feeds report to a tenth of a degree --
+# and nothing is moved.
+#
+# SMALL ON PURPOSE. The envelope's own anchor used 25 nm, which is a
+# sensible "don't bother" for a shape 300 nm across and far too coarse for
+# a marker: EP132026 MARIE, ambling at 8 kt, put its 09Z advisory 24 nm
+# from its 06Z hour 0 -- a real three-hourly step, under the old bar, and
+# still a visible gap between the glyph and the dot at any zoom worth
+# having. There is no cost to moving hour 0 a few miles when it is already
+# nearly right, and a rule with no exceptions is one the reader can trust:
+# the initial spot IS the marker.
+FIX_SAME_NM = 5.0
+
+# ...and how far NHC's cone may sit behind that fix before the map says so.
+# Wider than FIX_SAME_NM because these are different questions: a few miles
+# decides whether to MOVE a point, and this decides whether a reader can SEE
+# that the cone's apex is not under the glyph. Inside 20 nm it is behind the
+# marker's own footprint at any zoom the globe offers.
+#
+# Some lag here is normal and is not a defect: NHC publishes a cone with an
+# advisory, the best track is fixed on the synoptic sixes, and between the
+# two a storm that is being analyzed but not re-advised has moved. The map
+# plots the newest fix and says how far back the cone it is drawing was
+# drawn from -- what it must never do is show the two as one claim.
+CONE_LAG_NM = 20.0
+
+
+def _anchor_at_fix(fcst, lat, lon, vmax=None):
+    """The forecast, starting where the storm actually IS.
+
+    ONE INITIAL SPOT. An OFCL hour 0 is the CYCLE's analysis and the marker
+    is the latest advisory's, and on a three-hourly intermediate they are
+    different positions: EP122026 LOWELL, running 18 kt, had its 09Z fix 50
+    nm up-track of its own 06Z hour 0. Drawn as they came, the map had two
+    initial positions -- an unlabeled dot with the hour-0 wind field around
+    it, and then the glyph carrying the name and the intensity a step
+    further along, which is exactly how it reads: as though the storm had
+    been labeled on the second point of its own forecast.
+
+    Hour 0 is not a forecast. It is a fix, and the newer fix is the better
+    one, so it is the one the line starts from -- and the points that fix
+    has already gone past come off (see _drop_overtaken). Every later tau is
+    NHC's and is not touched.
+
+    Returns a new list; the caller's is left alone.
+    """
+    if not fcst or lat is None or lon is None:
+        return fcst
+    out = [dict(p) for p in fcst]
+    if out[0].get("tau_h", 0) > 6:
+        return out                      # no hour-0 row to anchor anything on
+    if _haversine_nm(lat, lon, out[0]["lat"], out[0]["lon"]) <= FIX_SAME_NM:
+        return out
+    was = dict(out[0])
+    out[0]["lat"], out[0]["lon"] = lat, lon
+    if vmax is not None:
+        # The dot is the current position now, so it carries the current
+        # intensity -- which is what colours it.
+        out[0]["vmax_kt"] = vmax
+    return _drop_overtaken(out, was)
+
+
+def _join_fix(hist, lat, lon, vmax):
+    """Run the best track up to the latest fix.
+
+    Same split as _anchor_at_fix, from the other side: a b-deck is posted on
+    the synoptic sixes and the advisory position can be three hours newer,
+    so the drawn history stopped short of the glyph and left it hanging off
+    the end of its own track. The advisory position is an analyzed fix too
+    -- it is simply not in the deck yet -- and it belongs on the end of the
+    line it continues.
+
+    Guarded on DIRECTION, not on trust: a feed position behind the deck's
+    last fix is a stale one, and appending it would draw the last leg
+    backwards. Longitude is unwrapped onto the track's own frame first, or a
+    dateline crosser gets a segment right around the world.
+    """
+    if lat is None or lon is None or not hist:
+        return hist
+    lx, ly = hist[-1][0], hist[-1][1]
+    while lon - lx > 180.0:
+        lon -= 360.0
+    while lon - lx < -180.0:
+        lon += 360.0
+    if _haversine_nm(ly, lx, lat, lon) <= FIX_SAME_NM:
+        return hist
+    if len(hist) >= 2:
+        clat = max(0.15, math.cos(math.radians(ly)))
+        ux, uy = (lx - hist[-2][0]) * clat, ly - hist[-2][1]
+        if (lon - lx) * clat * ux + (lat - ly) * uy <= 0:
+            return hist
+    return list(hist) + [[_f(lon), _f(lat), _f(vmax, 0)]]
+
+
 def _cone_local_nm(cone, lon, lat):
     """How wide the DRAWN cone is at this point, in nm: the distance to its
     nearest boundary vertex.
@@ -1131,25 +1255,46 @@ def _wind_envelope(fcst, basin, radii, cone=None):
     return _sweep(pts, tau_at, reach)
 
 
+def _adv_slug(adv):
+    """NHC's own advisory token as it appears in a filename: 049A.
+
+    THE LETTER IS THE WHOLE POINT. An INTERMEDIATE advisory publishes its
+    own GIS package -- ep122026_5day_049A.zip, cone redrawn from the
+    position it has just fixed -- and this used to strip every non-digit
+    out of the number before building the URL. "049a" became "049", which
+    is a real file and answers 200: the 0900Z cone, fetched for a map whose
+    marker, best track and forecast were all on the 1200Z fix. Evan, seeing
+    it: "now the cone lags behind the initial point". It was three hours
+    behind, and the letter is what says so.
+    """
+    m = re.match(r"^0*(\d+)\s*([A-Za-z]?)$", str(adv or "").strip())
+    return m.group(1).zfill(3) + m.group(2).upper() if m else ""
+
+
 def _nhc_cone(sid, adv=""):
-    """NHC's OWN cone polygon for this storm, or [].
+    """NHC's OWN cone polygon for this storm, as (points, origin).
 
     The [storm]_5day_latest.zip is the same GIS package tropical_atl reads
     for coastal watch/warning breakpoints; the `pgn` layer in it is the cone
     of uncertainty exactly as NHC drew it, so where this answers there is no
     reason to sweep our own.
+
+    `origin` is the package's OWN hour-0 position, off the `pts` layer in
+    the same zip -- the advisory position the cone was drawn from. It rides
+    back so the caller can check the cone against the fix the rest of the
+    map is using rather than assume they agree, which is the assumption
+    that let a stale cone through unremarked.
     """
     import requests
     try:
         import shapefile                                   # pyshp
     except Exception:                                          # noqa: BLE001
-        return []
+        return [], None
     urls = []
-    if adv:
-        digits = "".join(ch for ch in str(adv) if ch.isdigit())
-        if digits:
-            urls.append("https://www.nhc.noaa.gov/gis/forecast/archive/"
-                        f"{sid.lower()}_5day_{digits.zfill(3)}.zip")
+    slug = _adv_slug(adv)
+    if slug:
+        urls.append("https://www.nhc.noaa.gov/gis/forecast/archive/"
+                    f"{sid.lower()}_5day_{slug}.zip")
     urls.append("https://www.nhc.noaa.gov/gis/forecast/archive/"
                 f"{sid.lower()}_5day_latest.zip")
     for url in urls:
@@ -1183,12 +1328,39 @@ def _nhc_cone(sid, adv=""):
                         if b - a > best_n:
                             best_n, best = b - a, sh.points[a:b]
                 if best:
-                    return [[round(float(x), 2), round(float(y), 2)]
-                            for x, y in best]
+                    return ([[round(float(x), 2), round(float(y), 2)]
+                             for x, y in best], _cone_origin(zf, names))
         except Exception as e:                                 # noqa: BLE001
             logger.info("storm globe: cone %s from %s failed (%s)",
                         sid, url.rsplit("/", 1)[-1], e)
-    return []
+    return [], None
+
+
+def _cone_origin(zf, names):
+    """The advisory position the cone in this package was drawn from.
+
+    The `pts` layer is the forecast track NHC shipped with the cone, and
+    its first point is hour 0. Guarded to None: a package without the
+    layer still ships its cone, unchecked, which is exactly where this
+    started.
+    """
+    try:
+        import shapefile                                   # pyshp
+        for n in names:
+            low = n.lower()
+            if not (low.endswith(".shp") and "pts" in low):
+                continue
+            b = n[:-4]
+            sf = shapefile.Reader(shp=io.BytesIO(zf.read(b + ".shp")),
+                                  dbf=io.BytesIO(zf.read(b + ".dbf")),
+                                  shx=io.BytesIO(zf.read(b + ".shx")))
+            shapes = sf.shapes()
+            if shapes and shapes[0].points:
+                x, y = shapes[0].points[0]
+                return [_f(x), _f(y)]
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("storm globe: cone package has no hour 0 (%s)", e)
+    return None
 
 
 # Saffir-Simpson, plus the two sub-hurricane classes the advisories use.
@@ -1278,14 +1450,35 @@ def storm_layers(sys_):
                 sys_["mdeg"] = _mv["deg"]
             if fix is not None:
                 sys_["radii"] = _wind_radii(brows, fix["cycle"])
-                # The feed's position can lag the deck by a fix; where the
-                # b-deck is newer it IS the analysis, so the marker moves.
-                if sys_.get("lat") is None or sys_.get("lon") is None:
+                # THE NEWER OF THE TWO FIXES IS THE MARKER. The feed's
+                # position is the latest advisory's and the deck's is the
+                # latest BEST, and either can be in front: NHC advises on
+                # threes and writes the b-deck on sixes, so the advisory
+                # usually leads -- but a deck posted while the next advisory
+                # is being written leads instead. This said so from the
+                # start and only ever backfilled a missing position; the
+                # comparison is now actually made.
+                ft = _iso_utc(sys_.get("fix_t"))
+                ahead = ft is not None and fix["cycle"] > ft
+                if sys_.get("lat") is None or sys_.get("lon") is None or ahead:
                     sys_["lat"], sys_["lon"] = _f(fix["lat"]), _f(fix["lon"])
-                if sys_.get("vmax") is None:
-                    sys_["vmax"] = _f(fix["vmax"], 0)
-                if sys_.get("mslp") is None:
-                    sys_["mslp"] = _f(fix["mslp"], 0)
+                    if ahead:
+                        # ...and the marker's clock moves with it, or the
+                        # readout dates the new position by the old fix.
+                        sys_["fix_t"] = fix["cycle"].strftime(
+                            "%Y-%m-%dT%H:%M:%SZ")
+                # An intensity the deck did not analyze is not an intensity
+                # of None: where the newer fix is silent, the advisory's
+                # number stands.
+                for k in ("vmax", "mslp"):
+                    v = _f(fix[k], 0)
+                    if v is not None and (ahead or sys_.get(k) is None):
+                        sys_[k] = v
+            # ...and the track is drawn all the way to wherever that left
+            # the marker, so the storm sits on the end of its own line
+            # rather than a fix ahead of it.
+            sys_["hist"] = _join_fix(sys_["hist"], sys_.get("lat"),
+                                     sys_.get("lon"), sys_.get("vmax"))
     except Exception as e:                                     # noqa: BLE001
         logger.info("storm globe: %s b-deck unavailable (%s)", sid, e)
     try:
@@ -1348,6 +1541,17 @@ def storm_layers(sys_):
                 logger.info("storm globe: %s forecast withheld (%s)",
                             sid, why)
             fcst = []
+        # ONE INITIAL SPOT, and it is the marker's. AFTER the currency
+        # tests, never before: the anchor gate above measures the deck's own
+        # hour 0 against the fix, and moving it first would answer that
+        # question with itself and let a superseded forecast through.
+        n0 = len(fcst)
+        fcst = _anchor_at_fix(fcst, sys_.get("lat"), sys_.get("lon"),
+                              sys_.get("vmax"))
+        if fcst and n0 != len(fcst):
+            logger.info("storm globe: %s hour 0 moved to the current fix; "
+                        "%d forecast point(s) already passed", sid,
+                        n0 - len(fcst))
         # Each forecast point carries the wind field NHC forecast FOR it.
         # Only the thresholds that tau actually has: an absent 64 kt row is
         # "no hurricane-force wind forecast then", which is a real answer
@@ -1369,8 +1573,22 @@ def storm_layers(sys_):
             # and `<sid>_5day_latest.zip` would happily hand over the last
             # one this storm ever had.
             if sys_["basin"] in ("AL", "EP", "CP"):
-                sys_["cone"] = _nhc_cone(sid, sys_.get("adv"))
+                sys_["cone"], corg = _nhc_cone(sid, sys_.get("adv"))
                 sys_["cone_src"] = "NHC" if sys_["cone"] else ""
+                # ...AND IT HAS TO START WHERE THE STORM IS. The package
+                # carries the position it was drawn from, so this is a
+                # measurement rather than an assumption: a cone whose own
+                # hour 0 is not the fix under the glyph is one advisory
+                # behind everything else on the map, and the reader is
+                # told rather than left to see it as a drawing error.
+                if sys_["cone"] and corg and sys_.get("lat") is not None:
+                    lag = _haversine_nm(sys_["lat"], sys_["lon"],
+                                        corg[1], corg[0])
+                    if lag > CONE_LAG_NM:
+                        sys_["cone_lag_nm"] = int(round(lag))
+                        logger.info("storm globe: %s cone is %d nm behind "
+                                    "the current fix (adv %s)", sid, lag,
+                                    sys_.get("adv"))
             if not sys_["cone"]:
                 sys_["cone"] = _swept_cone(fcst, sys_["basin"])
                 sys_["cone_src"] = "approx" if sys_["cone"] else ""
@@ -1388,26 +1606,14 @@ def storm_layers(sys_):
                         for p in fcst}
                 src = "persist"
             if fr34:
-                # ANCHOR AT THE STORM. The forecast's hour 0 is the cycle
-                # time; NHC's cone polygon is drawn from the latest
-                # advisory position, which can be a fix newer than the deck
-                # -- EP122026 sat 54 nm east of its own OFCL hour 0. The
-                # envelope was built on the deck alone, so near the storm
-                # NHC's cone poked outside it. Both are claims about where
-                # the system IS, so the envelope starts where the b-deck
-                # last put it. The forecast LINE is left alone: that one is
-                # NHC's and stays theirs.
-                env_fcst = [dict(q) for q in fcst]
-                if sys_.get("lat") is not None and sys_.get("lon") is not None:
-                    d0 = _haversine_nm(sys_["lat"], sys_["lon"],
-                                       env_fcst[0]["lat"], env_fcst[0]["lon"])
-                    if d0 > 25.0:
-                        was = dict(env_fcst[0])
-                        env_fcst[0]["lat"] = sys_["lat"]
-                        env_fcst[0]["lon"] = sys_["lon"]
-                        # ...and drop whatever that fix has already passed,
-                        # or the first leg runs backwards. See _drop_overtaken.
-                        env_fcst = _drop_overtaken(env_fcst, was)
+                # ON THE ANCHORED TRACK, which is now the only one there
+                # is. This block used to anchor its own copy while the drawn
+                # line kept the deck's hour 0 -- the envelope had to, or
+                # NHC's cone poked outside it near the storm, and the line
+                # was left alone out of deference to whose forecast it is.
+                # Deference drew two initial positions (see _anchor_at_fix),
+                # so both now start from the same fix and cannot disagree.
+                env_fcst = fcst
                 env_r34 = dict(fr34)
                 if 0 not in env_r34 and sys_["radii"].get("34"):
                     env_r34[0] = [(q or 0.0) for q in sys_["radii"]["34"]]
@@ -1845,6 +2051,11 @@ def _iso_lines(grid_x, grid_y, field, levels, step_deg=0.5, key=None,
 # retuned chart moves this map with it.
 GFS_LEVELS = (200, 500, 850)
 _GFS_CACHE_TAG = "fb_stormglobe_gfs"
+# The step the fills are timed on. GFS 0.25 posts hourly, but an hourly
+# target would refetch fifteen megabytes every time the clock ticked over
+# for a synchronization the storms themselves cannot use: advisories come
+# on threes, and 1.5 hours of slack is 25 nm on a fast cyclone.
+ENV_STEP_H = 3
 
 
 def _gfs_cache_dir():
@@ -1875,8 +2086,60 @@ def _gfs_cache_dir():
     return d
 
 
-def _gfs_fields(timeout=180):
-    """One global GFS f000 subset carrying every environment layer's input.
+def _env_valid_at(now=None, fixes=()):
+    """The hour the environment fills should be VALID at.
+
+    THE STORMS' OWN HOUR, not the clock's. The first cut snapped the wall
+    clock to the nearest three hours, which at 1353Z asks for a field valid
+    1500Z -- and put a 1500Z pressure centre beside a marker on the 1200Z
+    fix, three hours apart again in the other direction. A marker is never
+    in the future. Whatever the fills are valid at, it has to be a time the
+    storms could also be at.
+
+    So the newest fix on the map decides, and where nothing on the map
+    carries one (a JTWC-only page, or no live systems at all) the clock is
+    rounded DOWN to the step. Never up.
+    """
+    newest = None
+    for t in fixes:
+        d = _iso_utc(t)
+        if d is not None and (newest is None or d > newest):
+            newest = d
+    if newest is not None:
+        return newest.replace(minute=0, second=0, microsecond=0)
+    now = now or datetime.now(timezone.utc)
+    step = ENV_STEP_H * 3600.0
+    return datetime.fromtimestamp(
+        (now.timestamp() // step) * step, timezone.utc)
+
+
+def _stamp(d, cyc, fhr):
+    """Tag a subset with the run it came from and the hour it is valid at."""
+    d["cycle"] = cyc
+    d["fhr"] = int(fhr)
+    d["valid"] = cyc + timedelta(hours=int(fhr))
+    return d
+
+
+def _gfs_fields(timeout=180, now=None, fixes=()):
+    """One global GFS subset VALID NOW, carrying every environment layer's
+    input.
+
+    NOT f000 of the newest posted cycle, which is what this first did. A
+    cycle is only a candidate three and a half hours after its own hour, so
+    its ANALYSIS is between 3.5 and 9.5 hours old the whole time it is the
+    newest one -- and a storm map is a picture of a moving object. Seen live
+    on EP122026 LOWELL, running 18 kt: the marker sat on NHC's 09Z fix at
+    21.9N and the pressure field under it was the 00Z analysis, whose low
+    was at 19.5N. Both were right; 150 nm apart, they read as an error, and
+    a forecaster reading the environment off the wrong side of a 963 mb
+    cyclone is being actively misled.
+
+    So the forecast hour that LANDS on the map's own valid time is what gets
+    asked for -- 06Z f003 at 0930Z, not 00Z f000 -- with the analyses kept
+    as the backstop for the rare cycle whose later hours are not posted yet.
+    A three-hour forecast of the pressure field is a far better statement of
+    where the low is now than a nine-hour-old analysis of where it was.
 
     Deliberately NOT tropical_shear_atl.fetch_gfs_shear: that function is
     UGRD/VGRD at two levels and its cache key belongs to the shear charts,
@@ -1885,12 +2148,13 @@ def _gfs_fields(timeout=180):
     on tc_diagnostics._SHEAR_BINS through that module's own colormap, so
     green here means what green means on the per-storm shear trend.
 
-    Returns a dict of 2-D arrays plus `lon`, `lat`, `cycle`, or None.
-    Cached per cycle beside the other NOMADS pulls; a cache hit makes the
-    whole environment half of a rebuild free.
+    Returns a dict of 2-D arrays plus `lon`, `lat`, `cycle`, `fhr` and
+    `valid`, or None. Cached per (cycle, hour) beside the other NOMADS
+    pulls; a cache hit makes the whole environment half of a rebuild free.
     """
     import requests
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    want = _env_valid_at(now, fixes)
     base = (now - timedelta(hours=3, minutes=30)).replace(
         minute=0, second=0, microsecond=0)
     newest = base.replace(hour=(base.hour // 6) * 6)
@@ -1899,25 +2163,33 @@ def _gfs_fields(timeout=180):
              + "&lev_entire_atmosphere_%5C%28considered_as_a_single_layer%5C%29=on")
     var_q = ("&var_UGRD=on&var_VGRD=on&var_RH=on&var_PWAT=on&var_PRMSL=on")
     tmp = _gfs_cache_dir()
-    for k in range(5):
-        cyc = newest - timedelta(hours=6 * k)
+    cycles = [newest - timedelta(hours=6 * k) for k in range(5)]
+    # Newest run first, each asked for the hour that lands on `want`; then
+    # the same runs again at f000. The order is deliberate: an OLDER cycle
+    # timed onto the map beats a newer one three hours behind it, and only
+    # when no run will answer for the right hour does an analysis do.
+    tries = [(c, max(0, min(120, int(round(
+        (want - c).total_seconds() / 3600.0))))) for c in cycles]
+    tries += [(c, 0) for c, f in tries if f]
+    for cyc, fhr in tries:
         key = cyc.strftime("%Y%m%d%H")
-        cache = os.path.join(tmp, f"{_GFS_CACHE_TAG}_{key}.npz")
+        cache = os.path.join(tmp, f"{_GFS_CACHE_TAG}_{key}f{fhr:03d}.npz")
         if os.path.exists(cache):
             try:
                 with np.load(cache) as d:
                     out = {n: d[n].copy() for n in d.files}
-                out["cycle"] = cyc
-                logger.info("storm globe: GFS field cache hit (%s)", key)
-                return out
+                logger.info("storm globe: GFS field cache hit (%s f%03d)",
+                            key, fhr)
+                return _stamp(out, cyc, fhr)
             except Exception:                                  # noqa: BLE001
                 pass                       # unreadable cache: refetch below
         url = (tropical_shear_url()
                + f"?dir=%2Fgfs.{cyc:%Y%m%d}%2F{cyc:%H}%2Fatmos"
-                 f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f000"
+                 f"&file=gfs.t{cyc:%H}z.pgrb2.0p25.f{fhr:03d}"
                + var_q + lev_q + "&subregion=&leftlon=-180&rightlon=180"
                                  "&toplat=85&bottomlat=-85")
-        logger.info("storm globe: GFS fields, trying %s f000", key)
+        logger.info("storm globe: GFS fields, trying %s f%03d (valid %s)",
+                    key, fhr, (cyc + timedelta(hours=fhr)).strftime("%d/%HZ"))
         try:
             r = requests.get(url, headers=_HDRS, timeout=timeout,
                              allow_redirects=False)
@@ -1928,22 +2200,53 @@ def _gfs_fields(timeout=180):
         # cycle -- the same distinction fetch_gfs_shear draws.
         if (r.status_code != 200 or len(r.content) < 5000
                 or r.content[:1] == b"<"):
-            logger.info("storm globe: %s unavailable (HTTP %s, %d bytes)",
-                        key, r.status_code, len(r.content))
+            logger.info("storm globe: %s f%03d unavailable "
+                        "(HTTP %s, %d bytes)",
+                        key, fhr, r.status_code, len(r.content))
             continue
         got = _read_gfs_grib(r.content)
         if got is None:
             continue
-        got["cycle"] = cyc
+        _stamp(got, cyc, fhr)
         try:
             np.savez_compressed(
-                cache, **{n: v for n, v in got.items() if n != "cycle"})
+                cache, **{n: v for n, v in got.items()
+                          if n not in ("cycle", "fhr", "valid")})
+            _prune_stale_subsets(tmp, f"{_GFS_CACHE_TAG}_{key}",
+                                 cache)
         except Exception:                                      # noqa: BLE001
             pass                           # a cache we cannot write is fine
         return got
     logger.warning("storm globe: no GFS cycle answered for the "
                    "environment layers")
     return None
+
+
+def _prune_stale_subsets(tmp, run, keep):
+    """One subset per run on disk, not one per hour asked of it.
+
+    Each of these is fifteen megabytes and the hour we want moves through
+    the cycle, so caching per (cycle, hour) without this would leave a
+    fresh copy behind every three hours instead of every six. A later hour
+    of the same run supersedes an earlier one outright -- nothing ever
+    reaches back for it -- so it goes when the new one lands. Older RUNS
+    are left alone: those are the backstop when NOMADS will not answer.
+
+    `run` is the cache prefix that names the cycle and nothing else. Built
+    by the caller rather than sliced back off the filename, because the tag
+    itself starts with an "f" and a prefix parsed wrong here is a glob that
+    sweeps the whole cache directory.
+    """
+    import glob
+    if not run or _GFS_CACHE_TAG not in run:
+        return
+    for f in glob.glob(os.path.join(tmp, run + "f*.npz")):
+        if os.path.abspath(f) == os.path.abspath(keep):
+            continue
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
 
 
 def tropical_shear_url():
@@ -2198,10 +2501,18 @@ def _gfs_env_tile(key, label, g):
           "ramp": ramp, "alpha": alpha,
           "ticks": [float(t) for t in (ticks or [])]}
     cyc = g.get("cycle")
+    # WHICH GFS, AND WHEN IT IS FOR. Both, because they are different
+    # questions once the layer stopped always being an analysis: "08 Sep 06Z
+    # f003" says which run made it and "valid 08 Sep 09Z" says the hour it
+    # describes -- the hour the storms on top of it are at.
+    src = "GFS 0.25°"
+    if cyc is not None:
+        src += cyc.strftime(" %d %b %HZ") + " f%03d" % int(g.get("fhr") or 0)
+    val = g.get("valid")
+    if val is not None:
+        src += val.strftime(" · valid %d %b %HZ")
     t = fb_meso_web.tile(
-        gx, gy, None, None, name="Environment",
-        source="GFS 0.25° f000"
-               + (cyc.strftime(" · %d %b %HZ") if cyc is not None else ""),
+        gx, gy, None, None, name="Environment", source=src,
         field=fld, fmeta=fm, step_deg=0.5)
     # MSLP gets the charts' isobar ladder as lines on top of its own fill —
     # a pressure field is read off the contours, not off the colour.
@@ -2229,8 +2540,12 @@ def _gfs_env_tile(key, label, g):
     return t
 
 
-def env_tiles(which=None, progress=None):
+def env_tiles(which=None, progress=None, fixes=()):
     """Every environment layer the rack can offer, each guarded on its own.
+
+    `fixes` is the hour each drawn system was last fixed at, so the fills
+    can be built for the time the storms are at rather than for the time
+    the build happens to run (see _env_valid_at).
 
     Separate from build_payload because they are the SLOW half: the storm
     layers are a handful of small text fetches and land in seconds, while
@@ -2267,7 +2582,7 @@ def env_tiles(which=None, progress=None):
     if specs:
         say("fetching the GFS environment fields")
         try:
-            g = _gfs_fields()
+            g = _gfs_fields(fixes=fixes)
         except Exception as e:                                 # noqa: BLE001
             logger.warning("storm globe: GFS subset failed (%s: %s)",
                            type(e).__name__, e)
@@ -2292,6 +2607,11 @@ def env_tiles(which=None, progress=None):
                 out.append(t)
             say(f"{len(out)} environment layer(s) ready")
     return out
+
+
+def _fix_hours(systems):
+    """Every drawn system's fix time, for the fills to be built against."""
+    return [s.get("fix_t") for s in (systems or []) if s.get("fix_t")]
 
 
 def build_payload(env=True, decks=True, progress=None):
@@ -2322,7 +2642,8 @@ def build_payload(env=True, decks=True, progress=None):
     say("fetching the genesis outlook")
     gtwo = genesis_areas()
 
-    tiles = env_tiles(progress=progress) if env else []
+    tiles = env_tiles(progress=progress, fixes=_fix_hours(systems)) \
+        if env else []
 
     named = [s for s in systems if not s["invest"]]
     meta = {
@@ -2365,7 +2686,9 @@ def add_env(payload, progress=None):
     and, worse, could move the storms between the page the user is looking
     at and the one that replaces it.
     """
-    tiles = list(payload.get("tiles") or []) + env_tiles(progress=progress)
+    tiles = (list(payload.get("tiles") or [])
+             + env_tiles(progress=progress,
+                         fixes=_fix_hours(payload.get("storms"))))
     payload["tiles"] = sorted(tiles, key=lambda t: -t["area"])
     return payload
 

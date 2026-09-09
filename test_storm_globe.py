@@ -97,7 +97,7 @@ def stubbed(monkeypatch):
     monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _bdeck())
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _adeck())
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
     return G
 
@@ -287,7 +287,7 @@ def test_a_forecast_the_agency_stopped_issuing_is_not_drawn(monkeypatch):
     monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
     cone_asked = []
     monkeypatch.setattr(G, "_nhc_cone",
-                        lambda sid, adv="": cone_asked.append(sid) or [])
+                        lambda sid, adv="": cone_asked.append(sid) or ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)
     assert st["fcst"] == [], "a 45-hour-old forecast was drawn as current"
@@ -304,7 +304,7 @@ def test_a_current_forecast_is_still_drawn(monkeypatch):
     monkeypatch.setattr(td, "fetch_bdeck", lambda sid: _bdeck())
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _aged_adeck(3, 17.0, -63.4))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)
     assert len(st["fcst"]) >= 3, st["fcst"]
@@ -323,7 +323,7 @@ def test_a_forecast_that_starts_somewhere_else_is_not_drawn(monkeypatch):
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
     # fresh cycle, but anchored 11 degrees of longitude east of the fix
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _aged_adeck(2, 15.6, -48.5))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)          # the b-deck puts the storm at 17.0N 63.4W
     assert st["fcst"] == [], "a detached forecast was drawn"
@@ -340,7 +340,7 @@ def test_a_stale_plume_is_withheld_and_said_so(monkeypatch):
     monkeypatch.setattr(td, "spliced_adeck", lambda sid: (None, None, None))
     monkeypatch.setattr(td, "fetch_adeck", lambda sid: _aged_adeck(45))
     monkeypatch.setattr(G, "_jtwc_forecast", lambda sid, basin: ([], None))
-    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": [])
+    monkeypatch.setattr(G, "_nhc_cone", lambda sid, adv="": ([], None))
     st = _sys("AL042026", "AL")
     G.storm_layers(st)
     assert st["members"] == [], "a stale plume was drawn"
@@ -1761,6 +1761,70 @@ def test_the_forecast_wind_field_draws_dashed_along_the_track(page):
     assert got["dashed"] > 0, "the forecast rings drew solid, like analyzed ones"
 
 
+def test_hour_zero_is_not_drawn_twice_around_the_storm(page):
+    """The payload now starts the official track AT the storm's own fix, so
+    tau 0 lands under the glyph — and its dashed rings would be a copy of the
+    ANALYZED wind field already drawn there, two near-identical sets of arcs
+    beating against each other around the centre. The analysis wins; the
+    dashed hour-0 ring only draws when the analyzed one is off."""
+    got = _run(page, """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.storms = [d.storms[0]];              // one storm, so the count is one
+      r.window.FB_LOAD(d);
+      // drawRadii dashes 5,4 -- and so does an ordinary isoline (the key
+      // one draws solid), so the fill's contours come off first or they
+      // are counted as wind rings.
+      r.window.FB_LAYER('iso', false);
+      function dashed() {
+        return r.ops('cv').filter(o => o.op === 'setLineDash' &&
+                                       String(o.args[0]) === '5,4').length;
+      }
+      // ONE frame per count. A layer push can repaint more than once, and
+      // these numbers are compared against each other -- FB_BENCH(1) is
+      // exactly one draw().
+      function frame() { reset(); r.window.FB_BENCH(1); return dashed(); }
+      r.window.FB_LAYER('radii', false);
+      r.window.FB_LAYER('fradii', false); const none = frame();
+      r.window.FB_LAYER('fradii', true);  const alone = frame();
+      r.window.FB_LAYER('radii', true);   const both = frame();
+      const taus = d.storms[0].fcst.filter(p => p.radii &&
+                                           Object.keys(p.radii).length).length;
+      console.log(JSON.stringify({none: none, alone: alone, both: both,
+                                  taus: taus}));
+    """)
+    assert got["taus"] >= 2, "the fixture has no forecast wind field to draw"
+    assert got["none"] == 0, ("something other than the wind rings is dashing "
+                              "5,4 -- the count below is not theirs", got)
+    assert got["alone"] == got["taus"], (
+        "with the analyzed rings off, every forecast tau including hour 0 "
+        "should draw its own", got)
+    assert got["both"] == got["taus"] - 1, (
+        "hour 0 drew a dashed copy of the analyzed wind field on top of it",
+        got)
+
+
+def test_the_marker_says_which_hour_it_is_for(page):
+    """Three clocks on one map is fine as long as the map says so. The fix
+    time rides the payload and the readouts date the position with it."""
+    got = _run(page, """
+      const cv = r.el('cv');
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.storms[0].fix_t = '2026-09-08T09:00:00.000Z';
+      r.window.FB_LOAD(d);
+      let hud = '';
+      for (var y = 20; y < 780 && !hud; y += 7)
+        for (var x = 20; x < 1260 && !hud; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          const t = r.doc.getElementById('hud').textContent || '';
+          if (t.indexOf('TESTA') >= 0) hud = t;
+        }
+      console.log(JSON.stringify({hud: hud}));
+    """)
+    assert "08/0900Z" in got["hud"], (
+        "the readout gives the position without the hour it was fixed at",
+        got["hud"])
+
+
 def test_the_map_offers_the_right_office(page):
     """What the hud says before the fetch. An Atlantic system read off the
     NRL feed used to be offered as a JTWC warning; the phrasing follows the
@@ -2673,10 +2737,11 @@ def _karina():
 
 
 def _anchored(fcst, fix):
-    env = [dict(q) for q in fcst]
-    was = dict(env[0])
-    env[0]["lon"], env[0]["lat"] = fix["lon"], fix["lat"]
-    return G._drop_overtaken(env, was)
+    """The production anchor, not a copy of it. This used to re-implement
+    the four lines storm_layers ran inline; they now live in one function
+    that the drawn track and the envelope both go through, and a test that
+    kept its own copy would be pinning the shape of code nothing runs."""
+    return G._anchor_at_fix(fcst, fix["lat"], fix["lon"])
 
 
 def test_the_anchor_drops_the_fix_it_has_already_passed():
@@ -2946,3 +3011,322 @@ def test_a_weakening_storm_still_gets_a_swath():
     from shapely.geometry import Point
     assert P.contains(Point(far["lon"], far["lat"])), \
         "the swath pinched shut where the storm stops being a tropical storm"
+
+
+# ---------------------------------------------------------------------------
+# Three clocks, one map
+#
+# Evan, on a live page: "can you get the mslp and the initial cyclone spot
+# synchronized? also it doesn't look like lowell is plotted on the initial
+# spot, it looks like its name and wind is marked on the 2nd plot".
+#
+# EP122026 LOWELL, 08 Sep 2026 0927Z, running 18 kt north of Hawaii. Three
+# different hours were drawn as one picture:
+#
+#   19.5N  the GFS 00Z ANALYSIS low, under an f000 fill nine hours old
+#   21.1N  the 06Z b-deck fix, where the best track stopped and where the
+#          OFCL hour-0 dot sat with the hour-0 wind field around it
+#   21.9N  the 09Z advisory fix, carrying the glyph, the name and "95kt"
+#
+# Every one of them was correct and the map was wrong: the pressure centre
+# sat 150 nm from the storm it belonged to, and the labelled cyclone looked
+# like the second point on its own forecast.
+#
+# The fills are now asked for at the hour the map is valid at, and hour 0 --
+# which is a FIX, not a forecast -- is the marker's.
+# ---------------------------------------------------------------------------
+def _lowell():
+    """LOWELL's real geometry that morning."""
+    fcst = [{"tau_h": 0, "lon": -161.0, "lat": 21.1, "vmax_kt": 95},
+            {"tau_h": 12, "lon": -160.6, "lat": 24.0, "vmax_kt": 78},
+            {"tau_h": 24, "lon": -161.0, "lat": 26.2, "vmax_kt": 61},
+            {"tau_h": 36, "lon": -162.4, "lat": 27.6, "vmax_kt": 53}]
+    hist = [[-162.9, 17.0, 100.0], [-162.2, 18.0, 95.0],
+            [-161.5, 19.5, 95.0], [-161.0, 21.1, 95.0]]
+    return fcst, hist, (21.9, -160.8, 95.0)
+
+
+def test_the_environment_fill_is_valid_when_the_map_is(monkeypatch, tmp_path):
+    """THE FIRST HALF OF THE COMPLAINT. A cycle becomes a candidate three and
+    a half hours after its own hour, so f000 of the newest one is between
+    3.5 and 9.5 hours old the whole time it is newest — and the storms on top
+    of it are current. The hour asked for is the hour the map is FOR."""
+    from datetime import datetime, timezone
+    import requests
+    asked = []
+
+    class _Refused:
+        status_code, content = 404, b""
+
+    monkeypatch.setattr(G, "_gfs_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(requests, "get",
+                        lambda url, **kw: asked.append(url) or _Refused())
+    now = datetime(2026, 9, 8, 9, 41, tzinfo=timezone.utc)
+    assert G._gfs_fields(now=now) is None          # every candidate refused
+    files = [u.split("&file=")[1].split("&")[0] for u in asked]
+    assert files[0] == "gfs.t06z.pgrb2.0p25.f003", (
+        f"the first thing asked for is {files[0]} — 06Z f003 is the run hour "
+        "that lands on 09Z, which is when this map is valid")
+    # the analyses are the BACKSTOP, not the first answer: an older cycle
+    # timed onto the map beats a newer one three hours behind it
+    timed = [f for f in files if not f.endswith("f000")]
+    assert files.index("gfs.t06z.pgrb2.0p25.f000") > len(timed) - 1
+    assert "gfs.t00z.pgrb2.0p25.f009" in files, \
+        "the previous run was never offered the hour that lands on 09Z"
+
+
+def test_the_fill_hour_is_snapped_to_the_advisory_clock():
+    """Not to the minute. GFS 0.25 posts hourly, but chasing the clock hour
+    by hour refetches fifteen megabytes for a synchronization the advisories
+    themselves do not have — they come on threes, and so does this."""
+    from datetime import datetime, timezone
+
+    def at(h, m):
+        return G._env_valid_at(datetime(2026, 9, 8, h, m, tzinfo=timezone.utc))
+    assert at(9, 41).hour == 9 and at(9, 41).minute == 0
+    assert at(10, 20).hour == 9
+    assert at(13, 5).hour == 12
+    assert all(t.hour % G.ENV_STEP_H == 0 for t in (at(0, 5), at(7, 59),
+                                                    at(20, 30)))
+
+
+def test_the_fill_is_built_for_the_hour_the_STORMS_are_at():
+    """A MARKER IS NEVER IN THE FUTURE. Snapping the wall clock to the
+    nearest three hours asked, at 1353Z, for a field valid 1500Z — and put a
+    1500Z pressure centre beside a marker on the 1200Z fix: three hours
+    apart again, the other way. The newest fix on the map is the hour, and
+    with nothing to go on the clock rounds DOWN."""
+    from datetime import datetime, timezone
+    now = datetime(2026, 9, 8, 13, 53, tzinfo=timezone.utc)
+    assert G._env_valid_at(now, ["2026-09-08T12:00:00.000Z"]).hour == 12
+    # the NEWEST of them, not the first
+    assert G._env_valid_at(now, ["2026-09-08T09:00:00.000Z",
+                                 "2026-09-08T12:00:00.000Z"]).hour == 12
+    # nothing usable: down to the step, never up
+    assert G._env_valid_at(now).hour == 12
+    assert G._env_valid_at(now, ["", None, "not a time"]).hour == 12
+    assert G._env_valid_at(datetime(2026, 9, 8, 14, 59,
+                                    tzinfo=timezone.utc)).hour == 12
+
+
+def test_the_fills_are_aimed_at_the_storms_the_page_carries(monkeypatch):
+    """...and the fix times actually reach the fetch. add_env is the path
+    that matters: the launcher builds the storms first, puts them on screen,
+    and folds the fields in afterwards off the payload alone."""
+    seen = {}
+    monkeypatch.setattr(G, "_gfs_fields",
+                        lambda timeout=180, now=None, fixes=():
+                        seen.setdefault("fixes", list(fixes)) and None)
+    monkeypatch.setattr(G, "sst_tile", lambda: None)
+    G.add_env({"tiles": [], "storms": [
+        {"id": "EP122026", "fix_t": "2026-09-08T12:00:00.000Z"},
+        {"id": "WP222026", "fix_t": ""}]})
+    assert seen.get("fixes") == ["2026-09-08T12:00:00.000Z"], seen
+
+
+def test_the_layer_says_which_run_and_which_hour(monkeypatch):
+    """A fill that is no longer always an analysis owes the reader both: the
+    run that made it, and the hour it describes."""
+    import numpy as np
+    from datetime import datetime, timedelta, timezone
+    ny, nx = 30, 60
+    cyc = datetime(2026, 9, 8, 6, tzinfo=timezone.utc)
+    g = {"lat": np.linspace(-80, 80, ny), "lon": np.linspace(-180, 177, nx),
+         "prmsl": np.full((ny, nx), 101300.0), "cycle": cyc, "fhr": 3,
+         "valid": cyc + timedelta(hours=3)}
+    t = G._gfs_env_tile("mslp", "MSLP", g)
+    assert "06Z f003" in t["source"], t["source"]
+    assert "valid 08 Sep 09Z" in t["source"], t["source"]
+
+
+def test_the_forecast_starts_where_the_storm_is():
+    """THE SECOND HALF. NHC advises on threes and writes the b-deck on sixes,
+    so the OFCL hour-0 position is routinely a fix older than the marker.
+    Drawn as it came, the map had an unlabelled dot at hour 0 and the named
+    glyph a step further along — which is exactly what it looked like."""
+    fcst, _, (lat, lon, vmax) = _lowell()
+    kept = G._anchor_at_fix(fcst, lat, lon, vmax)
+    assert (kept[0]["lat"], kept[0]["lon"]) == (lat, lon), \
+        "hour 0 is still on the deck's fix, half a step behind the storm"
+    assert kept[0]["vmax_kt"] == vmax, \
+        "the initial dot carries the previous cycle's intensity"
+    assert [p["tau_h"] for p in kept[1:]] == [12, 24, 36], \
+        "a later tau moved — those are NHC's and are not ours to touch"
+    assert fcst[0]["lat"] == 21.1, "the caller's forecast was mutated"
+
+
+def test_a_fix_beside_hour_zero_moves_nothing():
+    """On the synoptic hours the two are the same fix rounded twice — both
+    feeds report to a tenth of a degree — and the line must not jitter on
+    the difference."""
+    fcst, _, _ = _lowell()
+    kept = G._anchor_at_fix(fcst, 21.12, -161.02, 95.0)      # under 2 nm
+    assert (kept[0]["lat"], kept[0]["lon"]) == (21.1, -161.0)
+
+
+def test_a_three_hourly_step_is_not_rounding():
+    """...and the bar is low enough to catch one. EP132026 MARIE, ambling at
+    8 kt, put its 09Z advisory 24 nm from its own 06Z hour 0: a real step,
+    and a visible gap between the glyph and the dot."""
+    fcst, _, _ = _lowell()
+    kept = G._anchor_at_fix(fcst, 21.4, -160.75, 95.0)
+    assert (kept[0]["lat"], kept[0]["lon"]) == (21.4, -160.75), \
+        "a slow storm's three-hourly step read as rounding noise"
+
+
+def test_the_best_track_runs_up_to_the_marker():
+    """The same split from behind: the drawn history stopped at the last
+    b-deck fix and left the glyph hanging off the end of its own line."""
+    _, hist, (lat, lon, vmax) = _lowell()
+    out = G._join_fix(hist, lat, lon, vmax)
+    assert out[-1] == [lon, lat, vmax]
+    assert out[:-1] == hist, "the b-deck's own fixes were disturbed"
+
+
+def test_a_feed_position_behind_the_deck_is_not_appended():
+    """Guarded on direction, not on trust. A stale feed position appended to
+    a newer deck draws the last leg backwards."""
+    _, hist, _ = _lowell()
+    assert G._join_fix(hist, 19.4, -161.6, 95.0) == hist
+
+
+def test_a_dateline_crossers_fix_joins_its_own_frame():
+    """_bdeck_track unwraps the track past 180 to keep it continuous. A raw
+    feed longitude appended to that would draw a segment right around the
+    world."""
+    hist = [[178.0, 12.0, 55.0], [179.4, 12.8, 60.0], [180.6, 13.4, 65.0]]
+    out = G._join_fix(hist, 14.0, -178.4, 70.0)     # the feed's raw longitude
+    assert out[-1][0] == pytest.approx(181.6), out[-1]
+    assert abs(out[-1][0] - hist[-1][0]) < 5.0, \
+        "the last leg jumps most of the way around the world"
+
+
+def test_the_newer_of_the_two_fixes_owns_the_marker(stubbed, monkeypatch):
+    """The feed is usually ahead of the deck, but not always — a b-deck
+    posted while the next advisory is being written leads instead, and the
+    marker follows whichever fix is actually newer."""
+    from datetime import datetime, timedelta, timezone
+    st = _sys()
+    st["lat"], st["lon"] = 12.0, -50.0            # a plainly older advisory
+    st["fix_t"] = (datetime.now(timezone.utc)
+                   - timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    G.storm_layers(st)
+    assert (st["lat"], st["lon"]) == (17.0, -63.4), \
+        "the marker stayed on an advisory the b-deck has overtaken"
+    assert st["fix_t"].startswith("2026-08-28T18"), st["fix_t"]
+
+
+def test_a_current_advisory_keeps_the_marker(stubbed):
+    """...and the common case is untouched: an advisory newer than the deck
+    is the position, which is the whole reason the feed is read at all."""
+    from datetime import datetime, timezone
+    st = _sys()
+    st["lat"], st["lon"] = 17.4, -63.6
+    st["fix_t"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    G.storm_layers(st)
+    assert (st["lat"], st["lon"]) == (17.4, -63.6)
+    assert st["hist"][-1] == [-63.6, 17.4, 95.0], \
+        "the track did not run up to the advisory fix"
+
+
+def test_the_marker_carries_the_hour_it_is_for(monkeypatch):
+    """The stamp itself has to reach the wire, or the readout cannot say
+    which clock the position is on."""
+    import tc_discussion as td
+    monkeypatch.setattr(td, "list_active_storms", lambda timeout=25: [
+        {"id": "ep122026", "name": "LOWELL", "classification": "HU",
+         "lat": 21.9, "lon": -160.8, "vmax_kt": 95, "mslp_mb": 963,
+         "last_update": "2026-09-08T09:00:00.000Z", "advisory": "049"}])
+    monkeypatch.setattr(G, "warning_agency", lambda b: "NHC")
+    import sat_tcweb
+    monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [])
+    got = G.active_systems()
+    assert got[0]["fix_t"] == "2026-09-08T09:00:00.000Z"
+
+
+# ---------------------------------------------------------------------------
+# The cone belongs to an advisory, and advisories have letters
+#
+# Evan, on the next build: "now the cone lags behind the initial point".
+#
+# EP122026 LOWELL again, 1301Z. Everything else on the map was on the 1200Z
+# fix — the marker, the best track, the forecast's hour 0 — and the cone was
+# the one drawn from the 0900Z position, 60 nm to the south. It was not a
+# stale download: NHC had published ep122026_5day_049A.zip at 1200Z with the
+# cone redrawn, and the builder asked for ep122026_5day_049.zip. It stripped
+# the "A" out of advisory 049A to make the filename, got a 200 from a real
+# file three hours older, and never fell through to _latest, which was the
+# right package all along.
+#
+# An intermediate advisory is an advisory. Its letter is part of its name.
+# ---------------------------------------------------------------------------
+def test_the_advisory_letter_survives_into_the_filename():
+    """049A is not 049. They are three hours and sixty miles apart."""
+    assert G._adv_slug("049a") == "049A"
+    assert G._adv_slug("049A") == "049A"
+    assert G._adv_slug("49") == "049"
+    assert G._adv_slug("9") == "009"
+    # ...and nothing that is not an advisory number becomes one
+    assert G._adv_slug("") == "" and G._adv_slug(None) == ""
+    assert G._adv_slug("ADV 3") == ""
+
+
+def test_the_cone_is_asked_for_by_the_advisory_that_is_on_the_map(monkeypatch):
+    """The numbered package first — it is the cone belonging to the very
+    advisory the marker came from — and _latest only as the fallback."""
+    import requests
+    asked = []
+
+    class _Refused:
+        status_code, content = 404, b""
+
+    monkeypatch.setattr(requests, "get",
+                        lambda url, **kw: asked.append(url) or _Refused())
+    assert G._nhc_cone("EP122026", "049a") == ([], None)
+    names = [u.rsplit("/", 1)[-1] for u in asked]
+    assert names == ["ep122026_5day_049A.zip", "ep122026_5day_latest.zip"], \
+        names
+
+
+def test_a_cone_that_is_not_drawn_from_this_fix_says_so(stubbed, monkeypatch):
+    """Some lag is normal — the best track is fixed on the synoptic sixes and
+    a cone is published with an advisory, so a storm being analyzed but not
+    re-advised has moved on. What the map may not do is draw the two as one
+    claim: the package carries the position it was drawn from, so this is
+    measured rather than assumed."""
+    st = _sys()
+    st["lat"], st["lon"] = 17.0, -63.4
+    monkeypatch.setattr(G, "_nhc_cone",
+                        lambda sid, adv="": ([[-64, 16], [-62, 16], [-62, 18]],
+                                             [-64.4, 16.6]))   # ~70 nm back
+    G.storm_layers(st)
+    assert st["cone_src"] == "NHC"
+    assert st.get("cone_lag_nm") and 60 < st["cone_lag_nm"] < 80, \
+        st.get("cone_lag_nm")
+
+
+def test_a_cone_drawn_from_this_fix_says_nothing(stubbed, monkeypatch):
+    """...and the normal case stays quiet. A note on every storm is a note
+    nobody reads."""
+    st = _sys()
+    st["lat"], st["lon"] = 17.0, -63.4
+    monkeypatch.setattr(G, "_nhc_cone",
+                        lambda sid, adv="": ([[-64, 16], [-62, 16], [-62, 18]],
+                                             [-63.4, 17.0]))
+    G.storm_layers(st)
+    assert st["cone_src"] == "NHC" and not st.get("cone_lag_nm")
+
+
+def test_a_package_without_a_track_layer_still_ships_its_cone(stubbed,
+                                                              monkeypatch):
+    """The origin is a CHECK, not a requirement. A package that does not
+    carry one draws its cone unremarked, the way every package did before
+    the check existed."""
+    st = _sys()
+    st["lat"], st["lon"] = 17.0, -63.4
+    monkeypatch.setattr(G, "_nhc_cone",
+                        lambda sid, adv="": ([[-64, 16], [-62, 16], [-62, 18]],
+                                             None))
+    G.storm_layers(st)
+    assert st["cone"] and st["cone_src"] == "NHC"
+    assert not st.get("cone_lag_nm")
