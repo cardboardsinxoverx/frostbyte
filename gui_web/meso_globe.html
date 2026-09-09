@@ -4956,9 +4956,21 @@
     if (typeof COUNTIES !== "undefined" && vspan < 11)
       strokeLines("COUNTIES", COUNTIES,
                   TH ? hexA(TH.accent, 0.16) : "rgba(140,180,215,.16)", 0.5);
-    if (typeof BORDERS1 !== "undefined" && vspan < 70)
+    /* STATES AND PROVINCES AT EVERY ZOOM, faint where the frame is wide.
+       They used to appear only inside 70 degrees, on the argument that an
+       admin-1 mesh across a hemisphere is texture rather than geography.
+       That is true of the WEIGHT and not of the layer -- Evan asked to see
+       state boundaries from the furthest zoom out -- so a world frame gets
+       a thinner hairline at half the alpha instead of nothing at all: the
+       states read as states without competing with the isobars over them,
+       and geoStride is already dropping vertices they could not resolve. */
+    if (typeof BORDERS1 !== "undefined") {
+      var b1a = vspan < 70 ? 0.30 : vspan < 160 ? 0.20 : 0.15;
       strokeLines("BORDERS1", BORDERS1,
-                  TH ? hexA(TH.accent, 0.30) : "rgba(140,180,215,.28)", 0.7);
+                  TH ? hexA(TH.accent, b1a)
+                     : "rgba(140,180,215," + b1a.toFixed(2) + ")",
+                  vspan < 70 ? 0.7 : 0.5);
+    }
     if (typeof BORDERS0 !== "undefined")
       strokeLines("BORDERS0", BORDERS0,
                   TH ? hexA(TH.accent, 0.55) : "rgba(140,180,215,.45)", 0.9);
@@ -5390,13 +5402,42 @@
     }
 
     /* station obs — the measured world (NDBC buoys, the global METAR
-       cache), drawn only once the zoom has earned station models: the
-       numbers are already IN the grids (ingest_surface_obs), so at
-       synoptic scale the field itself carries them. Screen-spaced so
-       zooming reveals density instead of soup. */
-    if (vspan < 45) {
+       cache). AT EVERY ZOOM, with the PLOT growing rather than the layer
+       appearing (Evan: "i'd like to be able to see a reasonable amount of
+       metars from the furthest zoom ... just make the metars that you see
+       plotted get more specific and clear out with zooming").
+
+       Two knobs move together, and they have to.
+
+       `taken` is a SCREEN-SPACE declutter, so the number of stations on
+       screen stays roughly constant however far out you are and zooming
+       reveals density instead of soup. That part is not new.
+
+       What is new is that its cell is sized for WHAT GETS DRAWN IN IT. A
+       bare sky disc needs about thirty pixels of elbow room; a full
+       station model with four numbers around it needs eighty-four. Sizing
+       the cell for the full model at every zoom is what kept the layer
+       off a world frame in the first place -- at that spacing a hemisphere
+       showed a dozen stations, so withholding it entirely looked like the
+       same answer.
+
+       The tiers, coarsest first:
+
+         0  the sky-cover disc alone -- where the obs are, how much cloud,
+            and the flight category in its colour
+         1  ...and the wind barb, once a barb is more than a smudge
+         2  ...and temperature / dewpoint, the station id, visibility,
+            ceiling and present weather
+         3  ...and the altimeter, which is a number you read one station
+            at a time
+
+       Tiers 2 and 3 are exactly what the layer drew before at their own
+       zooms; 0 and 1 are the new coarse end. Nothing is invented at any
+       tier -- each one stops drawing what there is no room to read. */
+    var obTier = vspan < 25 ? 3 : vspan < 45 ? 2 : vspan < 110 ? 1 : 0;
+    {
       var taken = {};
-      var OGAP = 84;
+      var OGAP = obTier >= 2 ? 84 : obTier === 1 ? 52 : 34;
       for (var ob = 0; ob < T.length; ob++) {
         var OB = T[ob].obs || [];
         for (var oi = 0; oi < OB.length; oi++) {
@@ -5417,7 +5458,8 @@
             ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(0,0,0,.85)";
             ctx.fill(); ctx.stroke();
           }
-          if (o2.ws !== undefined && o2.wd !== undefined && o2.ws >= 3) {
+          if (obTier >= 1 && o2.ws !== undefined && o2.wd !== undefined
+              && o2.ws >= 3) {
             var wdr = o2.wd * DEG;
             var pn2 = PT(o2.lon, Math.min(89.5, o2.lat + 0.8));
             var nX2 = pn2[0] - op[0], nY2 = pn2[1] - op[1];
@@ -5429,6 +5471,7 @@
                    o2.lat < 0, -nY2, nX2, nX2, nY2);
             }
           }
+          if (obTier < 2) continue;      /* no room for numbers out here */
           ctx.font = "bold 10px 'DejaVu Sans Mono',monospace";
           ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.85)";
           if (o2.t !== undefined) {
