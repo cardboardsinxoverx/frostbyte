@@ -490,6 +490,43 @@ def test_closing_the_enlarged_window_puts_it_back(win):
     assert not panel.popped_out
 
 
+def test_the_enlarged_window_says_what_it_is(win, no_real_builds):
+    """A Qt window with no title takes the process name, so the enlarged
+    sky announced itself to the window manager, the taskbar and the
+    alt-tab list as "frostbyte_gui.py". It names the page and the spot."""
+    _goto(win)
+    panel = win._sky_panel
+    panel.show_page("sky", location="KVPC", force=True)
+    panel.pop_out()
+    try:
+        title = panel.windowTitle()
+        assert title.startswith("FrostByte — Live Sky"), title
+        assert "KVPC" in title, title
+        assert ".py" not in title, title
+    finally:
+        panel.put_back()
+
+
+def test_the_title_follows_the_page_and_the_observer(win, no_real_builds):
+    """Three pages swap under ONE window and the sky moves with the
+    location box, so a title set once on enlarge would be describing
+    something that is no longer on screen."""
+    _goto(win)
+    panel = win._sky_panel
+    panel.show_page("sky", location="KVPC", force=True)
+    panel.pop_out()
+    try:
+        panel.show_page("globe", force=True)
+        title = panel.windowTitle()
+        assert "Aurora" in title, title
+        # the globe is not over anywhere -- the spot must not linger
+        assert "KVPC" not in title, title
+        panel.show_page("sky", location="KSEA", force=True)
+        assert "KSEA" in panel.windowTitle(), panel.windowTitle()
+    finally:
+        panel.put_back()
+
+
 # ---------------------------------------------------------------------------
 # Generate lands in the tab too -- the product window, docked
 # ---------------------------------------------------------------------------
@@ -652,6 +689,74 @@ def test_a_product_docks_into_the_meso_browse_page(win, tmp_path):
     assert pw.docked and pw.parentWidget() is host
     pw._back_to_host()                  # leave the tab as we found it
     QApplication.processEvents()
+
+
+def test_every_route_to_the_product_window_docks(win, tmp_path):
+    """FOUR WAYS A RUN REACHES THAT WINDOW, and the first cut taught only
+    one of them to dock -- so a Sun Map, which renders in process and comes
+    through show_pages, still popped a window while the identical product
+    from a static run landed in the tab. They all go through surface() now.
+    """
+    _goto(win)
+    host = win._specialty_rail_hosts.get(TAB)
+    pw = win._product_window()
+
+    # 1. static PNGs
+    pw._back_to_host()
+    win._route_preview_batch([_png(tmp_path, "r1.png")], "static")
+    QApplication.processEvents()
+    assert pw.docked and pw.parentWidget() is host, "static run popped out"
+
+    # 2. an in-process run's live figures -- the Sun Map path
+    pw._back_to_host()
+    QApplication.processEvents()
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib.figure import Figure
+
+    class _P:
+        def __init__(s):
+            s.title = "Day/Night World Map"
+            s.fig = Figure()
+            s.panels = None
+
+    pw.show_pages([_P()], "astro · sunmap", product="astro")
+    QApplication.processEvents()
+    assert pw.docked and pw.parentWidget() is host, \
+        "the live-figure path popped a window"
+
+    # 3. an --animate run's loop
+    pw._back_to_host()
+    QApplication.processEvents()
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    _png(frames, "f0.png")
+    win._on_anim_result(str(frames), 1, 8, "", "", "loop")
+    QApplication.processEvents()
+    assert pw.docked, "the animation path popped a window"
+
+    # 4. the ⧉ Products reopen button
+    pw._back_to_host()
+    QApplication.processEvents()
+    win._reopen_last_products()
+    QApplication.processEvents()
+    assert pw.docked, "reopening popped a window"
+    pw._back_to_host()
+
+
+def test_surface_leaves_a_docked_window_where_it_is(win, tmp_path):
+    """A run finishing while the reader is on a tab with no slot must not
+    yank the products out of the tab they are already docked in and float
+    them over it."""
+    _goto(win)
+    win._route_preview_batch([_png(tmp_path, "s1.png")], "one")
+    QApplication.processEvents()
+    pw = win._product_win
+    assert pw.docked
+    assert _main_tab(win, "Preview")
+    assert win._view_host() is None
+    pw.surface()
+    assert pw.docked, "it was yanked out of the tab it was docked in"
 
 
 # ---------------------------------------------------------------------------

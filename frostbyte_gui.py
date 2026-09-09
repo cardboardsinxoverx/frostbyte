@@ -4906,15 +4906,23 @@ class SpaceViewPanel(QWidget):
     # dashboard is a live instrument panel, the globe's four fields are
     # ~30-minute nowcasts, and the sky's drawing stays right for a day --
     # what goes stale there is only where "now" sits on its rail.
+    #
+    # "label" narrates the build on the status line; "title" names the page
+    # in the system title bar when it is enlarged. Two strings on purpose:
+    # a status line can afford "Aurora · HF · terminator" because the reader
+    # is watching it build, and a title bar wants the name they clicked.
     PAGES = {
         "sky": {"script": "space_sky", "args": (), "file": "live_sky.html",
-                "label": "Live Sky", "max_age": 3600, "located": True},
+                "label": "Live Sky", "title": "Live Sky",
+                "max_age": 3600, "located": True},
         "globe": {"script": "space_web", "args": (),
                   "file": "space_astro_globe.html",
-                  "label": "Aurora · HF · terminator", "max_age": 1800,
+                  "label": "Aurora · HF · terminator",
+                  "title": "Aurora & HF globe", "max_age": 1800,
                   "located": False},
         "swx": {"script": "space_web", "args": ("swx",),
                 "file": "space_wx.html", "label": "Space weather",
+                "title": "Space weather dashboard",
                 "max_age": 900, "located": False},
     }
     DEFAULT_PAGE = "sky"
@@ -4931,6 +4939,7 @@ class SpaceViewPanel(QWidget):
         self._kept = set()         # kinds already copied into the output tree
         self._stub = None
         self._geo = None
+        self._shown_at = None      # the spot the page on screen is drawn for
         self._popsize = (1280, 860)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -5030,6 +5039,23 @@ class SpaceViewPanel(QWidget):
         self._keep_btn.setEnabled(have and not saved)
 
     # -- in the tab, or in a window ---------------------------------------
+    # WHAT THE SYSTEM TITLE BAR SAYS. An enlarged panel is a top-level
+    # window like any other, and a Qt window with no title takes the
+    # process name -- so a full-screen sky over Cartersville announced
+    # itself to the window manager, the taskbar and the alt-tab list as
+    # "frostbyte_gui.py". It is retitled on every load rather than once on
+    # enlarge, because the three pages swap under the same window and the
+    # sky moves with the location box; and it is set even while docked,
+    # since the title travels with the widget into the window it becomes.
+    def _sync_title(self):
+        spec = self.PAGES.get(self._kind)
+        if spec is None:
+            return
+        name = spec["title"]
+        if spec["located"] and self._shown_at:
+            name += " · " + self._shown_at
+        self.setWindowTitle("FrostByte — " + name)
+
     @property
     def popped_out(self):
         return self._home is not None
@@ -5044,6 +5070,7 @@ class SpaceViewPanel(QWidget):
         lay = self.parentWidget().layout() if self.parentWidget() else None
         idx = lay.indexOf(self) if lay is not None else -1
         if lay is None or idx < 0:
+            self._sync_title()
             self.setWindowFlags(Qt.WindowType.Window
                                 | Qt.WindowType.WindowMinimizeButtonHint
                                 | Qt.WindowType.WindowMaximizeButtonHint
@@ -5061,6 +5088,7 @@ class SpaceViewPanel(QWidget):
         lay.removeWidget(self)
         lay.insertWidget(idx, stub, self._home[2])
         self.setParent(self._owner, Qt.WindowType.Window)
+        self._sync_title()
         # All three named explicitly: a plain Qt.Window gets a close button
         # and nothing else on most window managers, which would leave a
         # full-screen page with no way onto the taskbar.
@@ -5265,6 +5293,8 @@ class SpaceViewPanel(QWidget):
         self.status.setText(
             (where[2] if (where and spec["located"]) else spec["label"]) +
             hint.get(kind, ""))
+        self._shown_at = where[2] if (where and spec["located"]) else None
+        self._sync_title()
         self._sync_keep()
         try:
             self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
@@ -7537,7 +7567,7 @@ class ProductWindow(QWidget):
         here the product folder they would have used is gone."""
         self.add_slides([_Slide(title=p.title, fig=p.fig, panels=p.panels)
                          for p in (pages or [])], run_title, product)
-        self.show_window()
+        self.surface()
 
     def add_anim(self, frames_dir, count, fps, mp4, note, title=""):
         """An --animate run's loop: a folder of frames, not a file."""
@@ -7705,6 +7735,37 @@ class ProductWindow(QWidget):
         self.dock_btn.setEnabled(self.docked
                                  or getattr(self, "_last_host", None) is not None)
         self.back_btn.setVisible(self.docked)
+
+    def surface(self):
+        """Come to the front, WHEREVER THIS WINDOW BELONGS RIGHT NOW.
+
+        THE ONE DECISION POINT, and the reason this exists: there are four
+        ways a run reaches this window -- static PNGs (_open_product_popup),
+        an in-process run's live figures (show_pages), an --animate run's
+        loop (_on_anim_result) and the reader pressing ⧉ Products -- and the
+        first cut taught only the FIRST of them to dock. So a Sun Map, which
+        renders in process and comes through show_pages, still popped a
+        window while the identical product built by a static run landed in
+        the tab. One entry point instead, and every path is the same path.
+        """
+        host = None
+        get = getattr(self.owner, "_view_host", None)
+        if callable(get):
+            try:
+                host = get()
+            except Exception:                                  # noqa: BLE001
+                host = None
+        if host is not None:
+            self._last_host = host
+            self.dock(host)
+            return
+        if self.docked:
+            # No slot on the tab the reader is looking at now, but we are
+            # still sitting in the one we docked into earlier. Leave it --
+            # yanking it out to float would be a window appearing over a tab
+            # that did not ask for one.
+            return
+        self.show_window()
 
     def show_window(self):
         """Put the window on screen, wherever the user last left it.
@@ -9881,7 +9942,7 @@ class WeatherLauncherApp(QMainWindow):
         self._last_product_batch = (title, [frames_dir])
         win = self._product_window()
         win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title)
-        win.show_window()
+        win.surface()
         self._update_deck_nav()
 
     def _push_result(self, desc):
@@ -10697,12 +10758,7 @@ class WeatherLauncherApp(QMainWindow):
         # complaint the three Space & Astro pages had, and it has the same
         # answer -- put it where the reader is already looking, and leave
         # ⧉ Enlarge for when they want the monitor.
-        host = self._view_host()
-        if host is not None:
-            win._last_host = host
-            win.dock(host)
-        else:
-            win.show_window()
+        win.surface()
         self._update_deck_nav()          # light up the ⧉ Products reopen button
 
     def _reopen_last_products(self):
