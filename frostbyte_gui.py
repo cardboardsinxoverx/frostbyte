@@ -6272,6 +6272,20 @@ class SatRadGlobePanel(QWidget):
     # map layers.
     OVERLAY_LAYERS = {"sat": ("sat",), "radar": ("radar",),
                       "nws": ("wwa", "spcww", "disc", "otlk")}
+    # ...and the same table of status lines beside it, for the reason the
+    # meso panel learned the hard way: this was an anonymous dict literal
+    # inside _on_toggled indexed with [key], so a fourth switch added to
+    # OVERLAY_LAYERS would wire the layers correctly and still put a
+    # KeyError on screen the first time anyone ticked it. That is exactly
+    # what the mesoanalysis pane's surface-analysis switch did. This panel
+    # has no fourth switch today -- the hand analysis belongs to the
+    # analysis pane, not to an imagery globe -- and the point is that it
+    # can grow one without rediscovering the same crash.
+    OVERLAY_STATUS = {
+        "sat": "🛰 Draping the live imagery mosaic…",
+        "radar": "📡 Draping live reflectivity…",
+        "nws": "⚠ Fetching active NWS hazards…",
+    }
 
     def _push_layers(self):
         """The switches as the viewer's layer flags, pushed SOFT so a rack
@@ -6333,10 +6347,12 @@ class SatRadGlobePanel(QWidget):
                          % (layer, "true" if on else "false"))
         if on:
             self.wake()
-            self.status.setText(
-                {"sat": "🛰 Draping the live imagery mosaic…",
-                 "radar": "📡 Draping live reflectivity…",
-                 "nws": "⚠ Fetching active NWS hazards…"}[key])
+            # .get, not [key]: a switch with no line of its own is a missing
+            # sentence, and a missing sentence is not worth a traceback over
+            # a layer that has already been turned on correctly.
+            said = self.OVERLAY_STATUS.get(key)
+            if said:
+                self.status.setText(said)
 
 
 class ServedPageWindow(QDialog):

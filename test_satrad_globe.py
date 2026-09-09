@@ -1885,6 +1885,34 @@ def test_the_drift_test_is_the_launchers(panel):
     panel._focus = None
 
 
+def test_every_switch_survives_being_ticked(panel, sent):
+    """The meso pane's tripwire, on the twin.
+
+    _on_toggled ended with an anonymous three-key dict of status lines
+    indexed with [key], so a fourth switch added to OVERLAY_LAYERS would
+    wire the layers correctly and still raise on the way out -- which is
+    precisely what the analysis pane's surface-analysis switch did. This
+    panel has no fourth switch today; this is what makes sure adding one
+    cannot rediscover the crash.
+    """
+    assert set(frostbyte_gui.SatRadGlobePanel.OVERLAY_STATUS) == \
+        set(frostbyte_gui.SatRadGlobePanel.OVERLAY_LAYERS)
+    for key, layers in frostbyte_gui.SatRadGlobePanel.OVERLAY_LAYERS.items():
+        sw = {"sat": panel.sw_sat, "radar": panel.sw_radar,
+              "nws": panel.sw_nws}[key]
+        sw.blockSignals(True)           # drive the handler, not the widget
+        try:
+            for on in (True, False):
+                del sent[:]
+                panel._on_toggled(key, on)
+                for layer in layers:
+                    want = "'%s', %s" % (layer, "true" if on else "false")
+                    assert [j for j in sent if want in j], (key, layer, on)
+        finally:
+            sw.blockSignals(False)
+    assert panel.status.text()
+
+
 def test_a_switch_drives_the_viewers_layers_hard(panel, sent):
     """A real gesture overrules a rack choice; the NWS switch fans out to
     the four hazard layers exactly as the meso panel's does."""
