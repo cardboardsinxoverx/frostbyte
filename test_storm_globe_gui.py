@@ -855,9 +855,16 @@ def test_dropping_one_and_clearing_the_lot(launcher, tmp_path):
 def test_closing_the_product_window_keeps_it_for_the_next_run(launcher,
                                                               tmp_path):
     """Closing it is 'put it away', not 'throw it out' -- _forget_popup drops
-    every OTHER pop-out so it can be GC'd, and used to drop this one too."""
+    every OTHER pop-out so it can be GC'd, and used to drop this one too.
+
+    Pinned on the WINDOW path specifically. Products now dock into the view
+    slot of the tab you are on when it has one, and the launcher opens on
+    Mesoanalysis > Browse, which does -- so without this the run would dock
+    and there would be no window for the test to be about. A tab with no
+    slot is what makes _open_product_popup take the branch under test."""
     img = tmp_path / "keep.png"
     img.write_bytes(b"x")
+    launcher._view_hosts = {}          # no tab offers a slot
     launcher._product_win = None
     launcher._product_popups = []
     launcher._open_product_popup([str(img), str(img)], "run A")

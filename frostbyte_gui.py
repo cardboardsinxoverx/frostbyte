@@ -8137,6 +8137,15 @@ class ProductWindow(QWidget):
             super().keyPressEvent(ev)
 
     def closeEvent(self, ev):
+        # A DOCKED product gives the slot back rather than leaving it blank.
+        # dock() hides the tab's own view to make room, so hiding this too
+        # would leave an empty page with a globe sitting hidden underneath.
+        # The deck is kept either way, which is what "closing it is putting
+        # it away" has always meant for this window.
+        if self.docked:
+            ev.ignore()
+            self._back_to_host()
+            return
         self.owner._forget_popup(self)
         super().closeEvent(ev)
 
@@ -9439,6 +9448,11 @@ class WeatherLauncherApp(QMainWindow):
         # What is LEFT on the tab after the product window took the products:
         # text results, and the point-locator map you click to pick a spot.
         # Both are things you read or click, not things you save.
+        # WHERE A PRODUCT LANDS, PER TAB. Filled as each tab is built, read
+        # by _view_host. A dict rather than a getattr walk so a tab that
+        # loses its slot loses its entry with it, instead of the router
+        # quietly docking into a widget that is no longer what it was.
+        self._view_hosts = {}
         self._results = []          # list of result descriptors (dicts)
         self._result_idx = -1       # index of the slide currently on screen
         self._deck_max = 12         # keep the newest N; oldest ages out
@@ -10617,20 +10631,39 @@ class WeatherLauncherApp(QMainWindow):
         they have always had, which is the whole of the fallback and is why
         this change is one router rather than a pane per tab.
 
-        Deliberately narrow for now: the specialty sub-tabs, whose rails put
-        the controls on the left and a full-height view beside them, are the
-        shape this fits. Mesoanalysis and Satellite & Radar have slots too,
-        but theirs are live instruments on their own clocks (an overlay
-        loop, a refresher) and covering one with a PNG is a different
-        decision from covering a static picker -- so they are left for their
-        own pass rather than swept in here.
+        THE LIVE INSTRUMENTS WERE THE THING TO CHECK, and they turned out to
+        be already handled. The Satellite & Radar globe's tick opens with
+        "a hidden pane fetches nothing" -- covering it pauses its fetching by
+        itself, with no new rule. The mesoanalysis overlay loop gates on its
+        SWITCHES rather than on visibility, so covering the pane changes
+        nothing there either: that loop already runs while the reader is on
+        another tab, and a docked product is no different from a tab switch.
+
+        Both of those tabs also already swap their occupants by VISIBILITY
+        (_apply_satrad_view takes turns between the picker, the globe and the
+        NEXRAD browser), so a docked product is a further occupant of a slot
+        built for exactly this.
         """
-        if self._tab_name(self.tabs.currentIndex()) != "Specialty Plots":
-            return None
-        sub = getattr(self, "specialty_subtabs", None)
-        if sub is None:
-            return None
-        return self._specialty_rail_hosts.get(self._sub_tab_name(sub))
+        name = self._tab_name(self.tabs.currentIndex())
+        if name == "Specialty Plots":
+            sub = getattr(self, "specialty_subtabs", None)
+            if sub is None:
+                return None
+            return self._specialty_rail_hosts.get(self._sub_tab_name(sub))
+        hosts = getattr(self, "_view_hosts", None) or {}
+        if name == "Mesoanalysis":
+            # Only the BROWSE page. Products is a launcher — a page of rows
+            # you press, with no view slot of its own — and docking a chart
+            # into it would cover the controls that made it.
+            sub = getattr(self, "meso_subtabs", None)
+            if sub is not None and self._sub_tab_name(sub) != "Browse":
+                return None
+            return hosts.get("Mesoanalysis")
+        if name == "Satellite & Radar":
+            sub = getattr(self, "satrad_subtabs", None)
+            return hosts.get(name + "/" + self._sub_tab_name(sub)) \
+                if sub is not None else None
+        return None
 
     def _open_product_popup(self, paths, title=""):
         """Show the products of ONE run in the product window, so you can page
@@ -13388,6 +13421,12 @@ class WeatherLauncherApp(QMainWindow):
         # -- Browse: the panel wants every pixel, so no scroll wrap ----------
         browse = QWidget()
         blay = QVBoxLayout(browse)
+        # WHERE A PRODUCT GOES ON THIS TAB. The Browse page is the globe's
+        # slot, and a chart generated from here lands in it the same way one
+        # generated on a specialty rail lands in that rail's. Registered
+        # rather than found later, because "the widget whose layout holds the
+        # meso panel" is exactly the kind of thing that stops being true.
+        self._view_hosts["Mesoanalysis"] = browse
         blay.setContentsMargins(0, 0, 0, 0)
         self.meso_subtabs.addTab(browse, "Browse")
         self.meso_subtabs.setTabToolTip(
@@ -14212,7 +14251,8 @@ class WeatherLauncherApp(QMainWindow):
                 blob = fh.read().strip()
             if not blob.startswith("{"):
                 return
-            keys = [k for k in json.loads(blob) if k in ("sat", "radar", "nws")]
+            keys = [k for k in json.loads(blob)
+                    if k in ("sat", "radar", "nws", "sfc")]
         except (OSError, ValueError):
             return
         self._globe_overlay_blob = blob.replace("</", "<\\/")
@@ -16839,11 +16879,17 @@ class WeatherLauncherApp(QMainWindow):
 
         sat_page = QWidget()
         sv = QHBoxLayout(sat_page)
+        # Same registration as Mesoanalysis. These two pages already swap
+        # their occupants by VISIBILITY (see _apply_satrad_view: picker,
+        # globe and the NEXRAD browser take turns), so a docked product is a
+        # fourth occupant of a slot that was built for exactly this.
+        self._view_hosts["Satellite & Radar/Satellite"] = sat_page
         sv.setContentsMargins(6, 6, 6, 6)
         sv.setSpacing(8)
         sub.addTab(sat_page, "Satellite")
         rad_page = QWidget()
         rv = QHBoxLayout(rad_page)
+        self._view_hosts["Satellite & Radar/Radar"] = rad_page
         rv.setContentsMargins(6, 6, 6, 6)
         rv.setSpacing(8)
         sub.addTab(rad_page, "Radar")

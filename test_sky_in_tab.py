@@ -543,6 +543,24 @@ def test_back_gives_the_slot_to_the_map_and_keeps_the_products(win, tmp_path):
     assert len(pw._slides) == n, "going back threw the products away"
 
 
+def test_closing_a_docked_product_gives_the_slot_back(win, tmp_path):
+    """dock() hides the tab's own view to make room, so a plain hide on
+    close would take the product off screen and leave NOTHING behind it —
+    an empty page with the map sitting hidden underneath."""
+    _goto(win)
+    panel = win._sky_panel
+    win._route_preview_batch([_png(tmp_path, "e.png")], "Astro")
+    QApplication.processEvents()
+    pw = win._product_win
+    assert pw.docked and panel.isHidden()
+    n = len(pw._slides)
+    pw.close()
+    QApplication.processEvents()
+    assert not pw.docked
+    assert not panel.isHidden(), "the tab was left blank"
+    assert len(pw._slides) == n, "closing threw the deck away"
+
+
 def test_enlarge_and_put_back_round_trip(win, tmp_path):
     _goto(win)
     host = win._specialty_rail_hosts.get(TAB)
@@ -573,13 +591,67 @@ def test_a_tab_with_no_slot_keeps_its_window(win, tmp_path):
     assert not pw.docked, "it docked into a tab that has no slot"
 
 
-def test_the_specialty_tab_is_the_only_one_offering_a_slot(win):
-    """Mesoanalysis and Satellite & Radar have slots too, but theirs hold
-    live instruments on their own clocks — covering one with a PNG is a
-    different decision and is left for its own pass."""
-    for name in ("Mesoanalysis", "Satellite & Radar", "State Maps"):
+def test_mesoanalysis_and_satrad_offer_a_slot_too(win):
+    """The live instruments were the thing to check and they were already
+    handled: the Satellite & Radar globe's tick opens with "a hidden pane
+    fetches nothing", and the mesoanalysis overlay loop gates on its
+    switches rather than on visibility (it already runs while the reader is
+    on another tab, so a docked product is no different from a tab
+    switch)."""
+    for name, sub_attr, sub_name in (
+            ("Mesoanalysis", "meso_subtabs", "Browse"),
+            ("Satellite & Radar", "satrad_subtabs", "Satellite"),
+            ("Satellite & Radar", "satrad_subtabs", "Radar")):
+        if not _main_tab(win, name):
+            continue
+        sub = getattr(win, sub_attr, None)
+        assert sub is not None, sub_attr
+        for i in range(sub.count()):
+            if win._sub_tab_name(sub, i) == sub_name:
+                sub.setCurrentIndex(i)
+                QApplication.processEvents()
+                break
+        assert win._view_host() is not None, f"{name}/{sub_name}"
+
+
+def test_the_meso_products_launcher_gets_no_slot(win):
+    """Products is a page of rows you press, not a view — docking a chart
+    into it would cover the controls that made it."""
+    if not _main_tab(win, "Mesoanalysis"):
+        pytest.skip("no Mesoanalysis tab")
+    sub = getattr(win, "meso_subtabs", None)
+    for i in range(sub.count()):
+        if win._sub_tab_name(sub, i) == "Products":
+            sub.setCurrentIndex(i)
+            QApplication.processEvents()
+            assert win._view_host() is None
+            return
+    pytest.skip("no Products sub-tab")
+
+
+def test_a_tab_with_no_view_keeps_its_window(win):
+    for name in ("State Maps", "Preview", "Utilities"):
         if _main_tab(win, name):
             assert win._view_host() is None, name
+
+
+def test_a_product_docks_into_the_meso_browse_page(win, tmp_path):
+    if not _main_tab(win, "Mesoanalysis"):
+        pytest.skip("no Mesoanalysis tab")
+    sub = getattr(win, "meso_subtabs", None)
+    for i in range(sub.count()):
+        if win._sub_tab_name(sub, i) == "Browse":
+            sub.setCurrentIndex(i)
+            QApplication.processEvents()
+            break
+    host = win._view_host()
+    assert host is not None
+    win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
+    QApplication.processEvents()
+    pw = win._product_win
+    assert pw.docked and pw.parentWidget() is host
+    pw._back_to_host()                  # leave the tab as we found it
+    QApplication.processEvents()
 
 
 # ---------------------------------------------------------------------------
