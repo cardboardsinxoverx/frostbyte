@@ -1,0 +1,1433 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FrostByte — Live Sky</title>
+<style>
+__FB_CORE_CSS__
+/* =====================================================================
+ * THE LIVE SKY: a dome, a first-person horizon, and an earth, on one
+ * clock and one place.
+ *
+ * TWO WAYS TO LOOK AT THE SAME SKY, and they answer different questions.
+ *
+ *   DOME       the whole hemisphere at once, zenith at the centre. This
+ *              is the poster's projection and it is what you read a NIGHT
+ *              off — where everything is relative to everything else, and
+ *              which arc a body will take.
+ *
+ *   HORIZON    standing on the ground, looking one way, panning with the
+ *              mouse. Nothing is compressed and nothing is distorted, so
+ *              it is what you read a MOMENT off — how high Jupiter
+ *              actually is over that treeline, what is next to it, which
+ *              way to face.
+ *
+ * The dome flattens 180 degrees into a circle, which is why it can show
+ * you everything and why nothing in it is the shape it will look. The
+ * horizon view is a gnomonic (rectilinear) projection through a real
+ * field of view, which is why it looks like looking and why it can only
+ * ever show you a piece. Neither is the "better" one. They share a clock,
+ * a place, a selection and a layer rack, so switching costs nothing.
+ *
+ * THE EARTH BESIDE THEM is not decoration either: the observer lives on
+ * it. Click anywhere and the sky re-solves for that spot with no round
+ * trip, because what Python shipped is RA/Dec and az/alt is arithmetic.
+ * ===================================================================== */
+main{position:relative}
+#sky{flex:1 1 auto; min-width:0; position:relative; background:#05070d;
+     cursor:grab; overflow:hidden}
+#sky.drag{cursor:grabbing}
+#sky canvas{position:absolute; inset:0; width:100%; height:100%}
+#earthpane{
+  flex:0 0 330px; display:flex; flex-direction:column;
+  background:#0a1119; border-left:1px solid var(--rule); min-width:0;
+}
+#earthwrap{position:relative; height:330px; flex:0 0 auto; cursor:crosshair}
+#earthwrap canvas{position:absolute; inset:0; width:100%; height:100%}
+#where{
+  padding:6px 10px; font-size:11.5px; color:var(--dim);
+  border-bottom:1px solid var(--rule); display:flex; gap:8px;
+  align-items:center; flex-wrap:wrap;
+}
+#where b{color:var(--ink); font-variant-numeric:tabular-nums}
+#card{flex:1 1 auto; overflow-y:auto; padding:8px 10px}
+#card h3{margin:0 0 4px; font-size:13px}
+.rd{display:flex; justify-content:space-between; gap:10px; font-size:12px;
+    padding:1px 0}
+.rd i{color:var(--dim); font-style:normal}
+.rd em{font-style:normal; font-weight:700; font-variant-numeric:tabular-nums}
+#upnext{margin-top:8px; border-top:1px solid var(--rule); padding-top:6px}
+.upn{display:flex; justify-content:space-between; gap:8px; font-size:11.5px;
+     padding:1px 0; cursor:pointer}
+.upn:hover{background:rgba(0,191,255,.12)}
+.upn i{font-style:normal}
+/* ---------- the time rail ---------- */
+#rail{
+  flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:5px 10px;
+  background:#151c26; border-top:1px solid var(--rule);
+}
+#rlab{font-size:11.5px; color:#cfeef7; min-width:236px; white-space:nowrap;
+      font-variant-numeric:tabular-nums}
+#rtrack{position:relative; flex:1 1 auto; height:17px; border-radius:9px;
+        background:#0b1b2a; box-shadow:inset 0 1px 2px rgba(0,0,0,.5);
+        cursor:pointer; overflow:hidden}
+#rday{position:absolute; inset:0}
+#rnow{position:absolute; top:0; width:2px; height:17px;
+      background:rgba(255,225,120,.8); margin-left:-1px}
+#rthumb{position:absolute; top:-1px; width:12px; height:19px;
+        border-radius:7px; background:#f4fbfd; border:1px solid #0a5b6e;
+        margin-left:-6px}
+#rail button{background:#0f2a3a; color:#cfeef7; font-size:11px;
+             border:1px solid rgba(0,191,255,.35); border-radius:4px;
+             padding:3px 8px; cursor:pointer}
+#rail button:hover{background:#15455c}
+#rail button.on{background:#1a5f7a; border-color:var(--accent)}
+/* ---------- the compass strip, horizon view only ---------- */
+#fovnote{
+  position:absolute; left:8px; bottom:8px; font-size:11px; color:#8fa8bd;
+  background:rgba(5,7,13,.7); border:1px solid rgba(120,150,180,.25);
+  border-radius:4px; padding:3px 7px; pointer-events:none;
+  font-variant-numeric:tabular-nums;
+}
+#hint{
+  position:absolute; right:8px; top:8px; font-size:11px; color:#8fa8bd;
+  background:rgba(5,7,13,.7); border:1px solid rgba(120,150,180,.25);
+  border-radius:4px; padding:3px 7px; pointer-events:none; text-align:right;
+}
+/* NARROW: fb_core.css stacks `main` under 1080px and gives the height back
+   to `#side`. This page's second pane is #earthpane, not #side, so it took
+   its natural height and left the sky a 110-pixel letterbox. The sky is the
+   product; the earth is how you aim it, so the sky keeps the majority and
+   the globe shrinks to something you can still drop a pin on. */
+@media (max-width:1080px){
+  #earthpane{flex:0 0 auto; max-height:50%; border-left:none;
+             border-top:1px solid var(--rule)}
+  #earthwrap{height:210px}
+  #sky{min-height:320px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="h-title">Live Sky</h1>
+    <div class="sub" id="h-sub"></div>
+    <div class="stamp" id="h-stamp"></div>
+  </header>
+
+  <div id="tools">
+    <span class="lbl">View</span>
+    <button class="btn" id="v-dome">🌐 Dome</button>
+    <button class="btn on" id="v-horizon">👁 Horizon</button>
+    <span class="sep"></span>
+    <span class="lbl">Show</span>
+    <button class="btn on" data-layer="stars">Stars</button>
+    <button class="btn on" data-layer="lines">Constellations</button>
+    <button class="btn on" data-layer="dso">Deep sky</button>
+    <button class="btn on" data-layer="ecliptic">Ecliptic</button>
+    <button class="btn on" data-layer="planets">Planets</button>
+    <button class="btn on" data-layer="labels">Labels</button>
+    <button class="btn on" data-layer="ground">Ground</button>
+  </div>
+
+  <main>
+    <div id="sky">
+      <canvas id="skycv"></canvas>
+      <div id="fovnote"></div>
+      <div id="hint"></div>
+    </div>
+    <div id="earthpane">
+      <div id="where">
+        <span>Observer</span> <b id="obs">—</b>
+        <span style="flex:1"></span>
+        <span id="suninfo"></span>
+      </div>
+      <div id="earthwrap"><canvas id="earthcv"></canvas></div>
+      <div id="card">
+        <h3 id="c-name">Click a body</h3>
+        <div id="c-body"><span class="muted">Nothing selected.</span></div>
+        <div id="upnext"></div>
+      </div>
+    </div>
+  </main>
+
+  <div id="rail">
+    <span id="rlab"></span>
+    <div id="rtrack"><div id="rday"></div><div id="rnow"></div>
+      <div id="rthumb"></div></div>
+    <button id="r-now">now</button>
+    <button id="r-play">▶</button>
+  </div>
+
+  <footer>
+    <span id="status">Ready.</span>
+    <span style="flex:1"></span>
+    <span>FrostByte</span>
+  </footer>
+</div>
+
+<script id="fb-sky" type="application/json">__FB_SKY_DATA__</script>
+<script>__FB_CORE_JS__</script>
+<script>__FB_COAST_JS__</script>
+<script>__FB_BORDERS_JS__</script>
+<script>
+"use strict";
+var D = FB.payload("fb-sky");
+if (!D) { /* FB.payload has put the error on the page */ } else {
+(function () {
+
+var DEG = Math.PI / 180, RAD = 180 / Math.PI;
+var CK = D.clock;
+var T = CK.now;                         /* the instant on screen */
+var OBS = {lat: 34.1, lon: -84.8};      /* moved by clicking the earth */
+var LOOK = {az: 180, alt: 20, fov: 75}; /* the horizon camera */
+var MODE = "horizon";
+var LY = {stars: true, lines: true, dso: true, planets: true,
+          labels: true, ground: true, ecliptic: true};
+var SEL = null;                         /* the body the card describes */
+
+/* =====================================================================
+   THE ONE PIECE OF SPHERICAL TRIGONOMETRY THIS PAGE OWNS.
+
+   Python shipped RA/Dec, which does not know where you are standing, and
+   the sidereal anchor that says how the sky is turned at one instant.
+   Everything below is the standard conversion from that to a horizon --
+   it has no ephemeris in it, no orbital elements, nothing that can drift
+   away from what astro.py computes, because there is nothing in it to be
+   right or wrong ABOUT. That is what makes moving the observer free.
+   ===================================================================== */
+function lst(t, lonDeg) {
+  /* local sidereal time in degrees: Greenwich mean sidereal time at the
+     anchor, run forward at the sidereal rate, plus the longitude */
+  var days = (t - CK.now) / 86400;
+  return ((CK.gmst0 + CK.gmst_rate * days + lonDeg) % 360 + 360) % 360;
+}
+function altaz(raH, decDeg, t, o) {
+  var H = (lst(t, o.lon) - raH * 15) * DEG;      /* hour angle */
+  var d = decDeg * DEG, p = o.lat * DEG;
+  var sd = Math.sin(d), cd = Math.cos(d);
+  var sp = Math.sin(p), cp = Math.cos(p);
+  var cH = Math.cos(H), sH = Math.sin(H);
+  var sinAlt = sd * sp + cd * cp * cH;
+  if (sinAlt > 1) sinAlt = 1; else if (sinAlt < -1) sinAlt = -1;
+  var alt = Math.asin(sinAlt);
+  var az = Math.atan2(-sH * cd, sd * cp - cd * sp * cH);
+  return [((az * RAD) % 360 + 360) % 360, alt * RAD];
+}
+
+/* FROM THE EARTH'S CENTRE TO WHERE YOU ARE STANDING.
+
+   Python ships geocentric positions, because a topocentric one would be
+   for an observer the reader is free to move away from. Correcting for
+   that is one vector subtraction: put the body at `er` Earth radii along
+   its geocentric direction, put the observer on the unit sphere at their
+   own latitude and sidereal time, and subtract. What comes back is the
+   direction from the observer, which is what a horizon is made of.
+
+   It matters for exactly one body and it matters a lot there: the Moon is
+   only sixty Earth radii away, so this is worth up to a degree -- more
+   than its own width, and the difference between the Moon sitting on that
+   ridge and clearing it. Everything else moves by less than a hundredth of
+   a degree, which is why the same code can run for all of them.
+
+   `er` of 0 means a body with no distance (a star), and the correction is
+   skipped -- at those distances the Earth has no width at all. */
+function topo(raH, decDeg, er, t, o) {
+  if (!er) return [raH, decDeg];
+  var a = raH * 15 * DEG, d = decDeg * DEG;
+  var ca = Math.cos(a), sa = Math.sin(a), cd = Math.cos(d), sd = Math.sin(d);
+  var bx = er * cd * ca, by = er * cd * sa, bz = er * sd;
+  /* the observer, in the same equatorial frame: their meridian's right
+     ascension IS the local sidereal time */
+  var th = lst(t, o.lon) * DEG, ph = o.lat * DEG;
+  var ox = Math.cos(ph) * Math.cos(th);
+  var oy = Math.cos(ph) * Math.sin(th);
+  var oz = Math.sin(ph);
+  var vx = bx - ox, vy = by - oy, vz = bz - oz;
+  var r = Math.hypot(vx, vy, vz) || 1;
+  return [(((Math.atan2(vy, vx) * RAD) % 360 + 360) % 360) / 15,
+          Math.asin(Math.max(-1, Math.min(1, vz / r))) * RAD];
+}
+
+/* ---- reading the sampled tracks ------------------------------------- */
+function trackAt(b, t) {
+  var f = (t - CK.t0) / CK.step;
+  if (f < 0) f = 0; else if (f > CK.n - 1) f = CK.n - 1;
+  var i = Math.min(CK.n - 2, Math.max(0, Math.floor(f))), w = f - i;
+  function lerp(a) { return a[i] + (a[i + 1] - a[i]) * w; }
+  var o = {ra: ((lerp(b.ra) % 24) + 24) % 24, dec: lerp(b.dec),
+           er: b.er ? lerp(b.er) : 0};
+  if (b.size) o.size = lerp(b.size);
+  if (b.mag) o.mag = lerp(b.mag);
+  if (b.phase) o.phase = lerp(b.phase);
+  return o;
+}
+
+/* Every moving body, resolved to the horizon for the instant and place on
+   screen. Rebuilt per frame -- it is ten bodies of arithmetic, which is
+   nothing next to the star field, and caching it is how a page ends up
+   drawing the sky for a place the reader has already left. */
+function bodies(t, o) {
+  var out = [];
+  function add(b, kind) {
+    var s = trackAt(b, t);
+    var tp = topo(s.ra, s.dec, s.er, t, o);
+    var aa = altaz(tp[0], tp[1], t, o);
+    out.push({name: b.name, color: b.color, kind: kind, az: aa[0],
+              alt: aa[1], ra: tp[0], dec: tp[1], size: s.size,
+              mag: s.mag, phase: s.phase});
+  }
+  add(D.sun, "sun");
+  add(D.moon, "moon");
+  if (LY.planets) for (var i = 0; i < D.planets.length; i++)
+    add(D.planets[i], "planet");
+  return out;
+}
+
+/* ---- how dark it is, which is what the star field is drawn against --- */
+function sunAlt(t, o) {
+  var s = trackAt(D.sun, t);
+  var tp = topo(s.ra, s.dec, s.er, t, o);
+  return altaz(tp[0], tp[1], t, o)[1];
+}
+function nightFactor(t, o) {
+  var a = sunAlt(t, o);
+  if (a >= 0) return 0;
+  if (a <= -18) return 1;
+  return -a / 18;
+}
+
+/* =====================================================================
+   THE TWO PROJECTIONS.
+
+   Both take (az, alt) and answer [x, y, visible]. Everything that draws
+   the sky goes through project(), so the dome and the horizon share every
+   line of drawing code below and cannot disagree about where a body is.
+   ===================================================================== */
+var W = 0, H2 = 0;                      /* the sky canvas, in CSS pixels */
+
+/* THE DOME'S RADIUS, in one place because three things depend on it: the
+   projection, the horizon ring and the compass letters that sit OUTSIDE
+   the ring. At 0.46 the letters were pushed past the top and bottom of the
+   pane and N and S were sliced in half -- the dome has to be sized for the
+   ring PLUS its labels, not for the ring. */
+function domeR() { return 0.415 * Math.min(W, H2); }
+
+function projDome(az, alt) {
+  /* azimuthal equidistant from the zenith: the poster's projection.
+     North up, east to the RIGHT -- you are looking UP at this, so it is
+     mirrored against a map, which is why the compass runs anticlockwise. */
+  var R = domeR();
+  var r = (90 - alt) / 90 * R;
+  var th = az * DEG;
+  return [W / 2 + r * Math.sin(th), H2 / 2 - r * Math.cos(th),
+          alt > -1.5];
+}
+
+function projHoriz(az, alt) {
+  /* GNOMONIC, through a real field of view: straight lines stay straight
+     and angles near the centre are true, which is what makes this read as
+     LOOKING rather than as a chart. It also means the edges stretch, so
+     the fov is clamped below 120 -- past that the corners are a funhouse
+     mirror and nobody can judge an altitude off them. */
+  var f = (W / 2) / Math.tan(LOOK.fov / 2 * DEG);
+  var a = alt * DEG, a0 = LOOK.alt * DEG;
+  var dA = (az - LOOK.az) * DEG;
+  var sa = Math.sin(a), ca = Math.cos(a);
+  var s0 = Math.sin(a0), c0 = Math.cos(a0);
+  var cosc = s0 * sa + c0 * ca * Math.cos(dA);
+  if (cosc <= 0.03) return [0, 0, false];       /* behind the camera */
+  var x = ca * Math.sin(dA) / cosc;
+  var y = (c0 * sa - s0 * ca * Math.cos(dA)) / cosc;
+  return [W / 2 + f * x, H2 / 2 - f * y, true];
+}
+function project(az, alt) {
+  return MODE === "dome" ? projDome(az, alt) : projHoriz(az, alt);
+}
+
+/* ===================================================================== */
+var skycv = document.getElementById("skycv");
+var ctx = null;
+
+function starPx(mag, nf) {
+  /* apparent size from magnitude, on the same curve astro.star_alpha
+     uses for opacity: bright stars are a disc, faint ones a speck, and
+     the whole field strengthens as the sky darkens */
+  var r = 2.9 - (mag + 1.5) * 0.34;
+  return Math.max(0.5, r) * (0.55 + 0.45 * nf);
+}
+function starAlpha(mag, nf) {
+  var base = Math.min(1, Math.max(0.30, 1.06 - (mag + 1.5) * 0.125));
+  return Math.min(1, Math.max(0, base * (0.45 + 0.55 * nf)));
+}
+
+/* the sky's own colour: night at the top, dawn at the horizon when the
+   Sun is near it -- the dome's twilight annuli, made into a gradient */
+function skyTint(nf, t, o) {
+  var a = sunAlt(t, o);
+  if (a > 6) return ["#5f97c9", "#a9c8e2"];        /* full day */
+  if (a > 0) return ["#2d5f8f", "#d08a4e"];        /* low sun */
+  if (a > -6) return ["#15304f", "#7a4a56"];       /* civil */
+  if (a > -12) return ["#0c1e35", "#2b3a56"];      /* nautical */
+  if (a > -18) return ["#070f1f", "#12203a"];      /* astronomical */
+  return ["#04060d", "#080e1a"];                   /* night */
+}
+
+function drawSky() {
+  var f = FB.fit(skycv);
+  ctx = f.ctx; W = f.w; H2 = f.h;
+  var t = T, o = OBS, nf = nightFactor(t, o);
+  var tint = skyTint(nf, t, o);
+
+  /* ---- the backdrop ------------------------------------------------- */
+  ctx.clearRect(0, 0, W, H2);
+  if (MODE === "dome") {
+    ctx.fillStyle = "#05070d"; ctx.fillRect(0, 0, W, H2);
+    var R = domeR();
+    var gd = ctx.createRadialGradient(W / 2, H2 / 2, 0, W / 2, H2 / 2, R);
+    gd.addColorStop(0, tint[0]); gd.addColorStop(1, tint[1]);
+    ctx.fillStyle = gd;
+    ctx.beginPath(); ctx.arc(W / 2, H2 / 2, R, 0, 6.2832); ctx.fill();
+    ctx.save();
+    ctx.beginPath(); ctx.arc(W / 2, H2 / 2, R, 0, 6.2832); ctx.clip();
+  } else {
+    /* the horizon view's sky darkens upward, and the GROUND is a real
+       surface with a real edge -- that edge is the horizon, and half of
+       what this view is for is being able to see a body sit on it */
+    var gy = ctx.createLinearGradient(0, 0, 0, H2);
+    gy.addColorStop(0, tint[0]); gy.addColorStop(1, tint[1]);
+    ctx.fillStyle = gy; ctx.fillRect(0, 0, W, H2);
+  }
+
+  drawGrid(t, o);
+  if (LY.ecliptic) drawEcliptic(t, o);
+  /* the field first: the named stars, the asterism lines and the labels
+     all have to sit ON it rather than in it */
+  drawField(t, o, nf);
+  if (LY.stars) drawStars(t, o, nf);
+  if (LY.lines) drawAsterisms(t, o, nf);
+  if (LY.dso) drawDSO(t, o, nf);
+  drawBodies(t, o);
+  if (MODE === "dome") ctx.restore();
+  drawHorizon(t, o);
+  drawCompass();
+  if (SEL) ringSelection(t, o);
+}
+
+/* ---- the altitude/azimuth wireframe --------------------------------- */
+function drawGrid(t, o) {
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(140,180,215,.16)";
+  var az, alt, p, started, i;
+  for (alt = 0; alt <= 80; alt += 20) {          /* almucantars */
+    ctx.beginPath(); started = false;
+    for (az = 0; az <= 360; az += 3) {
+      p = project(az, alt);
+      if (!p[2]) { started = false; continue; }
+      if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
+      else ctx.lineTo(p[0], p[1]);
+    }
+    ctx.stroke();
+  }
+  for (az = 0; az < 360; az += 30) {             /* verticals */
+    ctx.beginPath(); started = false;
+    for (alt = 0; alt <= 88; alt += 2) {
+      p = project(az, alt);
+      if (!p[2]) { started = false; continue; }
+      if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
+      else ctx.lineTo(p[0], p[1]);
+    }
+    ctx.stroke();
+  }
+}
+
+/* THE ECLIPTIC: the plane the solar system is flat in, and therefore the
+   line every planet is somewhere on. On a sky drawn from named stars it
+   does more work than any of them — it is what makes a scatter of dots
+   into a road, and the answer to "is that a planet" is very often "is it
+   on this line". Dashed, and under the stars, because it is a reference
+   and not an object. */
+function drawEcliptic(t, o) {
+  var E = D.ecliptic;
+  if (!E || !E.length) return;
+  ctx.save();
+  ctx.strokeStyle = "rgba(231,198,107,.42)";
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([6, 5]);
+  ctx.beginPath();
+  var started = false, prev = null;
+  for (var i = 0; i < E.length; i++) {
+    var aa = altaz(E[i][0], E[i][1], t, o);
+    if (aa[1] < -2) { started = false; prev = null; continue; }
+    var p = project(aa[0], aa[1]);
+    if (!p[2]) { started = false; prev = null; continue; }
+    /* the same wrap guard the asterisms need: two ends of the ecliptic
+       either side of the camera both land on the frame, and joining them
+       would rule a line straight across the sky */
+    if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) > W * 0.5) {
+      started = false; prev = null; continue;
+    }
+    if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
+    else ctx.lineTo(p[0], p[1]);
+    prev = p;
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* =====================================================================
+   THE NAKED-EYE FIELD.
+
+   8,268 stars to visual magnitude 6.5 — the Yale Bright Star Catalogue,
+   baked by scripts/bake_star_catalog.py and precessed to date in Python
+   like every other position on this page. It is what turns the horizon
+   view from a scatter of named dots into something that looks like the
+   sky, and it is the difference between "Saturn is somewhere over there"
+   and "Saturn is that one, just under those three".
+
+   THE NAMED STARS ARE NOT IN IT. astro.py's 119 carry the poster's own
+   inks, their labels and the asterism lines, and fb_space_sky removes them
+   from the field so nothing is drawn twice in two different colours.
+
+   HOW IT IS DRAWN FAST ENOUGH TO PAN.
+
+   Two things, both about doing less per star rather than fewer stars —
+   thinning the catalogue by magnitude when the view is wide was the
+   obvious move and it is the wrong one, because the sky does not get
+   emptier when you turn your head.
+
+   1. THE ROTATION IS ARITHMETIC. Each star's equatorial unit vector is
+      computed ONCE (they are fixed stars; that is the whole point of
+      them), and each frame rotates it into the horizon frame with nine
+      multiplies. The trigonometry that altaz() does per body is hoisted
+      out to six values per frame — sin and cos of the sidereal time and
+      of the latitude.
+
+   2. ONE FILL PER COLOUR. 8,268 separate arc()+fill() pairs is where the
+      frame time actually goes; the field is bucketed into the payload's
+      32-stop palette and each bucket is drawn as a single path. Faint
+      stars go in as rects rather than arcs — below about a pixel and a
+      half nobody can tell a square dot from a round one, and rect() is
+      several times cheaper.
+   ===================================================================== */
+var FIELD = null;
+(function prepField() {
+  var F = D.field;
+  if (!F || !F.ra || !F.ra.length) return;
+  var n = F.ra.length;
+  var ex = new Float64Array(n), ey = new Float64Array(n), ez = new Float64Array(n);
+  for (var i = 0; i < n; i++) {
+    var a = F.ra[i] * 15 * DEG, d = F.dec[i] * DEG;
+    var cd = Math.cos(d);
+    ex[i] = cd * Math.cos(a); ey[i] = cd * Math.sin(a); ez[i] = Math.sin(d);
+  }
+  FIELD = {n: n, ex: ex, ey: ey, ez: ez, mag: F.mag, ci: F.ci,
+           pal: F.pal || ["#ffffff"],
+           /* screen-space scratch, allocated once: a per-frame array of
+              8,268 objects is garbage the collector then has to chase, and
+              it showed up as a stutter every couple of seconds */
+           px: new Float64Array(n), py: new Float64Array(n),
+           vis: new Uint8Array(n)};
+})();
+
+function drawField(t, o, nf) {
+  if (!FIELD || !LY.stars) return;
+  var th = lst(t, o.lon) * DEG, ph = o.lat * DEG;
+  var cth = Math.cos(th), sth = Math.sin(th);
+  var sp = Math.sin(ph), cp = Math.cos(ph);
+  var F = FIELD, n = F.n;
+  var i, k;
+  /* bucket the visible ones by palette stop */
+  var buckets = [];
+  for (k = 0; k < F.pal.length; k++) buckets.push([]);
+  for (i = 0; i < n; i++) {
+    /* equatorial -> hour angle, by rotation rather than by trigonometry */
+    var A = cth * F.ex[i] + sth * F.ey[i];       /* cos(dec) cos(H) */
+    var B = sth * F.ex[i] - cth * F.ey[i];       /* cos(dec) sin(H) */
+    var C = F.ez[i];                             /* sin(dec)        */
+    var U = C * sp + A * cp;                     /* sin(alt)        */
+    if (U < -0.03) continue;                     /* below the horizon */
+    var N = C * cp - A * sp;
+    var alt = Math.asin(U > 1 ? 1 : U < -1 ? -1 : U);
+    var az = Math.atan2(-B, N);
+    var p = project(((az * RAD) % 360 + 360) % 360, alt * RAD);
+    if (!p[2]) continue;
+    if (p[0] < -6 || p[0] > W + 6 || p[1] < -6 || p[1] > H2 + 6) continue;
+    F.px[i] = p[0]; F.py[i] = p[1];
+    buckets[F.ci[i] | 0].push(i);
+  }
+  /* THE FIELD IS DIMMER THAN THE NAMED STARS ON PURPOSE. Those are the
+     ones with labels and lines on them and they have to stay findable;
+     this is the wash they sit in. It also fades with daylight, because
+     the whole field genuinely does. */
+  var lift = 0.30 + 0.70 * nf;
+  ctx.save();
+  for (k = 0; k < buckets.length; k++) {
+    var b = buckets[k];
+    if (!b.length) continue;
+    ctx.fillStyle = F.pal[k];
+    /* one path per colour: bright stars as discs, faint ones as specks */
+    ctx.beginPath();
+    for (var j = 0; j < b.length; j++) {
+      i = b[j];
+      var m = F.mag[i];
+      var r = (2.35 - m * 0.30) * (MODE === "horizon"
+                                   ? Math.min(1.8, 75 / LOOK.fov) : 1);
+      if (r < 0.35) r = 0.35;
+      if (r < 1.5) ctx.rect(F.px[i] - r, F.py[i] - r, r * 2, r * 2);
+      else { ctx.moveTo(F.px[i] + r, F.py[i]);
+             ctx.arc(F.px[i], F.py[i], r, 0, 6.2832); }
+    }
+    /* opacity by magnitude is per-star and a batched fill is not, so the
+       bucket carries the AVERAGE of its stars' alphas -- the buckets are
+       colour bins, not brightness bins, so each spans the whole magnitude
+       range and the error is small and unbiased. The size curve above is
+       what actually communicates brightness here. */
+    ctx.globalAlpha = Math.min(0.92, 0.34 + 0.50 * lift);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ---- the star field -------------------------------------------------- */
+function drawStars(t, o, nf) {
+  var S = D.stars, n = S.ra.length;
+  for (var i = 0; i < n; i++) {
+    var aa = altaz(S.ra[i], S.dec[i], t, o);
+    if (aa[1] < -1) continue;
+    var p = project(aa[0], aa[1]);
+    if (!p[2] || p[0] < -20 || p[0] > W + 20 || p[1] < -20 || p[1] > H2 + 20)
+      continue;
+    var a = starAlpha(S.mag[i], nf), r = starPx(S.mag[i], nf);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = S.color[i];
+    ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832); ctx.fill();
+    /* the brightest few get a bloom, which is most of what makes a star
+       field read as a star field rather than as scattered dots */
+    if (S.mag[i] < 1.6) {
+      var g = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], r * 5);
+      g.addColorStop(0, S.color[i]); g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalAlpha = a * 0.30;
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(p[0], p[1], r * 5, 0, 6.2832); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    if (LY.labels && S.mag[i] < 1.5 && MODE === "horizon") {
+      ctx.fillStyle = "rgba(210,228,245,.72)";
+      ctx.font = "11px 'DejaVu Sans',sans-serif";
+      ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText(S.name[i], p[0] + r + 4, p[1]);
+    }
+  }
+}
+
+function drawAsterisms(t, o, nf) {
+  var S = D.stars;
+  ctx.strokeStyle = "rgba(160,200,235," + (0.16 + 0.30 * nf).toFixed(3) + ")";
+  ctx.lineWidth = 1;
+  for (var c = 0; c < D.asterisms.length; c++) {
+    var A = D.asterisms[c];
+    for (var s = 0; s < A.seg.length; s++) {
+      var i0 = A.seg[s][0], i1 = A.seg[s][1];
+      var a0 = altaz(S.ra[i0], S.dec[i0], t, o);
+      var a1 = altaz(S.ra[i1], S.dec[i1], t, o);
+      if (a0[1] < -2 && a1[1] < -2) continue;
+      var p0 = project(a0[0], a0[1]), p1 = project(a1[0], a1[1]);
+      if (!p0[2] || !p1[2]) continue;
+      /* A SEGMENT THAT WRAPS IS NOT A SEGMENT. In the horizon view two
+         stars either side of the camera's back both project onto the
+         frame, and joining them draws a line straight across the sky that
+         no asterism has. Anything longer than half the frame is that. */
+      if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > W * 0.55) continue;
+      ctx.beginPath();
+      ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+    }
+    if (LY.labels) {
+      var an = altaz(S.ra[A.anchor], S.dec[A.anchor], t, o);
+      if (an[1] > 2) {
+        var pa = project(an[0], an[1]);
+        if (pa[2]) {
+          ctx.fillStyle = "rgba(150,195,230,.62)";
+          ctx.font = "11px 'DejaVu Sans',sans-serif";
+          ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+          ctx.fillText(A.name, pa[0], pa[1] - 10);
+        }
+      }
+    }
+  }
+}
+
+var DSO_INK = {galaxy: "#C780FA", open: "#9BE3FF",
+               globular: "#FFD700", nebula: "#6BCB77"};
+function drawDSO(t, o, nf) {
+  ctx.font = "10px 'DejaVu Sans',sans-serif";
+  for (var i = 0; i < D.dso.length; i++) {
+    var d = D.dso[i];
+    var aa = altaz(d.ra, d.dec, t, o);
+    if (aa[1] < 0) continue;
+    var p = project(aa[0], aa[1]);
+    if (!p[2]) continue;
+    var col = DSO_INK[d.kind] || "#9BE3FF";
+    ctx.globalAlpha = 0.35 + 0.5 * nf;
+    ctx.strokeStyle = col; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(p[0], p[1], 4.5, 0, 6.2832); ctx.stroke();
+    if (LY.labels) {
+      ctx.fillStyle = col;
+      ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText(d.short, p[0] + 7, p[1]);
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ---- the Sun, the Moon and the planets ------------------------------ */
+function drawBodies(t, o) {
+  var B = bodies(t, o);
+  for (var i = 0; i < B.length; i++) {
+    var b = B[i];
+    if (b.alt < -2) continue;
+    var p = project(b.az, b.alt);
+    if (!p[2]) continue;
+    var r = bodyRadius(b);
+    if (b.kind === "sun") {
+      var g = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], r * 6);
+      g.addColorStop(0, "rgba(255,246,214,.95)");
+      g.addColorStop(0.3, "rgba(255,208,90,.40)");
+      g.addColorStop(1, "rgba(255,190,60,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(p[0], p[1], r * 6, 0, 6.2832); ctx.fill();
+      ctx.fillStyle = "#FFF3C4";
+      ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832); ctx.fill();
+    } else if (b.kind === "moon") {
+      drawMoon(p[0], p[1], r, b, t, o);
+    } else {
+      var g2 = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], r * 4);
+      g2.addColorStop(0, b.color); g2.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalAlpha = 0.35;
+      ctx.fillStyle = g2;
+      ctx.beginPath(); ctx.arc(p[0], p[1], r * 4, 0, 6.2832); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = b.color;
+      ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832); ctx.fill();
+    }
+    if (LY.labels) {
+      ctx.fillStyle = b.color;
+      ctx.font = "bold 12px 'DejaVu Sans',sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+      ctx.fillText(b.name, p[0], p[1] - r - 5);
+    }
+    b._px = p;                       /* remembered for the click test */
+  }
+  LASTB = B;
+}
+var LASTB = [];
+
+/* HOW BIG A BODY IS DRAWN, and why it is not to scale.
+
+   True angular size would make the Sun and Moon half a degree across --
+   about four pixels in a 75-degree field, and invisible on the dome. So
+   they are symbols, sized to stay readable, the same compromise
+   astro.MOON_ZOOM makes on the poster. They DO scale with the field of
+   view in the horizon mode, because there the whole point is that the
+   picture is what looking is like: zoom in and they grow as everything
+   else does. */
+function bodyRadius(b) {
+  var k = MODE === "horizon" ? (75 / LOOK.fov) : 1;
+  if (b.kind === "sun") return 7 * k;
+  if (b.kind === "moon") return 8 * k;
+  var m = b.mag === undefined ? 2 : b.mag;
+  return Math.max(1.8, 4.6 - m * 0.55) * k;
+}
+
+/* The Moon drawn as the phase it is in, with the lit limb pointing at the
+   Sun -- which the page knows because it has the Sun's horizon position
+   in the same frame. A phase drawn at a fixed angle is the tell of a
+   moon glyph that was pasted rather than computed. */
+function drawMoon(x, y, r, moon, t, o) {
+  var s = trackAt(D.sun, t), st = topo(s.ra, s.dec, s.er, t, o);
+  var sa = altaz(st[0], st[1], t, o);
+  var pm = project(moon.az, moon.alt), ps = project(sa[0], sa[1]);
+  var ang = ps[2] ? Math.atan2(ps[1] - pm[1], ps[0] - pm[0])
+                  : Math.atan2(-1, 0);
+  var frac = (moon.phase === undefined ? 50 : moon.phase) / 100;
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(ang);
+  ctx.fillStyle = "rgba(90,100,120,.55)";        /* the unlit disc */
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, 6.2832); ctx.fill();
+  /* the terminator on a lit limb is an ELLIPSE, not a chord: the phase
+     fraction is the width of the lit part, so the inner edge is a half
+     ellipse whose semi-axis goes negative past quarter */
+  ctx.fillStyle = "#EFF3F8";
+  ctx.beginPath();
+  ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2, false);
+  ctx.ellipse(0, 0, Math.abs(r * (1 - 2 * frac)), r,
+              0, Math.PI / 2, -Math.PI / 2, frac < 0.5);
+  ctx.fill();
+  ctx.restore();
+}
+
+/* ---- the ground, and the horizon it ends at ------------------------- */
+function drawHorizon(t, o) {
+  if (MODE === "dome") {
+    var R = domeR();
+    ctx.strokeStyle = "rgba(230,245,255,.85)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(W / 2, H2 / 2, R, 0, 6.2832); ctx.stroke();
+    return;
+  }
+  if (!LY.ground) {
+    var ph = project(0, 0);
+    ctx.strokeStyle = "rgba(230,245,255,.5)"; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    var st = false;
+    for (var a2 = -180; a2 <= 180; a2 += 1) {
+      var p2 = project(LOOK.az + a2, 0);
+      if (!p2[2]) { st = false; continue; }
+      if (!st) { ctx.moveTo(p2[0], p2[1]); st = true; } else ctx.lineTo(p2[0], p2[1]);
+    }
+    ctx.stroke();
+    return;
+  }
+  /* the ground as a filled region under the alt=0 curve: opaque, because
+     a body below the horizon is behind the earth and you cannot see it */
+  ctx.save();
+  ctx.beginPath();
+  var started = false, first = null, last = null;
+  for (var a = -180; a <= 180; a += 1) {
+    var p = project(LOOK.az + a, 0);
+    if (!p[2]) continue;
+    if (!started) { ctx.moveTo(p[0], p[1]); started = true; first = p; }
+    else ctx.lineTo(p[0], p[1]);
+    last = p;
+  }
+  if (started) {
+    ctx.lineTo(last[0], H2 + 10);
+    ctx.lineTo(first[0], H2 + 10);
+    ctx.closePath();
+    var gg = ctx.createLinearGradient(0, H2 * 0.45, 0, H2);
+    gg.addColorStop(0, "#131a16"); gg.addColorStop(1, "#080b0a");
+    ctx.fillStyle = gg; ctx.fill();
+    ctx.strokeStyle = "rgba(150,190,175,.55)"; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    started = false;
+    for (var a3 = -180; a3 <= 180; a3 += 1) {
+      var p3 = project(LOOK.az + a3, 0);
+      if (!p3[2]) { started = false; continue; }
+      if (!started) { ctx.moveTo(p3[0], p3[1]); started = true; }
+      else ctx.lineTo(p3[0], p3[1]);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+  drawHaze(t, o);
+}
+
+/* THE HAZE OVER THE HORIZON, which is the difference between a chart with
+   a line ruled across it and something that looks like standing outside.
+
+   It is also real and worth drawing rather than a flourish: the last few
+   degrees above the horizon are the thickest air you ever look through, so
+   they are genuinely brighter and warmer than the sky overhead — that is
+   the same extinction the card's airmass number is about, seen instead of
+   read. It is warmest where the SUN is, even a long way below the horizon,
+   because that is where the airglow is; at true night it fades to almost
+   nothing, which is also right.
+
+   Drawn as a band that follows the horizon curve, so it bends with the
+   projection instead of being a horizontal strip pasted on. */
+function drawHaze(t, o) {
+  var sa = sunAlt(t, o);
+  /* how much glow there is at all: full at sunset, gone by astronomical
+     twilight, and a little always left over for airglow and towns */
+  var glow = sa > 0 ? 1 : sa < -18 ? 0.10 : 0.10 + 0.90 * (1 + sa / 18);
+  /* and WHERE it is: the bearing of the Sun, which is what makes the west
+     brighter than the east after sunset */
+  var sy = trackAt(D.sun, t);
+  var stp = topo(sy.ra, sy.dec, sy.er, t, o);
+  var sunAz = altaz(stp[0], stp[1], t, o)[0];
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  /* QUADS BETWEEN CONSECUTIVE BEARINGS, not one rect per bearing.
+
+     The first cut sized each patch from the (az, 0)-(az, 9) pair, which is
+     a nearly VERTICAL segment -- so every patch came out about six pixels
+     wide however far apart the bearings actually landed on screen, and the
+     band was drawn as a comb of stripes with the sky showing between the
+     teeth. The horizontal extent of a patch is the distance to the NEXT
+     bearing; taking it from there closes the band. */
+  var STEP = 3;
+  for (var a = -180; a < 180; a += STEP) {
+    var az0 = LOOK.az + a, az1 = LOOK.az + a + STEP;
+    var b0 = project(az0, 0), b1 = project(az1, 0);
+    var t0 = project(az0, 10), t1 = project(az1, 10);
+    if (!b0[2] || !b1[2] || !t0[2] || !t1[2]) continue;
+    if (Math.abs(b1[0] - b0[0]) > W * 0.5) continue;      /* wrapped */
+    if (Math.max(b0[0], b1[0]) < -40 || Math.min(b0[0], b1[0]) > W + 40)
+      continue;
+    /* nearer the Sun's bearing, brighter and warmer */
+    var mid = (az0 + az1) / 2;
+    var d = Math.abs(((mid - sunAz + 180) % 360 + 360) % 360 - 180);
+    var near = Math.max(0, 1 - d / 110);
+    var k = glow * (0.16 + 0.84 * near * near);
+    if (k < 0.012) continue;
+    var g = ctx.createLinearGradient((b0[0] + b1[0]) / 2, (b0[1] + b1[1]) / 2,
+                                     (t0[0] + t1[0]) / 2, (t0[1] + t1[1]) / 2);
+    g.addColorStop(0, "rgba(" + Math.round(96 + 120 * near) + "," +
+                   Math.round(74 + 70 * near) + "," +
+                   Math.round(58 + 20 * near) + "," + (k * 0.42).toFixed(3) + ")");
+    g.addColorStop(1, "rgba(60,72,96,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(b0[0], b0[1] + 1); ctx.lineTo(b1[0], b1[1] + 1);
+    ctx.lineTo(t1[0], t1[1]); ctx.lineTo(t0[0], t0[1]);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+
+var CARD = [[0, "N"], [45, "NE"], [90, "E"], [135, "SE"],
+            [180, "S"], [225, "SW"], [270, "W"], [315, "NW"]];
+function drawCompass() {
+  ctx.font = "bold 13px 'DejaVu Sans',sans-serif";
+  ctx.textAlign = "center";
+  for (var i = 0; i < CARD.length; i++) {
+    var p = project(CARD[i][0], MODE === "dome" ? 0 : 0);
+    if (!p[2]) continue;
+    ctx.textBaseline = MODE === "dome" ? "middle" : "top";
+    var dx = 0, dy = 0;
+    if (MODE === "dome") {
+      /* nudged outward so the letter sits outside the horizon ring */
+      dx = (p[0] - W / 2) * 0.10; dy = (p[1] - H2 / 2) * 0.10;
+    } else { dy = 4; }
+    ctx.fillStyle = CARD[i][1].length === 1 ? "#41E4FF" : "#8fb8cf";
+    ctx.strokeStyle = "rgba(0,0,0,.75)"; ctx.lineWidth = 3;
+    ctx.strokeText(CARD[i][1], p[0] + dx, p[1] + dy);
+    ctx.fillText(CARD[i][1], p[0] + dx, p[1] + dy);
+  }
+}
+
+function ringSelection(t, o) {
+  var b = LASTB.filter(function (x) { return x.name === SEL; })[0];
+  if (!b || !b._px || !b._px[2]) return;
+  var p = b._px;
+  ctx.strokeStyle = "#00BFFF"; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(p[0], p[1], 17, 0, 6.2832); ctx.stroke();
+  ctx.globalAlpha = 0.5;
+  ctx.beginPath(); ctx.arc(p[0], p[1], 24, 0, 6.2832); ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+/* =====================================================================
+   THE EARTH.
+
+   Small, orthographic, and turned so the observer is always facing you --
+   its job is to say WHERE the sky is being computed for and what the Sun
+   is doing to that place, not to be a second map. The terminator comes
+   off the same subsolar table the Space & Astro globe uses, so the two
+   pages cannot disagree about where night is.
+   ===================================================================== */
+var ecv = document.getElementById("earthcv");
+var _nightKey = "", _nightCanvas = null;   /* see drawEarth */
+function subsolar(t) {
+  var S = D.solar;
+  if (!S) return null;
+  var f = (t - S.t0) / S.step, n = S.sub.length;
+  if (f <= 0) f = 0; if (f >= n - 1) f = n - 1;
+  var i = Math.min(n - 2, Math.max(0, Math.floor(f))), w = f - i;
+  var a = S.sub[i], b = S.sub[i + 1];
+  var lon = a[1] + (b[1] - a[1]) * w;
+  return [a[0] + (b[0] - a[0]) * w, ((lon + 180) % 360 + 360) % 360 - 180];
+}
+function drawEarth() {
+  var f = FB.fit(ecv), g = f.ctx, w = f.w, h = f.h;
+  var R = 0.42 * Math.min(w, h);
+  var cx = w / 2, cy = h / 2;
+  /* the camera looks straight at the observer, so the pin never hides
+     round the back -- the one thing this small globe must never do */
+  var clat = OBS.lat * DEG, clon = OBS.lon;
+  var sf = Math.sin(clat), cf = Math.cos(clat);
+  function P(lon, lat) {
+    var la = lat * DEG, lo = (lon - clon) * DEG;
+    var cl = Math.cos(la), sl = Math.sin(la), clo = Math.cos(lo);
+    var x = cl * Math.sin(lo);
+    var y = cf * sl - sf * cl * clo;
+    var z = sf * sl + cf * cl * clo;
+    return [cx + R * x, cy - R * y, z > 0];
+  }
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = "#0a1119"; g.fillRect(0, 0, w, h);
+  g.fillStyle = "#0d1b2a";
+  g.beginPath(); g.arc(cx, cy, R, 0, 6.2832); g.fill();
+
+  function strokeGeo(set, style, lw) {
+    if (!set) return;
+    g.strokeStyle = style; g.lineWidth = lw;
+    for (var i = 0; i < set.length; i++) {
+      var lons = set[i][0], lats = set[i][1], started = false;
+      g.beginPath();
+      for (var j = 0; j < lons.length; j++) {
+        var p = P(lons[j], lats[j]);
+        if (!p[2]) { started = false; continue; }
+        if (!started) { g.moveTo(p[0], p[1]); started = true; }
+        else g.lineTo(p[0], p[1]);
+      }
+      g.stroke();
+    }
+  }
+  strokeGeo(typeof COAST !== "undefined" ? COAST : null,
+            "rgba(90,190,225,.75)", 0.9);
+  strokeGeo(typeof BORDERS0 !== "undefined" ? BORDERS0 : null,
+            "rgba(120,150,175,.40)", 0.6);
+
+  /* THE NIGHT SIDE, MEMOISED. It is a per-pixel inverse projection with two
+     trig calls a pixel, and it depends on the clock and the observer and on
+     NOTHING ELSE -- turning your head in the sky pane cannot move the
+     terminator. Recomputing it on every pointermove was most of what the
+     earth cost during a pan, for a picture that was identical each time. */
+  var sub = subsolar(T);
+  if (sub) {
+    var key = Math.round(T / 60) + "|" + OBS.lat.toFixed(2) + "|" +
+              OBS.lon.toFixed(2) + "|" + Math.round(w) + "x" + Math.round(h);
+    if (_nightKey !== key) {
+      _nightKey = key;
+      var dw = Math.ceil(w / 2), dh = Math.ceil(h / 2);
+      var tmp = document.createElement("canvas");
+      tmp.width = dw; tmp.height = dh;
+      var tg = tmp.getContext("2d");
+      var img = tg.createImageData(dw, dh);
+      var d = img.data;
+      for (var jj = 0; jj < dh; jj++) {
+        for (var ii = 0; ii < dw; ii++) {
+          var X = ((ii + 0.5) / dw * w - cx) / R;
+          var Y = -((jj + 0.5) / dh * h - cy) / R;
+          var r2 = X * X + Y * Y;
+          if (r2 > 1) continue;
+          var Z = Math.sqrt(1 - r2);
+          var la2 = Math.asin(Z * sf + Y * cf) * RAD;
+          var lo2 = clon + Math.atan2(X, Z * cf - Y * sf) * RAD;
+          var p1 = la2 * DEG, p2 = sub[0] * DEG, dl = (lo2 - sub[1]) * DEG;
+          var c = Math.sin(p1) * Math.sin(p2) +
+                  Math.cos(p1) * Math.cos(p2) * Math.cos(dl);
+          var altd = 90 - Math.acos(Math.max(-1, Math.min(1, c))) * RAD;
+          if (altd >= 0) continue;
+          var k = Math.min(1, -altd / 18);
+          var o2 = (jj * dw + ii) * 4;
+          d[o2] = 5; d[o2 + 1] = 8; d[o2 + 2] = 15;
+          d[o2 + 3] = (0.45 + 0.45 * k) * 255;
+        }
+      }
+      tg.putImageData(img, 0, 0);
+      _nightCanvas = tmp;
+    }
+    if (_nightCanvas) g.drawImage(_nightCanvas, 0, 0, w, h);
+    var ps = P(sub[1], sub[0]);
+    if (ps[2]) {
+      var gs = g.createRadialGradient(ps[0], ps[1], 0, ps[0], ps[1], 16);
+      gs.addColorStop(0, "rgba(255,246,214,.95)");
+      gs.addColorStop(1, "rgba(255,190,60,0)");
+      g.fillStyle = gs;
+      g.beginPath(); g.arc(ps[0], ps[1], 16, 0, 6.2832); g.fill();
+    }
+  }
+  g.strokeStyle = "rgba(0,191,255,.5)"; g.lineWidth = 1;
+  g.beginPath(); g.arc(cx, cy, R, 0, 6.2832); g.stroke();
+
+  /* THE OBSERVER, at the centre by construction. Drawn as a pin with the
+     direction the horizon camera is facing, so the two panes are visibly
+     the same scene: turn your head in the sky pane and the wedge on the
+     earth turns with it. */
+  g.save();
+  g.translate(cx, cy);
+  if (MODE === "horizon") {
+    g.rotate(LOOK.az * DEG);
+    g.fillStyle = "rgba(0,191,255,.22)";
+    g.beginPath(); g.moveTo(0, 0);
+    var half = LOOK.fov / 2 * DEG;
+    g.arc(0, 0, 46, -Math.PI / 2 - half, -Math.PI / 2 + half);
+    g.closePath(); g.fill();
+    g.rotate(-LOOK.az * DEG);
+  }
+  g.fillStyle = "#FF3B6B";
+  g.beginPath(); g.arc(0, 0, 4.5, 0, 6.2832); g.fill();
+  g.strokeStyle = "#fff"; g.lineWidth = 1.2; g.stroke();
+  g.restore();
+}
+
+/* =====================================================================
+   THE CARD, and what is worth saying about a body
+   ===================================================================== */
+function fmtAngle(v) { return v.toFixed(1) + "°"; }
+function compass(az) {
+  var names = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S",
+               "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+  return names[Math.round(az / 22.5) % 16];
+}
+function renderCard() {
+  var el = document.getElementById("c-body");
+  var nm = document.getElementById("c-name");
+  if (!SEL) {
+    nm.textContent = "Click a body";
+    el.innerHTML = '<span class="muted">Nothing selected.</span>';
+    return;
+  }
+  var b = LASTB.filter(function (x) { return x.name === SEL; })[0];
+  if (!b) {
+    nm.textContent = SEL;
+    el.innerHTML = '<span class="muted">Below the horizon just now.</span>';
+    return;
+  }
+  nm.textContent = b.name;
+  var rows = [
+    ["Altitude", fmtAngle(b.alt) + (b.alt < 0 ? "  (below)" : "")],
+    ["Azimuth", fmtAngle(b.az) + "  " + compass(b.az)],
+    ["RA / Dec", b.ra.toFixed(2) + " h  /  " + b.dec.toFixed(1) + "°"]
+  ];
+  if (b.mag !== undefined) rows.push(["Magnitude", b.mag.toFixed(1)]);
+  if (b.size !== undefined)
+    rows.push(["Apparent size", (b.size / 60).toFixed(1) + "′"]);
+  if (b.phase !== undefined)
+    rows.push(["Illuminated", b.phase.toFixed(0) + " %"]);
+  /* airmass is the number an observer actually acts on: how much
+     atmosphere is in the way, and therefore whether it is worth pointing
+     anything at yet */
+  if (b.alt > 3)
+    rows.push(["Airmass", (1 / Math.sin((b.alt + 244 / (165 + 47 *
+      Math.pow(b.alt, 1.1))) * DEG)).toFixed(2)]);
+  el.innerHTML = rows.map(function (r) {
+    return '<div class="rd"><i>' + r[0] + "</i><em>" + FB.esc(String(r[1])) +
+           "</em></div>";
+  }).join("");
+}
+
+/* What is up right now, brightest first -- the list you actually plan an
+   evening off, and clicking one aims the horizon camera at it. */
+function renderUpNext() {
+  var B = bodies(T, OBS).filter(function (b) { return b.alt > 0; });
+  B.sort(function (a, b) { return b.alt - a.alt; });
+  var html = '<div style="color:var(--dim);font-size:11px;' +
+             'text-transform:uppercase;letter-spacing:.6px">Up now</div>';
+  if (!B.length) html += '<div class="muted" style="font-size:11.5px">' +
+                         "Nothing above the horizon.</div>";
+  html += B.map(function (b) {
+    return '<div class="upn" data-b="' + FB.esc(b.name) + '"><i style="color:' +
+      b.color + '">' + FB.esc(b.name) + "</i><em>" + fmtAngle(b.alt) +
+      "  " + compass(b.az) + "</em></div>";
+  }).join("");
+  var el = document.getElementById("upnext");
+  el.innerHTML = html;
+  var rows = el.querySelectorAll(".upn");
+  for (var i = 0; i < rows.length; i++)
+    rows[i].addEventListener("click", function (ev) {
+      var nm = ev.currentTarget.getAttribute("data-b");
+      SEL = nm;
+      var b = LASTB.filter(function (x) { return x.name === nm; })[0];
+      if (b && MODE === "horizon") { LOOK.az = b.az; LOOK.alt = b.alt; }
+      redraw();
+    });
+}
+
+/* =====================================================================
+   THE RAIL -- the same idiom the Space & Astro globe wears, and the same
+   daylight strip: the Sun's altitude across the window AT THE OBSERVER,
+   so you can see where tonight is before you drag into it.
+   ===================================================================== */
+function tsUTC(t) {
+  var d = new Date(t * 1000);
+  function p2(n) { return (n < 10 ? "0" : "") + n; }
+  return d.getUTCDate() + " " +
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
+     "Oct", "Nov", "Dec"][d.getUTCMonth()] + " " +
+    p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + "Z";
+}
+var _stripKey = "";
+function railSync() {
+  var span = CK.step * (CK.n - 1);
+  var f = Math.max(0, Math.min(1, (T - CK.t0) / span));
+  var tr = document.getElementById("rtrack"), w = tr.clientWidth || 1;
+  document.getElementById("rthumb").style.left = (f * w) + "px";
+  document.getElementById("rnow").style.left =
+    ((CK.now - CK.t0) / span * w) + "px";
+  var dt = Math.round((T - CK.now) / 60);
+  var off = dt === 0 ? "now" : (dt > 0 ? "+" : "−") +
+    Math.floor(Math.abs(dt) / 60) + "h" +
+    (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "");
+  document.getElementById("rlab").textContent =
+    tsUTC(T) + "   (" + off + ")";
+  var key = OBS.lat.toFixed(1) + "," + OBS.lon.toFixed(1);
+  if (key !== _stripKey) {
+    _stripKey = key;
+    var stops = [], n = 110;
+    for (var i = 0; i < n; i++) {
+      var t = CK.t0 + span * i / (n - 1);
+      var a = sunAlt(t, OBS), col;
+      if (a >= 0) {
+        var gq = Math.min(1, a / 60);
+        col = "rgb(" + Math.round(120 + 135 * gq) + "," +
+              Math.round(92 + 138 * gq) + "," + Math.round(32 + 88 * gq) + ")";
+      } else {
+        var k = Math.min(1, -a / 18);
+        col = "rgb(" + Math.round(40 - 35 * k) + "," +
+              Math.round(58 - 50 * k) + "," + Math.round(90 - 75 * k) + ")";
+      }
+      stops.push(col + " " + (i / (n - 1) * 100).toFixed(1) + "%");
+    }
+    document.getElementById("rday").style.background =
+      "linear-gradient(90deg," + stops.join(",") + ")";
+  }
+}
+
+function redraw() {
+  /* NOT BEFORE THERE IS SOMETHING TO DRAW ON.
+
+     FB.fit sizes the backing store from getBoundingClientRect and floors it
+     at one pixel, so a draw that lands before the flex layout has settled
+     paints the whole sky into a 1x1 canvas which CSS then scales to the
+     full pane -- a few enormous horizontal bands of whatever colour was
+     last set. It is intermittent by nature (it depends on whether the first
+     frame beats layout) and it looks like a rendering bug rather than a
+     timing one, which is what made it worth pinning rather than papering
+     over: the fix is to not draw yet, and ask again next frame. */
+  var box = skycv.getBoundingClientRect();
+  if (box.width < 40 || box.height < 40) {
+    if (!redraw._waiting) {
+      redraw._waiting = true;
+      requestAnimationFrame(function () {
+        redraw._waiting = false;
+        redraw();
+      });
+    }
+    return;
+  }
+  drawSky();
+  drawEarth();
+  renderCard();
+  renderUpNext();
+  railSync();
+  document.getElementById("obs").textContent =
+    Math.abs(OBS.lat).toFixed(2) + "°" + (OBS.lat >= 0 ? "N" : "S") +
+    "  " + Math.abs(OBS.lon).toFixed(2) + "°" + (OBS.lon >= 0 ? "E" : "W");
+  var sa = sunAlt(T, OBS);
+  document.getElementById("suninfo").textContent =
+    "Sun " + sa.toFixed(1) + "° " +
+    (sa > 0 ? "up" : sa > -6 ? "civil" : sa > -12 ? "nautical"
+     : sa > -18 ? "astro" : "night");
+  document.getElementById("fovnote").textContent =
+    MODE === "horizon"
+      ? "looking " + compass(LOOK.az) + " " + LOOK.az.toFixed(0) +
+        "°  ·  " + LOOK.alt.toFixed(0) + "° up  ·  " +
+        LOOK.fov.toFixed(0) + "° field"
+      : "whole sky · zenith at centre";
+  document.getElementById("hint").textContent =
+    MODE === "horizon" ? "drag to look around · scroll to zoom"
+                       : "click a body · click the earth to move";
+}
+
+/* ---- looking around -------------------------------------------------- */
+(function wireSky() {
+  var el = document.getElementById("sky");
+  var down = null, moved = 0;
+  el.addEventListener("pointerdown", function (ev) {
+    down = [ev.clientX, ev.clientY, LOOK.az, LOOK.alt];
+    moved = 0;
+    el.className = "drag";
+    if (el.setPointerCapture) el.setPointerCapture(ev.pointerId);
+  });
+  el.addEventListener("pointermove", function (ev) {
+    if (!down || MODE !== "horizon") return;
+    var dx = ev.clientX - down[0], dy = ev.clientY - down[1];
+    moved = Math.max(moved, Math.abs(dx) + Math.abs(dy));
+    /* a drag of one screen width turns you by one field of view, which is
+       what makes the gesture feel like turning your head rather than
+       scrubbing a slider */
+    var perPx = LOOK.fov / Math.max(W, 1);
+    LOOK.az = ((down[2] - dx * perPx) % 360 + 360) % 360;
+    LOOK.alt = Math.max(-30, Math.min(88, down[3] + dy * perPx));
+    redraw();
+  });
+  function up(ev) {
+    if (down && moved < 5) pick(ev);
+    down = null; el.className = "";
+  }
+  el.addEventListener("pointerup", up);
+  el.addEventListener("pointercancel", function () { down = null; el.className = ""; });
+  el.addEventListener("wheel", function (ev) {
+    if (MODE !== "horizon") return;
+    LOOK.fov = Math.max(12, Math.min(120,
+      LOOK.fov * (ev.deltaY > 0 ? 1.12 : 1 / 1.12)));
+    redraw();
+    ev.preventDefault();
+  }, {passive: false});
+  /* clicking a body selects it; clicking empty sky clears */
+  function pick(ev) {
+    var r = skycv.getBoundingClientRect();
+    var mx = ev.clientX - r.left, my = ev.clientY - r.top;
+    var best = null, bd = 26 * 26;
+    for (var i = 0; i < LASTB.length; i++) {
+      var b = LASTB[i];
+      if (!b._px || !b._px[2]) continue;
+      var d2 = (b._px[0] - mx) * (b._px[0] - mx) +
+               (b._px[1] - my) * (b._px[1] - my);
+      if (d2 < bd) { bd = d2; best = b.name; }
+    }
+    SEL = best;
+    redraw();
+  }
+})();
+
+/* ---- moving the observer -------------------------------------------- */
+(function wireEarth() {
+  var el = document.getElementById("earthwrap");
+  function move(ev) {
+    var r = ecv.getBoundingClientRect();
+    var R = 0.42 * Math.min(r.width, r.height);
+    var X = (ev.clientX - r.left - r.width / 2) / R;
+    var Y = -(ev.clientY - r.top - r.height / 2) / R;
+    var rr = X * X + Y * Y;
+    if (rr > 1) return;
+    var Z = Math.sqrt(1 - rr);
+    var sf = Math.sin(OBS.lat * DEG), cf = Math.cos(OBS.lat * DEG);
+    var lat = Math.asin(Z * sf + Y * cf) * RAD;
+    var lon = OBS.lon + Math.atan2(X, Z * cf - Y * sf) * RAD;
+    OBS.lat = Math.max(-89.5, Math.min(89.5, lat));
+    OBS.lon = ((lon + 180) % 360 + 360) % 360 - 180;
+    _stripKey = "";                     /* the daylight strip is per place */
+    redraw();
+  }
+  var down = false;
+  el.addEventListener("pointerdown", function (ev) {
+    down = true;
+    if (el.setPointerCapture) el.setPointerCapture(ev.pointerId);
+    move(ev);
+  });
+  el.addEventListener("pointermove", function (ev) { if (down) move(ev); });
+  el.addEventListener("pointerup", function () { down = false; });
+  el.addEventListener("pointercancel", function () { down = false; });
+})();
+
+/* ---- the rail -------------------------------------------------------- */
+(function wireRail() {
+  var tr = document.getElementById("rtrack");
+  var down = false;
+  function seek(ev) {
+    var r = tr.getBoundingClientRect();
+    var f = Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1)));
+    T = CK.t0 + f * CK.step * (CK.n - 1);
+    redraw();
+  }
+  tr.addEventListener("pointerdown", function (ev) {
+    down = true;
+    if (tr.setPointerCapture) tr.setPointerCapture(ev.pointerId);
+    seek(ev);
+  });
+  tr.addEventListener("pointermove", function (ev) { if (down) seek(ev); });
+  tr.addEventListener("pointerup", function () { down = false; });
+  document.getElementById("r-now").addEventListener("click", function () {
+    T = CK.now; redraw();
+  });
+  /* PLAY runs the clock at a compressed rate rather than in real time: at
+     1x the sky is still, and the point of a play button here is to watch
+     the night turn. Ten minutes a frame is a whole night in ~15 s. */
+  var timer = null;
+  document.getElementById("r-play").addEventListener("click", function (ev) {
+    var b = ev.currentTarget;
+    if (timer) {
+      clearInterval(timer); timer = null;
+      b.textContent = "▶"; b.className = "";
+      return;
+    }
+    b.textContent = "❚❚"; b.className = "on";
+    timer = setInterval(function () {
+      T += 600;
+      if (T > CK.t0 + CK.step * (CK.n - 1)) T = CK.t0;
+      redraw();
+    }, 60);
+  });
+})();
+
+/* ---- the view switch and the layer rack ----------------------------- */
+function setMode(m) {
+  MODE = m;
+  document.getElementById("v-dome").className =
+    "btn" + (m === "dome" ? " on" : "");
+  document.getElementById("v-horizon").className =
+    "btn" + (m === "horizon" ? " on" : "");
+  redraw();
+}
+document.getElementById("v-dome").addEventListener("click", function () {
+  setMode("dome");
+});
+document.getElementById("v-horizon").addEventListener("click", function () {
+  setMode("horizon");
+});
+(function wireLayers() {
+  var bs = document.querySelectorAll("#tools .btn[data-layer]");
+  for (var i = 0; i < bs.length; i++)
+    bs[i].addEventListener("click", function (ev) {
+      var k = ev.currentTarget.getAttribute("data-layer");
+      LY[k] = !LY[k];
+      ev.currentTarget.className = "btn" + (LY[k] ? " on" : "");
+      redraw();
+    });
+})();
+window.addEventListener("keydown", function (ev) {
+  if (ev.key === "d") setMode("dome");
+  else if (ev.key === "h") setMode("horizon");
+  else if (ev.key === "n") { T = CK.now; redraw(); }
+});
+
+/* ---- startup --------------------------------------------------------- */
+var m = D.meta || {};
+document.getElementById("h-title").textContent = m.title || "Live Sky";
+document.getElementById("h-sub").textContent = m.subtitle || "";
+document.getElementById("h-stamp").textContent = m.stamp || "";
+document.getElementById("status").textContent =
+  ((D.field && D.field.ra ? D.field.ra.length + D.stars.ra.length
+                          : D.stars.ra.length) + " stars") +
+  (D.field && D.field.limit ? " to mag " + D.field.limit.toFixed(1) : "") +
+  " · " + D.asterisms.length + " asterisms · " +
+  D.dso.length + " deep-sky · " + (D.planets.length + 2) + " bodies · " +
+  "D dome · H horizon · N now";
+/* WHERE THE HORIZON VIEW OPENS LOOKING.
+
+   Not due south at 20 degrees, which is where it started and which on a
+   given evening is as likely as not to be a rectangle of empty sky. The
+   camera is aimed at the most interesting thing actually UP: the Moon if
+   it is up (it is the one body whose position people are usually asking
+   about), otherwise the brightest planet, otherwise the brightest star,
+   and only failing all of that does it fall back to south. Whatever it
+   picks is also selected, so the card opens with something in it. */
+(function aim() {
+  var B = bodies(T, OBS).filter(function (b) { return b.alt > 5; });
+  var pick = null;
+  for (var i = 0; i < B.length; i++)
+    if (B[i].kind === "moon") pick = B[i];
+  if (!pick) {
+    B.sort(function (a, b) {
+      return (a.mag === undefined ? 99 : a.mag) -
+             (b.mag === undefined ? 99 : b.mag);
+    });
+    pick = B[0] || null;
+  }
+  if (!pick) {
+    /* nothing of ours is up -- aim at the brightest star that is */
+    var S = D.stars, best = null, bm = 99;
+    for (var j = 0; j < S.ra.length; j++) {
+      if (S.mag[j] >= bm) continue;
+      var aa = altaz(S.ra[j], S.dec[j], T, OBS);
+      if (aa[1] < 10) continue;
+      bm = S.mag[j]; best = {az: aa[0], alt: aa[1], name: S.name[j]};
+    }
+    pick = best;
+  }
+  if (pick) {
+    LOOK.az = pick.az;
+    LOOK.alt = Math.max(8, Math.min(70, pick.alt));
+    if (pick.kind) SEL = pick.name;
+  }
+})();
+setMode("horizon");
+FB.onResize(redraw);
+})(); }
+</script>
+</body>
+</html>

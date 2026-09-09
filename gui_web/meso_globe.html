@@ -34,6 +34,36 @@
                     border:1px solid rgba(0,191,255,.35); border-radius:4px;
                     line-height:1; padding:4px 9px; cursor:pointer; }
   #animbar button:hover { background:#15455c; }
+  /* THE TIME RAIL -- the animation bar's idiom, one floor up, for the one
+     thing on this viewer that is continuous rather than a frame index.
+     The loop bar steps between pictures that exist; this slides a
+     terminator whose position is arithmetic, so it wears a plain rail and
+     no frame counter. Bottom-anchored above #animbar so a page with both
+     stacks them rather than covering one with the other. */
+  #timerail { position:absolute; left:0; right:0; bottom:0; display:none;
+              z-index:6; font-family:'DejaVu Sans Mono',Consolas,monospace;
+              background:rgba(8,19,31,.96);
+              border-top:1px solid rgba(0,191,255,.25);
+              padding:4px 8px; align-items:center; gap:8px; }
+  #timerail.on { display:flex; }
+  #trlab { font-size:11px; color:#cfeef7; white-space:nowrap;
+           min-width:210px; }
+  #trtrack { position:relative; flex:1 1 auto; height:16px; border-radius:8px;
+             background:linear-gradient(90deg,#0b1b2a,#123049,#0b1b2a);
+             box-shadow:inset 0 1px 2px rgba(0,0,0,.5); cursor:pointer; }
+  /* the daylight the rail is scrubbing, drawn INTO the rail: a strip of
+     the Sun's altitude at the spot under the cursor, so the reader can
+     see where dawn and dusk are before dragging to them */
+  #trday { position:absolute; inset:0; border-radius:8px; overflow:hidden; }
+  #trnow { position:absolute; top:-2px; width:2px; height:20px;
+           background:rgba(255,225,120,.75); margin-left:-1px; }
+  #trthumb { position:absolute; top:-1px; width:12px; height:18px;
+             border-radius:7px; background:#f4fbfd; border:1px solid #0a5b6e;
+             margin-left:-6px; }
+  #timerail button { background:#0f2a3a; color:#cfeef7; font-size:11px;
+                     border:1px solid rgba(0,191,255,.35); border-radius:4px;
+                     line-height:1; padding:3px 8px; cursor:pointer; }
+  #timerail button:hover { background:#15455c; }
   #animcount { min-width:44px; text-align:center; background:#f4fbfd;
                color:#083241; border-radius:9px; font-size:11px;
                padding:2px 6px; }
@@ -155,6 +185,12 @@
   <div id="skbar" class="closed"></div>
   <input id="sktext" spellcheck="false">
   <div id="hud">move the pointer over the map</div>
+  <div id="timerail">
+    <span id="trlab"></span>
+    <div id="trtrack"><div id="trday"></div><div id="trnow"></div>
+      <div id="trthumb"></div></div>
+    <button id="trnowb" title="back to the hour this was built for">now</button>
+  </div>
   <div id="animbar">
     <div id="animtop"></div>
     <div id="animrow">
@@ -216,7 +252,8 @@
      painted, because two of them ship and painting both would stack an SST
      map under a shear map and call the result neither. */
   var SG = null, GT = null;
-  var LY = {env: "sst", iso: true, storms: true, invest: true, hist: true,
+  var LY = {env: "sst", sun: true, iso: true, storms: true, invest: true,
+            hist: true,
             fcst: true, cone: true, r34: true, det: false, ens: false,
             cons: false, radii: false, fradii: false,
             /* what a forecast dot says beside it, and which thresholds the
@@ -3439,6 +3476,22 @@
      something for it to switch: no genesis areas today means no genesis
      row, and a page whose shear field failed to build says so with a dead
      entry rather than a switch that does nothing. */
+  /* The payload's switched field set, in the BUILDER's order: [key, label]
+     sorted by layer_rank. The tiles themselves are sorted by area for
+     painting, so reading the menu off them directly would let whichever
+     field covers more of the planet decide what the menu says first.
+     Shared by the storm page's rack and the plain layered page's. */
+  function layerRows() {
+    var out = [], i;
+    for (i = 0; i < (D && D.tiles ? D.tiles.length : 0); i++)
+      if (D.tiles[i].layer)
+        out.push([D.tiles[i].layer,
+                  D.tiles[i].layer_label || D.tiles[i].layer,
+                  D.tiles[i].layer_rank == null ? 99 : D.tiles[i].layer_rank]);
+    out.sort(function (a, b) { return a[2] - b[2]; });
+    return out;
+  }
+
   /* Which environment layer is actually on the map. LY.env is intent; a
      payload that has not built that field yet paints terrain, and the rack
      must say terrain rather than showing a field nobody can see. */
@@ -3472,13 +3525,40 @@
        and a second control for the same thing is a control that can
        disagree with the first. */
     if (!SG) {
+      /* A LAYERED page switches fields with a radio, not a checkbox. The
+         Space & Astro globe carries aurora, MUF, foF2 and D-RAP together
+         and paints one, exactly as the storm globe carries SST and shear
+         -- so it gets the storm page's Environment menu rather than the
+         stitch page's single "Field fill" tick, and for the storm page's
+         stated reason: "None (terrain)" IS the fill switch there, and a
+         second control for the same thing is a control that can disagree
+         with the first. */
+      var envs = layerRows();
+      if (envs.length) {
+        rows.push(["grp", "Fields"]);
+        rows.push(["radio", "env", "none", "None (terrain)", 1]);
+        for (q = 0; q < envs.length; q++)
+          rows.push(["radio", "env", envs[q][0], envs[q][1], 1]);
+        /* the isoline row belongs to whichever field is up -- band edges
+           on MUF, absorption edges on D-RAP, nothing on aurora */
+        var nI = 0, iName = "Contours";
+        for (q = 0; q < D.tiles.length; q++)
+          if (D.tiles[q].layer === effEnv() && (D.tiles[q].iso || []).length) {
+            nI = D.tiles[q].iso.length;
+            iName = D.tiles[q].iso_label || "Contours";
+          }
+        rows.push(["check", "iso", null, iName, nI]);
+      }
+      if (SUN)
+        rows.push(["check", "sun", null, "\u2600 Day / night", 1]);
       rows.push(["grp", "Map"]);
       /* Only where there IS a fill to switch: a stitch page's picture
          tiles are rendered charts and this cannot reach into them. */
       var painted = 0;
       for (q = 0; q < (D && D.tiles ? D.tiles.length : 0); q++)
         if (!D.tiles[q].img) painted++;
-      rows.push(["check", "fill", null, "Field fill", painted]);
+      if (!envs.length)
+        rows.push(["check", "fill", null, "Field fill", painted]);
       if (haveGeo("ROADS", typeof ROADS === "undefined" ? null : ROADS))
         rows.push(["check", "roads", null, "Roads (zoom in)", 1]);
       /* only where an instrument has actually pushed boxes: a page nobody
@@ -3555,13 +3635,7 @@
        rather than the order the tiles happen to sit in -- they are sorted
        by area for painting, which put the ocean at the bottom of the menu
        because OISST stops at 80 degrees and the GFS subset reaches 85. */
-    var envs = [];
-    for (var i = 0; i < (D.tiles || []).length; i++)
-      if (D.tiles[i].layer)
-        envs.push([D.tiles[i].layer,
-                   D.tiles[i].layer_label || D.tiles[i].layer,
-                   D.tiles[i].layer_rank == null ? 99 : D.tiles[i].layer_rank]);
-    envs.sort(function (a, b) { return a[2] - b[2]; });
+    var envs = layerRows(), i;
     var nEns = 0, nDet = 0, nCons = 0, nCone = 0, nRad = 0, nInv = 0;
     var nR34 = 0, nFRad = 0;
     for (i = 0; i < SG.length; i++) {
@@ -3849,6 +3923,267 @@
     _fineT = setTimeout(function () { _fineT = null; draw(); }, 140);
   }
 
+  /* ================= THE TERMINATOR =====================================
+     Where the Sun is up, and how far under it is where it is not.
+
+     ON THIS PAGE IT IS NOT DECORATION. D-region absorption is a DAYSIDE
+     effect and the auroral oval is a nightside one, so the line between
+     them is the thing that makes the other layers legible against each
+     other -- switch from HF blackout to aurora and the same curve is what
+     you are reading both against.
+
+     WHERE THE ASTRONOMY COMES FROM. Not from a series expansion here:
+     fb_space_web samples the subsolar point with PyEphem, the one
+     ephemeris this app has, and ships a TABLE -- lat/lon every ten
+     minutes across two days. All this does is walk it. That is the same
+     split the fields go through (Python computes, the browser draws), and
+     it is what lets the scrub go anywhere in the window without asking
+     Python anything.
+
+     The table's longitude is UNWRAPPED (it decreases without bound at a
+     quarter-degree a minute), so interpolating never crosses a seam; the
+     wrap happens after, on the answer. */
+  var SUN = null;         /* the payload's subsolar track */
+  var SUN_T = 0;          /* the instant on screen, epoch seconds */
+  var _nightCv = document.createElement("canvas");
+  /* The drawn sun map's own tiers (astro._SUNMAP_NIGHT_TIERS), so the page
+     and the poster shade the same twilight the same amount. Read as: at or
+     above `alt` degrees of solar altitude, this tint at this alpha. */
+  var NIGHT_TIERS = [[0, 0, 0, 0, 0],
+                     [-6, 41, 61, 92, 0.55],
+                     [-12, 23, 38, 64, 0.70],
+                     [-18, 10, 20, 38, 0.82],
+                     [-90, 5, 8, 15, 0.92]];
+
+  /* Where the Sun is overhead at `t`, walking the table. Outside it, the
+     nearest end -- a scrub cannot leave the window, but a page left open
+     past midnight can, and the honest answer there is the edge of what
+     was built rather than an extrapolation nobody computed. */
+  function sunAt(t) {
+    if (!SUN || !SUN.sub || !SUN.sub.length) return null;
+    var n = SUN.sub.length;
+    var f = (t - SUN.t0) / SUN.step;
+    if (f <= 0) return [SUN.sub[0][0], wrapLon(SUN.sub[0][1])];
+    if (f >= n - 1) return [SUN.sub[n - 1][0], wrapLon(SUN.sub[n - 1][1])];
+    var i = f | 0, w = f - i, a = SUN.sub[i], b = SUN.sub[i + 1];
+    return [a[0] + (b[0] - a[0]) * w, wrapLon(a[1] + (b[1] - a[1]) * w)];
+  }
+  function wrapLon(x) { return ((x + 180) % 360 + 360) % 360 - 180; }
+
+  /* The Sun's altitude at a spot, given where it is overhead: the angular
+     distance from the subsolar point, subtracted from 90. Pure spherical
+     trig on a position Python already worked out. */
+  function sunAlt(lon, lat, sub) {
+    var p1 = lat * DEG, p2 = sub[0] * DEG, dl = (lon - sub[1]) * DEG;
+    var c = Math.sin(p1) * Math.sin(p2) +
+            Math.cos(p1) * Math.cos(p2) * Math.cos(dl);
+    if (c > 1) c = 1; else if (c < -1) c = -1;
+    return 90 - Math.acos(c) / DEG;
+  }
+
+  /* The night wash, as a post-pass over whatever the field left.
+
+     A POST-PASS, and not a branch inside the two pixel loops, for one
+     reason: there are four of those branches (flat by value, ortho by
+     value, ortho off the composite sheet, and the stitch page's blit) and
+     a shading that had to be threaded through all four would be four
+     places to get the same gradient wrong. Inverse-projecting the screen
+     through invPT is projection-agnostic by construction -- the sphere,
+     the flat sector and both polar discs come out right with no cases.
+
+     Drawn COARSE and scaled up. The terminator gradient is eighteen
+     degrees of altitude wide, which is hundreds of screen pixels at any
+     zoom this viewer offers, so a quarter-resolution pass is smoother
+     than the screen can resolve and costs a sixteenth of the inversions. */
+  var NIGHT_STEP = 4;
+  function drawNight() {
+    if (!LY.sun || !SUN) return;
+    var sub = sunAt(SUN_T);
+    if (!sub) return;
+    var dw = Math.max(2, Math.ceil(W / NIGHT_STEP));
+    var dh = Math.max(2, Math.ceil(H / NIGHT_STEP));
+    _nightCv.width = dw; _nightCv.height = dh;
+    var g = _nightCv.getContext("2d");
+    var img = g.createImageData(dw, dh), d = img.data;
+    for (var j = 0; j < dh; j++) {
+      var py = (j + 0.5) / dh * H;
+      for (var i = 0; i < dw; i++) {
+        var ll = invPT((i + 0.5) / dw * W, py);
+        if (!ll) continue;                    /* off the globe */
+        var a = sunAlt(ll[0], ll[1], sub);
+        if (a >= 0) continue;                 /* daylit; leave it alone */
+        /* the tier this altitude falls in, and how far through it -- the
+           bands are eased rather than stepped so the wash reads as dusk
+           and not as four painted rings */
+        var k = 1;
+        while (k < NIGHT_TIERS.length - 1 && a < NIGHT_TIERS[k][0]) k++;
+        var t0 = NIGHT_TIERS[k - 1], t1 = NIGHT_TIERS[k];
+        var w = (t0[0] - a) / (t0[0] - t1[0]);
+        if (w < 0) w = 0; else if (w > 1) w = 1;
+        var o = (j * dw + i) * 4;
+        d[o] = t0[1] + (t1[1] - t0[1]) * w;
+        d[o + 1] = t0[2] + (t1[2] - t0[2]) * w;
+        d[o + 2] = t0[3] + (t1[3] - t0[3]) * w;
+        d[o + 3] = (t0[4] + (t1[4] - t0[4]) * w) * 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    /* HOW HARD THE WASH LANDS DEPENDS ON WHAT IS UNDER IT, and the two
+       cases are genuinely different maps.
+
+       With NO field up, the page IS a sun map: night is the subject, and
+       it gets the drawn product's own opacity (the tiers above are
+       astro._SUNMAP_NIGHT_TIERS unmodified).
+
+       With a field up, night is CONTEXT for it -- and on the drawn aurora
+       chart the twilight shading goes UNDER the probability fill for
+       exactly this reason: the oval is a nightside phenomenon, so a wash
+       at sun-map strength dims the one thing you switched the layer on to
+       see. The architecture here paints the field as one composed blit, so
+       "under" is not available; the equivalent is to let the wash through
+       at a fraction, chosen so the terminator is still unmistakable and
+       the fill still reads at something close to its ramp. */
+    ctx.globalAlpha = (LY.env === "none" || !T.length) ? 1.0 : 0.45;
+    ctx.drawImage(_nightCv, 0, 0, W, H);
+    ctx.restore();
+  }
+
+  /* The subsolar point itself: a small sun where it is directly overhead,
+     because "noon is HERE" is the one thing the wash cannot say. */
+  function drawSubsolar() {
+    if (!LY.sun || !SUN) return;
+    var sub = sunAt(SUN_T);
+    if (!sub) return;
+    var p = PT(sub[1], sub[0]);
+    if (!p[2]) return;                        /* round the back */
+    ctx.save();
+    var gr = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], 22);
+    gr.addColorStop(0, "rgba(255,246,214,0.95)");
+    gr.addColorStop(0.35, "rgba(255,208,90,0.45)");
+    gr.addColorStop(1, "rgba(255,190,60,0)");
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.arc(p[0], p[1], 22, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = "#FFF3C4";
+    ctx.beginPath(); ctx.arc(p[0], p[1], 4.5, 0, 6.2832); ctx.fill();
+    ctx.strokeStyle = "rgba(20,16,4,0.85)"; ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /* ---- the rail that moves the terminator -----------------------------
+     A CONTINUOUS control, unlike the loop bar it sits above: the loop
+     steps between frames that were built, this slides an instant through
+     a window where every position is computable. So it has a rail and a
+     readout and no frame counter -- there is nothing to count.
+
+     What it moves is SUN_T and nothing else. The fields on the globe are
+     a nowcast for one hour and do not travel with it; the terminator
+     does, which is the honest half of the question "will it be dark over
+     Reykjavik when this oval gets there". The label says both times when
+     they differ so the map can never quietly claim to be one time. */
+  function trEl(id) { return document.getElementById(id); }
+  function tsUTC(t) {
+    var d = new Date(t * 1000);
+    function p2(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getUTCDate() + " " +
+           ["Jan","Feb","Mar","Apr","May","Jun",
+            "Jul","Aug","Sep","Oct","Nov","Dec"][d.getUTCMonth()] + " " +
+           p2(d.getUTCHours()) + p2(d.getUTCMinutes()) + "Z";
+  }
+  function timeRailSync() {
+    var bar = trEl("timerail");
+    if (!bar) return;
+    if (!SUN) { bar.className = ""; return; }
+    bar.className = "on";
+    var span = SUN.step * (SUN.sub.length - 1);
+    var f = span > 0 ? (SUN_T - SUN.t0) / span : 0.5;
+    f = Math.max(0, Math.min(1, f));
+    var tr = trEl("trtrack"), w = tr.clientWidth || 1;
+    trEl("trthumb").style.left = (f * w) + "px";
+    var nowf = span > 0 ? ((SUN.now || SUN.t0) - SUN.t0) / span : 0.5;
+    trEl("trnow").style.left = (Math.max(0, Math.min(1, nowf)) * w) + "px";
+    var dt = Math.round((SUN_T - (SUN.now || SUN.t0)) / 60);
+    var off = dt === 0 ? "now"
+              : (dt > 0 ? "+" : "−") +
+                Math.floor(Math.abs(dt) / 60) + "h" +
+                (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "");
+    trEl("trlab").textContent = "☀ " + tsUTC(SUN_T) + "  (" + off + ")";
+    trDayStrip();
+  }
+  /* The rail's own daylight strip: the Sun's altitude across the window
+     AT THE POINT THE MAP IS CENTRED ON, as a gradient behind the thumb.
+     It answers "where in this window is it dark HERE" without dragging
+     through it, which is the whole reason to scrub. Rebuilt when the
+     camera moves, which is why it is cheap: 96 samples of arithmetic. */
+  var _trStripKey = "";
+  function trDayStrip() {
+    if (!SUN) return;
+    var lat = (mode === "flat") ? (view.lat0 + view.lat1) / 2 : O.clat;
+    var lon = (mode === "flat") ? (view.lon0 + view.lon1) / 2 : O.clon;
+    var key = Math.round(lat) + "," + Math.round(lon);
+    if (key === _trStripKey) return;
+    _trStripKey = key;
+    var n = 96, stops = [], span = SUN.step * (SUN.sub.length - 1);
+    for (var i = 0; i < n; i++) {
+      var t = SUN.t0 + span * i / (n - 1);
+      var sub = sunAt(t);
+      var a = sub ? sunAlt(lon, lat, sub) : -90;
+      /* the rail's own miniature of the map's wash, same tiers */
+      var k = 1, col;
+      if (a >= 0) {
+        var g = Math.min(1, a / 60);
+        col = "rgb(" + Math.round(120 + 135 * g) + "," +
+              Math.round(90 + 140 * g) + "," + Math.round(30 + 90 * g) + ")";
+      } else {
+        while (k < NIGHT_TIERS.length - 1 && a < NIGHT_TIERS[k][0]) k++;
+        var t0 = NIGHT_TIERS[k - 1], t1 = NIGHT_TIERS[k];
+        var w2 = (t0[0] - a) / (t0[0] - t1[0]);
+        if (w2 < 0) w2 = 0; else if (w2 > 1) w2 = 1;
+        col = "rgb(" + Math.round(t0[1] + (t1[1] - t0[1]) * w2) + "," +
+              Math.round(t0[2] + (t1[2] - t0[2]) * w2) + "," +
+              Math.round(t0[3] + (t1[3] - t0[3]) * w2) + ")";
+      }
+      stops.push(col + " " + (i / (n - 1) * 100).toFixed(1) + "%");
+    }
+    trEl("trday").style.background =
+      "linear-gradient(90deg," + stops.join(",") + ")";
+  }
+  function trSeekAt(ev) {
+    if (!SUN) return;
+    var tr = trEl("trtrack"), r = tr.getBoundingClientRect();
+    var f = Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1)));
+    SUN_T = SUN.t0 + f * SUN.step * (SUN.sub.length - 1);
+    timeRailSync();
+    draw();
+  }
+  (function timeRailWire() {
+    var tr = trEl("trtrack");
+    if (!tr) return;
+    var dragging = false;
+    tr.addEventListener("pointerdown", function (ev) {
+      dragging = true;
+      if (tr.setPointerCapture) tr.setPointerCapture(ev.pointerId);
+      trSeekAt(ev);
+    });
+    tr.addEventListener("pointermove", function (ev) {
+      if (dragging) trSeekAt(ev);
+    });
+    tr.addEventListener("pointerup", function () { dragging = false; });
+    tr.addEventListener("pointercancel", function () { dragging = false; });
+    trEl("trnowb").addEventListener("click", function () {
+      if (!SUN) return;
+      SUN_T = SUN.now || SUN.t0;
+      timeRailSync();
+      draw();
+    });
+    /* the strip is drawn for where the camera is looking, so a spin
+       redraws it -- keyed, so a spin that stays over the same degree
+       costs one string compare */
+    window.addEventListener("resize", function () { timeRailSync(); });
+  })();
+
   function draw() {
     W = cv.width; H = cv.height;
     syncProj();                /* the camera's trig, once for the frame */
@@ -3887,6 +4222,13 @@
         drawOverlayBlit();
       }
     }
+
+    /* THE NIGHT GOES OVER THE FIELD AND UNDER EVERYTHING ELSE. Over,
+       because a fill that ignored the terminator would say the aurora is
+       equally readable at local noon; under, because coastlines, the
+       graticule and the labels are how you locate what the wash is
+       telling you, and shading those out defeats it. */
+    drawNight();
 
     var vspan = spanNow();
 
@@ -4595,6 +4937,8 @@
        page the systems ARE the subject and nothing may be drawn across
        them. Inert on a mesoanalysis payload. */
     drawStorms(vspan);
+    /* where the Sun is straight up, over the map and under the ink */
+    drawSubsolar();
     /* the analyst's ink, over everything: an annotation exists to be read
        across whatever it was drawn about, and it clips with the disc */
     drawSketch();
@@ -4604,6 +4948,7 @@
     drawOvKeys();
     drawWatermark();
     animBarSync();
+    trDayStrip();
   }
 
   /* ---- the overlay colorbars ------------------------------------------
@@ -6171,7 +6516,15 @@
        but a page with no tiles at all (the Satellite & Radar globe, a
        storm build's first stage) has no analysis for them to be a legend
        OF, and wore a key for four things that are not on the map. */
-    var jets = (D.tiles || []).length > 0;
+    var jets = false;
+    /* ...and "has tiles" was the wrong test for it. It stood while every
+       tiled payload WAS a jet analysis; the Space & Astro globe is four
+       tiles of aurora and ionosphere with not an axis on it, and wore a
+       key for four classes of jet that were nowhere on the map. Gate it
+       on the axes themselves, exactly as the trough/ridge chips below are
+       gated on theirs. */
+    for (var jt2 = 0; jt2 < (D.tiles || []).length; jt2++)
+      if ((D.tiles[jt2].axes || []).length) { jets = true; break; }
     /* trough/ridge chips only when THIS payload traced axes — a page
        without them must not wear a key for lines it does not have */
     var waves = false;
@@ -6457,6 +6810,14 @@
        gone off the board (see selStorm). */
     renderVitals();
     BARE_RELIEF = !!(D.meta && D.meta.bare_relief);
+    /* The subsolar track, if the builder shipped one. The clock opens on
+       the instant the page was BUILT for rather than on the reader's wall
+       clock: the fields are a nowcast valid then, and a terminator drawn
+       for "now" over an aurora grid from twenty minutes ago would be two
+       times on one map. The scrub is what moves it off that. */
+    SUN = (D.meta && D.meta.sun) ? D.meta.sun : null;
+    if (SUN && !SUN_T) SUN_T = SUN.now || SUN.t0;
+    timeRailSync();
     /* ---- which environment field is up, across a staged rebuild -------
        The build ships TWICE: the systems first with no fields at all, the
        fields folded in a minute later. So a payload with no layered tiles
@@ -6474,10 +6835,12 @@
        writes it. A payload with no fields leaves it alone; buildTiles
        simply matches no tile and the map is terrain until the fields
        land. The rack shows what is actually PAINTED (see effEnv). */
-    if (SG) {
-      var avail = [];
-      for (var q1 = 0; q1 < D.tiles.length; q1++)
-        if (D.tiles[q1].layer) avail.push(D.tiles[q1].layer);
+    {
+      /* Any LAYERED payload, not a storm one only: the Space & Astro globe
+         is four fields and no storms, and gating this on SG left it opening
+         on bare terrain with every field switched off. */
+      var avail = [], _lr = layerRows();
+      for (var q1 = 0; q1 < _lr.length; q1++) avail.push(_lr[q1][0]);
       if (avail.length) {
         if (_envWanted && avail.indexOf(_envWanted) >= 0) {
           LY.env = _envWanted;                  /* their pick is back */
@@ -6490,6 +6853,9 @@
              opening fill would otherwise be decided by which field
              happened to cover more of the planet. The water is what a
              tropical map is read over. */
+          /* ...and where there is no ocean to prefer, the BUILDER's own
+             first rung: avail is layer_rank order, so the page opens on
+             the field its author put first (aurora, on the space globe). */
           LY.env = avail.indexOf("sst") >= 0 ? "sst" : avail[0];
         }
       }

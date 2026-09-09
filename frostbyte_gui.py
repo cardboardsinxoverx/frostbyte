@@ -1770,6 +1770,11 @@ SCRIPT_FILES = {
     "arctic_polar": "arctic_polar.py",
     "space_wx": "space_wx.py",
     "radio_hf": "radio_hf.py",
+    # The Space & Astro tab's browser-side halves. Same feeds and same
+    # colormaps as the two above; what changes is that the answer is a page
+    # you can spin, scrub and query rather than a PNG. See fb_space_web.
+    "space_web": "fb_space_web.py",
+    "space_sky": "fb_space_sky.py",
     "severe14": "severe_outlook.py",
     "fcst_maps": "forecast_maps.py",
     "trop_atl": "tropical_atl.py",
@@ -24986,6 +24991,19 @@ class WeatherLauncherApp(QMainWindow):
             "the world, so it IGNORES the Location box — and the Date/Time "
             "boxes are read as UTC, not local.")
         r.addWidget(sunmap_b)
+        # The same sky in a browser pane, and the one thing the Qt panel
+        # cannot do: MOVE. Click the earth beside the dome and the whole sky
+        # re-solves for that spot, and the horizon view puts you on the
+        # ground looking at it rather than over it.
+        skyweb_b = _btn("🔭 Sky (web)", self.on_run_space_sky,
+                        width=118, kind="outline")
+        skyweb_b.setToolTip(
+            "The sky as a page: a first-person HORIZON you pan with the "
+            "mouse (drag to look around, scroll to zoom) or the whole-sky "
+            "DOME, an earth beside it you click to move the observer, and "
+            "one time rail that drives both. Ignores the Location box — the "
+            "observer is set on the globe.")
+        r.addWidget(skyweb_b)
         self._specialty_named_rows["astro"] = r.parentWidget()
 
         spacewx.addWidget(_section_header(
@@ -25006,6 +25024,20 @@ class WeatherLauncherApp(QMainWindow):
         r.addWidget(self.spacewx_lon0)
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_space_wx, width=60))
+        # The polar discs, on a sphere you can spin off. The same OVATION
+        # grid the PNG projects — plus MUF, foF2 and D-RAP as switchable
+        # layers over the same coastlines, because "is the aurora coming"
+        # and "is the D region eating 40 m" are one solar event read two
+        # ways and they belong on one map.
+        aurora_globe_b = _btn("🌍 Globe", self.on_run_space_globe,
+                              width=92, kind="outline")
+        aurora_globe_b.setToolTip(
+            "Aurora, MUF(3000), foF2 and HF blackout as switchable layers on "
+            "one spinnable earth, with the day/night terminator on a time "
+            "rail. N / S give you the polar discs this row renders as PNGs — "
+            "and you can spin off them. Ignores the hemisphere and lat/lon "
+            "boxes: the camera is the picker.")
+        r.addWidget(aurora_globe_b)
         self._specialty_aurora_row = r.parentWidget()
 
         # Row 2 — space-weather charts (space_wx.py swx dashboard / bands panel).
@@ -25017,6 +25049,15 @@ class WeatherLauncherApp(QMainWindow):
                            "bands = HF band conditions"))
         r.addStretch(1)
         r.addWidget(_btn("Generate", self.on_run_space_wx_chart, width=60))
+        swxweb_b = _btn("📈 Dashboard (web)", self.on_run_space_dash,
+                        width=156, kind="outline")
+        swxweb_b.setToolTip(
+            "Every feed on ONE clock: X-ray, Kp, solar wind and protons "
+            "stacked on a shared time axis, so a flare and the protons and "
+            "the Bz turn that followed it line up by eye. Hover for the "
+            "numbers, drag across a panel to zoom every panel to that "
+            "window. Band conditions and the solar indices below.")
+        r.addWidget(swxweb_b)
 
         # Row 3 — global HF propagation nowcast maps (radio_hf.py).
         r = _hrow(spacewx, flow=True)
@@ -25255,6 +25296,43 @@ class WeatherLauncherApp(QMainWindow):
             return
         self._spawn_job([sys.executable, script_name, product],
                         output_image_name="DYNAMIC_CONUS")
+
+    # --- Space & Astro, in the browser --------------------------------------
+    # Three pages out of four rows, and the split is the DATA's (see
+    # fb_space_web's header): the geographic fields go on one globe, the
+    # time series get a dashboard, the sky gets a dome and a horizon. All
+    # three land through the ordinary job card — the builders print the
+    # "🌐 Interactive:" marker, so the card grows a button that opens the
+    # page in the in-app browser pane like every other emitted viewer.
+    def _space_web_dir(self):
+        """Where the Space & Astro pages are built. The preview scratch,
+        dated, exactly as the mesoanalysis globe does it: these are nowcasts
+        with a shelf life of an hour, and 💾 on the viewer is what promotes
+        one into the output tree."""
+        d = os.path.join(PREVIEW_ROOT, "space",
+                         datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _space_web_job(self, key, args):
+        script = SCRIPT_FILES.get(key)
+        if not (script and os.path.exists(script)):
+            self._error(f"Script not found: {script}")
+            return
+        self._spawn_job([sys.executable, script, self._space_web_dir()]
+                        + list(args))
+
+    def on_run_space_globe(self):
+        """Aurora + HF propagation + the terminator, as one layered globe."""
+        self._space_web_job("space_web", [])
+
+    def on_run_space_dash(self):
+        """The space-weather feeds as a live dashboard page."""
+        self._space_web_job("space_web", ["swx"])
+
+    def on_run_space_sky(self):
+        """The sky as a dome and a first-person horizon, with the earth."""
+        self._space_web_job("space_sky", [])
 
     def on_run_radio_hf(self):
         # Global HF propagation nowcast maps (radio_hf.py; keyless kc2g/SWPC).

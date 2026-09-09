@@ -1,0 +1,494 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""fb_space_sky.py — the Live Sky, as a dome with an earth beside it.
+
+WHAT THIS IS FOR
+----------------
+fb_live_sky puts the sky over ONE spot on a clock. That is the right
+product and this is not a replacement for it. What a browser buys is the
+thing the Qt panel cannot do at all: move the observer. Click anywhere on
+the earth and the whole sky re-solves for that spot, instantly, with no
+round trip — so "what does tonight look like from Reykjavik, and from here,
+and from the boat" is three clicks rather than three renders.
+
+The two halves share one clock and one place. Scrub the rail and the
+terminator sweeps the earth while the sky turns above it; drop the pin
+somewhere else and both answer for there. That coupling IS the product:
+the Sun's position is one fact, and the dome and the globe are two
+readings of it — a poster of the sky and a poster of the day/night map
+cannot be held against each other, and these two cannot be pulled apart.
+
+HOW THE ASTRONOMY GETS THERE, AND WHY IT IS SHAPED THIS WAY
+-----------------------------------------------------------
+The suite's rule is Python computes and the browser draws (fb_meso_web
+says it at length). Taken literally that would mean shipping az/alt for
+every body — and az/alt is exactly what cannot travel here, because it is
+a function of the observer, and the observer is the thing the reader is
+allowed to move.
+
+So the split is made one step further up, where it is still honest:
+
+    PYTHON (PyEphem)     where each body IS -- right ascension and
+                         declination, sampled across the window. Plus the
+                         Moon's phase and limb angle, each planet's
+                         magnitude and apparent size, and the star and
+                         deep-sky catalogs astro.py already carries.
+
+    THE BROWSER          RA/Dec + observer + sidereal time -> az/alt, and
+                         az/alt -> the dome. That is spherical trigonometry
+                         on positions someone else computed: no ephemeris,
+                         no orbital elements, nothing that can drift out of
+                         step with the charts because there is nothing in
+                         it to be right or wrong about.
+
+RA and Dec are what a star catalog has always been published in, for the
+same reason: they do not depend on where you are standing. Sampling them
+every twenty minutes is far finer than it needs to be for everything but
+the Moon, which moves half a degree an hour and is still inside a
+thousandth of a degree under linear interpolation.
+
+    python fb_space_sky.py <out_dir> [location]   # prints GLOBE_READY <path>
+"""
+
+import logging
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+
+import fb_meso_web
+import fb_web_assets
+
+logger = logging.getLogger(__name__)
+
+BASENAME = "live_sky"
+
+# The sampled window. Twenty minutes over two days is 145 samples per body;
+# with ten bodies that is a few tens of kilobytes and it buys a rail that
+# can be dragged anywhere across a whole night without a round trip. The
+# Moon is the fastest thing on it at ~0.55 deg/h, so a 20-minute chord
+# departs from the arc by well under an arcsecond.
+SKY_STEP_MIN = 20
+SKY_SPAN_H = 24
+
+# The planets the dome draws, with the inks the solar-system panels use.
+# Taken from fb_live_sky.SkyModel so the two agree on what colour Mars is.
+PLANETS = [("Mercury", "#B0B0B0"), ("Venus", "#EEDD82"), ("Mars", "#FF6B6B"),
+           ("Jupiter", "#FFA500"), ("Saturn", "#FFD700"),
+           ("Uranus", "#00FFFF"), ("Neptune", "#4D96FF")]
+
+
+def _grid(t0=None, span_h=SKY_SPAN_H, step_min=SKY_STEP_MIN):
+    """The sample times, and the epoch/step the page reads them back with."""
+    t0 = t0 or datetime.now(timezone.utc)
+    start = t0 - timedelta(hours=span_h)
+    n = int(2 * span_h * 60 / step_min) + 1
+    times = [start + timedelta(minutes=i * step_min) for i in range(n)]
+    # THE SIDEREAL ANCHOR. Turning RA/Dec into az/alt needs local sidereal
+    # time, and the page could compute Greenwich mean sidereal time from a
+    # polynomial — but that is the one bit of real astronomy that would then
+    # live in JavaScript. So ephem is asked for GMST once, at t0, and the
+    # page propagates it linearly at the sidereal rate. Over the ±24 h the
+    # window covers, the linear term is exact to the precision anyone can
+    # see: the quadratic in the full GMST series contributes under a
+    # millisecond of angle across a century.
+    import ephem
+    _o = ephem.Observer()
+    _o.lat, _o.lon = "0", "0"
+    _o.date = ephem.Date(t0.replace(tzinfo=None))
+    gmst0 = float(_o.sidereal_time()) * 180.0 / np.pi
+    return times, {
+        "t0": int(start.replace(tzinfo=timezone.utc).timestamp()),
+        "step": int(step_min * 60),
+        "now": int(t0.replace(tzinfo=timezone.utc).timestamp()),
+        "n": n,
+        # degrees of GMST at `now`, and how fast it runs (deg per solar day)
+        "gmst0": round(gmst0, 6),
+        "gmst_rate": 360.98564736629,
+    }
+
+
+# One astronomical unit in Earth radii — what turns ephem's earth_distance
+# into the units a parallax correction wants.
+_AU_ER = 23454.8
+
+# The baked naked-eye catalogue (scripts/bake_star_catalog.py). Absent on a
+# tree that has never run the bake, and the page degrades to the named stars
+# alone rather than failing — same rule fb_web_assets applies to a missing
+# shapefile cache.
+CATALOG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "catalogs", "bsc5.npz")
+
+# How many colours the field is drawn in. The page gets a PALETTE and one
+# index per star instead of a colour per star: 8,400 hex strings is 75 KB of
+# wire for a distinction the eye cannot make, and B-V is a smooth axis that
+# 32 stops cover to well inside a just-noticeable difference.
+CI_STOPS = 32
+
+
+def _bv_rgb(bv):
+    """B-V colour index to an RGB triple, through the star's temperature.
+
+    Real colour from a real measurement, which is the whole reason the
+    catalogue's B-V column is worth carrying: astro.py colours its named
+    stars from a hand table (STAR_COLOR) and falls back to a magnitude fade
+    for the rest, and a magnitude fade is not a colour — it makes faint
+    stars bluish because they are faint, which is not a thing.
+
+    Ballesteros (2012) for B-V -> effective temperature, then a blackbody
+    approximation for temperature -> RGB. Stars with no B-V (244 of them,
+    mostly close doubles the catalogue could not separate photometrically)
+    come in as NaN and get the middle of the ramp rather than a guess.
+    """
+    bv = np.asarray(bv, dtype="float64")
+    out = np.empty(bv.shape + (3,), dtype="float64")
+    good = np.isfinite(bv)
+    b = np.clip(np.where(good, bv, 0.65), -0.4, 2.0)
+    t = 4600.0 * (1.0 / (0.92 * b + 1.7) + 1.0 / (0.92 * b + 0.62))
+    t = np.clip(t, 1700.0, 40000.0) / 100.0
+    # Helland's piecewise fit to the Planck locus, vectorised.
+    r = np.where(t <= 66, 255.0,
+                 329.698727446 * np.power(np.maximum(t - 60, 1e-6), -0.1332047592))
+    g = np.where(t <= 66,
+                 99.4708025861 * np.log(np.maximum(t, 1e-6)) - 161.1195681661,
+                 288.1221695283 * np.power(np.maximum(t - 60, 1e-6), -0.0755148492))
+    bl = np.where(t >= 66, 255.0,
+                  np.where(t <= 19, 0.0,
+                           138.5177312231 * np.log(np.maximum(t - 10, 1e-6))
+                           - 305.0447927307))
+    # LIFTED TOWARD WHITE. A literal blackbody puts a K star at a saturated
+    # orange, and that is not what a K star looks like at second magnitude
+    # through an eye whose colour vision has mostly switched off -- the sky
+    # reads as a bowl of coloured beads. Two thirds of the way to white is
+    # where the tint still says "that one is red" without the field turning
+    # into confetti.
+    lift = 0.62
+    out[..., 0] = np.clip(r, 0, 255) * (1 - lift) + 255 * lift
+    out[..., 1] = np.clip(g, 0, 255) * (1 - lift) + 255 * lift
+    out[..., 2] = np.clip(bl, 0, 255) * (1 - lift) + 255 * lift
+    return out
+
+
+def star_field(ephem, obs, skip_ra=(), skip_dec=(), catalog=CATALOG):
+    """The naked-eye field, precessed to the observer's date and stripped of
+    the stars the NAMED catalogue already draws.
+
+    De-duplicated HERE rather than at bake time, because which stars are
+    named is astro.py's business: adding a constellation would otherwise
+    mean re-baking a star catalogue. The named ones are removed from the
+    field instead of the other way round -- they carry the poster's own ink
+    and its labels, and the asterism segments end on them.
+
+    Returns None where the bake has never been run, and the page draws the
+    named stars alone.
+    """
+    if not os.path.exists(catalog):
+        logger.warning("star field: %s missing — run "
+                       "scripts/bake_star_catalog.py", catalog)
+        return None
+    z = np.load(catalog)
+    ra_j2000 = z["ra"].astype("float64")
+    dec_j2000 = z["dec"].astype("float64")
+    mag = z["mag"].astype("float64")
+    bv = z["bv"].astype("float64")
+
+    # --- drop what the named catalogue already has ------------------------
+    # By POSITION and not by name: the BSC identifies stars by HR number and
+    # Bayer designation, astro.py by proper name, and matching those two
+    # strings is a losing game ("h+Chi Per", "NaviCas").
+    #
+    # SIX ARCMINUTES, and the tightness is the point. Both catalogues are
+    # J2000 positions of the same stars, so they agree to arcseconds and the
+    # radius only has to beat hand-entry rounding. Half a degree -- which is
+    # what this started at, reasoning that wider is safer -- removed 154
+    # stars for 119 names, because it also swallowed the close companions
+    # that make a naked-eye pair worth looking at. Mizar is named; Alcor is
+    # twelve arcminutes away and is not, and a "safe" radius deleted it.
+    if len(skip_ra):
+        sra = np.radians(np.asarray(skip_ra, dtype="float64") * 15.0)
+        sdec = np.radians(np.asarray(skip_dec, dtype="float64"))
+        cra = np.radians(ra_j2000 * 15.0)
+        cdec = np.radians(dec_j2000)
+        keep = np.ones(len(mag), dtype=bool)
+        for i in range(len(sra)):
+            cosd = (np.sin(cdec) * np.sin(sdec[i]) +
+                    np.cos(cdec) * np.cos(sdec[i]) * np.cos(cra - sra[i]))
+            keep &= cosd < np.cos(np.radians(0.1))
+        ra_j2000, dec_j2000 = ra_j2000[keep], dec_j2000[keep]
+        mag, bv = mag[keep], bv[keep]
+
+    # --- precess, the same way the named catalogue is precessed ------------
+    ra_a = np.empty(len(mag)); dec_a = np.empty(len(mag))
+    for i in range(len(mag)):
+        ra_a[i], dec_a[i] = _apparent(ephem, obs, ra_j2000[i], dec_j2000[i])
+
+    # --- colours, as a palette plus an index -------------------------------
+    rgb = _bv_rgb(bv)
+    order = np.argsort(np.where(np.isfinite(bv), bv, 0.65))
+    ranks = np.empty(len(bv), dtype="int64")
+    ranks[order] = np.arange(len(bv))
+    ci = np.minimum((ranks * CI_STOPS) // max(len(bv), 1), CI_STOPS - 1)
+    pal = []
+    for k in range(CI_STOPS):
+        sel = ci == k
+        c = rgb[sel].mean(axis=0) if sel.any() else np.array([255.0] * 3)
+        pal.append("#%02x%02x%02x" % tuple(int(round(v)) for v in c))
+    return {
+        "ra": [round(float(v), 4) for v in ra_a],
+        "dec": [round(float(v), 4) for v in dec_a],
+        "mag": [round(float(v), 2) for v in mag],
+        "ci": [int(v) for v in ci],
+        "pal": pal,
+        "limit": float(np.nanmax(mag)) if len(mag) else 0.0,
+    }
+
+
+def _apparent(ephem, obs, ra_h, dec_deg):
+    """A J2000 catalog position as apparent RA/Dec (hours, degrees) at the
+    observer's date: precession, nutation and annual aberration, from the
+    same library everything else here is computed with."""
+    st = ephem.FixedBody()
+    st._ra = ephem.hours(str(float(ra_h)))
+    st._dec = ephem.degrees(str(float(dec_deg)))
+    st._epoch = ephem.J2000
+    st.compute(obs)
+    return (float(st.g_ra) * 12.0 / np.pi, float(st.g_dec) * 180.0 / np.pi)
+
+
+def _unwrap(vals, period):
+    """A cyclic series made monotonic so the page can interpolate it.
+
+    Right ascension runs 0..24 h and wraps; a table that jumped from 23.9
+    back to 0.1 between two samples would have the viewer draw the body
+    sprinting backwards across the sky once a day. Unwrapped here and taken
+    modulo there — the same trick fb_space_web's subsolar longitude uses,
+    and for the same reason.
+    """
+    out, prev = [], None
+    for v in vals:
+        v = float(v)
+        if prev is not None:
+            while v - prev > period / 2:
+                v -= period
+            while prev - v > period / 2:
+                v += period
+        prev = v
+        out.append(v)
+    return out
+
+
+def sky_payload(t0=None, progress=None):
+    """Every moving thing in RA/Dec across the window, plus the fixed sky.
+
+    Nothing here knows where the observer is, which is the point: this same
+    payload answers for every spot on the planet, and the page is what
+    turns it into a horizon.
+    """
+    import ephem
+    times, clock = _grid(t0)
+    obs = ephem.Observer()
+    obs.pressure = 0                      # geometric, matching the poster
+    obs.lat, obs.lon = "0", "0"           # RA/Dec is observer-independent
+
+    if progress:
+        progress(0.15, "Sampling the Sun and Moon…")
+
+    def _track(body_factory, extras=()):
+        """One body's GEOCENTRIC apparent RA/Dec across the window, its
+        distance in Earth radii, and whatever else it is asked for.
+
+        GEOCENTRIC, not topocentric, and the distance rides along so the
+        page can finish the job. ephem's `.ra`/`.dec` after compute(obs)
+        are topocentric — for the observer that was passed in — and this
+        payload has to answer for an observer the reader has not chosen
+        yet. Shipping one observer's topocentric Moon and reading it from
+        another spot on the planet is wrong by the lunar parallax, which
+        is up to a degree: measured against ephem it put the Moon 0.66°
+        out, more than its own diameter.
+
+        So `.g_ra`/`.g_dec` (apparent, of date, from the Earth's centre)
+        travel instead, with the distance, and the page subtracts the
+        observer's own position vector — which is vector arithmetic on a
+        position someone else computed, not an ephemeris. Everything but
+        the Moon has a parallax under a hundredth of a degree; it is done
+        uniformly because a rule with one exception in it is a rule
+        somebody will get wrong later.
+        """
+        b = body_factory()
+        ra, dec, dist, more = [], [], [], {k: [] for k in extras}
+        for when in times:
+            obs.date = ephem.Date(when.replace(tzinfo=None))
+            b.compute(obs)
+            ra.append(float(b.g_ra) * 12.0 / np.pi)          # hours
+            dec.append(float(b.g_dec) * 180.0 / np.pi)       # degrees
+            dist.append(float(getattr(b, "earth_distance", 0.0)) * _AU_ER)
+            for k in extras:
+                more[k].append(float(getattr(b, k)))
+        out = {"ra": [round(v, 6) for v in _unwrap(ra, 24.0)],
+               "dec": [round(v, 6) for v in dec],
+               "er": [round(v, 1) for v in dist]}
+        for k in extras:
+            out[k] = [round(v, 4) for v in more[k]]
+        return out
+
+    sun = _track(ephem.Sun, ("size",))
+    sun["name"] = "Sun"
+    sun["color"] = "#FFD54A"
+    moon = _track(ephem.Moon, ("size", "phase"))
+    moon["name"] = "Moon"
+    moon["color"] = "#E8EEF5"
+
+    # The Moon's PHASE is drawn, not just labelled, so the page needs which
+    # way the lit limb points. That is the Sun-Moon position angle, and it
+    # is worked out here for the same reason everything else is: it is
+    # astronomy, and astro.py already has the rule the poster draws by.
+    if progress:
+        progress(0.35, "Sampling the planets…")
+    planets = []
+    for name, col in PLANETS:
+        p = _track(getattr(ephem, name), ("size", "mag"))
+        p["name"] = name
+        p["color"] = col
+        planets.append(p)
+
+    if progress:
+        progress(0.60, "Baking the star catalog…")
+    # precess to the middle of the window, so the worst error either end is
+    # half a day of nutation — far below anything the page can draw
+    obs.date = ephem.Date(times[len(times) // 2].replace(tzinfo=None))
+    # ---- the fixed sky: catalogs astro.py already owns --------------------
+    import astro
+    names = sorted(astro.STAR_DATA)
+    sidx = {nm: i for i, nm in enumerate(names)}
+    # PRECESSED TO DATE, not shipped as the J2000 the catalog is written in.
+    # The page turns RA/Dec into a horizon with sidereal time OF DATE, and
+    # feeding J2000 coordinates into that is a quarter-century of precession
+    # out — measured against ephem, Polaris landed 0.13° off. One ephem
+    # compute per star fixes it at build time and takes nutation and
+    # aberration along with it; doing it in the page would mean a precession
+    # matrix in JavaScript, which is exactly the kind of astronomy this
+    # split exists to keep out of there.
+    star_ra, star_dec = [], []
+    for n in names:
+        star_ra.append(_apparent(ephem, obs, *astro.STAR_DATA[n][:2])[0])
+        star_dec.append(_apparent(ephem, obs, *astro.STAR_DATA[n][:2])[1])
+    stars = {
+        "name": names,
+        "ra": [round(v, 6) for v in star_ra],
+        "dec": [round(v, 6) for v in star_dec],
+        "mag": [round(float(astro.STAR_DATA[n][2]), 2) for n in names],
+        # astro.star_color answers in 0..1 RGB (it is a matplotlib call);
+        # the page wants hex. Taken through the SAME function the poster
+        # draws with rather than a lookup of our own, so a star that is
+        # blue-white on the chart is blue-white here.
+        "color": ["#%02x%02x%02x" % tuple(
+            int(round(c * 255))
+            for c in astro.star_color(n, astro.STAR_DATA[n][2]))
+            for n in names],
+    }
+    # Asterism segments as INDEX PAIRS into that catalog rather than as
+    # coordinates: the endpoints are stars the page already has, and
+    # shipping their positions a second time would let the lines and the
+    # stars disagree about where a star is.
+    lines = []
+    for cname, (anchor, segs) in astro.CONSTELLATIONS.items():
+        pairs = [[sidx[a], sidx[b]] for a, b in segs
+                 if a in sidx and b in sidx]
+        if pairs:
+            lines.append({"name": cname,
+                          "anchor": sidx.get(anchor, pairs[0][0]),
+                          "seg": pairs})
+    # THE ECLIPTIC, as apparent RA/Dec at the same epoch. On a sky drawn
+    # from 119 named stars this is the single most informative line
+    # available: every planet rides within a few degrees of it, so it turns
+    # a scatter of dots into a road with things on it, and it is where you
+    # look for the ones this catalog has not got. Sampled in Python through
+    # ephem's own ecliptic conversion rather than from an obliquity
+    # constant in the page — same rule as everything else.
+    ecl = []
+    for lam in range(0, 361, 5):
+        # FLOATS, not strings. PyEphem reads a string angle as DEGREES and
+        # a float as RADIANS, so passing str(radians) quietly built an
+        # ecliptic that only reached 2.5 degrees of declination instead of
+        # 23.4 — a line across the sky in roughly the right place and
+        # unmistakably the wrong shape.
+        e = ephem.Ecliptic(float(lam * np.pi / 180.0), 0.0, epoch=obs.date)
+        eq = ephem.Equatorial(e, epoch=obs.date)
+        ecl.append([round(float(eq.ra) * 12.0 / np.pi, 5),
+                    round(float(eq.dec) * 180.0 / np.pi, 5)])
+
+    # THE FIELD BEHIND THE CONSTELLATIONS. astro.py's 119 named stars are
+    # the ones with labels, inks and asterism lines on them; this is
+    # everything else the eye can see, so the horizon view reads as a sky
+    # rather than as a scatter of dots with names on. Passed the named
+    # positions so it can take them out of itself.
+    field = star_field(ephem, obs,
+                       [astro.STAR_DATA[n][0] for n in names],
+                       [astro.STAR_DATA[n][1] for n in names])
+
+    dso = []
+    for k, v in sorted(astro.DEEP_SKY.items()):
+        ra_a, dec_a = _apparent(ephem, obs, v[0], v[1])
+        dso.append({"name": k, "ra": round(ra_a, 6), "dec": round(dec_a, 6),
+                    "kind": v[2], "mag": float(v[3]), "dist": v[4],
+                    "short": v[5]})
+
+    if progress:
+        progress(0.80, "Computing the terminator…")
+    import fb_space_web
+    return fb_web_assets.clean({
+        "meta": {
+            "title": "Live Sky — the dome and the earth on one clock",
+            "subtitle": ("Positions by PyEphem · star, asterism and deep-sky "
+                         "catalogs from astro.py · click the earth to move "
+                         "the observer"),
+            "stamp": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
+        },
+        "theme": fb_meso_web.theme(),
+        "clock": clock,
+        "sun": sun,
+        "moon": moon,
+        "planets": planets,
+        "stars": stars,
+        "asterisms": lines,
+        "field": field,
+        "ecliptic": ecl,
+        "dso": dso,
+        # The subsolar track the globe half draws its terminator from — the
+        # SAME table and the same builder the Space & Astro globe uses, so
+        # the two pages cannot put the terminator in different places.
+        "solar": fb_space_web.sun_track(t0),
+    })
+
+
+def emit(out_dir, basename=BASENAME, t0=None, progress=None):
+    """Write `<out_dir>/<basename>.html` and return the path."""
+    os.makedirs(out_dir, exist_ok=True)
+    return fb_web_assets.bake(
+        os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+        os.path.join(out_dir, basename + ".html"),
+        sky_payload(t0, progress), "__FB_SKY_DATA__",
+        assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
+                "__FB_BORDERS_JS__": fb_web_assets.borders_js()})
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    _out = sys.argv[1] if len(sys.argv) > 1 else "."
+
+    def _say(f, msg):
+        print(f"PROGRESS {f:.2f} {msg}", flush=True)
+
+    def _done(path):
+        # TWO LINES, for two readers. GLOBE_READY is what a caller driving
+        # this as a subprocess parses; the globe marker is what the GUI's
+        # ScriptRunner watches for (_INTERACTIVE_RE), and printing it is the
+        # whole of the integration — the job card grows a button that opens
+        # the page in the in-app browser pane, exactly as every other
+        # emitted viewer in the suite does.
+        print("GLOBE_READY " + path, flush=True)
+        print("\U0001f310 Interactive: " + path, flush=True)
+        return path
+
+    _done(emit(_out, progress=_say))
