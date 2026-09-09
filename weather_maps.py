@@ -8342,6 +8342,42 @@ def fetch_rtma_sfc(extent):
         _drop_last_model()
         return None
 
+def _ncss_valid_time(data):
+    """The hour an NCSS response actually answered with, or None.
+
+    NCSS snaps a time request to the nearest step the dataset carries, so
+    what was asked for and what arrived are two different facts — and the
+    one worth putting on a plate is what arrived. The axis comes back named
+    time / time1 / time2 depending on which variables shared the request,
+    with its epoch in the units string ("Hour since 2026-09-08T18:00:00Z").
+
+    Guarded to None throughout: this decorates a source line, and a field
+    that arrived must never be thrown away over the label for it."""
+    try:
+        for name, var in data.variables.items():
+            if not str(name).startswith('time'):
+                continue
+            units = str(getattr(var, 'units', '') or '')
+            m = re.match(r'\s*(\w+)\s+since\s+(.+?)\s*$', units)
+            if not m:
+                continue
+            step, epoch = m.group(1).lower(), m.group(2).strip()
+            epoch = epoch.replace('Z', '+00:00').replace('T', ' ')
+            base = datetime.fromisoformat(epoch)
+            if base.tzinfo is None:
+                base = base.replace(tzinfo=timezone.utc)
+            off = float(np.ravel(np.asarray(var[:]))[0])
+            per = {'hour': 3600.0, 'hours': 3600.0, 'minute': 60.0,
+                   'minutes': 60.0, 'second': 1.0, 'seconds': 1.0,
+                   'day': 86400.0, 'days': 86400.0}.get(step)
+            if per is None:
+                continue
+            return base + timedelta(seconds=off * per)
+    except Exception as e:                                     # noqa: BLE001
+        logging.debug("NCSS time axis unreadable (%s)", e)
+    return None
+
+
 def fetch_gfs_sfc(extent, buffer=8.0):
     """GFS 0.25° surface fields (2 m T/Td, 10 m wind, MSLP) in the SAME dict
     shape as fetch_rap_full, for the surface blend's FRINGE tier.
@@ -8355,13 +8391,32 @@ def fetch_gfs_sfc(extent, buffer=8.0):
     drops every GFS point that lands near a CONUS-model one, so the coarse
     field never touches the interior).
 
-    Same time contract as fetch_gfs_pwat: pinned to the run's analysis hour
-    (f000), or to the --past archive hour off the Best time series."""
+    THE HOUR IT IS VALID AT is the hour the chart is drawing — analysis_stamp,
+    the same clock the plate is stamped with — and NOT the run's f000, which
+    is what this asked for until Evan caught it on the mesoanalysis globe:
+    "the mesoanalysis lags behind - i know its a blend but it shouldnt lag
+    behind that much". It was not the blending. UCAR's relay trails NCEP by
+    hours, so on 09 Sep 2026 at 0507Z the newest posted run there was the
+    PREVIOUS DAY'S 18Z and its f000 is what came back: an eleven-hour-old
+    analysis, filling every ring outside the CONUS models on a page stamped
+    05Z. Lowell's centre sat at 24.5N in that field and at 26.2N in the
+    tropical tab's, a hundred and five miles apart, and both were labelled
+    the current analysis.
+
+    The run stays whatever the relay has — that is the feed's business — but
+    the HOUR asked of it is ours, and a nine-hour forecast from an old run
+    beats its own analysis by a wide margin when the question is "where is
+    this low now". NCSS snaps to the nearest step it carries (three-hourly on
+    this collection), and the returned `valid` says which one answered so a
+    caller can put it on the plate rather than assume.
+
+    An archive frame is unchanged: --past already pinned the Best series to
+    its own hour, which was always the right idea -- it simply never applied
+    to the live page."""
     valid_dt = ANALYSIS_DT
     logging.info("Fetching GFS 0.25 surface fields (fringe tier beyond the "
                  "CONUS models)...")
     try:
-        import re
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
         gfs_cat = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
         if ANALYSIS_DT is not None:
@@ -8397,15 +8452,18 @@ def fetch_gfs_sfc(extent, buffer=8.0):
         query.accept('netcdf4')
         query.add_lonlat(True)
         query.variables(*[v for v in (t_var, dp_var, rh_var, u_var, v_var, p_var) if v])
-        if valid_dt is not None:
-            query.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
-        else:
-            # Pin to the run's analysis hour (f000); without a time filter NCSS
-            # defaults to 'present', a few forecast hours into the run.
-            m = re.search(r'(\d{8})_(\d{4})', ds_name)
-            if m:
-                query.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
+        # The hour the chart is drawing, from either road. Without a time
+        # filter at all NCSS defaults to "present", which is a few forecast
+        # hours into the run and nobody's stated hour.
+        want = valid_dt if valid_dt is not None else analysis_stamp()
+        want = want.replace(minute=0, second=0, microsecond=0)
+        query.time(want.replace(tzinfo=None) if want.tzinfo else want)
         data = ncss.get_data(query)
+        got = _ncss_valid_time(data)
+        if got is not None:
+            logging.info("GFS fringe: asked %s, served %s%s",
+                         want.strftime('%d %HZ'), got.strftime('%d %HZ'),
+                         f" (run {ds_name})" if ds_name else "")
 
         def get(name):
             """One field, squeezed to 2-D. A height_above_ground variable comes
@@ -8443,6 +8501,11 @@ def fetch_gfs_sfc(extent, buffer=8.0):
 
         logging.info(f"GFS fringe fetched ({np.asarray(t_k).shape}).")
         return {
+            # WHEN this tier is for. The blend's other members are analyses
+            # at the chart's own hour and this one is a short forecast from
+            # a relayed run, so the two are not the same claim and the
+            # source line is entitled to say which hour filled the ring.
+            'valid': got,
             'lat': lat, 'lon': lon,
             'temp': (t_k - 273.15) * 9.0 / 5.0 + 32.0,
             'dewpoint': dp_f,
@@ -8458,19 +8521,21 @@ def fetch_gfs_sfc(extent, buffer=8.0):
 
 
 def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
-    """GFS 0.25deg PWAT over ``extent``. With valid_dt=None (default) it pins
-    to the run's analysis hour (f000) — the original behaviour, used to pad
-    the fringe of the CONUS PWAT blend beyond the RAP/HRRR domains. Passing a
-    ``valid_dt`` requests that FORECAST valid time from the latest run instead
-    (NCSS snaps to the nearest available step), which is how the overseas
-    adapters serve their PWAT product at --fhr."""
+    """GFS 0.25deg PWAT over ``extent``. With valid_dt=None (default) it asks
+    for the hour the chart is drawing (analysis_stamp) — the same tier, the
+    same fringe and the same correction as fetch_gfs_sfc, which is written up
+    there: UCAR's relay can be most of a day behind NCEP, so the run's own
+    f000 was arriving hours stale under a plate stamped now. Passing a
+    ``valid_dt`` requests that FORECAST valid time instead (NCSS snaps to the
+    nearest available step), which is how the overseas adapters serve their
+    PWAT product at --fhr."""
     if valid_dt is None and ANALYSIS_DT is not None:
         valid_dt = ANALYSIS_DT   # --past archive hour, served by the Best series
     logging.info("Fetching GFS 0.25 PWAT"
-                 + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt else " (analysis f000)")
+                 + (f" (valid {valid_dt:%Y-%m-%d %H%MZ})" if valid_dt
+                    else f" (valid {analysis_stamp():%Y-%m-%d %HZ})")
                  + "...")
     try:
-        import re
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
         gfs_cat = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
         if ANALYSIS_DT is not None:
@@ -8486,15 +8551,15 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
         query.accept('netcdf4')
         query.add_lonlat(True)
         query.variables('Precipitable_water_entire_atmosphere_single_layer')
-        if valid_dt is not None:
-            query.time(valid_dt.replace(tzinfo=None) if valid_dt.tzinfo else valid_dt)
-        else:
-            # Pin to the run's analysis hour (f000); without a time filter NCSS
-            # defaults to "present", which can be a few forecast hours into the run.
-            m = re.search(r'(\d{8})_(\d{4})', ds_name)
-            if m:
-                query.time(datetime.strptime(m.group(1) + m.group(2), '%Y%m%d%H%M'))
+        want = valid_dt if valid_dt is not None else analysis_stamp()
+        want = want.replace(minute=0, second=0, microsecond=0)
+        query.time(want.replace(tzinfo=None) if want.tzinfo else want)
         data = ncss.get_data(query)
+        _got = _ncss_valid_time(data)
+        if _got is not None:
+            logging.info("GFS PWAT: asked %s, served %s%s",
+                         want.strftime('%d %HZ'), _got.strftime('%d %HZ'),
+                         f" (run {ds_name})" if ds_name else "")
 
         pw = data.variables['Precipitable_water_entire_atmosphere_single_layer'][:].squeeze()
         if pw.ndim == 3: pw = pw[0]

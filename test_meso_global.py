@@ -1781,3 +1781,144 @@ def test_the_ecmwf_surface_dict_wears_the_blends_units(_clock, monkeypatch):
     assert abs(float(d["dewpoint"][0, 0]) - 32.0) < 1e-6      # °F
     assert abs(float(d["u"][0, 0]) - 19.4384) < 1e-3          # kt
     assert abs(float(d["pressure"][0, 0]) - 1013.0) < 1e-6    # hPa
+
+
+# ---------------------------------------------------------------------------
+# The lag under the ocean
+#
+# Evan, with the mesoanalysis surface page and the tropical globe side by
+# side: "can you line the mesoanalysis sfc MSLP with the source for the
+# tropical tab? the mesoanalysis lags behind - i know its a blend but it
+# shouldnt lag behind that much".
+#
+# It was not the blending. Outside the CONUS models every ring of that map is
+# the GFS fringe, and the fringe asked for the RUN'S OWN f000. UCAR's relay
+# trails NCEP by hours — on 09 Sep 2026 at 0507Z the newest dataset there was
+# the PREVIOUS DAY'S 18Z run — so the "analysis" filling the Pacific was
+# eleven hours old under a plate stamped 05Z. Lowell's centre sat at 24.5N in
+# it and at 26.2N in the tropical tab's fill: 105 nm, both labelled current.
+#
+# The run is the relay's business. The HOUR asked of it is ours.
+# ---------------------------------------------------------------------------
+def _ncss_stub(asked, boom, variables=("Temperature_height_above_ground",
+                                       "Pressure_reduced_to_MSL_msl")):
+    """A THREDDS subset that records the hour asked for and stops there."""
+    class _Q:
+        def lonlat_box(self, **k): pass
+        def accept(self, *_a): pass
+        def add_lonlat(self, *_a): pass
+        def variables(self, *_a): pass
+        def vertical_level(self, *_a): pass
+        def time(self, t): asked.append(t)
+
+    class _NCSS:
+        def __init__(self):
+            self.variables = set(variables)
+
+        def query(self):
+            return _Q()
+
+        def get_data(self, _q):
+            raise boom("stop before the decode")
+
+    class _DS:
+        # the shape the pin used to read its f000 out of
+        name = "GFS_Global_0p25deg_20260908_1800.grib2"
+
+        def subset(self):
+            return _NCSS()
+
+    return _DS()
+
+
+def test_the_surface_fringe_asks_for_the_hour_the_chart_is_drawing(monkeypatch):
+    """THE LAG, as one number: which hour went on the query."""
+    class _Boom(RuntimeError):
+        pass
+
+    asked = []
+    monkeypatch.setattr(wm, "latest_dataset",
+                        lambda url: _ncss_stub(asked, _Boom))
+    monkeypatch.setattr(wm, "ANALYSIS_DT", None)
+    now = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                             microsecond=0)
+    assert wm.fetch_gfs_sfc([-10, 10, -10, 10]) is None   # the fetch eats it
+    assert asked, "no hour filter went on the query at all"
+    got = asked[-1]
+    assert got.replace(tzinfo=timezone.utc) == now, (
+        f"the fringe asked for {got}, not the hour the chart is drawing")
+    assert got.hour != 18 or got.day != 8, (
+        "the fringe is back on the run's own f000 — that is the eleven-hour "
+        "lag Evan saw over the Pacific")
+
+
+def test_an_archived_hour_still_asks_for_its_own_hour(monkeypatch):
+    """--past was always right; it simply never applied to the live page.
+    The archive road must not move."""
+    class _Boom(RuntimeError):
+        pass
+
+    asked = []
+    monkeypatch.setattr(wm, "_tds_subset",
+                        lambda url: _ncss_stub(asked, _Boom).subset())
+    monkeypatch.setattr(
+        wm, "latest_dataset",
+        lambda url: pytest.fail("an archive frame opened latest.xml"))
+    when = datetime(2026, 9, 7, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(wm, "ANALYSIS_DT", when)
+    try:
+        assert wm.fetch_gfs_sfc([-10, 10, -10, 10]) is None
+    finally:
+        monkeypatch.setattr(wm, "ANALYSIS_DT", None)
+    assert asked == [when.replace(tzinfo=None)], asked
+
+
+def test_the_fringe_reports_the_hour_that_actually_answered():
+    """NCSS SNAPS to the nearest step it carries, so what was asked for and
+    what arrived are two facts. The one that goes on the plate is what
+    arrived — and reading it back is what lets the source line say so."""
+    class _Var:
+        units = "Hour since 2026-09-08T18:00:00Z"
+
+        def __getitem__(self, _k):
+            return np.asarray([12.0])
+
+    class _Data:
+        variables = {"time1": _Var(),
+                     "Pressure_reduced_to_MSL_msl": object()}
+
+    got = wm._ncss_valid_time(_Data())
+    assert got == datetime(2026, 9, 9, 6, tzinfo=timezone.utc), got
+
+
+def test_an_unreadable_time_axis_costs_nothing():
+    """It decorates a source line. A field that arrived must never be
+    thrown away over the label for it."""
+    class _Data:
+        variables = {"nothing": object()}
+
+    assert wm._ncss_valid_time(_Data()) is None
+    assert wm._ncss_valid_time(None) is None
+
+
+def test_the_source_line_names_the_hour_that_filled_the_ring(monkeypatch):
+    """A reader laying this page beside the tropical globe's fill is
+    comparing two GFS hours, and the plate has to say which one it is."""
+    gx, gy, *_ = _world()
+    fringe = _fringe()
+    fringe["valid"] = datetime(2026, 9, 9, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr(wm, "fetch_rap_full", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_hrrr_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_rtma_sfc", lambda e: {})
+    monkeypatch.setattr(wm, "fetch_gfs_sfc", lambda e, buffer=8.0: fringe)
+    monkeypatch.setattr(
+        wm, "blend_surface_models",
+        lambda rap, hrrr, rtma, ext, gfs_data=None:
+            (gy, gx, np.full(gx.shape, 68.0), np.full(gx.shape, 55.0),
+             np.zeros_like(gx), np.zeros_like(gx),
+             np.full(gx.shape, 1013.0)))
+    monkeypatch.setattr(wm, "ingest_surface_obs", lambda *a, **k: ([], []))
+    assert "GFS 09/06Z beyond" in fb_meso_global.build_sfc_tile()["source"]
+    # ...and a tier that does not report one is named the way it always was
+    fringe.pop("valid")
+    assert "GFS beyond" in fb_meso_global.build_sfc_tile()["source"]

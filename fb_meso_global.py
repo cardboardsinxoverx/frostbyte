@@ -1939,6 +1939,16 @@ def _sfc_fringe(wm, ext, solo):
             else _fetch_gfs_sfc_hourly(ext) if _TIME_HOURLY is not None
             else wm.fetch_gfs_sfc(ext, buffer=0.0))
     if solo or (data and data.get("temp") is not None):
+        # WHICH HOUR FILLED THE RING. The trio are analyses at the frame's
+        # own hour and this tier is a short forecast off a relayed run
+        # snapped to the steps that run carries, so the two are not the same
+        # claim -- and the difference is exactly what a reader comparing
+        # this page with the tropical globe's fill needs to see. Only when
+        # the fetch reports one: a tier that does not say goes on the plate
+        # named the way it always was.
+        got = (data or {}).get("valid")
+        if got is not None:
+            name += got.strftime(" %d/%HZ")
         return data, name
     raise RuntimeError(
         f"the {name} fringe is unavailable, so this frame would carry the "
