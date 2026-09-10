@@ -64,6 +64,21 @@ main{position:relative}
   font-variant-numeric:tabular-nums}
 #wind .nums b{color:var(--ink); font-weight:700}
 #wind .when{color:var(--faint); margin-top:3px; font-size:10.5px}
+/* THE ECLIPSE CALLOUT. Hidden the other 99.9% of the time, and loud when
+   it is not: an eclipse is the one thing on this page that is worth
+   interrupting somebody for, and it is also the one thing they will not
+   find by looking at a 30-pixel disc on a 27-degree field. */
+#eclipse{
+  display:none; border-top:1px solid var(--rule); padding:7px 10px;
+  font-size:11.5px; background:rgba(120,52,16,.26);
+}
+#eclipse h4{margin:0 0 3px; font-size:10.5px; letter-spacing:.6px;
+  text-transform:uppercase; color:#E9B98A; font-weight:600}
+#eclipse .verdict{font-weight:700; font-size:12.5px; color:#FFD9A8;
+  margin-bottom:3px}
+#eclipse .nums{display:flex; flex-wrap:wrap; gap:2px 12px; color:var(--dim);
+  font-variant-numeric:tabular-nums}
+#eclipse .nums b{color:var(--ink); font-weight:700}
 #card h3{margin:0 0 4px; font-size:13px}
 .rd{display:flex; justify-content:space-between; gap:10px; font-size:12px;
     padding:1px 0}
@@ -157,6 +172,7 @@ main{position:relative}
         <span id="suninfo"></span>
       </div>
       <div id="earthwrap"><canvas id="earthcv"></canvas></div>
+      <div id="eclipse"></div>
       <div id="wind"></div>
       <div id="card">
         <h3 id="c-name">Click a body</h3>
@@ -185,6 +201,7 @@ main{position:relative}
 <script>__FB_CORE_JS__</script>
 <script>__FB_COAST_JS__</script>
 <script>__FB_BORDERS_JS__</script>
+<script>__FB_SKY_TEX__</script>
 <script>
 "use strict";
 var D = FB.payload("fb-sky");
@@ -254,22 +271,67 @@ function altaz(raH, decDeg, t, o) {
    a degree, which is why the same code can run for all of them.
 
    `er` of 0 means a body with no distance (a star), and the correction is
-   skipped -- at those distances the Earth has no width at all. */
+   skipped -- at those distances the Earth has no width at all.
+
+   The DISTANCE FROM THE OBSERVER comes back as a third element, because the
+   same vector that turns a geocentric direction into a topocentric one has
+   already computed it, and two things need it: how big the body looks from
+   here (an angular radius is a physical radius over a distance, and that is
+   the number a total eclipse turns on), and the geocentric distance the
+   lunar-eclipse geometry has to recover. Throwing it away and using the
+   builder's own `size` instead means shipping ONE observer's apparent size
+   to every observer -- the Moon's swings 1.7% with altitude, which is more
+   than the margin between a total eclipse and an annular one. */
 function topo(raH, decDeg, er, t, o) {
-  if (!er) return [raH, decDeg];
+  if (!er) return [raH, decDeg, 0];
   var a = raH * 15 * DEG, d = decDeg * DEG;
   var ca = Math.cos(a), sa = Math.sin(a), cd = Math.cos(d), sd = Math.sin(d);
   var bx = er * cd * ca, by = er * cd * sa, bz = er * sd;
   /* the observer, in the same equatorial frame: their meridian's right
-     ascension IS the local sidereal time */
+     ascension IS the local sidereal time.
+
+     ON THE ELLIPSOID, not on a ball. A latitude is GEODETIC -- it is the
+     angle of the local vertical, which is not the angle from the centre --
+     and the two differ by up to 0.19 degrees at the 45th parallel, where
+     the observer also sits 0.3% nearer the centre than the equator does.
+     Put a spherical observer in and the parallax comes out about 0.003 deg
+     wrong, peaking exactly at mid-latitudes; that is nothing for the Moon
+     on a ridge and it is 1.3% of the Moon's own radius, which is the
+     currency an eclipse is settled in. Meeus's rho-sin/rho-cos at sea
+     level, which is the same ellipsoid ephem uses. */
   var th = lst(t, o.lon) * DEG, ph = o.lat * DEG;
-  var ox = Math.cos(ph) * Math.cos(th);
-  var oy = Math.cos(ph) * Math.sin(th);
-  var oz = Math.sin(ph);
+  var FLAT = 1 / 298.257223563;
+  var uu = Math.atan((1 - FLAT) * Math.tan(ph));
+  var rc = Math.cos(uu), rs = (1 - FLAT) * Math.sin(uu);
+  var ox = rc * Math.cos(th);
+  var oy = rc * Math.sin(th);
+  var oz = rs;
   var vx = bx - ox, vy = by - oy, vz = bz - oz;
   var r = Math.hypot(vx, vy, vz) || 1;
   return [(((Math.atan2(vy, vx) * RAD) % 360 + 360) % 360) / 15,
-          Math.asin(Math.max(-1, Math.min(1, vz / r))) * RAD];
+          Math.asin(Math.max(-1, Math.min(1, vz / r))) * RAD, r];
+}
+
+/* HOW BIG A BODY ACTUALLY LOOKS, from where the reader is standing.
+
+   Its physical radius over its distance, which is the one place on this
+   page where knowing what the object IS beats interpolating a number.
+   Everything downstream hangs off it: the glyph is scaled by it (astro.py
+   does the same, about the same GLYPH_REF_ARCSEC), and it is the whole of
+   the difference between a total eclipse and an annular one -- the Moon's
+   apparent radius crosses the Sun's twice a year and the crossing is what
+   decides which of the two you get. */
+var ER_KM = 6378.137;
+/* The radii PyEphem draws its own `.size` from, not the IAU nominal ones.
+   The point of the number is that this page and astro.py agree about which
+   eclipse is happening, and astro reads the size straight off ephem -- so
+   agreeing with ephem beats agreeing with the almanac by 300 km of Sun and
+   2.6 km of Moon. */
+var BODY_KM = {sun: 695989.0, moon: 1740.0};
+function angRadiusDeg(kind, erTopo) {
+  var R = BODY_KM[kind];
+  if (!R || !erTopo) return 0;
+  return Math.asin(Math.min(1, R / (erTopo * ER_KM))) * RAD;
 }
 
 /* ---- reading the sampled tracks ------------------------------------- */
@@ -290,16 +352,24 @@ function trackAt(b, t) {
    screen. Rebuilt per frame -- it is ten bodies of arithmetic, which is
    nothing next to the star field, and caching it is how a page ends up
    drawing the sky for a place the reader has already left. */
+function bodyAt(b, t, o, kind) {
+  var s = trackAt(b, t);
+  var tp = topo(s.ra, s.dec, s.er, t, o);
+  var aa = altaz(tp[0], tp[1], t, o);
+  /* The Sun's and the Moon's apparent size is recomputed FOR THIS OBSERVER
+     rather than read off the payload: see topo(). Everything else keeps the
+     builder's number, which for a planet is right to a part in ten
+     thousand and is the only place a ring span or a phase-corrected disc
+     could come from anyway. */
+  var rad = angRadiusDeg(kind, tp[2]);
+  return {name: b.name, color: b.color, kind: kind, az: aa[0], alt: aa[1],
+          ra: tp[0], dec: tp[1], er: tp[2], rad: rad,
+          size: rad ? rad * 7200 : s.size, mag: s.mag, phase: s.phase};
+}
+
 function bodies(t, o) {
   var out = [];
-  function add(b, kind) {
-    var s = trackAt(b, t);
-    var tp = topo(s.ra, s.dec, s.er, t, o);
-    var aa = altaz(tp[0], tp[1], t, o);
-    out.push({name: b.name, color: b.color, kind: kind, az: aa[0],
-              alt: aa[1], ra: tp[0], dec: tp[1], size: s.size,
-              mag: s.mag, phase: s.phase});
-  }
+  function add(b, kind) { out.push(bodyAt(b, t, o, kind)); }
   add(D.sun, "sun");
   add(D.moon, "moon");
   if (LY.planets) for (var i = 0; i < D.planets.length; i++)
@@ -315,9 +385,15 @@ function sunAlt(t, o) {
 }
 function nightFactor(t, o) {
   var a = sunAlt(t, o);
-  if (a >= 0) return 0;
-  if (a <= -18) return 1;
-  return -a / 18;
+  var nf = a >= 0 ? 0 : a <= -18 ? 1 : -a / 18;
+  /* STARS IN THE DAYTIME, which is the thing everyone who has stood under
+     a totality reports first. This drives the star field's opacity, so
+     lifting it here is the whole of it: planets and the brighter stars come
+     out as the last percent of the Sun goes, and go back in afterwards. */
+  var E = eclipseSky(t, o);
+  if (E.total) nf = Math.max(nf, 0.90 * E.esky);
+  else if (E.ef > 0) nf = Math.max(nf, 0.88 * Math.pow(E.ef, 3.2));
+  return nf;
 }
 
 /* =====================================================================
@@ -455,14 +531,94 @@ function starAlpha(mag, nf) {
 
 /* the sky's own colour: night at the top, dawn at the horizon when the
    Sun is near it -- the dome's twilight annuli, made into a gradient */
-function skyTint(nf, t, o) {
-  var a = sunAlt(t, o);
+function skyLadder(a) {
   if (a > 6) return ["#5f97c9", "#a9c8e2"];        /* full day */
   if (a > 0) return ["#2d5f8f", "#d08a4e"];        /* low sun */
   if (a > -6) return ["#15304f", "#7a4a56"];       /* civil */
   if (a > -12) return ["#0c1e35", "#2b3a56"];      /* nautical */
   if (a > -18) return ["#070f1f", "#12203a"];      /* astronomical */
   return ["#04060d", "#080e1a"];                   /* night */
+}
+function hex2rgb(h) {
+  var v = parseInt(h.slice(1), 16);
+  return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255];
+}
+function rgb2hex(c) {
+  function q(v) {
+    v = Math.round(v * 255); v = v < 0 ? 0 : v > 255 ? 255 : v;
+    return (v < 16 ? "0" : "") + v.toString(16);
+  }
+  return "#" + q(c[0]) + q(c[1]) + q(c[2]);
+}
+
+/* WHAT AN ECLIPSE DOES TO THE SKY ITSELF, which is most of what people
+   who have stood under one remember. astro.make_sky_image's modifiers,
+   applied to the two ends of this page's gradient instead of to a
+   361x181 raster -- same numbers, same curves.
+
+   The dimming is heavily non-linear on purpose: eyes and cameras keep up
+   until the last ten percent or so, and then it plunges. Totality is a
+   REPLACEMENT and not a floor -- the deep-partial sky's metallic amber is
+   the colour of the last sliver of sunlight, and at second contact it
+   snaps out rather than warming the base of a steel-blue dome brown. */
+function skyTint(nf, t, o) {
+  var a = sunAlt(t, o);
+  var base = skyLadder(a);
+  var E = eclipseSky(t, o);
+  if (E.ef <= 0 && !E.total) return base;
+  var out = [hex2rgb(base[0]), hex2rgb(base[1])];   /* zenith, horizon */
+  var i, c;
+  if (E.ef > 0) {
+    var dim = 1 - 0.88 * Math.pow(E.ef, 3.2);
+    var cast = 0.55 * Math.pow(E.ef, 1.6);
+    for (i = 0; i < 2; i++) {
+      c = out[i];
+      c = [c[0] * dim, c[1] * dim, c[2] * dim];
+      /* the eerie metallic amber-grey of a deep partial: desaturate toward
+         grey and warm it, growing with depth */
+      var luma = c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114;
+      out[i] = [c[0] * (1 - cast) + luma * 1.18 * cast,
+                c[1] * (1 - cast) + luma * 1.00 * cast,
+                c[2] * (1 - cast) + luma * 0.62 * cast];
+    }
+  }
+  if (E.total && E.esky > 0) {
+    /* a TOTALITY sky, not a sunset sky: steel blue-grey twilight, darkest
+       at the zenith, with a NARROW amber band hugging the horizon -- that
+       band is sunlit air beyond the umbra, tens of kilometres away, and it
+       is gone by about ten degrees up. Colours sampled by astro against a
+       frame of the 2024 Arlington totality: a real steel blue, brighter
+       than the near-black everyone guesses, because a totality looks like
+       mid-twilight and not like night.
+
+       The band is why this branch has to know WHAT ALTITUDE the two ends of
+       the gradient are looking at. The page's sky is a two-stop ramp whose
+       ends are the top and bottom of the canvas, which are the zenith and
+       the horizon only when the camera is pointed at the horizon -- and
+       during a totality it is pointed at the Sun. Painted blind, a
+       zenith-aimed view wears the horizon's amber across its lower half. */
+    var hTop, hBot;
+    if (MODE === "dome") { hTop = 90; hBot = 0; }   /* centre out to the ring */
+    else {
+      hTop = Math.min(90, LOOK.alt + LOOK.fov / 2);
+      hBot = Math.max(0, LOOK.alt - LOOK.fov / 2);
+    }
+    var twiHor = [0.130, 0.170, 0.240], twiZen = [0.058, 0.082, 0.148];
+    var glow = [0.26, 0.19, 0.09];
+    var hh = [hTop, hBot];
+    for (i = 0; i < 2; i++) {
+      var t2 = Math.pow(Math.min(1, Math.max(0, hh[i] / 55)), 0.8);
+      var gl = Math.exp(-Math.pow(hh[i] / 4, 2));
+      var tk = [(1 - t2) * twiHor[0] + t2 * twiZen[0] + gl * glow[0],
+                (1 - t2) * twiHor[1] + t2 * twiZen[1] + gl * glow[1],
+                (1 - t2) * twiHor[2] + t2 * twiZen[2] + gl * glow[2]];
+      c = out[i];
+      out[i] = [c[0] * (1 - E.esky) + tk[0] * E.esky,
+                c[1] * (1 - E.esky) + tk[1] * E.esky,
+                c[2] * (1 - E.esky) + tk[2] * E.esky];
+    }
+  }
+  return [rgb2hex(out[0]), rgb2hex(out[1])];
 }
 
 function drawSky() {
@@ -1724,27 +1880,335 @@ function trackTargets(t, o) {
   }
 }
 
+/* =====================================================================
+   THE SUN AND THE MOON AS SURFACES.
+
+   astro.py does not draw the poster's Sun and Moon as coloured circles. It
+   draws them from three real images that live in icons/: a cleaned AIA
+   171 A solar disc, the ARC-1 near-side lunar albedo chart, and a
+   white-light totality photograph for the corona. This page was drawing a
+   gold circle and a grey circle, which is the same drift fb_meso_web's
+   header warns about, one step past a colormap: not a ramp sampled by
+   hand, but a body drawn by hand.
+
+   So the SAME files travel, baked to data URIs by
+   fb_web_assets.sky_textures_js, with astro's own contrast and blend knobs
+   riding along. Swap the file astro draws from and this follows.
+
+   WHAT IS PORTED AND WHAT IS NOT. The albedo sampling, the limb darkening,
+   the phase terminator, earthshine, the eclipse geometry and the eclipse
+   rendering are all here, written from astro's own formulas. The two
+   things left behind are its PROCEDURAL fallbacks -- the granulation basis
+   and the maria basis are seeded numpy Generators, and a JavaScript
+   reimplementation of one would be a different surface wearing the same
+   name. When a texture will not load, this falls back to the smooth disc
+   the page drew before, which is honest about being a symbol.
+   ===================================================================== */
+var GLYPH_REF_ARCSEC = 1920.0;     /* astro.GLYPH_REF_ARCSEC */
+var ECLIPSE_RIM = 0.85;            /* astro.ECLIPSE_RIM_STRENGTH */
+var CORONA_REACH = 2.2;            /* astro.CORONA_MAP_REACH, in disc radii */
+var HORIZON_ENLARGE = 0.35;        /* astro.HORIZON_ENLARGE */
+var HORIZON_FADE_DEG = 32.0;       /* astro.HORIZON_ENLARGE_FADE_DEG */
+/* How far below the horizon an eclipse keeps being computed. astro ties
+   this to its glyph's drawn half-height; here it is simply the altitude
+   below which drawBodies stops drawing at all, because an eclipse on a
+   body that is not on screen has nothing to bite. */
+var ECLIPSE_ALT_FLOOR = -2.0;
+if (typeof SKY_TEX !== "undefined" && SKY_TEX) {
+  if (SKY_TEX.refArcsec) GLYPH_REF_ARCSEC = SKY_TEX.refArcsec;
+  if (SKY_TEX.rim !== undefined) ECLIPSE_RIM = SKY_TEX.rim;
+  if (SKY_TEX.corona && SKY_TEX.corona.reach) CORONA_REACH = SKY_TEX.corona.reach;
+  if (SKY_TEX.horizonEnlarge !== undefined)
+    HORIZON_ENLARGE = SKY_TEX.horizonEnlarge;
+  if (SKY_TEX.horizonFadeDeg) HORIZON_FADE_DEG = SKY_TEX.horizonFadeDeg;
+}
+
+/* The decoded textures: a greyscale grid per body plus the mean albedo
+   over its disc, which is what astro normalises the contrast about. Read
+   once, out of an <img> the page carries as a data URI -- so this is a
+   canvas read of a same-origin image and no network at all. */
+var TEX = {};
+function texGrid(key, cfg) {
+  var im = new Image();
+  im.onload = function () {
+    try {
+      var n = Math.min(im.width, im.height);
+      var c = document.createElement("canvas");
+      c.width = n; c.height = n;
+      var g = c.getContext("2d");
+      g.drawImage(im, 0, 0, n, n);
+      var d = g.getImageData(0, 0, n, n).data;
+      var a = new Float32Array(n * n), sum = 0, cnt = 0, h = (n - 1) / 2;
+      for (var y = 0; y < n; y++) {
+        for (var x = 0; x < n; x++) {
+          var v = d[(y * n + x) * 4] / 255;
+          a[y * n + x] = v;
+          var dx = (x - h) / h, dy = (y - h) / h;
+          if (dx * dx + dy * dy <= 1) { sum += v; cnt++; }
+        }
+      }
+      TEX[key] = {a: a, n: n, mean: cnt ? sum / cnt : 0.5, cfg: cfg};
+      redraw();
+    } catch (e) { /* a reader that will not give the pixels back: no texture */ }
+  };
+  im.src = cfg.src;
+}
+(function loadTextures() {
+  if (typeof SKY_TEX === "undefined" || !SKY_TEX) return;
+  if (typeof Image === "undefined") return;
+  if (SKY_TEX.sun && SKY_TEX.sun.src) texGrid("sun", SKY_TEX.sun);
+  if (SKY_TEX.moon && SKY_TEX.moon.src) texGrid("moon", SKY_TEX.moon);
+  if (SKY_TEX.corona && SKY_TEX.corona.src) {
+    /* the corona is drawn, not sampled -- it stays an image */
+    var ci = new Image();
+    ci.onload = function () { TEX.corona = ci; redraw(); };
+    ci.src = SKY_TEX.corona.src;
+  }
+})();
+
+/* astro._moon_map_texture / _sun_map_texture, orthographic branch: the
+   near-side disc samples straight onto the glyph, no distortion, and the
+   result is a MULTIPLIER on the disc's own colour normalised about the
+   disc mean -- so the maria darken and the highlands lift without the
+   photograph's exposure deciding how bright the Moon is. */
+function texMult(T, X, Y, lo, hi) {
+  var cfg = T.cfg, n = T.n;
+  var x = cfg.flip ? -X : X, y = Y;
+  if (cfg.rot) {
+    var th = cfg.rot * DEG, ct = Math.cos(th), st = Math.sin(th);
+    var nx = ct * x - st * y; y = st * x + ct * y; x = nx;
+  }
+  var h = (n - 1) / 2, rad = n / 2;
+  var col = Math.round(h + x * rad), row = Math.round(h - y * rad);
+  if (col < 0) col = 0; else if (col > n - 1) col = n - 1;
+  if (row < 0) row = 0; else if (row > n - 1) row = n - 1;
+  var m = cfg.bright * (1 + cfg.contrast * (T.a[row * n + col] - T.mean));
+  return m < lo ? lo : m > hi ? hi : m;
+}
+
+function smoothstep(a, b, x) {
+  var t = (x - a) / (b - a + 1e-9);
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return t * t * (3 - 2 * t);
+}
+
+/* astro._atmospheric_tint: low in the sky the light crosses far more air,
+   which scatters out blue and some green, so a gold Sun goes deep orange
+   and a white Moon goes warm yellow. The page used to draw the same
+   cream-coloured Sun at noon and at sunset, which is the single most
+   obviously wrong thing about a sky view. */
+var HORIZON_REDDEN_START = 20.0, REDDEN_G = 0.28, REDDEN_B = 0.60;
+function atmTint(alt) {
+  var a = Math.max(alt === undefined || alt === null ? 90 : alt, -2.0);
+  var r = Math.pow(Math.min(1, Math.max(0,
+    (HORIZON_REDDEN_START - a) / (HORIZON_REDDEN_START + 2.0))), 1.5);
+  return [1.0, 1.0 - REDDEN_G * r, 1.0 - REDDEN_B * r];
+}
+/* astro._airlight_moon_color: the Moon's silhouette during a solar
+   eclipse is not black on the horizon -- the sunset air in FRONT of it is
+   lit. Except deep in the eclipse, where that air is in the shadow too. */
+function airlightMoon(alt, veil) {
+  var a = Math.max(alt, -2.0);
+  var s = Math.pow(Math.min(1, Math.max(0,
+    (HORIZON_REDDEN_START - a) / (HORIZON_REDDEN_START + 2.0))), 1.3)
+    * Math.min(1, Math.max(0, veil));
+  return [(0.05 * (1 - s) + 0.42 * s), (0.05 * (1 - s) + 0.21 * s),
+          (0.07 * (1 - s) + 0.10 * s)];
+}
+/* astro._surface_shine: the bright face reads as shiny INSIDE its edge,
+   not merely as a lit circle with a glow around it. */
+function shineAt(R) {
+  return 0.55 + 0.45 * Math.pow(Math.min(1, Math.max(0, (R - 0.30) / 0.70)), 1.3);
+}
+
+/* =====================================================================
+   WHEN ONE COVERS THE OTHER.
+
+   This is astro.detect_eclipses, moved across a language boundary and
+   nothing else -- the same tangent-plane offset with a haversine
+   magnitude, the same disc-overlap test, the same saturating magnitude,
+   and the same fully geocentric reconstruction for the lunar case.
+
+   IT HAS TO BE HERE RATHER THAN IN THE PAYLOAD, and that is not a
+   compromise. A solar eclipse is a topocentric event: the Moon's parallax
+   is a degree, half again its own width, so where the shadow falls is a
+   fact about WHERE YOU ARE STANDING and this page's whole premise is that
+   the reader may stand anywhere. A builder can ship one observer's eclipse
+   or it can ship the positions and let the page finish the job; only the
+   second answers for the pin the reader just dropped. Which is exactly the
+   split the module header already argues for the horizon itself.
+
+   A lunar eclipse is the opposite -- it looks the same from every spot on
+   the night side -- and astro says so at length in the comment this
+   follows: work geocentric, undo the parallax, and compare the Moon to the
+   anti-solar point out at the Moon's own distance.
+   ===================================================================== */
+function wrap180(d) { return (d + 180) % 360 - 180; }
+
+/* Offset of direction 1 from direction 0, in degrees: tangent-plane
+   components for the direction, rescaled so their LENGTH is the exact
+   great-circle separation. The raw tangent plane collapses near the
+   zenith, where a tiny true separation can subtend an enormous azimuth
+   wedge -- which overstates the separation and can flip a genuinely total
+   eclipse to a partial one for an observer near the sub-lunar point. */
+function tangentOffset(az0, alt0, az1, alt1) {
+  var daz = wrap180(az1 - az0) * Math.cos(alt0 * DEG);
+  var dalt = alt1 - alt0;
+  var h = Math.pow(Math.sin(dalt * DEG / 2), 2)
+        + Math.cos(alt0 * DEG) * Math.cos(alt1 * DEG)
+        * Math.pow(Math.sin(wrap180(az1 - az0) * DEG / 2), 2);
+  var sep = 2 * Math.asin(Math.sqrt(Math.min(1, Math.max(0, h)))) * RAD;
+  var tl = Math.hypot(daz, dalt);
+  if (tl > 1e-12) { daz = daz * sep / tl; dalt = dalt * sep / tl; }
+  return [daz, dalt, sep];
+}
+
+var _eclKey = "", _eclVal = null;
+function eclipses(t, o) {
+  var key = t + "|" + o.lat + "|" + o.lon;
+  if (key === _eclKey && _eclVal) return _eclVal;
+  var S = bodyAt(D.sun, t, o, "sun"), M = bodyAt(D.moon, t, o, "moon");
+  var out = {solar: null, frac: 0, lunar: null, sunAlt: S.alt, moonAlt: M.alt};
+  var rs = S.rad, rm = M.rad;
+  if (rs > 0 && rm > 0) {
+    /* ---- solar: the Moon in front of the Sun ------------------------ */
+    if (S.alt > ECLIPSE_ALT_FLOOR) {
+      var d = tangentOffset(S.az, S.alt, M.az, M.alt);
+      var ox = d[0] / rs, oy = d[1] / rs, rr = rm / rs;
+      var sep = Math.hypot(ox, oy);
+      if (sep < 1 + rr) {
+        /* magnitude as a fraction of the DIAMETER, saturating at rr once
+           the Moon's disc is fully interior -- an annular eclipse never
+           covers more than the Moon is wide, and without the cap a central
+           annular reads 0.975 and dims the sky far too far. */
+        out.frac = Math.min(1, Math.max(0, Math.min((1 + rr - sep) / 2, rr)));
+        out.solar = {ox: ox, oy: oy, rm: rr, sep: sep,
+                     total: (sep + 1) <= rr,
+                     annular: (sep + rr) <= 1,
+                     az: S.az, alt: S.alt};
+      }
+    }
+    /* ---- lunar: the Moon inside the Earth's umbra -------------------- */
+    if (M.alt > ECLIPSE_ALT_FLOOR) {
+      var antiAlt = -S.alt, antiAz = (S.az + 180) % 360;
+      var dTopo = M.er * ER_KM;
+      var dGeo = dTopo + ER_KM * Math.sin(M.alt * DEG);
+      var rmg = rm * dTopo / dGeo;                  /* geocentric Moon radius */
+      var piMoon = Math.asin(Math.min(1, ER_KM / dGeo)) * RAD;
+      var umbra = 1.02 * (piMoon + 0.00244 - rs);   /* + solar parallax */
+      var ur = rmg > 0 ? umbra / rmg : 0;
+      var altG = M.alt + piMoon * Math.cos(M.alt * DEG);
+      var dl = tangentOffset(M.az, altG, antiAz, antiAlt);
+      var lox = dl[0] / rmg, loy = dl[1] / rmg;
+      var lsep = Math.hypot(lox, loy);
+      if (ur > 0 && lsep < ur + 1)
+        out.lunar = {ox: lox, oy: loy, ur: ur, sep: lsep,
+                     total: (lsep + 1) <= ur,
+                     mag: (ur + 1 - lsep) / 2,
+                     az: M.az, alt: M.alt};
+    }
+  }
+  _eclKey = key; _eclVal = out;
+  return out;
+}
+
+/* How much the eclipse is allowed to touch the SKY, as opposed to the
+   glyph. Detection runs a couple of degrees below the horizon so a setting
+   eclipse keeps its bite; with the Sun well down, the sky above is
+   ordinary twilight already and an eclipse happening behind the Earth must
+   not repaint it. astro fades the whole effect out across late civil
+   twilight and so does this. */
+function eclipseSky(t, o) {
+  var e = eclipses(t, o);
+  var esky = smoothstep(-10.0, -1.0, e.sunAlt);
+  return {ef: e.frac * esky, esky: esky,
+          total: !!(e.solar && e.solar.total) && esky > 0};
+}
+
+/* =====================================================================
+   PLACING SKY THINGS ON THE SCREEN.
+
+   An eclipse bite is measured in the tangent plane at the body -- so many
+   body-radii east, so many up. Getting it onto the canvas means knowing
+   which way east and up point THERE, which is a different answer at every
+   point of a gnomonic frame and a different answer again on the dome. So
+   ask the projection rather than assume: two short steps, projected, and
+   normalised. Everything drawn in sky units goes through this, which is
+   why the bite points the right way in both views without either view
+   knowing an eclipse exists.
+   ===================================================================== */
+function skyBasis(az, alt, out) {
+  var d = 0.25, up = alt > 89 ? -1 : 1;
+  var p0 = project(az, alt);
+  var pe = project(az + d / Math.max(0.02, Math.cos(alt * DEG)), alt);
+  var pu = project(az, alt + up * d);
+  var ex = pe[0] - p0[0], ey = pe[1] - p0[1];
+  var ux = (pu[0] - p0[0]) * up, uy = (pu[1] - p0[1]) * up;
+  var le = Math.hypot(ex, ey) || 1, lu = Math.hypot(ux, uy) || 1;
+  out[0] = ex / le; out[1] = ey / le; out[2] = ux / lu; out[3] = uy / lu;
+  return out;
+}
+var _bas = [1, 0, 0, -1];
+
+/* The bearing from one direction on the sky to another: 0 toward the
+   zenith, growing toward increasing azimuth. The ordinary great-circle
+   bearing with altitude for latitude and azimuth for longitude, which is
+   what it is. */
+function bearingToward(az1, alt1, az2, alt2) {
+  var d = (az2 - az1) * DEG, a1 = alt1 * DEG, a2 = alt2 * DEG;
+  var yy = Math.sin(d) * Math.cos(a2);
+  var xx = Math.cos(a1) * Math.sin(a2) - Math.sin(a1) * Math.cos(a2) * Math.cos(d);
+  return Math.atan2(yy, xx);
+}
+
+/* One scratch canvas for the glyphs. astro paints an RGBA array and hands
+   it to matplotlib; this paints an ImageData and blits it, which for a
+   disc under about sixty pixels across is a few thousand pixels a frame --
+   nothing beside the star field, and the only way to get a texture, a
+   terminator, an umbra and a limb rim to agree on the same pixel. */
+var _glCv = null, _glCx = null;
+function glyphCtx(n) {
+  if (!_glCv) {
+    _glCv = document.createElement("canvas");
+    _glCx = _glCv.getContext("2d");
+  }
+  if (_glCv.width !== n || _glCv.height !== n) { _glCv.width = n; _glCv.height = n; }
+  else _glCx.clearRect(0, 0, n, n);
+  return _glCx;
+}
+var GLYPH_SPAN = 1.04;            /* raster half-width, in disc radii */
+
 /* ---- the Sun, the Moon and the planets ------------------------------ */
 function drawBodies(t, o) {
   var B = bodies(t, o);
+  var E = eclipses(t, o);
   for (var i = 0; i < B.length; i++) {
     var b = B[i];
     b.r = 26;                        /* a body is a big, forgiving target */
     if (b.alt < -2) { PICKS.push(b); continue; }
     var p = project(b.az, b.alt);
     if (!p[2]) continue;
-    var r = bodyRadius(b);
+    var r = bodyRadius(b, E);
+    var drawn = true;
     if (b.kind === "sun") {
-      var g = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], r * 6);
-      g.addColorStop(0, "rgba(255,246,214,.95)");
-      g.addColorStop(0.3, "rgba(255,208,90,.40)");
-      g.addColorStop(1, "rgba(255,190,60,0)");
-      ctx.fillStyle = g;
-      ctx.beginPath(); ctx.arc(p[0], p[1], r * 6, 0, 6.2832); ctx.fill();
-      ctx.fillStyle = "#FFF3C4";
-      ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832); ctx.fill();
+      paintSun(p[0], p[1], r, E.solar, b);
     } else if (b.kind === "moon") {
-      drawMoon(p[0], p[1], r, b, t, o);
+      /* THE MOON IS NOT DRAWN TWICE. During a solar eclipse the Sun's own
+         glyph carries the silhouette -- that is where the bite, the rim and
+         the corona all have to agree with each other -- so a second Moon
+         painted here lands an earthshine-lit ball on top of the corona.
+
+         Away from an eclipse the same rule is a softer one, and it is
+         fb_live_sky's: a near-new Moon a few degrees off the Sun is lost in
+         the glare, and drawing it at full strength puts a dark disc beside
+         a blazing one and reads as an eclipse that is not happening. */
+      var ma = E.solar ? 0 : moonGlare(B[0], b);
+      if (ma <= 0.02) drawn = false;
+      else {
+        ctx.globalAlpha = ma;
+        paintMoon(p[0], p[1], r, b, t, o, E.lunar);
+        ctx.globalAlpha = 1;
+      }
     } else {
       var g2 = ctx.createRadialGradient(p[0], p[1], 0, p[0], p[1], r * 4);
       g2.addColorStop(0, b.color); g2.addColorStop(1, "rgba(0,0,0,0)");
@@ -1755,7 +2219,7 @@ function drawBodies(t, o) {
       ctx.fillStyle = b.color;
       ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832); ctx.fill();
     }
-    if (LY.labels) {
+    if (LY.labels && drawn) {
       ctx.fillStyle = b.color;
       ctx.font = "bold 12px 'DejaVu Sans',sans-serif";
       ctx.textAlign = "center"; ctx.textBaseline = "bottom";
@@ -1766,6 +2230,30 @@ function drawBodies(t, o) {
   }
 }
 
+/* fb_live_sky's glare rule: how much of the Moon survives being a few
+   degrees from the Sun in a daylit sky. A near-new Moon there really is
+   invisible, and drawing it at full strength puts a dark disc beside a
+   blazing one, which reads as an eclipse that is not happening.
+
+   WITH A FLOOR, which fb_live_sky does not have. That module draws a
+   poster of one sky; this is a chart somebody opened to find out where the
+   Moon IS, and a body that answers the question by vanishing answers it
+   badly -- the label goes with it, and so does the click target. So the
+   glyph fades to a third rather than to nothing, and only while the Sun is
+   actually up. The rule that has no floor is the one above it: during a
+   solar eclipse the Moon is not drawn here AT ALL, because the Sun's glyph
+   is already drawing it. */
+var MOON_GLARE_FLOOR = 0.35;
+function moonGlare(sun, moon) {
+  var sa = sun.alt * DEG, mo = moon.alt * DEG;
+  var daz = (moon.az - sun.az) * DEG;
+  var c = Math.sin(sa) * Math.sin(mo) + Math.cos(sa) * Math.cos(mo) * Math.cos(daz);
+  var elong = Math.acos(Math.min(1, Math.max(-1, c))) * RAD;
+  var vis = smoothstep(7.0, 15.0, elong);
+  var glare = smoothstep(-6.0, 1.0, sun.alt);
+  return Math.max(MOON_GLARE_FLOOR, 1 - glare * (1 - vis));
+}
+
 /* HOW BIG A BODY IS DRAWN, and why it is not to scale.
 
    True angular size would make the Sun and Moon half a degree across --
@@ -1774,40 +2262,413 @@ function drawBodies(t, o) {
    astro.MOON_ZOOM makes on the poster. They DO scale with the field of
    view in the horizon mode, because there the whole point is that the
    picture is what looking is like: zoom in and they grow as everything
-   else does. */
-function bodyRadius(b) {
+   else does.
+
+   WHAT IS NOT A COMPROMISE is the RATIO between them. Both are scaled by
+   their own true angular size about astro's GLYPH_REF_ARCSEC, so the Moon
+   grows and shrinks against a near-constant Sun exactly as it really does
+   -- a 14% swing between perigee and apogee. That swing IS the difference
+   between a total eclipse and an annular one, and a page that drew both
+   discs at a fixed size would draw the ring of fire and the totality
+   identically. Drawing them at 7 and 8 pixels, as this did, drew every
+   eclipse annular.
+
+   DISC_PX is set so that with the horizon view zoomed all the way out (the
+   120-degree field the projection is clamped to) the discs come out about
+   22 pixels across -- a system-tray icon, which is the size Evan asked
+   for and about the smallest a phase or a bite still reads at. */
+var DISC_PX = 17.6;
+function bodyRadius(b, E) {
   var k = MODE === "horizon" ? (75 / LOOK.fov) : 1;
-  if (b.kind === "sun") return 7 * k;
-  if (b.kind === "moon") return 8 * k;
+  if (b.kind === "sun" || b.kind === "moon") {
+    var rel = b.size ? b.size / GLYPH_REF_ARCSEC : 1;
+    return DISC_PX * Math.max(0.05, rel) * horizonSwell(b, E) * k;
+  }
   var m = b.mag === undefined ? 2 : b.mag;
   return Math.max(1.8, 4.6 - m * 0.55) * k;
 }
 
-/* The Moon drawn as the phase it is in, with the lit limb pointing at the
-   Sun -- which the page knows because it has the Sun's horizon position
-   in the same frame. A phase drawn at a fixed angle is the tell of a
-   moon glyph that was pasted rather than computed. */
-function drawMoon(x, y, r, moon, t, o) {
+/* THE BIG MOONSET MOON, which is astro._horizon_size_factor and is the one
+   number on this glyph that is not physics.
+
+   The true angular size barely changes with altitude, and what change there
+   is runs the OTHER WAY: down on the horizon you are a whole Earth radius
+   further from the Moon than you are with it overhead, so it is about 1.5%
+   smaller there, and refraction flattens it into an oval besides. The page
+   already draws that, because the apparent size comes off the distance the
+   observer's own position vector produced.
+
+   This is drawn anyway because a setting Sun that does not swell looks
+   wrong to anyone who has watched one. It is astro's constants rather than
+   a taste of ours: 0.35 extra at and below the horizon, cosine-eased to
+   nothing by 32 degrees up. Retune it on the poster and this follows.
+
+   NOT DURING AN ECLIPSE, which is astro's exception and is not cosmetic.
+   Everything inside the glyph is measured in disc radii off the drawn
+   radius -- the Moon's offset, its size relative to the Sun's, the umbra --
+   and the whole point of the true-ratio scaling is that a total eclipse
+   covers and an annular one leaves a ring. Swell one body by 35% near the
+   horizon and that margin is gone: a setting totality would draw as a
+   partial, and a setting annular as a total. A solar eclipse pins the Sun
+   AND the Moon (they are one picture); a lunar eclipse pins the Moon. */
+function horizonSwell(b, E) {
+  if (HORIZON_ENLARGE <= 0) return 1;
+  if (E === undefined) E = eclipses(T, OBS);
+  if (E) {
+    if (E.solar) return 1;                       /* both discs, one picture */
+    if (E.lunar && b.kind === "moon") return 1;
+  }
+  var a = Math.max(b.alt, 0);
+  if (a >= HORIZON_FADE_DEG) return 1;
+  var f = 0.5 * (1 + Math.cos(Math.PI * a / HORIZON_FADE_DEG));   /* 1 -> 0 */
+  return 1 + HORIZON_ENLARGE * f;
+}
+
+/* ---- the Sun: a limb-darkened disc with a real surface on it --------- */
+function paintSun(x, y, r, ecl, b) {
+  var alt = b.alt;
+  var total = !!(ecl && ecl.total);
+  var tint = atmTint(alt);
+  var bas = skyBasis(b.az, b.alt, _bas);
+  var mx = 0, my = 0, rm = 1, cover = 0;
+  if (ecl) {
+    rm = ecl.rm;
+    mx = (ecl.ox * bas[0] + ecl.oy * bas[2]) * r;
+    my = (ecl.ox * bas[1] + ecl.oy * bas[3]) * r;
+    cover = Math.min(1, Math.max(0, (1 + rm - ecl.sep) / 2));
+  }
+
+  if (total) {
+    paintCorona(x, y, r, rm, alt);
+  } else {
+    /* the bloom, put out as the disc is covered: a Sun that keeps its full
+       halo through a 90% eclipse is the tell that the bite is a sticker */
+    var ga = 1 - 0.96 * Math.pow(cover, 1.3);
+    if (ga > 0.02) {
+      var g = ctx.createRadialGradient(x, y, 0, x, y, r * 6);
+      g.addColorStop(0, "rgba(" + Math.round(255 * tint[0]) + "," +
+        Math.round(246 * tint[1]) + "," + Math.round(214 * tint[2]) + "," +
+        (0.95 * ga).toFixed(3) + ")");
+      g.addColorStop(0.3, "rgba(" + Math.round(255 * tint[0]) + "," +
+        Math.round(208 * tint[1]) + "," + Math.round(90 * tint[2]) + "," +
+        (0.40 * ga).toFixed(3) + ")");
+      g.addColorStop(1, "rgba(255,190,60,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(x, y, r * 6, 0, 6.2832); ctx.fill();
+    }
+    sunDisc(x, y, r, ecl, alt, tint, bas, mx, my, rm, cover);
+  }
+
+  if (total) totalitySilhouette(x, y, r, alt, bas, mx, my, rm);
+}
+
+/* astro.make_sun_image's photosphere: a limb-darkened gold sphere with the
+   real disc sampled over it, the Moon's bite cut out of it, and the
+   brilliant rim where the photosphere meets the Moon's limb. */
+function sunDisc(x, y, r, ecl, alt, tint, bas, mx, my, rm, cover) {
+  var n = Math.max(6, Math.ceil(2 * r * GLYPH_SPAN));
+  var g = glyphCtx(n), img = g.createImageData(n, n), P = img.data;
+  var half = n / 2;
+  var T = TEX.sun, cfg = T ? T.cfg : null;
+  var core = [1.00, 0.95, 0.74], edge = [1.00, 0.80, 0.40];
+  var rim = (ecl && ECLIPSE_RIM > 0);
+  var veil = 1 - cover;
+  var silCol = airlightMoon(alt, veil);
+  for (var j = 0; j < n; j++) {
+    var dy = j + 0.5 - half;
+    for (var i = 0; i < n; i++) {
+      var dx = i + 0.5 - half;
+      var R = Math.hypot(dx, dy) / r;
+      var a = (1.03 - R) / 0.03;
+      a = a < 0 ? 0 : a > 1 ? 1 : a;
+      if (a <= 0) continue;
+      var k = (j * n + i) * 4;
+      /* the Moon, if there is one, in sun-radii from the Sun's centre */
+      var Rm = ecl ? Math.hypot(dx - mx, dy - my) / r : 9;
+      var cr, cg, cb;
+      if (ecl && Rm <= rm) {
+        /* covered: astro paints the silhouette dark and, past the disc's
+           own edge, kills the anti-aliased skirt outright -- blocked light
+           must vanish, not glow through as a thin arc */
+        if (R > 1.0) { continue; }
+        cr = silCol[0]; cg = silCol[1]; cb = silCol[2];
+        a = 1;
+      } else {
+        var tt = Math.pow(Math.min(R, 1), 0.8);
+        cr = (1 - tt) * core[0] + tt * edge[0];
+        cg = (1 - tt) * core[1] + tt * edge[1];
+        cb = (1 - tt) * core[2] + tt * edge[2];
+        if (T) {
+          var X = (dx * bas[0] + dy * bas[1]) / r;
+          var Y = (dx * bas[2] + dy * bas[3]) / r;
+          var m = texMult(T, X, Y, 0.30, 1.60);
+          m = (1 - cfg.blend) + cfg.blend * m;
+          cr *= m; cg *= m; cb *= m;
+        }
+        /* the sheen on the face that is still shining */
+        var sh = 1 + shineAt(R) * 0.30;
+        cr *= sh; cg *= sh; cb *= sh;
+        cr *= tint[0]; cg *= tint[1]; cb *= tint[2];
+      }
+      if (rim) {
+        /* the bright CONCAVE edge of the crescent, gated to where the
+           Moon's limb sits over exposed photosphere -- which is what keeps
+           a deep partial one-sided and lets a true annular light all the
+           way round */
+        var dm = Rm - rm;
+        var q = Math.exp(-Math.pow(dm / 0.075, 2))
+              + 0.5 * Math.exp(-Math.pow(dm / 0.20, 2));
+        q *= Math.min(1, Math.max(0, (1 - R) / 0.05));
+        q = Math.min(1, Math.max(0, q)) * ECLIPSE_RIM;
+        if (q > 0.002) {
+          cr = cr * (1 - q) + 1.00 * tint[0] * q;
+          cg = cg * (1 - q) + 0.93 * tint[1] * q;
+          cb = cb * (1 - q) + 0.74 * tint[2] * q;
+          if (q > a) a = q;
+        }
+      }
+      P[k] = cr < 0 ? 0 : cr > 1 ? 255 : cr * 255;
+      P[k + 1] = cg < 0 ? 0 : cg > 1 ? 255 : cg * 255;
+      P[k + 2] = cb < 0 ? 0 : cb > 1 ? 255 : cb * 255;
+      P[k + 3] = a * 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  ctx.drawImage(_glCv, x - half, y - half);
+}
+
+/* The Moon over the Sun AT TOTALITY: the whole disc, silhouetted against
+   the corona and carrying a ghost of its own maria, which is earthshine and
+   is what a real totality photograph shows there.
+
+   A PARTIAL bite is not drawn here -- sunDisc cuts it out of the
+   photosphere itself, because there the silhouette, the limb rim and the
+   anti-aliased skirt all have to agree on the same pixel. Totality is the
+   case where the Moon is BIGGER than the Sun and has to be drawn past the
+   photosphere's edge, so it gets its own pass. */
+function totalitySilhouette(x, y, r, alt, bas, mx, my, rm) {
+  var rr = rm * r;
+  var n = Math.max(6, Math.ceil(2 * rr * 1.02));
+  var g = glyphCtx(n), img = g.createImageData(n, n), P = img.data;
+  var half = n / 2, T = TEX.moon;
+  var dark = airlightMoon(alt, 0);
+  for (var j = 0; j < n; j++) {
+    var dy = j + 0.5 - half;
+    for (var i = 0; i < n; i++) {
+      var dx = i + 0.5 - half;
+      var R = Math.hypot(dx, dy) / rr;
+      var a = (1.005 - R) / 0.02;
+      a = a < 0 ? 0 : a > 1 ? 1 : a;
+      if (a <= 0) continue;
+      var cr = dark[0], cg = dark[1], cb = dark[2];
+      if (T) {
+        /* keep ~30% of the albedo map over the dark base and feather it
+           into the limb, so no photographic glare rings the silhouette */
+        var X = (dx * bas[0] + dy * bas[1]) / rr;
+        var Y = (dx * bas[2] + dy * bas[3]) / rr;
+        var w = Math.min(1, Math.max(0, (0.965 - R) / 0.05)) * 0.30;
+        var m = texMult(T, X, Y, 0.25, 1.25) * 0.38;
+        cr = cr * (1 - w) + m * w * 0.90;
+        cg = cg * (1 - w) + m * w * 0.92;
+        cb = cb * (1 - w) + m * w * 1.00;
+      }
+      var k = (j * n + i) * 4;
+      P[k] = Math.min(255, cr * 255);
+      P[k + 1] = Math.min(255, cg * 255);
+      P[k + 2] = Math.min(255, cb * 255);
+      P[k + 3] = a * 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  ctx.drawImage(_glCv, x + mx - half, y + my - half);
+}
+
+/* Totality's corona. The photo is baked disc-centred with its envelope and
+   its transparency already in the alpha channel (fb_web_assets._corona_tex
+   does the calibration astro does), so here it is one scaled drawImage and
+   a tint. Missing, it falls back to a pearly radial falloff -- astro's own
+   procedural corona minus the angular streamers, which are a seeded basis
+   that will not survive the crossing. */
+function paintCorona(x, y, r, rm, alt) {
+  /* a low totality competes with the bright twilight ring on the horizon,
+     so the corona is boosted as the Sun drops -- real sunset totalities
+     show a conspicuous corona, not a wisp */
+  var cb = 1 + 0.8 * (1 - smoothstep(2.0, 18.0, alt));
+  /* redden it, but do not extinguish it: the full transmittance curve is
+     tuned for the overwhelming photosphere and crushes a corona to nothing */
+  var tn = atmTint(alt).map(function (v) { return Math.sqrt(v); });
+  var reach = CORONA_REACH;
+  if (TEX.corona) {
+    var w = Math.ceil(2 * r * reach);
+    var g = glyphCtx(w);
+    g.globalAlpha = Math.min(1, cb * 0.85);
+    g.drawImage(TEX.corona, 0, 0, w, w);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = "multiply";
+    g.fillStyle = "rgb(" + Math.round(255 * tn[0]) + "," +
+                  Math.round(255 * tn[1]) + "," + Math.round(255 * tn[2]) + ")";
+    g.fillRect(0, 0, w, w);
+    g.globalCompositeOperation = "destination-in";
+    g.globalAlpha = Math.min(1, cb * 0.85);
+    g.drawImage(TEX.corona, 0, 0, w, w);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = "source-over";
+    ctx.drawImage(_glCv, x - w / 2, y - w / 2);
+    return;
+  }
+  var gr = ctx.createRadialGradient(x, y, r * rm, x, y, r * reach);
+  var col = [0.93 * tn[0], 0.95 * tn[1], 1.00 * tn[2]];
+  function stop(f, a) {
+    return "rgba(" + Math.round(255 * col[0]) + "," + Math.round(255 * col[1]) +
+           "," + Math.round(255 * col[2]) + "," + a.toFixed(3) + ")";
+  }
+  gr.addColorStop(0, stop(0, Math.min(1, 0.90 * cb)));
+  gr.addColorStop(0.35, stop(0.35, Math.min(1, 0.42 * cb)));
+  gr.addColorStop(0.7, stop(0.7, Math.min(1, 0.13 * cb)));
+  gr.addColorStop(1, stop(1, 0));
+  ctx.fillStyle = gr;
+  ctx.beginPath(); ctx.arc(x, y, r * reach, 0, 6.2832); ctx.fill();
+}
+
+/* ---- the Moon: the phase it is in, on the face it actually has ------- */
+/* The lit limb points at the Sun -- which the page knows because it has
+   the Sun's horizon position in the same frame. A phase drawn at a fixed
+   angle is the tell of a moon glyph that was pasted rather than computed;
+   a phase drawn on a plain grey circle is the tell of one that was
+   computed and then given nothing to be computed ON. */
+function paintMoon(x, y, r, moon, t, o, ecl) {
   var s = trackAt(D.sun, t), st = topo(s.ra, s.dec, s.er, t, o);
   var sa = altaz(st[0], st[1], t, o);
-  var pm = project(moon.az, moon.alt), ps = project(sa[0], sa[1]);
-  var ang = ps[2] ? Math.atan2(ps[1] - pm[1], ps[0] - pm[0])
-                  : Math.atan2(-1, 0);
-  var frac = (moon.phase === undefined ? 50 : moon.phase) / 100;
-  ctx.save();
-  ctx.translate(x, y); ctx.rotate(ang);
-  ctx.fillStyle = "rgba(90,100,120,.55)";        /* the unlit disc */
-  ctx.beginPath(); ctx.arc(0, 0, r, 0, 6.2832); ctx.fill();
-  /* the terminator on a lit limb is an ELLIPSE, not a chord: the phase
-     fraction is the width of the lit part, so the inner edge is a half
-     ellipse whose semi-axis goes negative past quarter */
-  ctx.fillStyle = "#EFF3F8";
-  ctx.beginPath();
-  ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2, false);
-  ctx.ellipse(0, 0, Math.abs(r * (1 - 2 * frac)), r,
-              0, Math.PI / 2, -Math.PI / 2, frac < 0.5);
-  ctx.fill();
-  ctx.restore();
+  var bas = skyBasis(moon.az, moon.alt, _bas);
+  /* WHICH WAY THE SUN IS, as a bearing on the sky rather than as a
+     difference of two screen points.
+
+     Projecting the Sun and subtracting is what this did, and it has two
+     failure modes that both show. The Sun can be off the frustum entirely
+     -- behind the camera, or below the horizon, which is most of the time
+     the Moon is worth looking at -- and the fallback was "straight up",
+     which draws a first-quarter Moon lit across the top like a bowl. And
+     even with both on screen, a gnomonic frame does not preserve angles
+     away from its centre, so a wide field tips the terminator.
+
+     A great-circle bearing has neither problem: it is defined for any two
+     directions on the sky, it does not care what the camera is doing, and
+     it lands on the screen through the same basis the eclipse bite uses. */
+  var th = bearingToward(moon.az, moon.alt, sa[0], sa[1]);
+  var cth = Math.cos(th), sth = Math.sin(th);
+  var sdx = sth * bas[0] + cth * bas[2];
+  var sdy = sth * bas[1] + cth * bas[3];
+  var sl = Math.hypot(sdx, sdy) || 1;
+  sdx /= sl; sdy /= sl;
+  var f = (moon.phase === undefined ? 50 : moon.phase) / 100;
+  f = f < 0 ? 0 : f > 1 ? 1 : f;
+  var ux = 0, uy = 0, ur = 0;
+  if (ecl) {
+    ur = ecl.ur;
+    ux = (ecl.ox * bas[0] + ecl.oy * bas[2]) * r;
+    uy = (ecl.ox * bas[1] + ecl.oy * bas[3]) * r;
+  }
+  var tint = atmTint(moon.alt);
+  var T = TEX.moon;
+  var lit = [0.96, 0.955, 0.90], dk = [0.15, 0.16, 0.21];
+  var earth = [0.33, 0.385, 0.48];
+  /* earthshine: full by ~2% illuminated, gone by ~45%, which is about
+     where the real thing stops being visible. The Earth's phase seen from
+     the Moon is the complement of ours, so "the old Moon in the new Moon's
+     arms" is a crescent-only sight and never a gibbous one. */
+  var es = smoothstep(0.45, 0.02, f);
+  var n = Math.max(6, Math.ceil(2 * r * GLYPH_SPAN));
+  var g = glyphCtx(n), img = g.createImageData(n, n), P = img.data;
+  var half = n / 2;
+  var gdepth = ecl ? Math.min(1, Math.max(0, (ur - ecl.sep) / Math.max(ur, 1e-6))) : 0;
+  for (var j = 0; j < n; j++) {
+    var dy = j + 0.5 - half;
+    for (var i = 0; i < n; i++) {
+      var dx = i + 0.5 - half;
+      var R = Math.hypot(dx, dy) / r;
+      var a = (1.03 - R) / 0.03;
+      a = a < 0 ? 0 : a > 1 ? 1 : a;
+      if (a <= 0) continue;
+      /* the terminator is an ELLIPSE, not a chord: the phase fraction is
+         the width of the lit part, so the inner edge is a half ellipse
+         whose semi-axis goes negative past quarter */
+      var Xp = (dx * sdx + dy * sdy) / r, Yp = (-dx * sdy + dy * sdx) / r;
+      var term = (1 - 2 * f) * Math.sqrt(Math.max(0, 1 - Yp * Yp));
+      var isLit = Xp >= term;
+      if (f <= 0.01) isLit = false; else if (f >= 0.99) isLit = true;
+      var cr, cg, cb;
+      if (isLit) { cr = lit[0]; cg = lit[1]; cb = lit[2]; }
+      else {
+        cr = dk[0] + es * (earth[0] - dk[0]);
+        cg = dk[1] + es * (earth[1] - dk[1]);
+        cb = dk[2] + es * (earth[2] - dk[2]);
+      }
+      var shade = Math.min(1, Math.max(0.80, 1 - 0.16 * R));
+      cr *= shade; cg *= shade; cb *= shade;
+      if (T) {
+        var X = (dx * bas[0] + dy * bas[1]) / r;
+        var Y = (dx * bas[2] + dy * bas[3]) / r;
+        var m = texMult(T, X, Y, 0.25, 1.25);
+        cr *= m; cg *= m; cb *= m;
+      }
+      var inUmbra = false;
+      if (ecl) {
+        /* astro tints the real textured surface coppery-red rather than
+           stamping a flat blood disc over it, so the maria still read
+           through; the HUE follows depth, because light grazing the
+           umbra's edge has crossed the least atmosphere and lands orange
+           while the core sees only the reddest refracted rays */
+        var Ru = Math.hypot(dx - ux, dy - uy) / r;
+        var feather = Math.max(0.10 * ur, 0.06);
+        var amt = Math.min(1, Math.max(0, (ur + feather - Ru) / (2 * feather)));
+        if (amt > 0.001) {
+          var depth = Math.min(1, Math.max(0, (ur - Ru) / Math.max(ur, 1e-6)));
+          var tr = 1.50 * (1 - depth) + 1.38 * depth;
+          var tg = 0.78 * (1 - depth) + 0.42 * depth;
+          var tb = 0.42 * (1 - depth) + 0.28 * depth;
+          var dim = (0.40 + 0.32 * (1 - depth)) * (1 - 0.30 * Math.pow(gdepth, 1.5));
+          cr = cr * (1 - amt) + Math.min(1, cr * tr * dim) * amt;
+          cg = cg * (1 - amt) + Math.min(1, cg * tg * dim) * amt;
+          cb = cb * (1 - amt) + Math.min(1, cb * tb * dim) * amt;
+          inUmbra = Ru <= ur;
+        }
+        /* the ozone fringe: the sliver just OUTSIDE the umbra takes a
+           faint teal-grey cast, the pale band that flanks the red */
+        var oz = 0.22 * Math.exp(-Math.pow((Ru - ur - feather) / (1.6 * feather), 2));
+        if (oz > 0.002) {
+          cr = cr * (1 - oz) + cr * 0.75 * oz;
+          cg = cg * (1 - oz) + cg * 0.95 * oz;
+          cb = cb * (1 - oz) + cb * 1.18 * oz;
+        }
+      }
+      if (R <= 1 && (isLit || inUmbra)) {
+        var sh = 1 + shineAt(R) * 0.42;
+        cr *= sh; cg *= sh; cb *= sh;
+      }
+      cr *= tint[0]; cg *= tint[1]; cb *= tint[2];
+      var k = (j * n + i) * 4;
+      P[k] = cr < 0 ? 0 : cr > 1 ? 255 : cr * 255;
+      P[k + 1] = cg < 0 ? 0 : cg > 1 ? 255 : cg * 255;
+      P[k + 2] = cb < 0 ? 0 : cb > 1 ? 255 : cb * 255;
+      P[k + 3] = a * 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  /* a soft halo under the disc, in the colour the disc actually is: white
+     for a full Moon, red for an eclipsed one, almost nothing for a thin
+     crescent. astro blurs the glyph itself; a radial gradient in the mean
+     colour is the same picture for a body this small. */
+  var glow = ecl ? [255, 150, 96] : [232, 240, 250];
+  /* an eclipsed Moon is thousands of times fainter than a full one, so its
+     halo is a hint of colour rather than the bloom a full Moon carries */
+  var ga = ecl ? 0.18 : (0.10 + 0.26 * f);
+  var gg = ctx.createRadialGradient(x, y, r * 0.9, x, y, r * 2.6);
+  gg.addColorStop(0, "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + "," +
+                  ga.toFixed(3) + ")");
+  gg.addColorStop(1, "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + ",0)");
+  ctx.fillStyle = gg;
+  ctx.beginPath(); ctx.arc(x, y, r * 2.6, 0, 6.2832); ctx.fill();
+  ctx.drawImage(_glCv, x - half, y - half);
 }
 
 /* ---- the ground, and the horizon it ends at ------------------------- */
@@ -2141,6 +3002,10 @@ function renderCard() {
     rows.push(["Apparent size", (b.size / 60).toFixed(1) + "′"]);
   if (b.phase !== undefined)
     rows.push(["Illuminated", b.phase.toFixed(0) + " %"]);
+  var ecw = eclipseWords(T, OBS);
+  if (ecw && ((b.kind === "sun" && ecw.kind === "solar") ||
+              (b.kind === "moon" && ecw.kind === "lunar")))
+    rows.push(["Eclipse", ecw.verdict + "  ·  mag " + ecw.mag.toFixed(2)]);
   /* airmass is the number an observer actually acts on: how much
      atmosphere is in the way, and therefore whether it is worth pointing
      anything at yet */
@@ -2151,6 +3016,61 @@ function renderCard() {
     return '<div class="rd"><i>' + r[0] + "</i><em>" + FB.esc(String(r[1])) +
            "</em></div>";
   }).join("");
+}
+
+/* THE ECLIPSE, IN WORDS.
+
+   A 22-pixel disc with a bite out of it is not something a reader finds by
+   looking; on a 120-degree field it is smaller than the cursor. And an
+   eclipse is not a layer you switch on -- it is either happening over the
+   pin or it is not, and when it is, it is the most interesting thing this
+   page will ever have to say. So it gets a callout of its own, hidden the
+   rest of the time, and it names which of the four it is: the difference
+   between a total and an annular eclipse is one number and the whole
+   experience.
+
+   The rail makes this worth more than it looks. The sky here browses in
+   time, so scrubbing across an eclipse day walks first contact to
+   totality to fourth contact with the words keeping up. */
+function eclipseWords(t, o) {
+  var e = eclipses(t, o);
+  if (e.solar) {
+    var v = e.solar.total ? "Total solar eclipse"
+          : e.solar.annular ? "Annular eclipse — the ring of fire"
+          : "Partial solar eclipse";
+    return {kind: "solar", verdict: v, mag: e.frac,
+            note: "the Moon is covering the Sun",
+            alt: e.sunAlt,
+            nums: [["covered", (100 * e.frac).toFixed(0) + "% of the diameter"],
+                   ["separation", e.solar.sep.toFixed(2) + " solar radii"],
+                   ["Moon / Sun", e.solar.rm.toFixed(4)]]};
+  }
+  if (e.lunar) {
+    var lv = e.lunar.total ? "Total lunar eclipse — a blood moon"
+           : "Partial lunar eclipse";
+    return {kind: "lunar", verdict: lv, mag: Math.min(1, Math.max(0, e.lunar.mag)),
+            note: "the Moon is inside the Earth's umbra",
+            alt: e.moonAlt,
+            nums: [["umbral magnitude", e.lunar.mag.toFixed(2)],
+                   ["umbra", e.lunar.ur.toFixed(2) + " lunar radii"],
+                   ["separation", e.lunar.sep.toFixed(2)]]};
+  }
+  return null;
+}
+
+function renderEclipse() {
+  var el = document.getElementById("eclipse");
+  var w = eclipseWords(T, OBS);
+  if (!w) { el.style.display = "none"; el.innerHTML = ""; return; }
+  el.style.display = "block";
+  el.innerHTML = "<h4>Eclipse · from this spot</h4>" +
+    '<div class="verdict">' + FB.esc(w.verdict) + "</div>" +
+    '<div class="nums">' + w.nums.map(function (r) {
+      return "<span>" + FB.esc(r[0]) + " <b>" + FB.esc(r[1]) + "</b></span>";
+    }).join("") + "</div>" +
+    '<div style="color:var(--faint);margin-top:3px;font-size:10.5px">' +
+    FB.esc(w.note) + ", " + (w.alt > 0 ? w.alt.toFixed(0) + "° above the horizon"
+                                       : "below the horizon here") + "</div>";
 }
 
 /* What is up right now, brightest first -- the list you actually plan an
@@ -2325,6 +3245,7 @@ function redraw() {
   }
   drawSky();
   drawEarth();
+  renderEclipse();
   renderCard();
   renderUpNext();
   railSync();
@@ -2564,6 +3485,56 @@ document.getElementById("status").textContent =
     if (pick.kind) SEL = pick.name;
   }
 })();
+/* THE DOOR IN.
+
+   Everything this page says is said in pixels, and a canvas cannot be
+   asserted on. The eclipse arithmetic in particular is a port of
+   astro.detect_eclipses across a language boundary, which is precisely the
+   kind of move that is right the day it is written and quietly wrong two
+   refactors later -- so it has to be checkable against the module it came
+   from, on a real eclipse, for a real observer.
+
+   FB_SKY moves the clock and the pin if it is asked to, and hands back what
+   the page believes: where the two bodies are, how big they look from here,
+   how large they are DRAWN, and the eclipse geometry in astro's own terms
+   and units. Same road the Qt panel would drive it down. */
+window.FB_SKY = function (opts) {
+  if (opts) {
+    if (opts.t !== undefined) T = +opts.t;
+    if (opts.lat !== undefined) OBS = {lat: +opts.lat, lon: +opts.lon};
+    if (opts.fov !== undefined) LOOK.fov = +opts.fov;
+    if (opts.az !== undefined) LOOK.az = +opts.az;
+    if (opts.alt !== undefined) LOOK.alt = +opts.alt;
+    if (opts.at) {                    /* aim at a body by name */
+      var A = bodies(opts.t === undefined ? T : +opts.t, OBS);
+      for (var j = 0; j < A.length; j++)
+        if (A[j].kind === opts.at || A[j].name === opts.at) {
+          LOOK.az = A[j].az; LOOK.alt = A[j].alt; SEL = A[j].name;
+        }
+    }
+    if (opts.mode) MODE = opts.mode;
+    redraw();
+  }
+  var B = bodies(T, OBS), out = {t: T, observer: {lat: OBS.lat, lon: OBS.lon},
+                                 mode: MODE, fov: LOOK.fov};
+  for (var i = 0; i < B.length; i++) {
+    if (B[i].kind !== "sun" && B[i].kind !== "moon") continue;
+    out[B[i].kind] = {az: B[i].az, alt: B[i].alt, arcsec: B[i].size,
+                      radiusDeg: B[i].rad, radiusPx: bodyRadius(B[i]),
+                      swell: horizonSwell(B[i])};
+  }
+  var e = eclipses(T, OBS);
+  out.eclipse = {solar: e.solar, frac: e.frac, lunar: e.lunar};
+  /* what the page believes about the SKY, which is the other half of an
+     eclipse and the half a census of canvas ops cannot see: the two ends of
+     the gradient, and how far toward night the star field is drawn */
+  out.sky = {tint: skyTint(0, T, OBS), night: nightFactor(T, OBS),
+             ladder: skyLadder(sunAlt(T, OBS))};
+  out.words = eclipseWords(T, OBS);
+  out.textured = {sun: !!TEX.sun, moon: !!TEX.moon, corona: !!TEX.corona};
+  return out;
+};
+
 renderWind();
 setMode("horizon");
 FB.onResize(redraw);

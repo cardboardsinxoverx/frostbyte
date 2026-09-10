@@ -36,7 +36,10 @@ Contract
                        assets={"__FB_COAST_JS__": fb_web_assets.coastline_js()})
 """
 
+import base64
+import io
 import json
+import logging
 import math
 import os
 import re
@@ -49,6 +52,8 @@ except Exception:                                   # standalone / test import
     _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 WEB_DIR = os.path.join(_BASE_DIR, "gui_web")
+
+logger = logging.getLogger(__name__)
 
 CORE_CSS_TOKEN = "__FB_CORE_CSS__"
 CORE_JS_TOKEN = "__FB_CORE_JS__"
@@ -399,6 +404,205 @@ def coastline_js():
     return "var COAST = " + json.dumps(
         [[list(lons), list(lats)] for lons, lats in coast],
         separators=(",", ":")) + ";"
+
+
+# ---------------------------------------------------------------------------
+# The Sun's and the Moon's own surfaces.
+#
+# astro.py draws the poster's Sun and Moon from three real images in icons/:
+# a cleaned AIA 171 A solar disc, the ARC-1 near-side lunar albedo chart, and
+# a white-light totality photograph for the corona. The browser sky was
+# drawing flat discs instead — a gold circle and a grey circle — which is the
+# same drift fb_meso_web's header warns about, one step further out: not a
+# hand-sampled colormap but a hand-drawn body.
+#
+# So the SAME files travel, read through astro's OWN module constants
+# (SUN_TEXTURE_MAP, MOON_TEXTURE_MAP, CORONA_TEXTURE_MAP and their contrast /
+# blend knobs). Swap the file astro draws from and the page follows; retune
+# the contrast on the poster and the page retunes with it.
+#
+# They are resampled on the way out. The originals are 1200-4000 px square and
+# the page never draws a disc wider than about 120, so full resolution would
+# be several megabytes of base64 bought for nothing; DISC_TEX_PX is already an
+# order of magnitude more texture than the biggest glyph can show.
+#
+# A missing or unreadable file is NOT an error here. astro.py's own loaders
+# fall back to a procedural surface rather than take a run down, and the page
+# has the same fallback — a smooth disc — so the rule is the same: log it and
+# ship the page without it.
+# ---------------------------------------------------------------------------
+SKY_TEX_TOKEN = "__FB_SKY_TEX__"
+DISC_TEX_PX = 512          # the Sun's disc and the Moon's near side, resampled
+CORONA_TEX_PX = 512        # the totality photo, cropped square about its disc
+
+
+def _png_data_uri(im):
+    """A PIL image as a `data:image/png;base64,...` URI."""
+    buf = io.BytesIO()
+    im.save(buf, "PNG", optimize=True)
+    return ("data:image/png;base64,"
+            + base64.b64encode(buf.getvalue()).decode("ascii"))
+
+
+def _disc_tex(path, px=DISC_TEX_PX):
+    """A square disc image as a greyscale data URI, or None."""
+    if not path:
+        return None
+    try:
+        from PIL import Image
+        im = Image.open(path).convert("L")
+        if max(im.size) > px:
+            im = im.resize((px, px), Image.LANCZOS)
+        elif im.size[0] != im.size[1]:
+            im = im.resize((px, px), Image.LANCZOS)
+        return _png_data_uri(im)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: disc texture not baked (%s): %s", path, e)
+        return None
+
+
+def _corona_tex(astro):
+    """The totality photo, cropped square about its auto-calibrated disc and
+    carrying its transparency in the alpha channel.
+
+    astro samples the photo per-pixel with the disc centre and limb radius it
+    found in the image itself; doing that in the page would mean shipping the
+    calibration AND the sampler. Instead the crop is done here, so the page
+    gets an image whose centre IS the disc centre and whose half-width is
+    exactly CORONA_MAP_REACH disc radii — one `drawImage` scaled to the glyph.
+
+    The round envelope, the background subtraction and the gamma go into the
+    alpha channel at the same time, for the same reason: they are functions of
+    radius alone once the crop is centred, so they are constants of the image
+    rather than of the frame. What is deliberately NOT baked in is the Moon
+    keep-out — the page draws the silhouette over the corona anyway, which is
+    the same picture and one fewer thing to keep in step.
+
+    Returns (data_uri, reach) or None."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: corona not baked (%s)", e)
+        return None
+    try:
+        # astro's loader is what does the calibration, and it caches. Reaching
+        # for the private name is deliberate: the alternative is a second
+        # implementation of the circle fit, which is exactly the drift this
+        # module exists to prevent.
+        cm = astro._load_corona_map()
+        if cm is None:
+            return None
+        arr, ccx, ccy, limb = cm
+        H, W = arr.shape[:2]
+        if limb:
+            cx0, cy0, scale = float(ccx), float(ccy), float(limb)
+        else:
+            scale = max(float(astro.CORONA_MAP_DISC_FRAC), 1e-3) * min(W, H) / 2.0
+            cx0, cy0 = W / 2.0, H / 2.0
+        reach = float(astro.CORONA_MAP_REACH)
+        half = reach * scale
+        n = CORONA_TEX_PX
+        # Sample the crop straight onto the output grid (nearest is plenty:
+        # astro has already downscaled the photo so its limb is ~320 px, and
+        # the crop is about the same scale as the target).
+        g = (np.arange(n) + 0.5) / n * 2.0 - 1.0           # -1 .. +1
+        col = np.clip(np.round(cx0 + g[None, :] * half), 0, W - 1).astype(int)
+        row = np.clip(np.round(cy0 - g[::-1][:, None] * half), 0, H - 1).astype(int)
+        inb = (((cx0 + g[None, :] * half) >= 0) & ((cx0 + g[None, :] * half) < W)
+               & ((cy0 - g[::-1][:, None] * half) >= 0)
+               & ((cy0 - g[::-1][:, None] * half) < H))
+        samp = np.asarray(arr, dtype=float)[row, col]
+        rgb = samp[..., :3]
+        if samp.shape[-1] == 4 and float(samp[..., 3].min()) < 0.999:
+            a = samp[..., 3].copy()
+        else:
+            bg = float(astro.CORONA_MAP_BG)
+            a = np.clip((rgb.max(-1) - bg) / max(1.0 - bg, 1e-3), 0.0, 1.0)
+        a = a * inb
+        # The round envelope, in disc radii, exactly as _corona_map writes it.
+        R = np.hypot(g[None, :], g[::-1][:, None]) * reach
+        a = a * np.clip((reach - R) / max(reach - 1.0, 1e-3), 0.0, 1.0)
+        a = np.clip(float(astro.CORONA_MAP_BRIGHTNESS)
+                    * (a ** max(float(astro.CORONA_MAP_GAMMA), 1e-3)), 0.0, 1.0)
+        rgb = np.clip(rgb * float(astro.CORONA_MAP_BRIGHTNESS), 0.0, 1.0)
+        # GREYSCALE + alpha, not RGB + alpha. A white-light corona is very
+        # nearly neutral -- the photo's own channels agree to a few percent --
+        # and the luminance the alpha was derived from is most of the colour
+        # information anyway, so the third channel costs a quarter of a
+        # megabyte of base64 to say what the first two already said. The page
+        # tints it (for a low Sun) rather than reading a tint out of it.
+        out = np.empty((n, n, 2), dtype=np.uint8)
+        out[..., 0] = np.round(rgb.max(-1) * 255.0)
+        out[..., 1] = np.round(a * 255.0)
+        return _png_data_uri(Image.fromarray(out, "LA")), reach
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: corona not baked: %s", e)
+        return None
+
+
+def sky_textures_js():
+    """The Sun's disc, the Moon's near side and a totality corona as a JS
+    `var SKY_TEX = {...};` — the images astro.py draws the poster's glyphs
+    from, with astro's own contrast and blend knobs riding along.
+
+    Never raises: a texture that will not load leaves its key out and the page
+    falls back to the smooth disc it drew before, which is what astro does."""
+    tex = {}
+    try:
+        import astro
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: astro is not importable, so the Sun and "
+                       "Moon ship untextured: %s", e)
+        return "var SKY_TEX = {};"
+
+    src = _disc_tex(getattr(astro, "SUN_TEXTURE_MAP", ""))
+    if src:
+        tex["sun"] = {
+            "src": src,
+            "blend": float(getattr(astro, "SUN_MAP_BLEND", 0.72)),
+            "contrast": float(getattr(astro, "SUN_MAP_CONTRAST", 1.25)),
+            "bright": float(getattr(astro, "SUN_MAP_BRIGHTNESS", 1.0)),
+            "rot": float(getattr(astro, "SUN_MAP_ROT_DEG", 0.0)),
+        }
+    src = _disc_tex(getattr(astro, "MOON_TEXTURE_MAP", ""))
+    # Only the orthographic near-side disc travels: an equirectangular map
+    # would need the page to unproject every glyph pixel, and the bundled
+    # chart is a disc. A configured equirectangular map is left on the poster.
+    proj = str(getattr(astro, "MOON_MAP_PROJECTION", "orthographic")).lower()
+    if src and proj.startswith("ortho"):
+        tex["moon"] = {
+            "src": src,
+            "contrast": float(getattr(astro, "MOON_MAP_CONTRAST", 1.35)),
+            "bright": float(getattr(astro, "MOON_MAP_BRIGHTNESS", 1.0)),
+            "rot": float(getattr(astro, "MOON_MAP_ROT_DEG", 0.0)),
+            "flip": bool(getattr(astro, "MOON_MAP_FLIP_LON", False)),
+        }
+    elif src:
+        logger.info("live sky: MOON_MAP_PROJECTION is %r, so the Moon ships "
+                    "untextured (the page samples a near-side disc)", proj)
+
+    cor = _corona_tex(astro)
+    if cor:
+        tex["corona"] = {"src": cor[0], "reach": cor[1]}
+
+    # The glyph's own scale rule, so the page cannot pick a different one:
+    # a body's drawn radius follows its TRUE angular size about this
+    # reference, which is what makes a total eclipse cover and an annular one
+    # leave a ring.
+    tex["refArcsec"] = float(getattr(astro, "GLYPH_REF_ARCSEC", 1920.0))
+    tex["rim"] = float(getattr(astro, "ECLIPSE_RIM_STRENGTH", 0.85))
+    # The horizon swell -- the big "moonset" Moon. A PERCEPTUAL effect and
+    # astro says so in its own comment: the true angular size is very
+    # slightly SMALLER down there, since the observer is one Earth radius
+    # further away. It travels because a setting Sun that does not swell
+    # looks wrong to anyone who has watched one, and because the amount is a
+    # taste that has already been argued out once (0.35, not 1.0, which
+    # doubled the disc and parked two ghost blobs on every night panel).
+    tex["horizonEnlarge"] = float(getattr(astro, "HORIZON_ENLARGE", 0.35))
+    tex["horizonFadeDeg"] = float(
+        getattr(astro, "HORIZON_ENLARGE_FADE_DEG", 32.0))
+    return "var SKY_TEX = " + json.dumps(tex, separators=(",", ":")) + ";"
 
 
 # ---------------------------------------------------------------------------

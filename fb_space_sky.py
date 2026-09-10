@@ -41,6 +41,16 @@ So the split is made one step further up, where it is still honest:
                          step with the charts because there is nothing in
                          it to be right or wrong about.
 
+The ECLIPSE lands on the same side of that line, and for the same reason.
+Whether the Moon is in front of the Sun is a question about where you are
+standing -- the lunar parallax is a degree, more than the Moon's own width,
+so one observer's eclipse is another's ordinary noon -- and the observer is
+the thing the reader is allowed to move. So the page finishes it, from
+astro.detect_eclipses ported line for line, and test_space_web holds the two
+implementations against each other on a real eclipse for three observers.
+The lunar case is the opposite (a lunar eclipse looks the same worldwide)
+and is worked fully geocentric there, exactly as astro works it here.
+
 RA and Dec are what a star catalog has always been published in, for the
 same reason: they do not depend on where you are standing. Sampling them
 every twenty minutes is far finer than it needs to be for everything but
@@ -430,18 +440,41 @@ def sky_payload(t0=None, progress=None, location=None):
         somebody will get wrong later.
         """
         b = body_factory()
+        g = body_factory()          # the same body, computed GEOCENTRICALLY
         ra, dec, dist, more = [], [], [], {k: [] for k in extras}
         for when in times:
-            obs.date = ephem.Date(when.replace(tzinfo=None))
+            when_e = ephem.Date(when.replace(tzinfo=None))
+            obs.date = when_e
             b.compute(obs)
             ra.append(float(b.g_ra) * 12.0 / np.pi)          # hours
             dec.append(float(b.g_dec) * 180.0 / np.pi)       # degrees
-            dist.append(float(getattr(b, "earth_distance", 0.0)) * _AU_ER)
+            # THE DISTANCE HAS TO MATCH THE DIRECTION, and `.g_ra`/`.g_dec`
+            # above are geocentric while `.earth_distance` after
+            # compute(observer) is TOPOCENTRIC -- it moves by a whole Earth
+            # radius between an observer under the Moon and one with it on
+            # the horizon. Shipping the two together handed the page a
+            # geocentric direction with somebody else's topocentric distance
+            # on it, and the page then subtracted the observer a second time.
+            #
+            # It hid well: the direction error is that fraction of the
+            # parallax, a hundredth of a degree, which nothing on a sky view
+            # can show. What cannot hide is the SIZE derived from it, because
+            # total-versus-annular is decided by a one-percent margin between
+            # two apparent radii and this was worth up to 1.7%.
+            #
+            # A bare date is what asks ephem for the geocentric number, so
+            # that is what the distance is taken from.
+            g.compute(when_e)
+            dist.append(float(getattr(g, "earth_distance", 0.0)) * _AU_ER)
             for k in extras:
                 more[k].append(float(getattr(b, k)))
         out = {"ra": [round(v, 6) for v in _unwrap(ra, 24.0)],
                "dec": [round(v, 6) for v in dec],
-               "er": [round(v, 1) for v in dist]}
+               # FOUR PLACES, not one. A tenth of an Earth radius is 640 km,
+               # which is 0.17% of the Moon's distance -- and the page reads
+               # the Moon's apparent SIZE off this, where 0.17% is wider than
+               # the whole margin between a total eclipse and an annular one.
+               "er": [round(v, 4) for v in dist]}
         for k in extras:
             out[k] = [round(v, 4) for v in more[k]]
         return out
@@ -603,7 +636,11 @@ def emit(out_dir, basename=BASENAME, t0=None, progress=None, location=None):
         os.path.join(out_dir, basename + ".html"),
         sky_payload(t0, progress, location), "__FB_SKY_DATA__",
         assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
-                "__FB_BORDERS_JS__": fb_web_assets.borders_js()})
+                "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
+                # The Sun's and the Moon's real surfaces, and the corona a
+                # totality shows -- the same images astro.py draws the poster's
+                # glyphs from. See fb_web_assets.sky_textures_js.
+                fb_web_assets.SKY_TEX_TOKEN: fb_web_assets.sky_textures_js()})
 
 
 if __name__ == "__main__":

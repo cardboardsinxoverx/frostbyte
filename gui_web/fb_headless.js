@@ -56,6 +56,15 @@ function Ctx(canvas) {
     }
   };
 });
+// A radial gradient is a VALUE, not a mark: nothing lands on the canvas until
+// something is filled with it, and the fill is already recorded. Returning the
+// same do-nothing stop collector as createLinearGradient without pushing an op
+// keeps every existing census exactly as it was, while letting the pages that
+// build one (the sky's bloom, the globe's terminator) run instead of dying on
+// a missing method.
+Ctx.prototype.createRadialGradient = function () {
+  return {addColorStop: function () {}};
+};
 Ctx.prototype.getImageData = function (x, y, w, h) {
   return {data: new Uint8ClampedArray(Math.max(0, w * h * 4)),
           width: w, height: h};
@@ -265,6 +274,14 @@ function run(html, opts) {
   }
   var code = blocks.join("\n;\n");
 
+  // NOTE: there is deliberately no `Image` in here. The globe viewers reach
+  // for one and expect the reach to FAIL -- their tile loaders fall through
+  // to the field-painting branch when it does, which is how a census of
+  // their draws is possible at all -- so handing them a constructor that
+  // never fires onload leaves every tile pending and empties the rack. A
+  // page that wants a decorative bitmap has to cope with not getting one
+  // (live_sky checks `typeof Image` before it asks), which is the same thing
+  // a reader on a slow first paint sees.
   var fn = new Function(
     "window", "document", "requestAnimationFrame", "ResizeObserver",
     "devicePixelRatio", "console", "setTimeout", "clearTimeout",

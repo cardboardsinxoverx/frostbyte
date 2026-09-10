@@ -561,7 +561,11 @@ def _emit_sky(tmp_path, sky):
         os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"), out, sky,
         "__FB_SKY_DATA__",
         assets={"__FB_COAST_JS__": "var COAST=[];",
-                "__FB_BORDERS_JS__": "var BORDERS0=[];var BORDERS1=[];"})
+                "__FB_BORDERS_JS__": "var BORDERS0=[];var BORDERS1=[];",
+                # The real thing, not a stub: baking the textures is what
+                # these tests are checking the page can be shipped with, and
+                # it is a second of PIL rather than a fixture worth faking.
+                fb_web_assets.SKY_TEX_TOKEN: fb_web_assets.sky_textures_js()})
 
 
 def test_the_sky_page_is_self_contained(tmp_path, sky):
@@ -636,3 +640,448 @@ def test_the_viewer_still_has_the_hooks_these_pages_need():
         assert os.path.exists(p), name
         src = open(p, encoding="utf-8").read()
         assert "__FB_CORE_CSS__" in src and "__FB_CORE_JS__" in src, name
+
+
+# ---------------------------------------------------------------------------
+# The Sun and the Moon as bodies, not as circles.
+#
+# 7. THE GLYPHS ARE THE POSTER'S GLYPHS. astro.py draws the Sun and Moon from
+#    real images and scales them by their true angular size; the page used to
+#    draw a gold circle and a grey circle at a fixed 7 and 8 pixels. The
+#    textures now travel, and so does the scale rule -- which matters far
+#    beyond looks, because a fixed-size pair draws every solar eclipse
+#    annular.
+#
+# 8. THE ECLIPSE IS COMPUTED IN THE PAGE, AGAINST astro's OWN ARITHMETIC.
+#    A solar eclipse is topocentric -- the Moon's parallax is a degree, more
+#    than its own width -- so it cannot be shipped for one observer on a page
+#    whose premise is that the reader may stand anywhere (Rule 2 again, with
+#    teeth). detect_eclipses is therefore ported, and a port is exactly the
+#    thing that is right the day it is written and quietly wrong later, so
+#    these hold the two implementations against each other on a real eclipse.
+# ---------------------------------------------------------------------------
+import shutil
+import subprocess
+from datetime import datetime, timezone
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_HEADLESS = os.path.join(_HERE, "gui_web", "fb_headless.js")
+
+# 2027-08-02: the long total eclipse over Egypt. Luxor is inside the path,
+# Venice sees a shallow partial, and Zimbabwe sees nothing -- one instant that
+# exercises all three branches, which is why it is worth baking a page for.
+TSE_2027 = datetime(2027, 8, 2, 10, 6, tzinfo=timezone.utc)
+TSE_T = int(TSE_2027.timestamp())
+TOTALITY = (24.5, 33.0)        # inside the path
+PARTIAL = (45.0, 12.0)         # Venice
+NO_ECLIPSE = (-20.0, 30.0)
+
+# 2026-03-03: a total lunar eclipse, which is the one that can put an
+# eclipsed body down on the horizon where the swell would otherwise fire.
+TLE_2026 = datetime(2026, 3, 3, 11, 34, tzinfo=timezone.utc)
+TLE_T = int(TLE_2026.timestamp())
+
+
+def _node():
+    return shutil.which("node") or shutil.which("nodejs")
+
+
+def _ask_page(html_path, opts, width=1280, height=760):
+    """Run the emitted sky under gui_web/fb_headless.js and ask it what it
+    believes, through the page's own FB_SKY hook."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    console.log(JSON.stringify(r.window.FB_SKY(%s)));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
+           json.dumps(opts))
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return json.loads(res.stdout)
+
+
+def _astro_truth(t, lat, lon):
+    """The same instant and observer, through astro.detect_eclipses."""
+    import math
+    import ephem
+    import astro
+    o = ephem.Observer()
+    o.pressure = 0                     # geometric, as the page is
+    o.lat, o.lon = str(lat), str(lon)
+    o.date = ephem.Date(datetime.fromtimestamp(t, timezone.utc)
+                        .replace(tzinfo=None))
+    sun, moon = ephem.Sun(), ephem.Moon()
+    sun.compute(o)
+    moon.compute(o)
+    solar, frac, lunar = astro.detect_eclipses(
+        sun, moon,
+        math.degrees(float(sun.az)), math.degrees(float(sun.alt)),
+        math.degrees(float(moon.az)), math.degrees(float(moon.alt)))
+    return {"sun": (math.degrees(float(sun.az)), math.degrees(float(sun.alt)),
+                    float(sun.size)),
+            "moon": (math.degrees(float(moon.az)), math.degrees(float(moon.alt)),
+                     float(moon.size)),
+            "solar": solar, "frac": float(frac), "lunar": lunar}
+
+
+@pytest.fixture(scope="module")
+def eclipse_page(tmp_path_factory):
+    """A sky baked for the instant of the 2027 totality."""
+    import fb_space_sky
+    out = tmp_path_factory.mktemp("tse2027")
+    return fb_space_sky.emit(str(out), t0=TSE_2027)
+
+
+# ---------------------------------------------------------------------------
+# Rule 3 again, with the bug it was hiding
+# ---------------------------------------------------------------------------
+def test_the_shipped_distance_is_geocentric_like_the_position(sky):
+    """`.g_ra`/`.g_dec` are geocentric and `.earth_distance` after
+    compute(observer) is TOPOCENTRIC -- it moves by a whole Earth radius
+    between an observer under the Moon and one with it on the horizon. Ship
+    the two together and the page gets a geocentric direction wearing
+    somebody else's topocentric distance, then subtracts the observer again.
+
+    The direction error hides (a hundredth of a degree). What does not hide
+    is the apparent SIZE the page derives from the distance, because total
+    versus annular is settled by a one-percent margin between two radii."""
+    import ephem
+    import fb_space_sky
+    ck = sky["clock"]
+    for k in range(0, ck["n"], 37):
+        when = ephem.Date(datetime.fromtimestamp(ck["t0"] + k * ck["step"],
+                                                 timezone.utc)
+                          .replace(tzinfo=None))
+        geo = ephem.Moon()
+        geo.compute(when)                       # a bare date IS geocentric
+        want = float(geo.earth_distance) * fb_space_sky._AU_ER
+        got = sky["moon"]["er"][k]
+        assert abs(got - want) < 0.01, (k, got, want)
+        # and it is NOT the number the old code shipped
+        o = ephem.Observer()
+        o.pressure = 0
+        o.lat, o.lon = "0", "0"
+        o.date = when
+        topo = ephem.Moon()
+        topo.compute(o)
+        assert abs(float(topo.earth_distance) * fb_space_sky._AU_ER - want) > 1e-6
+
+
+def test_the_distance_is_shipped_finely_enough_to_size_a_disc(sky):
+    """A tenth of an Earth radius is 640 km, which is 0.17% of the Moon's
+    distance -- wider than the whole margin between a total eclipse and an
+    annular one, and the page reads the Moon's apparent size off this."""
+    txt = [repr(v) for v in sky["moon"]["er"][:20]]
+    places = max(len(t.split(".")[1]) if "." in t else 0 for t in txt)
+    assert places >= 3, ("the Moon's distance is shipped too coarsely to "
+                         "size its disc: %s" % txt[:4])
+
+
+# ---------------------------------------------------------------------------
+# Rule 7 -- the glyphs
+# ---------------------------------------------------------------------------
+def test_the_textures_are_the_files_astro_draws_from():
+    """Rule 1, applied one step past a colormap. The page's Sun and Moon are
+    astro's own images read through astro's own module constants, so swapping
+    the file the poster draws from moves the browser with it."""
+    import astro
+    import fb_web_assets
+    js = fb_web_assets.sky_textures_js()
+    assert js.startswith("var SKY_TEX = ")
+    tex = json.loads(js[len("var SKY_TEX = "):-1])
+    for key in ("sun", "moon", "corona"):
+        assert key in tex, key
+        assert tex[key]["src"].startswith("data:image/png;base64,"), key
+    # astro's knobs, not a second set tuned by hand in the template
+    assert tex["sun"]["blend"] == astro.SUN_MAP_BLEND
+    assert tex["sun"]["contrast"] == astro.SUN_MAP_CONTRAST
+    assert tex["moon"]["contrast"] == astro.MOON_MAP_CONTRAST
+    assert tex["corona"]["reach"] == astro.CORONA_MAP_REACH
+    assert tex["refArcsec"] == astro.GLYPH_REF_ARCSEC
+    assert tex["rim"] == astro.ECLIPSE_RIM_STRENGTH
+
+
+def test_a_texture_that_will_not_load_is_not_a_failed_page(monkeypatch):
+    """astro's own loaders fall back to a procedural surface rather than take
+    a run down; the page falls back to the smooth disc it drew before. Either
+    way a missing icons/ file must not stop a sky being built."""
+    import astro
+    import fb_web_assets
+    monkeypatch.setattr(astro, "SUN_TEXTURE_MAP", "/nonexistent/sun.png")
+    monkeypatch.setattr(astro, "MOON_TEXTURE_MAP", "/nonexistent/moon.png")
+    monkeypatch.setattr(astro, "CORONA_TEXTURE_MAP", "/nonexistent/corona.png")
+    monkeypatch.setattr(astro, "_CORONA_MAP_CACHE", None)
+    js = fb_web_assets.sky_textures_js()
+    tex = json.loads(js[len("var SKY_TEX = "):-1])
+    assert "sun" not in tex and "moon" not in tex and "corona" not in tex
+    assert tex["refArcsec"] == astro.GLYPH_REF_ARCSEC
+
+
+def test_the_emitted_sky_carries_its_textures_inline(eclipse_page):
+    """Same rule as every other viewer here: one file, no sidecar, no CDN."""
+    html = open(eclipse_page, encoding="utf-8").read()
+    assert "__FB_SKY_TEX__" not in html
+    assert "data:image/png;base64," in html
+    for bad in ("http://", "https://", "<script src=", '<link rel="stylesheet"'):
+        assert bad not in html, bad
+
+
+def test_the_two_discs_keep_their_true_ratio(eclipse_page):
+    """Both glyphs are scaled by their own angular size about astro's
+    GLYPH_REF_ARCSEC, so the Moon swells and shrinks against a near-constant
+    Sun exactly as it really does. That swing IS total-versus-annular: a page
+    that drew both at a fixed size would draw the ring of fire and the
+    totality identically, which is what 7 and 8 pixels did."""
+    got = _ask_page(eclipse_page, {"t": TSE_T, "lat": TOTALITY[0],
+                                   "lon": TOTALITY[1], "fov": 120})
+    ratio_drawn = got["moon"]["radiusPx"] / got["sun"]["radiusPx"]
+    ratio_true = got["moon"]["arcsec"] / got["sun"]["arcsec"]
+    assert abs(ratio_drawn - ratio_true) < 1e-9, (ratio_drawn, ratio_true)
+    # and on this day the Moon really does look the bigger of the two --
+    # which is the whole reason the eclipse below is total
+    assert ratio_true > 1.02, ratio_true
+
+
+def test_the_discs_are_about_a_system_tray_icon_across_zoomed_out(eclipse_page):
+    """The size Evan asked for, at the widest the horizon view goes (the
+    projection is clamped at a 120-degree field). Small enough to sit in
+    proportion to the planets beside them, big enough to carry a phase.
+
+    Measured WELL UP, because the horizon swell below is a real 35% on top
+    of this and the two numbers would otherwise argue: the tray-icon size is
+    the ordinary size, and the swollen one is the moonset."""
+    got = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
+                                   "lon": PARTIAL[1], "fov": 120,
+                                   "mode": "horizon"})
+    for kind in ("sun", "moon"):
+        assert got[kind]["alt"] > 40, (kind, got[kind]["alt"])
+        assert got[kind]["swell"] == 1.0, kind
+        dia = 2 * got[kind]["radiusPx"]
+        assert 19 <= dia <= 26, (kind, dia)
+
+
+def test_zooming_in_grows_the_discs_with_everything_else(eclipse_page):
+    """In the horizon view the picture is what looking is like, so the bodies
+    scale with the field of view rather than floating at a fixed size."""
+    wide = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
+                                    "lon": PARTIAL[1], "fov": 120})
+    tight = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
+                                     "lon": PARTIAL[1], "fov": 12})
+    assert tight["sun"]["radiusPx"] > 9 * wide["sun"]["radiusPx"]
+
+
+def test_the_apparent_size_is_the_observers_own(eclipse_page):
+    """Derived from the distance the page itself computed, not read off the
+    builder's payload -- which would be one observer's answer handed to
+    every observer, and the Moon's swings 1.7% with altitude."""
+    import math
+    for lat, lon in (TOTALITY, PARTIAL, NO_ECLIPSE):
+        got = _ask_page(eclipse_page, {"t": TSE_T, "lat": lat, "lon": lon})
+        want = _astro_truth(TSE_T, lat, lon)
+        for kind, idx in (("sun", "sun"), ("moon", "moon")):
+            assert abs(got[kind]["arcsec"] - want[idx][2]) < 0.5, (
+                lat, lon, kind, got[kind]["arcsec"], want[idx][2])
+
+
+# ---------------------------------------------------------------------------
+# Rule 8 -- the eclipse, against astro
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("lat,lon,verdict", [
+    (TOTALITY[0], TOTALITY[1], "Total solar eclipse"),
+    (PARTIAL[0], PARTIAL[1], "Partial solar eclipse"),
+    (NO_ECLIPSE[0], NO_ECLIPSE[1], None),
+])
+def test_the_page_and_astro_see_the_same_eclipse(eclipse_page, lat, lon, verdict):
+    """One instant, three observers, two implementations. The page has to
+    agree with astro.detect_eclipses on WHETHER there is an eclipse, on how
+    deep it is, and on where the bite sits -- and it has to disagree with
+    ITSELF between the three, because that is the parallax the whole
+    move-the-observer design exists for."""
+    got = _ask_page(eclipse_page, {"t": TSE_T, "lat": lat, "lon": lon})
+    want = _astro_truth(TSE_T, lat, lon)
+    assert (got["words"] or {}).get("verdict") == verdict
+
+    ps, ts = got["eclipse"]["solar"], want["solar"]
+    assert (ps is None) == (ts is None), (ps, ts)
+    assert abs(got["eclipse"]["frac"] - want["frac"]) < 0.005
+    if ts is None:
+        return
+    assert abs(ps["ox"] - ts["ox"]) < 0.01, (ps["ox"], ts["ox"])
+    assert abs(ps["oy"] - ts["oy"]) < 0.01, (ps["oy"], ts["oy"])
+    assert abs(ps["rm"] - ts["rm"]) < 0.001, (ps["rm"], ts["rm"])
+    assert bool(ps["total"]) is bool(ts["total"])
+
+
+def test_the_observer_stands_on_the_ellipsoid(eclipse_page):
+    """A latitude is GEODETIC -- the angle of the local vertical, not the
+    angle from the centre -- and the two differ by 0.19 degrees at the 45th
+    parallel, where the observer is also 0.3% nearer the centre. A spherical
+    observer puts the parallax 0.003 degrees out, peaking at mid-latitudes,
+    which is 1.3% of the Moon's own radius: nothing for a moonrise and the
+    currency an eclipse is settled in."""
+    got = _ask_page(eclipse_page, {"t": TSE_T, "lat": 45.0, "lon": 12.0})
+    want = _astro_truth(TSE_T, 45.0, 12.0)
+    assert abs(got["moon"]["alt"] - want["moon"][1]) < 0.001, (
+        got["moon"]["alt"], want["moon"][1])
+    assert abs(got["sun"]["alt"] - want["sun"][1]) < 0.001
+
+
+def test_a_totality_darkens_the_sky_and_brings_the_stars_out(eclipse_page):
+    """The half of an eclipse that no census of the glyph can see, and the
+    half everyone who has stood under one talks about first. astro's own
+    modifiers: a heavily non-linear dimming that does almost nothing until
+    the last few percent, then a steel blue-grey twilight."""
+    tot = _ask_page(eclipse_page, {"t": TSE_T, "lat": TOTALITY[0],
+                                   "lon": TOTALITY[1]})
+    part = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
+                                    "lon": PARTIAL[1]})
+
+    def lum(hexcol):
+        v = int(hexcol[1:], 16)
+        return ((v >> 16 & 255) * 0.299 + (v >> 8 & 255) * 0.587
+                + (v & 255) * 0.114) / 255.0
+
+    # the Sun is 80 degrees up and the sky is night-dark
+    assert tot["sun"]["alt"] > 60
+    assert lum(tot["sky"]["tint"][0]) < 0.25 * lum(tot["sky"]["ladder"][0])
+    assert tot["sky"]["night"] > 0.8, tot["sky"]["night"]
+    # a fifth of the Sun's diameter covered changes almost nothing, which is
+    # also right -- eyes and cameras keep up until the last ten percent
+    assert abs(lum(part["sky"]["tint"][0])
+               - lum(part["sky"]["ladder"][0])) < 0.03
+    assert part["sky"]["night"] < 0.05
+
+
+def test_the_moon_is_not_drawn_a_second_time_over_the_eclipsed_sun(eclipse_page):
+    """During a solar eclipse the SUN's glyph carries the silhouette -- that
+    is where the bite, the limb rim and the corona have to agree with each
+    other. A second Moon painted on its own lands an earthshine-lit ball on
+    top of the corona, which is what it did. The label goes with it."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: 1280, height: 760});
+    function labels(o) {
+      r.window.FB_SKY(o);
+      return r.ops('skycv').filter(x => x.op === 'fillText').map(x => x.args[0]);
+    }
+    console.log(JSON.stringify({
+      total: labels(%s), clear: labels(%s)}));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(eclipse_page)),
+           json.dumps({"t": TSE_T, "lat": TOTALITY[0], "lon": TOTALITY[1],
+                       "fov": 30, "at": "sun"}),
+           json.dumps({"t": TSE_T, "lat": NO_ECLIPSE[0], "lon": NO_ECLIPSE[1],
+                       "fov": 30, "at": "sun"}))
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr[-3000:]
+    got = json.loads(res.stdout)
+    assert "Sun" in got["total"]
+    assert "Moon" not in got["total"], "the Moon was drawn twice at totality"
+    # and away from the eclipse it is an ordinary body again
+    assert "Moon" in got["clear"] and "Sun" in got["clear"]
+
+
+def test_the_page_still_has_the_glyph_machinery_these_rules_need():
+    """The seams the rules above run through. Losing one in a refactor takes
+    the texture or the eclipse off the page without taking a test with it,
+    because an untextured disc and a missed bite both still draw."""
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("__FB_SKY_TEX__", "function texMult(", "function paintSun(",
+                 "function paintMoon(", "function paintCorona(",
+                 "function eclipses(", "function tangentOffset(",
+                 "function skyBasis(", "function bearingToward(",
+                 "function eclipseWords(", "function horizonSwell(",
+                 "window.FB_SKY", 'id="eclipse"'):
+        assert hook in src, hook
+
+
+# ---------------------------------------------------------------------------
+# The horizon swell -- the one number on the glyph that is not physics
+# ---------------------------------------------------------------------------
+# Observers at the eclipse instant chosen to span both sides of astro's
+# 32-degree fade: two with the Sun essentially on the horizon, one with it
+# well up, one in between. None of them is anywhere near the shadow, which
+# matters -- an eclipse pins the scale and would hide the whole effect.
+SWELL_SPOTS = [(0.0, -60.0), (35.0, -70.0), (10.0, -45.0), (-20.0, 30.0)]
+
+
+def test_the_discs_swell_toward_the_horizon(eclipse_page):
+    """The big moonset Moon. astro._horizon_size_factor, and deliberately not
+    physics: the true angular size is about 1.5% SMALLER down there, because
+    the observer is a whole Earth radius further away, and the page already
+    draws that off the distance. This is drawn anyway because a setting Sun
+    that does not swell looks wrong to anyone who has watched one.
+
+    Held to astro's own curve rather than to a shape of our own, so retuning
+    the poster's HORIZON_ENLARGE moves the browser with it."""
+    import astro
+    seen_high, seen_low = False, False
+    for lat, lon in SWELL_SPOTS:
+        got = _ask_page(eclipse_page, {"t": TSE_T, "lat": lat, "lon": lon})
+        assert got["eclipse"]["solar"] is None, (lat, lon)
+        for kind in ("sun", "moon"):
+            b = got[kind]
+            want = astro._horizon_size_factor(b["alt"])
+            assert abs(b["swell"] - want) < 1e-6, (lat, lon, kind, b["alt"],
+                                                   b["swell"], want)
+            if b["alt"] > 40:
+                seen_high = True
+                assert b["swell"] == 1.0
+            if b["alt"] < 3:
+                seen_low = True
+                assert b["swell"] > 1.3
+    assert seen_high and seen_low, (
+        "the sample stopped spanning the fade, so this asserts nothing")
+
+
+def test_the_swell_is_the_posters_and_not_a_second_taste():
+    """Rule 1 for a knob rather than a colormap: the amount of the swell and
+    where it fades out come from astro, because the size of it has already
+    been argued out once (0.35, not the 1.0 that doubled the disc and parked
+    two ghost blobs on every night panel)."""
+    import astro
+    import fb_web_assets
+    js = fb_web_assets.sky_textures_js()
+    tex = json.loads(js[len("var SKY_TEX = "):-1])
+    assert tex["horizonEnlarge"] == astro.HORIZON_ENLARGE
+    assert tex["horizonFadeDeg"] == astro.HORIZON_ENLARGE_FADE_DEG
+
+
+def test_an_eclipse_pins_the_discs_to_their_true_scale(eclipse_page,
+                                                       tmp_path_factory):
+    """astro's exception, and it is not cosmetic. Everything inside the glyph
+    is measured in disc radii off the DRAWN radius -- the Moon's offset, its
+    size relative to the Sun's, the umbra -- and the whole point of the
+    true-ratio scaling is that a total eclipse covers and an annular one
+    leaves a ring. Swell one body by 35% near the horizon and that margin is
+    gone: a setting totality would draw as a partial.
+
+    Checked on the 2026 lunar eclipse, because that is the one that can put
+    an eclipsed body ON the horizon -- the same spot twelve hours later is
+    the control, and there the Moon swells as anything else would."""
+    import fb_space_sky
+    out = tmp_path_factory.mktemp("tle2026")
+    page = fb_space_sky.emit(str(out), t0=TLE_2026)
+    lat, lon = 15.0, -80.0                 # the Moon rising, deep in the umbra
+
+    during = _ask_page(page, {"t": TLE_T, "lat": lat, "lon": lon})
+    assert during["eclipse"]["lunar"] and during["eclipse"]["lunar"]["total"]
+    assert abs(during["moon"]["alt"]) < 5, during["moon"]["alt"]
+    assert during["moon"]["swell"] == 1.0, "the eclipsed Moon was swollen"
+
+    after = _ask_page(page, {"t": TLE_T + 12 * 3600, "lat": lat, "lon": lon})
+    assert after["eclipse"]["lunar"] is None
+    assert after["moon"]["alt"] < 32
+    assert after["moon"]["swell"] > 1.3, "an ordinary low Moon lost its swell"
+    assert after["moon"]["radiusPx"] > 1.25 * during["moon"]["radiusPx"]
