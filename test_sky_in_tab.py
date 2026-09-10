@@ -126,6 +126,24 @@ def _main_tab(win, name):
     return False
 
 
+def _slotless_tab(win):
+    """Front a main tab that has nowhere to dock a product; return its name.
+
+    NOT a hardcoded name. Two tests below used to say "Preview" -- the
+    launcher's deck tab, until the product window took that job and the tab
+    went with it -- and both then failed on a tab name while the thing they
+    were actually about, the router's fallback, still worked perfectly.
+    What they need is any tab with no slot, the app has several, and
+    _view_host is the authority on which: ask it rather than remembering.
+    """
+    for i in range(win.tabs.count()):
+        win.tabs.setCurrentIndex(i)
+        QApplication.processEvents()
+        if win._view_host() is None:
+            return win._tab_name(i)
+    return None
+
+
 def _goto(win, name=TAB):
     """The MAIN tab as well as the sub-tab.
 
@@ -649,7 +667,8 @@ def test_a_tab_with_no_slot_keeps_its_window(win, tmp_path):
     """The whole of the fallback, and why this is one router rather than a
     pane per tab: a tab with nowhere to put a product gets the window it has
     always had."""
-    assert _main_tab(win, "Preview")
+    assert _slotless_tab(win), \
+        "every tab offers a slot, so the fallback cannot be exercised"
     assert win._view_host() is None
     pw = win._product_win
     pw._back_to_host()                  # start undocked
@@ -702,9 +721,15 @@ def test_the_meso_slot_is_the_products_page_from_either_sub_tab(win):
 
 
 def test_a_tab_with_no_view_keeps_its_window(win):
-    for name in ("State Maps", "Preview", "Utilities"):
-        if _main_tab(win, name):
-            assert win._view_host() is None, name
+    # "Preview" used to be on this list and is gone. This test never
+    # noticed: the names were behind an `if _main_tab(...)` that skipped
+    # any tab it could not find, so a tab could vanish and the loop would
+    # quietly test one fewer. The two tests that asserted Preview outright
+    # are the ones that reported the rename, which is the argument for
+    # asserting rather than skipping.
+    for name in ("State Maps", "Utilities"):
+        assert _main_tab(win, name), name
+        assert win._view_host() is None, name
 
 
 def test_a_product_launched_from_browse_lands_on_products(win, tmp_path):
@@ -798,7 +823,8 @@ def test_surface_leaves_a_docked_window_where_it_is(win, tmp_path):
     QApplication.processEvents()
     pw = win._product_win
     assert pw.docked
-    assert _main_tab(win, "Preview")
+    assert _slotless_tab(win), \
+        "every tab offers a slot, so the fallback cannot be exercised"
     assert win._view_host() is None
     pw.surface()
     assert pw.docked, "it was yanked out of the tab it was docked in"
