@@ -792,6 +792,26 @@ def _angular_zoom(size_arcsec):
 HORIZON_ENLARGE = 0.35
 HORIZON_ENLARGE_FADE_DEG = 32.0
 
+# The same effect, harder, for a FIRST-PERSON view. fb_space_sky's browser sky
+# is not a chart of the sky; it is a picture of standing outside looking at it,
+# and there 0.35 is a number rather than a moonrise. It can also afford more
+# than the poster can, for two reasons that are about the surface and not about
+# the astronomy:
+#
+#   * The poster is dense. Its dome carries the diurnal tracks, the twilight
+#     annuli, the planet markers and the labels, and a disc pushed toward
+#     double crowds all of them -- which is half of why 0.35 was chosen here.
+#     The browser sky is mostly empty air at the horizon.
+#   * The ghost-blob failure this comment records does not exist there. It is
+#     specifically about a body BELOW the horizon being pinned at the maximum,
+#     and the browser sky draws nothing below -2 degrees at all.
+#
+# It is a separate constant rather than a multiplier because the honest thing
+# to say is "these two surfaces sit at different points in the same documented
+# range", and the range is right here to be read. Retune one and look at the
+# other; they are three lines apart.
+HORIZON_ENLARGE_FIRST_PERSON = 0.8
+
 
 def _horizon_size_factor(alt_deg):
     """Size multiplier (>=1) for the horizon enlargement; 1.0 high in the sky,

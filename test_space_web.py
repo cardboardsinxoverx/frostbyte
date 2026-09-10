@@ -866,8 +866,8 @@ def test_the_discs_are_sized_at_the_zenith_and_grow_toward_the_horizon(eclipse_p
     that was set before the swell existed, and the thing Evan had actually
     been looking at when he asked was a low Sun, already wearing a 1.34
     multiplier. So the anchor is where the multiplier is 1: about 30 px at
-    the zenith, growing to about 40 on the horizon, which is the size the
-    old baseline only ever reached down there."""
+    the zenith, and about 54 down on the horizon once the first-person
+    amplitude is applied to it."""
     high = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
                                     "lon": PARTIAL[1], "fov": 120,
                                     "mode": "horizon"})
@@ -882,7 +882,7 @@ def test_the_discs_are_sized_at_the_zenith_and_grow_toward_the_horizon(eclipse_p
         # and on the horizon the same disc is the full swell bigger
         assert low[kind]["alt"] < 3, (kind, low[kind]["alt"])
         lo_dia = 2 * low[kind]["radiusPx"]
-        assert 36 <= lo_dia <= 43, (kind, lo_dia)
+        assert 48 <= lo_dia <= 58, (kind, lo_dia)
 
 
 def test_zooming_in_grows_the_discs_with_everything_else(eclipse_page):
@@ -1033,7 +1033,7 @@ def test_the_page_still_has_the_glyph_machinery_these_rules_need():
 # ---------------------------------------------------------------------------
 # The horizon swell -- the one number on the glyph that is not physics
 # ---------------------------------------------------------------------------
-def test_the_discs_swell_toward_the_horizon(eclipse_page):
+def test_the_discs_swell_toward_the_horizon(eclipse_page, monkeypatch):
     """The big moonset Moon. astro._horizon_size_factor, and deliberately not
     physics: the true angular size is about 1.5% SMALLER down there, because
     the observer is a whole Earth radius further away, and the page already
@@ -1043,6 +1043,13 @@ def test_the_discs_swell_toward_the_horizon(eclipse_page):
     Held to astro's own curve rather than to a shape of our own, so retuning
     the poster's HORIZON_ENLARGE moves the browser with it."""
     import astro
+    # THE SAME CURVE at the page's own amplitude: _horizon_size_factor reads
+    # the module global, so borrowing it for the first-person value is how
+    # you ask "is this astro's shape?" without asking "is it the poster's
+    # size?" -- which it deliberately is not. See
+    # test_the_swell_is_astros_and_not_a_second_taste.
+    monkeypatch.setattr(astro, "HORIZON_ENLARGE",
+                        astro.HORIZON_ENLARGE_FIRST_PERSON)
     seen_high, seen_low = False, False
     for lat, lon in SWELL_SPOTS:
         got = _ask_page(eclipse_page, {"t": TSE_T, "lat": lat, "lon": lon})
@@ -1057,22 +1064,31 @@ def test_the_discs_swell_toward_the_horizon(eclipse_page):
                 assert b["swell"] == 1.0
             if b["alt"] < 3:
                 seen_low = True
-                assert b["swell"] > 1.3
+                assert b["swell"] > 1.7, b["swell"]
     assert seen_high and seen_low, (
         "the sample stopped spanning the fade, so this asserts nothing")
 
 
-def test_the_swell_is_the_posters_and_not_a_second_taste():
-    """Rule 1 for a knob rather than a colormap: the amount of the swell and
-    where it fades out come from astro, because the size of it has already
-    been argued out once (0.35, not the 1.0 that doubled the disc and parked
-    two ghost blobs on every night panel)."""
+def test_the_swell_is_astros_and_not_a_second_taste():
+    """Rule 1 for a knob rather than a colormap: both the amount of the swell
+    and where it fades out come from astro.
+
+    TWO AMPLITUDES, deliberately, and both in astro three lines apart. The
+    poster's dome is dense -- diurnal tracks, twilight annuli, planet markers
+    and labels -- and a disc pushed toward double crowds all of them; the
+    browser sky is a picture of standing outside, mostly empty air at the
+    horizon, and it draws nothing below -2 degrees so the ghost-blob failure
+    that pinned the poster at 0.35 cannot happen there. What must NOT happen
+    is a second number appearing in the template, which is why this checks
+    where the shipped one comes from rather than what it is."""
     import astro
     import fb_web_assets
     js = fb_web_assets.sky_textures_js()
     tex = json.loads(js[len("var SKY_TEX = "):-1])
-    assert tex["horizonEnlarge"] == astro.HORIZON_ENLARGE
+    assert tex["horizonEnlarge"] == astro.HORIZON_ENLARGE_FIRST_PERSON
     assert tex["horizonFadeDeg"] == astro.HORIZON_ENLARGE_FADE_DEG
+    # the first-person view swells harder than the poster, and both are real
+    assert astro.HORIZON_ENLARGE_FIRST_PERSON > astro.HORIZON_ENLARGE > 0
 
 
 def test_an_eclipse_pins_the_discs_to_their_true_scale(eclipse_page,

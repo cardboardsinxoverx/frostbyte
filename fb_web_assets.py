@@ -599,7 +599,13 @@ def sky_textures_js():
     # looks wrong to anyone who has watched one, and because the amount is a
     # taste that has already been argued out once (0.35, not 1.0, which
     # doubled the disc and parked two ghost blobs on every night panel).
-    tex["horizonEnlarge"] = float(getattr(astro, "HORIZON_ENLARGE", 0.35))
+    # The FIRST-PERSON amplitude, not the poster's -- see astro's comment
+    # where the two sit together. This page is a picture of standing outside,
+    # and it draws nothing below the horizon, so it can afford the swell the
+    # poster's crowded dome cannot.
+    tex["horizonEnlarge"] = float(
+        getattr(astro, "HORIZON_ENLARGE_FIRST_PERSON",
+                getattr(astro, "HORIZON_ENLARGE", 0.35)))
     tex["horizonFadeDeg"] = float(
         getattr(astro, "HORIZON_ENLARGE_FADE_DEG", 32.0))
     return "var SKY_TEX = " + json.dumps(tex, separators=(",", ":")) + ";"
