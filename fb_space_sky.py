@@ -102,6 +102,16 @@ PLANETS = [("Mercury", "#B0B0B0"), ("Venus", "#EEDD82"), ("Mars", "#FF6B6B"),
 def _grid(t0=None, span_h=SKY_SPAN_H, step_min=SKY_STEP_MIN):
     """The sample times, and the epoch/step the page reads them back with."""
     t0 = t0 or datetime.now(timezone.utc)
+    # WHOLE SECONDS. The clock this returns is integer epochs and the samples
+    # are computed at `t0` itself, so a t0 carrying microseconds advertises an
+    # instant it did not sample -- by up to a second.
+    #
+    # That is invisible for everything that was here first: the Moon moves a
+    # ten-thousandth of a degree in a second. It is not invisible for the
+    # ISS, which moves nearly a fifth of a degree of azimuth in one, and it
+    # showed up as the page disagreeing with ephem by 0.18 deg while matching
+    # it exactly at now + 1 s.
+    t0 = t0.replace(microsecond=0)
     start = t0 - timedelta(hours=span_h)
     n = int(2 * span_h * 60 / step_min) + 1
     times = [start + timedelta(minutes=i * step_min) for i in range(n)]
@@ -432,6 +442,97 @@ def when(location=None, date_str=None, time_str=None):
     return local.astimezone(timezone.utc)
 
 
+# The ISS moves nearly four degrees a MINUTE against the stars, so it cannot
+# ride the twenty-minute grid the planets do -- two samples apart it has
+# crossed most of the sky. It gets its own, finer one.
+#
+# 60 s is not a guess. Linear interpolation of an arc of angle t departs from
+# it by about t^2/8, so a tenth of a degree of error allows a step of about
+# 6.8 degrees, which at the ISS's rate is a little under two minutes. A
+# minute leaves a comfortable margin and costs 2881 samples -- about seventy
+# kilobytes on an eleven-megabyte page, which is nothing for the one body
+# people go outside to look at.
+ISS_STEP_S = 60
+
+# WGS-84, for turning a satellite's height above the ellipsoid into the
+# geocentric distance the page's parallax subtraction wants.
+_A_EQ = 6378137.0
+_B_POL = 6356752.314245
+
+
+def iss_track(ephem, times):
+    """The ISS as geocentric RA/Dec across the window, on its own clock.
+
+    None when there is no current TLE -- CelesTrak may be unreachable and the
+    cache may be cold, and a sky with no ISS in it is a sky, while a sky with
+    yesterday's ISS in it is a lie about where to look. astro owns the fetch,
+    the cache and the offline fallback (get_iss_tle); this only samples.
+
+    GEOCENTRIC with the distance, like everything else here, and it matters
+    more here than anywhere: the station is 1.066 Earth radii out, so the
+    parallax between two observers is most of the sky. Shipping one
+    observer's topocentric position would be wrong for everyone else by
+    degrees rather than by the arcminutes the Moon costs.
+    """
+    import astro
+    try:
+        tle = astro.get_iss_tle()
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("live sky: no ISS TLE (%s)", e)
+        return None
+    if not tle:
+        return None
+    try:
+        sat = ephem.readtle(*tle)
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: the ISS TLE would not parse (%s)", e)
+        return None
+
+    start, end = times[0], times[-1]
+    n = int((end - start).total_seconds() // ISS_STEP_S) + 1
+    obs = ephem.Observer()
+    obs.pressure = 0
+    obs.lat, obs.lon = "0", "0"
+    ra, dec, er = [], [], []
+    for i in range(n):
+        when = start + timedelta(seconds=i * ISS_STEP_S)
+        obs.date = ephem.Date(when.replace(tzinfo=None))
+        try:
+            sat.compute(obs)
+        except Exception:                                      # noqa: BLE001
+            return None            # a TLE propagated far past its epoch
+        ra.append(float(sat.g_ra) * 12.0 / np.pi)
+        dec.append(float(sat.g_dec) * 180.0 / np.pi)
+        # ephem gives a satellite's ELEVATION ABOVE THE ELLIPSOID in metres,
+        # not an earth_distance in AU like a planet -- and the page wants the
+        # geocentric distance, which is that elevation plus the Earth's own
+        # radius AT THE SUB-SATELLITE LATITUDE.
+        #
+        # Not plus the equatorial radius. The difference between the two is
+        # up to 21 km, which sounds like nothing and is a quarter of a degree
+        # of sky: at LEO the observer's own radius is most of the baseline,
+        # so a 0.3% error in where the orbit sits is a 0.3% error in a
+        # parallax the size of the sky. Measured against ephem's own
+        # topocentric answer from Sydney it was 0.25 deg out that way and
+        # 0.02 deg out this way.
+        sl = float(sat.sublat)
+        cs, sn = np.cos(sl), np.sin(sl)
+        r_lat = np.sqrt(((_A_EQ ** 2 * cs) ** 2 + (_B_POL ** 2 * sn) ** 2)
+                        / ((_A_EQ * cs) ** 2 + (_B_POL * sn) ** 2))
+        er.append(float(r_lat + float(sat.elevation)) / _A_EQ)
+    return {
+        "name": "ISS",
+        "color": "#FFFFFF",
+        "kind": "sat",
+        "t0": int(start.replace(tzinfo=timezone.utc).timestamp()),
+        "step": ISS_STEP_S,
+        "n": n,
+        "ra": [round(v, 6) for v in _unwrap(ra, 24.0)],
+        "dec": [round(v, 5) for v in dec],
+        "er": [round(v, 5) for v in er],
+    }
+
+
 def sky_payload(t0=None, progress=None, location=None):
     """Every moving thing in RA/Dec across the window, plus the fixed sky.
 
@@ -535,6 +636,29 @@ def sky_payload(t0=None, progress=None, location=None):
         p["name"] = name
         p["color"] = col
         planets.append(p)
+
+    # 99942 APOPHIS, which is a planet as far as this page is concerned: a
+    # solar-system body whose geocentric RA/Dec is worth sampling every
+    # twenty minutes and whose parallax the page subtracts like any other.
+    # astro's own two-body elements, so the poster and the page cannot put
+    # the same rock in two places. (astro also has a Horizons refinement for
+    # the 2029 flyby, where two-body degrades badly; that is a fetch per
+    # instant and does not belong on a track.)
+    if progress:
+        progress(0.55, "Sampling Apophis…")
+    import astro as _astro
+    try:
+        neo = _track(_astro.make_apophis, ("mag",))
+        neo["name"] = "Apophis"
+        neo["color"] = _astro.APOPHIS_COLOR
+        neo["kind"] = "neo"
+    except Exception as e:                                     # noqa: BLE001
+        logger.warning("live sky: Apophis not sampled (%s)", e)
+        neo = None
+
+    if progress:
+        progress(0.58, "Fetching the ISS…")
+    iss = iss_track(ephem, times)
 
     if progress:
         progress(0.60, "Baking the star catalog…")
@@ -649,6 +773,25 @@ def sky_payload(t0=None, progress=None, location=None):
         "sun": sun,
         "moon": moon,
         "planets": planets,
+        # The near-Earth asteroid and the station. Either may be absent -- a
+        # dead CelesTrak or an ephem that will not read the elements -- and
+        # the page simply has one fewer thing in it, which is the rule the
+        # aurora and the solar wind already follow.
+        "neo": neo,
+        "iss": iss,
+        # THE GEOSTATIONARY BIRDS, AS SUB-LONGITUDES AND NOT AS POSITIONS.
+        #
+        # This is the clearest case in the whole payload for the split the
+        # module header argues. Where a geostationary satellite appears is
+        # PURELY a function of where you are standing -- astro's
+        # geostationary_look is closed-form trigonometry on the observer's
+        # latitude and the difference in longitude, with no ephemeris in it
+        # at all. Precomputing az/el here would bake in one observer for the
+        # one kind of object whose whole interest is that the answer moves
+        # when you do: the reader drags the pin to Reykjavik and GOES-E drops
+        # under the horizon, which is the fact worth knowing.
+        "geosats": [{"name": n, "lon": lon, "color": c}
+                    for n, lon, c in getattr(_astro, "GEOSTATIONARY_SATS", ())],
         "stars": stars,
         "asterisms": lines,
         "field": field,

@@ -1376,3 +1376,167 @@ def test_the_harness_does_not_let_a_ticking_page_run_away():
                encoding="utf-8").read()
     assert "setInterval: setI" in src and "clearInterval: clearI" in src
     assert '"setInterval", "clearInterval",' in src
+
+
+# ---------------------------------------------------------------------------
+# The near-Earth asteroid, the station, and the parked birds.
+#
+# 11. THEY LAND ON DIFFERENT SIDES OF THE SPLIT, and which side is not a
+#     matter of taste:
+#
+#       Apophis is a solar-system body. Geocentric RA/Dec on the same
+#       twenty-minute grid as the planets, the same parallax subtraction,
+#       astro's own two-body elements.
+#
+#       The ISS is a body too, but it crosses most of the sky between two of
+#       those samples, so it carries a 60-second grid of its own. It is also
+#       the body where the geocentric-plus-distance rule EARNS itself: at
+#       1.066 Earth radii the parallax between two observers is most of the
+#       sky, not the arcminutes it costs the Moon.
+#
+#       A geostationary satellite has no position to ship. Where it appears
+#       is closed-form trigonometry on the observer's own latitude and
+#       longitude with no ephemeris in it at all, so the payload carries
+#       SUB-LONGITUDES and the page does the geometry. Baking az/el would
+#       pin the one kind of object whose entire interest is that the answer
+#       moves when you drag the pin.
+# ---------------------------------------------------------------------------
+def test_apophis_rides_the_planets_grid(sky):
+    """A near-Earth asteroid is a solar-system body as far as this page is
+    concerned, so it arrives the way the planets do and only its marker
+    differs."""
+    neo = sky["neo"]
+    assert neo and neo["name"] == "Apophis"
+    for k in ("ra", "dec", "er"):
+        assert len(neo[k]) == sky["clock"]["n"], k
+    assert "az" not in neo and "alt" not in neo          # Rule 2
+    assert all(v > 0 for v in neo["er"])
+
+
+def test_apophis_is_astros_own_rock():
+    """One set of elements. Two would put the same asteroid in two places
+    the first time either was refined against Horizons."""
+    import astro
+    import fb_space_sky
+    seen = {}
+    real = astro.make_apophis
+
+    def spy():
+        seen["called"] = True
+        return real()
+
+    import unittest.mock as mock
+    with mock.patch.object(astro, "make_apophis", spy):
+        pay = fb_space_sky.sky_payload()
+    assert seen.get("called"), "the page grew its own elements"
+    assert pay["neo"]["color"] == astro.APOPHIS_COLOR
+
+
+def test_the_station_gets_a_grid_fine_enough_to_interpolate(sky):
+    """Four degrees a MINUTE. Linear interpolation of an arc of angle t
+    departs from it by about t^2/8, so a tenth of a degree allows about 6.8
+    degrees of arc -- a little under two minutes at the ISS's rate."""
+    iss = sky["iss"]
+    if iss is None:
+        pytest.skip("no ISS TLE (CelesTrak unreachable and the cache is cold)")
+    assert iss["step"] <= 120, iss["step"]
+    assert len(iss["ra"]) == iss["n"]
+    # and it covers the same window the rest of the payload does
+    ck = sky["clock"]
+    assert iss["t0"] <= ck["t0"] + ck["step"]
+    assert iss["t0"] + iss["step"] * (iss["n"] - 1) >= ck["t0"] + ck["step"] * (ck["n"] - 1) - iss["step"]
+
+
+def test_the_station_is_shipped_in_low_earth_orbit(sky):
+    """`er` is the GEOCENTRIC distance in Earth radii, and for the ISS that
+    is a hair over one. Shipping it as anything else -- the range from the
+    observer, say, which is what ephem hands you -- would be wrong by an
+    Earth radius and put the station on the wrong side of the sky."""
+    iss = sky["iss"]
+    if iss is None:
+        pytest.skip("no ISS TLE")
+    assert 1.03 < min(iss["er"]) <= max(iss["er"]) < 1.10, (
+        min(iss["er"]), max(iss["er"]))
+
+
+def test_the_page_puts_the_station_where_ephem_does(tmp_path, sky):
+    """THE TEST THIS WHOLE SHAPE EXISTS FOR. The payload ships the ISS
+    geocentric and the page subtracts the observer's own position vector;
+    at 1.066 Earth radii that correction is most of the sky rather than the
+    arcminute it is for a planet. Four observers on four continents, against
+    ephem's own topocentric answer."""
+    import math
+    import ephem
+    import astro
+    if sky["iss"] is None:
+        pytest.skip("no ISS TLE")
+    tle = astro.get_iss_tle()
+    if not tle:
+        pytest.skip("no ISS TLE")
+    page = _emit_sky(tmp_path, sky)
+    when = sky["clock"]["now"]
+    for lat, lon in ((34.12, -84.85), (51.5, -0.12), (-33.9, 151.2)):
+        got = _ask_page(page, {"t": when, "lat": lat, "lon": lon})
+        mine = [b for b in got["bodies"] if b["kind"] == "sat"]
+        if not mine:
+            continue                       # below -2 deg: not drawn, not asked
+        o = ephem.Observer()
+        o.pressure = 0
+        o.lat, o.lon = str(lat), str(lon)
+        o.date = ephem.Date(datetime.fromtimestamp(when, timezone.utc)
+                            .replace(tzinfo=None))
+        sat = ephem.readtle(*tle)
+        sat.compute(o)
+        want_az = math.degrees(float(sat.az))
+        want_alt = math.degrees(float(sat.alt))
+        b = mine[0]
+        sep = math.degrees(math.acos(max(-1, min(1,
+            math.sin(math.radians(b["alt"])) * math.sin(math.radians(want_alt))
+            + math.cos(math.radians(b["alt"])) * math.cos(math.radians(want_alt))
+            * math.cos(math.radians(b["az"] - want_az))))))
+        assert sep < 0.25, (lat, lon, b["az"], b["alt"], want_az, want_alt, sep)
+
+
+def test_the_parked_birds_ship_a_longitude_and_never_a_look_angle(sky):
+    """Rule 2, with teeth. Where a geostationary satellite appears is a fact
+    about the observer, not about the sky."""
+    gs = sky["geosats"]
+    assert gs, "no geostationary birds travelled"
+    for g in gs:
+        assert set(g) == {"name", "lon", "color"}, g
+        assert -180 <= g["lon"] <= 180
+
+
+def test_the_page_aims_at_them_the_way_astro_does(tmp_path, sky):
+    """astro.geostationary_look, moved rather than reimplemented -- and
+    checked where it matters, which is that the answer CHANGES with the
+    observer. From Georgia the whole GOES pair is up; from Reykjavik one of
+    them is under the horizon, and saying so is the point."""
+    import astro
+    page = _emit_sky(tmp_path, sky)
+    seen_up, seen_down = False, False
+    for lat, lon in ((34.12, -84.85), (64.13, -21.9), (-33.9, 151.2)):
+        got = _ask_page(page, {"lat": lat, "lon": lon})
+        assert len(got["geosats"]) == len(sky["geosats"])
+        for g in got["geosats"]:
+            want_az, want_el = astro.geostationary_look(lat, lon, g["lon"])
+            assert abs(g["el"] - want_el) < 1e-6, (lat, lon, g["name"])
+            assert abs(((g["az"] - want_az + 180) % 360) - 180) < 1e-6, g["name"]
+            if g["el"] > 0:
+                seen_up = True
+            else:
+                seen_down = True
+    assert seen_up and seen_down, (
+        "no observer saw a bird set, so this asserts nothing about the pin")
+
+
+def test_the_sky_still_has_the_furniture_these_rules_need():
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("function geoLook(", "function drawGeoBelt(",
+                 "function drawStarlinkCone(", "function issCovers(",
+                 'data-layer="sats"'):
+        assert hook in src, hook
+    # the ISS reads its own clock, not the payload's
+    assert "b.t0 === undefined ? CK.t0 : b.t0" in src

@@ -155,6 +155,7 @@ main{position:relative}
     <button class="btn on" data-layer="ecliptic">Ecliptic</button>
     <button class="btn on" data-layer="aurora">Aurora</button>
     <button class="btn on" data-layer="planets">Planets</button>
+    <button class="btn on" data-layer="sats">Satellites</button>
     <button class="btn on" data-layer="labels">Labels</button>
     <button class="btn on" data-layer="ground">Ground</button>
   </div>
@@ -321,7 +322,8 @@ var OBS = (D.observer && isFinite(D.observer.lat) && isFinite(D.observer.lon))
 var LOOK = {az: 180, alt: 20, fov: 75}; /* the horizon camera */
 var MODE = "horizon";
 var LY = {stars: true, lines: true, dso: true, planets: true,
-          labels: true, ground: true, ecliptic: true, aurora: true};
+          labels: true, ground: true, ecliptic: true, aurora: true,
+          sats: true};
 var SEL = null;                         /* the body the card describes */
 
 /* =====================================================================
@@ -434,9 +436,17 @@ function angRadiusDeg(kind, erTopo) {
 
 /* ---- reading the sampled tracks ------------------------------------- */
 function trackAt(b, t) {
-  var f = (t - CK.t0) / CK.step;
-  if (f < 0) f = 0; else if (f > CK.n - 1) f = CK.n - 1;
-  var i = Math.min(CK.n - 2, Math.max(0, Math.floor(f))), w = f - i;
+  /* A BODY MAY CARRY ITS OWN CLOCK. Everything on the twenty-minute grid
+     leaves these three undefined and reads the payload's; the ISS does not,
+     because it crosses most of the sky between two of those samples. It
+     ships 60-second steps of its own instead -- see fb_space_sky.iss_track
+     for why a minute and not something rounder. */
+  var t0 = b.t0 === undefined ? CK.t0 : b.t0;
+  var st = b.step === undefined ? CK.step : b.step;
+  var nn = b.n === undefined ? CK.n : b.n;
+  var f = (t - t0) / st;
+  if (f < 0) f = 0; else if (f > nn - 1) f = nn - 1;
+  var i = Math.min(nn - 2, Math.max(0, Math.floor(f))), w = f - i;
   function lerp(a) { return a[i] + (a[i + 1] - a[i]) * w; }
   var o = {ra: ((lerp(b.ra) % 24) + 24) % 24, dec: lerp(b.dec),
            er: b.er ? lerp(b.er) : 0};
@@ -472,7 +482,23 @@ function bodies(t, o) {
   add(D.moon, "moon");
   if (LY.planets) for (var i = 0; i < D.planets.length; i++)
     add(D.planets[i], "planet");
+  /* 99942 Apophis. A near-Earth asteroid is a solar-system body like any
+     other as far as this page is concerned -- geocentric RA/Dec on the same
+     grid, the same parallax subtraction -- so it arrives the same way and
+     only its marker differs. */
+  if (LY.planets && D.neo) add(D.neo, "neo");
+  /* The station, on its OWN grid, and only while that grid covers the
+     instant on screen. The track is built for the window the page was made
+     for; a clock scrubbed past its end would otherwise pin the ISS to the
+     last sample and draw it sitting still, which of all the objects here is
+     the one that cannot. */
+  if (LY.sats && D.iss && issCovers(t)) add(D.iss, "sat");
   return out;
+}
+
+function issCovers(t) {
+  var i = D.iss;
+  return !!i && t >= i.t0 && t <= i.t0 + i.step * (i.n - 1);
 }
 
 /* ---- how dark it is, which is what the star field is drawn against --- */
@@ -791,6 +817,10 @@ function drawSky() {
   drawAurora(t, o);
   if (LY.lines) drawAsterisms(t, o, nf);
   if (LY.dso) drawDSO(t, o, nf);
+  /* under the bodies: the belt is furniture, and a bird that happens to sit
+     behind the Moon should be behind it */
+  drawGeoBelt(o);
+  drawStarlinkCone(t, o);
   drawBodies(t, o);
   if (MODE === "dome") ctx.restore();
   drawHorizon(t, o);
@@ -2422,6 +2452,11 @@ function bodyRadius(b, E) {
     var rel = b.size ? b.size / GLYPH_REF_ARCSEC : 1;
     return DISC_PX * Math.max(0.05, rel) * horizonSwell(b, E) * k;
   }
+  /* The station is not a disc at any magnification -- it is a bright point
+     that moves -- so it gets a fixed readable marker rather than one scaled
+     off a magnitude the payload does not carry. Apophis is a POINT too: 340
+     metres across, never resolvable, and its brightness is what varies. */
+  if (b.kind === "sat") return 3.2 * k;
   var m = b.mag === undefined ? 2 : b.mag;
   return Math.max(1.8, 4.6 - m * 0.55) * k;
 }
@@ -2809,6 +2844,135 @@ function paintMoon(x, y, r, moon, t, o, ecl) {
   ctx.drawImage(_glCv, x - half, y - half);
 }
 
+/* =====================================================================
+   THE THINGS THAT ARE WHERE YOU ARE STANDING.
+
+   Two families the payload deliberately ships no positions for, because
+   their positions are not facts about the sky at all -- they are functions
+   of the observer, closed-form, with no ephemeris anywhere in them. Baking
+   az/el for these would pin the one kind of object whose entire interest is
+   that the answer moves when you do: drag the pin to Reykjavik and GOES-E
+   goes under the horizon, which is the thing worth knowing.
+
+   Both are astro's own arithmetic, moved rather than reimplemented.
+   ===================================================================== */
+/* astro.geostationary_look. Azimuth and elevation of a satellite parked over
+   `satLon`, seen from (lat, lon). Elevation below zero means it is under the
+   horizon from here -- not visible, and worth saying so rather than hiding.
+   0.15127 is the Earth's radius over the geostationary radius. */
+function geoLook(lat, lon, satLon) {
+  var phi = lat * DEG, dlon = (satLon - lon) * DEG;
+  var cosg = Math.cos(phi) * Math.cos(dlon);
+  var sing = Math.sqrt(Math.max(1 - cosg * cosg, 1e-9));
+  var el = Math.atan2(cosg - 0.15127, sing) * RAD;
+  var az = ((Math.atan2(Math.sin(dlon),
+                        -Math.sin(phi) * Math.cos(dlon)) * RAD) % 360 + 360) % 360;
+  return [az, el];
+}
+
+/* THE CLARKE BELT ITSELF, as a curve rather than five dots. Every
+   geostationary bird sits on this one arc; drawing it is what turns a
+   scatter of labels into the thing a dish is aimed along, and it is free --
+   the same function, walked in longitude. */
+/* Text with a dark edge under it. The satellite furniture is the only thing
+   on this page that has to read against a BRIGHT sky -- the stars and the
+   deep sky are drawn faint on purpose and vanish by day, which is correct
+   for them, but a geostationary bird is exactly as findable at noon as at
+   midnight and a dish is usually aimed in daylight. Cyan at 30% on a blue
+   sky is not a subtle label, it is an absent one. */
+function inkText(txt, x, y, col) {
+  ctx.strokeStyle = "rgba(0,0,0,.55)";
+  ctx.lineWidth = 3;
+  ctx.lineJoin = "round";
+  ctx.strokeText(txt, x, y);
+  ctx.fillStyle = col;
+  ctx.fillText(txt, x, y);
+}
+
+function drawGeoBelt(o) {
+  if (!LY.sats || !D.geosats || !D.geosats.length) return;
+  ctx.save();
+  /* drawn twice: a dark backing so the belt survives a day sky, then the
+     line itself over it */
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = "rgba(0,0,0,.35)";
+  ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  var started = false;
+  for (var l = -180; l <= 180; l += 2) {
+    var ae = geoLook(o.lat, o.lon, l);
+    if (ae[1] < 0) { started = false; continue; }   /* below the horizon here */
+    var p = project(ae[0], ae[1]);
+    if (!p[2]) { started = false; continue; }
+    if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
+    else ctx.lineTo(p[0], p[1]);
+  }
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(63,208,224,.85)";
+  ctx.lineWidth = 1.3;
+  ctx.stroke();                        /* the same path, over its own edge */
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  for (var i = 0; i < D.geosats.length; i++) {
+    var g = D.geosats[i];
+    var ae2 = geoLook(o.lat, o.lon, g.lon);
+    var b = {name: g.name, color: g.color, kind: "geosat", az: ae2[0],
+             alt: ae2[1], lon: g.lon, r: 20, shown: 0, _px: null};
+    PICKS.push(b);
+    if (ae2[1] < 0) continue;
+    var p2 = project(ae2[0], ae2[1]);
+    if (!p2[2]) continue;
+    ctx.fillStyle = g.color;
+    /* a SQUARE, so a parked satellite never reads as a star or a planet */
+    ctx.fillRect(p2[0] - 3, p2[1] - 3, 6, 6);
+    ctx.strokeStyle = "rgba(0,0,0,.55)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(p2[0] - 3.5, p2[1] - 3.5, 7, 7);
+    b._px = p2; b.shown = 1;
+    if (LY.labels) {
+      ctx.font = "bold 10px 'DejaVu Sans',sans-serif";
+      ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      inkText(g.name, p2[0] + 7, p2[1], g.color);
+    }
+  }
+}
+
+/* astro's Starlink aim cone. NOT satellites: a terminal tracks them itself,
+   so what is worth drawing is where it will be looking -- toward the zenith,
+   tilted equatorward as latitude grows. A patch of sky to keep clear of
+   trees, which is the only thing anyone installing one needs. */
+function drawStarlinkCone(t, o) {
+  if (!LY.sats) return;
+  var az = o.lat >= 0 ? 180 : 0;
+  var alt = 90 - Math.min(Math.abs(o.lat) * 0.6, 55);
+  var pc = project(az, alt);
+  if (!pc[2]) return;
+  /* 70 by 34 degrees, as on the poster; sized here through the projection so
+     it stays that many degrees whatever the field is */
+  var pe = project(az + 35 / Math.max(0.05, Math.cos(alt * DEG)), alt);
+  var pu = project(az, Math.min(89.5, alt + 17));
+  var rx = Math.abs(pe[0] - pc[0]) || 40;
+  var ry = Math.abs(pu[1] - pc[1]) || 20;
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = "rgba(0,0,0,.30)";
+  ctx.lineWidth = 3.0;
+  ctx.beginPath();
+  ctx.ellipse(pc[0], pc[1], rx, ry, 0, 0, 6.2832);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(154,183,255,.85)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  if (LY.labels) {
+    ctx.font = "bold 10px 'DejaVu Sans',sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+    inkText("Starlink aim cone", pc[0], pc[1] - ry - 4, "#B9CCFF");
+  }
+  ctx.restore();
+}
+
 /* ---- the ground, and the horizon it ends at ------------------------- */
 function drawHorizon(t, o) {
   if (MODE === "dome") {
@@ -3131,6 +3295,25 @@ function renderCard() {
     rows.push(["Type", DSO_NAME[b.sub] || b.sub]);
     if (b.dist) rows.push(["Distance", b.dist]);
   }
+  /* THE THREE KINDS THE SKY GREW. Each needs the one line that says what it
+     is, because none of them announces itself by name the way Jupiter does
+     -- and for a parked satellite the useful fact is the LONGITUDE it is
+     parked over, which is what a dish is aimed by. */
+  if (b.kind === "geosat") {
+    rows.push(["Type", "Geostationary satellite"]);
+    rows.push(["Parked over", Math.abs(b.lon).toFixed(1) + "°"
+               + (b.lon >= 0 ? "E" : "W")]);
+    rows.push(["Elevation", fmtAngle(b.alt)
+               + (b.alt < 0 ? "  (below the horizon here)" : "")]);
+    rows.push(["Azimuth", fmtAngle(b.az) + "  " + compass(b.az)]);
+    el.innerHTML = rows.map(function (r) {
+      return '<div class="rd"><i>' + r[0] + "</i><em>" +
+             FB.esc(String(r[1])) + "</em></div>";
+    }).join("");
+    return;                 /* no RA/Dec: it is not on the celestial sphere */
+  }
+  if (b.kind === "sat") rows.push(["Type", "Low Earth orbit · crewed"]);
+  if (b.kind === "neo") rows.push(["Type", "Near-Earth asteroid · Aten group"]);
   rows.push(["Altitude", fmtAngle(b.alt) + (b.alt < 0 ? "  (below)" : "")]);
   rows.push(["Azimuth", fmtAngle(b.az) + "  " + compass(b.az)]);
   rows.push(["RA / Dec", b.ra.toFixed(2) + " h  /  " + b.dec.toFixed(1) + "°"]);
@@ -3751,6 +3934,17 @@ window.FB_SKY = function (opts) {
                       radiusDeg: B[i].rad, radiusPx: bodyRadius(B[i]),
                       swell: horizonSwell(B[i])};
   }
+  /* The parked birds, as this observer sees them. Their whole point is that
+     the answer moves when the pin does, so it is the answer that has to be
+     checkable -- against astro.geostationary_look, which is where the trig
+     came from. */
+  out.geosats = (D.geosats || []).map(function (g) {
+    var ae = geoLook(OBS.lat, OBS.lon, g.lon);
+    return {name: g.name, lon: g.lon, az: ae[0], el: ae[1]};
+  });
+  out.bodies = bodies(T, OBS).map(function (b) {
+    return {name: b.name, kind: b.kind, az: b.az, alt: b.alt};
+  });
   var e = eclipses(T, OBS);
   out.eclipse = {solar: e.solar, frac: e.frac, lunar: e.lunar};
   /* what the page believes about the SKY, which is the other half of an
