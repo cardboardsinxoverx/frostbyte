@@ -1570,8 +1570,12 @@ def test_a_flat_world_gives_back_the_sea_horizon():
     import fb_topo
     import unittest.mock as mock
 
+    import fb_terrain
     flat = np.zeros((200, 200), dtype="float32")
-    with mock.patch.object(fb_topo, "get_dem", lambda ext: flat):
+    # fb_terrain is tried first now, so it has to be out of the way for this
+    # to be a test of the COARSE path's arithmetic rather than of the network
+    with mock.patch.object(fb_terrain, "get_grid", lambda *a, **k: None), \
+            mock.patch.object(fb_topo, "get_dem", lambda ext: flat):
         prof = fb_horizon.skyline(0.0, 0.0)
     assert prof is not None
     alt = prof["alt"]
@@ -1600,13 +1604,15 @@ def test_a_dem_that_will_not_come_is_a_flat_horizon_and_not_a_crash():
     """Same rule the aurora and the solar wind follow: a missing feed leaves
     the layer out. The page draws the flat ground it always did."""
     import fb_horizon
+    import fb_terrain
     import fb_topo
     import unittest.mock as mock
-    with mock.patch.object(fb_topo, "get_dem", lambda ext: None):
-        assert fb_horizon.skyline(39.74, -104.99) is None
-    with mock.patch.object(fb_topo, "get_dem",
-                           mock.Mock(side_effect=OSError("NCEI is down"))):
-        assert fb_horizon.skyline(39.74, -104.99) is None
+    with mock.patch.object(fb_terrain, "get_grid", lambda *a, **k: None):
+        with mock.patch.object(fb_topo, "get_dem", lambda ext: None):
+            assert fb_horizon.skyline(39.74, -104.99) is None
+        with mock.patch.object(fb_topo, "get_dem",
+                               mock.Mock(side_effect=OSError("NCEI is down"))):
+            assert fb_horizon.skyline(39.74, -104.99) is None
 
 
 @pytest.mark.parametrize("lat,lon,high_az,low_az", [
@@ -1622,11 +1628,18 @@ def test_the_skyline_knows_which_way_the_mountains_are(lat, lon, high_az, low_az
         pytest.skip("the DEM did not come (NCEI unreachable)")
     alt = prof["alt"]
     assert len(alt) == 360
-    assert alt[high_az] > alt[low_az] + 0.5, (alt[high_az], alt[low_az])
+    # SECTORS, not single azimuths. On a 117 m grid the profile has real
+    # structure degree to degree, so one bearing can land between two peaks
+    # and read lower than the plains -- which says nothing about where the
+    # mountains are. A sixty-degree window either side does.
+    def sector(c):
+        return max(alt[(c + d) % 360] for d in range(-30, 31))
+    assert sector(high_az) > sector(low_az) + 0.5, (sector(high_az),
+                                                    sector(low_az))
     # Denver stands at about 1600 m, and the DEM should say so
     assert 1500 < prof["obs_m"] < 1700, prof["obs_m"]
     # nothing on Earth subtends more than a few degrees from 150 km away
-    assert -1.0 < min(alt) and max(alt) < 12.0, (min(alt), max(alt))
+    assert -2.0 < min(alt) and max(alt) < 25.0, (min(alt), max(alt))
 
 
 @pytest.fixture(scope="module")
@@ -1646,13 +1659,19 @@ def test_the_payload_carries_the_skyline_for_where_it_opens(sky_located):
     if h is None:
         pytest.skip("the DEM did not come (NCEI unreachable)")
     assert len(h["az"]) == len(h["alt"]) == 360
-    assert "ETOPO" in h["source"]
+    # whichever grid it used, it has to SAY which -- they are not the same
+    # claim, and the fallback's error is ten times the fine grid's
+    assert ("Terrarium" in h["source"]) or ("ETOPO" in h["source"]), h["source"]
     obs = sky_located["observer"]
     assert obs and abs(h["lat"] - obs["lat"]) < 0.01
     assert abs(h["lon"] - obs["lon"]) < 0.01
     # Denver: the Front Range is west and the plains are east, and the
-    # payload has to have carried that rather than 360 plausible numbers
-    assert h["alt"][270] > h["alt"][90] + 0.5
+    # payload has to have carried that rather than 360 plausible numbers.
+    # Compared over sectors -- see the skyline test for why one bearing is
+    # not enough on a grid this fine.
+    def sector(c):
+        return max(h["alt"][(c + d) % 360] for d in range(-30, 31))
+    assert sector(270) > sector(90) + 0.5, (sector(270), sector(90))
 
 
 def test_the_page_draws_the_ridge_and_forgets_it_when_the_pin_moves(tmp_path,

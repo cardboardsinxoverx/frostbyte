@@ -2944,31 +2944,71 @@ function drawGeoBelt(o) {
    trees, which is the only thing anyone installing one needs. */
 function drawStarlinkCone(t, o) {
   if (!LY.sats) return;
-  var az = o.lat >= 0 ? 180 : 0;
-  var alt = 90 - Math.min(Math.abs(o.lat) * 0.6, 55);
-  var pc = project(az, alt);
-  if (!pc[2]) return;
-  /* 70 by 34 degrees, as on the poster; sized here through the projection so
-     it stays that many degrees whatever the field is */
-  var pe = project(az + 35 / Math.max(0.05, Math.cos(alt * DEG)), alt);
-  var pu = project(az, Math.min(89.5, alt + 17));
-  var rx = Math.abs(pe[0] - pc[0]) || 40;
-  var ry = Math.abs(pu[1] - pc[1]) || 20;
+  /* Where a terminal will be looking: toward the zenith, tilted equatorward
+     as latitude grows. astro's numbers. */
+  var caz = o.lat >= 0 ? 180 : 0;
+  var calt = 90 - Math.min(Math.abs(o.lat) * 0.6, 55);
+
+  /* WALKED ON THE SPHERE, not stamped as a screen ellipse.
+
+     It used to take two screen offsets -- one a step east, one a step up --
+     and use their x and y as the radii of a canvas ellipse. That is only
+     true when the cone sits at the centre of the view: a gnomonic frame
+     does not keep east horizontal anywhere else, so off to one side the
+     "east" step is mostly VERTICAL on screen, the x radius collapses, and
+     seventy degrees of sky draws as a thin vertical sliver. Which is
+     exactly what it did the moment the camera looked anywhere but at it.
+
+     So the ellipse is built where it actually lives. Two unit vectors
+     perpendicular to the cone's axis span its tangent plane; a point at
+     parameter th is the axis plus tan(a)cos(th) east plus tan(b)sin(th)
+     north, normalised -- an ellipse of angular semi-axes a and b about that
+     direction, whatever the camera is doing. Then every point goes through
+     the same projection everything else does, so it bends with the frame
+     and crosses the zenith without special-casing. */
+  var A = 35 * DEG, B = 17 * DEG;              /* 70 by 34 degrees */
+  var ta = Math.tan(A), tb = Math.tan(B);
+  var az = caz * DEG, al = calt * DEG;
+  var sa = Math.sin(az), ca = Math.cos(az);
+  var sl = Math.sin(al), cl = Math.cos(al);
+  var ax = cl * sa, ay = cl * ca, az3 = sl;    /* the axis */
+  var ex = ca, ey = -sa, ez = 0;               /* +azimuth, unit */
+  var nx = -sl * sa, ny = -sl * ca, nz = cl;   /* +altitude, unit */
+
+  viewBasis();
+  var N = 96, started = false, cx = 0, cy = 0, seen = 0;
   ctx.save();
+  ctx.beginPath();
+  for (var i = 0; i <= N; i++) {
+    var th = i / N * 6.283185307;
+    var u = ta * Math.cos(th), v = tb * Math.sin(th);
+    var vx = ax + u * ex + v * nx;
+    var vy = ay + u * ey + v * ny;
+    var vz = az3 + u * ez + v * nz;
+    var m = Math.hypot(vx, vy, vz) || 1;
+    if (!projVec(vx / m, vy / m, vz / m, _pjX, _pjY, 0)) {
+      started = false;                          /* behind the camera */
+      continue;
+    }
+    if (!started) { ctx.moveTo(_pjX[0], _pjY[0]); started = true; }
+    else ctx.lineTo(_pjX[0], _pjY[0]);
+    cx += _pjX[0]; cy += _pjY[0]; seen++;
+  }
+  if (!seen) { ctx.restore(); return; }
   ctx.setLineDash([4, 3]);
   ctx.strokeStyle = "rgba(0,0,0,.30)";
   ctx.lineWidth = 3.0;
-  ctx.beginPath();
-  ctx.ellipse(pc[0], pc[1], rx, ry, 0, 0, 6.2832);
   ctx.stroke();
   ctx.strokeStyle = "rgba(154,183,255,.85)";
   ctx.lineWidth = 1.2;
   ctx.stroke();
   ctx.setLineDash([]);
   if (LY.labels) {
+    /* on the ring's own centre of mass, so the label follows it round the
+       frame instead of sitting where the axis used to project */
     ctx.font = "bold 10px 'DejaVu Sans',sans-serif";
-    ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-    inkText("Starlink aim cone", pc[0], pc[1] - ry - 4, "#B9CCFF");
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    inkText("Starlink aim cone", cx / seen, cy / seen, "#B9CCFF");
   }
   ctx.restore();
 }
@@ -3021,7 +3061,7 @@ function horizonFor(o) {
 /* The ground's altitude along one azimuth. Zero when there is no profile
    for where the reader is standing, which is the flat horizon this page
    always drew. Linear between the profile's samples: at a degree apart
-   they are already finer than the DEM behind them. */
+   they are already finer than a body half a degree wide can resolve. */
 function groundAt(az) {
   var h = horizonFor(OBS);
   if (!h) return 0;

@@ -17,29 +17,30 @@ standing rather than about a mathematical horizon nobody has.
 
 WHAT IT IS HONEST ABOUT
 -----------------------
-The DEM is fb_topo's ETOPO 2022, about 60 arc-seconds — roughly 1.8 km on the
-ground. That resolution decides what this can and cannot see:
+The elevations come from fb_terrain — AWS's open Terrarium tiles, about
+117 m at the zoom this asks for, merged from SRTM, NED and Copernicus. It
+sees distant mountains, the big ridges, the shape of a valley, the hill
+behind the house and the sea horizon with its dip. What it does not see is
+anything smaller than a city block: not the tree line, not a building.
 
-    IT SEES     distant mountains, the big ridges, the shape of a valley,
-                the sea horizon and its dip from height.
-    IT DOES NOT the tree line, the hill behind the house, a building, or
-                anything nearer than a couple of kilometres. A 30 m DEM
-                (SRTM, Copernicus) would; that is a different data source
-                and not one this repo carries.
+fb_topo's ETOPO 2022 remains the FALLBACK for an offline session or a spot
+the tiles will not cover, and it is a different instrument: 60 arc-seconds,
+1.8 km, which does not average a summit but dilutes one. Against their real
+heights it gives Mount Kaala 752 m instead of 1220, Mount Mitchell 1791
+instead of 2037, Mount Evans 4040 instead of 4348. A profile carries the
+name of whichever it used, because those two are not the same claim.
 
-Sampling every 1 degree of azimuth is matched to that and not a shortcut: at
-100 km a degree IS 1.7 km, which is one ETOPO cell. Finer azimuth steps would
-interpolate detail the elevations do not contain.
+Sampling every 1 degree of azimuth is what the SKY can show rather than what
+the ground has: at 100 km a degree is 1.7 km of ridge, and a body half a
+degree wide cannot be blocked by anything narrower than itself. Close in it
+is much finer than the terrain -- a degree at 2 km is 35 m, one cell.
 
-AND IT RUNS LOW, which is the caveat that matters when someone acts on it.
-A 1.8 km grid does not average a summit, it dilutes one: measured against
-their real heights, Mount Kaala comes out 752 m instead of 1220, Mount
-Mitchell 1791 instead of 2037, Haleakala 2871 instead of 3055. Broad domes
-survive (Mauna Loa lands within 500 m of its true position and height); sharp
-peaks lose a fifth to a third. So a body this profile says will clear a ridge
-may not, and the error is always in that direction. It answers "is there a
-mountain that way, and roughly how high" honestly, and "exactly when will it
-clear" optimistically.
+ON THE FINE GRID THE REMAINING ERROR IS TENS OF METRES, measured the same
+way: Mount Evans 4332 against 4348, Mount Mitchell 2034 against 2037, Mount
+Kaala 1226 against 1220, Death Valley -84 against -85. Forty metres at
+ninety kilometres is 0.025 degrees, a twentieth of the Moon, and below
+anything the page can draw. On the ETOPO fallback the error is ten times
+that and always downward -- a body it says will clear a ridge may not.
 
 CURVATURE AND REFRACTION ARE NOT OPTIONAL. Past about ten kilometres the
 Earth falling away matters more than the terrain rising: at 100 km the drop
@@ -71,10 +72,12 @@ RADIUS_KM = 150.0
 # wire, which is what lets the profile ride in the payload.
 STEP_DEG = 1.0
 
-# How finely to march outward. 1 km is half an ETOPO cell -- fine enough that
-# a ridge cannot hide between two samples, coarse enough that the whole
-# profile is 54,000 bilinear lookups, which numpy does in milliseconds.
-MARCH_KM = 1.0
+# How finely to march outward. 250 m is about two cells of the fine grid --
+# fine enough that a ridge cannot hide between two samples, and the whole
+# profile is 216,000 bilinear lookups, which numpy still does in a blink. It
+# matters most CLOSE IN, where a kilometre step could walk straight over the
+# hill that actually blocks the view.
+MARCH_KM = 0.25
 
 # Standing height above whatever the DEM says the ground is. Eye level, so a
 # profile is what a person sees rather than what a beetle does.
@@ -151,29 +154,49 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     error: from any height the horizon dips below zero, and over open water
     that dip is the only horizon there is.
     """
+    # THE FINE GRID FIRST. fb_terrain's tiles are ~117 m and land within
+    # tens of metres of a real summit; ETOPO is 1.8 km and loses hundreds.
+    # The coarse one stays as the fallback rather than the default, because
+    # a horizon is worth drawing from it and not worth trusting from it.
+    sample = None
+    source = None
     try:
-        import fb_topo
+        import fb_terrain
+        grid = fb_terrain.get_grid(lat, lon, radius_km)
+        if grid is not None:
+            sample = grid.sample
+            source = ("AWS Terrarium (SRTM/NED/Copernicus), ~%.0f m"
+                      % grid.res_m)
     except Exception as e:                                     # noqa: BLE001
-        logger.info("horizon: fb_topo unavailable (%s)", e)
-        return None
-    ext = _extent(lat, lon, radius_km)
-    try:
-        dem = fb_topo.get_dem(ext)
-    except Exception as e:                                     # noqa: BLE001
-        logger.warning("horizon: DEM fetch failed (%s)", e)
-        return None
-    if dem is None or dem.ndim != 2 or min(dem.shape) < 4:
-        logger.info("horizon: no usable DEM for %.3f, %.3f", lat, lon)
-        return None
+        logger.info("horizon: no fine terrain (%s)", e)
+
+    if sample is None:
+        try:
+            import fb_topo
+        except Exception as e:                                 # noqa: BLE001
+            logger.info("horizon: fb_topo unavailable (%s)", e)
+            return None
+        ext = _extent(lat, lon, radius_km)
+        try:
+            dem = fb_topo.get_dem(ext)
+        except Exception as e:                                 # noqa: BLE001
+            logger.warning("horizon: DEM fetch failed (%s)", e)
+            return None
+        if dem is None or dem.ndim != 2 or min(dem.shape) < 4:
+            logger.info("horizon: no usable DEM for %.3f, %.3f", lat, lon)
+            return None
+        sample = lambda la, lo: _sample(dem, ext, la, lo)       # noqa: E731
+        source = "ETOPO 2022 (NOAA NCEI), ~60\u2033"
 
     az = np.arange(0.0, 360.0, step_deg)
     dist = np.arange(march_km, radius_km + march_km * 0.5, march_km)
     plat, plon = _destination(lat, lon, az, dist)
-    ground = _sample(dem, ext, plat, plon)
+    ground = sample(plat, plon)
 
-    # The observer stands on the DEM's own ground, not at sea level -- reading
-    # a mountain profile against zero would put every summit above the eye.
-    obs = float(_sample(dem, ext, np.array([lat]), np.array([lon]))[0]) + eye_m
+    # The observer stands on the ground the DEM gives, not at sea level --
+    # reading a mountain profile against zero would put every summit above
+    # the eye.
+    obs = float(sample(np.array([lat]), np.array([lon]))[0]) + eye_m
 
     d_m = dist[None, :] * 1000.0
     # The Earth falling away, minus what refraction bends back. Past ten
@@ -189,7 +212,7 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         "lon": round(float(lon), 4),
         "obs_m": round(obs - eye_m, 1),
         "radius_km": float(radius_km),
-        "source": "ETOPO 2022 (NOAA NCEI), ~60″",
+        "source": source,
     }
 
 
