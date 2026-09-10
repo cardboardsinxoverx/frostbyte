@@ -467,7 +467,11 @@ def test_the_index_is_the_one_ovation_is_driven_by():
     if w is None:
         pytest.skip("the L1 feed did not answer")
     assert w["coupling"] > 0 and w["baseline"] > 0
-    assert w["trend"] is None or 0 < w["trend"] < 100
+    # 0 <= , not 0 < . The trend is a RATIO ROUNDED TO TWO PLACES, so any
+    # collapse steeper than 200:1 against the hour's baseline lands on
+    # exactly 0.0 -- which is a real reading and not a broken one. Caught
+    # live on a quiet afternoon: coupling 2.6 against a baseline of 4499.6.
+    assert w["trend"] is None or 0 <= w["trend"] < 100
     for k in ("bz", "bt", "speed", "density"):
         assert k in w
 
