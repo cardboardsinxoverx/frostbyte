@@ -210,7 +210,105 @@ if (!D) { /* FB.payload has put the error on the page */ } else {
 
 var DEG = Math.PI / 180, RAD = 180 / Math.PI;
 var CK = D.clock;
-var T = CK.now;                         /* the instant on screen */
+/* =====================================================================
+   THE CLOCK, which is fb_live_sky.SkyClock.
+
+   THE BUG THIS FIXES. `T` was set to CK.now -- the instant the page was
+   BUILT -- and never moved again. Nothing was wrong with the sky it drew;
+   what was wrong is that it went on drawing it. Leave the tab open through
+   dinner and it is still showing teatime, the rail's "now" tick is still
+   under the build instant, and the button labelled `now` puts you back to
+   an hour ago. The panel's ⟳ Now and its one-hour freshness window exist
+   entirely to paper over that: rebuild a ten-megabyte page because the
+   clock in it does not tick.
+
+   It does not need rebuilding. The payload samples a whole day either side
+   of the build, the page interpolates it, and the arithmetic that turns
+   RA/Dec into a horizon takes the instant as an argument. Everything
+   required to be live was already here except something to advance the
+   argument.
+
+   fb_live_sky solved this for the Qt panel and its solution ports without
+   changing: three states, and the controls only ever set these --
+
+     * RUNNING at `rate`: sim time advances `rate` seconds per real second.
+       Rate 1 is the wall clock, which is what this page should have been
+       doing all along; the compressed rates are for watching a night turn.
+     * PAUSED: sim time holds.
+     * SCRUBBED: sim time is a fixed OFFSET FROM THE REAL NOW, so the sky
+       tracks the slider and the wall clock is out of the loop. Note it is
+       an offset and not an instant: scrub to "three hours from now" and
+       three hours from now is where it stays as the afternoon wears on,
+       which is what someone planning an evening actually asked for.
+
+   `anchor` is the sim time at the moment `t0` was taken off the monotonic
+   clock, so changing the RATE re-anchors instead of jumping: the picture
+   stays put and only its speed changes. That is the whole reason this is a
+   class and not a variable.
+   ===================================================================== */
+/* label, seconds of sky per second of clock, redraws per second.
+   fb_live_sky.RATES, minus its render tolerances -- a canvas has no
+   background-recompute budget to spend. */
+var RATES = [["real time", 1, 1], ["1 min/s", 60, 4], ["10 min/s", 600, 8],
+             ["1 hour/s", 3600, 10], ["1 day/10s", 8640, 10]];
+
+function nowSec() { return Date.now() / 1000; }
+
+var CLOCK = {
+  rate: 1,
+  paused: false,
+  offset: null,              /* not null -> scrubbed, seconds from real now */
+  anchor: CK.now,
+  t0: nowSec(),
+
+  now: function () {
+    if (this.offset !== null) return nowSec() + this.offset;
+    if (this.paused) return this.anchor;
+    return this.anchor + (nowSec() - this.t0) * this.rate;
+  },
+  /* Change speed without moving the sky. */
+  setRate: function (rate) {
+    this.anchor = this.now(); this.t0 = nowSec();
+    this.rate = rate; this.offset = null;
+  },
+  setPaused: function (paused) {
+    this.anchor = this.now(); this.t0 = nowSec();
+    this.paused = !!paused;
+  },
+  /* Pin sim time to a fixed offset from the real now (slider dragging). */
+  scrub: function (secondsFromNow) { this.offset = secondsFromNow; },
+  /* Let go of the slider: resume from wherever it was left. */
+  release: function () {
+    if (this.offset === null) return;
+    this.anchor = this.now(); this.t0 = nowSec(); this.offset = null;
+  },
+  resetToNow: function () {
+    this.anchor = nowSec(); this.t0 = nowSec();
+    this.offset = null; this.paused = false;
+  },
+  secondsFromNow: function () { return this.now() - nowSec(); }
+};
+
+/* THE WINDOW THE PAYLOAD ACTUALLY COVERS, and the one honest limit on all
+   of the above: the tracks are sampled from CK.t0 for CK.n steps, and
+   trackAt CLAMPS outside that. A clock allowed to run past the end would
+   not stop -- it would go on drawing the last sample while the label said
+   tomorrow, which is the same lie as the frozen page with more moving
+   parts. So the clock is held inside the window and says when it is. */
+var CK_END = CK.t0 + CK.step * (CK.n - 1);
+function inWindow(t) { return t >= CK.t0 && t <= CK_END; }
+
+/* WHERE THE PAGE OPENS. Live if the real now is inside the sampled window,
+   which it is for a page built moments ago -- that is the ordinary case and
+   the one the panel keeps rebuilding for.
+
+   A page opened from the output folder next week is the other case, and
+   there the live clock is exactly wrong: it would pin to the end of the
+   window and show one frozen instant labelled with today's date. That page
+   opens where it was built, with the clock stopped, and says so. */
+var LIVE = inWindow(nowSec());
+if (LIVE) CLOCK.resetToNow(); else CLOCK.setPaused(true);
+var T = CLOCK.now();                    /* the instant on screen */
 /* WHERE THE PAGE OPENS. The builder puts the reader's own location here
    when it was given one, and the fallback is only for a page built without
    one -- it is not a default anybody should be looking at. Nothing in the
@@ -3230,14 +3328,20 @@ function railSync() {
   var f = Math.max(0, Math.min(1, (T - CK.t0) / span));
   var tr = document.getElementById("rtrack"), w = tr.clientWidth || 1;
   document.getElementById("rthumb").style.left = (f * w) + "px";
-  document.getElementById("rnow").style.left =
-    ((CK.now - CK.t0) / span * w) + "px";
-  var dt = Math.round((T - CK.now) / 60);
+  /* THE TICK IS THE REAL NOW and it moves. It used to sit under CK.now --
+     the build instant -- so on a page an hour old the marker labelled now
+     was an hour of sky away from now. Clamped into the track rather than
+     allowed off the end, because once the wall clock leaves the window the
+     marker's job is to say "off this end", not to disappear. */
+  var rn = Math.max(0, Math.min(1, (nowSec() - CK.t0) / span));
+  document.getElementById("rnow").style.left = (rn * w) + "px";
+  var dt = Math.round(CLOCK.secondsFromNow() / 60);
   var off = dt === 0 ? "now" : (dt > 0 ? "+" : "−") +
     Math.floor(Math.abs(dt) / 60) + "h" +
     (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "");
   document.getElementById("rlab").textContent =
-    tsUTC(T) + "   (" + off + ")";
+    tsUTC(T) + "   (" + off + ")"
+    + (LIVE ? "" : "   · built " + tsUTC(CK.now));
   var key = OBS.lat.toFixed(1) + "," + OBS.lon.toFixed(1);
   if (key !== _stripKey) {
     _stripKey = key;
@@ -3314,6 +3418,47 @@ function redraw() {
       ? "drag to look around · scroll to zoom · click for details"
       : "click a star, planet or smudge · click the earth to move";
 }
+
+/* ---- and the thing that makes it a clock ---------------------------- */
+/* One timer, re-armed at the rate's own cadence rather than a fixed 60 fps.
+   At real time the sky moves a quarter of a degree a minute and a redraw a
+   second is smoother than anything anyone can see; at 1 day/10 s it wants
+   ten. Redrawing this page is eight thousand stars and a horizon, so the
+   difference is a core.
+
+   STOPPED WHILE THE TAB IS HIDDEN. A sky nobody is looking at should not
+   cost anything, and the clock is derived from the wall clock rather than
+   accumulated, so coming back is exact rather than an hour behind. */
+var _tick = null;
+function clockRate() {
+  for (var i = 0; i < RATES.length; i++)
+    if (RATES[i][1] === CLOCK.rate) return RATES[i];
+  return RATES[0];
+}
+function tickOn() {
+  tickOff();
+  if (!LIVE || CLOCK.paused) return;
+  _tick = setInterval(function () {
+    if (document.hidden) return;
+    var t = CLOCK.now();
+    if (!inWindow(t)) {
+      /* run out of payload: hold at the edge and stop pretending */
+      CLOCK.setPaused(true);
+      tickOff();
+      T = Math.max(CK.t0, Math.min(CK_END, t));
+      redraw();
+      return;
+    }
+    T = t;
+    redraw();
+  }, Math.round(1000 / clockRate()[2]));
+}
+function tickOff() {
+  if (_tick) { clearInterval(_tick); _tick = null; }
+}
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden && LIVE && !CLOCK.paused) { T = CLOCK.now(); redraw(); }
+});
 
 /* ---- looking around -------------------------------------------------- */
 (function wireSky() {
@@ -3411,7 +3556,12 @@ function redraw() {
   function seek(ev) {
     var r = tr.getBoundingClientRect();
     var f = Math.max(0, Math.min(1, (ev.clientX - r.left) / (r.width || 1)));
-    T = CK.t0 + f * CK.step * (CK.n - 1);
+    /* AS AN OFFSET FROM THE REAL NOW, not as an instant -- fb_live_sky's
+       rule. Dropped at "three hours from now", three hours from now is
+       where it stays as the afternoon wears on, which is what somebody
+       planning an evening was asking for. */
+    CLOCK.scrub(CK.t0 + f * CK.step * (CK.n - 1) - nowSec());
+    T = CLOCK.now();
     redraw();
   }
   tr.addEventListener("pointerdown", function (ev) {
@@ -3420,28 +3570,51 @@ function redraw() {
     seek(ev);
   });
   tr.addEventListener("pointermove", function (ev) { if (down) seek(ev); });
-  tr.addEventListener("pointerup", function () { down = false; });
+  tr.addEventListener("pointerup", function () {
+    down = false;
+    CLOCK.release();               /* resume from where it was left */
+    tickOn();
+  });
   document.getElementById("r-now").addEventListener("click", function () {
-    T = CK.now; redraw();
+    /* THE REAL now, not the instant this page was built at. Those were the
+       same thing for about a minute after the build and have been drifting
+       apart ever since. */
+    CLOCK.resetToNow();
+    T = CLOCK.now();
+    if (window._setPlay) window._setPlay(false);
+    tickOn();
+    redraw();
   });
-  /* PLAY runs the clock at a compressed rate rather than in real time: at
-     1x the sky is still, and the point of a play button here is to watch
-     the night turn. Ten minutes a frame is a whole night in ~15 s. */
-  var timer = null;
-  document.getElementById("r-play").addEventListener("click", function (ev) {
-    var b = ev.currentTarget;
-    if (timer) {
-      clearInterval(timer); timer = null;
-      b.textContent = "▶"; b.className = "";
-      return;
-    }
-    b.textContent = "❚❚"; b.className = "on";
-    timer = setInterval(function () {
-      T += 600;
-      if (T > CK.t0 + CK.step * (CK.n - 1)) T = CK.t0;
-      redraw();
-    }, 60);
+  /* PLAY COMPRESSES THE CLOCK; it does not start it. The page is already
+     running at real time, where the sky is still and that is correct. What
+     a play button is for here is watching the night turn, so it sets the
+     fastest rate fb_live_sky offers -- a day in ten seconds -- and pressing
+     it again gives the wall clock back.
+
+     It used to be its own animation, stepping the scrub position ten
+     minutes every 60 ms and wrapping to the start of the window. That is
+     why it could not be paused into anything sensible and why "now" after
+     a play left you an hour out: it was moving a variable the clock knew
+     nothing about. */
+  var PLAY_RATE = RATES[RATES.length - 1][1];
+  function setPlay(on) {
+    var b = document.getElementById("r-play");
+    b.textContent = on ? "❚❚" : "▶";
+    b.className = on ? "on" : "";
+    b.title = on ? "Back to real time"
+                 : "Run the sky at " + RATES[RATES.length - 1][0];
+  }
+  window._setPlay = setPlay;
+  document.getElementById("r-play").addEventListener("click", function () {
+    if (!LIVE) return;              /* a page opened out of its own window */
+    var on = CLOCK.rate !== PLAY_RATE || CLOCK.paused;
+    CLOCK.setPaused(false);
+    CLOCK.setRate(on ? PLAY_RATE : 1);
+    setPlay(on);
+    tickOn();
   });
+  setPlay(false);
+  tickOn();
 })();
 
 /* ---- the view switch and the layer rack ----------------------------- */
@@ -3540,7 +3713,17 @@ document.getElementById("status").textContent =
    and units. Same road the Qt panel would drive it down. */
 window.FB_SKY = function (opts) {
   if (opts) {
-    if (opts.t !== undefined) T = +opts.t;
+    if (opts.t !== undefined) {
+      /* A caller naming an instant is scrubbing to it and expects it to
+         STAY there -- a test comparing against ephem, or the panel opening
+         on a date. Stop the clock rather than letting it walk away from
+         the answer between one question and the next. */
+      CLOCK.setPaused(true);
+      CLOCK.anchor = +opts.t;
+      CLOCK.offset = null;
+      tickOff();
+      T = CLOCK.now();
+    }
     if (opts.lat !== undefined) OBS = {lat: +opts.lat, lon: +opts.lon};
     if (opts.fov !== undefined) LOOK.fov = +opts.fov;
     if (opts.az !== undefined) LOOK.az = +opts.az;
@@ -3556,7 +3739,12 @@ window.FB_SKY = function (opts) {
     redraw();
   }
   var B = bodies(T, OBS), out = {t: T, observer: {lat: OBS.lat, lon: OBS.lon},
-                                 mode: MODE, fov: LOOK.fov};
+                                 mode: MODE, fov: LOOK.fov,
+                                 clock: {rate: CLOCK.rate,
+                                         paused: CLOCK.paused,
+                                         offset: CLOCK.offset,
+                                         live: LIVE,
+                                         fromNow: CLOCK.secondsFromNow()}};
   for (var i = 0; i < B.length; i++) {
     if (B[i].kind !== "sun" && B[i].kind !== "moon") continue;
     out[B[i].kind] = {az: B[i].az, alt: B[i].alt, arcsec: B[i].size,

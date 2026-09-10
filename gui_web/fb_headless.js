@@ -224,6 +224,19 @@ function run(html, opts) {
   // setTimeout, so a real one would leave the assertions racing the clock.
   function setT(fn) { timers.push(fn); return timers.length; }
   function clearT(id) { if (id >= 1 && id <= timers.length) timers[id - 1] = null; }
+  // AN INTERVAL THAT FIRES ONCE. Without a stub at all, `setInterval` in a
+  // page resolves to node's real one and keeps firing for the life of the
+  // process -- and a page whose interval REDRAWS (the live sky's clock)
+  // grows the ops recorder without bound until v8 runs out of heap. That is
+  // not a hypothetical; it is how this stub was found to be missing.
+  //
+  // Queued once rather than repeated, because settle() drains until nothing
+  // new is scheduled and a faithful interval would never let it finish. One
+  // firing is also the more useful answer: it proves the page armed its
+  // clock and left the census somewhere a test can read, instead of
+  // freezing it before the first tick or spinning past it forever.
+  function setI(fn) { return setT(fn); }
+  function clearI(id) { clearT(id); }
 
   // Window-level listeners are RECORDED, not dropped. The viewers put real
   // behaviour there -- mouseup ends a drag, keydown opens the polar discs --
@@ -250,6 +263,7 @@ function run(html, opts) {
     },
     requestAnimationFrame: function (fn) { raf.push(fn); return raf.length; },
     setTimeout: setT, clearTimeout: clearT,
+    setInterval: setI, clearInterval: clearI,
     ResizeObserver: function (fn) {
       this.observe = function (el) { observers.push({fn: fn, el: el}); };
     }
@@ -285,10 +299,11 @@ function run(html, opts) {
   var fn = new Function(
     "window", "document", "requestAnimationFrame", "ResizeObserver",
     "devicePixelRatio", "console", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval",
     "var globalThis = window;\n" + code + "\nreturn typeof FB !== 'undefined' ? FB : null;");
 
   var FB = fn(win, doc, win.requestAnimationFrame, win.ResizeObserver,
-              win.devicePixelRatio, console, setT, clearT);
+              win.devicePixelRatio, console, setT, clearT, setI, clearI);
 
   function settle() {
     // Deliver the observer callback, then drain animation frames and queued

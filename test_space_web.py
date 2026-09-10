@@ -1260,3 +1260,103 @@ def test_a_page_built_for_a_date_centres_its_rail_there():
     # and the window still reaches a day either side of it
     assert clock["t0"] == clock["now"] - 24 * 3600
     assert clock["t0"] + (clock["n"] - 1) * clock["step"] == clock["now"] + 24 * 3600
+
+
+# ---------------------------------------------------------------------------
+# The clock.
+#
+# 10. THE PAGE IS LIVE, OR IT SAYS IT IS NOT. `T` used to be CK.now -- the
+#     instant the page was BUILT -- and never moved again. Nothing was wrong
+#     with the sky it drew; what was wrong is that it went on drawing it.
+#     Leave the tab open through dinner and it still shows teatime, the
+#     rail's "now" tick still sits under the build instant, and the button
+#     labelled `now` puts you back an hour. The tab's one-hour freshness
+#     window and its Refresh button exist entirely to paper over that:
+#     rebuild ten megabytes because the clock in it does not tick.
+#
+#     It never needed rebuilding. The payload samples a day either side, the
+#     page interpolates it, and every function that turns RA/Dec into a
+#     horizon takes the instant as an argument. fb_live_sky.SkyClock is the
+#     thing that advances the argument, and it ports without changing.
+# ---------------------------------------------------------------------------
+def test_a_page_built_now_opens_on_the_wall_clock(tmp_path, sky):
+    """Rate 1, running, and showing this minute rather than the one it was
+    baked in."""
+    import time
+    page = _emit_sky(tmp_path, sky)
+    got = _ask_page(page, {})
+    ck = got["clock"]
+    assert ck["live"] is True
+    assert ck["rate"] == 1 and ck["paused"] is False
+    assert ck["offset"] is None
+    assert abs(got["t"] - time.time()) < 120, got["t"]
+    assert abs(ck["fromNow"]) < 5, ck
+
+
+def test_a_page_opened_outside_its_own_window_does_not_pretend(eclipse_page):
+    """The one honest limit. The tracks are sampled from CK.t0 for CK.n
+    steps and trackAt CLAMPS outside that, so a live clock on a page opened
+    from the output folder next week would pin to the end of the window and
+    draw one frozen instant labelled with today's date -- the same lie as
+    the frozen page, with more moving parts. It opens where it was built,
+    stopped, and the rail says so."""
+    got = _ask_page(eclipse_page, {})
+    assert got["clock"]["live"] is False
+    assert got["clock"]["paused"] is True
+    # the 2027 eclipse, not this afternoon
+    assert abs(got["t"] - TSE_T) < 60, got["t"]
+
+
+def test_naming_an_instant_stops_the_clock(eclipse_page):
+    """A caller who names a time is scrubbing to it and expects it to STAY
+    there -- a test comparing against ephem, or the tab opening on a date.
+    A clock left running walks away from the answer between one question
+    and the next."""
+    got = _ask_page(eclipse_page, {"t": TSE_T, "lat": 45.0, "lon": 12.0})
+    assert got["t"] == TSE_T
+    assert got["clock"]["paused"] is True
+    assert got["clock"]["offset"] is None
+
+
+def test_the_page_still_has_the_clock_these_rules_need():
+    """The seams. A clock that quietly stops ticking looks exactly like the
+    page that was there before it, which is why it is worth naming."""
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("var CLOCK = {", "resetToNow:", "secondsFromNow:",
+                 "function tickOn(", "function inWindow(",
+                 "visibilitychange"):
+        assert hook in src, hook
+    # the rail marks the REAL now, not the build instant
+    assert "(nowSec() - CK.t0) / span" in src
+    # `now` resets to the wall clock rather than to CK.now
+    assert "CLOCK.resetToNow();" in src
+    # and PLAY compresses the clock instead of animating the scrub position
+    assert "CLOCK.setRate(on ? PLAY_RATE : 1)" in src
+    assert "T += 600" not in src, "the old scrubber animation is still here"
+
+
+def test_the_rates_are_the_qt_panels_own():
+    """fb_live_sky picked these once, against what the sky actually does at
+    each of them; a second set chosen here would drift from the panel the
+    first time either was retuned."""
+    import fb_live_sky
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    rates = re.search(r"var RATES = \[(.*?)\];", src, re.S).group(1)
+    for _label, rate, _fps, _tol in fb_live_sky.RATES:
+        assert str(int(rate)) in rates, rate
+
+
+def test_the_harness_does_not_let_a_ticking_page_run_away():
+    """gui_web/fb_headless.js had no setInterval, so one in a page resolved
+    to node's real one and kept firing for the life of the process -- and a
+    page whose interval REDRAWS grows the ops recorder without bound until
+    v8 runs out of heap. Found the hard way, by doing it."""
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "fb_headless.js"),
+               encoding="utf-8").read()
+    assert "setInterval: setI" in src and "clearInterval: clearI" in src
+    assert '"setInterval", "clearInterval",' in src
