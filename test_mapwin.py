@@ -3127,8 +3127,19 @@ def test_the_boot_starts_the_landing_before_it_waits_on_it():
 def test_the_embedded_pane_is_dark_before_its_page_paints():
     """Qt paints a web view WHITE until the document has a background of its
     own, which is the white pane itself while a page loads. The pane is
-    given the viewer's own background instead."""
+    given the viewer's own background instead.
+
+    ASKED OF THE VIEW, not of the source. This used to read the text of
+    _mapwin_web_view looking for setBackgroundColor, and when the four
+    copies of that dance were folded into make_web_view the test failed on a
+    string having moved while the pane was as dark as it ever was. What it
+    is about is the colour, and the colour can simply be read back."""
+    view, _page = frostbyte_gui.make_web_view()
+    assert view.page().backgroundColor().name().lower() == \
+        frostbyte_gui.C("terminal_bg").lower()
+    # and the meso pane asks for one WITHOUT turning that off
     import inspect
     src = inspect.getsource(
         frostbyte_gui.WeatherLauncherApp._mapwin_web_view)
-    assert "setBackgroundColor" in src and 'C("terminal_bg")' in src
+    assert "make_web_view(" in src
+    assert "background=False" not in src
