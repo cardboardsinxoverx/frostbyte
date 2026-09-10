@@ -4328,6 +4328,11 @@ class StormGlobeWindow(QWidget):
         self._up = False
         self._navigated = False
         self._has_env = False       # does the page on screen carry fields?
+        # WHICH VIEWER is live, once one is. A payload swap replaces the
+        # data and nothing else, so a page loaded before gui_web/
+        # meso_globe.html changed goes on drawing the old way forever while
+        # the numbers underneath it refresh. See _swap_payload.
+        self._sig = None
         self._text_busy = False
         self._text_queued = None
         self._view.loadFinished.connect(self._load_done)
@@ -4573,28 +4578,68 @@ class StormGlobeWindow(QWidget):
         self._navigated = True
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
 
+    _DATA_TAG = '<script type="application/json" id="fb-data">'
+
+    @classmethod
+    def _split_baked(cls, html):
+        """A baked page as (viewer, payload): everything that DRAWS, and the
+        JSON blob it draws. Raises ValueError when the page carries no
+        payload tag, which is the caller's cue that it cannot be swapped."""
+        i = html.index(cls._DATA_TAG) + len(cls._DATA_TAG)
+        j = html.index("</script>", i)
+        return html[:i] + html[j:], html[i:j].strip()
+
+    @classmethod
+    def _viewer_sig(cls, path):
+        """Fingerprint of the VIEWER a built page carries -- the file with
+        its payload cut out, so two pages of the same vintage match however
+        different their weather is. None when the page cannot be read or has
+        no payload tag."""
+        import hashlib
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                viewer, _blob = cls._split_baked(fh.read())
+        except (OSError, ValueError):
+            return None
+        return hashlib.blake2b(viewer.encode("utf-8", "replace"),
+                               digest_size=16).hexdigest()
+
     def _swap_payload(self, path):
         """Hand the page's payload to the loaded viewer through FB_LOAD.
 
         Byte-for-byte the road MesoPanel._swap_payload takes, and for the
         same reason: the fields land a minute after the storms, and a
         setUrl there would throw away wherever the user had spun to.
+
+        REFUSES a page built from a DIFFERENT VIEWER than the live one, and
+        that guard is the whole point of the signature. First open shows
+        `existing()`, and on a machine with no build for today yet that is
+        the SHIPPED SEED -- a page baked the day the installer was cut.
+        Minutes later the real build lands and, with no guard, its payload
+        was poured into the seed's drawing code: live advisories drawn by an
+        installer-vintage viewer, for the rest of the session. That is how
+        Forecast wind radii -- a row the current rack pushes unconditionally
+        -- was missing from a map whose title card read the current hour.
+        Falling through to setUrl here costs one page load, once, the first
+        time a newer viewer shows up.
         """
         page = self._view.page()
         run = getattr(page, "runJavaScript", None)
         if run is None:
             return False
-        tag = '<script type="application/json" id="fb-data">'
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                html = fh.read()
-            i = html.index(tag) + len(tag)
-            j = html.index("</script>", i)
+                viewer, blob = self._split_baked(fh.read())
         except (OSError, ValueError):
             return False
-        blob = html[i:j].strip()
         if not blob.startswith("{"):
             return False
+        if self._sig is not None:
+            import hashlib
+            sig = hashlib.blake2b(viewer.encode("utf-8", "replace"),
+                                  digest_size=16).hexdigest()
+            if sig != self._sig:
+                return False       # newer/older viewer -- load it, don't swap
         try:
             run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")
         except Exception:                                     # noqa: BLE001
@@ -4694,6 +4739,10 @@ class StormGlobeWindow(QWidget):
         self._up = True
         self._ready = bool(ok)
         if ok:
+            # Remember WHICH viewer is now live, so a later swap can tell
+            # that a newer-baked page draws differently and navigate instead
+            # of pouring new data into old drawing code.
+            self._sig = self._viewer_sig(self._path) if self._path else None
             self._timer.start(self.POLL_MS)
 
     def globe_ready(self):

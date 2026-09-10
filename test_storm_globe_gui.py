@@ -1516,3 +1516,82 @@ def test_the_tropical_globe_carries_no_saved_look_dropdown(launcher,
     win._owner = _Owner()
     win.screenshot()
     assert win._owner.kept
+
+
+def _baked(viewer_js, payload):
+    """A built page the way fb_storm_globe writes one: the viewer, then its
+    payload inside the fb-data script tag."""
+    return ('<html><script>' + viewer_js + '</script>'
+            '<script type="application/json" id="fb-data">' + payload +
+            '</script></html>')
+
+
+def test_a_newer_viewer_is_loaded_rather_than_fed_to_the_old_one(tmp_path):
+    """A payload swap replaces the DATA and nothing else, so it must refuse
+    a page whose viewer differs from the one already on screen.
+
+    This is not hypothetical. First open shows `existing()`, and on a
+    machine with no build for today yet that is the shipped SEED -- a page
+    baked the day the installer was cut. Minutes later the real build lands
+    and, unguarded, its payload went into the seed's drawing code: live
+    advisories, current title card, and an installer-vintage rack. The
+    Forecast wind radii row -- which the current rack pushes
+    unconditionally -- was simply not on the map.
+    """
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    old = tmp_path / "seed.html"
+    old.write_text(_baked("var RACK = ['radii'];", '{"storms": []}'))
+    same = tmp_path / "fresh_same_viewer.html"
+    same.write_text(_baked("var RACK = ['radii'];", '{"storms": [1]}'))
+    new = tmp_path / "fresh_new_viewer.html"
+    new.write_text(_baked("var RACK = ['radii', 'fradii'];",
+                          '{"storms": [1]}'))
+
+    ran = []
+
+    class _Page:
+        def runJavaScript(self, js, *a):
+            ran.append(js)
+
+    class _View:
+        def page(self):
+            return _Page()
+
+    win = frostbyte_gui.StormGlobeWindow.__new__(
+        frostbyte_gui.StormGlobeWindow)
+    win._view = _View()
+    win._sig = frostbyte_gui.StormGlobeWindow._viewer_sig(str(old))
+    assert win._sig, "a baked page gave up no viewer signature"
+
+    # Same viewer, newer weather: the swap is the whole point -- the camera
+    # survives the second stage of the build.
+    assert win._swap_payload(str(same)) is True
+    assert ran and '"storms": [1]' in ran[-1]
+
+    # Different viewer: refused, and the caller navigates instead.
+    ran.clear()
+    assert win._swap_payload(str(new)) is False
+    assert not ran, "new data was poured into the old drawing code"
+
+
+def test_the_live_viewer_is_remembered_when_a_page_loads(tmp_path):
+    """The signature the guard above compares against is taken from the page
+    that actually landed -- so it tracks the viewer on screen, not the last
+    one built."""
+    if not frostbyte_gui.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    page = tmp_path / "storm_globe.html"
+    page.write_text(_baked("var RACK = ['radii'];", '{"storms": []}'))
+    win = frostbyte_gui.StormGlobeWindow.__new__(
+        frostbyte_gui.StormGlobeWindow)
+    win._sig = None
+    win._path = str(page)
+    win._timer = type("T", (), {"start": lambda self, ms: None})()
+    frostbyte_gui.StormGlobeWindow._load_done(win, True)
+    assert win._sig == frostbyte_gui.StormGlobeWindow._viewer_sig(str(page))
+
+    # A load that FAILED leaves nothing to compare against.
+    win._sig = None
+    frostbyte_gui.StormGlobeWindow._load_done(win, False)
+    assert win._sig is None
