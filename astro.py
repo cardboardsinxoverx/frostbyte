@@ -4342,6 +4342,73 @@ def resolve_location(location):
         location.upper()
 
 
+def local_when(lat, lon, date_str=None, time_str=None):
+    """The Date and Time boxes as an aware datetime on the LOCATION'S OWN
+    clock. Returns (local_time, tzinfo, tz_name).
+
+    Empty boxes mean now. A date with no time keeps the current time of day
+    and a time with no date keeps today, which is what somebody who filled
+    in one of the two boxes meant by leaving the other alone.
+
+    Localized against the REQUESTED date, so the offset and any daylight
+    saving are that date's rather than today's -- a July time asked for in
+    January is otherwise an hour out, and on the two changeover weekends it
+    is an hour out in the interesting direction.
+
+    LOCAL and not UTC: this is the sky over one spot, and "14:00" typed
+    against Sydney means two in the afternoon there. generate_sun_map is the
+    deliberate exception -- it reads the same two boxes as UTC, because a
+    map of the whole planet has no local anything to be in.
+
+    It lives here rather than inside generate_astro_plot because TWO
+    products now read those two boxes -- the poster and fb_space_sky's
+    browser sky -- and a date one accepts and the other refuses is the kind
+    of difference nobody can see until it bites.
+    """
+    tf = TimezoneFinder()
+    timezone_str = tf.timezone_at(lng=lon, lat=lat)
+    if not timezone_str:
+        raise ValueError("Could not determine timezone for the given coordinates.")
+
+    timezone = pytz.timezone(timezone_str)
+    now_local_base = datetime.now(timezone)
+
+    # Start from "now", then override the date and/or time if supplied.
+    year, month, day = now_local_base.year, now_local_base.month, now_local_base.day
+    hour, minute = now_local_base.hour, now_local_base.minute
+
+    if date_str:
+        ds = str(date_str).strip()
+        ym = re.match(r'^(\d{4})(\d{2})(\d{2})$', ds)                 # YYYYMMDD (e.g. 20260628)
+        md = re.match(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$', ds)   # MM/DD/YYYY (also accepted)
+        if ym:
+            year, month, day = int(ym.group(1)), int(ym.group(2)), int(ym.group(3))
+        elif md:
+            month, day, year = int(md.group(1)), int(md.group(2)), int(md.group(3))
+            if year < 100:                 # allow 2-digit years -> 20xx
+                year += 2000
+        else:
+            raise ValueError("Date must be in 'YYYYMMDD' format (e.g., '20260628').")
+
+    if time_str:
+        tm = re.match(r'^([01]?[0-9]|2[0-3]):([0-5][0-9])$', str(time_str).strip())
+        if not tm:
+            raise ValueError("Time must be in 'HH:MM' format (e.g., '14:30').")
+        hour, minute = int(tm.group(1)), int(tm.group(2))
+
+    if date_str or time_str:
+        # Build the requested wall-clock time and localize it, so the UTC
+        # offset / DST is correct for THAT date rather than today's.
+        try:
+            naive_dt = datetime(year, month, day, hour, minute, 0, 0)
+        except ValueError as e:
+            raise ValueError(f"Invalid date/time ({e}).")
+        local_time = timezone.localize(naive_dt)
+    else:
+        local_time = now_local_base
+    return local_time, timezone, timezone_str
+
+
 def generate_astro_plot(location: str, time_str: str = None, date_str: str = None,
                         also_polar: bool = None, interactive: bool = False,
                         light: bool = False):
@@ -4354,47 +4421,8 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
         
         lat, lon, location_str, loc_file_slug = resolve_location(location)
         
-        tf = TimezoneFinder()
-        timezone_str = tf.timezone_at(lng=lon, lat=lat)
-        if not timezone_str:
-            raise ValueError("Could not determine timezone for the given coordinates.")
-       
-        timezone = pytz.timezone(timezone_str)
-        now_local_base = datetime.now(timezone)
-
-        # Start from "now", then override the date and/or time if supplied.
-        year, month, day = now_local_base.year, now_local_base.month, now_local_base.day
-        hour, minute = now_local_base.hour, now_local_base.minute
-
-        if date_str:
-            ds = date_str.strip()
-            ym = re.match(r'^(\d{4})(\d{2})(\d{2})$', ds)                 # YYYYMMDD (e.g. 20260628)
-            md = re.match(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$', ds)   # MM/DD/YYYY (also accepted)
-            if ym:
-                year, month, day = int(ym.group(1)), int(ym.group(2)), int(ym.group(3))
-            elif md:
-                month, day, year = int(md.group(1)), int(md.group(2)), int(md.group(3))
-                if year < 100:                 # allow 2-digit years -> 20xx
-                    year += 2000
-            else:
-                raise ValueError("Date must be in 'YYYYMMDD' format (e.g., '20260628').")
-
-        if time_str:
-            tm = re.match(r'^([01]?[0-9]|2[0-3]):([0-5][0-9])$', time_str)
-            if not tm:
-                raise ValueError("Time must be in 'HH:MM' format (e.g., '14:30').")
-            hour, minute = int(tm.group(1)), int(tm.group(2))
-
-        if date_str or time_str:
-            # Build the requested wall-clock time and localize it, so the UTC
-            # offset / DST is correct for THAT date rather than today's.
-            try:
-                naive_dt = datetime(year, month, day, hour, minute, 0, 0)
-            except ValueError as e:
-                raise ValueError(f"Invalid date/time ({e}).")
-            local_time = timezone.localize(naive_dt)
-        else:
-            local_time = now_local_base
+        local_time, timezone, timezone_str = local_when(lat, lon,
+                                                        date_str, time_str)
 
         now_utc = local_time.astimezone(pytz.utc)
 

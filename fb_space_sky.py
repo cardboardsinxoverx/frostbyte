@@ -57,11 +57,21 @@ every twenty minutes is far finer than it needs to be for everything but
 the Moon, which moves half a degree an hour and is still inside a
 thousandth of a degree under linear interpolation.
 
-    python fb_space_sky.py <out_dir> [location]   # prints GLOBE_READY <path>
+    python fb_space_sky.py <out_dir> [location] [YYYYMMDD] [HH:MM]
+                                                 # prints GLOBE_READY <path>
+
+The date and time are the Astro row's two boxes, and they mean here what
+they mean on the poster: the LOCATION'S OWN clock, localized against the
+requested date so its offset and daylight saving are that date's. Leave
+them out and the window centres on now. They are classified by shape rather
+than by position, exactly as astro.py classifies its own extras, so the
+order they arrive in does not matter and neither does which of them is
+missing.
 """
 
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -395,6 +405,33 @@ def resolve(location=None):
         return None
 
 
+def when(location=None, date_str=None, time_str=None):
+    """The Astro row's Date/Time boxes as the UTC instant the window centres
+    on, or None for "now".
+
+    Read through astro.local_when, which is the same function the poster
+    resolves those boxes with -- so a date the poster draws and a date this
+    refuses cannot happen, and neither can the two landing an hour apart
+    across a daylight-saving boundary.
+
+    The location is needed because the boxes are LOCAL: "14:00" typed
+    against YSSY is two in the afternoon in Sydney. One that will not
+    resolve leaves the clock at Greenwich rather than refusing the page,
+    which is the same call the rest of this module makes about a location it
+    cannot place -- the sky still answers for the whole planet.
+    """
+    if not (date_str or time_str):
+        return None
+    import astro
+    where = resolve(location)
+    lat, lon = (where[0], where[1]) if where else (0.0, 0.0)
+    if where is None and location:
+        logger.info("live sky: %r did not resolve, so %s %s is read as UTC",
+                    location, date_str or "", time_str or "")
+    local, _tz, _name = astro.local_when(lat, lon, date_str, time_str)
+    return local.astimezone(timezone.utc)
+
+
 def sky_payload(t0=None, progress=None, location=None):
     """Every moving thing in RA/Dec across the window, plus the fixed sky.
 
@@ -646,7 +683,19 @@ def emit(out_dir, basename=BASENAME, t0=None, progress=None, location=None):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     _out = sys.argv[1] if len(sys.argv) > 1 else "."
-    _loc = sys.argv[2] if len(sys.argv) > 2 else None
+    # Classified by SHAPE, not by position -- a caller that has a date but no
+    # location must not have to pass an empty string to keep the slots in
+    # line, and astro.py already reads its own extras this way.
+    _loc = _date = _time = None
+    for _extra in sys.argv[2:]:
+        _extra = (_extra or "").strip()
+        if re.match(r"^([01]?[0-9]|2[0-3]):[0-5][0-9]$", _extra):
+            _time = _extra
+        elif (re.match(r"^\d{8}$", _extra)
+              or re.match(r"^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$", _extra)):
+            _date = _extra
+        elif _extra:
+            _loc = _extra
 
     def _say(f, msg):
         print(f"PROGRESS {f:.2f} {msg}", flush=True)
@@ -662,4 +711,5 @@ if __name__ == "__main__":
         print("\U0001f310 Interactive: " + path, flush=True)
         return path
 
-    _done(emit(_out, progress=_say, location=_loc))
+    _done(emit(_out, t0=when(_loc, _date, _time), progress=_say,
+               location=_loc))

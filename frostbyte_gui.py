@@ -5039,6 +5039,7 @@ class SpaceViewPanel(QWidget):
         self._stub = None
         self._geo = None
         self._shown_at = None      # the spot the page on screen is drawn for
+        self._want_when = ("", "")  # and the instant, when one was asked for
         self._popsize = (1280, 860)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -5240,6 +5241,28 @@ class SpaceViewPanel(QWidget):
         except RuntimeError:
             return ""
 
+    def _when_text(self):
+        """The Astro row's Date and Time boxes, as the pair of strings the
+        builder classifies.
+
+        Same reasoning as _loc_text: these are the boxes the Astro poster and
+        the Sun Map already run on, and the sky is the third product reading
+        them. A separate date control for the browser page would be a second
+        thing to keep in step and a second thing to be wrong.
+
+        Empty is not the same as "now" only in one direction -- an empty pair
+        MEANS now, and a filled one pins the window's centre. Both come back
+        as plain text; fb_space_sky.when does the parsing, because it does it
+        through astro.local_when and there must be exactly one rule."""
+        out = []
+        for name in ("astro_date", "astro_time"):
+            w = getattr(self._owner, name, None)
+            try:
+                out.append((w.text() or "").strip() if w is not None else "")
+            except RuntimeError:
+                out.append("")
+        return out[0], out[1]
+
     def aim(self, location=None, force=False):
         """Re-aim the SKY at `location`. What arriving at the tab calls."""
         if self._kind != "sky" and not force:
@@ -5259,6 +5282,7 @@ class SpaceViewPanel(QWidget):
             return
         spec = self.PAGES[kind]
         loc = (location if location is not None else self._loc_text()).strip()
+        when = self._when_text() if spec["located"] else ("", "")
         where = None
         if spec["located"]:
             try:
@@ -5268,8 +5292,25 @@ class SpaceViewPanel(QWidget):
                 logging.info("space view: %s", e)
         key = (round(where[0], 3), round(where[1], 3)) if where else None
         had = self._built.get(kind)
-        fresh = had and (time.time() - had["at"]) < spec["max_age"]
-        if (not force and fresh and had["for"] == key):
+        # A page built for an EXPLICIT instant does not go stale. max_age is
+        # about how far "now" has drifted off the rail, and a page centred on
+        # a date in 2028 has no now in it to drift.
+        fresh = had and (any(when)
+                         or (time.time() - had["at"]) < spec["max_age"])
+        # THE INSTANT IS PART OF WHAT THE PAGE IS OF, so it has to be part of
+        # what "the same page" means. Without it, typing a date into the Astro
+        # row and pressing Sky (web) hands back the page already on screen --
+        # built for now, at the same spot, inside its hour -- and the two
+        # boxes read as decorative because nothing happens.
+        #
+        # In its OWN slot rather than folded into `for`, because `for` is a
+        # shape the tab's tests build too: the double that stands in for a
+        # build mirrors what _done records, on purpose, and a page identity
+        # that changes shape underneath it is a double that quietly stops
+        # matching. A missing slot reads as "no instant asked for", which is
+        # what a page built before this existed was.
+        if (not force and fresh and had["for"] == key
+                and tuple(had.get("when", ("", ""))) == tuple(when)):
             self._kind = kind
             self._load(had["path"], kind, where)
             return
@@ -5277,6 +5318,12 @@ class SpaceViewPanel(QWidget):
             self._pending = (kind, loc)   # one at a time; see _done
             return
         self._kind = kind
+        # ON THE INSTANCE, not through the signature. `where` already travels
+        # this way, _done needs the instant to key what it stored, and
+        # _build's argument list is stubbed by the tab's own tests -- a
+        # fourth parameter there is a TypeError inside a Qt slot, which is
+        # an abort rather than a traceback.
+        self._want_when = tuple(when)
         self._build(kind, loc, where)
 
     def _build(self, kind, loc, where):
@@ -5301,6 +5348,10 @@ class SpaceViewPanel(QWidget):
         args = [os.path.abspath(script), out_dir] + list(spec["args"])
         if spec["located"] and loc:
             args.append(loc)
+        # The builder classifies these by shape, not by position, so a time
+        # with no date (or the other way round) needs no placeholder.
+        if spec["located"]:
+            args += [a for a in getattr(self, "_want_when", ()) if a]
         # THE BUILD NARRATES ONTO THE STATUS LINE. This is what the job card
         # was giving and what moving off it would otherwise have cost: the
         # globe is four nowcast feeds and the better part of a minute, and a
@@ -5368,7 +5419,8 @@ class SpaceViewPanel(QWidget):
             self._built[kind] = {
                 "path": path, "at": time.time(),
                 "for": ((round(self._want[0], 3), round(self._want[1], 3))
-                        if self._want else None)}
+                        if self._want else None),
+                "when": tuple(getattr(self, "_want_when", ("", "")))}
             # A REBUILD IS A NEW DOCUMENT. The file on disk has been
             # overwritten with a different hour, so whatever was saved
             # earlier is not what is on screen now and the button has to

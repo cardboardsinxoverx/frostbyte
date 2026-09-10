@@ -82,7 +82,13 @@ def _stub_builds():
         self._built[kind] = {
             "path": path, "at": time.time(),
             "for": ((round(where[0], 3), round(where[1], 3))
-                    if where else None)}
+                    if where else None),
+            # AND THE INSTANT, because _done records it and this double
+            # exists to be what _done is. The panel keys a built page on the
+            # place AND the moment (the Astro row's Date/Time boxes), so a
+            # double that only remembers the place makes every dated page
+            # look like a different page and rebuild on sight.
+            "when": tuple(getattr(self, "_want_when", ("", "")))}
         self._kept.discard(kind)
         self._load(path, kind, where)
 
@@ -907,3 +913,83 @@ def test_a_button_does_not_arm_the_tropical_globe(win, monkeypatch):
 def test_only_space_and_astro_gets_it(win):
     for other in ("Climate", "Tropical", "Aviation", "Snow"):
         assert win._space_sky_host(other) is False
+
+
+# ---------------------------------------------------------------------------
+# The Astro row's Date and Time boxes
+#
+# They are the same two line-edits the poster and the Sun Map run on, and the
+# sky was the one product in the row that ignored them -- it built for now
+# whatever was typed. Beside a location box that works, that reads as a
+# broken control rather than an unimplemented one.
+# ---------------------------------------------------------------------------
+def test_the_date_and_time_boxes_reach_the_builder(win, no_real_builds):
+    """What the panel hands the build process. The parsing is the builder's
+    (through astro.local_when, so there is one rule); the panel's whole job
+    is to pass the two boxes along, and it passes only the ones that are
+    filled -- the extras are classified by shape, so a time with no date
+    needs no placeholder."""
+    panel = win._sky_panel
+    win.astro_date.setText("20280722")
+    win.astro_time.setText("14:00")
+    try:
+        panel.show_page("sky", force=True)
+        assert panel._want_when == ("20280722", "14:00"), panel._want_when
+        win.astro_date.setText("")
+        panel.show_page("sky", force=True)
+        assert panel._want_when == ("", "14:00"), panel._want_when
+    finally:
+        win.astro_date.setText("")
+        win.astro_time.setText("")
+
+
+def test_typing_a_date_rebuilds_the_sky(win, no_real_builds):
+    """The bug this fixes, stated as a test. The page already on screen was
+    built for now, at the same spot, inside its freshness window -- so
+    without the instant in what "the same page" means, asking for a date
+    hands back the page that is already there and nothing happens."""
+    panel = win._sky_panel
+    win.astro_date.setText("")
+    win.astro_time.setText("")
+    try:
+        panel.show_page("sky", force=True)
+        n = len(_BUILDS)
+        panel.show_page("sky")                 # nothing moved -> no rebuild
+        assert len(_BUILDS) == n, "a fresh page was rebuilt"
+        win.astro_date.setText("20280722")
+        panel.show_page("sky")                 # a different instant
+        assert len(_BUILDS) == n + 1, "the date did not reach the page"
+    finally:
+        win.astro_date.setText("")
+        win.astro_time.setText("")
+
+
+def test_a_page_built_for_a_date_does_not_go_stale(win, no_real_builds):
+    """max_age is about how far "now" has drifted off the rail. A page
+    centred on an afternoon in 2028 has no now in it to drift, so an hour
+    at the desk must not silently rebuild it."""
+    panel = win._sky_panel
+    win.astro_date.setText("20280722")
+    try:
+        panel.show_page("sky", force=True)
+        panel._built["sky"]["at"] -= 10 * 3600      # long past max_age
+        n = len(_BUILDS)
+        panel.show_page("sky")
+        assert len(_BUILDS) == n, "an explicit date was rebuilt for age"
+    finally:
+        win.astro_date.setText("")
+
+
+def test_the_globe_and_the_dashboard_have_no_local_clock(win, no_real_builds):
+    """Same reasoning as the location box: the two whole-planet pages do not
+    follow the Astro row, so a date typed there must not rebuild them."""
+    panel = win._sky_panel
+    win.astro_date.setText("")
+    try:
+        panel.show_page("globe", force=True)
+        n = len(_BUILDS)
+        win.astro_date.setText("20280722")
+        panel.show_page("globe")
+        assert len(_BUILDS) == n, "the globe rebuilt for a date"
+    finally:
+        win.astro_date.setText("")

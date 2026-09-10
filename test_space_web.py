@@ -676,6 +676,12 @@ TOTALITY = (24.5, 33.0)        # inside the path
 PARTIAL = (45.0, 12.0)         # Venice
 NO_ECLIPSE = (-20.0, 30.0)
 
+# Observers at the same instant chosen to span both sides of astro's
+# 32-degree horizon-swell fade: two with the Sun essentially on the horizon,
+# one with it well up, one in between. None is anywhere near the shadow,
+# which matters -- an eclipse pins the scale and would hide the effect.
+SWELL_SPOTS = [(0.0, -60.0), (35.0, -70.0), (10.0, -45.0), (-20.0, 30.0)]
+
 # 2026-03-03: a total lunar eclipse, which is the one that can put an
 # eclipsed body down on the horizon where the swell would otherwise fire.
 TLE_2026 = datetime(2026, 3, 3, 11, 34, tzinfo=timezone.utc)
@@ -847,22 +853,32 @@ def test_the_two_discs_keep_their_true_ratio(eclipse_page):
     assert ratio_true > 1.02, ratio_true
 
 
-def test_the_discs_are_about_a_system_tray_icon_across_zoomed_out(eclipse_page):
+def test_the_discs_are_sized_at_the_zenith_and_grow_toward_the_horizon(eclipse_page):
     """The size Evan asked for, at the widest the horizon view goes (the
-    projection is clamped at a 120-degree field). Small enough to sit in
-    proportion to the planets beside them, big enough to carry a phase.
+    projection is clamped at a 120-degree field).
 
-    Measured WELL UP, because the horizon swell below is a real 35% on top
-    of this and the two numbers would otherwise argue: the tray-icon size is
-    the ordinary size, and the swollen one is the moonset."""
-    got = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
-                                   "lon": PARTIAL[1], "fov": 120,
+    ANCHORED HIGH IN THE SKY, which is the correction the swell forced. The
+    original ask was for a tray icon and the number was set to 22 px -- but
+    that was set before the swell existed, and the thing Evan had actually
+    been looking at when he asked was a low Sun, already wearing a 1.34
+    multiplier. So the anchor is where the multiplier is 1: about 30 px at
+    the zenith, growing to about 40 on the horizon, which is the size the
+    old baseline only ever reached down there."""
+    high = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
+                                    "lon": PARTIAL[1], "fov": 120,
+                                    "mode": "horizon"})
+    low = _ask_page(eclipse_page, {"t": TSE_T, "lat": SWELL_SPOTS[0][0],
+                                   "lon": SWELL_SPOTS[0][1], "fov": 120,
                                    "mode": "horizon"})
     for kind in ("sun", "moon"):
-        assert got[kind]["alt"] > 40, (kind, got[kind]["alt"])
-        assert got[kind]["swell"] == 1.0, kind
-        dia = 2 * got[kind]["radiusPx"]
-        assert 19 <= dia <= 26, (kind, dia)
+        assert high[kind]["alt"] > 40, (kind, high[kind]["alt"])
+        assert high[kind]["swell"] == 1.0, kind
+        dia = 2 * high[kind]["radiusPx"]
+        assert 27 <= dia <= 33, (kind, dia)
+        # and on the horizon the same disc is the full swell bigger
+        assert low[kind]["alt"] < 3, (kind, low[kind]["alt"])
+        lo_dia = 2 * low[kind]["radiusPx"]
+        assert 36 <= lo_dia <= 43, (kind, lo_dia)
 
 
 def test_zooming_in_grows_the_discs_with_everything_else(eclipse_page):
@@ -936,10 +952,13 @@ def test_a_totality_darkens_the_sky_and_brings_the_stars_out(eclipse_page):
     half everyone who has stood under one talks about first. astro's own
     modifiers: a heavily non-linear dimming that does almost nothing until
     the last few percent, then a steel blue-grey twilight."""
+    # aimed at the Sun in both, because the sky gradient now follows where
+    # the camera is looking and an undetermined camera makes this a
+    # measurement of the page's opening view rather than of the eclipse
     tot = _ask_page(eclipse_page, {"t": TSE_T, "lat": TOTALITY[0],
-                                   "lon": TOTALITY[1]})
+                                   "lon": TOTALITY[1], "at": "sun"})
     part = _ask_page(eclipse_page, {"t": TSE_T, "lat": PARTIAL[0],
-                                    "lon": PARTIAL[1]})
+                                    "lon": PARTIAL[1], "at": "sun"})
 
     def lum(hexcol):
         v = int(hexcol[1:], 16)
@@ -1002,6 +1021,7 @@ def test_the_page_still_has_the_glyph_machinery_these_rules_need():
                  "function eclipses(", "function tangentOffset(",
                  "function skyBasis(", "function bearingToward(",
                  "function eclipseWords(", "function horizonSwell(",
+                 "function frameAlts(", "function skyAtAlt(",
                  "window.FB_SKY", 'id="eclipse"'):
         assert hook in src, hook
 
@@ -1009,13 +1029,6 @@ def test_the_page_still_has_the_glyph_machinery_these_rules_need():
 # ---------------------------------------------------------------------------
 # The horizon swell -- the one number on the glyph that is not physics
 # ---------------------------------------------------------------------------
-# Observers at the eclipse instant chosen to span both sides of astro's
-# 32-degree fade: two with the Sun essentially on the horizon, one with it
-# well up, one in between. None of them is anywhere near the shadow, which
-# matters -- an eclipse pins the scale and would hide the whole effect.
-SWELL_SPOTS = [(0.0, -60.0), (35.0, -70.0), (10.0, -45.0), (-20.0, 30.0)]
-
-
 def test_the_discs_swell_toward_the_horizon(eclipse_page):
     """The big moonset Moon. astro._horizon_size_factor, and deliberately not
     physics: the true angular size is about 1.5% SMALLER down there, because
@@ -1085,3 +1098,161 @@ def test_an_eclipse_pins_the_discs_to_their_true_scale(eclipse_page,
     assert after["moon"]["alt"] < 32
     assert after["moon"]["swell"] > 1.3, "an ordinary low Moon lost its swell"
     assert after["moon"]["radiusPx"] > 1.25 * during["moon"]["radiusPx"]
+
+
+def test_tilting_up_leaves_the_horizon_colour_at_the_horizon(eclipse_page):
+    """The sky is a two-stop vertical ramp across the canvas, and the two
+    stops used to BE the zenith colour and the horizon colour -- which is
+    right only while the camera points at the horizon. Tilt up to look at
+    something overhead and the frame contains no horizon at all, but the
+    ramp still laid the sunrise's orange along its bottom edge: a warm band
+    across the middle of a picture of the top of the sky.
+
+    Measured as warmth, red minus blue, which is what the eye is objecting
+    to. Same instant, same observer, same field -- only the tilt moves."""
+    # a Sun just ABOVE the horizon, which is the ladder rung that is
+    # actually orange -- a degree lower and it is civil twilight's mauve,
+    # and the thing being measured stops being the thing complained about
+    lat, lon = SWELL_SPOTS[1]
+
+    def warmth(opts):
+        got = _ask_page(eclipse_page, dict({"t": TSE_T, "lat": lat, "lon": lon,
+                                            "fov": 68, "az": 90,
+                                            "mode": "horizon"}, **opts))
+        assert 0 < got["sun"]["alt"] < 5, got["sun"]["alt"]
+
+        def rb(hexcol):
+            v = int(hexcol[1:], 16)
+            return ((v >> 16 & 255) - (v & 255)) / 255.0
+        return [rb(c) for c in got["sky"]["tint"]]
+
+    low = warmth({"alt": 14})                      # looking at the sunrise
+    high = warmth({"alt": 88})                     # looking straight up
+    # at the horizon the bottom of the frame is strongly warm
+    assert low[1] > 0.35, low
+    # tilted up, neither end of the ramp is
+    assert high[1] < 0.05, high
+    assert high[0] < 0.05, high
+    # and the top of the frame was never the warm end either way
+    assert low[0] < low[1]
+
+
+# ---------------------------------------------------------------------------
+# The Astro row's Date and Time boxes.
+#
+# 9. THE SAME TWO BOXES MEAN THE SAME THING IN EVERY PRODUCT THAT READS THEM.
+#    The poster, the Sun Map and now the browser sky all run off the pair of
+#    line-edits in the Astro row. The sky ignored them -- it built for "now"
+#    whatever was typed -- which reads as a broken control rather than as an
+#    unimplemented one, because the location box beside them works.
+#
+#    They are LOCAL to the place, which is astro.py's rule and not a new one,
+#    and they are resolved through astro.local_when so there is exactly one
+#    implementation of it. A date the poster draws and the sky refuses would
+#    be invisible until somebody typed it.
+# ---------------------------------------------------------------------------
+def test_empty_boxes_mean_now():
+    """The pair is optional and absent means now -- so a reader who never
+    touches them gets the live sky, which is the common case."""
+    import fb_space_sky
+    assert fb_space_sky.when("KVPC", "", "") is None
+    assert fb_space_sky.when("KVPC", None, None) is None
+
+
+def test_the_boxes_are_the_locations_own_clock():
+    """"14:00" typed against Sydney is two in the afternoon THERE. The sky is
+    the view from one spot, so its clock is that spot's -- the Sun Map is the
+    deliberate exception, because a map of the planet has no local anything."""
+    import fb_space_sky
+    got = fb_space_sky.when("YSSY", "20280722", "14:00")
+    assert got.tzinfo is not None
+    # 14:00 AEST is 04:00 UTC; a page built as if the box were UTC would put
+    # the Sun below the horizon instead of most of the way up a winter sky
+    assert (got.year, got.month, got.day, got.hour) == (2028, 7, 22, 4), got
+
+
+def test_the_offset_is_the_requested_dates_and_not_todays():
+    """Localized against the date asked for, so a July time asked for in
+    January is not an hour out -- and on the two changeover weekends it is
+    not an hour out in the interesting direction."""
+    import fb_space_sky
+    jan = fb_space_sky.when("KVPC", "20280115", "14:00")
+    jul = fb_space_sky.when("KVPC", "20280715", "14:00")
+    assert jan.hour == 19, jan          # EST, UTC-5
+    assert jul.hour == 18, jul          # EDT, UTC-4
+
+
+def test_one_box_leaves_the_other_alone():
+    """A date with no time keeps the current time of day and a time with no
+    date keeps today, which is what filling in one of two boxes means."""
+    import fb_space_sky
+    d = fb_space_sky.when("KVPC", "20280722", "")
+    t = fb_space_sky.when("KVPC", "", "14:00")
+    assert (d.year, d.month, d.day) == (2028, 7, 22)
+    assert t is not None and t.year >= 2025
+
+
+def test_the_rule_is_astros_and_there_is_only_one_of_it(monkeypatch):
+    """Rule 1 again. The parsing is not reimplemented here; a poster and a
+    page that disagree about what 20280722 means is exactly the drift this
+    suite exists to catch, so the sky asks astro."""
+    import astro
+    import fb_space_sky
+    calls = []
+    real = astro.local_when
+
+    def spy(lat, lon, date_str=None, time_str=None):
+        calls.append((round(lat, 2), round(lon, 2), date_str, time_str))
+        return real(lat, lon, date_str, time_str)
+
+    monkeypatch.setattr(astro, "local_when", spy)
+    fb_space_sky.when("YSSY", "20280722", "14:00")
+    assert calls and calls[0][2:] == ("20280722", "14:00"), calls
+    assert calls[0][0] < 0, "the location did not reach the clock"
+
+
+def test_a_bad_date_is_refused_rather_than_quietly_ignored():
+    """The poster raises on a date it cannot read and so does this. Silently
+    building for now is how a typed box turns into a decorative one."""
+    import fb_space_sky
+    with pytest.raises(ValueError):
+        fb_space_sky.when("KVPC", "22nd July", None)
+    with pytest.raises(ValueError):
+        fb_space_sky.when("KVPC", None, "2pm")
+
+
+def test_the_builder_classifies_its_extras_by_shape(tmp_path):
+    """astro.py reads its own date/time extras by FORMAT in any order, so a
+    caller with a time but no date needs no placeholder. The sky's CLI does
+    the same, which is what lets the tab append whichever boxes are filled
+    and nothing else -- and it is checked by running the thing, because a
+    regex that has drifted still looks like a regex."""
+    import subprocess
+    import sys
+    out = tmp_path / "cli"
+    res = subprocess.run(
+        [sys.executable, os.path.join(_HERE, "fb_space_sky.py"),
+         str(out), "14:00", "YSSY", "20280722"],   # deliberately out of order
+        capture_output=True, text=True, timeout=900)
+    assert res.returncode == 0, res.stderr[-3000:]
+    page = out / "live_sky.html"
+    assert page.exists(), res.stdout[-2000:]
+    pay = json.loads(re.search(
+        r'<script id="fb-sky" type="application/json">(.*?)</script>',
+        open(page, encoding="utf-8").read(), re.S).group(1))
+    # 2028-07-22 14:00 in Sydney is 04:00 UTC, and the rail centres there
+    when = datetime.fromtimestamp(pay["clock"]["now"], timezone.utc)
+    assert (when.year, when.month, when.day, when.hour) == (2028, 7, 22, 4), when
+    assert pay["observer"] and pay["observer"]["lat"] < -30, pay["observer"]
+
+
+def test_a_page_built_for_a_date_centres_its_rail_there():
+    """The end of it: the window the reader scrubs is centred on the instant
+    they asked for, not on now."""
+    import fb_space_sky
+    t0 = fb_space_sky.when("YSSY", "20280722", "14:00")
+    _times, clock = fb_space_sky._grid(t0)
+    assert clock["now"] == int(t0.timestamp())
+    # and the window still reaches a day either side of it
+    assert clock["t0"] == clock["now"] - 24 * 3600
+    assert clock["t0"] + (clock["n"] - 1) * clock["step"] == clock["now"] + 24 * 3600
