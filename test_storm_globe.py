@@ -1278,9 +1278,15 @@ def test_a_dateline_storms_track_survives_the_deep_zoom(page):
         }
         return {on: on, all: all};
       }
+      // ASK FOR A FRAME, don't push a switch and hope. Pushing a layer
+      // where it already is repaints nothing (meso_globe's setLayer), so
+      // FB_LAYER('names', true) over names-already-on cleared the ops and
+      // recorded an empty frame -- every count below came back 0. FB_DRAW
+      // is the page's own "paint me one, now", added for exactly these
+      // callers.
       function frame() {
         r.el('cv')._ctx.ops.length = 0;
-        r.window.FB_LAYER('names', true);
+        r.window.FB_DRAW();
         return track();
       }
       const sphere = frame();
@@ -1458,8 +1464,12 @@ def test_the_34kt_envelope_draws_under_the_cone_and_switches(page):
                           o.stroke === 'rgba(255,255,255,.85)' &&
                           Math.abs(o.lw - 1.5) < 0.01)};
       }
-      reset(); r.window.FB_LAYER('r34', true);  const on = env();
-      reset(); r.window.FB_LAYER('r34', false); const off = env();
+      // Switch first, THEN clear and ask for a frame: a push that changes
+      // nothing paints nothing (see the dateline test), and r34 opens on.
+      r.window.FB_LAYER('r34', true);
+      reset(); r.window.FB_DRAW(); const on = env();
+      r.window.FB_LAYER('r34', false);
+      reset(); r.window.FB_DRAW(); const off = env();
       console.log(JSON.stringify({on: on, off: off}));
     """)
     assert got["on"]["line"] > 0, "no 34 kt envelope was drawn"
@@ -1494,12 +1504,48 @@ def test_the_radii_ladder_is_yellow_orange_red(page):
 
 def test_an_approximate_cone_is_drawn_dashed(page):
     """A swept cone is not NHC's cone, and the map must not let the two look
-    alike. TESTB's is 'approx' in the fixture."""
+    alike: NHC's is solid, a cone this module swept itself is dashed.
+
+    IT USED TO PIN NEITHER HALF. The assertion was `census().dashed > 0`,
+    which counts every setLineDash with a pattern anywhere in the frame --
+    and the shared fixture has no approximate cone in it at all. Every
+    storm on it is an AL id and the builder reads `"NHC" if
+    sid.startswith("AL") else "approx"`, so all three cones are NHC's and
+    all three are correctly solid. The count came back positive off the
+    forecast tracks and the hazard lines, and it would have stayed
+    positive with every cone on the page drawn solid -- more so now that
+    the state boundaries are dash-dot too.
+
+    So the storm carries its own cone_src here rather than borrowing the
+    fixture's, and the two are measured AGAINST EACH OTHER in one frame:
+    the dash that was in force when each cone's own line (white, 1.5 px)
+    was stroked. One storm swept, one from NHC, one frame, and the pattern
+    has to tell them apart.
+    """
     got = _run(page, """
-      reset(); r.window.FB_LAYER('cone', true);
-      console.log(JSON.stringify(census().dashed));
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.storms[0].cone_src = "NHC";      // TESTA, as the fixture has it
+      d.storms[1].cone_src = "approx";   // TESTB, swept by this module
+      d.storms[2].invest = false;        // keep the invest's cone out of it
+      d.storms[2].cone = [];
+      r.window.FB_LOAD(d);
+      r.window.FB_LAYER('cone', true);
+      reset(); r.window.FB_DRAW();
+      let dash = [], hits = [];
+      for (const o of r.ops('cv')) {
+        if (o.op === 'setLineDash') dash = o.args[0] || [];
+        else if (o.op === 'stroke' && o.stroke === 'rgba(255,255,255,.85)'
+                 && Math.abs(o.lw - 1.5) < 0.01) hits.push(dash.slice());
+      }
+      console.log(JSON.stringify(hits));
     """)
-    assert got > 0
+    assert len(got) == 2, ("expected one cone per storm, got %r" % (got,))
+    solid = [h for h in got if not h]
+    dashed = [h for h in got if h]
+    assert len(dashed) == 1, (
+        "the swept cone was drawn solid, like NHC's: %r" % (got,))
+    assert len(solid) == 1, (
+        "NHC's own cone was drawn dashed, like a swept one: %r" % (got,))
 
 
 def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
@@ -1523,15 +1569,17 @@ def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
         return r.ops('cv').filter(o => o.op === 'drawImage').length;
       }
       function reset() { cv._ctx.ops.length = 0; }
-      reset(); r.window.FB_LAYER('env', 'none');
+      r.window.FB_LAYER('env', 'none');
+      reset(); r.window.FB_DRAW();
       const ortho = blits();
       // scroll DEEP — the page must still be the sphere down there
       for (var i = 0; i < 16; i++)
         cv.dispatch('wheel', {deltaY: -120, clientX: 470, clientY: 540,
                               preventDefault: function () {}});
-      reset(); r.window.FB_LAYER('storms', true);   // force one clean frame
+      reset(); r.window.FB_DRAW();                  // force one clean frame
       const deep = blits();
-      reset(); r.window.FB_LAYER('env', 'sst');
+      r.window.FB_LAYER('env', 'sst');
+      reset(); r.window.FB_DRAW();
       const withFill = blits();
       console.log(JSON.stringify({ortho: ortho, deep: deep,
                                   mode: r.window.FB_VIEW().mode,
