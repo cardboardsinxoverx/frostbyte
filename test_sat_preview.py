@@ -325,13 +325,17 @@ def test_the_drilled_in_frame_is_sharper_than_the_level_above_it():
     assert sector_map.zoom_is_worth_it(box, [-126.0, -62.0, 21.0, 53.0])
 
 
-def test_an_unarmed_pick_drills_into_the_zone():
-    """Generate-on-pick OFF means the click was a look, not a render order, so
-    the map drills into the zone that was clicked: reframed on that sector's own
-    box, with the loop refetched there. Lighting a Florida-sized box inside a
-    CONUS-wide frame left the sector you asked about a couple hundred pixels
-    wide on a map that never moved. Armed, nothing moves -- that pick is on its
-    way out to a render.
+def test_a_pick_drills_into_the_zone():
+    """A click on this map is a look, never a render order, so it drills into
+    the zone that was clicked: reframed on that sector's own box, with the loop
+    refetched there. Lighting a Florida-sized box inside a CONUS-wide frame
+    left the sector you asked about a couple hundred pixels wide on a map that
+    never moved.
+
+    There used to be a Generate-on-pick checkbox that made the click a render
+    order instead, and armed, nothing moved. It went with the rail's Generate
+    button -- Generate is a press on the map's own ⤓ now, so a pick has only
+    the one meaning left.
 
     Offline here: the rebuild and its framing are what this pins, and the fetch
     it kicks off is deferred (the panel has never been shown)."""
@@ -346,12 +350,6 @@ def test_an_unarmed_pick_drills_into_the_zone():
     region_ppd = panel._geo_panel.ppd
     assert panel._zoom is None
 
-    panel.generate_chk.setChecked(True)
-    panel.on_pick("composite_se", "SPC: Southeast")
-    assert panel._zoom is None                      # armed: the map holds still
-    assert panel._geo_panel.ppd == region_ppd
-
-    panel.generate_chk.setChecked(False)
     panel.on_pick("composite_se", "SPC: Southeast")
     assert panel._zoom[0] == "composite_se"
     box = panel.extents["composite_se"]
@@ -401,7 +399,6 @@ def test_a_pick_with_no_frame_to_drill_into_magnifies_what_is_drawn():
     back out."""
     panel = sector_map.SatSectorMapPanel(None, _NAV_SATS, "Test bird")
     _nav_panels.append(panel)
-    panel.generate_chk.setChecked(False)
     panel.show_sector("composite_se", "SPC: Southeast")
     panel.on_pick("composite_se", "SPC: Southeast")   # drill in
     assert panel._zoom is not None
@@ -443,7 +440,6 @@ def test_the_frame_on_screen_bridges_the_refetch():
                            ("GOES · GeoColor", "05:00 UTC"))]
     panel._anim_idx = 0
 
-    panel.generate_chk.setChecked(False)
     panel.on_pick("composite_se", "SPC: Southeast")
     drilled = panel._geo_panel
     assert drilled is not src
@@ -465,14 +461,13 @@ def test_the_frame_on_screen_bridges_the_refetch():
     assert not panel._drape_bridge(panel._geo_panel)
 
 
-def test_an_unarmed_radar_pick_drills_into_the_cell_that_was_clicked():
+def test_a_radar_pick_drills_into_the_cell_that_was_clicked():
     """Same rule on the radar side, where the smaller zone is usually a
     sub-sector cell. Those route through the custom-extent path (picked_key is
     '__custom__', the box rides picked_extent), so the drill-in has to work off
     the extent rather than off a key with a box in the catalog."""
     panel = sector_map.RadarMapPanel(None)
     _nav_panels.append(panel)
-    panel.generate_chk.setChecked(False)
     panel.grid_combo.setCurrentIndex(2)             # 3x3 cells on the SPC boxes
     cells = len(panel._quads)
     assert cells

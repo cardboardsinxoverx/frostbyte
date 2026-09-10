@@ -61,7 +61,10 @@ ICON_CHARS = 2
 
 # The accent buttons that mean "run this product" — pulled up into the head
 # row so the action is always visible, never below the block's own fold.
-PRIMARY_TEXTS = {"Generate", "Plot"}
+# "Plot" was here for Skew-T, the one rail row that kept an inline run
+# button; it runs from the shared Generate bar now like every other row, so
+# the word is gone from the app.
+PRIMARY_TEXTS = {"Generate"}
 
 
 def group_tag(text, first=False):

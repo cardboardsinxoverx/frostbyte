@@ -299,10 +299,6 @@ SPECIALTY_MODES = {
                    tip="drop a point → fills Fcst Meteo + Ens Plume lat/lon"),
         idle="METEOGRAMS — click anywhere to fill Fcst Meteo + Ens Plume with "
              "that lat/lon"),
-    "Windrose": dict(
-        view=WORLD_EXTENT, grat=30, boxes=[], discs=[], badges=[], point=None,
-        idle="WINDROSE — station-based; pick the ASOS site with the row's map "
-             "button"),
     "Space & Astro": dict(
         view=WORLD_EXTENT, grat=30, boxes=[],
         discs=[dict(label="AURORA N", lat=75.5,
@@ -410,7 +406,6 @@ CHIP_TIPS = {
                 "· waves · meso models",
     "Aviation": "Skew-T soundings · route cross-sections · AIR/SIGMET hazard map",
     "Meteograms": "observed & forecast meteograms · GEFS 31-member ensemble plume",
-    "Windrose": "climatological wind roses — ASOS / model / ERA5 / blend",
     "Space & Astro": "sun & moon · aurora discs · space-weather dashboard · HF "
                      "propagation",
     "Climate": "MJO phase · ENSO monitor · AO/NAO/PNA · anomaly maps",

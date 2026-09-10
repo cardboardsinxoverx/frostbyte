@@ -3256,6 +3256,27 @@
       catch (e) { /* a picture that never decoded: bare ground, no crash */ }
       g.globalAlpha = 1;
     }
+    /* bg + relief into `gg`, whose origin sits at sheet pixel (ox, oy) --
+       the same ground whether it goes straight onto the sheet or into a
+       tile's own scratch canvas below. */
+    function ground(gg, ox, oy, rx, ry, rw, rh) {
+      var bgc2 = bgRGB();
+      gg.fillStyle = "rgb(" + bgc2[0] + "," + bgc2[1] + "," + bgc2[2] + ")";
+      gg.fillRect(rx, ry, rw, rh);
+      if (!RELIEF_IMG) return;
+      var re = RELIEF_EX || [-180, 180, -90, 90];
+      try {
+        gg.drawImage(RELIEF_IMG,
+                     (re[0] + 180) / 360 * c.width - ox,
+                     (90 - re[3]) / 180 * c.height - oy,
+                     (re[1] - re[0]) / 360 * c.width,
+                     (re[3] - re[2]) / 180 * c.height);
+      } catch (e2) { /* a picture that never decoded: bare bg */ }
+    }
+    /* How many tiles are actually DOWN, which is not the loop index: a
+       tile still decoding is skipped, and the next one down is then the
+       bottom of the stack. The branch below turns on it. */
+    var laid = 0;
     for (var i2 = 0; LY.fill && i2 < T.length; i2++) {
       var t = T[i2];
       if (!t.ready || !t.cv) continue;
@@ -3272,6 +3293,7 @@
         /* a rendered chart is a picture: blitted as it is, no ground
            under it and no alpha over it (see paintField) */
         g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
+        laid++;
         continue;
       }
       /* THE GROUND UNDER THE FILL, on the sheet as well. fieldRGBA blends
@@ -3284,27 +3306,69 @@
          sheet above, so only the tile's alpha is new there. */
       var fa2 = ((t.fmeta && t.fmeta.alpha != null) ? t.fmeta.alpha
                                                     : FILL_ALPHA) * LY.fillA;
-      g.save();
-      g.beginPath(); g.rect(xL, yTop, wT, yBot - yTop); g.clip();
-      if (!BARE_RELIEF) {
-        var bgc2 = bgRGB();
-        g.fillStyle = "rgb(" + bgc2[0] + "," + bgc2[1] + "," + bgc2[2] + ")";
-        g.fillRect(xL, yTop, wT, yBot - yTop);
-        if (RELIEF_IMG) {
-          var re = RELIEF_EX || [-180, 180, -90, 90];
-          try {
-            g.drawImage(RELIEF_IMG,
-                        (re[0] + 180) / 360 * c.width,
-                        (90 - re[3]) / 180 * c.height,
-                        (re[1] - re[0]) / 360 * c.width,
-                        (re[3] - re[2]) / 180 * c.height);
-          } catch (e2) { /* a picture that never decoded: bare bg */ }
-        }
+      /* the tile's box, north edge first. yBot < yTop on a
+         descending-latitude tile and drawImage's negative height is what
+         lands it right way up (see the grid-indexing note), so the box is
+         taken off the PAIR rather than off an assumption about which is
+         north -- the blits below keep the signed height. */
+      var dyA = Math.min(yTop, yBot), dyB = Math.max(yTop, yBot);
+      if (!laid || BARE_RELIEF) {
+        /* the bottom of the stack: nothing under this tile but the page,
+           so the ground goes down across its own rect and the tile lands
+           on it at the chart's alpha. */
+        g.save();
+        g.beginPath(); g.rect(xL, dyA, wT, dyB - dyA); g.clip();
+        if (!BARE_RELIEF) ground(g, 0, 0, xL, dyA, wT, dyB - dyA);
+        g.globalAlpha = fa2;
+        g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
+        g.globalAlpha = 1;
+        g.restore();
+        laid++;
+        continue;
       }
-      g.globalAlpha = fa2;
-      g.drawImage(t.cv, xL, yTop, wT, yBot - yTop);
-      g.globalAlpha = 1;
-      g.restore();
+      /* AN INSET WITH A TILE ALREADY UNDER IT.
+         The ground cannot go straight onto the sheet here. This tile's
+         edges are FEATHERED -- featherTile ate their alpha so the handoff
+         blends the way the engine's own model blend does -- and a rect of
+         bg+relief laid under them wipes the world tile out of exactly the
+         band the feather exists to show it through. That is what drew a
+         pale frame around CONUS and around Europe on the sphere and on
+         every drag frame, while the value-sampled frame (fieldRGBA, which
+         falls through to the tile BENEATH where this one thins) never had
+         one. So the tile is laid in its own scratch with its alpha
+         intact, the ground is mixed into its COLOUR without touching that
+         alpha, and what lands on the sheet is a single image that carries
+         the feather with it. */
+      /* the scratch is the tile's box rounded OUT to whole sheet pixels,
+         so the blit into it keeps the tile's own sub-pixel placement */
+      var dx0 = Math.floor(xL), dy0 = Math.floor(dyA);
+      var dw2 = Math.max(1, Math.ceil(xL + wT) - dx0);
+      var dh2 = Math.max(1, Math.ceil(dyB) - dy0);
+      var sc = document.createElement("canvas");
+      sc.width = dw2; sc.height = dh2;
+      var sg = sc.getContext("2d");
+      sg.imageSmoothingEnabled = true;
+      sg.drawImage(t.cv, xL - dx0, yTop - dy0, wT, yBot - yTop);
+      /* source-atop at 1 - fa: the ground lands only where the tile has
+         alpha, weighted against the tile's COLOUR and not against its
+         alpha, and the destination's alpha is left exactly as it was.
+         That is the one composite that gives fieldRGBA's own arithmetic
+         here -- colour*fa + ground*(1-fa), feathered by the tile's alpha
+         over whatever is beneath. Drawing the ground first and the tile
+         over it at fa instead weights the ground by (1 - a*fa), which is
+         a paler band the thinner the feather gets: the frame again, only
+         fainter. The ground is composed in ITS OWN canvas first, because
+         source-atop is applied once and bg-then-relief is two draws. */
+      var gc = document.createElement("canvas");
+      gc.width = dw2; gc.height = dh2;
+      ground(gc.getContext("2d"), dx0, dy0, 0, 0, dw2, dh2);
+      sg.globalCompositeOperation = "source-atop";
+      sg.globalAlpha = 1 - fa2;
+      sg.drawImage(gc, 0, 0);
+      sg.globalAlpha = 1;
+      sg.globalCompositeOperation = "source-over";
+      g.drawImage(sc, dx0, dy0);
+      laid++;
     }
     COMP = {px: g.getImageData(0, 0, c.width, c.height)};
     COMPn = n;
@@ -6640,11 +6704,13 @@
        where lakes are a few hundred closed shapes, so it earns the same
        zoom weather_maps._draw_us_counties needed before a county mesh
        stopped reading as texture. */
-    function strokeLines(name, L, style, lw) {
+    function strokeLines(name, L, style, lw, dash) {
       ctx.strokeStyle = style; ctx.lineWidth = lw;
+      if (dash) ctx.setLineDash(dash);
       ctx.beginPath();
       strokeGeo(name, L, gst);
       ctx.stroke();
+      if (dash) ctx.setLineDash([]);
     }
     if (typeof LAKES !== "undefined" && vspan < 70)
       strokeLines("LAKES", LAKES,
@@ -6670,12 +6736,25 @@
        a thinner hairline at half the alpha instead of nothing at all: the
        states read as states without competing with the isobars over them,
        and geoStride is already dropping vertices they could not resolve. */
+    /* ...and DASH-DOT, at a weight that survives it. Evan asked for a
+       heavier state line in a different pattern: solid at a hairline made
+       an admin-1 boundary read as one more thin cyan line among the
+       coastlines and the isotherms, which is the one thing a political
+       boundary must not do. Dash-dot is the atlas convention for admin-1
+       and it is the only four-part pattern on the page -- every other
+       dashed thing here is meteorology on a two-part dash (fronts 6/3,
+       isotherms 5/4, hazards and cones 7/5) -- so the tier is told apart
+       by its PATTERN rather than by being fainter than everything else.
+       The alpha goes up with the width because a dash lays down about
+       two-thirds the ink a solid line does at the same weight, and the
+       widest frames still sit back: states must read as states without
+       competing with the isobars over them. */
     if (typeof BORDERS1 !== "undefined") {
-      var b1a = vspan < 70 ? 0.30 : vspan < 160 ? 0.20 : 0.15;
+      var b1a = vspan < 70 ? 0.38 : vspan < 160 ? 0.28 : 0.22;
       strokeLines("BORDERS1", BORDERS1,
                   TH ? hexA(TH.accent, b1a)
                      : "rgba(140,180,215," + b1a.toFixed(2) + ")",
-                  vspan < 70 ? 0.7 : 0.5);
+                  vspan < 70 ? 1.2 : 0.9, [6, 3, 1.5, 3]);
     }
     if (typeof BORDERS0 !== "undefined")
       strokeLines("BORDERS0", BORDERS0,

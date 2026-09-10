@@ -29,6 +29,22 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 
+# Crash log, on-demand stack dumps, and a Ctrl-C that ends the app. FIRST,
+# ahead of every other import: a relaunched instance has no terminal to print
+# to (fb_relaunch detaches it), so until this runs every warning and traceback
+# — the boot window's included — goes into a closed pty and is lost. Only ever
+# armed for a real launch; importing this module for a test must not take a
+# test runner's stdio away from it.
+try:
+    import fb_watchdog
+except Exception:
+    fb_watchdog = None
+if __name__ == "__main__" and fb_watchdog is not None:
+    try:
+        fb_watchdog.install_early()
+    except Exception as _wd_err:
+        print(f"[FrostByte] diagnostics unavailable: {_wd_err}", file=_sys.stderr)
+
 # Data-only NWS CLI site catalog (state -> climate-report stations). Guarded:
 # a missing catalog only degrades the climate-report pickers, never the GUI.
 try:
@@ -1334,12 +1350,10 @@ TAB_HINTS = {
                     "picker lays GFS and ECMWF side by side (Blend folds them into a "
                     "consensus at forecast hours). "
                     "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
-                    "bar style, and 🎞 Save loop sends it to the Preview deck. "
+                    "bar style, and 🎞 Save loop sends it to the product window. "
                     "The view is always the minimal look; 💾 Save (and the Products "
                     "view's Generate buttons) file a copy styled per the Saved-look "
                     "dropdown — Broadcast (TV) or Minimal.",
-    "Preview": "Preview — finished maps and animation loops land here; use the player "
-               "controls to step, loop or export frames.",
     "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
                  "discussions, buoys and ships), the feed-status board, the desk "
                  "calculators, and housekeeping for the cache and output folders.",
@@ -1354,14 +1368,16 @@ SATRAD_SUBTAB_HINTS = {
                  "floaters. The 🌍 globe view drapes the live sky on a "
                  "spinnable earth (▶ Loop plays the last hour); 🗺 Sectors "
                  "is the flat picker — rest the cursor on a sector to drill "
-                 "in, click to pick it (or use the combos), and Generate "
-                 "renders the full product or an animation.",
+                 "in, click to pick it (or use the combos), and the player "
+                 "bar's ⤓ renders the full product or an animation, or "
+                 "keeps the frame or loop on screen as a PNG, GIF or MP4.",
     "Radar": "Radar — a single WSR-88D at full dual-pol depth (reflectivity, "
              "velocity, SRM, ZDR, CC, KDP, precip, VIL, echo tops, VWP, HHC "
              "— the COD NEXLAB menu). Picking a product LOADS it into the "
              "pane, newest scan first, and ▶ plays the loop — nothing is "
              "filed. The Mosaics option (NOAA MRMS + RainViewer worldwide) "
-             "keeps the 🌍 globe / 🗺 sector picker pair and Generate.",
+             "keeps the 🌍 globe / 🗺 sector picker pair, each with its own "
+             "⤓ Generate.",
 }
 
 # Same idea one level down: the Specialty Plots tab is a strip of sub-tabs, each
@@ -1375,8 +1391,8 @@ SPECIALTY_SUBTAB_HINTS = {
     "Aviation": "Aviation — Skew-T soundings (0-hour analysis, observed or "
                 "model forecast) and model cross-sections along a route.",
     "Meteograms": "Meteograms — time series for one point: observed history, model "
-                  "forecast, and GEFS ensemble plumes.",
-    "Windrose": "Windrose — wind direction and speed climatology for a station.",
+                  "forecast, GEFS ensemble plumes, and the wind-rose "
+                  "climatology for a station.",
     "Space & Astro": "Space & Astro — sun/moon and twilight charts, the aurora polar "
                      "disc, space weather and HF propagation.",
     "Climate": "Climate — teleconnection indices, anomaly maps against normals, "
@@ -1483,7 +1499,7 @@ TAB_GLYPH = {
     "State Maps": "🗺", "Mesoanalysis": "🧭",
     "Satellite & Radar": "🛰",
     "Specialty Plots": "📈",
-    "Preview": "🖼", "Utilities": "🧰", "Settings": "⚙",
+    "Utilities": "🧰", "Guides": "📕", "Settings": "⚙",
 }
 
 _SEARCH_STOP = {"the", "a", "an", "of", "and", "or", "to", "in", "on", "for",
@@ -5319,7 +5335,8 @@ class SatRadGlobePanel(QWidget):
     applied to the imagery tab.
 
     The tab's other two sub-pages are launchers — pickers on a rail, a flat
-    sector map, Generate renders a product. This page is the INSTRUMENT: the
+    sector map, and the map's own ⤓ Generate renders a product. This page
+    is the INSTRUMENT: the
     same viewer every globe flies (gui_web/meso_globe.html), opened on a
     bare relief earth, with the live sky draped over it and refreshed on its
     own clock. Spin the sphere, scroll into a flat sector, N/S for the polar
@@ -5498,13 +5515,35 @@ class SatRadGlobePanel(QWidget):
         self._map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._map_btn.setToolTip(
             "Bring the flat sector picker back in front: hover to drill "
-            "into a sector, click to pick it, Generate as ever. The globe "
-            "keeps refreshing behind it and returns with 🌍 Globe on the "
-            "map's header.")
+            "into a sector, click to pick it, Generate from its own ⤓ "
+            "menu. The globe keeps refreshing behind it and returns with "
+            "🌍 Globe on the map's header.")
         self._map_btn.clicked.connect(
             lambda _c=False: getattr(self._owner, "_set_satrad_view",
                                      lambda m: None)("map"))
         bar.addWidget(self._map_btn)
+        # ⤓ Generate — the SAME render the flat picker's ⤓ menu makes, from
+        # the same rail dials. It is here because the globe and the picker
+        # take turns fronting these pages: with Generate off the rail, a
+        # reader who fronts the globe would otherwise have to go back to the
+        # flat map to render anything. One button, not the picker's menu:
+        # the globe's frames live in the browser, so there is no "keep what
+        # is on screen" half to offer beside it.
+        self._gen_btn = QPushButton("⤓ Generate")
+        self._gen_btn.setObjectName("NexGo")
+        # The rail's accent, spelled out: the #NexGo rule is scoped to the
+        # rail's scroll area, and this button is on the globe's own bar.
+        self._gen_btn.setStyleSheet(
+            f"QPushButton {{ background-color:{C('accent')}; "
+            f"color:{C('text')}; border:none; border-radius:6px; "
+            f"padding:3px 10px; font-weight:bold; }}"
+            f"QPushButton:hover {{ background-color:{C('accent_hover')}; }}")
+        self._gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gen_btn.clicked.connect(
+            lambda _c=False: getattr(self._owner, "satrad_generate",
+                                     lambda: None)())
+        bar.addWidget(self._gen_btn)
+        self.sync_generate()
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -5538,6 +5577,24 @@ class SatRadGlobePanel(QWidget):
         self._watch = QTimer(self)
         self._watch.timeout.connect(self._poll_view)
         self._watch.start(self.WATCH_MS)
+
+    def sync_generate(self):
+        """Word ⤓ Generate the way the flat pickers' menus word it.
+
+        Asked of the owner rather than hardcoded here so the globe's button
+        and the two players' menu items cannot drift apart — they spend the
+        same render.
+        """
+        btn = getattr(self, "_gen_btn", None)
+        if btn is None:
+            return
+        tip = ("Render this view properly and file it in the output tree "
+               "and the product window.")
+        try:
+            tip = self._owner.GENERATE_TIP
+        except Exception:                                     # noqa: BLE001
+            pass                       # built before the cards; the default
+        btn.setToolTip(tip)
 
     # -- paths --------------------------------------------------------------
     @staticmethod
@@ -7764,15 +7821,23 @@ class _Slide:
     from that moment the slide has a path, so Folder works on it like any other
     product.
     """
-    __slots__ = ("title", "fig", "panels", "path", "anim")
+    __slots__ = ("title", "fig", "panels", "path", "anim", "text")
 
-    def __init__(self, title="", fig=None, panels=None, path=None, anim=None):
+    def __init__(self, title="", fig=None, panels=None, path=None, anim=None,
+                 text=None):
         self.title = title or (os.path.basename(str(path).rstrip(os.sep))
-                               if path else "Figure")
+                               if path else ("Text" if text is not None
+                                             else "Figure"))
         self.fig = fig
         self.panels = list(panels or [])
         self.path = path
         self.anim = dict(anim) if anim else None
+        # A worded answer -- a METAR, a TAF, a forecast discussion, an A-deck
+        # availability check. These used to be the one live thing left on the
+        # Preview tab's deck, which meant a run that answered in words landed
+        # somewhere different from a run that answered in a picture, with a
+        # different set of tools around it. Same run, same window.
+        self.text = text
 
     @property
     def live(self):
@@ -7781,6 +7846,10 @@ class _Slide:
     @property
     def is_anim(self):
         return self.anim is not None
+
+    @property
+    def is_text(self):
+        return self.text is not None
 
 
 class ProductWindow(QWidget):
@@ -7820,6 +7889,12 @@ class ProductWindow(QWidget):
         self._host = None               # the tab slot it is docked in, if any
         self._hidden = []               # what it is covering while docked
         self._geo = None                # remembered across enlarge/put-back
+        # Before anything that can relabel or resize the bar: self.resize()
+        # below fires resizeEvent, and _sync_dock_buttons runs on the way in.
+        self._compact = False           # bar labels shortened for a narrow slot
+        self._bar_full = {}             # button -> the label it wears in full
+        self._bar_min = {}              # button -> the width that label wants
+        self._bar_wide_w = 0
         self.setObjectName("Surface")
         self.setStyleSheet(build_stylesheet())     # theme independent of parent
         self.resize(1100, 780)
@@ -7945,6 +8020,35 @@ class ProductWindow(QWidget):
         bl.addWidget(self.clear_btn)
         root.addWidget(bar)
 
+        # HOW NARROW A SLOT THIS BAR HAS TO SURVIVE.
+        #
+        # In its own window, or docked in a specialty rail's half, all
+        # eleven labels fit. Docked beside the Mesoanalysis launcher's
+        # 860px column they do not: the buttons hold their minimum widths,
+        # the layout overflows, and the jump box -- the one Expanding thing
+        # on the bar -- ends up UNDER ✨ Explain, arrow and all. So below
+        # this width the words come off and the glyphs stay (_BAR_SHORT),
+        # with the tooltips saying what they always said.
+        #
+        # MEASURED HERE, once, while every label is at its longest, and
+        # never re-measured: a threshold read back off labels that have
+        # already been shortened is a threshold that oscillates on a slow
+        # drag. Same reason the save buttons size themselves from
+        # fontMetrics rather than sizeHint -- see above.
+        _row = (self.prev_btn, self.counter, self.next_btn, self.jump,
+                self.explain_btn, self.gis_btn, self.save_one_btn,
+                self.save_btn, self.folder_btn, self.back_btn,
+                self.dock_btn, self.close_btn, self.clear_btn)
+        for _b in (self.explain_btn, self.gis_btn, self.save_one_btn,
+                   self.save_btn, self.folder_btn, self.back_btn,
+                   self.dock_btn):
+            self._bar_full[_b] = _b.text()
+            self._bar_min[_b] = _b.minimumWidth()
+        self._bar_wide_w = (
+            16 + 8 + 6                            # margins + the two spacings
+            + max(bl.spacing(), 6) * (len(_row) - 1)
+            + sum(max(w.minimumWidth(), w.sizeHint().width()) for w in _row))
+
         # --- the chart itself -------------------------------------------------
         # One widget per slide: a PageView (canvas + matplotlib toolbar + hover
         # + wheel-zoom + Draw) for a live figure, an AnimPlayer for a loop, a
@@ -7999,6 +8103,11 @@ class ProductWindow(QWidget):
             anim={"dir": frames_dir, "count": count, "fps": fps,
                   "mp4": mp4, "note": note})], title)
 
+    def add_text(self, text, title=""):
+        """A run that answered in words rather than in a picture."""
+        self.add_slides([_Slide(title=title or "Text", text=text or "")],
+                        title)
+
     def add_slides(self, slides, run_title="", product=None):
         slides = [s for s in (slides or []) if s is not None]
         if not slides:
@@ -8024,6 +8133,12 @@ class ProductWindow(QWidget):
             return PageView(s, on_pick=self._on_pick)
         if s.is_anim:
             return AnimPlayer(self.owner, self)
+        if s.is_text:
+            box = QPlainTextEdit()
+            box.setReadOnly(True)            # a number you cannot copy is
+            box.setObjectName("Terminal")    # half a tool -- selectable, mono
+            box.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            return box
         w = PreviewLabel("")
         w.on_map_click = (lambda fx, fy, sl=s: self._on_map_click(sl, fx, fy))
         return w
@@ -8053,6 +8168,7 @@ class ProductWindow(QWidget):
         self._rebuild_jump()
         self._idx = 0
         self._goto(0)
+        self._give_back_if_empty()
 
     def _remove_current(self):
         if not self._slides:
@@ -8061,6 +8177,19 @@ class ProductWindow(QWidget):
         self._drop(i)
         self._rebuild_jump()
         self._goto(min(i, len(self._slides) - 1))
+        self._give_back_if_empty()
+
+    def _give_back_if_empty(self):
+        """Dropping the last slide hands the tab its view back.
+
+        Clear means "I am done with these", not "keep the page and show me
+        an empty one" -- and while docked, an empty deck is not a blank
+        window you can ignore, it is a live view (the globe, the sky, a
+        region map) hidden underneath one. Undocked it stays exactly as it
+        was: an empty window on screen is the reader's to close.
+        """
+        if not self._slides and self.docked:
+            self._back_to_host()
 
     def _rebuild_jump(self):
         """Renumber the jump box. Cheap at twelve items, and dropping from the
@@ -8151,9 +8280,58 @@ class ProductWindow(QWidget):
             self.dock(host)
         self._sync_dock_buttons()
 
+    # What each label becomes when the slot is too narrow to spell it out.
+    # Written out rather than derived ("keep the first glyph") because the
+    # two save buttons would then both read 💾 and stop being two buttons.
+    _BAR_SHORT = {
+        "✨ Explain": "✨",
+        "⤓ GIS": "⤓",
+        "📁 Folder": "📁",
+        "← Map": "←",
+        "⧉ Enlarge": "⧉",
+        "⧉ Put back": "⧉",
+        "💾 Keep this": "💾 This",
+        "💾 Save this": "💾 This",
+        "💾 Save as…": "💾 As…",
+        "💾 Keep all": "💾 All",
+        "💾 Save all": "💾 All",
+        "💾 Save all…": "💾 All…",
+    }
+
+    def _label(self, btn, text):
+        """Set a toolbar button's label, honouring compact mode.
+
+        Every setText on the bar goes through here -- the save pair and
+        ⧉ Enlarge relabel themselves per slide and per dock state, and a
+        plain setText would spell the word back out on a bar that has no
+        room for it."""
+        self._bar_full[btn] = text
+        short = self._BAR_SHORT.get(text) if self._compact else None
+        if short is None:
+            btn.setText(text)
+            btn.setMinimumWidth(self._bar_min.get(btn, 0))
+        else:
+            btn.setText(short)
+            # The recorded minimum is sized for the WORDS; keeping it would
+            # save nothing at all.
+            btn.setMinimumWidth(btn.fontMetrics().horizontalAdvance(short) + 26)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._sync_bar_width()
+
+    def _sync_bar_width(self):
+        want = self.width() < getattr(self, "_bar_wide_w", 0)
+        if want == self._compact:
+            return
+        self._compact = want
+        for btn, full in list(self._bar_full.items()):
+            self._label(btn, full)
+
     def _sync_dock_buttons(self):
         """The two buttons only mean something in one state each."""
-        self.dock_btn.setText("⧉ Enlarge" if self.docked else "⧉ Put back")
+        self._label(self.dock_btn,
+                    "⧉ Enlarge" if self.docked else "⧉ Put back")
         self.dock_btn.setEnabled(self.docked
                                  or getattr(self, "_last_host", None) is not None)
         self.back_btn.setVisible(self.docked)
@@ -8170,6 +8348,13 @@ class ProductWindow(QWidget):
         window while the identical product built by a static run landed in
         the tab. One entry point instead, and every path is the same path.
         """
+        # NOTHING TO SURFACE. An empty deck neither takes a slot nor opens
+        # a window: dock() hides whatever the slot holds to make room, so a
+        # deck with nothing in it puts "Products will appear here." on top
+        # of a live view -- which is exactly what Clear left sitting over
+        # the mesoanalysis globe.
+        if not self._slides:
+            return
         host = None
         get = getattr(self.owner, "_view_host", None)
         if callable(get):
@@ -8180,6 +8365,14 @@ class ProductWindow(QWidget):
         if host is not None:
             self._last_host = host
             self.dock(host)
+            # The other half of the router: _view_host says WHERE a product
+            # goes, this makes sure the reader can see it get there.
+            reveal = getattr(self.owner, "_reveal_view_host", None)
+            if callable(reveal):
+                try:
+                    reveal(host)
+                except Exception:                              # noqa: BLE001
+                    pass
             return
         if self.docked:
             # No slot on the tab the reader is looking at now, but we are
@@ -8265,6 +8458,9 @@ class ProductWindow(QWidget):
             w.load(s.anim.get("dir", ""), fps=s.anim.get("fps", 10),
                    mp4=s.anim.get("mp4", ""), note=s.anim.get("note", ""))
             return
+        if s.is_text:
+            w.setPlainText(s.text or "")
+            return
         pix = _load_pixmap(s.path) if s.path else None
         if pix is None:
             w.clear_source(f"Preview failed: {s.path}")
@@ -8280,6 +8476,11 @@ class ProductWindow(QWidget):
 
     # -- what the bar says ---------------------------------------------------
     def _sync(self):
+        # Qt holds a hidden widget's resize event until it is shown, so a
+        # deck that changed size while docked away (or before its first
+        # show) would relabel one paint late. This is every navigation,
+        # every relabel and every dock -- and it no-ops when nothing moved.
+        self._sync_bar_width()
         n = len(self._slides)
         s = self._current()
         self.counter.setText(f"{self._idx + 1} / {n}" if n else "0 / 0")
@@ -8329,33 +8530,44 @@ class ProductWindow(QWidget):
             self.save_one_btn.setEnabled(False)
             self.save_btn.setEnabled(False)
             return
+        if s.is_text:
+            # Nothing on disk to keep or sweep: a worded answer is already
+            # whole on screen, and Save would have nothing to copy.
+            self._label(self.save_one_btn, "💾 Save this")
+            self.save_one_btn.setEnabled(False)
+            self.save_one_btn.setToolTip(
+                "This result is text — select it and copy. Save files a "
+                "rendered chart.")
+            self._label(self.save_btn, "💾 Save all")
+            self.save_btn.setEnabled(bool(self._unkept()))
+            return
         if s.live:
-            self.save_one_btn.setText("💾 Keep this")
+            self._label(self.save_one_btn, "💾 Keep this")
             self.save_one_btn.setToolTip(
                 "Keep the chart on screen — your zoom and any sketch on it "
                 "included — in your output folder, beside this product's other "
                 "charts. Saved as “…_view”, because this is the working view "
                 "and not the printed deliverable: the banner plate, emblem and "
                 "stamp are off in here.")
-            self.save_btn.setText("💾 Keep all")
+            self._label(self.save_btn, "💾 Keep all")
             self.save_btn.setToolTip(
                 f"Keep all {n} product(s) in this window in your output "
                 "folder, each as it currently stands on screen.")
         elif self._unkept():
-            self.save_one_btn.setText("💾 Save this")
+            self._label(self.save_one_btn, "💾 Save this")
             self.save_one_btn.setToolTip(
                 "Keep this product: copy it into your output folder before "
                 f"the preview sweep takes it in {PREVIEW_KEEP_DAYS} days")
-            self.save_btn.setText("💾 Save all")
+            self._label(self.save_btn, "💾 Save all")
             self.save_btn.setToolTip(
                 f"Keep all {len(self._unkept())} unsaved product(s) in this "
                 "window: copy them into your output folder")
         else:
-            self.save_one_btn.setText("💾 Save as…")
+            self._label(self.save_one_btn, "💾 Save as…")
             self.save_one_btn.setToolTip(
                 "Write a copy of this product wherever you choose. It is "
                 "already in your output folder; this is for sending it on.")
-            self.save_btn.setText("💾 Save all…")
+            self._label(self.save_btn, "💾 Save all…")
             self.save_btn.setToolTip(
                 f"Write copies of all {n} product(s) into a folder you "
                 "choose. They are already in your output folder; this is for "
@@ -10311,6 +10523,24 @@ class WeatherLauncherApp(QMainWindow):
         rib.addWidget(_ribbon_group([parent_btn, tree_btn], "Folders"))
         rib.addWidget(_rule(vertical=True))
 
+        # The clickable basemap. This was the one control on the Preview deck
+        # you could not reach any other way, and the deck is gone -- but it
+        # never belonged to a tab in the first place: "put a point on a map
+        # and tell me about it" is not a step in making a product, it is its
+        # own errand, and it used to require visiting a tab to run it. It
+        # opens the map in the product window, where the click behaves exactly
+        # as it did on the deck.
+        self.ribbon_locator_btn = _btn("\U0001F4CD Pick a point",
+                                       self._pick_locator_region,
+                                       width=None, kind="ghost")
+        self.ribbon_locator_btn.setToolTip(
+            "Open a clickable basemap (CONUS or World), then click anywhere on "
+            "it to run a point product there — weather briefing, meteogram, "
+            "GEFS plume, river gauge, or watch a location. No need to make a "
+            "product first.")
+        rib.addWidget(_ribbon_group([self.ribbon_locator_btn], "Point"))
+        rib.addWidget(_rule(vertical=True))
+
         # Bundled documentation — always one click away on every tab.
         guide_btn = _btn("\U0001F4D5 User Guide", self._open_user_guide,
                          width=None, kind="ghost")
@@ -10356,11 +10586,11 @@ class WeatherLauncherApp(QMainWindow):
         self._tab_pages = {}
         for name in ("State Maps", "Mesoanalysis",
                      "Satellite & Radar", "Specialty Plots",
-                     "Preview", "Utilities", "Guides", "Settings"):
+                     "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
             host_lay.setContentsMargins(0, 0, 0, 0)
-            if name in ("Preview", "Mesoanalysis"):
+            if name == "Mesoanalysis":
                 # Not wrapped, for the same reason: both want every pixel.
                 # Preview's animation refit measures the live pane, and
                 # Mesoanalysis's Browse view IS a big map -- a scroll viewport
@@ -10535,7 +10765,28 @@ class WeatherLauncherApp(QMainWindow):
     # Preview tab (static image / animation player)
     # ----------------------------------------------------------------------
     def _build_preview_tab(self):
-        page = self._tab_pages["Preview"]
+        """The result deck, built but no longer a tab.
+
+        PREVIEW IS NOT A TOP-LEVEL TAB ANY MORE. Charts had already stopped
+        coming here -- _route_preview_batch sends every run's products to the
+        product window -- so the deck's only live content was text, and a
+        METAR landed in a different place, with a different set of buttons
+        around it, from the map you pulled it for. Text goes to the product
+        window now (see _on_text_result), and so does the point locator, whose
+        clickable basemap was the one thing on this deck you could not get to
+        any other way. That left a tab whose bar was a near-copy of the
+        product window's bar over a pane with nothing in it.
+
+        The deck widgets are still BUILT, into a host that is never shown, so
+        every deck_* attribute, _push_result caller and test that names one
+        keeps working while the remaining references are unwound. Nothing
+        routes to it; when the last caller is gone this method and its
+        widgets go with it.
+        """
+        page = QWidget()
+        page.setVisible(False)
+        QVBoxLayout(page)
+        self._preview_host = page          # kept alive; deliberately unparented
         lay = page.layout()
         # Imagery wants every pixel: drop the shared 8px page padding down to a
         # sliver (the frame draws its own border, so it still reads as inset).
@@ -10795,7 +11046,18 @@ class WeatherLauncherApp(QMainWindow):
         self._push_result({"kind": "image", "path": path, "title": title, "tag": tag})
 
     def _on_text_result(self, text, title=""):
-        self._push_result({"kind": "text", "text": text, "title": title})
+        """A run that answered in words. Goes to the product window, same as
+        one that answered in a picture.
+
+        This was the last live thing on the Preview tab's deck: charts had
+        already moved to the product window (see _route_preview_batch), so a
+        METAR and the map you pulled it for landed in two different places
+        with two different sets of tools around them. One window."""
+        win = self._product_window()
+        win.add_text(text, title)
+        win.surface()
+        self._last_product_batch = (title, [])
+        self._update_deck_nav()
 
     def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title="",
                         tag=None):
@@ -11499,12 +11761,13 @@ class WeatherLauncherApp(QMainWindow):
             label = locator_map.REGIONS.get(region, {}).get("name", region)
         except Exception:                                     # noqa: BLE001
             label = region
-        self._push_result({"kind": "image", "path": png,
-                           "title": f"Point Locator ({label}) — click anywhere "
-                                    "to pick a point"})
-        self._result_idx = len(self._results) - 1
-        self._render_current(flash=False)
-        self._goto_tab("Preview")
+        # Into the product window like anything else with a map on it. Its
+        # PreviewLabel reads the same .geo.json sidecar and raises the same
+        # point-inspect menu (ProductWindow._on_map_click), so the click
+        # behaves exactly as it did on the Preview deck -- it just happens
+        # somewhere the rest of your results already are.
+        self._open_product_popup(
+            [png], f"Point Locator ({label}) — click anywhere to pick a point")
 
     def _render_text(self, desc):
         """Text slide: into the scrollable pane, parked at the top."""
@@ -11592,18 +11855,50 @@ class WeatherLauncherApp(QMainWindow):
             return self._specialty_rail_hosts.get(self._sub_tab_name(sub))
         hosts = getattr(self, "_view_hosts", None) or {}
         if name == "Mesoanalysis":
-            # Only the BROWSE page. Products is a launcher — a page of rows
-            # you press, with no view slot of its own — and docking a chart
-            # into it would cover the controls that made it.
-            sub = getattr(self, "meso_subtabs", None)
-            if sub is not None and self._sub_tab_name(sub) != "Browse":
-                return None
+            # The PRODUCTS page, whichever sub-tab is up. A made thing goes
+            # where the tab for made things is; Browse is the globe's page,
+            # which a docked chart was taking away. Handed out even while
+            # the reader is on Browse — the deck lands in the Products half
+            # and _reveal_view_host raises that sub-tab, so a run finishes
+            # somewhere they are looking rather than behind a page they have
+            # to think to open.
             return hosts.get("Mesoanalysis")
         if name == "Satellite & Radar":
             sub = getattr(self, "satrad_subtabs", None)
             return hosts.get(name + "/" + self._sub_tab_name(sub)) \
                 if sub is not None else None
         return None
+
+    def _reveal_view_host(self, host):
+        """Put the slot a product just docked into in front of the reader.
+
+        THE OTHER HALF OF THE ROUTER. _view_host names where a product goes;
+        this makes sure that place is on screen when it gets there. Only
+        Mesoanalysis needs it: every other slot is on the sub-tab the reader
+        is already looking at when it is handed out, but the meso slot is
+        the Products page's map half and the run may well have been launched
+        from the globe on Browse.
+        """
+        if host is None or host is not getattr(self, "_meso_map_host", None):
+            return
+        # Hide map folds that whole half away for the two-up grid, and a
+        # product docked into a hidden host is a run that vanished. The
+        # toggle rather than a bare setVisible: it also gives the rail back
+        # its width and the grid its single column, which is what the half
+        # coming back means.
+        if host.isHidden():
+            tog = getattr(self, "_meso_map_toggle", None)
+            if callable(tog):
+                try:
+                    tog()
+                except Exception:                              # noqa: BLE001
+                    host.setVisible(True)
+            else:
+                host.setVisible(True)
+        sub = getattr(self, "meso_subtabs", None)
+        page = getattr(self, "_meso_products_page", None)
+        if sub is not None and page is not None:
+            sub.setCurrentWidget(page)
 
     def _open_product_popup(self, paths, title=""):
         """Show the products of ONE run in the product window, so you can page
@@ -12678,6 +12973,7 @@ class WeatherLauncherApp(QMainWindow):
     def _on_job_finished(self, card, ok):
         """Bank a successful run's duration for its product key (newest 5)."""
         self._refresh_status()
+        self._update_jobs_toggle_text()   # "2 running" -> "3" as they land
         t0 = getattr(card, "_dur_t0", None)
         key = getattr(card, "_dur_key", None)
         if not ok or t0 is None or key is None or getattr(card, "_dur_saved", False):
@@ -12722,12 +13018,24 @@ class WeatherLauncherApp(QMainWindow):
     def _toggle_jobs_dock(self):
         self._set_jobs_collapsed(not self._jobs_collapsed)
 
+    def _apply_jobs_visibility(self):
+        """The dock is on screen only when it has something to say.
+
+        It used to be a fixed 230px band pinned under every tab whether or not
+        anything was running, so a quarter of the window's height was spent
+        telling you there were no jobs — and the tab above it got clipped to
+        pay for it. Now an empty dock takes no height at all and the first job
+        spawns it back in; the manual toggle (Ctrl+J) still forces it shut over
+        the top of that, which is what a user who does not want it expects."""
+        self._jobs_scroll.setVisible(bool(self._job_cards)
+                                     and not self._jobs_collapsed)
+
     def _set_jobs_collapsed(self, collapsed, save=True):
         """Hide/show the job-card scroller; the preview pane absorbs the
         freed height (the anim refit machinery rescales a playing loop)."""
         self._jobs_collapsed = bool(collapsed)
-        self._jobs_scroll.setVisible(not self._jobs_collapsed)
-        self._jobs_toggle.setText("▸ Jobs" if self._jobs_collapsed else "▾ Jobs")
+        self._apply_jobs_visibility()
+        self._update_jobs_toggle_text()
         self._jobs_toggle.setToolTip(
             "Expand the Jobs panel" if self._jobs_collapsed else
             "Collapse the Jobs panel — the preview gets the space")
@@ -12755,7 +13063,25 @@ class WeatherLauncherApp(QMainWindow):
 
     def _update_jobs_placeholder(self):
         self._jobs_hint.setVisible(not self._job_cards)
+        self._apply_jobs_visibility()
+        self._update_jobs_toggle_text()
         self._refresh_status()
+
+    def _update_jobs_toggle_text(self):
+        """Put the live count on the ribbon's Jobs button.
+
+        With the dock auto-hiding when it is empty, the button is the only
+        thing on screen that says whether anything is running — so it says how
+        many, and how many of those are still going."""
+        n = len(self._job_cards)
+        running = sum(1 for c in self._job_cards if not getattr(c, "done", False))
+        chev = "▸" if self._jobs_collapsed else "▾"
+        if not n:
+            self._jobs_toggle.setText(f"{chev} Jobs")
+        elif running:
+            self._jobs_toggle.setText(f"{chev} Jobs · {running} running")
+        else:
+            self._jobs_toggle.setText(f"{chev} Jobs · {n}")
 
     def _make_job_card(self, title, closable=True):
         card = JobCard(title, closable=closable)
@@ -13956,7 +14282,23 @@ class WeatherLauncherApp(QMainWindow):
         """Filesystem path backing the slide currently on screen, or None.
 
         Images resolve to the PNG; animations to the saved MP4 (or the frames
-        dir if no MP4); text results have no file."""
+        dir if no MP4); text results have no file.
+
+        THE PRODUCT WINDOW ANSWERS FIRST. Charts stopped coming to the deck
+        when _route_preview_batch started sending every run's products to the
+        product window, so this read an empty list and its callers fell
+        through to _newest_saved_path -- the newest file ANYWHERE in the
+        output tree. That made "📁 This product" (and Ctrl+Shift+O) open an
+        unrelated product's folder while confidently reporting it had opened
+        the one on screen. Ask the window that actually holds the slide."""
+        win = getattr(self, "_product_win", None)
+        if win is not None:
+            try:
+                s = win._current()
+                if s is not None and s.path and os.path.exists(s.path):
+                    return s.path
+            except (RuntimeError, AttributeError):
+                pass                      # window torn down; fall through
         if not (0 <= self._result_idx < len(self._results)):
             return None
         d = self._results[self._result_idx]
@@ -14356,12 +14698,13 @@ class WeatherLauncherApp(QMainWindow):
         # -- Browse: the panel wants every pixel, so no scroll wrap ----------
         browse = QWidget()
         blay = QVBoxLayout(browse)
-        # WHERE A PRODUCT GOES ON THIS TAB. The Browse page is the globe's
-        # slot, and a chart generated from here lands in it the same way one
-        # generated on a specialty rail lands in that rail's. Registered
-        # rather than found later, because "the widget whose layout holds the
-        # meso panel" is exactly the kind of thing that stops being true.
-        self._view_hosts["Mesoanalysis"] = browse
+        # NOT A PRODUCT SLOT, and that is the point of the sub-tab beside
+        # it (Evan, 2026-09-09: "we have a products tab for a reason. use
+        # it"). A chart docked here covered the earth it was launched from,
+        # and a deck emptied with Clear went on covering it -- an inch of
+        # dead buttons over "Products will appear here." where the globe
+        # had been. The slot this tab offers is the Products page's map
+        # half, registered below.
         blay.setContentsMargins(0, 0, 0, 0)
         self.meso_subtabs.addTab(browse, "Browse")
         self.meso_subtabs.setTabToolTip(
@@ -14431,13 +14774,26 @@ class WeatherLauncherApp(QMainWindow):
         QVBoxLayout(maphost).setContentsMargins(0, 0, 0, 0)
         pv.addWidget(maphost, 1)
         self._meso_map_host = maphost
+        # WHERE A PRODUCT GOES ON THIS TAB: here, beside the rows that made
+        # it -- the shape a specialty rail already has, controls in the
+        # column and the view in the other half. What it covers is the
+        # region picker, which is a thing you press BEFORE a run rather than
+        # read after one, and ← Map hands it straight back. Registered
+        # rather than found later, because "the widget whose layout holds
+        # the region map" is exactly the kind of thing that stops being
+        # true.
+        self._view_hosts["Mesoanalysis"] = maphost
         self._meso_products_split = pv
         self._meso_products_page = products
         self.meso_subtabs.addTab(products, "Products")
         self.meso_subtabs.setTabToolTip(
             1, "Make files: the regional analysis/forecast launcher (formerly "
                "the Regional Maps tab). Generate writes each product styled "
-               "per the Saved-look dropdown.")
+               "per the Saved-look dropdown — and every chart a run makes "
+               "lands right here, beside the rows that made it, in the "
+               "region map's half of the page. ← Map hands that half back "
+               "to the picker; ⧉ Enlarge takes the chart to its own window. "
+               "Browse keeps the globe either way.")
         self._tab_pages["Regional Maps"] = content
 
     def on_open_map_window(self):
@@ -16774,6 +17130,10 @@ class WeatherLauncherApp(QMainWindow):
                 self._meso_grid_columns(2 if not show else 1)
             tog.setText("Hide map" if show else "Show map")
 
+        # _reveal_view_host presses this when a product docks into a half
+        # the reader had folded away — the button and the state it drives
+        # stay in one place rather than being re-implemented at the call.
+        self._meso_map_toggle = _toggle
         lay.addWidget(card)
 
     # ---------------------------------------------------------------- #
@@ -17857,6 +18217,18 @@ class WeatherLauncherApp(QMainWindow):
             self, on_picked=self._on_radar_panel_pick)
         rv.addWidget(self.radar_map_panel, 1)
 
+        # Generate, on the map instead of the rail. Wired here rather than in
+        # the cards because the panels are what carry it now, and they are
+        # built after them.
+        self._wire_map_generate()
+        # ...and the same for the loop's shape: the rail owns those three
+        # dials for both instruments, so the players start where the rail
+        # says rather than at their own built-in defaults.
+        self._push_loop_to_maps(
+            frames=int(getattr(self, "_satrad_loop_frames", 6)),
+            stride=int(getattr(self, "_satrad_loop_stride", 1)),
+            fps=int(getattr(self, "_satrad_loop_fps", 10)))
+
         # --- the globe, IN these two pages (Evan: "I want the globe added
         # to the satellite and radar tabs themselves") -------------------
         # Each page's map area holds TWO instruments: the flat sector
@@ -17907,8 +18279,9 @@ class WeatherLauncherApp(QMainWindow):
                 "Front the live globe instead of the flat sector picker: "
                 "the full-color mosaic of all five birds with radar over "
                 "it, spinnable, self-refreshing, with the ▶ Loop. The "
-                "rail, the combos and Generate stay put — 🗺 Sectors on "
-                "the globe's bar brings this map back.")
+                "rail and the combos stay put, and the globe's bar carries "
+                "its own ⤓ Generate — 🗺 Flat map on that bar brings this "
+                "picker back.")
             gb.clicked.connect(
                 lambda _c=False: self._set_satrad_view("globe"))
             panel.crumb_row.addWidget(gb)
@@ -17944,6 +18317,49 @@ class WeatherLauncherApp(QMainWindow):
         # NEXRAD pane were constructed, so the Radar page's third occupant
         # would otherwise stay hidden until the first view flip.
         self._apply_satrad_view()
+
+    # -- Generate, on the map rather than the rail --------------------------
+    # It used to be an accent button at the top of each card: the Satellite
+    # page had one, the Radar page had one, and the map underneath them had
+    # a ⤓ menu with three other ways to end up with a file. Two controls,
+    # one question -- "give me this as a file" -- and which one answered it
+    # depended on how good you wanted the file to be, which is not something
+    # a button's position tells you.
+    #
+    # So Generate moved into that menu, at the top, above the quick saves it
+    # is the expensive sibling of. The rail keeps every dial that DESCRIBES
+    # the product (bird, sector, product, style); what it no longer has is
+    # the trigger, which now sits on the picture it renders.
+    #
+    # ONE label, because there is one thing it makes. It briefly had two --
+    # "the full product" and "the animation", following the rail's Animate
+    # switch -- which put a third way to ask for a movie on a menu that
+    # already had two. The switch is gone (see _build_satellite_card) and so
+    # is the second wording.
+    GENERATE_LABEL = "Generate the full product…"
+    GENERATE_TIP = ("Render this view properly — the full plate or the plain "
+                    "picture, per the Style box — and file it in the output "
+                    "tree and the product window.")
+
+    def _wire_map_generate(self):
+        """Hand each page's Generate to its map panel's ⤓ menu."""
+        for attr, cb in (("sat_map_panel", self.on_run_sat),
+                         ("radar_map_panel", self.on_run_radar)):
+            panel = getattr(self, attr, None)
+            if panel is None or not hasattr(panel, "enable_generate"):
+                continue
+            panel.enable_generate(cb, self.GENERATE_LABEL, self.GENERATE_TIP)
+
+    def satrad_generate(self):
+        """Generate for whichever page is current — the globe's door to it.
+
+        The globe is ONE panel serving both pages (see _rehome_satrad_globe),
+        so its button cannot be bound to a handler at build time the way the
+        flat pickers' menus are.
+        """
+        key = self._satrad_page_key()
+        fn = self.on_run_radar if key == "radar" else self.on_run_sat
+        fn()
 
     _MAP_POPOUT_KEYS = {"sat_map_panel": "sat", "radar_map_panel": "radar"}
 
@@ -18655,14 +19071,17 @@ class WeatherLauncherApp(QMainWindow):
 
     def _on_sat_panel_pick(self, info):
         """Satellite panel pick: mirror it into the Bird/Sector combos (the
-        normal cascades repopulate products) and honor Generate-on-pick."""
+        normal cascades repopulate products).
+
+        Aiming is ALL a pick does. It used to be able to fire a render as
+        well, on the panel's Generate-on-pick checkbox; that toggle is gone
+        with the rail's Generate button, and Generate is now a deliberate
+        press on the map's own ⤓."""
         if info.get("bird") and info["bird"] != self.sat_bird.currentText():
             self.sat_bird.setCurrentText(info["bird"])
         if info.get("label"):
             self.sat_sector.setCurrentText(info["label"])
         self._aim_satrad_globe(info.get("extent"))
-        if info.get("generate"):
-            self.on_run_sat()
 
     def _on_radar_panel_pick(self, info):
         """Radar panel pick: regular picks set the region cascade; quadrant
@@ -18702,8 +19121,6 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self._set_radar_region(info["key"])
         self._aim_satrad_globe(info.get("extent"))
-        if info.get("generate"):
-            self.on_run_radar()
 
     def _build_satellite_card(self, lay):
         card = QFrame(); card.setObjectName("Card")
@@ -19044,7 +19461,7 @@ class WeatherLauncherApp(QMainWindow):
         # product) -- _sync_glm_enabled re-enables the toggle in exactly that case.
         self._GOES_FLOATER_REGIONS = {"goes_east_floater", "goes_west_floater"}
 
-        # Row 1: bird / pos / sector / product / Generate
+        # Row 1: bird / pos / sector / product
         f1 = _hrow(v, flow=True)
         # Not width-pinned to the 74px gutter the rows below share: row 1 is the
         # widest row in the card, and padding its label just to line up with
@@ -19064,9 +19481,9 @@ class WeatherLauncherApp(QMainWindow):
         self.sat_product = _combo(width=260)
         f1.addWidget(self.sat_product)
         f1.addStretch(1)
-        _sat_gen = _btn("Generate", self.on_run_sat, width=80)
-        _sat_gen.setObjectName("NexGo")   # the one accent row in a flat rail
-        f1.addWidget(_sat_gen)
+        # Generate is NOT on this row any more. It lives on the map's own ⤓
+        # menu, beside the other three ways to end up with a file -- see
+        # _wire_map_generate, and MapPlayerControls.enable_generate for why.
 
         # Row 2: floater basin / storm / source / GLM  (microwave controls live on
         # their own row 2b below, which only appears on the tcweb floater)
@@ -19095,8 +19512,8 @@ class WeatherLauncherApp(QMainWindow):
             "meteosat_0_floater": "Atlantic", "meteosat_iodc_floater": "N. Indian",
         }
         f2 = _hrow(v, flow=True)
-        # Same 74px label gutter as the Microwave and Animation rows, so the card's
-        # rows start on one vertical line.
+        # Same 74px label gutter as the Microwave row, so the card's rows
+        # start on one vertical line.
         flab = _bold("Floater"); flab.setFixedWidth(74); f2.addWidget(flab)
         self.sat_basin = _combo(list(self._BASIN_LABELS.keys()), "W. Pacific", width=110)
         self.sat_basin.setEnabled(False)
@@ -19227,16 +19644,20 @@ class WeatherLauncherApp(QMainWindow):
         f2b.addWidget(self.sat_mw_status)
         f2b.addStretch(1)
 
-        # Row 3: animation controls
-        af = _hrow(v, flow=True)
-        lab = _bold("Animation"); lab.setFixedWidth(74); af.addWidget(lab)
-        self.sat_animate_switch = _switch("Animate"); af.addWidget(self.sat_animate_switch)
-        af.addWidget(QLabel("Frames"))
-        self.sat_frames = _entry(width=52, text="12"); af.addWidget(self.sat_frames)
-        af.addWidget(QLabel("FPS"))
-        self.sat_fps = _entry(width=46, text="5"); af.addWidget(self.sat_fps)
-        note = QLabel("(full-res loop + MP4 auto-saved)"); note.setObjectName("Muted")
-        af.addWidget(note); af.addStretch(1)
+        # There is no Animation row here any more. It carried an Animate
+        # switch, a frame count and an FPS box, and all three existed to tell
+        # ONE button what kind of file to make -- a rendered loop instead of
+        # a rendered still. That button is on the map now, next to ▶ Loop
+        # (animated GIF) and ▶ Loop (MP4), which make an animation out of the
+        # frames already on screen in seconds rather than refetching every
+        # one of them at product resolution over several minutes.
+        #
+        # Two ways to ask for a movie, three dials feeding the slower one,
+        # and since the quick save started carrying the graticule and the
+        # data bar the two come out looking the same. So Generate makes the
+        # still, the player makes the loop, and the dials that chose between
+        # them are gone. sat.py keeps --frames/--fps: the rotas and the CLI
+        # still render full-resolution loops, and nothing about them changed.
 
         lay.addWidget(card)
 
@@ -19277,81 +19698,107 @@ class WeatherLauncherApp(QMainWindow):
         # picked rather than GeoColor under every choice. Sector changes carry
         # the product through _sync_sat_panel; this is the product-only path.
         self.sat_product.currentTextChanged.connect(lambda _t: self._sync_sat_panel())
-        # NEXLAB's two loop dials, on the rail at Evan's word ("please put
-        # the loop options in the side bar" / "it can go to 96"): how many
-        # frames the globe's ▶ loop plays, and how many scans apart. They
-        # write config and poke the globe panel, whose own staleness check
-        # buys the refetch. QPushButtons on purpose: picker-state tracks
-        # combos, checks and line edits, so these add no saved paths --
-        # the config keys are their persistence.
+        self._build_loop_dials(v, card)
+
+        self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
+        self._on_sat_change()
+
+    # -- the loop dials, once, for both instruments -------------------------
+    # HOW DEEP, HOW FAR APART, HOW FAST. Three settings that used to exist
+    # twice on one screen: as these bands, which drove the globe, and as
+    # three little combos on the flat map's player bar, which drove the flat
+    # map. The two instruments take turns fronting the same slot, so half
+    # the dials on the page were always the wrong half -- and you could set
+    # the rail to 96, flip to the flat map, and watch twelve frames go past
+    # under a control reading 96.
+    #
+    # So there is one set, and it is this one: the rail is the only place on
+    # the page that stays put when the instruments swap. It drives the globe
+    # (_set_satrad_loop) and both flat maps (set_loop_shape), and the player
+    # bar keeps the controls that are about THIS playback -- transport,
+    # scrubber, rocker, ⤓ -- and none that are about the loop's shape.
+    #
+    # Built per rail rather than shared as a widget: a QWidget lives in one
+    # layout at a time, and both pages' rails are on screen in their own
+    # tabs. They are the same SETTING, so every band re-checks itself from
+    # the same three config keys (_sync_loop_dials).
+    #
+    # QPushButtons on purpose: picker-state tracks combos, checks and line
+    # edits, so these add no saved paths -- the config keys are their
+    # persistence.
+    _LOOP_FRAME_RUNGS = (6, 12, 24, 48, 96)
+    _LOOP_STRIDE_RUNGS = (("All", 1), ("2n", 2), ("4n", 4), ("6n", 6),
+                          ("12n", 12))
+
+    def _build_loop_dials(self, v, card):
+        """Add the three loop bands to a rail card's layout."""
         from PyQt6.QtWidgets import QButtonGroup
-        lof = _bold("Choose Number of Frames:")
-        lof.setProperty("nexband", True)
-        v.addWidget(lof)
-        self._loop_frame_btns = {}
-        lrow = _hrow(v, flow=True)
+        sets = self.__dict__.setdefault("_loop_dial_sets", [])
+        frame_btns, stride_btns = {}, {}
+
+        def _band(text):
+            lab = _bold(text)
+            lab.setProperty("nexband", True)
+            v.addWidget(lab)
+            return _hrow(v, flow=True)
+
+        row = _band("Choose Number of Frames:")
         grp_f = QButtonGroup(card)
         grp_f.setExclusive(True)
-        for n in (6, 12, 24, 48, 96):
+        for n in self._LOOP_FRAME_RUNGS:
             b = QPushButton(str(n))
             b.setCheckable(True)
             b.setMinimumWidth(38)
+            b.setToolTip("How many frames the loop plays — the flat map's "
+                         "and the globe's alike.")
             b.setChecked(int(getattr(self, "_satrad_loop_frames", 6)) == n)
             b.clicked.connect(lambda _c=False, n=n:
                               self._set_satrad_loop(frames=n))
             grp_f.addButton(b)
-            lrow.addWidget(b)
-            self._loop_frame_btns[n] = b
-        los = _bold("Choose Frame Interval:")
-        los.setProperty("nexband", True)
-        v.addWidget(los)
-        self._loop_stride_btns = {}
-        srow = _hrow(v, flow=True)
+            row.addWidget(b)
+            frame_btns[n] = b
+
+        row = _band("Choose Frame Interval:")
         grp_s = QButtonGroup(card)
         grp_s.setExclusive(True)
-        for label, sv in (("All", 1), ("2n", 2), ("4n", 4), ("6n", 6),
-                          ("12n", 12)):
+        for label, sv in self._LOOP_STRIDE_RUNGS:
             b = QPushButton(label)
             b.setCheckable(True)
             b.setMinimumWidth(38)
+            b.setToolTip("How many scans apart the frames sit. 'All' plays "
+                         "every one; 2n every other, and so on.")
             b.setChecked(int(getattr(self, "_satrad_loop_stride", 1)) == sv)
             b.clicked.connect(lambda _c=False, sv=sv:
                               self._set_satrad_loop(stride=sv))
             grp_s.addButton(b)
-            srow.addWidget(b)
-            self._loop_stride_btns[sv] = b
+            row.addWidget(b)
+            stride_btns[sv] = b
+
         # ...and the third dial, which is not a dial: HOW FAST the frames
-        # go past. Evan asked for the globe's loop to be "like the flat
-        # loop player, with the settings in the rail", so this is that
-        # player's own control -- a minus, the number, a plus -- and its
-        # own default of ten. Rungs would have been fewer clicks and the
-        # wrong shape: a reader tuning an animation is nudging it until it
-        # reads right, not choosing from a menu of five speeds.
+        # go past. A minus, the number, a plus, and its own default of ten.
+        # Rungs would have been fewer clicks and the wrong shape: a reader
+        # tuning an animation is nudging it until it reads right, not
+        # choosing from a menu of five speeds.
         #
         # It is the one control here that never buys a fetch. Frames and
-        # interval change what the bundle has to CONTAIN, so they mark it
-        # stale; speed changes only how the page plays what it already
-        # holds, and a fetch fired by a speed button would be a bug (see
-        # _set_satrad_loop).
-        lop = _bold("Choose Animation Speed:")
-        lop.setProperty("nexband", True)
-        v.addWidget(lop)
-        prow = _hrow(v, flow=True)
-        fps_tip = ("Frames per second the globe loop plays at; the hold on "
-                   "the newest frame scales with it.")
-        self._loop_fps_label = QLabel(
-            "%d fps" % int(getattr(self, "_satrad_loop_fps", 10)))
+        # interval change what the loop has to CONTAIN; speed changes only
+        # how what is already held is played (see _set_satrad_loop).
+        row = _band("Choose Animation Speed:")
+        fps_tip = ("Frames per second the loop plays at, on the flat map "
+                   "and the globe both; the globe's hold on the newest "
+                   "frame scales with it.")
+        fps_label = QLabel("%d fps" % int(getattr(self, "_satrad_loop_fps", 10)))
         # Tabular figures so 9 fps and 10 fps are the same width: the label
         # sits between two buttons, and proportional digits walk them left
         # and right by a pixel or two on every click.
         try:
-            fnt = self._loop_fps_label.font()
+            fnt = fps_label.font()
             fnt.setFeature(QFont.Tag("tnum"), 1)
-            self._loop_fps_label.setFont(fnt)
+            fps_label.setFont(fnt)
         except Exception:                                    # noqa: BLE001
             pass
-        self._loop_fps_label.setMinimumWidth(52)
-        self._loop_fps_label.setToolTip(fps_tip)
+        fps_label.setMinimumWidth(52)
+        fps_label.setToolTip(fps_tip)
 
         def _fps_btn(text, step):
             b = QPushButton(text)
@@ -19365,32 +19812,82 @@ class WeatherLauncherApp(QMainWindow):
                         fps=int(getattr(self, "_satrad_loop_fps", 10)) + st))
             return b
 
-        prow.addWidget(_fps_btn("−", -1))
-        prow.addWidget(self._loop_fps_label)
-        prow.addWidget(_fps_btn("+", 1))
+        # The three of them as ONE flow item, in a plain box of their own.
+        # Loose in the FlowLayout they came out stacked -- minus, then the
+        # number, then plus, three lines for one control -- because the rail
+        # fit pass relaxes every widget on a flow row to the column's width
+        # and a word-wrapped QLabel between two buttons is enough to make
+        # that stick. Nested, the row sees one item and the box lays its own
+        # three out side by side, which is what a −  10 fps  + is.
+        pod = QWidget()
+        pod_lay = QHBoxLayout(pod)
+        pod_lay.setContentsMargins(0, 0, 0, 0)
+        pod_lay.setSpacing(6)
+        pod_lay.addWidget(_fps_btn("\u2212", -1))
+        pod_lay.addWidget(fps_label)
+        pod_lay.addWidget(_fps_btn("+", 1))
+        pod_lay.addStretch(1)
+        row.addWidget(pod)
+        sets.append({"frames": frame_btns, "stride": stride_btns,
+                     "fps": fps_label})
+        # Handles for the FIRST set built -- the satellite rail's, which is
+        # the one anything reaching for "the loop dials" by name means. Set
+        # once so the radar rail's copy cannot steal them.
+        if not hasattr(self, "_loop_fps_label"):
+            self._loop_frame_btns = frame_btns
+            self._loop_stride_btns = stride_btns
+            self._loop_fps_label = fps_label
 
-        self.sat_bird.setCurrentText(self._DEFAULT_SAT_BIRD)
-        self._on_sat_change()
+    def _sync_loop_dials(self):
+        """Put every rail's bands where the setting actually is."""
+        frames = int(getattr(self, "_satrad_loop_frames", 6))
+        stride = int(getattr(self, "_satrad_loop_stride", 1))
+        fps = int(getattr(self, "_satrad_loop_fps", 10))
+        for d in getattr(self, "_loop_dial_sets", ()):
+            for n, b in d["frames"].items():
+                if b.isChecked() != (n == frames):
+                    b.setChecked(n == frames)
+            for sv, b in d["stride"].items():
+                if b.isChecked() != (sv == stride):
+                    b.setChecked(sv == stride)
+            d["fps"].setText("%d fps" % fps)
+
+    def _push_loop_to_maps(self, frames=None, stride=None, fps=None):
+        """Hand the rail's loop shape to the two flat map panels."""
+        for attr in ("sat_map_panel", "radar_map_panel"):
+            panel = getattr(self, attr, None)
+            setter = getattr(panel, "set_loop_shape", None)
+            if setter is None:
+                continue
+            try:
+                setter(frames=frames, stride=stride, fps=fps)
+            except Exception:                                # noqa: BLE001
+                logging.exception("%s: loop shape rejected", attr)
 
     def _set_satrad_loop(self, frames=None, stride=None, fps=None):
-        """One of the rail's loop controls moved: remember it, and tell the
-        globe.
+        """One of the rail's loop controls moved: remember it, and tell both
+        instruments.
 
-        TWO KINDS OF CONTROL, and the difference is the whole method. Frames
-        and interval describe what the bundle has to CONTAIN, so they change
-        what a fetch would answer: the panel is told what to expect and then
-        woken, and its own staleness check buys the deeper build. Speed
-        describes only how the page plays what it is already holding, so it
-        goes straight at the page and RETURNS WITHOUT WAKING ANYTHING -- a
-        fetch fired by tapping + on an animation would rebuild an hour of
+        BOTH, because there is only one set of these dials now and the flat
+        map and the globe take turns fronting the same slot -- see
+        _build_loop_dials. The flat maps take it through set_loop_shape,
+        which knows to spend a fetch only for a panel somebody can see; the
+        globe takes it the way it always did.
+
+        TWO KINDS OF CONTROL, and the difference is the rest of the method.
+        Frames and interval describe what the loop has to CONTAIN, so they
+        change what a fetch would answer: the globe is told what to expect
+        and then woken, and its own staleness check buys the deeper build.
+        Speed describes only how what is already held is played, so it goes
+        straight at the page and RETURNS WITHOUT WAKING ANYTHING -- a fetch
+        fired by tapping + on an animation would rebuild an hour of
         satellite to play the same frames slightly faster."""
         if fps is not None:
             n = max(1, min(30, int(fps)))
             self._satrad_loop_fps = n
             self._update_config(satrad_loop_fps=n)
-            lab = getattr(self, "_loop_fps_label", None)
-            if lab is not None:
-                lab.setText("%d fps" % n)
+            self._sync_loop_dials()
+            self._push_loop_to_maps(fps=n)
             pane = getattr(self, "satrad_globe", None)
             if pane is not None:
                 pane.set_fps(n)
@@ -19401,6 +19898,8 @@ class WeatherLauncherApp(QMainWindow):
         if stride is not None:
             self._satrad_loop_stride = int(stride)
             self._update_config(satrad_loop_stride=int(stride))
+        self._sync_loop_dials()
+        self._push_loop_to_maps(frames=frames, stride=stride)
         pane = getattr(self, "satrad_globe", None)
         if pane is not None:
             # The ask first, the wake second. A page mid-loop has to hear
@@ -19484,9 +19983,9 @@ class WeatherLauncherApp(QMainWindow):
 
         Secondary, one mode button away: the mosaics the tab used to front —
         NOAA MRMS for the US/territories plus the RainViewer worldwide
-        composite, with the region cascade and Animate row unchanged. World
-        regions run radar_world.py, everything else radar_mrms.py; a
-        map-drawn custom box goes to whichever of the two can cover it."""
+        composite, with the region cascade unchanged. World regions run
+        radar_world.py, everything else radar_mrms.py; a map-drawn custom
+        box goes to whichever of the two can cover it."""
         card = QFrame(); card.setObjectName("Card")
         self.radar_card = card
         v = QVBoxLayout(card); v.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
@@ -19661,21 +20160,28 @@ class WeatherLauncherApp(QMainWindow):
             "self-filters to the region and adds a hazard legend.")
         r1.addWidget(self.radar_wwa)
         r1.addStretch(1)
-        _rad_gen = _btn("Generate", self.on_run_radar, width=90)
-        _rad_gen.setObjectName("NexGo")
-        r1.addWidget(_rad_gen)
+        # Generate moved to the map's ⤓ menu, the same as the satellite
+        # card's — see _wire_map_generate.
 
-        # Row 2: animation controls (same layout as the satellite card)
+        # Row 2: what the picked region's feed actually publishes. This row
+        # used to be the Animation controls -- Animate / Frames / FPS -- and
+        # they went with the satellite card's for the same reason (see
+        # _build_satellite_card): Generate makes the still, the map's player
+        # bar makes the loop. What is kept is the CADENCE, which is not about
+        # animation at all: it is how old the picture you are looking at can
+        # be, and MRMS at two minutes and RainViewer at ten are a different
+        # thing to be reading.
         r2 = _hrow(mv, flow=True)
-        albl = _bold("Animation"); albl.setFixedWidth(74); r2.addWidget(albl)
-        self.radar_animate = _switch("Animate"); r2.addWidget(self.radar_animate)
-        r2.addWidget(QLabel("Frames"))
-        self.radar_frames = _entry(width=52, text="12"); r2.addWidget(self.radar_frames)
-        r2.addWidget(QLabel("FPS"))
-        self.radar_fps = _entry(width=46, text="5"); r2.addWidget(self.radar_fps)
-        self.radar_note = QLabel("(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
+        self.radar_note = QLabel(self._RADAR_CADENCE[False])
         self.radar_note.setObjectName("Muted")
         r2.addWidget(self.radar_note); r2.addStretch(1)
+
+        # The loop dials, the same three the satellite rail carries and the
+        # same setting behind them -- inside the MOSAIC box, because that is
+        # the mode where a loop plays on this page's map and its globe.
+        # NEXRAD mode has its own depth control (the image-count grid) and
+        # swaps this whole box out, so the two are never both up.
+        self._build_loop_dials(mv, card)
 
         # Last session's mode, product and count come back checked (their
         # values were read in _load_settings; buttons are not picker-state
@@ -19869,24 +20375,28 @@ class WeatherLauncherApp(QMainWindow):
                 self._populate_radar_regions(continent, select=key)
                 return
 
+    # What the picked region's radar publishes, and how often. Keyed on
+    # "is this the worldwide composite".
+    _RADAR_CADENCE = {
+        False: "(NOAA MRMS · ~2-min cadence)",
+        True: "(RainViewer worldwide composite · ~10-min cadence)",
+    }
+
     def _on_radar_continent_changed(self, continent):
         self._populate_radar_regions(continent)
 
     def _on_radar_region_changed(self, *_):
         """Gate the MRMS-only controls when a worldwide-composite region is
         selected: RainViewer has no QPE product and NWS warnings are US-only.
-        The note swaps to the composite's cadence/limits so Frames=12 makes
-        sense (RainViewer keeps 13 past frames ≈ 2 h)."""
+        The note swaps to whichever feed is about to be drawn, so how fresh
+        the picture can be is said before it is fetched."""
         if not getattr(self, "radar_note", None):
             return   # card still under construction (initial populate)
         world = self._radar_is_world(self._radar_region_key())
         self.radar_product.setEnabled(not world)
         if getattr(self, "radar_wwa", None):
             self.radar_wwa.setEnabled(not world)
-        self.radar_note.setText(
-            "(RainViewer · 10-min cadence · max 13 frames ≈ 2 h · MP4 auto-saved)"
-            if world else
-            "(MRMS · ~2-min cadence · full-res loop + MP4 auto-saved)")
+        self.radar_note.setText(self._RADAR_CADENCE[bool(world)])
         # Mirror the selection into the embedded map panel's live preview
         # (guarded: the card is built before the panel exists).
         self._sync_radar_panel()
@@ -21568,77 +22078,22 @@ class WeatherLauncherApp(QMainWindow):
         # that failed leaves the menu open, and the cached map may have aged out
         # since it was painted. Check before spending a fetch that would come
         # back "no pass for storm".
-        mw_row = None
         if is_tcweb:
-            mw_row = self._selected_mw_row(product_raw)
             if not self._check_mw_selection(product_raw):
                 return
             plat = self._selected_mw_platform()
             if plat:
                 mw_args += ["--mw-platform", plat]
 
-        if self.sat_animate_switch.isChecked():
-            try:
-                n = int(self.sat_frames.text())
-            except (ValueError, TypeError):
-                n = 12
-            n = max(2, min(72, n))
-            # tcweb animations step back through ONE platform's records by
-            # offset, so a 3-record product can only ever make a 3-frame loop --
-            # asking for 12 renders 9 frames that fail. Clamp to what exists.
-            if is_tcweb and mw_row and mw_row.get("count"):
-                depth = int(mw_row["count"])
-                if depth < 2:
-                    self._info(
-                        "Only one frame available",
-                        f"'{product_raw}' has a single {mw_row['platform']} pass for this "
-                        f"storm, so there's nothing to animate.\n\nTurn Animate off for a "
-                        f"still, or pick a product with more passes (the platform box "
-                        f"shows each bird's frame depth as '…f').")
-                    return
-                if depth < n:
-                    n = depth
-                    self.sat_frames.setText(str(n))
-                    self.sat_mw_status.setText(f"frames clamped to {n} (all there is)")
-                    self.sat_mw_status.setToolTip(
-                        f"{product_raw} has {depth} {mw_row['platform']} pass(es) for this "
-                        f"storm, so the loop is {depth} frames. Asking for more would "
-                        f"render empty frames.")
-                    self._flash_widget(self.sat_frames)
-            try:
-                fps = int(self.sat_fps.text())
-            except (ValueError, TypeError):
-                fps = 5
-            fps = max(1, min(30, fps))
-            safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
-            out_dir = os.path.join(self._out_dir("sat"), f"anim_{region}_{safe_prod}")
-            cmd = [sys.executable, SCRIPT_FILES["sat"], region, prod_pos, out_dir,
-                   "true" if self.glm_switch.isChecked() else "false",
-                   "--frames", str(n), "--fps", str(fps)] + slider_args + mw_args
-            if self.radar_switch.isChecked():
-                cmd.append("--radar")
-            # Simple style rides into every frame, so the loop and its MP4 come
-            # out plain rather than a dozen banners flashing past.
-            if self._selected_sat_style() != "tv":
-                cmd += ["--style", self._selected_sat_style()]
-            if region in self.storm_floater_regions:
-                sid = self._selected_storm_arg()
-                if not sid:
-                    self._info("Pick a storm",
-                               "Type a storm designation (e.g. 09W, 05L, 01E, WP092026) or click "
-                               "'⟳ Storms' and choose one first.")
-                    return
-                cmd += ["--storm", sid, "--basin", self._selected_basin()]
-                if region != "tcweb_floater":
-                    cmd += ["--source", self._selected_source()]
-            self._spawn_job(cmd, want_anim=True)
-            return
-
-        # Stills land in the SAME dated folder the animation run-folders go to
-        # (<OUTPUT>/sat/<YYYYMMDD>/), stamped so nothing overwrites -- so the
-        # preview's "Folder" button opens the output tree, not the cache. sat.py
-        # would otherwise drop its own stamped archive copy there too, hence
-        # --no-archive: this IS the archive.
+        # Generate makes the STILL, and only the still: the loop is the
+        # player bar's ▶ Loop (GIF / MP4) now, off the frames already on
+        # screen. See _build_satellite_card for why one of the two had to go.
+        #
+        # It lands in <OUTPUT>/sat/<YYYYMMDD>/ -- the same dated folder the
+        # CLI's animation run-folders go to -- stamped so nothing overwrites,
+        # so the preview's "Folder" button opens the output tree rather than
+        # the cache. sat.py would otherwise drop its own stamped archive copy
+        # there too, hence --no-archive: this IS the archive.
         safe_prod = "".join(ch for ch in product_raw if ch.isalnum())
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_file = os.path.join(self._out_dir("sat"),
@@ -22551,6 +23006,50 @@ class WeatherLauncherApp(QMainWindow):
     def setup_settings_tab(self):
         page = self._tab_pages["Settings"]
         lay = page.layout()
+
+        # THREE SUB-TABS, NOT ONE STACK OF EIGHT.
+        #
+        # This tab was eight panels in a single column, in the order they were
+        # written rather than any order a user would look for them: it opened
+        # on EUMETSAT credentials -- which matter only if you pull SEVIRI --
+        # and the two settings people actually change (where output goes, and
+        # whether a render is previewed before it is kept) were a thousand
+        # pixels down a scroll nobody knew was there. On a 1000px window you
+        # could see one and a half panels.
+        #
+        # Grouped by what you came here to do:
+        #   General   the app's own behavior -- where things land, what
+        #             happens after a render, what it does in the background
+        #   Keys & AI the bring-your-own-key panels and the model that reads
+        #             your charts, including the offline one
+        #   System    scheduling, version, updates and diagnostics
+        #
+        # Each panel is built below exactly as it was; only the layout it is
+        # added to changed. Panels are assigned to a page at their original
+        # addWidget site, so the construction order and every attribute name
+        # this tab publishes are untouched.
+        self.settings_subtabs = QTabWidget()
+        lay.addWidget(self.settings_subtabs, 1)
+
+        def _settings_page(name):
+            host = QWidget()
+            hl = QVBoxLayout(host)
+            hl.setContentsMargins(0, 0, 0, 0)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            inner = QWidget()
+            il = QVBoxLayout(inner)
+            il.setContentsMargins(PAD_M, PAD_M, PAD_M, PAD_M)
+            il.setSpacing(PAD_L)
+            scroll.setWidget(inner)
+            hl.addWidget(scroll)
+            self.settings_subtabs.addTab(host, name)
+            return il
+
+        _sg = _settings_page("General")
+        _sk = _settings_page("Keys && AI")
+        _ss = _settings_page("System")
+
         frame = QFrame(); frame.setObjectName("Surface")
         frame.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
                             f"border:2px solid {C('accent')}; border-radius:8px; }}")
@@ -22592,7 +23091,7 @@ class WeatherLauncherApp(QMainWindow):
         footer.setObjectName("Faint")
         v.addWidget(footer)
 
-        lay.addWidget(frame)
+        _sk.addWidget(frame)             # Keys & AI; the two AI panels insert above it
 
         # --- Anthropic API key (optional) for AI weather briefings ---
         aframe = QFrame(); aframe.setObjectName("Surface")
@@ -22652,7 +23151,7 @@ class WeatherLauncherApp(QMainWindow):
                          "supplies their own — do not share your key.")
         afooter.setObjectName("Faint")
         av.addWidget(afooter)
-        lay.addWidget(aframe)
+        _sk.insertWidget(0, aframe)       # Keys & AI, first: the key most people set
 
         # --- Local AI model (no key, runs on this machine) ------------------
         lframe = QFrame(); lframe.setObjectName("Surface")
@@ -22716,7 +23215,7 @@ class WeatherLauncherApp(QMainWindow):
                          "template briefings, without it.")
         lfooter.setObjectName("Faint")
         lv.addWidget(lfooter)
-        lay.addWidget(lframe)
+        _sk.insertWidget(1, lframe)       # Keys & AI, under the key it substitutes for
 
         for disp, val in self._AI_BACKENDS.items():
             if val == getattr(self, "ai_backend", "auto"):
@@ -22784,7 +23283,7 @@ class WeatherLauncherApp(QMainWindow):
                          "folder for that run, so a render is never lost.")
         ofooter.setObjectName("Faint")
         ov.addWidget(ofooter)
-        lay.addWidget(oframe)
+        _sg.addWidget(oframe)            # General
         self._refresh_output_status()
 
         # --- Preview before saving ------------------------------------------
@@ -22831,7 +23330,7 @@ class WeatherLauncherApp(QMainWindow):
         sfooter.setObjectName("Faint")
         vv.addWidget(sfooter)
 
-        lay.addWidget(vframe)
+        _sg.addWidget(vframe)            # General
         # Connected after setChecked so restoring the saved value can't fire a save.
         self.preview_first_switch.toggled.connect(self._save_preview_pref)
         self._refresh_scratch_status()
@@ -22873,7 +23372,7 @@ class WeatherLauncherApp(QMainWindow):
                          "deletes what you've already rendered.")
         pfooter.setObjectName("Faint")
         pv.addWidget(pfooter)
-        lay.addWidget(pframe)
+        _sg.addWidget(pframe)            # General
         # Connected after setChecked so restoring the saved value can't fire a save.
         self.prefetch_switch.toggled.connect(self._save_prefetch_pref)
         self._refresh_prefetch_status()
@@ -22907,7 +23406,7 @@ class WeatherLauncherApp(QMainWindow):
         self.batches_status = QLabel("")
         self.batches_status.setObjectName("Faint")
         bv.addWidget(self.batches_status)
-        lay.addWidget(bframe)
+        _ss.addWidget(bframe)            # System
         self._refresh_batches_status()
 
         # --- Version, updates and diagnostics -------------------------------
@@ -23001,11 +23500,12 @@ class WeatherLauncherApp(QMainWindow):
         self.diag_btn.setEnabled(fb_diag is not None)
         drow.addWidget(self.diag_btn)
         drow.addStretch(1)
-        lay.addWidget(uframe)
+        _ss.addWidget(uframe)            # System
         # Connected after setChecked so restoring the saved value can't fire a save.
         self.update_check_switch.toggled.connect(self._save_update_check_pref)
 
-        lay.addStretch(1)
+        for _pg in (_sg, _sk, _ss):
+            _pg.addStretch(1)
 
         # Every explanatory paragraph on this tab WRAPS. Written as one long
         # line apiece, they set the page's minimum width to the longest
@@ -23014,7 +23514,12 @@ class WeatherLauncherApp(QMainWindow):
         # any normal screen. A paragraph is content; it should reflow to the
         # window, not size it. (Rows are left out: their labels are short and a
         # wrapping label beside a fixed-width field fights the row's height.)
-        for lab in frame.parentWidget().findChildren(QLabel):
+        # Walk the whole sub-tab stack, not one panel's parent: since the
+        # panels were split across General / Keys & AI / System, `frame`'s
+        # parent is only the Keys & AI page, and the paragraphs on the other
+        # two pages would keep their one-line width and push those pages back
+        # out to ~1550px -- the exact thing this sweep exists to prevent.
+        for lab in self.settings_subtabs.findChildren(QLabel):
             if len(lab.text()) > 110 and not lab.wordWrap():
                 if isinstance(lab.parentWidget(), QWidget) and \
                         lab.parentWidget().objectName() == "Row":
@@ -24024,17 +24529,19 @@ class WeatherLauncherApp(QMainWindow):
         v.addLayout(head)
 
         D = fb_pickmap_data
+        # NO CHIP STRIP. The panel can draw a row of buttons, one per mode,
+        # and it used to: a chip per sub-tab, which opened that sub-tab. But
+        # the sub-tab strip is forty pixels above it, so the tab names were on
+        # screen twice -- once as tabs, once as chips in caps -- and the chips
+        # did nothing the tabs did not. What the chips DID carry that the tabs
+        # did not was a hover line saying what lives on each one; that moves
+        # onto the tabs themselves (see the addTab loop), so the readout
+        # survives and the second strip does not.
         panel = fb_pickmap.PickMapPanel(
-            D.SPECIALTY_EXTENT, chips=list(D.SPECIALTY_MODES),
-            zoomable=False, grat=30)
+            D.SPECIALTY_EXTENT, chips=[], zoomable=False, grat=30)
         panel.setFixedHeight(330)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding,
                             QSizePolicy.Policy.Fixed)
-        panel.set_chip_tips(D.CHIP_TIPS)
-        # A chip click round-trips through the sub-tab strip (chip -> setCurrent
-        # -> currentChanged -> _apply_specialty_mode), so the chips and the
-        # real tab state cannot disagree.
-        panel.chipClicked.connect(self._specialty_goto)
         panel.map.picked.connect(self._on_specialty_picked)
         panel.map.pointPicked.connect(self._on_specialty_point)
         panel.map.detailRequested.connect(self._on_specialty_detail)
@@ -25701,8 +26208,11 @@ class WeatherLauncherApp(QMainWindow):
             host.layout().addWidget(panel, 1)
             panel.show()
         # The boxes belong to the INSTRUMENT, so they follow the page even
-        # when the widget did not have to move.
+        # when the widget did not have to move. So does what ⤓ Generate
+        # would render — the two pages make different products.
         self._push_satrad_sectors()
+        if hasattr(panel, "sync_generate"):
+            panel.sync_generate()
 
     def _set_satrad_view(self, mode, save=True):
         """'globe' or 'map': which instrument fronts the Satellite and
@@ -25912,12 +26422,53 @@ class WeatherLauncherApp(QMainWindow):
             if isinstance(kid, QLabel):
                 kid.installEventFilter(self)
 
+    def _rehome_run_row(self, old, new):
+        """Move any Generate-bar registration from `old` onto `new`.
+
+        _fit_specialty_rails folds a tag-less overflow row into the block
+        above it and destroys the empty shell. But a product whose controls
+        span two _hrow calls registers the SECOND one -- that is simply the
+        row the _register_run_row call happens to sit after -- so the registry
+        was left holding a deleted widget for Aviation's Cross-section and
+        Tropical's Meso model.
+
+        It survived every GUI test because Qt only reaps a deleteLater()
+        inside a real event loop: QApplication.processEvents() does not
+        deliver DeferredDelete, so under pytest those two rows stayed alive.
+        In the running app they did not, and eventFilter -- which walks every
+        registered row on every mouse press -- raised RuntimeError out of a Qt
+        event handler on the first click anywhere in Specialty Plots.
+
+        Re-point the registry at the block the controls actually live in now,
+        and give that block the event filter the old row was carrying."""
+        if not self._run_rows:
+            return
+        moved = False
+        for _tab, rows in self._run_rows.items():
+            for i, (row, label, fn, gate) in enumerate(rows):
+                if row is old:
+                    rows[i] = (new, label, fn, gate)
+                    moved = True
+        if not moved:
+            return
+        new.installEventFilter(self)
+        for kid in new.findChildren(QLabel):
+            kid.installEventFilter(self)
+
     def eventFilter(self, obj, ev):
         if ev.type() == QEvent.Type.MouseButtonPress:
             for tab, rows in (self._run_rows or {}).items():
                 for i, (row, _lab, _fn, _gate) in enumerate(rows):
-                    if obj is row or (row is not None
-                                      and row.isAncestorOf(obj)):
+                    if row is None:
+                        continue
+                    try:
+                        hit = obj is row or row.isAncestorOf(obj)
+                    except RuntimeError:
+                        # A row destroyed under us. Never let that abort the
+                        # click -- this filter runs for every mouse press in
+                        # the window, so raising here takes the app down.
+                        continue
+                    if hit:
                         self._set_active_run_row(tab, i)
                         return False        # never consume; the row still works
         return super().eventFilter(obj, ev)
@@ -25930,10 +26481,13 @@ class WeatherLauncherApp(QMainWindow):
         for i, (row, _lab, _fn, _gate) in enumerate(rows):
             if row is None:
                 continue
-            row.setProperty("activeRow", i == idx)
-            # A dynamic property does not restyle by itself.
-            row.style().unpolish(row)
-            row.style().polish(row)
+            try:
+                row.setProperty("activeRow", i == idx)
+                # A dynamic property does not restyle by itself.
+                row.style().unpolish(row)
+                row.style().polish(row)
+            except RuntimeError:
+                continue                    # destroyed row; skip, never raise
         self._sync_run_bar(tab)
 
     def _sync_run_bar(self, tab):
@@ -26378,6 +26932,10 @@ class WeatherLauncherApp(QMainWindow):
                         continue
                     if prev is not None and not fb_railform.starts_titled(w):
                         fb_railform.merge_into(prev, w)
+                        # The block on screen is `prev` now. Anything still
+                        # naming `w` is holding a widget we are about to
+                        # destroy -- see _rehome_run_row.
+                        self._rehome_run_row(w, prev)
                         lay.removeWidget(w)
                         w.setParent(None)
                         w.deleteLater()
@@ -26415,8 +26973,8 @@ class WeatherLauncherApp(QMainWindow):
         # beside them taking the whole height, the way Mesoanalysis and
         # Satellite & Radar are laid out.
         #
-        # WHY THIS SHAPE. Seven of the eight sub-tabs are four rows or fewer
-        # (Space & Astro is four, Windrose and Snow are one), so a full-width
+        # WHY THIS SHAPE. Six of the seven sub-tabs are four rows or fewer
+        # (Space & Astro is four, Snow is one), so a full-width
         # page spends most of its height on nothing while the shared map is
         # letterboxed into a 330px strip above it. A rail puts each row at a
         # readable width, drops Generate directly under the controls it runs
@@ -26427,7 +26985,7 @@ class WeatherLauncherApp(QMainWindow):
         # height and small enough to prove the reflow. Tropical is thirteen
         # rows and several of them are wide; it wants its own pass.
         self._specialty_rail_tabs = ("Tropical", "Aviation", "Meteograms",
-                                     "Windrose", "Space & Astro", "Climate",
+                                     "Space & Astro", "Climate",
                                      "Hydrology", "Snow")
         # TWO REGISTRIES, and the difference matters.
         #
@@ -26453,12 +27011,19 @@ class WeatherLauncherApp(QMainWindow):
         self._specialty_rail_cards = {}
         self._specialty_rail_scrolls = {}
         self._specialty_rail_outers = {}
-        for name in ("Tropical", "Aviation", "Meteograms", "Windrose",
+        for name in ("Tropical", "Aviation", "Meteograms",
                      "Space & Astro", "Climate", "Hydrology", "Snow"):
             sp = QWidget()
             if name in self._specialty_rail_tabs:
                 sub_pages[name] = self._build_specialty_rail(sp, name)
                 sub.addTab(sp, name.replace("&", "&&"))
+                # The hover readout the hub's chip strip used to carry. The
+                # chips are gone (see _build_specialty_picker_panel); the line
+                # that said what each one holds belongs on the tab it
+                # describes.
+                _tip = fb_pickmap_data.CHIP_TIPS.get(name) if fb_pickmap_data else None
+                if _tip:
+                    sub.setTabToolTip(sub.count() - 1, _tip)
                 continue
             spl = QVBoxLayout(sp)
             spl.setContentsMargins(6, 6, 6, 6)
@@ -26504,8 +27069,16 @@ class WeatherLauncherApp(QMainWindow):
         self.skewt_fhr = _entry("FHR", width=50); self.skewt_fhr.setEnabled(False)
         r.addWidget(self.skewt_fhr)
         r.addStretch(1)
-        r.addWidget(_btn("Plot", self.on_run_skewt, width=50))
         self.skewt_type.currentTextChanged.connect(self.toggle_skewt_fields)
+        # Runs from the shared bar under the display like the other 28 rail
+        # rows. It used to be the one exception -- an inline 50px button
+        # saying "Plot", the only place in the app that word was a run verb --
+        # and because the row was never registered, clicking it did not move
+        # the bar: Aviation opens on row 0, so the button under a page whose
+        # first row is Skew-T went on saying "Generate Cross-section".
+        # Registered first, so it IS row 0 and the bar opens naming it.
+        self._register_run_row("Aviation", r.parentWidget(), "Skew-T",
+                               self.on_run_skewt)
         # Named so a site picked off the Aviation globe can flash the row it
         # just aimed, the way a hazard flashes the AIR/SIGMET row.
         self._specialty_named_rows["skewt"] = r.parentWidget()
@@ -27071,8 +27644,15 @@ class WeatherLauncherApp(QMainWindow):
                                self.on_run_gefs_plume)
         self._specialty_named_rows["gefs_plume"] = r.parentWidget()
 
-        # --- Windrose ---
-        wind = sub_pages["Windrose"]
+        # --- Windrose (lives on Meteograms) ---
+        # A whole sub-tab for one row, and the only one of the eight whose
+        # map mode was empty -- no boxes, no discs, no point mode -- so the
+        # tab was a single row of pickers beside a world map that did
+        # nothing. It belongs with the meteograms: all four are "one station,
+        # plotted over time", and the wind rose is simply the climatological
+        # end of that range. Kept as its own titled block, so nothing about
+        # the row itself changed.
+        wind = sub_pages["Meteograms"]
         r = _hrow(wind, flow=True)
         r.addWidget(_bold("Windrose"))
         self.windrose_icao = _entry("ICAO", width=70); r.addWidget(self.windrose_icao)
@@ -27091,7 +27671,7 @@ class WeatherLauncherApp(QMainWindow):
         self.windrose_storm = _entry("Storm", width=85); r.addWidget(self.windrose_storm)
         self.windrose_year = _entry("Year", width=55); r.addWidget(self.windrose_year)
         r.addStretch(1)
-        self._register_run_row("Windrose", r.parentWidget(), "Windrose",
+        self._register_run_row("Meteograms", r.parentWidget(), "Windrose",
                                self.on_run_windrose)
 
         # NOTE: the circumpolar "Polar" overview charts (antarctica_polar.py /
@@ -29879,6 +30459,37 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         h.addStretch(1)
         h.addWidget(_btn("Check", self.on_adeck_check, width=76))
 
+        # CARD ORDER IS SET HERE, not by the order they are written above.
+        #
+        # Written order put the five desk calculators in the middle of the
+        # tab, which pushed Watches and Housekeeping about four viewport
+        # heights down -- so the two cards that answer "is the machine still
+        # healthy" and "is my threshold tripped" were the two nobody scrolled
+        # to, behind arithmetic that takes four milliseconds. The observation
+        # and text products people actually open this tab for stay first; the
+        # calculators go last, where a long scroll costs nothing because you
+        # came looking for them by name.
+        order = ("Aviation", "National Weather Service text", "Marine",
+                 "Upper air & data feeds", "Watches", "Housekeeping",
+                 "Weather calculator", "Wind components",
+                 "Position & navigation", "Time & date-time groups",
+                 "Unit converter")
+        by_title = {}
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            hdr = w.findChild(QLabel, "Header") if w is not None else None
+            if hdr is not None:
+                by_title[hdr.text().strip()] = w
+        for pos, title in enumerate(order):
+            w = by_title.get(title)
+            if w is not None:
+                lay.removeWidget(w)
+                lay.insertWidget(pos, w)
+        missing = set(by_title) - set(order)
+        if missing:                     # a card added later and not ordered
+            logging.warning("Utilities card not in the order list: %s",
+                            ", ".join(sorted(missing)))
+
         lay.addStretch(1)
 
     def on_run_metar(self):
@@ -29949,26 +30560,12 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         # NWS warning overlay (radar_mrms defaults it on; pass --no-wwa when off).
         if not (getattr(self, "radar_wwa", None) and self.radar_wwa.isChecked()):
             extra += ["--no-wwa"]
-        if self.radar_animate.isChecked():
-            try:
-                n = int(self.radar_frames.text())
-            except (ValueError, TypeError):
-                n = 12
-            n = max(2, min(72, n))
-            try:
-                fps = int(self.radar_fps.text())
-            except (ValueError, TypeError):
-                fps = 5
-            fps = max(1, min(30, fps))
-            out_dir = os.path.join(self._out_dir("radar_mrms"), f"anim_radar_{tag}_{product}")
-            cmd = [sys.executable, script, region, "--product", product, *extra,
-                   "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
-            self._spawn_job(cmd, want_anim=True)
-        else:
-            out = os.path.join(self._out_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
-            cmd = [sys.executable, script, region, "--product", product, *extra,
-                   "--out", out]
-            self._spawn_job(cmd, output_image_name=out)
+        # The still, and only the still -- the loop is the map's own ▶ Loop
+        # (GIF / MP4). radar_mrms.py keeps --animate for the CLI and the rotas.
+        out = os.path.join(self._out_dir("radar_mrms"), f"radar_mrms_{tag}_{product}.png")
+        cmd = [sys.executable, script, region, "--product", product, *extra,
+               "--out", out]
+        self._spawn_job(cmd, output_image_name=out)
 
     def _nexrad_panel_reload(self, force=False, warm=False):
         """Load the rail's picked site/product/count into the NEXRAD pane —
@@ -30136,35 +30733,17 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         only; no --product/--wwa flags (there is no worldwide QPE, and NWS
         warnings stop at the US border). `extent` carries a box the map drew
         outside the MRMS mosaics — same --extent contract as radar_mrms.py.
-        Same animate contract as the MRMS branch too, but frames cap at
-        RainViewer's 13-deep history."""
+        Same still-only contract as the MRMS branch."""
         script = SCRIPT_FILES["radar_world"]
         extra, tag = [], region
         if extent:
             tag = re.sub(r'[^A-Za-z0-9_.¼-]+', '_',
                          (label or "custom")).strip('_').lower() or "custom"
             extra = ["--extent", *[f"{v:.2f}" for v in extent], "--label", tag]
-        if self.radar_animate.isChecked():
-            try:
-                n = int(self.radar_frames.text())
-            except (ValueError, TypeError):
-                n = 12
-            n = max(2, min(13, n))
-            try:
-                fps = int(self.radar_fps.text())
-            except (ValueError, TypeError):
-                fps = 5
-            fps = max(1, min(30, fps))
-            out_dir = os.path.join(self._out_dir("radar_world"),
-                                   f"anim_radar_world_{tag}")
-            cmd = [sys.executable, script, region, *extra,
-                   "--animate", "--frames", str(n), "--fps", str(fps), "--out", out_dir]
-            self._spawn_job(cmd, want_anim=True)
-        else:
-            out = os.path.join(self._out_dir("radar_world"),
-                               f"radar_world_{tag}.png")
-            cmd = [sys.executable, script, region, *extra, "--out", out]
-            self._spawn_job(cmd, output_image_name=out)
+        out = os.path.join(self._out_dir("radar_world"),
+                           f"radar_world_{tag}.png")
+        cmd = [sys.executable, script, region, *extra, "--out", out]
+        self._spawn_job(cmd, output_image_name=out)
 
     def on_run_alerts(self):
         state = self.alerts_state.text().strip()
@@ -30920,6 +31499,14 @@ if __name__ == "__main__":
     # missing or broken) this is the original cold start.
     app = QApplication.instance() or QApplication(sys.argv)
     app.setWindowIcon(_app_icon())
+    # Ctrl-C and `kill` now close FrostByte rather than being swallowed —
+    # and, if the GUI thread is too wedged to act on that, end it anyway
+    # after a grace period with every thread's stack written to the log.
+    if fb_watchdog is not None:
+        try:
+            fb_watchdog.install_signals(app)
+        except Exception as _wd_err:                          # noqa: BLE001
+            print(f"signal handler skipped: {_wd_err}", file=sys.stderr)
     if _BOOT:
         _BOOT.step("Building the workspace…", 0.38,
                    "WeatherLauncherApp · tab widgets · product catalog · "

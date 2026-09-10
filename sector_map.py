@@ -12,9 +12,8 @@ The satellite + radar pickers also exist as always-on embedded panels
 (SatSectorMapPanel / RadarMapPanel) for the GUI's Satellite & Radar tab:
 same scene, but picks fire a callback instead of closing, live fetches wait
 for first show, there is no separate preview pane — the live imagery IS the
-map — and, with Generate-on-pick off, a pick drills the map into the zone it
-named (reframed on that box, loop refetched at its own extent) instead of only
-lighting its box. Resting the cursor on a box does that same drill without the
+map — and a pick drills the map into the zone it named (reframed on that box,
+loop refetched at its own extent) instead of only lighting its box. Resting the cursor on a box does that same drill without the
 click (Preview-on-hover), which is the only way to see what a 1000-km meso
 floater or one of the stacked SPC sectors actually holds; ← steps back out.
 
@@ -59,8 +58,9 @@ from io import BytesIO
 
 from PyQt6.QtCore import (Qt, QRect, QRectF, QPointF, QObject, QTimer,
                           pyqtSignal)
-from PyQt6.QtGui import (QBrush, QColor, QPainter, QPen, QPixmap, QFont,
-                        QFontMetricsF, QCursor, QPainterPath, QPolygonF)
+from PyQt6.QtGui import (QAction, QBrush, QColor, QImage, QPainter, QPen,
+                        QPixmap, QFont, QFontMetricsF, QCursor, QPainterPath,
+                        QPolygonF)
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsPolygonItem,
@@ -415,8 +415,8 @@ def _box_frac_inside(box, region):
 # ---------------------------------------------------------------------------
 # The drilled-in level: one box's own frame.
 #
-# A pick with Generate-on-pick off reframes the map on that box and refetches
-# the loop there, and SIZING it is the whole trick. The region views run at
+# A pick reframes the map on that box and refetches the loop there, and
+# SIZING it is the whole trick. The region views run at
 # 24 px/deg -- COARSER than the imagery draped on them: SLIDER's deepest CONUS
 # tiles are the 2 km ABI grid (~55 px/deg at mid-latitudes) and RainViewer's are
 # about 1 km, so a sector drawn 8 deg wide inside a 60-deg region frame throws
@@ -2055,6 +2055,7 @@ class MapPlayerControls(QFrame):
     - Speed selector (1x, 2x, 4x, 8x)
     - Loop Mode (🔁 Loop / 🔀 Rocker-bounce)
     - Readout label: Frame X/Y · Timestamp
+    - ⤓ — everything that LEAVES this pane, in one menu (see enable_generate)
     """
 
     sig_play_toggled = pyqtSignal(bool)
@@ -2063,8 +2064,9 @@ class MapPlayerControls(QFrame):
     sig_frames_count_changed = pyqtSignal(int)
     sig_stride_changed = pyqtSignal(int)
     sig_save_requested = pyqtSignal(str)     # "frame" | "gif" | "mp4"
+    sig_generate_requested = pyqtSignal()    # the rail's old Generate
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, loop_dials=True):
         super().__init__(parent)
         self.setObjectName("Surface")
         self.setStyleSheet(
@@ -2138,31 +2140,44 @@ class MapPlayerControls(QFrame):
         )
         lay.addWidget(self.scrubber, 1)
 
-        # Playable Frame Count Selector: 6, 12, 24, 48, 96
-        self.combo_frames = QComboBox()
-        self.combo_frames.setToolTip("Playable frame loop depth (6, 12, 24, 48, 96 frames)")
-        self.combo_frames.setStyleSheet(combo_style)
-        for count in [6, 12, 24, 48, 96]:
-            self.combo_frames.addItem(f"{count} f", count)
-        self.combo_frames.setCurrentIndex(1)  # Default 12 frames
-        lay.addWidget(self.combo_frames)
-
-        # Frame Interval / Stride Selector: all, 2n, 4n, 6n, 12n
-        self.combo_stride = QComboBox()
-        self.combo_stride.setToolTip("Frame interval (all, 2n, 4n, 6n, 12n)")
-        self.combo_stride.setStyleSheet(combo_style)
-        for label, val in [("all", 1), ("2n", 2), ("4n", 4), ("6n", 6), ("12n", 12)]:
-            self.combo_stride.addItem(label, val)
-        self.combo_stride.setCurrentIndex(0)  # Default 'all'
-        lay.addWidget(self.combo_stride)
-
+        # HOW DEEP, HOW FAR APART, HOW FAST -- or nothing, when somebody
+        # else owns those three.
+        #
+        # In a standalone picker dialog this bar is the only thing on
+        # screen, so the dials belong here. Embedded in the Satellite &
+        # Radar tab they do not: the rail carries one set of them (see
+        # WeatherLauncherApp._build_loop_dials) and that set drives BOTH
+        # the flat map and the globe, which take turns fronting the same
+        # pane. Two sets of the same three settings, one of them hidden
+        # whenever the other instrument is up, is how you end up looking
+        # at a 12-frame loop while a control that says 48 is on screen.
         self.speeds = [(1000, "1x"), (500, "2x"), (250, "4x"), (125, "8x")]
         self.speed_idx = 2  # default 4x (250 ms / 4 fps)
-        self.btn_speed = QPushButton(self.speeds[self.speed_idx][1])
-        self.btn_speed.setToolTip("Playback speed (cycles 1x, 2x, 4x, 8x)")
-        self.btn_speed.setStyleSheet(btn_style)
-        self.btn_speed.setFixedWidth(34)
-        lay.addWidget(self.btn_speed)
+        self.combo_frames = self.combo_stride = self.btn_speed = None
+        if loop_dials:
+            # Playable Frame Count Selector: 6, 12, 24, 48, 96
+            self.combo_frames = QComboBox()
+            self.combo_frames.setToolTip("Playable frame loop depth (6, 12, 24, 48, 96 frames)")
+            self.combo_frames.setStyleSheet(combo_style)
+            for count in [6, 12, 24, 48, 96]:
+                self.combo_frames.addItem(f"{count} f", count)
+            self.combo_frames.setCurrentIndex(1)  # Default 12 frames
+            lay.addWidget(self.combo_frames)
+
+            # Frame Interval / Stride Selector: all, 2n, 4n, 6n, 12n
+            self.combo_stride = QComboBox()
+            self.combo_stride.setToolTip("Frame interval (all, 2n, 4n, 6n, 12n)")
+            self.combo_stride.setStyleSheet(combo_style)
+            for label, val in [("all", 1), ("2n", 2), ("4n", 4), ("6n", 6), ("12n", 12)]:
+                self.combo_stride.addItem(label, val)
+            self.combo_stride.setCurrentIndex(0)  # Default 'all'
+            lay.addWidget(self.combo_stride)
+
+            self.btn_speed = QPushButton(self.speeds[self.speed_idx][1])
+            self.btn_speed.setToolTip("Playback speed (cycles 1x, 2x, 4x, 8x)")
+            self.btn_speed.setStyleSheet(btn_style)
+            self.btn_speed.setFixedWidth(34)
+            lay.addWidget(self.btn_speed)
 
         self.rocker_mode = False
         self.btn_mode = QPushButton("🔁")
@@ -2171,15 +2186,16 @@ class MapPlayerControls(QFrame):
         self.btn_mode.setFixedWidth(30)
         lay.addWidget(self.btn_mode)
 
-        # KEEP WHAT IS ON THE SCREEN. Everything else in this bar is about
+        # EVERYTHING THAT LEAVES THIS PANE. The rest of the bar is about
         # looking; this is the one control that takes something away with
         # you, so it sits at the end of the row rather than among the
         # transport keys where it would be pressed by accident.
         #
-        # A menu rather than a plain button because "download" is genuinely
-        # two questions on an animation player -- the frame you are looking
-        # at, or the whole loop -- and guessing one of them wrong means the
-        # reader waits out an encode for the wrong thing.
+        # A menu rather than a plain button because "take it with me" is
+        # genuinely several questions on an animation player -- the frame
+        # you are looking at, the whole loop, or the full rendered product
+        # -- and guessing one of them wrong means the reader waits out an
+        # encode for the wrong thing.
         self.btn_save = QPushButton("⤓")
         self.btn_save.setToolTip("Save the current frame, or the whole loop")
         self.btn_save.setStyleSheet(btn_style)
@@ -2188,6 +2204,10 @@ class MapPlayerControls(QFrame):
         # the transport keys use the two sit on top of each other.
         self.btn_save.setFixedWidth(42)
         self._save_menu = QMenu(self)
+        # Filled in by enable_generate() when an owner has a full render to
+        # offer; the standalone dialogs have none and keep the three quick
+        # saves on their own, unsectioned.
+        self.act_generate = None
         self.act_save_frame = self._save_menu.addAction("This frame (PNG)")
         self.act_save_gif = self._save_menu.addAction("The loop (animated GIF)")
         self.act_save_mp4 = self._save_menu.addAction("The loop (MP4)")
@@ -2209,13 +2229,73 @@ class MapPlayerControls(QFrame):
         self.btn_last.clicked.connect(lambda: self.sig_frame_changed.emit(self.scrubber.maximum()))
         self.btn_prev.clicked.connect(self._step_prev)
         self.btn_next.clicked.connect(self._step_next)
-        self.btn_speed.clicked.connect(self._cycle_speed)
         self.btn_mode.clicked.connect(self._toggle_mode)
-        self.combo_frames.currentIndexChanged.connect(self._on_frames_count_changed)
-        self.combo_stride.currentIndexChanged.connect(self._on_stride_changed)
+        if loop_dials:
+            self.btn_speed.clicked.connect(self._cycle_speed)
+            self.combo_frames.currentIndexChanged.connect(self._on_frames_count_changed)
+            self.combo_stride.currentIndexChanged.connect(self._on_stride_changed)
         self.scrubber.valueChanged.connect(self._on_scrubber_changed)
 
         self._playing = False
+
+    # -- the full product, on the same menu ---------------------------------
+    def enable_generate(self, label="Generate the full product…", tip=""):
+        """Put the owner's Generate at the top of the ⤓ menu.
+
+        WHY IT MOVED HERE. It used to be an accent button at the top of the
+        rail, three feet of screen away from the picture it renders and one
+        of two unrelated ways to end up with a file -- the rail's, which
+        makes the finished product, and this menu's, which keeps what is on
+        the screen. A reader who wants "this, as a file" had to know which
+        of the two was the one that gives it to them.
+
+        They are the same question asked at two qualities, so they are one
+        menu now: the product at the top, the quick saves under it, with
+        what each one costs said in the item's own words.
+
+        Idempotent -- calling it again only re-labels, so a panel whose
+        product changes underneath it (still vs. animation) can keep the
+        item honest without rebuilding the menu.
+        """
+        if self.act_generate is not None:
+            self.act_generate.setText(label)
+            if tip:
+                self.act_generate.setToolTip(tip)
+            return
+        first = (self._save_menu.actions() or [None])[0]
+        act = QAction(label, self)
+        if tip:
+            act.setToolTip(tip)
+        act.triggered.connect(lambda: self.sig_generate_requested.emit())
+        # Sections rather than a bare separator: the two halves of this menu
+        # differ in KIND, not in degree -- one spends a render and files a
+        # product, the other writes what is already on screen -- and a
+        # reader meeting the menu for the first time needs that said, not
+        # inferred from a rule between two groups of items.
+        self._save_menu.insertAction(first, act)
+        self._save_menu.insertSection(first, "Keep what's on screen")
+        self._save_menu.insertSection(act, "Make the product")
+        self.act_generate = act
+        # The button says so too. An unlabeled ⤓ was fine while the menu
+        # held three ways to save a screenshot; it is not fine as the only
+        # door to Generate, which is the one control on this page a
+        # forecaster comes looking for by name.
+        self.btn_save.setText("⤓ Generate")
+        self.btn_save.setFixedWidth(104)
+        # ...and it wears the accent the rail's button wore, for the same
+        # reason: it is the one key on this bar that makes something.
+        self.btn_save.setStyleSheet(
+            f"QPushButton {{ background:{PAL['cyan']}; color:#000000; "
+            f"font-weight:bold; font-size:12px; border-radius:4px; "
+            f"padding:2px 6px; }}"
+            f"QPushButton:hover {{ background:#ffffff; color:#000000; }}"
+            f"QPushButton::menu-indicator {{ subcontrol-position: right "
+            f"center; subcontrol-origin: padding; right: 4px; }}")
+        self.btn_save.setToolTip(
+            "Everything that leaves this pane: Generate renders the full "
+            "product and files it in the output tree (and the product "
+            "window), or keep what is on screen right now — this frame, "
+            "or the whole loop as a GIF or an MP4.")
 
     def _toggle_play(self):
         self._playing = not self._playing
@@ -2226,14 +2306,51 @@ class MapPlayerControls(QFrame):
         self._playing = playing
         self.btn_play.setText("❚❚" if self._playing else "▶")
 
+    # -- how far a step moves ----------------------------------------------
+    @property
+    def stride(self):
+        """Frames per ◄ / ► step. Off the combo when this bar has one; off
+        the value the owner last pushed in when the rail owns the dials."""
+        if self.combo_stride is not None:
+            return self.combo_stride.currentData() or 1
+        return max(1, int(getattr(self, "_stride", 1)))
+
+    def set_loop_shape(self, frames=None, stride=None, interval_ms=None):
+        """Show what somebody else's dials are set to.
+
+        Display only -- the caller has already applied it. The bar with no
+        dials of its own still has to STEP by the interval the rail chose,
+        which is what `_stride` is for; frames and speed it only needs to
+        not contradict, and with the combos gone there is nothing here to
+        contradict them with."""
+        if stride is not None:
+            self._stride = max(1, int(stride))
+            if self.combo_stride is not None:
+                i = self.combo_stride.findData(self._stride)
+                if i >= 0:
+                    self.combo_stride.blockSignals(True)
+                    self.combo_stride.setCurrentIndex(i)
+                    self.combo_stride.blockSignals(False)
+        if frames is not None and self.combo_frames is not None:
+            i = self.combo_frames.findData(int(frames))
+            if i >= 0:
+                self.combo_frames.blockSignals(True)
+                self.combo_frames.setCurrentIndex(i)
+                self.combo_frames.blockSignals(False)
+        if interval_ms is not None and self.btn_speed is not None:
+            best = min(range(len(self.speeds)),
+                       key=lambda k: abs(self.speeds[k][0] - int(interval_ms)))
+            self.speed_idx = best
+            self.btn_speed.setText(self.speeds[best][1])
+
     def _step_prev(self):
-        stride = self.combo_stride.currentData() or 1
+        stride = self.stride
         cur = self.scrubber.value()
         nxt = max(0, cur - stride)
         self.sig_frame_changed.emit(nxt)
 
     def _step_next(self):
-        stride = self.combo_stride.currentData() or 1
+        stride = self.stride
         cur = self.scrubber.value()
         nxt = min(self.scrubber.maximum(), cur + stride)
         self.sig_frame_changed.emit(nxt)
@@ -2284,6 +2401,23 @@ _HINT = ("Hover a sector to light it up · click to select · right-click for "
 class _BaseMapDialog(QDialog):
     """Shared chrome: readout bar, graphics view, side-sector column,
     generate-now checkbox. Subclasses fill the scene via _rebuild()."""
+
+    # Whether this picker offers "…immediately on pick".
+    #
+    # TRUE for the MODAL pickers, where it is the whole shape of the thing: a
+    # station map opens, you click a site, it closes, and the checkbox is how
+    # you say whether the click was "put that ICAO in the box" or "put it in
+    # the box and run it". There is nowhere else to press Generate from —
+    # the dialog is gone.
+    #
+    # FALSE for the embedded Satellite & Radar panels, which are not modal
+    # and never close: see _EmbeddedMixin.
+    wants_generate_chk = True
+
+    # Whether the player bar carries its own frames / interval / speed dials.
+    # Same split, same reason: a standalone picker has nowhere else to put
+    # them, an embedded panel has the tab's rail (see _EmbeddedMixin).
+    wants_loop_dials = True
 
     # -- where did I just right-click, and who answers for it ---------------
     def scene_to_lonlat(self, pos):
@@ -2421,11 +2555,12 @@ class _BaseMapDialog(QDialog):
 
         bottom = QHBoxLayout()
         self.bottom_row = bottom      # the panels insert their own toggles here
-        self.generate_chk = QCheckBox("Generate immediately on pick")
         # Background workers poll this so they stop once the dialog is gone.
         self._alive = True
-        self.generate_chk.setChecked(True)
-        bottom.addWidget(self.generate_chk)
+        if self.wants_generate_chk:
+            self.generate_chk = QCheckBox("Generate immediately on pick")
+            self.generate_chk.setChecked(True)
+            bottom.addWidget(self.generate_chk)
         bottom.addStretch(1)
         # Starts gray: the view fits itself on show, so until the user zooms
         # or pans there is nothing for Fit to undo.
@@ -2447,7 +2582,12 @@ class _BaseMapDialog(QDialog):
 
     @property
     def generate_now(self):
-        return self.generate_chk.isChecked()
+        """Did the pick that just happened also order a render?
+
+        Always no where there is no checkbox to ask -- the embedded panels
+        never render on a pick at all (see _EmbeddedMixin.accept)."""
+        chk = getattr(self, "generate_chk", None)
+        return bool(chk is not None and chk.isChecked())
 
     # -- callbacks from scene items -------------------------------------
     def on_hover(self, item):
@@ -2741,7 +2881,8 @@ class _BaseMapDialog(QDialog):
     def _install_caption(self):
         """Add the player control bar and source/timestamp line, directly above
         the bottom button row (always the last item in the outer layout)."""
-        self.player_bar = MapPlayerControls(self)
+        self.player_bar = MapPlayerControls(
+            self, loop_dials=self.wants_loop_dials)
         self.preview_cap = QLabel("")
         self.preview_cap.setWordWrap(True)
         self.preview_cap.setStyleSheet(f"color:{PAL['muted']}; font-size:11px;")
@@ -2749,6 +2890,31 @@ class _BaseMapDialog(QDialog):
         lay = self.layout()
         lay.insertWidget(lay.count() - 1, self.player_bar)
         lay.insertWidget(lay.count() - 1, self.preview_cap)
+
+    # -- the owner's Generate, on the player's ⤓ menu -----------------------
+    def enable_generate(self, callback, label="Generate the full product…",
+                        tip=""):
+        """Hand this panel the render its owner would have put on the rail.
+
+        The panel does not know how to make a product -- that is a launcher
+        job, spawned with the rail's own combos -- so all this does is put
+        the item on the menu and call back. Panels with no owner to ask (the
+        standalone dialogs, the demo) never call this and keep the three
+        quick saves alone.
+        """
+        bar = getattr(self, "player_bar", None)
+        if bar is None:
+            return
+        self.on_generate = callback
+        if not getattr(self, "_generate_wired", False):
+            bar.sig_generate_requested.connect(self._on_player_generate)
+            self._generate_wired = True
+        bar.enable_generate(label, tip)
+
+    def _on_player_generate(self):
+        cb = getattr(self, "on_generate", None)
+        if callable(cb):
+            cb()
 
     def closeEvent(self, ev):
         # Invalidate any in-flight fetch: a result landing after this is for a
@@ -5604,6 +5770,8 @@ def _qimage_to_array(qimg):
 
 def _write_gif(imgs, path, per_ms):
     """The loop as an animated GIF, at the speed it was being watched.
+    `imgs` is any iterable of QImage -- the save hands in a generator that
+    renders one frame at a time (see _iter_save_images).
 
     GIF is 256 colours a frame, which a satellite IR enhancement will band --
     that is the format, not a bug in the write, and it is why the MP4 option
@@ -5611,6 +5779,8 @@ def _write_gif(imgs, path, per_ms):
     the banding at least does not CRAWL between frames."""
     from PIL import Image
     frames = [Image.fromarray(_qimage_to_array(q)) for q in imgs]
+    if not frames:
+        raise RuntimeError("no frames to write")
     pal = frames[0].quantize(colors=255, method=Image.MEDIANCUT)
     out = [f.quantize(palette=pal, dither=Image.FLOYDSTEINBERG)
            for f in frames]
@@ -5640,9 +5810,20 @@ def _write_mp4(imgs, path, per_ms, exe):
     to spend.
 
     Dimensions are forced EVEN -- yuv420p halves both axes for chroma, and
-    an odd width makes libx264 refuse the stream outright."""
+    an odd width makes libx264 refuse the stream outright.
+
+    `imgs` is any ITERABLE of QImage, walked once: the save hands in a
+    generator that renders a frame at a time, so a 96-frame loop is never
+    more than one rendered frame in memory on its way to the pipe. The
+    first frame is pulled off the front to size the stream and then put
+    back at the head of the walk."""
     import subprocess
-    a0 = _qimage_to_array(imgs[0])
+    from itertools import chain
+    src = iter(imgs)
+    first = next(src, None)
+    if first is None:
+        raise RuntimeError("no frames to encode")
+    a0 = _qimage_to_array(first)
     h, w = a0.shape[0] & ~1, a0.shape[1] & ~1
     fps = max(1.0, min(60.0, 1000.0 / max(1, int(per_ms))))
     cmd = [exe, "-y", "-loglevel", "error",
@@ -5654,7 +5835,7 @@ def _write_mp4(imgs, path, per_ms, exe):
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE)
     try:
-        for q in imgs:
+        for q in chain((first,), src):
             arr = _qimage_to_array(q)
             if arr.shape[0] < h or arr.shape[1] < w:
                 continue          # a frame off a different grid; skip it
@@ -6044,6 +6225,44 @@ class _MapImageryMixin:
     def _on_player_stride_changed(self, stride):
         self._anim_stride = stride
 
+    # -- somebody else's dials ----------------------------------------------
+    def set_loop_shape(self, frames=None, stride=None, fps=None):
+        """Take the loop's depth, interval and speed from outside this pane.
+
+        The Satellite & Radar tab keeps one set of loop dials on its rail,
+        because the flat map and the globe take turns fronting the same slot
+        and a dial that vanishes with its instrument is a dial you cannot
+        trust. This is the flat map's end of that: the rail moves, both
+        instruments hear about it.
+
+        DEPTH IS THE ONLY ONE THAT COSTS ANYTHING. Interval and speed change
+        how the frames already held are played, so they land instantly;
+        depth changes what the bundle has to CONTAIN, so it buys a fetch --
+        and only for a panel somebody can see. A hidden one records the ask
+        and settles it on its next show, which is the same deal showEvent
+        already makes with a stale loop.
+        """
+        self._imagery_init()
+        bar = getattr(self, "player_bar", None)
+        interval = None
+        if fps is not None:
+            interval = max(20, int(round(1000.0 / max(1, min(60, int(fps))))))
+            self._anim_timer.setInterval(interval)
+        if stride is not None:
+            self._anim_stride = max(1, int(stride))
+        if bar is not None:
+            bar.set_loop_shape(frames=frames, stride=stride,
+                               interval_ms=interval)
+        if frames is None or int(frames) == int(self._num_frames):
+            return
+        self._num_frames = int(frames)
+        if self.isVisible():
+            self._refresh_imagery(force=True, debounce_ms=self._DEBOUNCE_MS)
+        else:
+            # Deeper than what is held: the next show has to go get it, and
+            # staleness alone would not notice for five minutes.
+            self._loop_dirty = True
+
     # -- taking it with you ------------------------------------------------
     def _save_stem(self):
         """A filename that says what the picture IS, without punctuation a
@@ -6072,9 +6291,13 @@ class _MapImageryMixin:
         return "".join(keep).strip("_") or "sector_map"
 
     def _frame_images(self):
-        """The player's frames as QImages, oldest first -- the MAIN map's
+        """The player's frames as bare drapes, oldest first -- the MAIN map's
         image from each. A frame carries one pair per panel (the radar
-        insets ride along); the first is the map this window is about."""
+        insets ride along); the first is the map this window is about.
+
+        The FALLBACK for the save (see _render_panel): imagery with nothing
+        around it, which is what the save used to write.
+        """
         out = []
         for fr in (getattr(self, "_anim_frames", None) or []):
             pairs = fr[0] if isinstance(fr, tuple) else None
@@ -6085,6 +6308,119 @@ class _MapImageryMixin:
                 out.append(img)
         return out
 
+    # -- what a saved frame is made of -------------------------------------
+    # A SAVED FRAME IS THE FRAME ON THE SCREEN, FURNITURE AND ALL.
+    #
+    # The drape alone is a picture of weather with nothing to read it by:
+    # no bird, no channel, no minute, and no degrees down the margins. That
+    # is fine while it is on the screen, where the data bar and the
+    # graticule are scene items drawn OVER it and the caption line sits
+    # under the pane -- and it was exactly what left the building, because
+    # the save reached past all of that for the QImage the fetch handed in.
+    # A loop mailed to somebody else arrived as an anonymous animation of
+    # clouds.
+    #
+    # So the save renders the SCENE instead, through the panel's own
+    # rectangle: basemap, drape, geography, graticule, data bar, in one
+    # pass, at the panel's native pixel grid (which is the grid the drape
+    # was fetched on, so nothing is resampled to get here). The furniture is
+    # vector, so it comes out crisper than burning it into the raster would
+    # have -- the degrees and the bar's monospace line are drawn at write
+    # size, not scaled up from the screen.
+    #
+    # What does NOT ride along is the aiming furniture: the sector boxes and
+    # the meso footprints are how you PICK a view, not part of the view, and
+    # they are already hidden on screen whenever the cursor is off the map.
+    def _aiming_items(self):
+        """The pick furniture currently up, hidden for the length of a save."""
+        try:
+            items = self.scene.items()
+        except (RuntimeError, AttributeError):
+            return []
+        hideable = getattr(self, "_HOVER_HIDEABLE", ())
+        out = []
+        for it in items:
+            try:
+                if isinstance(it, hideable) and it.isVisible():
+                    it.setVisible(False)
+                    out.append(it)
+            except RuntimeError:
+                continue                # torn down by a rebuild mid-walk
+        return out
+
+    # The ceiling the drape itself is fetched under (fetch_slider_map), so a
+    # render past it buys sharper furniture over the same imagery -- and a
+    # deep loop is this many pixels a frame, held all at once on the way
+    # into a GIF.
+    _SAVE_MAX_PX = 2_400_000
+
+    def _render_panel(self, panel):
+        """`panel`'s own rectangle as a QImage, everything in it.
+
+        1:1 with the panel's pixel grid, which is the grid the drape was
+        fetched on -- so the imagery is not resampled to get here -- down to
+        _SAVE_MAX_PX, past which the panel is bigger than anything the fetch
+        put in it.
+        """
+        w, h = int(panel.width), int(panel.height)
+        if w < 2 or h < 2:
+            return None
+        if w * h > self._SAVE_MAX_PX:
+            s = math.sqrt(float(self._SAVE_MAX_PX) / (w * h))
+            w, h = max(2, int(w * s)), max(2, int(h * s))
+        img = QImage(w, h, QImage.Format.Format_RGB32)
+        if img.isNull():
+            return None
+        img.fill(QColor(PAL["m_ocean"]))
+        hidden = self._aiming_items()
+        p = QPainter(img)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self.scene.render(p, QRectF(0, 0, w, h), panel.scene_rect(),
+                              Qt.AspectRatioMode.IgnoreAspectRatio)
+        finally:
+            p.end()
+            for it in hidden:
+                try:
+                    it.setVisible(True)
+                except RuntimeError:
+                    pass
+        return img
+
+    def _save_panel(self):
+        """The map a save is about: the first panel the newest frame names,
+        or None when there is nothing to render through."""
+        for fr in reversed(getattr(self, "_anim_frames", None) or []):
+            pairs = fr[0] if isinstance(fr, tuple) else None
+            if pairs and isinstance(pairs[0], tuple):
+                panel = pairs[0][0]
+                if panel is not None and not getattr(panel, "_cancelled",
+                                                     False):
+                    return panel
+        return None
+
+    def _iter_save_images(self, panel, indices):
+        """The frames at `indices`, in order, rendered ONE AT A TIME.
+
+        A generator rather than a list because the render doubles what the
+        player is already holding: 96 frames of a drilled-in sector is half
+        a gigabyte of QImage, and the MP4 writer only ever needs the frame
+        it is piping. The GIF writer still has to hold them all -- that is
+        PIL's append_images, not this.
+
+        The panels are left showing the last frame walked; the caller puts
+        the reader's own frame back (see _on_player_save_requested).
+        """
+        frames = getattr(self, "_anim_frames", None) or []
+        for i in indices:
+            if 0 <= i < len(frames):
+                self._paint_frame(frames[i])
+                img = self._render_panel(panel)
+                if img is not None:
+                    yield img
+
     def _on_player_save_requested(self, kind):
         """⤓ — write the current frame, or the loop, where the reader says.
 
@@ -6094,13 +6430,23 @@ class _MapImageryMixin:
         something they were already looking at, and where it goes is part of
         that decision. The dialog opens on the output tree anyway, so
         agreeing with the house scheme is one keypress.
+
+        What gets written is the frame AS IT IS ON SCREEN -- graticule, data
+        bar and all. See _render_panel for why, and for what is left out.
         """
-        imgs = self._frame_images()
-        if not imgs:
+        panel = self._save_panel()
+        raw = None if panel is not None else self._frame_images()
+        frames = getattr(self, "_anim_frames", None) or []
+        keep = [i for i, fr in enumerate(frames)
+                if isinstance(fr, tuple) and fr[0]
+                and isinstance(fr[0][0], tuple)]
+        total = len(raw) if raw is not None else len(keep)
+        if not total:
             self._set_caption(note="Nothing to save yet — the map is still "
                                    "loading.")
             return
-        idx = min(getattr(self, "_anim_idx", 0), len(imgs) - 1)
+        at = int(getattr(self, "_anim_idx", 0))
+        idx = keep.index(at) if at in keep else min(at, total - 1)
         try:
             import fb_paths
             start = fb_paths.output_dir("sector_map")
@@ -6108,18 +6454,53 @@ class _MapImageryMixin:
             start = os.path.expanduser("~")
         stem = self._save_stem()
 
+        def _images():
+            """Every frame, in order, ready to write."""
+            return iter(raw) if raw is not None \
+                else self._iter_save_images(panel, keep)
+
+        def _one(i):
+            """Frame `i` alone, rendered the same way."""
+            if raw is not None:
+                return raw[i]
+            self._paint_frame(frames[keep[i]])
+            return self._render_panel(panel)
+
+        # The walk paints every frame onto the live panels on its way past,
+        # so whatever the reader was looking at goes back afterwards -- and
+        # the player is held still while it happens, or a loop playing
+        # through its own export would fight it for the panels.
+        timer = getattr(self, "_anim_timer", None)
+        was_playing = bool(timer is not None and timer.isActive())
+        if was_playing:
+            timer.stop()
+
+        def _restore():
+            if was_playing and timer is not None:
+                timer.start()
+            self._show_anim_frame(at)
+
         if kind == "frame":
             path, _f = QFileDialog.getSaveFileName(
                 self, "Save this frame", os.path.join(start, stem + ".png"),
                 "PNG image (*.png)")
             if not path:
+                _restore()
                 return
-            ok = imgs[idx].save(path, "PNG")
+            try:
+                img = _one(idx)
+                ok = bool(img is not None and img.save(path, "PNG"))
+            except Exception as e:                           # noqa: BLE001
+                print("[sector_map] frame save failed:", e, file=sys.stderr)
+                ok = False
+            finally:
+                _restore()
             self._set_caption(note=(f"Saved {os.path.basename(path)}" if ok
                                     else "Could not write that file."))
             return
 
-        if len(imgs) < 2:
+        if total < 2:
+            _restore()
             self._set_caption(note="Only one frame has landed — there is no "
                                    "loop to save yet.")
             return
@@ -6136,17 +6517,20 @@ class _MapImageryMixin:
                 self, "Save the loop", os.path.join(start, stem + ".gif"),
                 "Animated GIF (*.gif)")
             if not path:
+                _restore()
                 return
-            self._set_caption(note=f"Writing {len(imgs)} frames…")
+            self._set_caption(note=f"Writing {total} frames…")
             QApplication.processEvents()
             try:
-                _write_gif(imgs, path, per_ms)
+                _write_gif(_images(), path, per_ms)
             except Exception as e:                           # noqa: BLE001
                 print("[sector_map] gif save failed:", e, file=sys.stderr)
                 self._set_caption(note=f"Could not write the GIF ({type(e).__name__}).")
                 return
+            finally:
+                _restore()
             self._set_caption(note=f"Saved {os.path.basename(path)} "
-                                   f"({len(imgs)} frames)")
+                                   f"({total} frames)")
             return
 
         if kind == "mp4":
@@ -6154,6 +6538,7 @@ class _MapImageryMixin:
             if not exe:
                 # Said plainly, with the fix, rather than a dead menu item:
                 # the GIF path needs nothing extra and is right there.
+                _restore()
                 self._set_caption(
                     note="MP4 needs ffmpeg — `pip install imageio-ffmpeg`. "
                          "The GIF option works without it.")
@@ -6162,17 +6547,22 @@ class _MapImageryMixin:
                 self, "Save the loop", os.path.join(start, stem + ".mp4"),
                 "MP4 video (*.mp4)")
             if not path:
+                _restore()
                 return
-            self._set_caption(note=f"Encoding {len(imgs)} frames…")
+            self._set_caption(note=f"Encoding {total} frames…")
             QApplication.processEvents()
             try:
-                _write_mp4(imgs, path, per_ms, exe)
+                _write_mp4(_images(), path, per_ms, exe)
             except Exception as e:                           # noqa: BLE001
                 print("[sector_map] mp4 save failed:", e, file=sys.stderr)
                 self._set_caption(note=f"Could not write the MP4 ({type(e).__name__}).")
                 return
+            finally:
+                _restore()
             self._set_caption(note=f"Saved {os.path.basename(path)} "
-                                   f"({len(imgs)} frames)")
+                                   f"({total} frames)")
+        else:
+            _restore()
 
     def _anim_step(self):
         frames = getattr(self, "_anim_frames", None)
@@ -6192,26 +6582,36 @@ class _MapImageryMixin:
             self._anim_idx = (self._anim_idx + stride) % len(frames)
         self._show_anim_frame(self._anim_idx)
 
+    def _paint_frame(self, frame):
+        """Put one player frame on the panels -- the drape, and the data bar
+        that names it. Split out of _show_anim_frame because the save walks
+        every frame through the scene (see _render_frame) and must NOT drag
+        the caption and the scrubber along for the ride."""
+        if not isinstance(frame, tuple) or len(frame) < 2:
+            return
+        pairs = frame[0]
+        # (ident, valid) for the data bar when the producer supplied one.
+        # A cached still and the radar insets hand back plain 2-tuples and
+        # simply get no strip, rather than one parsed out of a caption.
+        strip = frame[2] if len(frame) > 2 else None
+        for panel, qimg in (pairs or []):
+            if panel is None or getattr(panel, "_cancelled", False):
+                continue
+            try:
+                panel.set_imagery(qimg)
+                if strip:
+                    panel.set_databar(*strip)
+            except RuntimeError:
+                pass
+
     def _show_anim_frame(self, idx):
         frames = getattr(self, "_anim_frames", None)
         if not frames or idx < 0 or idx >= len(frames):
             return
         frame = frames[idx]
         if isinstance(frame, tuple) and len(frame) >= 2:
-            pairs, caption = frame[0], frame[1]
-            # (ident, valid) for the data bar when the producer supplied one.
-            # A cached still and the radar insets hand back plain 2-tuples and
-            # simply get no strip, rather than one parsed out of a caption.
-            strip = frame[2] if len(frame) > 2 else None
-            for panel, qimg in (pairs or []):
-                if panel is None or getattr(panel, "_cancelled", False):
-                    continue
-                try:
-                    panel.set_imagery(qimg)
-                    if strip:
-                        panel.set_databar(*strip)
-                except RuntimeError:
-                    pass
+            caption = frame[1]
+            self._paint_frame(frame)
             if caption:
                 self._set_caption(base=caption)
             bar = getattr(self, "player_bar", None)
@@ -7232,9 +7632,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
     boxes, their continents as tiles, and the United States as one tile), the
     US index (today's CONUS map with the SPC sector boxes + chase alley and the
     OCONUS domains — Alaska/Hawaii/PR/Guam — as COD-style insets below), a
-    single region's own view, and (embedded panel, Generate-on-pick off) one
-    box's own drilled-in frame with the echoes fetched at ITS extent — a
-    sub-sector cell included. It opens on the US index, because that is what
+    single region's own view, and (embedded panel) one box's own drilled-in
+    frame with the echoes fetched at ITS extent — a sub-sector cell included. It opens on the US index, because that is what
     the GUI's own combo opens on; Back steps out one level at a time.
 
     picked_key is the radar_mrms.py / radar_world.py region key (== the GUI
@@ -7312,8 +7711,9 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         # The worldwide half. The global composite is deliberately NOT a box:
         # it covers the entire frame, so on the map it would swallow every
-        # hover and — with generate-on-pick armed — turn a stray click on open
-        # ocean into a global render. It rides the side list instead.
+        # hover, and back when a pick could carry a render order with it, a
+        # stray click on open ocean meant a global one. It rides the side
+        # list instead.
         self._world_boxes = {k: (wtitles.get(k, k), list(v))
                              for k, v in world.items() if k != "world"}
         self._world_side = ({"world": wtitles.get("world", "Global Composite")}
@@ -8102,6 +8502,12 @@ class _EmbeddedMixin:
     - A pick no longer closes anything: accept() hands a snapshot of the
       picked_* fields to the `on_picked` callback and resets them; reject()
       (Esc / Cancel) is neutralized and the Cancel button hidden.
+    - ...and a pick is therefore always a LOOK, never a render order. The
+      modal pickers offer "…immediately on pick" because the dialog is about
+      to close and take the only Generate with it; here the map stays, with
+      Generate on its own player bar (MapPlayerControls.enable_generate) a
+      single click away on the picture itself. So there is no checkbox, and
+      every pick drills into the zone that was clicked.
     - Every live fetch is deferred until the panel is first actually shown:
       the GUI builds all tabs at launch and Evan relaunches constantly, so a
       hidden panel must cost no network and no heavy imports. _start_imagery
@@ -8119,6 +8525,11 @@ class _EmbeddedMixin:
     # sits on scrolls instead. Under it the imagery is a letterbox strip and
     # the sector boxes stack into each other.
     _MIN_MAP_H = 360
+    # No "Generate immediately on pick" here -- see the class docstring.
+    wants_generate_chk = False
+    # ...and no loop dials on the player bar either: the tab's rail carries
+    # ONE set that drives this map and the globe both (set_loop_shape).
+    wants_loop_dials = False
 
     def _embed_init(self, on_picked):
         self._on_picked_cb = on_picked
@@ -8133,12 +8544,8 @@ class _EmbeddedMixin:
             "On: rest the cursor on a sector box and the map drills into it —\n"
             "reframed on that box, with the loop refetched at its own extent.\n"
             "← steps back out. Off: hovering only lights the box up.")
-        self.bottom_row.insertWidget(1, self.hover_chk)   # beside Generate-on-pick
-        self.generate_chk.setToolTip(
-            "On: a pick renders the product straight away.\n"
-            "Off: a pick only aims the controls above — and the map drills\n"
-            "into the zone you clicked: reframed on that box, with the loop\n"
-            "refetched at its own extent. The ← button steps back out.")
+        # First on the row: Generate-on-pick used to hold that slot.
+        self.bottom_row.insertWidget(0, self.hover_chk)
         self.setWindowFlags(Qt.WindowType.Widget)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
@@ -8425,8 +8832,7 @@ class _EmbeddedMixin:
                 "bird": getattr(self, "picked_bird", None),
                 # radar only: which renderer reaches a custom box (see
                 # RadarMapDialog.on_pick_custom)
-                "world": bool(getattr(self, "picked_world", False)),
-                "generate": self.generate_now}
+                "world": bool(getattr(self, "picked_world", False))}
         self.picked_key = self.picked_label = self.picked_extent = None
         if hasattr(self, "picked_bird"):
             self.picked_bird = None
@@ -8440,14 +8846,18 @@ class _EmbeddedMixin:
         # page draws the pick. While a pick is in flight that walk is skipped:
         # this pick is about to reframe the map itself, and stepping out of a
         # drilled-in frame first would fetch a whole loop nobody would see.
-        self._picking = not info["generate"]
+        self._picking = True
         try:
             if cb is not None:
                 cb(info)
         finally:
             self._picking = False
-        if not info["generate"]:
-            self._zoom_to_pick(info["key"], info["extent"], info["label"])
+        # A pick is a LOOK: aim the controls, then drill into the zone that
+        # was clicked. It used to be able to fire a render instead, which is
+        # what the Generate-on-pick checkbox chose between; Generate lives on
+        # this panel's own player bar now, so a click on the map is only ever
+        # about where you want to be looking.
+        self._zoom_to_pick(info["key"], info["extent"], info["label"])
 
     def reject(self):
         # Esc. On the tab there is nothing to dismiss; popped out it means
@@ -8484,8 +8894,8 @@ class _EmbeddedMixin:
     # me". Ours is not. The map here is the live imagery, which means the same
     # gesture can answer the question properly — rest on a box and the panel
     # drills into it: reframed on that box, the loop refetched at its own extent
-    # (see enter_zoom), which is exactly what a click does with Generate-on-pick
-    # off. You get the sector, not a rectangle over the sector.
+    # (see enter_zoom), which is exactly what a click does. You get the
+    # sector, not a rectangle over the sector.
     #
     # It earns its keep on the small boxes. A CONUS frame is ~7000 km wide and
     # the eleven SPC mesoanalysis sectors stack across the middle of it; each one
@@ -8609,15 +9019,15 @@ class _EmbeddedMixin:
             # naming a sector the map has already moved off.
             self.on_hover(None)
 
-    # -- an unarmed pick zooms the live loop into the zone ------------------
+    # -- a pick zooms the live loop into the zone ---------------------------
     def _zoom_to_pick(self, key, extent=None, label=None):
         """Frame the picked box in the running loop.
 
-        With Generate-on-pick armed, a click is a render order and the map's
-        job is done once the combos have followed it. Unarmed it is the
-        opposite: the click says "show me that", and lighting a Florida-sized
-        box inside a CONUS-wide frame left the zone you asked about a couple
-        hundred pixels wide on a map that never moved.
+        A click on this map says "show me that", and it is the only thing it
+        says -- a pick used to be able to carry a render order instead, which
+        is what the Generate-on-pick checkbox chose between. Lighting a
+        Florida-sized box inside a CONUS-wide frame left the zone you asked
+        about a couple hundred pixels wide on a map that never moved.
 
         Two ways in, sharpest first:
 
@@ -8726,8 +9136,17 @@ class _EmbeddedMixin:
 
     def showEvent(self, ev):
         super().showEvent(ev)
-        if not self._flush_pending() and (
-                time.monotonic() - getattr(self, "_last_preview_at", 0.0)
+        if self._flush_pending():
+            return                      # the first fetch covers everything
+        # A loop dial moved on the rail while this panel was behind the
+        # globe (or the other page). Settle it now rather than wait out the
+        # staleness clock, which would leave a 96 on the rail over a
+        # twelve-frame loop for five minutes.
+        if getattr(self, "_loop_dirty", False):
+            self._loop_dirty = False
+            self._refresh_imagery(force=True)
+            return
+        if (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
                 > self._STALE_S):
             self._show_selected()
 

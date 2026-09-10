@@ -73,6 +73,16 @@ def test_the_storm_globe_has_its_own_button(launcher):
     assert launcher.storm_globe_btn is not launcher.storm_pick_btn
 
 
+def _label(win, btn):
+    """The label a deck-bar button is CARRYING.
+
+    Docked in a slot too narrow to spell them out (the Mesoanalysis
+    launcher's other half is ~1000px against the ~1090px the words want),
+    the bar wears glyphs instead — so text() is the rendering and this is
+    the meaning, which is what these tests are about."""
+    return getattr(win, "_bar_full", {}).get(btn, btn.text())
+
+
 def test_both_pickers_aim_the_same_rows(launcher):
     """Whatever picks a storm, every per-storm row ends up on it -- the map
     goes through _apply_active_storm exactly as the menu does."""
@@ -730,8 +740,9 @@ def test_an_already_kept_stack_can_still_be_saved(launcher, monkeypatch,
     win = frostbyte_gui.ProductWindow(launcher, "demo", imgs)
     assert win.save_one_btn.isEnabled() and win.save_btn.isEnabled()
     # the LABEL says which of the two meanings applies
-    assert "as" in win.save_one_btn.text() or "…" in win.save_one_btn.text()
-    assert "…" in win.save_btn.text(), win.save_btn.text()
+    one = _label(win, win.save_one_btn)
+    assert "as" in one or "…" in one
+    assert "…" in _label(win, win.save_btn), _label(win, win.save_btn)
     dest = tmp_path / "dest"
     dest.mkdir()
     monkeypatch.setattr(frostbyte_gui.QFileDialog, "getExistingDirectory",
@@ -752,8 +763,8 @@ def test_an_unkept_stack_still_means_keep(launcher, monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_keep_preview",
                         lambda p: kept.append(p) or str(img))
     win = frostbyte_gui.ProductWindow(launcher, "demo", [str(img)])
-    assert win.save_one_btn.text() == "💾 Save this"
-    assert win.save_btn.text() == "💾 Save all"
+    assert _label(win, win.save_one_btn) == "💾 Save this"
+    assert _label(win, win.save_btn) == "💾 Save all"
     win._save_one()
     assert kept == [str(img)], "saving a preview stopped keeping it"
     win.close()
@@ -774,7 +785,7 @@ def test_saving_a_run_leaves_the_buttons_usable(launcher, monkeypatch,
     state["preview"] = False           # the keep landed
     win._sync_save_buttons()
     assert win.save_btn.isEnabled(), "the stack became unsaveable after a keep"
-    assert "…" in win.save_btn.text()
+    assert "…" in _label(win, win.save_btn)
     win.close()
 
 
@@ -962,7 +973,7 @@ def test_a_live_slide_is_kept_into_this_products_output_folder(launcher, tree):
     STATIC run of the same command writes into."""
     from datetime import datetime
     win = _live_window(launcher, 2)
-    assert win.save_one_btn.text() == "💾 Keep this"
+    assert _label(win, win.save_one_btn) == "💾 Keep this"
     win._save_one()
     folder = tree / "weather_maps" / datetime.now().strftime("%Y%m%d")
     kept = list(folder.iterdir())
@@ -987,7 +998,7 @@ def test_keeping_a_live_slide_gives_it_a_file_and_lights_up_folder(launcher,
 
 def test_keep_all_writes_every_live_page_under_one_stamp(launcher, tree):
     win = _live_window(launcher, 3)
-    assert win.save_btn.text() == "💾 Keep all"
+    assert _label(win, win.save_btn) == "💾 Keep all"
     win._save_all()
     kept = sorted(p.name for p in (tree / "weather_maps").rglob("*.png"))
     assert [n.split("_view_")[0] for n in kept] == [
@@ -1041,15 +1052,15 @@ def test_the_save_button_is_relabelled_per_slide(launcher, tmp_path,
     """Three meanings, and the label always says which. A stack-wide label
     would be wrong for half a window that can hold both kinds."""
     win = _live_window(launcher, 1)
-    assert win.save_one_btn.text() == "💾 Keep this"
+    assert _label(win, win.save_one_btn) == "💾 Keep this"
     img = tmp_path / "AL052026_a.png"
     img.write_bytes(b"x")
     monkeypatch.setattr(launcher, "_is_preview_path", lambda p: True)
     win.set_stack("demo", [str(img)])
-    assert win.save_one_btn.text() == "💾 Save this"
+    assert _label(win, win.save_one_btn) == "💾 Save this"
     monkeypatch.setattr(launcher, "_is_preview_path", lambda p: False)
     win._sync_save_buttons()
-    assert win.save_one_btn.text() == "💾 Save as…"
+    assert _label(win, win.save_one_btn) == "💾 Save as…"
     win.close()
 
 
@@ -1241,7 +1252,7 @@ def test_keeping_a_loop_carries_the_whole_frame_folder(launcher, tmp_path,
                         lambda p: kept.setdefault("src", p) or p)
     launcher._on_anim_result(d, 3, 8, "", "", "loop")
     win = launcher._product_win
-    assert win.save_one_btn.text() == "💾 Save this"
+    assert _label(win, win.save_one_btn) == "💾 Save this"
     win._save_one()
     assert kept.get("src") == d, "the frames folder was not what got kept"
     win.close()

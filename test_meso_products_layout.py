@@ -155,3 +155,63 @@ def test_the_regional_maps_alias_still_lands_on_products(win):
     QApplication.processEvents()
     assert win.meso_subtabs.currentWidget() is win._meso_products_page
     assert win._sub_tab_name(win.meso_subtabs) == "Products"
+
+
+# --------------------------------------------------------------------------
+# WHERE A PRODUCT GOES. Evan, 2026-09-09: "we have a products tab for a
+# reason. use it." The deck used to dock into Browse, on top of the globe --
+# and an emptied one went on sitting there, an inch of dead buttons over
+# "Products will appear here." where the earth had been.
+# --------------------------------------------------------------------------
+def _png(tmp_path, name="chart.png"):
+    from PyQt6.QtGui import QImage
+    img = QImage(64, 48, QImage.Format.Format_RGB32)
+    img.fill(0x203040)
+    p = tmp_path / name
+    img.save(str(p))
+    return str(p)
+
+
+def test_a_product_takes_the_map_half_not_the_globe(win, tmp_path):
+    sub = win.meso_subtabs
+    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
+    sub.setCurrentIndex(names.index("Browse"))          # launched from Browse
+    QApplication.processEvents()
+    win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
+    QApplication.processEvents()
+    pw = win._product_win
+    assert pw.docked and pw.parentWidget() is win._meso_map_host
+    assert win._sub_tab_name(sub) == "Products", "it finished off-screen"
+    assert win._meso is not None and not win._meso.isHidden()
+    pw.clear_all()                                      # tidy: give it back
+    QApplication.processEvents()
+    assert not pw.docked
+    assert not win._meso_map_host.isHidden()
+
+
+def test_the_deck_bar_fits_the_half_it_docks_into(win, tmp_path):
+    """Eleven buttons at their minimum widths need ~1090px; the half beside
+    an 860px rail is nowhere near that, and the layout does not refuse to
+    overflow — it just put the jump box UNDER ✨ Explain, arrow and all. So
+    the words come off below that width and the glyphs stay."""
+    win.resize(1900, 1040)
+    win.show()
+    _products(win)
+    win._route_preview_batch([_png(tmp_path, "fit.png")], "500 mb")
+    QApplication.processEvents()
+    pw = win._product_win
+    assert pw.parentWidget() is win._meso_map_host
+    assert pw.width() < pw._bar_wide_w, "the half got wider than the labels"
+    assert pw._compact, "the bar kept labels it has no room for"
+    # The bug itself: every control ends where the next one begins.
+    row = [pw.prev_btn, pw.counter, pw.next_btn, pw.jump, pw.explain_btn,
+           pw.gis_btn, pw.save_one_btn, pw.save_btn, pw.folder_btn,
+           pw.back_btn, pw.dock_btn, pw.close_btn, pw.clear_btn]
+    for a, b in zip(row, row[1:]):
+        assert a.x() + a.width() <= b.x(), \
+            f"{a.text()!r} runs into {b.text()!r}"
+    assert row[-1].x() + row[-1].width() <= pw.width(), "the bar ran off"
+    # Compacting is a label change, not a feature change.
+    assert pw.explain_btn.toolTip() and pw.dock_btn.toolTip()
+    pw.clear_all()
+    QApplication.processEvents()

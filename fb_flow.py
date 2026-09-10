@@ -33,6 +33,7 @@ class FlowLayout(QLayout):
         super().__init__(parent)
         self._items = []
         self._breaks = set()          # widgets that must start a line
+        self._pin = None              # the floor WE last asked the parent for
         self.setSpacing(spacing)
 
     def set_break_before(self, w):
@@ -102,17 +103,39 @@ class FlowLayout(QLayout):
         # under the product combo.
         #
         # A minimum height is the one statement the parent cannot cache its
-        # way around. Compared against the CURRENT floor rather than against
-        # the width we last laid at, because the wrap also changes when the
-        # CONTENT does — these rows are filled after they are first laid out,
-        # and a combo that grows from 40px to 249px when its bird is picked
-        # pushes the button after it onto a line of its own. Only acting on a
-        # real change keeps it to one extra pass instead of a loop.
+        # way around. Compared against what WE last asked for, because the
+        # wrap also changes when the CONTENT does — these rows are filled
+        # after they are first laid out, and a combo that grows from 40px to
+        # 249px when its bird is picked pushes the button after it onto a
+        # line of its own.
+        #
+        # AND COMPARED AGAINST OUR OWN LAST ANSWER, NEVER AGAINST THE WIDGET.
+        #
+        # Reading the floor back off the parent is the obvious guard and it is
+        # a trap. Under the default size constraint QLayout::activate()
+        # re-applies the layout's own totalMinimumSize to its parent on every
+        # pass, so the floor set here is wiped before the next one: the guard
+        # then sees "a real change" every single time, invalidate() schedules
+        # another pass, and that pass wipes it again. Traced on the Satellite
+        # rail — two rows at 268px alternating used=35 and used=74, reading
+        # before=0 / after=35 and before=0 / after=74 on all 400 passes
+        # sampled, with the main thread pinned at 100% of one core for as long
+        # as the app was up. The window drew once and then never answered
+        # again, which is what "FrostByte froze" was.
+        #
+        # So: a genuinely NEW height is worth a fresh pass. The same height,
+        # wiped by activate(), is worth restoring quietly — the restore is the
+        # correction, the invalidate is what would make it a loop.
         par = self.parentWidget()
-        if par is not None and par.minimumHeight() != used:
+        if par is None:
+            return
+        if self._pin != used:
+            self._pin = used
             par.setMinimumHeight(used)
             self.invalidate()
             par.updateGeometry()
+        elif par.minimumHeight() != used:
+            par.setMinimumHeight(used)
 
     def sizeHint(self):
         return self.minimumSize()

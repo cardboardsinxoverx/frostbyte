@@ -16,7 +16,9 @@ import json
 import os
 
 from PyQt6.QtCore import QTimer, QEventLoop
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QWidget
+from PyQt6.QtGui import QShowEvent
+from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel,
+                             QPushButton, QWidget)
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import frostbyte_gui                                            # noqa: E402
@@ -116,9 +118,10 @@ def _flow(width, *widths):
 def test_the_style_picker_reaches_the_render():
     """The rail's Style dropdown is the whole switch: TV renders the plate the
     tab has always written, Simple renders the plain picture as the product.
-    It has to arrive at sat.py as --style, on a still AND on an animation —
-    a loop of banners flashing past is exactly what picking Simple is meant to
-    stop."""
+    It has to arrive at sat.py as --style. (It used to have to ride the
+    animation path too, so a loop did not come out as a dozen banners
+    flashing past; the rail makes stills only now — the loop is the map
+    player's ▶ Loop, which draws what is on screen and needs no flag.)"""
     win = window()
     assert [win.sat_style.itemText(i) for i in range(win.sat_style.count())] \
         == ["Broadcast (TV)", "Simple"]
@@ -135,16 +138,9 @@ def test_the_style_picker_reaches_the_render():
         win.on_run_sat()
         cmd = launched[-1]
         assert cmd[cmd.index("--style") + 1] == "simple"
-
-        # ...and on the animation path, which builds its own argv.
-        win.sat_animate_switch.setChecked(True)
-        try:
-            win.on_run_sat()
-            cmd = launched[-1]
-            assert cmd[cmd.index("--style") + 1] == "simple"
-            assert "--frames" in cmd             # this really was the loop path
-        finally:
-            win.sat_animate_switch.setChecked(False)
+        # ...and it is the still path, every time: no rail dial can turn a
+        # Generate into a render job for a loop any more.
+        assert "--frames" not in cmd and "--fps" not in cmd
     finally:
         win._spawn_job = real_spawn
         win.sat_style.setCurrentText("Broadcast (TV)")
@@ -199,23 +195,31 @@ def test_the_rail_carries_an_animation_speed_row():
     QPushButtons and a QLabel on purpose: picker-state round-trips combos,
     checkboxes and line edits by layout path, so this row adds no saved
     paths and settings.json's satrad_loop_fps is its whole persistence. A
-    QLineEdit here would enroll itself in that state by accident."""
+    QLineEdit here would enroll itself in that state by accident.
+
+    The three of them ride in a plain box of their own inside the flow row.
+    Loose on the row they came out stacked one per line, because the rail
+    fit pass relaxes every widget on a flow row to the column's width and a
+    word-wrapped label between two buttons is enough to make that stick."""
     win = window()
     _, interval = _band(win, "Choose Frame Interval:")
     speed, at = _band(win, "Choose Animation Speed:")
     assert at > interval, "the speed row landed above the dials it follows"
 
-    row = win._loop_fps_label.parentWidget()
-    assert win.sat_card.layout().indexOf(row) == at + 1, \
+    pod = win._loop_fps_label.parentWidget()
+    assert win.sat_card.layout().indexOf(pod.parentWidget()) == at + 1, \
         "the − / + row is not under its own band"
-    kids = [row.layout().itemAt(i).widget()
-            for i in range(row.layout().count())]
+    kids = [w for w in (pod.layout().itemAt(i).widget()
+                        for i in range(pod.layout().count())) if w is not None]
     assert [k.text() for k in kids] == ["−", win._loop_fps_label.text(), "+"]
     assert kids[1] is win._loop_fps_label
     assert win._loop_fps_label.minimumWidth() >= 52, \
         "the number is free to jump the buttons around as it changes width"
     for k in kids:
         assert "Frames per second" in k.toolTip()
+    # ...and they sit side by side, not stacked: one line, three widgets.
+    tops = {k.y() for k in kids}
+    assert len(tops) == 1, "the speed control came out on three lines"
 
 
 def test_the_speed_buttons_write_the_number_and_reach_the_page():
@@ -282,3 +286,159 @@ def test_the_speed_buttons_write_the_number_and_reach_the_page():
         win._satrad_loop_fps = was
         win._update_config(satrad_loop_fps=was)
         win._loop_fps_label.setText("%d fps" % was)
+
+
+# --- Generate left the rail for the map ------------------------------------
+def test_generate_is_on_the_map_not_on_the_rail():
+    """One control, not two. The rail keeps every dial that DESCRIBES the
+    product; the trigger sits on the picture it renders — top of the player
+    bar's ⤓ menu, above the quick saves it is the expensive sibling of."""
+    win = window()
+    for rail in (win.sat_rail, win.radar_rail):
+        stray = [b for b in rail.findChildren(QPushButton)
+                 if b.text().strip().rstrip("…") == "Generate"]
+        assert not stray, "a Generate button is still on the rail"
+
+    for panel, handler in ((win.sat_map_panel, win.on_run_sat),
+                           (win.radar_map_panel, win.on_run_radar)):
+        assert panel.on_generate is handler, "the menu reaches nothing"
+        bar = panel.player_bar
+        items = [a.text() for a in bar._save_menu.actions()
+                 if not a.isSeparator()]
+        assert items[0].startswith("Generate"), \
+            "Generate is not the first thing on the ⤓ menu"
+        assert "This frame (PNG)" in items, "the quick saves went with it"
+        assert "Generate" in bar.btn_save.text(), \
+            "the button gives no sign it is the way to Generate"
+
+
+def test_the_menu_offers_exactly_one_way_to_make_a_product():
+    """Generate makes the still. It briefly had a second wording -- "the
+    animation…", following an Animate switch on the rail -- which put a
+    THIRD way to ask for a movie on a menu that already had two, and the
+    two it already had are seconds rather than minutes. The switch went and
+    so did the wording; what is left is one item that never changes.
+    """
+    win = window()
+    assert not hasattr(win, "sat_animate_switch"), "the Animate switch is back"
+    assert not hasattr(win, "sat_frames") and not hasattr(win, "sat_fps")
+    assert not hasattr(win, "radar_animate"), "the radar Animate switch is back"
+
+    for panel in (win.sat_map_panel, win.radar_map_panel):
+        act = panel.player_bar.act_generate
+        assert act.text() == win.GENERATE_LABEL
+        assert "animation" not in act.text().lower()
+        loops = [a.text() for a in panel.player_bar._save_menu.actions()
+                 if "loop" in a.text().lower()]
+        assert len(loops) == 2, loops       # the GIF and the MP4, and no more
+
+
+def test_the_globe_can_generate_the_page_it_is_sitting_on():
+    """The globe and the flat picker take turns fronting these pages, so a
+    Generate that only existed on the picker would vanish for anyone
+    working the globe. Its button asks the owner which page it is on."""
+    win = window()
+    assert hasattr(frostbyte_gui.SatRadGlobePanel, "sync_generate")
+    sub = win.satrad_subtabs
+    calls = []
+    sat_was, rad_was = win.on_run_sat, win.on_run_radar
+    idx_was = sub.currentIndex()
+    win.on_run_sat = lambda: calls.append("sat")
+    win.on_run_radar = lambda: calls.append("radar")
+    try:
+        for i in range(sub.count()):
+            sub.setCurrentIndex(i)
+            want = "radar" if win._sub_tab_name(sub) == "Radar" else "sat"
+            calls.clear()
+            win.satrad_generate()
+            assert calls == [want], "the globe rendered the other page"
+    finally:
+        win.on_run_sat, win.on_run_radar = sat_was, rad_was
+        sub.setCurrentIndex(idx_was)
+
+
+# --- one set of loop dials, not two ----------------------------------------
+def test_the_loop_dials_exist_once_and_drive_both_instruments():
+    """HOW DEEP, HOW FAR APART, HOW FAST used to exist twice on one screen:
+    as the rail's bands, which drove the globe, and as three combos on the
+    flat map's player bar, which drove the flat map. The two instruments
+    take turns fronting the same slot, so half the dials on the page were
+    always the wrong half — you could set the rail to 96, flip to the flat
+    map, and watch twelve frames go past under a control reading 96.
+
+    One set now, and it is the rail's: it is the only part of the page that
+    stays put when the instruments swap.
+    """
+    win = window()
+    # Nothing about the loop's SHAPE is left on the players. What stays is
+    # what is about this playback: transport, scrubber, rocker, ⤓.
+    for panel in (win.sat_map_panel, win.radar_map_panel):
+        bar = panel.player_bar
+        assert bar.combo_frames is None, "the frame-depth combo is back"
+        assert bar.combo_stride is None, "the interval combo is back"
+        assert bar.btn_speed is None, "the speed button is back"
+        assert bar.btn_play is not None and bar.scrubber is not None
+        assert bar.btn_mode is not None and bar.btn_save is not None
+
+    # One per rail, and they are the same setting: both re-check together.
+    assert len(win._loop_dial_sets) == 2
+
+    was = (win._satrad_loop_frames, win._satrad_loop_stride,
+           win._satrad_loop_fps)
+    sat, rad = win.sat_map_panel, win.radar_map_panel
+    sat_live, fetched = sat._live, []
+    sat._live = True                     # as if it had been shown once
+    real_refresh = sat._refresh_imagery
+    sat._refresh_imagery = lambda *a, **k: fetched.append(k)
+    try:
+        win._loop_frame_btns[48].click()
+        win._loop_stride_btns[4].click()
+        win._set_satrad_loop(fps=5)
+
+        for d in win._loop_dial_sets:
+            assert [n for n, b in d["frames"].items() if b.isChecked()] == [48]
+            assert [s for s, b in d["stride"].items() if b.isChecked()] == [4]
+            assert d["fps"].text() == "5 fps"
+
+        # ...and it reached the maps, both of them.
+        for p in (sat, rad):
+            assert p._num_frames == 48, "the depth stopped at the rail"
+            assert p._anim_stride == 4
+            assert p._anim_timer.interval() == 200      # 5 fps
+        assert sat.player_bar.stride == 4, \
+            "◄ / ► still steps by the old interval"
+    finally:
+        sat._refresh_imagery = real_refresh
+        sat._live = sat_live
+        win._set_satrad_loop(frames=was[0])
+        win._set_satrad_loop(stride=was[1])
+        win._set_satrad_loop(fps=was[2])
+
+
+def test_a_deeper_loop_costs_a_fetch_only_where_someone_can_see_it():
+    """Depth is the one dial that buys anything. Spending it on a panel
+    behind the globe (or on the other page) is a loop nobody is looking at,
+    so a hidden panel banks the ask and settles it on its next show —
+    staleness alone would leave a 96 on the rail over a twelve-frame loop
+    for five minutes."""
+    win = window()
+    panel = win.radar_map_panel               # NEXRAD fronts this page
+    was = win._satrad_loop_frames
+    fetched = []
+    live, real = panel._live, panel._refresh_imagery
+    panel._live = True
+    panel._refresh_imagery = lambda *a, **k: fetched.append(k)
+    try:
+        assert not panel.isVisible()
+        win._set_satrad_loop(frames=96 if was != 96 else 48)
+        assert fetched == [], "a hidden panel spent a fetch"
+        assert panel._loop_dirty is True, "the ask was not banked"
+
+        panel.showEvent(QShowEvent())
+        assert fetched, "the show did not settle the banked ask"
+        assert panel._loop_dirty is False
+    finally:
+        panel._refresh_imagery = real
+        panel._live = live
+        panel._loop_dirty = False
+        win._set_satrad_loop(frames=was)

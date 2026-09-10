@@ -58,7 +58,7 @@ def test_nexrad_fronts_the_rail_and_mosaics_hide_behind_it():
     assert win.radar_mosaic_box.isHidden()
     # Every old mosaic widget is still alive in its box, values intact.
     for attr in ("radar_continent", "radar_region", "radar_product",
-                 "radar_wwa", "radar_animate", "radar_frames", "radar_fps"):
+                 "radar_wwa", "radar_note"):
         w = getattr(win, attr)
         assert win.radar_mosaic_box.isAncestorOf(w), attr
 

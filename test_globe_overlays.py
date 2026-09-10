@@ -1225,6 +1225,80 @@ def test_a_thinner_fill_paints_the_sheet_thinner(page):
     assert abs(got["half"] - got["full"] / 2) < 1e-6, got
 
 
+@pytest.fixture(scope="module")
+def inset_page(tmp_path_factory):
+    """A world tile with a REGIONAL INSET over it -- the CONUS-and-Europe
+    shape every upper-air product ships, and the only shape in which the
+    sheet has to composite one tile on top of another."""
+    import fb_meso_web
+    lon = np.arange(-180, 180, 4.0)
+    lat = np.arange(-80, 80, 4.0)
+    gx, gy = np.meshgrid(lon, lat)
+    u = 20 + 30 * np.cos(np.radians(gy * 2))
+    world = fb_meso_web.tile(gx, gy, u, np.zeros_like(u), name="Global",
+                             source="fixture", step_deg=4.0)
+    ix, iy = np.meshgrid(np.arange(-125, -66, 0.5), np.arange(20, 50, 0.5))
+    iu = np.full(ix.shape, 40.0)
+    inset = fb_meso_web.tile(ix, iy, iu, np.zeros_like(iu), name="CONUS",
+                             source="fixture", step_deg=0.5)
+    out = tmp_path_factory.mktemp("ovi")
+    return fb_meso_web.emit(str(out), "ovi", [world, inset],
+                            meta={"title": "Inset fixture",
+                                  "source": "fixture", "valid": "05 Sep 20Z"})
+
+
+def test_an_inset_lands_on_the_sheet_without_wiping_the_tile_under_it(
+        inset_page):
+    """An inset's edges are FEATHERED -- featherTile eats their alpha so the
+    handoff blends the way the engine's own model blend does -- so the sheet
+    must not repaint the ground under one. A bg+relief rect inside the
+    inset's box wipes the world tile out of exactly the band the feather
+    exists to show it through, and that is the pale frame that was drawn
+    around CONUS and around Europe on the sphere and on every drag frame
+    while the value-sampled frame (fieldRGBA, which falls through to the
+    tile BENEATH) never had one.
+
+    So: the ground is laid ONCE, under the world tile, and the inset
+    arrives as a single finished image at full alpha with its own ground
+    mixed into its colour at 1 - the fill's alpha -- fieldRGBA's own
+    arithmetic, and not (1 - alpha times the feather), which is the same
+    frame again a shade fainter."""
+    got = _run(inset_page, """
+      // every canvas the sheet build mints, so the inset's own scratch can
+      // be read back -- the viewer keeps no handle on it
+      const made = [];
+      const ce = r.doc.createElement;
+      r.doc.createElement = function (tag) {
+        const el = ce.call(r.doc, tag);
+        if (String(tag).toLowerCase() === 'canvas') made.push(el);
+        return el;
+      };
+      r.window.FB_LAYER('fillA', 0.5);       // forces a fresh sheet
+      const sheet = r.window.FB_SHEET()._ctx.ops;
+      const grounds = sheet.filter(o => o.op === 'fillRect').length;
+      const blits = sheet.filter(o => o.op === 'drawImage');
+      const scratch = made.map(el => el._ctx && el._ctx.ops)
+                          .filter(o => o && o.some(x => x.op === 'drawImage'));
+      const last = scratch[scratch.length - 1] || [];
+      console.log(JSON.stringify({
+        grounds: grounds,
+        tiles: blits.length,
+        world: blits.length ? blits[0].alpha : null,
+        inset: blits.length ? blits[blits.length - 1].alpha : null,
+        scratch: last.filter(o => o.op === 'drawImage').map(o => o.alpha)}));
+    """)
+    assert got["grounds"] == 1, \
+        "the ground was painted again inside the inset's own box"
+    assert got["tiles"] == 2, got
+    assert abs(got["world"] - 0.36) < 1e-6, \
+        "the world tile lost the chart's alpha (0.72) times the slider"
+    assert got["inset"] == 1, \
+        "the inset is a finished image: its alpha rides its own pixels"
+    assert got["scratch"] == [1, pytest.approx(0.64)], \
+        "the inset's scratch is the tile at full weight, then the ground " \
+        "at 1 - the fill's alpha"
+
+
 def test_the_world_names_its_cities(page):
     """Natural Earth's populated places ride the bake and the page names
     them, thinned by NE's own rank as the frame widens: a world view names

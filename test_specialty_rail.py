@@ -17,7 +17,7 @@ from PyQt6.QtGui import QMouseEvent                            # noqa: E402
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel,     # noqa: E402
                              QPushButton, QWidget)
 
-ALL = ("Tropical", "Aviation", "Meteograms", "Windrose", "Space & Astro",
+ALL = ("Tropical", "Aviation", "Meteograms", "Space & Astro",
        "Climate", "Hydrology", "Snow")
 
 
@@ -435,3 +435,71 @@ def test_a_hub_aim_opens_the_section_it_flashes_into(win):
     assert body.isHidden()
     win._flash_row(row)
     assert not body.isHidden()
+
+
+def test_merged_rows_survive_a_real_event_loop(win):
+    """The rail's merge pass must not leave the Generate bar holding a
+    destroyed widget.
+
+    _fit_specialty_rails folds a tag-less overflow row into the block above
+    it and calls deleteLater() on the shell. Two products spread their
+    controls over two _hrow calls and register the SECOND one -- Aviation's
+    Cross-section and Tropical's Meso model -- so the registry named exactly
+    the widgets that pass destroys.
+
+    THIS IS WHY THE TEST FLUSHES DeferredDelete BY HAND. Qt reaps a
+    deleteLater() only inside a real event loop; QApplication.processEvents()
+    does not deliver DeferredDelete, so under pytest those rows stayed alive
+    and the defect was invisible. In the running app they were destroyed, and
+    eventFilter -- which walks every registered row on every mouse press --
+    raised RuntimeError out of a Qt event handler on the first click anywhere
+    on this tab. Do not "simplify" this to processEvents().
+    """
+    from PyQt6.QtCore import QCoreApplication
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+
+    dead = [(tab, label)
+            for tab, rows in (win._run_rows or {}).items()
+            for row, label, _fn, _gate in rows
+            if _destroyed(row)]
+    assert not dead, f"Generate bar holds destroyed rows: {dead}"
+
+
+def _destroyed(w):
+    if w is None:
+        return False
+    try:
+        w.objectName()
+        return False
+    except RuntimeError:
+        return True
+
+
+def test_every_registered_row_clicks_without_raising(win):
+    """A press on any rail row points the bar at that row and names it.
+
+    The regression this guards is not cosmetic: eventFilter runs for every
+    mouse press in the window, so one stale entry in _run_rows took the whole
+    app down on the next click, whichever row was clicked.
+    """
+    from PyQt6.QtCore import QCoreApplication
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+
+    checked = 0
+    for tab, rows in (win._run_rows or {}).items():
+        for row, label, _fn, _gate in rows:
+            ev = QMouseEvent(QEvent.Type.MouseButtonPress,
+                             QPointF(5, 5), QPointF(5, 5),
+                             Qt.MouseButton.LeftButton,
+                             Qt.MouseButton.LeftButton,
+                             Qt.KeyboardModifier.NoModifier)
+            win.eventFilter(row, ev)          # raised RuntimeError before
+            btn = win._run_btns.get(tab)
+            assert btn is not None, f"{tab} has rows but no Generate bar"
+            assert btn.text() == "⟳ Generate " + label
+            checked += 1
+    assert checked >= 28, f"only {checked} rows registered — did a tab lose its bar?"

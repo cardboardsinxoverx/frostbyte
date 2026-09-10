@@ -1139,7 +1139,7 @@ class MesoPanel(QWidget):
             "minimal look.\n"
             "Minimal — save exactly what's on screen: slim header, no "
             "broadcast plate or watermark. Instant (no re-render); lands on "
-            "the Preview deck.\n"
+            "the product window.\n"
             "Broadcast (TV) — re-render this chart as a normal launcher job "
             "and file the full broadcast-banner product. Takes as long as a "
             "fresh render.\n"
@@ -1157,7 +1157,7 @@ class MesoPanel(QWidget):
         self.save_btn.setToolTip(
             "Keep the chart on screen, styled per the Saved-look dropdown "
             "beside this button.\n"
-            "Minimal sends the on-screen figure to the Preview tab, the same "
+            "Minimal sends the on-screen figure to the product window, the same "
             "way a launcher run does — press \U0001f4be Save there to keep it "
             "in your output folder.\n"
             "Broadcast (TV) re-renders it as a launcher job that files the "
@@ -2126,7 +2126,7 @@ class MesoPanel(QWidget):
         total = len(range(0, SCRUB_HOURS + 1, self._loop_stride_h()))
         gap = ("" if len(hours) == total else
                f" ({len(hours)} of {total} hours drawn — gaps are skipped)")
-        self.status.setText(f"🎞 Sending {len(hours)} frames to Preview — "
+        self.status.setText(f"🎞 Sending {len(hours)} frames to the product window — "
                             f"{btn.text()}{gap}")
 
     def _loop_save_progress(self, done, total):
@@ -3705,7 +3705,7 @@ class MesoPanel(QWidget):
             path = keep(bundle, label, self._where())
             if path:
                 self.status.setText(
-                    f"\U0001f4f8 Sent to Preview \u2014 {label}, in the "
+                    f"\U0001f4f8 Sent to the product window \u2014 {label}, in the "
                     f"Minimal plate")
                 return
         page = getattr(self._globe_web, "page", None) \
@@ -3764,9 +3764,9 @@ class MesoPanel(QWidget):
         keep = getattr(self._owner, "_keep_globe_capture", None)
         path = keep(pm, label, self._where()) if callable(keep) else None
         if path:
-            self.status.setText(f"\U0001f4be Sent to Preview — {label}")
+            self.status.setText(f"\U0001f4be Sent to the product window — {label}")
         else:
-            self.status.setText(f"⚠ Could not send {label} to Preview.")
+            self.status.setText(f"⚠ Could not send {label} to the product window.")
 
     def _showing_globe(self):
         """Is the globe pane the view on screen? A chart can sit painted
@@ -4132,13 +4132,13 @@ class MesoPanel(QWidget):
             return
         keep = getattr(self._owner, "_keep_mesoanalysis_preview", None)
         if not callable(keep):
-            self.status.setText("⚠ No Preview deck to save into.")
+            self.status.setText("⚠ No product window to save into.")
             return
         path = keep(page.fig, label, self._where())
         if path:
-            self.status.setText(f"\U0001f4be Sent to Preview — {label}")
+            self.status.setText(f"\U0001f4be Sent to the product window — {label}")
         else:
-            self.status.setText(f"⚠ Could not send {label} to Preview.")
+            self.status.setText(f"⚠ Could not send {label} to the product window.")
 
     def _on_map_readout(self, text):
         self._sync_fit_btn()
