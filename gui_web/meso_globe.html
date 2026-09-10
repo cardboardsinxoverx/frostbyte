@@ -2875,13 +2875,18 @@
      Two ways to stand: ORTHO — the planet as a sphere, Google-Earth style,
      drag to spin (spin to a pole and you ARE the polar chart) — and FLAT,
      the PlateCarree pan/zoom this viewer has always had. A global payload
-     opens on the sphere. On the FIELD globe the sphere is where the wheel
+     opens on the sphere, and on EVERY page the sphere is where the wheel
      STAYS — zoom is how close you stand, anchored on the cursor, never a
      handoff into flat or a polar disc (Evan, 2026-09-06: "just stay as
-     the globe when you zoom in and out"); N / S still open the discs
-     deliberately. The STORM page keeps the old glide into the flat
-     sector view — its dateline tracks are framed for it and its tests
-     drive it. Regional payloads (old stitches) stay flat throughout. */
+     the globe when you zoom in and out", and again on 2026-09-10 when a
+     stale SEED viewer was still doing it: "stop making the globes do this
+     crap where it turns landscape view when you zoom in"); N / S still
+     open the discs deliberately. The storm page kept the glide a few
+     hours longer than the field globe and lost it too (a68546b); this
+     comment outlived the code by four days, so if you are reading it to
+     find out whether some page still glides: none of them do, and none of
+     them may. Regional payloads (old stitches) open flat and stay flat —
+     they have no globe to be. */
   var DEG = Math.PI / 180;
   var GLOBAL_DATA = false;           /* set per payload by loadPayload */
   var META = {};                     /* the payload's meta, kept for
