@@ -391,11 +391,14 @@ def test_a_page_can_be_kept_and_says_where_it_went(win, no_real_builds,
         return str(tmp_path / "space" / "20260909" / "space_astro_globe.html")
 
     monkeypatch.setattr(win, "_keep_preview", _fake_keep, raising=False)
-    assert panel._keep_btn.isEnabled(), "nothing offered to save"
+    # `_bar.save` rather than a button of the panel's own: the three
+    # standard controls are ProductBar's now, so every product surface
+    # answers to the same name for the same button.
+    assert panel._bar.save.isEnabled(), "nothing offered to save"
     panel._keep_clicked()
     assert seen.get("path"), "the keep was never called"
-    assert panel._keep_btn.text().startswith("✓")
-    assert not panel._keep_btn.isEnabled()
+    assert panel._bar.save.text().startswith("✓")
+    assert not panel._bar.save.isEnabled()
     assert "saved" in panel.status.text()
     assert str(tmp_path) in panel.status.text(), "it did not say where"
 
@@ -409,13 +412,13 @@ def test_saved_is_tracked_per_page(win, no_real_builds, monkeypatch):
                         raising=False)
     panel.show_page("globe", force=True)
     panel._keep_clicked()
-    assert panel._keep_btn.text().startswith("✓")
+    assert panel._bar.save.text().startswith("✓")
     panel.show_page("swx", force=True)
-    assert panel._keep_btn.text().startswith("💾"), \
+    assert panel._bar.save.text().startswith("💾"), \
         "the dashboard inherited the globe's saved state"
-    assert panel._keep_btn.isEnabled()
+    assert panel._bar.save.isEnabled()
     panel.show_page("globe")            # back to the kept one
-    assert panel._keep_btn.text().startswith("✓")
+    assert panel._bar.save.text().startswith("✓")
 
 
 def test_a_rebuild_makes_it_savable_again(win, no_real_builds, monkeypatch):
@@ -427,9 +430,9 @@ def test_a_rebuild_makes_it_savable_again(win, no_real_builds, monkeypatch):
                         raising=False)
     panel.show_page("swx", force=True)
     panel._keep_clicked()
-    assert panel._keep_btn.text().startswith("✓")
+    assert panel._bar.save.text().startswith("✓")
     panel.show_page("swx", force=True)          # a new build of the same page
-    assert panel._keep_btn.text().startswith("💾"), \
+    assert panel._bar.save.text().startswith("💾"), \
         "a rebuilt page still claimed to be saved"
 
 
@@ -443,8 +446,8 @@ def test_a_failed_keep_does_not_claim_success(win, no_real_builds,
 
     monkeypatch.setattr(win, "_keep_preview", _boom, raising=False)
     panel._keep_clicked()
-    assert panel._keep_btn.text().startswith("💾"), "it claimed to be saved"
-    assert panel._keep_btn.isEnabled()
+    assert panel._bar.save.text().startswith("💾"), "it claimed to be saved"
+    assert panel._bar.save.isEnabled()
     assert "could not save" in panel.status.text()
 
 
@@ -453,7 +456,7 @@ def test_nothing_to_save_before_anything_is_built(win):
     panel = G.SpaceViewPanel(win)
     try:
         panel._sync_keep()
-        assert not panel._keep_btn.isEnabled()
+        assert not panel._bar.save.isEnabled()
     finally:
         panel.deleteLater()
 

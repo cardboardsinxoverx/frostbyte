@@ -3555,6 +3555,247 @@ class DiscussionReviewDialog(QDialog):
         self.accept()
 
 
+# ---------------------------------------------------------------------------
+# ONE VOCABULARY FOR THE PRODUCT SURFACES.
+#
+# Six places show a finished product -- the product window (figures, PNGs,
+# loops, text), the Space & Astro pages, the Satellite & Radar globe, the
+# storm globe, the HTML viewer windows, the loop player -- and each grew its
+# own bar. By the time anyone counted, "put this in my output folder" was
+# spelled five ways ("Save", "Save to output folder", "Save this", "Save all",
+# "Save loop"), "build it again" was spelled two ("Now", "Refresh"), three
+# surfaces offered no save at all and two no way to enlarge.
+#
+# None of that was anybody's mistake: each bar was right when it was written
+# and none of them could see the others. But a reader does see them, one after
+# another, and a control that changes its name between two panes reads as a
+# different control. Worse, the three MISSING saves read as "this one cannot
+# be kept", which was not true of any of them.
+#
+# So the three things every product surface has to offer live here, once:
+#
+#     Now         build what is on screen again, from its source
+#     Save        copy it into the output tree, where you own it
+#     Enlarge     give it its own window; Put back returns it
+#
+# A surface's OWN buttons -- Screenshot, Sectors, Flat map, Generate, GIS,
+# Explain, Folder -- are about that particular product and stay where they
+# are, on the left. These three are about every product and sit at the right
+# end in this order, always, so the reader's hand learns one place.
+#
+# What a surface supplies is behaviour, never wording: pass the callbacks and
+# a sentence of its own for each tooltip, and the bar writes the rest. That is
+# the whole point -- a surface that could spell its own label is a surface
+# that will eventually spell it differently.
+# ---------------------------------------------------------------------------
+def keep_to_output(owner, path, say=None):
+    """Copy one previewed file into the output tree, and say where it went.
+
+    The copy itself is WeatherLauncherApp._keep_preview -- this is the three
+    things every caller of it was writing for itself: refuse politely when
+    there is nothing to keep, turn a failure into a sentence instead of a
+    traceback, and NAME THE FOLDER on success. That last one is not a
+    flourish. A save whose only feedback is a greyed button leaves the reader
+    hunting the output tree for a file they are not certain was written, and
+    every surface that grew its own save eventually discovered that
+    separately.
+
+    Returns the kept path, or None.
+    """
+    if not path or owner is None or not hasattr(owner, "_keep_preview"):
+        return None
+    try:
+        dst = owner._keep_preview(path)
+    except Exception as e:                                     # noqa: BLE001
+        logging.warning("keep failed (%s): %s", path, e)
+        if say is not None:
+            say(f"could not save — {e}")
+        return None
+    if say is not None:
+        say("saved · " + os.path.dirname(dst))
+    return dst
+
+
+class ProductBar:
+    """The three standard controls, built into `layout` in the standard order.
+
+    Not a widget: the surfaces already own their bar layout and put their own
+    buttons in it, and a nested widget would fight them for spacing. This adds
+    a stretch and then up to three buttons to the layout it is handed, so
+    whatever the surface added first stays on the left.
+
+    Omit a callback and that button is simply not built -- an HTML window is
+    already its own window, so Enlarge would mean nothing there, and offering
+    a dead one is worse than offering none.
+    """
+
+    NOW = "⟳ Now"
+    SAVE = "\U0001f4be Save"
+    SAVED = "✓ Saved"
+    ENLARGE = "⧉ Enlarge"
+    PUT_BACK = "⧉ Put back"
+
+    # The half of each tooltip that is true everywhere. The surface adds the
+    # half that is about itself, so the reader gets one explanation of what
+    # the button IS and one of what it does here.
+    NOW_TIP = "Build what is on screen again, from its source."
+    SAVE_TIP = ("Copy this into your output folder, where it becomes a "
+                "product you own. Until then it lives in the preview "
+                f"scratch, which is swept after {PREVIEW_KEEP_DAYS} days.")
+    ENLARGE_TIP = ("Open this in its own window — full screen if you "
+                   "want it, and it stays up beside the rows while you work. "
+                   "Close it, or press ⧉ Put back, to return it here.")
+
+    def __init__(self, layout, on_now=None, on_save=None, on_enlarge=None,
+                 now_tip="", save_tip="", enlarge_tip="", stretch=True):
+        self.now = self.save = self.enlarge = None
+        if stretch:
+            layout.addStretch(1)
+        for cb, label, tip, base, attr in (
+                (on_now, self.NOW, now_tip, self.NOW_TIP, "now"),
+                (on_save, self.SAVE, save_tip, self.SAVE_TIP, "save"),
+                (on_enlarge, self.ENLARGE, enlarge_tip, self.ENLARGE_TIP,
+                 "enlarge")):
+            if cb is None:
+                continue
+            b = QPushButton(label)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip((base + "\n" + tip) if tip else base)
+            b.clicked.connect(cb)
+            layout.addWidget(b)
+            setattr(self, attr, b)
+
+    def set_saved(self, saved, have=True):
+        """Say whether what is on screen is already in the output tree.
+
+        A page opened FROM the tree, or one just copied there, has nothing
+        left to save, and a live button offering to save it again would imply
+        it is at risk when it is not. `have` is for the moment before there is
+        anything on screen at all.
+        """
+        if self.save is None:
+            return
+        self.save.setText(self.SAVED if saved else self.SAVE)
+        self.save.setEnabled(bool(have) and not saved)
+
+    def set_enlarged(self, out):
+        """Enlarge and Put back are ONE button, because they are one idea and
+        a reader who pressed it knows what pressing it again will do."""
+        if self.enlarge is None:
+            return
+        self.enlarge.setText(self.PUT_BACK if out else self.ENLARGE)
+
+
+class PopsOut:
+    """Enlarge / Put back for a panel that lives in a tab's map slot.
+
+    Written twice already, in the storm globe and the Space & Astro pages,
+    line for line the same but for the placeholder's wording -- and a third
+    surface, the Satellite & Radar globe, had no Enlarge at all, which is the
+    usual reason a thing gets written twice and then not a third time.
+
+    The panel stays ONE widget throughout. Popping out reparents it to a
+    top-level window and leaves a labelled placeholder in the slot it came
+    from; putting it back reverses that. It is never rebuilt, because
+    everything worth keeping -- the loaded page, the camera, a build in
+    flight -- lives on the widget.
+
+    A host provides `_pop_title()` for the placeholder's first line, and may
+    provide `_on_popped(out)` for anything else it wants to re-sync (a window
+    title, say). A `self._bar` that is a ProductBar is relabelled for free.
+    """
+
+    _home = None
+    _stub = None
+    _geo = None
+    _popsize = (1280, 860)
+
+    @property
+    def popped_out(self):
+        return self._home is not None
+
+    def toggle_popout(self):
+        self.put_back() if self.popped_out else self.pop_out()
+
+    def _pop_title(self):
+        return "This page"
+
+    def _pop_owner(self):
+        """The parent the enlarged window is given, so it goes down with the
+        launcher rather than outliving it."""
+        return getattr(self, "_owner", None)
+
+    def _sync_popped(self):
+        bar = getattr(self, "_bar", None)
+        if isinstance(bar, ProductBar):
+            bar.set_enlarged(self.popped_out)
+        hook = getattr(self, "_on_popped", None)
+        if callable(hook):
+            hook(self.popped_out)
+
+    def pop_out(self):
+        """Become a top-level window, leaving a placeholder in the tab."""
+        if self.popped_out:
+            self.raise_()
+            self.activateWindow()
+            return
+        lay = self.parentWidget().layout() if self.parentWidget() else None
+        idx = lay.indexOf(self) if lay is not None else -1
+        if lay is None or idx < 0:
+            # Never embedded (no rail host, or the picker is missing). Show it
+            # as the standalone window it would otherwise have been.
+            self._sync_popped()
+            self.setWindowFlags(Qt.WindowType.Window
+                                | Qt.WindowType.WindowMinimizeButtonHint
+                                | Qt.WindowType.WindowMaximizeButtonHint
+                                | Qt.WindowType.WindowCloseButtonHint)
+            self.resize(*self._popsize)
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            return
+        self._home = (lay, idx, lay.stretch(idx))
+        stub = QLabel(self._pop_title() + " is open in its own window.\n"
+                      "Close it, or press ⧉ Put back, to return it here.")
+        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        stub.setObjectName("Muted")
+        stub.setWordWrap(True)
+        self._stub = stub
+        lay.removeWidget(self)
+        lay.insertWidget(idx, stub, self._home[2])
+        self.setParent(self._pop_owner(), Qt.WindowType.Window)
+        # All three named explicitly: a plain Qt.Window gets a close button
+        # and nothing else on most window managers, which would leave a
+        # full-screen page with no way onto the taskbar.
+        self.setWindowFlags(Qt.WindowType.Window
+                            | Qt.WindowType.WindowMinimizeButtonHint
+                            | Qt.WindowType.WindowMaximizeButtonHint
+                            | Qt.WindowType.WindowCloseButtonHint)
+        self.setGeometry(self._geo) if self._geo is not None \
+            else self.resize(*self._popsize)
+        self._sync_popped()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def put_back(self):
+        """Return to the slot it came from."""
+        if not self.popped_out:
+            return
+        lay, idx, stretch = self._home
+        self._geo = self.geometry()        # remembered for the next enlarge
+        self._home = None
+        stub, self._stub = self._stub, None
+        if stub is not None:
+            lay.removeWidget(stub)
+            stub.setParent(None)
+            stub.deleteLater()
+        self.setWindowFlags(Qt.WindowType.Widget)
+        lay.insertWidget(idx, self, stretch)
+        self._sync_popped()
+        self.show()
+
+
 class HtmlWindow(QDialog):
     """In-app browser pane (QWebEngineView) for local HTML/JS content — Weather
     School and the interactive regional/specialty product outputs. Non-modal so
@@ -3568,7 +3809,7 @@ class HtmlWindow(QDialog):
         self._path = path
         self._mtime = None
         self._on_keep = on_keep
-        self._keep_btn = None
+        self._bar = None
         self.setWindowTitle(title)
         # Same reasoning as ServedPageWindow: a parented QDialog is a TRANSIENT
         # window, so most window managers give it no minimize button and pin it
@@ -3590,16 +3831,12 @@ class HtmlWindow(QDialog):
         if on_keep is not None:
             bar = QHBoxLayout()
             bar.setContentsMargins(8, 4, 8, 4)
-            self._keep_btn = QPushButton("\U0001f4be Save to output folder")
-            self._keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._keep_btn.setToolTip(
-                "Copy this page into your output folder. Until then it lives "
-                "in the preview scratch, which is swept after "
-                f"{PREVIEW_KEEP_DAYS} days — closing this window does not "
-                "delete it, but the sweep eventually will.")
-            self._keep_btn.clicked.connect(self._keep_clicked)
-            bar.addStretch(1)
-            bar.addWidget(self._keep_btn)
+            # No Enlarge: this IS its own window already, and a button that
+            # would do nothing is worse than no button.
+            self._bar = ProductBar(
+                bar, on_save=self._keep_clicked,
+                save_tip=("Closing this window does not delete it, but the "
+                          "sweep eventually will."))
             lay.addLayout(bar)
         self._view = QWebEngineView()
         # Persistent profile, so the Weather School's progress survives a
@@ -3694,11 +3931,9 @@ class HtmlWindow(QDialog):
         """Reflect whether the current document already lives in the output
         tree — a page opened FROM the tree has nothing left to save, and a
         button offering to save it would imply it is at risk."""
-        if self._keep_btn is None:
+        if self._bar is None:
             return
-        self._keep_btn.setText("✓ Saved" if saved
-                               else "\U0001f4be Save to output folder")
-        self._keep_btn.setEnabled(not saved)
+        self._bar.set_saved(saved)
 
     def set_path(self, path):
         """Point the pane at a DIFFERENT document. Callers that keep one window
@@ -4211,7 +4446,7 @@ def _blank_capture(pixmap):
     return True
 
 
-class StormGlobeWindow(QWidget):
+class StormGlobeWindow(QWidget, PopsOut):
     """The tropical picker as a MAP.
 
     The launcher's other way to pick a storm is a dropdown of ATCF ids, and a
@@ -4269,11 +4504,9 @@ class StormGlobeWindow(QWidget):
         # or None while it is living in the tab. Same shape as MesoPanel's,
         # and for the same reason — the page, the camera and the build in
         # flight are state on THIS widget, so it is reparented, never rebuilt.
-        self._home = None
-        self._stub = None
-        self._geo = None
         self._owner = parent
         self._popsize = size
+        self._kept = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -4303,21 +4536,26 @@ class StormGlobeWindow(QWidget):
             "filed under globe/ by the build.")
         self._shot_btn.clicked.connect(self.screenshot)
         bar.addWidget(self._shot_btn)
-        self._refresh_btn = QPushButton("\u21bb Refresh")
-        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_btn.setToolTip(
-            "Re-ask both feeds and rebuild every track, forecast and field. "
-            "The advisories move on a six-hourly cycle, so this is worth a "
-            "click after a synoptic hour and rarely between them.")
-        self._refresh_btn.clicked.connect(lambda: self.rebuild(force=True))
-        bar.addWidget(self._refresh_btn)
-        self._pop_btn = QPushButton("\u29c9 Enlarge")
-        self._pop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pop_btn.setToolTip(
-            "Open the globe in its own window — bigger, and it stays up "
-            "beside the rows while you work. Close it to put it back.")
-        self._pop_btn.clicked.connect(self.toggle_popout)
-        bar.addWidget(self._pop_btn)
+        # THE PAGE IS A PREVIEW UNTIL IT IS SAVED, and this window had no
+        # way to say so. The globe is built into the preview scratch like
+        # every other page, so the 3-day sweep takes it -- and the only save
+        # on the bar was the SCREENSHOT's, which files a picture of the globe
+        # and leaves the interactive page itself to expire. Two different
+        # things, and the one that was missing is the one that keeps the
+        # thing you can still spin.
+        self._bar = ProductBar(
+            bar,
+            on_now=lambda: self.rebuild(force=True),
+            on_save=self._keep_clicked,
+            on_enlarge=self.toggle_popout,
+            now_tip=("Re-ask both feeds and rebuild every track, forecast "
+                     "and field. The advisories move on a six-hourly cycle, "
+                     "so this is worth a click after a synoptic hour and "
+                     "rarely between them."),
+            save_tip=("The page itself, still spinnable — not the "
+                      "\U0001f4f8 Screenshot beside it, which files a "
+                      "picture of this camera angle."))
+        self._bar.set_saved(False, False)
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -4371,75 +4609,24 @@ class StormGlobeWindow(QWidget):
     # spun it to, and any build in flight are all state on this widget, and
     # a rebuild costs a subprocess and a 18 MB page. Straight from MesoPanel,
     # which does the same trip for the mesoanalysis pane.
-    @property
-    def popped_out(self):
-        return self._home is not None
+    def _pop_title(self):
+        return "The storm globe"
 
-    def toggle_popout(self):
-        self.put_back() if self.popped_out else self.pop_out()
-
-    def pop_out(self):
-        """Become a top-level window, leaving a placeholder in the tab."""
-        if self.popped_out:
-            self.raise_()
-            self.activateWindow()
+    # -- keeping the page ---------------------------------------------------
+    def _keep_clicked(self):
+        """Promote the globe out of the preview scratch and into the tree."""
+        if keep_to_output(self._owner, self._path,
+                          self.status.setText) is None:
             return
-        lay = self.parentWidget().layout() if self.parentWidget() else None
-        idx = lay.indexOf(self) if lay is not None else -1
-        if lay is None or idx < 0:
-            # Never embedded (no rail host, or fb_pickmap missing). Show it
-            # as the standalone window it used to be and leave it at that.
-            self.setWindowFlags(Qt.WindowType.Window
-                                | Qt.WindowType.WindowMinimizeButtonHint
-                                | Qt.WindowType.WindowMaximizeButtonHint
-                                | Qt.WindowType.WindowCloseButtonHint)
-            self.resize(*self._popsize)
-            self.show()
-            self.raise_()
-            self.activateWindow()
-            return
-        self._home = (lay, idx, lay.stretch(idx))
-        stub = QLabel("The storm globe is open in its own window.\n"
-                      "Close it, or press \u29c9 Put back, to return it here.")
-        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        stub.setObjectName("Muted")
-        stub.setWordWrap(True)
-        self._stub = stub
-        lay.removeWidget(self)
-        lay.insertWidget(idx, stub, self._home[2])
-        self.setParent(self._owner, Qt.WindowType.Window)
-        # All three named explicitly: a plain Qt.Window gets a close button
-        # and nothing else on most window managers, which would leave a
-        # full-screen globe with no way onto the taskbar.
-        self.setWindowFlags(Qt.WindowType.Window
-                            | Qt.WindowType.WindowMinimizeButtonHint
-                            | Qt.WindowType.WindowMaximizeButtonHint
-                            | Qt.WindowType.WindowCloseButtonHint)
-        self.setGeometry(self._geo) if self._geo is not None \
-            else self.resize(*self._popsize)
-        self._pop_btn.setText("\u29c9 Put back")
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        self._kept = True
+        self._sync_keep()
 
-    def put_back(self):
-        """Return to the Tropical tab."""
-        if not self.popped_out:
-            return
-        lay, idx, stretch = self._home
-        self._geo = self.geometry()        # remembered for the next enlarge
-        self._home = None
-        stub, self._stub = self._stub, None
-        if stub is not None:
-            lay.removeWidget(stub)
-            stub.setParent(None)
-            stub.deleteLater()
-        self.setWindowFlags(Qt.WindowType.Widget)
-        lay.insertWidget(idx, self, stretch)
-        self._pop_btn.setText("\u29c9 Enlarge")
-        self.show()
+    def _sync_keep(self):
+        """A REBUILD IS A NEW DOCUMENT: the file on disk has been overwritten
+        with different storms, so whatever was saved earlier is not what is on
+        screen and the button has to come back. rebuild() clears the flag."""
+        self._bar.set_saved(self._kept, bool(self._path))
 
-    # -- the build ---------------------------------------------------------
     def out_dir(self):
         return os.path.join(PREVIEW_ROOT, "globe",
                             datetime.now(timezone.utc).strftime("%Y%m%d"))
@@ -4491,7 +4678,7 @@ class StormGlobeWindow(QWidget):
         proc.finished.connect(self._on_finished)
         self._proc = proc
         self._buf = ""
-        self._refresh_btn.setEnabled(False)
+        self._bar.now.setEnabled(False)
         self._set_status("asking who is alive…")
         _start_lane(proc, sys.executable, [script, self.out_dir()])
 
@@ -4543,7 +4730,7 @@ class StormGlobeWindow(QWidget):
                 proc.deleteLater()
             except RuntimeError:
                 pass          # the C++ half went first (app-teardown race)
-        self._refresh_btn.setEnabled(True)
+        self._bar.now.setEnabled(True)
         if code != 0:
             # A build that fails with a page already on screen is a stale
             # map, not a broken window -- say which it is and leave the map.
@@ -4591,10 +4778,19 @@ class StormGlobeWindow(QWidget):
             self._set_status(
                 "shipped sample — these are the systems from the day this "
                 "build was made, not live. Refreshing now.")
+        # A REBUILD IS A NEW DOCUMENT. The file has been overwritten with
+        # different storms, so whatever was saved earlier is not what is on
+        # screen and the button has to come back -- otherwise ✓ Saved would
+        # be describing a globe that no longer exists.
+        if os.path.abspath(path) != os.path.abspath(self._path or ""):
+            self._kept = False
+        self._sync_keep()
         if self._ready and self._swap_payload(path):
             self._path = path
+            self._sync_keep()
             return
         self._path = path
+        self._sync_keep()
         self._ready = False
         self._up = False
         self._navigated = True
@@ -4970,7 +5166,7 @@ class StormGlobeWindow(QWidget):
         super().closeEvent(ev)
 
 
-class SpaceViewPanel(QWidget):
+class SpaceViewPanel(QWidget, PopsOut):
     """The Space & Astro tab's map: whichever of its pages you asked for.
 
     THE TAB'S MAP IS ONE OF ITS OWN PRODUCTS, the way Tropical's is the
@@ -5034,13 +5230,9 @@ class SpaceViewPanel(QWidget):
         self._built = {}           # kind -> {"path", "at", "for"}
         self._pending = None       # (kind, location) asked for mid-build
         self._out = ""             # the builder's narration, part-read
-        self._home = None          # where it sits when popped out
         self._kept = set()         # kinds already copied into the output tree
-        self._stub = None
-        self._geo = None
         self._shown_at = None      # the spot the page on screen is drawn for
         self._want_when = ("", "")  # and the instant, when one was asked for
-        self._popsize = (1280, 860)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -5049,48 +5241,29 @@ class SpaceViewPanel(QWidget):
         bar.setContentsMargins(8, 4, 8, 4)
         self.status = QLabel("starting…")
         self.status.setObjectName("Muted")
-        bar.addWidget(self.status, 1)
-        self._refresh = QPushButton("⟳ Now")
-        self._refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh.setToolTip(
-            "Rebuild this page for the current hour. The sky already covers "
-            "±24 h on its own rail; this is for when it has been open long "
-            "enough that 'now' has moved off it, or when a nowcast behind "
-            "one of the other two has refreshed.")
-        self._refresh.clicked.connect(lambda: self.show_page(self._kind,
-                                                             force=True))
-        bar.addWidget(self._refresh)
+        bar.addWidget(self.status)
         # WHAT MAKES ONE OF THESE A PRODUCT RATHER THAN A PREVIEW.
         #
         # The pages are built into the preview scratch, which the 3-day sweep
         # takes. That is right for a nowcast you glanced at and wrong for one
-        # you want to keep, and until now this panel had no way to say which
-        # -- so every sky, globe and dashboard it built was on a timer nobody
-        # could see. Same button, same wording and the same _keep_preview the
-        # stitched globe's window uses, so a kept page lands in the output
-        # tree at <product>/<date>/<name> and is indistinguishable from one a
-        # pre-preview build wrote.
+        # you want to keep, so Save is how the panel says which -- the same
+        # _keep_preview every other surface uses, landing the page in the
+        # output tree at <product>/<date>/<name>.
         #
-        # It is a WHOLE product when it lands, too: these pages are
-        # self-contained by construction (fb_web_assets bakes the CSS, the JS
-        # and the coastlines in), so the copy in the output folder opens on a
-        # machine that has never heard of FrostByte.
-        self._keep_btn = QPushButton("💾 Save")
-        self._keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._keep_btn.setToolTip(
-            "Copy this page into your output folder, where it becomes a "
-            "product you own. Until then it lives in the preview scratch, "
-            f"which is swept after {PREVIEW_KEEP_DAYS} days.")
-        self._keep_btn.clicked.connect(self._keep_clicked)
-        bar.addWidget(self._keep_btn)
-        self._pop_btn = QPushButton("⧉ Enlarge")
-        self._pop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._pop_btn.setToolTip(
-            "Open this page in its own window — full screen if you want it, "
-            "and it stays up beside the rows while you work. Close it, or "
-            "press ⧉ Put back, to return it here.")
-        self._pop_btn.clicked.connect(self.toggle_popout)
-        bar.addWidget(self._pop_btn)
+        # It is a WHOLE product when it lands: these pages are self-contained
+        # by construction (fb_web_assets bakes the CSS, the JS and the
+        # coastlines in), so the copy in the output folder opens on a machine
+        # that has never heard of FrostByte.
+        self._bar = ProductBar(
+            bar,
+            on_now=lambda: self.show_page(self._kind, force=True),
+            on_save=self._keep_clicked,
+            on_enlarge=self.toggle_popout,
+            now_tip=("The sky already covers ±24 h on its own rail; this "
+                     "is for when it has been open long enough that 'now' has "
+                     "moved off it, or when a nowcast behind one of the other "
+                     "two has refreshed."),
+            save_tip="Each of the three pages is saved on its own.")
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -5111,21 +5284,11 @@ class SpaceViewPanel(QWidget):
     def _keep_clicked(self):
         """Promote the page on screen out of the scratch and into the tree."""
         rec = self._built.get(self._kind)
-        owner = self._owner
-        if not rec or owner is None or not hasattr(owner, "_keep_preview"):
-            return
-        try:
-            dst = owner._keep_preview(rec["path"])
-        except Exception as e:                                 # noqa: BLE001
-            logging.warning("space view: keep failed (%s)", e)
-            self.status.setText(f"could not save — {e}")
+        if keep_to_output(self._owner, rec and rec.get("path"),
+                          self.status.setText) is None:
             return
         self._kept.add(self._kind)
         self._sync_keep()
-        # WHERE IT WENT, said out loud. A save with no feedback but a greyed
-        # button leaves the reader hunting the output tree for a file they
-        # are not certain was written.
-        self.status.setText("saved · " + os.path.dirname(dst))
 
     def _sync_keep(self):
         """Reflect whether the page on screen is already in the output tree.
@@ -5133,10 +5296,8 @@ class SpaceViewPanel(QWidget):
         Per PAGE, not per panel: the three are separate products and saving
         the dashboard says nothing about the globe. A page offered a save it
         does not need would imply it is at risk when it is not."""
-        saved = self._kind in self._kept
-        have = self._built.get(self._kind) is not None
-        self._keep_btn.setText("✓ Saved" if saved else "💾 Save")
-        self._keep_btn.setEnabled(have and not saved)
+        self._bar.set_saved(self._kind in self._kept,
+                            self._built.get(self._kind) is not None)
 
     # -- in the tab, or in a window ---------------------------------------
     # WHAT THE SYSTEM TITLE BAR SAYS. An enlarged panel is a top-level
@@ -5156,67 +5317,11 @@ class SpaceViewPanel(QWidget):
             name += " · " + self._shown_at
         self.setWindowTitle("FrostByte — " + name)
 
-    @property
-    def popped_out(self):
-        return self._home is not None
+    def _pop_title(self):
+        return "This page"
 
-    def toggle_popout(self):
-        self.put_back() if self.popped_out else self.pop_out()
-
-    def pop_out(self):
-        """Become a top-level window, leaving a placeholder in the tab."""
-        if self.popped_out:
-            self.raise_(); self.activateWindow(); return
-        lay = self.parentWidget().layout() if self.parentWidget() else None
-        idx = lay.indexOf(self) if lay is not None else -1
-        if lay is None or idx < 0:
-            self._sync_title()
-            self.setWindowFlags(Qt.WindowType.Window
-                                | Qt.WindowType.WindowMinimizeButtonHint
-                                | Qt.WindowType.WindowMaximizeButtonHint
-                                | Qt.WindowType.WindowCloseButtonHint)
-            self.resize(*self._popsize)
-            self.show(); self.raise_(); self.activateWindow()
-            return
-        self._home = (lay, idx, lay.stretch(idx))
-        stub = QLabel("This page is open in its own window.\n"
-                      "Close it, or press ⧉ Put back, to return it here.")
-        stub.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        stub.setObjectName("Muted")
-        stub.setWordWrap(True)
-        self._stub = stub
-        lay.removeWidget(self)
-        lay.insertWidget(idx, stub, self._home[2])
-        self.setParent(self._owner, Qt.WindowType.Window)
+    def _on_popped(self, out):
         self._sync_title()
-        # All three named explicitly: a plain Qt.Window gets a close button
-        # and nothing else on most window managers, which would leave a
-        # full-screen page with no way onto the taskbar.
-        self.setWindowFlags(Qt.WindowType.Window
-                            | Qt.WindowType.WindowMinimizeButtonHint
-                            | Qt.WindowType.WindowMaximizeButtonHint
-                            | Qt.WindowType.WindowCloseButtonHint)
-        self.setGeometry(self._geo) if self._geo is not None \
-            else self.resize(*self._popsize)
-        self._pop_btn.setText("⧉ Put back")
-        self.show(); self.raise_(); self.activateWindow()
-
-    def put_back(self):
-        """Return to the Space & Astro tab."""
-        if not self.popped_out:
-            return
-        lay, idx, stretch = self._home
-        self._geo = self.geometry()        # remembered for the next enlarge
-        self._home = None
-        stub, self._stub = self._stub, None
-        if stub is not None:
-            lay.removeWidget(stub)
-            stub.setParent(None)
-            stub.deleteLater()
-        self.setWindowFlags(Qt.WindowType.Widget)
-        lay.insertWidget(idx, self, stretch)
-        self._pop_btn.setText("⧉ Enlarge")
-        self.show()
 
     def closeEvent(self, ev):
         """Closing the enlarged window puts it back rather than destroying
@@ -5608,14 +5713,6 @@ class SatRadGlobePanel(QWidget):
         self.sw_loop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sw_loop.toggled.connect(self._on_loop_toggled)
         bar.addWidget(self.sw_loop)
-        self._refresh_btn = QPushButton("↻ Refresh")
-        self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_btn.setToolTip(
-            "Fetch the sky again right now. The pane already refreshes "
-            "itself every few minutes; this is for the moment you want the "
-            "newest scan and not the one from four minutes ago.")
-        self._refresh_btn.clicked.connect(self.force_refresh)
-        bar.addWidget(self._refresh_btn)
         # The sector chooser: College of DuPage's shape, where the
         # selection boxes are a page you go to and picking one takes you
         # to the imagery. Drawn permanently they are a hundred-odd boxes
@@ -5667,6 +5764,27 @@ class SatRadGlobePanel(QWidget):
                                      lambda: None)())
         bar.addWidget(self._gen_btn)
         self.sync_generate()
+        # THE STANDARD THREE, of which this panel can honestly offer one.
+        #
+        # 💾 Save is missing on purpose and not by oversight: the page here
+        # carries NO WEATHER (see the class docstring -- fb_sat_globe bakes
+        # chrome, and the imagery, the radar and the hazards are pushed in
+        # from Qt through window.FB_OVERLAY). A file copy of it would save an
+        # empty globe, which is worse than offering nothing.
+        #
+        # ⧉ Enlarge is missing for a structural reason: ONE panel serves both
+        # the Satellite and the Radar page, rehomed between their two hosts
+        # and swapped with the flat picker BY VISIBILITY in a shared slot.
+        # PopsOut remembers the layout and index it came from, and a rehome
+        # while it is out would invalidate both. Teaching the rehome about
+        # the popout is the same problem as giving these pages one host, so
+        # it belongs with that rather than ahead of it.
+        self._bar = ProductBar(
+            bar,
+            on_now=self.force_refresh,
+            now_tip=("The pane already refreshes itself every few minutes; "
+                     "this is for the moment you want the newest scan and "
+                     "not the one from four minutes ago."))
         lay.addLayout(bar)
 
         self._view = QWebEngineView()
@@ -8164,7 +8282,7 @@ class ProductWindow(QWidget):
         # widget. So it learns that, and every tab with a view slot gets the
         # whole thing for free -- while a tab with no slot keeps the window it
         # has always had.
-        self.dock_btn = _btn("⧉ Enlarge", self._toggle_dock, width=96,
+        self.dock_btn = _btn(ProductBar.ENLARGE, self._toggle_dock, width=96,
                              kind="outline")
         self.dock_btn.setToolTip(
             "Open this in its own window — full screen if you want it. "
@@ -8482,8 +8600,8 @@ class ProductWindow(QWidget):
         "⤓ GIS": "⤓",
         "📁 Folder": "📁",
         "← Map": "←",
-        "⧉ Enlarge": "⧉",
-        "⧉ Put back": "⧉",
+        ProductBar.ENLARGE: "⧉",
+        ProductBar.PUT_BACK: "⧉",
         "💾 Keep this": "💾 This",
         "💾 Save this": "💾 This",
         "💾 Save as…": "💾 As…",
@@ -8525,7 +8643,8 @@ class ProductWindow(QWidget):
     def _sync_dock_buttons(self):
         """The two buttons only mean something in one state each."""
         self._label(self.dock_btn,
-                    "⧉ Enlarge" if self.docked else "⧉ Put back")
+                    ProductBar.ENLARGE if self.docked
+                    else ProductBar.PUT_BACK)
         self.dock_btn.setEnabled(self.docked
                                  or getattr(self, "_last_host", None) is not None)
         self.back_btn.setVisible(self.docked)
