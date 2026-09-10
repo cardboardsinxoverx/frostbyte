@@ -1810,6 +1810,29 @@ def _view_fetches(started):
     return [argv for _exe, argv in started if "--prewarm" not in argv]
 
 
+def _whole_image(panel, frames=1):
+    """Put a COMPLETE picture on the panel's page.
+
+    The fetch order turns on this state: a box only reaches the builder
+    once the whole image is already up (SatRadGlobePanel._whole_image_up),
+    so a test about the sharpening pass has to say that the page holds
+    one. Returns the panel so it can be used inline."""
+    panel._blob = '{"sat":{"sheets":[]}}'
+    panel._stamp = hash(panel._blob)
+    panel._have = panel.wanted()
+    panel._product_have = panel.product_wanted()
+    panel._stride_have = panel.stride_wanted()
+    panel._frames_have = frames
+    return panel
+
+
+def _blank_page(panel):
+    """...and take it away again -- the panel fixture is module-scoped."""
+    panel._blob, panel._stamp, panel._have = "", None, ()
+    panel._product_have, panel._stride_have = "", 1
+    panel._frames_have, panel._focus = 1, None
+
+
 @pytest.fixture(scope="module")
 def panel():
     """One SatRadGlobePanel, no launcher: unlike the meso pane it is
@@ -1853,6 +1876,7 @@ def test_the_fetch_speaks_imagery_and_keeps_its_own_bundle(panel, started):
     --sat-mode imagery, and the bundle path is satrad_overlay.json -- never
     the meso pane's overlay.json, which holds the other reading."""
     try:
+        _whole_image(panel)
         panel._start_fetch(("sat", "radar"), panel._bundle_path(),
                            [-100.0, -80.0, 30.0, 45.0], True)
         assert started, "no fetch was started"
@@ -1863,6 +1887,38 @@ def test_the_fetch_speaks_imagery_and_keeps_its_own_bundle(panel, started):
         assert os.path.basename(panel._bundle_path()) == "satrad_overlay.json"
     finally:
         panel._proc = None
+        _blank_page(panel)
+
+
+def test_the_zoom_is_the_last_thing_the_loading_answers_to(panel, started):
+    """EVAN, WATCHING A GLOBE ASSEMBLE ITSELF: "you need to base the
+    loading on the zoom last, always sharpen after the entire image is
+    loaded."
+
+    So the box in view reaches the builder only once the page is already
+    wearing a whole picture. A page holding nothing gets the un-aimed
+    pass -- the globe at its own resolution, every layer, every frame --
+    and the fine sheets for wherever the reader is looking are the pass
+    that runs after it."""
+    box = [-100.0, -80.0, 30.0, 45.0]
+    try:
+        _blank_page(panel)
+        panel._start_fetch(panel.wanted(), panel._bundle_path(), box, True)
+        argv = _view_fetches(started)[-1]
+        assert "--focus" not in argv, \
+            "the first pass was aimed at the view instead of the world"
+        assert "--stage" not in argv, \
+            "a whole-image pass staged a half-drawn one"
+
+        # ...and now the picture is up, so the same ask sharpens it.
+        panel._proc = None
+        _whole_image(panel)
+        panel._start_fetch(panel.wanted(), panel._bundle_path(), box, True)
+        argv = _view_fetches(started)[-1]
+        assert "--focus" in argv, "a complete picture was never sharpened"
+    finally:
+        panel._proc = None
+        _blank_page(panel)
 
 
 def test_a_fresh_aimed_bundle_is_not_refetched(panel, started):
@@ -2127,6 +2183,9 @@ def test_a_moving_view_is_not_chased(panel, started, tmp_path,
     monkeypatch.setattr(panel, "_run_js", _js)
     panel._ready = True
     panel._focus = [-100.0, -90.0, 30.0, 40.0]
+    # a complete picture is already on the page, so what a settled view
+    # earns here is the SHARPENING pass (see _whole_image_up)
+    _whole_image(panel)
     try:
         # travelling: every poll lands somewhere new, and none of them fetch
         for i in range(8):
@@ -2145,9 +2204,8 @@ def test_a_moving_view_is_not_chased(panel, started, tmp_path,
     finally:
         panel._ready = False
         panel._proc = None
-        panel._focus = None
         panel._settle, panel._settle_box = 0, None
-        panel._blob, panel._have, panel._stamp = "", (), None
+        _blank_page(panel)
 
 
 def test_the_boot_warm_starts_once_and_the_panel_defers_to_it(gui, started,
@@ -2204,6 +2262,9 @@ def test_the_globe_warms_when_idle_and_yields_to_a_real_fetch(panel, started,
                         (cb(None) if cb else None) or True)
     panel._ready = True
     panel._focus = [-100.0, -90.0, 30.0, 40.0]
+    # a whole picture on the page, so the fetch below is the SHARPENING
+    # pass rather than the un-aimed one that comes before it
+    _whole_image(panel)
     try:
         # nothing due for the view: the idle path warms the globe
         panel._start_fetch(("sat",), str(p), [-100.0, -90.0, 30.0, 40.0],
@@ -2224,8 +2285,7 @@ def test_the_globe_warms_when_idle_and_yields_to_a_real_fetch(panel, started,
         panel._stop_prewarm()
         panel._ready = False
         panel._proc = None
-        panel._focus = None
-        panel._blob, panel._have, panel._stamp = "", (), None
+        _blank_page(panel)
 
 
 def test_an_aim_speaks_to_the_page_and_earns_a_hidden_tick(panel, sent,

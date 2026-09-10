@@ -6099,6 +6099,34 @@ class SatRadGlobePanel(QWidget):
                 return True
         return False
 
+    def _whole_image_up(self):
+        """Is the ENTIRE picture on the page already?
+
+        Every layer that is switched on, wearing the imagery product that
+        is chosen, and — with the loop on — all of the frames that were
+        asked for (or as many as the feed has admitted to having). AGE IS
+        DELIBERATELY NOT PART OF IT: a five-minute-old picture is still a
+        whole picture, so the refresh that replaces it is allowed to build
+        the sharp version of the view straight away.
+
+        This is the question the fetch order turns on — see
+        _start_fetch."""
+        if self._stamp is None or not self._blob:
+            return False
+        if set(self.wanted()) - set(self._have):
+            return False
+        if self.product_wanted() != self._product_have:
+            return False
+        if self.stride_wanted() != getattr(self, "_stride_have", 1):
+            return False
+        want_n = self.frames_wanted()
+        if want_n > 1 and (self._frames_have or 1) < want_n:
+            # ...unless the feed has already said that is all the sky
+            # there is, in which case what is on the page IS the whole of
+            # it and waiting for the rest would wait forever.
+            return self._loop_cap == self._loop_key()
+        return True
+
     def _start_fetch(self, want, path, box, stale):
         if self._proc is not None:
             return                               # raced another tick
@@ -6109,6 +6137,22 @@ class SatRadGlobePanel(QWidget):
             self._maybe_prewarm()
             return                               # fresh, and still aimed
         self._stop_prewarm()
+        # THE ZOOM IS THE LAST THING THE LOADING ANSWERS TO.
+        #
+        # A picture the page does not have yet is fetched WHOLE — the
+        # globe at its own resolution, every layer switched on, every
+        # frame of the loop — and the fine sheets for the box in view are
+        # the pass that runs AFTER it, over a picture that is already up.
+        # Sharpening only ever happens on top of a complete image.
+        #
+        # Aiming the first pass at the view instead is what Evan was
+        # watching: a globe still assembling itself, announcing that it
+        # was "sharpening the view" and jumping under the cursor while
+        # half the world had not arrived. The sharp pass costs nothing
+        # extra by waiting — the world sheet and the pyramid tiles it
+        # needs are cached per scan bucket by the pass in front of it.
+        if box and not self._whole_image_up():
+            box = None
         # ...and the BOOT warm too: a reader is waiting on this fetch, and
         # the level-4 planet sweep pulling the same public tile hosts is
         # exactly the bandwidth the fetch needs. The sweep's tiles are on
@@ -6133,11 +6177,14 @@ class SatRadGlobePanel(QWidget):
             argv += ["--frames", str(frames)]
             if self.stride_wanted() > 1:
                 argv += ["--frame-stride", str(self.stride_wanted())]
-        if box:
-            # Staged, so the tiles already on disk go up while the rest are
-            # still being fetched — the coarser-level fallback SLIDER shows
-            # rather than a pane that sits at world resolution until every
-            # fine tile has landed.
+        if box or frames > 1:
+            # Staged — and every stage is a WHOLE picture, never a
+            # half-drawn one. With a box, the coarse stage lays the fine
+            # tiles already on disk over an image that is complete
+            # already (it may only ever ADD ground; see _adopt_stage).
+            # With a loop, the live stage puts the entire current sky up
+            # and the back frames deepen behind it, rather than the
+            # reader waiting out an hour of satellite to see anything.
             argv += ["--stage"]
         proc = QProcess(self)
         self._out_buf = ""
@@ -6488,6 +6535,7 @@ class SatRadGlobePanel(QWidget):
                 fr = (data.get(k) or {}).get("frames") or []
                 self._frames_have = max(self._frames_have, len(fr) + 1)
         note = ""
+        chained = False
         if want_n > 1 and self._frames_have < want_n:
             # WHAT ENDS THE CHAIN IS FRAMES GAINED, not budget spent.
             # `built` counts buckets the builder STARTED: _imagery_frames
@@ -6509,6 +6557,7 @@ class SatRadGlobePanel(QWidget):
                 # next pass starts a second later instead of five minutes
                 # later.
                 self._loop_pass += 1
+                chained = True
                 QTimer.singleShot(1000, self.wake)
                 note = ("▶ Building the loop… %d/%d (pass %d)"
                         % (self._frames_have, want_n, self._loop_pass))
@@ -6528,6 +6577,22 @@ class SatRadGlobePanel(QWidget):
         self._push_bundle()
         self._push_layers()
         self._push_more_frames()
+        if box is None and not chained:
+            # THE WHOLE PICTURE IS UP; NOW SHARPEN IT. The pass that just
+            # finished was the un-aimed one, so the fine sheets for
+            # wherever the reader is actually looking are what comes next.
+            # _focus is None after an un-aimed pass, so the drift test
+            # says yes and _start_fetch, finding a whole image on the page
+            # at last, lets the box through.
+            #
+            # Handed to the POINTER CLOCK rather than fired here, and that
+            # is the whole point of handing it over: it is the thing that
+            # knows whether the camera is still. A sharpening pass started
+            # the instant a fetch returns is aimed at wherever a spinning
+            # globe happened to be pointing, which is the mistake
+            # SETTLE_POLLS exists to prevent. Zeroed rather than left
+            # alone so the second of quiet is counted from HERE.
+            self._settle, self._settle_box = 0, None
         logging.info("satrad globe: %s ready (%.1f MB%s)", ",".join(want),
                      len(blob) / 1e6,
                      f", {self._frames_have}/{want_n} frames"
@@ -15588,6 +15653,17 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # raced another tick
         if not stale and not self._focus_drifted(box):
             return                                   # fresh, and still aimed
+        # THE ZOOM IS THE LAST THING THE LOADING ANSWERS TO -- the twin's
+        # rule, kept identical here (SatRadGlobePanel._start_fetch and the
+        # class note above it). A picture the page does not hold yet is
+        # fetched WHOLE, and the fine sheets for the box in view are the
+        # pass that runs after it; a bundle that already carries every
+        # layer is a complete image, so its refresh may aim at the view
+        # straight away.
+        whole = bool(getattr(self, "_globe_overlay_blob", "")) and not (
+            set(want) - set(getattr(self, "_globe_overlay_want", ()) or ()))
+        if box and not whole:
+            box = None
         from PyQt6.QtCore import QProcess
         script = os.path.abspath(
             __import__("fb_globe_overlays").__file__)
@@ -15665,6 +15741,15 @@ class WeatherLauncherApp(QMainWindow):
         except Exception:                            # noqa: BLE001
             logging.exception("globe overlay: could not push the bundle")
             return
+        if box is None:
+            # The whole picture is up; the view's own sheets are the next
+            # pass rather than the next MINUTE's. `_globe_overlay_focus`
+            # is empty after an un-aimed pass, so the drift test says yes
+            # and the tick this wakes lets the box through. A second's
+            # pause first, which is the pointer clock's own settle on the
+            # twin: a pass aimed the instant the last one lands is aimed
+            # at wherever a globe still being spun happened to be facing.
+            QTimer.singleShot(1000, self.globe_overlay_wake)
         logging.info("globe overlay: %s ready (%.1f MB)", ",".join(want),
                      len(blob) / 1e6)
         st = getattr(panel, "status", None)

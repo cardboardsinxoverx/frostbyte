@@ -529,6 +529,13 @@ def test_a_loop_still_short_chains_the_next_pass_back_to_back(
     assert panel._frames_have == 12 and panel._loop_pass == 0
     assert not fired, "a finished loop chained another pass"
     assert panel.status.text().startswith("🌍 Live · ")
+    # What comes next is the SHARPENING pass, not a thirteenth frame --
+    # the whole image is finally up, which is the one condition under
+    # which the box in view reaches the builder at all (_whole_image_up).
+    # It is the pointer clock that starts it, so the panel hands the
+    # settle count back rather than firing a timer at a camera that may
+    # still be spinning.
+    assert panel._settle == 0 and panel._settle_box is None
 
 
 def test_a_feed_with_no_more_sky_is_asked_once_per_bucket(
@@ -630,9 +637,30 @@ def test_the_page_is_told_what_is_coming_before_the_builder_starts(
     assert "FB_LOOP_EXPECT(24," in ask
     sig = json.loads(ask[ask.index("(") + 1:].split(", ", 1)[1]
                      .rsplit(");", 1)[0])
-    assert sig == {"product": "sandwich", "stride": 1,
-                   "focus": [30.0, 60.0, 15.0, 30.0]}, \
+    # ...and the loop being ordered is the UN-AIMED one: nothing is on the
+    # page yet, so this pass builds the whole picture and the reader's own
+    # box is the pass after it (SatRadGlobePanel._whole_image_up). The
+    # signature has to say so, or the page would match the frames that
+    # arrive against a focus they were never built for.
+    assert sig == {"product": "sandwich", "stride": 1, "focus": None}, \
         "the signature does not describe the loop that was ordered"
+
+    # The picture lands; now the same ask is the sharpening pass, and the
+    # signature moves with it so the page counts the sharp frames in
+    # rather than playing a lap that mixes them with the coarse ones.
+    del log[:]
+    panel._proc = None
+    panel._blob = '{"sat":{"sheets":[]}}'
+    panel._stamp, panel._have = hash(panel._blob), panel.wanted()
+    panel._product_have, panel._stride_have = panel.product_wanted(), 1
+    panel._frames_have = 24
+    panel._start_fetch(panel.wanted(), str(tmp_path / "b.json"),
+                       [30.0, 60.0, 15.0, 30.0], True)
+    ask = [v for k, v in log if k == "js" and "FB_LOOP_EXPECT" in v][0]
+    sig = json.loads(ask[ask.index("(") + 1:].split(", ", 1)[1]
+                     .rsplit(");", 1)[0])
+    assert sig["focus"] == [30.0, 60.0, 15.0, 30.0], \
+        "a complete picture was never sharpened"
 
 
 def test_a_single_frame_fetch_promises_nothing(panel, tmp_path, monkeypatch,

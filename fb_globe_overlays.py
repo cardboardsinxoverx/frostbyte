@@ -3783,11 +3783,12 @@ def main(argv=None):
                          "the background warm that makes any view land on "
                          "tiles that are already there")
     ap.add_argument("--stage", action="store_true",
-                    help="write a coarse bundle out of the tile cache first "
-                         "and announce it on stdout (STAGE coarse <path>), "
-                         "then the full one (STAGE fine <path>) -- so a "
-                         "reader sees the sharpest tiles already built "
-                         "while the rest are still being fetched")
+                    help="announce the bundle in stages on stdout, each of "
+                         "them a whole picture: with --focus, the tiles "
+                         "already cached over that box (STAGE coarse "
+                         "<path>); with --frames, the live sky alone before "
+                         "the back frames (STAGE live <path>); then the "
+                         "full bundle (STAGE fine <path>)")
     ap.add_argument("--frame-cache", default=None,
                     help="directory the per-bucket loop frames are memoized "
                          "in, so a refresh only builds the newest bucket")
@@ -3878,7 +3879,7 @@ def main(argv=None):
                 log.info("the coarse stage has nothing cached to show")
         except Exception as e:                                 # noqa: BLE001
             log.warning("the coarse stage failed (%s)", e)
-    if a.stage and a.focus and a.frames > 1:
+    if a.stage and a.frames > 1:
         # THE LIVE FRAME OUTRANKS THE LOOP. A loop ask used to hold the
         # sharp live view hostage to every back bucket -- minutes of
         # fetches the reader never asked to wait on ("a frame can't loop
@@ -3912,7 +3913,7 @@ def main(argv=None):
         print("FRAMES %d %d %d" % (int(loop.get("have") or 0),
                                    int(loop.get("want") or 0),
                                    int(loop.get("built") or 0)), flush=True)
-    if a.stage and a.focus:
+    if a.stage:
         print("STAGE fine " + a.out, flush=True)
     def _census(v):
         """One layer, counted in ITS OWN units. Three shapes ride this

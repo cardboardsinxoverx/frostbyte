@@ -2095,6 +2095,51 @@ def test_the_fine_sheets_are_rebuilt_when_the_view_moves(panel):
     assert not own._focus_drifted(None)
 
 
+def test_the_meso_loop_sharpens_only_a_whole_picture(panel, started,
+                                                     tmp_path, monkeypatch):
+    """THE TWIN'S RULE, on the twin. Evan: "you need to base the loading on
+    the zoom last, always sharpen after the entire image is loaded."
+
+    So a page holding nothing -- or holding a bundle that predates the
+    switch just flipped on -- is fetched WHOLE, and the fine sheets for the
+    box in view are the pass that runs after it. A bundle that already
+    carries every layer IS the whole image, so its refresh may aim at the
+    view straight away."""
+    own = panel._owner
+    box = [-100.0, -80.0, 30.0, 45.0]
+    path = str(tmp_path / "overlay.json")
+    keep = (getattr(own, "_globe_overlay_blob", ""),
+            getattr(own, "_globe_overlay_want", ()))
+    try:
+        own._globe_overlay_proc = None
+        own._globe_overlay_blob = ""
+        own._globe_overlay_want = ()
+        own._start_overlay_fetch(("sat", "radar"), path, 1e12, box, True)
+        own._globe_overlay_proc = None
+        assert started, "no fetch was started"
+        assert "--focus" not in started[-1][1], \
+            "the first pass was aimed at the view instead of the world"
+
+        # the radar switch comes on over a satellite-only bundle: still a
+        # picture with a hole in it, so still the whole pass
+        own._globe_overlay_blob = '{"sat":{}}'
+        own._globe_overlay_want = ("sat",)
+        own._start_overlay_fetch(("sat", "radar"), path, 1e12, box, True)
+        own._globe_overlay_proc = None
+        assert "--focus" not in started[-1][1], \
+            "a bundle missing a layer was sharpened before it was complete"
+
+        # ...and now it is whole, so the refresh sharpens it
+        own._globe_overlay_want = ("sat", "radar")
+        own._start_overlay_fetch(("sat", "radar"), path, 1e12, box, True)
+        own._globe_overlay_proc = None
+        assert "--focus" in started[-1][1], \
+            "a complete picture was never sharpened"
+    finally:
+        own._globe_overlay_proc = None
+        own._globe_overlay_blob, own._globe_overlay_want = keep
+
+
 def test_the_view_box_is_asked_of_the_page(panel, sent, monkeypatch):
     """The camera lives in the viewer -- a flat sector has a rectangle
     outright, a sphere has to be asked what its face covers -- so the box is
