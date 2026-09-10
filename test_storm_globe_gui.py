@@ -1505,7 +1505,7 @@ def test_the_tropical_globe_carries_no_saved_look_dropdown(launcher,
     win = launcher._storm_globe_win
     assert hasattr(win, "_shot_btn"), "the tropical globe grew no capture"
     assert "Screenshot" in win._shot_btn.text()
-    assert win._shot_btn not in (win._refresh_btn, win._pop_btn)
+    assert win._shot_btn not in (win._bar.now, win._bar.enlarge)
     from PyQt6.QtWidgets import QComboBox
     assert not win.findChildren(QComboBox), \
         "a Saved-look dropdown reached a pane with nothing to re-render"
