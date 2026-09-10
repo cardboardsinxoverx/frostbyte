@@ -408,7 +408,7 @@ def test_the_page_draws_it_and_can_switch_it_off():
     import fb_web_assets
     src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
                encoding="utf-8").read()
-    for hook in ("function drawAurora(", "function auroraAltAz(",
+    for hook in ("function drawAurora(", "function auroraColumn(",
                  "prepAurora", 'data-layer="aurora"', "LY.aurora"):
         assert hook in src, hook
     # it must not be drawn over a daylit sky, and must not travel with the
@@ -606,8 +606,12 @@ def test_the_viewer_still_has_the_hooks_these_pages_need():
         assert hook in globe, hook
     sky_page = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
                     encoding="utf-8").read()
+    # both projections still live behind one function -- the dome branch and
+    # the gnomonic one -- and `project` is still the array-returning form
+    # every layer but the aurora calls
     for hook in ("function drawField(", "prepField", "D.field",
-                 "function projHoriz(", "function projDome("):
+                 "function projInto(", "function project(",
+                 'MODE === "dome"'):
         assert hook in sky_page, hook
     for name in ("space_wx.html", "live_sky.html"):
         p = os.path.join(fb_web_assets.WEB_DIR, name)

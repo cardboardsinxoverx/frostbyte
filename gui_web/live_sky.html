@@ -336,18 +336,27 @@ var W = 0, H2 = 0;                      /* the sky canvas, in CSS pixels */
    ring PLUS its labels, not for the ring. */
 function domeR() { return 0.415 * Math.min(W, H2); }
 
-function projDome(az, alt) {
-  /* azimuthal equidistant from the zenith: the poster's projection.
-     North up, east to the RIGHT -- you are looking UP at this, so it is
-     mirrored against a map, which is why the compass runs anticlockwise. */
-  var R = domeR();
-  var r = (90 - alt) / 90 * R;
-  var th = az * DEG;
-  return [W / 2 + r * Math.sin(th), H2 / 2 - r * Math.cos(th),
-          alt > -1.5];
-}
+/* THE TWO PROJECTIONS, written to fill in an ARRAY SLOT rather than to
+   return a point.
 
-function projHoriz(az, alt) {
+   `project` below is the one nearly every layer calls and it hands back a
+   fresh [x, y, onscreen] triple, which is the readable thing to do a few
+   hundred times a frame. The aurora projects tens of thousands of points a
+   frame — one per grid corner per height — and a triple apiece is a real
+   amount of garbage for no gain, so it calls this instead. One
+   implementation either way: whatever the projection does, both get it. */
+function projInto(az, alt, xs, ys, i) {
+  if (MODE === "dome") {
+    /* azimuthal equidistant from the zenith: the poster's projection.
+       North up, east to the RIGHT -- you are looking UP at this, so it is
+       mirrored against a map, which is why the compass runs anticlockwise. */
+    var R = domeR();
+    var r = (90 - alt) / 90 * R;
+    var th = az * DEG;
+    xs[i] = W / 2 + r * Math.sin(th);
+    ys[i] = H2 / 2 - r * Math.cos(th);
+    return alt > -1.5 ? 1 : 0;
+  }
   /* GNOMONIC, through a real field of view: straight lines stay straight
      and angles near the centre are true, which is what makes this read as
      LOOKING rather than as a chart. It also means the edges stretch, so
@@ -358,14 +367,17 @@ function projHoriz(az, alt) {
   var dA = (az - LOOK.az) * DEG;
   var sa = Math.sin(a), ca = Math.cos(a);
   var s0 = Math.sin(a0), c0 = Math.cos(a0);
-  var cosc = s0 * sa + c0 * ca * Math.cos(dA);
-  if (cosc <= 0.03) return [0, 0, false];       /* behind the camera */
-  var x = ca * Math.sin(dA) / cosc;
-  var y = (c0 * sa - s0 * ca * Math.cos(dA)) / cosc;
-  return [W / 2 + f * x, H2 / 2 - f * y, true];
+  var cd = Math.cos(dA);
+  var cosc = s0 * sa + c0 * ca * cd;
+  if (cosc <= 0.03) { xs[i] = 0; ys[i] = 0; return 0; }   /* behind us */
+  xs[i] = W / 2 + f * (ca * Math.sin(dA) / cosc);
+  ys[i] = H2 / 2 - f * ((c0 * sa - s0 * ca * cd) / cosc);
+  return 1;
 }
+var _pjX = [0], _pjY = [0];
 function project(az, alt) {
-  return MODE === "dome" ? projDome(az, alt) : projHoriz(az, alt);
+  var ok = projInto(az, alt, _pjX, _pjY, 0);
+  return [_pjX[0], _pjY[0], !!ok];
 }
 
 /* ===================================================================== */
@@ -620,82 +632,564 @@ function drawField(t, o, nf) {
    THE AURORA, ON THE HORIZON.
 
    THE ONE IDEA THIS LAYER IS BUILT ON: the aurora is not on the map, it is
-   a hundred kilometres above it. That is the whole reason it can be drawn
+   a hundred kilometers above it. That is the whole reason it can be drawn
    here at all, and the reason a photographer in North Dakota can shoot an
-   oval whose FOOTPRINT is over Manitoba — six hundred kilometres of ground
+   oval whose FOOTPRINT is over Manitoba — six hundred kilometers of ground
    away, but only ten degrees down the sky, because the emission is up in
    the thermosphere. Project the oval at ground level instead and the same
    aurora is below the horizon and invisible.
 
    So every cell is lifted to its real height and projected from where the
    reader is STANDING: the vector from the observer's position on the
-   surface to the emission's position 100-250 km up, resolved in the
+   surface to the emission's position 100-310 km up, resolved in the
    observer's own east/north/up frame. No sidereal time in it — observer
    and oval are both fixed to the Earth, so this is pure geometry in the
    Earth-fixed frame, unlike everything else on this page.
 
-   WHY IT LOOKS BRIGHTEST LOW, WITHOUT ANY CODE SAYING SO. Cells far to the
-   north pile into a few degrees just above the horizon while cells
-   overhead spread across the whole sky, so the same additive draw stacks
-   many distant cells into a bright band and spreads near ones thin. That
-   is real limb brightening — you are looking along the sheet rather than
-   through it — and it falls out of the projection rather than being
-   painted on.
+   WHY IT LOOKS BRIGHTEST LOW. Because that is where the sight line spends
+   the most time inside the emission. A ray toward the northern horizon
+   enters a hundred-kilometer-thick sheet at a grazing angle and runs
+   hundreds of kilometers through it; a ray straight up crosses it in a
+   hundred. That ratio IS the brightness ratio for something optically
+   thin, and the layer computes it — see the path length in `piece` — so it
+   is arrived at rather than hoped for.
 
    WHAT IS DATA AND WHAT IS RENDERING. The footprint and the probability
-   are OVATION's. The 100-250 km vertical extent is real physics (green
-   557.7 nm oxygen peaks near 100-150 km, red 630 nm comes from thinner air
-   above 200), and it is what makes this read as something you are standing
-   under rather than a painted stripe. What it does NOT have is structure:
-   OVATION gives one number per cell, so there are no rays, no folds and no
-   curtain edges here, and inventing them would be drawing something nobody
-   measured.
+   are OVATION's. The vertical extent, the color at each height, the path
+   length and the air in the way are all computed from that. What it does
+   NOT have is structure: OVATION gives one number per cell, so there are
+   no rays, no folds and no curtain edges here, and inventing them would be
+   drawing something nobody measured.
+
+   WHAT THIS LAYER GETS WRONG IF IT IS DRAWN THE OBVIOUS WAY. One flat
+   quad per cell, one alpha apiece, stacked additively, comes out as a
+   QUILT: hard rectangles, a step wherever two alpha buckets meet, a seam
+   where the green band sits on the red one, a ruler-straight edge across
+   the sky where the emission is declared to stop, and — worst, because it
+   ruins the picture exactly when there is most of it to see — rectangular
+   HOLES in an aurora that is overhead, where one cell covers a quarter of
+   the sky by itself. An aurora has none of that and neither does the data.
+
+   Six things fix it, and every one of them is the honest tool rather than
+   a cosmetic one, because in every case the artifact is the GRID asserting
+   something the model never said:
+
+     1. the probability field is smoothed to about its own resolution and
+        then read BETWEEN its nodes, not as one flat number per cell
+        (prepAurora, auroraP),
+     2. the column is drawn as a stack of thin slabs following the real
+        557.7 / 630.0 nm emission profile rather than as two blocks
+        (auroraSlabs),
+     3. each piece is drawn as the SILHOUETTE of the box of air it is,
+        which is what tiles its neighbors without gaps (hullFill),
+     4. its brightness is the sight line's path through that box, which is
+        what makes the drawing independent of how finely it is cut up, and
+        what stops a cell overhead being drawn as bright as one six hundred
+        kilometers away (piece),
+     5. a cell too big to be one box is cut into as many as it takes, which
+        costs nothing but time now that 4 holds (AUR_PIECE),
+     6. and the whole layer goes through one blur on the way to the screen,
+        at a radius set in degrees of sky rather than in pixels.
+
    ===================================================================== */
 var RE_KM = 6371.0;
 var AUR = null;
-(function prepAurora() {
-  var A = D.aurora;
-  if (!A || !A.lat || !A.lat.length) return;
-  var n = A.lat.length;
-  AUR = {n: n, lat: A.lat, lon: A.lon, p: A.p,
-         base: A.base_km, top: A.top_km,
-         half: (A.step || 2) / 2,
-         kp: A.kp, valid: A.valid, stale: A.stale};
-})();
 
-/* One emission point, from the observer, in az/alt. Earth-fixed vectors:
-   the target lifted to `h`, minus the observer on the surface, resolved in
-   the observer's east/north/up basis. */
-function auroraAltAz(lat, lon, h, o, out) {
-  var la = lat * DEG, lo = lon * DEG;
-  var r = RE_KM + h;
-  var cl = Math.cos(la);
-  var tx = r * cl * Math.cos(lo), ty = r * cl * Math.sin(lo),
-      tz = r * Math.sin(la);
-  var pa = o.lat * DEG, po = o.lon * DEG;
-  var cp = Math.cos(pa), sp = Math.sin(pa);
-  var cq = Math.cos(po), sq = Math.sin(po);
-  var ox = RE_KM * cp * cq, oy = RE_KM * cp * sq, oz = RE_KM * sp;
-  var vx = tx - ox, vy = ty - oy, vz = tz - oz;
-  /* the observer's own frame */
-  var ux = cp * cq, uy = cp * sq, uz = sp;                   /* up    */
-  var nx = -sp * cq, ny = -sp * sq, nz = cp;                 /* north */
-  var ex = -sq, ey = cq;                                     /* east  */
-  var u = vx * ux + vy * uy + vz * uz;
-  var nn = vx * nx + vy * ny + vz * nz;
-  var ee = vx * ex + vy * ey;
-  var horiz = Math.sqrt(nn * nn + ee * ee);
-  out[0] = ((Math.atan2(ee, nn) * RAD) % 360 + 360) % 360;   /* az  */
-  out[1] = Math.atan2(u, horiz) * RAD;                       /* alt */
+/* HOW MANY SLABS the column is cut into. Six puts two of them through the
+   green layer, which is where all the structure is — the emission goes
+   from its peak to a tenth of it across 40 km, and two blocks over the
+   whole column cannot say that without drawing a step in the sky. */
+var AUR_NSLAB = 6;
+/* HOW MANY ALPHA STOPS the curtain is bucketed into. Same trick the star
+   field uses and for the same reason: one fill per bucket instead of one
+   per cell, which is sixty thousand fills a frame otherwise. Thirty-two is
+   fine enough that the steps land under the blur — and they have to be,
+   because a piece can be a hand's width of sky and a coarse step is a
+   visible terrace across it. */
+var AUR_STOPS = 32;
+/* HOW BRIGHT A KILOMETER OF AURORA IS, which is the layer's one free
+   number and the only one. Everything else on the way to a pixel — how
+   long the line of sight spends inside the emission, how the emission is
+   spread over height, how much air is in the way — is computed. */
+var AUR_GAIN = 0.026;
+/* THE TOP OF THE BRIGHTNESS SCALE, in kilometers of sight line through a
+   hundred-percent oval with nothing in the way. Real numbers run from a
+   twentieth of a kilometer's worth to a hundred, three orders of it, and
+   the stops are spaced by the SQUARE ROOT for that reason: split that
+   range evenly and everything a quiet night has to say lands in the first
+   bucket, which is how a 20 % oval and a 90 % one end up the same color.
+   Square root spends the stops where the numbers are. */
+var AUR_LMAX = 120;
+/* THE BIGGEST PIECE, in radians of sky. Every box is drawn at one
+   brightness across its whole silhouette, but the sight line through it
+   really runs from nothing at the edges to the full chord through the
+   middle — so a box that covers a hand's width of sky is a flat-topped
+   block where there should be a soft mound, and the blur cannot mend what
+   is that much bigger than it. Cutting the box up is what mends it, and
+   the path length above is what makes cutting it up free: nine pieces
+   carry the same light as the one. Four degrees is small enough to land
+   under the blur at any field this view allows, and coarse enough that the
+   layer still costs less than the star field it is drawn over. */
+var AUR_PIECE = 0.075;
+
+/* THE VERTICAL EMISSION PROFILE, which is the layer's color as well as its
+   shape. Two lines do nearly all of the visible work and they come from
+   different air:
+
+     557.7 nm  atomic oxygen, green. Collisions quench it below ~90 km and
+               the electrons that excite it stop around there, so it is a
+               genuinely THIN layer — peak near 110-120 km, most of the
+               light between 100 and 150.
+     630.0 nm  atomic oxygen again, red, but from a state that takes two
+               minutes to radiate. It only survives where the air is thin
+               enough to leave it alone, so it belongs to 200 km and up and
+               trails off past 300.
+
+   Which is why an aurora is green at the bottom, pink where the two
+   overlap and red at the top, and why the top has no edge — the red does
+   not stop, it runs out of atmosphere. Each slab's color is the SUM of the
+   two emissions at its height, normalized, and its weight is how bright
+   that sum is; the layer composites additively, so summing the lines and
+   then drawing once is the same light as drawing each line separately. */
+function auroraSlabs(base, top) {
+  var span = top - base;
+  /* the 630 nm tail: the payload's 250 km is where the red is brightest,
+     not where it ends, and drawing to the payload's top is what put a
+     straight edge across the sky */
+  var hiTop = base + span * 1.40;
+  var out = [], k, tot = 0;
+  for (k = 0; k < AUR_NSLAB; k++) {
+    var h0 = base + (hiTop - base) * (k / AUR_NSLAB);
+    var h1 = base + (hiTop - base) * ((k + 1) / AUR_NSLAB);
+    var hm = (h0 + h1) / 2;
+    var g = Math.exp(-Math.pow((hm - 115) / 32, 2));        /* 557.7 nm */
+    var rd = 0.20 * Math.exp(-Math.pow((hm - 235) / 62, 2));  /* 630.0 nm */
+    var cr = g * 74 + rd * 226, cg = g * 222 + rd * 88,
+        cb = g * 128 + rd * 110;
+    var mx = Math.max(cr, cg, cb, 1e-6);
+    out.push({h0: h0, h1: h1, w: mx / 255,
+              css: "rgb(" + Math.round(cr / mx * 255) + "," +
+                            Math.round(cg / mx * 255) + "," +
+                            Math.round(cb / mx * 255) + ")"});
+    tot += mx / 255;
+  }
+  /* normalized, so the gain means the same thing whatever the slab count
+     is and changing the profile cannot quietly change the layer's overall
+     brightness */
+  for (k = 0; k < out.length; k++) out[k].w /= tot;
   return out;
 }
 
-/* HOW MANY ALPHA STOPS the curtain is bucketed into. Same trick the star
-   field uses and for the same reason: one fill per bucket instead of one
-   per cell, which is six thousand fills a frame otherwise. */
-var AUR_STOPS = 7;
-var _aurA = [0, 0], _aurB = [0, 0], _aurC = [0, 0], _aurD = [0, 0];
+(function prepAurora() {
+  var A = D.aurora;
+  if (!A || !A.lat || !A.lat.length) return;
+  var n = A.lat.length, step = A.step || 2;
+  var base = A.base_km, top = A.top_km;
+
+  /* SMOOTHED TO ITS OWN RESOLUTION, ONCE, HERE.
+
+     OVATION is a 1-degree-by-1-degree model and the page ships every 2nd
+     longitude of it; a real curtain has structure a hundred times finer.
+     So the cell-to-cell steps in this field are not signal — they are the
+     grid, and drawing them as hard edges asserts a sharpness nobody
+     measured. A [1,2,1] pass along each axis takes them out and leaves the
+     shape of the oval, which IS the signal, untouched.
+
+     It also does something the layer needed anyway: the oval is truncated
+     at 3 % on the wire, so the edge cells have nothing beyond them and the
+     smoothing tapers them toward zero. The boundary stops being a cliff.
+
+     Done on a dense grid rather than by searching the sparse list, because
+     that is what a neighbor lookup is for, and done once at load rather
+     than per frame. */
+  var NC = Math.round(360 / step), NR = 181, i;
+  var grid = new Float32Array(NR * NC), tmp = new Float32Array(NR * NC);
+  var idx = new Int32Array(n);
+  for (i = 0; i < n; i++) {
+    var r = Math.round(A.lat[i]) + 90;
+    var c = Math.round((((A.lon[i] % 360) + 360) % 360) / step) % NC;
+    if (r < 0) r = 0; else if (r >= NR) r = NR - 1;
+    idx[i] = r * NC + c;
+    grid[idx[i]] = A.p[i];
+  }
+  var r2, c2, o2;
+  for (r2 = 0; r2 < NR; r2++) {                 /* longitude, and it WRAPS */
+    o2 = r2 * NC;
+    for (c2 = 0; c2 < NC; c2++)
+      tmp[o2 + c2] = (grid[o2 + (c2 ? c2 - 1 : NC - 1)] +
+                      2 * grid[o2 + c2] +
+                      grid[o2 + (c2 + 1 === NC ? 0 : c2 + 1)]) * 0.25;
+  }
+  for (r2 = 0; r2 < NR; r2++) {                 /* latitude, which does not */
+    o2 = r2 * NC;
+    for (c2 = 0; c2 < NC; c2++)
+      grid[o2 + c2] = ((r2 ? tmp[o2 - NC + c2] : 0) +
+                       2 * tmp[o2 + c2] +
+                       (r2 + 1 < NR ? tmp[o2 + NC + c2] : 0)) * 0.25;
+  }
+  var ps = new Float32Array(n);
+  for (i = 0; i < n; i++) ps[i] = grid[idx[i]];
+
+  var slab = auroraSlabs(base, top);
+  var hs = new Float64Array(slab.length + 1);
+  for (i = 0; i < slab.length; i++) hs[i] = slab[i].h0;
+  hs[slab.length] = slab[slab.length - 1].h1;
+
+  /* HOW TALL A CELL IS, measured rather than assumed. The builder thins
+     LONGITUDE and ships every latitude row, so the two half-widths are not
+     the same number and the box would be the wrong shape if the page took
+     `step` for both. Read off the rows that actually arrived, so thinning
+     latitude too would move the drawing rather than break it. */
+  var lats = [], seen = {};
+  for (i = 0; i < n; i++) {
+    var lv = Math.round(A.lat[i]);
+    if (!seen[lv]) { seen[lv] = 1; lats.push(lv); }
+  }
+  lats.sort(function (a, b) { return a - b; });
+  var dlat = 1;
+  for (i = 1; i < lats.length; i++)
+    if (lats[i] - lats[i - 1] > 0) {
+      dlat = lats[i] - lats[i - 1];
+      break;
+    }
+
+  AUR = {n: n, lat: A.lat, lon: A.lon, p: ps,
+         base: base, top: top, half: step / 2, halfLat: dlat / 2,
+         dh: hs[1] - hs[0],
+         grid: grid, nr: NR, nc: NC, step: step,
+         slab: slab, h: hs,
+         kp: A.kp, valid: A.valid, stale: A.stale};
+})();
+
+/* THE PROBABILITY BETWEEN THE GRID NODES.
+
+   OVATION samples the sky every degree of latitude and the page ships
+   every second degree of longitude, and NOTHING about the aurora changes
+   at those lines — they are where the model was evaluated, not where the
+   light stops. Drawn as one flat number per cell, they become the loudest
+   edges in the picture, and they are loudest exactly where the aurora is
+   overhead and a single cell covers a quarter of the sky.
+
+   So the field is read BETWEEN its nodes. Bilinear is the least a sampled
+   field can be read with — it invents no structure, it only declines to
+   invent the edges. */
+function auroraP(lat, lon) {
+  var NR = AUR.nr, NC = AUR.nc, g = AUR.grid;
+  var fr = lat + 90, fc = (((lon % 360) + 360) % 360) / AUR.step;
+  var r0 = Math.floor(fr), c0 = Math.floor(fc);
+  var tr = fr - r0, tc = fc - c0;
+  if (r0 < 0) { r0 = 0; tr = 0; }
+  else if (r0 > NR - 2) { r0 = NR - 2; tr = 1; }
+  c0 = ((c0 % NC) + NC) % NC;
+  var c1 = c0 + 1 === NC ? 0 : c0 + 1, o0 = r0 * NC, o1 = o0 + NC;
+  return (g[o0 + c0] + (g[o0 + c1] - g[o0 + c0]) * tc) * (1 - tr) +
+         (g[o1 + c0] + (g[o1 + c1] - g[o1 + c0]) * tc) * tr;
+}
+
+/* The observer's own frame, which every cell is resolved in and which
+   changes only when the reader drags the pin. */
+var _aurObs = {lat: NaN, lon: NaN};
+function auroraObs(o) {
+  if (o.lat === _aurObs.lat && o.lon === _aurObs.lon) return _aurObs;
+  var pa = o.lat * DEG, po = o.lon * DEG;
+  var cp = Math.cos(pa), sp = Math.sin(pa);
+  var cq = Math.cos(po), sq = Math.sin(po);
+  _aurObs.lat = o.lat; _aurObs.lon = o.lon;
+  _aurObs.ox = RE_KM * cp * cq;                             /* the observer */
+  _aurObs.oy = RE_KM * cp * sq;
+  _aurObs.oz = RE_KM * sp;
+  _aurObs.ux = cp * cq; _aurObs.uy = cp * sq; _aurObs.uz = sp;   /* up    */
+  _aurObs.nx = -sp * cq; _aurObs.ny = -sp * sq; _aurObs.nz = cp; /* north */
+  _aurObs.ex = -sq; _aurObs.ey = cq;                             /* east  */
+  return _aurObs;
+}
+
+/* ONE COLUMN OF EMISSION, from the observer, as az/alt at every slab
+   boundary at once.
+
+   The vector to a point over (lat, lon) at height h is
+
+       v(h) = (R + h) * r̂ − observer  =  [R·r̂ − observer] + h·r̂
+
+   which is LINEAR in h. So a column costs one set of trigonometry for the
+   ground point plus an arctangent per height, rather than the whole
+   geocentric solve again at every level — which is what makes drawing the
+   profile as a stack of slabs cheaper than the two blocks it replaces,
+   not dearer. */
+function auroraColumn(lat, lon, ob, hs, outAz, outAlt) {
+  var la = lat * DEG, lo = lon * DEG;
+  var cl = Math.cos(la);
+  var rx = cl * Math.cos(lo), ry = cl * Math.sin(lo), rz = Math.sin(la);
+  var bx = RE_KM * rx - ob.ox, by = RE_KM * ry - ob.oy, bz = RE_KM * rz - ob.oz;
+  var bu = bx * ob.ux + by * ob.uy + bz * ob.uz;
+  var bn = bx * ob.nx + by * ob.ny + bz * ob.nz;
+  var be = bx * ob.ex + by * ob.ey;
+  var du = rx * ob.ux + ry * ob.uy + rz * ob.uz;
+  var dn = rx * ob.nx + ry * ob.ny + rz * ob.nz;
+  var de = rx * ob.ex + ry * ob.ey;
+  for (var k = 0; k < hs.length; k++) {
+    var h = hs[k];
+    var u = bu + h * du, nn = bn + h * dn, ee = be + h * de;
+    outAz[k] = ((Math.atan2(ee, nn) * RAD) % 360 + 360) % 360;
+    outAlt[k] = Math.atan2(u, Math.sqrt(nn * nn + ee * ee)) * RAD;
+  }
+}
+
+/* THE AIR IN THE WAY, which is why a distant aurora has a bottom.
+
+   The old version of this layer was brightest at exactly zero degrees,
+   because that is where the projection piles the most cells — and that is
+   wrong in a way anybody who has stood outside knows: the band you see
+   over a northern horizon fades into murk near the ground and its BASE is
+   the thing you cannot see. Six hundred kilometers of slant path through
+   the thickest air there is takes it, and it is the same extinction the
+   card's airmass row is about, on the same Pickering airmass the card
+   uses. Referenced to the zenith, so this only ever takes light away from
+   the low sky rather than dimming the layer as a whole.
+
+   Tabulated in quarter degrees because it is evaluated per slab per cell,
+   and the shape of the curve near the horizon matters far more than the
+   fourth digit of it.
+
+   THE COEFFICIENT IS DELIBERATELY LIGHT. A clear dark site is nearer 0.2
+   in the green, and at 0.2 a quiet oval seen from the northern states —
+   which is nearly all of it below five degrees — comes out as literally
+   nothing on the screen. That is defensible photometry and a bad answer:
+   OVATION saying twenty percent over Manitoba is worth a rumor low in the
+   north, not a blank sky. So this is set to keep the SHAPE the extinction
+   gives, which is the part that was wrong before, and to stop short of the
+   erasure it would also give. */
+var AUR_TAU = 0.11;                       /* see the note below */
+var _aurExt = (function () {
+  var tb = new Float32Array(362), i, a, x;
+  for (i = 0; i <= 361; i++) {
+    a = i / 4;
+    x = 1 / Math.sin((a + 244 / (165 + 47 * Math.pow(a, 1.1))) * DEG);
+    tb[i] = Math.exp(-AUR_TAU * (x - 1));
+  }
+  return tb;
+})();
+function auroraExt(alt) {
+  if (alt <= 0) return 0;
+  if (alt >= 90) return 1;
+  var x = alt * 4, i = x | 0;
+  return _aurExt[i] + (_aurExt[i + 1] - _aurExt[i]) * (x - i);
+}
+
+/* THE SILHOUETTE OF A BOX, as its eight projected corners' convex hull.
+
+   What the reader sees of a box of glowing air is its outline, and for a
+   convex body under a central projection that outline is exactly the hull
+   of the projected corners — no more, and nothing less is right.
+
+   The two cheaper things both failed, and they failed in ways worth
+   writing down. ONE FACE — the east-west wall the first version drew —
+   tiles ALONG the oval but not ACROSS it, so a cell you are standing
+   under, which by itself covers a quarter of the sky, came out as an
+   isolated pane with nothing between it and the next row north. TWO FACES,
+   the wall plus a horizontal sheet, cover the silhouette at both extremes
+   and leave a hole in each of the four corners between their arms, which
+   is a lattice of little stars laid over the sky. The hull has neither
+   problem, costs one polygon instead of two, and — because adjacent boxes
+   share a face — tiles its neighbours exactly.
+
+   Monotone chain, on eight points, with an insertion sort in front of it:
+   at this size that beats anything cleverer, and it always comes out
+   counter-clockwise, so every polygon in the path winds the same way.
+   Canvas fills with the nonzero rule, and two subpaths that wind opposite
+   ways CANCEL where they overlap — a hole exactly where two cells meet. */
+var _hIdx = new Int32Array(8), _hOut = new Int32Array(17);
+function hullFill(pp, xs, ys) {
+  var n = 8, i, j, k, v;
+  for (i = 0; i < n; i++) _hIdx[i] = i;
+  for (i = 1; i < n; i++) {
+    v = _hIdx[i];
+    for (j = i - 1; j >= 0 && (xs[_hIdx[j]] > xs[v] ||
+         (xs[_hIdx[j]] === xs[v] && ys[_hIdx[j]] > ys[v])); j--)
+      _hIdx[j + 1] = _hIdx[j];
+    _hIdx[j + 1] = v;
+  }
+  k = 0;
+  for (i = 0; i < n; i++) {                                 /* lower hull */
+    while (k >= 2 && hullTurn(xs, ys, _hOut[k - 2], _hOut[k - 1], _hIdx[i]) <= 0)
+      k--;
+    _hOut[k++] = _hIdx[i];
+  }
+  var floor2 = k + 1;
+  for (i = n - 2; i >= 0; i--) {                            /* upper hull */
+    while (k >= floor2 &&
+           hullTurn(xs, ys, _hOut[k - 2], _hOut[k - 1], _hIdx[i]) <= 0)
+      k--;
+    _hOut[k++] = _hIdx[i];
+  }
+  k--;                              /* the last point repeats the first */
+  if (k < 3) return;
+  pp.moveTo(xs[_hOut[0]], ys[_hOut[0]]);
+  for (i = 1; i < k; i++) pp.lineTo(xs[_hOut[i]], ys[_hOut[i]]);
+  pp.closePath();
+}
+function hullTurn(xs, ys, o, a, b) {
+  return (xs[a] - xs[o]) * (ys[b] - ys[o]) - (ys[a] - ys[o]) * (xs[b] - xs[o]);
+}
+
+/* =====================================================================
+   AND IT MOVES.
+
+   Everything above draws a still. OVATION publishes one oval an hour and
+   the page draws it; a real aurora does not hold still for an hour. It
+   brightens, fades and travels along the arc on a scale of tens of
+   seconds, and that motion is most of what makes standing under one worth
+   the drive.
+
+   WHAT IS HONEST HERE AND WHAT IS NOT, plainly, because this is the one
+   part of the layer that draws something nobody measured:
+
+     the PATTERN is invented. A smooth band-limited field over azimuth and
+     altitude, three harmonics of it, drifting. There are deliberately no
+     rays, no folds, no curtain edges and no arcs in it — those are SHAPES,
+     and a shape on this page would read as something the model said.
+     Brightness that swells and slides has no such claim in it.
+
+     the AMPLITUDE is not invented. It comes off the solar wind on the wire
+     beside it: how far south Bz is and how hard the coupling is climbing.
+     A steady, northward hour leaves the curtain nearly still; a southward,
+     rising one makes it restless, and it speeds up as well as deepens.
+
+   So: how much it moves is measured, and where it moves is not.
+
+   IT IS ALSO NEARLY FREE, which is the only reason it can run at all next
+   to a layer that costs seven thousand polygons. The oval is Earth-fixed
+   and the geometry depends on nothing but the view, the observer and the
+   clock — so the drawn layer is cached against exactly those three, and a
+   frame of animation is a blit, an alpha multiply and a blur. The pass
+   above runs when the reader moves, not when the curtain does.
+   ===================================================================== */
+
+/* HOW DEEP the modulation can go, as a fraction of the layer's own
+   brightness, at the most restless the wind ever gets. */
+var AUR_AMP = 0.55;
+/* HOW OFTEN it is redrawn. An aurora's own useful timescale is seconds,
+   not frames; fourteen a second is smooth to the eye for something this
+   soft and is a seventh of the work of chasing the display. */
+var AUR_FPS = 14;
+/* THE READER'S OWN SETTING WINS. Someone who has asked their system for
+   less motion has asked for this too. */
+var AUR_ANIM = !(window.matchMedia &&
+                 window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+/* HOW RESTLESS THE WIND SAYS IT IS, once, from the payload. Bz south is
+   the switch that lets energy in at all, and the trend against the hour's
+   baseline is the part the oval itself cannot yet show — the same number
+   the panel beside the sky puts a verdict on. */
+var AUR_ACT = (function () {
+  var w = D.wind;
+  if (!w) return 0.35;
+  var south = Math.min(1, Math.max(0, -(w.bz || 0) / 8));
+  var rise = Math.min(1, Math.max(0, ((w.trend || 1) - 0.8) / 1.4));
+  return Math.min(1, 0.22 + 0.52 * south + 0.42 * rise);
+})();
+
+/* WHERE A PIXEL IS LOOKING, which the modulation needs and nothing else on
+   this page has ever wanted. The inverse of projInto, both branches of it:
+   the field has to be built in the SKY's coordinates rather than the
+   screen's, or the bright patches would sit still while the reader pans
+   through them, which is the one thing that would give the whole trick
+   away. */
+function unproject(x, y, out) {
+  if (MODE === "dome") {
+    var R = domeR();
+    var dx = x - W / 2, dy = H2 / 2 - y;
+    var r = Math.sqrt(dx * dx + dy * dy);
+    out[0] = ((Math.atan2(dx, dy) * RAD) % 360 + 360) % 360;
+    out[1] = 90 - r / R * 90;
+    return out;
+  }
+  var f = (W / 2) / Math.tan(LOOK.fov / 2 * DEG);
+  var xr = (x - W / 2) / f, yr = (H2 / 2 - y) / f;
+  var rho = Math.sqrt(xr * xr + yr * yr);
+  var a0 = LOOK.alt * DEG, s0 = Math.sin(a0), c0 = Math.cos(a0);
+  if (rho < 1e-9) { out[0] = LOOK.az; out[1] = LOOK.alt; return out; }
+  var cc = Math.atan(rho), sc = Math.sin(cc), cs = Math.cos(cc);
+  var sa = cs * s0 + yr * sc * c0 / rho;
+  out[1] = Math.asin(Math.max(-1, Math.min(1, sa))) * RAD;
+  out[0] = LOOK.az + Math.atan2(xr * sc,
+                                rho * c0 * cs - yr * s0 * sc) * RAD;
+  out[0] = ((out[0] % 360) + 360) % 360;
+  return out;
+}
+
+/* THE FIELD ITSELF. Three harmonics of azimuth, so it closes on itself
+   going round the sky rather than showing a seam due south, each drifting
+   at its own rate and leaning with altitude. Band-limited by construction:
+   the highest term is thirteen cycles round the horizon, about twenty-
+   eight degrees, which is broader than anything the reader could mistake
+   for a curtain. */
+function auroraNoise(az, alt, ph) {
+  var a = az * DEG;
+  return 0.50 * Math.sin(3 * a + ph * 0.31) +
+         0.30 * Math.sin(7 * a - ph * 0.23 + alt * 0.05) +
+         0.20 * Math.sin(13 * a + ph * 0.47 + alt * 0.09);
+}
+
+var _aurNz = null, _aurNzD = null, _aurUV = [0, 0];
+var AUR_NZW = 52, AUR_NZH = 30;
+
+/* The modulation, as an ALPHA mask the size of a postage stamp, scaled up
+   on the way in. Half a degree of aurora is not resolved by this layer and
+   neither is half a degree of its shimmer, so fifty-two by thirty is all
+   the field there is to carry; the smoothing on the scale-up is doing what
+   a bigger buffer would, for nothing. */
+function auroraMask(ph, amp) {
+  if (!_aurNz) {
+    _aurNz = document.createElement("canvas");
+    _aurNz.width = AUR_NZW; _aurNz.height = AUR_NZH;
+    _aurNzD = _aurNz.getContext("2d").createImageData(AUR_NZW, AUR_NZH);
+    var d0 = _aurNzD.data;
+    for (var q = 0; q < d0.length; q += 4) { d0[q] = 0; d0[q + 1] = 0; d0[q + 2] = 0; }
+  }
+  var d = _aurNzD.data, i = 0;
+  for (var yy = 0; yy < AUR_NZH; yy++) {
+    var sy = (yy + 0.5) / AUR_NZH * H2;
+    for (var xx = 0; xx < AUR_NZW; xx++) {
+      unproject((xx + 0.5) / AUR_NZW * W, sy, _aurUV);
+      /* 1 down to 1-amp, never above 1: alpha cannot exceed it, so the
+         layer is rendered a matching amount brighter and this only ever
+         takes light away. The mean stays where the still frame was. */
+      var m = 1 - amp * 0.5 * (1 + auroraNoise(_aurUV[0], _aurUV[1], ph));
+      d[i + 3] = m < 0 ? 0 : m > 1 ? 255 : (m * 255) | 0;
+      i += 4;
+    }
+  }
+  _aurNz.getContext("2d").putImageData(_aurNzD, 0, 0);
+  return _aurNz;
+}
+
+/* THE LOOP, which exists only while there is something to animate. It is
+   armed by drawAurora itself — so it starts when a curtain appears, stops
+   when the layer is switched off, the sky lightens, the reader scrubs away
+   from the nowcast, or the window goes to the background, and none of
+   those need a rule of their own here. */
+var _aurRaf = 0, _aurT0 = 0, _aurLast = -1e9;
+function auroraAnimate() {
+  if (_aurRaf || !AUR_ANIM || document.hidden) return;
+  _aurRaf = requestAnimationFrame(function (ts) {
+    _aurRaf = 0;
+    if (!AUR_ANIM || !LY.aurora || document.hidden) return;
+    if (ts - _aurLast < 1000 / AUR_FPS) { auroraAnimate(); return; }
+    _aurLast = ts;
+    drawSky();
+  });
+}
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden) redraw();
+});
+
 var _aurCv = null;                     /* the offscreen pass; see drawAurora */
+var _aurAz = null, _aurAlt = null;     /* one corner column, being walked */
+var _aurX = null, _aurY = null, _aurOK = null;   /* all four, projected */
+var _aurMid = null;
+var _hx = new Float64Array(8), _hy = new Float64Array(8);
+var _aurMix = null, _aurKey = "";
 
 function drawAurora(t, o) {
   if (!AUR || !LY.aurora) return;
@@ -716,69 +1210,231 @@ function drawAurora(t, o) {
   if (age > 3) return;
   var recency = age <= 1 ? 1 : 1 - (age - 1) / 2;
 
-  var lower = [], upper = [], fade = [], k;
-  for (k = 0; k < AUR_STOPS; k++) {
-    lower.push([]); upper.push([]); fade.push([]);
-  }
-  var mid = (AUR.base + AUR.top) / 2;
-  for (var i = 0; i < AUR.n; i++) {
-    var la = AUR.lat[i], lo = AUR.lon[i], h = AUR.half;
-    /* the cell's two vertical edges, at the base and at the top: four
-       points, one quad -- drawn as two stacked bands so the green floor
-       and the thin red top can be different colours without a per-cell
-       gradient object */
-    auroraAltAz(la, lo - h, AUR.base, o, _aurA);
-    auroraAltAz(la, lo + h, AUR.base, o, _aurB);
-    if (_aurA[1] < -6 && _aurB[1] < -6) continue;   /* wholly below */
-    auroraAltAz(la, lo - h, AUR.top, o, _aurC);
-    auroraAltAz(la, lo + h, AUR.top, o, _aurD);
-    if (_aurC[1] < -2 && _aurD[1] < -2) continue;
-    var pa = project(_aurA[0], _aurA[1]), pb = project(_aurB[0], _aurB[1]);
-    var pc = project(_aurC[0], _aurC[1]), pd = project(_aurD[0], _aurD[1]);
-    if (!pa[2] || !pb[2] || !pc[2] || !pd[2]) continue;
-    /* the wrap guard every projected polygon on this page needs: two
-       corners either side of the camera's back both land on the frame */
-    if (Math.abs(pb[0] - pa[0]) > W * 0.4) continue;
-    if (Math.max(pa[0], pb[0]) < -40 || Math.min(pa[0], pb[0]) > W + 40)
-      continue;
-    /* PROBABILITY STRAIGHT ONTO BRIGHTNESS, and not stretched.
+  /* THE STILL FRAME IS CACHED, and this is the key to it. The oval is
+     Earth-fixed and every polygon below is a function of the view, the
+     observer and the clock and of nothing else — so when none of those
+     three has moved, the seven thousand pieces do not need walking again
+     and the animation costs a blit instead of a redraw. */
+  var key = MODE + "|" + LOOK.az + "|" + LOOK.alt + "|" + LOOK.fov + "|" +
+            o.lat + "|" + o.lon + "|" + t + "|" + W + "|" + H2;
+  var amp = AUR_ANIM ? AUR_AMP * AUR_ACT : 0;
+  var aw = Math.max(2, Math.ceil(W / 2)), ah = Math.max(2, Math.ceil(H2 / 2));
+  if (key === _aurKey && _aurCv) { auroraPaint(aw, ah, amp); return; }
 
-       This had a 2.2x on it, which put a QUIET night's 22 % into bucket 3
-       of 6 -- over half brightness for a sky where you would see nothing.
-       OVATION's number is the chance of seeing the aurora, so the honest
-       mapping is the linear one: 20 % is a rumour near the horizon, 90 %
-       is the thing people drive north for, and the gap between them is
-       most of what this layer is for saying. */
-    var b = Math.min(AUR_STOPS - 1,
-                     Math.floor(AUR.p[i] / 100 * AUR_STOPS));
-    /* the mid points, so the two bands meet */
-    var mxa = (pa[0] + pc[0]) / 2, mya = (pa[1] + pc[1]) / 2;
-    var mxb = (pb[0] + pd[0]) / 2, myb = (pb[1] + pd[1]) / 2;
-    lower[b].push([pa[0], pa[1], pb[0], pb[1], mxb, myb, mxa, mya]);
-    upper[b].push([mxa, mya, mxb, myb, pd[0], pd[1], pc[0], pc[1]]);
-    /* AND A FEATHER ABOVE IT. The 630 nm emission does not stop at 250 km,
-       it thins out — so the top band is extended half as far again at a
-       fraction of the alpha, and the blur carries it the rest of the way.
-       Without it the curtain ends on a straight line across the sky, which
-       is the one thing that reads as obviously drawn. */
-    fade[b].push([pc[0], pc[1], pd[0], pd[1],
-                  pd[0] + (pd[0] - mxb) * 0.55, pd[1] + (pd[1] - myb) * 0.55,
-                  pc[0] + (pc[0] - mxa) * 0.55, pc[1] + (pc[1] - mya) * 0.55]);
+  var ob = auroraObs(o);
+  var SL = AUR.slab, NS = SL.length, NH = NS + 1, k, q, c;
+  if (!_aurAz || _aurAz.length !== NH) {
+    _aurAz = new Float64Array(NH); _aurAlt = new Float64Array(NH);
+    _aurX = new Float64Array(4 * NH); _aurY = new Float64Array(4 * NH);
+    _aurOK = new Uint8Array(4 * NH); _aurMid = new Float64Array(NH);
   }
+  /* one path per (slab, alpha stop), built as the cells are walked and
+     filled once at the end — the whole reason the buckets exist */
+  var paths = [], used = false;
+  for (k = 0; k < NS; k++) paths.push(new Array(AUR_STOPS));
+  var hs = AUR.h;
+
+  /* ONE PIECE OF THE OVAL, AS A BOX OF GLOWING AIR rather than a pane of
+     it: some latitude by some longitude by the slab's own thickness, drawn
+     as the silhouette that box makes from where the reader is standing.
+     See hullFill for why it is the silhouette and not a face of it. */
+  function piece(la, lo, hlat, hlon, pv) {
+    /* the box's three edge lengths in kilometers, and where the observer
+       stands in the box's OWN east/north/up frame — which is everything
+       the path length below needs, and none of it touches the projection */
+    var lar = la * DEG, lor = lo * DEG;
+    var cla = Math.cos(lar), sla = Math.sin(lar);
+    var clo = Math.cos(lor), slo = Math.sin(lor);
+    var rx = cla * clo, ry = cla * slo, rz = sla;
+    var cor = ob.ox * rx + ob.oy * ry + ob.oz * rz;
+    var coe = -(ob.ox * -slo + ob.oy * clo);
+    var con = -(ob.ox * -sla * clo + ob.oy * -sla * slo + ob.oz * cla);
+    var aKm = 2 * hlon * 111.32 * Math.max(0.02, cla);
+    var bKm = 2 * hlat * 111.32;
+    var dhKm = AUR.dh;
+    var okAny = 0;
+    for (c = 0; c < 4; c++) {
+      auroraColumn(la + (c < 2 ? -hlat : hlat),
+                   lo + (c === 0 || c === 3 ? -hlon : hlon),
+                   ob, hs, _aurAz, _aurAlt);
+      for (k = 0; k < NH; k++) {
+        var s4 = c * NH + k;
+        _aurOK[s4] = projInto(_aurAz[k], _aurAlt[k], _aurX, _aurY, s4);
+        okAny |= _aurOK[s4];
+        if (c === 0) _aurMid[k] = _aurAlt[k] * 0.25;
+        else _aurMid[k] += _aurAlt[k] * 0.25;
+      }
+    }
+    if (!okAny) return;
+    /* THE WRAP GUARD, and why it is not a screen-distance test any more.
+
+       A projected polygon has to be dropped when it straddles the back of
+       the camera, or its two halves join across the whole frame. The test
+       for that used to be "the corners landed more than 0.4 of a screen
+       apart" — which is true of a wrap, and is also true of a cell you are
+       STANDING UNDER, whose two longitude edges really are seventy degrees
+       apart in the sky. That is what was punching rectangular holes in an
+       overhead aurora, and it is why the layer looked worst exactly when
+       there was most of it to look at.
+
+       What replaces it: nothing here, because by this point the piece is
+       small enough that the question cannot arise — see the subdivision
+       below — and projInto has already refused every corner more than 88
+       degrees off the view axis. A spherical cap under 90 degrees is
+       convex, so if the corners are inside it the arcs between them are
+       too. The dome has no back to wrap around, only a zenith to fold
+       over, so it keeps a size limit rather than a wrap test. */
+    var xlo = Infinity, xhi = -Infinity, ylo = Infinity, yhi = -Infinity;
+    for (k = 0; k < 4 * NH; k++) {
+      if (!_aurOK[k]) continue;
+      if (_aurX[k] < xlo) xlo = _aurX[k];
+      if (_aurX[k] > xhi) xhi = _aurX[k];
+      if (_aurY[k] < ylo) ylo = _aurY[k];
+      if (_aurY[k] > yhi) yhi = _aurY[k];
+    }
+    if (MODE === "dome" &&
+        (xhi - xlo > domeR() || yhi - ylo > domeR())) return;
+    if (xhi < -60 || xlo > W + 60 || yhi < -60 || ylo > H2 + 60) return;
+
+    for (k = 0; k < NS; k++) {
+      var a0 = k, a1 = k + 1;
+      /* PROBABILITY STRAIGHT ONTO BRIGHTNESS, and not stretched.
+
+         This had a 2.2x on it once, which put a QUIET night's 22 % into
+         bucket 3 of 6 — over half brightness for a sky where you would see
+         nothing. OVATION's number is the chance of SEEING the aurora, so
+         the honest mapping is the linear one: 20 % is a rumor near the
+         horizon, 90 % is the thing people drive north for, and the gap
+         between them is most of what this layer is for saying.
+
+         The air in the way is the one thing allowed to scale it, and it is
+         read at THIS slab's own height — which is what puts the bottom of
+         a distant curtain in the murk and leaves its top standing clear
+         above it, rather than dimming the whole thing by one number. */
+      /* HOW FAR THE LINE OF SIGHT RUNS INSIDE THIS BOX, in kilometers,
+         which is what decides how bright the box is and is the thing the
+         layer got wrong for as long as it drew a flat alpha per cell.
+
+         An emitting volume this thin is optically thin: what reaches the
+         eye from a direction is the emission integrated ALONG that ray, so
+         a box's brightness is its emission times the path through it. Draw
+         every box at the same alpha instead and two things break at once.
+         The near field blows out — a cell overhead is drawn a quarter of a
+         screen wide at the brightness of one six hundred kilometers off,
+         when the sight line barely clips it. And the layer stops being
+         invariant to how it is CUT: a cell that gets subdivided nine ways
+         because it is close is then drawn nine times over, so its light
+         jumps by nine against the cell beside it that was not. That is a
+         quilt of hard-edged blocks, and no amount of blur takes it out
+         because it is a real step in the numbers, not a seam.
+
+         For a box with edge vectors a, b, c the silhouette seen along a
+         unit direction u has area |a||b||u·ĉ| + |b||c||u·â| + |c||a||u·b̂|,
+         and the mean chord through it is the volume over that — which
+         reduces to the reciprocal sum below. Face-on to the sheet it is
+         the sheet's thickness; along it, the whole width of the cell,
+         which is the limb brightening, arrived at rather than hoped for.
+
+         Cut the same cell into nine and the nine path lengths add back up
+         to the one, so how finely the layer is diced no longer changes
+         what it looks like. */
+      var hm = (hs[a0] + hs[a1]) * 0.5, rr = RE_KM + hm;
+      var vr = rr - cor, d2 = vr * vr + coe * coe + con * con;
+      var dd = Math.sqrt(d2);
+      var L = dd / (Math.abs(vr) / dhKm + Math.abs(coe) / aKm +
+                    Math.abs(con) / bKm);
+      var v = pv * 0.01 * L *
+              auroraExt((_aurMid[a0] + _aurMid[a1]) * 0.5);
+      if (v < 0.02) continue;
+      /* every corner of the box, or none of it: a slab with a corner
+         behind the camera has no silhouette worth the name */
+      if (!(_aurOK[a0] && _aurOK[a1] && _aurOK[NH + a0] && _aurOK[NH + a1] &&
+            _aurOK[2 * NH + a0] && _aurOK[2 * NH + a1] &&
+            _aurOK[3 * NH + a0] && _aurOK[3 * NH + a1])) continue;
+      q = (Math.sqrt(v / AUR_LMAX) * AUR_STOPS) | 0;
+      if (q >= AUR_STOPS) q = AUR_STOPS - 1;
+      var pp = paths[k][q];
+      if (!pp) { pp = paths[k][q] = new Path2D(); used = true; }
+      for (c = 0; c < 4; c++) {
+        _hx[c] = _aurX[c * NH + a0] * 0.5; _hy[c] = _aurY[c * NH + a0] * 0.5;
+        _hx[c + 4] = _aurX[c * NH + a1] * 0.5;
+        _hy[c + 4] = _aurY[c * NH + a1] * 0.5;
+      }
+      hullFill(pp, _hx, _hy);
+    }
+  }
+
+  var hlon0 = AUR.half, hlat0 = AUR.halfLat;
+  /* the horizon, as one dot product. A point `h` up over the ground is
+     above the observer's horizon when cos of the great-circle distance
+     between them exceeds R/(R+h) — and obs·r̂ IS R cos of that distance, so
+     the whole test is a threshold on a number the piece needs anyway. Most
+     of the oval is on the far side of the planet most of the time, and
+     this is what stops the layer paying to find that out four columns and
+     seven heights at a time. */
+  var topH = hs[hs.length - 1];
+  var horizK = RE_KM * RE_KM / (RE_KM + topH);
+  for (var i = 0; i < AUR.n; i++) {
+    if (AUR.p[i] < 0.4) continue;
+    var la = AUR.lat[i], lo = AUR.lon[i];
+    var lar0 = la * DEG, lor0 = lo * DEG, cla0 = Math.cos(lar0);
+    var cor0 = ob.ox * cla0 * Math.cos(lor0) + ob.oy * cla0 * Math.sin(lor0) +
+               ob.oz * Math.sin(lar0);
+    /* the margin is the cell's own half-width: its near corner reaches
+       further over the horizon than its centre does */
+    var wkm = 111.32 * Math.max(2 * hlat0, 2 * hlon0 * cla0);
+    var rr0 = RE_KM + topH;
+    var rng = Math.sqrt(rr0 * rr0 - 2 * rr0 * cor0 + RE_KM * RE_KM);
+    if (cor0 < horizK - RE_KM * wkm / rng) continue;
+
+    /* WHEN ONE CELL IS TOO BIG TO BE ONE BOX.
+
+       Every box is drawn at one brightness across its whole silhouette,
+       but the sight line through it really runs from nothing at the edges
+       to the full chord through the middle — so a box that covers a hand's
+       width of sky is a flat-topped block where there should be a soft
+       mound, and no blur mends what is that much bigger than it. A
+       gnomonic projection has its own reason to want them small: it turns
+       great circles into straight lines, which is what lets a polygon be
+       drawn by joining its corners, and only while the polygon is small.
+       Stretch one until its corners are eighty degrees apart and the
+       straight edge between them is still the RIGHT line and still
+       useless — it runs off to twenty thousand pixels and sweeps a beam
+       across the frame on the way.
+
+       Cutting the cell up costs nothing but time, because the path length
+       is what sets the brightness: nine pieces carry the same light as the
+       one they came from. */
+    var nsub = Math.ceil(wkm / rng / AUR_PIECE);
+    if (!(nsub > 1)) {
+      piece(la, lo, hlat0, hlon0, AUR.p[i]);
+      continue;
+    }
+    if (nsub > 12) nsub = 12;
+    var dla = 2 * hlat0 / nsub, dlo = 2 * hlon0 / nsub;
+    for (var sy = 0; sy < nsub; sy++)
+      for (var sx = 0; sx < nsub; sx++) {
+        var sla2 = la - hlat0 + dla * (sy + 0.5);
+        var slo2 = lo - hlon0 + dlo * (sx + 0.5);
+        piece(sla2, slo2, dla / 2, dlo / 2, auroraP(sla2, slo2));
+      }
+  }
+  if (!used) { _aurKey = ""; return; }
+
   /* DRAWN OFFSCREEN AND BLURRED ON THE WAY BACK.
 
-     Straight to the canvas, this came out as a quilt: a hard-edged quad
-     per cell, stacked additively, shows every seam where two cells meet
-     and every step between alpha buckets, and it ended at 250 km with a
-     ruler-straight edge across the sky. None of which an aurora has.
+     Every piece is still a polygon with edges, and every piece is still
+     drawn at one brightness across the whole of itself when the real sight
+     line through it tapers to nothing at its rim. Subdividing takes most
+     of that out; one blur takes the rest, and it is sized to the SKY
+     rather than to the canvas — a degree and a half of it, which is about
+     half a piece and about half of what the smoothed grid can resolve
+     anyway. So it is a few pixels at a wide field and a lot of them when
+     the reader has zoomed in, and it costs the layer no detail that was
+     ever really in it.
 
-     A half-resolution offscreen pass plus a blur fixes all three at once
-     and is the honest tool for it rather than a cosmetic one — the thing
-     being drawn IS diffuse, the grid is 2 degrees where the real emission
-     has structure far finer, and pretending to a sharpness the data does
-     not have would be the misleading choice. Half resolution also makes
-     the whole layer a quarter of the fill it was. */
-  var aw = Math.max(2, Math.ceil(W / 2)), ah = Math.max(2, Math.ceil(H2 / 2));
+     Half resolution because the thing being drawn is diffuse and it makes
+     the whole layer a quarter of the fill it would be. */
   if (!_aurCv) _aurCv = document.createElement("canvas");
   if (_aurCv.width !== aw || _aurCv.height !== ah) {
     _aurCv.width = aw; _aurCv.height = ah;
@@ -787,36 +1443,73 @@ function drawAurora(t, o) {
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, aw, ah);
   g.globalCompositeOperation = "lighter";
-  function paint(sets, color, scale) {
-    for (var q = 0; q < sets.length; q++) {
-      var arr = sets[q];
-      if (!arr.length) continue;
-      g.beginPath();
-      for (var m = 0; m < arr.length; m++) {
-        var v = arr[m];
-        g.moveTo(v[0] / 2, v[1] / 2); g.lineTo(v[2] / 2, v[3] / 2);
-        g.lineTo(v[4] / 2, v[5] / 2); g.lineTo(v[6] / 2, v[7] / 2);
-        g.closePath();
-      }
-      g.fillStyle = color;
-      g.globalAlpha = Math.min(0.85,
-        (0.012 + 0.100 * (q / (AUR_STOPS - 1))) * scale * dark * recency);
-      g.fill();
+  for (k = 0; k < NS; k++) {
+    g.fillStyle = SL[k].css;
+    for (q = 0; q < AUR_STOPS; q++) {
+      var path = paths[k][q];
+      if (!path) continue;
+      var qf = (q + 0.5) / AUR_STOPS;
+      /* the 1/(1 - amp/2) is what keeps the animation from dimming the
+         layer: the mask only ever takes alpha away, so the still frame is
+         drawn that much brighter and the TIME AVERAGE lands where the
+         un-animated layer was */
+      g.globalAlpha = Math.min(0.92, AUR_GAIN * SL[k].w * AUR_LMAX * qf * qf *
+        dark * recency / (1 - amp * 0.5));
+      g.fill(path);
     }
   }
-  paint(lower, "rgb(74,222,128)", 1.0);      /* 557.7 nm oxygen green */
-  paint(upper, "rgb(226,88,110)", 0.42);     /* the thin 630 nm red top */
-  paint(fade, "rgb(200,84,120)", 0.16);      /* ...thinning out above it */
+  _aurKey = key;
+  auroraPaint(aw, ah, amp);
+}
+
+/* THE STILL FRAME ONTO THE SKY, through whatever the wind is doing to it.
+
+   `destination-in` multiplies what is already on the scratch canvas by the
+   mask's ALPHA, which is a multiply that leaves empty sky empty — a colour
+   multiply would turn every transparent pixel into an opaque grey one and
+   lay a flat wash over the whole frame. */
+function auroraPaint(aw, ah, amp) {
+  var src = _aurCv, live = amp > 0.01;
+  if (live) {
+    if (!_aurT0) _aurT0 = performance.now();
+    if (!_aurMix) _aurMix = document.createElement("canvas");
+    if (_aurMix.width !== aw || _aurMix.height !== ah) {
+      _aurMix.width = aw; _aurMix.height = ah;
+    }
+    var m = _aurMix.getContext("2d");
+    m.setTransform(1, 0, 0, 1, 0, 0);
+    m.globalCompositeOperation = "source-over";
+    m.clearRect(0, 0, aw, ah);
+    m.drawImage(_aurCv, 0, 0);
+    m.globalCompositeOperation = "destination-in";
+    m.imageSmoothingEnabled = true;
+    /* HOW FAST. The dominant term is three cycles round the horizon and
+       drifts at a third of the phase rate, so this works out at three or
+       four degrees of azimuth a second — a feature crosses a 75-degree
+       field in about twenty seconds. Slow enough to read as a curtain
+       moving rather than as a screensaver, and it is the diffuse emission
+       being drawn here, not the rays that whip. */
+    m.drawImage(auroraMask((performance.now() - _aurT0) / 1000 *
+                           (0.25 + 0.55 * AUR_ACT), amp), 0, 0, aw, ah);
+    m.globalCompositeOperation = "source-over";
+    src = _aurMix;
+  }
+  var pxDeg = MODE === "dome" ? domeR() / 90
+                              : (W / 2) / Math.tan(LOOK.fov / 2 * DEG) * DEG;
+  var blur = Math.min(80, Math.max(5, 1.4 * pxDeg));
   ctx.save();
   /* ADDITIVE, because that is what light does and because it is what makes
      the stacking above read as brightness rather than as opacity. */
   ctx.globalCompositeOperation = "lighter";
   try {
-    ctx.filter = "blur(5px)";
-  } catch (e) { /* no filter support: the quilt, but still the right shape */ }
-  ctx.drawImage(_aurCv, 0, 0, W, H2);
+    ctx.filter = "blur(" + blur.toFixed(1) + "px)";
+  } catch (e) { /* no filter support: the seams, but still the right shape */ }
+  ctx.drawImage(src, 0, 0, W, H2);
   ctx.filter = "none";
   ctx.restore();
+  /* and ask for the next frame -- but only if there is going to be
+     anything different in it */
+  if (live) auroraAnimate();
 }
 
 /* ---- the star field -------------------------------------------------- */
