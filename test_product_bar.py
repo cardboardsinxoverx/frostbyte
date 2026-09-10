@@ -325,3 +325,159 @@ def test_the_storm_globe_can_now_keep_its_own_page():
     src = inspect.getsource(G.StormGlobeWindow)
     assert "on_save=self._keep_clicked" in src
     assert "keep_to_output(" in src
+
+
+# ---------------------------------------------------------------------------
+# One web view
+# ---------------------------------------------------------------------------
+def test_a_product_surface_gets_the_view_it_needs():
+    """Four surfaces were each making their own, and the four had drifted
+    into three: the same profile in all of them, the white-flash cure in
+    three, the context-menu suppression in two of those. Each difference is
+    invisible until you meet it, and none is a decision anyone would defend
+    twice."""
+    view, page = G.make_web_view()
+    assert page is not None, "no page was made, so nothing holds it"
+    # Qt paints a web view WHITE until the document has a background of its
+    # own, which on a dark theme is a flash on every load.
+    assert view.page().backgroundColor().name().lower() == \
+        G.C("terminal_bg").lower()
+    from PyQt6.QtCore import Qt as _Qt
+    assert view.contextMenuPolicy() == _Qt.ContextMenuPolicy.NoContextMenu
+
+
+def test_a_document_with_its_own_styling_keeps_its_own_ground():
+    """The Weather School is a light page. Painting the theme's dark ground
+    behind it IS the flash rather than the cure, and nobody wrote a
+    right-click handler for it either."""
+    view, _page = G.make_web_view(background=False, menu=True)
+    from PyQt6.QtCore import Qt as _Qt
+    assert view.contextMenuPolicy() != _Qt.ContextMenuPolicy.NoContextMenu
+    assert view.page().backgroundColor().name().lower() != \
+        G.C("terminal_bg").lower()
+
+
+def test_the_page_comes_back_because_someone_has_to_hold_it():
+    """A QWebEnginePage whose only owner is the C++ side is collected out
+    from under the view and the window goes blank. Returning it is how the
+    caller is made to keep it."""
+    import inspect
+    src = inspect.getsource(G.make_web_view)
+    assert "return view, page" in src
+    for cls in (G.HtmlWindow, G.StormGlobeWindow, G.SpaceViewPanel,
+                G.SatRadGlobePanel):
+        assert "self._view, self._page = make_web_view(" in \
+            inspect.getsource(cls), cls.__name__
+
+
+# ---------------------------------------------------------------------------
+# A panel whose page can change underneath it
+# ---------------------------------------------------------------------------
+def test_the_way_home_can_move_while_it_is_out():
+    """The Satellite & Radar globe is ONE widget serving two pages, rehomed
+    between them as the reader switches. Bringing it back to do that would
+    take a full-screen globe off their second monitor because they clicked a
+    tab; leaving it alone strands the placeholder on the page they left, so
+    the page they are on shows nothing and the one behind it shows a note
+    about a window."""
+    _host, lay, panel = _slot()
+    other = QWidget()
+    other_lay = QVBoxLayout(other)
+    other_lay.addWidget(QLabel("the other page"))
+
+    panel.pop_out()
+    assert lay.count() == 3, "the placeholder is in the page it left"
+    assert panel.move_home(other_lay) is True
+    assert lay.count() == 2, "the placeholder stayed behind"
+    assert other_lay.count() == 2, "the placeholder did not follow"
+    panel.put_back()
+    assert other_lay.indexOf(panel) >= 0, "it came back to the old page"
+    assert lay.indexOf(panel) < 0
+
+
+def test_moving_the_way_home_is_only_for_a_panel_that_is_out():
+    """Docked, the rehome moves the widget itself and this has nothing to
+    say -- answering True would make the caller think it had."""
+    _host, _lay, panel = _slot()
+    other = QVBoxLayout(QWidget())
+    assert panel.move_home(other) is False
+    assert panel.move_home(None) is False
+
+
+def test_the_satrad_globe_follows_the_page_rather_than_being_yanked_back():
+    """The rehome asks the panel first. Without that it re-parents a
+    popped-out globe into a tab, which is a full-screen window vanishing
+    because somebody clicked one."""
+    import inspect
+    src = inspect.getsource(
+        G.WeatherLauncherApp._rehome_satrad_globe)
+    assert "popped_out" in src and "move_home" in src
+
+
+# ---------------------------------------------------------------------------
+# The save that had to write a page rather than copy one
+# ---------------------------------------------------------------------------
+def test_the_satrad_save_writes_the_sky_into_the_page(tmp_path, monkeypatch):
+    """THIS ONE CANNOT BE A FILE COPY, which is why it had no Save at all.
+    fb_sat_globe bakes CHROME -- a bare relief earth and a rack -- and the
+    imagery, the radar sheets and the hazard geometry are pushed in from Qt
+    through window.FB_OVERLAY on a timer. Copy the file and you have saved
+    an empty globe.
+
+    So the save writes a new page: the chrome, with the bundle AND the
+    rack's current switches appended behind a load listener. The switches
+    matter as much as the bundle -- without them the saved page opens with
+    the overlay loaded and every layer off, which is a rack naming imagery
+    over a bare globe."""
+    panel = G.SatRadGlobePanel.__new__(G.SatRadGlobePanel)
+    page = tmp_path / "satrad_globe.html"
+    page.write_text("<html><body>chrome</body>\n</html>\n"
+                    "<script>/* the viewer */</script>\n", encoding="utf-8")
+    panel._blob = '{"sat":{"label":"a </script> label"}}'
+    panel._page_path = lambda: str(page)
+    panel._layer_js = lambda: [
+        "window.FB_LAYER && window.FB_LAYER('sat', true, true);",
+        "window.FB_LAYER && window.FB_LAYER('radar', false, true);"]
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "scratch"))
+
+    out = G.SatRadGlobePanel._bake_standalone(panel)
+    assert out and os.path.exists(out)
+    baked = open(out, encoding="utf-8").read()
+    assert "/* the viewer */" in baked, "the chrome did not survive"
+    assert "window.FB_OVERLAY(" in baked
+    assert "FB_LAYER('sat', true, true)" in baked
+    assert "FB_LAYER('radar', false, true)" in baked
+    # the sweep takes it from globe/<date>/, beside the storm globe
+    assert os.path.basename(os.path.dirname(out)).isdigit()
+    # and a "</script>" inside the bundle must not close the block early --
+    # json leaves the forward slash alone, so it is escaped on the way in
+    assert "a <\\/script> label" in baked
+    assert baked.count("</script>") == baked.count("<script>")
+
+
+def test_nothing_to_save_before_the_sky_arrives():
+    """The button is live once there is a page AND a bundle. Pressed before
+    either, it must say so rather than write half a globe."""
+    panel = G.SatRadGlobePanel.__new__(G.SatRadGlobePanel)
+    panel._blob = ""
+    panel._page_path = lambda: "/nonexistent/satrad_globe.html"
+    assert G.SatRadGlobePanel._bake_standalone(panel) is None
+
+
+def test_the_rack_is_said_once_and_used_twice():
+    """The live push and the saved copy have to agree about which layers are
+    on, so they read the same list. Two of them is how a saved page ends up
+    showing something the pane never did."""
+    import inspect
+    src = inspect.getsource(G.SatRadGlobePanel)
+    assert "def _layer_js(" in src
+    # the push says it to the page, the bake says it to the file
+    assert "for js in self._layer_js():" in src
+
+
+def test_a_new_sky_is_a_new_product():
+    """A save stops describing what is on screen the moment the next fetch
+    lands, so the button has to come back."""
+    import inspect
+    src = inspect.getsource(G.SatRadGlobePanel._push_bundle)
+    assert "self._kept = False" in src and "_sync_keep()" in src

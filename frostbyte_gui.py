@@ -3588,6 +3588,50 @@ class DiscussionReviewDialog(QDialog):
 # the whole point -- a surface that could spell its own label is a surface
 # that will eventually spell it differently.
 # ---------------------------------------------------------------------------
+def make_web_view(background=True, menu=False):
+    """One QWebEngineView, made the way a product surface needs it.
+
+    Four surfaces were each making their own, and the four had drifted into
+    three: the same profile in all of them, the white-flash cure in three,
+    the context-menu suppression in two of those. Each difference is
+    invisible until you meet it -- a pane that flashes white on every build,
+    a right-click menu appearing over a page whose own handler owns the
+    gesture -- and none of them is a decision anyone would defend twice.
+
+    Returns (view, page). THE PAGE COMES BACK because the caller has to keep
+    a reference to it: a QWebEnginePage whose only owner is the C++ side gets
+    collected out from under the view, and the window goes blank. It is
+    None when this build has no page class to make one from.
+
+    background=False is for a surface showing documents with their own light
+    styling (the Weather School), where painting the theme's dark ground
+    behind them is the flash rather than the cure. menu=True leaves the
+    browser's own context menu in place, which is right for a page nobody
+    wrote a right-click handler for.
+    """
+    view = QWebEngineView()
+    page = None
+    prof = _fb_web_profile()
+    if prof is not None and QWebEnginePage is not None:
+        page = QWebEnginePage(prof, view)
+        view.setPage(page)
+    if background:
+        try:
+            # An empty QWebEngineView paints WHITE until the document it
+            # holds has a background of its own, which on a dark theme is a
+            # flash on every load.
+            view.page().setBackgroundColor(QColor(C("terminal_bg")))
+        except Exception:                                      # noqa: BLE001
+            pass
+    if not menu:
+        # The globe pages call preventDefault on contextmenu so their own
+        # right-click handler owns the gesture; this turns off the menu Qt
+        # would otherwise put up around it. Either alone leaves a menu on
+        # one platform or the other.
+        view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+    return view, page
+
+
 def keep_to_output(owner, path, say=None):
     """Copy one previewed file into the output tree, and say where it went.
 
@@ -3778,6 +3822,33 @@ class PopsOut:
         self.raise_()
         self.activateWindow()
 
+    def move_home(self, layout, stretch=1):
+        """Change the slot Put back returns to, WITHOUT bringing it back.
+
+        A panel that serves more than one page can have the page under it
+        change while it is out -- the Satellite & Radar globe is one widget
+        shared by two pages, rehomed between them as the reader switches.
+
+        Bringing it back to do that would take a full-screen globe off the
+        reader's second monitor because they clicked a tab. Leaving it alone
+        is worse still: the placeholder stays in the page they LEFT, so the
+        page they are now on shows nothing at all and the one behind it
+        shows a note about a window. So the placeholder moves and the way
+        home is updated, and Put back lands it on the page they are on.
+        """
+        if not self.popped_out or layout is None:
+            return False
+        old_lay = self._home[0]
+        stub = self._stub
+        if stub is not None:
+            if old_lay is not None:
+                old_lay.removeWidget(stub)
+            layout.addWidget(stub, stretch)
+            self._home = (layout, layout.indexOf(stub), stretch)
+        else:
+            self._home = (layout, layout.count(), stretch)
+        return True
+
     def put_back(self):
         """Return to the slot it came from."""
         if not self.popped_out:
@@ -3838,14 +3909,10 @@ class HtmlWindow(QDialog):
                 save_tip=("Closing this window does not delete it, but the "
                           "sweep eventually will."))
             lay.addLayout(bar)
-        self._view = QWebEngineView()
-        # Persistent profile, so the Weather School's progress survives a
-        # restart. self._page is held deliberately — a page whose only
-        # reference is the C++ side gets collected out from under the view.
-        _prof = _fb_web_profile()
-        if _prof is not None and QWebEnginePage is not None:
-            self._page = QWebEnginePage(_prof, self._view)
-            self._view.setPage(self._page)
+        # No theme background and the browser's own menu: these are
+        # documents with their own styling (the Weather School), and nobody
+        # wrote a right-click handler for them.
+        self._view, self._page = make_web_view(background=False, menu=True)
         lay.addWidget(self._view, 1)
         # A page that calls window.print() in QtWebEngine does NOT print: the
         # engine emits printRequested and expects the app to do the rendering.
@@ -4558,25 +4625,8 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._bar.set_saved(False, False)
         lay.addLayout(bar)
 
-        self._view = QWebEngineView()
-        _prof = _fb_web_profile()
-        if _prof is not None and QWebEnginePage is not None:
-            self._page = QWebEnginePage(_prof, self._view)
-            self._view.setPage(self._page)
-        try:
-            # Same white-flash cure the meso pane's view gets: an empty
-            # QWebEngineView paints white until the document has a
-            # background, and the viewer's own is the theme's terminal_bg.
-            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
-        except Exception:                                     # noqa: BLE001
-            pass
+        self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
-
-        # The page calls preventDefault on contextmenu so its own
-        # right-click handler owns the gesture; this turns off the menu Qt
-        # would otherwise put up around it. Either alone leaves a menu on
-        # one platform or the other.
-        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._ready = False
         # A load that FINISHED, however it went, and whether one was ever
         # STARTED. Both separate from _ready, which means "a page loaded
@@ -4624,8 +4674,17 @@ class StormGlobeWindow(QWidget, PopsOut):
     def _sync_keep(self):
         """A REBUILD IS A NEW DOCUMENT: the file on disk has been overwritten
         with different storms, so whatever was saved earlier is not what is on
-        screen and the button has to come back. rebuild() clears the flag."""
-        self._bar.set_saved(self._kept, bool(self._path))
+        screen and the button has to come back. rebuild() clears the flag.
+
+        Guarded the same way SatRadGlobePanel's is, and for the same
+        reason -- see there."""
+        try:
+            bar = self._bar
+            kept, path = self._kept, self._path
+        except (AttributeError, RuntimeError):
+            return
+        if bar is not None:
+            bar.set_saved(kept, bool(path))
 
     def out_dir(self):
         return os.path.join(PREVIEW_ROOT, "globe",
@@ -5266,18 +5325,7 @@ class SpaceViewPanel(QWidget, PopsOut):
             save_tip="Each of the three pages is saved on its own.")
         lay.addLayout(bar)
 
-        self._view = QWebEngineView()
-        _prof = _fb_web_profile()
-        if _prof is not None and QWebEnginePage is not None:
-            self._page = QWebEnginePage(_prof, self._view)
-            self._view.setPage(self._page)
-        try:
-            # The meso pane's white-flash cure: an empty QWebEngineView
-            # paints white until the document it holds has a background.
-            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
-        except Exception:                                      # noqa: BLE001
-            pass
-        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
 
     # -- keeping one ------------------------------------------------------
@@ -5558,7 +5606,7 @@ class SpaceViewPanel(QWidget, PopsOut):
             logging.warning("space view: load failed (%s)", e)
 
 
-class SatRadGlobePanel(QWidget):
+class SatRadGlobePanel(QWidget, PopsOut):
     """The Satellite & Radar tab's globe: the mesoanalysis pane's idea,
     applied to the imagery tab.
 
@@ -5766,39 +5814,29 @@ class SatRadGlobePanel(QWidget):
         self.sync_generate()
         # THE STANDARD THREE, of which this panel can honestly offer one.
         #
-        # 💾 Save is missing on purpose and not by oversight: the page here
-        # carries NO WEATHER (see the class docstring -- fb_sat_globe bakes
-        # chrome, and the imagery, the radar and the hazards are pushed in
-        # from Qt through window.FB_OVERLAY). A file copy of it would save an
-        # empty globe, which is worse than offering nothing.
-        #
-        # ⧉ Enlarge is missing for a structural reason: ONE panel serves both
+        # ⧉ Enlarge had to wait for PopsOut.move_home. ONE panel serves both
         # the Satellite and the Radar page, rehomed between their two hosts
-        # and swapped with the flat picker BY VISIBILITY in a shared slot.
-        # PopsOut remembers the layout and index it came from, and a rehome
-        # while it is out would invalidate both. Teaching the rehome about
-        # the popout is the same problem as giving these pages one host, so
-        # it belongs with that rather than ahead of it.
+        # as the reader switches, and PopsOut remembers the layout and index
+        # it came from -- so a rehome while it was out would have yanked a
+        # full-screen globe back into a tab because somebody clicked one.
         self._bar = ProductBar(
             bar,
             on_now=self.force_refresh,
+            on_save=self._keep_clicked,
+            on_enlarge=self.toggle_popout,
             now_tip=("The pane already refreshes itself every few minutes; "
                      "this is for the moment you want the newest scan and "
-                     "not the one from four minutes ago."))
+                     "not the one from four minutes ago."),
+            save_tip=("This page is chrome and the sky is live, so the save "
+                      "WRITES one: the globe with this moment's imagery, "
+                      "echoes and hazards baked in, opening anywhere."),
+            enlarge_tip=("It keeps refreshing out there, and it follows you "
+                         "between the Satellite and Radar pages."))
+        self._kept = False
+        self._bar.set_saved(False, False)
         lay.addLayout(bar)
 
-        self._view = QWebEngineView()
-        prof = _fb_web_profile()
-        if prof is not None and QWebEnginePage is not None:
-            self._page = QWebEnginePage(prof, self._view)
-            self._view.setPage(self._page)
-        try:
-            # The meso pane's white-flash cure: an empty QWebEngineView
-            # paints white until the document has a background.
-            self._view.page().setBackgroundColor(QColor(C("terminal_bg")))
-        except Exception:                                     # noqa: BLE001
-            pass
-        self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self._view, self._page = make_web_view()
         self._view.loadFinished.connect(self._load_done)
         lay.addWidget(self._view, 1)
 
@@ -5841,6 +5879,98 @@ class SatRadGlobePanel(QWidget):
     @staticmethod
     def _page_dir():
         return os.path.join(PREVIEW_ROOT, "globe")
+
+    def _pop_title(self):
+        return "The Satellite & Radar globe"
+
+    # -- keeping one -------------------------------------------------------
+    def _keep_clicked(self):
+        """Save the globe as a page that opens on its own.
+
+        THIS ONE CANNOT BE A FILE COPY, which is why it had no Save at all.
+        Everything else on the bar keeps a page that is already whole:
+        fb_web_assets bakes the CSS, the JS and the coastlines in, and the
+        copy opens on a machine that has never heard of FrostByte. Not this
+        page. fb_sat_globe bakes CHROME -- a bare relief earth and a rack --
+        and the imagery, the radar sheets and the hazard geometry are pushed
+        in from Qt through window.FB_OVERLAY on a timer. Copy the file and
+        you have saved an empty globe.
+
+        So the save WRITES A NEW PAGE: the chrome, with the bundle and the
+        rack's current switches appended behind a load listener. That is the
+        same wire the live page is fed on, said once instead of every few
+        minutes, and what comes out is the picture the reader is looking at
+        -- spinnable, hoverable, and openable anywhere.
+
+        It goes into the preview tree first and is kept from there like
+        everything else, so it lands at globe/<date>/ beside the storm
+        globe, carries its companions, and the 3-day sweep takes the copy
+        that was only ever a means to an end.
+        """
+        try:
+            path = self._bake_standalone()
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("satrad globe: standalone bake failed (%s)", e)
+            self.status.setText(f"could not save — {e}")
+            return
+        if path is None:
+            self.status.setText("nothing to save yet — the sky has not "
+                                "arrived")
+            return
+        if keep_to_output(self._owner, path, self.status.setText) is None:
+            return
+        self._kept = True
+        self._sync_keep()
+
+    def _sync_keep(self):
+        """A new bundle is a new picture, so a save stops describing what is
+        on screen the moment the next fetch lands. _push_bundle clears it.
+
+        GUARDED, and with RuntimeError as well as the missing attribute:
+        PyQt raises RuntimeError -- not AttributeError -- for any attribute
+        reached on a wrapper whose super().__init__ never ran, so getattr's
+        default does not catch it. That is a panel built with __new__, which
+        is how the bundle tests make one, and the reason to swallow it here
+        rather than there is that this rides on the bundle push: pushing a
+        sky must not be breakable by bookkeeping about a button.
+        """
+        try:
+            bar = self._bar
+            kept = self._kept
+            have = bool(self._blob) and os.path.exists(self._page_path())
+        except (AttributeError, RuntimeError):
+            return
+        if bar is not None:
+            bar.set_saved(kept, have)
+
+    def _bake_standalone(self):
+        """The chrome plus this moment's sky, as one file. None when there
+        is no sky yet."""
+        page_src = self._page_path()
+        if not (self._blob and os.path.exists(page_src)):
+            return None
+        out_dir = os.path.join(PREVIEW_ROOT, "globe",
+                               datetime.now(timezone.utc).strftime("%Y%m%d"))
+        os.makedirs(out_dir, exist_ok=True)
+        dst = os.path.join(out_dir, "satrad_globe.html")
+        with open(page_src, encoding="utf-8") as fh:
+            page = fh.read()
+        # The same guard fb_web_assets.payload_json uses: json leaves the
+        # forward slash alone, so a "</script>" inside any string in the
+        # bundle would close the block early and dump the rest of ten
+        # megabytes into the page as markup.
+        blob = self._blob.replace("</", "<\\/")
+        tag = ("<script>window.addEventListener('load', function () {\n"
+               "  if (!window.FB_OVERLAY) return;\n"
+               "  window.FB_OVERLAY(" + blob + ");\n  "
+               + "\n  ".join(self._layer_js())
+               + "\n});</script>\n")
+        # APPENDED, not spliced before </body>: the baked page has no closing
+        # body tag -- fb_meso_web ends it on the viewer's own </script> --
+        # which is where a browser puts one anyway.
+        with open(dst, "w", encoding="utf-8") as fh:
+            fh.write(page.rstrip() + "\n" + tag)
+        return dst
 
     def _page_path(self):
         return os.path.join(self._page_dir(), "satrad_globe.html")
@@ -6950,6 +7080,10 @@ class SatRadGlobePanel(QWidget):
                             + self._blob + ");"):
             return False
         self._stamp = stamp
+        # A NEW SKY IS A NEW PRODUCT: whatever was saved a fetch ago is not
+        # what is on screen now, so the button has to come back.
+        self._kept = False
+        self._sync_keep()
         return True
 
     def _push_more_frames(self):
@@ -7081,19 +7215,33 @@ class SatRadGlobePanel(QWidget):
         "nws": "⚠ Fetching active NWS hazards…",
     }
 
-    def _push_layers(self):
-        """The switches as the viewer's layer flags, pushed SOFT so a rack
-        choice made on the map is not argued with by a timer — the meso
-        panel's contract, verbatim. The loop rides the same re-arm: its
-        switch is a panel fact a freshly loaded page has to be told."""
+    def _layer_js(self):
+        """The rack's switches as JS, SOFT so a rack choice made on the map
+        is not argued with by a timer — the meso panel's contract, verbatim.
+
+        A list rather than a push, because two things need to say it now:
+        the live page every few minutes, and a SAVED copy, once, baked in.
+        A saved page whose layers were left to the panel opens with the
+        overlay loaded and every switch off — the rack names the imagery and
+        the globe is bare, which reads as a broken save rather than an
+        unfinished one."""
+        out = []
         wanted = self.wanted()
         for key, layers in self.OVERLAY_LAYERS.items():
             on = "true" if key in wanted else "false"
             for layer in layers:
-                self._run_js("window.FB_LAYER && window.FB_LAYER('%s', %s, "
-                             "true);" % (layer, on))
-        self._run_js("window.FB_LAYER && window.FB_LAYER('loop', %s, true);"
-                     % ("true" if self.sw_loop.isChecked() else "false"))
+                out.append("window.FB_LAYER && window.FB_LAYER('%s', %s, "
+                           "true);" % (layer, on))
+        out.append("window.FB_LAYER && window.FB_LAYER('loop', %s, true);"
+                   % ("true" if self.sw_loop.isChecked() else "false"))
+        return out
+
+    def _push_layers(self):
+        """Say it to the page that is on screen. The loop rides the same
+        re-arm: its switch is a panel fact a freshly loaded page has to be
+        told."""
+        for js in self._layer_js():
+            self._run_js(js)
         # The re-arm above says "play frames"; it does not say HOW MANY,
         # and a page that reloaded under a running panel would otherwise
         # be armed with no idea what it is waiting for and start the clock
@@ -15389,23 +15537,16 @@ class WeatherLauncherApp(QMainWindow):
         falls back to the separate globe window."""
         if not HAVE_WEBENGINE:
             return None
-        view = QWebEngineView()
-        prof = _fb_web_profile()
-        if prof is not None and QWebEnginePage is not None:
-            page = QWebEnginePage(prof, view)
-            view.setPage(page)
-            view._fb_page = page       # held: a page only C++ references
-        # A QWebEngineView paints WHITE until the document it was given has
-        # a background of its own — so every navigation flashes a white
-        # rectangle the size of the map, and a page still loading IS that
-        # rectangle. The viewer's own background is the theme's terminal_bg
-        # (fb_meso_web.theme maps it to `bg`), so painting the same color
-        # underneath makes the load invisible instead of blinding.
-        try:
-            view.page().setBackgroundColor(QColor(C("terminal_bg")))
-        except Exception:                                     # noqa: BLE001
-            pass                       # a Qt without it still loads the page
-        return view                    # is collected under the view
+        # The panel keeps the VIEW and nothing else, so the page rides on it
+        # -- one whose only owner is the C++ side is collected out from under
+        # it and the map goes blank.
+        #
+        # The browser's own context menu stays: this globe is the meso
+        # panel's, and the panel does not claim the right-click the way the
+        # storm and Satellite & Radar pages do.
+        view, page = make_web_view(menu=True)
+        view._fb_page = page
+        return view
 
     def _open_globe_window(self, path):
         """Show a built globe — IN the Mesoanalysis panel, which is where the
@@ -26543,7 +26684,11 @@ class WeatherLauncherApp(QMainWindow):
         host = hosts.get(key)
         if host is None:
             return
-        if panel.parentWidget() is not host:
+        if getattr(panel, "popped_out", False):
+            # Out in its own window: move where it will COME BACK to, not
+            # the window itself. See PopsOut.move_home.
+            panel.move_home(host.layout())
+        elif panel.parentWidget() is not host:
             host.layout().addWidget(panel, 1)
             panel.show()
         # The boxes belong to the INSTRUMENT, so they follow the page even
