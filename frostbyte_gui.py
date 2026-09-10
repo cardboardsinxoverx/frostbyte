@@ -93,9 +93,26 @@ try:
     # Kernel-enforced per-job memory/CPU ceiling (cgroup v2 scope). Degrades to a
     # no-op wrapper when unavailable, so a helper hiccup can never block a render.
     from fb_limits import wrap_command as _wrap_command
+    # Thread ceilings for anything we spawn. `_start_lane` is the background
+    # lanes' replacement for a bare proc.start(): it pins the child's BLAS pool
+    # so one lane costs about one core, and drops it to background priority.
+    from fb_limits import start_lane as _start_lane, child_env as _child_env
+    # The cross-lane budget: a dozen lanes each allowing themselves one
+    # child is a dozen renders. Only rotas ask -- see may_start_lane.
+    from fb_limits import may_start_lane as _may_start_lane
 except Exception:
     def _wrap_command(cmd, **_kw):
         return list(cmd)
+
+    def _start_lane(proc, program, arguments=None, **_kw):
+        proc.start(program, list(arguments or []))
+        return proc
+
+    def _child_env(base=None, **_kw):
+        return dict(os.environ if base is None else base)
+
+    def _may_start_lane(*_a, **_kw):
+        return True
 from datetime import datetime, timedelta, timezone
 
 # matplotlib must resolve its Qt binding to PyQt6 for the embedded skew-T canvas.
@@ -2335,7 +2352,12 @@ class ScriptRunner(QObject):
             # Windows console (cp1252) that raises UnicodeEncodeError and kills
             # the render before it saves. Force UTF-8 stdout regardless of how
             # the GUI itself was launched. No-op on Linux (already UTF-8).
-            child_env = {**os.environ, "PYTHONUNBUFFERED": "1",
+            # _child_env pins the BLAS/OpenMP pools (see fb_limits): a render
+            # that fans out does it with a pool of PROCESSES it sizes itself,
+            # and a 12-thread OpenBLAS underneath each one only takes cores
+            # away from that pool. Products that pin themselves, and an
+            # explicit override in the environment, both still win.
+            child_env = {**_child_env(), "PYTHONUNBUFFERED": "1",
                          "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
             # fb_paths reads this, so every product — the ones the GUI hands an
             # explicit --out and the ones that pick their own path — writes
@@ -4471,7 +4493,7 @@ class StormGlobeWindow(QWidget):
         self._buf = ""
         self._refresh_btn.setEnabled(False)
         self._set_status("asking who is alive…")
-        proc.start(sys.executable, [script, self.out_dir()])
+        _start_lane(proc, sys.executable, [script, self.out_dir()])
 
     def _on_output(self):
         """Read the builder's narration.
@@ -5293,7 +5315,7 @@ class SpaceViewPanel(QWidget):
         # and the panel never builds again -- a missing interpreter would
         # cost the tab its map for the rest of the session.
         proc.errorOccurred.connect(lambda _e: self._failed_to_start())
-        proc.start(sys.executable, args)
+        _start_lane(proc, sys.executable, args)
 
     def _narrate(self, proc, kind):
         """Turn the builder's own PROGRESS lines into a status line — the
@@ -5703,7 +5725,7 @@ class SatRadGlobePanel(QWidget):
         proc = QProcess(self)
         proc.finished.connect(self._page_built)
         self._page_proc = proc
-        proc.start(sys.executable, [script, self._page_dir()])
+        _start_lane(proc, sys.executable, [script, self._page_dir()])
 
     def _page_built(self, code, _st=None):
         proc, self._page_proc = self._page_proc, None
@@ -6136,7 +6158,7 @@ class SatRadGlobePanel(QWidget):
             # a flicker for the length of the build. Told first, it holds
             # on the live sky and counts them in.
             self.loop_expect(box)
-        proc.start(sys.executable, argv)
+        _start_lane(proc, sys.executable, argv)
         # Say WHICH pass this is. A focused refetch is the one the reader
         # is waiting on after a zoom, and "fetching the live sky" for the
         # third time in a row reads as a pane that is stuck rather than one
@@ -6247,6 +6269,12 @@ class SatRadGlobePanel(QWidget):
         boot_warm = getattr(self._owner, "satrad_warm_running", None)
         if boot_warm is not None and boot_warm():
             return              # the splash's warm is already on it
+        if not _may_start_lane():
+            # Filling in the rest of the globe is the most deferrable work in
+            # the app: nobody is waiting on it and the tick comes back. If the
+            # box is already holding its budget of renders, this is the one
+            # that should stand down.
+            return
         from PyQt6.QtCore import QProcess
         script = os.path.abspath(
             __import__("fb_globe_overlays").__file__)
@@ -6264,7 +6292,7 @@ class SatRadGlobePanel(QWidget):
             argv += ["--prewarm-first",
                      f"{(self._focus[0] + self._focus[1]) / 2:.1f}",
                      f"{(self._focus[2] + self._focus[3]) / 2:.1f}"]
-        proc.start(sys.executable, argv)
+        _start_lane(proc, sys.executable, argv)
         logging.info("satrad globe: warming the globe to level %d",
                      self.PREWARM_LEVEL)
 
@@ -15275,7 +15303,7 @@ class WeatherLauncherApp(QMainWindow):
             lambda code, _st, s=sub: self._globe_auto_done(s, code))
         self._globe_auto_proc = proc
         self._globe_auto_sub = sub
-        proc.start(sys.executable, [script, sub, out_dir])
+        _start_lane(proc, sys.executable, [script, sub, out_dir])
         self._globe_build_watchdog("_globe_auto_proc", proc, sub)
         logging.info("globe auto-refresh: building %s "
                      "(stalest, %.0f min old)", sub,
@@ -15410,7 +15438,7 @@ class WeatherLauncherApp(QMainWindow):
             lambda code, _st, s=sub: self._globe_watch_done(s, code))
         self._globe_watch_proc = proc
         self._globe_watch_sub = sub
-        proc.start(sys.executable, [script, sub, out_dir])
+        _start_lane(proc, sys.executable, [script, sub, out_dir])
         self._globe_build_watchdog("_globe_watch_proc", proc, sub)
         logging.info("globe watch lane: building %s (on screen, stale)", sub)
         return True
@@ -15571,7 +15599,7 @@ class WeatherLauncherApp(QMainWindow):
             lambda code, _st, w=want, b=box: self._globe_overlay_done(
                 w, code, b))
         self._globe_overlay_proc = proc
-        proc.start(sys.executable, argv)
+        _start_lane(proc, sys.executable, argv)
         logging.info("globe overlay: fetching %s (%s)%s", ",".join(want),
                      "no bundle yet" if age > 1e11
                      else f"{age / 60:.0f} min old",
@@ -15948,6 +15976,12 @@ class WeatherLauncherApp(QMainWindow):
                 self._trop_auto_log("everything is current — nothing to build")
             return
         self._trop_auto_idle = False
+        if not _may_start_lane():
+            # The heartbeat is every 60 s and the ledger is untouched, so this
+            # is a deferral, not a skip: the same job is still first in line
+            # next tick. Nothing is prepared or banked until it really starts.
+            self._trop_auto_say("waiting for the box")
+            return
         job = jobs[0]
         job.prepare()                # make its output folder, now that it runs
         self._trop_auto_ledger().record(job.key, ok=False)
@@ -15971,7 +16005,7 @@ class WeatherLauncherApp(QMainWindow):
         # keyboard to press Keep on these, the scratch is swept on a timer,
         # and writing them where saved products live is what lets the next
         # launch SEE them and skip the work.
-        proc.start(job.argv[0], [str(a) for a in job.argv[1:]])
+        _start_lane(proc, job.argv[0], [str(a) for a in job.argv[1:]])
         self._trop_auto_say(f"building {job.label} · {len(jobs) - 1} to go")
         self._trop_auto_log(f"building {job.label}  [{job.key}] "
                             f"· {len(jobs) - 1} still queued")
@@ -16189,8 +16223,8 @@ class WeatherLauncherApp(QMainWindow):
         self._globe_frame_proc = proc
         self._globe_frame_key = key
         self._globe_frame_done = [done]
-        proc.start(sys.executable,
-                   [script, subcommand, out_dir, str(stamp), str(model)])
+        _start_lane(proc, sys.executable,
+                    [script, subcommand, out_dir, str(stamp), str(model)])
         logging.info("globe time rail: building %s @ %s", subcommand, stamp)
 
     def _mapwin_globe_reopen(self):
@@ -26084,15 +26118,15 @@ class WeatherLauncherApp(QMainWindow):
             self._satrad_boot_warm = proc
             self._satrad_base_ready = False
             self._satrad_warm_line = ""
-            proc.start(sys.executable,
-                       [script, os.path.join(gdir, "_prewarm.json"),
-                        "--sat-mode", "imagery",
-                        "--sat-product",
-                        getattr(self, "_satrad_imgstyle", "sandwich"),
-                        "--frame-cache", os.path.join(gdir, "satrad_frames"),
-                        "--prewarm", str(SatRadGlobePanel.PREWARM_LEVEL),
-                        "--prewarm-first",
-                        f"{self._satrad_first_lon():.1f}", "0.0"])
+            _start_lane(proc, sys.executable,
+                        [script, os.path.join(gdir, "_prewarm.json"),
+                         "--sat-mode", "imagery",
+                         "--sat-product",
+                         getattr(self, "_satrad_imgstyle", "sandwich"),
+                         "--frame-cache", os.path.join(gdir, "satrad_frames"),
+                         "--prewarm", str(SatRadGlobePanel.PREWARM_LEVEL),
+                         "--prewarm-first",
+                         f"{self._satrad_first_lon():.1f}", "0.0"])
             logging.info("satrad globe: boot warm started (level %d, "
                          "outward from %.0f°)",
                          SatRadGlobePanel.PREWARM_LEVEL,
@@ -30716,7 +30750,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         args = [script, icao, code, "--panel", "--frames", str(n)]
         if not wwa:
             args.append("--no-wwa")
-        proc.start(sys.executable, args)
+        _start_lane(proc, sys.executable, args)
 
     def _nexrad_fps_value(self):
         try:

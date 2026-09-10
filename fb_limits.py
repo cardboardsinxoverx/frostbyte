@@ -115,3 +115,174 @@ def wrap_command(cmd, profile="default", limits=None, name=None):
     argv += ["--"]
     logging.debug("fb_limits: wrapping in scope %s", lim)
     return argv + cmd
+
+
+# ---------------------------------------------------------------------------
+# Thread ceilings for child processes.
+#
+# The lesson this section generalizes was learned twice already, inside two
+# products that fan out on their own (sat._pin_worker_blas_threads and
+# forecast_maps' `--jobs` pool): a fresh Python that imports numpy starts an
+# OpenBLAS pool of ONE THREAD PER CORE -- 12 on this box -- whether or not it
+# ever does a matrix multiply worth threading. FrostByte's renders are
+# griddata / cartopy / network bound, not BLAS bound, so those 11 extra threads
+# buy nothing; they spin-wait, and when several children run at once the box
+# ends up with children * 12 runnable threads fighting over 12 cores.
+#
+# The GUI's background lanes never got the lesson. Each lane is independently
+# allowed one child, and there are a dozen lanes, so a busy app can hold five
+# or six renders at once -- ~70 threads -- which is what pegs every core while
+# the useful work sits waiting on NOMADS.
+#
+# Measured on one `fb_meso_global.py mslp` build: 110.6 s of CPU unpinned
+# against 89.6 s pinned, for the same product. The work does not get slower;
+# the box stops burning a fifth of its CPU on contention.
+#
+# setdefault, not assignment: an explicit override in the environment (or a
+# product that has already pinned itself) wins.
+# ---------------------------------------------------------------------------
+
+_THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+# Background renders run at background priority so a fan-out never costs the
+# desktop its responsiveness. Same value ChartJob has always used.
+LANE_NICE = 10
+
+
+def child_env(base=None, threads=1):
+    """`base` (default: this process's environment) with the BLAS/OpenMP thread
+    ceilings pinned to `threads`. Returns a plain dict, ready for Popen(env=)."""
+    env = dict(os.environ if base is None else base)
+    for var in _THREAD_VARS:
+        env.setdefault(var, str(threads))
+    return env
+
+
+def qt_environment(threads=1):
+    """The same ceilings as a QProcessEnvironment, for a QProcess lane."""
+    from PyQt6.QtCore import QProcessEnvironment
+    qenv = QProcessEnvironment.systemEnvironment()
+    for var in _THREAD_VARS:
+        if not qenv.contains(var):
+            qenv.insert(var, str(threads))
+    return qenv
+
+
+def renice(pid, value=LANE_NICE):
+    """Drop `pid` to background priority. No-op where that isn't a thing."""
+    try:
+        os.setpriority(os.PRIO_PROCESS, int(pid), int(value))
+    except (AttributeError, OSError, ValueError, TypeError):
+        pass
+
+
+def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE):
+    """Start a background QProcess lane under FrostByte's resource ceilings.
+
+    Does what every lane used to do by hand (`proc.start(program, args)`) plus
+    the two things none of them did: pins the child's BLAS/OpenMP pools so one
+    lane means roughly one core, and drops the child to background priority.
+
+    The renice rides on the `started` signal rather than a waitForStarted():
+    QProcess.start() is asynchronous and the pid isn't known until the child is
+    up, and blocking the GUI thread to learn it would trade one stall for
+    another. The child spends a few milliseconds at normal priority; nothing
+    that matters happens in them.
+
+    Every ceiling is applied defensively and independently. The one thing this
+    function owes its caller is the start(): a lane that cannot be pinned still
+    has to run, and the GUI's tests hand it stand-in process objects that
+    implement start() and nothing else."""
+    try:
+        proc.setProcessEnvironment(qt_environment(threads))
+    except Exception:            # not a QProcess, or Qt isn't importable here
+        logging.debug("fb_limits: no thread ceiling on this lane", exc_info=True)
+    if nice is not None:
+        try:
+            # Qt6 has no setChildProcessModifier in PyQt, so this is post-spawn.
+            proc.started.connect(lambda p=proc, n=nice: renice(p.processId(), n))
+        except Exception:
+            logging.debug("fb_limits: no renice on this lane", exc_info=True)
+    proc.start(program, list(arguments or []))
+    try:
+        _LANES.add(proc)          # for the cross-lane budget; see may_start_lane
+    except TypeError:
+        pass                      # a stand-in that can't be weak-referenced
+    return proc
+
+
+# ---------------------------------------------------------------------------
+# How many background renders may be in flight AT ONCE, across all lanes.
+#
+# Every lane in the GUI already refuses to start a second child while its own
+# is running. Nothing counted ACROSS lanes, and there are a dozen of them --
+# the globe rota, the overlay rota, the tropical rota, two satellite prewarms,
+# the time rail, the radar panel -- so "one each" adds up to a dozen renders,
+# and one `fb_meso_global` build peaks at 3.6 GB on its own.
+#
+# The count is taken from the live QProcess objects rather than kept in a
+# counter, deliberately. A counter that is incremented on start and decremented
+# on `finished` leaks a slot every time a child dies in a way that doesn't
+# deliver that signal (a killed lane, a torn-down panel, a crash during
+# app teardown), and a leaked slot in a budget like this one is permanent: the
+# rotas would go quiet for the rest of the session and the products Evan
+# expects to already be made would silently stop being made. Asking each
+# process whether it is still running has no such state to corrupt -- a lane
+# that vanished is simply not counted, and a garbage-collected one drops out
+# of the WeakSet by itself.
+#
+# This is a floor on politeness, not a scheduler: a lane that is refused a slot
+# does not queue, it just declines this tick and asks again on the next one.
+# Which means every caller MUST be a rota with another tick coming. A one-shot
+# (the boot warm, a reader's click) is never gated -- being told "not now" with
+# nobody to ask again is indistinguishable from being broken.
+# ---------------------------------------------------------------------------
+
+import weakref
+
+_LANES = weakref.WeakSet()
+
+
+def lane_slots():
+    """Concurrent background renders allowed. FROSTBYTE_LANE_SLOTS overrides.
+
+    Sized off memory first, because that is the binding constraint: renders
+    peak in the multiple gigabytes and the GUI itself is holding a few. One
+    slot per 12 GB, never more than a quarter of the cores, and always at
+    least one -- a budget of zero would mean nothing ever builds."""
+    override = os.environ.get("FROSTBYTE_LANE_SLOTS")
+    if override:
+        try:
+            return max(1, int(override))
+        except ValueError:
+            logging.warning("fb_limits: bad FROSTBYTE_LANE_SLOTS %r", override)
+    return max(1, min(int(_total_ram_gb() // 12), _cores() // 4))
+
+
+def lanes_running():
+    """How many lane children started by `start_lane` are alive right now."""
+    n = 0
+    for proc in list(_LANES):
+        try:
+            # QProcess.ProcessState.NotRunning == 0
+            if int(proc.state().value) != 0:
+                n += 1
+        except Exception:
+            pass          # C++ half already gone, or not a QProcess at all
+    return n
+
+
+def may_start_lane(slots=None):
+    """True if a background rota may start a child right now.
+
+    Callers must be able to take no for an answer and try again later; see the
+    note above. Returns True on anything unexpected -- a budget that fails
+    closed would stop the app building products, which is a worse bug than the
+    one it is guarding against."""
+    try:
+        limit = lane_slots() if slots is None else max(1, int(slots))
+        return lanes_running() < limit
+    except Exception:
+        logging.debug("fb_limits: lane budget unavailable", exc_info=True)
+        return True
