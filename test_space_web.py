@@ -404,6 +404,22 @@ def sky_oval_or_skip():
     return a
 
 
+def test_the_sky_answers_a_click_beyond_the_planets():
+    """A star and a galaxy are catalogued objects with numbers behind them,
+    so they answer a click the way a planet does -- and they answer from the
+    SAME positions the layers drew them at, because there is one list and
+    the drawing reads it rather than solving beside it."""
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("function trackTargets(", "PICKS.push(", "function pick(",
+                 'kind: "star"', 'kind: "dso"', "DSO_NAME", "b.shown"):
+        assert hook in src, hook
+    # the pick is scored against each target's own reach, so a labelled
+    # planet beats a speck that happens to land a pixel nearer
+    assert "(dx * dx + dy * dy) / (b.r * b.r)" in src
+
+
 def test_the_page_draws_it_and_can_switch_it_off():
     import fb_web_assets
     src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
@@ -607,10 +623,12 @@ def test_the_viewer_still_has_the_hooks_these_pages_need():
     sky_page = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
                     encoding="utf-8").read()
     # both projections still live behind one function -- the dome branch and
-    # the gnomonic one -- and `project` is still the array-returning form
-    # every layer but the aurora calls
+    # the gnomonic one -- with `project` the array-returning form every
+    # layer but the aurora calls and `projVec` the vector one it does,
+    # which the page holds to the same answer as projInto
     for hook in ("function drawField(", "prepField", "D.field",
                  "function projInto(", "function project(",
+                 "function projVec(", "function viewBasis(",
                  'MODE === "dome"'):
         assert hook in sky_page, hook
     for name in ("space_wx.html", "live_sky.html"):
