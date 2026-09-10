@@ -1540,3 +1540,151 @@ def test_the_sky_still_has_the_furniture_these_rules_need():
         assert hook in src, hook
     # the ISS reads its own clock, not the payload's
     assert "b.t0 === undefined ? CK.t0 : b.t0" in src
+
+
+# ---------------------------------------------------------------------------
+# The ground, and where it actually is.
+#
+# 12. A FLAT HORIZON CANNOT ANSWER THE QUESTION PEOPLE BRING. "Where is the
+#     Moon" is the almanac's question; "will it clear that ridge" is the one
+#     somebody standing outside has, and from a valley floor the answer is
+#     often no for hours after the almanac says moonrise. fb_horizon walks a
+#     DEM outward and gives the elevation angle of the highest terrain along
+#     each azimuth; everything that drew alt=0 draws that instead.
+#
+#     It is also the ONE layer here that answers for a single observer, and
+#     the tests below are mostly about that: it is used near where it was
+#     computed and the page goes honestly flat elsewhere.
+# ---------------------------------------------------------------------------
+def test_a_flat_world_gives_back_the_sea_horizon():
+    """The curvature and refraction maths, isolated from any DEM.
+
+    Stand 1.7 m above a perfectly flat sea and the horizon is not at zero --
+    it dips by sqrt(2h/R), and R is the REFRACTED Earth, 7/6 of the real one.
+    Feeding a constant DEM is how that comes out as a number rather than as
+    an argument, and it is the half of this that has no data in it to be
+    wrong about."""
+    import math
+    import numpy as np
+    import fb_horizon
+    import fb_topo
+    import unittest.mock as mock
+
+    flat = np.zeros((200, 200), dtype="float32")
+    with mock.patch.object(fb_topo, "get_dem", lambda ext: flat):
+        prof = fb_horizon.skyline(0.0, 0.0)
+    assert prof is not None
+    alt = prof["alt"]
+    assert len(alt) == 360
+    want = -math.degrees(math.sqrt(2 * fb_horizon.EYE_M / fb_horizon.R_EFF_M))
+    for a in alt:
+        assert abs(a - want) < 0.002, (a, want)
+    # and it is genuinely below zero -- a horizon at 0 would mean an observer
+    # with no height, which nobody has
+    assert want < -0.03
+
+
+def test_refraction_lifts_the_horizon_rather_than_being_decorative():
+    """7/6 is not a rounding. Without it the dip is 8% deeper, which over a
+    hundred kilometres of range is 0.4 degrees of terrain -- most of the
+    Moon."""
+    import math
+    import fb_horizon
+    geo = math.degrees(math.sqrt(2 * fb_horizon.EYE_M / fb_horizon.R_EARTH_M))
+    ref = math.degrees(math.sqrt(2 * fb_horizon.EYE_M / fb_horizon.R_EFF_M))
+    assert ref < geo
+    assert 1.07 < geo / ref < 1.09
+
+
+def test_a_dem_that_will_not_come_is_a_flat_horizon_and_not_a_crash():
+    """Same rule the aurora and the solar wind follow: a missing feed leaves
+    the layer out. The page draws the flat ground it always did."""
+    import fb_horizon
+    import fb_topo
+    import unittest.mock as mock
+    with mock.patch.object(fb_topo, "get_dem", lambda ext: None):
+        assert fb_horizon.skyline(39.74, -104.99) is None
+    with mock.patch.object(fb_topo, "get_dem",
+                           mock.Mock(side_effect=OSError("NCEI is down"))):
+        assert fb_horizon.skyline(39.74, -104.99) is None
+
+
+@pytest.mark.parametrize("lat,lon,high_az,low_az", [
+    # Denver: the Front Range is west, the plains are east
+    (39.7392, -104.9903, 270, 90),
+])
+def test_the_skyline_knows_which_way_the_mountains_are(lat, lon, high_az, low_az):
+    """The end of it. A profile that did not know this would still be 360
+    plausible numbers."""
+    import fb_horizon
+    prof = fb_horizon.skyline(lat, lon)
+    if prof is None:
+        pytest.skip("the DEM did not come (NCEI unreachable)")
+    alt = prof["alt"]
+    assert len(alt) == 360
+    assert alt[high_az] > alt[low_az] + 0.5, (alt[high_az], alt[low_az])
+    # Denver stands at about 1600 m, and the DEM should say so
+    assert 1500 < prof["obs_m"] < 1700, prof["obs_m"]
+    # nothing on Earth subtends more than a few degrees from 150 km away
+    assert -1.0 < min(alt) and max(alt) < 12.0, (min(alt), max(alt))
+
+
+@pytest.fixture(scope="module")
+def sky_located():
+    """A payload built FOR somewhere, which is the only way a terrain horizon
+    can exist -- the plain `sky` fixture names no location, so it has no
+    observer and nothing to take a skyline from. Denver, because the answer
+    is checkable by anyone who has stood in it."""
+    import fb_space_sky
+    return fb_space_sky.sky_payload(location="39.7392/-104.9903")
+
+
+def test_the_payload_carries_the_skyline_for_where_it_opens(sky_located):
+    """Baked for the opening location, because there is no version of a
+    terrain horizon that answers for everybody."""
+    h = sky_located["horizon"]
+    if h is None:
+        pytest.skip("the DEM did not come (NCEI unreachable)")
+    assert len(h["az"]) == len(h["alt"]) == 360
+    assert "ETOPO" in h["source"]
+    obs = sky_located["observer"]
+    assert obs and abs(h["lat"] - obs["lat"]) < 0.01
+    assert abs(h["lon"] - obs["lon"]) < 0.01
+    # Denver: the Front Range is west and the plains are east, and the
+    # payload has to have carried that rather than 360 plausible numbers
+    assert h["alt"][270] > h["alt"][90] + 0.5
+
+
+def test_the_page_draws_the_ridge_and_forgets_it_when_the_pin_moves(tmp_path,
+                                                                   sky_located):
+    """The rule that keeps this honest. Near where it was computed the ground
+    is the terrain; a thousand kilometres away it is flat again, because
+    drawing Denver's mountains over Kansas would be worse than drawing
+    nothing."""
+    if sky_located["horizon"] is None:
+        pytest.skip("the DEM did not come (NCEI unreachable)")
+    page = _emit_sky(tmp_path, sky_located)
+    home = sky_located["horizon"]
+    near = _ask_page(page, {"lat": home["lat"], "lon": home["lon"]})
+    far = _ask_page(page, {"lat": home["lat"], "lon": home["lon"] + 30})
+    assert near["ground"]["have"] is True
+    assert far["ground"]["have"] is False
+    assert all(abs(g) < 1e-9 for g in far["ground"]["at"]), far["ground"]["at"]
+    # and near home the page reproduces the profile it was given
+    for az, want in ((0, home["alt"][0]), (90, home["alt"][90]),
+                     (180, home["alt"][180]), (270, home["alt"][270])):
+        assert abs(near["ground"]["at"][az // 90] - want) < 1e-6, az
+
+
+def test_up_now_means_clear_of_the_ground_that_is_there(tmp_path, sky):
+    """A body at +0.4 degrees has risen by the almanac and is still behind
+    the ridge. Telling somebody to go outside and look at it is the failure
+    this whole layer exists to stop."""
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    assert "bodies(T, OBS).filter(aboveGround)" in src
+    assert "function aboveGround(" in src
+    assert "function groundAt(" in src
+    # everything that draws the ground reads the same profile
+    assert src.count("groundAt(LOOK.az + a") >= 3

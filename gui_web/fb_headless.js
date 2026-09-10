@@ -83,6 +83,22 @@ Ctx.prototype.putImageData = function () {
                  alpha: this.globalAlpha});
 };
 
+/* A Path2D that only remembers. The aurora builds one filled path per
+   brightness bucket and hands it to ctx.fill(path) -- a real optimisation on
+   a real canvas, and under the stub it was simply a name that did not exist,
+   so any page drawing an aurora died with a ReferenceError.
+   
+   It went unnoticed because the layer only draws at NIGHT, so whether a test
+   met it depended on where on Earth it had moved the observer and what the
+   clock said. Recording the segments keeps ctx.fill(path) countable the way
+   every other mark here is. */
+function Path2D_() { this.ops = []; }
+Path2D_.prototype.moveTo = function (x, y) { this.ops.push(["moveTo", x, y]); };
+Path2D_.prototype.lineTo = function (x, y) { this.ops.push(["lineTo", x, y]); };
+Path2D_.prototype.closePath = function () { this.ops.push(["closePath"]); };
+Path2D_.prototype.arc = function () { this.ops.push(["arc"]); };
+Path2D_.prototype.rect = function () { this.ops.push(["rect"]); };
+
 /* ------------------------------------------------------------- element */
 function El(tag, doc) {
   this.tagName = (tag || "div").toUpperCase();
@@ -299,11 +315,12 @@ function run(html, opts) {
   var fn = new Function(
     "window", "document", "requestAnimationFrame", "ResizeObserver",
     "devicePixelRatio", "console", "setTimeout", "clearTimeout",
-    "setInterval", "clearInterval",
+    "setInterval", "clearInterval", "Path2D",
     "var globalThis = window;\n" + code + "\nreturn typeof FB !== 'undefined' ? FB : null;");
 
   var FB = fn(win, doc, win.requestAnimationFrame, win.ResizeObserver,
-              win.devicePixelRatio, console, setT, clearT, setI, clearI);
+              win.devicePixelRatio, console, setT, clearT, setI, clearI,
+              Path2D_);
 
   function settle() {
     // Deliver the observer callback, then drain animation frames and queued

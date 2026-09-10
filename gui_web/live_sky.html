@@ -2973,6 +2973,71 @@ function drawStarlinkCone(t, o) {
   ctx.restore();
 }
 
+/* =====================================================================
+   THE GROUND, AND WHERE IT ACTUALLY IS.
+
+   Every sky view in this suite has drawn the ground as a line at altitude
+   zero. That is right for a chart and wrong for a picture of standing
+   outside: the question people bring to a sky view is not "where is the
+   Moon" but "will the Moon clear that ridge", and a flat horizon cannot
+   answer it. From a valley floor the answer is often no for hours after the
+   almanac says moonrise.
+
+   fb_horizon walks a DEM outward from the observer and hands over the
+   elevation angle of the highest terrain along each azimuth. Everything
+   that used to draw alt=0 draws this instead, so the fill, the outline and
+   the haze all follow the same skyline and cannot disagree about where the
+   ground is.
+
+   IT BELONGS TO ONE SPOT, which is the thing to keep hold of. Every other
+   layer on this page answers for any observer; a terrain horizon answers
+   for one, and there is no version that does not. So it is used only within
+   HORIZON_VALID_KM of where it was computed, and past that the page goes
+   honestly flat rather than drawing somebody else's mountains.
+
+   Feeding a moved pin a fresh profile is the half still to build -- the
+   panel would compute one and push it in, the way the Satellite & Radar
+   globe is fed its imagery. Until then dragging the pin across the country
+   gets you the flat horizon this page always had, which is no worse than
+   before and does not lie.
+   ===================================================================== */
+/* How far a profile is worth trusting from where it was taken. Terrain
+   parallax over a few km is small for distant ridges and total for near
+   ones, and 25 km is about where a 150-km profile stops describing the same
+   skyline at all. It is also comfortably bigger than the nudges a reader
+   makes fine-tuning a location, which is when a horizon flickering off
+   would be most annoying. */
+var HORIZON_VALID_KM = 25;
+var HZ = D.horizon || null;
+
+function horizonFor(o) {
+  if (!HZ || !HZ.alt || !HZ.alt.length) return null;
+  /* the same great-circle distance the rest of the page uses, in km */
+  var dlat = (o.lat - HZ.lat) * 111.0;
+  var dlon = (o.lon - HZ.lon) * 111.0 * Math.cos(o.lat * DEG);
+  return Math.hypot(dlat, dlon) <= HORIZON_VALID_KM ? HZ : null;
+}
+
+/* The ground's altitude along one azimuth. Zero when there is no profile
+   for where the reader is standing, which is the flat horizon this page
+   always drew. Linear between the profile's samples: at a degree apart
+   they are already finer than the DEM behind them. */
+function groundAt(az) {
+  var h = horizonFor(OBS);
+  if (!h) return 0;
+  var n = h.alt.length;
+  var f = (((az % 360) + 360) % 360) / 360 * n;
+  var i = Math.floor(f), w = f - i;
+  return h.alt[i % n] + (h.alt[(i + 1) % n] - h.alt[i % n]) * w;
+}
+
+/* WHETHER A BODY IS UP is a question about the ground, not about zero. A
+   Moon at +0.4 degrees has risen by the almanac and is still behind the
+   ridge, and that difference is the whole point of drawing terrain. */
+function aboveGround(b) {
+  return b.alt > groundAt(b.az);
+}
+
 /* ---- the ground, and the horizon it ends at ------------------------- */
 function drawHorizon(t, o) {
   if (MODE === "dome") {
@@ -2982,25 +3047,24 @@ function drawHorizon(t, o) {
     return;
   }
   if (!LY.ground) {
-    var ph = project(0, 0);
     ctx.strokeStyle = "rgba(230,245,255,.5)"; ctx.lineWidth = 1.5;
     ctx.beginPath();
     var st = false;
     for (var a2 = -180; a2 <= 180; a2 += 1) {
-      var p2 = project(LOOK.az + a2, 0);
+      var p2 = project(LOOK.az + a2, groundAt(LOOK.az + a2));
       if (!p2[2]) { st = false; continue; }
       if (!st) { ctx.moveTo(p2[0], p2[1]); st = true; } else ctx.lineTo(p2[0], p2[1]);
     }
     ctx.stroke();
     return;
   }
-  /* the ground as a filled region under the alt=0 curve: opaque, because
-     a body below the horizon is behind the earth and you cannot see it */
+  /* the ground as a filled region under the horizon curve: opaque, because
+     a body behind it is behind the earth and you cannot see it */
   ctx.save();
   ctx.beginPath();
   var started = false, first = null, last = null;
   for (var a = -180; a <= 180; a += 1) {
-    var p = project(LOOK.az + a, 0);
+    var p = project(LOOK.az + a, groundAt(LOOK.az + a));
     if (!p[2]) continue;
     if (!started) { ctx.moveTo(p[0], p[1]); started = true; first = p; }
     else ctx.lineTo(p[0], p[1]);
@@ -3017,7 +3081,7 @@ function drawHorizon(t, o) {
     ctx.beginPath();
     started = false;
     for (var a3 = -180; a3 <= 180; a3 += 1) {
-      var p3 = project(LOOK.az + a3, 0);
+      var p3 = project(LOOK.az + a3, groundAt(LOOK.az + a3));
       if (!p3[2]) { started = false; continue; }
       if (!started) { ctx.moveTo(p3[0], p3[1]); started = true; }
       else ctx.lineTo(p3[0], p3[1]);
@@ -3314,7 +3378,14 @@ function renderCard() {
   }
   if (b.kind === "sat") rows.push(["Type", "Low Earth orbit · crewed"]);
   if (b.kind === "neo") rows.push(["Type", "Near-Earth asteroid · Aten group"]);
-  rows.push(["Altitude", fmtAngle(b.alt) + (b.alt < 0 ? "  (below)" : "")]);
+  var gnd = groundAt(b.az);
+  rows.push(["Altitude", fmtAngle(b.alt)
+             + (b.alt < 0 ? "  (below)"
+                : (b.alt <= gnd ? "  (behind the ridge)" : ""))]);
+  /* Only worth a row where there IS a ridge: on flat ground it would be a
+     line of zeroes saying nothing. */
+  if (gnd > 0.05 || (gnd < -0.05 && horizonFor(OBS)))
+    rows.push(["Ground that way", fmtAngle(gnd)]);
   rows.push(["Azimuth", fmtAngle(b.az) + "  " + compass(b.az)]);
   rows.push(["RA / Dec", b.ra.toFixed(2) + " h  /  " + b.dec.toFixed(1) + "°"]);
   if (b.mag !== undefined && b.mag !== null)
@@ -3397,7 +3468,11 @@ function renderEclipse() {
 /* What is up right now, brightest first -- the list you actually plan an
    evening off, and clicking one aims the horizon camera at it. */
 function renderUpNext() {
-  var B = bodies(T, OBS).filter(function (b) { return b.alt > 0; });
+  /* UP means clear of the ground that is actually there, not clear of zero.
+     A Moon at +0.4 degrees has risen by the almanac and is still behind the
+     ridge, and telling somebody to go outside and look at it is the failure
+     this whole layer exists to stop. */
+  var B = bodies(T, OBS).filter(aboveGround);
   B.sort(function (a, b) { return b.alt - a.alt; });
   var html = '<div style="color:var(--dim);font-size:11px;' +
              'text-transform:uppercase;letter-spacing:.6px">Up now</div>';
@@ -3938,6 +4013,10 @@ window.FB_SKY = function (opts) {
      the answer moves when the pin does, so it is the answer that has to be
      checkable -- against astro.geostationary_look, which is where the trig
      came from. */
+  /* the ground under this observer: whether there is a profile for where
+     they are standing at all, and what it says at the four cardinals */
+  out.ground = {have: !!horizonFor(OBS),
+                at: [groundAt(0), groundAt(90), groundAt(180), groundAt(270)]};
   out.geosats = (D.geosats || []).map(function (g) {
     var ae = geoLook(OBS.lat, OBS.lon, g.lon);
     return {name: g.name, lon: g.lon, az: ae[0], el: ae[1]};

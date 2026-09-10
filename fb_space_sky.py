@@ -754,6 +754,32 @@ def sky_payload(t0=None, progress=None, location=None):
     if progress:
         progress(0.85, "Computing the terminator…")
     where = resolve(location)
+
+    # THE SKYLINE, for the spot the page opens on.
+    #
+    # This is the one layer here that is NOT about the whole planet, and it
+    # is the one the module header's rule cannot cover. Everything else
+    # travels because it answers for every observer; a terrain horizon
+    # answers for one, and there is no version of it that does not.
+    #
+    # So it is baked for where the page OPENS, and the page falls back to a
+    # flat horizon when the reader drags the pin away from it -- honestly
+    # flat, rather than drawing this ridge somewhere it is not.
+    #
+    # That leaves the moved pin with no terrain, which is the half of this
+    # still to build: the panel can compute a fresh profile and push it in
+    # the way the Satellite & Radar globe is fed its imagery. Until then the
+    # feature is whole for the location the page was built for, which is the
+    # one the reader opens on.
+    horizon = None
+    if where:
+        if progress:
+            progress(0.88, "Reading the terrain horizon…")
+        try:
+            import fb_horizon
+            horizon = fb_horizon.skyline(where[0], where[1])
+        except Exception as e:                                 # noqa: BLE001
+            logger.warning("live sky: no terrain horizon (%s)", e)
     return fb_web_assets.clean({
         "meta": {
             "title": ("Live Sky — " + where[2] if where
@@ -801,6 +827,11 @@ def sky_payload(t0=None, progress=None, location=None):
         "wind": wind,
         "ecliptic": ecl,
         "dso": dso,
+        # The ground as it actually stands at the opening location; None when
+        # the DEM would not come, and the page draws the flat line it always
+        # did. See fb_horizon for what a 60-arc-second grid can and cannot
+        # see, and which way it errs.
+        "horizon": horizon,
         # The subsolar track the globe half draws its terminator from — the
         # SAME table and the same builder the Space & Astro globe uses, so
         # the two pages cannot put the terminator in different places.
