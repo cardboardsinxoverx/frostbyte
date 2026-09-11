@@ -1955,6 +1955,64 @@ def test_the_shoreline_is_not_snapped_to_the_march_step():
     assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
 
 
+def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
+    """The one layer here that answers an observing question directly:
+    which way is it worth looking.
+
+    And the answer is not what a map would give. From an eye 1.7 m up the
+    geometric horizon is five kilometres off, so a town at fifty is below
+    it and not one of its lamps is in view -- the profile says exactly that
+    about every town around Cartersville, and the profile is right. What
+    clears the ridge is the scattered light HIGH above the place, which is
+    why a city forty kilometres away ruins a horizon you cannot see a
+    single light of. So the glow is drawn and the markers almost never
+    are."""
+    import fb_horizon
+    prof = fb_horizon.skyline(34.1232, -84.8498)          # Cartersville, GA
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    towns = {t["name"]: t for t in prof["towns"]}
+    assert "Atlanta" in towns, sorted(towns)
+    atl = towns["Atlanta"]
+    assert 45 < atl["km"] < 60, atl
+    assert 120 < atl["az"] < 136, atl
+    assert atl["pop"] > 1e6
+    # fifty kilometres of Georgia is well over the horizon from head height
+    assert atl["visible"] is False
+
+    pay = dict(sky)
+    pay["observer"] = {"lat": 34.1232, "lon": -84.8498, "label": "KVPC"}
+    pay["horizon"] = prof
+    page = _emit_sky(tmp_path, pay)
+
+    def domes(t, az):
+        """(how many, how bright the brightest) in one frame."""
+        ops = _sky_ops(page, {"t": t, "lat": 34.1232, "lon": -84.8498,
+                              "az": az, "alt": 6, "fov": 100,
+                              "mode": "horizon"})
+        a = []
+        for o in ops:
+            if o["op"] != "fill" or isinstance(o["fill"], str):
+                continue
+            c = str(o["fill"]["stops"][0][1]) if o["fill"]["stops"] else ""
+            if "255,186,116" in c:
+                a.append(float(c.rsplit(",", 1)[1].rstrip(")")))
+        return len(a), (max(a) if a else 0.0)
+
+    # One in the morning local, looking at Atlanta and then away from it.
+    # There are towns BOTH ways -- Gadsden, Dalton and Chattanooga sit to
+    # the west and north -- so the test is not that the far side is empty.
+    # It is that four and a half million people fifty kilometres off beat
+    # all of them, which is the thing an observer is choosing a direction
+    # on.
+    n_to, a_to = domes(1789102800, 128)
+    n_away, a_away = domes(1789102800, 308)
+    assert n_to >= 1 and n_away >= 1, (n_to, n_away)
+    assert a_to > a_away * 1.5, (a_to, a_away)
+    # and nothing in daylight, when there is nothing to see
+    assert domes(1789102800 + 9 * 3600, 128)[0] == 0
+
+
 def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
     """The face of a ridge you can see is the face turned AWAY from the Sun
     when the Sun is behind it, and it has nothing on it but skylight. The

@@ -194,6 +194,90 @@ def _destination(lat, lon, az_deg, dist_km):
     return np.degrees(lat2), (np.degrees(lon2) + 180.0) % 360.0 - 180.0
 
 
+_PLACES = None
+
+
+def _places():
+    """Natural Earth's populated places, loaded once.
+
+    The 10 m set is 7,342 places for the whole planet, which sounds thin
+    until you notice it is the RIGHT thin: these are the towns big enough
+    to put a glow on somebody's horizon. A gazetteer of every hamlet would
+    bury the two or three that matter.
+    """
+    global _PLACES
+    if _PLACES is None:
+        from cartopy.io import shapereader as shpreader
+        path = shpreader.natural_earth(resolution="10m", category="cultural",
+                                       name="populated_places")
+        out = []
+        for r in shpreader.Reader(path).records():
+            a = r.attributes
+            try:
+                out.append((str(a.get("NAME") or a.get("NAMEASCII") or "?"),
+                            float(a["LATITUDE"]), float(a["LONGITUDE"]),
+                            int(a.get("POP_MAX") or 0)))
+            except (KeyError, TypeError, ValueError):
+                continue
+        _PLACES = out
+    return _PLACES
+
+
+def _towns(lat, lon, radius_km, sample, obs, az_grid, dist, cum):
+    """The towns inside the profile, where they sit and whether you see them.
+
+    WHY THIS BELONGS WITH THE TERRAIN rather than beside it: a town is only
+    worth marking if you can look at it, and that is the same viewshed
+    question the water and the range rings ask. Cartersville can see
+    Atlanta over fifty kilometres of low ground; from a valley floor the
+    same town is a glow on a ridge and nothing else.
+
+    Both facts travel, because they are different questions. `visible` is
+    whether the LIGHTS are in line of sight. The glow over a town is not:
+    it is scattered light high above it, and it clears a ridge that hides
+    every street lamp under it -- which is exactly what an observer looking
+    for a dark horizon needs to know.
+    """
+    import math as _m
+    p1 = _m.radians(lat)
+    out = []
+    for name, tlat, tlon, pop in _places():
+        # cheap box first: the great-circle work is not worth doing 7,000
+        # times for places on other continents
+        if abs(tlat - lat) > radius_km / 100.0:
+            continue
+        p2 = _m.radians(tlat)
+        dl = _m.radians(tlon - lon)
+        if abs(_m.cos(p1)) > 1e-9 and abs(dl) * 6371.0 * _m.cos(p1) > radius_km * 1.5:
+            continue
+        sd = (_m.sin((p2 - p1) / 2) ** 2
+              + _m.cos(p1) * _m.cos(p2) * _m.sin(dl / 2) ** 2)
+        d_km = 2 * R_EARTH_M / 1000.0 * _m.asin(min(1.0, _m.sqrt(sd)))
+        if d_km > radius_km or d_km < 1e-6:
+            continue
+        brg = _m.degrees(_m.atan2(
+            _m.sin(dl) * _m.cos(p2),
+            _m.cos(p1) * _m.sin(p2) - _m.sin(p1) * _m.cos(p2) * _m.cos(dl)))
+        brg = (brg + 360.0) % 360.0
+        elev = float(sample(np.array([tlat]), np.array([tlon]))[0])
+        d_m = d_km * 1000.0
+        drop = d_m * d_m / (2.0 * R_EFF_M)
+        ang = _m.degrees(_m.atan2(max(elev, 0.0) - obs - drop, d_m))
+        i = int(round(brg / (az_grid[1] - az_grid[0]))) % len(az_grid)
+        j = int(np.argmin(np.abs(dist - d_km)))
+        out.append({
+            "name": name, "pop": int(pop),
+            "az": round(brg, 2), "km": round(d_km, 2),
+            "alt": round(ang, 3),
+            "visible": bool(ang >= cum[i, j] - 1e-9),
+            # how high the skyline stands that way, so a glow knows what it
+            # has to climb over
+            "ridge": round(float(cum[i, -1]), 3),
+        })
+    out.sort(key=lambda t: t["km"])
+    return out
+
+
 def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
             march_km=MARCH_KM, eye_m=EYE_M):
     """The terrain skyline from (lat, lon), or None if the DEM will not come.
@@ -496,6 +580,12 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     # pier and a wedge of land under somebody standing on one.
     sea = np.where(has & (start == 0), -90.0, sea)
 
+    try:
+        towns = _towns(lat, lon, radius_km, sample, obs, az, dist, cm)
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("horizon: no populated places (%s)", e)
+        towns = []
+
     return {
         "az": [round(float(a), 2) for a in az],
         "alt": [round(float(a), 3) for a in alt],
@@ -508,6 +598,8 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         "rings": [[None if not np.isfinite(v) else round(float(v), 3)
                    for v in band] for band in rings],
         "ring_m": [round(v, 1) for v in ring_at],
+        # the towns in range: where they are, and whether you can see them
+        "towns": towns,
         # The visible water band: near edge and far edge, in degrees.
         # None on a bearing with no water in sight -- either because there
         # is none or because something nearer hides it.

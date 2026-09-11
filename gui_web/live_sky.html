@@ -3718,6 +3718,106 @@ function clipAboveRidges() {
   return true;
 }
 
+/* =====================================================================
+   TOWNS, AND THE LIGHT OVER THEM.
+
+   THE GLOW IS THE POINT, not the markers. From an eye 1.7 m up the
+   geometric horizon is five kilometres off, so a town at thirty is below
+   it and its streetlights are simply not in view -- the profile says so
+   about every town it found at Denver and at Cartersville, and the profile
+   is right. What clears the ridge is the scattered light HIGH above the
+   place, which is why a city forty kilometres away ruins a horizon you
+   cannot see a single lamp of.
+
+   That makes this the one layer here that answers an observing question
+   directly: which way is it worth looking. From Cartersville the answer is
+   anywhere but east-southeast, because Atlanta is fifty kilometres that way
+   and four and a half million people bright.
+
+   Walker's law for the strength -- scattered sky brightness falls about as
+   the 2.5 power of distance, which is why a small town near you can beat a
+   city over the horizon. The angular size is the town's own width seen
+   from here, widened by the scattering that makes it a dome rather than a
+   patch, and the height goes with the brightness because a brighter dome
+   is one you can still see further up. */
+function townGlowSize(town) {
+  /* a town's own radius, from its population: crude, and it only has to be
+     right to within a factor of two to place a dome */
+  var rkm = 1.2 * Math.pow(Math.max(town.pop, 1) / 1e5, 0.4);
+  var v = town.pop / Math.pow(Math.max(town.km, 0.5), 2.5);
+  return {
+    v: v,
+    half: Math.min(45, Math.max(5, Math.atan(rkm / town.km) * RAD + 4)),
+    high: Math.min(28, Math.max(3, 3 + 22 * Math.pow(v / 500, 0.35))),
+    a: Math.min(0.40, 0.10 * Math.pow(v / 200, 0.35))
+  };
+}
+
+function drawTownGlow(t, o, nf) {
+  var h = horizonFor(o);
+  if (!h || !h.towns || !h.towns.length || nf <= 0.02) return;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (var i = 0; i < h.towns.length; i++) {
+    var tw = h.towns[i];
+    if (!tw.pop) continue;
+    var g = townGlowSize(tw);
+    var a = g.a * nf;
+    if (a < 0.012) continue;
+    /* it sits ON the skyline that way -- the light is above the town, and
+       the town is behind whatever the ridge is */
+    var base = Math.max(groundAt(tw.az), 0);
+    var p0 = project(tw.az, base);
+    if (!p0[2]) continue;
+    var pw = project(tw.az + g.half, base);
+    var ph = project(tw.az, base + g.high);
+    if (!pw[2] || !ph[2]) continue;
+    var rx = Math.hypot(pw[0] - p0[0], pw[1] - p0[1]) || 8;
+    var ry = Math.hypot(ph[0] - p0[0], ph[1] - p0[1]) || 8;
+    ctx.save();
+    ctx.translate(p0[0], p0[1]);
+    ctx.scale(1, Math.max(ry / rx, 0.05));      /* a dome, not a disc */
+    var rg = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    /* sodium and its LED replacements, which is what a town actually
+       throws up: warm, and never quite white */
+    rg.addColorStop(0, "rgba(255,186,116," + a.toFixed(3) + ")");
+    rg.addColorStop(0.45, "rgba(255,170,104," + (a * 0.42).toFixed(3) + ")");
+    rg.addColorStop(1, "rgba(255,160,96,0)");
+    ctx.fillStyle = rg;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, 6.2832);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+/* The towns themselves, for the rare one you can actually see. A marker
+   where the lights are, and the name beside it -- and nothing at all for
+   the ones the ground hides, because drawing a town you cannot see onto a
+   ridge you can is the same lie the flat horizon used to tell about the
+   Moon. */
+function drawTowns(o) {
+  var h = horizonFor(o);
+  if (!h || !h.towns || !LY.labels) return;
+  ctx.save();
+  ctx.font = "10px 'DejaVu Sans',sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  for (var i = 0; i < h.towns.length; i++) {
+    var tw = h.towns[i];
+    if (!tw.visible) continue;
+    var p = project(tw.az, tw.alt);
+    if (!p[2] || p[0] < -40 || p[0] > W + 40) continue;
+    ctx.fillStyle = "rgba(255,198,138,.85)";
+    ctx.beginPath();
+    ctx.arc(p[0], p[1], 2.2, 0, 6.2832);
+    ctx.fill();
+    inkText(tw.name, p[0], p[1] - 4, "#FFCE9A");
+  }
+  ctx.restore();
+}
+
 /* ---- the ground, and the horizon it ends at ------------------------- */
 /* =====================================================================
    THE DOME'S OWN SURFACE.
@@ -3928,8 +4028,21 @@ function drawHorizon(t, o) {
      Clipped to above the skyline, but never above zero: over a flat horizon
      or a sea there is no ridge to double-count and the band belongs right
      down to the line. */
+  drawTowns(o);
+  /* CLIPPED TO THE SKY, like the haze, but for a different reason. The
+     haze is clipped because the air in front of a ridge is already paid
+     for; this is clipped because a dome is light in the sky above a town
+     and has no business lying on the grass in front of the observer --
+     uncentred, the gradient spread as far down as up and washed the
+     foreground orange. It still clears the ridge that hides every lamp
+     under it, which is the whole point of drawing it: the brightest part
+     of a dome sits ON the horizon and fades upward, so the half that gets
+     clipped is the half that was never there. */
   ctx.save();
-  if (clipAboveRidges()) drawHaze(t, o);
+  if (clipAboveRidges()) {
+    drawTownGlow(t, o, nightFactor(t, o));
+    drawHaze(t, o);
+  }
   ctx.restore();
 }
 
