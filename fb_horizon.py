@@ -103,12 +103,6 @@ MARCH_KM = 0.25
 # profile is what a person sees rather than what a beetle does.
 EYE_M = 1.7
 
-# How the observer's own ground is measured, which is a different question
-# from how the landscape is -- see the note beside obs_ground. Small radius,
-# finest zoom: about 17 m on the ground, over a couple of kilometres.
-OBS_FINE_KM = 2.0
-OBS_FINE_ZOOM = 13
-
 # And how the NEAR FIELD is measured — see the note beside the two grids in
 # skyline(). 15 km at zoom 12 is about 35 m on the ground and a few dozen
 # tiles; beyond it the wide block takes over, where its cell size costs
@@ -122,9 +116,22 @@ NEAR_ZOOM = 12
 # profile, so the farthest band is always the skyline itself.
 RIDGE_KM = (1.5, 4.0, 10.0, 25.0, 60.0, RADIUS_KM)
 
+# WHERE THE RANGE RINGS GO, in metres — see the note beside `rings`. Roughly
+# a 1-2-5 ladder, because that is how distance is read. The first is the
+# nearest the march can answer for.
+RING_M = (2, 4, 10, 20, 50, 100, 250, 500, 1000, 2500, 5000, 10000,
+          25000, 50000, 100000)
+
 # How finely to march over the first MARCH_KM — see the note beside `dist`.
-# One cell of the near grid, which is as close as the elevations can answer.
-NEAR_MARCH_KM = 0.04
+#
+# TWO METRES, which is far inside a grid cell and deliberately so. Out
+# there the samples are no longer independent readings; they are the local
+# plane the cells interpolate to, which is exactly the right answer for
+# ground a few metres from somebody's feet and the only one available. What
+# it buys is the near half of the picture: below two degrees a sky view is
+# all ground within fifty metres, and at 40 m steps there was nothing to
+# hang on it.
+NEAR_MARCH_KM = 0.002
 
 R_EARTH_M = 6371008.8
 # Optical refraction, as an effective Earth radius. k ~ 0.13 for visible light
@@ -299,17 +306,20 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     # A couple of kilometres at zoom 13 is a handful of tiles and one more
     # cached fetch, which is a small price for the number everything else
     # is measured against.
-    obs_ground = None
-    try:
-        import fb_terrain
-        fine = fb_terrain.get_grid(lat, lon, OBS_FINE_KM, zoom=OBS_FINE_ZOOM)
-        if fine is not None:
-            obs_ground = float(fine.sample(np.array([lat]),
-                                           np.array([lon]))[0])
-    except Exception as e:                                     # noqa: BLE001
-        logger.info("horizon: no fine observer elevation (%s)", e)
-    if obs_ground is None:
-        obs_ground = float(sample(np.array([lat]), np.array([lon]))[0])
+    # FROM THE SAME SAMPLER THE MARCH USES, which matters more than getting
+    # the finest possible number. The observer's height is subtracted from
+    # every sample along every ray, so a metre of disagreement between the
+    # grid that answered for the eye and the grid that answers for the
+    # ground becomes a metre of phantom terrain -- and five metres out,
+    # a metre is three degrees. It used to come off its own zoom-13 lookup,
+    # which was safe only while the march started 40 m away; closer in, that
+    # mismatch would have drawn a wall around the observer's feet.
+    #
+    # Nothing is lost by dropping it: the reason it existed was that the
+    # WIDE grid is untrustworthy over small features, and the near grid the
+    # merged sampler uses is not. At Key West zoom 10 reports the field at
+    # 20.7 m and zoom 12 says 0.5, which is the same answer zoom 13 gives.
+    obs_ground = float(sample(np.array([lat]), np.array([lon]))[0])
     # Standing ON the water rather than under it, if the DEM puts this spot
     # below sea level. A pier, a boat, or just a coastal coordinate that
     # lands a cell offshore -- none of them mean an eye four metres down.
@@ -366,6 +376,35 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     for edge in RIDGE_KM:
         j = int(np.searchsorted(dist, min(edge, radius_km), side="right")) - 1
         ridges.append(cm[:, max(0, min(j, ang.shape[1] - 1))])
+
+    # HOW FAR AWAY THE GROUND IS, as lines on it.
+    #
+    # Below about two degrees a sky view is ground within fifty metres of
+    # somebody's feet, and no elevation model describes that -- 35 m cells
+    # have nothing to say about the grass. So the foreground cannot be given
+    # texture honestly. What it CAN be given is the one thing the profile
+    # genuinely knows: range. The page already rules altitude and azimuth
+    # across the sky and stops dead at the horizon; these are the same
+    # furniture for the half below it, and they answer the question the
+    # terrain view exists for -- how far off is that ridge.
+    #
+    # Taken from the profile rather than from flat-earth trigonometry, so a
+    # ring bends over a rise and bunches up against a slope instead of
+    # lying across it. NULL where that distance is hidden behind something
+    # nearer: a ring is only drawn on ground you can actually see, which is
+    # the same viewshed the water uses.
+    rings, ring_at = [], []
+    for m in RING_M:
+        if m / 1000.0 > radius_km:
+            break
+        # the NEAREST sample, and then the distance that sample actually
+        # sits at travels with it. Asking for 3 m off a 2 m march gets you
+        # the 4 m sample, and a ring labelled 3 m drawn at 4 m is a wrong
+        # answer to the only question these exist to answer.
+        j = int(np.argmin(np.abs(dist - m / 1000.0)))
+        col = ang[:, j]
+        rings.append(np.where(col >= cm[:, j] - 1e-9, col, np.nan))
+        ring_at.append(float(dist[j]) * 1000.0)
 
     # WHERE THE WATER IS, along each bearing -- and whether you can SEE it.
     #
@@ -465,6 +504,10 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         # nested silhouettes, nearest band first; the last IS `alt`
         "ridges": [[round(float(v), 3) for v in band] for band in ridges],
         "ridge_km": [float(v) for v in RIDGE_KM],
+        # range rings on the ground; None where that distance is hidden
+        "rings": [[None if not np.isfinite(v) else round(float(v), 3)
+                   for v in band] for band in rings],
+        "ring_m": [round(v, 1) for v in ring_at],
         # The visible water band: near edge and far edge, in degrees.
         # None on a bearing with no water in sight -- either because there
         # is none or because something nearer hides it.

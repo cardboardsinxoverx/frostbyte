@@ -3526,7 +3526,77 @@ function drawGroundRanks(t, o) {
 /* where the profile's march begins, for the nearest band's inner edge */
 var MARCH_NEAR_KM = 0.04;
 
-/* ---- the ground, and the horizon it ends at ------------------------- *//* ---- the ground, and the horizon it ends at ------------------------- */
+/* =====================================================================
+   RANGE RINGS ON THE GROUND.
+
+   Below about two degrees a sky view is ground within fifty metres of
+   somebody's feet, and no elevation model describes that -- 35 m cells have
+   nothing to say about the grass. So the foreground cannot honestly be
+   given texture. What it CAN be given is the one thing the profile really
+   knows: how far away it is. The page already rules altitude and azimuth
+   across the sky and then stops dead at the horizon; this is the same
+   furniture for the half below it, and it answers the question the terrain
+   view exists for -- how far off is that ridge.
+
+   Read off the profile rather than off flat-earth trigonometry, so a ring
+   bends over a rise and bunches against a slope instead of lying across it.
+   Where the two nearly agree the difference IS the local ground's slope:
+   at Denver the 25 m ring sits 0.2 degrees below where a flat world would
+   put it, because the field falls away.
+
+   Only on ground you can SEE. A ring at two kilometres is simply absent on
+   a bearing where two kilometres is behind a hill -- the same viewshed the
+   water uses -- which is why they stop and start rather than circling the
+   observer regardless of what is in the way. */
+function drawGroundRings(o) {
+  var h = horizonFor(o);
+  if (!h || !h.rings || !h.rings.length) return;
+  ctx.save();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(150,190,175,.18)";
+  var k, i, band, v, p, started, prev;
+  for (k = 0; k < h.rings.length; k++) {
+    band = h.rings[k];
+    ctx.beginPath();
+    started = false; prev = null;
+    for (i = 0; i <= 360; i++) {
+      v = band[i % 360];
+      if (v === null || v === undefined) { started = false; prev = null; continue; }
+      p = project(i % 360, v);
+      if (!p[2]) { started = false; prev = null; continue; }
+      /* the projection sends a bearing a quarter turn away toward infinity;
+         a jump that size is the seam, not a line across the picture */
+      if (prev && Math.abs(p[0] - prev[0]) > W * 0.5) started = false;
+      if (!started) { ctx.moveTo(p[0], p[1]); started = true; }
+      else ctx.lineTo(p[0], p[1]);
+      prev = [p[0], p[1]];
+    }
+    ctx.stroke();
+  }
+  if (!LY.labels) { ctx.restore(); return; }
+  /* a distance on each one, where the reader is looking */
+  ctx.font = "10px 'DejaVu Sans',sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = "rgba(176,206,196,.55)";
+  var look = Math.round((((LOOK.az % 360) + 360) % 360)) % 360;
+  var lastY = -1e9;
+  for (k = h.rings.length - 1; k >= 0; k--) {
+    v = h.rings[k][look];
+    if (v === null || v === undefined) continue;
+    p = project(look, v);
+    if (!p[2] || p[1] < 0 || p[1] > H2) continue;
+    /* one label per ring, and never two on top of each other -- close in
+       the rings crowd together and the numbers would overlap into mush */
+    if (Math.abs(p[1] - lastY) < 13) continue;
+    lastY = p[1];
+    var m = h.ring_m[k];
+    ctx.fillText(m < 1000 ? Math.round(m) + " m"
+                          : +(m / 1000).toFixed(1) + " km", p[0], p[1] - 6);
+  }
+  ctx.restore();
+}
+
+/* ---- the ground, and the horizon it ends at ------------------------- */
 /* =====================================================================
    THE DOME'S OWN SURFACE.
 
@@ -3720,6 +3790,9 @@ function drawHorizon(t, o) {
      distant, and the result looked like a hole in the picture rather than
      like water. */
   drawWater(t, o, nightFactor(t, o));
+  /* over the surface, water included -- a range ring is about where
+     the ground is, and the sea is ground */
+  if (LY.ground) drawGroundRings(o);
   drawHaze(t, o);
 }
 

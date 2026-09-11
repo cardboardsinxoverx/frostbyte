@@ -2141,6 +2141,51 @@ def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
     assert high == 0, "a Sun near the zenith has no glitter path"
 
 
+def test_the_range_rings_are_read_off_the_ground_and_only_where_it_shows():
+    """Below about two degrees a sky view is ground within fifty metres of
+    somebody's feet, and no elevation model describes that -- so the
+    foreground cannot honestly be given texture. What it can be given is the
+    one thing the profile really knows: how far away it is.
+
+    Two properties make them worth having rather than decorative. They are
+    read off the PROFILE, so a ring bends over a rise instead of lying
+    across it -- and where it nearly matches flat-earth trigonometry the
+    difference is the local slope and nothing else. And they are clipped to
+    the viewshed, so a ring at two kilometres is simply absent on a bearing
+    where two kilometres is behind a hill."""
+    import math
+    import numpy as np
+    import fb_horizon
+    prof = fb_horizon.skyline(19.7214, -155.0485)        # Hilo, under Mauna Loa
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    rings, ring_m = prof["rings"], prof["ring_m"]
+    assert len(rings) == len(ring_m) >= 8
+
+    # ALONG ANY BEARING the rings that are present climb, because being
+    # present means rising above everything nearer -- that is what makes
+    # them drawable back to front and what stops one crossing another
+    for az in range(0, 360, 7):
+        seen = [r[az] for r in rings if r[az] is not None]
+        for i in range(len(seen) - 1):
+            assert seen[i] <= seen[i + 1] + 1e-9, (az, seen)
+
+    # the near ones are the local ground, so they sit within a fraction of
+    # a degree of where a flat world would put them
+    for k, m in enumerate(ring_m[:4]):
+        flat = -math.degrees(math.atan(fb_horizon.EYE_M / m))
+        got = [v for v in rings[k] if v is not None]
+        assert len(got) > 300, (m, len(got))
+        assert abs(np.median(got) - flat) < 0.5, (m, np.median(got), flat)
+
+    # and the far ones are NOT everywhere: Mauna Loa hides its own middle
+    # distance, so the kilometre rings come and go round the compass
+    far = [k for k, m in enumerate(ring_m) if m >= 2500]
+    assert far, ring_m
+    hidden = [sum(1 for v in rings[k] if v is None) for k in far]
+    assert max(hidden) > 60, hidden
+
+
 def test_the_ridges_nest_so_the_page_can_paint_them_back_to_front():
     """One silhouette says the whole landscape is a single wall at a single
     distance. What a range actually looks like is ranks of it, and the ray
