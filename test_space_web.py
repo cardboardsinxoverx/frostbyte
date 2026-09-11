@@ -2236,30 +2236,60 @@ def test_the_moons_halo_comes_off_the_lit_side(tmp_path, sky):
         page = _emit_sky(tmp_path / str(t), pay)
         ops = _sky_ops(page, {"t": t, "lat": 34.1232, "lon": -84.8498,
                               "at": "moon", "fov": 25, "mode": "horizon"})
+        # the halo, plus where the disc itself is: the Moon's label sits a
+        # radius and five pixels above its centre
+        cx = cy = None
+        for o in ops:
+            if o["op"] == "fillText" and o["args"][0] == "Moon":
+                cx, cy = o["args"][1], o["args"][2]
         for o in ops:
             if o["op"] != "fill" or isinstance(o["fill"], str):
                 continue
             st = o["fill"]["stops"]
-            if st and "232,240,250" in str(st[0][1]):
-                return o["fill"]["args"]        # x0,y0,r0,x1,y1,r1
+            if st and "232,240,250" in str(st[0][1]) and cx is not None:
+                r = o["fill"]["args"][5] / 8.0
+                return {"args": o["fill"]["args"], "stops": st,
+                        "cx": cx, "cy": cy + r + 5}
         return None
 
     # a full Moon 27 degrees up over Georgia: nothing to offset, and it
     # never was offset
     full = halo(1790413200)
     assert full is not None, "the Moon drew no halo"
-    assert math.hypot(full[0] - full[3], full[1] - full[4]) < 0.02 * full[2], full
+    gx, gy, rin, gx2, gy2, rout = full["args"]
+    assert (gx, gy) == (gx2, gy2), "the two circles must be concentric"
+    r = rout / 8.0
+    assert math.hypot(gx - full["cx"], gy - full["cy"]) < 0.05 * r, full
 
-    # an 11% crescent: the centroid is most of a radius out toward the Sun
+    # an 11% crescent: the centroid is three quarters of a radius out
     cres = halo(1791370800)
     assert cres is not None
-    r = cres[2] / 0.9                           # the inner circle is 0.9 r
-    off = math.hypot(cres[0] - cres[3], cres[1] - cres[4])
-    # the inner circle sits at Xc r and the outer at half that, so they
-    # differ by half the centroid offset
-    want = 0.5 * 4 * (1 + (1 - 2 * 0.115)) / (3 * math.pi) * r
-    assert abs(off - want) < 0.15 * r, (off, want, r)
-    assert off > 0.25 * r, (off, r)
+    gx, gy, rin, gx2, gy2, rout = cres["args"]
+    r = rout / 8.0
+    want = 4 * (1 + (1 - 2 * 0.115)) / (3 * math.pi)          # 0.751 radii
+    got = math.hypot(gx - cres["cx"], gy - cres["cy"]) / r
+    assert abs(got - want) < 0.12, (got, want)
+
+    # AND THE FALLOFF IS THE AUREOLE'S, not a ramp. The atmosphere scatters
+    # as one over the angle squared, and it is that -- not the offset alone
+    # -- that makes the dark side fall away: with a linear ramp the
+    # dark-to-lit ratio fell with distance, where the convolution says it
+    # must RISE toward symmetry far from the source.
+    for st in (full, cres):
+        r = st["args"][5] / 8.0
+        prod = []
+        for t, col in st["stops"]:
+            al = float(str(col).rsplit(",", 1)[1].rstrip(")"))
+            d = st["args"][2] + (st["args"][5] - st["args"][2]) * t
+            # BETWEEN THE TWO ENDS, where the law is the law: nearer than
+            # about a radius the cap flattens it (that part is under the
+            # disc and never seen) and past three the pedestal that lands
+            # it on zero at the rim starts to tell
+            if 0.85 * r <= d <= 3.0 * r:
+                prod.append(al * d * d)
+        assert len(prod) >= 4, prod
+        # alpha * d^2 is flat for a 1/d^2 law; a linear ramp would run away
+        assert max(prod) / min(prod) < 1.4, [round(v, 1) for v in prod]
 
 
 def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):

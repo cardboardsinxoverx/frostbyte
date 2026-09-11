@@ -2905,24 +2905,47 @@ function paintMoon(x, y, r, moon, t, o, ecl) {
      for a thin crescent, which is where the whole of a crescent's light
      comes from.
 
-     The two circles are not concentric, which is the rest of it. A canvas
-     radial gradient interpolates between them, so putting the inner one on
-     the lit centroid and the outer one only half as far over makes the
-     falloff short on the bright side and long on the dark -- the glow
-     crowds around the lit limb and thins out behind the terminator,
-     instead of ringing the disc evenly. */
+     THE FALLOFF IS THE AUREOLE'S, and it has to be, because the offset
+     alone is not enough. Convolve the lit region with a one-over-angle-
+     squared aureole numerically and then ask what simple shape reproduces
+     it: a halo CONCENTRIC on the centroid falling as 1/d^2 answers to about
+     a part in three hundred. At 60% lit the dark-to-lit ratio wants 0.360,
+     0.442, 0.518, 0.589 at 1.35, 1.7, 2.1 and 2.6 radii; that gives 0.358,
+     0.445, 0.521, 0.591.
+
+     The first cut at this missed twice. It offset the two circles AGAINST
+     each other rather than moving them together, and it ramped linearly.
+     Between them those had the ratio falling with distance -- 0.62 down to
+     0.40 -- where it has to RISE: far from the Moon both sides are far from
+     the source, so the halo tends back toward symmetric. It was too even
+     against the terminator and too lopsided out in the tail, which is the
+     opposite of the thing being fixed at both ends. */
   var Xc = 4 * (1 + (1 - 2 * f)) / (3 * Math.PI);
   var gx = x + sdx * Xc * r, gy = y + sdy * Xc * r;
-  var gg = ctx.createRadialGradient(gx, gy, r * 0.9,
-                                    x + sdx * Xc * r * 0.5,
-                                    y + sdy * Xc * r * 0.5, r * 2.6);
-  gg.addColorStop(0, "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + "," +
-                  ga.toFixed(3) + ")");
-  gg.addColorStop(1, "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + ",0)");
+  /* THE RIM GOES WELL OUT, because the law has to be allowed to finish.
+     Cutting it at a few radii means subtracting a pedestal big enough to
+     matter, and the pedestal bites the far side hardest -- it drags the
+     ratio back DOWN with distance, undoing the thing being fixed. At eight
+     radii the correction is a part in sixty-four and the tail is half a
+     percent of alpha: nothing to look at, everything to the shape. */
+  var rIn = r * 0.30, rOut = r * 8.0;
+  var pedestal = Math.pow(r / rOut, 2);
+  var gg = ctx.createRadialGradient(gx, gy, rIn, gx, gy, rOut);
+  /* stops spaced GEOMETRICALLY: all the bend is in the first two radii,
+     and evenly spaced ones spend themselves on the flat tail */
+  for (var gi = 0; gi <= 12; gi++) {
+    var gd = rIn * Math.pow(rOut / rIn, gi / 12);
+    /* 1/d^2, with the far value taken off so it reaches zero at the rim
+       rather than being cut off mid-slope, and capped because the law
+       diverges at the source -- which is under the disc and never seen */
+    var gv = ga * (Math.pow(r / gd, 2) - pedestal) / (1 - pedestal);
+    gv = gv < 0 ? 0 : gv > ga * 1.7 ? ga * 1.7 : gv;
+    gg.addColorStop((gd - rIn) / (rOut - rIn),
+                    "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + ","
+                    + gv.toFixed(4) + ")");
+  }
   ctx.fillStyle = gg;
-  ctx.beginPath();
-  ctx.arc(x + sdx * Xc * r * 0.5, y + sdy * Xc * r * 0.5, r * 2.6, 0, 6.2832);
-  ctx.fill();
+  ctx.beginPath(); ctx.arc(gx, gy, rOut, 0, 6.2832); ctx.fill();
   ctx.drawImage(_glCv, x - half, y - half);
 }
 
