@@ -1928,6 +1928,52 @@ def test_the_shoreline_is_not_snapped_to_the_march_step():
     assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
 
 
+def test_the_earths_shadow_rises_opposite_the_sun_after_it_sets(tmp_path, sky):
+    """Turn your back on a sunset and there it is: a dusky band climbing out
+    of the eastern horizon with a salmon one riding on top. The grey is the
+    planet's own shadow on its atmosphere and the pink is air still in
+    sunlight, reddened by the slant it came through.
+
+    The antisolar point sits as far above the eastern horizon as the Sun is
+    below the western one, so the band's height IS the Sun's depression --
+    which is the part worth pinning, because it is what makes the thing
+    climb over the twenty minutes it is worth drawing. Before sunset there
+    is nothing to cast it, and by the time the Sun is nine degrees down the
+    shadow has climbed past the zenith and the whole sky is the shadow."""
+    page = _emit_sky(tmp_path, sky)
+
+    def band(t, az):
+        ops = _sky_ops(page, {"t": t, "lat": 24.556, "lon": -81.76,
+                              "az": az, "alt": 7, "fov": 75,
+                              "mode": "horizon"})
+        ys = []
+        for i, o in enumerate(ops):
+            if (o["op"] != "fill" or isinstance(o["fill"], str)
+                    or not o["fill"]["stops"]):
+                continue
+            if "38,48,82" not in str(o["fill"]["stops"][0][1]):
+                continue
+            b = i
+            while b > 0 and ops[b - 1]["op"] != "beginPath":
+                b -= 1
+            ys += [p["args"][1] for p in ops[b:i]
+                   if p["op"] in ("moveTo", "lineTo")]
+        return (0, 0) if not ys else (len(ys), max(ys) - min(ys))
+
+    # Key West: six and fourteen minutes after sunset, looking east
+    n1, h1 = band(1789342744, 96)
+    n2, h2 = band(1789343224, 96)
+    assert n1 > 20 and n2 > 20, (n1, n2)
+    # the Sun goes from 1.3 to 2.6 degrees under, and the band climbs with it
+    assert h2 > h1 * 1.15, (h1, h2)
+
+    # nothing before sunset, and nothing once the shadow has outrun the sky
+    assert band(1789342744 - 3600, 96)[0] == 0
+    assert band(1789342744 + 3 * 3600, 96)[0] == 0
+    # and it is OPPOSITE the Sun -- looking west at the sunset there is none
+    assert band(1789343224, 276)[0] == 0
+
+
 def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):
     """Refraction lifts the lower limb more than the upper, because the
     lower one looks through more air, so a disc on the horizon is squashed
