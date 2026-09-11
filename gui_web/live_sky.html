@@ -3297,13 +3297,155 @@ function glint(t, o) {
 }
 
 /* ---- the ground, and the horizon it ends at ------------------------- */
-function drawHorizon(t, o) {
-  if (MODE === "dome") {
-    var R = domeR();
-    ctx.strokeStyle = "rgba(230,245,255,.85)"; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(W / 2, H2 / 2, R, 0, 6.2832); ctx.stroke();
-    return;
+/* =====================================================================
+   THE DOME'S OWN SURFACE.
+
+   The all-sky view drew a circle where the horizon goes and nothing else,
+   which quietly says two untrue things: that your skyline is a perfect
+   ring, and that there is nothing under it. A body behind a ridge was
+   hidden in the horizon view and floating clear in this one, from the same
+   profile, at the same instant.
+
+   So the rim outside the ring becomes the ground, and the ring itself
+   becomes the TERRAIN skyline rather than altitude zero -- a ridge eats
+   into the disc, which in this projection is exactly what a ridge does to
+   the sky you can see. Where water is visible it takes that bearing's slice
+   of the rim, so an island reads as an island: dark to landward, sea to
+   seaward, from a view that is only ever looking up.
+
+   HOW FAR UNDER. This projection puts altitude at radius -- r = (90-alt)/90
+   -- so there is no natural outer edge, only how much of the ground you
+   choose to show. Six degrees is about a fifteenth of the disc's radius:
+   wide enough to read as a surface and to tell sea from land around it,
+   narrow enough that the sky is still the picture. It is not a view of the
+   ground and should not pretend to be one -- that is what the horizon view
+   is for, and it is where the glitter path stays, because a column of it
+   compressed into a fifteenth of a radius would be a smudge. */
+var DOME_UNDER = 6;
+
+function domeRad(alt) { return (90 - alt) / 90 * domeR(); }
+
+function domeAt(az, r, out) {
+  var th = az * DEG;
+  out[0] = W / 2 + r * Math.sin(th);
+  out[1] = H2 / 2 - r * Math.cos(th);
+  return out;
+}
+
+function domeXY(az, alt, out) { return domeAt(az, domeRad(alt), out); }
+
+var _dmA = [0, 0], _dmB = [0, 0], _dmC = [0, 0], _dmD = [0, 0];
+
+function drawDomeSurface(t, o, nf) {
+  var cx = W / 2, cy = H2 / 2, R = domeR(), rOut = domeRad(-DOME_UNDER);
+  var a, p;
+  if (LY.ground) {
+    /* the ground as the rim OUTSIDE the skyline: a disc out to the rim's
+       edge with the sky punched out of it by the even-odd rule, so the
+       hole is the skyline's own shape rather than a circle */
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rOut, 0, 6.2832);
+    for (a = 0; a <= 360; a++) {
+      p = domeXY(a, groundAt(a), _dmA);
+      if (a === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]);
+    }
+    ctx.closePath();
+    /* LIGHTER THAN THE HORIZON VIEW'S GROUND, deliberately. There it is a
+       vast dark area under a bright sky and near-black is right; here it is
+       a fifteen-pixel rim on a near-black page, and the same colours make
+       it disappear -- which left the water reading as tabs floating in
+       space rather than as part of a surface. */
+    var gg = ctx.createRadialGradient(cx, cy, R, cx, cy, rOut);
+    gg.addColorStop(0, "#222b25"); gg.addColorStop(1, "#141a1c");
+    ctx.fillStyle = gg;
+    ctx.fill("evenodd");
+    /* and an outer edge, so the rim is a band with two sides */
+    ctx.strokeStyle = "rgba(120,150,140,.35)";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, rOut, 0, 6.2832); ctx.stroke();
+    ctx.restore();
+
+    /* and the water over it, one slice of rim per bearing that has some */
+    var tint = skyTint(nf, t, o);
+    var grazing = hex2rgb(tint[1]);        /* the sky AT the horizon */
+    /* A FLOOR ON THE RIM, for the same reason the horizon view has one on
+       the band: seen from two metres up, water that starts a kilometre out
+       is a tenth of a degree tall, and a tenth of a degree here is under
+       half a pixel of radius. At Key West that drew sea on the three
+       bearings it laps your feet and nothing on the two hundred you can
+       genuinely see it from. The floor grows OUTWARD from the far edge --
+       the crisp one, hard against the ring where water just under the
+       horizon belongs -- so a thin sea reads as an edging inside the rim
+       and water at your feet still takes the whole of it. */
+    var floor = 0.28 * (rOut - R);
+    var any = false;
+    ctx.save();
+    ctx.beginPath();
+    for (a = 0; a < 360; a++) {
+      var s0 = seaAt(a), s1 = seaAt(a + 1);
+      if (!s0 || !s1) continue;
+      var rf0 = domeRad(s0[1]), rf1 = domeRad(s1[1]);
+      domeXY(a, s0[1], _dmA);
+      domeXY(a + 1, s1[1], _dmB);
+      domeAt(a + 1, Math.min(Math.max(domeRad(Math.max(s1[0], -DOME_UNDER)),
+                                      rf1 + floor), rOut), _dmC);
+      domeAt(a, Math.min(Math.max(domeRad(Math.max(s0[0], -DOME_UNDER)),
+                                  rf0 + floor), rOut), _dmD);
+      ctx.moveTo(_dmA[0], _dmA[1]);
+      ctx.lineTo(_dmB[0], _dmB[1]);
+      ctx.lineTo(_dmC[0], _dmC[1]);
+      ctx.lineTo(_dmD[0], _dmD[1]);
+      ctx.closePath();
+      any = true;
+    }
+    if (any) {
+      /* FLATTER THAN THE HORIZON VIEW'S, and for a real reason rather than
+         to look better. There the sea runs from the horizon to your feet,
+         so it goes from mirror to depth and ends on the dark overhead sky.
+         Here the rim's outer edge is six degrees down: still grazing, still
+         almost all mirror. Carrying the horizon view's gradient across it
+         ran the band down to within a few counts of the page background and
+         lost the outside half of it -- measured at Ocean Beach, the western
+         rim faded from (138,100,71) to (29,44,78) against a page of
+         (5,7,13). Two shades of the same grazing light is both the truer
+         picture and the legible one. */
+      /* CHANNELS RUN 0 TO 1 HERE, not 0 to 255 -- hex2rgb divides and
+         rgb2hex multiplies back. Reaching for a floor in the wrong units
+         turned the rim pure white, because 0.38 + 14 clamps. */
+      /* BOTH STOPS GET A FLOOR, so the sea is still a surface at night
+         rather than a gap in the rim. Flooring only the outer one left the
+         night band running from #060c17 at the ring -- under the page's own
+         #05070d -- out to #1a2130, so the half of it against the ring
+         disappeared and the gradient ran backwards. The floors are cool
+         where the ground rim is warm-grey, which is the pair the eye reads
+         when there is no light left to tell them apart by brightness. */
+      var gw = ctx.createRadialGradient(cx, cy, R, cx, cy, rOut);
+      gw.addColorStop(0, rgb2hex([Math.max(grazing[0] * 0.80, 0.115),
+                                  Math.max(grazing[1] * 0.83, 0.145),
+                                  Math.max(grazing[2] * 0.90, 0.205)]));
+      gw.addColorStop(1, rgb2hex([Math.max(grazing[0] * 0.46, 0.085),
+                                  Math.max(grazing[1] * 0.50, 0.105),
+                                  Math.max(grazing[2] * 0.62, 0.155)]));
+      ctx.fillStyle = gw;
+      ctx.fill();
+    }
+    ctx.restore();
   }
+  /* the skyline itself, which is the ring people read the view off */
+  ctx.strokeStyle = "rgba(230,245,255,.85)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (a = 0; a <= 360; a++) {
+    p = domeXY(a, LY.ground ? groundAt(a) : 0, _dmA);
+    if (a === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]);
+  }
+  ctx.closePath();
+  ctx.stroke();
+}
+
+function drawHorizon(t, o) {
+  if (MODE === "dome") { drawDomeSurface(t, o, nightFactor(t, o)); return; }
   if (!LY.ground) {
     ctx.strokeStyle = "rgba(230,245,255,.5)"; ctx.lineWidth = 1.5;
     ctx.beginPath();

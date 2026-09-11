@@ -761,7 +761,8 @@ def _with_horizon(sky, lat, lon, sea, sea_far, alt=-0.08):
     out = dict(sky)
     out["observer"] = {"lat": lat, "lon": lon, "label": "test"}
     out["horizon"] = {
-        "az": list(range(360)), "alt": [alt] * 360,
+        "az": list(range(360)),
+        "alt": list(alt) if isinstance(alt, (list, tuple)) else [alt] * 360,
         "sea": list(sea), "sea_far": list(sea_far),
         "lat": lat, "lon": lon, "obs_m": 2.0, "radius_km": 150.0,
         "source": "synthetic",
@@ -1948,6 +1949,74 @@ def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
     high = columns(1789265549 - 6 * 3600)
     assert low >= 1, "no glitter path under a setting Sun over water"
     assert high == 0, "a Sun near the zenith has no glitter path"
+
+
+def test_the_dome_has_a_surface_and_its_edge_is_the_terrain(tmp_path, sky):
+    """The all-sky view drew a circle where the horizon goes and nothing
+    else, which quietly says two untrue things: that your skyline is a
+    perfect ring, and that there is nothing under it. A body behind a ridge
+    was hidden in the horizon view and floating clear in this one, from the
+    same profile at the same instant."""
+    import math
+    # a ridge twelve degrees up across one sector, flat elsewhere
+    alt = [0.0] * 360
+    for a in range(100, 140):
+        alt[a] = 12.0
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=alt))
+    ops = _sky_ops(page, {"t": 1789265549, "lat": 39.74, "lon": -104.99,
+                          "mode": "dome"})
+    pts = [o["args"] for o in ops if o["op"] in ("moveTo", "lineTo")]
+    assert len(pts) > 300, len(pts)
+    # the dome is centred on the canvas, so a point's radius is readable
+    cx, cy = 1280 / 2, 760 / 2
+    rad = [math.hypot(p[0] - cx, p[1] - cy) for p in pts]
+    # the ring is not one radius: the ridge pulls its own sector inward,
+    # which in this projection is exactly what a ridge does to the sky
+    assert max(rad) - min(rad) > 10, (min(rad), max(rad))
+    # a ridge 12 degrees up sits at (90-12)/90 of the horizon's radius
+    assert min(rad) / max(rad) < 0.95, min(rad) / max(rad)
+
+
+def test_the_dome_rim_tells_water_from_land(tmp_path, sky):
+    """An island has to read as an island from a view that only ever looks
+    up. The rim outside the ring is the ground, and the bearings with water
+    in sight take their slice of it."""
+    dry = _emit_sky(tmp_path, _with_horizon(
+        sky, 39.74, -104.99, [None] * 360, [None] * 360))
+    # water to the west only, reaching the observer's feet
+    sea = [None] * 360
+    far = [None] * 360
+    for a in range(240, 301):
+        sea[a] = -90.0
+        far[a] = -0.08
+    wet = _emit_sky(tmp_path / "wet", _with_horizon(
+        sky, 37.76, -122.51, sea, far))
+
+    def fills(page, lat, lon):
+        ops = _sky_ops(page, {"t": 1789265549, "lat": lat, "lon": lon,
+                              "mode": "dome"})
+        return ops
+
+    inland = fills(dry, 39.74, -104.99)
+    coast = fills(wet, 37.76, -122.51)
+    # the ground rim is drawn either way -- it is the water that is extra
+    assert _dome_water_quads(inland) == 0
+    assert _dome_water_quads(coast) >= 55, _dome_water_quads(coast)
+
+
+def _dome_water_quads(ops):
+    """How many rim slices the dome's water fill is made of."""
+    fills = [i for i, o in enumerate(ops) if o["op"] == "fill"]
+    if not fills:
+        return 0
+    last = fills[-1]
+    if ops[last]["args"] and ops[last]["args"][0] == "evenodd":
+        return 0                      # only the ground annulus was drawn
+    b = last
+    while b > 0 and ops[b - 1]["op"] != "beginPath":
+        b -= 1
+    return sum(1 for o in ops[b:last] if o["op"] == "moveTo")
 
 
 def test_up_now_means_clear_of_the_ground_that_is_there(tmp_path, sky):
