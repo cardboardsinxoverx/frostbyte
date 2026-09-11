@@ -1955,6 +1955,52 @@ def test_the_shoreline_is_not_snapped_to_the_march_step():
     assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
 
 
+def test_a_mountain_observer_gets_the_sea_horizon_the_march_cannot_reach():
+    """The profile stops at 150 km, and from anything high that is short of
+    the horizon.
+
+    From Mauna Kea the sea horizon is 250 km away, so the outermost sample
+    was still falling when the march ran out and got read as the skyline --
+    195 of 360 bearings came out 0.255 degrees too low, half the width of
+    the Moon, on the view somebody climbed a mountain for. Over water there
+    is nothing to fetch: the horizon from height h is -sqrt(2h/R), so a ray
+    that runs off the edge still over sea simply gets it.
+
+    NOT over land, which is the other half. The plains east of Pikes Peak
+    sit 1500 m up and their horizon is HIGHER than the sea's would be from
+    the same summit; flooring those would invent a skyline rather than
+    finish one."""
+    import math
+    import numpy as np
+    import fb_horizon
+
+    def dip(prof):
+        eye = max(prof["obs_m"], 0) + fb_horizon.EYE_M
+        return -math.degrees(math.sqrt(2 * eye / fb_horizon.R_EFF_M))
+
+    sea = fb_horizon.skyline(19.8207, -155.4681)          # Mauna Kea
+    if sea is None:
+        pytest.skip("the DEM did not come")
+    alt = np.array(sea["alt"])
+    assert 4000 < sea["obs_m"] < 4300, sea["obs_m"]
+    # nothing below the sea horizon, and a good share of the compass ON it
+    assert (alt < dip(sea) - 0.002).sum() == 0, alt.min()
+    assert (np.abs(alt - dip(sea)) < 0.002).sum() > 100, "no bearing reached it"
+
+    # the land case is left alone: its own horizon is the higher one
+    land = fb_horizon.skyline(38.8409, -105.0423)         # Pikes Peak
+    la = np.array(land["alt"])
+    assert la.min() > dip(land) + 0.1, (la.min(), dip(land))
+
+    # and the bands still nest, with the last one still being the skyline --
+    # the floor has to lift those with it or the page paints them apart
+    for prof in (sea, land):
+        b = np.array(prof["ridges"])
+        assert np.abs(b[-1] - np.array(prof["alt"])).max() < 1e-9
+        for i in range(len(b) - 1):
+            assert (b[i] <= b[i + 1] + 1e-9).all(), i
+
+
 def test_named_water_travels_as_a_bearing_because_it_cannot_be_seen():
     """Asked to draw the rivers and coastlines on the ground, and they are
     not there to draw.

@@ -550,7 +550,34 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     # can never poke through a farther one, which is what lets the page
     # paint them back to front and get the occlusion right for free. The
     # last is the skyline itself.
+    # WHERE THE MARCH RUNS OFF THE EDGE STILL OVER WATER.
+    #
+    # The profile stops at RADIUS_KM, and from anything high that is short
+    # of the horizon: from Mauna Kea the sea horizon is 250 km away and this
+    # reaches 150, so the outermost sample is still falling and gets read as
+    # the skyline. Measured there, 195 of 360 bearings came out 0.255
+    # degrees too low -- half the width of the Moon, on the view somebody
+    # climbed a mountain for.
+    #
+    # Over water there is nothing to fetch. The horizon from height h is
+    # -sqrt(2h/R) and that is a geometric fact, so where a ray is still
+    # descending at the cut AND still over sea when it gets there, the
+    # answer is simply that. It is NOT applied over land: the plains east
+    # of Pikes Peak sit 1500 m up and their horizon is higher than the sea's,
+    # so flooring those would invent a skyline rather than finish one.
+    sea_dip = -math.degrees(math.sqrt(2.0 * max(obs, 0.0) / R_EFF_M))
+    # Ending over water is the whole test. Requiring the ray to be still
+    # RISING at the cut as well was too strict: looking south off Mauna Kea
+    # the saddle 32 km out is the highest thing the march finds, and the
+    # march then runs out over open Pacific -- so the sea horizon beyond it
+    # is higher than the saddle, and the saddle is not the skyline.
+    runs_off = ground[:, -1] <= 0.0
+    alt = np.where(runs_off, np.maximum(alt, sea_dip), alt)
+    rng_km = np.where(runs_off & (alt <= sea_dip + 1e-9),
+                      math.sqrt(2.0 * max(obs, 0.0) * R_EFF_M) / 1000.0, rng_km)
+
     cm = np.maximum.accumulate(ang, axis=1)
+    cm[:, -1] = np.maximum(cm[:, -1], alt)      # the bands end where alt does
     ridges = []
     for edge in RIDGE_KM:
         j = int(np.searchsorted(dist, min(edge, radius_km), side="right")) - 1
