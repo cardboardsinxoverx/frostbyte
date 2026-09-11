@@ -764,6 +764,12 @@ def _with_horizon(sky, lat, lon, sea, sea_far, alt=-0.08):
     out["horizon"] = {
         "az": list(range(360)),
         "alt": list(alt) if isinstance(alt, (list, tuple)) else [alt] * 360,
+        "range_km": [12.0] * 360,
+        # two ranks: a low near one and the skyline itself behind it
+        "ridges": [[(alt[i] if isinstance(alt, (list, tuple)) else alt) - 0.5
+                    for i in range(360)],
+                   list(alt) if isinstance(alt, (list, tuple)) else [alt] * 360],
+        "ridge_km": [2.0, 60.0],
         "sea": list(sea), "sea_far": list(sea_far),
         "lat": lat, "lon": lon, "obs_m": 2.0, "radius_km": 150.0,
         "source": "synthetic",
@@ -1922,6 +1928,58 @@ def test_the_shoreline_is_not_snapped_to_the_march_step():
     assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
 
 
+def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):
+    """Refraction lifts the lower limb more than the upper, because the
+    lower one looks through more air, so a disc on the horizon is squashed
+    by about a fifth. Everybody has seen it and the page was drawing a
+    circle.
+
+    The CENTRE stays put, which is the limit worth remembering: mean
+    refraction would move it by a whole diameter, and astro.py computes
+    this suite's positions geometrically -- a page that refracted while the
+    poster did not would put the two a Sun's width apart on one evening."""
+    page = _emit_sky(tmp_path, sky)
+
+    def squash(t):
+        ops = _sky_ops(page, {"t": t, "lat": 37.76, "lon": -122.51,
+                              "at": "sun", "fov": 30, "mode": "horizon"})
+        # the bodies are painted before the ground, so anything scaling the
+        # canvas after the water's clip is the glitter path, not a disc
+        ci = next((i for i, o in enumerate(ops) if o["op"] == "clip"),
+                  len(ops))
+        sc = [o["args"][1] for o in ops[:ci] if o["op"] == "scale"]
+        return min(sc) if sc else 1.0
+
+    # three minutes before sunset at Ocean Beach, and the middle of the day
+    assert squash(1789265969) < 0.90, squash(1789265969)
+    assert squash(1789265969 - 6 * 3600) == 1.0
+
+
+def test_the_sea_does_not_change_colour_when_you_zoom(tmp_path, sky):
+    """Water reflects the zenith and the horizon. It does not reflect the
+    top and bottom edges of whatever field of view you happen to have
+    picked, and reading the sky there for it made the sea slide through its
+    own gradient as you tilted -- at 22 degrees on a sunset it came out
+    violet. A surface is not the backdrop: the backdrop paints exactly the
+    span the frame covers, and this does not."""
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
+
+    def stops(fov, alt):
+        ops = _sky_ops(page, {"t": 1789265969, "lat": 37.76, "lon": -122.51,
+                              "az": 275, "fov": fov, "alt": alt,
+                              "mode": "horizon"})
+        ci = next(i for i, o in enumerate(ops) if o["op"] == "clip")
+        fill = next(o for o in ops[ci:] if o["op"] == "fillRect"
+                    and not isinstance(o["fill"], str) and o["fill"]["stops"])
+        return [c for _, c in fill["fill"]["stops"]]
+
+    wide, tight = stops(70, 4), stops(22, 1)
+    assert wide == tight, (wide, tight)
+    # and it is a real gradient rather than three of the same colour
+    assert len(set(wide)) == len(wide), wide
+
+
 def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky):
     """What went wrong after dark.
 
@@ -2020,9 +2078,14 @@ def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
         ops = _sky_ops(page, {"t": t, "lat": 37.76, "lon": -122.51,
                               "fov": 70, "az": 275, "alt": 6,
                               "mode": "horizon"})
-        # the glitter is the only thing that scales the canvas, and it does
-        # so once per body it draws for
-        return sum(1 for o in ops if o["op"] == "scale")
+        # The glitter scales the canvas once per body it draws for -- but
+        # so does a low Sun's own disc, which refraction squashes into an
+        # oval. The glitter is the one drawn INSIDE the water's clip, and
+        # the bodies are all painted before the ground is.
+        ci = next((i for i, o in enumerate(ops) if o["op"] == "clip"), None)
+        if ci is None:
+            return 0
+        return sum(1 for o in ops[ci:] if o["op"] == "scale")
 
     # 1789265549 is ten minutes before sunset at Ocean Beach: 1.4 degrees up
     low = columns(1789265549)
@@ -2030,6 +2093,64 @@ def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
     high = columns(1789265549 - 6 * 3600)
     assert low >= 1, "no glitter path under a setting Sun over water"
     assert high == 0, "a Sun near the zenith has no glitter path"
+
+
+def test_the_ridges_nest_so_the_page_can_paint_them_back_to_front():
+    """One silhouette says the whole landscape is a single wall at a single
+    distance. What a range actually looks like is ranks of it, and the ray
+    walked past all of them on its way to the summit.
+
+    The visible outline of everything within some distance is the running
+    maximum of the angles out to it, which means the bands NEST: a nearer
+    envelope can never poke through a farther one. That is the property the
+    page leans on -- it paints them back to front and gets the occlusion
+    right without a depth test -- so it is the one worth pinning."""
+    import numpy as np
+    import fb_horizon
+    prof = fb_horizon.skyline(39.7392, -104.9903)
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    bands = np.array(prof["ridges"])
+    assert bands.shape == (len(fb_horizon.RIDGE_KM), 360), bands.shape
+    for i in range(len(bands) - 1):
+        assert (bands[i] <= bands[i + 1] + 1e-9).all(), i
+    # and the farthest band IS the skyline, so the ranks and the outline
+    # drawn over them cannot disagree
+    assert np.abs(bands[-1] - np.array(prof["alt"])).max() < 1e-9
+    # Denver: the Front Range is outside 25 km and the plains are not, so
+    # the far bands have to carry height the near ones do not
+    assert bands[-1].max() > bands[0].max() + 0.5, (bands[0].max(),
+                                                    bands[-1].max())
+
+
+def test_the_far_ranks_are_hazier_and_go_down_first(tmp_path, sky):
+    """Aerial perspective, and the order that makes it work.
+
+    Contrast falls as exp(-sigma d) toward the airlight, so a rank at 60 km
+    is nearly sky and one at 2 km is nearly black. They have to be painted
+    farthest FIRST, or a near ridge cannot bury the lower half of the one
+    behind it and the depth reads backwards."""
+    alt = [1.2] * 360
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=alt))
+    ops = _sky_ops(page, {"t": 1789225607, "lat": 39.74, "lon": -104.99,
+                          "az": 250, "alt": 1, "fov": 55, "mode": "horizon"})
+
+    def luma(h):
+        v = int(h.lstrip("#"), 16)
+        return (0.299 * ((v >> 16) & 255) + 0.587 * ((v >> 8) & 255)
+                + 0.114 * (v & 255))
+
+    # the ranks are the gradient fills immediately before the skyline
+    # outline -- the sky and the bodies use gradients too
+    line = next(i for i, o in enumerate(ops)
+                if o["op"] == "stroke" and o["stroke"] == "rgba(150,190,175,.55)")
+    ranks = [o for o in ops[:line] if o["op"] == "fill"
+             and not isinstance(o["fill"], str) and o["fill"]["stops"]][-2:]
+    assert len(ranks) == 2, len(ranks)
+    tops = [luma(r["fill"]["stops"][0][1]) for r in ranks]
+    # the first one down is the far one, and the far one is the pale one
+    assert tops[0] > tops[1] + 4, tops
 
 
 def test_the_dome_has_a_surface_and_its_edge_is_the_terrain(tmp_path, sky):
@@ -2110,5 +2231,10 @@ def test_up_now_means_clear_of_the_ground_that_is_there(tmp_path, sky):
     assert "bodies(T, OBS).filter(aboveGround)" in src
     assert "function aboveGround(" in src
     assert "function groundAt(" in src
-    # everything that draws the ground reads the same profile
-    assert src.count("groundAt(LOOK.az + a") >= 3
+    # Everything that draws the ground goes through ONE path builder -- the
+    # distance ranks and the flat fallback alike -- and the outline on top
+    # is groundAt's own curve, so the fill and the line it is drawn under
+    # cannot disagree about where the ground is.
+    assert "function fillUnder(" in src
+    assert src.count("fillUnder(") >= 3, src.count("fillUnder(")
+    assert "groundAt(LOOK.az + a3)" in src

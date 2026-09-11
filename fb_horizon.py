@@ -116,6 +116,12 @@ OBS_FINE_ZOOM = 13
 NEAR_KM = 15.0
 NEAR_ZOOM = 12
 
+# WHERE THE RIDGE BANDS ARE CUT, in km — see the note beside `ridges`. Wide
+# apart and roughly logarithmic, because haze is: the difference between 1
+# and 4 km is as visible as the one between 25 and 60. The last is the whole
+# profile, so the farthest band is always the skyline itself.
+RIDGE_KM = (1.5, 4.0, 10.0, 25.0, 60.0, RADIUS_KM)
+
 # How finely to march over the first MARCH_KM — see the note beside `dist`.
 # One cell of the near grid, which is as close as the elevations can answer.
 NEAR_MARCH_KM = 0.04
@@ -330,7 +336,36 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     surf = np.maximum(ground, 0.0)
     ang = np.degrees(np.arctan2(surf - obs - drop, d_m))
 
-    alt = np.max(ang, axis=1)
+    # THE SKYLINE, AND HOW FAR AWAY IT IS. The range is not a curiosity: it
+    # is what lets the sky view draw aerial perspective, which is most of
+    # what makes a real horizon look real. A ridge eighty kilometres off is
+    # pale blue and one two kilometres off is black, and without the
+    # distance they are the same silhouette.
+    sky_i = np.argmax(ang, axis=1)
+    rows0 = np.arange(len(az))
+    alt = ang[rows0, sky_i]
+    rng_km = dist[sky_i]
+
+    # THE RIDGES BEHIND THE RIDGE.
+    #
+    # One silhouette says the whole landscape is at one distance, and the
+    # thing a real range actually looks like is ranks of it -- a near crest
+    # nearly black, the one behind it grey, the one behind that barely
+    # separable from the sky. That is not decoration; it is the terrain the
+    # ray already walked past on its way to the summit, and throwing it
+    # away was throwing away the entire middle distance.
+    #
+    # The visible outline of everything within some distance is the running
+    # maximum of the angles up to it, so each band edge is one column of
+    # that cumulative maximum. They nest by construction: a nearer envelope
+    # can never poke through a farther one, which is what lets the page
+    # paint them back to front and get the occlusion right for free. The
+    # last is the skyline itself.
+    cm = np.maximum.accumulate(ang, axis=1)
+    ridges = []
+    for edge in RIDGE_KM:
+        j = int(np.searchsorted(dist, min(edge, radius_km), side="right")) - 1
+        ridges.append(cm[:, max(0, min(j, ang.shape[1] - 1))])
 
     # WHERE THE WATER IS, along each bearing -- and whether you can SEE it.
     #
@@ -425,6 +460,11 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     return {
         "az": [round(float(a), 2) for a in az],
         "alt": [round(float(a), 3) for a in alt],
+        # how far off the skyline stands, per bearing, in km
+        "range_km": [round(float(v), 2) for v in rng_km],
+        # nested silhouettes, nearest band first; the last IS `alt`
+        "ridges": [[round(float(v), 3) for v in band] for band in ridges],
+        "ridge_km": [float(v) for v in RIDGE_KM],
         # The visible water band: near edge and far edge, in degrees.
         # None on a bearing with no water in sight -- either because there
         # is none or because something nearer hides it.

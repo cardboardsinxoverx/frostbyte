@@ -726,10 +726,19 @@ function rgb2hex(c) {
    REPLACEMENT and not a floor -- the deep-partial sky's metallic amber is
    the colour of the last sliver of sunlight, and at second contact it
    snaps out rather than warming the base of a steel-blue dome brown. */
-function skyTint(nf, t, o) {
+/* The zenith and the horizon, for callers that want the SKY rather than
+   the sky this camera happens to be pointed at. */
+var SKY_ENDS = [90, 0];
+
+function skyTint(nf, t, o, at) {
   var a = sunAlt(t, o);
   var base = skyLadder(a);
-  var fa = frameAlts(_fa);
+  /* `at` defaults to the frame's own two ends, which is what the backdrop
+     wants -- it is painting exactly that span. A surface does not: water
+     reflects the zenith and the horizon wherever the camera is looking,
+     and reading the frame's ends for it made the sea change colour as you
+     tilted. At 22 degrees of field on a sunset it came out violet. */
+  var fa = at || frameAlts(_fa);
   var zen = hex2rgb(base[0]), hor = hex2rgb(base[1]);
   var out = [skyAtAlt(zen, hor, fa[0]), skyAtAlt(zen, hor, fa[1])];
   var E = eclipseSky(t, o);
@@ -2337,6 +2346,38 @@ function glyphCtx(n) {
 }
 var GLYPH_SPAN = 1.04;            /* raster half-width, in disc radii */
 
+/* THE SETTING SUN IS AN OVAL, and everybody has seen it.
+
+   Refraction lifts a body toward the zenith, and it lifts the LOWER limb
+   more than the upper because the lower one is looking through more air --
+   so the disc is squashed from below. On the horizon the effect is about a
+   fifth of the diameter, which is why a real sunset is visibly wider than
+   it is tall, and it is gone by ten degrees up. Bennett's formula for the
+   refraction, differenced across the disc.
+
+   THE CENTRE IS NOT MOVED, which is a deliberate limit rather than an
+   oversight. Mean refraction would lift the whole body by about its own
+   diameter at the horizon, which is worth two minutes on a sunset time --
+   but astro.py computes this suite's positions geometrically, and a page
+   that refracted while the poster did not would put the two a Sun's width
+   apart on the same evening. The differential part has no such cost: it
+   changes the shape and not the position, so nothing downstream disagrees
+   with anything. */
+var SQUASH_DIAM_DEG = 0.53;        /* the Sun's and the Moon's, near enough */
+
+function refracArcmin(h) {
+  /* Bennett 1982, good to about 0.1 arcmin from the horizon to the zenith */
+  return 1.02 / Math.tan((h + 10.3 / (h + 5.11)) * DEG);
+}
+
+function horizonSquash(alt) {
+  if (alt === undefined || alt > 12) return 1;
+  var half = SQUASH_DIAM_DEG / 2;
+  var lo = Math.max(alt - half, -0.9), hi = alt + half;
+  var f = 1 - (refracArcmin(lo) - refracArcmin(hi)) / 60 / SQUASH_DIAM_DEG;
+  return f < 0.55 ? 0.55 : f > 1 ? 1 : f;
+}
+
 /* ---- the Sun, the Moon and the planets ------------------------------ */
 function drawBodies(t, o) {
   var B = bodies(t, o);
@@ -2349,6 +2390,14 @@ function drawBodies(t, o) {
     if (!p[2]) continue;
     var r = bodyRadius(b, E);
     var drawn = true;
+    var sq = horizonSquash(b.alt);
+    var squashed = sq < 0.999 && (b.kind === "sun" || b.kind === "moon");
+    if (squashed) {
+      ctx.save();
+      ctx.translate(p[0], p[1]);
+      ctx.scale(1, sq);
+      ctx.translate(-p[0], -p[1]);
+    }
     if (b.kind === "sun") {
       paintSun(p[0], p[1], r, E.solar, b);
     } else if (b.kind === "moon") {
@@ -2378,6 +2427,8 @@ function drawBodies(t, o) {
       ctx.fillStyle = b.color;
       ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 6.2832); ctx.fill();
     }
+    /* the disc is squashed, the NAME beside it is not */
+    if (squashed) ctx.restore();
     if (LY.labels && drawn) {
       ctx.fillStyle = b.color;
       ctx.font = "bold 12px 'DejaVu Sans',sans-serif";
@@ -3095,6 +3146,16 @@ function seaAt(az) {
   return [v, f];
 }
 
+/* HOW FAR OFF THE SKYLINE STANDS along one azimuth, in kilometres.
+   Nearest sample: a ridge's distance jumps at its edges and averaging
+   across that would invent a slope that is not there. */
+function rangeAt(az) {
+  var h = horizonFor(OBS);
+  if (!h || !h.range_km) return 0;
+  var n = h.range_km.length;
+  return h.range_km[Math.round((((az % 360) + 360) % 360) / 360 * n) % n];
+}
+
 /* WHETHER A BODY IS UP is a question about the ground, not about zero. A
    Moon at +0.4 degrees has risen by the almanac and is still behind the
    ridge, and that difference is the whole point of drawing terrain. */
@@ -3191,8 +3252,9 @@ function drawWater(t, o, nf) {
      which is why it goes grey under cloud and orange at sunset. So it is
      taken from the sky's own gradient and darkened, rather than being a
      fixed navy that would sit wrong at every hour but one. */
-  var tint = skyTint(nf, t, o);
-  /* MIRRORED, SO THE ENDS SWAP. skyTint answers [frame top, frame bottom];
+  var tint = skyTint(nf, t, o, SKY_ENDS);
+  /* MIRRORED, SO THE ENDS SWAP. Asked at the sky's own ends this is
+     [zenith, horizon];
      water near the horizon reflects the sky at the horizon, and water at
      your feet reflects the sky OVERHEAD, which is the darker, bluer end.
      Reading the two in the sky's own order would paint the sea upside
@@ -3230,12 +3292,17 @@ function drawWater(t, o, nf) {
   gw.addColorStop(0, rgb2hex([Math.max(grazing[0] * 0.80, 0.085),
                               Math.max(grazing[1] * 0.83, 0.105),
                               Math.max(grazing[2] * 0.90, 0.150)]));
-  gw.addColorStop(0.30, rgb2hex([Math.max(grazing[0] * 0.44, 0.055),
+  /* The blue bias is real -- water absorbs red long before it absorbs blue,
+     which is why a deep sea is blue and a bathful is not -- but it was set
+     against a DAYTIME zenith. At sunset the zenith is already violet, and
+     multiplying that by a further 2:1 in blue took the foreground sea to
+     magenta. Enough bias to read as water, not enough to recolour it. */
+  gw.addColorStop(0.30, rgb2hex([Math.max(grazing[0] * 0.46, 0.055),
                                  Math.max(grazing[1] * 0.50, 0.070),
-                                 Math.max(grazing[2] * 0.66, 0.110)]));
-  gw.addColorStop(1, rgb2hex([Math.max(overhead[0] * 0.20, 0.030),
-                              Math.max(overhead[1] * 0.27, 0.040),
-                              Math.max(overhead[2] * 0.44, 0.068)]));
+                                 Math.max(grazing[2] * 0.60, 0.110)]));
+  gw.addColorStop(1, rgb2hex([Math.max(overhead[0] * 0.26, 0.030),
+                              Math.max(overhead[1] * 0.30, 0.040),
+                              Math.max(overhead[2] * 0.38, 0.068)]));
   ctx.fillStyle = gw;
   ctx.fillRect(0, 0, W, H2);
   glint(t, o);
@@ -3313,7 +3380,148 @@ function glint(t, o) {
   }
 }
 
-/* ---- the ground, and the horizon it ends at ------------------------- */
+/* =====================================================================
+   AERIAL PERSPECTIVE, AND THE RIDGES BEHIND THE RIDGE.
+
+   Terrain drawn as one flat silhouette says two untrue things at once:
+   that the landscape is a single wall, and that all of it is the same
+   distance away. What a real range looks like is RANKS of it -- a near
+   crest nearly black, the one behind it grey, the one behind that barely
+   separable from the sky -- and that is not a painterly flourish, it is
+   straight physics. Contrast falls as exp(-sigma d) through lit air
+   (Koschmieder's law, the same extinction the card's airmass number is
+   about), and what it fades toward is the airlight, which is the sky's own
+   colour at the horizon. So the ranks go blue by day, orange at sunset,
+   and almost nothing at night, exactly as the real thing does.
+
+   fb_horizon walks past all that middle distance on its way to the summit
+   and used to throw it away. Now it keeps the running maximum at a handful
+   of distances, which is the visible outline of everything within each --
+   and those NEST by construction, a nearer envelope never poking through a
+   farther one, so painting them back to front gets the occlusion right
+   without a depth test.
+
+   The outline stays crisp on top of all of it, so the picture goes hazy
+   and the information does not. */
+var AERIAL_VIS_KM = 90;                     /* a clear day, in km */
+var AERIAL_SIGMA = 3.912 / AERIAL_VIS_KM;
+
+/* A band's haze is taken at the GEOMETRIC mean of its two edges, not its
+   far one. Haze is logarithmic in distance and so are the bands, so the
+   middle of 25-60 km is nearer 39 than 42. Capped short of total, because
+   the farthest rank going exactly to sky leaves a hole where a mountain
+   is. */
+function bandVeil(near, far) {
+  return Math.min(0.94, 1 - Math.exp(-AERIAL_SIGMA * Math.sqrt(near * far)));
+}
+
+/* The ground under one angle-per-bearing curve, down to the frame's floor.
+   One path rather than strips: unlike the water, everything below this
+   wants filling anyway, so the bearings that project off toward the
+   gnomonic infinities cost nothing. */
+function fillUnder(angleAt, style) {
+  var started = false, first = null, last = null, p;
+  ctx.beginPath();
+  for (var a = -180; a <= 180; a += 1) {
+    p = project(LOOK.az + a, angleAt(LOOK.az + a));
+    if (!p[2]) continue;
+    if (!started) { ctx.moveTo(p[0], p[1]); started = true; first = p; }
+    else ctx.lineTo(p[0], p[1]);
+    last = p;
+  }
+  if (!started) return false;
+  ctx.lineTo(last[0], H2 + 10);
+  ctx.lineTo(first[0], H2 + 10);
+  ctx.closePath();
+  ctx.fillStyle = style;
+  ctx.fill();
+  return true;
+}
+
+/* THE NEAR GROUND'S OWN COLOUR, and it is not a constant.
+
+   It used to be: one near-black green-grey at every hour, which is right
+   at night and wrong at noon, where it drew a landscape darker than any
+   real one under a sky at full brightness. Ground is ground -- grass,
+   rock, roofs, all of it somewhere around a quarter reflectance -- so
+   what changes through the day is how much light is falling on it, and
+   nothing else. Lit, it lands near #3d4a3b; at night it falls back to the
+   old tone, which is about what a landscape under stars looks like.
+
+   Driven off the SUN'S ALTITUDE rather than the night factor, because they
+   are different questions: the night factor is about how many stars you
+   can see and keeps climbing well after the ground has gone dark. The
+   ground is done by the time the Sun is a few degrees under. */
+var GROUND_DARK = [[0.075, 0.102, 0.086], [0.031, 0.043, 0.039]];
+var GROUND_LIT = [[0.239, 0.290, 0.231], [0.129, 0.161, 0.129]];
+
+function groundLit(t, o) {
+  var a = sunAlt(t, o);
+  /* full by ten degrees up, gone six under, and eased so the last of it
+     goes with the light rather than snapping off at sunset */
+  var k = (a + 6) / 16;
+  k = k < 0 ? 0 : k > 1 ? 1 : k;
+  return k * k * (3 - 2 * k);
+}
+
+/* AND THE LIGHT HAS A COLOUR. Sunlight reddens on its way through a long
+   slant of air -- the same reddening the glyphs and the glitter already
+   use -- so a landscape at golden hour is warm, not the same green-grey it
+   is at noon. Reading it off the SUN's altitude rather than the sky's
+   average is the point: the ground is lit by the Sun, and what the Sun is
+   shining through is what decides its colour. */
+function sunlightTint(t, o) {
+  return atmTint(Math.max(sunAlt(t, o), 0));
+}
+
+function groundStyle(air, v, lit, sun) {
+  function mix(c0, c1) {
+    /* the lit end carries the Sun's own colour; the dark end does not,
+       because at night there is no Sun to carry */
+    var c = [c0[0] + (c1[0] * sun[0] - c0[0]) * lit,
+             c0[1] + (c1[1] * sun[1] - c0[1]) * lit,
+             c0[2] + (c1[2] * sun[2] - c0[2]) * lit];
+    return rgb2hex([c[0] + (air[0] - c[0]) * v, c[1] + (air[1] - c[1]) * v,
+                    c[2] + (air[2] - c[2]) * v]);
+  }
+  var g = ctx.createLinearGradient(0, H2 * 0.45, 0, H2);
+  g.addColorStop(0, mix(GROUND_DARK[0], GROUND_LIT[0]));
+  g.addColorStop(1, mix(GROUND_DARK[1], GROUND_LIT[1]));
+  return g;
+}
+
+function ridgeAt(band, az) {
+  var h = horizonFor(OBS);
+  var n = band.length;
+  var f = (((az % 360) + 360) % 360) / 360 * n;
+  var i = Math.floor(f), w = f - i;
+  return band[i % n] + (band[(i + 1) % n] - band[i % n]) * w;
+}
+
+function drawGroundRanks(t, o) {
+  var h = horizonFor(o);
+  if (!h || !h.ridges || h.ridges.length < 2) return false;
+  /* the airlight: the sky's own colour AT the horizon, not at the frame's
+     edge -- tilting the camera must not change what the air is made of */
+  var air = hex2rgb(skyLadder(sunAlt(t, o))[1]);
+  var lit = groundLit(t, o), sun = sunlightTint(t, o);
+  var any = false;
+  /* back to front, so each nearer rank buries the lower half of the one
+     behind it and leaves only its crest showing */
+  for (var k = h.ridges.length - 1; k >= 0; k--) {
+    var band = h.ridges[k];
+    var near = k === 0 ? MARCH_NEAR_KM : h.ridge_km[k - 1];
+    var v = bandVeil(near, h.ridge_km[k]);
+    if (fillUnder(function (az) { return ridgeAt(band, az); },
+                  groundStyle(air, v, lit, sun))) any = true;
+  }
+  return any;
+}
+
+/* where the profile's march begins, for the nearest band's inner edge */
+var MARCH_NEAR_KM = 0.04;
+
+/* ---- the ground, and the horizon it ends at ------------------------- *//* ---- the ground, and the horizon it ends at ------------------------- */
 /* =====================================================================
    THE DOME'S OWN SURFACE.
 
@@ -3384,7 +3592,7 @@ function drawDomeSurface(t, o, nf) {
     ctx.restore();
 
     /* and the water over it, one slice of rim per bearing that has some */
-    var tint = skyTint(nf, t, o);
+    var tint = skyTint(nf, t, o, SKY_ENDS);
     var grazing = hex2rgb(tint[1]);        /* the sky AT the horizon */
     /* A FLOOR ON THE RIM, for the same reason the horizon view has one on
        the band: seen from two metres up, water that starts a kilometre out
@@ -3478,25 +3686,20 @@ function drawHorizon(t, o) {
   /* the ground as a filled region under the horizon curve: opaque, because
      a body behind it is behind the earth and you cannot see it */
   ctx.save();
-  ctx.beginPath();
-  var started = false, first = null, last = null;
-  for (var a = -180; a <= 180; a += 1) {
-    var p = project(LOOK.az + a, groundAt(LOOK.az + a));
-    if (!p[2]) continue;
-    if (!started) { ctx.moveTo(p[0], p[1]); started = true; first = p; }
-    else ctx.lineTo(p[0], p[1]);
-    last = p;
+  /* ranked by distance where the profile can say, one flat mass where it
+     cannot -- an older payload, or nowhere near where it was computed */
+  var drew = drawGroundRanks(t, o);
+  if (!drew) {
+    drew = fillUnder(function (az) { return groundAt(az); },
+                     groundStyle([0, 0, 0], 0, groundLit(t, o),
+                                 sunlightTint(t, o)));
   }
-  if (started) {
-    ctx.lineTo(last[0], H2 + 10);
-    ctx.lineTo(first[0], H2 + 10);
-    ctx.closePath();
-    var gg = ctx.createLinearGradient(0, H2 * 0.45, 0, H2);
-    gg.addColorStop(0, "#131a16"); gg.addColorStop(1, "#080b0a");
-    ctx.fillStyle = gg; ctx.fill();
+  if (drew) {
+    /* the skyline outline OVER all of it: the far ranks are meant to fade
+       into the air, and the line is what still says where they are */
     ctx.strokeStyle = "rgba(150,190,175,.55)"; ctx.lineWidth = 1.5;
     ctx.beginPath();
-    started = false;
+    var started = false;
     for (var a3 = -180; a3 <= 180; a3 += 1) {
       var p3 = project(LOOK.az + a3, groundAt(LOOK.az + a3));
       if (!p3[2]) { started = false; continue; }
