@@ -145,16 +145,34 @@ class Grid:
         self.y0 = y0            # tile row of the topmost tile
         self.res_m = res_m      # ground metres per pixel at the grid's centre
 
-    def sample(self, lats, lons):
-        """Bilinear elevation at (lats, lons). Mercator-correct."""
+    def _px(self, lats, lons):
+        """Pixel coordinates in this block, unclipped. Mercator-correct."""
         n = 2 ** self.z
-        h, w = self.dem.shape
         fx = ((np.asarray(lons, dtype=float) + 180.0) / 360.0 * n
               - self.x0) * TILE_PX
         my = (1.0 - np.arcsinh(np.tan(np.radians(
             np.clip(np.asarray(lats, dtype=float), -85.05, 85.05))))
             / np.pi) / 2.0
-        fy = (my * n - self.y0) * TILE_PX
+        return fx, (my * n - self.y0) * TILE_PX
+
+    def covers(self, lats, lons, margin_px=2.0):
+        """Which of those points this block actually holds data for.
+
+        sample() CLIPS to the edge rather than refusing, which is right for
+        a lone grid — a ray leaving the block should trail off at the last
+        real elevation rather than crash. It is wrong for a caller merging
+        two grids, which needs to know where one stops being an answer.
+        The margin keeps the bilinear stencil off the outermost row.
+        """
+        fx, fy = self._px(lats, lons)
+        h, w = self.dem.shape
+        return ((fx >= margin_px) & (fx <= w - 1 - margin_px)
+                & (fy >= margin_px) & (fy <= h - 1 - margin_px))
+
+    def sample(self, lats, lons):
+        """Bilinear elevation at (lats, lons). Mercator-correct."""
+        h, w = self.dem.shape
+        fx, fy = self._px(lats, lons)
         fx = np.clip(fx, 0, w - 1.001)
         fy = np.clip(fy, 0, h - 1.001)
         x0 = fx.astype(int)

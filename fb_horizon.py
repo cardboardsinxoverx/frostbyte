@@ -50,8 +50,28 @@ for that is an effective Earth radius of 7/6 the real one. Leave both out and
 a hundred-kilometre range reads 0.4 degrees too high, which is most of the
 Moon.
 
+IT ALSO REPORTS THE WATER YOU CAN SEE. The tiles carry bathymetry, so "is
+this water" is just "is this at or below sea level", and each bearing gets
+the near and far elevation angles of the band of it that is VISIBLE — which
+is what lets the sky view draw a coast instead of a uniform dark wedge.
+
+Visible is the hard word. Water that is there is not water you can see: from
+Los Angeles International the Pacific is three kilometres west and hidden
+behind forty metres of dune, and at Half Moon Bay it is a kilometre west
+behind a coastal treeline. Both are found by walking a viewshed — the same
+running maximum the skyline is made of — and both correctly come back with
+no water at all. What you see is also the SURFACE, which over water is sea
+level and not the sea floor the tiles report; reading the profile straight
+off the elevations puts the horizon on the bottom of the ocean and lets a
+trench occlude the sea behind it.
+
+Below sea level on dry land (Death Valley, the Dead Sea, the Salton basin)
+reads as water, and that is a limitation to know rather than one to
+special-case: the alternative is a coastline table to keep in step with the
+elevations.
+
     import fb_horizon
-    prof = fb_horizon.skyline(34.12, -84.85)     # {"az": [...], "alt": [...]}
+    prof = fb_horizon.skyline(34.12, -84.85)     # {"az", "alt", "sea", ...}
 """
 
 import logging
@@ -82,6 +102,19 @@ MARCH_KM = 0.25
 # Standing height above whatever the DEM says the ground is. Eye level, so a
 # profile is what a person sees rather than what a beetle does.
 EYE_M = 1.7
+
+# How the observer's own ground is measured, which is a different question
+# from how the landscape is -- see the note beside obs_ground. Small radius,
+# finest zoom: about 17 m on the ground, over a couple of kilometres.
+OBS_FINE_KM = 2.0
+OBS_FINE_ZOOM = 13
+
+# And how the NEAR FIELD is measured — see the note beside the two grids in
+# skyline(). 15 km at zoom 12 is about 35 m on the ground and a few dozen
+# tiles; beyond it the wide block takes over, where its cell size costs
+# little because distance has already smoothed everything.
+NEAR_KM = 15.0
+NEAR_ZOOM = 12
 
 R_EARTH_M = 6371008.8
 # Optical refraction, as an effective Earth radius. k ~ 0.13 for visible light
@@ -154,19 +187,45 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     error: from any height the horizon dips below zero, and over open water
     that dip is the only horizon there is.
     """
-    # THE FINE GRID FIRST. fb_terrain's tiles are ~117 m and land within
-    # tens of metres of a real summit; ETOPO is 1.8 km and loses hundreds.
-    # The coarse one stays as the fallback rather than the default, because
-    # a horizon is worth drawing from it and not worth trusting from it.
+    # TWO GRIDS, BECAUSE DISTANCE DOES THE SMOOTHING ANYWAY.
+    #
+    # One block of tiles at one zoom has to be coarse enough that 150 km of
+    # it fits in a reasonable number of fetches, and that coarseness lands
+    # where it hurts most: near the observer, where terrain subtends the
+    # largest angles and where the shoreline is. A ridge 100 km out is a
+    # fraction of a degree wide whatever the cell size; the bank across the
+    # road is degrees tall and lives or dies on it.
+    #
+    # So the near field is read at a finer zoom over a small radius -- a few
+    # dozen tiles, not a few hundred -- and the far field from the wide
+    # block, with the near answer winning wherever it exists. On a narrow
+    # island the difference is not subtle: over Key West the wide block's
+    # zoom reports ground at 24 m where the fine one says 4.6, because a
+    # tile pyramid's low zooms come from their own coarse sources rather
+    # than from averaging the good ones.
+    #
+    # The seam is real but small: a step of a few metres at the near
+    # radius is a few hundredths of a degree, and the profile takes the
+    # maximum along a whole ray rather than reading off the seam.
     sample = None
     source = None
+    near = None
     try:
         import fb_terrain
         grid = fb_terrain.get_grid(lat, lon, radius_km)
+        try:
+            near = fb_terrain.get_grid(lat, lon, NEAR_KM, zoom=NEAR_ZOOM)
+        except Exception as e:                                 # noqa: BLE001
+            logger.info("horizon: no near terrain (%s)", e)
         if grid is not None:
-            sample = grid.sample
+            def sample(la, lo, _g=grid, _n=near):
+                v = _g.sample(la, lo)
+                if _n is None:
+                    return v
+                inside = _n.covers(la, lo)
+                return np.where(inside, _n.sample(la, lo), v)
             source = ("AWS Terrarium (SRTM/NED/Copernicus), ~%.0f m"
-                      % grid.res_m)
+                      % (near.res_m if near is not None else grid.res_m))
     except Exception as e:                                     # noqa: BLE001
         logger.info("horizon: no fine terrain (%s)", e)
 
@@ -196,18 +255,129 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     # The observer stands on the ground the DEM gives, not at sea level --
     # reading a mountain profile against zero would put every summit above
     # the eye.
-    obs = float(sample(np.array([lat]), np.array([lon]))[0]) + eye_m
+    # THE OBSERVER'S OWN GROUND GETS ITS OWN LOOKUP, at the finest zoom
+    # rather than off the 150-km grid.
+    #
+    # It is the one elevation on this page that is not just another sample:
+    # it sets the horizon dip and it is the numerator of every depression
+    # angle below it, so an error there tilts the whole profile. And it is
+    # exactly where the coarse grid is least trustworthy -- a tile pyramid's
+    # low zooms are built from their own coarse sources, and over a narrow
+    # island they are not merely blurred but wrong. Measured at Key West,
+    # zoom 10 reports the field at 20.7 m; zooms 12 and 13 agree on 0.5 m,
+    # and the island's true high point is about 5 m. Twenty metres of eye
+    # height puts the sea horizon 0.14 degrees down instead of 0.04 and
+    # multiplies every depression angle to the shoreline tenfold.
+    #
+    # A couple of kilometres at zoom 13 is a handful of tiles and one more
+    # cached fetch, which is a small price for the number everything else
+    # is measured against.
+    obs_ground = None
+    try:
+        import fb_terrain
+        fine = fb_terrain.get_grid(lat, lon, OBS_FINE_KM, zoom=OBS_FINE_ZOOM)
+        if fine is not None:
+            obs_ground = float(fine.sample(np.array([lat]),
+                                           np.array([lon]))[0])
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("horizon: no fine observer elevation (%s)", e)
+    if obs_ground is None:
+        obs_ground = float(sample(np.array([lat]), np.array([lon]))[0])
+    # Standing ON the water rather than under it, if the DEM puts this spot
+    # below sea level. A pier, a boat, or just a coastal coordinate that
+    # lands a cell offshore -- none of them mean an eye four metres down.
+    obs = max(obs_ground, 0.0) + eye_m
 
     d_m = dist[None, :] * 1000.0
     # The Earth falling away, minus what refraction bends back. Past ten
     # kilometres this term is the one that decides the answer.
     drop = d_m * d_m / (2.0 * R_EFF_M)
-    ang = np.degrees(np.arctan2(ground - obs - drop, d_m))
+
+    # WHAT YOU SEE IS THE SURFACE, and over water that is sea level, not the
+    # seabed the tiles report. Bathymetry is the depth UNDER something you
+    # are looking at; reading the profile straight off `ground` puts the
+    # horizon on the bottom of the ocean.
+    #
+    # It got both answers wrong, and not subtly. The skyline over open water
+    # came out at twice its true dip, because a seabed 15 m down subtends
+    # twice the angle the surface above it does. And the viewshed --
+    # "is anything nearer higher than this?" -- had a two-metre dip in the
+    # seafloor OCCLUDE the sea beyond it, which at Ocean Beach broke the
+    # Pacific into alternating bearings of water-at-your-feet and
+    # water-two-kilometres-out, drawn as a comb of black wedges through the
+    # surf. A deeper patch of seabed hides nothing.
+    surf = np.maximum(ground, 0.0)
+    ang = np.degrees(np.arctan2(surf - obs - drop, d_m))
 
     alt = np.max(ang, axis=1)
+
+    # WHERE THE WATER IS, along each bearing -- and whether you can SEE it.
+    #
+    # The tiles carry bathymetry, so "is this water" is just "is this at or
+    # below sea level" -- the same test that reads Death Valley as -85 m, and
+    # the reason that basin is a nuisance rather than a bug: it is 86 m of
+    # dry land this will call water. Somewhere to be honest about rather than
+    # to special-case, because the alternative is a coastline table.
+    #
+    # BUT BEING THERE IS NOT BEING VISIBLE, and that is the whole difficulty.
+    # The first cut reported the nearest wet sample and let the page fill
+    # from it up to the skyline. At Half Moon Bay that draws the Pacific
+    # ABOVE a coastal treeline: the airport is at 13 m, the DEM finds 42 m of
+    # canopy 500 m west, and the sea beyond it is at -0.8 degrees while the
+    # trees are at +3.2. You cannot see water through a hill, and a fill
+    # bounded by the skyline cannot know that.
+    #
+    # So this is a viewshed along the ray, which is the same cumulative
+    # maximum the skyline is already made of: a sample is visible when it
+    # rises above everything nearer than it. Water is the visible wet
+    # samples, and the pair that travels is the elevation angle of the near
+    # and far edges of that band. Angles inside a visible run increase by
+    # construction, so the pair is always ordered.
+    #
+    # THE OUTERMOST RUN, when there is more than one -- the sea past the
+    # spit rather than the lagoon in front of it. Reporting the whole span
+    # from first to last would paint the spit as water; reporting the
+    # nearest run would hide the ocean behind a puddle. The outermost never
+    # claims water where there is land.
+    #
+    # What travels is ANGLE rather than distance because the page draws
+    # angles, and because the mapping between them is the steepest thing
+    # here: at eye height a shoreline 100 m off sits a degree below the
+    # horizon and one 10 m off sits ten degrees below it.
+    nd = ang.shape[1]
+    rows = np.arange(len(az))
+    idx = np.arange(nd)[None, :]
+    # the highest thing STRICTLY NEARER than each sample
+    prev = np.maximum.accumulate(
+        np.concatenate([np.full((len(az), 1), -np.inf), ang[:, :-1]], axis=1),
+        axis=1)
+    vis_wet = (ground <= 0.0) & (ang > prev)
+    has = vis_wet.any(axis=1)
+    # the last visible-wet sample, and the start of the run it belongs to:
+    # the most recent index that was NOT visible wet, plus one
+    last = (nd - 1) - np.argmax(vis_wet[:, ::-1], axis=1)
+    prev_gap = np.maximum.accumulate(np.where(vis_wet, -1, idx), axis=1)
+    # clamped because a bearing with no visible water at all runs `start`
+    # off the end; `has` discards those rows, but np.where indexes first
+    start = np.minimum(prev_gap[rows, last] + 1, nd - 1)
+    sea = np.where(has, ang[rows, start], np.nan)
+    sea_far = np.where(has, ang[rows, last], np.nan)
+    # IF THAT RUN STARTS AT THE FIRST SAMPLE the water reaches the observer.
+    # The march starts 250 m out and the grid cannot resolve a shoreline
+    # nearer than about a cell anyway, so taking the angle of that first
+    # sample would draw a wedge of land at the feet of someone on a pier.
+    sea = np.where(has & (start == 0), -90.0, sea)
+
     return {
         "az": [round(float(a), 2) for a in az],
         "alt": [round(float(a), 3) for a in alt],
+        # The visible water band: near edge and far edge, in degrees.
+        # None on a bearing with no water in sight -- either because there
+        # is none or because something nearer hides it.
+        "sea": [None if not np.isfinite(v) else round(float(v), 3)
+                for v in sea],
+        "sea_far": [None if not np.isfinite(v) else round(float(v), 3)
+                    for v in sea_far],
         "lat": round(float(lat), 4),
         "lon": round(float(lon), 4),
         "obs_m": round(obs - eye_m, 1),

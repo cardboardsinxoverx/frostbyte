@@ -43,7 +43,8 @@ function Ctx(canvas) {
 ["save", "restore", "beginPath", "closePath", "clip", "stroke", "fill",
  "setTransform", "clearRect", "fillRect", "strokeRect", "rect", "moveTo",
  "lineTo", "arc", "arcTo", "fillText", "strokeText", "setLineDash", "translate",
- "rotate", "drawImage", "createLinearGradient", "measureText", "ellipse"
+ "rotate", "scale", "drawImage", "createLinearGradient", "measureText",
+ "ellipse"
 ].forEach(function (name) {
   Ctx.prototype[name] = function () {
     var rec = {op: name, args: Array.prototype.slice.call(arguments),

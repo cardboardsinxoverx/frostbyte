@@ -3071,11 +3071,229 @@ function groundAt(az) {
   return h.alt[i % n] + (h.alt[(i + 1) % n] - h.alt[i % n]) * w;
 }
 
+/* THE VISIBLE WATER BAND along one azimuth, as [near, far] elevation
+   angles, or null for a bearing with no water in sight.
+
+   FAR IS NOT THE SKYLINE, which is the correction that matters. The first
+   cut filled from the water's near edge up to the highest terrain on the
+   bearing, and at a coastal airport behind a treeline that paints the
+   Pacific above the trees. fb_horizon walks a viewshed instead and reports
+   the band you can actually see; anything hidden never arrives.
+
+   NEAREST SAMPLE, not interpolated, unlike groundAt. A coastline is a step
+   and the profile is a degree apart, so blending across the bearing where
+   the water stops would invent a shoreline sloping into the land. A degree
+   of azimuth is also far finer than the edge of a filled region needs. */
+function seaAt(az) {
+  var h = horizonFor(OBS);
+  if (!h || !h.sea || !h.sea_far) return null;
+  var n = h.sea.length;
+  var i = Math.round((((az % 360) + 360) % 360) / 360 * n) % n;
+  var v = h.sea[i], f = h.sea_far[i];
+  if (v === null || v === undefined || f === null || f === undefined)
+    return null;
+  return [v, f];
+}
+
 /* WHETHER A BODY IS UP is a question about the ground, not about zero. A
    Moon at +0.4 degrees has risen by the almanac and is still behind the
    ridge, and that difference is the whole point of drawing terrain. */
 function aboveGround(b) {
   return b.alt > groundAt(b.az);
+}
+
+/* =====================================================================
+   WATER, AND THE LIGHT ON IT.
+
+   Below-horizon geometry is brutally compressed at eye height: ground 2 m
+   away is 40 degrees down, 100 m away is 1 degree down, and the horizon
+   itself is under 5 km off. So a shoreline fifty metres out puts the sea in
+   a two-degree band hugging the horizon while the sand at your feet takes
+   the other eighty-eight. Water fills the view only when you are genuinely
+   ON it -- a pier, a boat, Key West -- which is exactly where it is worth
+   drawing, and inland it costs nothing because there is nothing to draw.
+   ===================================================================== */
+/* THE WATER AS STRIPS BETWEEN NEIGHBOURING BEARINGS, not as one ring.
+
+   The first cut walked the whole 360 degrees into a single closed polygon.
+   In a gnomonic frame that cannot work: a bearing ninety degrees off the
+   look direction projects toward infinity -- measured at Key West, the ring
+   ran from x = -31649 to x = +33182 -- and closing it drags an edge back
+   across the picture. The result fills by the nonzero rule as one
+   self-intersecting slab with a hard vertical seam where the return edge
+   lands, which is exactly what it drew. The ground fill upstream has the
+   same shape and survives only by luck: everything under its horizon wants
+   to be filled anyway, so the wrap is invisible.
+
+   A strip between consecutive bearings is small, convex, and can be thrown
+   away on its own when it wraps or leaves the frame -- the same reason
+   drawHaze is built from quads. Winding is consistent, so their union
+   fills cleanly. */
+
+/* A BAND THIS THIN IS STILL THERE. From two metres up, sea that starts a
+   kilometre away and ends at the horizon is a tenth of a degree tall --
+   about one pixel -- and that is not a rounding error, it is what distant
+   water looks like from low down. Letting it anti-alias away would drop
+   the feature entirely at most coastal sites; a floor of a pixel and a
+   half keeps the strip, and the glitter clipped inside it, visible. It
+   grows DOWNWARD from the far edge, because the far edge is the horizon
+   and crisp while the near edge is the soft one. */
+var SEA_MIN_PX = 1.5;
+
+function waterStrips(o, emit) {
+  var h = horizonFor(o);
+  if (!h || !h.sea) return false;
+  var any = false;
+  for (var a = -180; a < 180; a += 1) {
+    var az0 = LOOK.az + a, az1 = az0 + 1;
+    var s0 = seaAt(az0), s1 = seaAt(az1);
+    if (!s0 || !s1) continue;
+    var f0 = project(az0, s0[1]), f1 = project(az1, s1[1]);
+    if (!f0[2] || !f1[2]) continue;
+    if (Math.abs(f1[0] - f0[0]) > W * 0.5) continue;       /* wrapped */
+    if (Math.max(f0[0], f1[0]) < -40 || Math.min(f0[0], f1[0]) > W + 40)
+      continue;
+    var b0 = near(az0, s0[0], f0[1]), b1 = near(az1, s1[0], f1[1]);
+    emit(f0, f1, b0, b1, s0, s1);
+    any = true;
+  }
+  return any;
+
+  /* the water's near rim in screen y: off the bottom of the frame when it
+     reaches the observer's own feet, and never closer than the floor */
+  function near(az, deg, farY) {
+    var y = H2 + 20;
+    if (deg > -80) {
+      var p = project(az, deg);
+      if (p[2]) y = p[1];
+    }
+    return Math.max(y, farY + SEA_MIN_PX);
+  }
+}
+
+function waterPath(o) {
+  ctx.beginPath();
+  return waterStrips(o, function (f0, f1, b0, b1) {
+    ctx.moveTo(f0[0], f0[1]);
+    ctx.lineTo(f1[0], f1[1]);
+    ctx.lineTo(f1[0], b1);
+    ctx.lineTo(f0[0], b0);
+    ctx.closePath();
+  }) || null;
+}
+
+function drawWater(t, o, nf) {
+  if (!LY.ground) return;
+  if (!waterPath(o)) return;
+  ctx.save();
+  ctx.clip();
+  /* Sea colour is mostly SKY colour -- water is a mirror before it is blue,
+     which is why it goes grey under cloud and orange at sunset. So it is
+     taken from the sky's own gradient and darkened, rather than being a
+     fixed navy that would sit wrong at every hour but one. */
+  var tint = skyTint(nf, t, o);
+  /* MIRRORED, SO THE ENDS SWAP. skyTint answers [frame top, frame bottom];
+     water near the horizon reflects the sky at the horizon, and water at
+     your feet reflects the sky OVERHEAD, which is the darker, bluer end.
+     Reading the two in the sky's own order would paint the sea upside
+     down -- bright underfoot and dark at the horizon. */
+  var grazing = hex2rgb(tint[1]), overhead = hex2rgb(tint[0]);
+  /* FROM THE HORIZON DOWN, not from half the canvas down. The water's own
+     top edge is where its gradient has to start, or tilting the camera
+     slides the sea's colour through it while the sea stays put. */
+  var y0 = H2, y1 = 0;
+  waterStrips(o, function (f0, f1, b0, b1) {
+    y0 = Math.min(y0, f0[1], f1[1]);
+    y1 = Math.max(y1, b0, b1);
+  });
+  /* Near the horizon it is almost the sky's own colour -- that is what a
+     mirror at a grazing angle does, and why a distant sea and the sky
+     nearly meet in tone. Looking steeply down it goes dark, because there
+     you are seeing INTO it rather than off it, and the blue that survives
+     is the water's own rather than the sky's. Grazing incidence is also
+     why it is never quite as bright as the sky it reflects. */
+  var gw = ctx.createLinearGradient(0, y0, 0, Math.max(y1, y0 + 8));
+  gw.addColorStop(0, rgb2hex([grazing[0] * 0.80, grazing[1] * 0.83,
+                              grazing[2] * 0.90]));
+  gw.addColorStop(0.30, rgb2hex([grazing[0] * 0.44, grazing[1] * 0.50,
+                                 grazing[2] * 0.66]));
+  gw.addColorStop(1, rgb2hex([overhead[0] * 0.20, overhead[1] * 0.27,
+                              overhead[2] * 0.44]));
+  ctx.fillStyle = gw;
+  ctx.fillRect(0, 0, W, H2);
+  glint(t, o);
+  ctx.restore();
+  /* THE SHORELINE ITSELF, on the strips that have one in frame. Drawn as
+     separate segments rather than a polyline for the same reason the fill
+     is strips: consecutive bearings can be a coast and open water, and
+     joining those two would rule a line across the sea. */
+  ctx.save();
+  ctx.strokeStyle = "rgba(200,225,240,.30)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  waterStrips(o, function (f0, f1, b0, b1, s0, s1) {
+    if (s0[0] <= -80 || s1[0] <= -80) return;   /* no shore: it reaches you */
+    if (b0 - f0[1] < 3 && b1 - f1[1] < 3) return;  /* the band IS the line */
+    ctx.moveTo(f0[0], b0);
+    ctx.lineTo(f1[0], b1);
+  });
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* THE GLITTER PATH -- what actually makes water read as water.
+
+   A flat sea would mirror the Sun as a single point; a real one is a field
+   of tilted facets, and the ones aimed right at you spread that point into
+   the column everybody has photographed. It runs from the body's bearing on
+   the horizon DOWN toward the observer, and it lengthens and widens as the
+   body drops, because a lower body needs a smaller facet tilt to reach the
+   eye. Overhead it collapses to a patch under your feet, which is why this
+   fades out above about forty degrees.
+
+   Drawn inside whatever clip the caller set, so it can only ever land on
+   water. */
+function glint(t, o) {
+  var B = bodies(t, o);
+  for (var i = 0; i < B.length; i++) {
+    var b = B[i];
+    if (b.kind !== "sun" && b.kind !== "moon") continue;
+    if (b.alt <= 0 || b.alt > 40) continue;
+    if (!seaAt(b.az)) continue;
+    var low = 1 - b.alt / 40;                 /* 1 on the horizon, 0 at 40 */
+    /* the Moon's path is real but faint, and only worth drawing at night */
+    var str = (b.kind === "sun" ? 0.55 : 0.30 * (b.phase === undefined
+                                                 ? 1 : b.phase / 100));
+    str *= Math.pow(low, 0.7);
+    if (str < 0.02) continue;
+    var wdeg = 1.5 + 7 * low;                 /* half-width in azimuth */
+    var ldeg = 2 + 26 * low;                  /* reach in depression */
+    var p0 = project(b.az, 0);
+    var pw = project(b.az + wdeg / Math.max(0.2, Math.cos(b.alt * DEG)), 0);
+    var pd = project(b.az, -ldeg);
+    if (!p0[2]) continue;
+    var rx = Math.hypot(pw[0] - p0[0], pw[1] - p0[1]) || 8;
+    var ry = (pd[2] ? Math.hypot(pd[0] - p0[0], pd[1] - p0[1]) : H2) || 40;
+    var tn = atmTint(b.alt);
+    var col = b.kind === "sun" ? [255, 236, 180] : [226, 236, 250];
+    ctx.save();
+    ctx.translate(p0[0], p0[1]);
+    ctx.scale(1, Math.max(ry / rx, 0.2));     /* a column, not a disc */
+    var g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    function stop(f, al) {
+      return "rgba(" + Math.round(col[0] * tn[0]) + ","
+             + Math.round(col[1] * tn[1]) + "," + Math.round(col[2] * tn[2])
+             + "," + al.toFixed(3) + ")";
+    }
+    g.addColorStop(0, stop(0, str));
+    g.addColorStop(0.45, stop(0.45, str * 0.45));
+    g.addColorStop(1, stop(1, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, 6.2832);
+    ctx.fill();
+    ctx.restore();
+  }
 }
 
 /* ---- the ground, and the horizon it ends at ------------------------- */
@@ -3129,6 +3347,12 @@ function drawHorizon(t, o) {
     ctx.stroke();
   }
   ctx.restore();
+  /* BEFORE the haze, not after. The sea goes on the ground because it IS
+     the ground, and the haze goes over both -- painting water last put an
+     opaque slab over the one thing that makes a distant surface read as
+     distant, and the result looked like a hole in the picture rather than
+     like water. */
+  drawWater(t, o, nightFactor(t, o));
   drawHaze(t, o);
 }
 

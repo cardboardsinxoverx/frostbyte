@@ -715,6 +715,60 @@ def _ask_page(html_path, opts, width=1280, height=760):
     return json.loads(res.stdout)
 
 
+def _sky_ops(html_path, opts, width=1280, height=760):
+    """The canvas ops of ONE painted frame, after the last clear.
+
+    _ask_page reports what the page believes; this reports what it drew, and
+    the two catch different things. A fill can be computed perfectly and
+    still land in the wrong place."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    r.window.FB_SKY(%s);
+    const ops = r.ops('skycv');
+    let last = 0;
+    ops.forEach((o, i) => { if (o.op === 'clearRect') last = i; });
+    console.log(JSON.stringify(ops.slice(last).map(function (o) {
+      // scalars only -- drawImage carries the element itself, and a DOM
+      // node cannot be stringified (it points back at its document)
+      return {op: o.op,
+              args: (o.args || []).map(function (a) {
+                var k = typeof a;
+                return (k === 'number' || k === 'string' || k === 'boolean')
+                       ? a : null;
+              }),
+              fill: typeof o.fill === 'string' ? o.fill : 'gradient',
+              stroke: typeof o.stroke === 'string' ? o.stroke : 'gradient'};
+    })));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
+           json.dumps(opts))
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return json.loads(res.stdout)
+
+
+def _with_horizon(sky, lat, lon, sea, sea_far, alt=-0.08):
+    """A copy of the payload carrying a horizon of our own making.
+
+    Synthetic on purpose. The real profile needs the tile server and takes
+    a different shape at every spot, and neither is what a test of the
+    DRAWING wants to depend on."""
+    out = dict(sky)
+    out["observer"] = {"lat": lat, "lon": lon, "label": "test"}
+    out["horizon"] = {
+        "az": list(range(360)), "alt": [alt] * 360,
+        "sea": list(sea), "sea_far": list(sea_far),
+        "lat": lat, "lon": lon, "obs_m": 2.0, "radius_km": 150.0,
+        "source": "synthetic",
+    }
+    return out
+
+
 def _astro_truth(t, lat, lon):
     """The same instant and observer, through astro.detect_eclipses."""
     import math
@@ -1588,6 +1642,128 @@ def test_a_flat_world_gives_back_the_sea_horizon():
     assert want < -0.03
 
 
+def test_the_sea_horizon_is_the_surface_and_not_the_seabed():
+    """Bathymetry is the depth UNDER what you are looking at.
+
+    The tiles report the sea floor, and reading the profile straight off it
+    puts the horizon on the bottom of the ocean: forty metres of water
+    subtends about twice the angle its own surface does, so an open-water
+    skyline came out at twice its true dip. Deep water and shallow water
+    have the SAME horizon, which is the whole content of the fix and what
+    this pins."""
+    import math
+    import numpy as np
+    import unittest.mock as mock
+    import fb_horizon
+    import fb_terrain
+    import fb_topo
+
+    want = -math.degrees(math.sqrt(2 * fb_horizon.EYE_M / fb_horizon.R_EFF_M))
+    seen = []
+    for depth in (-2.0, -40.0, -4000.0):
+        dem = np.full((200, 200), depth, dtype="float32")
+        with mock.patch.object(fb_terrain, "get_grid", lambda *a, **k: None), \
+                mock.patch.object(fb_topo, "get_dem", lambda ext: dem):
+            prof = fb_horizon.skyline(0.0, 0.0)
+        assert prof is not None
+        seen.append(max(prof["alt"]))
+        for a in prof["alt"]:
+            assert abs(a - want) < 0.002, (depth, a, want)
+        # the observer is standing ON it, not four kilometres down
+        assert prof["obs_m"] == 0.0 or prof["obs_m"] <= 0.0
+    # and the three depths agree with each other, not merely with the formula
+    assert max(seen) - min(seen) < 1e-9, seen
+
+
+def test_a_trench_in_the_seabed_does_not_hide_the_sea_behind_it():
+    """The viewshed runs on the surface, which over water is sea level.
+
+    Run it on the sea FLOOR instead and a two-metre dip in the bathymetry
+    occludes everything beyond it. That is not a theoretical worry: at Ocean
+    Beach it broke the Pacific into alternating bearings of
+    water-at-your-feet and water-two-kilometres-out, drawn as a comb of
+    black wedges through the surf, because the seabed there wanders by a
+    metre or two every quarter kilometre."""
+    import numpy as np
+    import unittest.mock as mock
+    import fb_horizon
+    import fb_terrain
+    import fb_topo
+
+    dem = np.full((200, 200), -5.0, dtype="float32")
+    dem[::3, :] = -60.0                      # trenches, in bands of latitude
+    dem[:, ::4] = -120.0                     # and of longitude
+    with mock.patch.object(fb_terrain, "get_grid", lambda *a, **k: None), \
+            mock.patch.object(fb_topo, "get_dem", lambda ext: dem):
+        prof = fb_horizon.skyline(0.0, 0.0)
+    assert prof is not None
+    # every bearing is open water reaching the observer, and none of the
+    # trenches breaks the run
+    assert all(v is not None for v in prof["sea"])
+    assert all(v <= -80 for v in prof["sea"]), sorted(set(prof["sea"]))[-3:]
+
+
+def test_a_ridge_between_you_and_the_water_hides_what_is_behind_it():
+    """The other half of the same rule, and the bug it was written for.
+
+    Half Moon Bay airport sits at 13 m with the Pacific a kilometre west and
+    42 m of coastal canopy in between. Bounding the fill by the highest
+    terrain on the bearing -- rather than by what is visible -- painted the
+    ocean ABOVE the treeline, at +3.2 degrees, where the sea is at -0.8. You
+    cannot see water through a hill.
+
+    What the wall does is pull the water's FAR edge back off the horizon to
+    the foot of the wall, which is the number this watches: with an open
+    view the sea runs out to its own dip, and behind a wall it stops short,
+    further short the nearer the wall stands."""
+    import math
+    import numpy as np
+    import unittest.mock as mock
+    import fb_horizon
+    import fb_terrain
+    import fb_topo
+
+    def run(dem):
+        with mock.patch.object(fb_terrain, "get_grid", lambda *a, **k: None), \
+                mock.patch.object(fb_topo, "get_dem", lambda ext: dem):
+            prof = fb_horizon.skyline(0.0, 0.0)
+        assert prof is not None
+        return prof
+
+    # a low spit of land in an ocean, with the observer standing on it
+    base = np.full((800, 800), -30.0, dtype="float32")
+    base[399:402, :] = 2.0
+    dip = -math.degrees(math.sqrt(2 * (2.0 + fb_horizon.EYE_M)
+                                 / fb_horizon.R_EFF_M))
+
+    open_view = run(base)
+    # with nothing in the way the water runs all the way out to its own
+    # horizon, north and south alike
+    assert abs(open_view["sea_far"][0] - dip) < 0.005, open_view["sea_far"][0]
+    assert abs(open_view["sea_far"][180] - dip) < 0.005
+    assert abs(open_view["alt"][0] - dip) < 0.005
+
+    # a wall due north, twice -- further out, then nearer
+    far_wall = base.copy()
+    far_wall[380:395, :] = 90.0          # about 2 km out
+    near_wall = base.copy()
+    near_wall[380:398, :] = 90.0         # about 800 m out
+    a, b = run(far_wall), run(near_wall)
+
+    for prof in (a, b):
+        # the wall is the skyline now, and the water stops well short of the
+        # horizon it would otherwise reach
+        assert prof["alt"][0] > 1.0, prof["alt"][0]
+        assert prof["sea_far"][0] < dip - 0.03, prof["sea_far"][0]
+        # it is never drawn above the thing hiding it
+        assert prof["sea_far"][0] < 0 < prof["alt"][0]
+        # and due south, where there is no wall, nothing has changed
+        assert abs(prof["sea_far"][180] - dip) < 0.005
+        assert prof["sea"][180] == open_view["sea"][180]
+    # the nearer wall hides more of it
+    assert b["sea_far"][0] < a["sea_far"][0], (a["sea_far"][0], b["sea_far"][0])
+
+
 def test_refraction_lifts_the_horizon_rather_than_being_decorative():
     """7/6 is not a rounding. Without it the dip is 8% deeper, which over a
     hundred kilometres of range is 0.4 degrees of terrain -- most of the
@@ -1693,6 +1869,85 @@ def test_the_page_draws_the_ridge_and_forgets_it_when_the_pin_moves(tmp_path,
     for az, want in ((0, home["alt"][0]), (90, home["alt"][90]),
                      (180, home["alt"][180]), (270, home["alt"][270])):
         assert abs(near["ground"]["at"][az // 90] - want) < 1e-6, az
+
+
+# ---------------------------------------------------------------------------
+# 13. WATER, AND THE LIGHT ON IT. An ICAO on the coast drew the same dark
+#     wedge under the horizon as one in Kansas. These are mostly about the
+#     two ways that went wrong once it did not: a fill built as one ring
+#     around the whole compass, and a fill bounded by terrain instead of by
+#     what is visible.
+# ---------------------------------------------------------------------------
+def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path, sky):
+    """The black slab, which is what a wrapped polygon looks like.
+
+    A gnomonic frame sends a bearing ninety degrees off the look direction
+    toward infinity: walked as one closed ring, the water path measured
+    x = -31649 to x = +33182 at Key West, and closing it dragged an edge
+    straight back across the picture. Filled by the nonzero rule that is one
+    self-intersecting slab with a hard vertical seam, which is exactly what
+    it drew. Strips between neighbouring bearings stay where they belong and
+    can be dropped one at a time when they wrap."""
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
+    ops = _sky_ops(page, {"t": 1789265549, "lat": 37.76, "lon": -122.51,
+                          "fov": 70, "az": 275, "alt": 6, "mode": "horizon"})
+    clips = [i for i, o in enumerate(ops) if o["op"] == "clip"]
+    assert clips, "the water never clipped, so it never drew"
+    ci = clips[0]
+    bi = ci
+    while bi > 0 and ops[bi - 1]["op"] != "beginPath":
+        bi -= 1
+    pts = [o["args"] for o in ops[bi:ci]
+           if o["op"] in ("moveTo", "lineTo")]
+    assert len(pts) > 40, len(pts)
+    xs = [p[0] for p in pts]
+    # nothing in a 1280-wide frame belongs five frames off the side of it
+    assert min(xs) > -3 * 1280 and max(xs) < 4 * 1280, (min(xs), max(xs))
+    # and it is many small strips, not one ring
+    subpaths = sum(1 for o in ops[bi:ci] if o["op"] == "moveTo")
+    assert subpaths > 20, subpaths
+
+
+def test_no_water_is_drawn_where_none_can_be_seen(tmp_path, sky):
+    """Inland, or behind a ridge, the layer costs nothing and says nothing.
+
+    The same page and the same instant as the test above; only the profile
+    differs."""
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=1.2))
+    ops = _sky_ops(page, {"t": 1789265549, "lat": 39.74, "lon": -104.99,
+                          "fov": 70, "az": 275, "alt": 6, "mode": "horizon"})
+    assert not [o for o in ops if o["op"] == "clip"]
+
+
+def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
+                                                                    sky):
+    """What actually makes water read as water.
+
+    A flat sea would mirror the Sun as a point; a real one is a field of
+    tilted facets, and the ones aimed at you spread that point into a
+    column. It lengthens as the body drops, because a lower body needs a
+    smaller facet tilt to reach the eye, and overhead it collapses to a
+    patch under your feet -- so it has to be gone by the time the Sun is
+    well up, or it is just a smear."""
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
+
+    def columns(t):
+        ops = _sky_ops(page, {"t": t, "lat": 37.76, "lon": -122.51,
+                              "fov": 70, "az": 275, "alt": 6,
+                              "mode": "horizon"})
+        # the glitter is the only thing that scales the canvas, and it does
+        # so once per body it draws for
+        return sum(1 for o in ops if o["op"] == "scale")
+
+    # 1789265549 is ten minutes before sunset at Ocean Beach: 1.4 degrees up
+    low = columns(1789265549)
+    # and six hours earlier the Sun is high over the Pacific
+    high = columns(1789265549 - 6 * 3600)
+    assert low >= 1, "no glitter path under a setting Sun over water"
+    assert high == 0, "a Sun near the zenith has no glitter path"
 
 
 def test_up_now_means_clear_of_the_ground_that_is_there(tmp_path, sky):
