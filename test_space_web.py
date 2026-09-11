@@ -777,6 +777,33 @@ def _with_horizon(sky, lat, lon, sea, sea_far, alt=-0.08):
     return out
 
 
+def _water_fill(ops, width=1280, height=760):
+    """The water's own fill in a painted frame, or None.
+
+    Identified by WHAT IT IS rather than by the clip in front of it: the
+    water covers the frame and lets its clip decide where it lands, so it is
+    a full-canvas gradient fillRect -- and the only other one is the sky
+    backdrop, which comes first. Counting clips used to be enough and is
+    not any more, because the haze is clipped to the sky now too.
+    """
+    full = [o for o in ops if o["op"] == "fillRect"
+            and not isinstance(o["fill"], str) and o["fill"]["stops"]
+            and o["args"][2] >= width - 1 and o["args"][3] >= height - 1]
+    return full[1] if len(full) > 1 else None
+
+
+def _water_clip(ops):
+    """The index of the clip the water drew inside, or None."""
+    fill = _water_fill(ops)
+    if fill is None:
+        return None
+    i = ops.index(fill)
+    for j in range(i, -1, -1):
+        if ops[j]["op"] == "clip":
+            return j
+    return None
+
+
 def _astro_truth(t, lat, lon):
     """The same instant and observer, through astro.detect_eclipses."""
     import math
@@ -1928,6 +1955,71 @@ def test_the_shoreline_is_not_snapped_to_the_march_step():
     assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
 
 
+def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
+    """The face of a ridge you can see is the face turned AWAY from the Sun
+    when the Sun is behind it, and it has nothing on it but skylight. The
+    first cut lit the ground by the Sun's altitude alone, so a range with a
+    sunset behind it came out exactly as bright as the same range with the
+    Sun on it.
+
+    Mauna Loa from Hilo is the case that settles it: the same mountain from
+    the same spot, with the Sun at the same height, once beyond it and once
+    behind the observer. Measured against the sky directly above the ridge,
+    so the answer does not depend on how bright that evening happens to
+    be."""
+    import numpy as np
+    import fb_horizon
+    prof = fb_horizon.skyline(19.7214, -155.0485)
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    pay = dict(sky)
+    pay["observer"] = {"lat": 19.7214, "lon": -155.0485, "label": "PHTO"}
+    pay["horizon"] = prof
+    page = _emit_sky(tmp_path, pay)
+
+    def contrast(t):
+        ops = _sky_ops(page, {"t": t, "lat": 19.7214, "lon": -155.0485,
+                              "az": 284, "alt": 4, "fov": 60,
+                              "mode": "horizon"})
+        # the ranks are the gradient fills before the skyline outline; the
+        # farthest goes down first and is the one carrying Mauna Loa
+        line = next(i for i, o in enumerate(ops) if o["op"] == "stroke"
+                    and o["stroke"] == "rgba(150,190,175,.55)")
+        # the ranks are the LAST of them: the sky, the bodies and the
+        # Earth's shadow all fill with gradients too, and all come first
+        n = len(prof["ridges"])
+        ranks = [o for o in ops[:line] if o["op"] == "fill"
+                 and not isinstance(o["fill"], str) and o["fill"]["stops"]][-n:]
+        assert len(ranks) == n, len(ranks)
+        # one band's colour, by index: they are painted far to near, so
+        # band k is ranks[n - 1 - k]
+        def band(k):
+            st = ranks[n - 1 - k]["fill"]["stops"]
+            return st[len(st) // 2][1]        # the middle stop is the look
+        return band
+
+
+    def luma(h):
+        v = int(h.lstrip("#"), 16)
+        return (0.299 * ((v >> 16) & 255) + 0.587 * ((v >> 8) & 255)
+                + 0.114 * (v & 255))
+
+    # sun 2.4 degrees up, once in the west beyond the mountain and once in
+    # the east behind the observer
+    eve, morn = contrast(1789099995), contrast(1789143643)
+
+    # NEAR-TO-MIDDLE GROUND, where the surface is most of what you see:
+    # the 4-10 km band keeps 85% of its own light, and the shadowed face is
+    # plainly darker than the lit one
+    assert luma(eve(2)) < luma(morn(2)) - 8, (eve(2), morn(2))
+
+    # AND THE FARTHEST BAND BARELY MOVES, which is the same physics from
+    # the other end: at 150 km the air has taken 98% of it, and no amount
+    # of sunlight on the rock shows through that. A model that lit the
+    # distant ranges as brightly as the near ones would be wrong twice.
+    assert abs(luma(eve(5)) - luma(morn(5))) < 3, (eve(5), morn(5))
+
+
 def test_the_earths_shadow_rises_opposite_the_sun_after_it_sets(tmp_path, sky):
     """Turn your back on a sunset and there it is: a dusky band climbing out
     of the eastern horizon with a salmon one riding on top. The grey is the
@@ -2015,9 +2107,8 @@ def test_the_sea_does_not_change_colour_when_you_zoom(tmp_path, sky):
         ops = _sky_ops(page, {"t": 1789265969, "lat": 37.76, "lon": -122.51,
                               "az": 275, "fov": fov, "alt": alt,
                               "mode": "horizon"})
-        ci = next(i for i, o in enumerate(ops) if o["op"] == "clip")
-        fill = next(o for o in ops[ci:] if o["op"] == "fillRect"
-                    and not isinstance(o["fill"], str) and o["fill"]["stops"])
+        fill = _water_fill(ops)
+        assert fill is not None
         return [c for _, c in fill["fill"]["stops"]]
 
     wide, tight = stops(70, 4), stops(22, 1)
@@ -2041,13 +2132,12 @@ def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky):
     # half past midnight local, with the Sun nearly fifty degrees down
     ops = _sky_ops(page, {"t": 1789111380, "lat": 24.556, "lon": -81.76,
                           "fov": 75, "az": 30, "alt": 2, "mode": "horizon"})
-    ci = next(i for i, o in enumerate(ops) if o["op"] == "clip")
+    ci = _water_clip(ops)
+    assert ci is not None, "the water never drew"
     ground = next(o for o in reversed(ops[:ci])
                   if o["op"] == "fill" and not isinstance(o["fill"], str)
                   and o["fill"]["stops"])
-    water = next(o for o in ops[ci:]
-                 if o["op"] == "fillRect" and not isinstance(o["fill"], str)
-                 and o["fill"]["stops"])
+    water = _water_fill(ops)
 
     def luma(h):
         v = int(h.lstrip("#"), 16)
@@ -2078,9 +2168,8 @@ def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path, sky):
         sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
     ops = _sky_ops(page, {"t": 1789265549, "lat": 37.76, "lon": -122.51,
                           "fov": 70, "az": 275, "alt": 6, "mode": "horizon"})
-    clips = [i for i, o in enumerate(ops) if o["op"] == "clip"]
-    assert clips, "the water never clipped, so it never drew"
-    ci = clips[0]
+    ci = _water_clip(ops)
+    assert ci is not None, "the water never drew"
     bi = ci
     while bi > 0 and ops[bi - 1]["op"] != "beginPath":
         bi -= 1
@@ -2104,7 +2193,7 @@ def test_no_water_is_drawn_where_none_can_be_seen(tmp_path, sky):
         sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=1.2))
     ops = _sky_ops(page, {"t": 1789265549, "lat": 39.74, "lon": -104.99,
                           "fov": 70, "az": 275, "alt": 6, "mode": "horizon"})
-    assert not [o for o in ops if o["op"] == "clip"]
+    assert _water_fill(ops) is None
 
 
 def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,

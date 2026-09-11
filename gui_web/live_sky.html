@@ -3408,7 +3408,13 @@ function glint(t, o) {
 
    The outline stays crisp on top of all of it, so the picture goes hazy
    and the information does not. */
-var AERIAL_VIS_KM = 90;                     /* a clear day, in km */
+/* A CLEAR DAY, in km. Ninety was too pessimistic and it showed: at that
+   figure a mountain 46 km off keeps only 13% of its contrast, which washed
+   Mauna Loa out of the view from Hilo -- and it is plainly visible from
+   Hilo. Koschmieder's constant is set for the 2% threshold, so this is the
+   distance at which a black object just disappears; 150 km is a genuinely
+   clear day and still buries a hundred-kilometre range in the air. */
+var AERIAL_VIS_KM = 150;
 var AERIAL_SIGMA = 3.912 / AERIAL_VIS_KM;
 
 /* A band's haze is taken at the GEOMETRIC mean of its two edges, not its
@@ -3460,13 +3466,82 @@ function fillUnder(angleAt, style) {
 var GROUND_DARK = [[0.075, 0.102, 0.086], [0.031, 0.043, 0.039]];
 var GROUND_LIT = [[0.239, 0.290, 0.231], [0.129, 0.161, 0.129]];
 
-function groundLit(t, o) {
+/* WHICH WAY THE LIGHT IS COMING FROM, which the first cut ignored.
+
+   It lit the ground by the Sun's ALTITUDE alone, so a range with the Sun
+   behind it came out exactly as bright as one with the Sun on it. Anybody
+   who has watched a sunset over a mountain knows better: the face turned
+   toward you is the face turned AWAY from the Sun, and it has nothing on it
+   but skylight.
+
+   The visible face of a ridge points back at the observer by definition --
+   that is what makes it visible -- so its normal is the bearing to the
+   ridge, reversed, and tilted up out of the horizontal by the slope. Lambert
+   against the Sun from there:
+
+       N.S = cos(slope) sin(alt) - sin(slope) cos(alt) cos(az - sunAz)
+
+   With the Sun straight behind the ridge that is negative at any low
+   altitude -- shadow. With the Sun behind the OBSERVER it is near one, and
+   at a low Sun it is far brighter than the flat ground in front of it,
+   which is why a mountainside glows at sunset while the plain below it has
+   already gone dim.
+
+   The FOREGROUND is not a face, it is the flat ground you are standing on,
+   and it takes the plain cosine law. The two agree at noon (cos(22) is
+   0.93, near enough to 1) so the bands do not step where the model changes.
+
+   Twenty-two degrees is a mountainside. The profile knows the skyline's
+   angle and range but not the pitch of the slope under it, and inferring
+   one from neighbouring bearings would be inventing structure the 35 m
+   cells do not have. One honest constant, and it is the ANGLE between Sun
+   and view that does the work anyway. */
+var FACE_SLOPE_DEG = 22;
+
+function groundLight(t, o) {
   var a = sunAlt(t, o);
-  /* full by ten degrees up, gone six under, and eased so the last of it
-     goes with the light rather than snapping off at sunset */
-  var k = (a + 6) / 16;
-  k = k < 0 ? 0 : k > 1 ? 1 : k;
-  return k * k * (3 - 2 * k);
+  var sy = trackAt(D.sun, t);
+  var stp = topo(sy.ra, sy.dec, sy.er, t, o);
+  var k = Math.min(1, Math.max(0, (a + 8) / 14));
+  return {alt: a, az: altaz(stp[0], stp[1], t, o)[0],
+          /* Skylight, which reaches the ground all through twilight and is
+             the ONLY thing on a slope the Sun cannot see. Set high at
+             first, and that was what hid the shadows: a quarter of full
+             daylight from the sky alone at a two-degree Sun made a
+             shadowed face nearly as bright as a lit one. The real ratio is
+             worse than this by a long way -- total illuminance at sunset
+             is under a percent of noon -- but a picture is an adapted
+             view, not a light meter, so what matters is keeping the
+             DIFFERENCE between a lit face and a shadowed one, which this
+             does and the old number did not. */
+          ambient: 0.14 * Math.pow(k, 1.2),
+          /* and the Sun's own beam arrives over the last few degrees */
+          direct: a <= 0 ? 0 : Math.min(1, a / 3)};
+}
+
+/* a luminance, in sRGB's own terms rather than in light's: a linear ratio
+   used straight as a colour mix reads far too dark */
+function groundTone(lum) {
+  return Math.pow(Math.min(1, Math.max(0, lum)), 1 / 2.2);
+}
+
+function flatLit(L) {
+  return groundTone(L.ambient
+                    + L.direct * Math.max(0, Math.sin(L.alt * DEG)));
+}
+
+function faceLit(L, az) {
+  var s = FACE_SLOPE_DEG * DEG, a = L.alt * DEG;
+  var lam = Math.cos(s) * Math.sin(a)
+          - Math.sin(s) * Math.cos(a) * Math.cos((az - L.az) * DEG);
+  return groundTone(L.ambient + L.direct * Math.max(0, lam));
+}
+
+/* The bearing at a screen column, which is the gnomonic projection run
+   backwards along the frame's own centre line. */
+function azAtX(x) {
+  var f = (W / 2) / Math.tan(LOOK.fov / 2 * DEG);
+  return LOOK.az + Math.atan2(x - W / 2, f) * RAD;
 }
 
 /* AND THE LIGHT HAS A COLOUR. Sunlight reddens on its way through a long
@@ -3479,19 +3554,37 @@ function sunlightTint(t, o) {
   return atmTint(Math.max(sunAlt(t, o), 0));
 }
 
+function groundHue(air, v, lit, sun, c0, c1) {
+  /* the lit end carries the Sun's own colour; the dark end does not,
+     because at night there is no Sun to carry */
+  var c = [c0[0] + (c1[0] * sun[0] - c0[0]) * lit,
+           c0[1] + (c1[1] * sun[1] - c0[1]) * lit,
+           c0[2] + (c1[2] * sun[2] - c0[2]) * lit];
+  return rgb2hex([c[0] + (air[0] - c[0]) * v, c[1] + (air[1] - c[1]) * v,
+                  c[2] + (air[2] - c[2]) * v]);
+}
+
+/* The flat foreground: one tone, because it is one surface at one attitude
+   and the light on it does not care which way you are facing. */
 function groundStyle(air, v, lit, sun) {
-  function mix(c0, c1) {
-    /* the lit end carries the Sun's own colour; the dark end does not,
-       because at night there is no Sun to carry */
-    var c = [c0[0] + (c1[0] * sun[0] - c0[0]) * lit,
-             c0[1] + (c1[1] * sun[1] - c0[1]) * lit,
-             c0[2] + (c1[2] * sun[2] - c0[2]) * lit];
-    return rgb2hex([c[0] + (air[0] - c[0]) * v, c[1] + (air[1] - c[1]) * v,
-                    c[2] + (air[2] - c[2]) * v]);
-  }
   var g = ctx.createLinearGradient(0, H2 * 0.45, 0, H2);
-  g.addColorStop(0, mix(GROUND_DARK[0], GROUND_LIT[0]));
-  g.addColorStop(1, mix(GROUND_DARK[1], GROUND_LIT[1]));
+  g.addColorStop(0, groundHue(air, v, lit, sun, GROUND_DARK[0], GROUND_LIT[0]));
+  g.addColorStop(1, groundHue(air, v, lit, sun, GROUND_DARK[1], GROUND_LIT[1]));
+  return g;
+}
+
+/* A RANK OF RIDGES: across the frame, because the light on it depends on
+   the bearing. Sampled at a dozen columns and let canvas interpolate -- the
+   term varies as the cosine of the angle between Sun and view, so a dozen
+   stops is smooth to well under a shade. */
+function rankStyle(air, v, sun, L) {
+  var g = ctx.createLinearGradient(0, 0, W, 0);
+  for (var i = 0; i <= 12; i++) {
+    var f = i / 12;
+    var lit = faceLit(L, azAtX(f * W));
+    g.addColorStop(f, groundHue(air, v, lit, sun,
+                                GROUND_DARK[0], GROUND_LIT[0]));
+  }
   return g;
 }
 
@@ -3509,7 +3602,7 @@ function drawGroundRanks(t, o) {
   /* the airlight: the sky's own colour AT the horizon, not at the frame's
      edge -- tilting the camera must not change what the air is made of */
   var air = hex2rgb(skyLadder(sunAlt(t, o))[1]);
-  var lit = groundLit(t, o), sun = sunlightTint(t, o);
+  var L = groundLight(t, o), sun = sunlightTint(t, o);
   var any = false;
   /* back to front, so each nearer rank buries the lower half of the one
      behind it and leaves only its crest showing */
@@ -3517,8 +3610,14 @@ function drawGroundRanks(t, o) {
     var band = h.ridges[k];
     var near = k === 0 ? MARCH_NEAR_KM : h.ridge_km[k - 1];
     var v = bandVeil(near, h.ridge_km[k]);
-    if (fillUnder(function (az) { return ridgeAt(band, az); },
-                  groundStyle(air, v, lit, sun))) any = true;
+    /* the nearest band is the ground at your feet -- flat, and lit the same
+       whichever way you turn. Everything beyond it is a hillside facing
+       you, and which way the Sun is matters. */
+    var style = k === 0 ? groundStyle(air, v, flatLit(L), sun)
+                        : rankStyle(air, v, sun, L);
+    if (fillUnder(function (az) { return ridgeAt(band, az); }, style)) {
+      any = true;
+    }
   }
   return any;
 }
@@ -3594,6 +3693,29 @@ function drawGroundRings(o) {
                           : +(m / 1000).toFixed(1) + " km", p[0], p[1] - 6);
   }
   ctx.restore();
+}
+
+/* Everything above the skyline, as a clip -- the mirror of fillUnder, and
+   it survives the projection's far bearings for the same reason: whatever
+   is up there wants to be inside. Floored at zero so a horizon that dips
+   BELOW it -- a sea, a plain seen from height -- does not drag the sky's
+   own haze band down under the line with it. */
+function clipAboveRidges() {
+  var started = false, first = null, last = null, p;
+  ctx.beginPath();
+  for (var a = -180; a <= 180; a += 1) {
+    p = project(LOOK.az + a, Math.max(groundAt(LOOK.az + a), 0));
+    if (!p[2]) continue;
+    if (!started) { ctx.moveTo(p[0], p[1]); started = true; first = p; }
+    else ctx.lineTo(p[0], p[1]);
+    last = p;
+  }
+  if (!started) return false;
+  ctx.lineTo(last[0], -40);
+  ctx.lineTo(first[0], -40);
+  ctx.closePath();
+  ctx.clip();
+  return true;
 }
 
 /* ---- the ground, and the horizon it ends at ------------------------- */
@@ -3766,7 +3888,8 @@ function drawHorizon(t, o) {
   var drew = drawGroundRanks(t, o);
   if (!drew) {
     drew = fillUnder(function (az) { return groundAt(az); },
-                     groundStyle([0, 0, 0], 0, groundLit(t, o),
+                     groundStyle([0, 0, 0], 0,
+                                 flatLit(groundLight(t, o)),
                                  sunlightTint(t, o)));
   }
   if (drew) {
@@ -3793,7 +3916,21 @@ function drawHorizon(t, o) {
   /* over the surface, water included -- a range ring is about where
      the ground is, and the sea is ground */
   if (LY.ground) drawGroundRings(o);
-  drawHaze(t, o);
+  /* THE HAZE IS SKY, and the air in front of a ridge has already been paid
+     for. drawHaze lays airlight along a line of sight that runs to
+     infinity; the ranks above have already mixed each one toward that same
+     airlight for its own, much shorter path. Letting the band paint over
+     raised terrain as well charged for the same air twice, and it showed
+     exactly where it mattered -- a mountain with the Sun behind it came out
+     BRIGHTER than the same mountain with the Sun behind the observer,
+     because the extra airlight outweighed the shadow on its face.
+
+     Clipped to above the skyline, but never above zero: over a flat horizon
+     or a sea there is no ridge to double-count and the band belongs right
+     down to the line. */
+  ctx.save();
+  if (clipAboveRidges()) drawHaze(t, o);
+  ctx.restore();
 }
 
 /* THE EARTH'S SHADOW, AND THE BELT OF VENUS OVER IT.
