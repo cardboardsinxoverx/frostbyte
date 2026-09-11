@@ -52,11 +52,25 @@ function Ctx(canvas) {
                lw: this.lineWidth, alpha: this.globalAlpha};
     this.ops.push(rec);
     if (name === "measureText") return {width: (arguments[0] || "").length * 6};
-    if (name === "createLinearGradient") {
-      return {addColorStop: function () {}};
-    }
+    if (name === "createLinearGradient") return new Grad("linear", rec.args);
   };
 });
+
+// A gradient KEEPS ITS STOPS. It used to swallow them, which was fine while
+// the only question asked of a frame was which marks it made -- but a fill
+// can land in exactly the right place and still be the wrong colour, and
+// that is not a hypothetical: the sky's water drew black at night because
+// every stop was a fraction of a sky that had gone out. The object is still
+// a value rather than a mark, so nothing new is pushed and every existing
+// census reads the same.
+function Grad(kind, args) {
+  this.kind = kind;
+  this.args = args;
+  this.stops = [];
+}
+Grad.prototype.addColorStop = function (at, color) {
+  this.stops.push([at, color]);
+};
 // A radial gradient is a VALUE, not a mark: nothing lands on the canvas until
 // something is filled with it, and the fill is already recorded. Returning the
 // same do-nothing stop collector as createLinearGradient without pushing an op
@@ -64,7 +78,7 @@ function Ctx(canvas) {
 // build one (the sky's bloom, the globe's terminator) run instead of dying on
 // a missing method.
 Ctx.prototype.createRadialGradient = function () {
-  return {addColorStop: function () {}};
+  return new Grad("radial", Array.prototype.slice.call(arguments));
 };
 Ctx.prototype.getImageData = function (x, y, w, h) {
   return {data: new Uint8ClampedArray(Math.max(0, w * h * 4)),

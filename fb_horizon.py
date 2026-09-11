@@ -116,6 +116,10 @@ OBS_FINE_ZOOM = 13
 NEAR_KM = 15.0
 NEAR_ZOOM = 12
 
+# How finely to march over the first MARCH_KM — see the note beside `dist`.
+# One cell of the near grid, which is as close as the elevations can answer.
+NEAR_MARCH_KM = 0.04
+
 R_EARTH_M = 6371008.8
 # Optical refraction, as an effective Earth radius. k ~ 0.13 for visible light
 # in a standard atmosphere, and 1/(1 - k) is 7/6 to two figures. The same
@@ -218,12 +222,13 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         except Exception as e:                                 # noqa: BLE001
             logger.info("horizon: no near terrain (%s)", e)
         if grid is not None:
-            def sample(la, lo, _g=grid, _n=near):
+            def _two_tier(la, lo, _g=grid, _n=near):
                 v = _g.sample(la, lo)
                 if _n is None:
                     return v
                 inside = _n.covers(la, lo)
                 return np.where(inside, _n.sample(la, lo), v)
+            sample = _two_tier
             source = ("AWS Terrarium (SRTM/NED/Copernicus), ~%.0f m"
                       % (near.res_m if near is not None else grid.res_m))
     except Exception as e:                                     # noqa: BLE001
@@ -248,7 +253,23 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         source = "ETOPO 2022 (NOAA NCEI), ~60\u2033"
 
     az = np.arange(0.0, 360.0, step_deg)
-    dist = np.arange(march_km, radius_km + march_km * 0.5, march_km)
+    # RANGE RESOLUTION MATTERS NEAR THE OBSERVER exactly as cell resolution
+    # does, and for the same reason: from two metres up, everything below
+    # about half a degree is inside the first quarter kilometre. Marching
+    # from 250 m out left that whole span unsampled, so a bearing whose
+    # nearest sample was wet could only be called water-at-your-feet -- and
+    # at Key West that drew the lower half of the frame as one flat slab of
+    # sea on every such bearing, with a knife edge where the next bearing
+    # said otherwise. The tiles have plenty to say in there: on that
+    # bearing the ground is +0.5 m out to 80 m and only goes wet past 120,
+    # which is a shoreline a hundred metres off rather than underfoot.
+    #
+    # Forty metres is about one cell of the near grid, so this asks for what
+    # the data actually holds and no more. Five extra samples a bearing.
+    dist = np.concatenate([
+        np.arange(NEAR_MARCH_KM, march_km - NEAR_MARCH_KM * 0.5,
+                  NEAR_MARCH_KM),
+        np.arange(march_km, radius_km + march_km * 0.5, march_km)])
     plat, plon = _destination(lat, lon, az, dist)
     ground = sample(plat, plon)
 
@@ -362,10 +383,43 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
     start = np.minimum(prev_gap[rows, last] + 1, nd - 1)
     sea = np.where(has, ang[rows, start], np.nan)
     sea_far = np.where(has, ang[rows, last], np.nan)
-    # IF THAT RUN STARTS AT THE FIRST SAMPLE the water reaches the observer.
-    # The march starts 250 m out and the grid cannot resolve a shoreline
-    # nearer than about a cell anyway, so taking the angle of that first
-    # sample would draw a wedge of land at the feet of someone on a pier.
+    # THE SHORELINE SITS BETWEEN TWO SAMPLES, so read where it actually is
+    # rather than snapping to the nearer one.
+    #
+    # The near edge is the steepest thing on this page -- at eye height the
+    # angle to the water goes as 1/distance -- so quantising it to the march
+    # step is not a small error in the picture even when it is a small one
+    # on the ground. At Ocean Beach the whole seventy degrees of a sunset
+    # frame took just three values, 120, 160 and 200 m, and the shoreline
+    # drew as a staircase with twenty-degree treads.
+    #
+    # Where the last dry sample is followed by a wet one the surface crosses
+    # zero between them; linear interpolation of the two elevations says
+    # where, and the angle follows from that distance. Only when there is
+    # genuinely a shoreline there: a run that begins because the view OPENS
+    # UP -- water that was hidden behind something nearer -- has no crossing
+    # to find, and keeps the sample's own angle.
+    prev_i = np.maximum(start - 1, 0)
+    g_prev = ground[rows, prev_i]
+    dry_before = has & (start > 0) & (g_prev > 0.0)
+    denom = g_prev - ground[rows, start]
+    # np.where evaluates both arms, so the division has to be guarded rather
+    # than selected after the fact -- a flat pair divides by zero
+    frac = np.zeros_like(g_prev)
+    np.divide(g_prev, denom, out=frac, where=np.abs(denom) > 1e-9)
+    frac = np.clip(frac, 0.0, 1.0)
+    d_prev, d_at = d_m[0, prev_i], d_m[0, start]
+    d_cross = d_prev + frac * (d_at - d_prev)
+    ang_cross = np.degrees(np.arctan2(
+        -obs - d_cross * d_cross / (2.0 * R_EFF_M), d_cross))
+    sea = np.where(dry_before, ang_cross, sea)
+
+    # IF THAT RUN STARTS AT THE FIRST SAMPLE the water reaches the observer,
+    # and there is no crossing to interpolate because there is no dry sample
+    # in front of it. Forty metres is as close as the elevations can be
+    # asked, so this is the one case left where the answer is a choice
+    # rather than a reading -- and at forty metres the choice is between a
+    # pier and a wedge of land under somebody standing on one.
     sea = np.where(has & (start == 0), -90.0, sea)
 
     return {

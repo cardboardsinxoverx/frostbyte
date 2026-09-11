@@ -3213,12 +3213,29 @@ function drawWater(t, o, nf) {
      is the water's own rather than the sky's. Grazing incidence is also
      why it is never quite as bright as the sky it reflects. */
   var gw = ctx.createLinearGradient(0, y0, 0, Math.max(y1, y0 + 8));
-  gw.addColorStop(0, rgb2hex([grazing[0] * 0.80, grazing[1] * 0.83,
-                              grazing[2] * 0.90]));
-  gw.addColorStop(0.30, rgb2hex([grazing[0] * 0.44, grazing[1] * 0.50,
-                                 grazing[2] * 0.66]));
-  gw.addColorStop(1, rgb2hex([overhead[0] * 0.20, overhead[1] * 0.27,
-                              overhead[2] * 0.44]));
+  /* A FLOOR UNDER EVERY STOP, or the sea goes black at night.
+
+     The colours above are fractions of the sky, and at night there is
+     almost no sky left to take a fraction of: measured at Key West at
+     0723Z the three stops came out #060c17, #040711 and #010208, against a
+     ground of #131a16 to #080b0a. So the water was DARKER than the land it
+     sat in, and the bearings where it reaches your feet -- which is most of
+     the frame looking NNE from that airport -- read as black rectangles
+     punched out of the ground with hard vertical sides.
+
+     The floors are cool where the ground is green-grey, so after dark a
+     coast is a change of HUE at about the same brightness rather than a
+     hole. Daylight never reaches them: at sunset the top stop is #a67346,
+     miles above. */
+  gw.addColorStop(0, rgb2hex([Math.max(grazing[0] * 0.80, 0.085),
+                              Math.max(grazing[1] * 0.83, 0.105),
+                              Math.max(grazing[2] * 0.90, 0.150)]));
+  gw.addColorStop(0.30, rgb2hex([Math.max(grazing[0] * 0.44, 0.055),
+                                 Math.max(grazing[1] * 0.50, 0.070),
+                                 Math.max(grazing[2] * 0.66, 0.110)]));
+  gw.addColorStop(1, rgb2hex([Math.max(overhead[0] * 0.20, 0.030),
+                              Math.max(overhead[1] * 0.27, 0.040),
+                              Math.max(overhead[2] * 0.44, 0.068)]));
   ctx.fillStyle = gw;
   ctx.fillRect(0, 0, W, H2);
   glint(t, o);

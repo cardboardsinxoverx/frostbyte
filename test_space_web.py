@@ -741,7 +741,8 @@ def _sky_ops(html_path, opts, width=1280, height=760):
                 return (k === 'number' || k === 'string' || k === 'boolean')
                        ? a : null;
               }),
-              fill: typeof o.fill === 'string' ? o.fill : 'gradient',
+              fill: typeof o.fill === 'string' ? o.fill
+                    : {stops: (o.fill && o.fill.stops) || []},
               stroke: typeof o.stroke === 'string' ? o.stroke : 'gradient'};
     })));
     """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
@@ -1879,6 +1880,86 @@ def test_the_page_draws_the_ridge_and_forgets_it_when_the_pin_moves(tmp_path,
 #     around the whole compass, and a fill bounded by terrain instead of by
 #     what is visible.
 # ---------------------------------------------------------------------------
+def test_the_shoreline_is_not_snapped_to_the_march_step():
+    """The near edge is the steepest thing on this page.
+
+    At eye height the angle to the water goes as one over the distance, so
+    rounding the shoreline to the nearest sample is not a small error in the
+    picture even when it is a small one on the ground: at Ocean Beach the
+    whole seventy degrees of a sunset frame took three values -- 120, 160
+    and 200 m -- and the shore drew as a staircase with twenty-degree
+    treads. The crossing sits BETWEEN two samples and the two elevations say
+    where.
+
+    A plane sloping into the sea is the shape that checks it: the distance
+    from a point inland to a straight coast goes as one over the cosine of
+    the bearing off the perpendicular, which is smooth, symmetric, and
+    nothing like a step."""
+    import numpy as np
+    import unittest.mock as mock
+    import fb_horizon
+    import fb_terrain
+    import fb_topo
+
+    row = np.arange(400)[:, None] * np.ones(400)[None, :]
+    dem = ((200.0 - row) * 20.0).astype("float32")   # zero half a row south
+    with mock.patch.object(fb_terrain, "get_grid", lambda *a, **k: None), \
+            mock.patch.object(fb_topo, "get_dem", lambda ext: dem):
+        prof = fb_horizon.skyline(0.0, 0.0)
+    assert prof is not None
+    sea = prof["sea"]
+    sector = [sea[a] for a in range(150, 211)]
+    assert all(v is not None for v in sector)
+    # deepest looking straight out to sea, shallower to either side, and
+    # symmetric about the perpendicular
+    assert sea[180] == min(sector)
+    assert abs(sea[170] - sea[190]) < 1e-6, (sea[170], sea[190])
+    for a in range(180, 210):
+        assert sea[a] <= sea[a + 1] + 1e-9, (a, sea[a], sea[a + 1])
+    # and it is a CURVE. Snapped to the march it would take about three
+    # values across this sector; interpolated it takes one per bearing,
+    # halved only by the symmetry.
+    assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
+
+
+def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky):
+    """What went wrong after dark.
+
+    The sea's colours are fractions of the sky, and at night there is almost
+    no sky left to take a fraction of -- so the three stops came out
+    #060c17, #040711 and #010208 against a ground of #131a16 to #080b0a. The
+    water was darker than the land it sat in, and the bearings where it
+    reaches your feet read as black rectangles punched out of the ground
+    with hard vertical sides. Somebody looking at Key West at half past
+    midnight saw exactly that."""
+    page = _emit_sky(tmp_path, _with_horizon(
+        sky, 24.556, -81.76, [-90.0] * 360, [-0.08] * 360))
+    # half past midnight local, with the Sun nearly fifty degrees down
+    ops = _sky_ops(page, {"t": 1789111380, "lat": 24.556, "lon": -81.76,
+                          "fov": 75, "az": 30, "alt": 2, "mode": "horizon"})
+    ci = next(i for i, o in enumerate(ops) if o["op"] == "clip")
+    ground = next(o for o in reversed(ops[:ci])
+                  if o["op"] == "fill" and not isinstance(o["fill"], str)
+                  and o["fill"]["stops"])
+    water = next(o for o in ops[ci:]
+                 if o["op"] == "fillRect" and not isinstance(o["fill"], str)
+                 and o["fill"]["stops"])
+
+    def luma(h):
+        v = int(h.lstrip("#"), 16)
+        return (0.299 * ((v >> 16) & 255) + 0.587 * ((v >> 8) & 255)
+                + 0.114 * (v & 255))
+
+    sea = [luma(c) for _, c in water["fill"]["stops"]]
+    land = [luma(c) for _, c in ground["fill"]["stops"]]
+    assert len(sea) >= 3 and len(land) >= 2, (sea, land)
+    # every stop is a surface rather than a hole in one
+    assert min(sea) > luma("#05070d"), sea        # the page behind it
+    assert min(sea) >= min(land), (sea, land)
+    # and it has not been flattened into a slab: it still reads as water
+    assert max(sea) > min(sea)
+
+
 def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path, sky):
     """The black slab, which is what a wrapped polygon looks like.
 
