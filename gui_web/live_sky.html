@@ -2891,12 +2891,38 @@ function paintMoon(x, y, r, moon, t, o, ecl) {
   /* an eclipsed Moon is thousands of times fainter than a full one, so its
      halo is a hint of colour rather than the bloom a full Moon carries */
   var ga = ecl ? 0.18 : (0.10 + 0.26 * f);
-  var gg = ctx.createRadialGradient(x, y, r * 0.9, x, y, r * 2.6);
+
+  /* THE HALO COMES OFF THE LIT PART, not off the disc.
+
+     It used to be a radial gradient on the centre, so a crescent threw as
+     much glow off its dark limb as off its bright one -- light leaving a
+     side of the Moon that has no light on it. What is actually up there is
+     the lit region scattered by air, so the halo belongs on the CENTROID
+     of that region, and for a disc cut by the terminator ellipse that has
+     a closed form: with k = 1 - 2f the centroid sits 4(1+k)/3pi disc radii
+     along the sub-solar direction. Zero at full -- a full Moon's halo is
+     symmetric and always was -- 0.42 at quarter, and 0.83 out at the limb
+     for a thin crescent, which is where the whole of a crescent's light
+     comes from.
+
+     The two circles are not concentric, which is the rest of it. A canvas
+     radial gradient interpolates between them, so putting the inner one on
+     the lit centroid and the outer one only half as far over makes the
+     falloff short on the bright side and long on the dark -- the glow
+     crowds around the lit limb and thins out behind the terminator,
+     instead of ringing the disc evenly. */
+  var Xc = 4 * (1 + (1 - 2 * f)) / (3 * Math.PI);
+  var gx = x + sdx * Xc * r, gy = y + sdy * Xc * r;
+  var gg = ctx.createRadialGradient(gx, gy, r * 0.9,
+                                    x + sdx * Xc * r * 0.5,
+                                    y + sdy * Xc * r * 0.5, r * 2.6);
   gg.addColorStop(0, "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + "," +
                   ga.toFixed(3) + ")");
   gg.addColorStop(1, "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + ",0)");
   ctx.fillStyle = gg;
-  ctx.beginPath(); ctx.arc(x, y, r * 2.6, 0, 6.2832); ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x + sdx * Xc * r * 0.5, y + sdy * Xc * r * 0.5, r * 2.6, 0, 6.2832);
+  ctx.fill();
   ctx.drawImage(_glCv, x - half, y - half);
 }
 

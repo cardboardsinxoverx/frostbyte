@@ -741,8 +741,12 @@ def _sky_ops(html_path, opts, width=1280, height=760):
                 return (k === 'number' || k === 'string' || k === 'boolean')
                        ? a : null;
               }),
+              // gradients carry their stops AND their two circles: a fill
+              // can be the right colour and still be centred wrong
               fill: typeof o.fill === 'string' ? o.fill
-                    : {stops: (o.fill && o.fill.stops) || []},
+                    : {stops: (o.fill && o.fill.stops) || [],
+                       args: (o.fill && o.fill.args) || [],
+                       kind: (o.fill && o.fill.kind) || ''},
               stroke: typeof o.stroke === 'string' ? o.stroke : 'gradient'};
     })));
     """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
@@ -2204,6 +2208,58 @@ def test_the_earths_shadow_rises_opposite_the_sun_after_it_sets(tmp_path, sky):
     assert band(1789342744 + 3 * 3600, 96)[0] == 0
     # and it is OPPOSITE the Sun -- looking west at the sunset there is none
     assert band(1789343224, 276)[0] == 0
+
+
+def test_the_moons_halo_comes_off_the_lit_side(tmp_path, sky):
+    """A crescent used to throw as much glow off its dark limb as off its
+    bright one -- light leaving a side of the Moon that has no light on it.
+
+    What is up there is the lit region scattered by air, so the halo belongs
+    on the CENTROID of that region. For a disc cut by the terminator ellipse
+    that has a closed form: with k = 1 - 2f it sits 4(1+k)/3pi disc radii
+    along the sub-solar direction -- zero at full, 0.42 at quarter, 0.83 out
+    at the limb for a thin crescent, where the whole of a crescent's light
+    actually comes from.
+
+    The two circles of the gradient are deliberately not concentric either,
+    so the falloff is short on the bright side and long on the dark."""
+    import math
+    from datetime import datetime, timezone
+    import fb_space_sky
+
+    def halo(t):
+        """One payload per instant: the tracks only span hours either side
+        of where they were baked, and a full Moon and a crescent are eleven
+        days apart."""
+        pay = fb_space_sky.sky_payload(
+            t0=datetime.fromtimestamp(t, timezone.utc))
+        page = _emit_sky(tmp_path / str(t), pay)
+        ops = _sky_ops(page, {"t": t, "lat": 34.1232, "lon": -84.8498,
+                              "at": "moon", "fov": 25, "mode": "horizon"})
+        for o in ops:
+            if o["op"] != "fill" or isinstance(o["fill"], str):
+                continue
+            st = o["fill"]["stops"]
+            if st and "232,240,250" in str(st[0][1]):
+                return o["fill"]["args"]        # x0,y0,r0,x1,y1,r1
+        return None
+
+    # a full Moon 27 degrees up over Georgia: nothing to offset, and it
+    # never was offset
+    full = halo(1790413200)
+    assert full is not None, "the Moon drew no halo"
+    assert math.hypot(full[0] - full[3], full[1] - full[4]) < 0.02 * full[2], full
+
+    # an 11% crescent: the centroid is most of a radius out toward the Sun
+    cres = halo(1791370800)
+    assert cres is not None
+    r = cres[2] / 0.9                           # the inner circle is 0.9 r
+    off = math.hypot(cres[0] - cres[3], cres[1] - cres[4])
+    # the inner circle sits at Xc r and the outer at half that, so they
+    # differ by half the centroid offset
+    want = 0.5 * 4 * (1 + (1 - 2 * 0.115)) / (3 * math.pi) * r
+    assert abs(off - want) < 0.15 * r, (off, want, r)
+    assert off > 0.25 * r, (off, r)
 
 
 def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):
