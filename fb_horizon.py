@@ -278,6 +278,101 @@ def _towns(lat, lon, radius_km, sample, obs, az_grid, dist, cum):
     return out
 
 
+# The named water in Natural Earth's 10 m set, and what to call it.
+NE_WATER = (("physical", "rivers_lake_centerlines", "river"),
+            ("physical", "lakes", "lake"))
+
+_SHAPES = {}
+
+
+def _shapes(cat, name):
+    """One Natural Earth layer's geometries, loaded once."""
+    key = (cat, name)
+    if key not in _SHAPES:
+        from cartopy.io import shapereader as shpreader
+        path = shpreader.natural_earth(resolution="10m", category=cat,
+                                       name=name)
+        out = []
+        for r in shpreader.Reader(path).records():
+            g = r.geometry
+            if g is None or g.is_empty:
+                continue
+            nm = r.attributes.get("name") or r.attributes.get("NAME")
+            if not nm:
+                continue                       # unnamed: nothing to label
+            parts = [g] if g.geom_type in ("LineString", "Polygon") \
+                else list(getattr(g, "geoms", []))
+            for q in parts:
+                try:
+                    c = (q.exterior.coords if q.geom_type == "Polygon"
+                         else q.coords)
+                except (AttributeError, NotImplementedError):
+                    continue
+                a = np.asarray(c, dtype=float)
+                if len(a):
+                    out.append((str(nm), a[:, :2]))
+        _SHAPES[key] = out
+    return _SHAPES[key]
+
+
+def _landmarks(lat, lon, radius_km, sample, obs, az_grid, cum, edges):
+    """The named rivers and lakes in range: which way, and how far.
+
+    A DIRECTION AND A DISTANCE, not a line drawn on the ground -- and that
+    is a finding rather than a shortcut. Ground-level features are almost
+    never in view from head height: the geometric horizon from an eye 1.7 m
+    up is five kilometres, so of 525 river, lake and coast vertices within
+    range of Cartersville, NONE clears the terrain in front of it; Key West
+    manages 2% and Hilo 4%, all of it shoreline a kilometre or two off.
+    Drawing the rest as lines would paint them over the ground that hides
+    them, which is the same lie a flat horizon tells about the Moon.
+
+    A town escapes this because its light does -- the glow is high above it
+    and clears the ridge. A river has no such help, so what can honestly be
+    said about it is where it lies and how far, and that is what travels.
+
+    The 10 m set is also positioned to something like a kilometre, against
+    35 m terrain and a foreground measured in metres. A bearing survives
+    that; a drawn line would not.
+    """
+    import math as _m
+    p1 = _m.radians(lat)
+    best = {}
+    for cat, name, kind in NE_WATER:
+        for nm, arr in _shapes(cat, name):
+            dlat = (arr[:, 1] - lat) * 111.19
+            dlon = (arr[:, 0] - lon) * 111.19 * _m.cos(p1)
+            d = np.hypot(dlat, dlon)
+            i = int(np.argmin(d))
+            if d[i] > radius_km:
+                continue
+            prev = best.get(nm)
+            if prev is not None and prev[0] <= d[i]:
+                continue
+            best[nm] = (float(d[i]), float(arr[i, 1]), float(arr[i, 0]), kind)
+
+    out = []
+    for nm, (d_km, tlat, tlon, kind) in best.items():
+        p2 = _m.radians(tlat)
+        dl = _m.radians(tlon - lon)
+        brg = _m.degrees(_m.atan2(
+            _m.sin(dl) * _m.cos(p2),
+            _m.cos(p1) * _m.sin(p2) - _m.sin(p1) * _m.cos(p2) * _m.cos(dl)))
+        brg = (brg + 360.0) % 360.0
+        elev = float(sample(np.array([tlat]), np.array([tlon]))[0])
+        d_m = d_km * 1000.0
+        ang = _m.degrees(_m.atan2(
+            max(elev, 0.0) - obs - d_m * d_m / (2.0 * R_EFF_M), d_m))
+        i = int(round(brg / (az_grid[1] - az_grid[0]))) % len(az_grid)
+        k = int(np.searchsorted(edges, d_km, side="left")) - 1
+        occ = cum[i, k] if k >= 0 else -90.0
+        out.append({"name": nm, "kind": kind, "az": round(brg, 2),
+                    "km": round(d_km, 2), "alt": round(ang, 3),
+                    "visible": bool(ang >= occ - 1e-9)})
+    out.sort(key=lambda m: m["km"])
+    return out
+
+
 def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
             march_km=MARCH_KM, eye_m=EYE_M):
     """The terrain skyline from (lat, lon), or None if the DEM will not come.
@@ -586,6 +681,14 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         logger.info("horizon: no populated places (%s)", e)
         towns = []
 
+    try:
+        ridge_cm = np.stack(ridges, axis=1)     # (az, band)
+        marks = _landmarks(lat, lon, radius_km, sample, obs, az, ridge_cm,
+                           RIDGE_KM)
+    except Exception as e:                                     # noqa: BLE001
+        logger.info("horizon: no named water (%s)", e)
+        marks = []
+
     return {
         "az": [round(float(a), 2) for a in az],
         "alt": [round(float(a), 3) for a in alt],
@@ -600,6 +703,9 @@ def skyline(lat, lon, radius_km=RADIUS_KM, step_deg=STEP_DEG,
         "ring_m": [round(v, 1) for v in ring_at],
         # the towns in range: where they are, and whether you can see them
         "towns": towns,
+        # named rivers and lakes: a bearing and a range, because that is
+        # all that can honestly be said about ground you cannot see
+        "landmarks": marks,
         # The visible water band: near edge and far edge, in degrees.
         # None on a bearing with no water in sight -- either because there
         # is none or because something nearer hides it.

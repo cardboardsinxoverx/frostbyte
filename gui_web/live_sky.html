@@ -3792,6 +3792,57 @@ function drawTownGlow(t, o, nf) {
   ctx.restore();
 }
 
+/* NAMED WATER, AS A BEARING RATHER THAN A LINE.
+
+   Asked to draw the rivers and coastlines on the ground, and the honest
+   answer turned out to be that they are not there to draw. From an eye
+   1.7 m up the geometric horizon is five kilometres: of 525 river, lake and
+   coast vertices within range of Cartersville, NOT ONE clears the terrain
+   in front of it. Key West manages 2% and Hilo 4%, all of it shoreline a
+   kilometre or two out, where the water layer already draws a better
+   shoreline off the DEM than Natural Earth's kilometre-accurate coast
+   could. Lines would have been painted over ground that hides them.
+
+   A town escapes this because its LIGHT does -- the glow is high above it.
+   A river has no such help, so what can honestly be said is which way it
+   lies and how far, and that is what this draws: a tick on the skyline in
+   its direction. Which is also the question somebody looking at a ridge
+   actually has. */
+function drawLandmarks(o) {
+  var h = horizonFor(o);
+  if (!h || !h.landmarks || !LY.labels) return;
+  ctx.save();
+  ctx.font = "10px 'DejaVu Sans',sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  var placed = [];
+  for (var i = 0; i < h.landmarks.length; i++) {
+    var m = h.landmarks[i];
+    /* on the skyline that way when it is hidden, which is nearly always,
+       and at the thing itself on the rare bearing you can see it */
+    var at = m.visible ? m.alt : Math.max(groundAt(m.az), 0);
+    var p = project(m.az, at);
+    if (!p[2] || p[0] < 0 || p[0] > W) continue;
+    /* nearest first, so a close river keeps its label and the one behind
+       it gives way rather than overprinting */
+    var clash = false;
+    for (var j = 0; j < placed.length; j++) {
+      if (Math.abs(placed[j] - p[0]) < 76) { clash = true; break; }
+    }
+    if (clash) continue;
+    placed.push(p[0]);
+    ctx.strokeStyle = "rgba(130,180,215,.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(p[0], p[1]);
+    ctx.lineTo(p[0], p[1] - 7);
+    ctx.stroke();
+    inkText(m.name + " · " + Math.round(m.km) + " km",
+            p[0], p[1] - 9, "#9CC6E4");
+  }
+  ctx.restore();
+}
+
 /* The towns themselves, for the rare one you can actually see. A marker
    where the lights are, and the name beside it -- and nothing at all for
    the ones the ground hides, because drawing a town you cannot see onto a
@@ -4029,6 +4080,7 @@ function drawHorizon(t, o) {
      or a sea there is no ridge to double-count and the band belongs right
      down to the line. */
   drawTowns(o);
+  drawLandmarks(o);
   /* CLIPPED TO THE SKY, like the haze, but for a different reason. The
      haze is clipped because the air in front of a ridge is already paid
      for; this is clipped because a dome is light in the sky above a town

@@ -1955,6 +1955,42 @@ def test_the_shoreline_is_not_snapped_to_the_march_step():
     assert len(set(round(v, 4) for v in sector)) >= 25, sorted(set(sector))
 
 
+def test_named_water_travels_as_a_bearing_because_it_cannot_be_seen():
+    """Asked to draw the rivers and coastlines on the ground, and they are
+    not there to draw.
+
+    From an eye 1.7 m up the geometric horizon is five kilometres. Of the
+    river, lake and coast vertices within range of Cartersville, none at all
+    clears the terrain in front of it; Key West manages a couple per cent
+    and Hilo a few, all of it shoreline a kilometre or two out -- where the
+    water layer already draws a better shoreline off the DEM than Natural
+    Earth's kilometre-accurate coast could. So what travels is a direction
+    and a range, which is what can be said honestly and is the question
+    somebody looking at a ridge actually has."""
+    import fb_horizon
+    prof = fb_horizon.skyline(34.1232, -84.8498)          # Cartersville, GA
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    marks = {m["name"]: m for m in prof["landmarks"]}
+    assert "Chattahoochee" in marks, sorted(marks)
+    ch = marks["Chattahoochee"]
+    assert 35 < ch["km"] < 55 and 110 < ch["az"] < 135, ch
+    assert ch["kind"] == "river"
+    # nearest first, so a close river keeps its label
+    kms = [m["km"] for m in prof["landmarks"]]
+    assert kms == sorted(kms), kms
+    # and essentially none of it is in view, which is the finding
+    seen = sum(1 for m in prof["landmarks"] if m["visible"])
+    assert seen <= 1, [m["name"] for m in prof["landmarks"] if m["visible"]]
+
+    # a lake high in the Rockies IS in view from Denver, though -- 100 km
+    # off and 900 m above the observer, which is exactly the case the
+    # viewshed exists to get right rather than to rule out
+    den = fb_horizon.skyline(39.8617, -104.6731)
+    high = [m for m in den["landmarks"] if m["visible"]]
+    assert high, [m["name"] for m in den["landmarks"]]
+
+
 def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     """The one layer here that answers an observing question directly:
     which way is it worth looking.
