@@ -3406,18 +3406,14 @@ function glint(t, o) {
     if (str < 0.02) continue;
     var wdeg = 1.5 + 7 * low;                 /* half-width in azimuth */
     var ldeg = 2 + 26 * low;                  /* reach in depression */
-    var p0 = project(b.az, 0);
-    var pw = project(b.az + wdeg / Math.max(0.2, Math.cos(b.alt * DEG)), 0);
-    var pd = project(b.az, -ldeg);
-    if (!p0[2]) continue;
-    var rx = Math.hypot(pw[0] - p0[0], pw[1] - p0[1]) || 8;
-    var ry = (pd[2] ? Math.hypot(pd[0] - p0[0], pd[1] - p0[1]) : H2) || 40;
     var tn = atmTint(b.alt);
     var col = b.kind === "sun" ? [255, 236, 180] : [226, 236, 250];
     ctx.save();
-    ctx.translate(p0[0], p0[1]);
-    ctx.scale(1, Math.max(ry / rx, 0.2));     /* a column, not a disc */
-    var g = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    /* the same local basis the light domes use, and for the same reason:
+       measured by projecting a point the full width away, the column blew
+       up whenever the body drifted toward the edge of a wide frame */
+    if (!blobBasis(b.az, 0, wdeg, -ldeg)) { ctx.restore(); continue; }
+    var g = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
     function stop(f, al) {
       return "rgba(" + Math.round(col[0] * tn[0]) + ","
              + Math.round(col[1] * tn[1]) + "," + Math.round(col[2] * tn[2])
@@ -3428,7 +3424,7 @@ function glint(t, o) {
     g.addColorStop(1, stop(1, 0));
     ctx.fillStyle = g;
     ctx.beginPath();
-    ctx.arc(0, 0, rx, 0, 6.2832);
+    ctx.arc(0, 0, 1, 0, 6.2832);
     ctx.fill();
     ctx.restore();
   }
@@ -3802,6 +3798,70 @@ function townGlowSize(town) {
   };
 }
 
+/* A SOFT BLOB OF SKY, PLACED WHERE THE PROJECTION ACTUALLY PUTS IT.
+
+   Anything drawn as a radial gradient -- a town's light dome, the glitter
+   on water -- has to become a screen ellipse, and the naive way to size one
+   is to project a point so many degrees away and measure how far it landed.
+   That works at the middle of the frame and nowhere else. A gnomonic
+   projection diverges toward the frustum edge, so the same dome measured
+   179 pixels across with the town near the centre and 3874 near the rim:
+   pan past it at a wide field and the glow balloons over the whole sky.
+
+   The local Jacobian is the honest answer. Step ONE degree in azimuth and
+   one in altitude, take the two screen vectors that come back, and use them
+   as the ellipse's basis scaled by the blob's real angular size. The result
+   tracks the projection's stretch smoothly instead of chasing its pole, and
+   it carries the rotation and shear for free -- which the old code threw
+   away by keeping only the lengths and assuming the axes were the screen's
+   own. Tilt the camera and a dome near the edge used to stay stubbornly
+   upright; now it leans with the horizon.
+
+   First order, and deliberately: a blob tens of degrees wide has no exact
+   ellipse in this projection anyway, and a soft gradient is the one thing
+   that does not care. */
+function blobBasis(az, alt, wdeg, hdeg) {
+  /* IS IT EVEN IN THE PICTURE? This is the half of it that bites hardest.
+     A gnomonic projection goes on answering long past the edge of the
+     frame -- project() only gives up at about 88 degrees off the axis --
+     and the scale runs away as it goes. So a town eighty-four degrees
+     behind the look direction still got a blob, and the blob came out ten
+     thousand pixels across, which is what floods the sky when you pan past
+     one. Inside the frame the same growth is honest: at 51 degrees off
+     axis the dome measured 2.48 times its on-axis size against the 2.52
+     that gnomonic demands.
+
+     So the cull is done on the SPHERE, where the question has a plain
+     answer, rather than on the screen where the numbers are already
+     diverging. */
+  if (MODE !== "dome") {
+    var ca = Math.cos(alt * DEG), cl = Math.cos(LOOK.alt * DEG);
+    var sep = Math.acos(Math.max(-1, Math.min(1,
+      Math.sin(alt * DEG) * Math.sin(LOOK.alt * DEG)
+      + ca * cl * Math.cos((az - LOOK.az) * DEG)))) * RAD;
+    /* The frame's half-diagonal, and nothing added for the blob's own
+       reach. A dome centred past the corner could in principle still spill
+       an edge into view -- but its centre's scale is not the scale of the
+       part that would show, and one ellipse cannot hold both: at 84 degrees
+       off axis the Jacobian is ninety times the on-axis one. Drawing it
+       from there is how a glow ten thousand pixels wide gets into a
+       fifteen-hundred pixel frame. At the corner itself the factor is under
+       five, which is the most stretch this will ever draw. */
+    var half = Math.atan(Math.tan(LOOK.fov / 2 * DEG)
+                         * Math.hypot(1, H2 / Math.max(W, 1))) * RAD;
+    if (sep > half) return false;
+  }
+  var p0 = project(az, alt);
+  if (!p0[2]) return false;
+  var pa = project(az + 1, alt), pb = project(az, alt + 1);
+  if (!pa[2] || !pb[2]) return false;
+  var ax = (pa[0] - p0[0]) * wdeg, ay = (pa[1] - p0[1]) * wdeg;
+  var bx = (pb[0] - p0[0]) * hdeg, by = (pb[1] - p0[1]) * hdeg;
+  if (Math.abs(ax * by - ay * bx) < 1e-9) return false;   /* degenerate */
+  ctx.transform(ax, ay, bx, by, p0[0], p0[1]);
+  return true;
+}
+
 function drawTownGlow(t, o, nf) {
   var h = horizonFor(o);
   if (!h || !h.towns || !h.towns.length || nf <= 0.02) return;
@@ -3816,17 +3876,9 @@ function drawTownGlow(t, o, nf) {
     /* it sits ON the skyline that way -- the light is above the town, and
        the town is behind whatever the ridge is */
     var base = Math.max(groundAt(tw.az), 0);
-    var p0 = project(tw.az, base);
-    if (!p0[2]) continue;
-    var pw = project(tw.az + g.half, base);
-    var ph = project(tw.az, base + g.high);
-    if (!pw[2] || !ph[2]) continue;
-    var rx = Math.hypot(pw[0] - p0[0], pw[1] - p0[1]) || 8;
-    var ry = Math.hypot(ph[0] - p0[0], ph[1] - p0[1]) || 8;
     ctx.save();
-    ctx.translate(p0[0], p0[1]);
-    ctx.scale(1, Math.max(ry / rx, 0.05));      /* a dome, not a disc */
-    var rg = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+    if (!blobBasis(tw.az, base, g.half, g.high)) { ctx.restore(); continue; }
+    var rg = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
     /* sodium and its LED replacements, which is what a town actually
        throws up: warm, and never quite white */
     rg.addColorStop(0, "rgba(255,186,116," + a.toFixed(3) + ")");
@@ -3834,7 +3886,7 @@ function drawTownGlow(t, o, nf) {
     rg.addColorStop(1, "rgba(255,160,96,0)");
     ctx.fillStyle = rg;
     ctx.beginPath();
-    ctx.arc(0, 0, rx, 0, 6.2832);
+    ctx.arc(0, 0, 1, 0, 6.2832);
     ctx.fill();
     ctx.restore();
   }

@@ -1301,7 +1301,17 @@ def test_one_box_leaves_the_other_alone():
     import fb_space_sky
     d = fb_space_sky.when("KVPC", "20280722", "")
     t = fb_space_sky.when("KVPC", "", "14:00")
-    assert (d.year, d.month, d.day) == (2028, 7, 22)
+    # IN THE OBSERVER'S OWN DAY, not in Greenwich's. The boxes are local --
+    # that is the whole point of resolving the location before reading them
+    # -- so a date typed against a Georgia airport has to be checked after
+    # coming back to Georgia. Compared in UTC this passed all day and failed
+    # every evening: after 8pm Eastern, local 22 July is already the 23rd at
+    # Greenwich, and the assertion was reading a UTC field.
+    import astro
+    lat, lon, _lab, _slug = astro.resolve_location("KVPC")
+    _local, tz, _name = astro.local_when(float(lat), float(lon), "20280722", "")
+    back = d.astimezone(tz)
+    assert (back.year, back.month, back.day) == (2028, 7, 22), back
     assert t is not None and t.year >= 2025
 
 
@@ -2099,6 +2109,58 @@ def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     assert domes(1789102800 + 9 * 3600, 128)[0] == 0
 
 
+def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
+    """Reported from the page: the glow changed as the camera swung round.
+
+    A gnomonic projection goes on answering long past the edge of the frame
+    -- project() only gives up near 88 degrees off axis -- and its scale
+    runs away as it goes. Sizing a dome by projecting a point its full
+    angular width away therefore worked at the middle of the picture and
+    nowhere else: measured at Atlanta from KATL, the same dome came out 162
+    pixels across with the town near the centre and 10918 with it behind
+    the camera, which is what floods a fifteen-hundred pixel frame.
+
+    Inside the picture the growth is real and must survive -- at 56 degrees
+    off axis gnomonic genuinely stretches by 2.6 -- so the test is not that
+    the size is constant. It is that the size stays in the frame's own
+    league, and that a dome whose centre is off the picture is not drawn."""
+    import math
+    import fb_horizon
+    prof = fb_horizon.skyline(33.6367, -84.4279)          # KATL
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    assert any(t["name"] == "Atlanta" for t in prof["towns"]), prof["towns"]
+    pay = dict(sky)
+    pay["observer"] = {"lat": 33.6367, "lon": -84.4279, "label": "KATL"}
+    pay["horizon"] = prof
+    page = _emit_sky(tmp_path, pay)
+
+    W = 1580
+    big = []
+    for az in (354, 340, 330, 315, 300, 285, 60, 90, 180):
+        ops = _sky_ops(page, {"t": 1789182960, "lat": 33.6367, "lon": -84.4279,
+                              "az": az, "alt": 20, "fov": 120,
+                              "mode": "horizon"}, width=W, height=830)
+        for i, o in enumerate(ops):
+            if (o["op"] != "fill" or isinstance(o["fill"], str)
+                    or not o["fill"]["stops"]):
+                continue
+            if "255,186,116" not in str(o["fill"]["stops"][0][1]):
+                continue
+            tr = None
+            for j in range(i, -1, -1):
+                if ops[j]["op"] == "transform":
+                    tr = ops[j]["args"]
+                    break
+            assert tr is not None, "a dome drawn with no basis set"
+            big.append(max(math.hypot(tr[0], tr[1]), math.hypot(tr[2], tr[3])))
+
+    assert big, "no light domes drawn at all"
+    # nothing wider than the frame it is drawn in. Before the cull the worst
+    # was seven times that.
+    assert max(big) < W, max(big)
+
+
 def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
     """The face of a ridge you can see is the face turned AWAY from the Sun
     when the Sun is behind it, and it has nothing on it but skylight. The
@@ -2439,14 +2501,16 @@ def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
         ops = _sky_ops(page, {"t": t, "lat": 37.76, "lon": -122.51,
                               "fov": 70, "az": 275, "alt": 6,
                               "mode": "horizon"})
-        # The glitter scales the canvas once per body it draws for -- but
-        # so does a low Sun's own disc, which refraction squashes into an
-        # oval. The glitter is the one drawn INSIDE the water's clip, and
-        # the bodies are all painted before the ground is.
+        # The glitter sets a transform once per body it draws for, to put
+        # its column on the local sky basis rather than on the screen's
+        # axes. The Sun's own disc scales the canvas too -- refraction
+        # squashes it into an oval -- but that is a `scale`, and it is
+        # painted before the ground is; the glitter is inside the water's
+        # clip.
         ci = next((i for i, o in enumerate(ops) if o["op"] == "clip"), None)
         if ci is None:
             return 0
-        return sum(1 for o in ops[ci:] if o["op"] == "scale")
+        return sum(1 for o in ops[ci:] if o["op"] == "transform")
 
     # 1789265549 is ten minutes before sunset at Ocean Beach: 1.4 degrees up
     low = columns(1789265549)
