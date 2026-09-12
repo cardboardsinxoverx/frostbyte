@@ -2109,6 +2109,62 @@ def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     assert domes(1789102800 + 9 * 3600, 128)[0] == 0
 
 
+def test_a_city_washes_the_whole_sky_and_takes_the_stars_with_it(tmp_path,
+                                                                sky):
+    """A dome on the horizon is the whole story only while the town is far
+    off. Stand in one -- which is what an airport inside a city means -- and
+    the scattered light fills the entire hemisphere. That is why the zenith
+    over Atlanta is grey, and why a handful of stars is all of it.
+
+    The second half is the one that matters: a washed sky is not a brighter
+    backdrop with the same field on it. Light pollution does not dim a star,
+    it raises the ground the star has to stand out from, so the faint end
+    simply goes. Two magnitudes at KATL is most of the catalogue."""
+    import fb_horizon
+
+    def page_at(lat, lon):
+        prof = fb_horizon.skyline(lat, lon)
+        if prof is None:
+            pytest.skip("the DEM did not come")
+        pay = dict(sky)
+        pay["observer"] = {"lat": lat, "lon": lon, "label": "x"}
+        pay["horizon"] = prof
+        return _emit_sky(tmp_path / ("%.3f_%.3f" % (lat, lon)), pay)
+
+    def frame(page, lat, lon):
+        ops = _sky_ops(page, {"t": 1789182960, "lat": lat, "lon": lon,
+                              "az": 354, "alt": 20, "fov": 120,
+                              "mode": "horizon"}, width=1580, height=830)
+        wash = 0.0
+        for o in ops:
+            if (o["op"] != "fillRect" or isinstance(o["fill"], str)
+                    or not o["fill"]["stops"]):
+                continue
+            c = str(o["fill"]["stops"][0][1])
+            if "255,186,126" in c:
+                # the FIRST stop is the top of the frame -- 62 degrees up
+                # here -- which is exactly the evidence wanted: the sky is
+                # lit well away from the horizon, not just banded along it
+                wash = max(wash, float(c.rsplit(",", 1)[1].rstrip(")")))
+        # the field draws its faint stars as rects, one per star
+        specks = sum(1 for o in ops if o["op"] == "rect")
+        return wash, specks
+
+    city = frame(page_at(33.6367, -84.4279), 33.6367, -84.4279)   # KATL
+    dark = frame(page_at(39.2195, -106.3164), 39.2195, -106.3164)  # KLXV
+
+    # high sky, 62 degrees up: lit over a city, near enough black over a
+    # dark site, and an order of magnitude between them
+    assert city[0] > 0.08, city
+    assert dark[0] < 0.02, dark
+    assert city[0] > dark[0] * 4, (city[0], dark[0])
+
+    # and most of the field is gone with it
+    # (these are the faint stars in THIS frame, not in the whole sky)
+    assert dark[1] > 800, dark
+    assert city[1] < dark[1] * 0.45, (city[1], dark[1])
+
+
 def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
     """Reported from the page: the glow changed as the camera swung round.
 

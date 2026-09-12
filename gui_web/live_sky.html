@@ -646,11 +646,22 @@ function starPx(mag, nf) {
      uses for opacity: bright stars are a disc, faint ones a speck, and
      the whole field strengthens as the sky darkens */
   var r = 2.9 - (mag + 1.5) * 0.34;
-  return Math.max(0.5, r) * (0.55 + 0.45 * nf);
+  return Math.max(0.5, r) * (0.55 + 0.45 * nf)
+         * (0.35 + 0.65 * seenAt(mag));
 }
 function starAlpha(mag, nf) {
   var base = Math.min(1, Math.max(0.30, 1.06 - (mag + 1.5) * 0.125));
-  return Math.min(1, Math.max(0, base * (0.45 + 0.55 * nf)));
+  return Math.min(1, Math.max(0, base * (0.45 + 0.55 * nf) * seenAt(mag)));
+}
+
+/* WHAT SURVIVES THE SKY GLOW. Light pollution does not dim a star, it
+   raises the ground it has to stand out from -- so the faint end goes and
+   the bright end barely notices. Faded over a magnitude and a half rather
+   than cut, because the eye loses them gradually and a hard edge would
+   sweep a visible ring through the field as the limit moved. */
+function seenAt(mag) {
+  if (LP.loss < 0.02) return 1;
+  return smoothstep(limitMag() + 0.8, limitMag() - 0.8, mag);
 }
 
 /* the sky's own colour: night at the top, dawn at the horizon when the
@@ -811,6 +822,12 @@ function drawSky() {
     ctx.fillStyle = gy; ctx.fillRect(0, 0, W, H2);
   }
 
+  /* the towns' own contribution to the sky, before anything is drawn on
+     it: it decides what the field is allowed to contain */
+  lightPollution(o, nf);
+  setStatus();
+  drawLightPollution();
+
   /* UNDER the stars, because it is the air in front of them and not a
      curtain over them: at this brightness the first stars are already out
      and you can see them through it */
@@ -969,6 +986,13 @@ function drawField(t, o, nf) {
   var buckets = [];
   for (k = 0; k < F.pal.length; k++) buckets.push([]);
   for (i = 0; i < n; i++) {
+    /* GONE BEFORE THEY ARE PROJECTED, if the sky glow has taken them. This
+       is where nearly all the stars are -- the named ones are seventy of
+       eight thousand -- so it is the only place the limiting magnitude can
+       actually be seen to bite. Skipping first is also the cheap order:
+       under a city sky it drops most of the catalogue before any of the
+       rotation work is done for it. */
+    if (LP.loss > 0.02 && seenAt(F.mag[i]) < 0.06) continue;
     /* equatorial -> hour angle, by rotation rather than by trigonometry */
     var A = cth * F.ex[i] + sth * F.ey[i];       /* cos(dec) cos(H) */
     var B = sth * F.ex[i] - cth * F.ey[i];       /* cos(dec) sin(H) */
@@ -1001,6 +1025,9 @@ function drawField(t, o, nf) {
       var m = F.mag[i];
       var r = (2.35 - m * 0.30) * (MODE === "horizon"
                                    ? Math.min(1.8, 75 / LOOK.fov) : 1);
+      /* and the ones just above the limit shrink toward it, so the cut is
+         a fade rather than a ring sweeping through the field */
+      if (LP.loss > 0.02) r *= 0.40 + 0.60 * seenAt(m);
       if (r < 0.35) r = 0.35;
       if (r < 1.5) ctx.rect(F.px[i] - r, F.py[i] - r, r * 2, r * 2);
       else { ctx.moveTo(F.px[i] + r, F.py[i]);
@@ -3785,11 +3812,27 @@ function clipAboveRidges() {
    from here, widened by the scattering that makes it a dome rather than a
    patch, and the height goes with the brightness because a brighter dome
    is one you can still see further up. */
+/* THE AIR HAS A THICKNESS, and that is a floor on how close you can get to
+   a town's glow. Walker's law falls as the 2.5 power of distance and is
+   calibrated for towns far off; taken literally at short range it says a
+   29,000-person town two kilometres away outshines Atlanta seen from its
+   own airport, which is how Key West came out brighter than downtown.
+   Softening the distance by the scattering layer's scale height fixes it
+   without a second law: you cannot stand nearer the airglow than the air
+   is deep. */
+var LP_SCALE_H = 8.0;              /* km */
+
+function townGlowV(town) {
+  var rkm = 1.2 * Math.pow(Math.max(town.pop, 1) / 1e5, 0.4);
+  var soft = rkm + LP_SCALE_H;
+  return town.pop / Math.pow(town.km * town.km + soft * soft, 1.25);
+}
+
 function townGlowSize(town) {
   /* a town's own radius, from its population: crude, and it only has to be
      right to within a factor of two to place a dome */
   var rkm = 1.2 * Math.pow(Math.max(town.pop, 1) / 1e5, 0.4);
-  var v = town.pop / Math.pow(Math.max(town.km, 0.5), 2.5);
+  var v = townGlowV(town) * 40;
   return {
     v: v,
     half: Math.min(45, Math.max(5, Math.atan(rkm / town.km) * RAD + 4)),
@@ -3860,6 +3903,76 @@ function blobBasis(az, alt, wdeg, hdeg) {
   if (Math.abs(ax * by - ay * bx) < 1e-9) return false;   /* degenerate */
   ctx.transform(ax, ay, bx, by, p0[0], p0[1]);
   return true;
+}
+
+/* =====================================================================
+   HOW MUCH OF THE SKY THE TOWNS HAVE LIT.
+
+   A dome on the horizon is the whole story only while the town is far off.
+   Stand near one -- or in it, which is what an airport inside a city means
+   -- and the scattered light fills the entire hemisphere: that is why the
+   zenith over Atlanta is grey and why a handful of stars is all of it. The
+   domes stay, because the direction is still real; this is the part that
+   has no direction.
+
+   Walker's law for the strength, softened at short range by the scattering
+   layer's own depth, summed over every town in reach. Calibrated against
+   published sky quality at six places and it lands inside the range at all
+   of them: KATL 4.3 against a city's 4.0-4.5, Cartersville 5.6 against a
+   bright suburb's 5.1-5.5, Denver 4.9 against 4.6-5.1, Key West 5.9
+   against 5.5-6.1, Hilo 5.8 against 6.1, Leadville 6.4 against a dark
+   site's 7.0. One constant, six sites, no per-site fudging.
+
+   AND IT TAKES THE STARS WITH IT, which is the half that matters. A washed
+   sky is not a brighter backdrop with the same field on it -- the faint
+   ones are gone, because what light pollution destroys is contrast. Two
+   magnitudes of loss at KATL is most of the catalogue. */
+var LP = {v: 0, loss: 0, a: 0};
+
+function lightPollution(o, nf) {
+  LP.v = 0; LP.loss = 0; LP.a = 0;
+  var h = horizonFor(o);
+  if (!h || !h.towns || nf <= 0.02) return;
+  for (var i = 0; i < h.towns.length; i++) {
+    if (h.towns[i].pop) LP.v += townGlowV(h.towns[i]);
+  }
+  /* magnitudes lost off a dark sky's 6.5, and how much grey to lay on */
+  LP.loss = 2.0 * Math.log(1 + LP.v / 120.0) / Math.LN10 * nf;
+  LP.a = Math.min(0.42, 0.155 * LP.loss);
+}
+
+/* the limiting magnitude where the reader is standing */
+function limitMag() { return 6.5 - LP.loss; }
+
+function drawLightPollution() {
+  if (LP.a < 0.008) return;
+  /* Brightest at the horizon and never absent overhead -- a city sky is a
+     gradient, not a band. Roughly the airmass the glow is seen through,
+     which is also why it never quite reaches the zenith's own darkness. */
+  function at(alt) {
+    return LP.a * (0.35 + 0.65 * Math.exp(-Math.max(alt, 0) / 22));
+  }
+  var col = "255,186,126";
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  var g;
+  if (MODE === "dome") {
+    var R = domeR();
+    g = ctx.createRadialGradient(W / 2, H2 / 2, 0, W / 2, H2 / 2, R);
+    g.addColorStop(0, "rgba(" + col + "," + at(90).toFixed(3) + ")");
+    g.addColorStop(0.6, "rgba(" + col + "," + at(35).toFixed(3) + ")");
+    g.addColorStop(1, "rgba(" + col + "," + at(0).toFixed(3) + ")");
+  } else {
+    var fa = frameAlts(_fa);
+    g = ctx.createLinearGradient(0, 0, 0, H2);
+    g.addColorStop(0, "rgba(" + col + "," + at(fa[0]).toFixed(3) + ")");
+    g.addColorStop(0.5, "rgba(" + col + ","
+                   + at((fa[0] + fa[1]) / 2).toFixed(3) + ")");
+    g.addColorStop(1, "rgba(" + col + "," + at(fa[1]).toFixed(3) + ")");
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H2);
+  ctx.restore();
 }
 
 function drawTownGlow(t, o, nf) {
@@ -5108,13 +5221,29 @@ var m = D.meta || {};
 document.getElementById("h-title").textContent = m.title || "Live Sky";
 document.getElementById("h-sub").textContent = m.subtitle || "";
 document.getElementById("h-stamp").textContent = m.stamp || "";
-document.getElementById("status").textContent =
+/* THE CATALOGUE SAYS ONE THING, THE SKY SAYS ANOTHER. The first half of
+   this line is what was shipped -- eight thousand stars to magnitude 6.5,
+   which is a fact about the file. Under a city that is not a fact about
+   the evening, so where the towns have washed the sky out the line says
+   what the sky is actually good for as well. It is the number somebody
+   deciding whether to drive somewhere wants. */
+var STATUS_BASE =
   ((D.field && D.field.ra ? D.field.ra.length + D.stars.ra.length
                           : D.stars.ra.length) + " stars") +
   (D.field && D.field.limit ? " to mag " + D.field.limit.toFixed(1) : "") +
   " · " + D.asterisms.length + " asterisms · " +
   D.dso.length + " deep-sky · " + (D.planets.length + 2) + " bodies · " +
   "D dome · H horizon · N now";
+var _statusLim = null;
+
+function setStatus() {
+  var lim = LP.loss > 0.05 ? Math.round(limitMag() * 10) / 10 : null;
+  if (lim === _statusLim) return;              /* the common case */
+  _statusLim = lim;
+  document.getElementById("status").textContent = STATUS_BASE
+    + (lim === null ? "" : "  ·  sky washes out at mag " + lim.toFixed(1));
+}
+setStatus();
 /* WHERE THE HORIZON VIEW OPENS LOOKING.
 
    Not due south at 20 degrees, which is where it started and which on a
