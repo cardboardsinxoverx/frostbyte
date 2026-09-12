@@ -2417,7 +2417,22 @@ function drawBodies(t, o) {
   for (var i = 0; i < B.length; i++) {
     var b = B[i];
     b.r = 26;                        /* a body is a big, forgiving target */
-    if (b.alt < -2) { PICKS.push(b); continue; }
+    /* ON THE SKY IS NOT THE SAME AS IN THE PICTURE.
+
+       A body below the horizon went into PICKS and one merely outside the
+       frustum did not, so the card answered "Not on the sky just now" for a
+       Moon seventy-nine degrees up -- the reader had panned away from it,
+       and the page told them it was gone. It is listed under UP NOW in the
+       same panel at the same moment, which is how the two halves of one
+       card came to contradict each other.
+
+       Everything the observer has goes in the list; only the DRAWING is
+       skipped. `shown` stays false so the click test and the selection ring
+       still ignore what is not on screen -- they guard on it -- while the
+       card can say where the thing actually is. */
+    b.shown = 0; b._px = null;
+    PICKS.push(b);
+    if (b.alt < -2) continue;
     var p = project(b.az, b.alt);
     if (!p[2]) continue;
     var r = bodyRadius(b, E);

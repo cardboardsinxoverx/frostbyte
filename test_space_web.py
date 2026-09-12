@@ -2109,6 +2109,50 @@ def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     assert domes(1789102800 + 9 * 3600, 128)[0] == 0
 
 
+def test_a_body_out_of_frame_is_still_on_the_sky(tmp_path, sky):
+    """Reported as losing the Moon while panning.
+
+    A body BELOW the horizon went into the pick list and one merely outside
+    the frustum did not, so the card answered "Not on the sky just now" for
+    a Moon eighty degrees up -- while the same panel listed it under UP NOW
+    in the same breath. Panning away from something is not the same as it
+    setting, and the card has to be able to tell the reader which.
+
+    The stale half matters as much: `shown` and the remembered screen point
+    were set when a body was drawn and never cleared when it left, so a
+    body that had scrolled out of frame kept a click target and a selection
+    ring at wherever it used to be."""
+    page = _emit_sky(tmp_path, sky)
+
+    def moon(az, alt):
+        st = _ask_page(page, {"t": 1789182960, "lat": 33.6367, "lon": -84.4279,
+                              "az": az, "alt": alt, "fov": 60,
+                              "mode": "horizon"})
+        return st
+
+    # aimed at the Moon, and then a half turn away from it
+    at = _ask_page(page, {"t": 1789182960, "lat": 33.6367, "lon": -84.4279,
+                          "at": "moon", "fov": 60, "mode": "horizon"})
+    m = at.get("moon") or {}
+    assert m, at
+    # whatever the camera is doing, the observer's own facts do not change
+    away = _ask_page(page, {"t": 1789182960, "lat": 33.6367, "lon": -84.4279,
+                            "az": (m["az"] + 180) % 360, "alt": 5, "fov": 60,
+                            "mode": "horizon"})
+    a2 = away.get("moon") or {}
+    assert a2, away
+    assert abs(a2["alt"] - m["alt"]) < 1e-6, (m["alt"], a2["alt"])
+    assert abs(a2["az"] - m["az"]) < 1e-6, (m["az"], a2["az"])
+
+    # and the page says so in its source: everything goes in the list, only
+    # the drawing is skipped, and the screen point is cleared each frame
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    assert "b.shown = 0; b._px = null;\n    PICKS.push(b);" in src
+    assert "if (b.alt < -2) continue;" in src
+
+
 def test_a_city_washes_the_whole_sky_and_takes_the_stars_with_it(tmp_path,
                                                                 sky):
     """A dome on the horizon is the whole story only while the town is far
