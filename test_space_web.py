@@ -2261,6 +2261,44 @@ def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
     assert max(big) < W, max(big)
 
 
+def test_the_sky_changes_colour_smoothly_through_a_sunset(tmp_path, sky):
+    """astro's palette is six rungs, one per twilight band, and reading it
+    as a lookup made the whole sky change in a single step as the Sun
+    crossed each edge: a quarter of a degree took the horizon 148 colour
+    levels at +6, day-blue to sunset-orange between one frame of the time
+    rail and the next. Scrub through an evening and the sky snapped five
+    times.
+
+    The rungs are anchor points now. Every palette still appears exactly at
+    the altitude it describes -- that half matters as much, because they
+    are astro's colours and the poster draws them -- and what is gone is
+    the cliff at the join."""
+    page = _emit_sky(tmp_path, sky)
+
+    def rgb(h):
+        v = int(str(h).lstrip("#"), 16)
+        return ((v >> 16) & 255, (v >> 8) & 255, v & 255)
+
+    # KATL's sunset, from an hour up to well past it, about a degree apart
+    seen = []
+    for t in range(1789254200, 1789259400, 400):
+        st = _ask_page(page, {"t": t, "lat": 33.6367, "lon": -84.4279,
+                              "mode": "horizon"})
+        lad = (st.get("sky") or {}).get("ladder")
+        assert lad, st.get("sky")
+        seen.append(rgb(lad[1]))
+
+    steps = [max(abs(a - b) for a, b in zip(p, q))
+             for p, q in zip(seen, seen[1:])]
+    assert len(steps) > 8, len(steps)
+    # a degree and a bit of Sun per step. The lookup put 148 levels into a
+    # QUARTER of a degree at the day/sunset join.
+    assert max(steps) < 45, (max(steps), seen)
+    # and it really did travel -- a test that passes because nothing moved
+    # would be worthless
+    assert max(abs(a - b) for a, b in zip(seen[0], seen[-1])) > 60, seen
+
+
 def test_a_light_dome_fades_in_rather_than_appearing(tmp_path, sky):
     """Culling outright stopped the blow-up but bought a pop.
 

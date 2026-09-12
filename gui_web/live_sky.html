@@ -664,15 +664,52 @@ function seenAt(mag) {
   return smoothstep(limitMag() + 0.8, limitMag() - 0.8, mag);
 }
 
-/* the sky's own colour: night at the top, dawn at the horizon when the
-   Sun is near it -- the dome's twilight annuli, made into a gradient */
+/* THE SKY'S OWN COLOUR: night at the top, dawn at the horizon when the Sun
+   is near it -- the dome's twilight annuli, made into a gradient.
+
+   ANNULI ARE BANDS AND THE SKY IS NOT. astro's palette is six rungs, one
+   per twilight band, and reading it as a lookup made the whole sky change
+   in a single step as the Sun crossed each edge: a quarter of a degree of
+   Sun took the horizon 148 colour levels at +6, day-blue to sunset-orange
+   between one frame of the time rail and the next. Scrub through an evening
+   and the sky snapped five times.
+
+   So the rungs are anchor points now and the ladder is read between them.
+   Every palette still appears exactly, at the altitude it describes; what
+   is gone is the cliff at the join. Where the anchors sit is the one
+   judgement here: the sunset rung is pinned at +1 rather than the middle of
+   its old band, because the horizon's orange peaks with the Sun ON it and
+   the blend has to be at its warmest there rather than a degree and a half
+   up. */
+var SKY_RUNGS = [
+  [10, "#5f97c9", "#a9c8e2"],      /* full day        */
+  [1, "#2d5f8f", "#d08a4e"],       /* low sun         */
+  [-4, "#15304f", "#7a4a56"],      /* civil           */
+  [-9, "#0c1e35", "#2b3a56"],      /* nautical        */
+  [-15, "#070f1f", "#12203a"],     /* astronomical    */
+  [-20, "#04060d", "#080e1a"]      /* night           */
+];
+
+function mixHex(a, b, w) {
+  var x = hex2rgb(a), y = hex2rgb(b);
+  return rgb2hex([x[0] + (y[0] - x[0]) * w, x[1] + (y[1] - x[1]) * w,
+                  x[2] + (y[2] - x[2]) * w]);
+}
+
 function skyLadder(a) {
-  if (a > 6) return ["#5f97c9", "#a9c8e2"];        /* full day */
-  if (a > 0) return ["#2d5f8f", "#d08a4e"];        /* low sun */
-  if (a > -6) return ["#15304f", "#7a4a56"];       /* civil */
-  if (a > -12) return ["#0c1e35", "#2b3a56"];      /* nautical */
-  if (a > -18) return ["#070f1f", "#12203a"];      /* astronomical */
-  return ["#04060d", "#080e1a"];                   /* night */
+  var last = SKY_RUNGS.length - 1;
+  if (a >= SKY_RUNGS[0][0]) return [SKY_RUNGS[0][1], SKY_RUNGS[0][2]];
+  if (a <= SKY_RUNGS[last][0]) {
+    return [SKY_RUNGS[last][1], SKY_RUNGS[last][2]];
+  }
+  for (var i = 0; i < last; i++) {
+    var hi = SKY_RUNGS[i], lo = SKY_RUNGS[i + 1];
+    if (a <= hi[0] && a >= lo[0]) {
+      var w = (hi[0] - a) / (hi[0] - lo[0]);
+      return [mixHex(hi[1], lo[1], w), mixHex(hi[2], lo[2], w)];
+    }
+  }
+  return [SKY_RUNGS[last][1], SKY_RUNGS[last][2]];
 }
 /* WHERE THE TWO ENDS OF THE GRADIENT ARE ACTUALLY LOOKING.
 
