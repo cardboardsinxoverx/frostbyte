@@ -747,7 +747,10 @@ def _sky_ops(html_path, opts, width=1280, height=760):
                     : {stops: (o.fill && o.fill.stops) || [],
                        args: (o.fill && o.fill.args) || [],
                        kind: (o.fill && o.fill.kind) || ''},
-              stroke: typeof o.stroke === 'string' ? o.stroke : 'gradient'};
+              stroke: typeof o.stroke === 'string' ? o.stroke : 'gradient',
+              // the pen's width, which is how a test names a stroke whose
+              // COLOUR is computed from the hour and so cannot be quoted
+              lw: o.lw};
     })));
     """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
            json.dumps(opts))
@@ -755,6 +758,16 @@ def _sky_ops(html_path, opts, width=1280, height=760):
                          timeout=180)
     assert res.returncode == 0, res.stderr[-3000:]
     return json.loads(res.stdout)
+
+
+def _skyline(ops):
+    """Where the skyline outline is in a frame's ops.
+
+    Its COLOUR used to be a fixed pale green a test could quote. It is the
+    airlight now -- so it changes with the hour, which is the whole point of
+    the change -- and the 1.5 px pen is what still names it."""
+    return next(i for i, o in enumerate(ops)
+                if o["op"] == "stroke" and o["lw"] == 1.5)
 
 
 def _with_horizon(sky, lat, lon, sea, sea_far, alt=-0.08):
@@ -2051,6 +2064,134 @@ def test_named_water_travels_as_a_bearing_because_it_cannot_be_seen():
     assert high, [m["name"] for m in den["landmarks"]]
 
 
+def _when_sun_is(sky, lat, lon, deg):
+    """The instant in the payload's own window when the Sun is `deg` up and
+    sinking. Hardcoding a timestamp would pin the test to the day it was
+    written; the payload is rebuilt every morning."""
+    import ephem
+    import math
+    ck = sky["clock"]
+    o = ephem.Observer()
+    o.pressure = 0                      # geometric, as the page is
+    o.lat, o.lon = str(lat), str(lon)
+    sun = ephem.Sun()
+    best, gap = None, 1e9
+    for i in range(0, int(ck["n"] * ck["step"]), 120):
+        t = ck["t0"] + i
+        o.date = ephem.Date(datetime.fromtimestamp(t, timezone.utc)
+                            .replace(tzinfo=None))
+        sun.compute(o)
+        a = math.degrees(float(sun.alt))
+        if abs(a - deg) < gap:
+            best, gap = t, abs(a - deg)
+    assert gap < 0.2, (deg, gap)
+    return best
+
+
+def test_the_earths_shadow_edge_is_a_penumbra_measured_in_degrees(tmp_path, sky):
+    """The other reported artefact, and the unit it was wrong in.
+
+    The Sun is half a degree wide and the air scatters what gets past it,
+    so the top of the Earth's shadow is a penumbra a couple of degrees
+    deep, not a line. That was written as a FRACTION of the belt -- and the
+    belt grows as the Sun sinks, so the fraction made the edge sharpest at
+    the hour the shadow is shortest and most visible. Three degrees down it
+    put a fifty level step into eight pixels: a hard band ruled across the
+    sky above the horizon, which is what got reported.
+
+    The width is a width in the sky, so it is asserted in degrees. Its
+    FRACTION of the band has to change between these two frames, or it is
+    the old bug written a second time."""
+    import math
+
+    def penumbra(deg):
+        t = _when_sun_is(sky, 33.64, -84.43, deg)
+        page = _emit_sky(tmp_path / ("s%d" % abs(round(deg * 10))),
+                         _with_horizon(sky, 33.64, -84.43,
+                                       [None] * 360, [None] * 360))
+        # away from the Sun, where the shadow's edge is legible at all
+        import ephem
+        o = ephem.Observer()
+        o.pressure = 0
+        o.lat, o.lon = "33.64", "-84.43"
+        o.date = ephem.Date(datetime.fromtimestamp(t, timezone.utc)
+                            .replace(tzinfo=None))
+        sun = ephem.Sun()
+        sun.compute(o)
+        anti = (math.degrees(float(sun.az)) + 180) % 360
+        ops = _sky_ops(page, {"t": t, "lat": 33.64, "lon": -84.43,
+                              "az": anti, "alt": 6, "fov": 60,
+                              "mode": "horizon"})
+        band = -math.degrees(float(sun.alt)) + 3.5          # top + BELT_DEG
+        for op in ops:
+            if op["op"] != "fill" or isinstance(op["fill"], str):
+                continue
+            st = op["fill"]["stops"]
+            if len(st) < 5 or "38,48,82" not in str(st[0][1]):
+                continue
+            # from the last of the blue to the first of the pink: the ramp
+            wide = float(st[3][0]) - float(st[1][0])
+            return wide, wide * band
+        raise AssertionError("no shadow gradient at a Sun of %.1f" % deg)
+
+    shallow_f, shallow_deg = penumbra(-2.0)
+    deep_f, deep_deg = penumbra(-6.5)
+    assert abs(shallow_deg - 2.0) < 0.25, shallow_deg
+    assert abs(deep_deg - 2.0) < 0.25, deep_deg
+    # and the same width really is a different slice of the two bands
+    assert shallow_f > deep_f * 1.4, (shallow_f, deep_f)
+
+
+def test_a_city_lights_the_ground_it_stands_on(tmp_path, sky):
+    """The reported seam, and why it was there.
+
+    A city's glow was laid on the SKY and nowhere else. So at night the air
+    over Atlanta went warm brown while the ground under it stayed the black
+    it would be in open country, and the two met in a hard dark line along
+    the horizon -- the city lighting everything except the thing it stands
+    on. Three surfaces take the wash now: the ground's own ambient, the
+    airlight the far ranks fade into, and the skyline outline, which used
+    to be a fixed pale green chosen for a daylight frame and at night was
+    the brightest thing in the picture."""
+    def frame(towns):
+        pay = _with_horizon(sky, 33.64, -84.43, [None] * 360, [None] * 360,
+                            alt=[0.6] * 360)
+        pay["horizon"]["towns"] = towns
+        page = _emit_sky(tmp_path / ("t%d" % len(towns)), pay)
+        return _sky_ops(page, {"t": 1789102800, "lat": 33.64, "lon": -84.43,
+                               "az": 155, "alt": 9, "fov": 100,
+                               "mode": "horizon"})
+
+    def luma(h):
+        v = int(str(h).lstrip("#"), 16)
+        return (0.299 * ((v >> 16) & 255) + 0.587 * ((v >> 8) & 255)
+                + 0.114 * (v & 255))
+
+    def ground(ops):
+        """(far rank, near ground, the skyline pen) as lumas."""
+        line = _skyline(ops)
+        ranks = [o for o in ops[:line] if o["op"] == "fill"
+                 and not isinstance(o["fill"], str) and o["fill"]["stops"]][-2:]
+        assert len(ranks) == 2, len(ranks)
+        pen = ops[line]["stroke"]
+        rgb = [int(v) for v in pen[pen.index("(") + 1:pen.rindex(",")].split(",")]
+        return (luma(ranks[0]["fill"]["stops"][0][1]),
+                luma(ranks[1]["fill"]["stops"][0][1]),
+                0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
+
+    dark = ground(frame([]))
+    city = ground(frame([{"name": "Atlanta", "pop": 4.5e6, "km": 6.0,
+                          "az": 155.0, "visible": False}]))
+    # the air the far ridges fade into is the air that is really there
+    assert city[0] > dark[0] + 25, (dark, city)
+    # and the ground itself is lit, not just the sky over it
+    assert city[1] > dark[1] + 10, (dark, city)
+    # the skyline pen follows the hour instead of being quoted at it, and
+    # it cannot be the brightest thing in a night frame any more
+    assert city[2] > dark[2] + 15, (dark, city)
+    assert dark[2] < 90, dark
+
+
 def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     """The one layer here that answers an observing question directly:
     which way is it worth looking.
@@ -2366,8 +2507,7 @@ def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
                               "mode": "horizon"})
         # the ranks are the gradient fills before the skyline outline; the
         # farthest goes down first and is the one carrying Mauna Loa
-        line = next(i for i, o in enumerate(ops) if o["op"] == "stroke"
-                    and o["stroke"] == "rgba(150,190,175,.55)")
+        line = _skyline(ops)
         # the ranks are the LAST of them: the sky, the bodies and the
         # Earth's shadow all fill with gradients too, and all come first
         n = len(prof["ridges"])
@@ -2790,8 +2930,7 @@ def test_the_far_ranks_are_hazier_and_go_down_first(tmp_path, sky):
 
     # the ranks are the gradient fills immediately before the skyline
     # outline -- the sky and the bodies use gradients too
-    line = next(i for i, o in enumerate(ops)
-                if o["op"] == "stroke" and o["stroke"] == "rgba(150,190,175,.55)")
+    line = _skyline(ops)
     ranks = [o for o in ops[:line] if o["op"] == "fill"
              and not isinstance(o["fill"], str) and o["fill"]["stops"]][-2:]
     assert len(ranks) == 2, len(ranks)
