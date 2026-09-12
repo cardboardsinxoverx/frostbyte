@@ -3454,7 +3454,9 @@ function glint(t, o) {
     /* the same local basis the light domes use, and for the same reason:
        measured by projecting a point the full width away, the column blew
        up whenever the body drifted toward the edge of a wide frame */
-    if (!blobBasis(b.az, 0, wdeg, -ldeg)) { ctx.restore(); continue; }
+    var gfade = blobBasis(b.az, 0, wdeg, -ldeg);
+    if (!gfade) { ctx.restore(); continue; }
+    str *= gfade;
     var g = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
     function stop(f, al) {
       return "rgba(" + Math.round(col[0] * tn[0]) + ","
@@ -3878,7 +3880,11 @@ function townGlowSize(town) {
    First order, and deliberately: a blob tens of degrees wide has no exact
    ellipse in this projection anyway, and a soft gradient is the one thing
    that does not care. */
+var BLOB_FADE = 11;                /* degrees of fade either side of the edge */
+var BLOB_MAX_SCALE = 8;            /* times the on-axis scale, at most */
+
 function blobBasis(az, alt, wdeg, hdeg) {
+  var fade = 1;
   /* IS IT EVEN IN THE PICTURE? This is the half of it that bites hardest.
      A gnomonic projection goes on answering long past the edge of the
      frame -- project() only gives up at about 88 degrees off the axis --
@@ -3907,17 +3913,39 @@ function blobBasis(az, alt, wdeg, hdeg) {
        five, which is the most stretch this will ever draw. */
     var half = Math.atan(Math.tan(LOOK.fov / 2 * DEG)
                          * Math.hypot(1, H2 / Math.max(W, 1))) * RAD;
-    if (sep > half) return false;
+    /* FADED ACROSS THE EDGE, NOT CUT AT IT. Culling outright stopped the
+       blow-up but bought a pop: panning from WNW to NW at Atlanta, the
+       city's dome went from absent at 69 degrees off axis to full at 43,
+       and appeared between one frame and the next. A blob is a soft thing
+       and can leave the picture the way it looks -- gradually. */
+    fade = smoothstep(half + BLOB_FADE, half - BLOB_FADE, sep);
+    if (fade <= 0.012) return 0;
   }
   var p0 = project(az, alt);
-  if (!p0[2]) return false;
+  if (!p0[2]) return 0;
   var pa = project(az + 1, alt), pb = project(az, alt + 1);
-  if (!pa[2] || !pb[2]) return false;
+  if (!pa[2] || !pb[2]) return 0;
   var ax = (pa[0] - p0[0]) * wdeg, ay = (pa[1] - p0[1]) * wdeg;
   var bx = (pb[0] - p0[0]) * hdeg, by = (pb[1] - p0[1]) * hdeg;
-  if (Math.abs(ax * by - ay * bx) < 1e-9) return false;   /* degenerate */
+  if (Math.abs(ax * by - ay * bx) < 1e-9) return 0;      /* degenerate */
+  /* AND THE STRETCH IS BOUNDED, which is what makes the fade affordable.
+     A blob still fading out past the corner sits where the projection's
+     scale is running away -- fourteen times the on-axis one by the time
+     the fade is done -- so without a ceiling the last invisible frames
+     would be the most expensive ones drawn. At the corner itself gnomonic
+     asks for 4.8, so a ceiling of eight is clear of everything the reader
+     actually sees and only bites where the blob is already going. */
+  if (MODE !== "dome") {
+    var perDeg = Math.max(Math.hypot(pa[0] - p0[0], pa[1] - p0[1]),
+                          Math.hypot(pb[0] - p0[0], pb[1] - p0[1]));
+    var cap = (W / 2) / Math.tan(LOOK.fov / 2 * DEG) * DEG * BLOB_MAX_SCALE;
+    if (perDeg > cap) {
+      var k = cap / perDeg;
+      ax *= k; ay *= k; bx *= k; by *= k;
+    }
+  }
   ctx.transform(ax, ay, bx, by, p0[0], p0[1]);
-  return true;
+  return fade;
 }
 
 /* =====================================================================
@@ -4005,7 +4033,10 @@ function drawTownGlow(t, o, nf) {
        the town is behind whatever the ridge is */
     var base = Math.max(groundAt(tw.az), 0);
     ctx.save();
-    if (!blobBasis(tw.az, base, g.half, g.high)) { ctx.restore(); continue; }
+    var fade = blobBasis(tw.az, base, g.half, g.high);
+    if (!fade) { ctx.restore(); continue; }
+    a *= fade;
+    if (a < 0.008) { ctx.restore(); continue; }
     var rg = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
     /* sodium and its LED replacements, which is what a town actually
        throws up: warm, and never quite white */

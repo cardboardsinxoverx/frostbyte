@@ -2261,6 +2261,45 @@ def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
     assert max(big) < W, max(big)
 
 
+def test_a_light_dome_fades_in_rather_than_appearing(tmp_path, sky):
+    """Culling outright stopped the blow-up but bought a pop.
+
+    Panning from WNW toward NW at KATL, Atlanta's dome sits 69 degrees off
+    axis at one end and 43 at the other, and the hard cut at the frame's
+    half-diagonal put it from absent to full between two frames: a
+    one-degree step of 0.288 in the glow's own alpha. A blob is a soft
+    thing and can leave a picture the way it looks -- gradually."""
+    import fb_horizon
+    prof = fb_horizon.skyline(33.6367, -84.4279)
+    if prof is None:
+        pytest.skip("the DEM did not come")
+    pay = dict(sky)
+    pay["observer"] = {"lat": 33.6367, "lon": -84.4279, "label": "KATL"}
+    pay["horizon"] = prof
+    page = _emit_sky(tmp_path, pay)
+
+    peaks = []
+    for az in range(288, 322, 2):
+        ops = _sky_ops(page, {"t": 1790756040, "lat": 33.6367, "lon": -84.4279,
+                              "az": az, "alt": 20, "fov": 120,
+                              "mode": "horizon"}, width=1580, height=830)
+        pk = 0.0
+        for o in ops:
+            if (o["op"] != "fill" or isinstance(o["fill"], str)
+                    or not o["fill"]["stops"]):
+                continue
+            c = str(o["fill"]["stops"][0][1])
+            if "255,186,116" in c:
+                pk = max(pk, float(c.split(",")[3].rstrip(")")))
+        peaks.append(pk)
+
+    assert max(peaks) > 0.1, peaks           # something actually faded in
+    steps = [abs(b - a) for a, b in zip(peaks, peaks[1:])]
+    # two degrees of pan, so twice the per-degree budget; the hard cut put
+    # 0.288 into a single degree
+    assert max(steps) < 0.10, (max(steps), peaks)
+
+
 def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
     """The face of a ridge you can see is the face turned AWAY from the Sun
     when the Sun is behind it, and it has nothing on it but skylight. The

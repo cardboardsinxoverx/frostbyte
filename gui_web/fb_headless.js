@@ -183,6 +183,10 @@ El.prototype.querySelectorAll = function (sel) { return this._doc.querySelectorA
  * their own known ids, so a real parser buys nothing here. Anything asked
  * for and not found is created on demand, which keeps the stub from having
  * to track markup edits. */
+/* every canvas made with createElement, so reset() can reach the ones no
+   id points at -- the glyph raster in particular */
+var offscreens = [];
+
 function Doc(html) {
   this._by = {};
   this._all = [];
@@ -216,7 +220,11 @@ Doc.prototype.get = function (id) {
   return this._by[id];
 };
 Doc.prototype.getElementById = function (id) { return this._by[id] || null; };
-Doc.prototype.createElement = function (tag) { return new El(tag, this); };
+Doc.prototype.createElement = function (tag) {
+  var el = new El(tag, this);
+  if (String(tag).toLowerCase() === "canvas") offscreens.push(el);
+  return el;
+};
 Doc.prototype.querySelectorAll = function (sel) {
   var out = [];
   this._attr.forEach(function (a) {
@@ -379,6 +387,23 @@ function run(html, opts) {
     ops: function (id) {
       var el = doc.getElementById(id);
       return (el._ctx || {ops: []}).ops;
+    },
+    // FORGET EVERY MARK SO FAR, on every canvas there is.
+    //
+    // A test that repaints in a loop -- panning a camera through a sweep of
+    // bearings, stepping a clock -- accumulates the whole history, and the
+    // history is the expensive part: seventy frames of a sky page is a
+    // gigabyte and node stops. Clearing the one canvas under test is not
+    // enough either, because the glyph raster the Sun and Moon are drawn
+    // through is an offscreen of its own and nothing names it.
+    reset: function () {
+      Object.keys(doc._by).forEach(function (k) {
+        var el = doc._by[k];
+        if (el && el._ctx) el._ctx.ops.length = 0;
+      });
+      offscreens.forEach(function (el) {
+        if (el._ctx) el._ctx.ops.length = 0;
+      });
     },
     click: function (sel) {
       var el = doc.querySelector(sel);
