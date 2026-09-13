@@ -1022,3 +1022,189 @@ def test_the_globe_and_the_dashboard_have_no_local_clock(win, no_real_builds):
         assert len(_BUILDS) == n, "the globe rebuilt for a date"
     finally:
         win.astro_date.setText("")
+
+
+# ---------------------------------------------------------------------------
+# A page's own errors reach the Engine log.
+#
+# The live sky lost its ground, its planets and its compass to one refused
+# gradient stop, and nothing anywhere said so: QWebEnginePage drops console
+# output unless a subclass asks for it. make_web_view's page asks, and an
+# error lands at WARNING with the page and line, so the next "the X doesn't
+# appear at times" comes with a stack instead of a screenshot.
+# ---------------------------------------------------------------------------
+def test_a_page_error_reaches_the_engine_log(win, caplog):
+    """The panel's OWN page, not a hand-made one and not the override
+    called by hand: the engine has to dispatch the virtual, the level has
+    to map, and the same failure every frame has to land in the log once.
+
+    Driving the page the tab already owns is also what keeps this test from
+    leaving an orphan behind -- a QWebEnginePage that outlives the shared
+    profile takes the interpreter down at exit."""
+    import logging
+    from PyQt6.QtCore import QEventLoop, QTimer
+    _goto(win)
+    panel = win._sky_panel
+    page = panel._page
+    assert isinstance(page, G._FBWebPage), \
+        "the tab's page is not the one that logs"
+    html = ("<html><body><script>"
+            "console.error('live sky: the bodies layer failed and was skipped');"
+            "console.error('live sky: the bodies layer failed and was skipped');"
+            "console.info('chatter');"
+            "console.error('a second, different failure');"
+            "</script></body></html>")
+    with caplog.at_level(logging.DEBUG):
+        loop = QEventLoop()
+        panel._view.loadFinished.connect(lambda _ok: loop.quit())
+        QTimer.singleShot(15000, loop.quit)
+        page.setHtml(html)
+        loop.exec()
+        # console output arrives on the render process's own clock; give it
+        # a few turns after the load has finished
+        t = QTimer(); t.setSingleShot(True); t.timeout.connect(loop.quit)
+        t.start(600); loop.exec()
+    warn = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warn) == 2, warn
+    assert "bodies layer failed" in warn[0] and "page:1" in warn[0], warn
+    assert "second, different failure" in warn[1], warn
+    # the repeat and the narration stay out of the way, but are still traced
+    debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any("bodies layer failed" in m for m in debug), debug
+    assert any("chatter" in m for m in debug), debug
+
+
+# ---------------------------------------------------------------------------
+# What the panel does when a build ends badly, lands late, or is asked for
+# again -- the three ways the tab could show one thing and say another.
+# ---------------------------------------------------------------------------
+def test_a_killed_builder_is_reported_not_dereferenced(win, tmp_path):
+    """A process that is KILLED emits errorOccurred (Crashed) and then
+    finished(). The first must leave the guard alone -- or the second finds
+    the process already released and dereferences None inside a Qt slot,
+    which is an abort. fb_limits' memory kill is SIGKILL, so this is the
+    ordinary end of a build that outgrows its lane."""
+    _goto(win)
+    panel = win._sky_panel
+    panel._proc = QProcess(panel)
+    panel._pending = None
+    panel._out = ""
+    panel._failed_to_start(QProcess.ProcessError.Crashed)
+    assert panel._proc is not None, "a crash released the guard early"
+    panel._done(9, "sky", str(tmp_path), QProcess.ExitStatus.CrashExit)
+    assert panel._proc is None
+    assert "killed" in panel.status.text(), panel.status.text()
+    # the other order -- FailedToStart released it, then finished() arrived
+    # anyway on some platform -- must not raise either
+    panel._done(0, "sky", str(tmp_path), QProcess.ExitStatus.NormalExit)
+    assert "failed" in panel.status.text(), panel.status.text()
+
+
+def test_a_finished_build_lands_only_on_the_page_still_asked_for(win, tmp_path):
+    """Click Space weather, then Live Sky while it builds: the sky is on
+    screen when the dashboard finishes. The dashboard is KEPT for its next
+    ask, not put over the sky the reader is looking at."""
+    _goto(win)
+    panel = win._sky_panel
+    out = tmp_path / "space"
+    out.mkdir()
+    (out / "space_wx.html").write_text("<html></html>")
+    loads = []
+    real = panel._load
+    panel._load = lambda *a: loads.append(a[1])
+    try:
+        panel._kind = "sky"
+        panel._proc = None
+        panel._want = None
+        panel._out = ""
+        panel._done(0, "swx", str(out), QProcess.ExitStatus.NormalExit)
+    finally:
+        panel._load = real
+    assert loads == [], "a build for the dashboard landed over the sky"
+    assert panel._built["swx"]["path"] == str(out / "space_wx.html")
+    # and the page it WAS still asked for lands
+    panel._load = lambda *a: loads.append(a[1])
+    try:
+        panel._kind = "swx"
+        panel._done(0, "swx", str(out), QProcess.ExitStatus.NormalExit)
+    finally:
+        panel._load = real
+    assert loads == ["swx"]
+
+
+def test_arriving_again_does_not_reload_an_unchanged_page(win, tmp_path):
+    """setUrl on the same file is a full reload -- camera, mode, clock and
+    selection back to where the page opens -- and arriving at the tab asks
+    for the sky every time. A page unchanged on disk since it was handed to
+    the view is left exactly as the reader left it; a rebuilt one (new
+    mtime) is loaded."""
+    import os
+    import time as _time
+    _goto(win)
+    panel = win._sky_panel
+    page = tmp_path / "live_sky.html"
+    page.write_text("<html>one</html>")
+    panel.aim("KVPC", force=True)              # the stub records a build
+    rec = panel._built["sky"]
+    rec["path"] = str(page)
+    rec["at"] = _time.time()
+    calls = []
+    real = panel._view.setUrl
+    panel._view.setUrl = lambda u: calls.append(u.toLocalFile())
+    try:
+        panel._loaded = None
+        panel.aim("KVPC")                      # cached, and not on screen yet
+        assert calls == [str(page)], calls
+        panel.aim("KVPC")                      # cached, and on screen: no reload
+        assert calls == [str(page)], calls
+        # rebuilt on disk: a new document, so it is loaded
+        page.write_text("<html>two</html>")
+        os.utime(str(page), (rec["at"] + 5, rec["at"] + 5))
+        panel.aim("KVPC")
+        assert calls == [str(page), str(page)], calls
+    finally:
+        panel._view.setUrl = real
+
+
+def test_a_pinned_sky_says_so_on_the_qt_side(win):
+    """The Astro row's Date box is restored from the last session like every
+    other picker, so a date typed once pins the tab's opening sky on every
+    launch. The page's rail says 'built ...'; the panel's status line and
+    the window title say it too, and name the boxes."""
+    _goto(win)
+    panel = win._sky_panel
+    win.astro_date.setText("20260930")
+    win.astro_time.setText("")
+    try:
+        panel.aim("KVPC", force=True)
+        assert "pinned to 20260930" in panel.status.text(), panel.status.text()
+        assert "Astro row" in panel.status.text()
+        assert "pinned to 20260930" in panel.windowTitle(), panel.windowTitle()
+    finally:
+        win.astro_date.setText("")
+    panel.aim("KVPC", force=True)
+    assert "pinned" not in panel.status.text(), panel.status.text()
+    assert "pinned" not in panel.windowTitle(), panel.windowTitle()
+
+
+def test_arriving_re_checks_the_page_that_is_showing(win):
+    """The globe and the dashboard have freshness windows too, and nothing
+    ever asked: a dashboard left up was never rebuilt however old it got.
+    Arriving at the tab asks about whichever page is showing; a fresh one
+    is left alone, a stale one is rebuilt."""
+    import time as _time
+    _goto(win)
+    panel = win._sky_panel
+    panel.show_page("swx", force=True)             # the stub records a build
+    assert panel._kind == "swx"
+    n = len(_BUILDS)
+    panel.aim("KVPC")                              # fresh: nothing happens
+    assert len(_BUILDS) == n, _BUILDS[n:]
+    panel._built["swx"]["at"] = _time.time() - panel.PAGES["swx"]["max_age"] - 5
+    panel.aim("KVPC")                              # stale: rebuilt in place
+    assert len(_BUILDS) == n + 1 and _BUILDS[-1][0] == "swx", _BUILDS[n:]
+    assert panel._kind == "swx"
+    # and the status line says when the page on screen was built
+    assert "built " in panel.status.text() and "Z" in panel.status.text(), \
+        panel.status.text()
+    panel.show_page("sky", force=True)

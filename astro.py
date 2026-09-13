@@ -2484,24 +2484,60 @@ def draw_sky_bodies(ax, *, sun_alt, sun_az, moon_alt, moon_az,
                 color="white", weight="bold", zorder=7.0, path_effects=TEXT_OUTLINE,
                 bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
                           ec="#CFE8FF", alpha=0.85))
+    # THE TWO "high" CHIPS, STAGGERED AND THEN MEASURED.
+    #
+    # Each is hung off its OWN marker -- first above, second below, far
+    # enough out (0.065 vs the old 0.02) that at a midday eclipse, with Sun
+    # and Moon culminating on the same spot, the pair frames the glyph
+    # instead of lying across the corona. That is right when the two
+    # culminate together and wrong just short of it: at KATL on 30 Sep 2026
+    # the Sun tops out at 53 degrees and the Moon at 80 on nearly the same
+    # bearing, which in dome units is about twice the stagger -- so the
+    # Moon's chip, hung BELOW its marker, landed exactly on the Sun's,
+    # hung above its own, and only the Moon's could be read.
+    #
+    # A fixed offset cannot know that, because the thing it has to clear is
+    # a box whose size is a font size and a dpi rather than a dome
+    # coordinate. So the placement is measured: each chip is pushed further
+    # along the side it was given until it clears the ones already placed.
+    # Nothing moves when nothing collides, which is the ordinary night.
+    _chips = []
     for _i, (az, alt, txt, col) in enumerate(highs or []):
         x, y = _dome_xy(az, alt)
         ax.scatter([x], [y], s=80, color=col, edgecolors="white", marker="^",
                    zorder=6.2)
-        # Stagger the two "high" boxes: first above its marker, second below,
-        # and far enough out (0.065 vs the old 0.02) that at a midday eclipse
-        # -- Sun and Moon culminating on the same spot -- the pair frames the
-        # glyph instead of lying across the corona.
+        _out = 1.0 if _i % 2 == 0 else -1.0
         _hy, _hva = (y + 0.065, "bottom") if _i % 2 == 0 else (y - 0.065, "top")
-        ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
-                color="white", weight="bold", zorder=7.2,
-                path_effects=TEXT_OUTLINE,
-                bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL, ec=col,
-                          alpha=0.9))
+        _t1 = ax.text(x, _hy, txt, fontsize=7, ha="center", va=_hva,
+                      color="white", weight="bold", zorder=7.2,
+                      path_effects=TEXT_OUTLINE,
+                      bbox=dict(boxstyle="round,pad=0.10", fc=GLASS_FILL,
+                                ec=col, alpha=0.9))
         # Words cyan, numbers white, inside ONE chip: see _mask_digits.
-        ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center", va=_hva,
-                color=GLASS_ACCENT, weight="bold", zorder=7.3,
-                path_effects=TEXT_OUTLINE)
+        _t2 = ax.text(x, _hy, _mask_digits(txt), fontsize=7, ha="center",
+                      va=_hva, color=GLASS_ACCENT, weight="bold", zorder=7.3,
+                      path_effects=TEXT_OUTLINE)
+        _chips.append((_t1, _t2, x, _hy, _out))
+    if len(_chips) > 1:
+        try:
+            with _measuring(ax.get_figure()) as _rend:
+                _boxes = []
+                for _t1, _t2, _cx, _cy, _out in _chips:
+                    for _step in range(12):
+                        # a little wider than the glyphs, because the chip
+                        # is a rounded box around them
+                        _bb = _t1.get_window_extent(
+                            renderer=_rend).expanded(1.12, 1.45)
+                        if not any(_bb.overlaps(_b) for _b in _boxes):
+                            break
+                        _cy += _out * 0.035
+                        _t1.set_position((_cx, _cy))
+                        _t2.set_position((_cx, _cy))
+                    _boxes.append(_t1.get_window_extent(
+                        renderer=_rend).expanded(1.12, 1.45))
+        except Exception:
+            logging.debug("Dome high chips left where they were placed.",
+                          exc_info=True)
     # Eclipse callout: (az, alt, text, edge_colour) anchored on the eclipsed
     # glyph, offset RADIALLY -- +12 deg altitude walks the chip toward the
     # zenith (dome centre) whatever the azimuth, so it never slides off the

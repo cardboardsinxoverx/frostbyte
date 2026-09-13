@@ -3588,6 +3588,47 @@ class DiscussionReviewDialog(QDialog):
 # the whole point -- a surface that could spell its own label is a surface
 # that will eventually spell it differently.
 # ---------------------------------------------------------------------------
+if QWebEnginePage is not None:
+    class _FBWebPage(QWebEnginePage):
+        """A page whose JavaScript errors reach the Engine log.
+
+        A canvas product that throws mid-frame does not go blank -- it goes
+        on showing everything painted before the throw, which reads as a
+        finished picture with pieces missing. The live sky lost its ground,
+        its planets and its compass that way, and nothing anywhere said
+        why: QWebEnginePage drops console output on the floor unless a
+        subclass asks for it. This one asks, and an error-level message
+        lands in the log at WARNING with the page and line it came from, so
+        the next "the X doesn't appear at times" has a stack behind it.
+        Info and warning levels go to DEBUG, because a page that narrates
+        itself would otherwise flood the log every frame.
+        """
+
+        def javaScriptConsoleMessage(self, level, message, line, source):
+            try:
+                lv = int(getattr(level, "value", level))
+            except (TypeError, ValueError):
+                lv = 0
+            src = str(source or "")
+            # a page handed over as text has a data: URL for a name, which
+            # is the whole document; "page" says as much and fits on a line
+            name = "page" if src.startswith("data:") else \
+                (os.path.basename(src.split("?")[0]) or "page")
+            where = "%s:%s" % (name, line)
+            # ONCE PER DISTINCT MESSAGE, at WARNING. A page that fails the
+            # same way every frame would otherwise write the log at frame
+            # rate; the repeats are still there at DEBUG for anyone tracing.
+            seen = self.__dict__.setdefault("_fb_seen", set())
+            key = (where, message)
+            if lv >= 2 and key not in seen:   # ErrorMessageLevel
+                seen.add(key)
+                logging.warning("web page %s: %s", where, message)
+            else:
+                logging.debug("web page %s: %s", where, message)
+else:
+    _FBWebPage = None
+
+
 def make_web_view(background=True, menu=False):
     """One QWebEngineView, made the way a product surface needs it.
 
@@ -3612,8 +3653,8 @@ def make_web_view(background=True, menu=False):
     view = QWebEngineView()
     page = None
     prof = _fb_web_profile()
-    if prof is not None and QWebEnginePage is not None:
-        page = QWebEnginePage(prof, view)
+    if prof is not None and _FBWebPage is not None:
+        page = _FBWebPage(prof, view)
         view.setPage(page)
     if background:
         try:
@@ -5363,6 +5404,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         name = spec["title"]
         if spec["located"] and self._shown_at:
             name += " · " + self._shown_at
+        name += self._pinned_text(self._kind)
         self.setWindowTitle("FrostByte — " + name)
 
     def _pop_title(self):
@@ -5420,7 +5462,12 @@ class SpaceViewPanel(QWidget, PopsOut):
         """Re-aim the SKY at `location`. What arriving at the tab calls."""
         if self._kind != "sky" and not force:
             # showing one of the other two; the location box does not move
-            # a globe of the whole planet or a page of time series
+            # a globe of the whole planet or a page of time series -- but
+            # arriving is still the moment to ask whether the page on
+            # screen has gone stale. Nothing else ever asked: a dashboard
+            # left up was never rebuilt however old it got. show_page finds
+            # a fresh page already on screen and leaves it alone.
+            self.show_page(self._kind)
             return
         self.show_page("sky", location=location, force=force)
 
@@ -5465,6 +5512,13 @@ class SpaceViewPanel(QWidget, PopsOut):
         if (not force and fresh and had["for"] == key
                 and tuple(had.get("when", ("", ""))) == tuple(when)):
             self._kind = kind
+            # ALREADY ON SCREEN, exactly as the reader left it. setUrl on the
+            # same file is a full reload -- camera, mode, clock and selection
+            # all back to where the page opens -- and arriving at the tab
+            # asks for the sky every time. A page that has not changed on
+            # disk since it was loaded is left alone.
+            if self._on_screen(had["path"]):
+                return
             self._load(had["path"], kind, where)
             return
         if self._proc is not None:
@@ -5513,12 +5567,19 @@ class SpaceViewPanel(QWidget, PopsOut):
         proc.readyReadStandardOutput.connect(
             lambda p=proc, k=kind: self._narrate(p, k))
         proc.finished.connect(
-            lambda code, _st, k=kind, d=out_dir: self._done(code, k, d))
+            lambda code, st, k=kind, d=out_dir: self._done(code, k, d, st))
         # A process that fails to START emits errorOccurred and NOT finished,
         # so without this the one-build-at-a-time guard latches on forever
         # and the panel never builds again -- a missing interpreter would
         # cost the tab its map for the rest of the session.
-        proc.errorOccurred.connect(lambda _e: self._failed_to_start())
+        #
+        # A process that is KILLED emits both, in that order. errorOccurred
+        # (Crashed) must not release the guard, or finished() arrives to find
+        # the process already gone and dereferences it -- an exception out
+        # of a Qt slot, which is an abort. fb_limits' in-cgroup memory kill is
+        # SIGKILL, so this is the ordinary way a build that outgrows its lane
+        # ends, not a corner.
+        proc.errorOccurred.connect(lambda e: self._failed_to_start(e))
         _start_lane(proc, sys.executable, args)
 
     def _narrate(self, proc, kind):
@@ -5541,8 +5602,19 @@ class SpaceViewPanel(QWidget, PopsOut):
                         continue
                     self.status.setText(f"{label} · {pct}% · {bits[2]}")
 
-    def _failed_to_start(self):
-        """The build never ran. Release the guard so the next ask can try."""
+    def _failed_to_start(self, err=None):
+        """The build never ran. Release the guard so the next ask can try.
+
+        Only for FailedToStart (or a caller that names no error). Every
+        other ProcessError -- Crashed above all -- is followed by finished(),
+        and _done is the one that reports it."""
+        if err is not None:
+            try:
+                from PyQt6.QtCore import QProcess
+                if err != QProcess.ProcessError.FailedToStart:
+                    return
+            except Exception:                                  # noqa: BLE001
+                pass
         if self._proc is None:
             return                      # finished() got here first
         try:
@@ -5554,20 +5626,30 @@ class SpaceViewPanel(QWidget, PopsOut):
         self.status.setText("the build could not start — see the Engine log")
         logging.warning("space view: the build process failed to start")
 
-    def _done(self, code, kind, out_dir):
+    def _done(self, code, kind, out_dir, status=None):
         proc, self._proc = self._proc, None
-        try:
-            proc.deleteLater()
-        except RuntimeError:
-            pass                        # the C++ half went first
+        if proc is not None:
+            try:
+                proc.deleteLater()
+            except RuntimeError:
+                pass                    # the C++ half went first
         spec = self.PAGES[kind]
         path = os.path.join(out_dir, spec["file"])
-        if code != 0 or not os.path.exists(path):
-            # the builder's own last words, so the panel can say WHY
+        crashed = False
+        try:
+            from PyQt6.QtCore import QProcess
+            crashed = status == QProcess.ExitStatus.CrashExit
+        except Exception:                                      # noqa: BLE001
+            pass
+        if crashed or code != 0 or not os.path.exists(path):
+            # the builder's own last words, so the panel can say WHY -- and
+            # a killed builder has none, so say that it was killed
             tail = [l for l in self._out.splitlines() if l.strip()]
-            why = tail[-1][:120] if tail else f"exit {code}"
+            why = ("the builder was killed (out of its memory lane?)" if crashed
+                   else tail[-1][:120] if tail else f"exit {code}")
             self.status.setText(f"{spec['label']} failed — {why}")
-            logging.warning("space view: %s build exited %s", kind, code)
+            logging.warning("space view: %s build exited %s%s", kind, code,
+                            " (killed)" if crashed else "")
         else:
             self._built[kind] = {
                 "path": path, "at": time.time(),
@@ -5580,7 +5662,13 @@ class SpaceViewPanel(QWidget, PopsOut):
             # come back -- otherwise "✓ Saved" would be describing a page
             # that no longer exists.
             self._kept.discard(kind)
-            self._load(path, kind, self._want)
+            # ONLY IF IT IS STILL THE PAGE ASKED FOR. A cached page the reader
+            # switched to while this was building is on screen now, and
+            # _kind says so; landing the build over it would show one page
+            # while Save, Now and the title act on another. The build is
+            # kept for the next ask for it, which finds it fresh.
+            if self._kind == kind:
+                self._load(path, kind, self._want)
         if self._pending is not None:
             # Asked for something else while this was running. Take the LAST
             # ask and nothing in between -- a reader clicking through the
@@ -5589,20 +5677,61 @@ class SpaceViewPanel(QWidget, PopsOut):
             self._pending = None
             self.show_page(nk, location=nl)
 
+    @staticmethod
+    def _stamp(path):
+        """What identifies one build of a file: where it is and when it was
+        written. None for a file that is not there."""
+        try:
+            return (os.path.abspath(path), os.path.getmtime(path))
+        except OSError:
+            return None
+
+    def _on_screen(self, path):
+        """Whether the page at `path`, as it is on disk now, is the one the
+        view was last handed."""
+        stamp = self._stamp(path)
+        return stamp is not None and stamp == getattr(self, "_loaded", None)
+
+    def _pinned_text(self, kind):
+        """The instant a located page was pinned to, for the status line and
+        the title, or "" for a page built for now.
+
+        The Date and Time boxes on the Astro row are restored from the last
+        session like every other picker, so a date typed once keeps pinning
+        the tab's opening sky on every launch -- and the only thing that said
+        so was the page's own rail label. The Qt side says it too, and names
+        the boxes, so the reader knows where to clear it."""
+        spec = self.PAGES.get(kind) or {}
+        if not spec.get("located"):
+            return ""
+        rec = self._built.get(kind) or {}
+        when = [a for a in tuple(rec.get("when", ("", ""))) if a]
+        return (" · pinned to " + " ".join(when) +
+                " (the Astro row's Date/Time)") if when else ""
+
     def _load(self, path, kind, where):
         spec = self.PAGES[kind]
         hint = {"sky": " · drag to look around · click the earth to move",
                 "globe": " · drag to spin · N / S for the polar discs",
                 "swx": " · drag across a panel to zoom every panel"}
+        # AND WHEN IT WAS BUILT: the age is what says whether a nowcast on
+        # screen is still one
+        rec = self._built.get(kind) or {}
+        built = ""
+        if rec.get("at"):
+            built = " · built " + datetime.fromtimestamp(
+                rec["at"], timezone.utc).strftime("%H%MZ")
         self.status.setText(
             (where[2] if (where and spec["located"]) else spec["label"]) +
-            hint.get(kind, ""))
+            self._pinned_text(kind) + built + hint.get(kind, ""))
         self._shown_at = where[2] if (where and spec["located"]) else None
         self._sync_title()
         self._sync_keep()
         try:
             self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+            self._loaded = self._stamp(path)
         except Exception as e:                                 # noqa: BLE001
+            self._loaded = None
             logging.warning("space view: load failed (%s)", e)
 
 
@@ -7352,6 +7481,10 @@ class ServedPageWindow(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self._view = QWebEngineView()
+        if _FBWebPage is not None:
+            # the same page every product surface gets, so this window's
+            # JavaScript errors reach the log like the others'
+            self._view.setPage(_FBWebPage(self._view))
         lay.addWidget(self._view, 1)
         # Channel BEFORE the page loads: the page's QWebChannel constructor
         # runs on its own load and finds nothing if we register afterwards —

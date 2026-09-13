@@ -50,9 +50,30 @@ function Ctx(canvas) {
     var rec = {op: name, args: Array.prototype.slice.call(arguments),
                fill: this.fillStyle, stroke: this.strokeStyle,
                lw: this.lineWidth, alpha: this.globalAlpha};
+    if ((name === "arc" && rec.args[2] < 0) ||
+        (name === "ellipse" && (rec.args[2] < 0 || rec.args[3] < 0))) {
+      refuse("Failed to execute '" + name + "': The radius provided is negative.");
+    }
+    // drawing a canvas with no pixels is an InvalidStateError in a browser
+    if (name === "drawImage" && rec.args[0] && rec.args[0].width !== undefined &&
+        (!(rec.args[0].width > 0) || !(rec.args[0].height > 0))) {
+      var de = new Error("Failed to execute 'drawImage': The image argument is a canvas element with a width or height of 0.");
+      de.name = "InvalidStateError";
+      throw de;
+    }
     this.ops.push(rec);
     if (name === "measureText") return {width: (arguments[0] || "").length * 6};
-    if (name === "createLinearGradient") return new Grad("linear", rec.args);
+    if (name === "createLinearGradient") {
+      for (var gi = 0; gi < 4; gi++) {
+        if (typeof rec.args[gi] !== "number" || !isFinite(rec.args[gi])) {
+          var ge = new Error("Failed to execute 'createLinearGradient': argument " +
+                             (gi + 1) + " is not a finite number (" + rec.args[gi] + ").");
+          ge.name = "NotSupportedError";
+          throw ge;
+        }
+      }
+      return new Grad("linear", rec.args);
+    }
   };
 });
 
@@ -68,7 +89,30 @@ function Grad(kind, args) {
   this.args = args;
   this.stops = [];
 }
+// A STOP A BROWSER WOULD REFUSE IS REFUSED HERE TOO. The stub used to take
+// any offset at all, and that is how the sky's Moon halo shipped a stop of
+// 1.0000000000000002 with every census green: Chromium throws IndexSizeError
+// for anything outside [0, 1] or not a number, and one throw ended the
+// frame with the ground, the planets and the compass undrawn. Same rule for
+// a radial gradient's radii and an arc's, below, because those throw too.
+function refuse(what) {
+  var e = new Error(what);
+  e.name = "IndexSizeError";
+  throw e;
+}
 Grad.prototype.addColorStop = function (at, color) {
+  if (typeof at !== "number" || !(at >= 0 && at <= 1)) {
+    refuse("Failed to execute 'addColorStop' on 'CanvasGradient': The " +
+           "provided value (" + at + ") is outside the range (0.0, 1.0).");
+  }
+  // and a colour that will not parse -- "rgba(255,186,116,NaN)" is the one
+  // a computed alpha produces -- is a SyntaxError in a browser
+  if (typeof color !== "string" || /NaN|Infinity|undefined/.test(color)) {
+    var e = new Error("Failed to execute 'addColorStop' on 'CanvasGradient': " +
+                      "The value provided ('" + color + "') could not be parsed as a color.");
+    e.name = "SyntaxError";
+    throw e;
+  }
   this.stops.push([at, color]);
 };
 // A radial gradient is a VALUE, not a mark: nothing lands on the canvas until
@@ -78,7 +122,17 @@ Grad.prototype.addColorStop = function (at, color) {
 // build one (the sky's bloom, the globe's terminator) run instead of dying on
 // a missing method.
 Ctx.prototype.createRadialGradient = function () {
-  return new Grad("radial", Array.prototype.slice.call(arguments));
+  var a = Array.prototype.slice.call(arguments);
+  for (var i = 0; i < 6; i++) {
+    if (typeof a[i] !== "number" || !isFinite(a[i])) {
+      refuse("Failed to execute 'createRadialGradient': argument " + (i + 1) +
+             " is not a finite number (" + a[i] + ").");
+    }
+  }
+  if (a[2] < 0 || a[5] < 0) {
+    refuse("Failed to execute 'createRadialGradient': a radius is negative.");
+  }
+  return new Grad("radial", a);
 };
 Ctx.prototype.getImageData = function (x, y, w, h) {
   return {data: new Uint8ClampedArray(Math.max(0, w * h * 4)),
@@ -89,6 +143,10 @@ Ctx.prototype.getImageData = function (x, y, w, h) {
 // thing these tests actually assert on) readable, while letting the field
 // path run to completion instead of dying on a missing method.
 Ctx.prototype.createImageData = function (w, h) {
+  // a browser refuses a zero or non-finite size
+  if (!(w > 0) || !(h > 0) || !isFinite(w) || !isFinite(h)) {
+    refuse("Failed to execute 'createImageData': The source width or height is 0 or not finite.");
+  }
   return {width: w, height: h,
           data: new Uint8ClampedArray(Math.max(0, w * h * 4))};
 };

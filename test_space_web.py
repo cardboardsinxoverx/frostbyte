@@ -691,17 +691,115 @@ SWELL_SPOTS = [(0.0, -60.0), (35.0, -70.0), (10.0, -45.0), (-20.0, 30.0)]
 TLE_2026 = datetime(2026, 3, 3, 11, 34, tzinfo=timezone.utc)
 TLE_T = int(TLE_2026.timestamp())
 
+# THE WINDOW A PAGE CAN ANSWER FOR. A payload samples t0-24h .. t0+24h
+# (fb_space_sky.SKY_SPAN_H, 145 samples 20 min apart) and trackAt CLAMPS an
+# instant outside that to the nearest end sample -- so a test naming a fixed
+# instant against the `sky` fixture (built for NOW) got the right sidereal
+# time and another day's Sun and Moon, and drifted a little further every
+# day the suite ran. A fixed instant is asked of a page baked around it.
+# Three windows cover every fixed instant that used to be asked of the
+# `sky` fixture (unix s, UTC); the eclipse, lunar-eclipse, gibbous and
+# Moon-halo pages bake their own around theirs:
+#   SKY_SEP12: t0 2026-09-12 03:15Z, window 1789096500 (11 Sep 03:15Z) ..
+#     1789269300 (13 Sep 03:15Z). Earliest asked 1789099995 (11 Sep 04:13Z,
+#     58 min in); latest 1789265969 (13 Sep 02:19Z, 56 min from the end);
+#     the offsets 1789102800 + 9 h = 1789135200 and 1789265549/969 - 6 h =
+#     1789243949 / 1789244369, and the loop 1789254200..1789259000, all sit
+#     between them.
+#   SKY_SEP13: t0 2026-09-13 23:00Z, window 1789254000 .. 1789426800 (14 Sep
+#     23:00Z); holds the Key West evening 1789342744 - 1 h = 1789339144
+#     (13 Sep 22:39Z) .. 1789342744 + 3 h = 1789353544 (14 Sep 02:39Z), 20 h
+#     clear of the end.
+#   SKY_SEP30: t0 2026-09-30 08:14Z, window 1790669640 .. 1790842440; holds
+#     1790756040 (30 Sep 08:14Z) at its centre.
+SKY_SEP12 = datetime(2026, 9, 12, 3, 15, tzinfo=timezone.utc)
+SKY_SEP13 = datetime(2026, 9, 13, 23, 0, tzinfo=timezone.utc)
+SKY_SEP30 = datetime(2026, 9, 30, 8, 14, tzinfo=timezone.utc)
+
+
+@pytest.fixture(scope="module")
+def sky_at():
+    """sky_payload baked around a chosen instant, once per instant for the
+    module: a window costs about six seconds, and every test that shares
+    one shares the bake. Tests copy before they add an observer or a
+    horizon (dict(sky), _with_horizon), so the cached payload stays
+    clean."""
+    import fb_space_sky
+    made = {}
+
+    def bake(t0):
+        if t0 not in made:
+            made[t0] = fb_space_sky.sky_payload(t0=t0)
+        return made[t0]
+    return bake
+
 
 def _node():
     return shutil.which("node") or shutil.which("nodejs")
 
 
-def _ask_page(html_path, opts, width=1280, height=760):
+_CLOCK_RE = re.compile(r'"clock":\s*(\{[^{}]*\})')
+_WINDOWS = {}
+
+
+def _page_window(html_path):
+    """(first, last): the sampled instants a baked page can answer for,
+    read off the clock in its <script id="fb-sky"> payload."""
+    key = str(html_path)
+    st = os.stat(key)
+    memo = _WINDOWS.get(key)
+    if memo and memo[0] == (st.st_mtime_ns, st.st_size):
+        return memo[1]
+    html = open(key, encoding="utf-8").read()
+    m = re.search(r'id="fb-sky" type="application/json">(.*?)</script>',
+                  html, re.S)
+    assert m, "no fb-sky payload in %s" % key
+    ck = _CLOCK_RE.search(m.group(1))
+    # the clock is flat, so the cheap match is the whole of it; parse the
+    # payload only if it has grown something the regex cannot span
+    ck = json.loads(ck.group(1)) if ck else json.loads(m.group(1))["clock"]
+    win = (ck["t0"], ck["t0"] + ck["step"] * (ck["n"] - 1))
+    _WINDOWS[key] = ((st.st_mtime_ns, st.st_size), win)
+    return win
+
+
+def _inside_window(html_path, frames, outside_ok):
+    """Refuse a request the page would silently clamp.
+
+    trackAt pins an instant outside the sampled window to the nearest end
+    sample, so the page answers with the right sidereal time and another
+    day's Sun and Moon -- a test asking that gets a picture that drifts a
+    little more every day the suite runs. A test that means to ask outside
+    says so with outside_ok=True."""
+    if outside_ok:
+        return
+    lo, hi = _page_window(html_path)
+
+    def iso(t):
+        return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    for f in frames:
+        t = f.get("t")
+        if t is None:
+            continue
+        if not lo <= t <= hi:
+            raise AssertionError(
+                "instant %s (%s) is outside the page's sampled window %d..%d "
+                "(%s .. %s): the page would clamp it to the nearest end and "
+                "answer for another day. Bake the page for it with "
+                "sky_at(...), or pass outside_ok=True to ask on purpose."
+                % (t, iso(t), lo, hi, iso(lo), iso(hi)))
+
+
+def _ask_page(html_path, opts, width=1280, height=760, outside_ok=False):
     """Run the emitted sky under gui_web/fb_headless.js and ask it what it
-    believes, through the page's own FB_SKY hook."""
+    believes, through the page's own FB_SKY hook.
+
+    An instant outside the page's sampled window is refused unless
+    outside_ok is passed: see _inside_window."""
     node = _node()
     if node is None:
         pytest.skip("node not installed")
+    _inside_window(html_path, [opts], outside_ok)
     harness = """
     const H = require(%s);
     const fs = require('fs');
@@ -715,15 +813,16 @@ def _ask_page(html_path, opts, width=1280, height=760):
     return json.loads(res.stdout)
 
 
-def _sky_ops(html_path, opts, width=1280, height=760):
+def _sky_ops(html_path, opts, width=1280, height=760, outside_ok=False):
     """The canvas ops of ONE painted frame, after the last clear.
 
     _ask_page reports what the page believes; this reports what it drew, and
     the two catch different things. A fill can be computed perfectly and
-    still land in the wrong place."""
+    still land in the wrong place. Same window guard as _ask_page."""
     node = _node()
     if node is None:
         pytest.skip("node not installed")
+    _inside_window(html_path, [opts], outside_ok)
     harness = """
     const H = require(%s);
     const fs = require('fs');
@@ -2076,7 +2175,8 @@ def _when_sun_is(sky, lat, lon, deg):
     o.lat, o.lon = str(lat), str(lon)
     sun = ephem.Sun()
     best, gap = None, 1e9
-    for i in range(0, int(ck["n"] * ck["step"]), 120):
+    # the last SAMPLE is t0 + (n-1)*step; an instant past it would be clamped
+    for i in range(0, int((ck["n"] - 1) * ck["step"]) + 1, 120):
         t = ck["t0"] + i
         o.date = ephem.Date(datetime.fromtimestamp(t, timezone.utc)
                             .replace(tzinfo=None))
@@ -2142,7 +2242,7 @@ def test_the_earths_shadow_edge_is_a_penumbra_measured_in_degrees(tmp_path, sky)
     assert shallow_f > deep_f * 1.4, (shallow_f, deep_f)
 
 
-def test_a_city_lights_the_ground_it_stands_on(tmp_path, sky):
+def test_a_city_lights_the_ground_it_stands_on(tmp_path, sky_at):
     """The reported seam, and why it was there.
 
     A city's glow was laid on the SKY and nowhere else. So at night the air
@@ -2153,6 +2253,8 @@ def test_a_city_lights_the_ground_it_stands_on(tmp_path, sky):
     airlight the far ranks fade into, and the skyline outline, which used
     to be a fixed pale green chosen for a daylight frame and at night was
     the brightest thing in the picture."""
+    sky = sky_at(SKY_SEP12)                  # holds 1789102800
+
     def frame(towns):
         pay = _with_horizon(sky, 33.64, -84.43, [None] * 360, [None] * 360,
                             alt=[0.6] * 360)
@@ -2192,7 +2294,7 @@ def test_a_city_lights_the_ground_it_stands_on(tmp_path, sky):
     assert dark[2] < 90, dark
 
 
-def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
+def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky_at):
     """The one layer here that answers an observing question directly:
     which way is it worth looking.
 
@@ -2217,7 +2319,7 @@ def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     # fifty kilometres of Georgia is well over the horizon from head height
     assert atl["visible"] is False
 
-    pay = dict(sky)
+    pay = dict(sky_at(SKY_SEP12))             # holds 1789102800 and + 9 h
     pay["observer"] = {"lat": 34.1232, "lon": -84.8498, "label": "KVPC"}
     pay["horizon"] = prof
     page = _emit_sky(tmp_path, pay)
@@ -2250,7 +2352,7 @@ def test_a_town_is_a_dome_of_light_and_not_a_row_of_lamps(tmp_path, sky):
     assert domes(1789102800 + 9 * 3600, 128)[0] == 0
 
 
-def test_a_body_out_of_frame_is_still_on_the_sky(tmp_path, sky):
+def test_a_body_out_of_frame_is_still_on_the_sky(tmp_path, sky_at):
     """Reported as losing the Moon while panning.
 
     A body BELOW the horizon went into the pick list and one merely outside
@@ -2263,7 +2365,7 @@ def test_a_body_out_of_frame_is_still_on_the_sky(tmp_path, sky):
     were set when a body was drawn and never cleared when it left, so a
     body that had scrolled out of frame kept a click target and a selection
     ring at wherever it used to be."""
-    page = _emit_sky(tmp_path, sky)
+    page = _emit_sky(tmp_path, sky_at(SKY_SEP12))     # holds 1789182960
 
     def moon(az, alt):
         st = _ask_page(page, {"t": 1789182960, "lat": 33.6367, "lon": -84.4279,
@@ -2295,7 +2397,7 @@ def test_a_body_out_of_frame_is_still_on_the_sky(tmp_path, sky):
 
 
 def test_a_city_washes_the_whole_sky_and_takes_the_stars_with_it(tmp_path,
-                                                                sky):
+                                                                sky_at):
     """A dome on the horizon is the whole story only while the town is far
     off. Stand in one -- which is what an airport inside a city means -- and
     the scattered light fills the entire hemisphere. That is why the zenith
@@ -2311,7 +2413,7 @@ def test_a_city_washes_the_whole_sky_and_takes_the_stars_with_it(tmp_path,
         prof = fb_horizon.skyline(lat, lon)
         if prof is None:
             pytest.skip("the DEM did not come")
-        pay = dict(sky)
+        pay = dict(sky_at(SKY_SEP12))          # holds 1789182960
         pay["observer"] = {"lat": lat, "lon": lon, "label": "x"}
         pay["horizon"] = prof
         return _emit_sky(tmp_path / ("%.3f_%.3f" % (lat, lon)), pay)
@@ -2350,7 +2452,7 @@ def test_a_city_washes_the_whole_sky_and_takes_the_stars_with_it(tmp_path,
     assert city[1] < dark[1] * 0.45, (city[1], dark[1])
 
 
-def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
+def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky_at):
     """Reported from the page: the glow changed as the camera swung round.
 
     A gnomonic projection goes on answering long past the edge of the frame
@@ -2371,7 +2473,7 @@ def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
     if prof is None:
         pytest.skip("the DEM did not come")
     assert any(t["name"] == "Atlanta" for t in prof["towns"]), prof["towns"]
-    pay = dict(sky)
+    pay = dict(sky_at(SKY_SEP12))             # holds 1789182960
     pay["observer"] = {"lat": 33.6367, "lon": -84.4279, "label": "KATL"}
     pay["horizon"] = prof
     page = _emit_sky(tmp_path, pay)
@@ -2402,7 +2504,7 @@ def test_a_light_dome_keeps_its_size_as_you_pan_past_it(tmp_path, sky):
     assert max(big) < W, max(big)
 
 
-def test_the_sky_changes_colour_smoothly_through_a_sunset(tmp_path, sky):
+def test_the_sky_changes_colour_smoothly_through_a_sunset(tmp_path, sky_at):
     """astro's palette is six rungs, one per twilight band, and reading it
     as a lookup made the whole sky change in a single step as the Sun
     crossed each edge: a quarter of a degree took the horizon 148 colour
@@ -2414,7 +2516,7 @@ def test_the_sky_changes_colour_smoothly_through_a_sunset(tmp_path, sky):
     the altitude it describes -- that half matters as much, because they
     are astro's colours and the poster draws them -- and what is gone is
     the cliff at the join."""
-    page = _emit_sky(tmp_path, sky)
+    page = _emit_sky(tmp_path, sky_at(SKY_SEP12))   # holds 1789254200..1789259000
 
     def rgb(h):
         v = int(str(h).lstrip("#"), 16)
@@ -2440,7 +2542,7 @@ def test_the_sky_changes_colour_smoothly_through_a_sunset(tmp_path, sky):
     assert max(abs(a - b) for a, b in zip(seen[0], seen[-1])) > 60, seen
 
 
-def test_a_light_dome_fades_in_rather_than_appearing(tmp_path, sky):
+def test_a_light_dome_fades_in_rather_than_appearing(tmp_path, sky_at):
     """Culling outright stopped the blow-up but bought a pop.
 
     Panning from WNW toward NW at KATL, Atlanta's dome sits 69 degrees off
@@ -2452,7 +2554,7 @@ def test_a_light_dome_fades_in_rather_than_appearing(tmp_path, sky):
     prof = fb_horizon.skyline(33.6367, -84.4279)
     if prof is None:
         pytest.skip("the DEM did not come")
-    pay = dict(sky)
+    pay = dict(sky_at(SKY_SEP30))             # holds 1790756040
     pay["observer"] = {"lat": 33.6367, "lon": -84.4279, "label": "KATL"}
     pay["horizon"] = prof
     page = _emit_sky(tmp_path, pay)
@@ -2479,7 +2581,7 @@ def test_a_light_dome_fades_in_rather_than_appearing(tmp_path, sky):
     assert max(steps) < 0.10, (max(steps), peaks)
 
 
-def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
+def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky_at):
     """The face of a ridge you can see is the face turned AWAY from the Sun
     when the Sun is behind it, and it has nothing on it but skylight. The
     first cut lit the ground by the Sun's altitude alone, so a range with a
@@ -2496,7 +2598,7 @@ def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
     prof = fb_horizon.skyline(19.7214, -155.0485)
     if prof is None:
         pytest.skip("the DEM did not come")
-    pay = dict(sky)
+    pay = dict(sky_at(SKY_SEP12))             # holds 1789099995 and 1789143643
     pay["observer"] = {"lat": 19.7214, "lon": -155.0485, "label": "PHTO"}
     pay["horizon"] = prof
     page = _emit_sky(tmp_path, pay)
@@ -2543,7 +2645,8 @@ def test_a_ridge_is_darker_with_the_sun_behind_it(tmp_path, sky):
     assert abs(luma(eve(5)) - luma(morn(5))) < 3, (eve(5), morn(5))
 
 
-def test_the_earths_shadow_rises_opposite_the_sun_after_it_sets(tmp_path, sky):
+def test_the_earths_shadow_rises_opposite_the_sun_after_it_sets(tmp_path,
+                                                                sky_at):
     """Turn your back on a sunset and there it is: a dusky band climbing out
     of the eastern horizon with a salmon one riding on top. The grey is the
     planet's own shadow on its atmosphere and the pink is air still in
@@ -2555,7 +2658,8 @@ def test_the_earths_shadow_rises_opposite_the_sun_after_it_sets(tmp_path, sky):
     climb over the twenty minutes it is worth drawing. Before sunset there
     is nothing to cast it, and by the time the Sun is nine degrees down the
     shadow has climbed past the zenith and the whole sky is the shadow."""
-    page = _emit_sky(tmp_path, sky)
+    # holds 1789342744 - 1 h .. 1789342744 + 3 h
+    page = _emit_sky(tmp_path, sky_at(SKY_SEP13))
 
     def band(t, az):
         ops = _sky_ops(page, {"t": t, "lat": 24.556, "lon": -81.76,
@@ -2671,7 +2775,7 @@ def test_the_moons_halo_comes_off_the_lit_side(tmp_path, sky):
         assert max(prod) / min(prod) < 1.4, [round(v, 1) for v in prod]
 
 
-def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):
+def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky_at):
     """Refraction lifts the lower limb more than the upper, because the
     lower one looks through more air, so a disc on the horizon is squashed
     by about a fifth. Everybody has seen it and the page was drawing a
@@ -2681,7 +2785,7 @@ def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):
     refraction would move it by a whole diameter, and astro.py computes
     this suite's positions geometrically -- a page that refracted while the
     poster did not would put the two a Sun's width apart on one evening."""
-    page = _emit_sky(tmp_path, sky)
+    page = _emit_sky(tmp_path, sky_at(SKY_SEP12))   # holds 1789265969 and - 6 h
 
     def squash(t):
         ops = _sky_ops(page, {"t": t, "lat": 37.76, "lon": -122.51,
@@ -2698,15 +2802,15 @@ def test_the_setting_sun_is_an_oval_and_the_noon_one_is_not(tmp_path, sky):
     assert squash(1789265969 - 6 * 3600) == 1.0
 
 
-def test_the_sea_does_not_change_colour_when_you_zoom(tmp_path, sky):
+def test_the_sea_does_not_change_colour_when_you_zoom(tmp_path, sky_at):
     """Water reflects the zenith and the horizon. It does not reflect the
     top and bottom edges of whatever field of view you happen to have
     picked, and reading the sky there for it made the sea slide through its
     own gradient as you tilted -- at 22 degrees on a sunset it came out
     violet. A surface is not the backdrop: the backdrop paints exactly the
     span the frame covers, and this does not."""
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
+    page = _emit_sky(tmp_path, _with_horizon(          # holds 1789265969
+        sky_at(SKY_SEP12), 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
 
     def stops(fov, alt):
         ops = _sky_ops(page, {"t": 1789265969, "lat": 37.76, "lon": -122.51,
@@ -2722,7 +2826,7 @@ def test_the_sea_does_not_change_colour_when_you_zoom(tmp_path, sky):
     assert len(set(wide)) == len(wide), wide
 
 
-def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky):
+def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky_at):
     """What went wrong after dark.
 
     The sea's colours are fractions of the sky, and at night there is almost
@@ -2732,8 +2836,8 @@ def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky):
     reaches your feet read as black rectangles punched out of the ground
     with hard vertical sides. Somebody looking at Key West at half past
     midnight saw exactly that."""
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 24.556, -81.76, [-90.0] * 360, [-0.08] * 360))
+    page = _emit_sky(tmp_path, _with_horizon(          # holds 1789111380
+        sky_at(SKY_SEP12), 24.556, -81.76, [-90.0] * 360, [-0.08] * 360))
     # half past midnight local, with the Sun nearly fifty degrees down
     ops = _sky_ops(page, {"t": 1789111380, "lat": 24.556, "lon": -81.76,
                           "fov": 75, "az": 30, "alt": 2, "mode": "horizon"})
@@ -2759,7 +2863,8 @@ def test_the_sea_is_never_darker_than_the_ground_it_sits_in(tmp_path, sky):
     assert max(sea) > min(sea)
 
 
-def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path, sky):
+def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path,
+                                                                 sky_at):
     """The black slab, which is what a wrapped polygon looks like.
 
     A gnomonic frame sends a bearing ninety degrees off the look direction
@@ -2769,8 +2874,8 @@ def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path, sky):
     self-intersecting slab with a hard vertical seam, which is exactly what
     it drew. Strips between neighbouring bearings stay where they belong and
     can be dropped one at a time when they wrap."""
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
+    page = _emit_sky(tmp_path, _with_horizon(          # holds 1789265549
+        sky_at(SKY_SEP12), 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
     ops = _sky_ops(page, {"t": 1789265549, "lat": 37.76, "lon": -122.51,
                           "fov": 70, "az": 275, "alt": 6, "mode": "horizon"})
     ci = _water_clip(ops)
@@ -2789,20 +2894,20 @@ def test_the_water_is_strips_and_not_one_ring_around_the_compass(tmp_path, sky):
     assert subpaths > 20, subpaths
 
 
-def test_no_water_is_drawn_where_none_can_be_seen(tmp_path, sky):
+def test_no_water_is_drawn_where_none_can_be_seen(tmp_path, sky_at):
     """Inland, or behind a ridge, the layer costs nothing and says nothing.
 
     The same page and the same instant as the test above; only the profile
     differs."""
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=1.2))
+    page = _emit_sky(tmp_path, _with_horizon(          # holds 1789265549
+        sky_at(SKY_SEP12), 39.74, -104.99, [None] * 360, [None] * 360, alt=1.2))
     ops = _sky_ops(page, {"t": 1789265549, "lat": 39.74, "lon": -104.99,
                           "fov": 70, "az": 275, "alt": 6, "mode": "horizon"})
     assert _water_fill(ops) is None
 
 
 def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
-                                                                    sky):
+                                                                    sky_at):
     """What actually makes water read as water.
 
     A flat sea would mirror the Sun as a point; a real one is a field of
@@ -2811,8 +2916,8 @@ def test_the_glitter_path_follows_a_low_sun_and_goes_out_at_altitude(tmp_path,
     smaller facet tilt to reach the eye, and overhead it collapses to a
     patch under your feet -- so it has to be gone by the time the Sun is
     well up, or it is just a smear."""
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
+    page = _emit_sky(tmp_path, _with_horizon(    # holds 1789265549 and - 6 h
+        sky_at(SKY_SEP12), 37.76, -122.51, [-90.0] * 360, [-0.08] * 360))
 
     def columns(t):
         ops = _sky_ops(page, {"t": t, "lat": 37.76, "lon": -122.51,
@@ -2910,7 +3015,7 @@ def test_the_ridges_nest_so_the_page_can_paint_them_back_to_front():
                                                     bands[-1].max())
 
 
-def test_the_far_ranks_are_hazier_and_go_down_first(tmp_path, sky):
+def test_the_far_ranks_are_hazier_and_go_down_first(tmp_path, sky_at):
     """Aerial perspective, and the order that makes it work.
 
     Contrast falls as exp(-sigma d) toward the airlight, so a rank at 60 km
@@ -2918,8 +3023,8 @@ def test_the_far_ranks_are_hazier_and_go_down_first(tmp_path, sky):
     farthest FIRST, or a near ridge cannot bury the lower half of the one
     behind it and the depth reads backwards."""
     alt = [1.2] * 360
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=alt))
+    page = _emit_sky(tmp_path, _with_horizon(          # holds 1789225607
+        sky_at(SKY_SEP12), 39.74, -104.99, [None] * 360, [None] * 360, alt=alt))
     ops = _sky_ops(page, {"t": 1789225607, "lat": 39.74, "lon": -104.99,
                           "az": 250, "alt": 1, "fov": 55, "mode": "horizon"})
 
@@ -2939,7 +3044,7 @@ def test_the_far_ranks_are_hazier_and_go_down_first(tmp_path, sky):
     assert tops[0] > tops[1] + 4, tops
 
 
-def test_the_dome_has_a_surface_and_its_edge_is_the_terrain(tmp_path, sky):
+def test_the_dome_has_a_surface_and_its_edge_is_the_terrain(tmp_path, sky_at):
     """The all-sky view drew a circle where the horizon goes and nothing
     else, which quietly says two untrue things: that your skyline is a
     perfect ring, and that there is nothing under it. A body behind a ridge
@@ -2950,8 +3055,8 @@ def test_the_dome_has_a_surface_and_its_edge_is_the_terrain(tmp_path, sky):
     alt = [0.0] * 360
     for a in range(100, 140):
         alt[a] = 12.0
-    page = _emit_sky(tmp_path, _with_horizon(
-        sky, 39.74, -104.99, [None] * 360, [None] * 360, alt=alt))
+    page = _emit_sky(tmp_path, _with_horizon(          # holds 1789265549
+        sky_at(SKY_SEP12), 39.74, -104.99, [None] * 360, [None] * 360, alt=alt))
     ops = _sky_ops(page, {"t": 1789265549, "lat": 39.74, "lon": -104.99,
                           "mode": "dome"})
     pts = [o["args"] for o in ops if o["op"] in ("moveTo", "lineTo")]
@@ -2966,10 +3071,11 @@ def test_the_dome_has_a_surface_and_its_edge_is_the_terrain(tmp_path, sky):
     assert min(rad) / max(rad) < 0.95, min(rad) / max(rad)
 
 
-def test_the_dome_rim_tells_water_from_land(tmp_path, sky):
+def test_the_dome_rim_tells_water_from_land(tmp_path, sky_at):
     """An island has to read as an island from a view that only ever looks
     up. The rim outside the ring is the ground, and the bearings with water
     in sight take their slice of it."""
+    sky = sky_at(SKY_SEP12)                  # holds 1789265549
     dry = _emit_sky(tmp_path, _with_horizon(
         sky, 39.74, -104.99, [None] * 360, [None] * 360))
     # water to the west only, reaching the observer's feet
@@ -3024,3 +3130,452 @@ def test_up_now_means_clear_of_the_ground_that_is_there(tmp_path, sky):
     assert "function fillUnder(" in src
     assert src.count("fillUnder(") >= 3, src.count("fillUnder(")
     assert "groundAt(LOOK.az + a3)" in src
+
+
+# ---------------------------------------------------------------------------
+# A frame is every layer, or it says which it lacks.
+#
+# 13. ONE LAYER'S FAILURE IS THAT LAYER'S. The frame is a dozen layers
+#     painted in order, and an exception in any of them used to end the
+#     frame there: everything after it undrawn, everything before it left on
+#     the canvas, and the caption, the card and the rail -- written after the
+#     draw -- still describing the previous frame. The one that got reported
+#     was the Moon's halo: rIn * (rOut/rIn)^1 is rOut on paper and a rounding
+#     error past it in a double, so the rim stop's offset came out
+#     1.0000000000000002 and addColorStop refused it. The Moon is painted
+#     before the planets, the ground and the compass, so the reader saw a
+#     sky with stars and asterism lines and no ground -- "the ground doesn't
+#     appear at times", the times being a wide field with a gibbous Moon up.
+#
+#     Two rules come out of it. The rim stop is at the rim by construction.
+#     And a layer that throws loses only itself: the page unwinds what it
+#     left pushed, puts the frame's state back, says so once, and goes on.
+#     The harness now refuses a bad stop the way a browser does, because
+#     with the old stub every one of these frames was green.
+# ---------------------------------------------------------------------------
+# 2026-09-30 0953Z: a gibbous Moon 69 degrees up over Atlanta before dawn --
+# the frame the ground vanished from.
+GIBBOUS_2026 = datetime(2026, 9, 30, 9, 53, tzinfo=timezone.utc)
+GIBBOUS_T = int(GIBBOUS_2026.timestamp())
+KATL = (33.6367, -84.4279)
+# the sky pane in a 1920-wide FrostByte window: the size the radii that
+# rounded the wrong way were computed at
+PANE = (1590, 907)
+
+
+@pytest.fixture(scope="module")
+def gibbous_page(tmp_path_factory):
+    """A sky baked for that instant. No location, so no terrain profile --
+    the flat ground is drawn by the same pass and the Moon is the same
+    Moon once FB_SKY moves the pin to the airport."""
+    import fb_space_sky
+    out = tmp_path_factory.mktemp("gibbous")
+    return fb_space_sky.emit(str(out), t0=GIBBOUS_2026)
+
+
+def _sweep_page(html_path, frames, width, height, outside_ok=False):
+    """FB_SKY for every camera in `frames`, in ONE page under the harness,
+    forgetting the ops between frames so a sweep does not exhaust node.
+
+    Each answer is {f, failed, drew} -- the layers THAT frame lacks and
+    whether its ground pass painted -- or {f, threw} for a frame the page
+    could not finish at all. Same window
+    guard as _ask_page, over every frame."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    _inside_window(html_path, frames, outside_ok)
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    const out = [];
+    for (const f of %s) {
+      r.reset();
+      try {
+        const s = r.window.FB_SKY(f);
+        out.push({f: f, failed: s.failed, drew: s.ground.drew});
+      } catch (e) {
+        out.push({f: f, threw: String(e.name) + ': ' + String(e.message)});
+      }
+    }
+    console.log(JSON.stringify(out));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
+           json.dumps(frames))
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=600)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return json.loads(res.stdout)
+
+
+def _halo_grid():
+    """The cameras that lost the frame: every field the wheel reaches, with
+    the Moon in front of the camera (it is 69 degrees up, so a level camera
+    within a quarter turn of its bearing and any tilted one)."""
+    frames = []
+    for fov in (75, 105, 117.6, 120):
+        for alt in (0, 30):
+            for az in range(0, 360, 30):
+                frames.append({"t": GIBBOUS_T, "lat": KATL[0], "lon": KATL[1],
+                               "az": az, "alt": alt, "fov": fov,
+                               "mode": "horizon"})
+    return frames
+
+
+def test_no_camera_loses_the_frame_to_the_moons_halo(gibbous_page):
+    """Every frame finishes, no layer fails, and the ground is painted."""
+    got = _sweep_page(gibbous_page, _halo_grid(), *PANE)
+    threw = [g for g in got if "threw" in g]
+    assert not threw, threw[:3]
+    failed = [g for g in got if g["failed"]]
+    assert not failed, failed[:3]
+    lost = [g["f"] for g in got if not g["drew"]]
+    assert not lost, lost[:3]
+
+
+def test_the_halo_grid_is_the_one_that_used_to_fail(gibbous_page, tmp_path):
+    """The rule above has to be a rule the old code broke, or it pins
+    nothing: put the old rim-stop arithmetic back and the same grid must
+    fail, under the harness's browser-faithful stop check."""
+    src = open(gibbous_page, encoding="utf-8").read()
+    new = "var gd = gi === 12 ? rOut : rIn * Math.pow(rOut / rIn, gi / 12);"
+    assert src.count(new) == 1
+    old = src.replace(new, "var gd = rIn * Math.pow(rOut / rIn, gi / 12);")
+    # and the clamp that goes with it
+    clamp = "gat = gat >= 0 ? (gat <= 1 ? gat : 1) : 0;"
+    assert old.count(clamp) == 1
+    old = old.replace(clamp, "")
+    p = tmp_path / "old_halo.html"
+    p.write_text(old, encoding="utf-8")
+    got = _sweep_page(p, _halo_grid(), *PANE)
+    # the page no longer throws -- the layer guard catches it -- but the
+    # bodies layer is reported missing on the frames that used to abort
+    bad = [g for g in got if g.get("failed")]
+    assert bad, "the old arithmetic no longer fails: the test grid is stale"
+    assert all(g["failed"] == ["bodies"] for g in bad), bad[:3]
+    # and the guard did its job: the ground was painted on every one of them
+    assert all(g["drew"] for g in bad), [g for g in bad if not g["drew"]][:3]
+
+
+def _frame_with(html_path, opts, width, height, outside_ok=False):
+    """FB_SKY once, plus what the page says on its status line and which
+    compass letters it inked -- the last layer, so a letter proves the
+    frame ran to the end. Same window guard as _ask_page."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    _inside_window(html_path, [opts], outside_ok)
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    r.reset();
+    const s = r.window.FB_SKY(%s);
+    const ops = r.ops('skycv');
+    const letters = ops.filter(o => o.op === 'fillText' &&
+        ['N', 'E', 'S', 'W', 'NE', 'SE', 'SW', 'NW'].indexOf(o.args[0]) >= 0)
+      .map(o => o.args[0]);
+    console.log(JSON.stringify({failed: s.failed, drew: s.ground.drew,
+      mode: s.mode, letters: letters,
+      clips: ops.filter(o => o.op === 'clip').length,
+      status: r.el('status').textContent}));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(html_path)), width, height,
+           json.dumps(opts))
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=300)
+    assert res.returncode == 0, res.stderr[-3000:]
+    return json.loads(res.stdout)
+
+
+@pytest.fixture(scope="module")
+def broken_cone_page(gibbous_page, tmp_path_factory):
+    """The same sky with one layer that throws on every frame."""
+    src = open(gibbous_page, encoding="utf-8").read()
+    hook = "function drawStarlinkCone(t, o) {"
+    assert src.count(hook) == 1
+    src = src.replace(hook, hook + "\n  throw new Error('a layer that cannot draw');")
+    p = tmp_path_factory.mktemp("broken") / "live_sky.html"
+    p.write_text(src, encoding="utf-8")
+    return p
+
+
+def test_a_layer_that_throws_loses_only_itself(broken_cone_page):
+    cam = {"t": GIBBOUS_T, "lat": KATL[0], "lon": KATL[1],
+           "az": 248, "alt": 0, "fov": 105, "mode": "horizon"}
+    got = _frame_with(broken_cone_page, cam, *PANE)
+    assert got["failed"] == ["Starlink cone"], got
+    # everything after it still drew: the ground, and the compass last of all
+    assert got["drew"], got
+    assert got["letters"], got
+    # and the page said so, where the reader is already looking
+    assert "not drawn: Starlink cone" in got["status"], got["status"]
+
+
+def test_the_dome_keeps_its_disc_after_a_layer_fails(broken_cone_page,
+                                                     gibbous_page):
+    """In the dome the layers are clipped to the disc, and the failing
+    layer is inside that clip. Unwinding it must put the clip BACK, or
+    every layer after the fault paints outside the ring."""
+    cam = {"t": GIBBOUS_T, "lat": KATL[0], "lon": KATL[1], "mode": "dome"}
+    whole = _frame_with(gibbous_page, cam, *PANE)
+    broken = _frame_with(broken_cone_page, cam, *PANE)
+    assert whole["failed"] == [] and whole["drew"]
+    assert broken["failed"] == ["Starlink cone"] and broken["drew"]
+    # the clip for the disc on a clean frame, and exactly one more on the
+    # broken one: the disc put back after the fault
+    assert whole["clips"] >= 1, whole
+    assert broken["clips"] == whole["clips"] + 1, broken
+
+
+def test_the_harness_refuses_what_a_browser_refuses():
+    """gui_web/fb_headless.js took any gradient stop and any radius, which
+    is how a stop a rounding error past 1 shipped green. It now throws the
+    same IndexSizeError Chromium does, so a census can see it."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    probe = """
+    const H = require(%s);
+    const c = new H.Ctx({});
+    function tryIt(fn) { try { fn(); return 'accepted'; } catch (e) { return e.name; } }
+    const g = c.createLinearGradient(0, 0, 1, 1);
+    console.log(JSON.stringify({
+      overOne: tryIt(() => g.addColorStop(1.0000000000000002, '#fff')),
+      nan: tryIt(() => g.addColorStop(NaN, '#fff')),
+      negative: tryIt(() => g.addColorStop(-0.001, '#fff')),
+      ends: tryIt(() => { g.addColorStop(0, '#000'); g.addColorStop(1, '#fff'); }),
+      radialNeg: tryIt(() => c.createRadialGradient(0, 0, -1, 0, 0, 5)),
+      radialNan: tryIt(() => c.createRadialGradient(0, 0, NaN, 0, 0, 5)),
+      radialOk: tryIt(() => c.createRadialGradient(0, 0, 0, 0, 0, 5)),
+      arcNeg: tryIt(() => c.arc(0, 0, -2, 0, 6)),
+      arcOk: tryIt(() => c.arc(0, 0, 2, 0, 6)),
+      ellipseNeg: tryIt(() => c.ellipse(0, 0, 2, -1, 0, 0, 6)),
+      badColour: tryIt(() => g.addColorStop(0.5, 'rgba(255,186,116,NaN)')),
+      linearNan: tryIt(() => c.createLinearGradient(0, NaN, 1, 1)),
+      imageDataZero: tryIt(() => c.createImageData(0, 5)),
+      imageDataOk: tryIt(() => c.createImageData(3, 5)),
+      drawEmpty: tryIt(() => c.drawImage({width: 0, height: 0}, 0, 0)),
+      drawOk: tryIt(() => c.drawImage({width: 4, height: 4}, 0, 0))}));
+    """ % json.dumps(_HEADLESS)
+    res = subprocess.run([node, "-e", probe], capture_output=True, text=True,
+                         timeout=60)
+    assert res.returncode == 0, res.stderr[-2000:]
+    got = json.loads(res.stdout)
+    for k in ("overOne", "nan", "negative", "radialNeg", "radialNan",
+              "arcNeg", "ellipseNeg", "imageDataZero"):
+        assert got[k] == "IndexSizeError", (k, got)
+    assert got["badColour"] == "SyntaxError", got
+    assert got["linearNan"] == "NotSupportedError", got
+    assert got["drawEmpty"] == "InvalidStateError", got
+    for k in ("ends", "radialOk", "arcOk", "imageDataOk", "drawOk"):
+        assert got[k] == "accepted", (k, got)
+
+
+def test_the_sky_still_has_the_guard_these_rules_need():
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    for hook in ("function layer(name, inDome, fn)", "function frameState(",
+                 "function layerFailed(name, inDome, e)",
+                 "function furniture(name, fn)",
+                 "out.failed = _frameBad.slice()",
+                 "drew: _groundDrew",
+                 "var gd = gi === 12 ? rOut : rIn * Math.pow(rOut / rIn, gi / 12);"):
+        assert hook in src, hook
+    # every layer of the frame goes through the guard, the ground included
+    for name in ("light pollution", "Earth shadow", "grid", "ecliptic",
+                 "star field", "stars", "aurora", "asterisms", "deep sky",
+                 "geostationary belt", "Starlink cone", "bodies", "ground",
+                 "water", "range rings", "towns", "landmarks", "town glow",
+                 "haze", "compass", "selection"):
+        assert 'layer("%s",' % name in src, name
+
+
+def test_a_failing_pass_over_the_ground_is_named_for_what_it_draws(gibbous_page, tmp_path):
+    """The water, the range rings, the towns, the landmarks, the glow and
+    the haze are painted by the ground pass, and guarded together they
+    reported a sea that could not be painted as a ground that was not
+    there -- while the ground was on screen, and `drew` said so. Each is a
+    layer of its own now, named for what it draws."""
+    src = open(gibbous_page, encoding="utf-8").read()
+    hook = "function drawWater(t, o, nf) {"
+    assert src.count(hook) == 1
+    p = tmp_path / "no_water.html"
+    p.write_text(src.replace(hook, hook + "\n  throw new Error('no sea today');"),
+                 encoding="utf-8")
+    cam = {"t": GIBBOUS_T, "lat": KATL[0], "lon": KATL[1],
+           "az": 248, "alt": 0, "fov": 105, "mode": "horizon"}
+    got = _frame_with(p, cam, *PANE)
+    assert got["failed"] == ["water"], got
+    assert got["drew"], got                  # the ground itself is there
+    assert got["letters"], got               # and the frame ran to the end
+    assert "not drawn: water" in got["status"], got["status"]
+
+
+def test_now_on_a_pinned_page_goes_back_to_its_own_instant(gibbous_page, tmp_path):
+    """A sky pinned to a date has no now on it. The rail's now button used
+    to run the clock to the real now regardless, and the page drew the
+    window's end sample under the real sidereal time -- a Moon a hundred
+    degrees from where it is, labelled now. It goes back to the instant it
+    was built for, stopped, and says so."""
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    src = open(gibbous_page, encoding="utf-8").read()
+    clock = "function nowSec() { return Date.now() / 1000; }"
+    assert src.count(clock) == 1
+    # the real now, forty days before the page's window
+    wall = GIBBOUS_T - 40 * 86400
+    p = tmp_path / "pinned.html"
+    p.write_text(src.replace(clock, "function nowSec() { return %d; }" % wall),
+                 encoding="utf-8")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: %d, height: %d});
+    const before = r.window.FB_SKY({t: %d, lat: %f, lon: %f, mode: 'horizon'});
+    r.reset();
+    r.click('#r-now');
+    r.settle();
+    const after = r.window.FB_SKY();
+    console.log(JSON.stringify({before: before.t, after: after.t,
+      paused: after.clock.paused, live: after.clock.live,
+      title: r.el('r-now').title, label: r.el('rlab').textContent,
+      failed: after.failed, drew: after.ground.drew}));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(p)), PANE[0], PANE[1],
+           GIBBOUS_T + 3600, KATL[0], KATL[1])
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=300)
+    assert res.returncode == 0, res.stderr[-3000:]
+    got = json.loads(res.stdout)
+    assert got["live"] is False, got
+    assert got["before"] == GIBBOUS_T + 3600, got
+    assert got["after"] == GIBBOUS_T, got          # the instant it was built for
+    assert got["paused"] is True, got
+    assert "built" in got["label"], got["label"]
+    assert "built" in got["title"], got["title"]
+    assert got["failed"] == [] and got["drew"], got
+
+
+# ---------------------------------------------------------------------------
+# The globe and the dashboard, as the audit found them.
+# ---------------------------------------------------------------------------
+def test_a_quiet_days_xray_flux_survives_the_wire():
+    """A B3 day is 3e-7 W/m2. Six DECIMAL places round that to 0.0, and the
+    page's log axis drops zeros: the GOES panel was empty except one dash at
+    C while the chip beside it said B3.4. Significant figures keep it."""
+    import numpy as np
+    import fb_space_web
+    ts = [datetime(2026, 9, 13, 6, m, tzinfo=timezone.utc) for m in range(4)]
+    vs = np.array([3.0e-7, 1.2345678e-6, np.nan, 5.5e-8])
+    got = fb_space_web._series((ts, vs))
+    assert got["v"][0] == 3e-07 and got["v"][3] == 5.5e-08, got["v"]
+    assert got["v"][1] == 1.2346e-06, got["v"]          # five figures
+    assert got["v"][2] is None
+
+
+def test_kp_forecast_rows_are_observed_only_when_swpc_says_so():
+    """SWPC's 'observed' column is a WORD. bool() of a word is True, so
+    every row was flagged observed and the page's forecast loop -- which
+    skips observed rows -- drew three empty days."""
+    import fb_space_web
+    t = datetime(2026, 9, 13, 12, tzinfo=timezone.utc)
+    rows = fb_space_web.kp_forecast_rows([
+        {"t": t, "kp": 2.33, "observed": "observed"},
+        {"t": t, "kp": 3.0, "observed": "estimated"},
+        {"t": t, "kp": 4.0, "observed": "predicted"},
+        {"t": t, "kp": 1.0}])
+    assert [r["observed"] for r in rows] == [True, False, False, False], rows
+    assert [r["status"] for r in rows] == ["observed", "estimated",
+                                           "predicted", None]
+
+
+def _capture_tile(monkeypatch):
+    """Stand in for fb_meso_web.tile and keep what the builder handed it --
+    the contract under test is the builder's, not the tile's bytes."""
+    import fb_meso_web
+    got = {}
+
+    def _tile(gx, gy, u, v, **kw):
+        got.update({"gx": gx, "gy": gy, "field": kw.get("field"), "kw": kw})
+        return {"name": kw.get("name", ""), "source": kw.get("source", ""),
+                "area": 1.0, "extent": [0, 1, 0, 1]}
+    monkeypatch.setattr(fb_meso_web, "tile", _tile)
+    return got
+
+
+def test_the_drap_grid_is_handed_over_south_to_north(monkeypatch):
+    """SWPC's D-RAP ASCII runs north to south, and the viewer's sheets put
+    row 0 at the SOUTHERN edge: an R-scale event over Denver painted over
+    the South Pacific. Quiet days hid it -- a quiet grid ships fieldless."""
+    import numpy as np
+    import radio_hf
+    import fb_space_web
+    lats = np.arange(89.0, -90.0, -2.0)                     # north first
+    lons = np.arange(-178.0, 180.0, 2.0)
+    grid = np.zeros((len(lats), len(lons)))
+    r = int(np.argmin(np.abs(lats - 40.0)))
+    c = int(np.argmin(np.abs(lons + 100.0)))
+    grid[r, c] = 20.0                                       # a blackout at 40N 100W
+    monkeypatch.setattr(radio_hf, "_fetch_drap",
+                        lambda: {"lats": lats, "lons": lons, "grid": grid})
+    got = _capture_tile(monkeypatch)
+    fb_space_web.drap_tile()
+    gy, fld = got["gy"], got["field"]
+    assert gy[0, 0] < gy[-1, 0], "the grid still runs north to south"
+    rr, cc = np.unravel_index(int(np.nanargmax(fld)), fld.shape)
+    assert abs(gy[rr, cc] - 40.0) < 1.5 and abs(got["gx"][rr, cc] + 100.0) < 1.5, \
+        (gy[rr, cc], got["gx"][rr, cc])
+
+
+def test_the_aurora_has_no_equator(monkeypatch):
+    """OVATION's file carries a few percent along its latitude 0 and -1
+    rows, hundreds of cells, with nothing between there and 45 degrees. The
+    polar discs never showed it; the globe drew a green arc through
+    Bogota."""
+    import numpy as np
+    import space_wx
+    import fb_space_web
+    prob = np.zeros((181, 360))
+    prob[180 - 25:180 - 20, :] = 60.0            # a real oval at 65-70N (lat = row - 90)
+    prob[90, :] = 3.0                            # the artifact rows: lat 0
+    prob[89, :] = 2.0                            # and lat -1
+    monkeypatch.setattr(space_wx, "fetch_ovation", lambda: {"prob": prob})
+    got = _capture_tile(monkeypatch)
+    fb_space_web.aurora_tile()
+    gy, fld = got["gy"], got["field"]
+    low = np.abs(gy) < 10.0
+    assert not np.isfinite(fld[low]).any(), "the equator rows still ship"
+    assert np.isfinite(fld[(gy > 64) & (gy < 71)]).sum() > 300, "the oval was lost"
+
+
+def test_a_dead_feed_is_named_on_the_page(monkeypatch):
+    """The source line used to credit all four feeds over a page missing
+    one of them, and nothing else said so."""
+    import fb_space_web
+    monkeypatch.setattr(fb_space_web, "_BUILDERS",
+                        {"aurora": lambda: None,
+                         "muf": lambda: {"name": "m", "area": 1.0,
+                                         "layer": "muf",
+                                         "source": "prop.kc2g.com (IRI-2020)"}})
+    out = fb_space_web.build_payload(want=("aurora", "muf"))
+    assert out["meta"]["missing"] == ["aurora"], out["meta"]
+    assert "not answering: OVATION aurora" in out["meta"]["source"]
+    assert "prop.kc2g.com" in out["meta"]["source"]
+    assert "OVATION Prime" not in out["meta"]["source"].split("not answering")[0]
+    # and the ground is the relief at every zoom
+    assert out["meta"].get("bare_relief") is True
+
+
+def test_the_hook_takes_a_whole_pin_or_none(gibbous_page):
+    """FB_SKY({lat}) without lon made the observer's longitude NaN and four
+    layers failed on it. Both or neither."""
+    # every ask is a fresh page, so "left alone" means the page's own pin
+    a = _ask_page(gibbous_page, {"t": GIBBOUS_T, "mode": "horizon"})
+    b = _ask_page(gibbous_page, {"t": GIBBOUS_T, "lat": 24.556, "mode": "horizon"})
+    assert b["observer"] == a["observer"], (b["observer"], a["observer"])
+    assert b["failed"] == [] and b["ground"]["drew"], b
+    # and a whole pin still moves it
+    c = _ask_page(gibbous_page, {"t": GIBBOUS_T, "lat": KATL[0], "lon": KATL[1],
+                                 "mode": "horizon"})
+    assert abs(c["observer"]["lat"] - KATL[0]) < 1e-6 and c["failed"] == []

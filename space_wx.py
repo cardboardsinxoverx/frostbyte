@@ -859,7 +859,13 @@ def render_dashboard():
                 color=[_kp_color(v) for v in k], edgecolor='none', zorder=5)
         have_kp = True
     if kpfc:
-        fut = [r for r in kpfc if str(r.get('observed')).lower() == 'predicted'
+        # SWPC labels the current day's remaining 3-hour periods 'estimated'
+        # and only tomorrow's onward 'predicted'. Drawing the predicted rows
+        # alone left the rest of today blank -- the hours a reader planning
+        # tonight actually wants -- so both go on, hatched as a forecast.
+        # 'observed' rows are past and the 1-minute series already has them.
+        fut = [r for r in kpfc
+               if str(r.get('observed')).lower() in ('predicted', 'estimated')
                and r['t'] >= now - timedelta(hours=1)]
         if fut:
             axB.bar(mdates.date2num([r['t'] for r in fut]), [r['kp'] for r in fut],

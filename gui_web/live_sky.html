@@ -309,6 +309,12 @@ function inWindow(t) { return t >= CK.t0 && t <= CK_END; }
    opens where it was built, with the clock stopped, and says so. */
 var LIVE = inWindow(nowSec());
 if (LIVE) CLOCK.resetToNow(); else CLOCK.setPaused(true);
+if (!LIVE) {
+  /* and the button that goes to now says what it will do instead */
+  document.getElementById("r-now").title =
+    "now is not on this page's rail; this goes back to the instant it " +
+    "was built for";
+}
 var T = CLOCK.now();                    /* the instant on screen */
 /* WHERE THE PAGE OPENS. The builder puts the reader's own location here
    when it was given one, and the fallback is only for a page built without
@@ -833,9 +839,112 @@ function skyTint(nf, t, o, at) {
   return [rgb2hex(out[0]), rgb2hex(out[1])];
 }
 
+/* =====================================================================
+   ONE LAYER'S FAILURE IS THAT LAYER'S.
+
+   The frame is a dozen layers painted in order, and an exception in any
+   of them used to end the frame there: whatever came after it was simply
+   not drawn, and whatever came before it stayed on the canvas. That is
+   the worst possible failure for a picture, because it is not blank --
+   it is a plausible sky with pieces missing, and which pieces depends on
+   where the throw was. The one that got reported was the Moon's halo
+   refusing a gradient stop a rounding error past 1: the stars and the
+   asterism lines were up, and the planets, the ground, the range rings
+   and the compass were not, so it read as "the ground doesn't appear".
+   Worse, everything written AFTER the draw -- the caption, the card, the
+   rail -- was never reached and went on describing the previous frame.
+
+   So each layer runs on its own. One that throws is skipped, the canvas
+   state it left pushed is unwound, the frame's own state is put back, and
+   the page says so once, in the console and on the status line. The
+   picture is then honest about what it lacks instead of quietly wrong
+   about everything after the fault.
+
+   NOTHING IS SWALLOWED SILENTLY: the first failure of each layer is
+   logged with its stack, and FB_SKY reports `failed` so a headless census
+   can assert there was none. Under gui_web/fb_headless.js a bad stop now
+   throws the way a browser does, which is what makes that assertion
+   worth having.
+   ===================================================================== */
+var _layerBad = {};      /* every layer that has ever thrown: logged once each */
+var _frameBad = [];      /* the layers THIS frame lacks: what the page reports */
+var _dpr = 1;
+
+/* the state every layer starts from: identity (times the device ratio),
+   opaque, source-over, no filter, no dash -- and inside the dome's disc
+   while the dome is being painted */
+function frameState(inDome) {
+  ctx.setTransform(_dpr, 0, 0, _dpr, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
+  try { ctx.filter = "none"; } catch (e) { /* no filter support */ }
+  if (ctx.setLineDash) ctx.setLineDash([]);
+  /* the rest of the context's state, because a layer that set any of it
+     without a save() and then threw would hand it to every layer after */
+  ctx.lineWidth = 1; ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+  ctx.miterLimit = 10;
+  ctx.shadowBlur = 0; ctx.shadowColor = "rgba(0,0,0,0)";
+  ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0;
+  ctx.fillStyle = "#000"; ctx.strokeStyle = "#000";
+  ctx.font = "10px sans-serif";
+  ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
+  if (inDome && MODE === "dome") {
+    ctx.save();
+    ctx.beginPath(); ctx.arc(W / 2, H2 / 2, domeR(), 0, 6.2832); ctx.clip();
+  }
+}
+
+/* what a failed layer leaves behind: the frame's own state, a name on the
+   list of what this frame lacks, and one log line per DISTINCT failure --
+   a layer that fails one way today and another way after a pan is two
+   lines, not one */
+function layerFailed(name, inDome, e) {
+  /* Whatever the layer left pushed comes off. restore() past the bottom
+     of the stack is a no-op, so this cannot over-pop; at a layer boundary
+     the stack holds the dome's clip or nothing, and frameState puts the
+     clip back. */
+  for (var k = 0; k < 24; k++) ctx.restore();
+  frameState(inDome);
+  _frameBad.push(name);
+  var why = String((e && e.message) || e);
+  var key = name + "\n" + why;
+  if (!_layerBad[key]) {
+    _layerBad[key] = true;
+    if (typeof console !== "undefined" && console.error)
+      console.error("live sky: the " + name + " layer failed and was skipped: "
+                    + why + (e && e.stack ? "\n" + e.stack : ""));
+  }
+}
+
+function layer(name, inDome, fn) {
+  try { fn(); }
+  catch (e) { layerFailed(name, inDome, e); }
+}
+
+/* the same for a piece of the page that is not painted on the sky canvas:
+   named on the status line, logged once per distinct failure, and nothing
+   to unwind */
+function furniture(name, fn) {
+  try { fn(); }
+  catch (e) {
+    _frameBad.push(name);
+    var why = String((e && e.message) || e);
+    var key = name + "\n" + why;
+    if (!_layerBad[key]) {
+      _layerBad[key] = true;
+      if (typeof console !== "undefined" && console.error)
+        console.error("live sky: the " + name + " could not be updated: " + why
+                      + (e && e.stack ? "\n" + e.stack : ""));
+    }
+    _statusLim = undefined; setStatus();
+  }
+}
+
 function drawSky() {
+  var hadBad = _frameBad.length;
+  _frameBad = [];
   var f = FB.fit(skycv);
-  ctx = f.ctx; W = f.w; H2 = f.h;
+  ctx = f.ctx; W = f.w; H2 = f.h; _dpr = f.dpr || 1;
   var t = T, o = OBS, nf = nightFactor(t, o);
   var tint = skyTint(nf, t, o);
 
@@ -863,37 +972,44 @@ function drawSky() {
      it: it decides what the field is allowed to contain */
   lightPollution(o, nf);
   setStatus();
-  drawLightPollution();
+  layer("light pollution", true, function () { drawLightPollution(); });
 
   /* UNDER the stars, because it is the air in front of them and not a
      curtain over them: at this brightness the first stars are already out
      and you can see them through it */
-  drawEarthShadow(t, o);
+  layer("Earth shadow", true, function () { drawEarthShadow(t, o); });
 
   /* before any layer draws, so every layer draws FROM the same positions
      the click test will use */
   trackTargets(t, o);
-  drawGrid(t, o);
-  if (LY.ecliptic) drawEcliptic(t, o);
+  layer("grid", true, function () { drawGrid(t, o); });
+  if (LY.ecliptic) layer("ecliptic", true, function () { drawEcliptic(t, o); });
   /* the field first: the named stars, the asterism lines and the labels
      all have to sit ON it rather than in it */
-  drawField(t, o, nf);
-  if (LY.stars) drawStars(t, o, nf);
+  layer("star field", true, function () { drawField(t, o, nf); });
+  if (LY.stars) layer("stars", true, function () { drawStars(t, o, nf); });
   /* OVER the stars, because a curtain is between you and them -- but it is
      additive and mostly transparent, so they show through it exactly as
      they do in a photograph of one. */
-  drawAurora(t, o);
-  if (LY.lines) drawAsterisms(t, o, nf);
-  if (LY.dso) drawDSO(t, o, nf);
+  layer("aurora", true, function () { drawAurora(t, o); });
+  if (LY.lines) layer("asterisms", true, function () { drawAsterisms(t, o, nf); });
+  if (LY.dso) layer("deep sky", true, function () { drawDSO(t, o, nf); });
   /* under the bodies: the belt is furniture, and a bird that happens to sit
      behind the Moon should be behind it */
-  drawGeoBelt(o);
-  drawStarlinkCone(t, o);
-  drawBodies(t, o);
+  layer("geostationary belt", true, function () { drawGeoBelt(o); });
+  layer("Starlink cone", true, function () { drawStarlinkCone(t, o); });
+  layer("bodies", true, function () { drawBodies(t, o); });
   if (MODE === "dome") ctx.restore();
-  drawHorizon(t, o);
-  drawCompass();
-  if (SEL) ringSelection(t, o);
+  layer("ground", false, function () { drawHorizon(t, o); });
+  layer("compass", false, function () { drawCompass(); });
+  if (SEL) layer("selection", false, function () { ringSelection(t, o); });
+  frameDone(hadBad);
+}
+
+/* the status line names what this frame lacks, and stops naming it the
+   frame it comes back */
+function frameDone(hadBad) {
+  if (_frameBad.length || hadBad) { _statusLim = undefined; setStatus(); }
 }
 
 /* ---- the altitude/azimuth wireframe --------------------------------- */
@@ -3013,13 +3129,27 @@ function paintMoon(x, y, r, moon, t, o, ecl) {
   /* stops spaced GEOMETRICALLY: all the bend is in the first two radii,
      and evenly spaced ones spend themselves on the flat tail */
   for (var gi = 0; gi <= 12; gi++) {
-    var gd = rIn * Math.pow(rOut / rIn, gi / 12);
+    /* THE RIM STOP IS AT THE RIM BY CONSTRUCTION, not by arithmetic.
+       rIn * (rOut / rIn) ^ 1 is rOut on paper and a rounding error past it
+       often enough in a double, and dividing that back to a gradient
+       offset gave 1.0000000000000002 -- which addColorStop refuses. One
+       refused stop was an exception out of the Moon, and the Moon is
+       painted before the planets, the ground and the compass: every one
+       of them vanished from the frame while the caption, the card and the
+       rail went on describing the frame BEFORE it, because they are
+       written after the draw. Seen at fov 120 with a gibbous Moon up, and
+       "at times" from the reader's side, since which radii round which way
+       changes with the zoom and the Moon's distance. Clamped as well, for
+       the same rounding at the inner end. */
+    var gd = gi === 12 ? rOut : rIn * Math.pow(rOut / rIn, gi / 12);
     /* 1/d^2, with the far value taken off so it reaches zero at the rim
        rather than being cut off mid-slope, and capped because the law
        diverges at the source -- which is under the disc and never seen */
     var gv = ga * (Math.pow(r / gd, 2) - pedestal) / (1 - pedestal);
-    gv = gv < 0 ? 0 : gv > ga * 1.7 ? ga * 1.7 : gv;
-    gg.addColorStop((gd - rIn) / (rOut - rIn),
+    gv = !(gv > 0) ? 0 : gv > ga * 1.7 ? ga * 1.7 : gv;
+    var gat = (gd - rIn) / (rOut - rIn);
+    gat = gat >= 0 ? (gat <= 1 ? gat : 1) : 0;
+    gg.addColorStop(gat,
                     "rgba(" + glow[0] + "," + glow[1] + "," + glow[2] + ","
                     + gv.toFixed(4) + ")");
   }
@@ -4337,8 +4467,18 @@ function drawDomeSurface(t, o, nf) {
   ctx.stroke();
 }
 
+/* whether the last frame's ground pass painted a surface: what FB_SKY
+   reports, so a census can tell a ground that was switched off from one
+   that was lost */
+var _groundDrew = false;
+
 function drawHorizon(t, o) {
-  if (MODE === "dome") { drawDomeSurface(t, o, nightFactor(t, o)); return; }
+  _groundDrew = false;
+  if (MODE === "dome") {
+    drawDomeSurface(t, o, nightFactor(t, o));
+    _groundDrew = !!LY.ground;
+    return;
+  }
   if (!LY.ground) {
     ctx.strokeStyle = "rgba(230,245,255,.5)"; ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -4363,6 +4503,7 @@ function drawHorizon(t, o) {
                                  flatLit(groundLight(t, o)),
                                  sunlightTint(t, o)));
   }
+  _groundDrew = !!drew;
   if (drew) {
     /* The skyline outline OVER all of it: the far ranks are meant to fade
        into the air, and the line is what still says where they are.
@@ -4390,15 +4531,20 @@ function drawHorizon(t, o) {
     ctx.stroke();
   }
   ctx.restore();
+  /* EACH OF THE PASSES OVER THE GROUND IS A LAYER OF ITS OWN, named for
+     what it draws. Guarded together as "ground", a sea that could not be
+     painted was reported as a ground that was not there while the ground
+     was plainly on screen -- and the two answers, drew and failed, said
+     opposite things about the same frame. */
   /* BEFORE the haze, not after. The sea goes on the ground because it IS
      the ground, and the haze goes over both -- painting water last put an
      opaque slab over the one thing that makes a distant surface read as
      distant, and the result looked like a hole in the picture rather than
      like water. */
-  drawWater(t, o, nightFactor(t, o));
+  layer("water", false, function () { drawWater(t, o, nightFactor(t, o)); });
   /* over the surface, water included -- a range ring is about where
      the ground is, and the sea is ground */
-  if (LY.ground) drawGroundRings(o);
+  if (LY.ground) layer("range rings", false, function () { drawGroundRings(o); });
   /* THE HAZE IS SKY, and the air in front of a ridge has already been paid
      for. drawHaze lays airlight along a line of sight that runs to
      infinity; the ranks above have already mixed each one toward that same
@@ -4411,8 +4557,8 @@ function drawHorizon(t, o) {
      Clipped to above the skyline, but never above zero: over a flat horizon
      or a sea there is no ridge to double-count and the band belongs right
      down to the line. */
-  drawTowns(o);
-  drawLandmarks(o);
+  layer("towns", false, function () { drawTowns(o); });
+  layer("landmarks", false, function () { drawLandmarks(o); });
   /* CLIPPED TO THE SKY, like the haze, but for a different reason. The
      haze is clipped because the air in front of a ridge is already paid
      for; this is clipped because a dome is light in the sky above a town
@@ -4422,12 +4568,16 @@ function drawHorizon(t, o) {
      under it, which is the whole point of drawing it: the brightest part
      of a dome sits ON the horizon and fades upward, so the half that gets
      clipped is the half that was never there. */
-  ctx.save();
-  if (clipAboveRidges()) {
-    drawTownGlow(t, o, nightFactor(t, o));
-    drawHaze(t, o);
-  }
-  ctx.restore();
+  layer("town glow", false, function () {
+    ctx.save();
+    if (clipAboveRidges()) drawTownGlow(t, o, nightFactor(t, o));
+    ctx.restore();
+  });
+  layer("haze", false, function () {
+    ctx.save();
+    if (clipAboveRidges()) drawHaze(t, o);
+    ctx.restore();
+  });
 }
 
 /* THE EARTH'S SHADOW, AND THE BELT OF VENUS OVER IT.
@@ -4991,11 +5141,21 @@ function renderWind() {
       : "<b>" + (nd === 0 ? Math.round(v) : v.toFixed(nd === undefined ? 1 : nd))
         + "</b>" + (u || "");
   }
+  /* THE COUNTDOWN IS COUNTED, not quoted. lead_min is how far off the
+     stream was when the page was BUILT, and this page stays open for
+     hours: a panel headed "arriving in 50 min" was still saying it two
+     hours after the stream landed. Where the payload carries the arrival
+     instant the heading is computed against the real clock and tips over
+     into "landed" on its own; a page built before that field existed
+     falls back to what it was baked with. */
+  var lead = w.lead_min;
+  if (w.arrives_at) lead = Math.round((w.arrives_at - nowSec()) / 60);
   el.innerHTML =
     "<h4>Upstream · " +
-    (w.lead_min !== null && w.lead_min !== undefined
-       ? (w.lead_min > 0 ? "arriving in " + w.lead_min + " min"
-                         : "landing now")
+    (lead !== null && lead !== undefined
+       ? (lead > 0 ? "arriving in " + lead + " min"
+          : lead > -20 ? "landing now"
+          : "landed " + FB.esc(w.arrives || ""))
        : "at L1") + "</h4>" +
     '<div class="verdict" style="color:' + ink + '">' + FB.esc(verdict) +
     "</div>" +
@@ -5090,12 +5250,30 @@ function redraw() {
     }
     return;
   }
-  drawSky();
-  drawEarth();
-  renderEclipse();
-  renderCard();
-  renderUpNext();
-  railSync();
+  /* THE WHOLE SKY IS ONE MORE LAYER, seen from here. Everything inside
+     drawSky that runs before its first guarded layer -- the fit, the tint,
+     the target positions, the backdrop -- has no guard of its own, and a
+     throw there used to end redraw too: the caption, the card and the rail
+     below were never written and went on describing the previous frame. A
+     sky that cannot be drawn at all is now a frame that says so and a page
+     whose furniture is still right. */
+  try { drawSky(); }
+  catch (e) {
+    var hadBad = _frameBad.length;
+    _frameBad = [];
+    if (ctx) layerFailed("sky", false, e);
+    else _frameBad.push("sky");
+    frameDone(hadBad || 1);
+  }
+  /* and the furniture after it: each piece on its own, so a fault in the
+     earth pane or the card cannot leave the rail label or the caption
+     describing the previous frame -- the exact symptom the layer guard
+     exists to end */
+  furniture("earth", function () { drawEarth(); });
+  furniture("eclipse note", function () { renderEclipse(); });
+  furniture("card", function () { renderCard(); });
+  furniture("up-now list", function () { renderUpNext(); });
+  furniture("rail", function () { railSync(); });
   var ll = Math.abs(OBS.lat).toFixed(2) + "°" + (OBS.lat >= 0 ? "N" : "S") +
            "  " + Math.abs(OBS.lon).toFixed(2) + "°" + (OBS.lon >= 0 ? "E" : "W");
   /* the NAME while the pin is still where the builder put it, and the
@@ -5138,6 +5316,15 @@ function clockRate() {
     if (RATES[i][1] === CLOCK.rate) return RATES[i];
   return RATES[0];
 }
+/* the upstream panel is a countdown, so it rides the clock's own tick
+   rather than only the load */
+function windTick() {
+  if (_windTimer) return;
+  _windTimer = setInterval(function () { furniture("upstream panel", renderWind); },
+                           60000);
+}
+var _windTimer = 0;
+
 function tickOn() {
   tickOff();
   if (!LIVE || CLOCK.paused) return;
@@ -5279,6 +5466,23 @@ document.addEventListener("visibilitychange", function () {
     tickOn();
   });
   document.getElementById("r-now").addEventListener("click", function () {
+    /* UNLESS THE REAL now IS OFF THIS PAGE'S RAIL. A sky pinned to a date
+       (the Astro row's Date box) or opened from the output folder next
+       week has no now on it, and running the clock there drew the window's
+       end sample under the real sidereal time -- a Moon a hundred degrees
+       from where it is, labelled "now". Such a page goes back to the
+       instant it was built for, stopped, and the rail label says "built".
+       Asked at the click rather than at load, because a page left open
+       long enough can watch the real now leave its window. */
+    if (!inWindow(nowSec())) {
+      CLOCK.setPaused(true);
+      CLOCK.anchor = CK.now; CLOCK.offset = null;
+      T = CLOCK.now();
+      if (window._setPlay) window._setPlay(false);
+      tickOff();
+      redraw();
+      return;
+    }
     /* THE REAL now, not the instant this page was built at. Those were the
        same thing for about a minute after the build and have been drifting
        apart ever since. */
@@ -5375,8 +5579,10 @@ function setStatus() {
   var lim = LP.loss > 0.05 ? Math.round(limitMag() * 10) / 10 : null;
   if (lim === _statusLim) return;              /* the common case */
   _statusLim = lim;
+  var bad = _frameBad;
   document.getElementById("status").textContent = STATUS_BASE
-    + (lim === null ? "" : "  ·  sky washes out at mag " + lim.toFixed(1));
+    + (lim === null ? "" : "  ·  sky washes out at mag " + lim.toFixed(1))
+    + (bad.length ? "  ·  ⚠ not drawn: " + bad.join(", ") + " (logged)" : "");
 }
 setStatus();
 /* WHERE THE HORIZON VIEW OPENS LOOKING.
@@ -5429,7 +5635,12 @@ setStatus();
    FB_SKY moves the clock and the pin if it is asked to, and hands back what
    the page believes: where the two bodies are, how big they look from here,
    how large they are DRAWN, and the eclipse geometry in astro's own terms
-   and units. Same road the Qt panel would drive it down. */
+   and units. Same road the Qt panel would drive it down.
+
+   It also says whether the frame is WHOLE: `failed` names every layer the
+   frame on screen lacks (empty is the only good answer) and `ground.drew`
+   whether the ground pass painted a surface -- the two facts a census of
+   canvas ops cannot tell from a picture that merely looks plausible. */
 window.FB_SKY = function (opts) {
   if (opts) {
     if (opts.t !== undefined) {
@@ -5443,8 +5654,16 @@ window.FB_SKY = function (opts) {
       tickOff();
       T = CLOCK.now();
     }
-    if (opts.lat !== undefined) OBS = {lat: +opts.lat, lon: +opts.lon};
-    if (opts.fov !== undefined) LOOK.fov = +opts.fov;
+    if (opts.lat !== undefined || opts.lon !== undefined) {
+      /* BOTH OR NEITHER: a caller naming a latitude alone got a longitude
+         of NaN, and four layers failed on it under the real engine */
+      var la = +opts.lat, lo = +opts.lon;
+      if (isFinite(la) && isFinite(lo)) OBS = {lat: la, lon: lo};
+      else if (typeof console !== "undefined" && console.warn)
+        console.warn("FB_SKY: lat and lon must both be finite; pin left alone");
+    }
+    if (opts.fov !== undefined)
+      LOOK.fov = Math.max(12, Math.min(120, +opts.fov || 75));
     if (opts.az !== undefined) LOOK.az = +opts.az;
     if (opts.alt !== undefined) LOOK.alt = +opts.alt;
     if (opts.at) {                    /* aim at a body by name */
@@ -5476,8 +5695,11 @@ window.FB_SKY = function (opts) {
      came from. */
   /* the ground under this observer: whether there is a profile for where
      they are standing at all, and what it says at the four cardinals */
-  out.ground = {have: !!horizonFor(OBS),
+  out.ground = {have: !!horizonFor(OBS), drew: _groundDrew,
                 at: [groundAt(0), groundAt(90), groundAt(180), groundAt(270)]};
+  /* the layers the frame on screen lacks, by name -- a frame with any of
+     these is a picture with a piece missing */
+  out.failed = _frameBad.slice();
   out.geosats = (D.geosats || []).map(function (g) {
     var ae = geoLook(OBS.lat, OBS.lon, g.lon);
     return {name: g.name, lon: g.lon, az: ae[0], el: ae[1]};
@@ -5498,6 +5720,7 @@ window.FB_SKY = function (opts) {
 };
 
 renderWind();
+windTick();
 setMode("horizon");
 FB.onResize(redraw);
 })(); }

@@ -65,6 +65,9 @@ BASENAME = "space_astro_globe"
 # themselves are sorted by area for painting, which would otherwise decide
 # the menu order — see meso_globe.html's buildRack).
 LAYERS = ("aurora", "muf", "fof2", "drap")
+# what to call each feed when it has to be named to a reader
+LAYER_NAMES = {"aurora": "OVATION aurora", "muf": "MUF", "fof2": "foF2",
+               "drap": "D-RAP"}
 
 # How finely the subsolar track is sampled for the page's terminator, and
 # how far either side of the build it runs. Ten minutes is far finer than
@@ -233,6 +236,13 @@ def solar_wind_lead():
         "arrives": (last["arr"].strftime("%d %b %H%MZ")
                     if last["arr"] is not None else None),
         "lead_min": round(lead) if lead is not None else None,
+        # AND THE ARRIVAL AS AN INSTANT, because "arriving in 50 min" is a
+        # countdown and the page it is baked into stays open for hours. A
+        # formatted string can only be read; this can be counted down, and
+        # the sky page does, so the heading cannot go on promising a
+        # landing that happened while the reader was looking at it.
+        "arrives_at": (last["arr"].timestamp()
+                       if last["arr"] is not None else None),
     }
 
 
@@ -264,6 +274,14 @@ def aurora_tile():
     gx, gy = np.meshgrid(np.arange(-180.0, 180.1, 1.0),
                          np.arange(-90.0, 91.0, 1.0))
     fld = np.where(prob < 1.0, np.nan, prob)
+    # THE EQUATOR IS NOT AURORAL. OVATION's file carries a few percent
+    # along its latitude 0 and -1 rows on most days -- an artifact of the
+    # feed, hundreds of cells at 2-3 % with nothing between there and 45
+    # degrees -- and the drawn product never showed it because its polar
+    # discs stop at 50. The globe shows the whole planet, and drew a green
+    # arc through Bogota. No oval reaches within ten degrees of the
+    # equator; nothing real is lost.
+    fld = np.where(np.abs(gy) < 10.0, np.nan, fld)
     if not np.isfinite(fld).any():
         # A genuinely quiet planet still deserves the layer, or the rack
         # row disappears on the calmest days and the reader is left
@@ -341,9 +359,18 @@ def drap_tile():
     d = radio_hf._fetch_drap()
     if d is None:
         return None
-    gx, gy = np.meshgrid(d["lons"], d["lats"])
-    fld = np.where(np.asarray(d["grid"], dtype="float64") < 1.0, np.nan,
-                   d["grid"])
+    lats = np.asarray(d["lats"], dtype="float64")
+    grid = np.asarray(d["grid"], dtype="float64")
+    # ASCENDING LATITUDE, because the viewer assumes it. SWPC's ASCII grid
+    # runs north to south, and a tile whose extent reads 89..-89 is drawn
+    # by the sheet path with row 0 at the SOUTHERN edge: an R-scale event
+    # over Denver painted over the South Pacific. Quiet days hid it, since
+    # a quiet grid ships fieldless.
+    if len(lats) > 1 and lats[0] > lats[-1]:
+        lats = lats[::-1]
+        grid = grid[::-1]
+    gx, gy = np.meshgrid(np.asarray(d["lons"], dtype="float64"), lats)
+    fld = np.where(grid < 1.0, np.nan, grid)
     lv = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 15.0, 20.0, 25.0, 30.0]
     # A QUIET PLANET IS AN ANSWER, and it is the usual one — most days the
     # whole grid is under the 1 MHz mask. The layer still ships, still
@@ -426,6 +453,7 @@ def build_payload(want=LAYERS, progress=None):
     """
     want = [w for w in (want or LAYERS) if w in _BUILDERS]
     tiles = []
+    missing = []
     for i, key in enumerate(want):
         if progress:
             progress(0.1 + 0.7 * i / max(len(want), 1), f"Fetching {key}…")
@@ -433,33 +461,50 @@ def build_payload(want=LAYERS, progress=None):
             t = _BUILDERS[key]()
         except Exception as e:                                 # noqa: BLE001
             logger.warning("space globe: %s failed (%s)", key, e)
+            missing.append(key)
             continue
         if t is None:
             logger.warning("space globe: %s unavailable", key)
+            missing.append(key)
             continue
         tiles.append(t)
     if not tiles:
         raise RuntimeError("no Space & Astro feed answered — nothing to build")
     if progress:
         progress(0.85, "Computing the terminator…")
+    # THE SOURCE LINE CREDITS WHAT ARRIVED, AND NAMES WHAT DID NOT. A
+    # constant line naming all four feeds over a page missing one of them
+    # was the only place the reader could have learned it, and it said the
+    # opposite; the dashboard already counts its feeds on its footer, and
+    # this is the globe's version of the same honesty.
+    seen = []
+    for t in tiles:
+        s = str(t.get("source") or "").replace(" (cached)", "")
+        if s and s not in seen:
+            seen.append(s)
+    source = " · ".join(seen + ["subsolar track by PyEphem"])
+    if missing:
+        source += " · not answering: " + ", ".join(
+            LAYER_NAMES.get(k, k) for k in missing)
     meta = {
         "title": "Space & Astro — Aurora, HF Propagation & the Terminator",
-        "source": ("NOAA SWPC OVATION · SWPC D-RAP · prop.kc2g.com "
-                   "(IRI-2020) · subsolar track by PyEphem"),
+        "source": source,
+        # the feeds that did not answer, by key, for the panel and the tests
+        "missing": missing,
         "valid": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
         # The terminator layer. Its presence is what turns the switch on in
         # the viewer — a page built without a track simply has no sun row.
         "sun": sun_track(),
-        # NO SHADED RELIEF, and that is a decision rather than an omission.
-        # The storm globe asks for it (`bare_relief`) because bare ocean is
-        # the answer on a map about cyclones. Every product on THIS page is
-        # read against darkness: the auroral oval is a glow, the terminator
-        # is the subject of half the page, and both were measurably harder
-        # to see over the relief's daylit gray — a 0.45 night wash simply
-        # does not register on it, and the oval's greens went flat. Terrain
-        # buys nothing here either, since what a reader needs is which
-        # coast they are looking at, and the coastlines and borders say
-        # that on their own.
+        # THE RELIEF IS THE GROUND AT EVERY ZOOM. The first cut argued the
+        # other way -- that these products are read against darkness -- and
+        # then shipped the relief anyway, because every globe does; so the
+        # whole planet showed terrain under the oval while scrolling in over
+        # a continent turned the earth black with coastlines on it, and
+        # "None (terrain)" showed none. One ground, everywhere the field is
+        # absent, is what the viewer's bare_relief does and what the storm
+        # and imagery globes already ask for. The oval at 0.85 and the
+        # night wash go over it the same at every zoom.
+        "bare_relief": True,
     }
     try:
         import fb_meso_global
@@ -541,9 +586,37 @@ def _series(pair, keep=None):
     if keep and len(ts) > keep:
         step = int(np.ceil(len(ts) / float(keep)))
         idx = list(range(0, len(ts) - 1, step)) + [len(ts) - 1]
+    # SIGNIFICANT FIGURES, NOT DECIMAL PLACES. Six decimals is plenty for a
+    # wind speed and nothing at all for an X-ray flux: a B3 day is 3e-7
+    # W/m2, which rounds to 0.0 and vanishes from a log axis -- the GOES
+    # panel drew one dash at C while the chip beside it said B3.4. Five
+    # significant figures keep every feed's shape at a sixth of the bytes
+    # a raw double costs.
     return {"t": [_ms(ts[i]) for i in idx],
-            "v": [(None if not np.isfinite(vs[i]) else round(float(vs[i]), 6))
+            "v": [(None if not np.isfinite(vs[i]) else float("%.5g" % float(vs[i])))
                   for i in idx]}
+
+
+def kp_forecast_rows(kpfc):
+    """SWPC's 3-day Kp table as the page's forecast bars.
+
+    THE FEED'S 'observed' COLUMN IS A WORD -- 'observed', 'estimated' or
+    'predicted' -- and bool() of any word is True, so every row was flagged
+    observed and the page's forecast loop, which skips observed rows, drew
+    nothing: three empty days behind the '+3 d forecast' button. Only the
+    rows SWPC calls observed are; the current day's 'estimated' periods are
+    a forecast too and go on the page as one, with the word itself alongside
+    for anyone who wants to tell them apart.
+    """
+    import space_wx
+    fc = []
+    for r in (kpfc or []):
+        word = str(r.get("observed") or "").strip().lower()
+        fc.append({"t": _ms(r.get("t")), "kp": r.get("kp"),
+                   "observed": word == "observed",
+                   "status": word or None,
+                   "color": space_wx._kp_color(float(r.get("kp") or 0))})
+    return fc
 
 
 def dashboard_payload(progress=None):
@@ -601,11 +674,7 @@ def dashboard_payload(progress=None):
         now["proton"] = float(prot[1][-1])
 
     # ---- the Kp forecast, as bars beside the observed trace -------------
-    fc = []
-    for r in (kpfc or []):
-        fc.append({"t": _ms(r.get("t")), "kp": r.get("kp"),
-                   "observed": bool(r.get("observed")),
-                   "color": space_wx._kp_color(float(r.get("kp") or 0))})
+    fc = kp_forecast_rows(kpfc)
 
     # ---- N0NBH: the index tiles and the day/night band grid -------------
     idx = [{"label": lab, "value": (n0 or {}).get(key), "unit": unit}
