@@ -15294,13 +15294,18 @@ class WeatherLauncherApp(QMainWindow):
         # -- Browse: the panel wants every pixel, so no scroll wrap ----------
         browse = QWidget()
         blay = QVBoxLayout(browse)
-        # NOT A PRODUCT SLOT, and that is the point of the sub-tab beside
-        # it (Evan, 2026-09-09: "we have a products tab for a reason. use
-        # it"). A chart docked here covered the earth it was launched from,
-        # and a deck emptied with Clear went on covering it -- an inch of
-        # dead buttons over "Products will appear here." where the globe
-        # had been. The slot this tab offers is the Products page's map
-        # half, registered below.
+        # NOT A PRODUCT SLOT. A chart docked here covered the earth it was
+        # launched from, and a deck emptied with Clear went on covering it --
+        # an inch of dead buttons over "Products will appear here." where the
+        # globe had been.
+        #
+        # Evan, 2026-09-09: "we have a products tab for a reason. use it."
+        # Read at the time as the sub-tab beside this one, so the deck moved
+        # to the Products page's map half -- where it then covered the region
+        # picker instead. He meant the PREVIEW tab, which is where the
+        # products tab had gone: it was a top-level tab holding nothing else,
+        # and that is what it is again. Neither half of this tab takes a
+        # product now; see _view_host.
         blay.setContentsMargins(0, 0, 0, 0)
         self.meso_subtabs.addTab(browse, "Browse")
         self.meso_subtabs.setTabToolTip(

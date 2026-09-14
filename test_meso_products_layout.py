@@ -163,10 +163,16 @@ def test_the_regional_maps_alias_still_lands_on_products(win):
 # It docked into Browse first, on top of the globe, and an emptied deck went
 # on sitting there: an inch of dead buttons over "Products will appear here."
 # where the earth had been. Evan, 2026-09-09: "we have a products tab for a
-# reason. use it," and it moved to the Products page's map half. That half is
-# the region picker, so Generate then covered the picker with what it had
-# just made. Evan, 2026-09-14: "please bring back my preview tab." A product
-# has one home now and it is not on this tab at all -- see test_sky_in_tab.
+# reason. use it," read as the sub-tab beside it -- so the deck moved to the
+# Products page's map half, which is the region picker, and Generate covered
+# the picker with what it had just made.
+#
+# The products tab he meant was PREVIEW (2026-09-14: "please bring back my
+# preview tab... that is what i meant by this"), a top-level tab that held
+# nothing but made things and had been deleted five days earlier. One
+# sentence, right both times, pointed at a tab that was not on screen to be
+# pointed at. A product has one home now and it is not on this tab at all --
+# see test_sky_in_tab.
 # --------------------------------------------------------------------------
 def _png(tmp_path, name="chart.png"):
     from PyQt6.QtGui import QImage
