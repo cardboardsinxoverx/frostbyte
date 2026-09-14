@@ -588,6 +588,119 @@ def test_the_detector_reads_a_reversal_and_says_the_line_is_the_models():
     assert at is None
 
 
+# --- One belt, whatever the boxes are shaped like -------------------------
+# The detector's boxes are cut at the equator to stay off TAFB's ground. The
+# BELT is not: it sits north of the line over the Indian Ocean in September and
+# south of it in January, and a map that draws one of each is saying it cannot
+# tell which.
+INDIAN_BOXES = (("north indian", (40.0, 105.0, 0.0, 25.0)),
+                ("south indian", (40.0, 120.0, -25.0, 0.0)))
+
+
+def _belt_at(lat2d, axis, conv, shear=6.0):
+    """One trade-confluence belt, localised in latitude so two of them can be
+    superposed without either's flanks reaching the other. The shear is the
+    same on both -- DETECTION sees only that, so both belts are found -- and
+    only the convergence differs, which is what the weighing reads."""
+    import numpy as np
+    env = np.exp(-((lat2d - axis) / 6.0) ** 2)
+    lean = np.tanh((lat2d - axis) / 3.0) * env
+    # the u lean flips with the hemisphere: cyclonic is du/dy < 0 in the
+    # north and > 0 in the south
+    return (5.0 * np.exp(-((lat2d - axis) / 4.0) ** 2)
+            - np.sign(axis) * shear * lean, -conv * lean)
+
+
+def _two_belt_mesh(north=5.0, south=1.2, north_lon=None, south_lon=None):
+    """A GFS-shaped global mesh (0.25 deg, north-to-south) carrying a belt at
+    10N and another at 8S. `north`/`south` are how hard the trades converge on
+    each; a `*_lon` window confines one of them to those longitudes and leaves
+    a plain trade current everywhere else."""
+    import numpy as np
+    lon = np.arange(0.0, 360.0, 0.25)
+    lat = np.arange(30.0, -30.25, -0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    u = np.full(gx.shape, -9.0)
+    v = np.zeros(gx.shape)
+    for axis, conv, win in ((10.0, north, north_lon), (-8.0, south, south_lon)):
+        bu, bv = _belt_at(gy, axis, conv)
+        inside = np.ones(gx.shape, dtype=bool) if win is None else \
+            ((gx >= win[0]) & (gx <= win[1]))
+        u = u + np.where(inside, bu, 0.0)
+        v = v + np.where(inside, bv, 0.0)
+    return {"lon": lon, "lat": lat, "u": u, "v": v,
+            "t": np.full(gx.shape, 295.0), "rh": np.full(gx.shape, 60.0),
+            "prmsl": np.full(gx.shape, 1012.0), "valid": None}
+
+
+def _belt_runs(mesh, boxes=INDIAN_BOXES):
+    import numpy as np
+    runs, _ = SA.detect_itcz(mesh=(mesh["lon"], mesh["lat"], mesh["u"],
+                                   mesh["v"], None), boxes=boxes)
+    return [(r["basin"], float(np.mean([p[1] for p in r["pts"]])))
+            for r in runs]
+
+
+def test_both_sides_of_the_equator_are_read_before_one_is_chosen():
+    """The fixture's own premise: two boxes, two axes, both real enough to
+    detect. What follows is about WHICH ONE IS DRAWN, not about detection."""
+    import numpy as np
+    found = []
+    for basin, box in INDIAN_BOXES:
+        mesh = _two_belt_mesh()
+        cut = SA._submesh(mesh["lon"], mesh["lat"], mesh["u"], mesh["v"], box)
+        import weather_maps as wm
+        for xs, ys in wm.locate_itcz(*cut, extent=list(box)) or []:
+            found.append((basin, float(np.mean(ys))))
+    assert len(found) == 2, found
+    assert found[0][1] > 5.0 and found[1][1] < -5.0, found
+
+
+def test_a_belt_read_from_both_sides_is_still_one_belt():
+    """September: the trades pile into the northern trough and the southern
+    one is a leftover. One line."""
+    got = _belt_runs(_two_belt_mesh(north=5.0, south=1.2))
+    assert len(got) == 1, got
+    assert got[0][0] == "north indian" and got[0][1] > 5.0
+
+
+def test_the_season_decides_which_side_of_the_line_the_belt_is_on():
+    """January, in the same code: the belt is the southern one, and nothing
+    about the rule says 'north'."""
+    got = _belt_runs(_two_belt_mesh(north=1.2, south=5.0))
+    assert len(got) == 1, got
+    assert got[0][0] == "south indian" and got[0][1] < -5.0
+
+
+def test_two_belts_over_different_oceans_are_two_features():
+    """The rule is about one STRETCH of the world read twice, not about the
+    hemispheres: a northern belt over the Indian Ocean and a southern one
+    over the Pacific share no meridians and are both drawn. (The Pacific one
+    arrives as two wire runs, because its box crosses the dateline and the
+    wire is cut there -- see _wrap_runs.)"""
+    mesh = _two_belt_mesh(north=5.0, south=5.0,
+                          north_lon=(40.0, 105.0), south_lon=(150.0, 235.0))
+    got = _belt_runs(mesh, boxes=(INDIAN_BOXES[0],
+                                  ("south pacific",
+                                   (145.0, 240.0, -25.0, 0.0))))
+    assert {b for b, _ in got} == {"north indian", "south pacific"}, got
+    assert any(lat > 5.0 for _, lat in got), got
+    assert any(lat < -5.0 for _, lat in got), got
+
+
+def test_a_belt_that_cannot_be_weighed_is_still_drawn(monkeypatch):
+    """A belt too many is a worse map than a belt unweighed; no belt at all
+    is worse than either."""
+    import weather_maps as wm
+
+    def boom(*a, **k):
+        raise RuntimeError("no score today")
+
+    monkeypatch.setattr(wm, "trough_score", boom)
+    got = _belt_runs(_two_belt_mesh(north=5.0, south=1.2))
+    assert len(got) == 2, got
+
+
 # --- The analyzed belt, drawn at the field's resolution --------------------
 # TAFB's sentences carry the ITCZ as two or three coordinates. Ruling straight
 # lines between them draws a belt nobody analyzed -- and on a globe, a leg 28

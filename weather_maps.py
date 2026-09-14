@@ -2877,6 +2877,25 @@ def _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent):
     return [(xs_out[sel], ys_out[sel])]
 
 
+def trough_score(lon2d, lat2d, u, v, sigma=ITCZ_SMOOTH_SIG):
+    """HOW MUCH TROUGH is on each cell of an 850 hPa wind mesh -- the public
+    door onto the field locate_itcz ranks its own axes by.
+
+    A caller that has to weigh two axes found in two SEPARATE calls (the
+    globe's detector boxes are split at the equator, and the belt is still
+    one belt) has no other way to compare them: locate_itcz hands back
+    geometry and keeps its strengths to itself. Scaled by the upper quartile
+    inside the tropical belt of whatever mesh it is given, so weigh two axes
+    on ONE mesh or the numbers mean nothing to each other."""
+    lon2d = np.asarray(lon2d, dtype=float)
+    lat2d = np.asarray(lat2d, dtype=float)
+    us = _nan_gaussian(np.asarray(u, dtype=float), sigma)
+    vs = _nan_gaussian(np.asarray(v, dtype=float), sigma)
+    shear = np.gradient(us, axis=0) / _itcz_dphi(lat2d) * np.sign(lat2d)
+    return _itcz_trough_score(lon2d, lat2d, us, vs, shear,
+                              _itcz_belt_zone(lat2d, us, vs))
+
+
 def fit_itcz_to_field(pts, lon2d, lat2d, u, v,
                       window_deg=ITCZ_FIT_WINDOW_DEG):
     """A hand-analyzed belt, redrawn at the wind field's resolution BETWEEN the

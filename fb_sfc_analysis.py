@@ -1093,12 +1093,89 @@ def fit_belts(runs, mesh):
     return out
 
 
+# --- One belt, whatever the boxes are shaped like -------------------------
+# The detector boxes are CUT AT THE EQUATOR because TAFB's domain is: the desk
+# claims the east Pacific out to 140W north of the line and only to 120W south
+# of it, so a box running 25S to 25N either overlaps them or leaves a gap. The
+# split is a fact about the desk's paperwork, and it is not a licence to draw
+# two belts.
+#
+# The ITCZ is ONE line. A northern and a southern axis claiming the same
+# meridians are two readings of one feature -- the belt sits north of the
+# equator over the Indian Ocean in September and south of it in January, and a
+# map that draws both is saying it does not know which. So where two detected
+# axes straddle the equator and share more than ITCZ_LON_OVERLAP of the
+# shorter one's longitude span, the one carrying more trough stays and the
+# other goes. Same threshold locate_itcz de-forks with inside one box, for the
+# same reason, and the SEASON decides rather than the hemisphere.
+#
+# Detector against detector only. A desk's line is not weighed against a
+# model's here: the boxes exist precisely so the two never claim the same
+# ground, and a TAFB line north of the equator is not evidence about the
+# southern hemisphere, which is ground TAFB does not analyze at all.
+
+
+def _nearest(axis, vals):
+    """Index of the nearest cell on a monotonic 1-D axis, for each value."""
+    import numpy as np
+    order = np.argsort(axis)
+    srt = np.asarray(axis)[order]
+    i = np.clip(np.searchsorted(srt, vals), 1, srt.size - 1)
+    i = np.where(np.abs(srt[i] - vals) <= np.abs(vals - srt[i - 1]), i, i - 1)
+    return order[i]
+
+
+def _axis_weight(xs, ys, lon1d, lat1d, score):
+    """The mean trough signal under one axis. Nearest cell, no interpolation:
+    the score field is smoothed at ITCZ_SMOOTH_SIG (a degree and a quarter)
+    and an eighth of a degree of lookup error is far inside that."""
+    import numpy as np
+    vals = score[_nearest(lat1d, np.asarray(ys, dtype="float64")),
+                 _nearest(lon1d, np.asarray(xs, dtype="float64") % 360.0)]
+    vals = vals[np.isfinite(vals)]
+    return float(vals.mean()) if vals.size else 0.0
+
+
+def _one_belt(found, wm):
+    """The detected axes, minus the ones that are another axis seen from the
+    other side of the equator. Strongest first, so what survives a straddle
+    is the belt the season actually put there."""
+    import numpy as np
+    kept = []
+    for a in sorted(found, key=lambda f: -f["weight"]):
+        lo, hi = float(a["xs"].min()), float(a["xs"].max())
+        span = max(hi - lo, 1e-6)
+        twin = None
+        for k in kept:
+            if np.sign(np.mean(a["ys"])) == np.sign(np.mean(k["ys"])):
+                continue                     # same side: locate_itcz's job
+            klo, khi = float(k["xs"].min()), float(k["xs"].max())
+            ov = min(hi, khi) - max(lo, klo)
+            if ov > 0 and ov / min(span, max(khi - klo, 1e-6)) \
+                    > wm.ITCZ_LON_OVERLAP:
+                twin = k
+                break
+        if twin is None:
+            kept.append(a)
+        else:
+            log.info("surface analysis: the %s axis is the %s belt seen from "
+                     "the other side of the equator (%.2f vs %.2f of trough) "
+                     "-- one line", a["basin"], twin["basin"], a["weight"],
+                     twin["weight"])
+    return kept
+
+
 def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
     """The convergence belt where no desk publishes one, as wire runs.
 
     Returns (runs, valid). `mesh` takes an already-fetched
     (lon1d, lat1d, u, v, valid) tuple, which is how the tests drive this
     without the network.
+
+    One belt per stretch of the world: the boxes are split at the equator to
+    stay off TAFB's ground, and two axes that straddle it over the same
+    meridians are one feature read twice, so only the one carrying more
+    trough is drawn (see _one_belt).
 
     weather_maps is imported HERE and not at module scope: it carries
     cartopy and the whole plotting stack, and a caller that wants the fronts
@@ -1114,7 +1191,8 @@ def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
         log.warning("surface analysis: the ITCZ detector needs "
                     "weather_maps (%s)", e)
         return [], None
-    out = []
+    import numpy as np
+    found = []
     for basin, box in boxes:
         cut = _submesh(lon1d, lat1d, u, v, box)
         if cut is None:
@@ -1127,13 +1205,33 @@ def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
                         "(%s)", basin, e)
             continue
         for xs, ys in axes or []:
-            for pts in _wrap_runs(xs, ys):
-                # kind stays "itcz": the detector cannot tell a monsoon
-                # trough from an ITCZ and weather_maps' own label says so
-                # ("ITCZ / MONSOON TROUGH"). What it CAN say is where the
-                # line came from, and that is what `src` carries.
-                out.append({"kind": "itcz", "pts": pts, "basin": basin,
-                            "src": "gfs"})
+            found.append({"basin": basin, "xs": np.asarray(xs, dtype=float),
+                          "ys": np.asarray(ys, dtype=float), "weight": 0.0})
+    if len(found) > 1:
+        # weighed on ONE score field, computed over the whole mesh: two axes
+        # from two boxes have to be comparable, and a per-box scaling would
+        # be two different rulers
+        try:
+            lon2d, lat2d = np.meshgrid(lon1d, lat1d)
+            score = wm.trough_score(lon2d, lat2d, u, v)
+            for a in found:
+                a["weight"] = _axis_weight(a["xs"], a["ys"], lon1d, lat1d,
+                                           score)
+            found = _one_belt(found, wm)
+        except Exception as e:                                 # noqa: BLE001
+            # a belt too many is a worse map than a belt unweighed, but it is
+            # not a reason to ship no belt at all
+            log.warning("surface analysis: the belts could not be weighed "
+                        "against each other (%s)", e)
+    out = []
+    for a in found:
+        for pts in _wrap_runs(a["xs"], a["ys"]):
+            # kind stays "itcz": the detector cannot tell a monsoon trough
+            # from an ITCZ and weather_maps' own label says so ("ITCZ /
+            # MONSOON TROUGH"). What it CAN say is where the line came from,
+            # and that is what `src` carries.
+            out.append({"kind": "itcz", "pts": pts, "basin": a["basin"],
+                        "src": "gfs"})
     log.info("surface analysis: detector drew %d belt run(s) over %d basins",
              len(out), len(boxes))
     return out, valid
