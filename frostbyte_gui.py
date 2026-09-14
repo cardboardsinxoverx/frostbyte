@@ -21054,10 +21054,49 @@ class WeatherLauncherApp(QMainWindow):
         # (guarded: the card is built before the panel exists).
         self._sync_sat_panel()
 
+    # Which region's menu the Product combo is currently holding. Read by
+    # _carried_sat_product, which has to know where the channel is coming FROM
+    # and cannot ask the Sector combo — by the time the menu is rebuilt, that
+    # combo has already moved to the sector being rebuilt for.
+    _sat_product_region = None
+
+    def _carried_sat_product(self, region, display_values):
+        """The entry in `display_values` that means what the Product combo means
+        right now, or None when the new sector's menu can't offer it.
+
+        Matched on the CODE, not the label: the same channel is worded per bird
+        ("14 - Clean LW IR Window (10.3µm)" on GOES, "14 - IR Window (11.2µm) —
+        custom" on Himawari), it is the same choice either way, and the labels
+        are retitled behind our back anyway (_refresh_mw_availability).
+
+        Code 2 is the exception, for the reason _current_product_code spells
+        out: Red Visible on the geographic sectors, GeoColor on the floaters.
+        It only carries between sectors that read it the same way — otherwise
+        the menus agree on a number and disagree on the product.
+        """
+        cur = self.sat_product.currentText()
+        if not cur:
+            return None                  # first build: there is nothing to keep
+        code = cur.split(" - ")[0].strip()
+        if code == "2" and ((region in self.geo_floater_regions)
+                            != (self._sat_product_region
+                                in self.geo_floater_regions)):
+            return None
+        return next((val for val in display_values
+                     if val.split(" - ")[0].strip() == code), None)
+
     def update_sat_products(self, selected_region):
         products = self.sat_product_codes.get(selected_region,
                                                {"2": "Visible", "9": "Water Vapor", "14": "Infrared"})
         display_values = [f"{code} - {desc}" for code, desc in products.items()]
+        # The channel is a CHOICE, not a property of the sector. Rebuilding
+        # this menu used to land it back on Clean IR every time, so drilling
+        # from CONUS into Southeast US — the one move the sector map exists to
+        # make, and the whole point of the map in its own window — silently
+        # threw away the Dust RGB or the WV you had gone looking at that sector
+        # FOR, and the next sync draped the map back in the window channel.
+        # Keep the pick when the new sector's menu still offers it.
+        keep = self._carried_sat_product(selected_region, display_values)
         self.sat_product.blockSignals(True)
         self.sat_product.clear()
         self.sat_product.addItems(display_values)
@@ -21069,8 +21108,9 @@ class WeatherLauncherApp(QMainWindow):
             default = next((val for val in display_values
                             if val.startswith("14") or val.startswith("geocolor")),
                            display_values[0])
-        self.sat_product.setCurrentText(default)
+        self.sat_product.setCurrentText(keep or default)
         self.sat_product.blockSignals(False)
+        self._sat_product_region = selected_region
 
         self._sync_glm_enabled(selected_region)
 

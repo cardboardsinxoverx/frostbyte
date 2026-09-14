@@ -442,3 +442,71 @@ def test_a_deeper_loop_costs_a_fetch_only_where_someone_can_see_it():
         panel._live = live
         panel._loop_dirty = False
         win._set_satrad_loop(frames=was)
+
+
+# --- the channel survives the sector ---------------------------------------
+# Picking a sector rebuilt the Product menu and landed it back on its default,
+# which on every geographic sector is 14 - Clean LW IR Window. So the one move
+# the sector map exists to make -- drill from CONUS into the box you care
+# about, which is most of what the map in its own window is FOR -- threw away
+# the channel you were drilling in to read, and the next sync draped the map
+# back in the window band. The menu is rebuilt per sector because the birds
+# carry different bands; what must not be rebuilt is the pick.
+def _sat_code(win):
+    return win.sat_product.currentText().split(" - ")[0].strip()
+
+
+def test_a_sector_pick_keeps_the_channel_the_reader_chose():
+    win = window()
+    win.sat_bird.setCurrentText("GOES-East (GOES-19)")
+    win.sat_sector.setCurrentText("CONUS")
+    win.sat_product.setCurrentText("206 - Dust RGB (SAL — day & night)")
+    _settle(50)
+
+    # ...the way a click on the map (or on the list that travels with it into
+    # the popped-out window) aims the combos.
+    win._on_sat_panel_pick({"bird": "GOES-East (GOES-19)",
+                            "key": "composite_se", "label": "Southeast US"})
+    _settle(50)
+    assert win.sat_sector.currentText() == "Southeast US"
+    assert _sat_code(win) == "206", "the drill-in reset the channel"
+    # ...and the map under it is draped in what the combo says.
+    assert win.sat_map_panel._product_code == "206"
+
+
+def test_a_channel_the_new_bird_does_not_have_falls_back():
+    """Carried by CODE, not by label — the same band is worded per bird. What
+    the other bird has no band for goes back to that bird's default rather than
+    leaving a dead entry selected: Himawari has no 1.37µm cirrus channel."""
+    win = window()
+    win.sat_bird.setCurrentText("GOES-East (GOES-19)")
+    win.sat_sector.setCurrentText("CONUS")
+    win.sat_product.setCurrentText("4 - Cirrus (1.37µm)")
+    _settle(50)
+
+    win.sat_bird.setCurrentText("Himawari-9")
+    _settle(50)
+    assert _sat_code(win) == "14"
+    assert "11.2µm" in win.sat_product.currentText(), "kept GOES's wording"
+
+    win.sat_product.setCurrentText("206 - Dust RGB (SAL — day & night)")
+    win.sat_sector.setCurrentText("Japan")
+    _settle(50)
+    assert _sat_code(win) == "206", "Himawari has this one; it should have kept"
+
+
+def test_geocolor_does_not_become_red_visible_on_the_way_out_of_a_floater():
+    """Code 2 is the one overloaded number — Red Visible on the geographic
+    sectors, GeoColor on the floaters (see _current_product_code). Carrying it
+    across that boundary would agree on the number and swap the product, so it
+    doesn't cross: the geographic sector takes its own default instead."""
+    win = window()
+    win.sat_bird.setCurrentText("GOES-East (GOES-19)")
+    win.sat_sector.setCurrentText("Storm Floater")
+    win.sat_product.setCurrentText("2 - GeoColor (True Color)")
+    _settle(50)
+    assert win._current_product_code() == "geocolor"
+
+    win.sat_sector.setCurrentText("CONUS")
+    _settle(50)
+    assert _sat_code(win) == "14", "GeoColor came out as the red visible band"
