@@ -843,7 +843,18 @@ def _gfs_fields(timeout=60, now=None):
             "file": f"gfs.t{at:%H}z.pgrb2.0p25.f000",
             "var_UGRD": "on", "var_VGRD": "on", "var_TMP": "on",
             "var_RH": "on", "var_PRMSL": "on",
+            # ...and the SURFACE pressure, which is not a field either
+            # detector plots. It is the only honest way to ask whether the
+            # 850 hPa level this whole layer reads is above ground: where
+            # the surface is below 850 hPa the model's 850 T is a lapse-rate
+            # extrapolation into rock, and its gradient at the edge of an ice
+            # sheet or a plateau is a standing thermal step with genuinely
+            # cyclonic shear over it -- which is how a 1219 km line along the
+            # Wilkes Land coast shipped as a stationary front. Costs 833 kB
+            # on the same single request; see detect_fronts for the mask.
+            "var_PRES": "on",
             f"lev_{ITCZ_LEVEL_HPA}_mb": "on", "lev_mean_sea_level": "on",
+            "lev_surface": "on",
         }
         try:
             r = requests.get(GFS_FILTER, params=params, timeout=timeout,
@@ -871,15 +882,23 @@ def _gfs_fields(timeout=60, now=None):
             msl = xr.open_dataset(tmp, engine="cfgrib", backend_kwargs={
                 "indexpath": "",
                 "filter_by_keys": {"typeOfLevel": "meanSea"}})
+            # ...and a third, for the same reason there is a second: the
+            # surface is its own typeOfLevel.
+            sfc = xr.open_dataset(tmp, engine="cfgrib", backend_kwargs={
+                "indexpath": "",
+                "filter_by_keys": {"typeOfLevel": "surface",
+                                   "shortName": "sp"}})
             f64 = lambda a: np.asarray(a, dtype="float64")   # noqa: E731
             out = {"lon": f64(iso.longitude.values),
                    "lat": f64(iso.latitude.values),
                    "u": f64(iso["u"].values), "v": f64(iso["v"].values),
                    "t": f64(iso["t"].values), "rh": f64(iso["r"].values),
                    "prmsl": f64(msl["prmsl"].values) / 100.0,   # Pa -> hPa
+                   "sfcp": f64(sfc["sp"].values) / 100.0,       # Pa -> hPa
                    "valid": at}
             iso.close()
             msl.close()
+            sfc.close()
             return out
         except Exception as e:                                 # noqa: BLE001
             log.warning("surface analysis: GFS %s would not decode (%s)",
@@ -1120,6 +1139,101 @@ def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
     return out, valid
 
 
+# How far a front box reaches over its neighbour before the detector sees it.
+# Sized from what has to clear the cut, not calibrated: the pair of
+# FRONT_EDGE_DEG masks that meet at a seam is 1.4 deg, forecast_maps smooths
+# the 850 fields at 0.8 deg (FRONT_SMOOTH_SIGMA rescaled), and 4 deg puts the
+# join comfortably outside both.
+FRONT_SEAM_OVERLAP_DEG = 4.0
+# Two runs lying within this of each other, vertex for vertex, are one front
+# seen twice -- the safety net behind _owns. A JUDGMENT CALL: on the 14 Sep
+# 2026 06Z analysis the count of such pairs was zero both before and after the
+# boxes were widened, so nothing here has been calibrated against a case that
+# actually fired. It is deliberately tight, because two fronts genuinely half
+# a degree apart do happen in an occluding cyclone and the wrong call there is
+# to delete one of them.
+FRONT_TWIN_SEP_DEG = 0.6
+
+
+def _abuts(a, b):
+    """Do boxes a and b share a longitude edge AND overlap in latitude?
+    Longitudes are compared modulo 360, because the southern boxes run
+    20E eastward all the way round to 20E again (as 380)."""
+    aw, ae, as_, an = a
+    bw, be, bs, bn = b
+    if min(an, bn) <= max(as_, bs):
+        return 0                                # different latitude bands
+    same = lambda p, q: abs(((p - q + 180.0) % 360.0) - 180.0) < 1e-6  # noqa
+    if same(aw, be):
+        return -1                               # b is on a's west
+    if same(ae, bw):
+        return +1                               # b is on a's east
+    return 0
+
+
+def _widen(box, boxes, pad=FRONT_SEAM_OVERLAP_DEG):
+    """`box` reaching over each neighbour that actually abuts it.
+
+    Only over a neighbour: an edge with nothing beyond it is a real edge of
+    the analyzed world -- Greenwich and 180 in the north are the coded
+    bulletin's own boundary, and widening across one would put a detected
+    front beside an analyst's, which is the thing the box layout exists to
+    prevent.
+    """
+    w, e, s, n = box
+    sides = {_abuts(box, other) for name, other in boxes if other != box}
+    return (w - pad if -1 in sides else w,
+            e + pad if +1 in sides else e, s, n)
+
+
+def _owns(box, wide, xs, ys):
+    """Does this run belong to `box` rather than to the neighbour it was
+    detected over? Decided on the run's arc-length MIDDLE, in the widened
+    frame the detector answered in, so exactly one box claims each run."""
+    import numpy as np
+    x = np.asarray(xs, dtype="float64")
+    y = np.asarray(ys, dtype="float64")
+    if x.size < 2:
+        return False
+    d = np.concatenate([[0.0], np.cumsum(np.hypot(
+        np.diff(x) * np.cos(np.radians(y[:-1])), np.diff(y)))])
+    mx = float(np.interp(d[-1] / 2.0, d, x))
+    w, e = box[0], box[1]
+    # back into the widened frame the detector worked in, then compare
+    off = round((wide[0] - mx) / 360.0) * 360.0
+    mx += off
+    return w <= mx < e
+
+
+def _drop_seam_twins(runs, tol=FRONT_TWIN_SEP_DEG):
+    """A safety net behind _owns: two runs from adjacent boxes lying on top
+    of each other are one front, and the one with more vertices saw more of
+    it -- the wire is thinned at a fixed 0.02 deg, so vertex count is arc
+    length here. Cheap at this count (tens of runs) and silent when there is
+    nothing to do, which is what it was on the analysis it was written for."""
+    import numpy as np
+
+    def arr(r):
+        return np.asarray(r["pts"], dtype="float64")
+
+    def near(a, b):
+        dx = ((a[:, None, 0] - b[None, :, 0] + 180.0) % 360.0) - 180.0
+        dx *= np.cos(np.radians(a[:, None, 1]))
+        dy = a[:, None, 1] - b[None, :, 1]
+        return float(np.median(np.min(np.hypot(dx, dy), axis=1)))
+
+    order = sorted(range(len(runs)),
+                   key=lambda i: -len(runs[i]["pts"]))
+    keep, kept = [], []
+    for i in order:
+        a = arr(runs[i])
+        if any(near(a, b) < tol for b in kept):
+            continue
+        kept.append(a)
+        keep.append(i)
+    return [runs[i] for i in sorted(keep)]
+
+
 def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
     """Fronts where no desk publishes any, as wire polylines tagged gfs.
 
@@ -1143,16 +1257,51 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
         log.warning("surface analysis: the front detector needs "
                     "forecast_maps (%s)", e)
         return [], None
+    import numpy as np
+    # Where the 850 hPa level this whole layer reads is UNDERGROUND, the
+    # model's 850 temperature is a lapse-rate extrapolation and its gradient
+    # at the rim of an ice sheet or a plateau is a standing thermal step --
+    # not an air-mass boundary, but one that clears the gradient gate and the
+    # wind-shift gate alike, because the coastal easterlies round Antarctica
+    # really are cyclonic. FRONT_ROUGH_MAX was meant to catch this and cannot:
+    # it measures SPECKLE, and a three-kilometre plateau is perfectly smooth
+    # (globally that gate excludes 0.16% of cells and nothing at all over
+    # Antarctica, Greenland or Tibet). So the detector is handed its coverage
+    # mask instead, which is what that argument has always been for.
+    #
+    # The test is physical and needs no invented constant: the surface has to
+    # be below the level being analyzed. A mesh built without surface pressure
+    # -- the tests' own, and any older cached fetch -- simply passes None and
+    # gets the behaviour it had before.
+    sfcp = got.get("sfcp")
+    aloft = None if sfcp is None else (
+        np.asarray(sfcp, dtype="float64") > float(ITCZ_LEVEL_HPA))
     out = []
     for basin, box in boxes:
-        cut = _cut(got["lon"], got["lat"], box,
-                   (got["u"], got["v"], got["t"], got["rh"], got["prmsl"]))
+        # THE SEAM. The boxes tile the globe, and _locate_fronts masks
+        # FRONT_EDGE_DEG off whatever extent it is given -- so a front lying
+        # across a seam used to be severed, lose 1.4 deg of itself at the cut,
+        # and have each half classified and ORIENTED on its own vertices with
+        # no knowledge of the other. That is not a hypothetical: on the 14 Sep
+        # 2026 06Z analysis one 2224 km cold front across 280E came out as a
+        # 1288 km cold front plus a 777 km "stationary" one pointing the
+        # opposite way. So each box is widened over its neighbour before the
+        # detector sees it, and the runs are handed back to their owners
+        # afterwards. The declared FRONT_BOXES are NOT touched -- they are
+        # what the non-overlap tests pin, and a widened box must never reach
+        # into the coded bulletin's domain, which is why the widening happens
+        # only on a side another FRONT_BOX actually abuts.
+        wide = _widen(box, boxes)
+        cut = _cut(got["lon"], got["lat"], wide,
+                   (got["u"], got["v"], got["t"], got["rh"], got["prmsl"])
+                   + ((aloft,) if aloft is not None else ()))
         if cut is None:
             continue
-        lon2d, lat2d, u, v, t, rh, p = cut
+        lon2d, lat2d, u, v, t, rh, p = cut[:7]
+        cover = cut[7] if len(cut) > 7 else None
         try:
             fronts = FM._locate_fronts(lon2d, lat2d, u, v, t, rh, mslp=p,
-                                       extent=list(box))
+                                       cover=cover, extent=list(wide))
         except Exception as e:                                 # noqa: BLE001
             log.warning("surface analysis: front detector failed over %s "
                         "(%s)", basin, e)
@@ -1161,12 +1310,20 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
             wire_kind = FRONT_KIND_WIRE.get(kind)
             if not wire_kind:
                 continue
+            # One owner per run, decided by where its MIDDLE lies in the
+            # box's OWN declared span -- so a front across a seam is drawn
+            # once, whole, by the box it mostly belongs to, and its truncated
+            # twin in the neighbour is dropped rather than deduped after the
+            # fact.
+            if not _owns(box, wide, xs, ys):
+                continue
             # Cut at the dateline like the belt is, and thinned the same
             # way. The vertex ORDER is the front's orientation (the pips go
             # on the left of travel), and a run keeps its order.
             for pts in _wrap_runs(xs, ys):
                 out.append({"kind": wire_kind, "pts": pts, "basin": basin,
                             "src": "gfs"})
+    out = _drop_seam_twins(out)
     log.info("surface analysis: detector drew %d front run(s) over %d "
              "basins", len(out), len(boxes))
     return out, got["valid"]

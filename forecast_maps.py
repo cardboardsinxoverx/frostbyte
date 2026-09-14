@@ -1670,10 +1670,25 @@ def run_surfdew():
 #               used because surface fronts are LOW-LEVEL baroclinic features;
 #               the 300 mb jet / 500 mb shortwaves are their upper-level
 #               signatures, not their position.
-#   * classify: front-normal 850 theta-e advection. Cold advection along the
-#               line -> cold front; warm advection -> warm front; near-zero ->
-#               stationary; mixed-sign segments wrapped close to a closed MSLP
-#               low -> occluded.
+#   * classify: 850 theta-e advection by the full 850 flow, -V.grad(theta_e).
+#               Cold advection along the line -> cold front; warm advection ->
+#               warm front; near-zero -> stationary; mixed-sign segments
+#               wrapped close to a closed MSLP low -> occluded.
+#               The FULL advection and not the front-normal component, which
+#               these lines claimed for a year and the code never computed.
+#               Measured, when the discrepancy was found: against this hour's
+#               coded bulletin the total reproduces the analyst's label on
+#               13 of 25 cold/warm/stationary fronts (6 of 10 cold fronts) and
+#               the front-normal component on 10 of 25 (1 of 10 cold fronts,
+#               seven of them collapsing to stationary) -- because along the
+#               analysts' own lines the normal component runs a median
+#               +0.003 K/hr against the total's -0.513. The normal component
+#               is the more physical quantity and the worse classifier at this
+#               resolution: the TFP line is located on TEMPERATURE and the
+#               advection read on theta-e, so the two are tilted a few degrees
+#               apart and the normal of the drawn line is not the normal of
+#               the theta-e gradient. FRONT_ADV_SPLIT is calibrated on the
+#               total; moving to the normal would need its own calibration.
 #
 # Every backend already fetches 850 hgt/T/RH/u/v for the upper-air products,
 # so this costs one extra 850 fetch per frame (free after the first frame of
@@ -1735,6 +1750,65 @@ FRONT_SPLIT_MIN_KM = 300.0  # a piece of a front shorter than this after the
 FRONT_MAX_STRAIGHT = 0.985  # chord/path ratio ceiling for long fronts: real
                             # fronts meander, so a razor-straight long line is
                             # an interpolation-streak artifact, not weather
+FRONT_MIN_OPEN = 0.25     # chord/path FLOOR -- the other end of the ratio
+                          # FRONT_MAX_STRAIGHT bounds from above, and the
+                          # ceiling alone is why this chart drew CIRCLES.
+                          # contourpy returns a CLOSED loop (first vertex is
+                          # literally the last) wherever the TFP zero line
+                          # encircles a thermal lobe, and a ring's chord/path
+                          # is 0.0, which is not > 0.985, so the one gate whose
+                          # job is implausible geometry waved it through. A
+                          # ring is not a front: the same air lies outside it
+                          # the whole way round, so it separates nothing -- and
+                          # it has no direction of travel for oriented() to
+                          # read, which is how a circle front is also a
+                          # backwards front. Tested on the emitted PIECE and
+                          # not on the traced contour, because one zero line
+                          # round a cyclone IS legitimately a closed horseshoe
+                          # and pieces_by_advection is what cuts it into a cold
+                          # half and a warm half.
+                          # A JUDGMENT CALL standing on two measurements, both
+                          # on the 14 Sep 2026 06Z analysis. The coded
+                          # bulletin's own lines never come near it: the
+                          # lowest chord/path an analyst drew that day is
+                          # 0.777 (p05 0.829, median 0.975), three times this
+                          # floor. And the detector's own pieces fall in two
+                          # populations with nothing between them -- 0.018,
+                          # 0.021, 0.031, 0.033, 0.184, then 0.299, 0.357 --
+                          # so 0.25 sits in the empty space.
+FRONT_LOW_ANCHOR_KM = 1250.0  # km from a closed MSLP low within which one END
+                          # of a front has to fall. An analyst draws fronts as
+                          # the boundaries of a CYCLONE's air masses; a line
+                          # that begins and ends with no low near either end is
+                          # a standing boundary -- a coastline, a heat trough,
+                          # the SPCZ -- and the ranking had no term for it, so
+                          # the Australian continental heat trough shipped as a
+                          # 3063 km cold front and the West Australian coast as
+                          # an 875 km warm front.
+                          # CALIBRATED against the analysts, on the same hour:
+                          # the nearer endpoint of the coded bulletin's 30
+                          # fronts sits a median 179 km from a closed low in
+                          # this GFS field (p75 566, p80 676, p85 827, p90
+                          # 1096, p95 1258, max 1503). 1250 keeps 93% of what
+                          # the analysts drew. Deliberately NOT the 750 that
+                          # first scored best: 750 keeps only 80% of their
+                          # lines, and a gate that throws away one real front
+                          # in five to buy precision is trading the wrong way.
+                          # The junk it is aimed at is not close to the line --
+                          # 1493, 1617, 1644, 1683, 2370, 2728, 2811 km.
+FRONT_OCC_KM = 390.0      # km from a closed low center within which a piece
+                          # still carrying both advection signs reads as the
+                          # occlusion. Was 3.5 in BARE DEGREES, compared by
+                          # np.hypot against a longitude difference that was
+                          # also in bare degrees -- so the radius was 389 km
+                          # north-south everywhere and 389*cos(lat) km
+                          # east-west: 147 km at 67S, where occlusions live.
+                          # A units repair, not a retune: 390 km is what the
+                          # old number already meant at the equator, so the
+                          # test gets stricter nowhere on Earth and simply
+                          # stops shrinking east-west. No occlusion-radius
+                          # distribution was measured against the bulletin,
+                          # so this is a JUDGMENT CALL inheriting an old one.
 FRONT_MIN_KM = 500.0      # minimum along-front length
 FRONT_SMOOTH_SIGMA = 8    # gaussian sigma (0.1-deg cells) on the 850 fields;
                           # rescaled by the mesh so it is 0.8 deg on any grid
@@ -1782,6 +1856,20 @@ def _find_mslp_lows(grid_x, grid_y, mslp, cell_deg=0.1):
     return list(zip(grid_x[m].ravel(), grid_y[m].ravel()))
 
 
+def _anchored(piece, lows, within_km=None):
+    """Does either END of this piece lie within FRONT_LOW_ANCHOR_KM of a
+    closed low? The lows come off the same grid as the piece, so both are in
+    the one longitude frame and no seam wrap is needed here."""
+    r = FRONT_LOW_ANCHOR_KM if within_km is None else within_km
+    for px, py in ((piece[0][0], piece[0][1]), (piece[-1][0], piece[-1][1])):
+        for lx, ly in lows:
+            if np.hypot((lx - px) * 111.0
+                        * np.cos(np.radians((ly + py) / 2.0)),
+                        (ly - py) * 111.0) <= r:
+                return True
+    return False
+
+
 def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
                    cover=None, extent=None):
     """Fronts in an 850 hPa field, as a list of (kind, xs, ys) with kind in
@@ -1801,20 +1889,35 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
                 on the planet
       split     one zero line often runs round a cyclone, cold on one side
                 of the low and warm on the other. It is cut where the
-                front-normal theta-e advection changes sign (pieces under
+                theta-e advection changes sign (pieces under
                 FRONT_SPLIT_MIN_KM fold into their neighbour), and each piece
                 is classified on its own
+      shape     a piece has to be OPEN (FRONT_MIN_OPEN) and ANCHORED
+                (FRONT_LOW_ANCHOR_KM): a closed ring separates nothing and
+                has no direction of travel, and a line with no cyclone near
+                either end is a standing boundary, not a front
       classify  theta-e advection by the 850 flow: cold advection is a cold
                 front, warm a warm front, neither a stationary one -- which
                 has to be a stronger zone to count -- and a piece still
-                carrying both signs within a few degrees of a closed MSLP
+                carrying both signs within FRONT_OCC_KM of a closed MSLP
                 low is an occlusion
       orient    the vertex order decides which side a drawn front's pips go
                 on, and a contour tracer's order is arbitrary. Each piece
                 is turned so that the left-hand side of travel (the side
-                MetPy and the globe draw the symbols on) faces the warm air
-                for a cold front and the cold air for a warm or stationary
-                one, i.e. the way the front is going
+                MetPy and the globe draw the symbols on) faces the WARM air
+                for a cold, occluded or stationary front and the COLD air
+                for a warm one, i.e. the way the front is going.
+                Stationary sits with the cold fronts and not with the warm
+                ones, which is where it used to sit: measured on this hour's
+                coded bulletin, all five analyzed STNRY lines carry the warm
+                air on the left of travel, the same order WPC codes a cold
+                front in. That is the symbology -- a stationary front's blue
+                triangles face the warm air exactly as a cold front's do, and
+                the red semicircles face the cold air -- and the detector was
+                the only thing in the suite reading it the other way.
+                The side is decided by a LINE INTEGRAL over the piece, not by
+                its end-to-end chord; see oriented() for why a chord is a
+                coin flip on the curved pieces this detector emits.
       rank      by cyclonic vorticity times the square root of length, and
                 only the top FRONT_MAX_COUNT ride: the longest lines are the
                 junk, the strongest shifts are the fronts
@@ -1946,6 +2049,19 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
     ny, nx = grid_x.shape
     lows = (_find_mslp_lows(grid_x, grid_y, mslp, cell_deg=dlat)
             if mslp is not None else [])
+    # Is this domain big enough to ASK whether a front has a cyclone?
+    # The anchor rule below drops a line with no low near either end, and on
+    # a small frame that is not a statement about the weather -- it is a
+    # statement about the edge of the map, because the low the front belongs
+    # to is simply outside it. So the rule applies only where the frame is
+    # comfortably wider than the radius it tests, in BOTH directions: the
+    # hemispheric basin boxes are 6600 km and more on their short side and
+    # qualify; a CONUS sector is about 2900 km north-south and does not, so
+    # the sector charts keep exactly the behaviour they had.
+    _span_km = min(float(np.ptp(grid_y)) * 111.0,
+                   float(np.ptp(grid_x)) * 111.0
+                   * float(np.cos(np.radians(np.nanmean(grid_y)))))
+    anchor_applies = bool(lows) and _span_km >= 3.0 * FRONT_LOW_ANCHOR_KM
 
     def sample(field, seg):
         jj = np.clip(np.round((seg[:, 1] - lat0) / dlat).astype(int), 0, ny - 1)
@@ -1997,20 +2113,52 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
     def oriented(kind, xs, ys):
         """The vertex order MetPy and the globe both draw the symbols by:
         the left-hand side of travel in map coordinates (x east, y north).
-        Cold and occluded fronts advance into the warm air, so their pips
-        point up the theta-e gradient; warm and stationary fronts' pips
-        point into the cold air, down it."""
+
+        Cold, occluded AND stationary fronts advance into the warm air, so
+        their pips point up the theta-e gradient; only a warm front's bulges
+        point into the cold air, down it. Stationary belongs on this side of
+        the line and not the other -- see the docstring above for the five
+        analyzed STNRY lines that say so.
+
+        THE SIDE IS A LINE INTEGRAL, not a chord. This used to reduce the
+        whole piece to one end-to-end tangent and one mean gradient, and that
+        is a coin flip on the pieces a contour tracer actually hands over:
+        77 of the 115 emitted on the 14 Sep 2026 06Z analysis turn more than
+        90 degrees end to end (median 147, max 347), and on those the chord
+        is not the direction of travel of anything -- on a piece that wraps a
+        low the two limbs cancel and the answer falls out of the residue. On
+        a CLOSED piece it was worse than under-determined: the chord is zero
+        by construction, but the gaussian_filter1d + [::3] at the bottom of
+        this function reflects rather than wraps at the ends, which pulled
+        the two coincident endpoints 49 km apart and handed this function a
+        heading made of filter noise. Rolling such a ring's start vertex --
+        a choice contourpy makes, not the atmosphere -- flipped the pip side
+        on half the rotations. FRONT_MIN_OPEN now rejects the rings outright,
+        and the vote below is what makes the answer independent of curvature
+        and of where the tracer started on every other piece.
+
+        Each vertex votes with its OWN local tangent against its OWN local
+        gradient, and the votes are weighted by the step length they stand
+        for -- which the tangent already carries, so the sum is the integral
+        of (left normal . grad theta_e) ds along the piece. No new constant:
+        a magnitude gate that dropped near-along-front vertices was tried at
+        0.0 through 0.5 of |grad| and moved not one front.
+        """
+        xs = np.asarray(xs, dtype='float64')
+        ys = np.asarray(ys, dtype='float64')
         seg = np.column_stack([xs, ys])
-        gx = np.nanmean(sample(dedx, seg))
-        gy = np.nanmean(sample(dedy, seg))
-        k = np.cos(np.radians(np.nanmean(ys)))
-        tx = (xs[-1] - xs[0]) * k
-        ty = ys[-1] - ys[0]
-        if np.hypot(tx, ty) < 1e-9 or not np.isfinite(gx + gy):
+        gx = sample(dedx, seg)
+        gy = sample(dedy, seg)
+        # local tangent, longitude scaled to real distance at each vertex
+        dx = np.gradient(xs) * np.cos(np.radians(ys))
+        dy = np.gradient(ys)
+        left = -dy * gx + dx * gy           # left normal (-dy, dx) . grad
+        ok = np.isfinite(left)
+        vote = float(np.sum(left[ok])) if ok.any() else 0.0
+        if not np.isfinite(vote) or vote == 0.0:
             return xs, ys
-        left = (-ty * gx + tx * gy)         # left normal (-ty, tx) . grad
-        want_warm_on_left = kind in ('cold', 'occluded')
-        if (left > 0) != want_warm_on_left:
+        want_warm_on_left = kind != 'warm'
+        if (vote > 0) != want_warm_on_left:
             return xs[::-1], ys[::-1]
         return xs, ys
 
@@ -2044,6 +2192,20 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             pk = float(steps_km(piece).sum())
             if pk < FRONT_SPLIT_MIN_KM:
                 continue
+            # Openness: the other end of the ratio the straightness rejector
+            # bounds from above, tested on the piece that is actually drawn.
+            # A piece whose ends meet is a closed loop of the TFP zero round a
+            # thermal lobe, not a boundary between two air masses -- and a
+            # closed line has no direction of travel, so oriented() below
+            # would be choosing its pip side from whatever vertex the contour
+            # tracer happened to open the loop at. This is where the circle
+            # fronts were coming from.
+            p_chord = float(np.hypot(
+                (piece[-1, 0] - piece[0, 0]) * 111.0
+                * np.cos(np.radians(piece[:, 1].mean())),
+                (piece[-1, 1] - piece[0, 1]) * 111.0))
+            if p_chord / max(pk, 1e-6) < FRONT_MIN_OPEN:
+                continue
             a = sample(adv, piece)
             mean_a = float(np.nanmean(a))
             frac_cold = float(np.nanmean(a < -FRONT_ADV_SPLIT))
@@ -2059,12 +2221,26 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             if kind == 'stationary' and pg < FRONT_TGRAD_KEEP + FRONT_STAT_EXTRA:
                 continue
             # Both signs still present after the split, wrapped close to a
-            # closed low -> the occlusion.
+            # closed low -> the occlusion. In KILOMETRES: this compared a
+            # longitude difference in bare degrees against a latitude one,
+            # so its reach collapsed east-west with cos(lat) exactly where
+            # occlusions live -- 147 km at 67S against 389 km north-south.
             if lows and frac_cold > 0.25 and frac_warm > 0.25:
                 mid = piece[len(piece) // 2]
-                if any(np.hypot(mid[0] - lx, mid[1] - ly) < 3.5
+                if any(np.hypot((mid[0] - lx) * 111.0
+                                * np.cos(np.radians(mid[1])),
+                                (mid[1] - ly) * 111.0) < FRONT_OCC_KM
                        for lx, ly in lows):
                     kind = 'occluded'
+            # Cyclone anchor: a front is the boundary of a cyclone's air
+            # masses, so one of its ENDS belongs near a low. A line that
+            # begins and ends with nothing cyclonic near either is a standing
+            # boundary -- a coastline, a continental heat trough, the SPCZ --
+            # and the ranking had no term that could tell the difference.
+            # See anchor_applies above for the frames this is allowed to run
+            # on, and _find_mslp_lows for what counts as a low.
+            if anchor_applies and not _anchored(piece, lows):
+                continue
             xs = gaussian_filter1d(piece[:, 0], 2)[::3]
             ys = gaussian_filter1d(piece[:, 1], 2)[::3]
             if len(xs) < 2:

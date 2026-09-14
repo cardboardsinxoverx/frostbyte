@@ -4537,13 +4537,22 @@
             if (n % 2) pipTriangle(x, y, ux, uy, pip, col, detF);
             else pipBulge(x, y, ux, uy, pip, col, detF);
           } else if (F.kind === "stnry") {
-            /* ...and a stationary front wears them on OPPOSITE sides:
-               the warm bulges on the normal, the cold triangles on the
-               far side, which is the whole visual of "neither is
-               winning". The flipped tangent flips the normal with it. */
-            if (n % 2) pipTriangle(x, y, -ux, -uy, pip,
+            /* ...and a stationary front wears them on OPPOSITE sides,
+               which is the whole visual of "neither is winning". WHICH
+               side each takes is not a free choice: a stationary front's
+               blue triangles face the WARM air exactly as a cold front's
+               do, and its red semicircles face the cold air. So the
+               triangles ride the left normal, beside the cold front's on
+               the very same page, and the bulges take the far side --
+               the flipped tangent flips the normal with them.
+
+               These two were the other way round, which drew every
+               stationary front on this globe mirrored, the analyzed ones
+               included. It reads as an ordinary front until you notice
+               the triangles are pointing into the cold air. */
+            if (n % 2) pipTriangle(x, y, ux, uy, pip,
                                    C.stnry_alt || "#0000FF", detF);
-            else pipBulge(x, y, ux, uy, pip, col, detF);
+            else pipBulge(x, y, -ux, -uy, pip, col, detF);
           }
         });
       }
