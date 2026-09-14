@@ -289,10 +289,13 @@
                one question at the panel's altitude, five at the map's. */
             fronts: false, waves: false, itcz: false, hl: false,
             tcsym: false,
-            /* ...and, under the belt, whether the DETECTED half of it
-               draws. On by default because the belt switch is the ask and
-               the detector is what makes it answer outside TAFB's two
-               basins -- a reader who wants the analysis alone unticks it
+            /* ...and, under the belt, HOW MUCH MODEL is in it: whether
+               the detected half draws at all, and whether the analyzed
+               half is drawn between TAFB's stated positions or ruled
+               straight between them. On by default because the belt
+               switch is the ask and the field is what makes it answer
+               outside TAFB's two basins and between their coordinates --
+               a reader who wants the bulletin and nothing else unticks it
                (see the rack's nested row). */
             itczgfs: true,
             /* ...and the same rung under the fronts, for the basins no
@@ -4304,7 +4307,9 @@
                 troughs, hemispheric, every three hours
        waves    TAFB's tropical wave axes, read out of the Tropical
                 Weather Discussions because they are coded nowhere
-       itcz     the ITCZ / monsoon trough, from the same discussions
+       itcz     the ITCZ / monsoon trough, from the same discussions --
+                and, between the positions those discussions state, drawn
+                where the GFS 850 hPa trough signal actually runs
        hl       the analyzed pressure centers
        tcsym    every live system, wearing the SAME symbol PNGs the drawn
                 tropical outlook charts stamp
@@ -4552,7 +4557,17 @@
       var zc = C.itcz || "#FF2E9A";
       var dash = (C.itcz_dash || [14, 5, 0.1, 5, 0.1, 5]).slice();
       for (i = 0; i < (S.itcz || []).length; i++) {
-        var Z = S.itcz[i], zp = inFrame(Z.pts);
+        var Z = S.itcz[i];
+        /* AN ANALYZED RUN SHIPS TWO GEOMETRIES. `pts` is the belt drawn
+           between the desk's stated positions at the 850 hPa field's own
+           resolution -- a bulletin gives the ITCZ as a handful of
+           coordinates because teletype cannot carry a curve, and ruling
+           straight lines between them draws a belt nobody analyzed. The
+           `anchors` are those coordinates themselves, and the GFS rung
+           chooses: untick the model and the line is the bulletin's points
+           and the straight runs between them, which is the literal claim
+           and nothing added to it. */
+        var zp = inFrame(Z.fit && !LY.itczgfs ? Z.anchors : Z.pts);
         if (!zp || zp.length < 2) continue;
         /* WHERE THE LINE CAME FROM. TAFB's runs are what a forecaster drew;
            the rest are weather_maps' detector reading a GFS 850 hPa wind
@@ -4791,8 +4806,15 @@
             near(Zh.pts, "ITCZ / monsoon trough  \u00b7  GFS 850 hPa "
                          + "detector, not analyzed");
         } else {
-          near(Zh.pts, Zh.kind === "monsoon"
-                       ? "Monsoon trough (TAFB)" : "ITCZ (TAFB)");
+          /* ...and where the desk DID analyze, whether the line under the
+             cursor is their coordinates or the field's reading of the
+             stretch between them */
+          var zfit = Zh.fit && LY.itczgfs;
+          near(zfit ? Zh.pts : (Zh.anchors || Zh.pts),
+               (Zh.kind === "monsoon" ? "Monsoon trough (TAFB)"
+                                      : "ITCZ (TAFB)")
+               + (zfit ? "  \u00b7  drawn between its stated positions on "
+                         + "GFS 850 hPa" : ""));
         }
       }
     if (LY.waves)
@@ -5714,15 +5736,21 @@
                  A ? (A.waves || []).length : 0]);
       var ZR = (A && A.itcz) || [];
       var ZG = ZR.filter(function (z) { return z.src === "gfs"; }).length;
+      /* the analyzed runs the model also had a hand in: same rung, because
+         it is the same question -- how much GFS is in this layer */
+      var ZF = ZR.filter(function (z) { return z.fit; }).length;
       rows.push(["check", "itcz", null, "ITCZ / monsoon trough",
                  A ? ZR.length : 0]);
       /* the detected half unfolds UNDER the belt switch and only while it
          is on -- the SPC outlook's day-rung rule: one layer's setting is
          not a second layer, and a setting for something switched off is
          rack noise about nothing */
-      if (ZG && LY.itcz)
+      if ((ZG || ZF) && LY.itcz)
         rows.push(["check", "itczgfs", null,
-                   "\u00b7 GFS detector, where no desk analyzes", ZG]);
+                   !ZG ? "\u00b7 GFS fit, between TAFB's own points"
+                       : ZF ? "\u00b7 GFS detector, and TAFB's line fitted"
+                            : "\u00b7 GFS detector, where no desk analyzes",
+                   ZG + ZF]);
       rows.push(["check", "tcsym", null, "\u{1F300} Tropical cyclones",
                  A ? (A.storms || []).length : 0]);
     }
@@ -9037,7 +9065,7 @@
       bits.push("TAFB " + OV.sfc.tafb);
     /* ...and a THIRD clock where the belt is detected rather than drawn:
        that half is a model analysis hour, and it is not TAFB's. */
-    var isGfs = function (z) { return z.src === "gfs"; };
+    var isGfs = function (z) { return z.src === "gfs" || z.fit === "gfs"; };
     if (OV.sfc && OV.sfc.model && (
           (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
           (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))

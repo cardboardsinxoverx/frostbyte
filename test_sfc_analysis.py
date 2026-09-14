@@ -588,6 +588,117 @@ def test_the_detector_reads_a_reversal_and_says_the_line_is_the_models():
     assert at is None
 
 
+# --- The analyzed belt, drawn at the field's resolution --------------------
+# TAFB's sentences carry the ITCZ as two or three coordinates. Ruling straight
+# lines between them draws a belt nobody analyzed -- and on a globe, a leg 28
+# degrees long drawn as one screen segment does not even lie on the sphere.
+ATL_BELT = [[-17.0, 20.0], [-32.0, 10.0], [-51.0, 9.0]]   # TWD_ATL's own
+
+
+def _belt_mesh(pts=ATL_BELT, bow=2.0):
+    """A GFS-shaped global mesh (0.25 deg, latitude north-to-south) carrying
+    one trade-confluence belt that passes THROUGH the stated positions and
+    bows north between them. Outside their longitudes the flow is an
+    unremarkable trade current with no axis in it, so the detector boxes --
+    none of which is the Atlantic -- find nothing to draw."""
+    import numpy as np
+    lon = np.arange(0.0, 360.0, 0.25)
+    lat = np.arange(30.0, -30.25, -0.25)
+    gx, gy = np.meshgrid(lon, lat)
+    sx = ((gx + 180.0) % 360.0) - 180.0
+    xs = np.array([p[0] for p in pts], dtype="float64")
+    ys = np.array([p[1] for p in pts], dtype="float64")
+    o = np.argsort(xs)
+    xs, ys = xs[o], ys[o]
+    k = np.clip(np.searchsorted(xs, sx, side="right") - 1, 0, len(xs) - 2)
+    t = np.clip((sx - xs[k]) / np.maximum(xs[k + 1] - xs[k], 1e-9), 0.0, 1.0)
+    axis = np.interp(sx, xs, ys) + bow * np.sin(np.pi * t)
+    inside = (sx >= xs[0]) & (sx <= xs[-1])
+    u = np.where(inside, -8.0 * np.tanh((gy - axis) / 3.0), -8.0)
+    v = np.where(inside, -5.0 * np.tanh((gy - axis) / 3.0), 0.0)
+    return {"lon": lon, "lat": lat, "u": u, "v": v,
+            "t": np.full(gx.shape, 295.0), "rh": np.full(gx.shape, 60.0),
+            "prmsl": np.full(gx.shape, 1012.0), "valid": None}
+
+
+def test_the_cut_for_an_analyzed_run_comes_back_in_the_desks_own_frame():
+    """The desks write 32W; the GFS grid calls it 328. The fit is handed the
+    run and the mesh in ONE frame or it is fitting a line somewhere else."""
+    import numpy as np
+    cut = SA._belt_cut(_belt_mesh(), ATL_BELT)
+    lon2d, lat2d = cut[0], cut[1]
+    lons = lon2d[0, :]
+    assert np.all(np.diff(lons) > 0), "the cut runs backwards"
+    assert lons.min() <= -51.0 and lons.max() >= -17.0
+    assert lons.min() >= -51.0 - SA.BELT_FIT_PAD_DEG - 0.5
+    assert lat2d[:, 0].min() <= 9.0 and lat2d[:, 0].max() >= 20.0
+
+
+def test_an_analyzed_run_is_drawn_between_the_positions_it_states():
+    """The fitted line carries the field's resolution, keeps the desk's
+    positions, and says on the wire what shaped the rest of it."""
+    import numpy as np
+    run = {"kind": "monsoon", "pts": [p[:] for p in ATL_BELT],
+           "basin": "atlantic", "src": "tafb"}
+    got = SA.fit_belts([run], _belt_mesh())[0]
+    assert got["fit"] == "gfs" and got["anchors"] == ATL_BELT
+    assert got["kind"] == "monsoon" and got["src"] == "tafb"
+    assert len(got["pts"]) > 100, len(got["pts"])
+    drawn = np.array(got["pts"])
+    for lon, lat in ATL_BELT:
+        near = np.argsort(np.abs(drawn[:, 0] - lon))[:2]
+        assert abs(np.interp(lon, np.sort(drawn[near, 0]),
+                             drawn[near[np.argsort(drawn[near, 0])], 1])
+                   - lat) < 0.1, (lon, lat)
+    # ...and it bowed toward the trough rather than ruling between them
+    mid = drawn[(drawn[:, 0] > -30.0) & (drawn[:, 0] < -20.0)]
+    ruled = np.interp(mid[:, 0], [-32.0, -17.0], [10.0, 20.0])
+    assert (mid[:, 1] - ruled).max() > 1.0
+
+
+def test_a_detected_run_is_not_refitted():
+    """The detector already read this field at its own resolution; running a
+    fit over its output would be answering a question nobody asked."""
+    run = {"kind": "itcz", "pts": [[150.0, 8.0], [170.0, 9.0]],
+           "basin": "west pacific", "src": "gfs"}
+    assert SA.fit_belts([run], _belt_mesh()) == [run]
+
+
+def test_a_run_the_mesh_cannot_answer_for_keeps_the_desks_line():
+    """No fit, no `fit` key, and the straight line the desk wrote -- which is
+    the literal claim, and honest."""
+    mesh = _belt_mesh()
+    mesh["lat"] = mesh["lat"][:4]           # a mesh with nothing in it
+    mesh["u"], mesh["v"] = mesh["u"][:4], mesh["v"][:4]
+    run = {"kind": "monsoon", "pts": [p[:] for p in ATL_BELT],
+           "basin": "atlantic", "src": "tafb"}
+    got = SA.fit_belts([run], mesh)[0]
+    assert got == run and "anchors" not in got
+
+
+def test_a_belt_written_across_the_seam_is_left_as_the_desk_wrote_it():
+    run = {"kind": "itcz", "pts": [[170.0, 8.0], [-170.0, 9.0]],
+           "basin": "atlantic", "src": "tafb"}
+    assert SA._belt_cut(_belt_mesh(), run["pts"]) is None
+    assert SA.fit_belts([run], _belt_mesh()) == [run]
+
+
+def test_the_build_fits_the_analyzed_belt_and_says_so(monkeypatch):
+    """End to end: the discussion's own sentences, the same GRIB both
+    detectors read, and a source line that tells the reader the model had a
+    hand in the line TAFB drew."""
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: _belt_mesh())
+    monkeypatch.setattr(SA, "products", _as_products(
+        lambda wmo, timeout=20: (TWD_ATL, _issued(TWD_ATL))
+        if wmo == "AXNT20" else (None, None)))
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    belts = [z for z in got["itcz"] if z["src"] == "tafb"]
+    assert belts and all(z.get("fit") == "gfs" for z in belts), belts
+    assert all(len(z["pts"]) > len(z["anchors"]) for z in belts)
+    assert "between TAFB's own positions" in got["source"]
+    assert json.dumps(got)              # it has to survive the wire
+
+
 def _front_mesh():
     """A GFS-shaped global grid (0.25 deg, latitude NORTH-TO-SOUTH) carrying
     one textbook Southern Ocean cold front at 40S across the south pacific
@@ -1124,6 +1235,64 @@ def test_the_detected_half_can_be_switched_off_under_the_belt(page):
     assert "MONSOON TROUGH" in got["hand"], "the analysis went with it"
     assert "itczgfs" not in got["folded"], \
         "the rung stayed open under a switched-off belt"
+
+
+def _fitted_run():
+    """One analyzed run as the builder now ships it: the desk's stated
+    positions in `anchors`, and `pts` the same belt drawn between them at the
+    field's resolution -- bowed two degrees north at the middle of each leg,
+    which is the detail a ruled line throws away."""
+    import numpy as np
+    anchors = [[-17.0, 20.0], [-32.0, 10.0], [-51.0, 9.0]]
+    xs = np.array([p[0] for p in anchors])
+    ys = np.array([p[1] for p in anchors])
+    arc = np.r_[0.0, np.cumsum(np.hypot(np.diff(xs), np.diff(ys)))]
+    ss = np.arange(0.0, arc[-1] + 0.25, 0.25)
+    k = np.clip(np.searchsorted(arc, ss, side="right") - 1, 0, len(arc) - 2)
+    t = np.clip((ss - arc[k]) / (arc[k + 1] - arc[k]), 0.0, 1.0)
+    pts = [[round(float(x), 2), round(float(y + 2.0 * np.sin(np.pi * b)), 2)]
+           for x, y, b in zip(np.interp(ss, arc, xs),
+                              np.interp(ss, arc, ys), t)]
+    return {"kind": "monsoon", "src": "tafb", "basin": "atlantic",
+            "fit": "gfs", "anchors": anchors, "pts": pts}
+
+
+def test_the_analyzed_belt_is_drawn_between_the_points_the_desk_gave(page):
+    """A bulletin gives the belt as three coordinates because teletype
+    cannot carry a curve. Under the GFS rung the globe draws the line the
+    field says runs between them; without it, the three coordinates and the
+    ruled lines between them -- the literal claim, and nothing added."""
+    got = _run(page, """
+      r.window.FB_OVERLAY({sfc: Object.assign({}, SFC,
+        {itcz: [%s], fronts: [], waves: [], storms: []})});
+      on(['itcz']);
+      function belt() {
+        var v = 0, run = 0, o = ops();
+        for (var i = 0; i < o.length; i++) {
+          if (o[i].op === 'beginPath') run = 0;
+          else if (o[i].op === 'lineTo') run++;
+          else if (o[i].op === 'stroke' && o[i].stroke === '#FF2E9A') v += run;
+        }
+        return v;
+      }
+      reset(); r.window.FB_BENCH(1);
+      const fit = {verts: belt(), rack: rack(),
+                   at: r.window.FB_SFC_AT(-24.5, 16.6),
+                   named: texts().filter(t => /MONSOON/.test(t)).length};
+      r.window.FB_LAYER('itczgfs', false);
+      reset(); r.window.FB_BENCH(1);
+      const bare = {verts: belt(), at: r.window.FB_SFC_AT(-24.5, 16.6),
+                    named: texts().filter(t => /MONSOON/.test(t)).length};
+      console.log(JSON.stringify({fit: fit, bare: bare}));
+    """ % json.dumps(_fitted_run()))
+    assert got["fit"]["verts"] > 100, got["fit"]["verts"]
+    assert got["bare"]["verts"] == 2, "the bare analysis is its own points"
+    assert got["fit"]["named"] == 1 and got["bare"]["named"] == 1
+    # the rung is the fit's switch too, so it opens with no detector at all
+    assert "itczgfs" in got["fit"]["rack"]
+    assert got["fit"]["at"] == ("Monsoon trough (TAFB)  \u00b7  drawn between "
+                               "its stated positions on GFS 850 hPa")
+    assert got["bare"]["at"] == "Monsoon trough (TAFB)"
 
 
 def test_the_hover_says_which_line_it_is(page):

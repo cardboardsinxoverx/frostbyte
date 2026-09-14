@@ -2448,6 +2448,74 @@ ITCZ_SPAN_FILL_STEP_DEG = 1.0 # deg of longitude between the fill's decisions.
 ITCZ_SPAN_SMOOTH_DEG = 3.0    # smoothing length (deg lon) on the finished line,
                               # so anchored and filled stretches join seamlessly
 
+# --- Fitting a HAND-ANALYZED belt to the field ----------------------------
+# TAFB writes the ITCZ and the monsoon trough as a RUN OF POSITIONS -- "the
+# monsoon trough enters the Atlantic near 20N17W, and continues southwestward
+# to 10N32W" -- because a teletype bulletin cannot carry a curve. The chart the
+# same desk draws from the same analysis DOES carry one, and the belt on it is
+# not a ruled line between the two coordinates it happened to spell out: it
+# bows, it steps around a wave, it leans with the trades. Joining the stated
+# points with straight chords throws that away and, on a sphere, does not even
+# get the straight part right -- a 28-degree leg drawn as one screen segment
+# cuts inside the globe it is supposed to lie on.
+#
+# So the stated positions become ANCHORS and the stretch between each pair is
+# drawn at the field's own resolution, following the same trough signal the
+# detector and the frame span follow. Three things keep this an analysis with
+# detail rather than a diagnosis wearing the desk's name:
+#
+#   THE ANCHORS DO NOT MOVE. The window closes to nothing at every position the
+#   desk stated, so the fitted line passes through each of them -- an interior
+#   corner rounded off by the along-line smoothing and nothing else, which is
+#   a few kilometres on a position the bulletin wrote to the nearest degree.
+#
+#   THE WINDOW IS NARROW. Two degrees at the middle of a long leg -- enough for
+#   the bow the chart has and the wave the text does not mention, nowhere near
+#   enough to relocate the belt.
+#
+#   A LEG THE DESK DREW SHORT STAYS STRAIGHT. Two points close together are a
+#   tight claim about where the line goes; two points a basin apart are an
+#   endpoint report. The window opens in proportion (ITCZ_FIT_FREE_SPAN_DEG),
+#   so the fit adds detail exactly where the bulletin left room for it.
+ITCZ_FIT_WINDOW_DEG = 2.0     # deg of latitude the fitted line may leave the
+                              # desk's own straight line by, at the MIDDLE of a
+                              # long leg and tapering to zero at both anchors
+ITCZ_FIT_FREE_SPAN_DEG = 10.0 # a leg this long (deg of arc) gets the whole
+                              # window; a shorter one gets it in proportion
+ITCZ_FIT_SLOPE  = 0.5         # deg of latitude the fit may drift per deg along
+                              # the line -- the belt leans, it does not zigzag
+ITCZ_FIT_STEP_DEG = 0.25      # deg of arc between the SAMPLES that ship: the
+                              # 0.25 deg mesh's own resolution, and the same
+                              # density the detected runs come out at
+ITCZ_FIT_DECIDE_DEG = 1.0     # deg of arc between the fit's DECISIONS, which
+                              # has to clear a whole grid row on the drift
+                              # budget above -- ITCZ_SPAN_FILL_STEP_DEG's rule,
+                              # and for its reason
+ITCZ_FIT_SMOOTH_SIG = 3.0     # gaussian sigma (grid cells) on the wind field
+                              # for the fit. LIGHTER than ITCZ_SMOOTH_SIG (5):
+                              # detection has to be sure a belt exists at all
+                              # and wants the synoptic reversal only, while the
+                              # fit already knows where the belt is and is
+                              # asking a finer question -- where between two
+                              # points the desk gave does it actually run
+ITCZ_FIT_SMOOTH_DEG = 1.5     # smoothing length (deg of arc) on the finished
+                              # offsets, so the fitted line is a curve rather
+                              # than a staircase of grid rows
+ITCZ_FIT_PULL   = 0.05        # what a degree of offset COSTS, in the same
+                              # quartile-scaled units the trough signal is in.
+                              # Small on purpose: it is a tiebreak, not a
+                              # spring. Where the field says nothing (a dead
+                              # stretch scores the same everywhere) it leaves
+                              # the desk's own line standing, which is what the
+                              # analyst draws through a dead stretch anyway
+ITCZ_FIT_BEND   = 0.10        # ...and what a degree of DRIFT costs, so the
+                              # fitted line prefers the straighter of two paths
+                              # carrying the same trough
+ITCZ_FIT_MAX_TILT = 1.0       # a leg steeper than this (|dlat|/|dlon|) is
+                              # densified and left alone: the fit searches one
+                              # meridian at a time, which is the wrong question
+                              # to ask about a line running down one
+
 
 def locate_itcz(lon2d, lat2d, u, v, extent=None):
     """Place the monsoonal trough / ITCZ axis from an 850 hPa wind mesh, using
@@ -2483,15 +2551,12 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
     # BOTH hemispheres; dv/dphi needs no such flip, because the trades converge
     # ONTO the axis from both sides either side of the equator, which is
     # dv/dphi < 0 in true latitude in the north and the south alike.
-    dlat_deg = np.gradient(lat2d, axis=0)
-    dphi = np.where(np.abs(dlat_deg) < 1e-6, np.nan, dlat_deg)
+    dphi = _itcz_dphi(lat2d)
     dudy = np.gradient(us, axis=0) / dphi              # (m/s)/deg, +ve = northward
     shear = dudy * np.sign(lat2d)
     dvdy = np.gradient(vs, axis=0) / dphi
 
-    abslat = np.abs(lat2d)
-    zone = (np.isfinite(us) & np.isfinite(vs)
-            & (abslat <= ITCZ_BELT_LAT) & (abslat >= ITCZ_EQ_SKIP))
+    zone = _itcz_belt_zone(lat2d, us, vs)
     if extent is not None:
         zone &= ((lon2d >= extent[0] + ITCZ_EDGE_DEG)
                  & (lon2d <= extent[1] - ITCZ_EDGE_DEG)
@@ -2640,6 +2705,48 @@ def locate_itcz(lon2d, lat2d, u, v, extent=None):
     return _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent)
 
 
+def _itcz_dphi(lat2d):
+    """Signed degrees of latitude per mesh ROW, nan where the mesh is flat --
+    the denominator every meridional derivative in this section divides by."""
+    d = np.gradient(lat2d, axis=0)
+    return np.where(np.abs(d) < 1e-6, np.nan, d)
+
+
+def _itcz_belt_zone(lat2d, us, vs):
+    """Where a trough may be looked for at all: finite wind inside the
+    tropical belt, off the equator itself."""
+    abslat = np.abs(lat2d)
+    return (np.isfinite(us) & np.isfinite(vs)
+            & (abslat <= ITCZ_BELT_LAT) & (abslat >= ITCZ_EQ_SKIP))
+
+
+def _itcz_trough_score(lon2d, lat2d, us, vs, shear, zone):
+    """HOW MUCH TROUGH is on each cell: cyclonic meridional shear plus
+    low-level convergence, each scaled by its own upper quartile inside the
+    zone so the two contribute comparably whatever the regime. -inf outside
+    the zone, so an argmax over a column cannot leave it.
+
+    Shared by the two things that follow a belt rather than detect one --
+    the frame span (_itcz_span_frame) and the fit between a desk's stated
+    positions (fit_itcz_to_field). Both are answering the same question,
+    "where does the trough actually run between the points I am sure of",
+    and they have to answer it off the same field or the two halves of one
+    drawn belt would disagree where they meet."""
+    with np.errstate(invalid='ignore', divide='ignore'):
+        dx = 111e3 * np.cos(np.radians(lat2d)) * np.gradient(lon2d, axis=1)
+        dy = 111e3 * np.gradient(lat2d, axis=0)
+        conv = -(np.gradient(us, axis=1) / dx + np.gradient(vs, axis=0) / dy)
+    cyc = np.where(np.isfinite(shear), np.maximum(-shear, 0.0), 0.0)
+    conv = np.where(np.isfinite(conv), np.maximum(conv, 0.0), 0.0)
+
+    def _scale(field):
+        vals = field[zone & (field > 0)]
+        q = float(np.percentile(vals, 75)) if vals.size else 0.0
+        return q if q > 1e-12 else 1.0
+
+    return np.where(zone, cyc / _scale(cyc) + conv / _scale(conv), -np.inf)
+
+
 def _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent):
     """Carry the detected axes across the frame as ONE line, the way the axis is
     analyzed by hand: the detections are anchors, and every stretch between them
@@ -2656,21 +2763,7 @@ def _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent):
     order = np.argsort(lon1d)
     lon1d = lon1d[order]
 
-    # --- Trough signal --------------------------------------------------
-    with np.errstate(invalid='ignore', divide='ignore'):
-        dx = 111e3 * np.cos(np.radians(lat2d)) * np.gradient(lon2d, axis=1)
-        dy = 111e3 * np.gradient(lat2d, axis=0)
-        conv = -(np.gradient(us, axis=1) / dx + np.gradient(vs, axis=0) / dy)
-    cyc = np.where(np.isfinite(shear), np.maximum(-shear, 0.0), 0.0)
-    conv = np.where(np.isfinite(conv), np.maximum(conv, 0.0), 0.0)
-
-    def _scale(field):
-        vals = field[zone & (field > 0)]
-        q = float(np.percentile(vals, 75)) if vals.size else 0.0
-        return q if q > 1e-12 else 1.0
-
-    score = np.where(zone, cyc / _scale(cyc) + conv / _scale(conv), -np.inf)
-    score = score[:, order]
+    score = _itcz_trough_score(lon2d, lat2d, us, vs, shear, zone)[:, order]
 
     # --- Anchors, as one latitude per anchored meridian ------------------
     a_lon = np.concatenate([xs for xs, _ in axes])
@@ -2782,6 +2875,161 @@ def _itcz_span_frame(axes, lon2d, lat2d, us, vs, shear, zone, extent):
     step = max(1, len(xs_out) // 300)
     sel = np.unique(np.r_[np.arange(0, len(xs_out), step), len(xs_out) - 1])
     return [(xs_out[sel], ys_out[sel])]
+
+
+def fit_itcz_to_field(pts, lon2d, lat2d, u, v,
+                      window_deg=ITCZ_FIT_WINDOW_DEG):
+    """A hand-analyzed belt, redrawn at the wind field's resolution BETWEEN the
+    positions the desk stated.
+
+    `pts` is the analyzed run as [(lon, lat), ...] in the mesh's own longitude
+    frame, two points or more. Returns a densified [(lon, lat), ...] through
+    every one of them -- to within the smoothing length at an interior corner
+    -- following the trough signal in between; or None if the run cannot be
+    fitted (too short, or a mesh that does not cover it), in which case the
+    caller keeps what the desk wrote.
+
+    The offset is carried in LATITUDE, not along the normal: the trough is
+    looked for one meridian at a time, the way locate_itcz looks for it, so a
+    leg steeper than ITCZ_FIT_MAX_TILT is left straight rather than answered
+    with the wrong question.
+    """
+    pts = np.asarray(pts, dtype=float)
+    if pts.ndim != 2 or pts.shape[0] < 2:
+        return None
+    lon2d = np.asarray(lon2d, dtype=float)
+    lat2d = np.asarray(lat2d, dtype=float)
+
+    # The mesh as ASCENDING axes: the walk looks a candidate up by index, and
+    # GFS hands its rows back north-to-south.
+    ordx = np.argsort(lon2d[0, :])
+    ordy = np.argsort(lat2d[:, 0])
+    lon1d, lat1d = lon2d[0, :][ordx], lat2d[:, 0][ordy]
+    if lon1d.size < 8 or lat1d.size < 8:
+        return None
+    # The mesh has to actually COVER the run: a leg hanging off the edge of
+    # the cut would be fitted against whatever the edge column happens to
+    # hold, which is a worse line than the straight one it replaced.
+    if (pts[:, 0].min() < lon1d[0] or pts[:, 0].max() > lon1d[-1]
+            or pts[:, 1].min() < lat1d[0] or pts[:, 1].max() > lat1d[-1]):
+        return None
+    ix = np.ix_(ordy, ordx)
+    lon2d, lat2d = np.meshgrid(lon1d, lat1d)
+    us = _nan_gaussian(np.asarray(u, dtype=float)[ix], ITCZ_FIT_SMOOTH_SIG)
+    vs = _nan_gaussian(np.asarray(v, dtype=float)[ix], ITCZ_FIT_SMOOTH_SIG)
+    shear = np.gradient(us, axis=0) / _itcz_dphi(lat2d) * np.sign(lat2d)
+    # NOT _itcz_belt_zone: its equatorial skip is a DETECTOR gate, there to
+    # keep a zero-crossing on the equator itself from starting a track. Here
+    # the desk has already said the belt is there, and an ITCZ analyzed at 3N
+    # would have half its search window cut away.
+    zone = (np.isfinite(us) & np.isfinite(vs)
+            & (np.abs(lat2d) <= ITCZ_BELT_LAT))
+    if not zone.any():
+        return None
+    score = _itcz_trough_score(lon2d, lat2d, us, vs, shear, zone)
+
+    # --- The desk's own line, densified ---------------------------------
+    # Parameterised by arc in plain degrees: it is only a parameter, and one
+    # that behaves the same on a leg running down a meridian as across one.
+    seg = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+    if not np.all(np.isfinite(seg)) or seg.sum() <= 0:
+        return None
+    s = np.r_[0.0, np.cumsum(seg)]
+    n = max(int(round(s[-1] / ITCZ_FIT_STEP_DEG)) + 1, 2)
+    ss = np.linspace(0.0, s[-1], n)
+    glon = np.interp(ss, s, pts[:, 0])
+    glat = np.interp(ss, s, pts[:, 1])
+
+    # --- How far the fit may leave it, sample by sample ------------------
+    # Zero at every anchor, opening as a half sine across each leg, scaled by
+    # how long that leg is and shut entirely on a leg too steep to search.
+    k = np.clip(np.searchsorted(s, ss, side='right') - 1, 0, len(s) - 2)
+    span = np.maximum(s[k + 1] - s[k], 1e-9)
+    t = np.clip((ss - s[k]) / span, 0.0, 1.0)
+    tilt = np.abs(np.diff(pts[:, 1])) / np.maximum(np.abs(np.diff(pts[:, 0])),
+                                                   1e-9)
+    room = np.minimum(span / ITCZ_FIT_FREE_SPAN_DEG, 1.0)
+    room = np.where(tilt[k] > ITCZ_FIT_MAX_TILT, 0.0, room)
+    win = window_deg * room * np.sin(np.pi * t)
+    if not np.any(win > 0.0):
+        return [[round(float(x), 2), round(float(y), 2)]
+                for x, y in zip(glon, glat)]
+
+    # --- The path with the most trough on it -----------------------------
+    # Solved as a short dynamic program over (decision, offset) rather than
+    # marched: every decision is taken knowing what the rest of the leg looks
+    # like, so the line cannot be led off by a strong cell at one meridian
+    # and then have to spend its whole drift budget climbing back. It also
+    # makes the answer independent of which end the desk wrote down first,
+    # which a marching fill is not.
+    #
+    # DECIDED every ITCZ_FIT_DECIDE_DEG and interpolated back onto every
+    # sample, for the reason ITCZ_SPAN_FILL_STEP_DEG spells out: a decision
+    # taken every 0.25 deg cannot reach the next 0.25 deg grid row on a drift
+    # budget of half a degree per degree, and a line that cannot reach another
+    # row can only ever sit on the one it started on.
+    step = float(ss[1] - ss[0]) if n > 1 else ITCZ_FIT_STEP_DEG
+    stride = max(1, int(round(ITCZ_FIT_DECIDE_DEG / max(step, 1e-6))))
+    # ...and every stated position is a decision, whatever the stride: the
+    # anchor is where the window shuts, and a stride that stepped over one
+    # would interpolate straight past the point the desk actually gave.
+    ks = np.unique(np.r_[np.arange(0, n, stride), n - 1,
+                         np.round(s[1:-1] / max(step, 1e-6))
+                         .astype(int).clip(0, n - 1)])
+    rate = ITCZ_FIT_SLOPE * stride * step
+    cols = np.clip(np.searchsorted(lon1d, glon), 1, lon1d.size - 1)
+    cols = np.where(np.abs(lon1d[cols] - glon)
+                    <= np.abs(glon - lon1d[cols - 1]), cols, cols - 1)
+
+    # the states: offsets one mesh row apart, out to the widest the window
+    # ever opens. A state is unreachable at a decision whose window is
+    # narrower than it, which is what pins the line at the anchors.
+    dlat = float(np.median(np.abs(np.diff(lat1d)))) or 0.25
+    # symmetric about zero BY CONSTRUCTION: offset zero is the desk's own
+    # line, and it has to be a state the path can always be in -- it is the
+    # only one an anchor's shut window leaves open.
+    offs = np.arange(-int(np.ceil(win.max() / dlat)),
+                     int(np.ceil(win.max() / dlat)) + 1) * dlat
+    rows = np.clip(np.searchsorted(lat1d, glat[ks][:, None] + offs[None, :]),
+                   1, lat1d.size - 1)
+    rows = np.where(np.abs(lat1d[rows] - (glat[ks][:, None] + offs[None, :]))
+                    <= np.abs((glat[ks][:, None] + offs[None, :])
+                              - lat1d[rows - 1]), rows, rows - 1)
+    emit = score[rows, cols[ks][:, None]]
+    # a tie goes to the desk: the analyzed line is what is drawn unless the
+    # field has an actual reason to leave it
+    emit = emit - ITCZ_FIT_PULL * np.abs(offs)[None, :]
+    emit = np.where(np.abs(offs)[None, :] <= win[ks][:, None] + 1e-9,
+                    emit, -np.inf)
+    emit[~np.isfinite(emit)] = -np.inf
+    # ...and the desk's own line is always a legal path, however little the
+    # field has to say there -- otherwise a leg whose guide runs off the
+    # scored belt would have no path at all.
+    zero = int(np.argmin(np.abs(offs)))
+    emit[:, zero] = np.where(np.isfinite(emit[:, zero]), emit[:, zero], 0.0)
+    reach = np.abs(offs[:, None] - offs[None, :]) <= rate + 1e-9
+    bend = np.where(reach, -ITCZ_FIT_BEND * np.abs(offs[:, None]
+                                                   - offs[None, :]), -np.inf)
+    best = np.zeros((len(ks), offs.size))
+    back = np.zeros((len(ks), offs.size), dtype=int)
+    best[0] = emit[0]
+    for a in range(1, len(ks)):
+        cand = best[a - 1][:, None] + bend          # (from, to)
+        back[a] = np.argmax(cand, axis=0)
+        best[a] = emit[a] + cand[back[a], np.arange(offs.size)]
+    d_at = np.empty(len(ks))
+    at = int(np.argmax(best[-1]))
+    for a in range(len(ks) - 1, -1, -1):
+        d_at[a] = offs[at]
+        at = int(back[a][at])
+    d = np.interp(np.arange(n), ks, d_at)
+
+    from scipy.ndimage import gaussian_filter1d
+    d = gaussian_filter1d(d, max(ITCZ_FIT_SMOOTH_DEG / max(step, 1e-6), 1.0),
+                          mode='nearest')
+    d = np.clip(d, -win, win)          # the stated positions are not smoothed
+    return [[round(float(x), 2), round(float(y), 2)]
+            for x, y in zip(glon, glat + d)]
 
 
 def _itcz_dashes(scale=1.0):

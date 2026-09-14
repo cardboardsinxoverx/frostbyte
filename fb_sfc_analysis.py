@@ -992,6 +992,88 @@ def _wrap_runs(xs, ys, tol=0.02):
     return out
 
 
+# How much mesh either side of an analyzed run the fit is handed. The fit
+# only ever searches ITCZ_FIT_WINDOW_DEG of latitude around the desk's own
+# line, but the SCORE it searches is scaled by the upper quartile of the
+# trough signal in the cut -- so the cut has to be big enough to contain a
+# representative piece of the belt, not just the strip the line sits in.
+BELT_FIT_PAD_DEG = 6.0
+
+
+def _belt_cut(mesh, pts, pad=BELT_FIT_PAD_DEG):
+    """The global grid around one analyzed run, in the SIGNED longitude frame
+    the desks write positions in. Returns (lon2d, lat2d, u, v) or None."""
+    import numpy as np
+    lon1d = ((np.asarray(mesh["lon"], dtype="float64") + 180.0) % 360.0) - 180.0
+    lat1d = np.asarray(mesh["lat"], dtype="float64")
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    # A run that spans more than half the planet is one written across the
+    # antimeridian, and the signed frame cannot hold it as one piece. TAFB
+    # never writes one -- both their basins are east of the dateline -- so
+    # this is a guard, not a case: the desk's own line stands.
+    if max(xs) - min(xs) > 180.0:
+        return None
+    order = np.argsort(lon1d)
+    cols = order[(lon1d[order] >= min(xs) - pad)
+                 & (lon1d[order] <= max(xs) + pad)]
+    rows = np.flatnonzero((lat1d >= min(ys) - pad) & (lat1d <= max(ys) + pad))
+    if cols.size < 8 or rows.size < 8:
+        return None
+    lon2d, lat2d = np.meshgrid(lon1d[cols], lat1d[rows])
+    ix = np.ix_(rows, cols)
+    return lon2d, lat2d, mesh["u"][ix], mesh["v"][ix]
+
+
+def fit_belts(runs, mesh):
+    """The ANALYZED belt runs, drawn at the wind field's resolution between
+    the positions TAFB stated, rather than ruled straight between them.
+
+    A discussion carries the ITCZ as a handful of coordinates because a
+    teletype bulletin cannot carry a curve -- "the monsoon trough enters the
+    Atlantic near 20N17W, and continues southwestward to 10N32W" is two
+    points for fifteen degrees of belt. The chart the same desk draws from
+    the same analysis is a curve, and a reader zoomed into the Caribbean on a
+    globe is being shown a ruled line where the real thing bows around a
+    wave.
+
+    So every stated position is kept EXACTLY and the stretch between each
+    pair is drawn where the 850 hPa trough signal actually runs, inside a
+    window that shuts at both ends (weather_maps.fit_itcz_to_field). The run
+    keeps its own `pts` if anything at all is off -- no mesh, a seam, a leg
+    the mesh does not cover -- and the fitted ones carry `anchors` (what the
+    desk wrote) and `fit` (what shaped the rest), so the viewer can draw the
+    bare analysis when the reader asks for it and say which is which.
+    """
+    try:
+        import weather_maps as wm
+    except Exception as e:                                     # noqa: BLE001
+        log.warning("surface analysis: the belt fit needs weather_maps (%s)",
+                    e)
+        return list(runs)
+    out, done = [], 0
+    for z in runs:
+        pts = z.get("pts") or []
+        cut = (_belt_cut(mesh, pts)
+               if z.get("src") == "tafb" and len(pts) >= 2 else None)
+        fit = None
+        if cut is not None:
+            try:
+                fit = wm.fit_itcz_to_field(pts, *cut)
+            except Exception as e:                             # noqa: BLE001
+                log.warning("surface analysis: the belt fit failed over %s "
+                            "(%s)", z.get("basin", "?"), e)
+        if not fit:
+            out.append(z)
+            continue
+        out.append({**z, "pts": fit, "anchors": pts, "fit": "gfs"})
+        done += 1
+    if done:
+        log.info("surface analysis: %d analyzed belt run(s) fitted to the "
+                 "field between their stated positions", done)
+    return out
+
+
 def detect_itcz(timeout=60, boxes=DETECTOR_BOXES, mesh=None):
     """The convergence belt where no desk publishes one, as wire runs.
 
@@ -1305,11 +1387,22 @@ def _build(timeout=25, want_storms=True, want_model=True):
                 log.warning("surface analysis: front detector failed (%s)",
                             e)
             out["model"] = _stamp(mesh["valid"])
+            # ...and the SAME field redraws the desks' own belt between
+            # the positions they stated, which is the other half of the
+            # same question: the detector answers it where nobody analyzed,
+            # the fit answers it between two points somebody did.
+            out["itcz"] = fit_belts(out["itcz"], mesh)
+        fitted = sum(1 for z in out["itcz"] if z.get("fit"))
         out["itcz"] = out["itcz"] + belts
         out["fronts"] = out["fronts"] + fronts
-        if belts or fronts:
-            src.append(f"GFS 0.25° {ITCZ_LEVEL_HPA} hPa detectors "
-                       "(ITCZ, fronts) where no desk analyzes")
+        did = ([]
+               + (["detectors (ITCZ, fronts) where no desk analyzes"]
+                  if belts or fronts else [])
+               + (["the analyzed belt drawn between TAFB's own positions"]
+                  if fitted else []))
+        if did:
+            src.append(f"GFS 0.25° {ITCZ_LEVEL_HPA} hPa "
+                       + " · ".join(did))
     if want_storms:
         out["storms"] = storms(timeout=timeout)
         if out["storms"]:

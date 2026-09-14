@@ -67,7 +67,10 @@ Wire format
                "valid": "...", "extent": [...]},
      "sfc":   {"fronts": [{kind, pts:[[lon,lat]..]}], "centers": [...],
                "waves": [{lon, lat0, lat1, open}],
-               "itcz": [{kind, pts, src: "tafb"|"gfs"}],
+               "itcz": [{kind, pts, src: "tafb"|"gfs",
+                          anchors, fit: "gfs" -- an analyzed run drawn
+                          between its own stated positions at the field's
+                          resolution, `anchors` being what the desk wrote}],
                "storms": [...], "sym": {hu/ts/td: <b64 png>},
                "colors": {...}, "valid": "09Z 9 Sep",
                "tafb": "06Z 9 Sep", "model": "06Z 9 Sep",
@@ -3930,6 +3933,7 @@ def main(argv=None):
         if "fronts" in v:
             belt = v.get("itcz", []) or []
             det = sum(1 for z in belt if z.get("src") == "gfs")
+            fit = sum(1 for z in belt if z.get("fit"))
             fr = v.get("fronts") or []
             fill = sum(1 for f in fr if f.get("at"))
             detf = sum(1 for f in fr if f.get("src") == "gfs")
@@ -3940,6 +3944,7 @@ def main(argv=None):
                     f"{len(v.get('centers', []))} centers, "
                     f"{len(v.get('waves', []))} tropical waves, "
                     f"{len(belt) - det} ITCZ runs analyzed"
+                    + (f" ({fit} fitted to the field)" if fit else "")
                     + (f" + {det} detected" if det else "") + ", "
                     f"{len(v.get('storms', []))} storms"
                     + (f" · {v['valid']}" if v.get("valid") else ""))

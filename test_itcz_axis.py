@@ -247,3 +247,134 @@ def test_the_spanning_line_stays_in_the_belt():
     for xs, ys in _analyzed(*_split_belt(lat2d, lon2d), lon2d, lat2d):
         assert ys.min() >= EXTENT[2] + wm.ITCZ_EDGE_DEG - 1e-9
         assert np.abs(ys).max() <= wm.ITCZ_BELT_LAT + 1e-9
+
+
+# --------------------------------------------------------------------
+# Fitting a HAND-ANALYZED belt
+# --------------------------------------------------------------------
+# The other half of the same question. Spanning asks where the belt runs
+# where nothing detected it; fitting asks where it runs between two points a
+# DESK stated -- TAFB writes the ITCZ as a handful of coordinates because a
+# teletype bulletin cannot carry a curve, and the straight lines between them
+# are an artifact of the wire, not an analysis.
+def _axis_of(x, pts, bow):
+    """The latitude of a belt that passes through every stated position and
+    bows `bow` degrees north at the middle of each leg."""
+    xs = np.array([p[0] for p in pts], dtype=float)
+    ys = np.array([p[1] for p in pts], dtype=float)
+    o = np.argsort(xs)
+    xs, ys = xs[o], ys[o]
+    k = np.clip(np.searchsorted(xs, x, side='right') - 1, 0, len(xs) - 2)
+    t = np.clip((x - xs[k]) / np.maximum(xs[k + 1] - xs[k], 1e-9), 0.0, 1.0)
+    return np.interp(x, xs, ys) + bow * np.sin(np.pi * t)
+
+
+def _belt_through(lon2d, lat2d, pts, bow=2.0):
+    """A trade-confluence belt on that axis: reversal and convergence both."""
+    axis = _axis_of(lon2d, pts, bow)
+    return (-8.0 * np.tanh((lat2d - axis) / 3.0),
+            -5.0 * np.tanh((lat2d - axis) / 3.0))
+
+
+def _straight(x, pts):
+    """What the wire draws today: the desk's positions, ruled together."""
+    xs = np.array([p[0] for p in pts], dtype=float)
+    ys = np.array([p[1] for p in pts], dtype=float)
+    o = np.argsort(xs)
+    return np.interp(x, xs[o], ys[o])
+
+
+STATED = [[-16.0, 19.0], [-36.0, 8.0], [-51.0, 10.0]]   # AXNT20's own shape
+
+
+def test_the_fit_runs_through_every_position_the_desk_stated():
+    """The whole claim: the analysis is not being moved, only drawn. An
+    interior corner is rounded by the along-line smoothing and nothing
+    else."""
+    lon2d, lat2d = _mesh()
+    got = np.array(wm.fit_itcz_to_field(STATED, lon2d, lat2d,
+                                        *_belt_through(lon2d, lat2d, STATED)))
+    for lon, lat in STATED:
+        near = np.argsort(np.abs(got[:, 0] - lon))[:2]
+        drawn = np.interp(lon, np.sort(got[near, 0]),
+                          got[near[np.argsort(got[near, 0])], 1])
+        assert abs(drawn - lat) < 0.1, (lon, lat, drawn)
+
+
+def test_the_fit_finds_the_bow_the_straight_line_misses():
+    lon2d, lat2d = _mesh()
+    got = np.array(wm.fit_itcz_to_field(STATED, lon2d, lat2d,
+                                        *_belt_through(lon2d, lat2d, STATED)))
+    truth = _axis_of(got[:, 0], STATED, 2.0)
+    fitted = float(np.abs(got[:, 1] - truth).mean())
+    ruled = float(np.abs(_straight(got[:, 0], STATED) - truth).mean())
+    assert ruled > 1.0, "the test's own straight line has to miss"
+    assert fitted < 0.4 * ruled, (fitted, ruled)
+
+
+def test_a_belt_with_nothing_to_follow_keeps_the_desks_own_line():
+    """A dead trade current: no reversal, no confluence, nothing to prefer.
+    The analyst draws the straight line through a dead stretch, and so does
+    this -- the field earns every degree it moves the line."""
+    lon2d, lat2d = _mesh()
+    flat = np.full(lon2d.shape, -8.0)
+    got = np.array(wm.fit_itcz_to_field(STATED, lon2d, lat2d, flat,
+                                        np.zeros_like(flat)))
+    assert np.abs(got[:, 1] - _straight(got[:, 0], STATED)).max() < 0.05
+
+
+def test_the_fit_ships_the_field_s_own_resolution():
+    lon2d, lat2d = _mesh()
+    got = np.array(wm.fit_itcz_to_field(STATED, lon2d, lat2d,
+                                        *_belt_through(lon2d, lat2d, STATED)))
+    arc = float(np.hypot(np.diff([p[0] for p in STATED]),
+                         np.diff([p[1] for p in STATED])).sum())
+    assert len(got) == round(arc / wm.ITCZ_FIT_STEP_DEG) + 1
+    gap = np.hypot(np.diff(got[:, 0]), np.diff(got[:, 1]))
+    assert gap.max() < 1.5 * wm.ITCZ_FIT_STEP_DEG
+
+
+def test_the_fit_stays_inside_its_window():
+    """A narrow window is what keeps this an analysis with detail in it. Put
+    the belt six degrees off what the desk wrote and the line still only
+    leans the two degrees it is allowed -- the desk is wrong about the
+    position, and that is the desk's to be wrong about."""
+    lon2d, lat2d = _mesh()
+    liar = [[p[0], p[1] - 6.0] for p in STATED]
+    got = np.array(wm.fit_itcz_to_field(liar, lon2d, lat2d,
+                                        *_belt_through(lon2d, lat2d, STATED,
+                                                       bow=0.0)))
+    off = np.abs(got[:, 1] - _straight(got[:, 0], liar))
+    assert off.max() <= wm.ITCZ_FIT_WINDOW_DEG + 1e-6
+    assert off.max() > 1.0, "...and it did lean toward the trough"
+
+
+def test_a_leg_the_desk_drew_down_a_meridian_is_left_alone():
+    """The fit searches one meridian at a time, which is the wrong question
+    to ask about a line running down one."""
+    lon2d, lat2d = _mesh()
+    steep = [[-40.0, 4.0], [-38.0, 20.0]]
+    got = np.array(wm.fit_itcz_to_field(steep, lon2d, lat2d,
+                                        *_belt_through(lon2d, lat2d, STATED)))
+    t = np.linspace(0.0, 1.0, len(got))
+    assert np.abs(got[:, 1] - (4.0 + 16.0 * t)).max() < 0.05
+
+
+def test_the_fit_does_not_care_which_end_the_desk_wrote_first():
+    lon2d, lat2d = _mesh()
+    u, v = _belt_through(lon2d, lat2d, STATED)
+    one = np.array(wm.fit_itcz_to_field(STATED, lon2d, lat2d, u, v))
+    other = np.array(wm.fit_itcz_to_field(STATED[::-1], lon2d, lat2d, u, v))
+    assert np.abs(one - other[::-1]).max() < 1e-9
+
+
+def test_a_run_the_mesh_cannot_answer_for_is_refused():
+    """Refused, not guessed: the caller keeps what the desk wrote, which is
+    a straight line and honest about it."""
+    lon2d, lat2d = _mesh()
+    u, v = _belt_through(lon2d, lat2d, STATED)
+    assert wm.fit_itcz_to_field([[-16.0, 19.0]], lon2d, lat2d, u, v) is None
+    assert wm.fit_itcz_to_field([[-16.0, 19.0], [-16.0, 19.0]],
+                                lon2d, lat2d, u, v) is None
+    off = [[float(lon2d.min()) - 5.0, 10.0], [-51.0, 10.0]]
+    assert wm.fit_itcz_to_field(off, lon2d, lat2d, u, v) is None
