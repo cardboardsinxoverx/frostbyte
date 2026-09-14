@@ -1367,10 +1367,13 @@ TAB_HINTS = {
                     "picker lays GFS and ECMWF side by side (Blend folds them into a "
                     "consensus at forecast hours). "
                     "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
-                    "bar style, and 🎞 Save loop sends it to the product window. "
+                    "bar style, and 🎞 Save loop sends it to the Preview tab. "
                     "The view is always the minimal look; 💾 Save (and the Products "
                     "view's Generate buttons) file a copy styled per the Saved-look "
                     "dropdown — Broadcast (TV) or Minimal.",
+    "Preview": "Preview — where every product a run makes lands: charts, live "
+               "figures and animation loops, newest first. Page through them with "
+               "‹ ›, and ⧉ Enlarge takes the one on screen to its own window.",
     "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
                  "discussions, buoys and ships), the feed-status board, the desk "
                  "calculators, and housekeeping for the cache and output folders.",
@@ -1403,8 +1406,8 @@ SPECIALTY_SUBTAB_HINTS = {
     "Tropical": "Tropical — storm tracks and cones, spaghetti models, and TC "
                 "diagnostics per basin. \U0001f4f8 Screenshot on the globe "
                 "keeps the view as it stands — a picture of what's on screen, "
-                "not a re-rendered product — and sends it to the product "
-                "window, where \U0001f4be Save files it.",
+                "not a re-rendered product — and sends it to the Preview "
+                "tab, where \U0001f4be Save files it.",
     "Aviation": "Aviation — Skew-T soundings (0-hour analysis, observed or "
                 "model forecast) and model cross-sections along a route.",
     "Meteograms": "Meteograms — time series for one point: observed history, model "
@@ -1516,7 +1519,7 @@ TAB_GLYPH = {
     "State Maps": "🗺", "Mesoanalysis": "🧭",
     "Satellite & Radar": "🛰",
     "Specialty Plots": "📈",
-    "Utilities": "🧰", "Guides": "📕", "Settings": "⚙",
+    "Preview": "🖼", "Utilities": "🧰", "Guides": "📕", "Settings": "⚙",
 }
 
 _SEARCH_STOP = {"the", "a", "an", "of", "and", "or", "to", "in", "on", "for",
@@ -4573,7 +4576,7 @@ class StormGlobeWindow(QWidget, PopsOut):
     Mesoanalysis pane would cost you the tab you are working in.
 
     📸 SCREENSHOT is the mesoanalysis globe's capture on this one:
-    the view as it stands, as a picture, onto the product window, where
+    the view as it stands, as a picture, onto the Preview tab, where
     💾 Save files it. It is a screenshot and nothing else -- see the
     note above `screenshot` for why the Saved-look dropdown that sits beside
     the mesoanalysis twin has no meaning here.
@@ -4633,7 +4636,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._shot_btn.setToolTip(
             "Keep the globe exactly as it stands \u2014 this camera angle, these "
             "layers, these systems \u2014 as a picture, and send it to the "
-            "product window, where \U0001f4be Save files it in your output "
+            "Preview tab, where \U0001f4be Save files it in your output "
             "folder.\n"
             "A SCREENSHOT, not a rendered product: the pixels already in "
             "front of you, plus the page's own title card and category key. "
@@ -5041,13 +5044,13 @@ class StormGlobeWindow(QWidget, PopsOut):
                  or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
         keep = getattr(self._owner, "_keep_globe_capture", None)
         if not callable(keep):
-            self._set_status("no product window to save into")
+            self._set_status("nowhere to save the screenshot into")
             return
         # product="globe": the interactive page this is a picture OF is
         # already filed under globe/<YYYYMMDD>/, and the capture belongs
         # beside it rather than in the mesoanalysis tree.
         path = keep(pm, label, where, product="globe")
-        self._set_status(f"📸 sent to the product window — {label}"
+        self._set_status(f"📸 sent to the Preview tab — {label}"
                          if path else "could not save the screenshot")
 
     def _load_done(self, ok):
@@ -5997,7 +6000,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         if btn is None:
             return
         tip = ("Render this view properly and file it in the output tree "
-               "and the product window.")
+               "and on the Preview tab.")
         try:
             tip = self._owner.GENERATE_TIP
         except Exception:                                     # noqa: BLE001
@@ -8776,10 +8779,10 @@ class ProductWindow(QWidget):
         """Dropping the last slide hands the tab its view back.
 
         Clear means "I am done with these", not "keep the page and show me
-        an empty one" -- and while docked, an empty deck is not a blank
-        window you can ignore, it is a live view (the globe, the sky, a
-        region map) hidden underneath one. Undocked it stays exactly as it
-        was: an empty window on screen is the reader's to close.
+        an empty one" -- so the deck comes out of the slot and the Preview
+        tab goes back to saying products will appear here, instead of an inch
+        of dead buttons over nothing. Undocked it stays exactly as it was: an
+        empty window on screen is the reader's to close.
         """
         if not self._slides and self.docked:
             self._back_to_host()
@@ -8928,7 +8931,11 @@ class ProductWindow(QWidget):
                     else ProductBar.PUT_BACK)
         self.dock_btn.setEnabled(self.docked
                                  or getattr(self, "_last_host", None) is not None)
-        self.back_btn.setVisible(self.docked)
+        # ← Map gives a tab its own view back, and the Preview tab has no
+        # other view to give back to -- the slot is the products' own. The
+        # button there would only blank the tab it is sitting on.
+        self.back_btn.setVisible(
+            self.docked and not getattr(self._host, "_fb_product_home", False))
 
     def surface(self):
         """Come to the front, WHEREVER THIS WINDOW BELONGS RIGHT NOW.
@@ -11049,8 +11056,7 @@ class WeatherLauncherApp(QMainWindow):
         self.header_products_btn.setObjectName("Outline")
         self.header_products_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.header_products_btn.setToolTip(
-            "Put the product window back on screen with the last batch of "
-            "maps in it.")
+            "Bring the last batch of maps back up on the Preview tab.")
         self.header_products_btn.clicked.connect(self._reopen_last_products)
         self.header_products_btn.setEnabled(False)
         search_row.addWidget(self.header_products_btn)
@@ -11180,11 +11186,11 @@ class WeatherLauncherApp(QMainWindow):
         self._tab_pages = {}
         for name in ("State Maps", "Mesoanalysis",
                      "Satellite & Radar", "Specialty Plots",
-                     "Utilities", "Guides", "Settings"):
+                     "Preview", "Utilities", "Guides", "Settings"):
             host = QWidget()
             host_lay = QVBoxLayout(host)
             host_lay.setContentsMargins(0, 0, 0, 0)
-            if name == "Mesoanalysis":
+            if name in ("Preview", "Mesoanalysis"):
                 # Not wrapped, for the same reason: both want every pixel.
                 # Preview's animation refit measures the live pane, and
                 # Mesoanalysis's Browse view IS a big map -- a scroll viewport
@@ -11212,10 +11218,17 @@ class WeatherLauncherApp(QMainWindow):
         # What is LEFT on the tab after the product window took the products:
         # text results, and the point-locator map you click to pick a spot.
         # Both are things you read or click, not things you save.
-        # WHERE A PRODUCT LANDS, PER TAB. Filled as each tab is built, read
-        # by _view_host. A dict rather than a getattr walk so a tab that
-        # loses its slot loses its entry with it, instead of the router
-        # quietly docking into a widget that is no longer what it was.
+        # WHERE A PRODUCT LANDS. One entry, "Preview", filled by
+        # _build_preview_tab and read by _view_host.
+        #
+        # THIS WAS A SLOT PER TAB -- Mesoanalysis' Products half, both
+        # Satellite & Radar pages, every Specialty rail -- so a finished run
+        # docked into whichever tab happened to be in front. Evan, 2026-09-14,
+        # on a city forecast poster that had taken over Specialty Plots ›
+        # Tropical: "this shouldn't be showing up in the specialty tab under
+        # the tropical section." It was not there because anything about it
+        # was tropical; it was there because that is where he was standing.
+        # A product has one home again, and a tab keeps its own view.
         self._view_hosts = {}
         self._results = []          # list of result descriptors (dicts)
         self._result_idx = -1       # index of the slide currently on screen
@@ -11359,24 +11372,52 @@ class WeatherLauncherApp(QMainWindow):
     # Preview tab (static image / animation player)
     # ----------------------------------------------------------------------
     def _build_preview_tab(self):
-        """The result deck, built but no longer a tab.
+        """The Preview tab: the one place a product lands.
 
-        PREVIEW IS NOT A TOP-LEVEL TAB ANY MORE. Charts had already stopped
-        coming here -- _route_preview_batch sends every run's products to the
-        product window -- so the deck's only live content was text, and a
-        METAR landed in a different place, with a different set of buttons
-        around it, from the map you pulled it for. Text goes to the product
-        window now (see _on_text_result), and so does the point locator, whose
-        clickable basemap was the one thing on this deck you could not get to
-        any other way. That left a tab whose bar was a near-copy of the
-        product window's bar over a pane with nothing in it.
+        PREVIEW IS A TOP-LEVEL TAB AGAIN. It spent five days as a hidden host
+        while finished runs docked into whatever tab was in front, and the
+        thing that argued it back was a city forecast poster sitting in
+        Specialty Plots › Tropical with the storm rail beside it. Which tab
+        you are standing on is not a statement about what you just made.
 
-        The deck widgets are still BUILT, into a host that is never shown, so
-        every deck_* attribute, _push_result caller and test that names one
-        keeps working while the remaining references are unwound. Nothing
-        routes to it; when the last caller is gone this method and its
-        widgets go with it.
+        WHAT THE TAB HOLDS IS A SLOT, NOT A SECOND DECK. The product window
+        already knows how to page, save, export and explain anything a run
+        makes, and it already knows how to be a child widget -- so it docks
+        here, and the placeholder underneath is what shows when there is
+        nothing to look at. Two bars over one chart, each with its own Save,
+        is the shape this tab had the first time and the reason it was worth
+        losing; it is not coming back with it.
+
+        The old deck widgets are still BUILT, into a host that is never
+        shown, so every deck_* attribute, _push_result caller and test that
+        names one keeps working while the remaining references are unwound.
+        Nothing routes to them.
         """
+        # --- the slot: where every run's products dock ----------------------
+        tab = self._tab_pages["Preview"]
+        tlay = tab.layout()
+        # Imagery wants every pixel: drop the shared page padding to a sliver.
+        tlay.setContentsMargins(2, 2, 2, 2)
+        view = QWidget()
+        vl = QVBoxLayout(view)
+        vl.setContentsMargins(0, 0, 0, 0)
+        # What the tab says with nothing in it. dock() hides the occupants of
+        # the slot it takes, so this goes away under the products by itself
+        # and comes back when Clear hands the slot over (_give_back_if_empty).
+        self.preview_empty = PreviewLabel(
+            "Products will appear here.\n\n"
+            "Every chart a run makes — live figures, saved PNGs and loops —\n"
+            "lands on this tab, newest first.")
+        vl.addWidget(self.preview_empty, 1)
+        tlay.addWidget(view, 1)
+        # Read by _view_host, which hands it out whichever tab is in front.
+        # Marked, so the product bar knows it is HOME rather than borrowing
+        # some tab's view -- there is no ← Map to press here.
+        view._fb_product_home = True
+        self._preview_view = view
+        self._view_hosts["Preview"] = view
+
+        # --- the old result deck: built, never shown ------------------------
         page = QWidget()
         page.setVisible(False)
         QVBoxLayout(page)
@@ -11413,8 +11454,8 @@ class WeatherLauncherApp(QMainWindow):
         # most recent run's window after it's been closed.
         self.deck_popout_btn = _btn("⧉ Products", self._reopen_last_products,
                                     width=104, kind="outline")
-        self.deck_popout_btn.setToolTip("Reopen the most recent run's products in "
-                                        "their own pop-out window")
+        self.deck_popout_btn.setToolTip("Bring the most recent run's products "
+                                        "back up on the Preview tab")
         self.deck_popout_btn.setEnabled(False)
         self.deck_prev_btn = _btn("‹", self._result_prev, width=34)
         self.deck_prev_btn.setToolTip("Previous result (older)")
@@ -11491,7 +11532,7 @@ class WeatherLauncherApp(QMainWindow):
         self.preview_label = PreviewLabel(
             "Text results and the point picker appear here.\n\n"
             "Every chart a run makes — stills, live figures and loops —\n"
-            "goes to the product window; ⧉ Products reopens it.")
+            "goes to the Preview tab; ⧉ Products brings it back.")
         self.preview_label.on_map_click = self._on_preview_map_click
 
         # Text products (alerts, discussions, METAR/TAF …) get their own pane:
@@ -11625,7 +11666,7 @@ class WeatherLauncherApp(QMainWindow):
         self.preview_label.clear_source(
                 "Text results and the point picker appear here.\n\n"
                 "Every chart a run makes — stills, live figures and loops —\n"
-                "goes to the product window; ⧉ Products reopens it.")
+                "goes to the Preview tab; ⧉ Products brings it back.")
         self._update_deck_nav()
 
     def _preview_show_label(self):
@@ -11700,7 +11741,7 @@ class WeatherLauncherApp(QMainWindow):
             self.preview_label.clear_source(
                 "Text results and the point picker appear here.\n\n"
                 "Every chart a run makes — stills, live figures and loops —\n"
-                "goes to the product window; ⧉ Products reopens it.")
+                "goes to the Preview tab; ⧉ Products brings it back.")
             self._update_deck_nav()
             return
         desc = self._results[self._result_idx]
@@ -12395,14 +12436,13 @@ class WeatherLauncherApp(QMainWindow):
 
     # -- preview routing: multi-product pops out, single stays inline --------
     def _route_preview_batch(self, paths, title="", tag=None):
-        """A finished run reported its product(s): they go to the product
-        window.
+        """A finished run reported its product(s): they go to the Preview tab.
 
-        A single-product run used to render inline on the Preview tab instead,
+        A single-product run used to render inline on a deck of its own there,
         which is how a chart ended up with THREE different Save buttons
         depending on how many siblings its run happened to make. One chart or
         five, it is the same kind of thing and it belongs in the same place --
-        and since the window accumulates, a one-chart run no longer throws away
+        and since the deck accumulates, a one-chart run no longer throws away
         the run before it."""
         paths = [p for p in (paths or []) if p and os.path.exists(p)]
         if not paths:
@@ -12421,78 +12461,39 @@ class WeatherLauncherApp(QMainWindow):
         return win
 
     def _view_host(self):
-        """The view slot of the tab currently on screen, or None.
+        """Where a product lands: the Preview tab's slot. Always.
 
-        THE ONE PLACE THAT KNOWS WHERE A PRODUCT SHOULD LAND. Tabs that have
-        a slot get their products IN it; tabs that do not keep the window
-        they have always had, which is the whole of the fallback and is why
-        this change is one router rather than a pane per tab.
+        THE ONE PLACE THAT KNOWS WHERE A PRODUCT SHOULD LAND, and it gives
+        the same answer every time now. It used to answer with the slot of
+        whichever tab was in front -- the Products half of Mesoanalysis,
+        either Satellite & Radar page, whichever Specialty rail you were on
+        -- which made where a chart appeared a fact about where the reader
+        was standing when it finished rather than a fact about the chart.
+        A city forecast poster finished into Specialty Plots › Tropical,
+        took the storm globe's half of the page, and read as though the
+        Tropical tab had made it.
 
-        THE LIVE INSTRUMENTS WERE THE THING TO CHECK, and they turned out to
-        be already handled. The Satellite & Radar globe's tick opens with
-        "a hidden pane fetches nothing" -- covering it pauses its fetching by
-        itself, with no new rule. The mesoanalysis overlay loop gates on its
-        SWITCHES rather than on visibility, so covering the pane changes
-        nothing there either: that loop already runs while the reader is on
-        another tab, and a docked product is no different from a tab switch.
+        So the tabs get their own views back and KEEP them: the globe, the
+        sky, the imagery pages and the region picker are never covered by a
+        finished run again, and nothing has to be handed back afterwards.
+        ⧉ Enlarge still takes the deck to its own window for the monitor.
 
-        Both of those tabs also already swap their occupants by VISIBILITY
-        (_apply_satrad_view takes turns between the picker, the globe and the
-        NEXRAD browser), so a docked product is a further occupant of a slot
-        built for exactly this.
+        None until the tab is built, which is the fallback surface() needs:
+        a product reported before then opens the window instead.
         """
-        name = self._tab_name(self.tabs.currentIndex())
-        if name == "Specialty Plots":
-            sub = getattr(self, "specialty_subtabs", None)
-            if sub is None:
-                return None
-            return self._specialty_rail_hosts.get(self._sub_tab_name(sub))
-        hosts = getattr(self, "_view_hosts", None) or {}
-        if name == "Mesoanalysis":
-            # The PRODUCTS page, whichever sub-tab is up. A made thing goes
-            # where the tab for made things is; Browse is the globe's page,
-            # which a docked chart was taking away. Handed out even while
-            # the reader is on Browse — the deck lands in the Products half
-            # and _reveal_view_host raises that sub-tab, so a run finishes
-            # somewhere they are looking rather than behind a page they have
-            # to think to open.
-            return hosts.get("Mesoanalysis")
-        if name == "Satellite & Radar":
-            sub = getattr(self, "satrad_subtabs", None)
-            return hosts.get(name + "/" + self._sub_tab_name(sub)) \
-                if sub is not None else None
-        return None
+        return getattr(self, "_preview_view", None)
 
     def _reveal_view_host(self, host):
         """Put the slot a product just docked into in front of the reader.
 
         THE OTHER HALF OF THE ROUTER. _view_host names where a product goes;
-        this makes sure that place is on screen when it gets there. Only
-        Mesoanalysis needs it: every other slot is on the sub-tab the reader
-        is already looking at when it is handed out, but the meso slot is
-        the Products page's map half and the run may well have been launched
-        from the globe on Browse.
+        this makes sure that place is on screen when it gets there, because
+        a run that finishes behind a tab nobody is looking at is a run that
+        vanished. One tab to raise now, rather than a sub-tab per host.
         """
-        if host is None or host is not getattr(self, "_meso_map_host", None):
+        if host is None or host is not getattr(self, "_preview_view", None):
             return
-        # Hide map folds that whole half away for the two-up grid, and a
-        # product docked into a hidden host is a run that vanished. The
-        # toggle rather than a bare setVisible: it also gives the rail back
-        # its width and the grid its single column, which is what the half
-        # coming back means.
-        if host.isHidden():
-            tog = getattr(self, "_meso_map_toggle", None)
-            if callable(tog):
-                try:
-                    tog()
-                except Exception:                              # noqa: BLE001
-                    host.setVisible(True)
-            else:
-                host.setVisible(True)
-        sub = getattr(self, "meso_subtabs", None)
-        page = getattr(self, "_meso_products_page", None)
-        if sub is not None and page is not None:
-            sub.setCurrentWidget(page)
+        self._goto_tab("Preview")
 
     def _open_product_popup(self, paths, title=""):
         """Show the products of ONE run in the product window, so you can page
@@ -12505,17 +12506,18 @@ class WeatherLauncherApp(QMainWindow):
         self._last_product_batch = (title, list(paths))
         win = self._product_window()
         win.set_stack(title, paths)
-        # IN THE TAB IF THE TAB HAS ROOM FOR IT, in its own window otherwise.
-        # A product that lands in a window you have to go and find is the
-        # complaint the three Space & Astro pages had, and it has the same
-        # answer -- put it where the reader is already looking, and leave
-        # ⧉ Enlarge for when they want the monitor.
+        # ON THE PREVIEW TAB, which surface() raises as it docks (in its own
+        # window only if that tab is not built yet). A product that lands
+        # somewhere you have to go and find was the complaint the three
+        # Space & Astro pages had; the answer is one place that is always the
+        # same place -- with ⧉ Enlarge left for when they want the monitor.
         win.surface()
         self._update_deck_nav()          # light up the ⧉ Products reopen button
 
     def _reopen_last_products(self):
-        """Re-open the most recent run's products in a new window (handy after
-        closing one). No-op until at least one run has produced products."""
+        """Bring the most recent run's products back up on the Preview tab
+        (handy after Clear, or after closing the enlarged window). No-op
+        until at least one run has produced products."""
         if not self._last_product_batch:
             return
         title, paths = self._last_product_batch
@@ -13408,7 +13410,7 @@ class WeatherLauncherApp(QMainWindow):
                 ("Ctrl+Shift+Tab", "Previous tab", lambda: self._cycle_tab(-1)),
             ]),
             ("Work", [
-                ("Ctrl+P", "Put the product window back on screen",
+                ("Ctrl+P", "Bring the last run's products back up",
                  self._reopen_last_products),
                 ("Ctrl+J", "Show or hide the Jobs panel", self._toggle_jobs_dock),
                 ("Ctrl+O", "Open the output tree in the file manager",
@@ -15306,7 +15308,7 @@ class WeatherLauncherApp(QMainWindow):
                "away, always the minimal look. 💾 Save files a copy styled "
                "per the Saved-look dropdown; the Forecast tab's ▶ plays the "
                "hour fan as a loop and 🎞 Save loop sends it to the Preview "
-               "deck. Right-click the globe for the point's menu: explain "
+               "tab. Right-click the globe for the point's menu: explain "
                "the point, capture exactly this view, or render any "
                "launcher product that frames the spot.")
         try:
@@ -15368,15 +15370,12 @@ class WeatherLauncherApp(QMainWindow):
         QVBoxLayout(maphost).setContentsMargins(0, 0, 0, 0)
         pv.addWidget(maphost, 1)
         self._meso_map_host = maphost
-        # WHERE A PRODUCT GOES ON THIS TAB: here, beside the rows that made
-        # it -- the shape a specialty rail already has, controls in the
-        # column and the view in the other half. What it covers is the
-        # region picker, which is a thing you press BEFORE a run rather than
-        # read after one, and ← Map hands it straight back. Registered
-        # rather than found later, because "the widget whose layout holds
-        # the region map" is exactly the kind of thing that stops being
-        # true.
-        self._view_hosts["Mesoanalysis"] = maphost
+        # NOT A PRODUCT SLOT any more. This half took the docked deck for a
+        # while, which meant pressing Generate covered the region picker with
+        # the chart it had just made and ← Map was how you got the picker
+        # back. Products go to the Preview tab now (see _view_host) and the
+        # picker stays where it is. The attribute stays: Hide map and the
+        # region picker are both hung off it.
         self._meso_products_split = pv
         self._meso_products_page = products
         self.meso_subtabs.addTab(products, "Products")
@@ -15384,10 +15383,8 @@ class WeatherLauncherApp(QMainWindow):
             1, "Make files: the regional analysis/forecast launcher (formerly "
                "the Regional Maps tab). Generate writes each product styled "
                "per the Saved-look dropdown — and every chart a run makes "
-               "lands right here, beside the rows that made it, in the "
-               "region map's half of the page. ← Map hands that half back "
-               "to the picker; ⧉ Enlarge takes the chart to its own window. "
-               "Browse keeps the globe either way.")
+               "lands on the Preview tab, which comes up as it finishes. "
+               "The region map stays where it is; Browse keeps the globe.")
         self._tab_pages["Regional Maps"] = content
 
     def on_open_map_window(self):
@@ -18787,17 +18784,16 @@ class WeatherLauncherApp(QMainWindow):
 
         sat_page = QWidget()
         sv = QHBoxLayout(sat_page)
-        # Same registration as Mesoanalysis. These two pages already swap
-        # their occupants by VISIBILITY (see _apply_satrad_view: picker,
-        # globe and the NEXRAD browser take turns), so a docked product is a
-        # fourth occupant of a slot that was built for exactly this.
-        self._view_hosts["Satellite & Radar/Satellite"] = sat_page
+        # These two pages take turns between the picker, the globe and the
+        # NEXRAD browser (see _apply_satrad_view), and for a while a docked
+        # product was a fourth occupant. It is not any more: a finished run
+        # goes to the Preview tab, so the imagery you are watching is never
+        # what it covers up.
         sv.setContentsMargins(6, 6, 6, 6)
         sv.setSpacing(8)
         sub.addTab(sat_page, "Satellite")
         rad_page = QWidget()
         rv = QHBoxLayout(rad_page)
-        self._view_hosts["Satellite & Radar/Radar"] = rad_page
         rv.setContentsMargins(6, 6, 6, 6)
         rv.setSpacing(8)
         sub.addTab(rad_page, "Radar")
@@ -18952,7 +18948,7 @@ class WeatherLauncherApp(QMainWindow):
     GENERATE_LABEL = "Generate the full product…"
     GENERATE_TIP = ("Render this view properly — the full plate or the plain "
                     "picture, per the Style box — and file it in the output "
-                    "tree and the product window.")
+                    "tree and on the Preview tab.")
 
     def _wire_map_generate(self):
         """Hand each page's Generate to its map panel's ⤓ menu."""
@@ -27385,8 +27381,8 @@ class WeatherLauncherApp(QMainWindow):
                 "back to the sky.")
             _sw["b"] = swap
             left.addWidget(swap, 0)
-        # The map, the web pages and any docked product go in the VIEW; the
-        # action bar is not something they may cover.
+        # The map and the web pages go in the VIEW; the action bar under it
+        # is not something they may cover.
         self._specialty_rail_hosts[name] = view
         self._specialty_rail_panes[name] = host
         self._specialty_rail_cards[name] = card
@@ -27646,19 +27642,21 @@ class WeatherLauncherApp(QMainWindow):
                                      "Hydrology", "Snow")
         # TWO REGISTRIES, and the difference matters.
         #
-        #   _specialty_rail_hosts  where the map, the web pages and any
-        #                          docked product get PARENTED. It keeps
-        #                          that meaning, which is what every caller
-        #                          and every test already uses it for.
+        #   _specialty_rail_hosts  where the map and the web pages get
+        #                          PARENTED. It keeps that meaning, which is
+        #                          what every caller and every test already
+        #                          uses it for.
         #   _specialty_rail_panes  that, plus the Generate bar under it.
         #                          This is what Hide map shows and hides --
         #                          hiding only the view would leave a
         #                          Generate bar floating over an empty
         #                          column.
         #
-        # Docking targets the host and not the pane, because dock() hides
-        # the other occupants of whatever it is put into, and the Generate
-        # bar is not something a product may cover.
+        # A finished product is no longer one of the things that lands in
+        # either. It goes to the Preview tab (see _view_host), so the map or
+        # the page you were looking at is still there when a run reports --
+        # a city poster docking here over the storm globe is what cost the
+        # rails their slot.
         self._specialty_rail_hosts = {}
         self._specialty_rail_panes = {}
         self._specialty_action_bars = {}

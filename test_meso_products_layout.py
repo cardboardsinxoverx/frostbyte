@@ -158,10 +158,15 @@ def test_the_regional_maps_alias_still_lands_on_products(win):
 
 
 # --------------------------------------------------------------------------
-# WHERE A PRODUCT GOES. Evan, 2026-09-09: "we have a products tab for a
-# reason. use it." The deck used to dock into Browse, on top of the globe --
-# and an emptied one went on sitting there, an inch of dead buttons over
-# "Products will appear here." where the earth had been.
+# WHERE A PRODUCT GOES -- which is no longer anywhere on this tab.
+#
+# It docked into Browse first, on top of the globe, and an emptied deck went
+# on sitting there: an inch of dead buttons over "Products will appear here."
+# where the earth had been. Evan, 2026-09-09: "we have a products tab for a
+# reason. use it," and it moved to the Products page's map half. That half is
+# the region picker, so Generate then covered the picker with what it had
+# just made. Evan, 2026-09-14: "please bring back my preview tab." A product
+# has one home now and it is not on this tab at all -- see test_sky_in_tab.
 # --------------------------------------------------------------------------
 def _png(tmp_path, name="chart.png"):
     from PyQt6.QtGui import QImage
@@ -172,7 +177,10 @@ def _png(tmp_path, name="chart.png"):
     return str(p)
 
 
-def test_a_product_takes_the_map_half_not_the_globe(win, tmp_path):
+def test_a_product_takes_neither_half_of_this_tab(win, tmp_path):
+    """Launched from Browse, and neither the globe nor the region picker is
+    what it lands on: it goes to Preview, and that tab comes up so the run
+    still finishes somewhere the reader is looking."""
     sub = win.meso_subtabs
     names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
     sub.setCurrentIndex(names.index("Browse"))          # launched from Browse
@@ -180,38 +188,72 @@ def test_a_product_takes_the_map_half_not_the_globe(win, tmp_path):
     win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
     QApplication.processEvents()
     pw = win._product_win
-    assert pw.docked and pw.parentWidget() is win._meso_map_host
-    assert win._sub_tab_name(sub) == "Products", "it finished off-screen"
+    assert pw.docked and pw.parentWidget() is win._preview_view
+    assert win._tab_name(win.tabs.currentIndex()) == "Preview", \
+        "it finished off-screen"
+    assert win._sub_tab_name(sub) == "Browse", "the meso sub-tab was moved"
     assert win._meso is not None and not win._meso.isHidden()
+    assert not win._meso_map_host.isHidden(), "the picker was hidden"
     pw.clear_all()                                      # tidy: give it back
     QApplication.processEvents()
     assert not pw.docked
-    assert not win._meso_map_host.isHidden()
 
 
-def test_the_deck_bar_fits_the_half_it_docks_into(win, tmp_path):
-    """Eleven buttons at their minimum widths need ~1090px; the half beside
-    an 860px rail is nowhere near that, and the layout does not refuse to
-    overflow — it just put the jump box UNDER ✨ Explain, arrow and all. So
-    the words come off below that width and the glyphs stay."""
+def test_the_deck_bar_fits_whatever_it_is_sitting_in(win, tmp_path):
+    """Eleven buttons at their minimum widths need ~1090px, and the layout
+    does not refuse to overflow — it put the jump box UNDER ✨ Explain, arrow
+    and all. So the words come off below that width and the glyphs stay.
+
+    The half beside an 860px rail was never anywhere near 1090, which is what
+    first caught this; the Preview tab's slot is the whole window and always
+    is. So the check runs at both ends -- the slot as it really is, with the
+    labels on, and the slot squeezed under the width its words need, with
+    them off.
+    """
     win.resize(1900, 1040)
     win.show()
-    _products(win)
     win._route_preview_batch([_png(tmp_path, "fit.png")], "500 mb")
     QApplication.processEvents()
     pw = win._product_win
-    assert pw.parentWidget() is win._meso_map_host
-    assert pw.width() < pw._bar_wide_w, "the half got wider than the labels"
-    assert pw._compact, "the bar kept labels it has no room for"
-    # The bug itself: every control ends where the next one begins.
-    row = [pw.prev_btn, pw.counter, pw.next_btn, pw.jump, pw.explain_btn,
-           pw.gis_btn, pw.save_one_btn, pw.save_btn, pw.folder_btn,
-           pw.back_btn, pw.dock_btn, pw.close_btn, pw.clear_btn]
+    assert pw.parentWidget() is win._preview_view
+    assert pw.width() >= pw._bar_wide_w, "the tab got narrower than the labels"
+    assert not pw._compact, "the bar dropped words it had room for"
+    _no_overlap(pw)
+
+    # THE NARROW CASE, driven by squeezing the slot it is already in rather
+    # than by sizing a window: the offscreen platform will not reliably hand
+    # back a window narrower than the one it just maximised, and re-docking
+    # into a stand-in elsewhere gets the deck closed out from under the
+    # assertions. The bar answers to the width of whatever it sits in, which
+    # is the whole point -- so narrow that, in place.
+    slot = win._preview_view
+    try:
+        slot.setMaximumWidth(1000)
+        QApplication.processEvents()
+        assert pw.docked, "the squeeze knocked the deck out of the slot"
+        assert pw.width() < pw._bar_wide_w, "the slot did not narrow"
+        assert pw._compact, "the bar kept labels it has no room for"
+        _no_overlap(pw)
+        # Compacting is a label change, not a feature change.
+        assert pw.explain_btn.toolTip() and pw.dock_btn.toolTip()
+    finally:
+        slot.setMaximumWidth(16777215)  # QWIDGETSIZE_MAX — Qt's "no maximum"
+        QApplication.processEvents()
+    pw.clear_all()                      # tidy: leave the slot as we found it
+    QApplication.processEvents()
+
+
+def _no_overlap(pw):
+    """The bug itself: every control ends where the next one begins.
+
+    Hidden controls are skipped rather than listed -- a widget the layout is
+    not placing keeps whatever geometry it last had, so asserting on ← Map
+    (not offered on the products' own tab) would be reading a stale x."""
+    row = [w for w in (pw.prev_btn, pw.counter, pw.next_btn, pw.jump,
+                       pw.explain_btn, pw.gis_btn, pw.save_one_btn,
+                       pw.save_btn, pw.folder_btn, pw.back_btn, pw.dock_btn,
+                       pw.close_btn, pw.clear_btn) if not w.isHidden()]
     for a, b in zip(row, row[1:]):
         assert a.x() + a.width() <= b.x(), \
             f"{a.text()!r} runs into {b.text()!r}"
     assert row[-1].x() + row[-1].width() <= pw.width(), "the bar ran off"
-    # Compacting is a label change, not a feature change.
-    assert pw.explain_btn.toolTip() and pw.dock_btn.toolTip()
-    pw.clear_all()
-    QApplication.processEvents()

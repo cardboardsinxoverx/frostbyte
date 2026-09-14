@@ -864,18 +864,21 @@ def test_dropping_one_and_clearing_the_lot(launcher, tmp_path):
 
 
 def test_closing_the_product_window_keeps_it_for_the_next_run(launcher,
-                                                              tmp_path):
+                                                              tmp_path,
+                                                              monkeypatch):
     """Closing it is 'put it away', not 'throw it out' -- _forget_popup drops
     every OTHER pop-out so it can be GC'd, and used to drop this one too.
 
-    Pinned on the WINDOW path specifically. Products now dock into the view
-    slot of the tab you are on when it has one, and the launcher opens on
-    Mesoanalysis > Browse, which does -- so without this the run would dock
-    and there would be no window for the test to be about. A tab with no
-    slot is what makes _open_product_popup take the branch under test."""
+    Pinned on the WINDOW path specifically. A run docks into the Preview tab
+    now, so without taking that slot away there would be no window for the
+    test to be about. No slot on offer is what makes _open_product_popup take
+    the branch under test -- it used to be reachable by standing on a tab
+    that had none, and the only way to have none now is the tab not being
+    built."""
     img = tmp_path / "keep.png"
     img.write_bytes(b"x")
-    launcher._view_hosts = {}          # no tab offers a slot
+    monkeypatch.delattr(launcher, "_preview_view", raising=False)
+    assert launcher._view_host() is None
     launcher._product_win = None
     launcher._product_popups = []
     launcher._open_product_popup([str(img), str(img)], "run A")
@@ -957,9 +960,16 @@ def test_the_window_is_a_window_and_not_a_dialog(launcher, tmp_path):
     could never clear the Dialog bit -- the type is a field under
     WindowType_Mask, not a bag of bits you add to. The old viewer's hints
     arrived and were ignored, because the window still told the WM it was
-    _NET_WM_WINDOW_TYPE_DIALOG. Checking the hints alone does NOT catch it."""
+    _NET_WM_WINDOW_TYPE_DIALOG. Checking the hints alone does NOT catch it.
+
+    A run docks into the Preview tab now, where the deck is a plain child
+    widget and has no window flags worth the name -- so this enlarges it
+    first. The flags under test are the ones ⧉ Enlarge gives it."""
     from PyQt6.QtCore import Qt
     win = _live_window(launcher, 1)
+    if win.docked:
+        win._toggle_dock()              # -> its own window
+        app.processEvents()
     f = win.windowFlags()
     assert (f & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
     assert f & Qt.WindowType.WindowMinimizeButtonHint

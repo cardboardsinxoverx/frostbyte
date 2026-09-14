@@ -126,22 +126,15 @@ def _main_tab(win, name):
     return False
 
 
-def _slotless_tab(win):
-    """Front a main tab that has nowhere to dock a product; return its name.
+def _slot(win):
+    """The one slot a product may land in: the Preview tab's.
 
-    NOT a hardcoded name. Two tests below used to say "Preview" -- the
-    launcher's deck tab, until the product window took that job and the tab
-    went with it -- and both then failed on a tab name while the thing they
-    were actually about, the router's fallback, still worked perfectly.
-    What they need is any tab with no slot, the app has several, and
-    _view_host is the authority on which: ask it rather than remembering.
+    This was _slotless_tab, which walked the strip looking for a tab that
+    offered nowhere to dock -- back when where a product landed depended on
+    which tab was in front. Nothing is slotless now because nothing has a
+    slot of its own: every tab routes here.
     """
-    for i in range(win.tabs.count()):
-        win.tabs.setCurrentIndex(i)
-        QApplication.processEvents()
-        if win._view_host() is None:
-            return win._tab_name(i)
-    return None
+    return getattr(win, "_preview_view", None)
 
 
 def _goto(win, name=TAB):
@@ -555,7 +548,7 @@ def test_the_title_follows_the_page_and_the_observer(win, no_real_builds):
 
 
 # ---------------------------------------------------------------------------
-# Generate lands in the tab too -- the product window, docked
+# Generate lands on the Preview tab -- the product window, docked there
 # ---------------------------------------------------------------------------
 def _png(tmp_path, name="chart.png"):
     from PyQt6.QtGui import QImage
@@ -566,89 +559,97 @@ def _png(tmp_path, name="chart.png"):
     return str(p)
 
 
-def test_a_generated_product_lands_in_the_tab(win, tmp_path):
-    """Evan: "...bring that into the part of the GUI after you click on it in
-    the side panel and produce it in the GUI." A product that arrives in a
-    window you have to go and find is the same complaint the three pages
-    had, and it gets the same answer."""
+def test_a_generated_product_lands_on_the_preview_tab(win, tmp_path):
+    """Evan, 2026-09-14, on a city forecast poster docked in Specialty Plots ›
+    Tropical: "please bring back my preview tab. this shouldn't be showing up
+    in the specialty tab under the tropical section."
+
+    A product still arrives somewhere you are looking rather than in a window
+    you have to go and find -- that part was right. What was wrong was WHICH
+    somewhere: the tab you happened to be standing on when the run finished,
+    which says nothing about the run."""
     _goto(win)
     win._route_preview_batch([_png(tmp_path)], "Astro")
     QApplication.processEvents()
     pw = win._product_win
-    host = win._specialty_rail_hosts.get(TAB)
     assert pw.docked, "the product opened as a window instead"
-    assert pw.parentWidget() is host
+    assert pw.parentWidget() is _slot(win)
+    assert win._tab_name(win.tabs.currentIndex()) == "Preview", \
+        "the run finished on a tab nobody was looking at"
 
 
-def test_the_tabs_own_view_is_hidden_not_removed(win, tmp_path):
-    """The sky panel holds a loaded page, a camera the reader spun and
-    sometimes a build in flight. Taking it out of the layout to make room
-    for a PNG would be paying a rebuild for a glance."""
+def test_the_launching_tab_keeps_its_own_view(win, tmp_path):
+    """THE WHOLE OF THE COMPLAINT, from the other side.
+
+    The sky panel holds a loaded page, a camera the reader spun and sometimes
+    a build in flight, and docking a chart over it hid every bit of that to
+    show a PNG that had nothing to do with it. Now nothing is hidden: the
+    product went somewhere else."""
     _goto(win)
     panel = win._sky_panel
     host = win._specialty_rail_hosts.get(TAB)
     win._route_preview_batch([_png(tmp_path, "a.png")], "Astro")
     QApplication.processEvents()
-    assert panel.isHidden(), "the sky was left showing under the product"
-    assert panel.parentWidget() is host, "the sky was evicted, not hidden"
+    assert panel.parentWidget() is host, "the sky was evicted"
+    assert not panel.isHidden(), "the sky was hidden for a product again"
+    assert win._product_win.parentWidget() is not host
 
 
-def test_back_gives_the_slot_to_the_map_and_keeps_the_products(win, tmp_path):
+def test_there_is_no_map_to_hand_back(win, tmp_path):
+    """← Map hands a tab its own view back, and the Preview tab has no other
+    view -- the slot is the products' own. So the button is not offered
+    there: pressing it would blank the tab it is sitting on."""
     _goto(win)
-    panel = win._sky_panel
     win._route_preview_batch([_png(tmp_path, "b.png")], "Astro")
     QApplication.processEvents()
     pw = win._product_win
-    n = len(pw._slides)
-    pw._back_to_host()
-    QApplication.processEvents()
-    assert not pw.docked
-    assert not panel.isHidden(), "the map did not come back"
-    assert len(pw._slides) == n, "going back threw the products away"
+    assert pw.docked
+    assert pw.back_btn.isHidden(), \
+        "← Map was offered on the tab that IS the products' home"
 
 
 def test_clearing_the_deck_gives_the_slot_back(win, tmp_path):
-    """An empty deck is not a blank window you can ignore — docked, it is a
-    live view hidden behind "Products will appear here." Clear means "I am
-    done with these", so the last slide leaving takes the deck with it, and
-    a later empty surface() must not claim the slot again."""
+    """Clear means "I am done with these", so the last slide leaving takes
+    the deck with it and the tab goes back to saying products will appear
+    here -- rather than an inch of dead buttons over nothing. A later empty
+    surface() must not claim the slot again either."""
     _goto(win)
-    panel = win._sky_panel
+    empty = win.preview_empty
     win._route_preview_batch([_png(tmp_path, "f.png")], "Astro")
     QApplication.processEvents()
     pw = win._product_win
-    assert pw.docked and panel.isHidden()
+    assert pw.docked and empty.isHidden()
     pw.clear_all()
     QApplication.processEvents()
     assert not pw.docked, "an empty deck kept the slot"
-    assert not panel.isHidden(), "the map was left hidden under nothing"
+    assert not empty.isHidden(), "the tab was left blank"
     pw.surface()                        # nothing to show: claim nothing
     QApplication.processEvents()
     assert not pw.docked
-    assert not panel.isHidden()
+    assert not empty.isHidden()
 
 
 def test_closing_a_docked_product_gives_the_slot_back(win, tmp_path):
-    """dock() hides the tab's own view to make room, so a plain hide on
-    close would take the product off screen and leave NOTHING behind it —
-    an empty page with the map sitting hidden underneath."""
+    """dock() hides what is already in the slot to make room, so a plain hide
+    on close would take the product off screen and leave NOTHING behind it —
+    an empty page with the placeholder sitting hidden underneath."""
     _goto(win)
-    panel = win._sky_panel
+    empty = win.preview_empty
     win._route_preview_batch([_png(tmp_path, "e.png")], "Astro")
     QApplication.processEvents()
     pw = win._product_win
-    assert pw.docked and panel.isHidden()
+    assert pw.docked and empty.isHidden()
     n = len(pw._slides)
     pw.close()
     QApplication.processEvents()
     assert not pw.docked
-    assert not panel.isHidden(), "the tab was left blank"
+    assert not empty.isHidden(), "the tab was left blank"
     assert len(pw._slides) == n, "closing threw the deck away"
 
 
 def test_enlarge_and_put_back_round_trip(win, tmp_path):
     _goto(win)
-    host = win._specialty_rail_hosts.get(TAB)
+    host = _slot(win)
     win._route_preview_batch([_png(tmp_path, "c.png")], "Astro")
     QApplication.processEvents()
     pw = win._product_win
@@ -666,28 +667,38 @@ def test_enlarge_and_put_back_round_trip(win, tmp_path):
     assert len(pw._slides) == n, "the round trip rebuilt the deck"
 
 
-def test_a_tab_with_no_slot_keeps_its_window(win, tmp_path):
-    """The whole of the fallback, and why this is one router rather than a
-    pane per tab: a tab with nowhere to put a product gets the window it has
-    always had."""
-    assert _slotless_tab(win), \
-        "every tab offers a slot, so the fallback cannot be exercised"
-    assert win._view_host() is None
+def test_every_tab_routes_to_the_same_slot(win):
+    """No tab decides where a product goes any more, so it does not matter
+    which one the reader is standing on when a run reports."""
+    for i in range(win.tabs.count()):
+        win.tabs.setCurrentIndex(i)
+        QApplication.processEvents()
+        assert win._view_host() is _slot(win), win._tab_name(i)
+
+
+def test_the_window_is_the_fallback_until_the_tab_exists(win, tmp_path,
+                                                         monkeypatch):
+    """What is LEFT of the fallback. It used to be a tab that offered no slot,
+    of which the app had several; now the only way to have nowhere to dock is
+    for the Preview tab not to be built yet, and a product reported then opens
+    the window it has always had rather than going nowhere."""
     pw = win._product_win
     pw._back_to_host()                  # start undocked
+    monkeypatch.delattr(win, "_preview_view", raising=False)
+    assert win._view_host() is None
     win._route_preview_batch([_png(tmp_path, "d.png")], "elsewhere")
     QApplication.processEvents()
-    assert not pw.docked, "it docked into a tab that has no slot"
+    assert not pw.docked, "it docked with no slot on offer"
 
 
-def test_mesoanalysis_and_satrad_offer_a_slot_too(win):
-    """The live instruments were the thing to check and they were already
-    handled: the Satellite & Radar globe's tick opens with "a hidden pane
-    fetches nothing", and the mesoanalysis overlay loop gates on its
-    switches rather than on visibility (it already runs while the reader is
-    on another tab, so a docked product is no different from a tab
-    switch)."""
+def test_no_tab_keeps_a_slot_of_its_own(win):
+    """The live instruments used to take a docked product as one more
+    occupant of a slot they already swapped by visibility -- the Satellite &
+    Radar pages take turns between picker, globe and NEXRAD browser, and the
+    Mesoanalysis Products half took the chart beside the rows that made it.
+    None of them takes one now, and the registry says so: one entry."""
     for name, sub_attr, sub_name in (
+            ("Mesoanalysis", "meso_subtabs", "Browse"),
             ("Mesoanalysis", "meso_subtabs", "Products"),
             ("Satellite & Radar", "satrad_subtabs", "Satellite"),
             ("Satellite & Radar", "satrad_subtabs", "Radar")):
@@ -700,68 +711,51 @@ def test_mesoanalysis_and_satrad_offer_a_slot_too(win):
                 sub.setCurrentIndex(i)
                 QApplication.processEvents()
                 break
-        assert win._view_host() is not None, f"{name}/{sub_name}"
+        assert win._view_host() is _slot(win), f"{name}/{sub_name}"
+    assert list(win._view_hosts) == ["Preview"], win._view_hosts
 
 
-def test_the_meso_slot_is_the_products_page_from_either_sub_tab(win):
-    """Evan: "we have a products tab for a reason. use it."
-
-    The slot is the Products page's map half — the rail keeps the rows, the
-    other half takes the chart, which is the shape a specialty rail already
-    has. Browse hands out the same slot rather than its own: a run launched
-    from the globe still finishes on the page for made things instead of on
-    top of the earth it was launched from."""
+def test_the_meso_products_half_keeps_its_region_picker(win, tmp_path):
+    """That half held the docked deck for a while, which meant Generate
+    covered the region picker with the chart it had just made and ← Map was
+    how you got the picker back. Neither happens now."""
     if not _main_tab(win, "Mesoanalysis"):
         pytest.skip("no Mesoanalysis tab")
-    sub = getattr(win, "meso_subtabs", None)
-    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
-    for want in ("Browse", "Products"):
-        if want not in names:
-            pytest.skip(f"no {want} sub-tab")
-        sub.setCurrentIndex(names.index(want))
-        QApplication.processEvents()
-        assert win._view_host() is win._meso_map_host, want
-
-
-def test_a_tab_with_no_view_keeps_its_window(win):
-    # "Preview" used to be on this list and is gone. This test never
-    # noticed: the names were behind an `if _main_tab(...)` that skipped
-    # any tab it could not find, so a tab could vanish and the loop would
-    # quietly test one fewer. The two tests that asserted Preview outright
-    # are the ones that reported the rename, which is the argument for
-    # asserting rather than skipping.
-    for name in ("State Maps", "Utilities"):
-        assert _main_tab(win, name), name
-        assert win._view_host() is None, name
-
-
-def test_a_product_launched_from_browse_lands_on_products(win, tmp_path):
-    """It docks in the Products half AND that sub-tab comes up — a run that
-    finished behind a page nobody is looking at is a run that vanished. The
-    globe keeps its own page throughout."""
-    if not _main_tab(win, "Mesoanalysis"):
-        pytest.skip("no Mesoanalysis tab")
-    sub = getattr(win, "meso_subtabs", None)
-    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
-    if "Browse" not in names or "Products" not in names:
-        pytest.skip("no Browse/Products sub-tabs")
-    browse = sub.widget(names.index("Browse"))
-    sub.setCurrentIndex(names.index("Browse"))
-    QApplication.processEvents()
-    host = win._view_host()
-    assert host is win._meso_map_host
+    host = getattr(win, "_meso_map_host", None)
+    if host is None:
+        pytest.skip("no region map half")
     win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
     QApplication.processEvents()
     pw = win._product_win
-    assert pw.docked and pw.parentWidget() is host
-    assert win._sub_tab_name(sub) == "Products", "the run finished off-screen"
+    assert pw.parentWidget() is not host, "the chart took the picker's half"
+    assert not host.isHidden(), "the picker was hidden for a chart"
+
+
+def test_a_run_launched_from_browse_leaves_the_globe_alone(win, tmp_path):
+    """It docks on Preview AND that tab comes up — a run that finished behind
+    a page nobody is looking at is a run that vanished. The globe keeps its
+    own page, unhidden, throughout: it is not what a finished run covers."""
+    if not _main_tab(win, "Mesoanalysis"):
+        pytest.skip("no Mesoanalysis tab")
+    sub = getattr(win, "meso_subtabs", None)
+    names = [win._sub_tab_name(sub, i) for i in range(sub.count())]
+    if "Browse" not in names:
+        pytest.skip("no Browse sub-tab")
+    browse = sub.widget(names.index("Browse"))
+    sub.setCurrentIndex(names.index("Browse"))
+    QApplication.processEvents()
+    win._route_preview_batch([_png(tmp_path, "meso.png")], "500 mb")
+    QApplication.processEvents()
+    pw = win._product_win
+    assert pw.docked and pw.parentWidget() is _slot(win)
+    assert win._tab_name(win.tabs.currentIndex()) == "Preview", \
+        "the run finished off-screen"
+    assert win._sub_tab_name(sub) == "Browse", "the meso sub-tab was moved"
     meso = getattr(win, "_meso", None)
     if meso is not None:
         assert meso.parentWidget() is browse, "the deck took the globe's page"
         assert not meso.isHidden(), "the globe was hidden for a chart"
-    pw._back_to_host()                  # leave the tab as we found it
-    sub.setCurrentIndex(names.index("Browse"))
-    QApplication.processEvents()
+    pw._back_to_host()                  # leave the deck as we found it
 
 
 def test_every_route_to_the_product_window_docks(win, tmp_path):
@@ -771,7 +765,7 @@ def test_every_route_to_the_product_window_docks(win, tmp_path):
     from a static run landed in the tab. They all go through surface() now.
     """
     _goto(win)
-    host = win._specialty_rail_hosts.get(TAB)
+    host = _slot(win)
     pw = win._product_window()
 
     # 1. static PNGs
@@ -817,20 +811,19 @@ def test_every_route_to_the_product_window_docks(win, tmp_path):
     pw._back_to_host()
 
 
-def test_surface_leaves_a_docked_window_where_it_is(win, tmp_path):
-    """A run finishing while the reader is on a tab with no slot must not
-    yank the products out of the tab they are already docked in and float
-    them over it."""
+def test_surface_leaves_a_docked_window_where_it_is(win, tmp_path,
+                                                    monkeypatch):
+    """A run finishing with no slot on offer must not yank the products out
+    of the slot they are already docked in and float them over it."""
     _goto(win)
     win._route_preview_batch([_png(tmp_path, "s1.png")], "one")
     QApplication.processEvents()
     pw = win._product_win
     assert pw.docked
-    assert _slotless_tab(win), \
-        "every tab offers a slot, so the fallback cannot be exercised"
+    monkeypatch.delattr(win, "_preview_view", raising=False)
     assert win._view_host() is None
     pw.surface()
-    assert pw.docked, "it was yanked out of the tab it was docked in"
+    assert pw.docked, "it was yanked out of the slot it was docked in"
 
 
 # ---------------------------------------------------------------------------
@@ -903,9 +896,10 @@ def test_the_button_runs_the_active_rows_handler(win, monkeypatch):
 
 
 def test_the_generate_bar_is_not_something_a_product_covers(win, tmp_path):
-    """dock() hides the other occupants of what it is put into, so the bar
-    lives OUTSIDE the view — a product must not be able to cover the control
-    that makes the next one."""
+    """The bar lives OUTSIDE the rail's view, which is what kept it clear
+    while products still docked into these tabs. They no longer do, so this
+    now holds for the whole rail — but the bar is the one part of it that was
+    never allowed to be covered, and it stays asserted."""
     _goto(win)
     bar, _lay = win._specialty_action_bars[TAB]
     win._route_preview_batch([_png(tmp_path, "cover.png")], "Astro")
