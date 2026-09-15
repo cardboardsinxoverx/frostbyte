@@ -17,6 +17,10 @@ PROJ="${FROSTBYTE_PROJ:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" &
 PY="$PROJ/.venv-1/bin/python3"
 OUT="$PROJ/output"              # NRL microwave frames go to $OUT/mw (sat_tcweb --out-dir)
 LOG="$PROJ/watch_wpac.log"
+
+# Keep the log from growing without end -- this runs from cron and has appended
+# to the same file since the day it was written. A no-op until the cap is hit.
+"$PY" "$PROJ/fb_logrotate.py" "$LOG" --max-mb 20 --keep 3 --quiet 2>/dev/null || true
 STATE="$PROJ/watch_state"       # per-cycle "already plotted" markers live here
 # NRL passive-microwave products to auto-grab per storm (override via env).
 MW_PRODUCTS="${MW_PRODUCTS:-color89,color37,89pct,37V,windspeed}"
