@@ -23,6 +23,11 @@ from ga_wx_old import (build_ga_base_map, load_nws_zone_lookup, get_nws_alerts,
                        outline_legend, load_json_cache, save_json_cache,
                        get_georgia_polygon, add_radar_stack_with_colorbars,
                        ALERT_CACHE_DURATION, HEADER_ACCENT)
+import ga_wx_old as base        # _label_alert_polygon reads base.MAP_EXTENT; without this the
+                                # NameError was caught by its own handler and every hazard
+                                # chip was quietly dropped from the map. Bound to ga_wx_old
+                                # because that is what this file imports -- its MAP_EXTENT is
+                                # identical to ga_wx.py's, so the value is not in question.
 
 import requests
 import matplotlib.patches as mpatches

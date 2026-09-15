@@ -23,6 +23,9 @@ from ar_wx import (build_ar_base_map, load_nws_zone_lookup, get_nws_alerts,
                        outline_legend, load_json_cache, save_json_cache,
                        get_arkansas_polygon, add_radar_stack_with_colorbars,
                        ALERT_CACHE_DURATION, HEADER_ACCENT)
+import ar_wx as base        # _label_alert_polygon reads base.MAP_EXTENT; without this the
+                            # NameError was caught by its own handler and every hazard
+                            # chip was quietly dropped from the map.
 
 import requests
 import matplotlib.patches as mpatches
