@@ -56,6 +56,7 @@ import colorsys
 from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 from matplotlib.collections import LineCollection
 from matplotlib.font_manager import FontProperties
+import fb_softfail            # records a layer this file draws but loses
 
 # --- Setup Logging ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -2647,7 +2648,7 @@ def make_polar_sky_panel(ax, *, sun_segments, moon_segments,
         dome = make_sky_dome(sun_alt, sun_az, **(sky_kwargs or {}))
         ax.imshow(dome, extent=[-1, 1, -1, 1], origin="upper", zorder=0.5)
     except Exception:
-        pass
+        fb_softfail.note_current('sky dome')
     # Twilight bands, same stages/colours as the rectangle panel. Altitude maps
     # to dome radius as r = (90 - alt)/180, so the horizon (alt 0) is r=0.5 and
     # the -6/-12/-18 deg twilight edges fall at r = 0.533/0.567/0.600. Fill the
@@ -4897,7 +4898,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             ax1.scatter([], [], facecolors='none', edgecolors='#9BE3FF',
                         s=60, label='Deep sky (galaxy/cluster/nebula)')
         except Exception:
-            pass
+            fb_softfail.note_current('constellations')
 
         # --- Sun: shines on the part that's above the horizon. The glowing
         #     glyph is clipped at the horizon line, so a rising/setting Sun lights
@@ -5023,7 +5024,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             ax1.scatter([], [], marker='*', color=APOPHIS_COLOR,
                         edgecolors='white', s=150, label='Apophis (NEO)')
         except Exception:
-            pass
+            fb_softfail.note_current('Apophis')
 
         # --- Planets / satellites / Starlink (carried over from the dome) -----
         #     The rectangle already has stars, straddle dimming, sky glow and
@@ -5079,7 +5080,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                              path_effects=TEXT_OUTLINE)
                 _planet_drawn = True
             except Exception:
-                pass
+                fb_softfail.note_current('markers (astro plot)')
         if _planet_drawn:
             ax1.scatter([], [], color='#EEDD82', edgecolors='white', s=90,
                         label='Planets')
@@ -5100,7 +5101,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                              path_effects=TEXT_OUTLINE)
                 _geo_drawn = True
             except Exception:
-                pass
+                fb_softfail.note_current('geostationary satellites')
         if _geo_drawn:
             ax1.scatter([], [], marker='s', color='#3FD0E0', edgecolors='black',
                         s=85, label='Geostationary sats')
@@ -5123,7 +5124,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
                                  weight='bold', zorder=7.9,
                                  path_effects=TEXT_OUTLINE)
             except Exception:
-                pass
+                fb_softfail.note_current('ISS track')
         # Starlink: terminals auto-track, so show the clear-sky aim cone (toward
         # the zenith, tilted toward the equator with latitude) rather than sats.
         # The pale fill only reads right against a LIT sky -- on night skies
@@ -5649,7 +5650,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             # Earth-centred flyby inset (only near the 2029-Apr-13 encounter).
             draw_apophis_flyby_inset(ax2, apophis_hz, now_utc)
         except Exception:
-            pass
+            fb_softfail.note_current('Apophis')
         
         ax2.set_yticks([0.5, 1, 2, 3])
         ax2.set_yticklabels(['0.5 AU', '1 AU', '2 AU', '3 AU'], fontsize=14)
@@ -5807,7 +5808,7 @@ def generate_astro_plot(location: str, time_str: str = None, date_str: str = Non
             plot_body_orbit_sideon(apophis, obs, ax5,
                                    color=planet_colors['Apophis'], orbit_points=600)
         except Exception:
-            pass
+            fb_softfail.note_current('Apophis')
         
         ax5.set_xlabel("Distance from Sun (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)
         ax5.set_ylabel("Height from Ecliptic (AU)", weight='bold', fontsize=12, color=GLASS_ACCENT, path_effects=TEXT_OUTLINE)

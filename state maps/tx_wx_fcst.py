@@ -142,6 +142,7 @@ from xarray.backends import NetCDF4DataStore
 from fb_pressure_centers import (mark_pressure_centers_from_da,
                                  artist_snapshot, added_in_frame)
 import fb_statekey                    # the key band under the map
+import fb_softfail            # records a layer this file draws but loses
 
 # --- SCRIPT CONFIGURATION ---
 logging.basicConfig(
@@ -2228,7 +2229,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
     ax.add_feature(cfeature.COASTLINE, edgecolor='navy', linewidth=0.8, zorder=3)
     ax.add_feature(cfeature.STATES, edgecolor=STATE_BORDER_COLOR, linewidth=1.5, zorder=4)
     try: ax.add_feature(USCOUNTIES.with_scale('20m'), edgecolor=COUNTY_BORDER_COLOR, linewidth=0.8, linestyle='-.', zorder=2.5, alpha=0.8).set_clip_path(clip_patch)
-    except: pass
+    except: fb_softfail.note_current('county boundaries')
     try:
         # The road net has to be the SAME geometry draw_interstate_shields
         # marks, or the two disagree. Natural Earth's 10m net is Interstates
@@ -2365,7 +2366,7 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             try:
                 u, v = wind_components(w_spd * units.knots, w_dir * units.degrees)
                 safe_clip(ax.barbs(lon, lat, u.m, v.m, length=7, pivot='tip', zorder=21, color='#3500C7', linewidth=2.0, transform=ccrs.PlateCarree()))
-            except: pass
+            except: fb_softfail.note_current('wind barbs (forecast map)')
             
 
             if city in GLOW_CITIES:

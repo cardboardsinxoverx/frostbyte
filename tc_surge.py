@@ -65,6 +65,7 @@ from tropical_outlook_wpac import load_badge_icon, draw_frostbyte_icon, BADGE_SI
 from tropical_outlook_atl import (
     GLASS_ACCENT, GLASS_FILL, icon_dir, get_category_color, ImageHandler,
 )
+import fb_softfail            # records a layer this file draws but loses
 
 # FrostByte in-map watermark (guarded; never fatal).
 try:
@@ -283,7 +284,7 @@ async def render_storm_surge(*, basin, storm_id, storm_name, storm_type,
             ax.add_feature(cfeature.LAND.with_scale('10m'), facecolor='#3A3A3A',
                            edgecolor='none', zorder=0.5)
         except Exception:
-            pass
+            fb_softfail.note_current('map feature (storm surge)')
     ax.add_feature(cfeature.COASTLINE.with_scale('10m'), linewidth=1.2,
                    edgecolor=GLASS_ACCENT, zorder=4.0)
     ax.add_feature(cfeature.BORDERS.with_scale('10m'), linewidth=0.9,

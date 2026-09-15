@@ -76,6 +76,7 @@ from siphon.catalog import TDSCatalog
 # The CONUS engine, untouched — we only override the data source.
 import weather_maps as wm
 import fb_prs_profile                 # CAM full-depth profiles (wrfprs/nest)
+import fb_softfail            # records a layer this file draws but loses
 try:
     from fb_watermark import draw_dynamic_background
 except Exception:
@@ -3352,7 +3353,7 @@ def _relay_sat_geo(ax, res='10m'):
         ax.add_feature(cfeature.STATES.with_scale(res), facecolor='none', edgecolor=C,
                        linestyle=':', linewidth=0.55, alpha=0.6, zorder=3.14)
     except Exception:
-        pass
+        fb_softfail.note_current('map feature (relay sat geo)')
     # US Interstates over the simulated imagery -- same net every other CONUS
     # chart carries. (_relay_sat_geo bypasses wm._draw_geo_features, so the
     # DRAW_US_ROADS flag doesn't reach it; draw them explicitly here.)

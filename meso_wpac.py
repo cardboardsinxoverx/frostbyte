@@ -74,6 +74,7 @@ try:
 except Exception:
     draw_dynamic_background = None
 import urllib3
+import fb_softfail            # records a layer this file draws but loses
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 OUTPUT_DIR = fb_paths.output_dir()
@@ -1160,7 +1161,7 @@ def _slp_contours(ax, fields):
         for t in ax.clabel(cs, fmt='%d', fontsize=7.5, colors='white') or []:
             t.set_path_effects(TEXT_OUTLINE)
     except Exception:
-        pass
+        fb_softfail.note_current('contour labels (slp contours)')
     return sl
 
 def _crop_fields(fields, box, pad=2.0):
@@ -1302,7 +1303,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
             try:
                 ax.clabel(cs, fmt='%d', fontsize=7.5, colors='white')
             except Exception:
-                pass
+                fb_softfail.note_current('contour labels (frame)')
     elif product == 'h850_700_wind':
         f = _pick(fields, ('u',), 'isobaricInhPa', 850)
         g = _pick(fields, ('v',), 'isobaricInhPa', 850)
@@ -1324,7 +1325,7 @@ def render_frame(storm_id, model, product, cycle, tau, half_deg=5.0,
                 try:
                     ax.clabel(cs, fmt='%d', fontsize=7, colors=col)
                 except Exception:
-                    pass
+                    fb_softfail.note_current('contour labels (frame)')
     elif product == 'vort':
         av = _pick(fields, ('absv', 'ABSV'), 'isobaricInhPa', 850)
         if av:
@@ -1685,7 +1686,7 @@ def _render_xsect(fields, storm_id, name, md, pd_, cycle, tau, valid,
         try:
             ax.clabel(cs, fmt='%d', fontsize=7.5, colors='white')
         except Exception:
-            pass
+            fb_softfail.note_current('contour labels (xsect)')
     ax.axvline(c_lon, color='#FF4E2E', lw=2.0, alpha=0.9)
     from matplotlib.lines import Line2D as _L2
     _lg = ax.legend([_L2([0], [0], color='#FF4E2E', lw=2.0),

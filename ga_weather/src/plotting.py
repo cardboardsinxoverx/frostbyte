@@ -27,6 +27,7 @@ from xarray.backends import NetCDF4DataStore
 # Config
 from ..config import MAP_EXTENT, COLORS, CUSTOM_LAYOUTS, FLIGHT_CATEGORY_COLORS, CACHE_DIR, INTERSTATE_LOCS, PROJECT_ROOT
 from .utils import calc_marine_physics, calculate_feels_like
+import fb_softfail            # records a layer this file draws but loses
 
 logger = logging.getLogger("ga_wx")
 
@@ -69,7 +70,7 @@ class MapPlotter:
         try:
             self.ax.add_feature(USCOUNTIES.with_scale('20m'), edgecolor=COLORS['county_border'], 
                                 facecolor="none", linewidth=1.2, linestyle='-.', zorder=2, alpha=0.8)
-        except Exception: pass
+        except Exception: fb_softfail.note_current('county boundaries')
 
         # 4. RIVERS
         self.ax.add_feature(cfeature.RIVERS, edgecolor='#4682B4', linewidth=0.8, zorder=1.7)
@@ -78,7 +79,7 @@ class MapPlotter:
         try:
             roads = cfeature.NaturalEarthFeature(category='cultural', name='roads', scale='10m', facecolor='none')
             self.ax.add_feature(roads, edgecolor=COLORS['road_major'], linewidth=1.5, zorder=3)
-        except: pass
+        except: fb_softfail.note_current('roads')
 
         # 6. States & Coastlines
         self.ax.add_feature(cfeature.COASTLINE, edgecolor='navy', linewidth=0.8, zorder=3)
@@ -108,7 +109,7 @@ class MapPlotter:
                 extent_img = (win_transform[2], win_transform[2] + win_transform[0] * grayscale.shape[1],
                               win_transform[5] + win_transform[4] * grayscale.shape[0], win_transform[5])
                 self.ax.imshow(shaded_rgb, origin='upper', extent=extent_img, transform=ccrs.PlateCarree(), zorder=0.5, alpha=1.0)
-        except Exception: pass
+        except Exception: fb_softfail.note_current('image layer (add topography)')
 
     # --- GLOSS GENERATOR ---
     def create_aggressive_gloss(self, base_color, n_points=256):
@@ -364,7 +365,7 @@ class MapPlotter:
                 try:
                     u, v = wind_components(w_spd * units.knots, w_dir * units.degrees)
                     self.ax.barbs(base_lon, base_lat, u.m, v.m, length=7, pivot='tip', color='#3500C7', linewidth=2.0, transform=ccrs.PlateCarree(), zorder=21)
-                except: pass
+                except: fb_softfail.note_current('wind barbs (station labels)')
 
             name_props = dict(color='white', fontsize=13, fontweight='bold', path_effects=[pe.withStroke(linewidth=3, foreground='black'), pe.Normal()],
                               bbox=dict(boxstyle="round,pad=0.3", facecolor='black', edgecolor='#FF0044', linewidth=2.5, alpha=1.0))

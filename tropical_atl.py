@@ -98,6 +98,7 @@ from tropical_core import (COAST_RES, COUNTY_LINE_COLOR,
     load_badge_icon, ofcl_atcf_from_tcm, parse_nhc_tcm_text, pe_stroke,
     plot_wind_field, style_glass_legend, synoptic_floor,
     write_advisory_stamp)
+import fb_softfail            # records a layer this file draws but loses
 
 ssl._create_default_https_context = create_unverified_context
 
@@ -2532,7 +2533,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 label.set_path_effects(text_outline)
                 label.set_fontweight('bold')
             _sst_drawn = True
-    except Exception as e: pass
+    except Exception as e: fb_softfail.note_current('filled contours (create plot)')
 
     # --- SATELLITE BACKGROUND; sits over the SST fill, under the SST lines. ---
     # Composite IR: already a lon/lat grid -> plain PlateCarree imshow, grayscale
@@ -2576,7 +2577,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                           norm=mcolors.Normalize(vmin=0, vmax=35), alpha=0.35,
                           shading='auto', transform=ccrs.PlateCarree(), zorder=1.4)
         except Exception:
-            pass
+            fb_softfail.note_current('shaded field (create plot)')
 
     strm = None
     if lats_oc is not None and w_u is not None and w_temp is not None:
@@ -2584,7 +2585,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             stream_norm = mcolors.Normalize(vmin=0, vmax=35)
             strm = ax.streamplot(lons_oc[::4, ::4], lats_oc[::4, ::4], w_u[::4, ::4], w_v[::4, ::4], color=(w_temp - 273.15)[::4, ::4], cmap='jet', norm=stream_norm, density=1.2, linewidth=1.0, arrowsize=1.2, transform=ccrs.PlateCarree(), zorder=1.8)
             strm.lines.set_path_effects([pe.Stroke(linewidth=2.5, foreground='black'), pe.Normal()])
-        except Exception: pass
+        except Exception: fb_softfail.note_current('streamlines (create plot)')
 
     ax.add_feature(cfeature.COASTLINE.with_scale(COAST_RES), edgecolor=COAST_HALO, linewidth=3.0, zorder=1.9)
     ax.add_feature(cfeature.COASTLINE.with_scale(COAST_RES), edgecolor=GLASS_ACCENT, linewidth=1.4, zorder=2.0)

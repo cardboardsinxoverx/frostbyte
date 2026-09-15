@@ -67,6 +67,7 @@ import tempfile
 import ssl
 import zipfile
 import xml.etree.ElementTree as ET
+import fb_softfail            # records a layer this file draws but loses
 
 # --- SSL Patch for DoD Servers & Tropycal ---
 def create_unverified_context():
@@ -403,7 +404,7 @@ def _draw_base_features(ax, ocean_alpha=1.0):
         ax.add_feature(cfeature.LAKES.with_scale(COAST_RES),
                        facecolor=OCEAN_COLOR, edgecolor=GLASS_ACCENT, linewidth=0.5, zorder=1.1)
     except Exception:
-        pass
+        fb_softfail.note_current('lakes')
 
 # Cone rendering. Two independent layers are drawn on the cone product:
 #   1) JTWC's official TRACK-uncertainty cone, straight from the KMZ polygon (white fill).
@@ -4540,7 +4541,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 label.set_path_effects(text_outline)
                 label.set_fontweight('bold')
             _sst_drawn = True
-    except Exception as e: pass
+    except Exception as e: fb_softfail.note_current('filled contours (create plot)')
 
     # --- HIMAWARI GEOCOLOR (vis day / IR night), warped from its geostationary
     # CRS onto the PlateCarree map; sits over the SST fill, under the SST lines. ---
@@ -4565,7 +4566,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                           norm=mcolors.Normalize(vmin=0, vmax=35), alpha=0.35,
                           shading='auto', transform=ccrs.PlateCarree(), zorder=1.4)
         except Exception:
-            pass
+            fb_softfail.note_current('shaded field (create plot)')
 
     strm = None
     if lats_oc is not None and w_u is not None and w_temp is not None:
@@ -4573,7 +4574,7 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
             stream_norm = mcolors.Normalize(vmin=0, vmax=35)
             strm = ax.streamplot(lons_oc[::4, ::4], lats_oc[::4, ::4], w_u[::4, ::4], w_v[::4, ::4], color=(w_temp - 273.15)[::4, ::4], cmap='jet', norm=stream_norm, density=1.2, linewidth=1.0, arrowsize=1.2, transform=ccrs.PlateCarree(), zorder=1.8)
             strm.lines.set_path_effects([pe.Stroke(linewidth=2.5, foreground='black'), pe.Normal()])
-        except Exception: pass
+        except Exception: fb_softfail.note_current('streamlines (create plot)')
 
     ax.add_feature(cfeature.COASTLINE.with_scale(COAST_RES), edgecolor=COAST_HALO, linewidth=3.0, zorder=1.9)
     ax.add_feature(cfeature.COASTLINE.with_scale(COAST_RES), edgecolor=GLASS_ACCENT, linewidth=1.4, zorder=2.0)

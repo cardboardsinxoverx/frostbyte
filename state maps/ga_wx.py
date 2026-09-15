@@ -101,6 +101,7 @@ import fb_statekey                    # the key band under the map
 # station geometry and the frame, never of the day's data or the drawn
 # card sizes -- so every run puts every card in the same place.
 from city_cards import plan_card_slots, make_card_annotation, fit_card_scale, thin_by_spacing
+import fb_softfail            # records a layer this file draws but loses
 
 # LOCAL
 
@@ -3436,7 +3437,7 @@ def generate_georgia_weather_map():
         counties_feature = USCOUNTIES.with_scale('20m')
         county_patches = ax.add_feature(counties_feature, edgecolor=COUNTY_BORDER_COLOR, facecolor="none", linewidth=1.2, linestyle='-.', zorder=2, alpha=0.8)
         if clip_patch: county_patches.set_clip_path(clip_patch)
-    except: pass
+    except: fb_softfail.note_current('county boundaries')
     try:
         # The road net: per-state TIGER primary+secondary where that
         # state's file is installed -- the SAME geometry
@@ -3610,7 +3611,7 @@ def generate_georgia_weather_map():
                 u, v = wind_components(current_wind_spd * units.knots, w_dir * units.degrees)
                 b = ax.barbs(base_lon, base_lat, u.m, v.m, length=7, pivot='tip', color='#3500C7', linewidth=2.0, transform=ccrs.PlateCarree(), zorder=21)
                 if clip_patch: b.set_clip_path(clip_patch)
-            except: pass
+            except: fb_softfail.note_current('wind barbs (georgia weather map)')
 
         # =========================================================
         # --- 4. ASSEMBLE TEXT BOXES (VPACKER FIX) ---

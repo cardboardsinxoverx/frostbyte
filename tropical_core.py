@@ -84,6 +84,7 @@ import warnings
 import tempfile
 import ssl
 import zipfile
+import fb_softfail            # records a layer this file draws but loses
 try:
     from marine_common import (frame_marine_window, draw_observed_track, draw_forecast_track,
                                category_legend_entries, style_category_header,
@@ -375,7 +376,7 @@ def _draw_base_features(ax, ocean_alpha=1.0):
         ax.add_feature(cfeature.LAKES.with_scale(COAST_RES),
                        facecolor=OCEAN_COLOR, edgecolor=GLASS_ACCENT, linewidth=0.5, zorder=1.1)
     except Exception:
-        pass
+        fb_softfail.note_current('lakes')
 
 # --- Zoomed-in reference detail: county lines + interstates -------------------------------------
 # Both are drawn ONLY when the view is a storm-scale zoom (<= this many degrees of longitude), so

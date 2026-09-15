@@ -38,6 +38,7 @@ if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
 import fb_banner        # broadcast banner (shared house header)
+import fb_softfail            # records a layer this file draws but loses
 # --- end FrostByte paths ---
 
 try:
@@ -166,7 +167,7 @@ def draw_emblem_above_legend(fig, legend, size=0.062, gap=0.008):
         iax.axis('off')
         iax.patch.set_alpha(0.0)
     except Exception:
-        pass
+        fb_softfail.note_cosmetic_current('image layer (emblem above legend)')
 # --- END GLASS HELPERS --------------------------------------------------------
 
 

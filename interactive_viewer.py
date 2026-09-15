@@ -51,6 +51,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QScrollArea, QColorDialog)
+import fb_softfail            # records a layer this file draws but loses
 
 # FrostByte tooltip palette (kept local so the viewer pulls in no heavy deps).
 GLASS_ACCENT = "#00BFFF"
@@ -563,7 +564,7 @@ def enable_zoom_detail(ax):
                 # are on the axes; the settle pass below draws them.
                 timer.start(180)
             except Exception:
-                pass
+                fb_softfail.note_current('rivers')
         # Towns: rescan (debounced) on ANY pan/zoom while zoomed in, so panning to a
         # new region reveals its towns too. _add_towns de-dups against what's drawn.
         if span < 14:

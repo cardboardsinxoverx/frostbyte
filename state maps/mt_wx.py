@@ -130,6 +130,7 @@ from fb_legend import attach_legend   # single-draw legend attach
 from fb_pressure_centers import (mark_pressure_centers,
                                  artist_snapshot, added_in_frame)
 import fb_statekey                    # the key band under the map
+import fb_softfail            # records a layer this file draws but loses
 
 # LOCAL
 
@@ -3840,7 +3841,7 @@ def build_mt_base_map(main_title, sub_title, header_bg=HEADER_ACCENT,
                             linewidth=1.2, linestyle='-.', zorder=2, alpha=0.8)
         if clip_patch: cp.set_clip_path(clip_patch)
     except Exception:
-        pass
+        fb_softfail.note_current('county boundaries')
     try:
         # The road net: per-state TIGER primary+secondary where that
         # state's file is installed -- the SAME geometry
@@ -4505,7 +4506,7 @@ def generate_montana_weather_map():
         counties_feature = USCOUNTIES.with_scale('20m')
         county_patches = ax.add_feature(counties_feature, edgecolor=COUNTY_BORDER_COLOR, facecolor="none", linewidth=1.2, linestyle='-.', zorder=2, alpha=0.8)
         if clip_patch: county_patches.set_clip_path(clip_patch)
-    except: pass
+    except: fb_softfail.note_current('county boundaries')
     try:
         # The road net: per-state TIGER primary+secondary where that
         # state's file is installed -- the SAME geometry

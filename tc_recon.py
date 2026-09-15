@@ -79,6 +79,7 @@ from matplotlib.patches import FancyBboxPatch, Rectangle
 from matplotlib.lines import Line2D
 
 import requests
+import fb_softfail            # records a layer this file draws but loses
 
 UTC = timezone.utc
 ARCHIVE = "https://www.nhc.noaa.gov/archive/recon/{year}/{prod}/"
@@ -1691,7 +1692,7 @@ def plot_recon_map(mi, out_dir=OUTPUT_DIR, full_track=False):
         ax.add_feature(cfeature.LAND.with_scale("50m"), facecolor="#3A3A3A",
                        edgecolor="none", zorder=0.5)
     except Exception:
-        pass
+        fb_softfail.note_current('map feature (recon map)')
     ax.add_feature(cfeature.COASTLINE.with_scale("10m"), linewidth=1.2,
                    edgecolor=GLASS_ACCENT, zorder=2)
     ax.add_feature(cfeature.BORDERS.with_scale("10m"), linewidth=0.9,

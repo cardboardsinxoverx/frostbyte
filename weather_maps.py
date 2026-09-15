@@ -21,6 +21,7 @@ while not _os.path.isfile(_os.path.join(_fb_root, 'fb_paths.py')) and _fb_root !
 if _fb_root not in _sys.path:
     _sys.path.insert(0, _fb_root)
 import fb_paths
+import fb_softfail            # the ledger every soft catch below reports to
 # --- end FrostByte paths ---
 import re
 import collections
@@ -795,6 +796,11 @@ def save_map_buf(buf, out_path):
     with open(out_path, 'wb') as f:
         f.write(buf.getbuffer())
     logging.info(f"✅ Generated {os.path.basename(out_path)}")
+    # Anything a soft catch swallowed while this figure was being built lands
+    # beside it as <out_path>.softfail.json, and the ledger resets for the next
+    # figure. A chart that lost nothing writes no sidecar at all, so a find(1)
+    # over the output tree is an honest census of the day's gaps.
+    fb_softfail.attach(out_path)
     if callable(POST_SAVE_HOOK):
         try:
             POST_SAVE_HOOK(out_path)
@@ -1092,6 +1098,7 @@ def _draw_us_counties(ax, alpha=0.95, linewidth=0.65, zorder=3.0, halo_lw=None,
                        edgecolor='black' if _halo else color, linestyle=_dash,
                        linewidth=lw_z, alpha=a_z, zorder=zorder)
     except Exception as _ce:
+        fb_softfail.note("county boundaries", _ce)
         logging.warning(f"County boundaries skipped ({type(_ce).__name__}: {_ce})")
 
 
@@ -1156,6 +1163,7 @@ def _draw_geo_features(ax, res='10m', border_lw=0.9, border_alpha=0.9,
         ax.add_feature(_feat(cfeature.STATES), facecolor='none', edgecolor=STATE_COLOR,
                        linestyle=':', linewidth=state_lw, zorder=3, alpha=state_alpha)
     except Exception as _e:
+        fb_softfail.note("state/province boundaries", _e)
         print(f"[DEBUG] state/province boundaries unavailable ({type(_e).__name__}); skipping.")
     # County lines under the state lines' own theme -- self-gating on a US,
     # regional-scale view, so the overseas adapters that share this helper are
@@ -1655,6 +1663,7 @@ def hatch_jet_max(ax, gx, gy, field, lon, lat, levels, color, rung_out=None,
             rung_out[mine] = b
         return cs
     except Exception as e:
+        fb_softfail.note("jet max hatching", e, lon=lon, lat=lat)
         logging.warning(f"Jet max hatching skipped: {e}")
         return None
 
@@ -6366,6 +6375,7 @@ def draw_shortwave_axes(ax, grid_x, grid_y, u, v, hgt, level, variable,
                 print("  ✅ Plotted PVA shading (Shortwave Energy).")
         except Exception as _pe:
             # same never-cost-the-render contract as the detection scope
+            fb_softfail.note("PVA shading", _pe)
             print(f"  ⚠️ PVA shading skipped ({_pe}).")
 
     KM_PER_DEG = 111.32
@@ -11680,6 +11690,7 @@ def _render_surface_fill(grid_x, grid_y, field, u_kt, v_kt, mslp, run_date, titl
         buf.seek(0)
         return buf
     except Exception as e:
+        fb_softfail.note("surface fill", e, label=cb_label)
         logging.error(f"Surface fill render error ({cb_label}): {e}", exc_info=True)
         return None
 
@@ -12314,6 +12325,7 @@ def render_ladder_chart(ladder, lon2d, lat2d, field, run_date, title, file_tag,
         save_map_buf(buf, out_path)
         return out_path
     except Exception as e:
+        fb_softfail.note("ladder map", e)
         logging.error(f"{ladder.what.capitalize()} map generation error: {e}",
                       exc_info=True)
         return None
@@ -17190,6 +17202,7 @@ def generate_upper_air_map(grid_x, grid_y, hgt, u, v, temp, rh, run_date, level,
         buf.seek(0)
         return buf
     except Exception as e:
+        fb_softfail.note("upper air map", e)
         logging.error(f"Upper Air Generation Error: {e}", exc_info=True)
         return None
     
@@ -17704,6 +17717,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         logging.info(f"✅ Generated {filename}")
         print(f"✅ Saved: {out_path}", flush=True)
     except Exception as e:
+        fb_softfail.note("thickness map", e)
         logging.error(f"Thickness map generation error: {e}", exc_info=True)
 
 
