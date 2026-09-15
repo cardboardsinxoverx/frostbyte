@@ -99,6 +99,21 @@ jobs:
           git ls-files '*.py' -z | xargs -0 python -m py_compile
           echo "all tracked Python files compile"
 
+      # Ahead of the suite because it is seconds against minutes, and because
+      # the class of bug it catches is the class no test would: a name that is
+      # undefined on a path nothing exercises. Its first run over the tree found
+      # `base` undefined in all 24 state WWA products, where the resulting
+      # NameError was swallowed by the handler around it -- every hazard chip
+      # missing from every state hazard map, exit code 0.
+      #
+      # The rule set in ruff.toml is scoped to what the tree already passes, so
+      # this gate fails only on something NEW. Widening it is a deliberate act;
+      # the backlog and the reasoning are written down at the bottom of that file.
+      - name: Lint gate
+        run: |
+          python -m pip install 'ruff>=0.16,<0.17'
+          ruff check .
+
       - name: Run the test suite
         run: pytest
 

@@ -1,0 +1,76 @@
+# FrostByte lint gate.
+#
+# WHY A GATE AND NOT A STYLE PASS. There are ~312,000 lines of Python here and
+# no linter had ever been run over them, so the first honest run produced 1,887
+# findings -- which is the same as none, because nobody triages 1,887 findings.
+# A rule set that large is advice; a rule set CI can fail on is a guarantee.
+#
+# So this file selects only rules the tree passes TODAY. That makes the gate
+# green on the day it lands and gives it exactly one job: stop the next one
+# getting in. The rules deliberately left out are listed at the bottom with
+# their counts, because "we looked and chose not to" is worth writing down and
+# "nobody ever looked" is what this replaces.
+#
+# The first run of F821 paid for the whole exercise. It found `base` undefined
+# in all 24 state WWA products -- a NameError raised inside a try whose handler
+# logs and returns, so every hazard chip had been silently missing from every
+# state hazard map, and the exit code said 0 the whole time. See fb_softfail.py
+# for the other half of that story.
+#
+#   ruff check .            # what CI runs
+#   ruff check . --fix      # the fixable subset
+#   ruff check . --select F --statistics    # the full backlog, when you want it
+
+target-version = "py312"
+line-length = 100
+
+# Vendored checkouts, build artifacts, caches and the output tree. Mirrors
+# pytest.ini's norecursedirs -- when you add one there, add it here.
+exclude = [
+    ".git", ".claude", ".venv", ".venv-1", "venv", "frostbyte",
+    "SHARPpy", "Roo-Code", "python-awips", "CRTM", "pycrtm_", "crtm_fix_temp",
+    "stage", "dist", "build", "packaging/wheels",
+    "output", "cache", "data", "weather_data", "gis_data", "shapefiles",
+    "__pycache__", "node_modules", "seed", "bathy_web",
+]
+
+[lint]
+# Every rule here is at zero across the tree. A new violation is a regression.
+select = [
+    "E9",     # syntax errors and IndentationError -- the file does not parse
+    "F821",   # undefined name: the one that found the state-map bug
+    "F822",   # undefined name in __all__
+    "F823",   # local used before assignment
+    "F632",   # `is` against a literal -- compares identity, works by luck
+    "E711",   # `== None` instead of `is None`
+    "PLE",    # pylint's error class: genuinely broken code, not style
+]
+
+ignore = []
+
+[lint.per-file-ignores]
+# The standalone check scripts in the root are run by hand, not imported, and
+# conftest.py deliberately keeps pytest from collecting them.
+"conftest.py" = ["E402"]
+
+# NOT YET ENABLED, and why. Counts from the first full run over the tree.
+#
+#   F401  1132  unused import. Mostly real, mostly harmless, and `--fix` would
+#               touch nearly every file in one commit -- worth doing, worth
+#               doing on its own, not as a side effect of adding a linter.
+#   F841   281  unused local. Same argument; a few are probably real bugs
+#               where a computed value was meant to be returned.
+#   F811   208  redefined while unused. In a tree with this much duplicated
+#               code some of these are a second definition silently winning,
+#               which is worth reading one at a time.
+#   E722  1032  bare `except:`. Not noise -- see fb_softfail.py -- but the fix
+#               is to decide what each one loses, not to mechanically retype it.
+#   F541   231  f-string with no placeholders. Cosmetic.
+#   F601     6  repeated dict key literal. REAL, and unresolved: in
+#               `state maps/ga_wx.py` and `se_conus_wx.py` the key 'Wintry Mix'
+#               is assigned create_wintry_mix_icon() and then create_mix_icon(),
+#               so the second silently wins and the first is dead. Which icon is
+#               intended is a call for whoever drew them, so the code is left
+#               exactly as it is rather than guessed at.
+#   F402     3  import `nc` shadowed by a loop variable, in the three tropical
+#               basin files.
