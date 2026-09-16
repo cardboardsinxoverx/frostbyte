@@ -39,8 +39,8 @@ and the grid fills in behind you.
 
 import os
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QRectF
+from PyQt6.QtGui import QPixmap, QPainter, QColor, QPen
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox,
                              QLabel, QPushButton, QScrollArea, QFrame,
                              QSizePolicy)
@@ -65,6 +65,143 @@ MODEL_GROUPS = (
     ("Long Range", ("GFS", "ECMWF")),
     ("Blend", ("FrostByte Blend",)),
 )
+
+
+class HourBar(QWidget):
+    """The sliding bar, College of DuPage's own: drag along the run.
+
+    WHY NOT A QSlider. COD's bar is not a position indicator with a handle on
+    it — the TRACK is the readout. It fills as the hours load, so at a glance
+    you see how far into the run you can go before you have started dragging,
+    and where the holes are. A QSlider's groove is one flat color and cannot
+    say any of that without being re-skinned into this anyway.
+
+    So it paints three things: every hour of the fan as a tick, the ones that
+    are built filled, the ones the model does not post left as a hairline (see
+    ModelBrowser._skip — asking GFS for F243 gets F252, for ever), and the hour
+    on screen as a handle. Dragging snaps to the nearest BUILT hour, because
+    landing on one that is not built would be asking the pane to show nothing.
+    """
+
+    picked = pyqtSignal(int)
+
+    PAD = 10          # room for the handle at either end
+    H = 22
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hours = []
+        self._built = set()
+        self._skip = set()
+        self._cur = None
+        self.setFixedHeight(self.H)
+        # NO MINIMUM. The bar is the one thing here that can be any width, so
+        # it is the one thing that must not set a floor — see the flow row it
+        # sits in.
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(False)
+
+    def sizeHint(self):
+        """Wide by preference, tiny by permission. A FlowLayout places on the
+        HINT and wraps when a line will not take it, so this is what makes the
+        bar a bar and not a stub — while the zero minimum above is what keeps
+        it from setting a floor for the whole window."""
+        from PyQt6.QtCore import QSize
+        return QSize(620, self.H)
+
+    def set_state(self, hours, built, skip, current):
+        self._hours = list(hours or [])
+        self._built = set(built or ())
+        self._skip = set(skip or ())
+        self._cur = current
+        self.setToolTip(
+            "Drag to run through the forecast. The filled part is what is "
+            "already rendered; the hairlines are hours this model does not "
+            "post." if self._hours else "")
+        self.update()
+
+    # -- geometry ------------------------------------------------------
+    def _x(self, hour):
+        if not self._hours:
+            return self.PAD
+        lo, hi = self._hours[0], self._hours[-1]
+        span = max(1, hi - lo)
+        usable = max(1, self.width() - 2 * self.PAD)
+        return self.PAD + (hour - lo) / span * usable
+
+    def _hour_at(self, x):
+        """The nearest BUILT hour to a pixel position, or None."""
+        if not self._built:
+            return None
+        return min(self._built, key=lambda h: abs(self._x(h) - x))
+
+    # -- painting ------------------------------------------------------
+    def paintEvent(self, _ev):
+        if not self._hours:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        mid = h / 2.0
+        # the track
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#1b2130"))
+        p.drawRoundedRect(QRectF(self.PAD - 4, mid - 6,
+                                 w - 2 * (self.PAD - 4), 12), 6, 6)
+        # CONTIGUOUS RUNS, not a tick per hour. A fan fills from F000 forward
+        # in pieces, so what the eye wants is one solid bar growing — a row of
+        # separate ticks reads as a dotted line and says nothing about how far
+        # it has got. Hours the model does not post do not break a run: they
+        # were never coming, so leaving a gap there would show a hole that is
+        # not one. They get a hairline of their own instead.
+        step = max(1.0, (w - 2 * self.PAD) / max(1, len(self._hours)))
+        p.setBrush(QColor("#2f8f5b"))
+        run_lo = None
+        prev = None
+        for hh in self._hours:
+            ok = hh in self._built or hh in self._skip
+            if ok and run_lo is None:
+                run_lo = hh
+            if not ok and run_lo is not None:
+                p.drawRect(QRectF(self._x(run_lo) - step / 2, mid - 5,
+                                  max(1.0, self._x(prev) - self._x(run_lo)
+                                      + step), 10))
+                run_lo = None
+            prev = hh
+        if run_lo is not None:
+            p.drawRect(QRectF(self._x(run_lo) - step / 2, mid - 5,
+                              max(1.0, self._x(prev) - self._x(run_lo) + step),
+                              10))
+        # ...and the unpostable hours marked inside the run they sit in.
+        p.setPen(QPen(QColor("#1b2130"), 1))
+        for hh in self._skip:
+            x = self._x(hh)
+            p.drawLine(int(x), int(mid - 4), int(x), int(mid + 4))
+        p.setPen(Qt.PenStyle.NoPen)
+        # the hour on screen
+        if self._cur is not None:
+            x = self._x(self._cur)
+            p.setBrush(QColor("#7aa2ff"))
+            p.drawRoundedRect(QRectF(x - 3, mid - 9, 6, 18), 3, 3)
+        p.end()
+
+    # -- dragging ------------------------------------------------------
+    def _seek(self, x):
+        h = self._hour_at(x)
+        if h is not None and h != self._cur:
+            self._cur = h
+            self.update()
+            self.picked.emit(int(h))
+
+    def mousePressEvent(self, ev):
+        self._seek(ev.position().x())
+
+    def mouseMoveEvent(self, ev):
+        if ev.buttons() & Qt.MouseButton.LeftButton:
+            self._seek(ev.position().x())
 
 
 class ModelBrowser(QWidget):
@@ -408,6 +545,25 @@ class ModelBrowser(QWidget):
         self.extent.setObjectName("Muted")
         row.addWidget(self.extent)
 
+        # THE SLIDING BAR, on its own line under the readout and above the
+        # squares — COD's shape, where the bar sweeps and the squares jump.
+        # A FLOW row, like the one above it. A QHBoxLayout's minimum is the
+        # sum of its children, and a bar plus five transport buttons plus the
+        # build came to 470px of floor — which, stacked with the rail, is how
+        # the WINDOW's minimum got past the width of a 1920 screen last time
+        # and lost its maximize button. The bar itself asks for nothing.
+        slidew = QWidget()
+        slide = FlowLayout(slidew, 8)
+        slide.setContentsMargins(0, 0, 0, 0)
+        ssp = slidew.sizePolicy()
+        ssp.setHeightForWidth(True)
+        ssp.setVerticalPolicy(QSizePolicy.Policy.Minimum)
+        slidew.setSizePolicy(ssp)
+        outer.addWidget(slidew)
+        self.bar = HourBar()
+        self.bar.picked.connect(self.show_hour)
+        slide.addWidget(self.bar)
+
         def _tb(glyph, tip, slot):
             b = QPushButton(glyph)
             b.setFixedWidth(34)
@@ -419,12 +575,24 @@ class ModelBrowser(QWidget):
 
         # COD's own set, and distinct glyphs for step and jump: "next" was a
         # play triangle with a thin space after it, which is not a symbol.
-        _tb("\u23ee", "First built hour.", lambda: self._end(False))
-        _tb("\u25c0\u25c0", "Previous built hour.", lambda: self._step(-1))
-        self.play_btn = _tb("\u25b6", "Play the built hours as a loop.",
-                            self._play_toggle)
-        _tb("\u25b6\u25b6", "Next built hour.", lambda: self._step(+1))
-        _tb("\u23ed", "Last built hour.", lambda: self._end(True))
+        # The transport rides the SLIDER's line, the way COD's does: the two
+        # are one control for walking the run, and the row above is what the
+        # run is.
+        def _tb2(glyph, tip, slot):
+            b = QPushButton(glyph)
+            b.setFixedWidth(34)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(slot)
+            slide.addWidget(b)
+            return b
+
+        _tb2("\u23ee", "First built hour.", lambda: self._end(False))
+        _tb2("\u25c0\u25c0", "Previous built hour.", lambda: self._step(-1))
+        self.play_btn = _tb2("\u25b6", "Play the built hours as a loop.",
+                             self._play_toggle)
+        _tb2("\u25b6\u25b6", "Next built hour.", lambda: self._step(+1))
+        _tb2("\u23ed", "Last built hour.", lambda: self._end(True))
         self.build_btn = QPushButton("\u21bb Build the missing hours")
         self.build_btn.setObjectName("NexGo")
         self.build_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -434,7 +602,7 @@ class ModelBrowser(QWidget):
             "on its own for whatever the card is pointed at; this is the same "
             "build, asked for now.")
         self.build_btn.clicked.connect(self._build_fan)
-        row.addWidget(self.build_btn)
+        slide.addWidget(self.build_btn)
 
         # The squares WRAP, which is the whole reason they had to come out of
         # the rail: a fixed column has one width, and a fan has anywhere from
@@ -637,6 +805,7 @@ class ModelBrowser(QWidget):
                              f"hours renders them.")
         if self._hour not in self._frames:
             self._hour = next(iter(sorted(self._frames)), None)
+        self.bar.set_state(hours, self._frames, self._skip, self._hour)
         n = len(self._frames)
         total = len(hours) - len(self._skip)
         gone = f"  ·  {len(self._skip)} not posted" if self._skip else ""
@@ -847,6 +1016,8 @@ class ModelBrowser(QWidget):
             self._hour = h
         for hh, b in self._hour_btns.items():
             b.setChecked(hh == self._hour)
+        self.bar.set_state(self._hour_shape or [], self._frames, self._skip,
+                           self._hour)
         self._sync_stage()
 
     def _built(self):
@@ -895,6 +1066,8 @@ class ModelBrowser(QWidget):
         self._hour = built[i]
         for hh, b in self._hour_btns.items():
             b.setChecked(hh == self._hour)
+        self.bar.set_state(self._hour_shape or [], self._frames, self._skip,
+                           self._hour)
         self._sync_stage()
 
     def _build_fan(self):

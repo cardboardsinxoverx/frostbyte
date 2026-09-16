@@ -951,3 +951,47 @@ def test_the_rota_stops_asking_for_hours_the_model_will_not_post(fan, tmp_path):
     assert piece is not None, "the rota thought a part-built fan was whole"
     assert piece["hours"][0] == hours[4], \
         "the rota went back for hours the model had already declined"
+
+
+# ---------------------------------------------------------------------------
+# The sliding bar
+# ---------------------------------------------------------------------------
+def test_the_sliding_bar_snaps_to_hours_that_exist(app):
+    """COD's bar is a readout as much as a control: the track fills as the run
+    loads. Dragging it lands on a BUILT hour — landing on one that is not built
+    would be asking the pane to show nothing — and never on an hour the model
+    does not post."""
+    import fb_codmodels as C
+    bar = C.HourBar()
+    bar.resize(600, 22)
+    hours = list(range(0, 385, 3))
+    built = set(range(0, 241, 3)) | {252, 264, 276, 288, 300, 312,
+                                     324, 336, 348, 360, 372, 384}
+    skip = {h for h in hours if h > 240 and h not in built}
+    bar.set_state(hours, built, skip, 0)
+
+    seen = []
+    bar.picked.connect(seen.append)
+    for x in (600, 300, 12):
+        bar._seek(x)
+    assert seen[0] == 384, "the right-hand end is the last hour of the run"
+    assert seen[-1] == 0
+    assert all(h in built for h in seen)
+    assert not (set(seen) & skip)
+
+    # Nothing built: the bar is a readout of an empty run and moves nothing.
+    bar.set_state(hours, set(), skip, None)
+    seen.clear()
+    bar._seek(300)
+    assert seen == []
+
+
+def test_the_bar_sets_no_floor_for_the_window(app):
+    """It is the one control on the strip that can be any width, so it is the
+    one that must not have a minimum — see the maximize button this cost once
+    already."""
+    import fb_codmodels as C
+    bar = C.HourBar()
+    assert bar.minimumWidth() == 0
+    assert bar.minimumSizeHint().width() <= 1
+    assert bar.sizeHint().width() > 200, "…but it should still PREFER to be wide"
