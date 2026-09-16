@@ -137,13 +137,21 @@ class Owner(QWidget):
 
 
 class FakeView:
-    """A QWebEngineView's two doors, recorded: page().runJavaScript and the
-    URL it was pointed at. `answers` is what the probe says back."""
+    """A QWebEngineView's doors, recorded: page().runJavaScript, the URL it
+    was pointed at, and whether it is on screen. `answers` is what the
+    probe says back."""
     def __init__(self, answers=True):
         self.js = []
         self.urls = []
         self.answers = answers
         self._page = self
+        self.visible = True
+
+    def setVisible(self, on):
+        self.visible = bool(on)
+
+    def isVisible(self):
+        return self.visible
 
     def page(self):
         return self
@@ -276,24 +284,29 @@ def test_the_load_handler_probes_before_it_pushes_and_carries_the_hour(host, tmp
     mb.refresh(now=True)
     mb._hour = 12
     view = FakeView(answers=True)
+    view.visible = False                    # made hidden, as _ensure_web does
     mb.web = view
     mb._page_path = "/nowhere/model_page.html"
     mb._web_loaded(True)
     assert view.js[0] == "typeof window.FB_SET === 'function'"
     assert mb._web_ready
+    assert view.visible and mb.stage.isHidden(), \
+        "the view goes on screen only once the page has answered"
     assert len(view.pushes()) == 1
     st = json.loads(view.pushes()[0].split("FB_SET(", 1)[1][:-2])
     assert st["view"] == {"hour": 12}, "the page must come back on the hour it had"
     assert sorted(int(h) for h in st["built"]) == hours[:4]
-    # a page with no FB_SET is not pushed into
+    # a page with no FB_SET is not pushed into, and is forgotten
     mb.web = FakeView(answers=False)
     mb._web_ready = False
+    mb._page_path = "/nowhere/model_page.html"
     mb._web_loaded(True)
     assert not mb._web_ready and not mb.web.pushes()
+    assert mb._page_path is None and "not the model page" in mb.stage.text()
     # a failed load forgets the page: the next refresh bakes it again
     mb._web_loaded(False)
     assert mb._page_path is None and not mb.stage.isHidden()
-    assert "failed" in mb.stage.text()
+    assert "failed" in mb.stage.text() and not mb.web.visible
 
 
 def test_a_crashed_renderer_is_said_and_reloaded(host, app):
@@ -305,6 +318,7 @@ def test_a_crashed_renderer_is_said_and_reloaded(host, app):
     mb._page_crashed("Crashed", 9)
     assert not mb._web_ready and mb._page_path is None and mb._last_push is None
     assert "crashed" in mb.stage.text() and not mb.stage.isHidden()
+    assert not mb.web.visible, "a dead renderer stayed on screen"
     assert mb._refresh_pending, "the reload was not scheduled"
 
 
@@ -329,7 +343,11 @@ def test_a_good_bake_loads_once_and_then_pushes(host, tmp_path):
     assert len(view.urls) == 1 and view.urls[0].endswith("_model_page/model_page.html")
     assert os.path.exists(mb._page_path)
     assert not mb._web_ready, "a freshly loaded page is not ready until the handler says so"
+    assert not view.visible and "Loading" in mb.stage.text(), \
+        "while the page loads the stage must say so, not sit dark"
+    assert mb._watchdog.isActive(), "nothing would say if the page never answered"
     mb._web_loaded(True)
+    assert view.visible and not mb._watchdog.isActive()
     n = len(view.pushes())
     mb._sync_web(mb.payload())
     assert len(view.urls) == 1, "the page was reloaded for a push"
@@ -476,3 +494,40 @@ def test_saving_keeps_the_frame_and_the_map_swap_is_the_owners(host, tmp_path):
     mb.apply_event({"kind": "map"})
     assert owner.swapped is False
     mb.apply_event({"kind": "no such kind"})              # an older page's word: ignored
+
+
+def test_a_page_that_never_answers_is_said_not_shown_dark(host, monkeypatch):
+    """The failure Evan met first: a pane of bare theme background and no
+    word why. If the page has not answered within the watchdog, the stage
+    says so and points at the way back."""
+    owner, mb = host
+    view = FakeView()
+    mb.web = view
+    mb._sync_web(mb.payload())
+    assert not view.visible
+    mb._load_overdue()
+    assert not mb.stage.isHidden() and "has not answered" in mb.stage.text()
+    assert not view.visible
+    mb._web_loaded(True)                    # late is still an answer
+    assert view.visible and mb.stage.isHidden()
+    mb._load_overdue()                      # the watchdog firing late is a no-op
+    assert view.visible and mb.stage.isHidden()
+
+
+def test_the_splash_bakes_and_loads_the_page_before_anyone_looks(host):
+    """Evan: "the splash screen should have this loaded. that's the point in
+    the splash screen." prewarm() makes and loads the page without waiting
+    for a showEvent; page_ready() is the splash's predicate and turns true
+    only when the page has answered."""
+    owner, mb = host
+    assert mb.page_ready(), "with no view to wait for, the splash must not wait"
+    view = FakeView()
+    mb.web = view
+    assert not mb.page_ready()
+    mb.prewarm()
+    assert mb._shown, "a prewarmed page must count as shown, or the first show re-bakes it"
+    assert len(view.urls) == 1 and view.urls[0].endswith("model_page.html")
+    assert not view.visible and "Loading" in mb.stage.text()
+    assert not mb.page_ready(), "ready before the page answered"
+    mb._web_loaded(True)
+    assert mb.page_ready() and view.visible and mb.stage.isHidden()

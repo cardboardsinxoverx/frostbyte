@@ -578,14 +578,50 @@ class ModelBrowser(QWidget):
         # page that crashed would take every later push in silence — the
         # pane is bare theme background and nothing reloads it. So the
         # crash is heard, said, and the page is baked and loaded again.
-        sig = getattr(web, "renderProcessTerminated", None)
+        # (A QWebEnginePage signal, not the view's.)
+        try:
+            sig = getattr(web.page(), "renderProcessTerminated", None)
+        except Exception:                                     # noqa: BLE001
+            sig = None
         if hasattr(sig, "connect"):
             sig.connect(self._page_crashed)
+        # HIDDEN UNTIL THE PAGE ANSWERS. The view used to go on screen the
+        # moment it was made, which is a pane of bare theme background for
+        # the seconds a first load takes (the bake, Chromium, a 7 MB first
+        # frame) — Evan, on exactly that: "lol what is this". The stage
+        # says "loading" in that gap instead, and the view is shown once
+        # the load handler's probe hears FB_SET — the same order every
+        # other product surface gets (made before its tab is looked at,
+        # shown with a page already in it).
+        web.setVisible(False)
         self._host.addWidget(web, 1)
-        self.stage.setVisible(False)
         self.web = web
+        self._say_on_stage("Loading the model page…")
+        self._arm_watchdog()
         self._poll.start()
         return web
+
+    LOAD_WATCHDOG_S = 20
+
+    def _arm_watchdog(self):
+        """Say so if the page has not answered in LOAD_WATCHDOG_S — a
+        silent dark pane is the one thing this host must never be."""
+        t = getattr(self, "_watchdog", None)
+        if t is None:
+            t = self._watchdog = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._load_overdue)
+        t.start(int(self.LOAD_WATCHDOG_S * 1000))
+
+    def _load_overdue(self):
+        if self._web_ready or self.web is None:
+            return
+        logger.warning("model page: no answer from the page after %ss "
+                       "(path=%s)", self.LOAD_WATCHDOG_S, self._page_path)
+        self._say_on_stage(
+            f"The model page has not answered in {self.LOAD_WATCHDOG_S} s — "
+            "see the log. ⚙ Rows brings the launcher rows back; 🗺 and 📈 "
+            "swap this half and try again.")
 
     def _scratch(self):
         """Where the page is written. Beside the frames it points at, under
@@ -625,15 +661,27 @@ class ModelBrowser(QWidget):
             self._page_path, self._page_sig = path, sig
             self._web_ready = False
             self._last_push = None
+            self._say_on_stage("Loading the model page…")
+            self._hide_web()
+            self._arm_watchdog()
             self.web.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
             return
         self._push(state)
 
     def _say_on_stage(self, text):
-        """A sentence in place of the page — a failed bake, a crash being
-        reloaded — over the stand-in label the page replaced."""
+        """A sentence in place of the page — loading, a failed bake, a
+        crash being reloaded — on the stand-in label the page replaces."""
         self.stage.setText(text)
         self.stage.setVisible(True)
+
+    def _hide_web(self):
+        """Take the view off screen until it has a page to show again."""
+        if self.web is None:
+            return
+        try:
+            self.web.setVisible(False)
+        except Exception:                                     # noqa: BLE001
+            pass
 
     def _push(self, state):
         import fb_model_web
@@ -658,16 +706,27 @@ class ModelBrowser(QWidget):
             logger.warning("model page: the page failed to load; it will be "
                            "baked and loaded again on the next refresh")
             self._say_on_stage("The model page failed to load — retrying.")
+            self._hide_web()
             return
         self._run_js("typeof window.FB_SET === 'function'", self._page_answered)
 
     def _page_answered(self, answer):
         if not answer:
             logger.warning("model page: the loaded page has no FB_SET")
+            self._say_on_stage("The page that loaded is not the model page — "
+                               "it will be baked again on the next refresh.")
+            self._page_path = None
             return
         self._web_ready = True
         self._last_push = None
+        t = getattr(self, "_watchdog", None)
+        if t is not None:
+            t.stop()
         self.stage.setVisible(False)
+        try:
+            self.web.setVisible(True)
+        except Exception:                                     # noqa: BLE001
+            pass
         try:
             state = self.payload()
             # The hour the page had, for a page that is coming back after a
@@ -689,6 +748,7 @@ class ModelBrowser(QWidget):
         self._page_path = None
         self._last_push = None
         self._say_on_stage("The model page crashed — reloading…")
+        self._hide_web()
         self.refresh()
 
     def _focus_page(self):
@@ -1095,6 +1155,27 @@ class ModelBrowser(QWidget):
             self.refresh()
         except RuntimeError:
             pass
+
+    # -- the splash ---------------------------------------------------------
+    def prewarm(self):
+        """Bake and load the page UNDER THE SPLASH, so the first look at
+        Products is the page and not "Loading the model page…". Evan: "the
+        splash screen should have this loaded. that's the point in the
+        splash screen." Same rule as the globes: made and loaded while the
+        window is laid out but not yet on the desktop, and the view goes on
+        screen only once the page has answered (see _ensure_web). The
+        launcher waits on page_ready() with a short leash, like the globe
+        landing — a page that has not answered in a few seconds finishes
+        behind the open window."""
+        self._shown = True
+        self.refresh(now=True)
+
+    def page_ready(self):
+        """Has the page loaded and answered? The splash's predicate. True
+        as well where there is no view to wait for — no QtWebEngine, or a
+        test process — because a page that cannot be made is not a reason
+        to hold the splash shut."""
+        return bool(self._web_ready) or self.web is None
 
     # -- Qt plumbing ----------------------------------------------------------
     def showEvent(self, ev):

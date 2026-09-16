@@ -20163,6 +20163,19 @@ class WeatherLauncherApp(QMainWindow):
         # globe while its own tab is up. See _layout_web_tabs.
         self._layout_web_tabs()
 
+        # THE MODEL PAGE, under the splash too. It used to make its browser
+        # pane on first show, which put "Loading the model page…" in front
+        # of the first person to open Products — Evan: "the splash screen
+        # should have this loaded. that's the point in the splash screen."
+        # Baked and loaded here, off local disk like the globe landing; its
+        # short wait sits beside the globe's at the bottom of this method.
+        model_page = getattr(self, "model_browser", None)
+        if model_page is not None and hasattr(model_page, "prewarm"):
+            try:
+                model_page.prewarm()
+            except Exception as e:                            # noqa: BLE001
+                logging.warning(f"Model page prewarm skipped: {e}")
+
         meso = getattr(self, "_meso", None)
         if meso is not None:
             try:
@@ -20204,6 +20217,18 @@ class WeatherLauncherApp(QMainWindow):
                           detail=self._meso_boot_detail())
             except Exception as e:
                 logging.warning(f"Globe landing wait skipped: {e}")
+
+        # The model page's own landing: a local page that started loading
+        # with the imagery, so this is usually already true; the leash is
+        # the globe's, for the same reason.
+        if model_page is not None and hasattr(model_page, "page_ready"):
+            try:
+                boot.wait(model_page.page_ready, timeout=8.0,
+                          text="Opening the model page…", upto=0.995,
+                          detail="College of DuPage's forecast page over "
+                                 "the fan rota's frames")
+            except Exception as e:                            # noqa: BLE001
+                logging.warning(f"Model page landing wait skipped: {e}")
 
         if meso is not None:
             # The constant refresh: one stale product rebuilt at a time in
