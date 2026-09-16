@@ -37,7 +37,7 @@ import base64
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Qt first, at module scope: the platform plugin is chosen before frostbyte_gui
 # imports, and the QApplication exists before the first widget.
@@ -98,15 +98,29 @@ def win():
     w._render = lambda cmd, ok, log, err: w.calls.append((cmd, ok, log, err))
     w._paint = lambda page: None            # no real canvas in a test
     # The legacy suite exercises the CHART path. The panel now opens on
-    # Global and routes analysis clicks onto the globe, so pin the region
-    # back and disable the routing here; the globe-first behavior has its
-    # own tests below (test_the_panel_opens_on_the_globe and friends).
+    # Global and routes EVERY click onto the globe, so pin the region back
+    # and stand the chart road up in the globe's place here; the globe-first
+    # behavior has its own tests below (test_the_panel_opens_on_the_globe and
+    # friends).
+    #
+    # The stub RENDERS rather than declining, because declining no longer
+    # falls through to a chart: a product the globe cannot wear now says so
+    # and sends you to the Products page (see MesoPanel._no_globe_form). One
+    # seam here keeps the hundred chart assertions below asking the question
+    # they were written to ask.
     w.region.setCurrentText("United States")
     # Construction on Global force-unchecked Prefetch (the world-render
     # rule); the regional legacy suite expects it on, as it was when the
     # panel opened regional.
     w.prefetch.setChecked(True)
-    w._globe_click = lambda btn: False
+
+    def _chart_instead(btn):
+        w._user_clicked = True
+        w._globe_hold = False
+        w._show(btn)
+        w._queue_prefetch()
+        return True
+    w._globe_click = _chart_instead
     return w
 
 
@@ -430,6 +444,35 @@ def test_the_forecast_tab_brings_its_two_controls_with_it(win):
     assert cmd[cmd.index("--fhr") + 1] == "12"
 
 
+def test_the_rail_fits_the_column_on_both_tabs(win):
+    """NOTHING in the rail may ask for more than the column is wide.
+
+    The regression this pins had no error and no traceback. The forecast time
+    bar was one QHBoxLayout of thirteen controls with a 706px minimum; the rail
+    is 300px with no horizontal scrollbar, so showing it stretched the rail's
+    inner widget to 710 and every parameter button stretched with it. A
+    QPushButton CENTERS its label, so thirty labels moved off the right edge at
+    once and the Forecast tab came up as a wall of blank rows -- the navigation
+    gone, with nothing to say it had happened.
+
+    So the assertion is on the WIDTHS, not on the symptom: a block that
+    outgrows the column fails here rather than silently blanking the wall."""
+    rail_w = fb_mapwin.MesoPanel.RAIL_W
+    inner = win._rail.widget()
+    assert inner.maximumWidth() <= rail_w, \
+        "the rail's inner widget must be capped, or one wide control takes " \
+        "the whole column with it"
+    for mode in (fb_mapwin.MODE_ANALYSIS, fb_mapwin.MODE_FORECAST):
+        win.modes.setCurrentIndex(mode)
+        for name, block in (("modes", win.modes), ("strip", win._strip),
+                            ("time bar", win.time_row), ("tabs", win.tabs),
+                            ("extras", win._extras), ("log", win._log_box)):
+            got = block.minimumSizeHint().width()
+            assert got <= rail_w, \
+                f"{name} wants {got}px in a {rail_w}px rail (mode {mode})"
+        assert inner.minimumSizeHint().width() <= rail_w
+
+
 def test_the_analysis_tab_ignores_an_hour_the_forecast_tab_remembers(win):
     """Switching back and forth must not leak F+24 into the analysis, and must
     not forget it either -- the box holds your place."""
@@ -696,8 +739,16 @@ def _drawn(panel):
     panel._paint = lambda page: None
     # chart-path exercise: the shared panel opens on Global, which routes
     # clicks onto the globe AND forces Prefetch off (the world-render
-    # rule) — pin the regional chart context, like the win fixture does
-    panel._globe_click = lambda b: False
+    # rule) — pin the regional chart context, like the win fixture does.
+    # The stub RENDERS rather than declining, because declining no longer
+    # falls through to a chart (see the win fixture).
+    def _chart_instead(b):
+        panel._user_clicked = True
+        panel._globe_hold = False
+        panel._show(b)
+        panel._queue_prefetch()
+        return True
+    panel._globe_click = _chart_instead
     panel.region.setCurrentText("United States")
     panel.prefetch.setChecked(True)
     for btns in panel.buttons.values():
@@ -1774,9 +1825,10 @@ def test_background_paints_never_steal_the_globe(win, tmp_path, monkeypatch):
 
 
 def test_the_panel_opens_on_the_globe(tmp_path, monkeypatch):
-    """Globe-first: the region defaults to Global, an ANALYSIS click on a
-    supported product shows its newest built page instantly (no render),
-    and 🗺 Chart is what CREATES the PlateCarree chart now."""
+    """Globe-first: the region defaults to Global, a click on a supported
+    product shows its newest built page instantly (no render), and 🗺 Chart
+    in Products is what MAKES the PlateCarree chart now — on the Products
+    page, never over the globe."""
     monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: _StubWeb(),
                         raising=False)
     f = tmp_path / "global_vort500.html"
@@ -1798,8 +1850,207 @@ def test_the_panel_opens_on_the_globe(tmp_path, monkeypatch):
     assert w.stack.currentWidget() is w._globe_pane, \
         "the click did not land on the globe"
 
-    w._make_chart()                       # the explicit chart ask
-    assert w.calls, "🗺 Chart no longer creates the chart"
+    # 🗺 Chart in Products hands off; it does not draw over the earth.
+    armed = []
+    setattr(owner(), "_mapwin_in_products",
+            lambda *a, **k: (armed.append(a) or (True, "armed")))
+    w._chart_in_products()
+    assert armed, "🗺 Chart in Products did not arm the Products page"
+    assert armed[0][0] == "vort500", "it armed the wrong product"
+    assert not w.calls, "the chart was drawn in Browse instead of Products"
+    assert w.stack.currentWidget() is w._globe_pane, \
+        "the handoff took the globe off the pane"
+    delattr(owner(), "_mapwin_in_products")
+
+
+def test_a_forecast_click_lands_on_the_globe_too():
+    """The forecast tab used to be the one place a click still drew a flat
+    PlateCarree chart over the earth. Evan, 2026-09-15: "keep the globe in the
+    GUI view here... the image will be produced in the products tab instead of
+    the browse tab." So BOTH tabs route onto the globe now, and the F-hr box
+    is what aims it."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    seen = []
+    w._globe_click = lambda b: (seen.append(b.text()) or True)
+
+    forecast(w, 12)
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "500 mb Vorticity":
+                w._on_param(b)
+    assert seen == ["500 mb Vorticity"], "a forecast click missed the globe"
+    assert not w.calls, "a forecast click still rendered a chart in Browse"
+
+
+def test_the_forecast_hour_aims_the_globe():
+    """ONE CLOCK. The globe's time rail and the F-hr box are two dials on the
+    same absolute hour: F+12 on the Forecast tab is the top of this hour plus
+    twelve, on the grid every built frame files under. F000 means the
+    analysis and goes home to the live page rather than asking the archive for
+    an hour that has not finished happening."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    assert w._browse_target() is None, "analysis is not parked on an hour"
+
+    forecast(w, 12)
+    base = w._globe_base_hour()
+    assert w._browse_target() == base + timedelta(hours=12)
+    forecast(w, 0)
+    assert w._browse_target() is None, "F000 is the analysis, not an archive hour"
+
+    # ...and a parked rail hour is what the ANALYSIS tab browses.
+    w.modes.setCurrentIndex(fb_mapwin.MODE_ANALYSIS)
+    w._globe_when = base - timedelta(hours=6)
+    assert w._browse_target() == base - timedelta(hours=6)
+
+
+def test_the_forecast_transport_drives_the_globe_when_one_is_up():
+    """Five buttons, two jobs. The forecast block is the hour ladder of
+    whatever is on the pane: with a globe up, ▶ is the globe's own player and
+    the steps walk the BAR (every rung a frame the rota has or will build),
+    not the chart cache. Left on the chart fan they would have painted a flat
+    chart over the very view this panel exists to keep."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    w._globe_click = lambda b: True          # aiming is tested elsewhere
+    forecast(w, 6)
+    w.loop_stride.setCurrentText("all")
+
+    # No globe on the pane: the chart ladder, exactly as before.
+    assert not w._globe_on_screen()
+    w._loop_step(+1)
+    assert w.fhr.text() == "6", "an empty chart cache moved the hour anyway"
+
+    # Globe up: the steps move the hour, and ▶ hands over to its player.
+    w._globe_on_screen = lambda: True
+    played = []
+    w._globe_play_toggle = lambda: played.append(True)
+    w._globe_play_stop = lambda: None
+    w._loop_step(+1)
+    assert w.fhr.text() == "7"
+    w._loop_step(-1)
+    assert w.fhr.text() == "6"
+    w._loop_ends(last=True)
+    assert w.fhr.text() == str(fb_mapwin.SCRUB_HOURS)
+    w._loop_ends(last=False)
+    assert w.fhr.text() == "0"
+    w._loop_toggle()
+    assert played, "▶ did not hand over to the globe's own player"
+    assert not w._loop_playing, "the chart player started beside the globe's"
+    assert not w.calls, "the transport rendered a chart over the globe"
+
+
+def test_a_half_typed_hour_is_refused_in_words():
+    """The chart road used to catch this (key[3] is None). It is not a road
+    this panel takes any more, so the globe road has to catch it — silently
+    browsing the live analysis for "1x" would be the control editing your
+    input."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    went = []
+    w._globe_go = lambda t, btn=None: went.append(t)
+    w.modes.setCurrentIndex(fb_mapwin.MODE_FORECAST)
+    w.fhr.setText("1x")
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "500 mb Vorticity":
+                w._on_param(b)
+    assert not went and not w.calls, "a half-typed hour started work anyway"
+    assert "F-hr" in w.status.text(), \
+        f"it did not say what was wrong: {w.status.text()!r}"
+
+
+def test_the_model_rail_is_the_globes_model():
+    """The rail's model menu is a VIEW of _globe_model, not a second copy: one
+    row filled at a time, and re-clicking the live row must not empty it."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    assert list(w.model_rows) == [v for _l, v, _n in fb_mapwin.GLOBE_MODELS]
+    assert [v for v, b in w.model_rows.items() if b.isChecked()] == ["blend"]
+
+    w._globe_model_pick("ecmwf")
+    assert w._globe_model == "ecmwf"
+    assert [v for v, b in w.model_rows.items() if b.isChecked()] == ["ecmwf"]
+    # Both spellings reach it -- the stored value and the display label.
+    w._globe_model_pick("GFS")
+    assert w._globe_model == "gfs"
+    w.model_rows["gfs"].setChecked(False)      # what a re-click does first
+    w._globe_model_pick("gfs")
+    assert w.model_rows["gfs"].isChecked(), \
+        "re-picking the live model emptied the menu"
+
+
+def test_chart_in_products_never_draws_over_the_globe():
+    """The button hands off; it does not render, and it does not press
+    Generate on the far side either -- spending a render is the launcher's
+    own decision."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    forecast(w, 24)
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "925 mb RH":
+                w._check_only(b)
+    armed = []
+    setattr(owner(), "_mapwin_in_products",
+            lambda *a, **k: (armed.append(a) or (True, "armed")))
+    try:
+        w._chart_in_products()
+    finally:
+        delattr(owner(), "_mapwin_in_products")
+    assert armed, "nothing was armed on the Products page"
+    sub, region, sector, fhr, _model = armed[0]
+    assert (sub, region, fhr) == ("rh925", "Global", 24)
+    assert not w.calls, "the chart was drawn in Browse instead of Products"
+
+
+def test_a_product_with_no_globe_form_says_so_instead_of_going_flat():
+    """The shear ladder has no globe yet. It used to fall through to a chart
+    over the earth; now it names the Products page, which is where a chart is
+    made."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    w.region.setCurrentText("United States")
+    for btns in w.buttons.values():
+        for b in btns:
+            if b.text() == "Sfc-6 km Shear":
+                w._on_param(b)
+    assert not w.calls, "a no-globe product still drew a chart in Browse"
+    assert "Products" in w.status.text(), \
+        f"the status line did not say where it is made: {w.status.text()!r}"
+
+
+def test_the_hour_moves_the_globe_that_is_already_on_screen():
+    """The panel lands on a globe at boot without anyone clicking it, so the
+    F-hr box has to work against THAT — a control that does nothing until you
+    click a parameter you can already see highlighted is broken. The gate
+    still shuts out a startup restore: nothing moves these combos on its
+    own."""
+    w = fb_mapwin.MesoPanel(owner(), owner()._mapwin_script, lambda *a: None)
+    w.calls = []
+    w._render = lambda cmd, ok, log, err: w.calls.append(cmd)
+    w._paint = lambda page: None
+    aimed = []
+    w._globe_click = lambda b: (aimed.append(w._browse_target()) or True)
+
+    # Untouched, no globe landed: an hour change starts nothing.
+    forecast(w, 6)
+    assert not aimed and not w.calls, "an idle panel started work on its own"
+
+    # A globe on screen, and the same change moves it.
+    w._globe_hold = True
+    forecast(w, 6)
+    assert aimed and aimed[-1] == w._globe_base_hour() + timedelta(hours=6)
+    assert not w.calls, "it drew a chart instead of moving the globe"
 
 
 def test_a_globe_capable_product_stays_clickable_on_gfs_sectors():

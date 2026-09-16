@@ -104,6 +104,30 @@ def test_lane_child_runs_at_background_priority(qapp):
     assert int(out) == fb_limits.LANE_NICE
 
 
+def test_a_lane_can_be_told_where_to_write(qapp):
+    """Some lanes have to route their child's OUTPUT, not just cap its threads.
+
+    The GUI's ScriptRunner sets FROSTBYTE_OUTPUT so a run lands in the preview
+    scratch instead of the user's real output folder; a rota spawning a raw
+    QProcess had no way to say the same thing, because setting the environment
+    is part of what start() does here and cannot be done afterwards. The
+    forecast fan rota is the first caller — without this it files sixty-five
+    charts nobody asked for into the output tree every model cycle."""
+    from PyQt6.QtCore import QProcess
+    proc = QProcess()
+    proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+    fb_limits.start_lane(
+        proc, sys.executable,
+        ["-c", "import os;print(os.environ.get('FROSTBYTE_OUTPUT'),"
+               "os.environ.get('OMP_NUM_THREADS'),bool(os.environ.get('PATH')))"],
+        env={"FROSTBYTE_OUTPUT": "/tmp/fb-lane-env-test"})
+    assert proc.waitForStarted(20000) and proc.waitForFinished(60000)
+    out = bytes(proc.readAllStandardOutput()).decode().strip()
+    # The extra env is MERGED: the ceilings and the inherited environment both
+    # survive it, which is the bug a wholesale replacement would introduce.
+    assert out == "/tmp/fb-lane-env-test 1 True", out
+
+
 def test_start_lane_returns_the_process(qapp):
     from PyQt6.QtCore import QProcess
     proc = QProcess()

@@ -177,7 +177,8 @@ def renice(pid, value=LANE_NICE):
         pass
 
 
-def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE):
+def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE,
+               env=None):
     """Start a background QProcess lane under FrostByte's resource ceilings.
 
     Does what every lane used to do by hand (`proc.start(program, args)`) plus
@@ -193,9 +194,19 @@ def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE):
     Every ceiling is applied defensively and independently. The one thing this
     function owes its caller is the start(): a lane that cannot be pinned still
     has to run, and the GUI's tests hand it stand-in process objects that
-    implement start() and nothing else."""
+    implement start() and nothing else.
+
+    `env` is extra variables for the child, merged OVER the thread ceilings.
+    A lane needs it whenever the thing it spawns has to be told where to write:
+    the GUI's ScriptRunner sets FROSTBYTE_OUTPUT to route a run into the
+    preview scratch, and a rota that skips it silently files what nobody asked
+    for into the user's real output folder. Setting the environment is what
+    start() does here, so it could not be done by the caller afterwards."""
     try:
-        proc.setProcessEnvironment(qt_environment(threads))
+        qenv = qt_environment(threads)
+        for k, v in (env or {}).items():
+            qenv.insert(str(k), str(v))
+        proc.setProcessEnvironment(qenv)
     except Exception:            # not a QProcess, or Qt isn't importable here
         logging.debug("fb_limits: no thread ceiling on this lane", exc_info=True)
     if nice is not None:

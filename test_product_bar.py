@@ -481,3 +481,158 @@ def test_a_new_sky_is_a_new_product():
     import inspect
     src = inspect.getsource(G.SatRadGlobePanel._push_bundle)
     assert "self._kept = False" in src and "_sync_keep()" in src
+
+
+# ---------------------------------------------------------------------------
+# Browsing a range before keeping any of it
+#
+# Evan, 2026-09-15: "I'd like to be able to browse the model images before
+# downloading them like college of dupage does with their sliding bar." The
+# slider was already there; what it lacked was a TIME on it and any way to take
+# one frame out. Both halves are pinned here, and so is the rule that keeps the
+# first half honest — a label the run cannot stand behind is not shown at all.
+# ---------------------------------------------------------------------------
+def test_the_scrub_is_labelled_by_hour_off_the_command_that_ran():
+    """"frame 7 of 13" is not a thing anyone is looking for; F036 is. The
+    engines number frames and say nothing about time, so the range is read back
+    off the argv rather than taught to twenty of them one at a time."""
+    assert G.anim_frame_labels(["x", "--fhr", "0-72/6", "--animate"], 13) == (
+        "F000", "F006", "F012", "F018", "F024", "F030", "F036", "F042",
+        "F048", "F054", "F060", "F066", "F072")
+    # The archive scroll runs the other way, toward now.
+    past = G.anim_frame_labels(["x", "--past", "24-0/3"], 9)
+    assert past[0] == "\u221224 h" and past[-1] == "now"
+    # A default step is one hour, not "no step".
+    assert len(G.anim_frame_labels(["x", "--fhr", "1-18"], 18)) == 18
+
+
+def test_a_short_run_is_left_unlabelled_rather_than_mislabelled():
+    """THE RULE THAT MAKES THE LABELS SAFE. A run can write fewer frames than
+    its range asked for — a tier that would not fetch, a lead past the model's
+    horizon — and nothing says WHICH hour went missing. Labelling anyway would
+    put the wrong hour on every frame after the gap: a chart wearing a time it
+    is not, which is worse than no time at all."""
+    assert G.anim_frame_labels(["x", "--fhr", "0-72/6"], 11) == ()
+    assert G.anim_frame_labels(["x", "--fhr", "24"], 5) == ()        # not a range
+    assert G.anim_frame_labels(["x", "--sector", "global"], 5) == ()  # no range
+    assert G.anim_frame_labels([], 0) == ()
+
+
+def test_the_player_shows_the_hour_and_falls_back_to_the_count():
+    from PyQt6.QtGui import QImage
+    import tempfile
+    d = tempfile.mkdtemp()
+    for i in range(3):
+        img = QImage(8, 8, QImage.Format.Format_RGB32)
+        img.fill(0x202020)
+        assert img.save(os.path.join(d, f"frame_{i:03d}.png"))
+
+    class _Owner:
+        pass
+    w = G.AnimPlayer(_Owner())
+    assert w.load(d, fps=5, autoplay=False,
+                  labels=("F000", "F006", "F012")) is not False
+    assert w.frame_label(1) == "F006"
+    assert w.frame_count_label.text() == "F000"
+    # Frame 2 of 3 is still in the tooltip — the index did not go away, it
+    # stopped being the headline.
+    w.scrub.setValue(1)
+    assert w.frame_count_label.text() == "F006"
+    assert "2 of 3" in w.frame_count_label.toolTip()
+
+    # No labels (or a label list that does not match what decoded): the
+    # counter it always showed.
+    w.load(d, fps=5, autoplay=False)
+    assert w.frame_count_label.text() == "1/3"
+    w.load(d, fps=5, autoplay=False, labels=("F000", "F006"))
+    assert w.frame_count_label.text() == "1/3", \
+        "labels shorter than the decoded frames were used anyway"
+
+
+def test_save_this_frame_keeps_one_hour_where_it_can_be_found(tmp_path,
+                                                             monkeypatch):
+    """The downloading half. 💾 Save on the bar above keeps the whole frames
+    FOLDER, which is right for a loop and useless for "I slid to F036 and I
+    want that one" — and a single chart filed inside a folder named for an
+    animation is a chart nobody finds again. It lands beside the folder, in
+    the output scheme's own product/date directory, carrying the run it came
+    from and the hour it is."""
+    import fb_paths
+    prev = tmp_path / "preview"
+    out = tmp_path / "output"
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(prev))
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out))
+    anim = prev / "forecast_maps" / "20260915" / "anim_fcst_gfs_vort500_2026"
+    anim.mkdir(parents=True)
+    for i in range(3):
+        (anim / f"frame_{i:03d}.png").write_bytes(b"\x89PNG")
+
+    class _Stub:
+        _is_preview_path = staticmethod(G.WeatherLauncherApp._is_preview_path)
+    keep = G.WeatherLauncherApp._keep_anim_frame
+
+    dest = keep(_Stub(), str(anim / "frame_001.png"), "F036")
+    assert os.path.relpath(dest, out) == os.path.join(
+        "forecast_maps", "20260915", "anim_fcst_gfs_vort500_2026_F036.png")
+    assert os.path.exists(dest)
+    # A display label is not a filename: the archive scroll's minus sign and
+    # its space have to come out the other side as something a filesystem and
+    # a person can both read.
+    dest = keep(_Stub(), str(anim / "frame_002.png"), "\u221212 h")
+    assert os.path.basename(dest).endswith("_m12h.png")
+    # An unlabelled frame still gets a name rather than a collision.
+    dest = keep(_Stub(), str(anim / "frame_000.png"), "")
+    assert os.path.basename(dest).endswith("_frame_000.png")
+
+    # A loop already kept: the frame goes beside its folder, not back out of
+    # the tree it is already in.
+    kept = out / "forecast_maps" / "20260915" / "anim_kept"
+    kept.mkdir(parents=True)
+    (kept / "frame_004.png").write_bytes(b"\x89PNG")
+    dest = keep(_Stub(), str(kept / "frame_004.png"), "F048")
+    assert os.path.dirname(dest) == str(kept.parent)
+
+
+def test_the_browse_door_says_what_it_is_for():
+    """The control was named after its by-product. The MP4 is one of the
+    things a range run makes; the other is the stack you slide through, which
+    is the one this was asked for."""
+    import inspect
+    src = inspect.getsource(G.WeatherLauncherApp.setup_regional_maps_tab)
+    assert 'QRadioButton("Browse hours (+ MP4)")' in src
+    assert '"Animation (MP4)"' not in src
+
+
+# ---------------------------------------------------------------------------
+# The recipe key
+#
+# A fan is only reusable if "is this the same chart" has an honest answer. The
+# command IS the recipe; the key is that command with the two flags that change
+# how you WATCH it taken out.
+# ---------------------------------------------------------------------------
+def test_the_recipe_key_names_the_product_not_the_window():
+    """The key identifies the CHART, not which hours of it you asked for or
+    how fast you watch them. Dropping the window is what lets one long fan be
+    built in pieces and still file under one name — see fan_key."""
+    base = ["/py", "/x/forecast_maps.py", "vort500", "--model", "hrrr"]
+    k = G.fan_key(base + ["--fhr", "0-24/3", "--animate", "--fps", "8"])
+    assert k == "forecast_maps.py vort500 --model hrrr"
+    # Same product, a different slice of it, a different frame rate: one key.
+    assert k == G.fan_key(base + ["--fhr", "24-48/3", "--animate",
+                                  "--fps", "30"])
+    # ...and everything that changes the PICTURE changes the key.
+    for differ in (["--model", "gfs"], ["--sector", "mw"], ["--roads"],
+                   ["--model", "hrrr", "--run", "2026091512"]):
+        other = ["/py", "/x/forecast_maps.py", "vort500"] + differ
+        assert G.fan_key(other + ["--animate"]) != k, differ
+    assert G.fan_key([]) == "" and G.fan_key(["/py"]) == ""
+
+
+def test_the_key_is_read_off_the_command_and_not_kept_beside_it():
+    """The failure this shape exists to prevent has no symptom: a hand-kept
+    tuple that forgets a flag serves a fan of a DIFFERENT chart under the right
+    label, and you still get a picture. So the key is derived, and the deriving
+    is one function both the rota and Generate call."""
+    import inspect
+    src = inspect.getsource(G.WeatherLauncherApp._fcst_anim_spec)
+    assert "fan_key(" in src, "the spec stopped deriving its own key"
