@@ -912,9 +912,24 @@ class ModelBrowser(QWidget):
             self.refresh()
 
     def resizeEvent(self, ev):
+        """Refit the chart when the pane changes size.
+
+        The page listens for its own resize and refits, and that is enough for
+        a drag on the window edge — but it missed a MAXIMIZE, which arrives as
+        one jump, and the chart stayed at the old scale pushed off to one side.
+        The widget is the one that knows for certain it resized, so it says so.
+        Debounced: a window drag is a hundred resize events and each one would
+        be a round trip into the page."""
         super().resizeEvent(ev)
         if self.web is None:
             self._fit()
+            return
+        t = getattr(self, "_refit_timer", None)
+        if t is None:
+            t = self._refit_timer = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._fit)
+        t.start(120)
 
     # -- acting -----------------------------------------------------------
     # The regions this page offers, and what each one is called on the two
