@@ -33432,6 +33432,14 @@ if __name__ == "__main__":
         except Exception:
             pass
     install_qt_excepthook()
+    # The process watches its own memory and, when it runs away, writes
+    # every thread's stack to the log — see fb_memwatch for the afternoon
+    # that made this necessary.
+    try:
+        import fb_memwatch
+        fb_memwatch.start()
+    except Exception as _mw:                                  # noqa: BLE001
+        print(f"memory watch skipped: {_mw}", file=sys.stderr)
     # The boot window already created the QApplication; without it (fb_splash
     # missing or broken) this is the original cold start.
     app = QApplication.instance() or QApplication(sys.argv)
