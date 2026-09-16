@@ -339,8 +339,13 @@ __FB_CORE_JS__
  * ===================================================================== */
 var RATES = [1000, 500, 250, 100, 50];
 var DWELL_MS = 1000;
-var DECODE_WIN_DEFAULT = 10;
-var DECODE_WIN_CHOICES = [4, 10, 20];
+/* The decode window. COD preloads a whole run because its frames are
+   800x600; a proxy of ours is 1600 px and 6.5 MB decoded, so thirty either
+   side is a 400 MB renderer and a slider that never hitches over a
+   3-hourly run — and while the frame on screen is still the 7 MB PNG (no
+   proxy made yet) the window is four, or a fresh fan queues a gigabyte. */
+var DECODE_WIN_DEFAULT = 30;
+var DECODE_WIN_CHOICES = [10, 30, 60];
 var DECODE_WIN_PNG = 4;
 
 var S = {};                 // the state Qt pushed (see FB_SET)
@@ -543,10 +548,19 @@ function drawNow() {
   var s = cvSize();
   var cv = $("cv");
   var ctx = cv.getContext("2d");
+  var f = cur != null ? frames[cur] : null;
+  if (!ready(f)) {
+    /* The LAST picture stays up until the next one has decoded — what a
+       browser does when an <img> changes src, and what COD's page looks
+       like on a product switch: the old chart with "Loading" over it, not
+       a black pane. The map is cleared only when there is nothing to keep
+       (a different extent zeroed natW in FB_SET, or no picture yet). */
+    if (!natW) { ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0); ctx.clearRect(0, 0, s.W, s.H); }
+    paintProgress();
+    return;
+  }
   ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
   ctx.clearRect(0, 0, s.W, s.H);
-  var f = cur != null ? frames[cur] : null;
-  if (!ready(f)) { paintProgress(); return; }
   if (!natW) { natW = f.w; natH = f.h; }
   if (!fitted) { fit(); return; }
   ctx.save();

@@ -1344,3 +1344,50 @@ def test_freshness_is_judged_hour_by_hour(fan, tmp_path):
     assert warm["age"] == min(warm["ages"].values())
     nxt = win._fan_next_piece(spec)
     assert nxt["hours"][0] == hours[0], "the stale hours must be asked for again"
+
+
+def test_a_landing_frame_lights_its_square_before_the_piece_is_done(fan, tmp_path):
+    """COD's grid fills as their server finishes each hour. The fan lane now
+    announces each frame it has placed (ANIM_FRAME, with its proxy already
+    written) and the rota files it at once — so the page lights that square
+    while the rest of the piece is still rendering, instead of the whole
+    piece appearing minutes later."""
+    win, _built = fan
+    spec, _why = win._fcst_anim_spec()
+    d = tmp_path / "preview" / "forecast_maps" / "20260916" / "anim_live"
+    d.mkdir(parents=True)
+    from PyQt6.QtGui import QImage
+    img = QImage(8, 6, QImage.Format.Format_RGB32)
+    img.fill(0x303030)
+    png = d / "frame_001.png"
+    assert img.save(str(png))
+    h = spec["hours"][1]
+
+    class _Proc:
+        def __init__(self, data):
+            self.data = data
+
+        def readAllStandardOutput(self):
+            data, self.data = self.data, b""
+            return data
+
+    win._fan_spec = spec
+    win._fan_proc = object()
+    win._fan_out, win._fan_hours, win._fan_live = [], [], {}
+    try:
+        win._fan_read(_Proc(f"✅ Saved: /x/fcst_gfs_mslp_f{h:03d}_20260916_1200.png\n"
+                            f"ANIM_FRAME 1 {h} {png}\n".encode()))
+        warm = win._fan_lookup(spec["key"])
+        assert warm and warm["hours"] == {h: str(png)}, "the landed hour was not filed"
+        assert warm["skip"] == set(), "the skip list belongs to the finished piece"
+        assert win._fan_hours == [h]
+        st = win.model_browser.payload()
+        assert list(st["built"]) == [str(h)] and st["built"][str(h)].endswith("frame_001.png")
+        # the same line again is not filed twice; a line for a file that is
+        # not there is ignored
+        win._fan_read(_Proc(f"ANIM_FRAME 1 {h} {png}\nANIM_FRAME 2 {spec['hours'][2]} /nowhere.png\n".encode()))
+        assert sorted(win._fan_lookup(spec["key"])["hours"]) == [h]
+    finally:
+        win._fan_proc = None
+        win._fan_spec = None
+        win._fan_live = {}

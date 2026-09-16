@@ -125,7 +125,10 @@ class ModelBrowser(QWidget):
     guarded, so a host without the Products card degrades to an empty page
     rather than failing to build."""
 
-    POLL_MS = 150
+    # The page's picks are polled, not pushed (see the module docstring), so
+    # this is the floor under every click's latency. 60 ms is a frame and a
+    # half; COD's click is a JavaScript handler and has no floor at all.
+    POLL_MS = 60
 
     def __init__(self, owner, parent=None):
         super().__init__(parent)

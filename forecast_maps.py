@@ -4998,6 +4998,38 @@ def _find_ffmpeg():
         return None
 
 
+def _live_frame_move(frames_dir, idx, hour, out_dir, names):
+    """One rendered hour into the animation folder NOW, with its web proxy,
+    announced on a line the fan rota reads:
+
+        ANIM_FRAME <index> <hour> <path>
+
+    The fan rota's lane sets FB_FRAMES_LIVE, and the GUI's model page lights
+    that hour's square as soon as the line arrives instead of when the whole
+    twelve-hour piece lands minutes later — the difference between a grid
+    you can start reading and a dark one (College of DuPage's fills as its
+    server finishes each hour). Numbered by the hour's INDEX in the range,
+    which is what the end-of-run move numbers by too when every hour yields
+    one file; an hour that yielded more than one is left to that move.
+    Returns the frame's path, or None when nothing was moved."""
+    if len(names) != 1:
+        return None
+    src = os.path.join(out_dir, names[0])
+    dst = os.path.join(frames_dir, f"frame_{idx:03d}.png")
+    try:
+        shutil.move(src, dst)
+    except OSError as e:
+        logging.warning(f"F{hour:03d}: could not place frame {idx} ({e})")
+        return None
+    try:
+        import fb_model_web
+        fb_model_web.make_proxies([dst])
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"F{hour:03d}: no web proxy ({e})")
+    print(f"ANIM_FRAME {idx} {hour} {dst}", flush=True)
+    return dst
+
+
 def _finish_animation(frames_dir, frames, fps):
     """Encode the MP4 (when ffmpeg is available) and print the same ANIM_*
     manifest sat.py / meso_wpac.py emit, so the GUI hands the frames to its
@@ -5670,7 +5702,18 @@ def main(argv=None):
         v = (RUN_DT + timedelta(hours=h)) if RUN_DT else None
         return f"{_md()['label']}, valid {v:%a %d %b %HZ}" if v else None
 
-    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label)
+    # LIVE FRAMES for the fan rota (FB_FRAMES_LIVE): each hour moves into the
+    # animation folder as it finishes and is announced, see _live_frame_move.
+    live = animate and bool(os.environ.get("FB_FRAMES_LIVE"))
+    live_moved = {}
+
+    def _live_frame(idx, h, names):
+        dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names)
+        if dst:
+            live_moved[idx] = dst
+
+    made = wm.render_hours(hours, _set_hour, _dispatch, _out_for, _valid_label,
+                           on_frame=_live_frame if live else None)
 
     if animate:
         # Assemble in HOUR order, never completion order. MOVE, not copy:
@@ -5678,8 +5721,16 @@ def main(argv=None):
         # would otherwise pile up in output/ as duplicates of every frame.
         for i, h in enumerate(hours):
             sdir = _out_for(i)
-            for fn in made.get(i, []):
-                dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
+            if i in live_moved:
+                frames.append(live_moved[i])     # already in place, announced
+            for k, fn in enumerate([] if i in live_moved else made.get(i, [])):
+                if live:
+                    # by hour index, the way the live move numbers, so the
+                    # two paths can never hand one number to two hours
+                    name = f"frame_{i:03d}.png" if k == 0 else f"frame_{i:03d}_{k}.png"
+                else:
+                    name = f"frame_{len(frames):03d}.png"
+                dst = os.path.join(frames_dir, name)
                 shutil.move(os.path.join(sdir, fn), dst)
                 frames.append(dst)
             # Sidecars (e.g. .geo.json click-inspect georefs) go where they

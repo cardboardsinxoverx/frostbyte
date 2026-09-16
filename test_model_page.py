@@ -353,7 +353,11 @@ def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path)
       flush();
       E('fh12').dispatch('click', {});
       W.FB_PLAY(true);
+      r.settle();
+      const ops0 = r.ops('cv').length;
       W.FB_SET(NEXT.other);
+      r.settle();                           // the draw that follows the switch
+      const clears = r.ops('cv').slice(ops0).filter(o => o.op === 'clearRect').length;
       const s = S();
       const gen = r.el('genhour').textContent;
       const sel = E('prod-500_mb_Vorticity').classList.contains('selected');
@@ -363,9 +367,11 @@ def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path)
       const s3 = S();
       console.log(JSON.stringify({hour: s.hour, playing: s.playing, resume: s.resume, built: s.built,
                                   openGroup: s.openGroup, head: E('hourhead').textContent,
-                                  gen, sel,
+                                  gen, sel, clears,
                                   playing2: s2.playing, hour3: s3.hour, playing3: s3.playing}));
     """, tmp_path, next_state={"other": other, "far": far})
+    assert got["clears"] == 0, \
+        "the last picture must stay up until the new product's frame has decoded"
     assert got["hour"] == 12, "the hour on screen is in the new fan too; it must not fall to its first"
     assert got["playing"] is False and got["resume"] is True, \
         "a product change pauses the loop until the new frame is there"
@@ -585,7 +591,7 @@ def test_only_a_window_of_frames_stays_decoded(page, tmp_path):
                                   hi1: Math.max(...s1.decoded), built: s1.built.length}));
     """, tmp_path, next_state=big)
     assert got["built"] == 129
-    assert got["eff"] == got["win"] == 10, "proxy frames get the full window"
+    assert got["eff"] == got["win"] == 30, "proxy frames get the full window"
     assert got["n0"] <= 2 * got["win"] + 2, "the whole fan was decoded at once"
     assert got["hour1"] == 60
     assert got["n1"] <= 2 * got["win"] + 2, "stepping leaked decoded frames behind it"
@@ -606,7 +612,7 @@ def test_a_png_on_screen_shrinks_the_window_to_four(page, tmp_path):
       const s = S();
       console.log(JSON.stringify({win: s.decodeWin, eff: s.effectiveWin, n: s.decoded.length}));
     """, tmp_path, next_state=raw)
-    assert got["win"] == 10 and got["eff"] == 4
+    assert got["win"] == 30 and got["eff"] == 4
     assert got["n"] <= 2 * 4 + 2, "PNG frames were decoded ten deep"
 
 
@@ -641,7 +647,7 @@ def test_frames_are_owned_as_bitmaps_and_closed_when_they_leave_the_window(page,
     assert got["draws"] >= 1, "the bitmap never reached the canvas"
     assert got["closed"] >= 1 and got["early"] >= 1, \
         "frames that left the window kept their bitmaps"
-    assert got["n1"] <= 2 * 10 + 2 and got["hour1"] == 60
+    assert got["n1"] <= 2 * 30 + 2 and got["hour1"] == 60
 
 
 # ---------------------------------------------------------------------------

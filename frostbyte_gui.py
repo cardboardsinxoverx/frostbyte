@@ -16257,6 +16257,12 @@ class WeatherLauncherApp(QMainWindow):
         # per-piece video, and the encode was a minute of CPU and 20 MB of
         # disk beside every twelve frames (forecast_maps honors the flag).
         env["FB_NO_MP4"] = "1"
+        # ...and LIVE FRAMES: the engine moves each hour into place as it
+        # finishes and says so (ANIM_FRAME lines, forecast_maps
+        # _live_frame_move); _fan_read files each one and the page lights
+        # its square then, not when the piece lands minutes later.
+        env["FB_FRAMES_LIVE"] = "1"
+        self._fan_live = {}
         _start_lane(proc, cmd[0], cmd[1:], env=env)
         self._fan_watchdog(proc, spec)
         logging.info("fan rota: pre-building %s (%d frames)",
@@ -16298,6 +16304,48 @@ class WeatherLauncherApp(QMainWindow):
             h = int(h)
             if h not in seen:
                 seen.append(h)
+        # A frame in place, announced: file it now. The end-of-run
+        # registration (_fan_done) files the piece again in full, with the
+        # hours the model declined; this is what the grid shows meanwhile.
+        spec = getattr(self, "_fan_spec", None)
+        live = getattr(self, "_fan_live", None)
+        if live is None:
+            live = self._fan_live = {}
+        landed = False
+        for m in re.finditer(r"^ANIM_FRAME (\d+) (\d+) (.+)$", chunk, re.M):
+            hour, path = int(m.group(2)), m.group(3).strip()
+            if not spec or live.get(hour) == path or not os.path.isfile(path):
+                continue
+            live[hour] = path
+            self._fan_register_live(spec["key"], hour, path,
+                                    spec.get("fps", 8))
+            landed = True
+        if landed:
+            page = getattr(self, "model_browser", None)
+            if page is not None:
+                page.refresh()
+
+    def _fan_register_live(self, key, hour, path, fps=8):
+        """File ONE landed hour of a fan under its key, stamped now — the
+        per-frame half of _fan_register, for a piece still rendering. The
+        skip list is not touched: which hours the model declined is only
+        known when the piece is done."""
+        idx = self._fan_index()
+        rec = idx.get(key) if isinstance(idx.get(key), dict) else {}
+        hours = dict(rec.get("hours") or {})
+        stamps = {str(k): float(v) for k, v in
+                  (rec.get("stamps") or {}).items()}
+        now_ = time.time()
+        hours[str(int(hour))] = str(path)
+        stamps[str(int(hour))] = now_
+        idx[key] = {**rec, "hours": hours, "stamps": stamps, "built": now_,
+                    "fps": int(fps or 8), "skip": list(rec.get("skip") or [])}
+        try:
+            os.makedirs(PREVIEW_ROOT, exist_ok=True)
+            with open(self._fan_index_path(), "w", encoding="utf-8") as f:
+                json.dump(idx, f)
+        except OSError as e:                                 # noqa: BLE001
+            logging.warning("fan rota: could not file F%03d (%s)", hour, e)
 
     def _fan_watchdog(self, proc, spec):
         """Kill a fan lane that has hung. The kill's own finished signal books
@@ -16322,6 +16370,7 @@ class WeatherLauncherApp(QMainWindow):
         self._fan_spec = None
         self._fan_out = []
         self._fan_hours = []
+        self._fan_live = {}
         if proc is not None:
             try:
                 proc.deleteLater()

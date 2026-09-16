@@ -1,0 +1,101 @@
+"""Live frames: a fan's hours reach the model page one by one, as rendered.
+
+Evan, 2026-09-16, after the page was fixed: "it just takes stuff a while to
+load after being selected. what makes college of dupage's page load faster?"
+Part of the answer is that COD's grid fills as their server finishes each
+hour. Ours filed a twelve-hour piece only when its last hour was done — a
+dark grid for minutes — and made the web proxy of each frame in a lane
+AFTER the piece landed, so the page decoded 7 MB PNGs meanwhile.
+
+What this pins: weather_maps.render_hours tells the caller about each frame
+the moment it exists; forecast_maps moves that frame into the animation
+folder, writes its proxy and announces it on an ANIM_FRAME line; the rota
+files that line as it arrives (test_meso_products_layout covers the GUI
+half). Engine-only here — no launcher, no lane.
+"""
+import os
+
+import pytest
+from PIL import Image
+
+
+def _png(path, w=64, h=40):
+    Image.new("RGB", (w, h), (30, 40, 50)).save(path)
+
+
+def test_render_hours_reports_each_frame_as_it_lands(tmp_path, monkeypatch):
+    import weather_maps as wm
+    monkeypatch.setenv("FROSTBYTE_FRAME_WORKERS", "1")   # the sequential path
+    seen = []
+    hours = [0, 3, 6]
+
+    def set_hour(h):
+        set_hour.h = h
+
+    def dispatch():
+        _png(os.path.join(wm.OUTPUT_DIR, f"fcst_gfs_mslp_f{set_hour.h:03d}.png"))
+
+    def out_for(i):
+        return str(tmp_path / f".stage-{i:03d}")
+
+    def on_frame(idx, h, names):
+        seen.append((idx, h, names, os.path.exists(os.path.join(out_for(idx), names[0]))))
+
+    made = wm.render_hours(hours, set_hour, dispatch, out_for, on_frame=on_frame)
+    assert sorted(made) == [0, 1, 2]
+    assert [(i, h) for i, h, _n, _e in seen] == [(0, 0), (1, 3), (2, 6)]
+    assert all(e for _i, _h, _n, e in seen), "the hook fired before the frame existed"
+    assert seen[1][2] == ["fcst_gfs_mslp_f003.png"]
+
+
+def test_a_landed_hour_is_moved_proxied_and_announced(tmp_path, capsys):
+    import forecast_maps as fm
+    import fb_model_web
+    frames_dir = tmp_path / "anim_fcst_gfs_mslp_20260916120000"
+    stage = tmp_path / ".stage-004"
+    frames_dir.mkdir()
+    stage.mkdir()
+    _png(stage / "fcst_gfs_mslp_f012_20260916_1200.png", 3600 // 4, 2304 // 4)
+
+    dst = fm._live_frame_move(str(frames_dir), 4, 12, str(stage),
+                              ["fcst_gfs_mslp_f012_20260916_1200.png"])
+    assert dst == str(frames_dir / "frame_004.png"), "numbered by the hour's index"
+    assert os.path.exists(dst) and not os.path.exists(stage / "fcst_gfs_mslp_f012_20260916_1200.png")
+    assert fb_model_web.has_proxy(dst), "the web proxy must exist before the page hears of the frame"
+    out = capsys.readouterr().out.splitlines()
+    assert f"ANIM_FRAME 4 12 {dst}" in out
+
+    # an hour that yielded two files is left to the end-of-run move
+    _png(stage / "a.png"); _png(stage / "b.png")
+    assert fm._live_frame_move(str(frames_dir), 5, 15, str(stage), ["a.png", "b.png"]) is None
+    assert os.path.exists(stage / "a.png")
+
+
+def test_the_fan_lane_asks_for_live_frames():
+    """The rota's lane sets the switch; a person's own --animate keeps the
+    numbering it always had (see forecast_maps' end-of-run move)."""
+    import inspect
+    import frostbyte_gui as G
+    src = inspect.getsource(G.WeatherLauncherApp._fan_build)
+    assert 'env["FB_FRAMES_LIVE"] = "1"' in src
+    src = inspect.getsource(G.WeatherLauncherApp._fan_read)
+    assert "ANIM_FRAME" in src and "_fan_register_live" in src
+
+
+@pytest.mark.parametrize("names", [["only.png"]])
+def test_live_numbering_matches_the_end_of_run_move(tmp_path, names):
+    """When every hour yields one file the live path and the end-of-run move
+    agree on the name: frame_<index>.png. A gap (an hour the model declined)
+    stays a gap rather than shifting every later frame onto the wrong hour —
+    the rota pairs names with the hours the engine reported, in order."""
+    import forecast_maps as fm
+    frames_dir = tmp_path / "anim"
+    frames_dir.mkdir()
+    for idx in (0, 2):                      # hour index 1 never came back
+        stage = tmp_path / f".stage-{idx:03d}"
+        stage.mkdir()
+        _png(stage / names[0])
+        assert fm._live_frame_move(str(frames_dir), idx, idx * 3, str(stage), names) \
+            == str(frames_dir / f"frame_{idx:03d}.png")
+    assert sorted(os.listdir(frames_dir)) == \
+        ["frame_000.png", "frame_000.web.jpg", "frame_002.png", "frame_002.web.jpg"]

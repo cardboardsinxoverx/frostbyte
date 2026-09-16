@@ -706,8 +706,14 @@ def _render_frame_job(job):
     return idx, h, names, (cap.getvalue() if capture else '')
 
 
-def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None):
+def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
+                 on_frame=None):
     """Render every hour in ``hours``, several at once where fork allows.
+    ``on_frame(index, hour, names)``, when given, is called in THIS process
+    the moment a frame's files exist — before the next one lands — so a
+    caller can move it into place and say so while the rest still render.
+    College of DuPage's grid lights hour by hour for that reason; a fan that
+    only appears when its last hour is done is a dark grid for minutes.
 
     ``set_hour(h)`` installs the caller's per-frame state (its FHR/VALID_DT
     globals, the ICON valid time); ``dispatch()`` renders the current product;
@@ -751,6 +757,11 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None):
         if log:
             sys.stdout.write(log)
             sys.stdout.flush()
+        if on_frame is not None:
+            try:
+                on_frame(idx, h, list(names))
+            except Exception as e:                            # noqa: BLE001
+                logging.warning(f"frame hook failed for F{h:03d}: {e}")
 
     try:
         _header(hours[0])
