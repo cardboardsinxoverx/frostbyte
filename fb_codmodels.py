@@ -67,6 +67,32 @@ MODEL_GROUPS = (
 )
 
 
+class RunCombo(QComboBox):
+    """The run picker, which lists the model's posted cycles when you open it.
+
+    NEXLAB's "Select Run" names a cycle and its completeness because the answer
+    to "why does this look wrong" is often "you are reading the 06Z when the
+    12Z is up". The Products card has had this control for a long time behind a
+    ⟳ button; what it did not have is anyone pressing it, because a picker that
+    reads "Latest" and nothing else does not look like it has a list in it.
+
+    So the list is fetched when the popup OPENS, not on every model change: it
+    is a subprocess and a NOMADS listing, and paying for that each time someone
+    clicks a model would be a rota nobody asked for. Once per model per
+    session, on the click that is actually asking to see the cycles."""
+
+    def __init__(self, on_open, parent=None):
+        super().__init__(parent)
+        self._on_open = on_open
+
+    def showPopup(self):
+        try:
+            self._on_open()
+        except Exception:                                     # noqa: BLE001
+            pass
+        super().showPopup()
+
+
 class HourBar(QWidget):
     """The sliding bar, College of DuPage's own: drag along the run.
 
@@ -353,9 +379,41 @@ class ModelBrowser(QWidget):
         v.addWidget(rrow)
 
         self.model_lab = self._readout(v, "Select Model", "—")
-        self.run_lab = self._readout(v, "Select Run", "—")
-        self._fcst_only = [self.model_lab.parentWidget(),
-                           self.run_lab.parentWidget()]
+
+        runw = QWidget()
+        rh2 = QHBoxLayout(runw)
+        rh2.setContentsMargins(6, 2, 6, 4)
+        rh2.setSpacing(4)
+        rcap = QLabel("Select Run")
+        rcap.setObjectName("Muted")
+        rh2.addWidget(rcap)
+        self.run_cb = RunCombo(self._load_runs)
+        self.run_cb.setMinimumWidth(0)
+        self.run_cb.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.run_cb.setMinimumContentsLength(6)
+        self.run_cb.setToolTip(
+            "Which posted cycle to read. Open it and the model's cycles are "
+            "listed — Latest lets each product pick the newest run its own "
+            "feed carries.\n\n"
+            "A cycle marked 'imagery/precip only' is up at NCEP but has not "
+            "reached UCAR's feed yet, which lags about an hour: simulated "
+            "radar/satellite, smoke and precip totals can draw it, upper-air "
+            "and parcel charts cannot.\n\n"
+            "Pinning a run is part of the recipe, so the fan rota builds THAT "
+            "cycle's hours; forecast_maps takes --run, which is why this is "
+            "CONUS only.")
+        self._run_tip = self.run_cb.toolTip()
+        self.run_cb.currentTextChanged.connect(self._pick_run)
+        rh2.addWidget(self.run_cb, 1)
+        self.run_btn = QPushButton("\u21bb")
+        self.run_btn.setFixedWidth(26)
+        self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.run_btn.setToolTip("List this model's posted cycles again.")
+        self.run_btn.clicked.connect(lambda: self._load_runs(force=True))
+        rh2.addWidget(self.run_btn)
+        v.addWidget(runw)
+        self._fcst_only = [self.model_lab.parentWidget(), runw]
         v.addWidget(rail, 1)
         # ONE Generate, at the foot of the one picker.
         self.gen_btn = QPushButton("Generate")
@@ -676,12 +734,7 @@ class ModelBrowser(QWidget):
             b.setChecked(name == model)
             b.setEnabled(getattr(owner, "fcst_model", None) is None
                          or owner.fcst_model.isEnabled())
-        run = getattr(owner, "fcst_run", None)
-        region = getattr(owner, "fcst_region", None)
-        self.run_lab.setText(self._elide_to(
-            self.run_lab,
-            f"{run.currentText() if run is not None else 'Latest'}"
-            f" · {region.currentText() if region is not None else ''}"))
+        self._sync_runs()
         self._sync_params()
         if fcst:
             self._sync_hours()
@@ -1004,10 +1057,68 @@ class ModelBrowser(QWidget):
         if callable(run):
             run()
 
+    def _load_runs(self, force=False):
+        """Ask the launcher to list this model's cycles, once per model unless
+        ⟳ says otherwise. The owner does the work off the UI thread and fills
+        its own combo; this page mirrors that combo when it lands."""
+        owner = self._owner
+        cb = getattr(owner, "fcst_run", None)
+        if cb is None or not cb.isEnabled():
+            return
+        model = owner.fcst_model.currentText()
+        if not force and getattr(self, "_runs_for", None) == model:
+            return
+        self._runs_for = model
+        fn = getattr(owner, "on_refresh_runs", None)
+        if callable(fn):
+            fn()
+
+    def _pick_run(self, text):
+        """A cycle picked here is a cycle pinned on the card — and a different
+        recipe, so the rota re-aims at it rather than going on filling the run
+        you just left."""
+        cb = getattr(self._owner, "fcst_run", None)
+        if cb is None or not text or cb.currentText() == text:
+            return
+        i = cb.findText(text)
+        if i < 0:
+            return
+        cb.setCurrentIndex(i)
+        self._aim()
+        self.refresh()
+
+    def _sync_runs(self):
+        """Mirror the card's run combo — its items and its pick. It is filled
+        asynchronously (a subprocess listing NOMADS), so this is re-read on
+        every refresh rather than wired to one signal."""
+        cb = getattr(self._owner, "fcst_run", None)
+        if cb is None:
+            return
+        want = [cb.itemText(i) for i in range(cb.count())]
+        have = [self.run_cb.itemText(i) for i in range(self.run_cb.count())]
+        self.run_cb.blockSignals(True)
+        if want != have:
+            self.run_cb.clear()
+            self.run_cb.addItems(want)
+        self.run_cb.setCurrentText(cb.currentText())
+        self.run_cb.blockSignals(False)
+        on = cb.isEnabled()
+        self.run_cb.setEnabled(on)
+        self.run_btn.setEnabled(on)
+        # OCONUS and the whole planet read the latest cycle their own feed
+        # has: forecast_maps owns --run and the adapters do not take it. The
+        # full tooltip is kept rather than overwritten, or a trip through one
+        # OCONUS region leaves CONUS wearing the OCONUS explanation for ever.
+        self.run_cb.setToolTip(
+            self._run_tip if on else
+            "Cycles are a CONUS-engine choice — every other region reads the "
+            "latest run its own feed carries.")
+
     def _pick_model(self, name):
         cb = getattr(self._owner, "fcst_model", None)
         if cb is not None and cb.isEnabled():
             cb.setCurrentText(name)
+        self._runs_for = None        # a different model, a different cycle list
         self._aim()
         self.refresh()
 

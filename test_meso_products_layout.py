@@ -995,3 +995,87 @@ def test_the_bar_sets_no_floor_for_the_window(app):
     assert bar.minimumWidth() == 0
     assert bar.minimumSizeHint().width() <= 1
     assert bar.sizeHint().width() > 200, "…but it should still PREFER to be wide"
+
+
+# ---------------------------------------------------------------------------
+# Picking a model RUN
+# ---------------------------------------------------------------------------
+def test_the_run_picker_pins_a_cycle_and_changes_the_recipe(page):
+    """Evan, 2026-09-16: "I'd like to be able to select different model runs
+    like I can in other parts of the app."
+
+    The card has had this control behind a ⟳ for a long time; the page showed
+    the run as a READ-ONLY line. It is a picker now, mirroring the card's combo
+    — one run state, not two — and a pinned cycle is part of the recipe, so the
+    rota builds THAT cycle's hours rather than going on filling the last one."""
+    win, mb = page
+    win.fcst_region.setCurrentText("CONUS")
+    mb.refresh()
+    assert mb.run_cb.isEnabled()
+
+    # The launcher fills its combo off the UI thread; stand in for the landing.
+    win._fcst_run_stamps = {"06Z Tue 15 Sep": "2026091506",
+                            "00Z Tue 15 Sep": "2026091500"}
+    win.fcst_run.blockSignals(True)
+    win.fcst_run.clear()
+    win.fcst_run.addItems(["Latest", "06Z Tue 15 Sep", "00Z Tue 15 Sep"])
+    win.fcst_run.blockSignals(False)
+    mb.refresh()
+    assert [mb.run_cb.itemText(i) for i in range(mb.run_cb.count())] == \
+        ["Latest", "06Z Tue 15 Sep", "00Z Tue 15 Sep"]
+
+    before = win._fcst_anim_spec()[0]["key"]
+    mb._pick_run("06Z Tue 15 Sep")
+    assert win.fcst_run.currentText() == "06Z Tue 15 Sep", \
+        "picking on the page did not pin the cycle on the card"
+    spec, _why = win._fcst_anim_spec()
+    assert spec["key"] != before, "a pinned cycle is not part of the recipe"
+    cmd = spec["command"]
+    assert cmd[cmd.index("--run") + 1] == "2026091506"
+
+
+def test_cycles_are_a_conus_choice_and_say_so_elsewhere(page):
+    """forecast_maps owns --run; the OCONUS adapters do not take it, so every
+    other region reads the latest run its own feed carries."""
+    win, mb = page
+    win.fcst_region.setCurrentText("CONUS")
+    mb.refresh()
+    full = mb.run_cb.toolTip()
+    assert "posted cycle" in full
+
+    win.fcst_region.setCurrentText("GLOBAL")
+    mb.refresh()
+    assert not mb.run_cb.isEnabled()
+    assert "CONUS-engine choice" in mb.run_cb.toolTip()
+
+    # ...and the real explanation comes back, rather than the row keeping the
+    # OCONUS one for ever.
+    win.fcst_region.setCurrentText("CONUS")
+    mb.refresh()
+    assert mb.run_cb.isEnabled()
+    assert mb.run_cb.toolTip() == full
+
+
+def test_the_cycle_list_is_fetched_when_you_open_it_not_on_every_click(page,
+                                                                      monkeypatch):
+    """Listing cycles is a subprocess and a NOMADS read. Paying for that on
+    every model click would be a rota nobody asked for; paying for it on the
+    click that is actually asking to SEE the cycles is the whole cost."""
+    win, mb = page
+    win.fcst_region.setCurrentText("CONUS")
+    calls = []
+    monkeypatch.setattr(win, "on_refresh_runs", lambda: calls.append(1),
+                        raising=False)
+    mb._runs_for = None
+    mb._load_runs()
+    assert len(calls) == 1
+    mb._load_runs()
+    assert len(calls) == 1, "it listed the same model's cycles twice"
+    mb._load_runs(force=True)
+    assert len(calls) == 2, "⟳ must always go and look again"
+
+    # A different model has a different cycle list.
+    mb._pick_model("NAM")
+    mb._load_runs()
+    assert len(calls) == 3
+    mb._pick_model("GFS")
