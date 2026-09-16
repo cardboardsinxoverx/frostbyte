@@ -3579,3 +3579,161 @@ def test_the_hook_takes_a_whole_pin_or_none(gibbous_page):
     c = _ask_page(gibbous_page, {"t": GIBBOUS_T, "lat": KATL[0], "lon": KATL[1],
                                  "mode": "horizon"})
     assert abs(c["observer"]["lat"] - KATL[0]) < 1e-6 and c["failed"] == []
+
+
+# ---------------------------------------------------------------------------
+# THE COLUMN BESIDE THE SKY, under the engine the GUI actually runs.
+#
+# Everything above drives the page through fb_headless.js, which has no CSS
+# and hands every element the same box, so none of it can see a layout.
+# Docked in the Space & Astro tab the page is about 1546 x 640, and there the
+# observer line, a fixed 330-pixel globe and the upstream panel asked the
+# right-hand column for 550 of its 500 pixels: the panel ran out of the
+# bottom and painted over the rail's now/play buttons and the footer (Evan,
+# 2026-09-16: "really messy and jumbled up"). These load a baked page into an
+# offscreen QtWebEngine and measure the boxes -- in a subprocess, so no
+# QApplication or web process outlives the test.
+# ---------------------------------------------------------------------------
+DOCKED = (1546, 640)
+
+_COLUMN_DRIVER = r'''
+import json, os, sys
+try:
+    from PyQt6.QtWebEngineWidgets import QWebEngineView    # before QApplication
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtCore import QUrl, QTimer, QEventLoop
+except Exception as e:                                      # noqa: BLE001
+    print("no QtWebEngine: %s" % e)
+    sys.exit(77)
+
+page, width, height = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+asks = json.loads(sys.argv[4])
+app = QApplication(["fb-column"])
+view = QWebEngineView()
+view.resize(width, height)
+view.show()
+
+
+def spin(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def js(code):
+    got, loop = {}, QEventLoop()
+
+    def done(v):
+        got["v"] = v
+        loop.quit()
+    view.page().runJavaScript(code, done)
+    QTimer.singleShot(20000, loop.quit)
+    loop.exec()
+    return got.get("v")
+
+
+# One measurement, taken in the SAME call as the ask before it: a globe
+# drawn at the box it had before the ask shows up here as a canvas whose
+# backing store disagrees with its box.
+MEASURE = """(function () {
+  function box(id) {
+    var r = document.getElementById(id).getBoundingClientRect();
+    return {top: r.top, bottom: r.bottom, height: r.height};
+  }
+  var pane = document.getElementById("earthpane");
+  var cv = document.getElementById("earthcv"), cr = cv.getBoundingClientRect();
+  return JSON.stringify({
+    pane: box("earthpane"), rail: box("rail"), where: box("where"),
+    earth: box("earthwrap"), wind: box("wind"), card: box("card"),
+    scroll: pane.scrollHeight - pane.clientHeight,
+    overflow: getComputedStyle(pane).overflowY,
+    eclipse: getComputedStyle(document.getElementById("eclipse")).display,
+    canvas: [cv.width, cv.height],
+    canvasBox: [Math.round(cr.width * devicePixelRatio),
+                Math.round(cr.height * devicePixelRatio)]});
+})()"""
+
+view.load(QUrl.fromLocalFile(os.path.abspath(page)))
+for _ in range(400):
+    spin(50)
+    if js("!!(window.FB_SKY && document.getElementById('wind').innerHTML)"):
+        break
+else:
+    print("the page never came up")
+    sys.exit(3)
+spin(500)                  # the first frame, and the observers after it
+print("COLUMN " + json.dumps([json.loads(js(a + ";" + MEASURE)) for a in asks]))
+'''
+
+
+def _column(page, asks, size=DOCKED):
+    """Load `page` at `size` in an offscreen QtWebEngine, run each JS ask in
+    turn on the one page, and return the column's boxes after each."""
+    import sys
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    env.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
+    run = subprocess.run(
+        [sys.executable, "-c", _COLUMN_DRIVER, str(page), str(size[0]),
+         str(size[1]), json.dumps(asks)],
+        capture_output=True, text=True, timeout=180, env=env)
+    if run.returncode == 77:
+        pytest.skip(run.stdout.strip())
+    lines = [ln for ln in run.stdout.splitlines() if ln.startswith("COLUMN ")]
+    assert run.returncode == 0 and lines, (run.returncode, run.stdout[-2000:],
+                                           run.stderr[-2000:])
+    return json.loads(lines[-1][len("COLUMN "):])
+
+
+def _upstream(pay, observer):
+    """A payload with a known L1 reading and the longest verdict the panel
+    writes, so the column is measured at its tallest ordinary height rather
+    than at whatever the feed happened to say on the day of the run."""
+    pay = dict(pay)
+    pay["observer"] = observer
+    pay["wind"] = {"bz": 2.7, "bt": 5.2, "speed": 527.0, "density": 4.6,
+                   "trend": 0.48, "lead_min": 43,
+                   "measured": "16 Sep 2232Z", "arrives": "16 Sep 2315Z"}
+    return pay
+
+
+def test_the_upstream_panel_stays_in_its_column(tmp_path, sky_at):
+    """Docked, all of the upstream panel is inside the column and above the
+    rail without anything having to scroll, the card keeps a box to answer a
+    click in, and dragging the pin off a named station does not move the
+    globe under the pointer doing the dragging -- the observer line used to
+    go from three rows to one on the first drag."""
+    page = _emit_sky(tmp_path, _upstream(
+        sky_at(SKY_SEP12),
+        {"lat": 34.12, "lon": -84.85, "label": "KVPC (Cartersville Airport)"}))
+    home, pin = _column(page, ["", "FB_SKY({lat: 64.13, lon: -21.9})"])
+    for got in (home, pin):
+        assert got["wind"]["bottom"] <= got["pane"]["bottom"] + 0.5, got
+        assert got["pane"]["bottom"] <= got["rail"]["top"] + 0.5, got
+        assert got["scroll"] <= 1, got
+        assert got["overflow"] in ("auto", "scroll", "hidden"), got
+        assert got["card"]["height"] >= 90, got
+        assert got["canvas"] == got["canvasBox"], got
+    assert pin["where"]["height"] == home["where"]["height"], (home, pin)
+    assert pin["earth"] == home["earth"], (home, pin)
+
+
+def test_the_globe_gives_way_to_an_eclipse_note_and_stays_round(tmp_path,
+                                                                sky_at):
+    """The eclipse note takes its height from the globe, and it appears in
+    the middle of a redraw. Drawn before the note was laid out, the earth
+    kept the box it had a moment earlier and the browser squashed it into
+    the new one -- on a paused page, for good."""
+    page = _emit_sky(tmp_path, _upstream(
+        sky_at(TSE_2027),
+        {"lat": TOTALITY[0], "lon": TOTALITY[1], "label": "Luxor"}))
+    before, during, after = _column(page, [
+        "FB_SKY({t: %d})" % (TSE_T - 4 * 3600),
+        "FB_SKY({t: %d})" % TSE_T,
+        "FB_SKY({t: %d})" % (TSE_T - 4 * 3600)])
+    assert (before["eclipse"], during["eclipse"], after["eclipse"]) == \
+        ("none", "block", "none"), (before, during, after)
+    assert during["earth"]["height"] < before["earth"]["height"], (before, during)
+    for got in (before, during, after):
+        assert got["canvas"] == got["canvasBox"], got
+        assert got["pane"]["bottom"] <= got["rail"]["top"] + 0.5, got
+        assert got["overflow"] in ("auto", "scroll", "hidden"), got

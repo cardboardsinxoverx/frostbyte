@@ -39,43 +39,72 @@ main{position:relative}
      cursor:grab; overflow:hidden}
 #sky.drag{cursor:grabbing}
 #sky canvas{position:absolute; inset:0; width:100%; height:100%}
+/* THE COLUMN HAS A HEIGHT BUDGET, and it is spent in order. Docked in the
+   Space & Astro tab the page gets about 500 pixels between the toolbar and
+   the rail, and the observer line, a 330-pixel globe and the upstream panel
+   asked for 550 of them: the panel ran out of the bottom of the column and
+   painted itself over the rail's buttons and the footer, and the card under
+   it -- where a click on the sky puts its details -- got no room at all.
+
+   So the globe gives way first. It is drawn from whatever box it is handed
+   (drawEarth and the pin both work off 0.42 x the short side), and a pin
+   can still be dropped on a 160-pixel earth. The upstream panel never gives
+   way, and the card keeps a box big enough to answer a click in. Below all
+   three floors the column scrolls: nothing in it draws outside it again. */
 #earthpane{
   flex:0 0 330px; display:flex; flex-direction:column;
   background:#0a1119; border-left:1px solid var(--rule); min-width:0;
+  min-height:0; overflow-x:hidden; overflow-y:auto;
+  scrollbar-width:thin; scrollbar-color:var(--rule) transparent;
 }
-#earthwrap{position:relative; height:330px; flex:0 0 auto; cursor:crosshair}
+#earthwrap{position:relative; flex:0 1 330px; min-height:160px;
+           cursor:crosshair}
 #earthwrap canvas{position:absolute; inset:0; width:100%; height:100%}
+/* TWO ROWS, WHOEVER THE OBSERVER IS: the label and the Sun on top, the place
+   under them. Left to wrap, a named station took three rows and a dropped
+   pin took one, so the first drag off the station pulled the globe fifty
+   pixels up under the pointer that was dragging it. A name too long for
+   the row loses its tail, never the coordinates. */
 #where{
-  padding:6px 10px; font-size:11.5px; color:var(--dim);
-  border-bottom:1px solid var(--rule); display:flex; gap:8px;
+  flex:0 0 auto; padding:6px 10px; font-size:11.5px; color:var(--dim);
+  border-bottom:1px solid var(--rule); display:flex; gap:1px 8px;
   align-items:center; flex-wrap:wrap;
 }
 #where b{color:var(--ink); font-variant-numeric:tabular-nums}
-#card{flex:1 1 auto; overflow-y:auto; padding:8px 10px}
+#obs{order:1; flex:1 0 100%; display:flex; min-width:0; white-space:nowrap}
+#obs .nm{min-width:0; overflow:hidden; text-overflow:ellipsis;
+         margin-right:.5em}
+#obs .ll{flex:0 0 auto}
+#card{flex:1 1 0; min-height:96px; overflow-y:auto; padding:8px 10px;
+      scrollbar-width:thin; scrollbar-color:var(--rule) transparent}
 /* ---------- what is still upstream ---------- */
 #wind{
-  border-top:1px solid var(--rule); padding:7px 10px; font-size:11.5px;
-  background:rgba(0,0,0,.18);
+  flex:0 0 auto; border-top:1px solid var(--rule); padding:7px 10px;
+  font-size:11.5px; background:rgba(0,0,0,.18);
 }
 #wind h4{margin:0 0 3px; font-size:10.5px; letter-spacing:.6px;
   text-transform:uppercase; color:var(--dim); font-weight:600}
-#wind .verdict{font-weight:700; font-size:12.5px; margin-bottom:3px}
+#wind .verdict{font-weight:700; font-size:12.5px; margin-bottom:3px;
+  text-wrap:balance}
 #wind .nums{display:flex; flex-wrap:wrap; gap:2px 12px; color:var(--dim);
   font-variant-numeric:tabular-nums}
 #wind .nums b{color:var(--ink); font-weight:700}
 #wind .when{color:var(--faint); margin-top:3px; font-size:10.5px}
+/* a line too long for the column breaks between its two instants, not
+   inside one of them */
+#wind .when span{white-space:nowrap}
 /* THE ECLIPSE CALLOUT. Hidden the other 99.9% of the time, and loud when
    it is not: an eclipse is the one thing on this page that is worth
    interrupting somebody for, and it is also the one thing they will not
    find by looking at a 30-pixel disc on a 27-degree field. */
 #eclipse{
-  display:none; border-top:1px solid var(--rule); padding:7px 10px;
-  font-size:11.5px; background:rgba(120,52,16,.26);
+  display:none; flex:0 0 auto; border-top:1px solid var(--rule);
+  padding:7px 10px; font-size:11.5px; background:rgba(120,52,16,.26);
 }
 #eclipse h4{margin:0 0 3px; font-size:10.5px; letter-spacing:.6px;
   text-transform:uppercase; color:#E9B98A; font-weight:600}
 #eclipse .verdict{font-weight:700; font-size:12.5px; color:#FFD9A8;
-  margin-bottom:3px}
+  margin-bottom:3px; text-wrap:balance}
 #eclipse .nums{display:flex; flex-wrap:wrap; gap:2px 12px; color:var(--dim);
   font-variant-numeric:tabular-nums}
 #eclipse .nums b{color:var(--ink); font-weight:700}
@@ -130,7 +159,7 @@ main{position:relative}
 @media (max-width:1080px){
   #earthpane{flex:0 0 auto; max-height:50%; border-left:none;
              border-top:1px solid var(--rule)}
-  #earthwrap{height:210px}
+  #earthwrap{flex-basis:210px}
   #sky{min-height:320px}
 }
 </style>
@@ -5168,8 +5197,10 @@ function renderWind() {
       (tr === null || tr === undefined ? "—"
         : "<b>" + tr.toFixed(2) + "×</b> the hour") + "</span>" +
     "</div>" +
-    '<div class="when">measured at L1 ' + FB.esc(w.measured || "?") +
-    (w.arrives ? " · reaches Earth " + FB.esc(w.arrives) : "") + "</div>";
+    '<div class="when"><span>measured at L1 ' + FB.esc(w.measured || "?") +
+    "</span>" +
+    (w.arrives ? " · <span>reaches Earth " + FB.esc(w.arrives) + "</span>"
+               : "") + "</div>";
 }
 
 /* =====================================================================
@@ -5268,9 +5299,11 @@ function redraw() {
   /* and the furniture after it: each piece on its own, so a fault in the
      earth pane or the card cannot leave the rail label or the caption
      describing the previous frame -- the exact symptom the layer guard
-     exists to end */
-  furniture("earth", function () { drawEarth(); });
+     exists to end. The eclipse note goes before the earth: the globe gives
+     up height to the note when one appears (#earthpane in the CSS), so the
+     earth must measure its box with the note already in the column. */
   furniture("eclipse note", function () { renderEclipse(); });
+  furniture("earth", function () { drawEarth(); });
   furniture("card", function () { renderCard(); });
   furniture("up-now list", function () { renderUpNext(); });
   furniture("rail", function () { railSync(); });
@@ -5281,8 +5314,14 @@ function redraw() {
   var home = D.observer &&
              Math.abs(OBS.lat - D.observer.lat) < 1e-6 &&
              Math.abs(OBS.lon - D.observer.lon) < 1e-6;
-  document.getElementById("obs").textContent =
-    (home && D.observer.label ? D.observer.label + "   " : "") + ll;
+  /* two pieces, so a long station name is the part that gets cut (see
+     #obs in the CSS) and the hover still reads the whole of it */
+  var named = home && D.observer.label;
+  var obsEl = document.getElementById("obs");
+  obsEl.innerHTML =
+    (named ? '<span class="nm">' + FB.esc(D.observer.label) + "</span>" : "") +
+    '<span class="ll">' + ll + "</span>";
+  obsEl.title = (named ? D.observer.label + "  " : "") + ll;
   var sa = sunAlt(T, OBS);
   document.getElementById("suninfo").textContent =
     "Sun " + sa.toFixed(1) + "° " +
@@ -5723,6 +5762,11 @@ renderWind();
 windTick();
 setMode("horizon");
 FB.onResize(redraw);
+/* the globe's box moves without the window moving -- it is whatever height
+   the column has left over -- so it answers to its own box as well */
+FB.observe(document.getElementById("earthwrap"), function () {
+  furniture("earth", function () { drawEarth(); });
+});
 })(); }
 </script>
 </body>
