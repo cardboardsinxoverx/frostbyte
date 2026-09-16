@@ -359,7 +359,7 @@ class ModelBrowser(QWidget):
         missing = [h for h in hours if h not in self._frames and h not in self._skip]
         if spec and not missing:
             return "whole", "Every hour of this fan is built."
-        cap = getattr(_gui(), "FAN_MAX_FRAMES", 200)
+        cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if spec and int(spec.get("frames") or 0) > cap:
             return "over_cap", (f"This window is {spec.get('frames')} charts; the "
                                 f"rota builds up to {cap} unasked. Narrow the window "
@@ -526,15 +526,30 @@ class ModelBrowser(QWidget):
         """A view of this host's own — the launcher's factory with the
         browser's context menu OFF: Chromium's Reload / Back / View source
         over a page that is driven from Qt are dead entries, and a reload
-        from the menu would put the page up without its state."""
-        try:
-            from frostbyte_gui import make_web_view
-            view, page = make_web_view(menu=False)
-            view._fb_page = page          # hold it, or the pane goes blank
-            return view
-        except Exception:                                     # noqa: BLE001
-            make = getattr(self._owner, "_mapwin_web_view", None)
-            return make() if callable(make) else None
+        from the menu would put the page up without its state.
+
+        THE LAUNCHER'S OWN MODULE, never `import frostbyte_gui`. The app
+        runs as __main__, so that import loads a SECOND copy of the
+        33,000-line module, and that copy's make_web_view builds a second
+        QWebEngineProfile on the same on-disk store as the first. Two
+        profiles on one store in one process is a browser that never
+        settles: renderers by the dozen, a page that never answers, and
+        Chromium's browser side on the main thread sending IPC at disk
+        speed — 37 GB in nine minutes, three times on 2026-09-16, the
+        machine down each time. The old host asked the owner for its view
+        and never had the problem; this asks the owner's module (see
+        _gui) and, failing that, the owner."""
+        mod = _gui(self._owner)
+        make = getattr(mod, "make_web_view", None)
+        if callable(make):
+            try:
+                view, page = make(menu=False)
+                view._fb_page = page      # hold it, or the pane goes blank
+                return view
+            except Exception:                                 # noqa: BLE001
+                logger.exception("model page: the launcher's view factory failed")
+        make = getattr(self._owner, "_mapwin_web_view", None)
+        return make() if callable(make) else None
 
     def _ensure_web(self):
         """The browser pane, made the first time the page is on screen.
@@ -626,7 +641,7 @@ class ModelBrowser(QWidget):
     def _scratch(self):
         """Where the page is written. Beside the frames it points at, under
         the preview scratch, so the three-day sweep takes both together."""
-        d = os.path.join(_gui().PREVIEW_ROOT, "_model_page")
+        d = os.path.join(_gui(self._owner).PREVIEW_ROOT, "_model_page")
         os.makedirs(d, exist_ok=True)
         return d
 
@@ -1055,7 +1070,7 @@ class ModelBrowser(QWidget):
             self._status = "starting on this product…"
             self.refresh()
             return
-        cap = getattr(_gui(), "FAN_MAX_FRAMES", 200)
+        cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if int(spec.get("frames") or 0) > cap:
             self._status = (f"⚠ {spec.get('frames')} charts is over the {cap} the "
                             f"rota will take — narrow the window in ⚙.")
@@ -1211,9 +1226,24 @@ class ModelBrowser(QWidget):
         t.start(120)
 
 
-def _gui():
-    """frostbyte_gui, late: this module is imported by it, and the few
-    constants read from it (PREVIEW_ROOT, FAN_MAX_FRAMES) are wanted at
-    call time, not import time."""
+def _gui(owner=None):
+    """The LAUNCHER'S module — the one that is actually running.
+
+    Never `import frostbyte_gui` from here. The app runs as __main__, so
+    `frostbyte_gui` is not in sys.modules and the import executes a second
+    copy of the whole launcher module — its own globals, its own
+    QWebEngineProfile on the same store (see _make_view for what that did).
+    The module that built the owner is the launcher; a stub owner in a
+    test comes from a module without PREVIEW_ROOT, and only then is the
+    real module looked up — from sys.modules if the test imported it,
+    imported otherwise (a test process is not the app)."""
+    import sys
+    if owner is not None:
+        mod = sys.modules.get(type(owner).__module__)
+        if mod is not None and hasattr(mod, "PREVIEW_ROOT"):
+            return mod
+    mod = sys.modules.get("frostbyte_gui")
+    if mod is not None:
+        return mod
     import frostbyte_gui
     return frostbyte_gui

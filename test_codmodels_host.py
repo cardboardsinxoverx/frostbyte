@@ -531,3 +531,34 @@ def test_the_splash_bakes_and_loads_the_page_before_anyone_looks(host):
     assert not mb.page_ready(), "ready before the page answered"
     mb._web_loaded(True)
     assert mb.page_ready() and view.visible and mb.stage.isHidden()
+
+
+def test_the_host_reaches_the_running_launcher_never_a_second_copy(host, monkeypatch):
+    """The app runs as __main__, so `import frostbyte_gui` from inside it
+    executes a SECOND copy of the launcher module — and that copy's
+    make_web_view built a second QWebEngineProfile on the same store, which
+    is what ate 37 GB three times on 2026-09-16. The host must resolve the
+    launcher through the OWNER's module and only fall back to the imported
+    module for a stub owner."""
+    import sys
+    import types
+    owner, mb = host
+    # a stub owner (this test's Owner) has no launcher module: the real one
+    assert fb_codmodels._gui(owner) is G
+    # an owner built by the running launcher — whatever its module is called
+    fake = types.ModuleType("frostbyte_main_for_test")
+    fake.PREVIEW_ROOT = G.PREVIEW_ROOT
+    fake.FAN_MAX_FRAMES = 7
+    fake.make_web_view = lambda menu=False: (FakeView(), object())
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    Launched = type("Launched", (Owner,), {"__module__": fake.__name__})
+    launched = Launched()
+    assert fb_codmodels._gui(launched) is fake
+    mb2 = fb_codmodels.ModelBrowser(launched)
+    launched.frames_cap = 8
+    assert mb2.payload()["rota"] == "over_cap", "the cap must come from the launcher's own module"
+    import re
+    src = open(fb_codmodels.__file__, encoding="utf-8").read()
+    body = src.split("def _gui(", 1)[0]          # statements, not the prose about them
+    assert not re.search(r"(?m)^\s*(import frostbyte_gui\b|from frostbyte_gui\s+import)", body), \
+        "the host imports the launcher outside _gui's last-resort fallback"
