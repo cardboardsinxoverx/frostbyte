@@ -2745,10 +2745,19 @@ def build_thickness_tile():
         # the SAME derivation the --boxology chart shades), shipped whole
         # with the module's own colors. The viewer keeps it dark until the
         # GUI's Boxology switch asks — the chart's opt-in semantics.
+        #
+        # elev_m is the chart's own terrain taper, from the chart's own
+        # sample_dem. This call predates the tapers (08-29 vs 09-07) and
+        # never got it, so the globe shaded every plateau the chart
+        # withdraws: 1,171 top-rung knots on 09-16, most a pixel or two,
+        # 593 of them on Antarctica. A None (offline, NCEI down) skips the
+        # taper, never the page — the same contract the chart keeps.
         box = box_meta = None
         try:
             import fb_boxology
-            box = fb_boxology.box_shading(grid_x, grid_y, mslp, thk)
+            box = fb_boxology.box_shading(
+                grid_x, grid_y, mslp, thk,
+                elev_m=fb_boxology.sample_dem(grid_x, grid_y))
             box_meta = {"warm": fb_boxology.WARM_COLOR,
                         "cold": fb_boxology.COLD_COLOR,
                         "alpha": [float(a) for a in fb_boxology.FILL_ALPHA]}

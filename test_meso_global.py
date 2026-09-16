@@ -31,9 +31,11 @@ def _no_dem_fetch(monkeypatch):
     this the suite would reach out to NCEI for a DEM the moment any test
     builds a tile -- once per extent, but still a network call inside a unit
     test. Off by default; the terrain tests below opt back in with a DEM of
-    their own."""
+    their own. The thickness page's boxology reads its OWN raster (the ice
+    surface, for the terrain taper), so that door is shut too."""
     import fb_topo
     monkeypatch.setattr(fb_topo, "get_dem", lambda extent: None)
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", lambda extent: None)
 
 
 def _world(nx=41, ny=21, u_ms=15.0):
@@ -408,10 +410,47 @@ def test_thickness_line_specs_and_boxology_are_the_charts_own():
     # box_shading — the globe ships box_shading's field directly
     assert "fb_boxology.box_shading" in gsrc
     assert "fb_boxology.shade_boxes" in esrc
+    # ...and one terrain taper: both fade over the ground sample_dem reads
+    probe = "elev_m=fb_boxology.sample_dem(grid_x, grid_y)"
+    assert probe in gsrc and probe in esrc
     # the precip layer's ladder and its color table, both copies
     for probe in ("[0.2, 0.5, 1, 2, 4, 8, 16, 32]", "'#9BE29B'", "'#C21F1F'",
                   "'#7A0F0F'"):
         assert probe in gsrc and probe in esrc, probe
+
+
+def test_the_globe_boxology_carries_the_charts_terrain_taper(monkeypatch):
+    """The chart has faded boxology over high ground since the 09-07 tapers.
+    The globe's call predated them and never got elev_m, so the globe shaded
+    every plateau the chart withdraws -- 593 top-rung knots on Antarctica
+    on 09-16. The page must hand box_shading the elevation sample_dem reads
+    for its own mesh."""
+    import fb_boxology
+    gx, gy, *_ = _world()
+
+    def fake_blend(level, extent):
+        h = np.full(gx.shape, 5640.0 if level == 50000 else 120.0)
+        return gx, gy, h, None, None, None, None
+
+    ground = np.full(gx.shape, 2500.0)
+    meshes, seen = [], {}
+
+    def fake_sample(lon2d, lat2d):
+        meshes.append((np.asarray(lon2d).shape, np.asarray(lat2d).shape))
+        return ground
+
+    real = fb_boxology.box_shading
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    monkeypatch.setattr(fb_boxology, "sample_dem", fake_sample)
+    monkeypatch.setattr(fb_boxology, "box_shading", spy)
+    fb_meso_global.build_thickness_tile()
+    assert seen.get("elev_m") is ground
+    assert meshes == [(gx.shape, gy.shape)]      # the blend's own mesh
 
 
 def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):

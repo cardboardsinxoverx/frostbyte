@@ -73,9 +73,11 @@ FOUR THINGS THIS IS DELIBERATELY SHAPED AROUND.
     METAR sea-level pressure above the same height, weather_maps.
     _METAR_MSLP_MAX_ELEV_M). The field fades from TERRAIN_FADE_LO, gone by
     TERRAIN_FADE_HI. Elevation is the caller's to supply (``elev_m``);
-    sample_dem() reads it off the suite's cached ETOPO so a chart pays no
-    new network cost, and a missing DEM just skips this taper, never the
-    chart.
+    sample_dem() reads ETOPO1's ICE SURFACE -- not the hillshade's DEM,
+    which is bedrock under the Antarctic ice and puts Dome C near sea level
+    beneath 3 km of it -- cached forever per extent, and a missing DEM just
+    skips this taper, never the chart. The flat chart and the globe both
+    take it from sample_dem, so they fade over the same ground.
 """
 import logging
 
@@ -218,12 +220,16 @@ def _terrain_taper(elev_m):
 
 
 def sample_dem(lon2d, lat2d):
-    """ETOPO elevation (m) on the chart's own mesh, or None.
+    """Surface elevation (m) on the chart's own mesh, or None.
 
-    Reads fb_topo's forever-cached DEM for the mesh's bounding box -- the
-    hillshade has usually fetched it already, so a real chart pays no new
-    network cost. Nearest-neighbour is plenty against a 1000 m-wide fade.
-    Returns None on any failure (offline first render, polar mesh, fb_topo
+    The ICE surface (fb_topo.get_surface_elevation, ETOPO1), never the
+    hillshade's DEM: the taper asks how high the air's floor is, and over
+    Antarctica the hillshade's raster answers with the rock under the ice.
+    Cached forever per mesh box, so a chart pays one fetch per domain, once.
+    A mesh that goes all the way round (the globe's, seam padded to
+    -180.5..180.25) reads one whole-world raster and wraps into it.
+    Nearest-neighbour is plenty against a 1000 m-wide fade.
+    Returns None on any failure (offline first render, NCEI down, fb_topo
     missing); callers hand the result to ``elev_m``, where None simply skips
     the terrain taper -- a chart is never held hostage to a topo fetch."""
     try:
@@ -232,12 +238,13 @@ def sample_dem(lon2d, lat2d):
         lat = np.asarray(lat2d, dtype='float64')
         extent = [float(np.nanmin(lon)), float(np.nanmax(lon)),
                   float(np.nanmin(lat)), float(np.nanmax(lat))]
-        dem = fb_topo.get_dem(extent)
+        dem = fb_topo.get_surface_elevation(extent)
         if dem is None:
             return None
-        # Index math must use the SAME box get_dem keyed its raster to, so
-        # normalize exactly as it does (0.25-deg quantized, e > 180 flagging a
-        # dateline crossing). Row 0 of the DEM is the northern edge.
+        # Index math must use the SAME box the raster was keyed to, so
+        # normalize exactly as fb_topo does (0.25-deg quantized, e > 180
+        # flagging a dateline crossing, a full circle folded to -180..180).
+        # Row 0 of the DEM is the northern edge.
         w, e, s, n = fb_topo._norm_extent(extent)
         hgt, wid = dem.shape
         lon_u = np.mod(lon - w, 360.0) + w

@@ -41,6 +41,19 @@ _NCEI_URL = ("https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/"
 # degraded service returns the identical broken bytes).
 _NCEI_SERVICES = ("DEM_all", "DEM_global_mosaic")
 
+# The ICE SURFACE, for a question the hillshade never asks. Shading wants the
+# look of the ground; boxology's terrain taper wants the height of the floor
+# the air actually sits on, and over the ice sheets those two are kilometres
+# apart. DEM_all is BEDROCK under the Antarctic ice: a 2026-09-16 export put
+# Dome C at -247 m and Vostok at -90 m, where DEM_global_mosaic and
+# ETOPO1_ice_surface both read ~3,220 m and ~3,480 m. A taper reading the
+# hillshade's cache gets the rock, calls the plateau sea level, and shades it.
+#
+# ONE service and no fallback: a bedrock answer is the bug this exists to
+# prevent, not a degraded version of the right one. A failed fetch returns
+# None and the caller skips the taper for that run, as it always has.
+_ICE_SURFACE_SERVICES = ("ETOPO1_ice_surface",)
+
 # ~0.017 deg/px (≈ ETOPO 60 arc-sec native); capped so a CONUS-wide box stays
 # at the render's own pixel scale (map box ≈ 2300 px at 150 dpi) instead of
 # shipping a DEM finer than the figure can show.
@@ -71,17 +84,43 @@ def _norm_extent(extent):
         w, e = w - 360.0, e - 360.0
     s, n = max(s, -89.9), min(n, 89.9)
     q = lambda v: round(v * 4) / 4.0
-    return q(w), q(e), q(s), q(n)
+    w, e, s, n = q(w), q(e), q(s), q(n)
+    # A box that already goes all the way round is the WHOLE circle. The
+    # global blend pads its seam (-180.5..180.25), which would otherwise read
+    # as a dateline crossing and ask NCEI for a panel west of -180 that its
+    # services do not cover.
+    if e - w >= 360.0:
+        w, e = -180.0, 180.0
+    return w, e, s, n
 
 
 def get_dem(extent):
     """Elevation grid (metres, row 0 = north) for [w, e, s, n], or None.
     Fetches from NCEI on first use, then serves the .npz cache. A dateline-
-    crossing box (e > 180) is fetched as two panels and stitched."""
+    crossing box (e > 180) is fetched as two panels and stitched.
+
+    The HILLSHADE's ground: bedrock under the Antarctic ice. A question
+    about where the air sits wants get_surface_elevation instead."""
+    return _fetch_dem(extent, _NCEI_SERVICES, "dem", "terrain shading")
+
+
+def get_surface_elevation(extent):
+    """Top-of-surface elevation (metres, row 0 = north) for [w, e, s, n] --
+    the ICE surface over Antarctica and Greenland -- or None. Same grid,
+    orientation and dateline handling as get_dem, from ETOPO1's ice-surface
+    service only, cached under its own key so neither raster can ever be
+    served for the other."""
+    return _fetch_dem(extent, _ICE_SURFACE_SERVICES, "icesfc",
+                      "the boxology terrain taper")
+
+
+def _fetch_dem(extent, services, prefix, what):
+    """get_dem's body, for whichever services and cache key prefix: the
+    first service whose export is clean wins and is cached forever."""
     w, e, s, n = _norm_extent(extent)
     if e <= w or n <= s:
         return None
-    key = f"dem_{w:g}_{e:g}_{s:g}_{n:g}"
+    key = f"{prefix}_{w:g}_{e:g}_{s:g}_{n:g}"
     if key in _FAILED:
         return None
     path = os.path.join(_cache_dir(), key + ".npz")
@@ -119,7 +158,7 @@ def get_dem(extent):
         return np.asarray(im).astype(np.float32)
 
     last_exc = None
-    for svc in _NCEI_SERVICES:
+    for svc in services:
         try:
             if e > 180.0:                    # dateline: [w,180] + [-180,e-360]
                 dem = np.hstack([_panel(w, 180.0, svc),
@@ -141,10 +180,10 @@ def get_dem(extent):
             last_exc = exc
             logging.info(f"topo: {svc} export unusable for {key} ({exc}); "
                          + ("trying fallback service"
-                            if svc != _NCEI_SERVICES[-1] else "giving up"))
+                            if svc != services[-1] else "giving up"))
     _FAILED.add(key)
     logging.warning(f"topo: DEM fetch failed for {key} ({last_exc}); "
-                    "terrain shading skipped this run")
+                    f"{what} skipped this run")
     return None
 
 

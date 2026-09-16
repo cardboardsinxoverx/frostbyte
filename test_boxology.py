@@ -240,7 +240,7 @@ def test_sample_dem_reads_the_dem_in_the_right_orientation(monkeypatch):
     the wrong hemisphere of every chart and no other test would notice."""
     import fb_topo
     dem = np.add.outer(np.arange(41) * 1000.0, np.arange(81) * 1.0)
-    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: dem)
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", lambda extent: dem)
     LO, LA = np.meshgrid(np.linspace(-10.0, 10.0, 81),
                          np.linspace(30.0, 50.0, 41))
     elev = bx.sample_dem(LO, LA)
@@ -254,15 +254,116 @@ def test_sample_dem_reads_the_dem_in_the_right_orientation(monkeypatch):
 def test_sample_dem_fails_soft(monkeypatch):
     """No DEM, no taper, NO exception -- a chart is never held hostage."""
     import fb_topo
-    monkeypatch.setattr(fb_topo, "get_dem", lambda extent: None)
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", lambda extent: None)
     LO, LA = np.meshgrid(np.linspace(-5.0, 5.0, 11),
                          np.linspace(40.0, 50.0, 11))
     assert bx.sample_dem(LO, LA) is None
 
     def _boom(extent):
         raise RuntimeError("NCEI is having a day")
-    monkeypatch.setattr(fb_topo, "get_dem", _boom)
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", _boom)
     assert bx.sample_dem(LO, LA) is None
+
+
+def test_the_taper_reads_the_ice_not_the_hillshades_rock(monkeypatch):
+    """The hillshade's raster is BEDROCK under the Antarctic ice: DEM_all put
+    Dome C at -247 m on 2026-09-16, under ~3,220 m of ice. A taper that reads
+    it calls the whole plateau sea level and shades it -- the globe, with no
+    taper at all, carried 593 top-rung knots on Antarctica that day.
+    sample_dem must never ask that raster."""
+    import fb_topo
+
+    def _rock(extent):
+        raise AssertionError("sample_dem read the hillshade's bedrock DEM")
+    monkeypatch.setattr(fb_topo, "get_dem", _rock)
+    ice = np.full((21, 41), 3220.0)
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", lambda extent: ice)
+    LO, LA = np.meshgrid(np.linspace(110.0, 130.0, 41),
+                         np.linspace(-80.0, -70.0, 21))
+    elev = bx.sample_dem(LO, LA)
+    assert elev is not None and np.all(elev == 3220.0)
+
+
+def test_a_whole_world_mesh_wraps_into_one_raster(monkeypatch):
+    """The globe's mesh pads its seam: -180.5..180.25, 1444 columns. Read as
+    a dateline crossing, that box asks NCEI for ground west of -180, which no
+    service covers. It must fold to ONE -180..180 raster, and the padded seam
+    columns must read the same ground as the meridians they duplicate."""
+    import fb_topo
+    asked = []
+    dem = np.tile(np.linspace(-180.0, 180.0, 1441), (361, 1))   # value = lon
+
+    def _surface(extent):
+        asked.append(fb_topo._norm_extent(extent))
+        return dem
+    monkeypatch.setattr(fb_topo, "get_surface_elevation", _surface)
+    lons = np.arange(-180.5, 180.25 + 1e-9, 0.25)
+    lats = np.arange(-90.0, 89.75 + 1e-9, 0.25)
+    LO, LA = np.meshgrid(lons, lats)
+    elev = bx.sample_dem(LO, LA)
+    assert asked == [(-180.0, 180.0, -90.0, 89.75)]
+    assert elev is not None and elev.shape == LO.shape
+
+    def col(lon):
+        return int(np.argmin(np.abs(lons - lon)))
+    assert elev[0, col(-180.5)] == elev[0, col(179.5)]
+    assert elev[0, col(180.25)] == elev[0, col(-179.75)]
+    # and the read tracks longitude -- not a squeezed or shifted copy of it
+    assert abs(elev[0, col(100.0)] - 100.0) <= 0.25
+
+
+def _tiff_reply(level_for):
+    """A stand-in for NCEI's exportImage: a small float32 GeoTIFF whose one
+    elevation depends on which service the URL asked."""
+    import io
+    from PIL import Image
+
+    def _urlopen(url, timeout=None):
+        buf = io.BytesIO()
+        Image.fromarray(np.full((8, 16), level_for(url), dtype=np.float32)
+                        ).save(buf, format="TIFF")
+        return io.BytesIO(buf.getvalue())
+    return _urlopen
+
+
+def test_the_ice_surface_fetch_never_falls_back_to_bedrock(monkeypatch,
+                                                           tmp_path):
+    """One service, no second: when ETOPO1's ice surface is down, the honest
+    answer is no taper this run -- never the bedrock mosaic standing in for
+    it -- and nothing lands in the forever-cache."""
+    import fb_topo
+    urls = []
+
+    def _down(url, timeout=None):
+        urls.append(url)
+        raise OSError("NCEI is having a day")
+    monkeypatch.setattr(fb_topo, "_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(fb_topo, "_FAILED", set())
+    monkeypatch.setattr(fb_topo.urllib.request, "urlopen", _down)
+    assert fb_topo.get_surface_elevation([-80.0, -45.0, -73.0, -58.0]) is None
+    assert urls and all("/ETOPO1_ice_surface/" in u for u in urls)
+    assert not list(tmp_path.iterdir())
+
+
+def test_ice_and_rock_never_share_a_cache_entry(monkeypatch, tmp_path):
+    """Both rasters are cached forever, so a shared key would let whichever
+    landed first answer for the other -- the taper reading rock again, or
+    the hillshade drawing the ice."""
+    import fb_topo
+    monkeypatch.setattr(fb_topo, "_cache_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(fb_topo, "_FAILED", set())
+    monkeypatch.setattr(fb_topo.urllib.request, "urlopen", _tiff_reply(
+        lambda url: 3220.0 if "/ETOPO1_ice_surface/" in url else -247.0))
+    box = [-80.0, -45.0, -73.0, -58.0]
+    assert float(fb_topo.get_surface_elevation(box).max()) == 3220.0
+    assert float(fb_topo.get_dem(box).max()) == -247.0
+
+    # ...and each comes back as itself from the cache, network gone
+    def _offline(url, timeout=None):
+        raise AssertionError("served from the network, not the cache")
+    monkeypatch.setattr(fb_topo.urllib.request, "urlopen", _offline)
+    assert float(fb_topo.get_surface_elevation(box).max()) == 3220.0
+    assert float(fb_topo.get_dem(box).max()) == -247.0
 
 
 # --------------------------------------------------------------------------
