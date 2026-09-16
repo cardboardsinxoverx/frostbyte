@@ -426,11 +426,10 @@ def fan(win, monkeypatch, tmp_path):
 
 
 def _window(win, a, b):
-    """Place the range slider's handles. RangeSlider publishes get() and
-    set_range() (the BOUNDS) but no setter for the handles themselves, and
-    where the handles sit is fixture state here, not the thing under test."""
+    """Place the range slider's handles through the slider's own setter —
+    the model page's hour-window setting goes through the same door."""
     win.fcst_rng.set_range(0, 384)
-    win.fcst_rng._a, win.fcst_rng._b = a, b
+    win.fcst_rng.set_handles(a, b)
 
 
 def _settle(win):
@@ -579,7 +578,11 @@ def test_a_stale_fan_is_rebuilt_and_a_vanished_one_is_forgotten(fan, tmp_path):
 
     # Older than the model's own cadence.
     idx = win._fan_index()
-    idx[spec["key"]]["built"] = time.time() - win._fan_refresh_s() - 60
+    old = time.time() - win._fan_refresh_s() - 60
+    idx[spec["key"]]["built"] = old
+    # FRESHNESS IS PER HOUR now (see _fan_register): every hour of this
+    # record is from the previous cycle, so every stamp goes back with it.
+    idx[spec["key"]]["stamps"] = {h: old for h in idx[spec["key"]]["stamps"]}
     import json as _json
     with open(win._fan_index_path(), "w", encoding="utf-8") as f:
         _json.dump(idx, f)
@@ -650,6 +653,12 @@ def test_the_rota_writes_into_the_scratch_and_not_your_output_folder(win,
 #
 # Evan, on a screenshot of weather.cod.edu/forecast: "it should look like
 # this", and then, circling this half of the tab: "it has room for it here."
+# And on how that page is built (2026-09-16): make ours mimic it — so the page
+# IS a page now, gui_web/model_page.html in a QWebEngineView, and this host
+# does two things only: hands the page its state (payload) and lands the
+# page's picks on the card (apply_event). The page itself is proved under node
+# in test_model_page.py; the view is never made under pytest (a
+# QWebEngineProfile built mid-suite SIGABRTs), so the host is tested bare.
 #
 # The rule that holds the page together is that it owns NO STATE: every control
 # is a second view of the Products card beside it, so the fan rota, Generate
@@ -662,7 +671,7 @@ def page(win, monkeypatch, tmp_path):
         pytest.skip("fb_codmodels not importable in this environment")
     monkeypatch.setattr(GG, "PREVIEW_ROOT", str(tmp_path / "preview"))
     # THE LANE IS STUBBED. Picking a product on the page re-aims the rota at
-    # it (see _fan_aim), so without this every click in this file would spawn
+    # it (see _fan_aim), so without this every pick in this file would spawn
     # a real forecast_maps render that outlives pytest — the hazard this
     # suite has been bitten by before.
     monkeypatch.setattr(win, "_fan_build", lambda spec: None, raising=False)
@@ -671,7 +680,8 @@ def page(win, monkeypatch, tmp_path):
     win.fcst_anim.setChecked(True)
     win.fcst_step.setCurrentText("6")
     _window(win, 0, 48)
-    win.model_browser.refresh()
+    win.model_browser._mode = "Forecast"
+    win.model_browser.refresh(now=True)
     return win, win.model_browser
 
 
@@ -696,70 +706,59 @@ def _build_fan(win, tmp_path, n, name="anim_test"):
 
 
 def test_the_page_owns_no_state_of_its_own(page):
-    """Clicking a model or a parameter here moves the CARD. A page with its
-    own private model would be a page showing hours nothing is pre-building."""
+    """A pick on the page is an EVENT; applying it moves the CARD, and the
+    next payload reads the card back. A page with its own private model would
+    be a page showing hours nothing is pre-building."""
     win, mb = page
-    mb._pick_model("HRRR")
+    mb.apply_event({"kind": "model", "value": "HRRR"})
     assert win.fcst_model.currentText() == "HRRR"
-    assert mb.model_lab.text() == "HRRR"
-    mb._pick_model("GFS")
+    assert mb.payload()["model"] == "HRRR"
+    mb.apply_event({"kind": "model", "value": "GFS"})
 
     groups = win._fcst_groups("CONUS")
     cat = "Upper Air"
     label = groups[cat][0]
-    mb._pick_param(cat, label)
+    mb.apply_event({"kind": "param", "group": cat, "label": label})
     assert win.fcst_map_type.currentText() == label
     assert win.fcst_map_group.currentText() == cat
+    st = mb.payload()
+    assert (st["group"], st["product"]) == (cat, label)
+    assert st["key"].startswith("fan:"), "the page's identity is the fan key"
 
 
-def test_the_hour_grid_is_the_fan_and_says_what_is_built(page, tmp_path):
+def test_the_payload_is_the_fan_and_says_what_is_built(page, tmp_path):
     """The lit squares ARE the loading bar COD draws over its image, moved
-    somewhere you can read it before you click."""
+    somewhere you can read it before you click — the page draws them off
+    this, and every URL in it is a frame the page can actually decode."""
     win, mb = page
-    assert mb._hours() == [0, 6, 12, 18, 24, 30, 36, 42, 48]
-    mb.refresh()
-    assert not any(b.isEnabled() for b in mb._hour_btns.values()), \
-        "nothing is built, yet an hour offered itself as clickable"
-    assert "press" in mb.extent.text().lower()
+    st = mb.payload()
+    assert st["hours"] == [0, 6, 12, 18, 24, 30, 36, 42, 48]
+    assert st["built"] == {} and st["skip"] == []
+    assert st["mode"] == "Forecast" and st["region"] == "United States"
+    assert [m["name"] for m in st["models"]] == \
+        ["HRRR", "NAM 3km", "NAM", "GFS", "ECMWF", "FrostByte Blend"]
+    assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("CONUS"))
+    assert st["window"] == [0, 48] and st["step"] == "6"
+    assert [s["label"] for s in st["sectors"]][:2] == ["CONUS", "NW"]
 
     _build_fan(win, tmp_path, 6)
-    mb.refresh()
-    lit = sorted(h for h, b in mb._hour_btns.items() if b.isEnabled())
-    assert lit == [0, 6, 12, 18, 24, 30]
-    assert not mb._hour_btns[36].isEnabled()
-    assert "6 of 9" in mb.extent.text()
-    # The strip names the product once, beside the hour — the count lives in
-    # the extent line next to it, not in a second header of its own. There is
-    # ONE hour control on this page now; see _build_framebar.
-    assert mb.hour_head.text() == win.fcst_map_type.currentText()
-    assert not hasattr(mb, "_hour_grid"), \
-        "the rail grew its own hour grid back beside the strip"
+    st = mb.payload()
+    assert sorted(int(h) for h in st["built"]) == [0, 6, 12, 18, 24, 30]
+    assert all(u.startswith("file://") and u.endswith(".png") for u in st["built"].values()), \
+        "with no proxy made yet the page draws the PNG itself"
+    assert mb._hour == 0, "the host follows the first built hour until the page says otherwise"
 
 
-def test_clicking_an_hour_shows_it_and_the_transport_walks_the_built_ones(
-        page, tmp_path):
+def test_the_hour_the_page_reports_is_bookkeeping_not_a_pick(page, tmp_path):
     win, mb = page
     _build_fan(win, tmp_path, 6)
-    mb.refresh()
-    mb.show_hour(18)
-    assert mb._hour == 18 and mb.hour_box.text() == "F018"
-    # The pane is a browser page where QtWebEngine is available and a scaled
-    # pixmap where it is not; both are real, so the check is that SOMETHING
-    # took the frame rather than which of the two did.
-    assert (mb.web is not None) or mb._pix is not None, \
-        "the frame never reached the stage"
-
-    mb._step(+1)
-    assert mb._hour == 24
-    mb._step(-1)
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "hour", "value": 18})
     assert mb._hour == 18
-    mb._end(True)
-    assert mb._hour == 30, "the last BUILT hour, not the last hour of the fan"
-    mb._end(False)
-    assert mb._hour == 0
-    # An unbuilt hour is not somewhere the page will go.
-    mb.show_hour(42)
-    assert mb._hour == 0
+    mb.apply_event({"kind": "hour", "value": 42})      # not built: ignored
+    assert mb._hour == 18
+    mb.apply_event({"kind": "hour", "value": "x"})
+    assert mb._hour == 18
 
 
 def test_changing_the_product_changes_the_fan_under_the_page(page, tmp_path):
@@ -767,41 +766,49 @@ def test_changing_the_product_changes_the_fan_under_the_page(page, tmp_path):
     fan — and its hours are unbuilt until that one is built too."""
     win, mb = page
     _build_fan(win, tmp_path, 6)
-    mb.refresh()
-    assert mb._frames, "the built fan did not reach the page"
+    assert mb.payload()["built"], "the built fan did not reach the page"
     groups = win._fcst_groups("CONUS")
     other = next(l for l in groups["Upper Air"]
                  if l != win.fcst_map_type.currentText())
-    mb._pick_param("Upper Air", other)
-    assert not mb._frames, "a different product served the old product's fan"
+    mb.apply_event({"kind": "param", "group": "Upper Air", "label": other})
+    assert not mb.payload()["built"], "a different product served the old product's fan"
 
 
 def test_build_goes_through_the_rotas_own_lane(page, monkeypatch):
     """Not a second way to render. The same lane, so pressing it while the
     background is working is a sentence rather than a duplicate build."""
+    import fb_limits
     win, mb = page
     started = []
     monkeypatch.setattr(win, "_fan_build", lambda spec: started.append(spec),
                         raising=False)
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
     win._fan_proc = None
-    mb._build_fan()
+    win._runners = set()
+    mb.apply_event({"kind": "build"})
     assert started and "--animate" in started[0]["command"]
+    assert started[0]["hours"] == win._fcst_anim_spec()[0]["hours"], \
+        "a nine-hour window is one piece; the rota's chunker decides that"
+    assert "building" in mb.payload()["status"]
 
     # Pressing it while the SAME product is building is a sentence, not a
     # duplicate render.
     started.clear()
     win._fan_proc = object()
-    win._fan_spec = {"key": win._fcst_anim_spec()[0]["key"], "label": "x"}
-    mb._build_fan()
+    win._fan_spec = {"key": win._fcst_anim_spec()[0]["key"], "label": "x",
+                     "hours": [0, 6]}
+    mb.apply_event({"kind": "build"})
     assert not started, "it started a second build beside the rota's"
-    assert "already building" in mb.extent.text()
+    st = mb.payload()
+    assert "already building" in st["status"]
+    assert st["building"], "the page is not told the rota is on this fan"
 
     # Pressing it while some OTHER product is building takes the lane: asking
     # for this one is asking for this one.
     started.clear()
     win._fan_proc = object()
     win._fan_spec = {"key": "some other product", "label": "other"}
-    mb._build_fan()
+    mb.apply_event({"kind": "build"})
     assert started, "the press was refused on behalf of a chart not on screen"
     win._fan_proc = None
     win._fan_spec = None
@@ -813,18 +820,10 @@ def test_the_two_halves_trade_places_without_a_third_sub_tab(page):
     assert not mb.isVisible() or win._mb_map_btn.isChecked()
     win._show_model_browser(True)
     assert win._mb_page_btn.isChecked()
-
-
-def test_nothing_on_the_page_outgrows_the_rail(page):
-    """Same invariant, same reason as the mesoanalysis rail: the column is
-    fixed and does not scroll sideways, so one long product label would clip
-    every row in it at once."""
-    import fb_codmodels
-    win, mb = page
-    inner = mb._rail.widget()
-    assert inner.maximumWidth() <= fb_codmodels.RAIL_W
-    for label, b in mb._param_btns.items():
-        assert b.minimumSizeHint().width() <= fb_codmodels.RAIL_W, label
+    # ...and the page's own map icon is the same swap.
+    mb.apply_event({"kind": "map"})
+    assert win._mb_map_btn.isChecked()
+    win._show_model_browser(True)
 
 
 def test_there_is_exactly_one_place_to_pick_a_product(page):
@@ -840,18 +839,18 @@ def test_there_is_exactly_one_place_to_pick_a_product(page):
     # ...and picking here IS picking there, which is what makes one enough.
     groups = win._fcst_groups("CONUS")
     label = groups["Upper Air"][1]
-    mb._pick_param("Upper Air", label)
+    mb.apply_event({"kind": "param", "group": "Upper Air", "label": label})
     assert win.fcst_map_type.currentText() == label
 
 
-def test_the_page_cannot_outgrow_the_screen(page):
+def test_the_page_sets_no_floor_for_the_window(page):
     """The regression that cost the window its maximize button: the panel's
     bars did not wrap, so the WINDOW's minimum width went to 1976 on a 1920
-    screen and the window manager dropped the button. Nothing here may demand
-    more than the rail plus a little."""
-    import fb_codmodels
+    screen and the window manager dropped the button. A web page asks for
+    nothing; the host must not either."""
     win, mb = page
-    assert mb.minimumSizeHint().width() <= fb_codmodels.RAIL_W + 420, \
+    assert mb.minimumWidth() == 0
+    assert mb.minimumSizeHint().width() < 300, \
         f"the model page wants {mb.minimumSizeHint().width()}px of minimum"
     assert mb.stage.minimumSizeHint().width() < 300, \
         "the stage's message is demanding width again — wordWrap it"
@@ -859,19 +858,126 @@ def test_the_page_cannot_outgrow_the_screen(page):
 
 def test_the_mode_switch_changes_the_catalogue_and_the_handler(page):
     win, mb = page
-    mb._pick_mode("Analysis")
+    mb.apply_event({"kind": "mode", "value": "Analysis"})
     assert mb._mode == "Analysis"
-    assert mb._strip.isHidden(), "the hour strip belongs to Forecast"
+    st = mb.payload()
+    assert st["mode"] == "Analysis" and st["hours"] == [] and st["built"] == {}
+    assert st["key"].startswith("Analysis:United States:")
     # The handlers are wrapped for the recents ledger, so identity is the
     # honest check, not __name__.
     g, t, run = mb._row()
     assert run is not None
     assert t is win.conus_map_type and g is win.conus_map_group, \
         "Analysis did not stand on the region's own launcher row"
-    mb._pick_mode("Forecast")
+    assert [c["group"] for c in st["catalog"]] == list(win._meso_row_groups["conus"])
+    mb.apply_event({"kind": "mode", "value": "Forecast"})
     g, t, run = mb._row()
     assert t is win.fcst_map_type and g is win.fcst_map_group
-    assert not mb._strip.isHidden()
+    assert mb.payload()["hours"]
+
+
+def test_the_region_pick_moves_the_card_and_the_catalogue(page):
+    win, mb = page
+    mb.apply_event({"kind": "region", "value": "Europe"})
+    assert win.fcst_region.currentText() == "EU"
+    st = mb.payload()
+    assert st["region"] == "Europe"
+    assert st["sectors"] == [], "SPC sectors are CONUS's alone"
+    assert st["model_enabled"] is False, "OCONUS forecasts are GFS only"
+    assert [c["group"] for c in st["catalog"]] == list(win._fcst_groups("EU"))
+    mb.apply_event({"kind": "region", "value": "Atlantis"})     # unknown: ignored
+    assert win.fcst_region.currentText() == "EU"
+    mb.apply_event({"kind": "region", "value": "United States"})
+    assert win.fcst_region.currentText() == "CONUS"
+    # ...and a region the card was restored to is what the page shows, even
+    # when nobody picked it on the page.
+    win.fcst_region.setCurrentText("EU")
+    assert mb.payload()["region"] == "Europe"
+    win.fcst_region.setCurrentText("CONUS")
+
+
+def test_a_sector_step_and_window_land_on_the_card(page):
+    win, mb = page
+    mb.apply_event({"kind": "sector", "value": "MW"})
+    assert win.fcst_sector.currentText() == "MW"
+    assert mb.payload()["sector"] == "MW"
+    mb.apply_event({"kind": "step", "value": "3"})
+    assert win.fcst_step.currentText() == "3"
+    mb.apply_event({"kind": "step", "value": "7"})                # not a rung
+    assert win.fcst_step.currentText() == "3"
+    mb.apply_event({"kind": "window", "lo": 6, "hi": 96})
+    assert win.fcst_rng.get() == (6, 96)
+    st = mb.payload()
+    assert st["window"] == [6, 96] and st["hours"][0] == 6 and st["hours"][-1] == 96
+    mb.apply_event({"kind": "window", "lo": "x", "hi": 96})        # junk: ignored
+    assert win.fcst_rng.get() == (6, 96)
+    mb.apply_event({"kind": "sector", "value": "CONUS"})
+    mb.apply_event({"kind": "step", "value": "6"})
+    mb.apply_event({"kind": "window", "lo": 0, "hi": 48})
+
+
+def test_the_range_slider_setter_snaps_clamps_and_tells_the_card(win):
+    """RangeSlider had one callback attribute and the card owned it; the page
+    handing it a window has to fire the same hint the card's own drag does."""
+    rng = win.fcst_rng
+    rng.set_range(0, 384, 6)
+    seen = []
+    old = rng.changed
+    rng.changed = lambda: seen.append(rng.get())
+    try:
+        rng.set_handles(7, 500)
+        assert rng.get() == (6, 384)
+        rng.set_handles(30, 12)
+        assert rng.get() == (30, 36), \
+            "a window is a RANGE: the upper handle keeps a step ahead"
+        rng.set_handles(384, 384)
+        assert rng.get() == (378, 384), "at the cap the lower handle yields"
+        assert len(seen) == 3
+    finally:
+        rng.changed = old
+        rng.set_handles(0, 48)
+
+
+def test_saving_an_hour_keeps_the_full_frame(page, tmp_path, monkeypatch):
+    """💾 on the page keeps the hour on screen — the PNG the engine wrote,
+    never the proxy the page draws."""
+    win, mb = page
+    _build_fan(win, tmp_path, 6)
+    mb.refresh(now=True)
+    kept = []
+    monkeypatch.setattr(win, "_keep_anim_frame",
+                        lambda path, label="": kept.append((path, label)) or "/out/x.png",
+                        raising=False)
+    mb.apply_event({"kind": "save", "hour": 12})
+    assert kept and kept[0][0].endswith("frame_002.png") and kept[0][1] == "F012"
+    assert "Saved F012" in mb.payload()["status"]
+    mb.apply_event({"kind": "save", "hour": 42})       # not built
+    assert "Nothing" in mb.payload()["status"]
+
+
+def test_the_card_tells_the_page_when_its_pickers_move(page):
+    """Every picker the page mirrors — and the range slider, which has no
+    signal and whose one callback the card already owned — repaints the page
+    when it moves, or a drag on the card's handles left the grid stale."""
+    win, mb = page
+    seen = []
+    orig = mb.refresh
+    mb.refresh = lambda: seen.append(1) or orig()
+    try:
+        win.fcst_run.setCurrentText("Latest")
+        n0 = len(seen)
+        win.fcst_rng.set_handles(0, 30)
+        assert len(seen) > n0, "a moved hour window did not reach the page"
+        assert win.fcst_rng.get() == (0, 30)
+        n1 = len(seen)
+        was = win.fcst_map_group.currentText()
+        other = next(g for g in win._fcst_groups("CONUS") if g != was)
+        win.fcst_map_group.setCurrentText(other)
+        assert len(seen) > n1, "a group change did not reach the page"
+    finally:
+        mb.refresh = orig
+        win.fcst_rng.set_handles(0, 48)
+        win.fcst_map_group.setCurrentText("Surface")
 
 
 def test_the_rota_builds_the_product_you_picked_not_the_one_you_left(page,
@@ -905,13 +1011,13 @@ def test_the_rota_builds_the_product_you_picked_not_the_one_you_left(page,
 
     groups = win._fcst_groups("CONUS")
     first = groups["Upper Air"][0]
-    mb._pick_param("Upper Air", first)
+    mb.apply_event({"kind": "param", "group": "Upper Air", "label": first})
     assert started, "picking a product did not aim the rota at it"
     assert first in started[-1]["label"]
     left = win._fan_proc
 
     second = "Surface Forecast (MSLP)"
-    mb._pick_param("Surface", second)
+    mb.apply_event({"kind": "param", "group": "Surface", "label": second})
     assert left.killed, "the old product kept the lane after you moved on"
     win._fan_done(started[-1], 9)          # what the kill fires
     assert second in started[-1]["label"], \
@@ -919,6 +1025,16 @@ def test_the_rota_builds_the_product_you_picked_not_the_one_you_left(page,
     # ...and a dropped piece is not booked as a failure: nothing misbehaved.
     assert not win._fan_fail.get(started[0]["key"]), \
         "changing your mind cooled down a product that never failed"
+
+
+def test_no_browser_process_is_made_under_pytest(page):
+    """A QWebEngineProfile built partway through a pytest session SIGABRTs
+    rather than raising, so the host must never make its view here — the
+    page is proved under node instead (test_model_page.py)."""
+    win, mb = page
+    assert mb.web is None
+    assert mb._ensure_web() is None
+    assert not mb.stage.isHidden()
 
 
 def test_a_range_is_a_request_not_a_promise(fan, tmp_path):
@@ -991,49 +1107,6 @@ def test_the_rota_stops_asking_for_hours_the_model_will_not_post(fan, tmp_path):
         "the rota went back for hours the model had already declined"
 
 
-# ---------------------------------------------------------------------------
-# The sliding bar
-# ---------------------------------------------------------------------------
-def test_the_sliding_bar_snaps_to_hours_that_exist(app):
-    """COD's bar is a readout as much as a control: the track fills as the run
-    loads. Dragging it lands on a BUILT hour — landing on one that is not built
-    would be asking the pane to show nothing — and never on an hour the model
-    does not post."""
-    import fb_codmodels as C
-    bar = C.HourBar()
-    bar.resize(600, 22)
-    hours = list(range(0, 385, 3))
-    built = set(range(0, 241, 3)) | {252, 264, 276, 288, 300, 312,
-                                     324, 336, 348, 360, 372, 384}
-    skip = {h for h in hours if h > 240 and h not in built}
-    bar.set_state(hours, built, skip, 0)
-
-    seen = []
-    bar.picked.connect(seen.append)
-    for x in (600, 300, 12):
-        bar._seek(x)
-    assert seen[0] == 384, "the right-hand end is the last hour of the run"
-    assert seen[-1] == 0
-    assert all(h in built for h in seen)
-    assert not (set(seen) & skip)
-
-    # Nothing built: the bar is a readout of an empty run and moves nothing.
-    bar.set_state(hours, set(), skip, None)
-    seen.clear()
-    bar._seek(300)
-    assert seen == []
-
-
-def test_the_bar_sets_no_floor_for_the_window(app):
-    """It is the one control on the strip that can be any width, so it is the
-    one that must not have a minimum — see the maximize button this cost once
-    already."""
-    import fb_codmodels as C
-    bar = C.HourBar()
-    assert bar.minimumWidth() == 0
-    assert bar.minimumSizeHint().width() <= 1
-    assert bar.sizeHint().width() > 200, "…but it should still PREFER to be wide"
-
 
 # ---------------------------------------------------------------------------
 # Picking a model RUN
@@ -1042,14 +1115,13 @@ def test_the_run_picker_pins_a_cycle_and_changes_the_recipe(page):
     """Evan, 2026-09-16: "I'd like to be able to select different model runs
     like I can in other parts of the app."
 
-    The card has had this control behind a ⟳ for a long time; the page showed
-    the run as a READ-ONLY line. It is a picker now, mirroring the card's combo
-    — one run state, not two — and a pinned cycle is part of the recipe, so the
-    rota builds THAT cycle's hours rather than going on filling the last one."""
+    The card has had this control behind a ⟳ for a long time; the page lists
+    the cycles COD's way and a pick pins one on the card — one run state, not
+    two — and a pinned cycle is part of the recipe, so the rota builds THAT
+    cycle's hours rather than going on filling the last one."""
     win, mb = page
     win.fcst_region.setCurrentText("CONUS")
-    mb.refresh()
-    assert mb.run_cb.isEnabled()
+    assert mb.payload()["runs"]["enabled"]
 
     # The launcher fills its combo off the UI thread; stand in for the landing.
     win._fcst_run_stamps = {"06Z Tue 15 Sep": "2026091506",
@@ -1058,18 +1130,23 @@ def test_the_run_picker_pins_a_cycle_and_changes_the_recipe(page):
     win.fcst_run.clear()
     win.fcst_run.addItems(["Latest", "06Z Tue 15 Sep", "00Z Tue 15 Sep"])
     win.fcst_run.blockSignals(False)
-    mb.refresh()
-    assert [mb.run_cb.itemText(i) for i in range(mb.run_cb.count())] == \
-        ["Latest", "06Z Tue 15 Sep", "00Z Tue 15 Sep"]
+    assert mb.payload()["runs"]["items"] == [
+        {"label": "Latest", "stamp": ""},
+        {"label": "06Z Tue 15 Sep", "stamp": "2026091506"},
+        {"label": "00Z Tue 15 Sep", "stamp": "2026091500"}], \
+        "the page draws COD's per-date table off each cycle's stamp"
 
     before = win._fcst_anim_spec()[0]["key"]
-    mb._pick_run("06Z Tue 15 Sep")
+    mb.apply_event({"kind": "run", "value": "06Z Tue 15 Sep"})
     assert win.fcst_run.currentText() == "06Z Tue 15 Sep", \
         "picking on the page did not pin the cycle on the card"
     spec, _why = win._fcst_anim_spec()
     assert spec["key"] != before, "a pinned cycle is not part of the recipe"
     cmd = spec["command"]
     assert cmd[cmd.index("--run") + 1] == "2026091506"
+    st = mb.payload()
+    assert st["run_stamp"] == "2026091506" and st["run_label"] == "15 Sep 06Z"
+    win.fcst_run.setCurrentText("Latest")
 
 
 def test_cycles_are_a_conus_choice_and_say_so_elsewhere(page):
@@ -1077,43 +1154,193 @@ def test_cycles_are_a_conus_choice_and_say_so_elsewhere(page):
     other region reads the latest run its own feed carries."""
     win, mb = page
     win.fcst_region.setCurrentText("CONUS")
-    mb.refresh()
-    full = mb.run_cb.toolTip()
-    assert "posted cycle" in full
+    full = mb.payload()["runs"]
+    assert full["enabled"] and "posted cycle" in full["tip"]
 
     win.fcst_region.setCurrentText("GLOBAL")
-    mb.refresh()
-    assert not mb.run_cb.isEnabled()
-    assert "CONUS-engine choice" in mb.run_cb.toolTip()
+    off = mb.payload()["runs"]
+    assert not off["enabled"] and "CONUS-engine choice" in off["tip"]
 
     # ...and the real explanation comes back, rather than the row keeping the
     # OCONUS one for ever.
     win.fcst_region.setCurrentText("CONUS")
-    mb.refresh()
-    assert mb.run_cb.isEnabled()
-    assert mb.run_cb.toolTip() == full
+    assert mb.payload()["runs"]["tip"] == full["tip"]
 
 
 def test_the_cycle_list_is_fetched_when_you_open_it_not_on_every_click(page,
                                                                       monkeypatch):
     """Listing cycles is a subprocess and a NOMADS read. Paying for that on
     every model click would be a rota nobody asked for; paying for it on the
-    click that is actually asking to SEE the cycles is the whole cost."""
+    click that is actually asking to SEE the cycles — the page's Select Run
+    accordion opening — is the whole cost."""
     win, mb = page
     win.fcst_region.setCurrentText("CONUS")
     calls = []
-    monkeypatch.setattr(win, "on_refresh_runs", lambda: calls.append(1),
+    monkeypatch.setattr(win, "on_refresh_runs",
+                        lambda select_newest=True: calls.append(select_newest),
                         raising=False)
     mb._runs_for = None
-    mb._load_runs()
-    assert len(calls) == 1
-    mb._load_runs()
+    mb.apply_event({"kind": "runs_open"})
+    assert calls == [False], \
+        "listing the cycles must not PIN the newest — that changes the recipe under the fan"
+    mb.apply_event({"kind": "runs_open"})
     assert len(calls) == 1, "it listed the same model's cycles twice"
-    mb._load_runs(force=True)
+    mb.apply_event({"kind": "runs_open", "force": True})
     assert len(calls) == 2, "⟳ must always go and look again"
 
     # A different model has a different cycle list.
-    mb._pick_model("NAM")
-    mb._load_runs()
+    mb.apply_event({"kind": "model", "value": "NAM"})
+    mb.apply_event({"kind": "runs_open"})
     assert len(calls) == 3
-    mb._pick_model("GFS")
+    mb.apply_event({"kind": "model", "value": "GFS"})
+    # ...and the card empties its list on a region change, so a round trip
+    # through another region lists this model's cycles again.
+    mb.apply_event({"kind": "region", "value": "Europe"})
+    mb.apply_event({"kind": "region", "value": "United States"})
+    mb.apply_event({"kind": "runs_open"})
+    assert len(calls) == 4, "after a region round-trip the cycle list was stale"
+
+
+def test_build_asks_for_the_next_piece_never_the_whole_window(page, tmp_path,
+                                                             monkeypatch):
+    """The first cut handed _fan_build the whole recipe — at a 1-hour step a
+    385-chart job landing hours later all at once, the dark-grid failure the
+    pieces exist to end. ↻ Build goes through the rota's own chunker: the
+    hours still missing, FAN_CHUNK at a time, oldest first — and a whole fan
+    is a sentence, not a render."""
+    import fb_limits
+    win, mb = page
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    started = []
+    monkeypatch.setattr(win, "_fan_build", lambda spec: started.append(spec),
+                        raising=False)
+    win._fan_proc = None
+    win._runners = set()
+    _build_fan(win, tmp_path, 3)                 # F000, F006, F012 are on disk
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "build"})
+    assert started, "nothing was asked for"
+    spec = win._fcst_anim_spec()[0]
+    assert started[0]["hours"] == spec["hours"][3:], \
+        "it asked for hours already built, or not for the rest"
+    started.clear()
+    _build_fan(win, tmp_path, len(spec["hours"]))
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "build"})
+    assert not started and "Every hour" in mb.payload()["status"]
+
+
+def test_build_keeps_the_rotas_gates(page, monkeypatch):
+    """Over the cap, your own run in flight, every lane busy: the same
+    refusals _fan_tick keeps, said on the page instead of in silence."""
+    import fb_limits
+    win, mb = page
+    started = []
+    monkeypatch.setattr(win, "_fan_build", lambda spec: started.append(spec),
+                        raising=False)
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    win._fan_proc = None
+    win._runners = set()
+    try:
+        win.fcst_step.setCurrentText("1")
+        _window(win, 0, 384)
+        assert win._fcst_anim_spec()[0]["frames"] > _G.FAN_MAX_FRAMES
+        mb.apply_event({"kind": "build"})
+        st = mb.payload()
+        assert not started and "over the" in st["status"]
+        assert st["rota"] == "over_cap" and "narrow" in st["rota_hint"].lower()
+        win.fcst_step.setCurrentText("6")
+        _window(win, 0, 48)
+        win._runners = {object()}
+        mb.apply_event({"kind": "build"})
+        assert not started and "own run" in mb.payload()["status"]
+        win._runners = set()
+        monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
+        mb.apply_event({"kind": "build"})
+        assert not started and "busy" in mb.payload()["status"]
+        monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+        mb.apply_event({"kind": "build"})
+        assert started, "with every gate open the piece must start"
+    finally:
+        win.fcst_step.setCurrentText("6")
+        _window(win, 0, 48)
+        win._runners = set()
+
+
+def test_generate_says_what_it_makes(page, monkeypatch):
+    """The card's hidden Output radio used to decide still-or-loop behind
+    the page's back. The page's two buttons set it."""
+    win, mb = page
+    runs = []
+    monkeypatch.setattr(win, "on_run_fcst", lambda: runs.append(1), raising=False)
+    mb.apply_event({"kind": "generate", "what": "still", "hour": 12})
+    assert runs == [1]
+    assert win.fcst_still.isChecked() and win.fcst_fhr.text() == "12"
+    assert mb.payload()["output"] == {"mode": "still", "fhr": "12"}
+    mb.apply_event({"kind": "generate", "what": "fan"})
+    assert runs == [1, 1] and win.fcst_anim.isChecked()
+    assert mb.payload()["output"]["mode"] == "fan"
+
+
+def test_fronts_the_prebuild_switch_and_a_domain_region_reach_the_card(page):
+    win, mb = page
+    win.fcst_map_type.setCurrentText("Surface Forecast (MSLP)")
+    st = mb.payload()
+    assert st["fronts"]["enabled"], "fronts ride the CONUS surface chart"
+    mb.apply_event({"kind": "fronts", "value": True})
+    assert win.fcst_fronts.isChecked() and mb.payload()["fronts"]["on"]
+    mb.apply_event({"kind": "fronts", "value": False})
+    assert not win.fcst_fronts.isChecked()
+    was = win.fan_prebuild.isChecked()
+    try:
+        mb.apply_event({"kind": "fan", "value": not was})
+        assert win.fan_prebuild.isChecked() == (not was)
+        assert mb.payload()["fan_enabled"] == (not was)
+    finally:
+        win.fan_prebuild.setChecked(was)
+    # A region with domains offers them where CONUS offers SPC sectors.
+    mb.apply_event({"kind": "region", "value": "Australia"})
+    st = mb.payload()
+    assert st["sector_label"] == "Domain"
+    assert [s["label"] for s in st["sectors"]] == \
+        [win.fcst_au_domain.itemText(i) for i in range(win.fcst_au_domain.count())]
+    mb.apply_event({"kind": "sector", "value": st["sectors"][-1]["label"]})
+    assert win.fcst_au_domain.currentText() == st["sectors"][-1]["label"]
+    mb.apply_event({"kind": "region", "value": "United States"})
+    assert mb.payload()["sector_label"] == "Sector"
+
+
+def test_freshness_is_judged_hour_by_hour(fan, tmp_path):
+    """One `built` stamp on the record re-stamped itself on every merged
+    piece — so once a 'Latest' fan aged past its cycle, the rota rebuilt
+    F000-F033, the merge kept the OLD cycle's F036-F384 beside them, and the
+    whole thing was served as one fresh run until the three-day sweep. Each
+    hour keeps its own stamp now; the stale ones leave and the lookup says
+    how old each survivor is."""
+    import json as _json
+    import time
+    win, _built = fan
+    spec = _build_fan(win, tmp_path, 2, name="anim_a")          # F000, F006
+    hours = spec["hours"]                                        # five of them
+    idx = win._fan_index()
+    old = time.time() - win._fan_refresh_s() - 60
+    idx[spec["key"]]["stamps"] = {h: old for h in idx[spec["key"]]["stamps"]}
+    with open(win._fan_index_path(), "w", encoding="utf-8") as f:
+        _json.dump(idx, f)
+    # a fresh piece lands beside the stale ones
+    d = tmp_path / "preview" / "forecast_maps" / "20260915" / "anim_b"
+    d.mkdir(parents=True, exist_ok=True)
+    from PyQt6.QtGui import QImage
+    for i in range(2):
+        img = QImage(8, 6, QImage.Format.Format_RGB32)
+        img.fill(0x202020)
+        assert img.save(str(d / f"frame_{i:03d}.png"))
+    piece = win._fcst_anim_spec(a=hours[2], b=hours[3])[0]      # F012, F018
+    win._fan_register(spec["key"], str(d), 8, command=piece["command"])
+    warm = win._fan_lookup(spec["key"])
+    assert sorted(warm["hours"]) == hours[2:4], \
+        "the previous cycle's hours were served beside the new piece"
+    assert all(a < 120 for a in warm["ages"].values())
+    assert warm["age"] == min(warm["ages"].values())
+    nxt = win._fan_next_piece(spec)
+    assert nxt["hours"][0] == hours[0], "the stale hours must be asked for again"

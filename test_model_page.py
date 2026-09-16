@@ -1,0 +1,727 @@
+"""The Products model page — College of DuPage's forecast page, as ONE web page.
+
+WHAT THIS PINS. gui_web/model_page.html is the whole page now: the sidebar
+(Select Model, Select Run, the products as accordions, the 8-column hour
+grid), the picture, the timer bar with its hour handle, the five buttons,
+the loop engine and the keyboard, all in the browser. Qt hands it the state
+(window.FB_SET) and drains its picks (window.FB_TAKE_EVENTS); the page owns
+nothing but the view. Evan, 2026-09-16, on how NexLab's page is built: "i'd
+like to make the products tab under mesoanalysis to mimic this".
+
+The rules, most of them COD's own (ani-desk.js / behavior-desk.js):
+
+  * a lit cell is a BUILT hour and the only kind you can land on; a cell the
+    model does not post is marked, not merely dim;
+  * the loop is forward-only at a rate off the ladder, dwells on the last
+    frame, and wraps; STEPPING stops it and wraps; a grid click stops it;
+  * the state push is a MERGE: a landed piece of the fan you are looping
+    lights squares and nothing else — a different product keeps the hour
+    when it has it and resumes a loop that was running;
+  * every pick is an event for Qt, never a change of the page's own mind —
+    and a loop does not narrate every tick, only where it stopped;
+  * frames are decoded in a WINDOW around the hour on screen, never all at
+    once — ours are 3600x2304, not COD's 800x600 — and while the frame on
+    screen is a PNG (no proxy yet) the window is four.
+
+Driven under node with gui_web/fb_headless.js plus an Image stub whose loads
+are deferred, so a test can stand between "asked for" and "decoded". Draws
+are coalesced onto requestAnimationFrame, so a test that counts them settles
+first.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+import fb_model_web
+
+HEADLESS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "gui_web", "fb_headless.js")
+
+
+def _state(**over):
+    """A realistic state: a nine-hour CONUS fan, four hours built, one the
+    model does not post."""
+    s = {
+        "key": "fan:forecast_maps.py mslp --model gfs", "mode": "Forecast",
+        "regions": [{"label": "United States", "code": "CONUS"},
+                    {"label": "Europe", "code": "EU"}],
+        "region": "United States",
+        "sectors": [{"label": "CONUS", "key": ""}, {"label": "NW", "key": "nw"}],
+        "sector": "CONUS", "sector_label": "Sector",
+        "models": [{"group": "Short Range", "name": "HRRR", "note": "F048", "tip": "h"},
+                   {"group": "Long Range", "name": "GFS", "note": "F384", "tip": "g"}],
+        "model": "GFS", "model_enabled": True,
+        "runs": {"items": ["Latest", "12Z Wed 16 Sep"], "current": "Latest",
+                 "enabled": True, "tip": "posted cycle", "loading": False},
+        "catalog": [{"group": "Surface", "items": ["Surface Forecast (MSLP)", "2 m Temperature"]},
+                    {"group": "Upper Air", "items": ["500 mb Vorticity"]}],
+        "group": "Surface", "product": "Surface Forecast (MSLP)",
+        "hours": list(range(0, 49, 6)),
+        "built": {str(h): f"file:///fan/frame_{h:03d}.web.jpg" for h in (0, 6, 12, 18)},
+        "skip": [48],
+        "step": "6", "steps": ["1", "3", "6", "12", "24"], "window": [0, 48],
+        "max_hour": 384,
+        "geo": {"axes_px": [100, 50, 3500, 2250], "extent": [-130.0, -60.0, 20.0, 55.0],
+                "native": [3600, 2304]},
+        "run_stamp": "", "run_label": "", "label": "x", "building": "",
+        "rota": "idle", "rota_hint": "", "why": "",
+        "fan_enabled": True, "fronts": {"on": False, "enabled": True},
+        "output": {"mode": "fan", "fhr": "0"},
+        "empty": "nothing built",
+    }
+    s.update(over)
+    return s
+
+
+HARNESS = r"""
+const H = require(%(headless)s); const fs = require('fs');
+// An Image whose load is DEFERRED until flush(): the page has to cope with
+// frames that were asked for and have not decoded yet.
+const pending = [];
+class Image {
+  constructor() { this.width = 1600; this.height = 1024; this.naturalWidth = 1600;
+                  this.naturalHeight = 1024; this._src = ''; }
+  set src(v) { this._src = v; if (v) pending.push(this); }
+  get src() { return this._src; }
+}
+global.Image = Image;
+function flush() { const p = pending.splice(0); p.forEach(i => i.onload && i.onload()); return p.length; }
+const hop = () => new Promise(res => setImmediate(res));
+const r = H.run(fs.readFileSync(%(page)s, 'utf8'), {width: 1200, height: 800});
+const W = r.window, E = id => W.FB_EL(id), S = () => W.FB_STATE();
+const events = () => JSON.parse(W.FB_TAKE_EVENTS() || '[]');
+const bar = () => r.el('timerBar');
+const NEXT = %(next)s;
+"""
+
+
+def _run(page, body, tmp_path, next_state=None):
+    node = shutil.which("node") or shutil.which("nodejs")
+    if node is None:
+        pytest.skip("node not installed")
+    src = HARNESS % {"headless": json.dumps(HEADLESS), "page": json.dumps(page),
+                     "next": json.dumps(next_state or {})} + body
+    f = tmp_path / "drive.js"
+    f.write_text(src, encoding="utf-8")
+    r = subprocess.run([node, str(f)], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-3000:]
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+@pytest.fixture(scope="module")
+def page(tmp_path_factory):
+    d = tmp_path_factory.mktemp("modelpage")
+    out = fb_model_web.emit(str(d / "model_page.html"), _state())
+    assert out
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The grid and the hour on screen
+# ---------------------------------------------------------------------------
+def test_it_opens_on_the_first_built_hour_and_decodes_around_it(page, tmp_path):
+    got = _run(page, """
+      const s0 = S();
+      const asked = pending.length;
+      flush();
+      r.settle();                          // draws ride requestAnimationFrame
+      console.log(JSON.stringify({hour: s0.hour, built: s0.built, asked, decoded: S().decoded,
+                                  draws: r.ops('cv').filter(o => o.op === 'drawImage').length}));
+    """, tmp_path)
+    assert got["hour"] == 0
+    assert got["built"] == [0, 6, 12, 18]
+    assert got["asked"] == 4, "the built frames near the hour were not asked for"
+    assert got["decoded"] == [0, 6, 12, 18]
+    assert got["draws"] >= 1, "the frame never reached the canvas"
+
+
+def test_the_grid_marks_built_unbuilt_and_never_posted(page, tmp_path):
+    got = _run(page, """
+      const cls = h => E('fh' + h).className;
+      console.log(JSON.stringify({c0: cls(0), c24: cls(24), c48: cls(48), head: E('hourhead').textContent,
+                                  count: r.el('hourcount').textContent, incomplete: S().incomplete}));
+    """, tmp_path)
+    assert "selected" in got["c0"] and "unavailable" not in got["c0"]
+    assert "unavailable" in got["c24"]
+    assert "omit" in got["c48"], "a never-posted hour must be marked, not merely dim"
+    assert got["head"] == "GFS", "with no cycle known the header is the model alone"
+    assert got["count"] == "4 of 8 hours built · filling in · 1 not posted"
+    assert got["incomplete"] is True, "a part-built fan wears COD's incomplete state"
+
+
+def test_the_grid_header_names_the_cycle_cods_way(page, tmp_path):
+    """COD's header cell reads 'MM/DD/YYYY HHZ MODEL'. The stamp comes from
+    the card when a cycle is pinned and from the engine's sidecars otherwise,
+    so 'Latest' still says which run it turned out to be."""
+    st = _state(run_stamp="2026091606", run_label="16 Sep 06Z")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      console.log(JSON.stringify({head: E('hourhead').textContent}));
+    """, tmp_path, next_state=st)
+    assert got["head"] == "09/16/2026 06Z GFS"
+
+
+def test_clicking_a_lit_cell_shows_it_and_stops_the_loop(page, tmp_path):
+    got = _run(page, """
+      flush();
+      W.FB_PLAY(true);
+      const wasPlaying = S().playing;
+      E('fh12').dispatch('click', {});
+      const a = S();
+      E('fh24').dispatch('click', {});   // not built: nowhere to go
+      E('fh48').dispatch('click', {});   // never posted
+      const b = S();
+      console.log(JSON.stringify({wasPlaying, hourA: a.hour, playingA: a.playing, hourB: b.hour,
+                                  handle: r.el('slider').textContent,
+                                  sel12: E('fh12').classList.contains('selected'),
+                                  sel0: E('fh0').classList.contains('selected'),
+                                  ev: events().filter(e => e.kind === 'hour').map(e => e.value)}));
+    """, tmp_path)
+    assert got["wasPlaying"] is True
+    assert got["hourA"] == 12 and got["playingA"] is False, "a grid click must stop the loop"
+    assert got["hourB"] == 12, "an unbuilt or never-posted hour moved the page"
+    assert got["handle"] == "012", "the handle's text is the hour, COD's way"
+    assert got["sel12"] and not got["sel0"]
+    assert got["ev"][-1] == 12, "Qt was not told which hour is on screen"
+
+
+# ---------------------------------------------------------------------------
+# The loop engine — COD's
+# ---------------------------------------------------------------------------
+def test_stepping_wraps_and_halts_the_loop(page, tmp_path):
+    got = _run(page, """
+      flush();
+      W.FB_PLAY(true);
+      E('stepNext').dispatch('click', {});
+      const a = S();
+      E('stepPrev').dispatch('click', {}); E('stepPrev').dispatch('click', {});
+      const b = S();
+      W.FB_KEY('ArrowRight');
+      const c = S();
+      W.FB_KEY('End'); const d = S().hour; W.FB_KEY('Home'); const e = S().hour;
+      console.log(JSON.stringify({hourA: a.hour, playingA: a.playing, hourB: b.hour, hourC: c.hour, d, e}));
+    """, tmp_path)
+    assert got["hourA"] == 6 and got["playingA"] is False, "a step must stop the loop"
+    assert got["hourB"] == 18, "stepping back off the first hour wraps to the last"
+    assert got["hourC"] == 0, "stepping forward off the last hour wraps to the first"
+    assert (got["d"], got["e"]) == (18, 0)
+
+
+def test_play_walks_the_built_hours_at_the_rate_and_wraps_after_a_dwell(page, tmp_path):
+    """The interval is armed for real (the harness fires a queued interval
+    once per settle), then the engine is ticked by hand for the rest. The
+    last frame does not wrap at once — COD holds it for a dwell, then goes
+    home to the first and carries on."""
+    got = _run(page, """
+      flush();
+      const seen = [];
+      W.FB_KEY(' ');                       // Space plays
+      const rate = S().rate;
+      r.settle(); seen.push(S().hour);     // the real interval fired once
+      W.FB_TICK(); seen.push(S().hour);
+      W.FB_TICK(); seen.push(S().hour);
+      W.FB_TICK(); seen.push(S().hour);    // past the last: a dwell is armed, the frame holds
+      const held = S().playing, dwelling = S().dwelling;
+      r.settle(); seen.push(S().hour);     // the dwell fires: home, and the loop runs on
+      const playing = S().playing, dwelling2 = S().dwelling;
+      W.FB_KEY(' ');                       // ...and stops
+      console.log(JSON.stringify({seen, rate, held, dwelling, dwelling2, playing, stopped: !S().playing,
+                                  btn: E('loopToggle').value}));
+    """, tmp_path)
+    assert got["rate"] == 100, "the default rate is 100 ms, COD's own default"
+    assert got["seen"][:4] == [6, 12, 18, 18], "the last frame must HOLD for the dwell, not wrap at once"
+    assert got["held"] is True, "the dwell is part of playing, not a stop"
+    assert got["dwelling"] is True and got["dwelling2"] is False, "the state says when it is dwelling"
+    assert got["seen"][4] in (0, 6), "after the dwell the loop goes home and carries on"
+    assert got["playing"] is True and got["stopped"] is True
+    assert got["btn"] == "stopped"
+
+
+def test_a_running_loop_does_not_narrate_every_tick(page, tmp_path):
+    """Qt keeps the hour as bookkeeping; a loop at 100 ms would be ten
+    events a second saying so. It hears where the loop STOPPED, and every
+    deliberate pick."""
+    got = _run(page, """
+      flush(); events();
+      W.FB_PLAY(true); W.FB_TICK(); W.FB_TICK();
+      const during = events();
+      W.FB_PLAY(false);
+      const after = events();
+      console.log(JSON.stringify({during, after, hour: S().hour}));
+    """, tmp_path)
+    assert got["during"] == [], "the loop reported its ticks to Qt"
+    assert got["after"] == [{"kind": "hour", "value": 12, "why": "stop"}]
+    assert got["hour"] == 12
+
+
+def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_path):
+    """COD's ladder runs 1000..10 ms; ours stops at 50. Every tick rasters a
+    1600-px bitmap through a software canvas, and 25 and 10 ms were CPU
+    spent on frames no monitor shows."""
+    got = _run(page, """
+      const seen = [S().rate];
+      for (let i = 0; i < 3; i++) { W.FB_KEY('+'); seen.push(S().rate); }
+      for (let i = 0; i < 6; i++) { W.FB_KEY('-'); seen.push(S().rate); }
+      E('rateUp').dispatch('click', {}); seen.push(S().rate);
+      console.log(JSON.stringify({seen, flash: r.el('rateChange').textContent,
+                                  on: E('rate-500').classList.contains('on')}));
+    """, tmp_path)
+    assert got["seen"][:4] == [100, 50, 50, 50], "faster walks the ladder and clamps at 50"
+    assert got["seen"][4:10] == [100, 250, 500, 1000, 1000, 1000]
+    assert got["seen"][-1] == 500
+    assert got["flash"] == "500ms"
+    assert got["on"], "the settings panel does not show the rate in force"
+
+
+def test_play_with_fewer_than_two_built_hours_refuses(page, tmp_path):
+    thin = _state(built={"0": "file:///fan/frame_000.web.jpg"})
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      W.FB_PLAY(true);
+      console.log(JSON.stringify({playing: S().playing, status: r.el('status').textContent,
+                                  loadRequired: E('loopToggle').classList.contains('loadRequired')}));
+    """, tmp_path, next_state=thin)
+    assert got["playing"] is False
+    assert "build" in got["status"].lower()
+    assert got["loadRequired"] is True, "COD's orange play button: hours have to be made first"
+
+
+# ---------------------------------------------------------------------------
+# The slider: drag pauses and resumes, a press on the bar jumps
+# ---------------------------------------------------------------------------
+def test_a_press_on_the_bar_jumps_and_a_drag_resumes_the_loop(page, tmp_path):
+    got = _run(page, """
+      flush();
+      W.FB_PLAY(true);
+      // the bar is 1200 wide under the harness, the handle 40; hours 0,6,12,18
+      const right = r.el('timerBar').getBoundingClientRect().left + 1200 - 25;
+      bar().dispatch('mousedown', {clientX: right, clientY: 5, preventDefault(){}});
+      const mid = S();                       // paused, handle at the far end
+      r.fire('mousemove', {clientX: 20, clientY: 5});
+      const moved = S().hour;
+      r.fire('mouseup', {});
+      const after = S();
+      console.log(JSON.stringify({hourMid: mid.hour, pausedMid: mid.playing, moved, resumed: after.playing}));
+    """, tmp_path)
+    assert got["hourMid"] == 18, "a press on the bar must jump the handle to the cursor"
+    assert got["pausedMid"] is False, "a hand on the bar pauses the loop (the button reads stopped, COD's way)"
+    assert got["moved"] == 0, "dragging the handle scrubs the built hours"
+    assert got["resumed"] is True, "releasing the handle resumes a loop that was running"
+
+
+# ---------------------------------------------------------------------------
+# The state push is a merge
+# ---------------------------------------------------------------------------
+def test_a_landed_piece_lights_squares_without_disturbing_the_loop(page, tmp_path):
+    more = _state(built={str(h): f"file:///fan/frame_{h:03d}.web.jpg"
+                         for h in (0, 6, 12, 18, 24, 30)})
+    got = _run(page, """
+      flush();
+      E('fh12').dispatch('click', {});
+      W.FB_PLAY(true);
+      W.FB_SET(NEXT);
+      const s = S();
+      const pulsed = !s.incomplete;          // the warning is re-armed for a frame...
+      r.settle();
+      console.log(JSON.stringify({hour: s.hour, playing: s.playing, built: s.built,
+                                  lit24: !E('fh24').classList.contains('unavailable'),
+                                  count: r.el('hourcount').textContent,
+                                  pulsed, incomplete: S().incomplete}));
+    """, tmp_path, next_state=more)
+    assert got["hour"] == 12 and got["playing"] is True, "the same fan with more hours must not reset the view"
+    assert got["built"] == [0, 6, 12, 18, 24, 30] and got["lit24"]
+    assert got["count"].startswith("6 of 8")
+    assert got["pulsed"] and got["incomplete"], \
+        "a landed piece must re-arm COD's ten-second warning, then wear it again"
+
+
+def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path):
+    """COD falls to F000 only when the hour is absent from the new run. A
+    reader comparing two parameters at F012 stays at F012; a loop that was
+    running picks up again once the new frame is decoded; and where the new
+    fan lacks the hour, the nearest built one is shown."""
+    other = _state(key="fan:forecast_maps.py vort500 --model gfs", product="500 mb Vorticity",
+                   group="Upper Air",
+                   built={str(h): f"file:///fan2/frame_{h:03d}.web.jpg" for h in (6, 12)})
+    far = _state(key="fan:forecast_maps.py temp2m --model gfs", product="2 m Temperature",
+                 built={str(h): f"file:///fan3/frame_{h:03d}.web.jpg" for h in (0, 30)})
+    got = _run(page, """
+      flush();
+      E('fh12').dispatch('click', {});
+      W.FB_PLAY(true);
+      W.FB_SET(NEXT.other);
+      const s = S();
+      const gen = r.el('genhour').textContent;
+      const sel = E('prod-500_mb_Vorticity').classList.contains('selected');
+      flush();                              // the new fan's frames decode...
+      const s2 = S();                       // ...and the loop picks up again
+      W.FB_SET(NEXT.far);
+      const s3 = S();
+      console.log(JSON.stringify({hour: s.hour, playing: s.playing, resume: s.resume, built: s.built,
+                                  openGroup: s.openGroup, head: E('hourhead').textContent,
+                                  gen, sel,
+                                  playing2: s2.playing, hour3: s3.hour, playing3: s3.playing}));
+    """, tmp_path, next_state={"other": other, "far": far})
+    assert got["hour"] == 12, "the hour on screen is in the new fan too; it must not fall to its first"
+    assert got["playing"] is False and got["resume"] is True, \
+        "a product change pauses the loop until the new frame is there"
+    assert got["playing2"] is True, "the loop did not resume once the new frame decoded"
+    assert got["openGroup"] == "Upper Air", "the selected product's accordion is the open one"
+    assert got["head"] == "GFS" and got["gen"] == "Generate F012 as a file"
+    assert got["sel"]
+    assert got["hour3"] == 0, "with the hour absent the page shows the nearest built one"
+    assert got["playing3"] is False
+
+
+def test_qts_view_hint_is_taken_once_and_never_from_the_baked_payload(page, tmp_path):
+    """After a reload (a re-baked template, a crash) the load handler's push
+    says which hour the page had. The baked payload never carries one, the
+    first push that does is honoured, and a later one is ignored."""
+    got = _run(page, """
+      const h0 = S().hour;
+      W.FB_SET(Object.assign({}, NEXT, {view: {hour: 18}}));
+      const h1 = S().hour;
+      W.FB_SET(Object.assign({}, NEXT, {view: {hour: 6}}));
+      const h2 = S().hour;
+      console.log(JSON.stringify({h0, h1, h2}));
+    """, tmp_path, next_state=_state())
+    assert got == {"h0": 0, "h1": 18, "h2": 18}
+
+
+def test_analysis_mode_has_no_hours_and_says_where_products_are_made(page, tmp_path):
+    ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
+                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[])
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      W.FB_KEY(' ');
+      events();
+      r.el('genhour').dispatch('click', {});
+      console.log(JSON.stringify({playing: S().playing, msg: r.el('emptyMsg').textContent,
+                                  controls: r.el('controls').style.display,
+                                  grid: r.el('fcsthrs').style.display,
+                                  gen: r.el('genhour').textContent,
+                                  loopBtn: r.el('genloop').style.display,
+                                  ev: events(),
+                                  modeSel: r.el('mode-analysis').classList.contains('selected')}));
+    """, tmp_path, next_state=ana)
+    assert got["playing"] is False
+    assert "Preview" in got["msg"]
+    assert got["controls"] == "none" and got["grid"] == "none"
+    assert got["gen"] == "Generate" and got["loopBtn"] == "none", \
+        "Analysis has one thing to make; the loop button belongs to Forecast"
+    assert got["ev"] == [{"kind": "generate", "what": "analysis"}]
+    assert got["modeSel"]
+
+
+# ---------------------------------------------------------------------------
+# Every pick is an event for Qt
+# ---------------------------------------------------------------------------
+def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
+    got = _run(page, """
+      events();
+      E('model-HRRR').dispatch('click', {});
+      E('qm-HRRR').dispatch('click', {});
+      E('prod-500_mb_Vorticity').dispatch('click', {});
+      r.el('mode-analysis').dispatch('click', {});
+      r.el('region').value = 'Europe'; r.el('region').dispatch('change', {});
+      r.el('sector').value = 'NW'; r.el('sector').dispatch('change', {});
+      r.el('step').value = '3'; r.el('step').dispatch('change', {});
+      r.el('winhi').value = '120'; r.el('winhi').dispatch('change', {});
+      r.el('runSelect').dispatch('click', {});
+      E('run-12Z_Wed_16_Sep').dispatch('click', {});
+      E('runReload').dispatch('click', {});
+      r.el('buildbtn').dispatch('click', {});
+      r.el('genhour').dispatch('click', {});
+      r.el('genloop').dispatch('click', {});
+      E('fan-off').dispatch('click', {});
+      E('fronts-on').dispatch('click', {});
+      r.el('mapToggle').dispatch('click', {});
+      W.FB_KEY('d');
+      const ev = events();
+      console.log(JSON.stringify({ev, model: S().model, product: S().product, mode: S().mode,
+                                  again: W.FB_TAKE_EVENTS()}));
+    """, tmp_path)
+    kinds = [e["kind"] for e in got["ev"]]
+    assert kinds == ["model", "model", "param", "mode", "region", "sector", "step", "window",
+                     "runs_open", "run", "runs_open", "build", "generate", "generate",
+                     "fan", "fronts", "map", "save"], kinds
+    assert got["ev"][0]["value"] == "HRRR"
+    assert got["ev"][2] == {"kind": "param", "group": "Upper Air", "label": "500 mb Vorticity"}
+    assert got["ev"][4]["value"] == "Europe" and got["ev"][5]["value"] == "NW"
+    assert got["ev"][6]["value"] == "3" and got["ev"][7] == {"kind": "window", "lo": 0, "hi": 120}
+    assert got["ev"][8] == {"kind": "runs_open"}
+    assert got["ev"][9]["value"] == "12Z Wed 16 Sep"
+    assert got["ev"][10] == {"kind": "runs_open", "force": True}, "↻ in the run panel must look again"
+    assert got["ev"][12] == {"kind": "generate", "what": "still", "hour": 0}, \
+        "Generate must say WHAT it makes — the hour on screen as a chart"
+    assert got["ev"][13] == {"kind": "generate", "what": "fan"}
+    assert got["ev"][14] == {"kind": "fan", "value": False}
+    assert got["ev"][15] == {"kind": "fronts", "value": True}
+    assert got["ev"][17]["hour"] == 0
+    # ...and nothing on the page changed its own mind: the state is Qt's.
+    assert (got["model"], got["product"], got["mode"]) == ("GFS", "Surface Forecast (MSLP)", "Forecast")
+    assert got["again"] is None, "the queue was not drained by the take"
+
+
+def test_models_and_runs_go_quiet_where_the_card_says_so(page, tmp_path):
+    off = _state(model_enabled=False, runs={"items": ["Latest"], "current": "Latest",
+                                            "enabled": False, "tip": "CONUS-engine choice"},
+                 fronts={"on": False, "enabled": False})
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      events();
+      E('model-HRRR').dispatch('click', {});
+      E('fronts-on').dispatch('click', {});
+      console.log(JSON.stringify({ev: events(), runDisabled: r.el('runSelect').disabled,
+                                  tip: r.el('runSelect').title,
+                                  off: E('model-HRRR').classList.contains('off'),
+                                  qmOff: E('qm-HRRR').disabled,
+                                  frontsOff: E('fronts-on').disabled}));
+    """, tmp_path, next_state=off)
+    assert got["ev"] == [], "a disabled model row or fronts switch still sent a pick"
+    assert got["runDisabled"] is True and "CONUS" in got["tip"]
+    assert got["off"] and got["qmOff"] and got["frontsOff"]
+
+
+def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
+    """One header row per date, the cycles as cells newest-RIGHTMOST, the
+    pinned one selected and the newest marked; 'Latest' stands alone above."""
+    runs = {"items": [{"label": "Latest", "stamp": ""},
+                      {"label": "12Z Wed 16 Sep", "stamp": "2026091612"},
+                      {"label": "06Z Wed 16 Sep", "stamp": "2026091606"},
+                      {"label": "18Z Tue 15 Sep", "stamp": "2026091518"}],
+            "current": "06Z Wed 16 Sep", "enabled": True, "tip": "t", "loading": False}
+    st = _state(runs=runs, run_stamp="2026091606")
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      const t = E('runtable');
+      const rows = t.children.map(tr => tr.children.map(td => td.textContent));
+      events();
+      E('run-2026091612').dispatch('click', {});
+      console.log(JSON.stringify({rows, latest: !!E('run-Latest'),
+                                  newest: E('run-2026091612').classList.contains('current'),
+                                  selected: E('run-2026091606').classList.contains('selected'),
+                                  pill: r.el('currun').textContent, ev: events()}));
+    """, tmp_path, next_state=st)
+    assert got["rows"] == [["09/16/26"], ["06Z", "12Z"], ["09/15/26"], ["", "18Z"]], \
+        "dates newest first, cycles newest rightmost, short rows padded on the left"
+    assert got["latest"] and got["newest"] and got["selected"]
+    assert got["pill"] == "06Z Wed 16 Sep 50%", "the pill names the pinned cycle and how much of it is built"
+    assert got["ev"] == [{"kind": "run", "value": "12Z Wed 16 Sep"}]
+
+
+# ---------------------------------------------------------------------------
+# Readout, keys, panels, decode window
+# ---------------------------------------------------------------------------
+def test_the_readout_scales_the_sidecar_onto_the_proxy(page, tmp_path):
+    """The sidecar's axes box is in the FULL frame's pixels (3600 wide); the
+    page draws a 1600-px proxy, so the box is scaled by native/proxy. And
+    the readout is COD's tooltip: it rides with the cursor."""
+    got = _run(page, """
+      flush();
+      W.FB_FIT();
+      const s = S();
+      // the centre of the axes box, in frame pixels, is native (1800, 1150)
+      // -> proxy (800, 511) -> screen through the fit transform
+      const scale = s.scale;
+      const stage = r.el('stage').getBoundingClientRect();
+      // fit: tx = (1200 - 1600*scale)/2, ty = (800 - 1024*scale)/2
+      const tx = (1200 - 1600 * scale) / 2, ty = (800 - 1024 * scale) / 2;
+      const px = 800 * scale + tx + stage.left, py = 511.1 * scale + ty + stage.top;
+      r.el('stage').dispatch('mousemove', {clientX: px, clientY: py});
+      const mid = r.el('readout').textContent, left = r.el('readout').style.left;
+      r.el('stage').dispatch('mousemove', {clientX: stage.left + 1, clientY: stage.top + 1});
+      const corner = r.el('readout').textContent;
+      console.log(JSON.stringify({mid, corner, scale, left}));
+    """, tmp_path)
+    assert got["mid"].startswith("37.5") and "95.00°W" in got["mid"], got["mid"]
+    assert got["corner"] == "", "outside the axes box the readout must go quiet"
+    assert re.match(r"^\d+px$", got["left"]), "the readout must follow the cursor"
+
+
+def test_keys_open_panels_and_escape_closes_them(page, tmp_path):
+    got = _run(page, """
+      W.FB_KEY('o'); const a = r.el('settings').classList.contains('show');
+      W.FB_KEY('?'); const b = r.el('help').classList.contains('show'), b2 = r.el('settings').classList.contains('show');
+      W.FB_KEY('Escape'); const c = r.el('help').classList.contains('show');
+      r.el('settingsToggle').dispatch('click', {}); const d = r.el('settings').classList.contains('show');
+      r.el('settingsClose').dispatch('click', {}); const e = r.el('settings').classList.contains('show');
+      console.log(JSON.stringify({a, b, b2, c, d, e}));
+    """, tmp_path)
+    assert got["a"] and got["b"] and not got["b2"], "one panel at a time"
+    assert not got["c"] and got["d"] and not got["e"]
+
+
+def test_the_settings_window_apply_sends_step_and_window_together(page, tmp_path):
+    got = _run(page, """
+      events();
+      r.el('setlo').value = '6'; r.el('sethi').value = '96'; r.el('setstep').value = '3';
+      r.el('setwin').dispatch('click', {});
+      console.log(JSON.stringify({ev: events()}));
+    """, tmp_path)
+    assert got["ev"] == [{"kind": "step", "value": "3"}, {"kind": "window", "lo": 6, "hi": 96}]
+
+
+def test_only_a_window_of_frames_stays_decoded(page, tmp_path):
+    """Ours are 3600x2304 PNGs, seven megabytes each: a whole GFS fan decoded
+    would be gigabytes. The page keeps a window around the hour on screen,
+    biased the way it is travelling, and lets the rest go."""
+    big = _state(hours=list(range(0, 385, 3)),
+                 built={str(h): f"file:///fan/frame_{h:03d}.web.jpg" for h in range(0, 385, 3)},
+                 skip=[])
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      flush();
+      const s0 = S();
+      for (let i = 0; i < 20; i++) E('stepNext').dispatch('click', {});
+      flush();
+      const s1 = S();
+      console.log(JSON.stringify({win: s0.decodeWin, eff: s0.effectiveWin, n0: s0.decoded.length, hour1: s1.hour,
+                                  n1: s1.decoded.length, lo1: Math.min(...s1.decoded),
+                                  hi1: Math.max(...s1.decoded), built: s1.built.length}));
+    """, tmp_path, next_state=big)
+    assert got["built"] == 129
+    assert got["eff"] == got["win"] == 10, "proxy frames get the full window"
+    assert got["n0"] <= 2 * got["win"] + 2, "the whole fan was decoded at once"
+    assert got["hour1"] == 60
+    assert got["n1"] <= 2 * got["win"] + 2, "stepping leaked decoded frames behind it"
+    assert got["hi1"] >= 60 + 3 * got["win"] - 3, "the window does not lead in the direction of travel"
+    assert got["lo1"] >= 60 - 3 * got["win"], "frames far behind were kept"
+
+
+def test_a_png_on_screen_shrinks_the_window_to_four(page, tmp_path):
+    """Before the proxy lane has been through, the frames are the 7 MB
+    PNGs. Ten of those either side is a third of a gigabyte of decodes for
+    a fan somebody just clicked on; four is a page that still scrubs."""
+    raw = _state(hours=list(range(0, 385, 3)),
+                 built={str(h): f"file:///fan/frame_{h:03d}.png" for h in range(0, 385, 3)},
+                 skip=[])
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      flush();
+      const s = S();
+      console.log(JSON.stringify({win: s.decodeWin, eff: s.effectiveWin, n: s.decoded.length}));
+    """, tmp_path, next_state=raw)
+    assert got["win"] == 10 and got["eff"] == 4
+    assert got["n"] <= 2 * 4 + 2, "PNG frames were decoded ten deep"
+
+
+def test_frames_are_owned_as_bitmaps_and_closed_when_they_leave_the_window(page, tmp_path):
+    """Where the browser offers createImageBitmap the page decodes each frame
+    ONCE into a bitmap it owns, lets the Image's encoded bytes go, and closes
+    the bitmap when the frame leaves the decode window — so the window's
+    bytes are exactly the window's frames and a draw never re-decodes."""
+    big = _state(hours=list(range(0, 385, 3)),
+                 built={str(h): f"file:///fan/frame_{h:03d}.web.jpg" for h in range(0, 385, 3)},
+                 skip=[])
+    got = _run(page, """
+      const closed = [], made = [];
+      global.createImageBitmap = im => { const url = im.src; made.push(url);
+        return Promise.resolve({url, close() { closed.push(url); }}); };
+      (async () => {
+        W.FB_SET(NEXT);
+        flush(); await hop();
+        r.settle();
+        const s0 = S();
+        const draws = r.ops('cv').filter(o => o.op === 'drawImage').length;
+        const released = pending.length;             // nothing re-asked
+        for (let i = 0; i < 20; i++) E('stepNext').dispatch('click', {});
+        flush(); await hop();
+        const s1 = S();
+        console.log(JSON.stringify({made: made.length, n0: s0.decoded.length, draws, released,
+                                    closed: closed.length, n1: s1.decoded.length, hour1: s1.hour,
+                                    early: closed.filter(u => /frame_000|frame_003/.test(u)).length}));
+      })();
+    """, tmp_path, next_state=big)
+    assert got["made"] >= got["n0"] >= 1, "frames were not decoded into bitmaps"
+    assert got["draws"] >= 1, "the bitmap never reached the canvas"
+    assert got["closed"] >= 1 and got["early"] >= 1, \
+        "frames that left the window kept their bitmaps"
+    assert got["n1"] <= 2 * 10 + 2 and got["hour1"] == 60
+
+
+# ---------------------------------------------------------------------------
+# The Python half
+# ---------------------------------------------------------------------------
+def test_the_page_is_self_contained_and_themed(page):
+    html = open(page, encoding="utf-8").read()
+    assert "http://" not in html and "https://" not in html.replace("https://weather.cod.edu", "")
+    assert ":root{--fb-bg:" in html, "the app's palette was not baked in"
+    assert "__FB_" not in html, "an un-substituted template token survived the bake"
+    assert 'id="stamp"' not in html, "the caption over the picture is gone; the readout is a tooltip"
+
+
+def test_the_template_fingerprint_moves_with_the_template(tmp_path, monkeypatch):
+    a = fb_model_web.template_sig()
+    tpl = tmp_path / "t.html"
+    tpl.write_text(open(fb_model_web.TEMPLATE, encoding="utf-8").read() + "\n<!-- x -->",
+                   encoding="utf-8")
+    monkeypatch.setattr(fb_model_web, "TEMPLATE", str(tpl))
+    assert fb_model_web.template_sig() != a
+
+
+def test_proxies_are_light_and_a_stale_one_does_not_count(tmp_path):
+    from PIL import Image
+    png = tmp_path / "frame_000.png"
+    Image.new("RGBA", (3600, 2304), (32, 38, 47, 255)).save(png)
+    assert not fb_model_web.has_proxy(str(png))
+    assert fb_model_web.frame_url(str(png)).endswith("frame_000.png")
+    made = fb_model_web.make_proxies([str(png)])
+    assert made == [str(tmp_path / "frame_000.web.jpg")]
+    with Image.open(made[0]) as im:
+        assert im.width == fb_model_web.PROXY_WIDTH and im.mode == "RGB"
+    assert os.path.getsize(made[0]) < os.path.getsize(png)
+    assert fb_model_web.has_proxy(str(png))
+    assert fb_model_web.frame_url(str(png)).endswith("frame_000.web.jpg")
+    # the rota re-cuts the hour: the old proxy is the wrong chart now
+    os.utime(png, None)
+    os.utime(made[0], (1, 1))
+    assert not fb_model_web.has_proxy(str(png))
+    assert fb_model_web.frame_url(str(png)).endswith(".png")
+    assert fb_model_web.png_size(str(png)) == (3600, 2304)
+
+
+def test_the_proxy_lane_is_a_command(tmp_path, capsys):
+    from PIL import Image
+    pngs = []
+    for i in range(2):
+        p = tmp_path / f"frame_{i:03d}.png"
+        Image.new("RGB", (200, 120), (10 * i, 0, 0)).save(p)
+        pngs.append(str(p))
+    assert fb_model_web.main(["--proxy"] + pngs) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert sum(1 for ln in out if ln.startswith("PROXY ")) == 2
+    assert out[-1] == "PROXY_DONE 2"
+    assert fb_model_web.main([]) == 2
+
+
+def test_geo_reads_the_native_size_beside_the_box(tmp_path):
+    from PIL import Image
+    d = tmp_path / "forecast_maps" / "20260916"
+    anim = d / "anim_fcst_gfs_mslp_20260916120000"
+    anim.mkdir(parents=True)
+    Image.new("RGB", (360, 230), (0, 0, 0)).save(anim / "frame_000.png")
+    (d / "fcst_gfs_mslp_20260916_f000.png.geo.json").write_text(
+        json.dumps({"axes_px": [10, 5, 350, 225], "extent": [-130, -60, 20, 55]}))
+    g = fb_model_web.geo(str(anim / "frame_000.png"))
+    assert g["axes_px"] == [10, 5, 350, 225] and g["native"] == [360, 230]
+    assert re.match(r"^:root\{--fb-bg:#[0-9A-Fa-f]{6};", fb_model_web.theme_css())
+
+
+def test_the_run_stamp_is_read_off_the_engines_own_sidecar(tmp_path):
+    """'Latest' is a request, not a cycle. The frames say nothing about time
+    (frame_000.png upward), but the engine's sidecar beside them names the
+    valid time and the hour, and valid minus hour is the run."""
+    from PIL import Image
+    d = tmp_path / "forecast_maps" / "20260916"
+    anim = d / "anim_fcst_gfs_mslp_20260916120000"
+    anim.mkdir(parents=True)
+    Image.new("RGB", (36, 23), (0, 0, 0)).save(anim / "frame_000.png")
+    (d / "fcst_gfs_mslp_f036_20260918_0000.png.geo.json").write_text(
+        json.dumps({"axes_px": [1, 1, 30, 20], "extent": [-130, -60, 20, 55]}))
+    assert fb_model_web.run_stamp(str(anim / "frame_000.png")) == "2026091612"
+    assert fb_model_web.run_stamp(str(tmp_path / "nowhere" / "frame_000.png")) == ""

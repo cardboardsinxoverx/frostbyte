@@ -1,0 +1,478 @@
+"""fb_codmodels.ModelBrowser as a HOST, on a bare owner.
+
+test_meso_products_layout.py drives the host through a whole
+WeatherLauncherApp (five gigabytes, a minute to build) and proves the page
+and the card agree. This tier is the cheap one: a stub owner carrying only
+the pickers the host reads, so the host's own plumbing can be pinned —
+coalesced refreshes, the load handler's probe, a crashed renderer, a bake
+that fails, the proxy lane's gates, the rota's refusals — without a
+launcher and without a browser (a QWebEngineProfile built mid-suite
+SIGABRTs; the page is proved under node in test_model_page.py).
+"""
+import json
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox,   # noqa: E402
+                             QLineEdit, QRadioButton, QWidget)
+
+import frostbyte_gui as G                                          # noqa: E402
+import fb_codmodels                                                # noqa: E402
+import fb_model_web                                                # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+class Owner(QWidget):
+    """The Products card, reduced to the attributes the host reads."""
+    _MAPWIN_REGION_ROW = G.WeatherLauncherApp._MAPWIN_REGION_ROW
+    _FCST_MODEL_NOTES = getattr(G.WeatherLauncherApp, "_FCST_MODEL_NOTES", {})
+    _MESO_MENU_ROWS = getattr(G.WeatherLauncherApp, "_MESO_MENU_ROWS", {})
+
+    def __init__(self):
+        super().__init__()
+        self.aims = 0
+        self.runs_listed = []
+        self.generated = 0
+        self.built = []
+        self.pieces = []
+        self.swapped = None
+        self.kept = []
+
+        def combo(items, current=None):
+            c = QComboBox(self)
+            c.addItems(items)
+            if current:
+                c.setCurrentText(current)
+            return c
+        self.fcst_region = combo(["CONUS", "EU", "AU", "GLOBAL"])
+        self.fcst_sector = combo(["CONUS", "NW", "MW"])
+        self.fcst_au_domain = combo(["Australia", "Tasmania"])
+        self.fcst_model = combo(["FrostByte Blend", "GFS", "NAM", "HRRR"], "GFS")
+        self.fcst_run = combo(["Latest"])
+        self.fcst_map_group = combo(["Surface", "Upper Air"])
+        self.fcst_map_type = combo(["Surface Forecast (MSLP)", "500 mb Vorticity"])
+        self.fcst_step = combo(["1", "3", "6", "12", "24"], "6")
+        self.fcst_rng = G.RangeSlider(0, 384, 6)
+        self.fcst_rng.set_handles(0, 48)
+        self.fcst_fronts = QCheckBox(self)
+        self.fan_prebuild = QCheckBox(self)
+        self.fan_prebuild.setChecked(True)
+        self.fan_prebuild.toggled.connect(
+            lambda on: setattr(self, "fan_prebuild_enabled", bool(on)))
+        self.fcst_still = QRadioButton(self)
+        self.fcst_anim = QRadioButton(self)
+        self.fcst_anim.setChecked(True)
+        self.fcst_fhr = QLineEdit("0", self)
+        self._FCST_MODEL_MAX = {"FrostByte Blend": 384, "GFS": 384, "NAM": 84, "HRRR": 48}
+        self._fcst_run_stamps = {}
+        self.fan_prebuild_enabled = True
+        self._fan_proc = None
+        self._fan_spec = None
+        self._fan_fail = {}
+        self._runners = set()
+        self._meso_row_groups = {"conus": {"Surface": ["Surface Analysis (MSLP)"]}}
+        self.warm = None                 # what _fan_lookup answers
+        self.frames_cap = None           # override the recipe's frame count
+
+    def _fcst_groups(self, code):
+        return {"Surface": ["Surface Forecast (MSLP)"], "Upper Air": ["500 mb Vorticity"]}
+
+    def _fcst_effective_max(self):
+        return 384
+
+    def _fcst_anim_spec(self, a=None, b=None):
+        lo, hi = self.fcst_rng.get()
+        if a is not None:
+            lo, hi = a, b
+        step = int(self.fcst_step.currentText())
+        sub = "mslp" if "MSLP" in self.fcst_map_type.currentText() else "vort500"
+        run = self._fcst_run_stamps.get(self.fcst_run.currentText())
+        cmd = ["py", "forecast_maps.py", sub, "--model", self.fcst_model.currentText().lower(),
+               "--fhr", f"{lo}-{hi}/{step}", "--animate", "--fps", "8"]
+        if run:
+            cmd += ["--run", run]
+        hours = list(range(lo, hi + 1, step))
+        return {"command": cmd, "key": G.fan_key(cmd), "frames": self.frames_cap or len(hours),
+                "hours": hours, "step": step, "fps": 8,
+                "label": f"{self.fcst_map_type.currentText()} — F{lo:03d}–F{hi:03d}"}, None
+
+    def _fan_lookup(self, key):
+        return self.warm
+
+    def _fan_next_piece(self, spec):
+        warm = self.warm or {"hours": {}, "skip": set()}
+        missing = [h for h in spec["hours"] if h not in warm["hours"]]
+        if not missing:
+            return None
+        piece = dict(spec, hours=missing[:12], frames=len(missing[:12]))
+        self.pieces.append(piece)
+        return piece
+
+    def _fan_build(self, spec):
+        self.built.append(spec)
+
+    def _fan_aim(self):
+        self.aims += 1
+
+    def on_run_fcst(self):
+        self.generated += 1
+
+    def on_refresh_runs(self, select_newest=True):
+        self.runs_listed.append(select_newest)
+
+    def _show_model_browser(self, on):
+        self.swapped = on
+
+    def _keep_anim_frame(self, path, label=""):
+        self.kept.append((path, label))
+        return "/out/kept.png"
+
+
+class FakeView:
+    """A QWebEngineView's two doors, recorded: page().runJavaScript and the
+    URL it was pointed at. `answers` is what the probe says back."""
+    def __init__(self, answers=True):
+        self.js = []
+        self.urls = []
+        self.answers = answers
+        self._page = self
+
+    def page(self):
+        return self
+
+    def runJavaScript(self, js, cb=None):
+        self.js.append(js)
+        if cb is not None:
+            cb(self.answers)
+
+    def setUrl(self, url):
+        self.urls.append(url.toString())
+
+    def pushes(self):
+        return [j for j in self.js if "FB_SET(" in j]
+
+
+@pytest.fixture
+def host(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    owner = Owner()
+    mb = fb_codmodels.ModelBrowser(owner)
+    return owner, mb
+
+
+def _frames(tmp_path, hours):
+    """Frames on disk the way the engine leaves them: an anim folder named
+    for the product, so a sidecar one directory up is found by that prefix."""
+    from PyQt6.QtGui import QImage
+    d = (tmp_path / "preview" / "forecast_maps" / "20260916"
+         / "anim_fcst_gfs_mslp_20260916120000")
+    d.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for i, h in enumerate(hours):
+        img = QImage(8, 6, QImage.Format.Format_RGB32)
+        img.fill(0x101010 * (i + 1))
+        p = d / f"frame_{i:03d}.png"
+        assert img.save(str(p))
+        out[h] = str(p)
+    return out
+
+
+# ---------------------------------------------------------------------------
+def test_refresh_is_coalesced_to_one_push_per_turn(host, app):
+    """A product pick moves the group combo and then the product combo; the
+    half-way state (the group's first product) is nothing the page should
+    ever see, let alone start decoding frames for. Every refresh() in one
+    turn of the event loop adds up to ONE payload."""
+    owner, mb = host
+    n = []
+    orig = mb.payload
+    mb.payload = lambda: n.append(1) or orig()
+    for _ in range(5):
+        mb.refresh()
+    assert n == [], "refresh() computed the state before the turn ended"
+    app.processEvents()
+    assert len(n) == 1, "five refreshes in one turn must be one payload"
+    mb.refresh(now=True)
+    assert len(n) == 2, "now=True is the immediate path"
+
+
+def test_the_payload_says_what_the_rota_is_doing(host, tmp_path):
+    owner, mb = host
+    st = mb.payload()
+    assert st["rota"] == "idle" and "background" in st["rota_hint"]
+    owner.fan_prebuild_enabled = False
+    assert mb.payload()["rota"] == "off"
+    owner.fan_prebuild_enabled = True
+    owner.frames_cap = 385
+    st = mb.payload()
+    assert st["rota"] == "over_cap" and "narrow" in st["rota_hint"].lower()
+    owner.frames_cap = None
+    owner._runners = {1}
+    assert mb.payload()["rota"] == "user_run"
+    owner._runners = set()
+    owner._fan_fail = {owner._fcst_anim_spec()[0]["key"]: (1, time.time() + 600)}
+    st = mb.payload()
+    assert st["rota"] == "cooldown" and "min" in st["rota_hint"]
+    owner._fan_fail = {}
+    owner._fan_proc = object()
+    owner._fan_spec = dict(owner._fcst_anim_spec()[0], hours=[0, 6])
+    st = mb.payload()
+    assert st["rota"] == "building" and st["building"] == "building 2 hours…"
+    owner._fan_spec = {"key": "other", "label": "Other"}
+    assert mb.payload()["rota"] == "busy"
+    owner._fan_proc = None
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours), "skip": set(), "fps": 8, "age": 1}
+    assert mb.payload()["rota"] == "whole"
+
+
+def test_build_goes_through_the_rotas_chunker_and_gates(host, tmp_path, monkeypatch):
+    import fb_limits
+    owner, mb = host
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.apply_event({"kind": "build"})
+    assert owner.built and owner.built[-1] is owner.pieces[-1], \
+        "↻ Build must hand the rota the next PIECE, not the whole window"
+    assert owner.built[-1]["hours"] == hours[3:]
+    assert owner.aims == 1
+    assert mb.payload()["status"].startswith("building 6 hours")
+    # the refusals — the same ones _fan_tick keeps
+    owner.built.clear()
+    owner.frames_cap = 385
+    mb.apply_event({"kind": "build"})
+    assert not owner.built and "over the" in mb.payload()["status"]
+    owner.frames_cap = None
+    owner._runners = {1}
+    mb.apply_event({"kind": "build"})
+    assert not owner.built and "own run" in mb.payload()["status"]
+    owner._runners = set()
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
+    mb.apply_event({"kind": "build"})
+    assert not owner.built and "busy" in mb.payload()["status"]
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    owner.warm = {"hours": _frames(tmp_path, hours), "skip": set(), "fps": 8, "age": 1}
+    mb.apply_event({"kind": "build"})
+    assert not owner.built and "Every hour" in mb.payload()["status"]
+
+
+def test_the_load_handler_probes_before_it_pushes_and_carries_the_hour(host, tmp_path):
+    """FB_SET does not exist before the page has loaded — and a page that
+    loaded but is not this page (an old file, a blank document after a
+    crash) takes a push in silence. So the handler asks first, and the first
+    push says which hour the page had."""
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:4]), "skip": set(), "fps": 8, "age": 1}
+    mb.refresh(now=True)
+    mb._hour = 12
+    view = FakeView(answers=True)
+    mb.web = view
+    mb._page_path = "/nowhere/model_page.html"
+    mb._web_loaded(True)
+    assert view.js[0] == "typeof window.FB_SET === 'function'"
+    assert mb._web_ready
+    assert len(view.pushes()) == 1
+    st = json.loads(view.pushes()[0].split("FB_SET(", 1)[1][:-2])
+    assert st["view"] == {"hour": 12}, "the page must come back on the hour it had"
+    assert sorted(int(h) for h in st["built"]) == hours[:4]
+    # a page with no FB_SET is not pushed into
+    mb.web = FakeView(answers=False)
+    mb._web_ready = False
+    mb._web_loaded(True)
+    assert not mb._web_ready and not mb.web.pushes()
+    # a failed load forgets the page: the next refresh bakes it again
+    mb._web_loaded(False)
+    assert mb._page_path is None and not mb.stage.isHidden()
+    assert "failed" in mb.stage.text()
+
+
+def test_a_crashed_renderer_is_said_and_reloaded(host, app):
+    owner, mb = host
+    mb.web = FakeView()
+    mb._web_ready = True
+    mb._page_path = "/nowhere/model_page.html"
+    mb._last_push = "x"
+    mb._page_crashed("Crashed", 9)
+    assert not mb._web_ready and mb._page_path is None and mb._last_push is None
+    assert "crashed" in mb.stage.text() and not mb.stage.isHidden()
+    assert mb._refresh_pending, "the reload was not scheduled"
+
+
+def test_a_bake_that_fails_is_said_once(host, monkeypatch, tmp_path):
+    owner, mb = host
+    calls = []
+    monkeypatch.setattr(fb_model_web, "emit", lambda out, st: calls.append(out) or None)
+    mb.web = FakeView()
+    mb._sync_web(mb.payload())
+    mb._sync_web(mb.payload())
+    assert len(calls) == 1, "a failing bake was retried on every refresh"
+    assert mb._page_failed == fb_model_web.template_sig()
+    assert "could not be built" in mb.stage.text() and not mb.stage.isHidden()
+    assert not mb.web.urls, "a page that failed to bake was still loaded"
+
+
+def test_a_good_bake_loads_once_and_then_pushes(host, tmp_path):
+    owner, mb = host
+    view = FakeView()
+    mb.web = view
+    mb._sync_web(mb.payload())
+    assert len(view.urls) == 1 and view.urls[0].endswith("_model_page/model_page.html")
+    assert os.path.exists(mb._page_path)
+    assert not mb._web_ready, "a freshly loaded page is not ready until the handler says so"
+    mb._web_loaded(True)
+    n = len(view.pushes())
+    mb._sync_web(mb.payload())
+    assert len(view.urls) == 1, "the page was reloaded for a push"
+    assert len(view.pushes()) == n, "an unchanged state was pushed again"
+    owner.fcst_map_type.setCurrentText("500 mb Vorticity")
+    mb._sync_web(mb.payload())
+    assert len(view.pushes()) == n + 1
+
+
+def test_the_proxy_lane_waits_for_the_page_and_the_budget_and_retries_once(
+        host, tmp_path, monkeypatch):
+    import fb_limits
+    owner, mb = host
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    lanes = []
+    monkeypatch.setattr(fb_limits, "start_lane",
+                        lambda proc, prog, args, **k: lanes.append(list(args)))
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:4]), "skip": set(), "fps": 8, "age": 1}
+    mb.payload()
+    mb._ensure_proxies()
+    assert not lanes, "a proxy lane started for a page nobody is looking at"
+    mb.web = FakeView()
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: False)
+    mb._ensure_proxies()
+    assert not lanes and mb._proxy_hold_until > time.time(), "the cross-lane budget was ignored"
+    mb._proxy_hold_until = 0
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    mb._ensure_proxies()
+    assert len(lanes) == 1 and lanes[0][1] == "--proxy" and len(lanes[0]) == 2 + 4
+    asked = set(mb._proxy_asked)
+    # the lane fails: tried once more after a pause, then left as PNGs
+    mb._proxies_done(1)
+    assert mb._proxy_hold_until > time.time() and not mb._proxy_asked
+    assert mb._proxy_failed == asked
+    mb._proxy_hold_until = 0
+    mb._ensure_proxies()
+    assert len(lanes) == 2
+    mb._proxies_done(1)
+    assert mb._proxy_asked == asked, "a twice-failed batch must not be asked for a third time"
+    mb._proxy_hold_until = 0
+    mb._ensure_proxies()
+    assert len(lanes) == 2
+
+
+def test_generate_says_what_it_makes(host, tmp_path):
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.refresh(now=True)
+    mb._hour = 12                                      # the hour on screen
+    mb.apply_event({"kind": "generate", "what": "still", "hour": 18})
+    assert owner.generated == 1
+    assert owner.fcst_still.isChecked() and owner.fcst_fhr.text() == "18"
+    assert mb.payload()["output"] == {"mode": "still", "fhr": "18"}
+    mb.apply_event({"kind": "generate", "what": "fan"})
+    assert owner.generated == 2 and owner.fcst_anim.isChecked()
+    assert mb.payload()["output"]["mode"] == "fan"
+    mb.apply_event({"kind": "generate", "what": "still"})     # no hour: the one on screen
+    assert owner.fcst_fhr.text() == "12"
+
+
+def test_runs_are_listed_without_pinning_the_newest(host):
+    """The page is asking to SEE the cycles; the card's own ⟳ pins the
+    newest, which would change the recipe under the fan on screen."""
+    owner, mb = host
+    mb.apply_event({"kind": "runs_open"})
+    assert owner.runs_listed == [False]
+    mb.apply_event({"kind": "runs_open"})
+    assert owner.runs_listed == [False], "the same model's cycles were listed twice"
+    mb.apply_event({"kind": "runs_open", "force": True})
+    assert owner.runs_listed == [False, False]
+    owner.fcst_run.addItems(["12Z Wed 16 Sep"])
+    mb.apply_event({"kind": "model", "value": "NAM"})
+    mb.apply_event({"kind": "runs_open"})
+    assert owner.runs_listed == [False, False], "a list already there is not fetched again"
+    owner.fcst_run.clear()
+    owner.fcst_run.addItems(["Latest"])
+    mb.apply_event({"kind": "region", "value": "Europe"})       # the card resets its list
+    mb.apply_event({"kind": "region", "value": "United States"})
+    mb.apply_event({"kind": "runs_open"})
+    assert owner.runs_listed == [False, False, False]
+
+
+def test_the_run_stamp_comes_from_the_card_or_the_sidecar(host, tmp_path):
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    frames = _frames(tmp_path, hours[:2])
+    d = tmp_path / "preview" / "forecast_maps" / "20260916"
+    (d / "fcst_gfs_mslp_f000_20260916_1200.png.geo.json").write_text(
+        json.dumps({"axes_px": [1, 1, 7, 5], "extent": [-130, -60, 20, 55]}))
+    owner.warm = {"hours": frames, "skip": set(), "fps": 8, "age": 1}
+    st = mb.payload()
+    assert st["run_stamp"] == "2026091612" and st["run_label"] == "16 Sep 12Z", \
+        "'Latest' must still say which cycle it turned out to be"
+    assert st["geo"]["native"] == [8, 6]
+    owner.fcst_run.addItems(["06Z Wed 16 Sep"])
+    owner._fcst_run_stamps = {"06Z Wed 16 Sep": "2026091606"}
+    mb.apply_event({"kind": "run", "value": "06Z Wed 16 Sep"})
+    st = mb.payload()
+    assert st["run_stamp"] == "2026091606"
+    assert st["runs"]["items"][1] == {"label": "06Z Wed 16 Sep", "stamp": "2026091606"}
+
+
+def test_regions_with_domains_offer_them_as_the_second_picker(host):
+    owner, mb = host
+    st = mb.payload()
+    assert st["sector_label"] == "Sector" and [s["label"] for s in st["sectors"]] == ["CONUS", "NW", "MW"]
+    mb.apply_event({"kind": "region", "value": "Australia"})
+    st = mb.payload()
+    assert owner.fcst_region.currentText() == "AU"
+    assert st["sector_label"] == "Domain"
+    assert [s["label"] for s in st["sectors"]] == ["Australia", "Tasmania"]
+    mb.apply_event({"kind": "sector", "value": "Tasmania"})
+    assert owner.fcst_au_domain.currentText() == "Tasmania"
+    assert mb.payload()["sector"] == "Tasmania"
+    mb.apply_event({"kind": "region", "value": "Global"})
+    assert mb.payload()["sectors"] == []
+
+
+def test_fronts_and_the_prebuild_switch_are_the_cards(host):
+    owner, mb = host
+    st = mb.payload()
+    assert st["fronts"] == {"on": False, "enabled": True}
+    mb.apply_event({"kind": "fronts", "value": True})
+    assert owner.fcst_fronts.isChecked() and mb.payload()["fronts"]["on"]
+    owner.fcst_map_type.setCurrentText("500 mb Vorticity")
+    assert not mb.payload()["fronts"]["enabled"], "fronts ride the surface chart only"
+    assert mb.payload()["fan_enabled"]
+    mb.apply_event({"kind": "fan", "value": False})
+    assert not owner.fan_prebuild.isChecked() and not mb.payload()["fan_enabled"]
+    assert mb.payload()["rota"] == "off"
+
+
+def test_saving_keeps_the_frame_and_the_map_swap_is_the_owners(host, tmp_path):
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "save", "hour": 6})
+    assert owner.kept == [(owner.warm["hours"][6], "F006")]
+    assert "Saved F006" in mb.payload()["status"]
+    mb.apply_event({"kind": "map"})
+    assert owner.swapped is False
+    mb.apply_event({"kind": "no such kind"})              # an older page's word: ignored

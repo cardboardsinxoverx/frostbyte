@@ -2944,6 +2944,32 @@ class RangeSlider(QWidget):
         self._b = max(self._a, min(snap(self._b), hi))
         self.update()
 
+    def set_handles(self, a, b):
+        """Put the two handles on `a` and `b`, the way a drag would — snapped
+        to the step, clamped to the range, and the `changed` callback fired,
+        so a window typed on the model page re-hints the card exactly as a
+        drag on the card does. The only public way in: the model page used
+        to have none, and a test that wanted a window wrote _a/_b by hand."""
+        snap = lambda v: int(round(v / self._step)) * self._step
+        lo, hi = self._lo, self._hi
+        a = max(lo, min(snap(int(a)), hi))
+        b = max(a, min(snap(int(b)), hi))
+        # A window is a RANGE: --animate needs two different hours, and the
+        # recipe refuses a==b in words nobody would see behind the grid. The
+        # upper handle keeps a step ahead; at the cap the lower one yields.
+        if b < a + self._step:
+            if a + self._step <= hi:
+                b = a + self._step
+            else:
+                a = max(lo, b - self._step)
+        self._a, self._b = a, b
+        self.update()
+        if callable(self.changed):
+            try:
+                self.changed()
+            except Exception:
+                pass
+
 
 # ============================================================================
 # PreviewLabel — shows a QPixmap fit-to-frame; rescales its stored source on
@@ -15946,8 +15972,25 @@ class WeatherLauncherApp(QMainWindow):
         idx = self._fan_index()
         rec = idx.get(key) if isinstance(idx.get(key), dict) else {}
         got = dict(rec.get("hours") or {})
+        # FRESHNESS IS PER HOUR. The record used to carry one `built` stamp
+        # and re-stamp itself on every merged piece — so once a 'Latest' fan
+        # aged past its cycle, the rota rebuilt F000-F033, the merge kept
+        # the OLD cycle's F036-F384 beside them, and the whole thing was
+        # served as one fresh run until the three-day sweep. Each hour keeps
+        # its own stamp; hours older than the cadence leave before the new
+        # piece comes in, and the lookup below judges each hour by its own.
+        now_ = time.time()
+        stale_s = self._fan_refresh_s()
+        stamps = {str(k): float(v) for k, v in
+                  (rec.get("stamps") or {}).items()}
+        old_built = float(rec.get("built", 0) or 0)
+        for h in list(got):
+            if now_ - stamps.get(h, old_built) > stale_s:
+                got.pop(h, None)
+                stamps.pop(h, None)
         for h, name in zip(real, names):
             got[str(int(h))] = os.path.join(frames_dir, name)
+            stamps[str(int(h))] = now_
         if not got:
             return
         # WHAT THE MODEL WILL NOT POST, remembered. Asking GFS for F243 gets
@@ -15959,8 +16002,8 @@ class WeatherLauncherApp(QMainWindow):
         if asked:
             skip |= {int(h) for h in asked if int(h) not in
                      {int(x) for x in got}}
-        idx[key] = {"hours": got, "skip": sorted(skip),
-                    "built": time.time(), "fps": int(fps or 8)}
+        idx[key] = {"hours": got, "skip": sorted(skip), "stamps": stamps,
+                    "built": now_, "fps": int(fps or 8)}
         # Drop frames the three-day preview sweep has already taken, and any
         # product left with none — the index cannot grow forever on the
         # strength of files that are gone.
@@ -15997,21 +16040,27 @@ class WeatherLauncherApp(QMainWindow):
         rec = self._fan_index().get(key or "")
         if not isinstance(rec, dict):
             return None
-        age = time.time() - float(rec.get("built", 0) or 0)
-        if age > (self._fan_refresh_s() if max_age is None else max_age):
-            return None
-        hours = {}
+        limit = self._fan_refresh_s() if max_age is None else max_age
+        now_ = time.time()
+        built = float(rec.get("built", 0) or 0)
+        stamps = rec.get("stamps") or {}
+        hours, ages = {}, {}
         for h, pth in (rec.get("hours") or {}).items():
+            # each hour by its own stamp (an older record has only the
+            # shared one, which is what it used to be judged by)
             try:
-                if os.path.exists(str(pth)):
-                    hours[int(h)] = str(pth)
+                age_h = now_ - float(stamps.get(str(h), built) or 0)
+                if age_h > limit or not os.path.exists(str(pth)):
+                    continue
+                hours[int(h)] = str(pth)
+                ages[int(h)] = age_h
             except (TypeError, ValueError):
                 continue
         if not hours:
             return None
         return {"hours": hours, "fps": int(rec.get("fps", 8) or 8),
                 "skip": set(int(x) for x in (rec.get("skip") or [])),
-                "age": age}
+                "age": min(ages.values()), "ages": ages}
 
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.
@@ -16204,10 +16253,19 @@ class WeatherLauncherApp(QMainWindow):
         # 💾 Save on a frame still files it; the Saved-look dropdown governs
         # what a Generate writes, which is a different question.
         env["FB_LITE"] = "1"
+        # ...and NO MP4: the page browses the frames, nothing plays a
+        # per-piece video, and the encode was a minute of CPU and 20 MB of
+        # disk beside every twelve frames (forecast_maps honors the flag).
+        env["FB_NO_MP4"] = "1"
         _start_lane(proc, cmd[0], cmd[1:], env=env)
         self._fan_watchdog(proc, spec)
         logging.info("fan rota: pre-building %s (%d frames)",
                      spec["label"], spec["frames"])
+        # The page's ↻ Build says "building…" off this; without a push it
+        # would say so only when the piece landed.
+        page = getattr(self, "model_browser", None)
+        if page is not None:
+            page.refresh()
 
     def _fan_read(self, proc):
         """Keep the child's narration: the ANIM_* manifest at the end, and the
@@ -18447,14 +18505,52 @@ class WeatherLauncherApp(QMainWindow):
         # landing a fan. Wired here rather than inside the panel because these
         # are THIS window's widgets — the panel is a view, and a view does not
         # reach into the window to subscribe itself.
-        for w, sig in ((self.fcst_model, "currentTextChanged"),
-                       (self.fcst_region, "currentTextChanged"),
-                       (self.fcst_map_type, "currentTextChanged"),
-                       (self.fcst_step, "currentTextChanged")):
+        # EVERY picker the recipe reads (fan_key keeps --model/--run/--sector/
+        # --domain/--fronts/--no-roads/--boxology), not just the four the
+        # first cut wired: a switch the page could not see was a fan key
+        # that moved under the page with nothing to say so. refresh() is
+        # coalesced on the page's side, so a burst here is one push.
+        for name, sig in (("fcst_model", "currentTextChanged"),
+                          ("fcst_region", "currentTextChanged"),
+                          ("fcst_sector", "currentTextChanged"),
+                          ("fcst_map_group", "currentTextChanged"),
+                          ("fcst_map_type", "currentTextChanged"),
+                          ("fcst_run", "currentTextChanged"),
+                          ("fcst_step", "currentTextChanged"),
+                          ("fcst_au_domain", "currentTextChanged"),
+                          ("fcst_ant_domain", "currentTextChanged"),
+                          ("fcst_arc_domain", "currentTextChanged"),
+                          ("fcst_fronts", "toggled"),
+                          ("regional_roads", "toggled"),
+                          ("regional_boxology", "toggled"),
+                          ("fan_prebuild", "toggled")):
+            w = getattr(self, name, None)
+            if w is None:
+                continue
             try:
                 getattr(w, sig).connect(lambda *_a: self.model_browser.refresh())
             except Exception:                                # noqa: BLE001
                 pass
+        # The page owns the keys (Space, arrows) and a QWebEngineView gets
+        # them only while it has focus — which a click on these buttons
+        # would take. They do not need it; the page does.
+        for _b in (self._mb_map_btn, self._mb_page_btn, self._mb_rows_btn):
+            _b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # The range slider has no signal, only ONE callback attribute, and
+        # the card already owns it (_update_fcst_hint). Chained, not
+        # replaced: the hint still updates, and the page learns that the
+        # hour window it draws just changed — which it did not before, so
+        # a drag on the card's handles left the grid stale until the next
+        # landed piece.
+        rng = getattr(self, "fcst_rng", None)
+        if rng is not None:
+            _prev = getattr(rng, "changed", None)
+
+            def _rng_changed(_prev=_prev):
+                if callable(_prev):
+                    _prev()
+                self.model_browser.refresh()
+            rng.changed = _rng_changed
         self._show_model_browser(True)
 
     def _toggle_product_rows(self):
@@ -18485,6 +18581,9 @@ class WeatherLauncherApp(QMainWindow):
         self._mb_map_btn.setChecked(not on)
         if on:
             panel.refresh()
+            focus = getattr(panel, "_focus_page", None)
+            if callable(focus):
+                focus()
 
     def _build_region_picker_panel(self, lay):
         """Clickable world-map region picker at the top of the Products
@@ -18584,7 +18683,23 @@ class WeatherLauncherApp(QMainWindow):
 
     def _on_region_picked(self, key):
         """Region-picker click: scroll the row into view, flash it, focus its
-        first picker so the keyboard lands where the mouse pointed."""
+        first picker so the keyboard lands where the mouse pointed.
+
+        WITH THE MODEL PAGE IN FRONT the map is that page's sector popup
+        (its M key / 🗺 icon swapped this half to the map), and COD's rule
+        is that a pick loads the data and closes the popup. So the pick
+        lands on the page's region, re-aims the rota, and the page comes
+        back — the launcher rows the flash below would point at are hidden
+        behind it anyway."""
+        page = getattr(self, "model_browser", None)
+        if page is not None and getattr(self, "_mb_map_btn", None) is not None \
+                and self._mb_map_btn.isChecked():
+            label = next((lab for lab, spec in self._MAPWIN_REGION_ROW.items()
+                          if spec[0] == key), None)
+            if label is not None:
+                page._pick_region(label)
+            self._show_model_browser(True)
+            return
         w, focus = getattr(self, "_region_rows", {}).get(key, (None, None))
         if w is None:
             return
@@ -23395,10 +23510,15 @@ class WeatherLauncherApp(QMainWindow):
             self.fcst_run.setCurrentText("Latest")
             self.fcst_run.blockSignals(False)
 
-    def on_refresh_runs(self):
+    def on_refresh_runs(self, select_newest=True):
         """⟳: list the selected model's posted cycles off the UI thread
         (forecast_maps.py `runs --model X` prints 'RUN <stamp> <label>'
-        lines) and fill the run picker."""
+        lines) and fill the run picker.
+
+        `select_newest` is the card's ⟳ meaning — "load the latest run" once
+        you have pressed it. The model page opening its Select Run list is
+        NOT that: it is asking to see the cycles, and pinning one on the way
+        would change the recipe under the fan it is showing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "ECMWF": "ecmwf"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
@@ -23411,6 +23531,9 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_run.clear()
         self.fcst_run.addItem("Loading…")
         self.fcst_run.blockSignals(False)
+        page = getattr(self, "model_browser", None)
+        if page is not None:
+            page.refresh()               # the list says "Loading…" meanwhile
 
         def _work():
             rows, err = [], ""
@@ -23439,12 +23562,17 @@ class WeatherLauncherApp(QMainWindow):
                     self._fcst_run_stamps[label] = stamp
                     self.fcst_run.addItem(label)
                 self.fcst_run.blockSignals(False)
-                if rows:
+                if rows and select_newest:
                     # newest posted cycle preselected — that's what "load the
                     # latest run" means once you've hit refresh
                     self.fcst_run.setCurrentIndex(1)
-                elif err:
+                elif err and not rows:
                     self._error(f"Couldn't list {model} cycles: {err}")
+                # Landed (or failed) under blockSignals: nothing else tells
+                # the page the list changed.
+                pg = getattr(self, "model_browser", None)
+                if pg is not None:
+                    pg.refresh()
             self.sig_invoke.emit(_apply)
 
         threading.Thread(target=_work, daemon=True).start()
@@ -25509,6 +25637,9 @@ class WeatherLauncherApp(QMainWindow):
         anyway would be the app deciding it knew better."""
         on = bool(on)
         self.fan_prebuild_enabled = on
+        page = getattr(self, "model_browser", None)
+        if page is not None:
+            page.refresh()               # its settings show this switch
         try:
             self._update_config(fan_prebuild_enabled=on)
         except Exception as e:                            # noqa: BLE001

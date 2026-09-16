@@ -319,8 +319,19 @@ function run(html, opts) {
   var timers = [];
   // Timers are queued, not real. FB.observe debounces its redraw through
   // setTimeout, so a real one would leave the assertions racing the clock.
-  function setT(fn) { timers.push(fn); return timers.length; }
-  function clearT(id) { if (id >= 1 && id <= timers.length) timers[id - 1] = null; }
+  //
+  // IDS ARE HANDLES, NOT POSITIONS. They used to be the queue index at the
+  // time of the push, and settle() splices the queue empty every drain -- so
+  // a clearTimeout with an id from an EARLIER drain nulled whatever now sat
+  // at that position. FB.observe's debounce does exactly that on every
+  // settle (clearTimeout of its last id, then a fresh setTimeout), and the
+  // victim was the first timer any page had armed since: the model page's
+  // loop interval, killed on the settle that was meant to fire it. A
+  // handle looked up in a table cannot hit anything but its own timer.
+  var tid = 0;
+  var live = {};
+  function setT(fn) { var id = ++tid; live[id] = fn; timers.push(id); return id; }
+  function clearT(id) { delete live[id]; }
   // AN INTERVAL THAT FIRES ONCE. Without a stub at all, `setInterval` in a
   // page resolves to node's real one and keeps firing for the life of the
   // process -- and a page whose interval REDRAWS (the live sky's clock)
@@ -414,7 +425,12 @@ function run(html, opts) {
       var frames = raf.splice(0, raf.length);
       frames.forEach(function (f) { f(); });
       var due = timers.splice(0, timers.length);
-      due.forEach(function (f) { if (f) f(); });
+      due.forEach(function (id) {
+        var f = live[id];
+        if (!f) return;                 // cleared before it fired
+        delete live[id];
+        f();
+      });
     }
   }
   settle();

@@ -5004,7 +5004,13 @@ def _finish_animation(frames_dir, frames, fps):
     in-window flip-player (Play/Pause, scrub, Loop, Speed, Open MP4)."""
     mp4_path = ""
     exe = _find_ffmpeg()
-    if not exe:
+    if os.environ.get("FB_NO_MP4"):
+        # The fan rota's lane: its frames are browsed on the model page and
+        # nothing plays a per-piece MP4, so the minute of libx264 at
+        # 3600x2304 (and the 20 MB beside every twelve frames) is spent on
+        # nothing. A person's own Generate keeps the encode.
+        print("ANIM_MP4_NOTE skipped (FB_NO_MP4)", flush=True)
+    elif not exe:
         print("ANIM_MP4_NOTE ffmpeg not found. Install ffmpeg, or: "
               "pip install imageio-ffmpeg", flush=True)
     else:
