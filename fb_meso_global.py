@@ -167,6 +167,10 @@ def supports(subcommand):
 # freshly reset engine inside every builder's borrow, and
 # _release_engine() clears what reset_engine deliberately leaves alone.
 # The GUI's time rail and the CLI's third argument both come through here.
+# Since 2026-09-16 the GUI asks only for hours that have HAPPENED: Evan took
+# the forecast out of the Browse view ("it takes too long to work" — every
+# forecast hour was a minutes-long build), so the FUTURE side above and the
+# model picks below are reachable from the CLI alone.
 #
 # THE HOURLY ROAD. The rail steps by the hour, and the Best series cannot:
 # UCAR's GFS 0.25° axis is strictly 3-hourly (probed live 2026-09-06, past
@@ -925,15 +929,16 @@ def _ua_source(when):
     if _forecast_frame():
         return ("GFS 0.25° + ECMWF IFS consensus (open data)" if _EC_USED
                 else "GFS 0.25°") + when
-    # The analysis-side plate says where the Euro lives (Evan, looking at
-    # the live page: "it doesn't mention the ecmwf") — it JOINS at
-    # forecast hours, and cannot honestly join sooner: open data posts
-    # ~7-9 h behind its cycle, so at an observed hour its shortest lead
-    # is a stale forecast, and folding that into a fresh obs-pinned
-    # analysis would degrade it. Same pointer style as the shear barbs'
-    # "ride the chart" note: name where the missing thing is, in words.
-    return ("GFS 0.25° · ICON-EU + NAM 3 km where they reach · "
-            "+ECMWF at forecast hours") + when
+    # The analysis-side plate used to end "+ECMWF at forecast hours" (Evan,
+    # looking at the live page: "it doesn't mention the ecmwf") — the Euro
+    # joins only at forecast hours, and cannot honestly join sooner: open
+    # data posts ~7-9 h behind its cycle, so at an observed hour its
+    # shortest lead is a stale forecast, and folding that into a fresh
+    # obs-pinned analysis would degrade it. The pointer went on 2026-09-16
+    # with the forecast half of the Browse view's time rail: the pages this
+    # plate rides (live and archive) can no longer reach a forecast hour,
+    # and ECMWF is its own model on the Products view's model page.
+    return "GFS 0.25° · ICON-EU + NAM 3 km where they reach" + when
 
 
 def _model_sfc_base():

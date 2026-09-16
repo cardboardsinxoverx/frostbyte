@@ -23,16 +23,26 @@ round trips and the chart you were comparing against is gone.
 
 AND WHAT THIS VIEW SHOWS IS THE GLOBE
 -------------------------------------
-As of 2026-09-15, all of it. A parameter click lands on the earth on BOTH
-tabs, the Forecast tab's F-hr aims the same time rail the globe already had,
-and nothing swaps a flat PlateCarree chart in over the top. The flat chart is
+As of 2026-09-15, all of it. A parameter click lands on the earth, and
+nothing swaps a flat PlateCarree chart in over the top. The flat chart is
 not gone -- it is MADE, on the Products page, and \U0001f5fa Chart in Products
 is the door: it arms that page's row on exactly what is on screen here and
 raises it, one press of Generate away. Evan: "keep the globe in the GUI view
 here... the image will be produced in the products tab instead of the browse
 tab." The chart machinery below (the cache, the serial queue, build_command)
-is untouched and still serves \U0001f39e Save loop and any host with no
-Products page behind it; what changed is that no BROWSING gesture reaches it.
+is untouched and still serves any host with no Products page behind it;
+what changed is that no BROWSING gesture reaches it.
+
+AND WHAT IT SHOWS IS THE ANALYSIS
+---------------------------------
+As of 2026-09-16, only the analysis. There was a Forecast tab here, a model
+picker (Blend / GFS / ECMWF) and a time rail that ran on past now into the
+forecast, and every forecast hour was a globe built on demand -- minutes a
+step. Evan: "get rid of the forecast stuff in the mesoanalysis tab, it takes
+too long to work", and "the forecast stuff under the products tab works
+fine" -- that page's hours are made by the fan rota before anyone asks. The
+time rail kept its past: it steps back through the archived analyses and
+forward again to now, never beyond.
 
 So there is no Generate button in this window. There is no dropdown. Every
 parameter is one click away at all times, which is exactly what makes the SPC
@@ -82,10 +92,9 @@ os.environ.setdefault("QT_API", "pyqt6")
 from PyQt6.QtCore import Qt, QTimer, QUrl, QByteArray
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-                             QLabel, QPushButton, QComboBox, QLineEdit,
-                             QTabWidget, QTabBar, QStackedWidget, QSizePolicy,
-                             QCheckBox, QFrame, QProgressBar, QSlider,
-                             QPlainTextEdit, QScrollArea)
+                             QLabel, QPushButton, QComboBox, QTabWidget,
+                             QStackedWidget, QSizePolicy, QCheckBox, QFrame,
+                             QProgressBar, QPlainTextEdit, QScrollArea)
 
 import fb_railform
 from interactive_viewer import PageView, fit_map, is_fitted, _iter_geoaxes
@@ -233,24 +242,24 @@ US_SECTORS = [
     ("United States Overview",   "gfs", "us"),
 ]
 
-# label -> (analysis script key, forecast script key, domain flag, domains).
-# Analysis and forecast are the same subcommand at a different --fhr for every
-# region EXCEPT the US: there the analysis engine is RAP (weather_maps.py) and
-# the forecast engine is a model run (forecast_maps.py), so they are different
-# scripts. Every OCONUS adapter IS its own forecast engine.
+# label -> (script key, domain flag, domains). The analysis engine for each
+# region: RAP (weather_maps.py) for the US interior, the region's own GFS
+# adapter everywhere else. There used to be a second column naming the
+# FORECAST engine (forecast_maps.py for the US) for the Forecast tab; the tab
+# is gone (2026-09-16), and a forecast chart is made on the Products page.
 REGIONS = OrderedDict([
-    ("United States",   ("conus_maps",      "fcst_maps",       None, None)),
-    ("Atlantic",        ("atl_maps",        "atl_maps",        None, None)),
-    ("East Pacific",    ("epac_maps",       "epac_maps",       None, None)),
-    ("Central Pacific", ("cpac_maps",       "cpac_maps",       None, None)),
-    ("Europe",          ("eu_maps",         "eu_maps",         None, None)),
-    ("Middle East",     ("mideast_maps",    "mideast_maps",    None, None)),
-    ("West Pacific",    ("wpac_maps",       "wpac_maps",       None, None)),
-    ("Australia",       ("au_maps",         "au_maps",         "--domain",
+    ("United States",   ("conus_maps",      None, None)),
+    ("Atlantic",        ("atl_maps",        None, None)),
+    ("East Pacific",    ("epac_maps",       None, None)),
+    ("Central Pacific", ("cpac_maps",       None, None)),
+    ("Europe",          ("eu_maps",         None, None)),
+    ("Middle East",     ("mideast_maps",    None, None)),
+    ("West Pacific",    ("wpac_maps",       None, None)),
+    ("Australia",       ("au_maps",         "--domain",
                          ["AU", "SY", "ME", "BN", "AD", "PH", "DN", "R"])),
-    ("Arctic",          ("arctic_maps",     "arctic_maps",     "--domain",
+    ("Arctic",          ("arctic_maps",     "--domain",
                          ["GR", "GS", "BK", "LP", "CH", "BF", "CA"])),
-    ("Antarctica",      ("antarctica_maps", "antarctica_maps", "--domain",
+    ("Antarctica",      ("antarctica_maps", "--domain",
                          ["AP", "WD", "DML", "EA", "WL", "RS", "MB"])),
     # The whole planet, and LAST so the panel still opens on CONUS -- the
     # first entry is what the default region resolves to, and a world frame
@@ -263,11 +272,8 @@ REGIONS = OrderedDict([
     #
     # us_maps because us_weather_maps.py IS the GFS adapter -- it already
     # draws the whole parameter suite off the global 0.25 deg feed, and its
-    # 'global' sector unclamps the fetch box (see US_SECTORS there). Analysis
-    # and forecast are the same script at a different --fhr, like every
-    # OCONUS adapter.
-    ("Global",          ("us_maps",         "us_maps",         "--sector",
-                         "global")),
+    # 'global' sector unclamps the fetch box (see US_SECTORS there).
+    ("Global",          ("us_maps",         "--sector", "global")),
 ])
 
 # The one region whose renders are minutes rather than seconds, named once so
@@ -362,153 +368,47 @@ _WORLD_KEY_TO_REGION = {
     "global": "Global",
 }
 
-# The panel's two modes, and the one difference between them: ANALYSIS asks no
-# question about time, FORECAST asks the two it has to (which hour, which
-# model). They are tabs rather than a mode switch because they are two ways of
-# working, not two settings -- you are either reading what is happening now or
-# reading what a run says happens later, and the analysis tab is the one that
-# has to stay uncluttered because it is the one you leave open.
-#
-# ONE panel drives both. Two panels would mean two render queues, and the
-# adapters re-point weather_maps by mutating its module globals -- two renders
-# in flight stomp each other's EXTENT and fetchers and draw two wrong charts,
-# silently. Same reason the queue inside one panel is strictly serial.
-MODE_ANALYSIS, MODE_FORECAST = 0, 1
-
-# CONUS forecast models and the horizon each actually runs to. Asking HRRR for
-# F+120 fails a minute later, so the F-hr box refuses before launching.
-#
-# HRRR's 48 is the SYNOPTIC cycles only: the off-hour runs stop at F18, which
-# forecast_maps enforces per-cycle in _cycle_max_fhr. This table is the
-# coarse "is that hour conceivable" gate in front of it, not a second copy of
-# that rule.
-FCST_BLEND = "FrostByte Blend"
-
-FCST_MODELS = OrderedDict([(FCST_BLEND, 384), ("GFS", 384), ("NAM", 84),
-                           ("NAM 3km", 60), ("HRRR", 48), ("ECMWF", 360)])
-FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                  "HRRR": "hrrr", "ECMWF": "ecmwf"}
-
-# The blend's own rule, and the reason it is an ENTRY IN THE LIST rather than
-# something build_command decides quietly: picking a model for you is a
-# forecasting decision, and a forecasting decision belongs on the picker where
-# you can see it and overrule it.
-#
-# What it does is the analysis blend's shape carried forward. The analysis is a
-# base plus a higher-res tier (RAP + the NAM 3 km nest natively, GFS + ICON
-# through the adapters), and forecast_maps builds the same mixture -- it
-# patches wm.fetch_upper_air_model and then calls the same
-# wm.blend_upper_air_models -- so --model names the BASE the mixture rides on.
-# This entry chooses that base by LEAD instead of making you choose one base
-# for every hour:
-#
-#   * high-res near, global far;
-#   * the boundary is what HRRR actually posts. EVERY cycle runs to F18; only
-#     the synoptic 00/06/12/18Z cycles extend to F48 (forecast_maps states this
-#     per-cycle in _cycle_max_fhr). Off-synoptic, a lead past 18 takes the
-#     global rather than asking HRRR for an hour it never wrote.
-# How far out the forecast tab's time bar scrolls, in hours. The F-hr box
-# still takes any lead the model posts -- the bar is for SCROLLING through the
-# next day, which is the thing you do by feel, not for typing F+120.
-SCRUB_HOURS = 24
-
-# The forecast bar's player -- the Satellite & Radar tab's COD-style control
-# set (sector_map.MapPlayerControls), re-expressed over the hour fan. Same
-# glyphs, same speeds, same stride ladder, so a hand that knows the satellite
-# bar already knows this one. Not the class itself: that bar owns a second
-# scrubber and a frame-depth combo, and here the time bar IS the scrubber and
-# the bar's 25 hours ARE the depth -- importing it would mean hiding half of
-# it, and fb_mapwin taking a sector_map import for two tuples.
-#
-# Speeds are (timer interval ms, label); the label is what cycles on the
-# button. The saved loop's MP4 encodes at the same rate (see _loop_fps): the
-# loop you watched is the loop you filed.
-LOOP_SPEEDS = ((1000, "1x"), (500, "2x"), (250, "4x"), (125, "8x"))
-# Stride is HOURS PER STEP over the bar: "all" plays every hour, "6n" plays
-# the synoptic ladder (F000, F006, F012, F018, F024). Same labels as the
-# satellite bar's frame-interval combo, because it is the same idea.
-LOOP_STRIDES = (("all", 1), ("2n", 2), ("4n", 4), ("6n", 6), ("12n", 12))
-
-# The GLOBE's time rail: browse the model past and future without leaving
-# the data view. HOURLY steps (Evan, 2026-09-06: "finer stepping with
-# hourly frames") — the on-3-hour rungs ride the Best series as ever, and
-# the hours between ride fb_meso_global's NOMADS hourly road; the parcel/
-# composite products alone keep the 3-hour ladder (hour_served says so
-# before a build is ever spawned). Still buttons, not a slider: each
+# The GLOBE's time rail: browse the analysis back through its own past
+# without leaving the data view. HOURLY steps (Evan, 2026-09-06: "finer
+# stepping with hourly frames") — the on-3-hour rungs ride the Best series
+# as ever, and the hours between ride fb_meso_global's NOMADS hourly road;
+# the parcel/composite products alone keep the 3-hour ladder (hour_served
+# says so before a build is ever spawned). Still buttons, not a slider: each
 # position is a full globe build (minutes in a subprocess, warmed by the
-# rota) rather than a chart already in the fan — a free-sliding scrubber
-# over that cost would be a trap dressed as a control. The limits are
-# fb_meso_global's own (the UCAR archive depth and the GFS horizon), read
-# live where possible; these are the fallbacks.
+# rota) rather than a picture already made — a free-sliding scrubber over
+# that cost would be a trap dressed as a control. The archive depth is
+# fb_meso_global's own (UCAR's Best series), read live where possible; this
+# is the fallback.
+#
+# BACKWARD ONLY, AND NOW IS THE WALL. The rail used to run on past now into
+# the GFS forecast, with a model picker and a Forecast tab beside it, and
+# every forecast hour was a globe built on demand — minutes a step. Evan,
+# 2026-09-16: "get rid of the forecast stuff in the mesoanalysis tab, it
+# takes too long to work". The forecast lives on the Products view's model
+# page, whose hours the fan rota has already made. A step forward here
+# walks back toward now and lands on the live analysis, never past it.
 GLOBE_TIME_STEP_H = 1
 GLOBE_TIME_JUMP_H = 24
 GLOBE_TIME_PAST_H = 72
-GLOBE_TIME_FUTURE_H = 384
 
-# The rail's ▶: loop playback across the BUILT frames — the forecast bar's
-# hour-fan player re-expressed over globe pages, so a hand that knows that
-# bar (or the satellite one) already knows this. Same consumer contract,
-# stated there and kept here: playing flips through what is on disk and
-# holds at gaps while the background rota fills them; it never launches a
-# build itself. While ▶ runs, globe_frames_wanted widens from the parked
-# hour's two neighbors to every missing rung of the LOOP WINDOW — a day
-# either side of now, the SPC-style sweep (yesterday's analyses into
-# tomorrow's forecast) — nearest hours first, so the loop grows from the
-# middle out. The speed ladder stops at 4x where the chart fan runs to 8x:
-# a fan flip blits a cached pixmap, a globe flip ships a whole payload
-# into the live page through FB_LOAD, and asking for that eight times a
-# second is asking the pane to fall behind its own timer.
+# The rail's ▶: loop playback across the BUILT frames, the satellite bar's
+# player shape re-expressed over globe pages. A consumer, never a producer:
+# playing flips through what is on disk and holds at gaps while the
+# background rota fills them; it never launches a build itself. While ▶
+# runs, globe_frames_wanted widens from the parked hour's neighbors to every
+# missing rung of the LOOP WINDOW — the last day, the SPC-style sweep —
+# newest hours first, so the loop grows back from now. The speed ladder
+# stops at 4x: a flip ships a whole payload into the live page through
+# FB_LOAD, and asking for that eight times a second is asking the pane to
+# fall behind its own timer.
 GLOBE_LOOP_SPEEDS = ((1200, "1x"), (600, "2x"), (300, "4x"))
-
-# THE MODEL MENU, College of DuPage style: the models the GLOBE can actually
-# post, one full-width row each with what it posts beside it, rather than a
-# 90px combo. (row label, the value _globe_model carries, the note).
-#
-# Three and not six on purpose. These are the solutions fb_meso_global files
-# frames for; NAM, NAM 3 km and HRRR are CHART models, and they are offered
-# — all six of them, COD's own way — on the Products page, which is where a
-# chart is made. Evan, 2026-09-15: "blend them in the globe view, then offer
-# all six separately in the products tab like college of dupage does."
-GLOBE_MODELS = (
-    ("FrostByte Blend", "blend", "tiers + obs"),
-    ("GFS",             "gfs",   "hourly · F384"),
-    ("ECMWF",           "ecmwf", "3-hourly · 00/12Z"),
-)
 GLOBE_LOOP_BACK_H = 24
-GLOBE_LOOP_FWD_H = 24
-
-FCST_BLEND_NEAR = "hrrr"
-FCST_BLEND_FAR = "gfs"
-HRRR_HOURLY_MAX = 18      # every HRRR cycle posts at least this far
-HRRR_SYNOPTIC_MAX = 48    # 00/06/12/18Z go this far
-HRRR_LATENCY_H = 2        # assume the newest posted cycle is this old. Erring
-                          # LATE only ever falls back to the global, which
-                          # draws; erring early asks for an hour that is not
-                          # there.
-
-
-def blend_base_for(lead, now=None):
-    """Which model the blend is based on at `lead` hours out. See FCST_BLEND.
-
-    The active cycle is estimated off the clock rather than asked for: this
-    runs once per chart request and a network round trip per argv would be
-    absurd. HRRR posts hourly, so the newest cycle is synoptic one hour in six;
-    outside that window a lead past F18 uses the global.
-    """
-    if lead <= HRRR_HOURLY_MAX:
-        return FCST_BLEND_NEAR
-    now = now or datetime.now(timezone.utc)
-    cycle = (now - timedelta(hours=HRRR_LATENCY_H)).hour
-    if cycle % 6 == 0 and lead <= HRRR_SYNOPTIC_MAX:
-        return FCST_BLEND_NEAR
-    return FCST_BLEND_FAR
 
 # How many drawn figures to hold. Each is a live matplotlib canvas of roughly
-# 8 MB, so this is a memory budget, not a guess: ~380 MB at the cap. Sized to
-# hold ONE product across the whole forecast bar (25 hours) with room for the
-# category around it -- at the old cap of 16 the hour fan evicted its own early
-# leads before the handle reached them, and scrolling back re-rendered every
-# one.
+# 8 MB, so this is a memory budget, not a guess: ~380 MB at the cap. It was
+# sized for the Forecast tab's hour fan (one product across 25 hours, with
+# room for the category around it), which is gone; the cap is a ceiling, not
+# an allocation, and costs only what actually gets drawn.
 CACHE_MAX = 48
 
 # ONE per row: the parameter wall lives in the left rail now (see the layout
@@ -583,9 +483,6 @@ class MesoPanel(QWidget):
         # opening the window started pulling twenty model fields off THREDDS
         # before the user had asked for anything at all.
         self._user_clicked = False
-        # Drag latch: dragging across a day would queue two dozen renders, so
-        # the readout follows the handle live and only the RELEASE draws.
-        self._scrubbing = False
         # Prefetch failures since the last context change, for the queue label
         # (see _failed). Bounded: this is a symptom display, not a log.
         self._failures = deque(maxlen=48)
@@ -623,9 +520,6 @@ class MesoPanel(QWidget):
         # without the signal (a Qt build without it, a stub) is never going
         # to report, so nothing may wait on it. See globe_ready.
         self._globe_watches_load = False
-        # The forecast model the user actually chose, parked while a
-        # GFS-only domain forces the combo to GFS (see _sync_buttons).
-        self._model_parked = None
         # True while the globe holds the stack AGAINST background paints.
         # Set every time the globe comes up, cleared by a fresh deliberate
         # chart ask (a parameter click, ▶). The first cut keyed this on
@@ -643,11 +537,6 @@ class MesoPanel(QWidget):
         self._globe_play_timer = None
         self._globe_playing = False
         self._globe_play_speed_idx = 0
-        # WHICH MODEL the browsed frames ride: "blend" (the mesoanalysis
-        # itself, the default) or one model's own pure solution ("gfs" /
-        # "ecmwf"). Frames file per model, so switching is a lookup, not
-        # a rebuild of what the other pick already built.
-        self._globe_model = "blend"
         # Has the user aimed this panel at anything yet? _user_clicked is the
         # CHART gate and stays false through a globe-only session, so the
         # where/when controls needed their own: without it, changing region or
@@ -657,16 +546,6 @@ class MesoPanel(QWidget):
         # Newest engine narration line, for the log subrow's collapsed tail.
         # Set before _build_log runs, which reads it to paint the empty tail.
         self._log_last = ""
-        # Forecast loop player state (see _build_timebar). The timer is the
-        # only clock: playing is true exactly while it runs, and every pause
-        # path goes through _loop_pause so the ▶ glyph can never disagree
-        # with it.
-        self._loop_playing = False
-        self._loop_rocker = False        # 🔁 wrap vs 🔀 bounce at the ends
-        self._loop_dir = 1               # which way a rocker is headed
-        self._loop_speed_idx = 2         # 4x, the satellite bar's default
-        self._loop_timer = QTimer(self)
-        self._loop_timer.timeout.connect(self._loop_tick)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -694,12 +573,10 @@ class MesoPanel(QWidget):
         # Kept by name, every one of them: the rail is a fixed 300px column
         # with no horizontal scrollbar, so "does this block fit" is an
         # invariant something has to be able to ask. See
-        # test_the_rail_fits_the_column_on_both_tabs, and _build_timebar for
-        # what it costs when a block does not.
-        rail.addWidget(self._build_modes())
+        # test_the_rail_fits_the_column, and _build_rail for what it cost
+        # when a block did not.
         self._strip = self._build_strip()
         rail.addWidget(self._strip)
-        rail.addWidget(self._build_timebar())
         rail.addWidget(self._build_categories())
         # The set-once switches sit UNDER the wall: the wall is the
         # navigation, and every line above it is a line the first parameter
@@ -739,22 +616,13 @@ class MesoPanel(QWidget):
         # fires currentIndexChanged as each combo is filled -- both land in
         # slots that read the status bar, which is built after them. Wiring
         # here means no slot can run against a half-built window.
-        self.modes.currentChanged.connect(self._on_mode)
-        self.scrub.sliderPressed.connect(self._scrub_start)
-        self.scrub.sliderReleased.connect(self._scrub_end)
-        self.scrub.valueChanged.connect(self._on_scrub)
         self.region.currentIndexChanged.connect(self._on_region)
         self.sector.currentIndexChanged.connect(self._on_sector)
-        self.fhr.editingFinished.connect(self._on_when)
-        self.model.currentIndexChanged.connect(self._on_when)
         self.prefetch.toggled.connect(self._on_prefetch_toggled)
         self.tabs.currentChanged.connect(self._on_category)
         self.saved_look.currentIndexChanged.connect(self._on_saved_look)
 
-        self.fcst_box.setVisible(False)
-        self.time_row.setVisible(False)
         self._sync_region()
-        self._sync_model_rail()       # the rows are a view; paint the default
         self._select_default()
 
     # -- construction ----------------------------------------------------
@@ -781,8 +649,8 @@ class MesoPanel(QWidget):
         # A CEILING, so one over-wide control can never blank the wall again.
         # setWidgetResizable(True) sizes this child to the viewport OR to its
         # own minimum, whichever is larger, and with no horizontal scrollbar
-        # "larger" just means clipped. The forecast time bar asked for 706px
-        # (see _build_timebar) and got it: every parameter button stretched to
+        # "larger" just means clipped. The old Forecast tab's time bar asked
+        # for 706px and got it: every parameter button stretched to
         # match, and a QPushButton centers its label, so thirty labels moved
         # off the viewport at once and the tab read as thirty empty rows.
         # QWidget::resize honors a maximum, so the next control that outgrows
@@ -864,190 +732,6 @@ class MesoPanel(QWidget):
     def _skip_landing(self):
         self._hide_landing()
 
-    def _build_modes(self):
-        """Analysis | Forecast, as a tab bar over the sector strip."""
-        self.modes = QTabBar()
-        self.modes.addTab("Analysis")
-        self.modes.addTab("Forecast")
-        self.modes.setTabToolTip(
-            MODE_ANALYSIS,
-            "What is happening now. The blended analysis -- RAP with the NAM "
-            "3 km nest on top natively, GFS+ICON through the regional "
-            "adapters -- with no hour and no model to choose.")
-        self.modes.setTabToolTip(
-            MODE_FORECAST,
-            "What a run says happens later. Same parameters, same sectors; "
-            "pick the hour and the model that BASES the blend.")
-        self.modes.setExpanding(False)
-        self.modes.setDrawBase(False)
-        return self.modes
-
-    def _build_timebar(self):
-        """The forecast tab's time bar: F000 to F+24, an hour a step.
-
-        Its own row under the strip, and it lives and dies with the Forecast
-        tab -- the analysis has no hour to scroll. The bar and the F-hr box are
-        two views of ONE number: drag the bar and the box follows, type in the
-        box and the handle moves. The box is still the one that takes a lead
-        past the bar's reach; the handle parks at the end and the readout keeps
-        telling the truth.
-
-        The readout names the BASE MODEL each position resolves to, which is
-        the whole point of putting the blend on the picker: scroll past F018
-        off a synoptic cycle and you can watch it hand over from HRRR to GFS
-        instead of wondering what drew the chart.
-
-        THE PLAYER lives on this row too -- the Satellite & Radar tab's
-        control set (first/step/play/step/last, stride, speed, loop/rocker)
-        over the hour fan the tab already prefetches. It is a CONSUMER of the
-        cache, never a producer: ▶ queues the fan once and then flips through
-        whatever is drawn, holding at gaps while the queue fills them, so
-        playing can never stampede the strictly-serial engine. 🎞 Save loop
-        is the fan's 💾 Save -- frames to the Preview deck in Minimal, one
-        --animate launcher job in Broadcast (TV).
-
-        A BLOCK, NOT A ROW, and that is the repair of 2026-09-15. This was one
-        QHBoxLayout of thirteen controls -- five transport buttons, the slider
-        between its two end labels, the stride, speed and mode knobs, 🎞 Save
-        loop and a 150px readout -- written back when the panel was a
-        full-width window. Its minimum width is 706px. The rail is 300 and does
-        not scroll sideways, so the moment the Forecast tab showed this row the
-        rail's inner widget went to 710px and everything in the column CLIPPED:
-        the parameter buttons stretched with it and their CENTERED labels
-        landed off the right edge of the viewport, which is why the whole
-        parameter wall came up blank the instant you left the Analysis tab.
-        Nothing was ever missing; it was all just past the edge. So the same
-        thirteen widgets, the same signals and the same attribute names,
-        re-set as a RailBlock in the strip's own form language: the bar on its
-        own line, the player as a wrapping run under it, the readout last."""
-        bar = QWidget()
-        bar.setObjectName("RailBlock")
-        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        col = QVBoxLayout(bar)
-        col.setContentsMargins(8, 6, 8, 7)
-        col.setSpacing(5)
-
-        head = QLabel("Forecast hour")
-        head.setStyleSheet("font-weight:bold;")
-        col.addWidget(head)
-
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        col.addLayout(row)
-
-        # The player is COLLECTED, not placed: it goes out as a wrapping run
-        # (fb_railform.flow_run) under the bar, so five transport buttons, a
-        # stride, a speed and a mode never have to share one 276px line.
-        transport = []
-
-        def _pbtn(glyph, tip, slot, width=30):
-            b = QPushButton(glyph)
-            b.setToolTip(tip)
-            b.setFixedWidth(width)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(slot)
-            transport.append(b)
-            return b
-
-        self.loop_first = _pbtn(
-            "⏮", "First drawn hour.",
-            lambda: self._loop_ends(last=False))
-        self.loop_prev = _pbtn(
-            "◀", "Step back one stride along the drawn hours.",
-            lambda: self._loop_step(-1))
-        self.loop_play = _pbtn(
-            "▶",
-            "Play / pause the hour fan as a loop. Pressing play queues every "
-            "hour of the bar for the current parameter (whatever the Prefetch "
-            "switch says — this is you asking for them), then flips through "
-            "the drawn ones, growing as the fan fills.",
-            self._loop_toggle, width=34)
-        self.loop_next = _pbtn(
-            "▶", "Step forward one stride along the drawn hours.",
-            lambda: self._loop_step(+1))
-        self.loop_last = _pbtn(
-            "⏭", "Last drawn hour.",
-            lambda: self._loop_ends(last=True))
-
-        lab = QLabel("F000")
-        lab.setObjectName("Muted")
-        row.addWidget(lab)
-
-        self.scrub = QSlider(Qt.Orientation.Horizontal)
-        self.scrub.setRange(0, SCRUB_HOURS)
-        self.scrub.setValue(0)
-        self.scrub.setSingleStep(1)
-        self.scrub.setPageStep(6)
-        self.scrub.setTickInterval(6)
-        self.scrub.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.scrub.setToolTip(
-            "Scroll the forecast through the next 24 hours, an hour a step. "
-            "F000 is the analysis. The F-hr box takes leads past the end of "
-            "the bar.")
-        row.addWidget(self.scrub, 1)
-
-        end = QLabel(f"F{SCRUB_HOURS:03d}")
-        end.setObjectName("Muted")
-        row.addWidget(end)
-
-        self.loop_stride = QComboBox()
-        for _label, _val in LOOP_STRIDES:
-            self.loop_stride.addItem(_label, _val)
-        self.loop_stride.setToolTip(
-            "Hours per step when playing, stepping or saving the loop: all "
-            "plays every hour, 6n plays the synoptic ladder (F000, F006, "
-            "F012 …). Same control as the satellite bar's frame interval.")
-        transport.append(self.loop_stride)
-
-        self.loop_speed = QPushButton(LOOP_SPEEDS[self._loop_speed_idx][1])
-        self.loop_speed.setFixedWidth(34)
-        self.loop_speed.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.loop_speed.setToolTip(
-            "Playback speed (cycles 1x, 2x, 4x, 8x). A saved loop's MP4 "
-            "encodes at this same rate.")
-        self.loop_speed.clicked.connect(self._loop_cycle_speed)
-        transport.append(self.loop_speed)
-
-        self.loop_mode = QPushButton("🔁")
-        self.loop_mode.setFixedWidth(30)
-        self.loop_mode.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.loop_mode.setToolTip(
-            "Loop mode (click to switch to Rocker / Bounce mode)")
-        self.loop_mode.clicked.connect(self._loop_toggle_mode)
-        transport.append(self.loop_mode)
-
-        # 🎞 Save loop sits with the player it saves, not beside 💾 Save in
-        # the strip: the strip is mode-agnostic and this button has no
-        # meaning on the Analysis tab, where hiding rides free with the row.
-        self.loop_save = QPushButton("🎞 Save loop")
-        self.loop_save.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.loop_save.setToolTip(
-            "Keep the hour fan as an animation, styled per the Saved-look "
-            "dropdown.\n"
-            "Minimal sends the drawn hours (at the stride) to the Preview "
-            "tab as frames plus an MP4, the same way an animation run does — "
-            "press 💾 Save there to keep it in your output folder.\n"
-            "Broadcast (TV) re-renders the whole range as one launcher job "
-            "in the engine's own --animate mode, which files the full "
-            "broadcast product and takes a fresh render per hour.")
-        self.loop_save.clicked.connect(self._save_loop)
-
-        transport.append(self.loop_save)
-        col.addWidget(fb_railform.flow_run(transport))
-
-        # WRAPPED, not 150px wide. "F018  ·  gfs" fits a rail; the readout
-        # names the base model the blend resolved to, and a base name is the
-        # one thing on this block whose length is not ours to promise.
-        self.when = QLabel("")
-        self.when.setWordWrap(True)
-        self.when.setObjectName("Muted")
-        self.when.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        col.addWidget(self.when)
-
-        self.time_row = bar
-        return bar
-
     def _build_strip(self):
         """The rail's control card: WHERE the chart points, the LIVE LAYERS
         on the globe, and the ACTIONS that make or keep a product.
@@ -1059,13 +743,14 @@ class MesoPanel(QWidget):
         redone completely... it's very sloppy." It is three bordered cards
         now, the same form language the specialty rails wear (fb_railform):
 
-          · location — Region, Sector, and the Forecast tab's F-hr + Model
-          · Live layers — the four live globe overlays, a 2x2 switch grid
+          · location — Region and Sector
+          · Live layers — Isotherms, the four live globe overlays, and
+            Boxology
           · actions — build (Global / Chart / Last), file (Saved look +
             Save), and the pane itself (Fit / Hide controls / Pop out)
 
-        The render/background switches (Temps, Boxology, Roads, Prefetch,
-        Auto) moved BELOW the parameter wall (_build_extras): they are
+        The render/background switches (Temps, Roads, Prefetch, Auto) moved
+        BELOW the parameter wall (_build_extras): they are
         set-once options, and every line they took up here pushed the wall —
         the actual navigation — further off the top screen. Every widget,
         signal, tooltip and default in here is the one the old strip had;
@@ -1101,7 +786,7 @@ class MesoPanel(QWidget):
                 h.addWidget(lab)
             return h
 
-        # --- location: region, sector, and the forecast-only when --------
+        # --- location: region and sector ----------------------------------
         where = _card()
         r = _line(where, "Region")
         self.region = QComboBox()
@@ -1131,115 +816,6 @@ class MesoPanel(QWidget):
         self.sector = QComboBox()
         fb_railform.let_expand(self.sector)
         r.addWidget(self.sector, 1)
-
-        # F-hr and Model belong to the FORECAST tab only, so they live in one
-        # widget the mode shows or hides rather than being greyed out: a
-        # disabled control still asks its question, and the analysis tab's
-        # whole point is that there is no question to ask.
-        self.fcst_box = QWidget()
-        fv = QVBoxLayout(self.fcst_box)
-        fv.setContentsMargins(0, 0, 0, 0)
-        fv.setSpacing(5)
-
-        frow = _line(fv, "F-hr")
-        self.fhr = QLineEdit()
-        self.fhr.setPlaceholderText("0 = analysis")
-        self.fhr.setFixedWidth(92)
-        self.fhr.setToolTip("Blank or 0 draws the analysis. Any other whole "
-                            "number draws that forecast hour.")
-        frow.addWidget(self.fhr)
-        frow.addStretch(1)
-
-        # THE CHART-SIDE MODEL, and it is not in the rail any more. It is
-        # still the value build_command and key_for read, still what the F-hr
-        # readout resolves a blend base against, and still what 🗺 Chart in
-        # Products arms that page with — but Browse does not draw charts, so
-        # offering its six models here would be offering a choice this view
-        # cannot show you the result of. The Products page offers all six
-        # (see frostbyte_gui's forecast card); the rail offers the three the
-        # GLOBE posts, above.
-        self.model = QComboBox()
-        self.model.addItems(list(FCST_MODELS))
-        self.model.setToolTip(
-            f"Which model BASES the forecast blend — forecast_maps builds the "
-            f"same mixture the analysis does (base + high-res tier), so this "
-            f"picks the base, not a replacement for it.\n\n"
-            f"{FCST_BLEND} chooses that base by lead: {FCST_BLEND_NEAR.upper()} "
-            f"out to F{HRRR_HOURLY_MAX:03d} (F{HRRR_SYNOPTIC_MAX:03d} off the "
-            f"00/06/12/18Z cycles, the only ones that run that far), "
-            f"{FCST_BLEND_FAR.upper()} beyond. Pick a single model to override "
-            f"it.\n\n"
-            f"Ignored at F-hr 0, where the chart is an analysis. Offshore US "
-            f"sectors and every OCONUS region are GFS only.")
-        where.addWidget(self.fcst_box)
-
-        # --- model: which solution the globe's frames ride ----------------
-        # COD's model menu, in a rail: full-width rows, the model named on the
-        # left and what it posts on the right, the picked one filled. It
-        # replaced a 90px combo on the globe's own toolbar — where it was a
-        # control you had to already know was there — and the six-model chart
-        # combo that used to sit under F-hr here, which named models this view
-        # cannot show now that the charts are made on the Products page.
-        models = _card("Model")
-        self.model_rows = {}
-
-        def _model_row(label, value, note, tip):
-            b = QPushButton()
-            # The parameter wall's own style: quiet at rest, accent-filled
-            # when picked. A model menu IS a wall of choices with one of them
-            # live, which is the thing that style exists to say.
-            b.setObjectName("Param")
-            b.setCheckable(True)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setToolTip(tip)
-            b.setSizePolicy(QSizePolicy.Policy.Expanding,
-                            QSizePolicy.Policy.Fixed)
-            # A layout INSIDE the button, so the note can be muted while the
-            # name is not — a QPushButton has one text color and COD's menu
-            # has two. Both labels are transparent to the mouse, so the whole
-            # row is still one button.
-            h = QHBoxLayout(b)
-            h.setContentsMargins(9, 3, 9, 3)
-            h.setSpacing(8)
-            name = QLabel(label)
-            name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            sub_lab = QLabel(note)
-            sub_lab.setObjectName("Muted")
-            sub_lab.setAttribute(
-                Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            h.addWidget(name)
-            h.addStretch(1)
-            h.addWidget(sub_lab)
-            b.clicked.connect(lambda _c=False, v=value: self._globe_model_pick(v))
-            models.addWidget(b)
-            self.model_rows[value] = b
-            return b
-
-        _model_row(
-            *GLOBE_MODELS[0],
-            tip="The mesoanalysis itself — the full tier ladder at archive "
-                "hours (GFS base, ICON 13 km across the frame, ICON-EU over "
-                "Europe, the NAM 3 km nest over CONUS, with the hour's own "
-                "observations folded in), and a GFS + ECMWF consensus at "
-                "forecast hours where the open data posts. This is what ⦿ "
-                "live always is, whatever is picked here.")
-        _model_row(
-            *GLOBE_MODELS[1],
-            tip="GFS's OWN solution, pure — no tiers, no observations folded "
-                "in. The page a forecaster lays beside ECMWF's. Hourly rungs "
-                "out to about F120, the 3-hour ladder the rest of the way to "
-                "F384.")
-        _model_row(
-            *GLOBE_MODELS[2],
-            tip="ECMWF's OWN solution, pure, off the open data — 3-hourly, "
-                "00Z and 12Z cycles only. The parcel and composite products "
-                "ride the GFS stack whatever is picked here, because ECMWF's "
-                "open set carries no profile stack to compute them from.")
-        _note = QLabel("⦿ live is always the Blend — this picks what the "
-                       "time rail's frames ride.")
-        _note.setObjectName("Muted")
-        _note.setWordWrap(True)
-        models.addWidget(_note)
 
         # --- live layers: what rides on the globe, repainted in place -----
         # One named grid for the four live overlays, so they read as the
@@ -1385,8 +961,8 @@ class MesoPanel(QWidget):
         self.chart_btn.setToolTip(
             "Make the flat PlateCarree chart of this parameter on the "
             "PRODUCTS page. Browse keeps the globe — this arms the Products "
-            "row on exactly what is on screen here (region, sector, hour, "
-            "model, product), raises it and flashes the picker. One press of "
+            "row on exactly what is on screen here (region, sector, "
+            "product), raises it and flashes the picker. One press of "
             "Generate and the chart lands on the Preview tab.\n\n"
             "It does not press Generate for you: spending a render is that "
             "page's decision, not this button's.")
@@ -1518,18 +1094,45 @@ class MesoPanel(QWidget):
         self.globe_sfc.toggled.connect(
             lambda on: self._on_overlay_toggled("sfc", on))
 
+        # Boxology is a LIVE LAYER here, not a set-once option. It sat under
+        # the parameter wall with Temps and Roads from 2026-09-06, a thirty-
+        # button scroll below the globe it draws on, and Evan read it as
+        # gone (2026-09-16: "please put the boxology option back, that is
+        # unique to this app"). On the globe it is Isotherms' kind of switch
+        # — the bands ship in the thickness payload and FB_BOX paints them
+        # without a rebuild — so it sits with Isotherms. It still keys the
+        # panel's thickness chart (--boxology) exactly as before.
+        # Opens OFF every session (nothing in this panel is persisted —
+        # Mesoanalysis is out of _UI_STATE_TABS).
+        self.boxology = QCheckBox("Boxology")
+        self.boxology.setChecked(False)
+        self.boxology.setToolTip(
+            "1000-500 mb Thickness only: fill the boxes the isobars and the "
+            "thickness lines cut the map into — red where the crossing means "
+            "warm advection, blue where it means cold, deeper the tighter the "
+            "box. The hand-analysis technique, computed rather than "
+            "eyeballed.\n\n"
+            "On the globe it is instant either way — the bands are already "
+            "in the page, drawn under every line. Other parameters have none "
+            "and ignore it.")
+        self.boxology.toggled.connect(self._on_render_switch)
+        # The globe's thickness page carries the boxology bands in its
+        # payload; the toggle drives them live (no rebuild, no reload).
+        self.boxology.toggled.connect(lambda _on: self._push_globe_box())
+
         lg.addWidget(self.globe_iso, 0, 0)
         lg.addWidget(self.globe_sat, 0, 1)
         lg.addWidget(self.globe_radar, 1, 0)
         lg.addWidget(self.globe_nws, 1, 1)
         lg.addWidget(self.globe_sfc, 2, 0, 1, 2)
+        lg.addWidget(self.boxology, 3, 0)
         return strip
 
     def _build_extras(self):
         """The set-once switches, BELOW the parameter wall — see
         _build_strip's docstring for the redo this belongs to.
 
-        These five change what a render or the background produce; none of
+        These four change what a render or the background produce; none of
         them is part of picking the next chart to look at. Above the wall
         they cost the daily workflow two lines of column; down here they are
         still one glance away, and the wall — the actual navigation — starts
@@ -1563,28 +1166,11 @@ class MesoPanel(QWidget):
             "Draw the road network under the chart. OFF by default now: at "
             "synoptic scale it is a bright mesh over the field you opened the "
             "chart to read.")
-        self.roads.toggled.connect(self._on_when)
+        self.roads.toggled.connect(self._on_render_switch)
         # ...and the GLOBE, live: the road net is baked into every viewer
         # page, so this half is a repaint rather than the chart re-render
         # the line above pays for. Same two-audience wiring Boxology has.
         self.roads.toggled.connect(lambda _on: self._push_globe_roads())
-
-        # Boxology opens OFF every session (nothing in this panel is
-        # persisted — Mesoanalysis is out of _UI_STATE_TABS), like the rest
-        # of the panel opens on the CONUS jet.
-        self.boxology = QCheckBox("Boxology")
-        self.boxology.setChecked(False)
-        self.boxology.setToolTip(
-            "1000-500 mb Thickness only: fill the boxes the isobars and the "
-            "thickness lines cut the map into — red where the crossing means "
-            "warm advection, blue where it means cold, deeper the tighter the "
-            "box. The hand-analysis technique, computed rather than eyeballed. "
-            "Other parameters ignore it — their cached charts are not "
-            "redrawn when you toggle this.")
-        self.boxology.toggled.connect(self._on_when)
-        # The globe's thickness page carries the boxology bands in its
-        # payload; the toggle drives them live (no rebuild, no reload).
-        self.boxology.toggled.connect(lambda _on: self._push_globe_box())
 
         # Temps is ON by default for a reason particular to it: toggling it
         # cannot restamp the chart on screen. The panel's only way to change
@@ -1608,7 +1194,7 @@ class MesoPanel(QWidget):
             "than moved. ON by default \u2014 turning it OFF re-renders the "
             "chart from the model, which is a wait. Other parameters ignore "
             "it, and their cached charts are untouched either way.")
-        self.temp_stamps.toggled.connect(self._on_when)
+        self.temp_stamps.toggled.connect(self._on_render_switch)
 
         # Auto is ON by default per the design: the globes are CONSTANTLY
         # built and drawn, not drawn on demand — a background subprocess
@@ -1630,10 +1216,9 @@ class MesoPanel(QWidget):
         og.setVerticalSpacing(4)
         v.addLayout(og)
         og.addWidget(self.temp_stamps, 0, 0)
-        og.addWidget(self.boxology, 0, 1)
-        og.addWidget(self.roads, 1, 0)
-        og.addWidget(self.prefetch, 1, 1)
-        og.addWidget(self.globe_auto, 2, 0)
+        og.addWidget(self.roads, 0, 1)
+        og.addWidget(self.prefetch, 1, 0)
+        og.addWidget(self.globe_auto, 1, 1)
         return strip
 
     def _build_categories(self):
@@ -1859,7 +1444,7 @@ class MesoPanel(QWidget):
 
     def _sync_region(self):
         """Repopulate the sector list and re-gate the buttons for the region."""
-        _a, _f, flag, domains = REGIONS[self._region()]
+        _key, _flag, domains = REGIONS[self._region()]
         self.sector.blockSignals(True)
         self.sector.clear()
         if self._is_us():
@@ -1908,15 +1493,6 @@ class MesoPanel(QWidget):
         if cur is not None and not cur.isEnabled():
             self._select_default()
 
-        # Model only means something for a CONUS forecast: everything else is
-        # GFS, so offering NAM there would be offering a run that never happens.
-        # Two different reasons the picker goes quiet, and they are not the
-        # same reason. A domain that is GFS-ONLY (offshore US, every OCONUS
-        # region) is forced to GFS, because there is no other run to ask for.
-        # The ANALYSIS tab merely has no use for the control -- the domain's
-        # choice is still whatever you left it on, so it must not be trampled,
-        # or every trip through the analysis tab would quietly reset you to
-        # GFS and the blend would never be the default it is supposed to be.
         # Prefetch is a background sweep of the WHOLE category. On a regional
         # sector that is the feature -- twenty small fetches while you read
         # the chart in front of you. On the global frame each of those is a
@@ -1941,433 +1517,6 @@ class MesoPanel(QWidget):
             "so clicking through them is instant. Turn it off on a slow or "
             "metered connection — each chart is a fresh model fetch.")
 
-        can_choose = self._is_us() and self._sector_engine() == "rap"
-        self.model.setEnabled(can_choose and self._is_forecast())
-        if not can_choose:
-            # FORCED, not chosen: park what the user had and restore it the
-            # moment a domain that can honor it returns. Without the park,
-            # opening on Global (the default now) trampled the Blend down
-            # to GFS for the whole session — the exact quiet reset the
-            # comment above promises never happens.
-            if self._model_parked is None:
-                self._model_parked = self.model.currentText()
-            self.model.blockSignals(True)
-            self.model.setCurrentText("GFS")
-            self.model.blockSignals(False)
-        elif self._model_parked is not None:
-            self.model.blockSignals(True)
-            self.model.setCurrentText(self._model_parked)
-            self.model.blockSignals(False)
-            self._model_parked = None
-
-    def _is_forecast(self):
-        return self.modes.currentIndex() == MODE_FORECAST
-
-    def _on_mode(self):
-        """Analysis <-> Forecast. Same parameter, same sector, different
-        question about time -- so it is the same chart request with a different
-        hour, and it goes through _show_checked like every other change."""
-        self._loop_pause()
-        fcst = self._is_forecast()
-        self.fcst_box.setVisible(fcst)
-        self.time_row.setVisible(fcst)
-        if fcst and not (self.fhr.text() or "").strip():
-            # A Forecast tab showing the analysis is a tab that does not do
-            # what it says. F+12 is a lead every model in the list posts.
-            self.fhr.setText("12")
-        self._sync_scrub()
-        self._sync_buttons()
-        self._drop_prefetch()
-        self._show_checked()
-
-    def _scrub_start(self):
-        self._loop_pause()          # grabbing the handle is taking the wheel
-        self._scrubbing = True
-
-    def _scrub_end(self):
-        """Handle let go: NOW draw the hour it landed on."""
-        self._scrubbing = False
-        self._drop_prefetch()
-        self._show_checked()
-        self._queue_prefetch()
-
-    def _on_scrub(self, hours):
-        """Bar moved. It writes the F-hr box, because the box is the value --
-        the bar is a way of setting it, not a second copy of it. A keyboard
-        step or a click on the groove is not a drag, so those draw at once.
-
-        Only a PERSON lands here: the player moves the handle with signals
-        blocked (see _loop_show_hour), so an unblocked change is someone
-        taking over, and playback yields to them."""
-        self._loop_pause()
-        self.fhr.blockSignals(True)
-        self.fhr.setText(str(int(hours)))
-        self.fhr.blockSignals(False)
-        self._sync_when()
-        if self._scrubbing:
-            return
-        self._drop_prefetch()
-        self._show_checked()
-        self._queue_prefetch()
-
-    def _sync_when(self):
-        """The readout: the lead, and the model that lead resolves to.
-
-        No valid TIME here on purpose. The panel does not know which cycle the
-        engine will pick, and run + lead is the only honest way to name a
-        forecast's valid hour -- so the chart's own title says it, and this
-        says what it can stand behind."""
-        if not self._is_forecast():
-            return
-        fhr = self._read_fhr()
-        if fhr is None:
-            self.when.setText("F???")
-            return
-        model = self.model.currentText()
-        base = (blend_base_for(fhr) if (model == FCST_BLEND
-                                        and self.model.isEnabled())
-                else None)
-        self.when.setText(f"F{fhr:03d}" + (f"  ·  {base}" if base else ""))
-
-    def _sync_scrub(self):
-        """Move the handle to whatever the box says, without starting a render.
-
-        A lead past the bar's reach parks the handle at the end -- the box is
-        the value and it is still telling the truth, so the alternative (clamp
-        the number to 24) would be the control quietly editing your input."""
-        fhr = self._read_fhr()
-        self.scrub.blockSignals(True)
-        self.scrub.setValue(max(0, min(SCRUB_HOURS, fhr or 0)))
-        self.scrub.blockSignals(False)
-        self._sync_when()
-
-    # -- the loop player ---------------------------------------------------
-    # The satellite bar's controls over the hour fan. One rule holds all of
-    # it together: the player CONSUMES the cache and never renders. Pressing
-    # ▶ queues the fan once (through the same strictly-serial queue as
-    # everything else); after that every tick, step and jump only ever shows
-    # a chart that is already drawn. That is what lets a play button coexist
-    # with a one-worker engine -- the worst a runaway loop can do is repaint.
-    def _globe_on_screen(self):
-        """Is the pane showing a globe of the CHECKED product right now?
-
-        The forecast block's transport has two jobs behind one set of buttons
-        since the pane became the earth: it is the hour ladder of whatever is
-        up. When that is a globe, ▶ and the steps drive the globe — anything
-        else and this block would be five buttons that paint a flat chart over
-        the very view the panel exists to keep (see the module docstring)."""
-        if not self._globe_hold or self._globe_pane is None:
-            return False
-        if self.stack.currentWidget() is not self._globe_pane:
-            return False
-        btn = self._checked()
-        sub_ = getattr(btn, "subcommand", None) if btn is not None else None
-        try:
-            import fb_meso_global
-            return bool(sub_) and fb_meso_global.supports(sub_)
-        except Exception:                                     # noqa: BLE001
-            return False
-
-    def _hour_set(self, fhr):
-        """Put the F-hr box on an hour and let the panel follow it.
-
-        editingFinished is the signal a person typing an hour sends, and every
-        other path (the slider, ⏮ ◄ ► ⏭) has always spoken through the box
-        rather than around it — so the bar, the readout and the globe all move
-        off ONE value and cannot disagree about which hour is up."""
-        self.fhr.setText(str(int(max(0, min(SCRUB_HOURS, fhr)))))
-        self.fhr.editingFinished.emit()
-
-    def _loop_stride_h(self):
-        return self.loop_stride.currentData() or 1
-
-    def _loop_fps(self):
-        """The MP4 rate the current speed amounts to. 1x is one frame a
-        second, so the mapping is exact: fps = 1000 / interval."""
-        return max(1, round(1000 / LOOP_SPEEDS[self._loop_speed_idx][0]))
-
-    def _loop_cached_hours(self):
-        """The bar's hours at the stride, filtered to charts that exist right
-        now, ascending. Recomputed every time it is wanted rather than kept:
-        the fan fills behind the player, and a kept list would be stale the
-        moment a prefetch landed."""
-        btn = self._checked()
-        if btn is None:
-            return []
-        return [h for h in range(0, SCRUB_HOURS + 1, self._loop_stride_h())
-                if self.key_for(btn.subcommand, fhr=h) in self._cache]
-
-    def _loop_show_hour(self, h):
-        """Flip the pane to a CACHED hour: box, handle, readout and chart move
-        together. Signals stay blocked -- the bar and the box are being told,
-        not asked, and letting _on_scrub fire here would make every frame
-        drop the prefetch queue that is still filling the fan."""
-        btn = self._checked()
-        if btn is None:
-            return
-        self.fhr.setText(str(int(h)))
-        self.scrub.blockSignals(True)
-        self.scrub.setValue(max(0, min(SCRUB_HOURS, int(h))))
-        self.scrub.blockSignals(False)
-        self._sync_when()
-        key = self.key_for(btn.subcommand, fhr=int(h))
-        page = self._cache.get(key)
-        if page is None:
-            return
-        self._cache.move_to_end(key)         # playing keeps the fan resident
-        self._paint(page)
-        self.status.setText(page.title or f"{btn.text()} — {self._where()}")
-
-    def _loop_toggle(self):
-        if self._loop_playing:
-            self._loop_pause()
-            return
-        if not self._is_forecast():
-            return
-        if self._checked() is None:
-            self.status.setText("⚠ Pick a parameter first — the loop plays "
-                                "its hour fan.")
-            return
-        if self._globe_on_screen():
-            # The globe has its own loop over its own built frames, and it is
-            # the thing on screen. Two players flipping one pane would fight.
-            self._globe_play_toggle()
-            return
-        # ▶ is a person asking for these charts, which is exactly the gate
-        # _user_clicked exists to hold shut until now.
-        self._user_clicked = True
-        self._globe_hold = False       # a deliberate chart ask outranks it
-        self._queue_hour_fan()
-        self._loop_playing = True
-        self._loop_dir = 1
-        self.loop_play.setText("❚❚")
-        self._loop_timer.start(LOOP_SPEEDS[self._loop_speed_idx][0])
-
-    def _loop_pause(self):
-        if not self._loop_playing:
-            return
-        self._loop_playing = False
-        self._loop_timer.stop()
-        self.loop_play.setText("▶")
-
-    def _loop_tick(self):
-        """One frame forward. A gap in the fan HOLDS the current frame rather
-        than rendering or stopping: the queue ▶ armed is still filling it, a
-        hold that says so is honest, and the loop simply grows as frames
-        land -- 'I know they aren't all made yet' is the normal case."""
-        if not self._loop_playing:
-            return
-        hours = self._loop_cached_hours()
-        if len(hours) < 2:
-            if self._queue or self._active:
-                total = len(range(0, SCRUB_HOURS + 1, self._loop_stride_h()))
-                self.status.setText(f"▶ Waiting for the hour fan — "
-                                    f"{len(hours)} of {total} drawn …")
-            else:
-                # Nothing is coming (every render failed, or the engine
-                # refused). Holding forever would be the hang the hold
-                # exists to not be.
-                self._loop_pause()
-                self.status.setText("⚠ The loop needs at least two drawn "
-                                    "hours — see the queue label for what "
-                                    "failed.")
-            return
-        h = self._read_fhr() or 0
-        if self._loop_rocker:
-            ahead = [x for x in hours if (x - h) * self._loop_dir > 0]
-            if not ahead:
-                self._loop_dir = -self._loop_dir
-                ahead = [x for x in hours if (x - h) * self._loop_dir > 0]
-            if not ahead:
-                return
-            nxt = min(ahead) if self._loop_dir > 0 else max(ahead)
-        else:
-            later = [x for x in hours if x > h]
-            nxt = later[0] if later else hours[0]
-        self._loop_show_hour(nxt)
-
-    def _loop_step(self, d):
-        """◄ / ► -- one stride along the drawn ladder, clamped at the ends
-        exactly like the satellite bar's step buttons. Stepping is reading,
-        so it pauses playback first."""
-        self._loop_pause()
-        if self._globe_on_screen():
-            # On the globe the ladder is the BAR's, not the chart cache's:
-            # every rung is a frame the rota either has or will build, and
-            # _globe_go says which while it waits.
-            self._globe_play_stop()
-            self._hour_set((self._read_fhr() or 0) + d * self._loop_stride_h())
-            return
-        hours = self._loop_cached_hours()
-        if not hours:
-            return
-        h = self._read_fhr() or 0
-        ahead = [x for x in hours if (x - h) * d > 0]
-        if ahead:
-            self._loop_show_hour(min(ahead) if d > 0 else max(ahead))
-
-    def _loop_ends(self, last):
-        """│◄ / ►│ -- the oldest / newest DRAWN hour, not the bar's ends: a
-        jump to F024 while F024 is still rendering would be a jump to
-        nothing."""
-        self._loop_pause()
-        if self._globe_on_screen():
-            self._globe_play_stop()
-            self._hour_set(SCRUB_HOURS if last else 0)
-            return
-        hours = self._loop_cached_hours()
-        if hours:
-            self._loop_show_hour(hours[-1] if last else hours[0])
-
-    def _loop_cycle_speed(self):
-        self._loop_speed_idx = (self._loop_speed_idx + 1) % len(LOOP_SPEEDS)
-        interval, label = LOOP_SPEEDS[self._loop_speed_idx]
-        self.loop_speed.setText(label)
-        if self._loop_playing:
-            self._loop_timer.start(interval)
-
-    def _loop_toggle_mode(self):
-        self._loop_rocker = not self._loop_rocker
-        self.loop_mode.setText("🔀" if self._loop_rocker else "🔁")
-        self.loop_mode.setToolTip("Rocker mode (bounce)" if self._loop_rocker
-                                  else "Loop mode (click to switch to Rocker "
-                                       "/ Bounce mode)")
-
-    def _queue_hour_fan(self):
-        """Queue EVERY hour of the bar for the checked parameter. Unlike
-        _queue_prefetch this runs with the Prefetch switch OFF too: that
-        switch exists to stop SPECULATIVE fetching on a metered line, and a
-        pressed ▶ is not speculation, it is an order for these exact charts.
-
-        Ladder hours (the ones the current stride will actually play) go
-        first, nearest the current hour outward; the off-ladder rest queue
-        behind them, so widening the stride later finds its frames without a
-        second ▶."""
-        btn = self._checked()
-        if btn is None:
-            return
-        here = self._read_fhr() or 0
-        step = self._loop_stride_h()
-        for h in sorted(range(0, SCRUB_HOURS + 1),
-                        key=lambda x: (x % step != 0, abs(x - here))):
-            key = self.key_for(btn.subcommand, fhr=h)
-            if key[3] is None or key in self._cache or key in self._queue \
-                    or key == self._active:
-                continue
-            self._queue.append(key)
-        self._pump()
-
-    def build_loop_command(self, subcommand, start=0, end=SCRUB_HOURS,
-                           step=None, fps=None):
-        """(argv, why-not) for the hour fan as ONE launcher job: the engine's
-        own --animate mode over --fhr start-end/step, which every regional
-        adapter carries.
-
-        Built on build_command at the FAR end of the range, and that choice
-        is load-bearing twice: for CONUS it selects the forecast engine
-        (hour 0 alone would route to the RAP analysis, which has no range to
-        animate), and for the blend it resolves --model at the range's far
-        end -- the run takes one model, so it has to be one that posts EVERY
-        hour of the loop, and the far lead is the binding one."""
-        step = self._loop_stride_h() if step is None else int(step)
-        fps = self._loop_fps() if fps is None else int(fps)
-        cmd, why = self.build_command(subcommand, fhr=max(int(end), 1))
-        if cmd is None:
-            return None, why
-        spec = f"{int(start)}-{int(end)}/{max(1, step)}"
-        if "--fhr" in cmd:
-            cmd[cmd.index("--fhr") + 1] = spec
-        else:
-            cmd += ["--fhr", spec]
-        cmd += ["--animate", "--fps", str(fps)]
-        return cmd, None
-
-    def _save_loop(self):
-        """🎞 Save loop: the hour fan as an animation, styled per the
-        Saved-look dropdown -- 💾 Save's loop-shaped twin, with the same
-        split (see _save_current).
-
-        MINIMAL hands the DRAWN frames to the Preview deck's scratch through
-        the owner: frames plus MP4 land beside the launcher's animation runs,
-        the deck's flip-player shows the loop, and the deck's own 💾 Save is
-        what files it in the output tree. Only cached hours go -- the loop
-        you watched is the loop you save, and a save button that started
-        twenty renders would be a render queue wearing a disguise. Gaps are
-        skipped and the status line says so.
-
-        BROADCAST (TV) queues one launcher job in the engine's own --animate
-        mode instead: every hour re-rendered with the plate and watermark,
-        filed exactly as a Products-page animation run would be."""
-        btn = self._checked()
-        if btn is None or not self._is_forecast():
-            self.status.setText("⚠ The loop lives on the Forecast tab — pick "
-                                "a parameter there first.")
-            return
-        if self.saved_look.currentData() == "tv":
-            spawn = getattr(self._owner, "_spawn_job", None)
-            if callable(spawn):
-                cmd, why = self.build_loop_command(btn.subcommand)
-                if cmd is None:
-                    self.status.setText(f"⚠ {why}")
-                    return
-                spawn([sys.executable] + cmd,
-                      output_image_name="DYNAMIC_CONUS", want_anim=True,
-                      interactive=False)
-                self.status.setText(f"📺 Rendering a broadcast loop of "
-                                    f"{btn.text()} — watch the Jobs dock.")
-                return
-            # No launcher to hand it to (standalone panel): fall through and
-            # save the minimal frames rather than silently doing nothing.
-        keep = getattr(self._owner, "_keep_mesoanalysis_loop", None)
-        if not callable(keep):
-            return
-        hours = self._loop_cached_hours()
-        if len(hours) < 2:
-            # ▶ plays the GLOBE now when a globe is up, so it no longer fills
-            # this cache and saying "press ▶" would be sending someone in a
-            # circle. Both real roads make the file off the engine instead of
-            # off frames drawn here, and neither puts a chart over the earth.
-            self.status.setText(
-                "⚠ Minimal saves the CHART frames, and none are drawn — the "
-                "pane is on the globe. Switch Saved look to Broadcast (TV) "
-                "to have the engine render the loop as a launcher job, or "
-                "use 🗺 Chart in Products for an animation you set up "
-                "yourself."
-                if self._globe_on_screen() else
-                "⚠ Fewer than two hours are drawn — press ▶ and let the fan "
-                "fill first.")
-            return
-        figs = [self._cache[self.key_for(btn.subcommand, fhr=h)].fig
-                for h in hours]
-        bits = [self._region()]
-        if self.sector.isEnabled():
-            bits.append(self.sector.currentText())
-        bits.append(f"F{hours[0]:03d}–F{hours[-1]:03d}")
-        started = keep(figs, f"{btn.text()} loop", " · ".join(bits),
-                       self._loop_fps(), progress=self._loop_save_progress)
-        if not started:
-            return
-        self.loop_save.setEnabled(False)
-        total = len(range(0, SCRUB_HOURS + 1, self._loop_stride_h()))
-        gap = ("" if len(hours) == total else
-               f" ({len(hours)} of {total} hours drawn — gaps are skipped)")
-        self.status.setText(f"🎞 Sending {len(hours)} frames to the product window — "
-                            f"{btn.text()}{gap}")
-
-    def _loop_save_progress(self, done, total):
-        """The owner's frame-writing narration, on this panel's own bar --
-        the save started here and this is where the eyes are. The bar is
-        borrowed, not owned: a render in flight keeps it, because the render
-        is the longer wait and the one the status line is narrating."""
-        if done >= total:
-            self.loop_save.setEnabled(True)
-            if self._active is None:
-                self._bar_stop()
-            return
-        if self._active is None:
-            self._bar_progress(done / max(1, total))
-            self.detail.setText(f"writing loop frame {done + 1} of {total}")
-
     def _apply_region_pick(self, key):
         """Route a fb_pickmap_data world-picker key to the Region combo.
 
@@ -2380,21 +1529,18 @@ class MesoPanel(QWidget):
             self.region.setCurrentText(label)
 
     def _on_region(self):
-        self._loop_pause()
         self._sync_region()
         self._drop_prefetch()
         self._show_checked()
 
     def _on_sector(self):
-        self._loop_pause()
         self._sync_buttons()
         self._drop_prefetch()
         self._show_checked()
 
-    def _on_when(self):
-        """F-hr or model changed -- same parameter, different chart."""
-        self._loop_pause()
-        self._sync_scrub()
+    def _on_render_switch(self):
+        """Roads, Boxology or Temps changed -- same parameter, different
+        chart (each is in the cache key; see key_for)."""
         self._drop_prefetch()
         self._show_checked()
         self._queue_prefetch()
@@ -2438,15 +1584,9 @@ class MesoPanel(QWidget):
         if not btn.isEnabled():
             btn.setChecked(False)
             return
-        # A new parameter is a new fan. Keeping the loop running would flip
-        # through frames the new fan mostly does not have yet -- a hold that
-        # reads as a hang -- so playback stops and ▶ restarts it on the new
-        # parameter's own frames.
-        self._loop_pause()
         self._check_only(btn)
         self._browsed = True
-        # EVERY click lands on the GLOBE -- analysis and forecast alike. The
-        # Browse pane IS the earth; the flat PlateCarree chart of the same
+        # EVERY click lands on the GLOBE. The Browse pane IS the earth; the flat PlateCarree chart of the same
         # product is a thing you MAKE, on the Products page, and 🗺 Chart is
         # the door. A product with no globe form says so and stays put rather
         # than quietly swapping the globe out for a picture.
@@ -2467,7 +1607,7 @@ class MesoPanel(QWidget):
 
     def _show_checked(self):
         """Put the highlighted parameter back on screen under the new
-        where/when -- a region, sector, hour or model change.
+        where -- a region or sector change, or a render switch.
 
         ON THE GLOBE, like a click: this is the same question a click asks,
         with the answer moved rather than the product. Gated on having browsed
@@ -2479,7 +1619,7 @@ class MesoPanel(QWidget):
             return
         # _globe_hold is in the gate because the panel LANDS on a globe at
         # boot without anyone clicking (see land_on_globe). With a globe
-        # already on screen, the hour and the region are controls for the
+        # already on screen, the region and the sector are controls for the
         # thing you are looking at, and a control that does nothing until you
         # have clicked a parameter you can already see highlighted is just
         # broken. Nothing moves these combos on its own — the saved-picker
@@ -2496,66 +1636,39 @@ class MesoPanel(QWidget):
     # globals to re-point the shared engine, so two renders in flight would
     # stomp each other's EXTENT and fetchers and produce two wrong charts --
     # silently. See weather_maps.reset_engine.
-    def key_for(self, subcommand, fhr=None):
+    def key_for(self, subcommand):
         """Everything that defines a chart, as a hashable. The cache is only
         honest if this carries every input: the same parameter at a different
-        sector, hour or model is a DIFFERENT chart, and a key that forgot one
-        of those would serve a stale image under the right label."""
-        fhr = self._read_fhr() if fhr is None else int(fhr)
+        sector, or with a different render switch, is a DIFFERENT chart, and a
+        key that forgot one of those would serve a stale image under the right
+        label. (It carried a forecast hour and a model too, until the Forecast
+        tab went, 2026-09-16; every chart this panel draws is an analysis.)"""
         return (self._region(), self.sector.currentText(), subcommand,
-                fhr, self.model.currentText() if self.model.isEnabled() else "",
                 bool(self.roads.isChecked()),
                 # Scoped to the ONE parameter the flag changes. Keying it
                 # globally would be honest but wasteful: toggling Boxology
                 # would miss the cache for all thirty parameters and refetch
                 # every one of them from the model. New members go on the END
-                # -- _add and _label_for_key read this tuple positionally.
+                # -- _pump and _label_for_key read this tuple positionally.
                 bool(self.boxology.isChecked()) and subcommand == "thickness",
                 # Scoped the same way, to the four products that draw a
                 # temperature fill -- see TEMP_STAMP_PARAMS.
                 bool(self.temp_stamps.isChecked())
                 and subcommand in TEMP_STAMP_PARAMS)
 
-    def _read_fhr(self):
-        """Hours out. ANALYSIS is always 0 -- the box keeps whatever it held so
-        switching back to Forecast returns you to the hour you were reading,
-        but it cannot speak for the analysis tab."""
-        if not self._is_forecast():
-            return 0
-        raw = (self.fhr.text() or "").strip()
-        if not raw:
-            return 0
-        return int(raw) if raw.isdigit() else None
-
-    def build_command(self, subcommand, fhr=None):
-        """(argv, why-not). Mirrors the launcher's dispatch exactly.
-
-        `fhr` names an hour other than the one on screen, which is how the
-        forecast tab's hour fan builds a chart for a lead the bar is not
-        sitting on."""
-        fhr = self._read_fhr() if fhr is None else int(fhr)
-        if fhr is None:
-            return None, "F-hr must be a whole number of hours (0 or blank = analysis)."
-        analysis_key, fcst_key, flag, domains = REGIONS[self._region()]
+    def build_command(self, subcommand):
+        """(argv, why-not) for the analysis chart of `subcommand` on the
+        region and sector on screen. Mirrors the launcher's dispatch
+        exactly."""
+        analysis_key, flag, domains = REGIONS[self._region()]
         args = []
         if self._is_us():
             _label, eng, key = US_SECTORS[self.sector.currentIndex()]
             if eng == "gfs":
-                # us_weather_maps.py is GFS at --fhr N for analysis and
-                # forecast alike, exactly like every OCONUS adapter.
+                # us_weather_maps.py is the GFS adapter, exactly like every
+                # OCONUS one -- RAP has no grid over these boxes.
                 script_key = "us_maps"
                 args += ["--sector", key]
-            elif fhr > 0:
-                script_key = fcst_key          # a model run, not an analysis
-                model = self.model.currentText()
-                cap = FCST_MODELS.get(model, 384)
-                if fhr > cap:
-                    return None, (f"{model} only runs to F{cap:03d}; "
-                                  f"F{fhr:03d} is past its horizon.")
-                args += ["--model", (blend_base_for(fhr) if model == FCST_BLEND
-                                     else FCST_MODEL_ARG.get(model, "gfs"))]
-                if key:
-                    args += ["--sector", key]
             else:
                 script_key = analysis_key
                 if key:
@@ -2570,8 +1683,6 @@ class MesoPanel(QWidget):
                 args += [flag, domains]
             elif domains:
                 args += [flag, self.sector.currentText()]
-        if fhr > 0:
-            args += ["--fhr", str(fhr)]
         # Roads are OFF everywhere by default now (weather_maps.SHOW_ROADS),
         # so the switch ASKS for them rather than suppressing them. Sending
         # --no-roads for the off state would still be correct, but it would
@@ -2596,10 +1707,6 @@ class MesoPanel(QWidget):
     def _show(self, btn):
         """Show a parameter: instantly from cache, or queue it at the front."""
         key = self.key_for(btn.subcommand)
-        if key[3] is None:
-            self.status.setText("⚠ F-hr must be a whole number of hours "
-                                "(0 or blank = analysis).")
-            return
         self._want = key
         page = self._cache.get(key)
         if page is not None:
@@ -2626,22 +1733,13 @@ class MesoPanel(QWidget):
         bits = [self._region()]
         if self.sector.isEnabled():
             bits.append(self.sector.currentText())
-        fhr = self._read_fhr()
-        bits.append(f"F{fhr:03d}" if fhr else "analysis")
+        bits.append("analysis")
         return " · ".join(bits)
 
     def _queue_prefetch(self):
-        """Queue the work that makes the next thing you do instant.
-
-        On the ANALYSIS tab that is the rest of the category, exactly as it has
-        always been: the category on screen is the one you are about to click
-        in.
-
-        On the FORECAST tab the hour fan comes FIRST -- the same product at
-        every other hour the bar reaches, nearest hour first. A scrubber whose
-        hours are not already drawn is a spinner with a handle on it, and the
-        hour you are most likely to want next is the one beside the one you are
-        on. The category still follows, behind the fan.
+        """Queue the work that makes the next thing you do instant: the rest
+        of the category, because the category on screen is the one you are
+        about to click in.
 
         Only after the user has clicked something -- opening the window should
         not start pulling twenty model fields on its own."""
@@ -2652,17 +1750,9 @@ class MesoPanel(QWidget):
             return
 
         def _add(key):
-            if key[3] is None or key in self._cache or key in self._queue \
-                    or key == self._active:
+            if key in self._cache or key in self._queue or key == self._active:
                 return
             self._queue.append(key)
-
-        if self._is_forecast():
-            here = self._read_fhr()
-            if here is not None:
-                for off in sorted((h for h in range(0, SCRUB_HOURS + 1)
-                                   if h != here), key=lambda h: abs(h - here)):
-                    _add(self.key_for(cur.subcommand, fhr=off))
 
         cat = self._category()
         for b in self.buttons.get(cat, []):
@@ -2676,9 +1766,9 @@ class MesoPanel(QWidget):
         self._pump()
 
     def _drop_prefetch(self):
-        """Forget everything queued. Called whenever the sector, hour, model or
-        category changes -- those jobs are for a chart nobody is looking at any
-        more. The one already RUNNING is left alone: it cannot be cancelled
+        """Forget everything queued. Called whenever the region, sector, a
+        render switch or the category changes -- those jobs are for a chart
+        nobody is looking at any more. The one already RUNNING is left alone: it cannot be cancelled
         mid-flight, and its result is still worth caching."""
         self._queue.clear()
         self._failures.clear()
@@ -2713,36 +1803,17 @@ class MesoPanel(QWidget):
         mb = int(m.group(1))
         return mb * 100 if 100 <= mb <= 1000 else None
 
-    def _browse_target(self):
-        """The absolute hour the Browse pane is pointed at, or None for the
-        live analysis.
-
-        ONE CLOCK, TWO DIALS. On the Analysis tab the globe's own time rail
-        owns it and the F-hr box means nothing. On the Forecast tab the F-hr
-        box owns it: F+12 is the top of this hour plus twelve, on the same
-        absolute grid every built frame files under -- so the rail and the box
-        can never be parked on two different skies. F000 on the Forecast tab
-        IS the analysis, and goes home to the live page rather than asking the
-        archive for an hour that has not finished happening."""
-        if not self._is_forecast():
-            return self._globe_when
-        fhr = self._read_fhr()
-        if not fhr:
-            return None
-        return self._globe_base_hour() + timedelta(hours=fhr)
-
     def _globe_click(self, btn):
         """Route one parameter click onto the globe. Returns False when the
         product has no globe form (the caller says so). The newest built page
         for the product shows instantly; with nothing on disk the build
         starts, under all the usual engine guards.
 
-        EVERY click, on both tabs. This used to be the analysis road only and
-        a forecast click drew a flat PlateCarree chart over the earth -- Evan,
-        2026-09-15: "keep the globe in the GUI view here... the image will be
-        produced in the products tab instead of the browse tab". So the
-        forecast hour aims the globe now (see _browse_target) and the chart is
-        made on the Products page (see _chart_in_products)."""
+        EVERY click. A click used to be able to draw a flat PlateCarree chart
+        over the earth -- Evan, 2026-09-15: "keep the globe in the GUI view
+        here... the image will be produced in the products tab instead of the
+        browse tab". So the chart is made on the Products page (see
+        _chart_in_products)."""
         sub = getattr(btn, "subcommand", None)
         try:
             import fb_meso_global
@@ -2750,26 +1821,12 @@ class MesoPanel(QWidget):
                 return False
         except Exception:                                     # noqa: BLE001
             return False
-        if self._is_forecast() and self._read_fhr() is None:
-            # Handled, not declined: falling through here would send a
-            # half-typed hour down the chart road, which is the one road this
-            # panel no longer has.
-            self.status.setText("⚠ F-hr must be a whole number of hours "
-                                "(0 or blank = analysis).")
-            return True
-        target = self._browse_target()
-        if target is not None:
-            # Parked -- on the rail, or on the forecast tab's own hour. A
-            # parameter click browses THAT hour: switching products must not
-            # silently snap the clock back to now. ⦿ Now is the way home.
-            self._globe_go(target, btn=btn)
-            return True
         if self._globe_when is not None:
-            # Forecast tab, F000: the box says analysis, so the rail has to
-            # let go of whatever hour it was holding or the pane would keep
-            # showing a frame the controls no longer name.
-            self._globe_when = None
-            self._globe_time_label()
+            # Parked on the rail. A parameter click browses THAT hour:
+            # switching products must not silently snap the clock back to
+            # now. ⦿ Now is the way home.
+            self._globe_go(self._globe_when, btn=btn)
+            return True
         newest = getattr(self._owner, "_mapwin_globe_product_path",
                          lambda s: None)(sub)
         if newest and self.show_globe(newest):
@@ -2804,14 +1861,14 @@ class MesoPanel(QWidget):
         return now.replace(hour=(now.hour // GLOBE_TIME_STEP_H)
                            * GLOBE_TIME_STEP_H)
 
-    def _globe_time_limits(self):
-        """(past_h, future_h) — fb_meso_global's own windows when it
-        imports, the module constants when it cannot."""
+    def _globe_past_limit_h(self):
+        """How far back the archive reaches — fb_meso_global's own window
+        when it imports, the module constant when it cannot."""
         try:
             import fb_meso_global as g
-            return int(g.PAST_LIMIT_H), int(g.FUTURE_LIMIT_H)
+            return int(g.PAST_LIMIT_H)
         except Exception:                                     # noqa: BLE001
-            return GLOBE_TIME_PAST_H, GLOBE_TIME_FUTURE_H
+            return GLOBE_TIME_PAST_H
 
     def _globe_step(self, hours):
         """Move the rail by `hours` from where it is parked (or from the
@@ -2824,7 +1881,19 @@ class MesoPanel(QWidget):
         product's ► lands on the next 3-hourly rung instead of refusing
         three clicks in a row (hour_served is the judge; a directionless
         ask, a product click on a parked off-grid hour, still refuses in
-        words — see _globe_go)."""
+        words — see _globe_go).
+
+        NOW IS THE WALL. A step that would land past the clock goes home
+        to the live analysis instead — the rail browses what has already
+        happened, and the forecast is the Products view's (see the module
+        docstring). From live, a forward step has nowhere to go and says
+        so."""
+        if hours > 0 and self._globe_when is None:
+            self.status.setText(
+                "⦿ Already on the live analysis — the rail steps back through "
+                "the archive. The forecast is on the Products view's model "
+                "page.")
+            return
         base = self._globe_when or self._globe_base_hour()
         target = base + timedelta(hours=int(hours))
         btn = self._checked()
@@ -2833,23 +1902,20 @@ class MesoPanel(QWidget):
             import fb_meso_global
             hop = timedelta(hours=1 if hours > 0 else -1)
             for _ in range(int(getattr(fb_meso_global, "GFS_STEP_H", 3))):
-                if not (sub and fb_meso_global.hour_served(
-                        sub, target, self._globe_model)):
+                if not (sub and fb_meso_global.hour_served(sub, target)):
                     break
                 target += hop
         except Exception:                                     # noqa: BLE001
             pass
         now = datetime.now(timezone.utc)
-        past_h, fut_h = self._globe_time_limits()
+        if target > now:
+            self._globe_now()
+            return
+        past_h = self._globe_past_limit_h()
         if target < now - timedelta(hours=past_h):
             self.status.setText(
                 f"⚠ {target:%d %b %HZ} is behind the archive window — "
                 f"UCAR's Best series keeps about {past_h} hours.")
-            return
-        if target > now + timedelta(hours=fut_h):
-            self.status.setText(
-                f"⚠ {target:%d %b %HZ} is beyond the GFS's {fut_h}-hour "
-                f"horizon.")
             return
         self._globe_go(target)
 
@@ -2865,75 +1931,31 @@ class MesoPanel(QWidget):
         self._reopen_globe()
 
     def _globe_when_words(self, target):
-        """One phrase saying what a frame claims: the valid hour, the lead
-        from now, and which side of the model's own now it sits on."""
+        """One phrase saying what a frame claims: the valid hour and how
+        long ago it was."""
         now = datetime.now(timezone.utc)
         dh = int(round((target - now).total_seconds() / 3600.0))
-        side = "GFS forecast" if dh > 0 else "archive"
-        return f"valid {target:%a %d %b %HZ} ({dh:+d} h, {side})"
+        return f"valid {target:%a %d %b %HZ} ({dh:+d} h, archive)"
 
     def _globe_time_label(self):
-        """The rail's readout, beside the buttons."""
+        """The rail's readout, beside the buttons — and the forward
+        buttons' state, since the readout is what changes whenever the
+        parked hour does: live has no forward to step to."""
+        parked = self._globe_when is not None
+        for name in ("globe_time_fwd", "globe_time_fwd_day"):
+            b = getattr(self, name, None)
+            if b is not None:
+                b.setEnabled(parked)
         lab = getattr(self, "_globe_time_lab", None)
         if lab is None:
             return
-        tag = {"gfs": " · GFS", "ecmwf": " · ECMWF"}.get(
-            self._globe_model, "")
-        if self._globe_when is None:
+        if not parked:
             lab.setText("⦿ live analysis")
         else:
             now = datetime.now(timezone.utc)
             dh = int(round((self._globe_when - now).total_seconds()
                            / 3600.0))
-            lab.setText(f"🕐 {self._globe_when:%a %d %b %HZ} "
-                        f"({dh:+d} h{tag})")
-
-    def _sync_model_rail(self):
-        """Fill the picked model's row and empty the others. The rows are a
-        VIEW of _globe_model, not a second copy of it — every path that
-        changes the model comes through _globe_model_pick, and this is what
-        that path repaints."""
-        for value, row in getattr(self, "model_rows", {}).items():
-            row.setChecked(value == self._globe_model)
-
-    def _globe_model_pick(self, text):
-        """The model changed. A parked rail lands the SAME hour on the new
-        model straight away (its frame off disk, or a build) — snapped back
-        to the model's own grid when the parked hour is one it does not post
-        (ECMWF has no hourly rungs). Live stays live: the picker governs the
-        browsed frames, and the live page IS the blend.
-
-        Takes either the stored value ("ecmwf", from a rail row) or the
-        display label ("ECMWF"), so the rows and any other surface that names
-        a model can both call it."""
-        raw = str(text).strip().lower()
-        m = next((v for _l, v, _n in GLOBE_MODELS if raw in (v, _l.lower())),
-                 "blend")
-        if m == self._globe_model:
-            self._sync_model_rail()       # a re-click must not empty the row
-            return
-        self._globe_play_stop()
-        self._globe_model = m
-        self._sync_model_rail()
-        self._globe_time_label()
-        if self._globe_when is None:
-            if m != "blend":
-                self.status.setText(
-                    f"🕐 {text} rides the time rail — step ◄ ► (or ▶) to "
-                    f"see its frames; ⦿ live stays the FrostByte Blend.")
-            return
-        target = self._globe_when
-        btn = self._checked()
-        sub = getattr(btn, "subcommand", None) if btn is not None else None
-        try:
-            import fb_meso_global
-            for _ in range(int(getattr(fb_meso_global, "GFS_STEP_H", 3))):
-                if not (sub and fb_meso_global.hour_served(sub, target, m)):
-                    break
-                target -= timedelta(hours=1)
-        except Exception:                                     # noqa: BLE001
-            pass
-        self._globe_go(target)
+            lab.setText(f"🕐 {self._globe_when:%a %d %b %HZ} ({dh:+d} h)")
 
     def _globe_go(self, target, btn=None):
         """Land the pane on the checked product at `target`: the built
@@ -2959,9 +1981,19 @@ class MesoPanel(QWidget):
         # before a subprocess is ever spawned to fail — the parcel and
         # composite families keep the 3-hour ladder (see fb_meso_global.
         # hour_served, which is offline on purpose).
+        if target > datetime.now(timezone.utc):
+            # Nothing on this panel asks for one any more (_globe_step turns
+            # home at the clock), and a future hour is a FORECAST frame: the
+            # minutes-long build this rail stopped offering. Refused in
+            # words rather than built.
+            self.status.setText(
+                f"🕐 {target:%d %b %HZ} has not happened yet — the rail "
+                f"browses the archive; the forecast is on the Products "
+                f"view's model page.")
+            return
         try:
             import fb_meso_global
-            why = fb_meso_global.hour_served(sub, target, self._globe_model)
+            why = fb_meso_global.hour_served(sub, target)
         except Exception:                                     # noqa: BLE001
             why = ""
         if why:
@@ -2970,10 +2002,9 @@ class MesoPanel(QWidget):
         self._globe_when = target
         self._globe_time_label()
         owner = self._owner
-        model = self._globe_model
         stamp = target.strftime("%Y%m%d%H")
         find = getattr(owner, "_mapwin_globe_frame_path", None)
-        path = find(sub, stamp, model) if callable(find) else None
+        path = find(sub, stamp) if callable(find) else None
         if path and self.show_globe(path):
             self.status.setText(
                 f"🕐 {btn.text()} — {self._globe_when_words(target)}.")
@@ -2989,7 +2020,7 @@ class MesoPanel(QWidget):
             f"a few minutes in the background; it lands here when done.")
 
         def _landed(fpath, err):
-            if self._globe_when != target or self._globe_model != model:
+            if self._globe_when != target:
                 return                     # the rail moved on; say nothing
             if err:
                 self.status.setText(f"⚠ Time rail: {err}")
@@ -3001,18 +2032,22 @@ class MesoPanel(QWidget):
                     f"🕐 {btn.text()} — "
                     f"{self._globe_when_words(target)}.")
 
-        build(sub, stamp, _landed, model)
+        build(sub, stamp, _landed)
 
     def globe_frames_wanted(self):
         """(subcommand, stamp) pairs the background rota may pre-build.
 
         Parked: the product's two neighboring hours, so the next step in
         either direction is already on disk. PLAYING: every rung of the
-        loop window (a day either side of now, the SPC-style sweep),
-        nearest hours first so the loop grows from the middle out — the
-        rota skips the built ones, so this is the want list, not a build
-        order. Empty when the rail is live and quiet — the fan is only
-        warmed for someone actually browsing."""
+        loop window (the last day, the SPC-style sweep), newest hours first
+        so the loop grows back from now — the rota skips the built ones, so
+        this is the want list, not a build order. Empty when the rail is
+        live and quiet — the frames are only warmed for someone actually
+        browsing.
+
+        NEVER an hour past the clock: a future hour is a forecast frame, a
+        minutes-long build nobody on this panel can ask for any more (see
+        the module docstring), and the rota must not spend one on it."""
         if self._globe_when is None and not self._globe_playing:
             return ()
         btn = self._checked()
@@ -3025,56 +2060,53 @@ class MesoPanel(QWidget):
         except Exception:                                     # noqa: BLE001
             return ()
         now = datetime.now(timezone.utc)
-        past_h, fut_h = self._globe_time_limits()
-        lo = now - timedelta(hours=past_h)
-        hi = now + timedelta(hours=fut_h)
-        model = self._globe_model
+        lo = now - timedelta(hours=self._globe_past_limit_h())
         if self._globe_playing:
             base = self._globe_base_hour()
-            rungs = [base + timedelta(hours=h)
-                     for h in range(-GLOBE_LOOP_BACK_H,
-                                    GLOBE_LOOP_FWD_H + 1,
+            rungs = [base - timedelta(hours=h)
+                     for h in range(0, GLOBE_LOOP_BACK_H + 1,
                                     GLOBE_TIME_STEP_H)]
-            rungs.sort(key=lambda t: abs((t - now).total_seconds()))
             # hour_served keeps the want honest: a parcel product's loop
-            # wants only its 3-hourly rungs (ECMWF's likewise), so no
-            # background build is ever spent on an hour that refuses
-            return tuple((sub, t.strftime("%Y%m%d%H"), model)
+            # wants only its 3-hourly rungs, so no background build is ever
+            # spent on an hour that refuses
+            return tuple((sub, t.strftime("%Y%m%d%H"))
                          for t in rungs
-                         if lo <= t <= hi and not served(sub, t, model))
+                         if lo <= t <= now and not served(sub, t))
         # Parked: the next served hour out in each direction — the hourly
         # neighbor for most products, the next 3-hourly rung for a parcel
-        # product or an ECMWF pick (whose in-between hours decline).
+        # product (whose in-between hours decline).
         step3 = int(getattr(fb_meso_global, "GFS_STEP_H", 3))
         out = []
         for sign in (1, -1):
             for mag in range(GLOBE_TIME_STEP_H,
                              GLOBE_TIME_STEP_H + step3):
                 t = self._globe_when + timedelta(hours=sign * mag)
-                if lo <= t <= hi and not served(sub, t, model):
-                    out.append((sub, t.strftime("%Y%m%d%H"), model))
+                if lo <= t <= now and not served(sub, t):
+                    out.append((sub, t.strftime("%Y%m%d%H")))
                     break
         return tuple(out)
 
     # -- ▶ loop playback over the built frames -----------------------------
-    # The forecast bar's player contract, kept exactly: a consumer of what
-    # is on disk, never a producer — ▶ arms the WANT (globe_frames_wanted
-    # above) and the background rota does the building, one subprocess at a
-    # time, while the loop flips through whatever exists and grows as
-    # frames land. The camera survives every flip because show_globe's
-    # payload-swap road replaces the data and nothing else.
+    # A consumer of what is on disk, never a producer — ▶ arms the WANT
+    # (globe_frames_wanted above) and the background rota does the
+    # building, one subprocess at a time, while the loop flips through
+    # whatever exists and grows as frames land. The camera survives every
+    # flip because show_globe's payload-swap road replaces the data and
+    # nothing else.
     def _globe_frames(self):
-        """The built frames for the checked product ON the picked model,
-        [(stamp, path), ...] stamp-ordered — the launcher owns the disk,
-        so it answers; the loop plays one model's set list, never a mix
-        of solutions wearing one product's name."""
+        """The built frames for the checked product, [(stamp, path), ...]
+        stamp-ordered — the launcher owns the disk, so it answers (and
+        leaves out the frames it knows were cut as forecasts). No stamp
+        past the clock plays, whoever built it: a forecast frame left on
+        disk from before the rail stopped at now is not the archive."""
         btn = self._checked()
         sub = getattr(btn, "subcommand", None) if btn is not None else None
         if not sub:
             return []
         lst = getattr(self._owner, "_mapwin_globe_frame_list", None)
-        lst = lst(sub, self._globe_model) if callable(lst) else None
-        return list(lst or [])
+        lst = lst(sub) if callable(lst) else None
+        cutoff = datetime.now(timezone.utc).strftime("%Y%m%d%H")
+        return [f for f in (lst or []) if str(f[0]) <= cutoff]
 
     def _globe_play_toggle(self):
         """▶ / ⏸. Arms even with nothing built yet: the want list is what
@@ -3097,8 +2129,8 @@ class MesoPanel(QWidget):
         self.status.setText(
             f"▶ Looping {n} built hour{'s' if n != 1 else ''}"
             + ("" if n >= 2 else " — nothing to flip between yet")
-            + "; the missing −24 h…+24 h rungs build in the background "
-              "(🔁 Auto) and join the loop as they land.")
+            + "; the missing hours of the last day build in the "
+              "background (🔁 Auto) and join the loop as they land.")
         self._globe_play_tick()        # the first flip now, not a beat out
 
     def _globe_play_stop(self):
@@ -3163,11 +2195,12 @@ class MesoPanel(QWidget):
         The flat PlateCarree chart is not browsed into any more -- it is made,
         and the launcher is where things are made (Evan, 2026-09-15: "the
         image will be produced in the products tab instead of the browse
-        tab"). This arms that page's row on exactly what is on screen here --
-        region, sector, hour, model, product -- raises it and flashes the
-        picker, leaving one press of Generate. It does NOT press it: spending
-        a render is the launcher's own decision to take, and a button on
-        another view must not make it for you.
+        tab"). This arms that page's analysis row on exactly what is on screen
+        here -- region, sector, product, and Boxology on a thickness product
+        -- raises it and flashes the picker, leaving one press of Generate.
+        It does NOT press it: spending a render is the launcher's own
+        decision to take, and a button on another view must not make it for
+        you.
 
         With no launcher behind the panel (a bare MesoPanel in a test, a host
         with no Products page) it falls back to drawing in the chart pane,
@@ -3187,9 +2220,10 @@ class MesoPanel(QWidget):
         sector = None
         if self._is_us():
             sector = US_SECTORS[self.sector.currentIndex()][2]
+        # Boxology goes too: on a thickness globe it is part of what is on
+        # screen. The launcher applies it to thickness alone.
         ok, why = arm(btn.subcommand, self._region(), sector,
-                      self._read_fhr() if self._is_forecast() else 0,
-                      self.model.currentText())
+                      boxology=self.boxology.isChecked())
         self.status.setText(
             (f"🗺 {why}" if ok else f"⚠ {why}"))
 
@@ -3309,10 +2343,12 @@ class MesoPanel(QWidget):
             # THE TIME RAIL: the same product at another hour. Buttons, not
             # a slider — every position is a globe build (the rota warms the
             # neighbors, so a step is usually instant; a cold one says it is
-            # building and lands when done). The cluster wears the forecast
+            # building and lands when done). The cluster wears the satellite
             # bar's player shape — ⏮ ◄ ▶ ► ⏭ — with the jumps standing in
             # for first/last (a loop that wraps has no ends to jump to, but
-            # a day is still a day). ⦿ Now returns to the live analysis
+            # a day is still a day). Back is the archive; forward walks back
+            # toward now and stops there, so from live the forward pair is
+            # greyed (_globe_time_label). ⦿ Now returns to the live analysis
             # path untouched.
             def _tbtn(glyph, tip, hours):
                 b = QPushButton(glyph)
@@ -3322,11 +2358,6 @@ class MesoPanel(QWidget):
                                   self._globe_step(h))
                 bar.addWidget(b)
                 return b
-            # THE MODEL PICKER used to be a 90px combo here. It is the
-            # rail's own COD-style menu now (see _build_strip): a toolbar
-            # combo above a chart is a control you have to already know is
-            # there, and "which model am I looking at" is a question the
-            # column beside the earth should answer at a glance.
             self.globe_time_back_day = _tbtn(
                 "⏮", f"Jump {GLOBE_TIME_JUMP_H} hours into the archive — "
                 "the full blend, with the observations that hour actually "
@@ -3340,21 +2371,21 @@ class MesoPanel(QWidget):
             self.globe_time_play.setCursor(Qt.CursorShape.PointingHandCursor)
             self.globe_time_play.setToolTip(
                 "Play / pause the time rail as a loop: flips through this "
-                "product's BUILT hours oldest to newest, wrapping — "
-                "yesterday's analyses into tomorrow's forecast, the camera "
-                "holding across flips. A consumer, never a builder: the "
-                "missing hours a day either side of now fill in the "
-                "background (🔁 Auto) and join the loop as they land.")
+                "product's BUILT hours oldest to newest, wrapping — the "
+                "last day's analyses, the camera holding across flips. A "
+                "consumer, never a builder: the missing hours of that day "
+                "fill in the background (🔁 Auto) and join the loop as they "
+                "land.")
             self.globe_time_play.clicked.connect(self._globe_play_toggle)
             bar.addWidget(self.globe_time_play)
             self.globe_time_fwd = _tbtn(
-                "►", "Step an hour forward. Past the newest run this is "
-                "the model's forecast — single-model, GFS, and the source "
-                "line says so; hourly steps reach about 120 h out, the "
-                "3-hour ladder the rest of the way.", GLOBE_TIME_STEP_H)
+                "►", "Step an hour forward, back toward now. A step past the "
+                "newest archived hour lands on the live analysis — the rail "
+                "never goes past the clock; the forecast is on the Products "
+                "view's model page.", GLOBE_TIME_STEP_H)
             self.globe_time_fwd_day = _tbtn(
-                "⏭", f"Jump {GLOBE_TIME_JUMP_H} hours into the forecast "
-                f"(GFS runs out {GLOBE_TIME_FUTURE_H} hours).",
+                "⏭", f"Jump {GLOBE_TIME_JUMP_H} hours forward, back toward "
+                "now — or to the live analysis when that is nearer.",
                 GLOBE_TIME_JUMP_H)
             self.globe_time_now = QPushButton("⦿ Now")
             self.globe_time_now.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3370,7 +2401,7 @@ class MesoPanel(QWidget):
                 Qt.CursorShape.PointingHandCursor)
             self.globe_time_speed.setToolTip(
                 "Playback speed (cycles 1x, 2x, 4x). Capped below the "
-                "chart fan's 8x: every flip here ships a whole globe "
+                "satellite loop's 8x: every flip here ships a whole globe "
                 "payload into the live page, not a cached pixmap.")
             self.globe_time_speed.clicked.connect(self._globe_play_speed)
             bar.addWidget(self.globe_time_speed)
@@ -4147,10 +3178,7 @@ class MesoPanel(QWidget):
             self._pump()
             return
         subcommand = key[2]
-        # The hour comes off the KEY: a prefetched lead is not the lead the bar
-        # is on, and trusting the widget here would draw the same chart two
-        # dozen times under two dozen labels.
-        cmd, why = self.build_command(subcommand, fhr=key[3])
+        cmd, why = self.build_command(subcommand)
         if cmd is None:
             self.status.setText(f"⚠ {why}")
             return
@@ -4329,8 +3357,7 @@ class MesoPanel(QWidget):
     @staticmethod
     def _label_for_key(key):
         """A queued chart, named the way a person would name it."""
-        when = "analysis" if not key[3] else f"F{key[3]:03d}"
-        return f"{key[2]} {when} ({key[1]})"
+        return f"{key[2]} analysis ({key[1]})"
 
     # -- cache ------------------------------------------------------------
     def _store(self, key, page):

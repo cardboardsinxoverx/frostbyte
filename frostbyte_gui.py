@@ -1378,16 +1378,13 @@ TAB_HINTS = {
                          "over it, spinnable, self-refreshing) or the 🗺 "
                          "flat sector picker — one button swaps them, and "
                          "the rails and Generate stay put either way.",
-    "Mesoanalysis": "Mesoanalysis — browse the analysis and forecast fields like the "
-                    "SPC mesoanalysis page: pick a sector, then click parameters. "
-                    "The globe's ◄ ⦿ ► time rail steps the model itself, COD-style — "
-                    "back through the archived analyses, forward through the forecast "
-                    "— an hour a step (the parcel products keep the 3-hour ladder), "
-                    "its ▶ loops the built hours satellite-bar style, and its model "
-                    "picker lays GFS and ECMWF side by side (Blend folds them into a "
-                    "consensus at forecast hours). "
-                    "The Forecast tab's ▶ plays the hour fan as a loop, satellite-"
-                    "bar style, and 🎞 Save loop sends it to the Preview tab. "
+    "Mesoanalysis": "Mesoanalysis — browse the analysis like the SPC mesoanalysis "
+                    "page: pick a sector, then click parameters. The globe's "
+                    "◄ ⦿ ► time rail steps back through the archived analyses "
+                    "an hour a step (the parcel products keep the 3-hour ladder) "
+                    "and forward again to now, and its ▶ loops the last day's "
+                    "built hours satellite-bar style. The forecast lives on the "
+                    "Products view's model page. "
                     "The view is always the minimal look; 💾 Save (and the Products "
                     "view's Generate buttons) file a copy styled per the Saved-look "
                     "dropdown — Broadcast (TV) or Minimal.",
@@ -2057,7 +2054,7 @@ GLOBE_BUILD_DEADLINE_S = 90 * 60
 # fan."
 #
 # HOW STALE IS STALE is the model's own cadence, estimated off the clock the
-# way blend_base_for estimates the active cycle — asking the feed what is
+# way _fcst_blend_base estimates the active cycle — asking the feed what is
 # posted would be a network round trip per tick, once a minute, forever. An
 # over-estimate costs one wasted rebuild; an under-estimate serves a fan off
 # the previous run, which is the failure worth avoiding, so these sit at the
@@ -2172,51 +2169,6 @@ _NEWEST_OUTPUT_TRIES = 8
 # where the same line arrives. A tropical run in Interactive mode still writes
 # its track viewer — it just used to have no way to offer it.
 _INTERACTIVE_RE = re.compile(r'🌐\s*Interactive:\s*(\S+\.html)')
-
-
-def _anim_pad_filter(first_frame):
-    """ffmpeg -vf for a frame set: even dimensions (libx264 refuses odd), and
-    every frame scaled/padded onto the first one's canvas so a stray odd-sized
-    frame cannot kill the encode. The same filter weather_maps'
-    _finish_animation builds, computed with QImage instead of pyplot because
-    this is the GUI and the frame is already a PNG on disk."""
-    img = QImage(first_frame)
-    if not img.isNull():
-        w = img.width() - (img.width() % 2)
-        h = img.height() - (img.height() % 2)
-        if w > 0 and h > 0:
-            return (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=#1A1A1A")
-    return "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-
-
-def _encode_anim_mp4(frames_dir, frames, fps, vf):
-    """Encode frame_%03d.png into anim.mp4, returning (mp4_path, note) --
-    the encode half of weather_maps._finish_animation, minus the manifest
-    print (the caller IS the GUI; there is no stdout pipe to announce on).
-    No Qt in here, so it can run on a worker thread. A missing ffmpeg or a
-    failed encode is a NOTE, not an error: the deck's flip-player runs off
-    the frames alone, exactly as it does for an engine run whose encode
-    failed."""
-    exe = shutil.which("ffmpeg")
-    if not exe:
-        try:
-            import imageio_ffmpeg
-            exe = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception:
-            return "", ("ffmpeg not found. Install ffmpeg, or: "
-                        "pip install imageio-ffmpeg")
-    mp4 = os.path.join(frames_dir, "anim.mp4")
-    cmd = [exe, "-y", "-framerate", str(fps),
-           "-i", os.path.join(frames_dir, "frame_%03d.png"),
-           "-vf", vf, "-c:v", "libx264", "-crf", "18",
-           "-pix_fmt", "yuv420p", mp4]
-    try:
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
-    except Exception as e:
-        err = (getattr(e, "stderr", "") or str(e)).strip()[-300:]
-        return "", f"ffmpeg failed: {err}"
-    return mp4, ""
 
 
 _VIEWER_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
@@ -14713,93 +14665,6 @@ class WeatherLauncherApp(QMainWindow):
         self._route_preview_batch([path], f"{label} — {where}")
         return path
 
-    def _keep_mesoanalysis_loop(self, figs, label, where, fps, progress=None):
-        """Write a live mesoanalysis hour fan into the preview scratch as an
-        animation and push it onto the result deck, as if an --animate
-        launcher run had just finished.
-
-        _keep_mesoanalysis_preview's loop-shaped twin, with the same division
-        of labor: the panel knows the figures, this knows the scratch and the
-        deck. The whole frames folder lives under one dated dir, so the
-        deck's 💾 Save carries it (MP4 included) into the output tree as one
-        tree — the anim path _keep_preview already walks.
-
-        Frames are written ONE PER EVENT-LOOP TURN rather than in a blocking
-        for-loop: two dozen savefig calls are ten-plus seconds, and the pane
-        must keep painting (and the render queue keep pumping) while they
-        happen. The MP4 encode then runs on a worker thread; ffmpeg is a
-        subprocess and the GUI thread has no business waiting on it.
-
-        Returns True when the save STARTED (the deck slide arrives when the
-        encode finishes), False when it could not. `progress` is called as
-        progress(frames_done, frames_total) after each frame, and once more
-        at (total, total) when the slide has been pushed or the save died —
-        the panel re-arms its button off that final call, so every exit path
-        below must reach it."""
-        figs = list(figs)
-        n = len(figs)
-        notify = progress if callable(progress) else (lambda done, total: None)
-        if n < 2:
-            return False
-        if getattr(self, "_meso_loop_busy", False):
-            self._flash_status("A loop save is already running — one at a time.")
-            return False
-        stamp = datetime.now().strftime("%Y%m%d")
-        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        slug = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "loop"
-        out_dir = os.path.join(PREVIEW_ROOT, "mesoanalysis", stamp,
-                               f"{slug}_{ts}")
-        try:
-            os.makedirs(out_dir, exist_ok=True)
-        except OSError as e:
-            self._flash_status(f"⚠ Could not save the loop: {e}")
-            return False
-        self._meso_loop_busy = True
-        title = f"{label} — {where}"
-        frames = []
-
-        def _finish(mp4, note):
-            self._meso_loop_busy = False
-            if len(frames) >= 2:
-                self._on_anim_result(out_dir, len(frames), fps, mp4, note,
-                                     title=title)
-            else:
-                self._flash_status("⚠ The loop save failed — its frames "
-                                   "could not be written.")
-            notify(n, n)
-
-        def _encode():
-            if len(frames) < 2:
-                _finish("", "")
-                return
-            # Frame geometry is read HERE, on the GUI thread; the worker only
-            # needs the finished filter string.
-            vf = _anim_pad_filter(frames[0])
-
-            def _worker():
-                mp4, note = _encode_anim_mp4(out_dir, frames, fps, vf)
-                self.sig_invoke.emit(lambda: _finish(mp4, note))
-            threading.Thread(target=_worker, daemon=True).start()
-
-        def _step(i):
-            if i >= n:
-                _encode()
-                return
-            # Named by frames WRITTEN, not by index: ffmpeg reads frame_%03d
-            # and stops at the first hole, so a figure that fails to save is
-            # skipped rather than truncating the loop behind it.
-            path = os.path.join(out_dir, f"frame_{len(frames):03d}.png")
-            try:
-                figs[i].savefig(path, facecolor=figs[i].get_facecolor())
-                frames.append(path)
-            except Exception as e:
-                print(f"[GUI] loop frame {i} failed: {e}")
-            notify(i + 1, n)
-            QTimer.singleShot(0, lambda: _step(i + 1))
-
-        QTimer.singleShot(0, lambda: _step(0))
-        return True
-
     @staticmethod
     def _run_companions(src):
         """The other files THIS run wrote beside `src` in the scratch, as
@@ -15572,12 +15437,13 @@ class WeatherLauncherApp(QMainWindow):
         blay.setContentsMargins(0, 0, 0, 0)
         self.meso_subtabs.addTab(browse, "Browse")
         self.meso_subtabs.setTabToolTip(
-            0, "Look at the fields SPC-style — every parameter one click "
+            0, "Look at the analysis SPC-style — every parameter one click "
                "away, always the minimal look. THE GLOBE STAYS: a click "
-               "lands on the earth on both tabs, the Forecast tab's F-hr "
-               "aims it, and the model menu in the rail says which solution "
-               "the frames ride. The flat chart of the same product is made "
-               "on the Products page — 🗺 Chart in Products arms it there. "
+               "lands on the earth, and the time rail over it steps back "
+               "through the archived analyses and forward again to now. "
+               "The forecast is on the Products page's model page, and so "
+               "is the flat chart of the same product — 🗺 Chart in "
+               "Products arms it there. "
                "💾 Save files a copy styled per the Saved-look dropdown. "
                "Right-click the globe for the point's menu: explain the "
                "point, capture exactly this view, or render any launcher "
@@ -16536,11 +16402,10 @@ class WeatherLauncherApp(QMainWindow):
             return                                   # one frame at a time
         want = getattr(panel, "globe_frames_wanted", None) if panel else None
         want = want() if callable(want) else ()
-        for sub, stamp, model in want:
-            if self._mapwin_globe_frame_path(sub, stamp, model):
+        for sub, stamp in want:
+            if self._mapwin_globe_frame_path(sub, stamp):
                 continue                             # already on disk
-            self._mapwin_globe_frame_build(sub, stamp,
-                                           lambda *_a: None, model)
+            self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
             return
 
     def _globe_auto_done(self, sub, code):
@@ -17302,17 +17167,37 @@ class WeatherLauncherApp(QMainWindow):
     # lookup's globs on purpose, so browsing yesterday never passes for the
     # newest build of anything. The 3-day preview sweep takes fan/ with its
     # dated folder for free.
+    #
+    # THE ARCHIVE ONLY, since 2026-09-16. The rail used to step on past now
+    # into forecast frames (and a model picker filed GFS / ECMWF frames
+    # under their own tags); Evan took the forecast out of the Browse view
+    # because every forecast hour was a minutes-long build. Nothing here
+    # finds, plays or builds an hour that has not happened.
 
-    # A FUTURE frame's shelf life. It was cut from the newest run at build
-    # time; once the next cycle is out (~6 h) the hour deserves a re-cut,
-    # and stepping onto a stale one rebuilds instead of showing it —
-    # archive frames are history and never go stale.
-    GLOBE_FRAME_FRESH_S = 6 * 3600
+    @staticmethod
+    def _globe_frame_is_archive(path, stamp):
+        """True when a frame file is an ARCHIVE cut of its valid hour: the
+        hour is over, and the file was written after it.
 
-    def _mapwin_globe_frame_path(self, subcommand, stamp, model="blend"):
+        A frame's name carries only its valid hour, and the rail used to
+        build forecasts under the same names — so a frame cut yesterday as a
+        +20 h forecast wears exactly the name today's archive analysis of
+        that hour would. The file's own mtime tells them apart: an archive
+        frame can only be written once its hour has come, a forecast always
+        before. Those forecast files age out with the dated fan/ folders in
+        the preview sweep; this keeps them off screen until they do."""
+        try:
+            valid = datetime.strptime(str(stamp), "%Y%m%d%H").replace(
+                tzinfo=timezone.utc).timestamp()
+            return valid <= time.time() and os.path.getmtime(path) >= valid
+        except (ValueError, OSError):
+            return False
+
+    def _mapwin_globe_frame_path(self, subcommand, stamp):
         """The built time-rail frame for one product at one valid hour
-        (stamp = YYYYMMDDHH) on one model, or None. No seed fallback: a
-        frame either exists for its hour or has to be built for it."""
+        (stamp = YYYYMMDDHH), or None. No seed fallback: a frame either
+        exists for its hour or has to be built for it — and a forecast cut
+        of the hour does not count (see _globe_frame_is_archive)."""
         import glob
         try:
             import fb_meso_global as g
@@ -17320,36 +17205,22 @@ class WeatherLauncherApp(QMainWindow):
             return None
         if not g.supports(subcommand):
             return None
-        name = g.frame_stem(subcommand, stamp, model) + ".html"
+        name = g.frame_stem(subcommand, stamp) + ".html"
         pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "fan", name),
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*", "fan",
                              name)]
-        cands = [p for pat in pats for p in glob.glob(pat)]
+        cands = [p for pat in pats for p in glob.glob(pat)
+                 if self._globe_frame_is_archive(p, stamp)]
         if not cands:
             return None
-        path = max(cands, key=os.path.getmtime)
-        try:
-            target = datetime.strptime(stamp, "%Y%m%d%H").replace(
-                tzinfo=timezone.utc)
-            if (target > datetime.now(timezone.utc)
-                    and time.time() - os.path.getmtime(path)
-                    > self.GLOBE_FRAME_FRESH_S):
-                return None            # a forecast cut from a retired run
-        except (ValueError, OSError):
-            pass
-        return path
+        return max(cands, key=os.path.getmtime)
 
-    def _mapwin_globe_frame_list(self, subcommand, model="blend"):
-        """Every built time-rail frame for one product ON one model,
-        stamp-ordered [(stamp, path), ...] — the ▶ loop's set list. One
-        model's frames only: the blend's regex refuses the model tags and
-        each tag refuses the others, so a lap never mixes solutions.
-
-        DELIBERATELY looser than _mapwin_globe_frame_path: a forecast frame
-        past its freshness window still plays, because a slightly old cut
-        in a moving loop beats a hole in it — the rota's want list treats
-        that same frame as missing and re-cuts it, and the newer file wins
-        the very next lap (newest mtime per stamp, right here)."""
+    def _mapwin_globe_frame_list(self, subcommand):
+        """Every built archive frame for one product, stamp-ordered
+        [(stamp, path), ...] — the ▶ loop's set list. The blend's frames
+        only: the regex refuses the _gfs / _ec tags the old model picker
+        filed under, so a lap never mixes solutions, and a forecast cut is
+        refused by _globe_frame_is_archive. Newest file per stamp."""
         import glob
         import re
         try:
@@ -17359,37 +17230,50 @@ class WeatherLauncherApp(QMainWindow):
         if not g.supports(subcommand):
             return []
         stem = g.product_stem(subcommand)
-        tag = g.MODEL_STEM_TAG.get(model, "")
         pats = [os.path.join(PREVIEW_ROOT, "globe", "*", "fan",
-                             stem + "_v*" + tag + ".html"),
+                             stem + "_v*.html"),
                 os.path.join(fb_paths.OUTPUT_DIR, "globe", "*", "fan",
-                             stem + "_v*" + tag + ".html")]
-        rx = re.compile(re.escape(stem) + r"_v(\d{10})"
-                        + re.escape(tag) + r"\.html$")
+                             stem + "_v*.html")]
+        rx = re.compile(re.escape(stem) + r"_v(\d{10})\.html$")
         best = {}
         for pat in pats:
             for p in glob.glob(pat):
                 m = rx.search(os.path.basename(p))
                 if m is None:
                     continue
+                stamp = m.group(1)
+                if not self._globe_frame_is_archive(p, stamp):
+                    continue
                 try:
                     mt = os.path.getmtime(p)
                 except OSError:
                     continue
-                stamp = m.group(1)
                 if stamp not in best or mt > best[stamp][0]:
                     best[stamp] = (mt, p)
         return [(s, best[s][1]) for s in sorted(best)]
 
-    def _mapwin_globe_frame_build(self, subcommand, stamp, done,
-                                  model="blend"):
+    def _mapwin_globe_frame_build(self, subcommand, stamp, done):
         """Build one time-rail frame in a SUBPROCESS — its own interpreter,
         its own engine, so neither the chart queue nor the auto-refresh
         rota ever contends with time travel. One at a time on its own slot;
         a second ask for the SAME frame joins the first's callbacks instead
         of being refused, so the rota warming an hour and the user stepping
-        onto it land together."""
-        key = (subcommand, str(stamp), str(model))
+        onto it land together.
+
+        An hour that has not happened is refused before anything spawns:
+        it would be a forecast frame, the minutes-long build the Browse
+        view stopped offering (see the section comment above)."""
+        try:
+            ahead = (datetime.strptime(str(stamp), "%Y%m%d%H").replace(
+                tzinfo=timezone.utc) > datetime.now(timezone.utc))
+        except ValueError:
+            ahead = False
+        if ahead:
+            done("", "that hour has not happened yet — the time rail browses "
+                     "the archive; the forecast is on the Products view's "
+                     "model page")
+            return
+        key = (subcommand, str(stamp))
         if getattr(self, "_globe_frame_proc", None) is not None:
             if getattr(self, "_globe_frame_key", None) == key:
                 self._globe_frame_done.append(done)
@@ -17425,8 +17309,7 @@ class WeatherLauncherApp(QMainWindow):
             except RuntimeError:
                 pass    # the C++ half died first (app-teardown race)
             path = ("" if err else
-                    self._mapwin_globe_frame_path(subcommand, stamp,
-                                                  model) or "")
+                    self._mapwin_globe_frame_path(subcommand, stamp) or "")
             if not err and not path:
                 err = "the frame build wrote nothing"
             logging.info("globe time rail: %s @ %s %s", subcommand, stamp,
@@ -17442,7 +17325,7 @@ class WeatherLauncherApp(QMainWindow):
         self._globe_frame_key = key
         self._globe_frame_done = [done]
         _start_lane(proc, sys.executable,
-                    [script, subcommand, out_dir, str(stamp), str(model)])
+                    [script, subcommand, out_dir, str(stamp)])
         logging.info("globe time rail: building %s @ %s", subcommand, stamp)
 
     def _mapwin_globe_reopen(self):
@@ -17500,36 +17383,49 @@ class WeatherLauncherApp(QMainWindow):
                     return cat, lab
         return None, None
 
-    def _mapwin_in_products(self, subcommand, region, sector=None, fhr=0,
-                            model=None):
+    def _mapwin_in_products(self, subcommand, region, sector=None,
+                            boxology=None):
         """Arm the Products page on what Browse is looking at, and go there.
 
         THE SPLIT THIS SERVES. Browse is the GLOBE -- every parameter click
         lands on the earth and stays there. The flat PlateCarree chart of the
         same product is a thing you MAKE, and this is the door between them:
-        it sets the Products row's region, sector, hour, model and product to
+        it sets the Products analysis row's region, sector and product to
         exactly what the browser is pointed at, raises the page and flashes
         the picker, leaving one press of Generate. It never launches on its
         own -- the launcher's contract is that Generate is the thing that
         spends a render, and a button on another view must not quietly break
         it.
 
+        The ANALYSIS row only. It armed the forecast card too while Browse had
+        a Forecast tab to hand an hour and a model over from; that tab went on
+        2026-09-16, and the forecast is picked on the model page itself.
+
+        BOXOLOGY RIDES ALONG on a thickness product: Browse's switch is part
+        of what is on screen there, so this page's twin (regional_boxology,
+        the one _maybe_boxology reads) is set to match, on OR off. Evan,
+        2026-09-16: "make chart in products carry it" -- the twin sits behind
+        ⚙ Rows, so without this a boxology globe came out a plain chart.
+        Any other product leaves the switch alone (it draws nothing there,
+        and a CAPE handoff must not quietly change the next thickness
+        chart), and so does boxology=None, a caller with no switch to read.
+
         Returns (True, where) or (False, why); the panel puts either on its
         own status line."""
         row = self._MAPWIN_REGION_ROW.get(region)
         if row is None:
             return False, f"{region} has no row on the Products page."
-        key, code, fcst_code = row
+        key, code, _fcst_code = row
         try:
-            if fhr:
-                return self._arm_fcst_row(subcommand, key, code, fcst_code,
-                                          sector, fhr, model)
-            return self._arm_analysis_row(subcommand, key, code, sector)
+            return self._arm_analysis_row(subcommand, key, code, sector,
+                                          boxology)
         except Exception as e:                                # noqa: BLE001
             return False, f"could not arm the Products page ({e})"
 
-    def _arm_analysis_row(self, subcommand, key, code, sector):
-        """The analysis card's region row, armed and flashed."""
+    def _arm_analysis_row(self, subcommand, key, code, sector,
+                          boxology=None):
+        """The analysis card's region row, armed and flashed -- and, on
+        thickness, its Boxology switch (see _mapwin_in_products)."""
         spec = self._MESO_MENU_ROWS.get(key)
         groups = (self._analysis_groups(code)
                   if getattr(self, "_analysis_groups", None) else None)
@@ -17554,44 +17450,13 @@ class WeatherLauncherApp(QMainWindow):
             self.conus_sector.setCurrentText(label_s)
         self._ensure_visible(pcb)
         self._flash_widget(pcb)
-        return True, f"{label} — {code} analysis. Press Generate."
-
-    def _arm_fcst_row(self, subcommand, key, code, fcst_code, sector, fhr,
-                      model):
-        """The forecast card, armed and flashed. One row for every region, so
-        the region combo moves too -- and moving it repopulates the product
-        catalog, which is why the product is set after it and not before."""
-        if not hasattr(self, "fcst_map_type"):
-            return False, "the forecast row is not built in this window."
-        self._goto_tab("Regional Maps")
-        if hasattr(self, "fcst_region"):
-            self.fcst_region.setCurrentText(fcst_code)
-        groups = (self._fcst_groups(fcst_code)
-                  if getattr(self, "_fcst_groups", None) else None)
-        cat, label = self._meso_product_label(groups, subcommand,
-                                              self._FCST_CMD)
-        if label is None:
-            return False, (f"the Products page has no forecast row for that "
-                           f"product over {fcst_code}.")
-        self.fcst_map_group.setCurrentText(cat)
-        self.fcst_map_type.setCurrentText(label)
-        if hasattr(self, "fcst_still"):
-            self.fcst_still.setChecked(True)     # a still, not an animation
-        if hasattr(self, "fcst_fhr"):
-            self.fcst_fhr.setText(str(int(fhr)))
-        # Model is the CONUS script's alone; everywhere else the row forces
-        # GFS and setting it would be a control quietly disagreeing with the
-        # engine that is about to run.
-        if (model and fcst_code == "CONUS" and hasattr(self, "fcst_model")
-                and model in self._FCST_MODEL_MAX):
-            self.fcst_model.setCurrentText(model)
-        label_s = self._conus_sector_label(sector)
-        if fcst_code == "CONUS" and label_s and hasattr(self, "fcst_sector"):
-            self.fcst_sector.setCurrentText(label_s)
-        self._ensure_visible(self.fcst_map_type)
-        self._flash_widget(self.fcst_map_type)
-        return True, (f"{label} — {fcst_code} F{int(fhr):03d}. "
-                      f"Press Generate.")
+        # Said on the status line, because the switch it set is out of sight.
+        box = ""
+        sw = getattr(self, "regional_boxology", None)
+        if subcommand == "thickness" and boxology is not None and sw is not None:
+            sw.setChecked(bool(boxology))
+            box = ", Boxology on" if boxology else ", Boxology off"
+        return True, f"{label} — {code} analysis{box}. Press Generate."
 
     @staticmethod
     def _mapwin_script(key):
@@ -22992,10 +22857,8 @@ class WeatherLauncherApp(QMainWindow):
     }
 
     # Forecast-catalog labels -> forecast_maps subcommand. A CLASS constant
-    # and not a local in on_run_fcst any more: the Browse view hands a
-    # SUBCOMMAND over to this page (see _mapwin_in_products) and has to find
-    # the label that names it, which means reading this table backwards. Two
-    # copies of it would be two things to drift.
+    # and not a local in on_run_fcst: _fcst_anim_spec (the fan rota's recipe)
+    # reads it too, and two copies of it would be two things to drift.
     _FCST_CMD = {
         "Surface Forecast (MSLP)": "mslp", "1000-500 mb Thickness": "thickness",
         "300 mb Wind Speed": "wind300",
@@ -23479,11 +23342,10 @@ class WeatherLauncherApp(QMainWindow):
     # model while it reaches, the global after — and it is resolved to a real
     # --model here, in argv, so the engine never hears a name it does not know.
     #
-    # A DELIBERATE TWIN of fb_mapwin.blend_base_for, for the same reason
-    # SAVED_LOOKS is twinned: this module has to build the Products page when
-    # fb_mapwin will not import, so neither file can own the rule for both.
-    # The numbers are the MODEL'S (HRRR posts F18 hourly, F48 off the synoptic
-    # cycles), not ours, which is what keeps two copies honest.
+    # This was a deliberate twin of fb_mapwin.blend_base_for, which served
+    # the Browse view's Forecast tab; that tab went on 2026-09-16, and this
+    # is the only copy of the rule now. The numbers are the MODEL'S (HRRR
+    # posts F18 hourly, F48 off the synoptic cycles), not ours.
     _FCST_MODEL_ARG = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                        "HRRR": "hrrr", "ECMWF": "ecmwf"}
     _FCST_BLEND_LABEL = "FrostByte Blend"

@@ -76,7 +76,7 @@ def test_the_map_is_wider_than_the_rail_by_a_mile(panel):
 
 def test_the_controls_are_all_in_the_rail(panel):
     inner = panel._rail.widget()
-    for name in ("modes", "region", "sector", "tabs", "save_btn",
+    for name in ("region", "sector", "tabs", "save_btn",
                  "globe_world_btn", "prefetch"):
         w = getattr(panel, name)
         assert inner.isAncestorOf(w), f"{name} is not in the rail"
@@ -115,9 +115,9 @@ def test_the_strip_is_grouped_cards(panel):
 
 
 def test_the_set_once_switches_sit_below_the_wall(panel):
-    """Temps/Boxology/Roads/Prefetch/Auto are set-once render options; every
-    line they took ABOVE the parameter wall pushed the wall — the actual
-    navigation — further off the top screen. They live under it now."""
+    """Temps/Roads/Prefetch/Auto are set-once render options; every line they
+    took ABOVE the parameter wall pushed the wall — the actual navigation —
+    further off the top screen. They live under it now."""
     inner = panel._rail.widget()
     lay = inner.layout()
     order = [lay.itemAt(i).widget() for i in range(lay.count())]
@@ -132,9 +132,24 @@ def test_the_set_once_switches_sit_below_the_wall(panel):
     assert wall >= 0
     assert idx_of(panel.region) < wall, "the location card sank"
     assert idx_of(panel.globe_sat) < wall, "the layer switches sank"
-    for w in (panel.temp_stamps, panel.boxology, panel.roads,
+    for w in (panel.temp_stamps, panel.roads,
               panel.prefetch, panel.globe_auto):
         assert idx_of(w) > wall, "a set-once switch is back above the wall"
+
+
+def test_boxology_is_a_live_layer_above_the_wall(panel):
+    """Boxology spent ten days under the wall with the set-once switches, a
+    thirty-button scroll below the thickness globe it paints, and read as
+    removed. Evan, 2026-09-16: "please put the boxology option back, that is
+    unique to this app". On the globe it is Isotherms' kind of switch — the
+    bands ship in the page, FB_BOX draws them live — so it rides the Live
+    layers card, where it can be seen without scrolling."""
+    layers = _rail_card_of(panel.globe_iso)
+    assert layers is not None and layers.isAncestorOf(panel.boxology), \
+        "Boxology left the Live layers card"
+    extras = panel._extras
+    assert not extras.isAncestorOf(panel.boxology), \
+        "Boxology sank back under the parameter wall"
 
 
 def test_the_parameter_wall_is_one_button_per_row():

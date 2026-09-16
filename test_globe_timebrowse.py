@@ -1,17 +1,26 @@
-"""The globe's time rail: the mesoanalysis with a past and a future.
+"""The globe's time rail: the mesoanalysis with a past.
 
 WHAT THIS PINS. The Browse view's globe used to know one hour: now. The time
-rail steps it along the synoptic ladder — back through the archived analyses
-(the engine's --past machinery: Best series, archived obs, tiers landing on
-the hour), forward through the GFS forecast — without ever borrowing the live
-engine: frames are launcher SUBPROCESS builds, filed by absolute valid hour.
+rail steps it back along the hourly ladder through the archived analyses (the
+engine's --past machinery: Best series, archived obs, tiers landing on the
+hour) and forward again to now — without ever borrowing the live engine:
+frames are launcher SUBPROCESS builds, filed by absolute valid hour.
+
+It used to run on past now into the GFS forecast, with a model picker beside
+it. Every forecast hour was a minutes-long build, and Evan took them out on
+2026-09-16: "get rid of the forecast stuff in the mesoanalysis tab, it takes
+too long to work". The forecast is the Products view's model page.
 
 The rules:
 
   * positions are ABSOLUTE hours, never offsets — "−6 h" names a different
     sky every six hours, and a browse position must not;
+  * NOW IS THE WALL — a forward step past the clock lands on the live
+    analysis, nothing asks for, builds, finds or plays a future hour, and a
+    forecast cut of a now-past hour left on disk does not pass for its
+    archive analysis;
   * a parked rail owns the parameter wall: clicking a product browses the
-    parked hour, and only ⦿ Now snaps the clock back to live;
+    parked hour, and only ⦿ Now (or a step past the clock) goes back to live;
   * the live overlays (satellite, radar, NWS) are observations of NOW and
     never drape a browsed hour;
   * the background rota's idle hand warms the parked product's neighbors,
@@ -61,16 +70,15 @@ class _Owner:
     def _mapwin_globe_product_path(self, sub):
         return self.live.get(sub)
 
-    def _mapwin_globe_frame_path(self, sub, stamp, model="blend"):
-        self.finds.append((sub, stamp, model))
+    def _mapwin_globe_frame_path(self, sub, stamp):
+        self.finds.append((sub, stamp))
         return self.frames.get((sub, stamp))
 
-    def _mapwin_globe_frame_build(self, sub, stamp, done, model="blend"):
-        self.builds.append((sub, stamp, done, model))
+    def _mapwin_globe_frame_build(self, sub, stamp, done):
+        self.builds.append((sub, stamp, done))
 
-    def _mapwin_globe_frame_list(self, sub, model="blend"):
-        return list(self.framelist.get(model, [])
-                    if isinstance(self.framelist, dict) else self.framelist)
+    def _mapwin_globe_frame_list(self, sub):
+        return list(self.framelist)
 
 
 def _btn(sub="wind300", label="300 mb Wind"):
@@ -97,17 +105,32 @@ def _base6():
     return now.replace(hour=(now.hour // 6) * 6)
 
 
+def _stamp(t):
+    return t.strftime("%Y%m%d%H")
+
+
+def _launcher():
+    """The launcher's frame helpers need nothing from the window but the
+    archive test, which is a staticmethod — so a namespace stands in."""
+    import frostbyte_gui as G
+    return G, SimpleNamespace(
+        _globe_frame_is_archive=G.WeatherLauncherApp._globe_frame_is_archive)
+
+
 # --- the rail itself -------------------------------------------------------
 def test_the_rail_rides_the_globe_panes_own_chrome(panel):
     """The buttons live on the pane's bar, built with it — and a fresh pane
-    opens saying it is live."""
+    opens saying it is live, with nowhere forward to step to."""
     assert panel.show_globe("some_page.html")
     for name in ("globe_time_back_day", "globe_time_back", "globe_time_now",
                  "globe_time_fwd", "globe_time_fwd_day", "globe_time_play",
                  "globe_time_speed"):
         assert getattr(panel, name, None) is not None, f"no {name} button"
     assert panel._globe_time_lab.text() == "⦿ live analysis"
-    # ▶ wears the forecast player's own glyph grammar: play in the middle,
+    assert not panel.globe_time_fwd.isEnabled(), \
+        "live is the newest hour there is: ► has nowhere to go"
+    assert not panel.globe_time_fwd_day.isEnabled()
+    # ▶ wears the satellite player's own glyph grammar: play in the middle,
     # ◄/► the steps — and it flips to ⏸ while running
     assert panel.globe_time_play.text() == "▶"
     panel._globe_play_toggle()
@@ -118,22 +141,33 @@ def test_the_rail_rides_the_globe_panes_own_chrome(panel):
     assert panel.globe_time_play.text() == "▶"
 
 
+def test_parking_the_rail_arms_the_forward_buttons(panel, monkeypatch):
+    monkeypatch.setattr(panel, "_swap_payload", lambda p: False)
+    assert panel.show_globe("some_page.html")
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    panel._globe_step(-1)
+    assert panel._globe_when is not None
+    assert panel.globe_time_fwd.isEnabled()
+    assert panel.globe_time_fwd_day.isEnabled()
+    panel._owner.live["wind300"] = "live.html"
+    panel._globe_now()
+    assert not panel.globe_time_fwd.isEnabled()
+
+
 def test_positions_are_absolute_hours(panel, monkeypatch):
     """Stepping back from live lands on the previous top of the hour — the
-    grid is HOURLY now — an absolute hour, asked of the launcher by its
-    stamp."""
+    grid is HOURLY — an absolute hour, asked of the launcher by its stamp."""
     shown = []
     monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
     target = _base1() - timedelta(hours=1)
-    panel._owner.frames[("wind300", target.strftime("%Y%m%d%H"))] = "f.html"
+    panel._owner.frames[("wind300", _stamp(target))] = "f.html"
     panel._globe_step(-1)
     assert panel._globe_when == target
-    assert panel._owner.finds[-1] == ("wind300",
-                                      target.strftime("%Y%m%d%H"), "blend")
+    assert panel._owner.finds[-1] == ("wind300", _stamp(target))
     assert shown == ["f.html"], "a built frame must show straight off disk"
     # ...and the next step walks on from the PARKED hour, not from now
     target2 = target - timedelta(hours=1)
-    panel._owner.frames[("wind300", target2.strftime("%Y%m%d%H"))] = "g.html"
+    panel._owner.frames[("wind300", _stamp(target2))] = "g.html"
     panel._globe_step(-1)
     assert panel._globe_when == target2
 
@@ -141,11 +175,12 @@ def test_positions_are_absolute_hours(panel, monkeypatch):
 def test_a_parcel_product_steps_through_to_its_own_rungs(panel, monkeypatch):
     """sbcape cannot wear an off-grid hour (the isobaric stack is
     3-hourly), so ► steps THROUGH the refused hours to the next rung its
-    family serves — one click, not three refusals."""
+    family serves — one click, not three refusals. Parked far enough back
+    that the next rung is still the archive."""
     monkeypatch.setattr(panel, "_checked",
                         lambda: _btn("sbcape", "Surface CAPE"))
     monkeypatch.setattr(panel, "show_globe", lambda p: True)
-    on_grid = _base1() - timedelta(hours=_base1().hour % 3)
+    on_grid = _base1() - timedelta(hours=_base1().hour % 3 + 6)
     panel._globe_when = on_grid
     panel._globe_step(1)
     assert panel._globe_when == on_grid + timedelta(hours=3), \
@@ -164,14 +199,14 @@ def test_a_missing_frame_builds_and_lands_only_if_still_wanted(
         panel, monkeypatch):
     shown = []
     monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
-    panel._globe_step(6)
+    panel._globe_step(-6)
     assert not shown, "nothing on disk, nothing to show yet"
-    sub, stamp, done, model = panel._owner.builds[-1]
+    sub, stamp, done = panel._owner.builds[-1]
     assert sub == "wind300"
     assert "Building" in panel.status.text()
     # the rail moved on before the frame landed: stay quiet
     parked = panel._globe_when
-    panel._globe_when = parked + timedelta(hours=6)
+    panel._globe_when = parked - timedelta(hours=6)
     done("late.html", "")
     assert not shown, "a frame for an hour the rail left must not swap in"
     # parked where it was asked: land it
@@ -187,10 +222,10 @@ def test_a_parked_rail_owns_the_parameter_wall(panel, monkeypatch):
     monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
     target = _base6() - timedelta(hours=12)
     panel._globe_when = target
-    stamp = target.strftime("%Y%m%d%H")
+    stamp = _stamp(target)
     panel._owner.frames[("temp850", stamp)] = "t850.html"
     assert panel._globe_click(_btn("temp850", "850 mb Temperature")) is True
-    assert panel._owner.finds[-1] == ("temp850", stamp, "blend")
+    assert panel._owner.finds[-1] == ("temp850", stamp)
     assert shown == ["t850.html"]
     assert panel._globe_when == target, "a product click must not move time"
 
@@ -207,15 +242,76 @@ def test_now_returns_to_the_live_road(panel, monkeypatch):
         assert panel._globe_time_lab.text() == "⦿ live analysis"
 
 
-def test_hours_the_feeds_cannot_serve_are_refused(panel):
+def test_hours_behind_the_archive_are_refused(panel):
     before = panel._globe_when
-    past_h, fut_h = panel._globe_time_limits()
+    past_h = panel._globe_past_limit_h()
     panel._globe_step(-(past_h + 48))
     assert panel._globe_when == before, "a refused step must not move time"
     assert "archive window" in panel.status.text()
-    panel._globe_step(fut_h + 48)
-    assert panel._globe_when == before
-    assert "horizon" in panel.status.text()
+
+
+# --- now is the wall -------------------------------------------------------
+def test_forward_from_live_goes_nowhere_and_says_where_the_forecast_is(
+        panel, monkeypatch):
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    for hours in (1, 24):
+        panel._globe_step(hours)
+        assert panel._globe_when is None
+        assert panel._owner.builds == [] and panel._owner.finds == []
+        assert "Products" in panel.status.text()
+
+
+def test_stepping_forward_walks_back_to_now_and_stops_there(
+        panel, monkeypatch):
+    """► from the newest archived hour, and ⏭ from anywhere inside a day of
+    now, land on the live analysis — never on an hour past the clock."""
+    shown = []
+    monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
+    panel._owner.live["wind300"] = "live.html"
+    top = _base1()                              # this hour: already begun
+    panel._globe_when = top - timedelta(hours=1)
+    panel._globe_step(1)
+    assert panel._globe_when == top, \
+        "the top of this hour has happened — it is the archive's newest"
+    panel._globe_step(1)
+    assert panel._globe_when is None, "a step past the clock goes live"
+    assert shown[-1] == "live.html"
+    panel._globe_when = top - timedelta(hours=5)
+    panel._globe_step(24)
+    assert panel._globe_when is None, "⏭ past the clock goes live too"
+    now = _stamp(datetime.now(timezone.utc))
+    assert all(stamp <= now for _sub, stamp in panel._owner.finds)
+    assert all(stamp <= now for _sub, stamp, _d in panel._owner.builds), \
+        "a future hour reached the frame builder"
+
+
+def test_a_future_hour_is_refused_not_built(panel, monkeypatch):
+    monkeypatch.setattr(panel, "show_globe", lambda p: True)
+    panel._globe_go(_base1() + timedelta(hours=6))
+    assert panel._globe_when is None
+    assert panel._owner.builds == [] and panel._owner.finds == []
+    assert "has not happened yet" in panel.status.text()
+
+
+def test_the_launcher_refuses_to_build_a_future_frame():
+    """The last door: even asked directly, the frame builder spawns
+    nothing for an hour that has not happened."""
+    G, _self = _launcher()
+    got = []
+    fut = _stamp(_base1() + timedelta(hours=3))
+    G.WeatherLauncherApp._mapwin_globe_frame_build(
+        SimpleNamespace(), "wind300", fut, lambda p, err: got.append((p, err)))
+    assert got and got[0][0] == "" and "not happened" in got[0][1]
+
+
+def test_there_is_no_model_picker():
+    """The Browse view's frames are the blend — the mesoanalysis itself.
+    GFS and ECMWF are picked on the Products view's model page."""
+    assert not hasattr(fb_mapwin, "GLOBE_MODELS")
+    p = fb_mapwin.MesoPanel(None, lambda *a, **k: None, lambda *a, **k: None)
+    _kept.append(p)
+    for name in ("model_rows", "_globe_model", "_globe_model_pick"):
+        assert not hasattr(p, name), f"{name} is back"
 
 
 # --- honesty at another hour ----------------------------------------------
@@ -243,57 +339,85 @@ def test_the_rota_warms_the_parked_products_neighbors(panel, monkeypatch):
     target = _base6() - timedelta(hours=6)
     panel._globe_when = target
     want = panel.globe_frames_wanted()
-    stamps = {s for _sub, s, _m in want}
-    assert {sub for sub, _s, _m in want} == {"wind300"}
-    assert {m for _sub, _s, m in want} == {"blend"}
-    assert stamps == {(target + timedelta(hours=1)).strftime("%Y%m%d%H"),
-                      (target - timedelta(hours=1)).strftime("%Y%m%d%H")}, \
+    assert {sub for sub, _s in want} == {"wind300"}
+    assert {s for _sub, s in want} == {
+        _stamp(target + timedelta(hours=1)),
+        _stamp(target - timedelta(hours=1))}, \
         "the hourly grid warms the HOURLY neighbors"
     # a parcel product's neighbors are its own rungs: the next 3-hourly
     # hour out in each direction, never an hour its family refuses
     monkeypatch.setattr(panel, "_checked",
                         lambda: _btn("sbcape", "Surface CAPE"))
     want = panel.globe_frames_wanted()
-    assert {s for _sub, s, _m in want} == {
-        (target + timedelta(hours=3)).strftime("%Y%m%d%H"),
-        (target - timedelta(hours=3)).strftime("%Y%m%d%H")}
+    assert {s for _sub, s in want} == {
+        _stamp(target + timedelta(hours=3)),
+        _stamp(target - timedelta(hours=3))}
+
+
+def test_the_rota_never_warms_an_hour_past_the_clock(panel):
+    """Parked on the newest archived hour, the only neighbor worth a build
+    is the one behind it: the one ahead is a forecast frame."""
+    top = _base1()
+    panel._globe_when = top
+    assert [s for _sub, s in panel.globe_frames_wanted()] == \
+        [_stamp(top - timedelta(hours=1))]
+
+
+def test_the_rota_unpacks_the_want_as_pairs():
+    """The launcher side of globe_frames_wanted: (subcommand, stamp) pairs,
+    the first missing one built, the rest left for the next idle tick."""
+    import frostbyte_gui as G
+    built = []
+    have = {("wind300", "2026091510")}
+    self = SimpleNamespace(
+        _mapwin_globe_frame_path=lambda sub, stamp: (
+            "on-disk.html" if (sub, stamp) in have else None),
+        _mapwin_globe_frame_build=lambda sub, stamp, done: built.append(
+            (sub, stamp)))
+    panel = SimpleNamespace(globe_frames_wanted=lambda: (
+        ("wind300", "2026091510"), ("wind300", "2026091509"),
+        ("wind300", "2026091508")))
+    G.WeatherLauncherApp._globe_auto_frames(self, panel)
+    assert built == [("wind300", "2026091509")]
 
 
 # --- the launcher's frame files -------------------------------------------
-def test_frame_lookup_is_absolute_and_future_frames_go_stale(
-        tmp_path, monkeypatch):
-    """A frame file answers only for its own hour; a FORECAST frame older
-    than the freshness window is passed over (the next cycle deserves a
-    re-cut), while an archive frame is history and never expires."""
+def test_frame_lookup_answers_for_the_archive_only(tmp_path, monkeypatch):
+    """A frame file answers only for its own hour, and only as that hour's
+    ARCHIVE analysis: an archive frame is history and never expires, while
+    a future frame — or a forecast cut of an hour that has since passed,
+    left on disk from when the rail went forward — never answers at all."""
     import fb_paths
-    import frostbyte_gui as G
+    G, self = _launcher()
     monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "out"))
     fan = tmp_path / "globe" / "20260906" / "fan"
     fan.mkdir(parents=True)
-    self = SimpleNamespace(
-        GLOBE_FRAME_FRESH_S=G.WeatherLauncherApp.GLOBE_FRAME_FRESH_S)
     look = G.WeatherLauncherApp._mapwin_globe_frame_path
+    clock = __import__("time").time()
 
-    past = (datetime.now(timezone.utc) - timedelta(hours=24))
-    past = past.replace(minute=0, second=0, microsecond=0)
+    past = _base1() - timedelta(hours=24)
     fut = past + timedelta(hours=48)
-    old = __import__("time").time() - 8 * 3600
+    cut = _base1() - timedelta(hours=6)
 
-    p_arch = fan / f"global_300mb_v{past:%Y%m%d%H}.html"
+    p_arch = fan / f"global_300mb_v{_stamp(past)}.html"
     p_arch.write_text("x")
-    os.utime(p_arch, (old, old))
-    p_fut = fan / f"global_300mb_v{fut:%Y%m%d%H}.html"
+    os.utime(p_arch, (clock - 8 * 3600,) * 2)       # written after its hour
+    p_fut = fan / f"global_300mb_v{_stamp(fut)}.html"
     p_fut.write_text("x")
-    os.utime(p_fut, (old, old))
+    p_cut = fan / f"global_300mb_v{_stamp(cut)}.html"
+    p_cut.write_text("x")
+    os.utime(p_cut, (clock - 20 * 3600,) * 2)       # written BEFORE its hour
 
-    assert look(self, "wind300", f"{past:%Y%m%d%H}") == str(p_arch), \
+    assert look(self, "wind300", _stamp(past)) == str(p_arch), \
         "an archive frame is history and must keep answering"
-    assert look(self, "wind300", f"{fut:%Y%m%d%H}") is None, \
-        "a forecast frame cut from a retired run must not answer"
+    assert look(self, "wind300", _stamp(fut)) is None, \
+        "a future hour's frame is a forecast, and must not answer"
+    assert look(self, "wind300", _stamp(cut)) is None, \
+        "a forecast cut of a now-past hour is not its archive analysis"
     assert look(self, "wind300", "2026010100") is None, \
         "an hour with no file must come back buildable, not borrowed"
-    assert look(self, "mslp", f"{past:%Y%m%d%H}") is None, \
+    assert look(self, "mslp", _stamp(past)) is None, \
         "a frame must never answer for another product"
 
 
@@ -309,8 +433,7 @@ def test_the_frame_files_hide_from_the_live_lookups(tmp_path, monkeypatch):
     fan = tmp_path / "globe" / "20260906" / "fan"
     fan.mkdir(parents=True)
     (fan / "global_300mb_v2026090512.html").write_text("x")
-    self = SimpleNamespace(
-        GLOBE_FRAME_FRESH_S=G.WeatherLauncherApp.GLOBE_FRAME_FRESH_S)
+    self = SimpleNamespace()
     assert G.WeatherLauncherApp._mapwin_globe_product_path(
         self, "wind300") is None or "fan" not in str(
         G.WeatherLauncherApp._mapwin_globe_product_path(self, "wind300"))
@@ -321,8 +444,7 @@ def test_the_frame_files_hide_from_the_live_lookups(tmp_path, monkeypatch):
 # --- ▶ loop playback -------------------------------------------------------
 def _stamps(*hours_ago):
     base = _base6()
-    return [(base - timedelta(hours=h)).strftime("%Y%m%d%H")
-            for h in hours_ago]
+    return [_stamp(base - timedelta(hours=h)) for h in hours_ago]
 
 
 def test_play_flips_the_built_frames_in_valid_order_and_wraps(
@@ -336,7 +458,7 @@ def test_play_flips_the_built_frames_in_valid_order_and_wraps(
     panel._globe_play_toggle()          # arms and flips to the oldest now
     assert panel._globe_playing
     assert shown == ["a.html"]
-    assert panel._globe_when.strftime("%Y%m%d%H") == s18
+    assert _stamp(panel._globe_when) == s18
     panel._globe_play_tick()
     panel._globe_play_tick()
     assert shown == ["a.html", "b.html", "c.html"]
@@ -345,10 +467,27 @@ def test_play_flips_the_built_frames_in_valid_order_and_wraps(
     panel._globe_play_stop()
 
 
+def test_the_loop_never_plays_an_hour_past_the_clock(panel, monkeypatch):
+    """Whatever the disk hands over, a stamp ahead of now is a forecast
+    frame and stays out of the lap."""
+    shown = []
+    monkeypatch.setattr(panel, "show_globe", lambda p: shown.append(p) or True)
+    s12, s6 = _stamps(12, 6)
+    ahead = _stamp(_base1() + timedelta(hours=6))
+    panel._owner.framelist = [(s12, "a.html"), (s6, "b.html"),
+                              (ahead, "forecast.html")]
+    panel._globe_play_toggle()
+    for _ in range(5):
+        panel._globe_play_tick()
+    panel._globe_play_stop()
+    assert "forecast.html" not in shown
+    assert set(shown) == {"a.html", "b.html"}
+
+
 def test_the_player_is_a_consumer_never_a_builder(panel, monkeypatch):
-    """The forecast bar's contract, kept: ▶ arms the WANT and flips what
-    exists; the rota does the building. Playing must never reach the frame
-    builder itself — not even with nothing on disk to flip."""
+    """▶ arms the WANT and flips what exists; the rota does the building.
+    Playing must never reach the frame builder itself — not even with
+    nothing on disk to flip."""
     monkeypatch.setattr(panel, "show_globe", lambda p: True)
     panel._globe_play_toggle()          # empty disk: armed, holding
     panel._globe_play_tick()
@@ -392,25 +531,19 @@ def test_deliberate_navigation_stops_the_loop(panel, monkeypatch):
     assert panel._globe_when is None
 
 
-def test_playing_widens_the_want_to_the_loop_window(panel, monkeypatch):
-    """Parked wants two neighbors; PLAYING wants the whole −24…+24 sweep,
-    nearest hours first, so the rota grows the loop from the middle out."""
+def test_playing_widens_the_want_to_the_last_day(panel, monkeypatch):
+    """Parked wants two neighbors; PLAYING wants the whole last day, newest
+    hours first, so the rota grows the loop back from now — and not one
+    rung of it past the clock."""
     monkeypatch.setattr(panel, "show_globe", lambda p: True)
     panel._globe_play_toggle()
     try:
         want = panel.globe_frames_wanted()
-        assert {sub for sub, _s, _m in want} == {"wind300"}
+        assert {sub for sub, _s in want} == {"wind300"}
         base = _base1()
-        expect = {(base + timedelta(hours=h)).strftime("%Y%m%d%H")
-                  for h in range(-24, 25)}
-        assert {s for _sub, s, _m in want} == expect
-        assert len(want) == 49, "the hourly loop window is 49 rungs"
-        # nearest to now first — the top of this hour or the next one,
-        # depending where inside the hour now sits
-        now = datetime.now(timezone.utc)
-        rungs = [base + timedelta(hours=h) for h in range(-24, 25)]
-        nearest = min(rungs, key=lambda t: abs((t - now).total_seconds()))
-        assert want[0][1] == nearest.strftime("%Y%m%d%H")
+        expect = [_stamp(base - timedelta(hours=h)) for h in range(0, 25)]
+        assert [s for _sub, s in want] == expect, \
+            "the loop window is this hour and the 24 before it, newest first"
     finally:
         panel._globe_play_stop()
     # ...and stopping (still parked from the flip) narrows it back down
@@ -420,113 +553,36 @@ def test_playing_widens_the_want_to_the_loop_window(panel, monkeypatch):
 
 def test_the_loop_reads_the_fan_stamp_ordered(tmp_path, monkeypatch):
     """The launcher's set list: every fan/ frame of the product across the
-    dated folders, one per stamp (newest mtime wins), sorted by hour —
-    and LOOSER than the step lookup on purpose: a stale forecast frame
-    still plays while the rota re-cuts it."""
+    dated folders, one per stamp (newest mtime wins), sorted by hour — the
+    blend's own frames only, and the archive only."""
     import fb_paths
-    import frostbyte_gui as G
+    G, self = _launcher()
     monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
     monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "out"))
     d1 = tmp_path / "globe" / "20260905" / "fan"
     d2 = tmp_path / "globe" / "20260906" / "fan"
     d1.mkdir(parents=True)
     d2.mkdir(parents=True)
-    old = __import__("time").time() - 8 * 3600
-    (d1 / "global_300mb_v2026090512.html").write_text("stale copy")
+    clock = __import__("time").time()
+    old = clock - 8 * 3600
+    (d1 / "global_300mb_v2026090512.html").write_text("older copy")
     os.utime(d1 / "global_300mb_v2026090512.html", (old, old))
-    (d2 / "global_300mb_v2026090512.html").write_text("fresh re-cut")
+    (d2 / "global_300mb_v2026090512.html").write_text("newer re-cut")
     (d1 / "global_300mb_v2026090418.html").write_text("x")
-    fut = (datetime.now(timezone.utc) + timedelta(hours=24))
-    p_fut = d2 / f"global_300mb_v{fut:%Y%m%d%H}.html"
-    p_fut.write_text("x")
-    os.utime(p_fut, (old, old))                    # stale forecast frame
+    fut = _base1() + timedelta(hours=24)
+    (d2 / f"global_300mb_v{_stamp(fut)}.html").write_text("a forecast")
+    cut = _base1() - timedelta(hours=6)
+    p_cut = d2 / f"global_300mb_v{_stamp(cut)}.html"
+    p_cut.write_text("a forecast cut before its hour came")
+    os.utime(p_cut, (clock - 20 * 3600,) * 2)
+    (d2 / "global_300mb_v2026090512_gfs.html").write_text("old GFS pick")
+    (d2 / "global_300mb_v2026090512_ec.html").write_text("old ECMWF pick")
     (d2 / "global_temp850_v2026090512.html").write_text("other product")
     (d2 / "global_300mb.html").write_text("the live page, not a frame")
 
-    got = G.WeatherLauncherApp._mapwin_globe_frame_list(
-        SimpleNamespace(), "wind300")
+    got = G.WeatherLauncherApp._mapwin_globe_frame_list(self, "wind300")
     stamps = [s for s, _p in got]
-    assert stamps == sorted(stamps)
-    assert stamps == ["2026090418", "2026090512", f"{fut:%Y%m%d%H}"], stamps
-    by = dict(got)
-    assert by["2026090512"] == str(d2 / "global_300mb_v2026090512.html"), \
+    assert stamps == ["2026090418", "2026090512"], stamps
+    assert dict(got)["2026090512"] == \
+        str(d2 / "global_300mb_v2026090512.html"), \
         "the newest re-cut of an hour must win the loop"
-    assert str(p_fut) == by[f"{fut:%Y%m%d%H}"], \
-        "a stale forecast frame still plays (the rota re-cuts it)"
-
-
-# --- the model picker ------------------------------------------------------
-def test_the_model_pick_rebrowses_the_parked_hour(panel, monkeypatch):
-    """Switching model on a parked rail lands the SAME hour on the new
-    model — its own frame file, its own build — and the label says which
-    solution is on screen."""
-    monkeypatch.setattr(panel, "show_globe", lambda p: True)
-    target = _base1() - timedelta(hours=(_base1().hour % 3))   # on-grid
-    panel._globe_when = target
-    panel._globe_model_pick("ECMWF")
-    assert panel._globe_model == "ecmwf"
-    sub, stamp, _done, model = panel._owner.builds[-1]
-    assert (sub, stamp, model) == ("wind300",
-                                   target.strftime("%Y%m%d%H"), "ecmwf")
-    assert "ECMWF" in panel._globe_time_lab.text() \
-        if getattr(panel, "_globe_time_lab", None) is not None else True
-    panel._globe_model_pick("Blend")
-    assert panel._globe_model == "blend"
-
-
-def test_an_ecmwf_pick_snaps_off_grid_hours_to_its_own_rungs(
-        panel, monkeypatch):
-    """ECMWF has no hourly rungs: picking it while parked between them
-    walks back to the nearest hour it posts, instead of refusing."""
-    monkeypatch.setattr(panel, "show_globe", lambda p: True)
-    on_grid = _base1() - timedelta(hours=(_base1().hour % 3))
-    panel._globe_when = on_grid + timedelta(hours=1)           # off-grid
-    panel._globe_model_pick("ECMWF")
-    assert panel._globe_when == on_grid, \
-        "the pick must land on an hour its model actually posts"
-    _sub, stamp, _done, model = panel._owner.builds[-1]
-    assert (stamp, model) == (on_grid.strftime("%Y%m%d%H"), "ecmwf")
-
-
-def test_frames_wanted_carry_the_model(panel, monkeypatch):
-    monkeypatch.setattr(panel, "show_globe", lambda p: True)
-    on_grid = _base6() - timedelta(hours=6)
-    panel._globe_when = on_grid
-    panel._globe_model = "ecmwf"
-    want = panel.globe_frames_wanted()
-    assert {m for _s, _st, m in want} == {"ecmwf"}
-    assert {st for _s, st, m in want} == {
-        (on_grid + timedelta(hours=3)).strftime("%Y%m%d%H"),
-        (on_grid - timedelta(hours=3)).strftime("%Y%m%d%H")}, \
-        "an ECMWF want walks to ITS rungs, never the hourly in-betweens"
-
-
-def test_the_model_tags_keep_the_frame_files_apart(tmp_path, monkeypatch):
-    """One hour, three solutions, three files — and each lookup sees only
-    its own. The blend's regex refuses the tags; each tag refuses the
-    others; no pick can overwrite or play another's work."""
-    import fb_paths
-    import frostbyte_gui as G
-    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
-    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path / "out"))
-    fan = tmp_path / "globe" / "20260906" / "fan"
-    fan.mkdir(parents=True)
-    past = (datetime.now(timezone.utc) - timedelta(hours=24)).replace(
-        minute=0, second=0, microsecond=0)
-    stamp = past.strftime("%Y%m%d%H")
-    (fan / f"global_300mb_v{stamp}.html").write_text("blend")
-    (fan / f"global_300mb_v{stamp}_gfs.html").write_text("gfs")
-    (fan / f"global_300mb_v{stamp}_ec.html").write_text("ec")
-    self = SimpleNamespace(
-        GLOBE_FRAME_FRESH_S=G.WeatherLauncherApp.GLOBE_FRAME_FRESH_S)
-    look = G.WeatherLauncherApp._mapwin_globe_frame_path
-    lst = G.WeatherLauncherApp._mapwin_globe_frame_list
-    assert look(self, "wind300", stamp).endswith(f"_v{stamp}.html")
-    assert look(self, "wind300", stamp, "gfs").endswith("_gfs.html")
-    assert look(self, "wind300", stamp, "ecmwf").endswith("_ec.html")
-    assert [p for _s, p in lst(self, "wind300")] == \
-        [str(fan / f"global_300mb_v{stamp}.html")]
-    assert [p for _s, p in lst(self, "wind300", "ecmwf")] == \
-        [str(fan / f"global_300mb_v{stamp}_ec.html")]
-    assert [p for _s, p in lst(self, "wind300", "gfs")] == \
-        [str(fan / f"global_300mb_v{stamp}_gfs.html")]

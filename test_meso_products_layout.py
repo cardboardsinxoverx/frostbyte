@@ -331,27 +331,65 @@ def test_the_blend_resolves_to_a_model_the_engine_knows(win):
 
 
 def test_browse_arms_this_page_on_what_it_is_looking_at(win):
-    """The handoff behind 🗺 Chart in Products. Evan's own case: the Browse
-    view on Global, Forecast tab, F+12, 925 mb RH."""
-    ok, why = win._mapwin_in_products("rh925", "Global", None, 12, "GFS")
-    assert ok, why
-    assert win.fcst_region.currentText() == "GLOBAL"
-    assert win.fcst_fhr.text() == "12"
-    assert win.fcst_map_type.currentText() == "925 mb Relative Humidity"
-    assert win.fcst_still.isChecked(), "a handoff must not arm an animation"
-
-    # ...and the analysis side, onto the region's own row.
-    ok, why = win._mapwin_in_products("wind300", "Global", None, 0, "GFS")
+    """The handoff behind 🗺 Chart in Products: the region's own ANALYSIS
+    row, armed on the product Browse has up."""
+    ok, why = win._mapwin_in_products("wind300", "Global", None)
     assert ok, why
     assert win.global_map_type.currentText() == "300 mb Wind Speed"
 
     # A sector comes over as the ENGINE'S key and lands on SPC's label.
-    ok, why = win._mapwin_in_products("vort500", "United States", "mw", 24,
-                                      "HRRR")
+    ok, why = win._mapwin_in_products("vort500", "United States", "mw")
     assert ok, why
-    assert win.fcst_sector.currentText() == "MW"
-    assert win.fcst_model.currentText() == "HRRR"
-    win.fcst_region.setCurrentText("CONUS")
+    assert win.conus_sector.currentText() == "MW"
+
+
+def test_browse_hands_over_no_forecast_hour():
+    """Browse is the analysis only since 2026-09-16 (Evan: "get rid of the
+    forecast stuff in the mesoanalysis tab, it takes too long to work"), so
+    the handoff has no hour or model to carry and never arms the forecast
+    card. The forecast is picked on the model page itself."""
+    import inspect
+    import frostbyte_gui as G
+    params = inspect.signature(G.WeatherLauncherApp._mapwin_in_products) \
+        .parameters
+    assert list(params) == ["self", "subcommand", "region", "sector",
+                            "boxology"]
+    assert not hasattr(G.WeatherLauncherApp, "_arm_fcst_row")
+
+
+def test_browse_carries_boxology_onto_a_thickness_chart(win):
+    """Evan, 2026-09-16: "make chart in products carry it". A boxology globe
+    handed over used to come out a plain chart, because this page's switch
+    sits behind ⚙ Rows and nothing set it. On thickness it now matches
+    Browse, on OR off, and the status line says so; on any other product it
+    is left alone, since a CAPE handoff must not change the next thickness
+    chart."""
+    sw = win.regional_boxology
+    sw.setChecked(False)
+    ok, why = win._mapwin_in_products("thickness", "Global", None,
+                                      boxology=True)
+    assert ok, why
+    assert sw.isChecked(), "Browse's Boxology did not reach the Products row"
+    assert "Boxology on" in why, why
+    cmd = []
+    win._maybe_boxology(cmd, "thickness")
+    assert cmd == ["--boxology"], "the armed row would not draw the boxes"
+
+    ok, why = win._mapwin_in_products("thickness", "United States", None,
+                                      boxology=False)
+    assert ok, why
+    assert not sw.isChecked(), "OFF on the globe must arm OFF too"
+    assert "Boxology off" in why, why
+
+    sw.setChecked(True)
+    ok, why = win._mapwin_in_products("wind300", "Global", None,
+                                      boxology=False)
+    assert ok, why
+    assert sw.isChecked(), "a non-thickness handoff changed the switch"
+    assert "Boxology" not in why, why
+    ok, why = win._mapwin_in_products("thickness", "Global", None)
+    assert ok and sw.isChecked(), "no switch to read must mean hands off"
+    sw.setChecked(False)
 
 
 # ---------------------------------------------------------------------------
