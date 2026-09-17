@@ -778,6 +778,43 @@ def test_saving_keeps_the_frame_and_the_map_swap_is_the_owners(host, tmp_path):
     mb.apply_event({"kind": "no such kind"})              # an older page's word: ignored
 
 
+def test_a_repeated_answer_is_said_again_and_an_old_one_never(host, tmp_path, app):
+    """The push is deduplicated and the page flashed only a changed string,
+    so pressing D twice on the same hour showed 'Saving F006…' and then
+    nothing. And the status was never cleared: a page baked with it, or
+    loaded again after a crash, flashed the hours-old 'Saved F006' as news."""
+    owner, mb = host
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:3]), "skip": set(), "fps": 8, "age": 1}
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "save", "hour": 6})      # said before the page is up
+    view = FakeView()
+    mb.web = view
+    mb._sync_web(mb.payload())
+    with open(mb._page_path, encoding="utf-8") as fh:
+        assert "Saved F006" not in fh.read(), "a status was baked into the page on disk"
+    mb._web_loaded(True)
+
+    def last():
+        return json.loads(view.pushes()[-1].split("FB_SET(", 1)[1][:-2])
+    assert last()["status"].startswith("💾 Saved F006"), "a status said while loading was lost"
+    n = len(view.pushes())
+    mb.apply_event({"kind": "save", "hour": 6})
+    mb.refresh(now=True)
+    mb.apply_event({"kind": "save", "hour": 6})
+    mb.refresh(now=True)
+    said = [json.loads(j.split("FB_SET(", 1)[1][:-2]) for j in view.pushes()[n:]]
+    saves = [st for st in said if st["status"].startswith("💾 Saved F006")]
+    assert len(saves) == 2, "the same answer twice reached the page once"
+    assert saves[0].get("status_seq") != saves[1].get("status_seq")
+    # the renderer dies and the page comes back: nothing old is news
+    mb._page_crashed("Crashed", 9)
+    mb._reload_page()
+    mb._web_loaded(True)
+    assert last()["status"] == "", "a page loaded again was handed an old status"
+    app.processEvents()
+
+
 def test_a_page_that_never_answers_is_said_not_shown_dark(host, monkeypatch):
     """The failure Evan met first: a pane of bare theme background and no
     word why. If the page has not answered within the watchdog, the stage

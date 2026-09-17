@@ -139,8 +139,9 @@ class ModelBrowser(QWidget):
         self._skip = set()           # hours this model does not post
         self._frames = {}            # hour -> frame path, for the built fan
         self._runs_for = None        # which model's cycles were last listed
-        self._status = ""            # the last thing the host said (the page
-                                     # flashes it when it changes)
+        self._status = ""            # the last thing the host said, until the
+                                     # page has been handed it (see _say)
+        self._status_seq = 0         # one per thing said, so a repeat flashes
         # the page
         self.web = None
         self._page_path = None
@@ -491,7 +492,7 @@ class ModelBrowser(QWidget):
             "empty": ("No hour of this fan is built yet — ↻ Build renders "
                       "the missing hours in the background, and the squares "
                       "light up as they land."),
-            "status": self._status,
+            "status": self._status, "status_seq": self._status_seq,
         }
         return state
 
@@ -702,7 +703,10 @@ class ModelBrowser(QWidget):
             if self._page_failed == sig:
                 return
             out = os.path.join(self._scratch(), "model_page.html")
-            path = fb_model_web.emit(out, state)
+            # Baked WITHOUT the status: this file is loaded again after a
+            # crash, and a status in it would be flashed as news each time.
+            # The load handler's first push carries one not yet said.
+            path = fb_model_web.emit(out, dict(state, status="", status_seq=0))
             if not path:
                 self._page_failed = sig
                 self._say_on_stage(
@@ -748,7 +752,21 @@ class ModelBrowser(QWidget):
         if blob == self._last_push:
             return
         self._last_push = blob
-        self._run_js("window.FB_SET && window.FB_SET(" + blob + ");")
+        pushed = self._run_js("window.FB_SET && window.FB_SET(" + blob + ");")
+        if pushed and state.get("status") and state.get("status_seq") == self._status_seq:
+            # Said. A status is an EVENT, not state: kept, a page loaded
+            # again after a crash or a re-bake was handed the hours-old
+            # "Saved F006" as news and flashed it.
+            self._status = ""
+
+    def _say(self, text):
+        """Put one sentence on the page's status line. Numbered, because the
+        push is deduplicated and the page flashed only a CHANGED string: a
+        second D on the same hour, or a second identical refusal, was the
+        same text, so it was never shown and the reader saw "Saving F024…"
+        and then nothing."""
+        self._status = str(text or "")
+        self._status_seq += 1
 
     def _web_loaded(self, ok=True):
         """A load finished. If it FAILED, the page is not there to push into:
@@ -1061,7 +1079,7 @@ class ModelBrowser(QWidget):
             return False
         self._mode = "Analysis"
         if status:
-            self._status = status
+            self._say(status)
         self.refresh()
         return True
 
@@ -1193,14 +1211,14 @@ class ModelBrowser(QWidget):
         path = self._frames.get(h)
         keep = getattr(self._owner, "_keep_anim_frame", None)
         if not path or not callable(keep):
-            self._status = "⚠ Nothing on screen to save."
+            self._say("⚠ Nothing on screen to save.")
             self.refresh()
             return
         try:
             dest = keep(path, f"F{h:03d}")
-            self._status = f"💾 Saved F{h:03d} · {os.path.dirname(dest)}"
+            self._say(f"💾 Saved F{h:03d} · {os.path.dirname(dest)}")
         except Exception as e:                                # noqa: BLE001
-            self._status = f"⚠ Could not save F{h:03d} — {e}"
+            self._say(f"⚠ Could not save F{h:03d} — {e}")
         self.refresh()
 
     def show_hour(self, h):
@@ -1220,37 +1238,37 @@ class ModelBrowser(QWidget):
         owner = self._owner
         spec, why = self._spec()
         if spec is None:
-            self._status = f"⚠ {why}" if why else "⚠ Nothing to build."
+            self._say(f"⚠ {why}" if why else "⚠ Nothing to build.")
             self.refresh()
             return
         busy = getattr(owner, "_fan_spec", None)
         if getattr(owner, "_fan_proc", None) is not None:
             if busy and busy.get("key") == spec["key"]:
-                self._status = ("already building — the squares light up "
-                                "as the hours land")
+                self._say("already building — the squares light up "
+                          "as the hours land")
                 self.refresh()
                 return
             # A piece of some OTHER product is rendering. Pressing this is
             # asking for THIS one, so it takes the lane rather than being
             # told no about a chart that is not on screen.
             self._aim()
-            self._status = "starting on this product…"
+            self._say("starting on this product…")
             self.refresh()
             return
         cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if int(spec.get("frames") or 0) > cap:
-            self._status = (f"⚠ {spec.get('frames')} charts is over the {cap} the "
-                            f"rota will take — narrow the window in ⚙.")
+            self._say(f"⚠ {spec.get('frames')} charts is over the {cap} the "
+                      f"rota will take — narrow the window in ⚙.")
             self.refresh()
             return
         if getattr(owner, "_runners", None):
-            self._status = "⚠ Your own run is in flight; the rota waits for it."
+            self._say("⚠ Your own run is in flight; the rota waits for it.")
             self.refresh()
             return
         try:
             import fb_limits
             if not fb_limits.may_start_lane():
-                self._status = "⚠ Every background lane is busy — try again shortly."
+                self._say("⚠ Every background lane is busy — try again shortly.")
                 self.refresh()
                 return
         except Exception:                                     # noqa: BLE001
@@ -1261,7 +1279,7 @@ class ModelBrowser(QWidget):
             return
         piece = chunk(spec) if callable(chunk) else spec
         if piece is None:
-            self._status = "Every hour of this fan is built."
+            self._say("Every hour of this fan is built.")
             self.refresh()
             return
         # The aim comes first — it spends the settle — and with Pre-build on
@@ -1272,8 +1290,8 @@ class ModelBrowser(QWidget):
         self._aim()
         if getattr(owner, "_fan_proc", None) is None:
             build(piece)
-        self._status = (f"building {piece.get('frames', '?')} hours in the "
-                        f"background — the rest follow piece by piece…")
+        self._say(f"building {piece.get('frames', '?')} hours in the "
+                  f"background — the rest follow piece by piece…")
         self.refresh()
 
     # -- the proxies --------------------------------------------------------

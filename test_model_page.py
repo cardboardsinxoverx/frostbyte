@@ -461,6 +461,27 @@ def test_a_different_product_keeps_the_hour_and_resumes_the_loop(page, tmp_path)
     assert got["playing3"] is False
 
 
+def test_the_same_answer_said_twice_is_flashed_twice(page, tmp_path):
+    """The page flashed a status only when its TEXT changed, so a second
+    Save of the same hour ('Saving F024…', then the identical 'Saved F024')
+    never confirmed. It flashes each thing said, by its number, and a push
+    that only carries the same numbered sentence again is not news."""
+    got = _run(page, """
+      const st = () => { const t = r.el('status').textContent; r.el('status').textContent = ''; return t; };
+      st();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'Saved F006', status_seq: 1}));
+      const a = st();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'Saved F006', status_seq: 1}));
+      const b = st();
+      W.FB_SET(Object.assign({}, NEXT, {status: 'Saved F006', status_seq: 2}));
+      const c = st();
+      W.FB_SET(Object.assign({}, NEXT, {status: '', status_seq: 2}));
+      const d = st();
+      console.log(JSON.stringify({a, b, c, d}));
+    """, tmp_path, next_state=_state())
+    assert got == {"a": "Saved F006", "b": "", "c": "Saved F006", "d": ""}
+
+
 def test_qts_view_hint_is_taken_once_and_never_from_the_baked_payload(page, tmp_path):
     """After a reload (a re-baked template, a crash) the load handler's push
     says which hour the page had. The baked payload never carries one, the

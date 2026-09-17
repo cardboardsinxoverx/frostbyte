@@ -1253,7 +1253,10 @@ window.FB_SET = function (state) {
   syncHourUI();
   if (same && builtHours().length > prevBuilt) pulseIncomplete();
   draw();
-  if (S.status && S.status !== prev.status) flashStatus(S.status);
+  /* Flashed per thing SAID, by its number: the same sentence twice (a second
+     Save of the same hour) is two answers, and a push that only carries the
+     same numbered sentence again is not news. */
+  if (S.status && S.status_seq !== prev.status_seq) flashStatus(S.status);
 };
 window.FB_TAKE_EVENTS = function () {
   if (!EVQ.length) return null;
