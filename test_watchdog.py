@@ -164,3 +164,28 @@ def test_a_forced_exit_takes_its_children_and_spares_strangers(tmp_path):
                     os.kill(pid, 9)
                 except OSError:
                     pass
+
+
+_NOHUP_HELPER = """
+import os, signal, sys, time
+sys.path.insert(0, {here!r})
+signal.signal(signal.SIGHUP, signal.SIG_IGN)          # what nohup does
+import fb_watchdog
+assert fb_watchdog.install_signals(object(), grace=0.5)
+os.kill(os.getpid(), signal.SIGHUP)                   # the terminal closing
+time.sleep(1.5)
+print("still running", flush=True)
+"""
+
+
+def test_a_nohup_run_survives_its_terminal(tmp_path):
+    """nohup sets SIGHUP to SIG_IGN; installing a handler over it made
+    `nohup python3 frostbyte_gui.py &` close when the terminal did."""
+    import pytest
+    if not hasattr(__import__("signal"), "SIGHUP") or os.name == "nt":
+        pytest.skip("POSIX signals")
+    p = subprocess.run([sys.executable, "-c", _NOHUP_HELPER.format(here=HERE)],
+                       env=_helper_env(tmp_path), capture_output=True, text=True,
+                       timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert "still running" in p.stdout

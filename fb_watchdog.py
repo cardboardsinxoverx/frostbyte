@@ -72,7 +72,8 @@ _PINNED_SOCKETS = ()        # a GC'd socketpair closes the wakeup fd: keep refs
 
 # The signals worth catching. SIGHUP included deliberately: an instance still
 # attached to a terminal SHOULD go down with it, and going down cleanly beats
-# being killed mid-write.
+# being killed mid-write -- unless whoever started it asked otherwise; see
+# install_signals on a signal that arrives already ignored.
 _WATCHED = tuple(s for s in (getattr(signal, n, None)
                              for n in ("SIGINT", "SIGTERM", "SIGHUP"))
                  if s is not None)
@@ -442,6 +443,13 @@ def install_signals(app, grace=8.0):
             """
 
         for s in _WATCHED:
+            # A signal that is already ignored was ignored ON PURPOSE by
+            # whoever started us: `nohup` sets SIGHUP to SIG_IGN, a shell's
+            # background job ignores SIGINT. Installing a handler would undo
+            # that, and `nohup python3 frostbyte_gui.py &` closed with its
+            # terminal. The POSIX convention is to leave those alone.
+            if signal.getsignal(s) is signal.SIG_IGN:
+                continue
             signal.signal(s, _noop)
     except Exception as e:                                     # noqa: BLE001
         _note("signal handler unavailable: %r" % (e,))
