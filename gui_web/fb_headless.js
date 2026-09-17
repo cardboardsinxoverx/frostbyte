@@ -376,6 +376,12 @@ function run(html, opts) {
       this.observe = function (el) { observers.push({fn: fn, el: el}); };
     }
   };
+  // NO localStorage unless a test hands one over (opts.storage, anything
+  // with getItem/setItem). The pages guard every reach for it, and the
+  // guarded path not throwing is what most tests want; a test about what a
+  // page KEEPS passes one object to two runs, the way two file:// pages
+  // share one store in the app's web profile.
+  if (opts.storage) win.localStorage = opts.storage;
 
   // The page is three <script> blocks: the JSON payload, the inlined core,
   // and the viewer. Concatenating the two code blocks is exactly what the

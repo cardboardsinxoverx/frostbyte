@@ -289,6 +289,70 @@ def test_the_keyboard_arms_disarms_and_undoes(tmp_path):
     assert got["undone"] == 0
 
 
+def test_each_globe_keeps_its_own_sketch_shelf(tmp_path, monkeypatch):
+    """Every globe is a file:// page on one web profile, and every file://
+    page shares ONE localStorage. With a shelf per page kind, a dry slot
+    marked on the Satellite & Radar globe replaced the fronts drawn on the
+    Mesoanalysis globe at its next reload. The satrad and space builders
+    stamp their own shelf; a page with none (the meso globe, its seed)
+    keeps the old one, so what is already drawn there comes back."""
+    import fb_sat_globe
+    import fb_space_web
+    assert fb_sat_globe.build_payload()["meta"]["sketch_key"] == "satrad"
+    monkeypatch.setattr(fb_space_web, "_BUILDERS",
+                        {"muf": lambda: {"name": "m", "area": 1.0,
+                                         "layer": "muf"}})
+    space = fb_space_web.build_payload(want=("muf",))
+    assert space["meta"]["sketch_key"] == "space"
+
+    meso = _page(tmp_path / "meso")
+    payload = json.loads(re.search(
+        r'<script type="application/json" id="fb-data">(.*?)</script>',
+        open(meso, encoding="utf-8").read(), re.S).group(1))
+    payload["meta"]["sketch_key"] = "satrad"
+    satrad = tmp_path / "satrad.html"
+    fb_meso_web.write_viewer(payload, str(satrad))
+
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    script = """
+    const H = require(%s);
+    const fs = require('fs');
+    global.Image = function () {
+      Object.defineProperty(this, 'src', {set: function () {}});
+    };
+    const shelf = {};
+    const store = {getItem: k => (k in shelf ? shelf[k] : null),
+                   setItem: (k, v) => { shelf[k] = String(v); }};
+    function open(path) {
+      return H.run(fs.readFileSync(path, 'utf8'),
+                   {width: 1280, height: 800, storage: store});
+    }
+    function note(r, text) {
+      r.window.FB_SKETCH('text', {lon: -80, lat: 25, text: text});
+      r.settle();                       // the debounced save lands
+    }
+    function notes(r) {
+      return r.window.FB_SKETCH('list').map(i => i.text);
+    }
+    const m1 = open(%s); note(m1, 'meso: cold front here');
+    const s1 = open(%s); note(s1, 'satrad: dry slot');
+    const m2 = open(%s);                // the meso page reloads
+    const s2 = open(%s);
+    console.log(JSON.stringify({keys: Object.keys(shelf).sort(),
+                                meso: notes(m2), satrad: notes(s2)}));
+    """ % (json.dumps(HEADLESS), json.dumps(str(meso)), json.dumps(str(satrad)),
+           json.dumps(str(meso)), json.dumps(str(satrad)))
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr
+    got = json.loads(res.stdout)
+    assert got["keys"] == ["fb_sketch_field", "fb_sketch_satrad"], got
+    assert got["meso"] == ["meso: cold front here"], got
+    assert got["satrad"] == ["satrad: dry slot"], got
+
+
 def test_typing_a_note_never_turns_the_globe_into_a_polar_disc(tmp_path):
     """N and S open the polar discs from the map. Typed into the pencil's
     note box ("Snow", "SST warm") they are letters: the window-level polar

@@ -36,6 +36,8 @@ import fb_web_assets
 logger = logging.getLogger(__name__)
 
 BASENAME = "satrad_globe"
+# One globe serves both the Satellite and the Radar pages, so one shelf.
+SKETCH_KEY = "satrad"
 
 
 def build_payload():
@@ -51,6 +53,11 @@ def build_payload():
                    "NOAA MRMS · NWS hazards, on the live overlay wire"),
         "valid": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
         "bare_relief": True,
+        # This globe's own sketch shelf. Every globe page shares one
+        # file:// localStorage, and without it the pencil marks drawn here
+        # replaced the Mesoanalysis globe's on its next reload (see _skKey
+        # in meso_globe.html).
+        "sketch_key": SKETCH_KEY,
     }
     try:
         import fb_meso_global

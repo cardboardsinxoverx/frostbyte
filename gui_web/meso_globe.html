@@ -9108,7 +9108,26 @@
   function _skStore() {
     try { return window.localStorage || null; } catch (e) { return null; }
   }
-  function _skKey() { return "fb_sketch_" + (SG ? "storm" : "field"); }
+  /* WHICH SHELF. Every globe is a file:// page on the app's one persistent
+     web profile, and Chromium gives every file:// page ONE localStorage --
+     so a shelf per page KIND (storm or field) put the Mesoanalysis globe,
+     the Satellite & Radar globe and the Space & Astro globe on the same
+     shelf, and a reload of one restored whichever of them was drawn on
+     last: fronts on the meso globe came back as the satellite globe's dry
+     slot. The builder of each surface stamps meta.sketch_key; a page that
+     carries none keeps the shelf it always had, which is the meso globe's
+     (and its shipped seed's), so nothing already drawn there is lost.
+     Settled by the FIRST payload, like SG: a payload swapped in later
+     never moves the ink to another shelf. */
+  var _skShelf = null;
+  function _skKey() {
+    if (_skShelf !== null) return _skShelf;
+    var k = String((D && D.meta && D.meta.sketch_key) || "")
+      .replace(/[^A-Za-z0-9_-]/g, "");
+    var key = "fb_sketch_" + (k || (SG ? "storm" : "field"));
+    if (D) _skShelf = key;
+    return key;
+  }
   function sketchSave() {
     if (_skSaveT) clearTimeout(_skSaveT);
     _skSaveT = setTimeout(function () {
