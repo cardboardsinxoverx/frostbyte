@@ -1030,6 +1030,24 @@ def test_the_splash_bakes_and_loads_the_page_before_anyone_looks(host):
     assert mb.page_ready() and view.visible and mb.stage.isHidden()
 
 
+def test_the_f1_sheet_lists_the_model_page_and_globe_keys():
+    """F1 said D draws on the globe and nothing about the model page, where
+    one D writes a 7 MB PNG into the output folder, and it left out the
+    globe's other pencil keys."""
+    class Win:
+        tabs = type("T", (), {"count": staticmethod(lambda: 5)})()
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+    rows = dict(G.WeatherLauncherApp._shortcut_table(Win()))
+    page = dict((k, what) for k, what, _fn in rows["On the model page"])
+    assert "output folder" in page["D"] and "Space" in page and "M" in page
+    globe = [k for k, _what, _fn in rows["On the globe"]]
+    assert "A / T / M / E" in globe and "Ctrl+Z / Ctrl+Y" in globe
+    assert all(fn is None for _k, _w, fn in rows["On the model page"]), \
+        "a page key was bound as a window-wide shortcut"
+
+
 def test_the_host_reaches_the_running_launcher_never_a_second_copy(host, monkeypatch):
     """The app runs as __main__, so `import frostbyte_gui` from inside it
     executes a SECOND copy of the launcher module — and that copy's

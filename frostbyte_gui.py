@@ -13709,6 +13709,22 @@ class WeatherLauncherApp(QMainWindow):
                 ("double-click", "Refit to the window", None),
                 ("N / S", "Snap to the north or south polar disc", None),
                 ("D", "Draw on it freehand", None),
+                ("A / T / M / E", "Arrow, text, measure, erase", None),
+                ("Esc", "Put the pencil down", None),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo a drawing", None),
+            ]),
+            # The Products model page's own keys, from its ? panel. D is
+            # NOT the globe's pencil here: it files the hour on screen.
+            ("On the model page", [
+                ("Space", "Play / stop the loop", None),
+                ("\u2190 / \u2192", "Step one hour (stops the loop)", None),
+                ("Home / End", "First / last built hour", None),
+                ("+ / \u2212", "Loop faster / slower", None),
+                ("[ / ]", "Zoom out / in", None),
+                ("M", "The region map", None),
+                ("O", "Feature settings", None),
+                ("D", "Save the hour on screen to the output folder", None),
+                ("?", "The page's key sheet", None),
             ]),
             ("In a dialog", [
                 ("Esc", "Close it", None),

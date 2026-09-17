@@ -552,6 +552,32 @@ def test_analysis_mode_has_no_hours_and_says_where_products_are_made(page, tmp_p
 # ---------------------------------------------------------------------------
 # Every pick is an event for Qt
 # ---------------------------------------------------------------------------
+def test_the_analysis_side_offers_only_what_works_there(page, tmp_path):
+    """On the Analysis side the settings, key sheet and save icons stood over
+    the 'made, not browsed' message with their shortcuts advertised, and every
+    one of those keys did nothing there. They are the Forecast side's; the
+    region map works on both sides, by icon and by M."""
+    ana = _state(key="Analysis:United States:Surface Analysis (MSLP)", mode="Analysis",
+                 product="Surface Analysis (MSLP)", hours=[], built={}, skip=[])
+    got = _run(page, """
+      const shown = () => ['mapToggle', 'settingsToggle', 'helpToggle', 'saveToggle']
+          .filter(id => r.el(id).style.display !== 'none');
+      const fc = shown();
+      W.FB_KEY('o');
+      W.FB_SET(NEXT);
+      const an = shown(), panel = r.el('settings').classList.contains('show');
+      events();
+      W.FB_KEY('m'); W.FB_KEY('d'); W.FB_KEY('o');
+      const ev = events();
+      console.log(JSON.stringify({fc, an, panel, ev, settings: r.el('settings').classList.contains('show')}));
+    """, tmp_path, next_state=ana)
+    assert got["fc"] == ["mapToggle", "settingsToggle", "helpToggle", "saveToggle"]
+    assert got["an"] == ["mapToggle"], got["an"]
+    assert got["panel"] is False, "the Forecast settings stayed open over the Analysis side"
+    assert got["ev"] == [{"kind": "map"}], "M must open the region map on either side"
+    assert got["settings"] is False
+
+
 def test_the_sidebar_only_asks_it_never_decides(page, tmp_path):
     got = _run(page, """
       events();
