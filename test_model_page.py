@@ -20,8 +20,8 @@ The rules, most of them COD's own (ani-desk.js / behavior-desk.js):
   * every pick is an event for Qt, never a change of the page's own mind —
     and a loop does not narrate every tick, only where it stopped;
   * frames are decoded in a WINDOW around the hour on screen, never all at
-    once — ours are 3600x2304, not COD's 800x600 — and while the frame on
-    screen is a PNG (no proxy yet) the window is four.
+    once — ours are 3600x2304, not COD's 800x600 — and a frame that is still
+    a PNG (no proxy yet) is decoded only four deep, wherever it sits.
 
 Driven under node with gui_web/fb_headless.js plus an Image stub whose loads
 are deferred, so a test can stand between "asked for" and "decoded". Draws
