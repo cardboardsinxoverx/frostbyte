@@ -962,8 +962,9 @@ class MesoPanel(QWidget):
             "Make the flat PlateCarree chart of this parameter on the "
             "PRODUCTS page. Browse keeps the globe — this arms the Products "
             "row on exactly what is on screen here (region, sector, "
-            "product), raises it and flashes the picker. One press of "
-            "Generate and the chart lands on the Preview tab.\n\n"
+            "product) and raises the page, with the model page on that "
+            "region's Analysis side. One press of its Generate and the "
+            "chart lands on the Preview tab.\n\n"
             "It does not press Generate for you: spending a render is that "
             "page's decision, not this button's.")
         self.chart_btn.clicked.connect(self._chart_in_products)
@@ -2197,7 +2198,8 @@ class MesoPanel(QWidget):
         image will be produced in the products tab instead of the browse
         tab"). This arms that page's analysis row on exactly what is on screen
         here -- region, sector, product, and Boxology on a thickness product
-        -- raises it and flashes the picker, leaving one press of Generate.
+        -- raises it and puts the model page on that region's Analysis side,
+        leaving one press of the page's Generate.
         It does NOT press it: spending a render is the launcher's own
         decision to take, and a button on another view must not make it for
         you.

@@ -17788,7 +17788,11 @@ class WeatherLauncherApp(QMainWindow):
 
         The ANALYSIS row only. It armed the forecast card too while Browse had
         a Forecast tab to hand an hour and a model over from; that tab went on
-        2026-09-16, and the forecast is picked on the model page itself.
+        2026-09-16, and the forecast is picked on the model page itself. The
+        model page does go to this region's Analysis side (see
+        _arm_analysis_row), and the forecast card's region follows, because
+        the page has one region control for both sides; no hour or model
+        comes over.
 
         BOXOLOGY RIDES ALONG on a thickness product: Browse's switch is part
         of what is on screen there, so this page's twin (regional_boxology,
@@ -17845,7 +17849,22 @@ class WeatherLauncherApp(QMainWindow):
         if subcommand == "thickness" and boxology is not None and sw is not None:
             sw.setChecked(bool(boxology))
             box = ", Boxology on" if boxology else ", Boxology off"
-        return True, f"{label} — {code} analysis{box}. Press Generate."
+        msg = f"{label} — {code} analysis{box}. Press Generate."
+        # THE ROW ABOVE IS OUT OF SIGHT when the model page is built: the page
+        # hides the launcher column, and _ensure_visible only scrolls a
+        # scroller, it never shows one. So the flash lands on nothing, and the
+        # Generate the reader can see is the page's, which runs whichever row
+        # the page stands on, the forecast card if it was left on its
+        # Forecast side. The page goes to this region's Analysis side, in
+        # front of the map, and its Generate then runs exactly this row.
+        page = getattr(self, "model_browser", None)
+        show = getattr(page, "show_analysis", None)
+        if callable(show):
+            region = next((lab for lab, spec in self._MAPWIN_REGION_ROW.items()
+                           if spec[0] == key), None)
+            if region is not None and show(region, status=msg):
+                self._show_model_browser(True)
+        return True, msg
 
     @staticmethod
     def _mapwin_script(key):
@@ -18870,20 +18889,26 @@ class WeatherLauncherApp(QMainWindow):
         # first cut wired: a switch the page could not see was a fan key
         # that moved under the page with nothing to say so. refresh() is
         # coalesced on the page's side, so a burst here is one push.
-        for name, sig in (("fcst_model", "currentTextChanged"),
-                          ("fcst_region", "currentTextChanged"),
-                          ("fcst_sector", "currentTextChanged"),
-                          ("fcst_map_group", "currentTextChanged"),
-                          ("fcst_map_type", "currentTextChanged"),
-                          ("fcst_run", "currentTextChanged"),
-                          ("fcst_step", "currentTextChanged"),
-                          ("fcst_au_domain", "currentTextChanged"),
-                          ("fcst_ant_domain", "currentTextChanged"),
-                          ("fcst_arc_domain", "currentTextChanged"),
-                          ("fcst_fronts", "toggled"),
-                          ("regional_roads", "toggled"),
-                          ("regional_boxology", "toggled"),
-                          ("fan_prebuild", "toggled")):
+        pickers = [("fcst_model", "currentTextChanged"),
+                   ("fcst_region", "currentTextChanged"),
+                   ("fcst_sector", "currentTextChanged"),
+                   ("fcst_map_group", "currentTextChanged"),
+                   ("fcst_map_type", "currentTextChanged"),
+                   ("fcst_run", "currentTextChanged"),
+                   ("fcst_step", "currentTextChanged"),
+                   ("fcst_au_domain", "currentTextChanged"),
+                   ("fcst_ant_domain", "currentTextChanged"),
+                   ("fcst_arc_domain", "currentTextChanged"),
+                   ("fcst_fronts", "toggled"),
+                   ("regional_roads", "toggled"),
+                   ("regional_boxology", "toggled"),
+                   ("fan_prebuild", "toggled")]
+        # The ANALYSIS rows' pickers too. On its Analysis side the page names
+        # the region row's own product, and that row moves under it from ⚙
+        # Rows and from Browse's 🗺 Chart in Products, not only from the page.
+        for gattr, tattr, _run in self._MESO_MENU_ROWS.values():
+            pickers += [(n, "currentTextChanged") for n in (gattr, tattr) if n]
+        for name, sig in pickers:
             w = getattr(self, name, None)
             if w is None:
                 continue

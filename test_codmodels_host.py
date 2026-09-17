@@ -722,6 +722,32 @@ def test_a_polar_region_picked_lands_on_the_round_chart(host):
     assert owner.fcst_arc_domain.currentText() == "GS"
 
 
+def test_the_launcher_puts_the_page_on_an_analysis_without_aiming_the_rota(host):
+    """Browse's 🗺 Chart in Products arms a region's ANALYSIS row, and the
+    page has to stand on that row, or its Generate runs the forecast card.
+    That handoff asked for no forecast, so the rota is left alone: aiming it
+    kills a piece in flight and starts a render. A region picked ON the page
+    still aims, as it always did."""
+    owner, mb = host
+    owner.eu_map_group = QComboBox(owner)
+    owner.eu_map_group.addItems(["Upper Air"])
+    owner.eu_map_type = QComboBox(owner)
+    owner.eu_map_type.addItems(["300 mb Wind Speed"])
+    assert mb._mode == "Forecast"
+    assert mb.show_analysis("Europe", status="EU analysis. Press Generate.")
+    assert owner.fcst_region.currentText() == "EU"
+    assert owner.aims == 0, "the handoff re-aimed the forecast rota"
+    st = mb.payload()
+    assert (st["mode"], st["region"], st["product"]) == \
+        ("Analysis", "Europe", "300 mb Wind Speed")
+    assert st["status"] == "EU analysis. Press Generate."
+    assert mb._row()[1] is owner.eu_map_type
+    assert mb.show_analysis("Atlantis") is False
+    assert owner.fcst_region.currentText() == "EU"
+    mb.apply_event({"kind": "region", "value": "United States"})
+    assert owner.aims == 1, "a region picked on the page stopped aiming"
+
+
 class PolarCard(QWidget):
     """The forecast card's recipe methods, borrowed off the real window, on
     only the widgets they read — the launcher itself is five gigabytes."""

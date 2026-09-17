@@ -469,6 +469,65 @@ def test_browse_carries_boxology_onto_a_thickness_chart(win):
     sw.setChecked(False)
 
 
+def test_chart_in_products_puts_the_model_page_on_the_armed_row(win,
+                                                                 monkeypatch):
+    """300 mb wind over Europe on Browse, 🗺 Chart in Products. The EU row was
+    armed and flashed inside the launcher column the model page hides, and
+    the status line said "Press Generate" while the only Generate on screen
+    was the page's, still on its Forecast side, which runs the forecast card.
+
+    The page comes to Europe's Analysis side, in front of the region map, so
+    the Generate you can see runs the row that was armed. No forecast was
+    asked for, so the rota is not re-aimed: re-aiming kills a piece in flight
+    and starts a render straight away."""
+    mb = getattr(win, "model_browser", None)
+    if mb is None:
+        pytest.skip("fb_codmodels not importable in this environment")
+    monkeypatch.setattr(win, "_fan_build", lambda spec: None, raising=False)
+    aimed = []
+    monkeypatch.setattr(win, "_fan_aim", lambda: aimed.append(1),
+                        raising=False)
+    page = _products(win)
+    win.fcst_region.setCurrentText("CONUS")
+    mb._mode = "Forecast"
+    win._show_model_browser(False)          # left on the region map
+    try:
+        ok, why = win._mapwin_in_products("wind300", "Europe", None)
+        assert ok, why
+        assert win.eu_map_type.currentText() == "300 mb Wind Speed"
+
+        # "Press Generate": the one on screen, sending what the page's button
+        # sends on the side the page is on (gui_web/model_page.html, genhour).
+        runs = []
+        monkeypatch.setattr(win, "on_run_eu", lambda: runs.append("eu"),
+                            raising=False)
+        monkeypatch.setattr(win, "on_run_fcst", lambda: runs.append("fcst"),
+                            raising=False)
+        st = mb.payload()
+        if st["mode"] == "Forecast":
+            mb.apply_event({"kind": "generate", "what": "still", "hour": 0})
+        else:
+            mb.apply_event({"kind": "generate", "what": "analysis"})
+        assert runs == ["eu"], \
+            f"the page's Generate ran {runs}, not the EU analysis row armed"
+        assert (st["mode"], st["region"]) == ("Analysis", "Europe")
+        assert st["product"] == "300 mb Wind Speed"
+
+        assert mb.isVisibleTo(page) and win._mb_page_btn.isChecked(), \
+            "the model page is not in front"
+        assert not win._meso_products_scroll.isVisibleTo(page), \
+            "the rows came back: two product pickers on screen again"
+        assert st["status"] == why, "the page does not say what was armed"
+        assert not aimed, "an analysis handoff re-aimed the forecast rota"
+    finally:
+        win.fcst_anim.setChecked(True)
+        mb._mode = "Forecast"
+        mb._status = ""
+        win.fcst_region.setCurrentText("CONUS")
+        win._show_model_browser(True)
+        QApplication.processEvents()
+
+
 # ---------------------------------------------------------------------------
 # The forecast fan rota
 #
@@ -1178,6 +1237,26 @@ def test_the_card_tells_the_page_when_its_pickers_move(page):
         mb.refresh = orig
         win.fcst_rng.set_handles(0, 48)
         win.fcst_map_group.setCurrentText("Surface")
+
+
+def test_the_analysis_rows_tell_the_page_when_they_move(page):
+    """On its Analysis side the page names the region row's own product, and
+    that row also moves behind ⚙ Rows and under Browse's handoff. A move the
+    page could not see left it naming the product before."""
+    win, mb = page
+    seen = []
+    orig = mb.refresh
+    mb.refresh = lambda *a, **k: seen.append(1) or orig(*a, **k)
+    was = win.eu_map_type.currentText()
+    try:
+        other = next(win.eu_map_type.itemText(i)
+                     for i in range(win.eu_map_type.count())
+                     if win.eu_map_type.itemText(i) != was)
+        win.eu_map_type.setCurrentText(other)
+        assert seen, "a product change on an analysis row did not reach the page"
+    finally:
+        mb.refresh = orig
+        win.eu_map_type.setCurrentText(was)
 
 
 def test_the_rota_builds_the_product_you_picked_not_the_one_you_left(page,

@@ -1000,8 +1000,16 @@ class ModelBrowser(QWidget):
     def _pick_region(self, label):
         """The region moved. Both rows underneath follow it, because which row
         Generate runs is decided by this one control now."""
-        if label not in dict(self._regions()):
+        if not self._move_region(label):
             return
+        self._aim()
+        self.refresh()
+
+    def _move_region(self, label):
+        """The card's half of a region move, without the rota or a repaint:
+        False for a label this page does not offer."""
+        if label not in dict(self._regions()):
+            return False
         self._region_label = label
         _key, _code, fcst = self._region_spec()
         cb = getattr(self._owner, "fcst_region", None)
@@ -1015,8 +1023,33 @@ class ModelBrowser(QWidget):
         if polar and dom is not None and dom.findText(polar) >= 0:
             dom.setCurrentText(polar)
         self._runs_for = None        # the card resets its cycle list per region
-        self._aim()
+        return True
+
+    def show_analysis(self, label, status=""):
+        """Put the page on `label`'s ANALYSIS side from the Qt side.
+
+        Browse's 🗺 Chart in Products arms that region's analysis row, which
+        sits in the launcher column this page hides, and tells the reader to
+        press Generate. The Generate on screen is this page's, and it runs
+        whichever row the page stands on: left on its Forecast side, that was
+        the forecast card, which spent a render on a product nobody armed. On
+        the Analysis side of the same region it runs the armed row.
+
+        NOT A PICK, so the rota is not re-aimed. _aim spends the settle and
+        kills a piece in flight, which is right for a click on a forecast and
+        wrong for a handoff that asked for no forecast at all; the card still
+        follows the region (the page has one region control for both sides),
+        and the rota comes to it on its own schedule. `status` is flashed on
+        the page, since the sentence Browse put on its own status line is on
+        a view that is no longer in front. False for a region the page does
+        not offer."""
+        if not self._move_region(label):
+            return False
+        self._mode = "Analysis"
+        if status:
+            self._status = status
         self.refresh()
+        return True
 
     def _pick_sector(self, value):
         cb, _caption = self._sector_combo()
