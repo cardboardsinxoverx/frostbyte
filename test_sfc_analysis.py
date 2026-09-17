@@ -557,6 +557,60 @@ def test_convection_prose_contributes_no_positions():
             assert not (p[0] in (-33.0, -40.0) and p[1] in (5.0, 10.0))
 
 
+def _twd_belt(body, wmo="AXPZ20"):
+    """One TAFB discussion whose belt section is `body`."""
+    head = TWD_EPAC if wmo == "AXPZ20" else TWD_ATL
+    pre = head.split("...TROPICAL WAVES...")[0]
+    return (pre + "...INTERTROPICAL CONVERGENCE ZONE/MONSOON TROUGH...\n\n"
+            + body + "\n")
+
+
+def test_a_convection_sentence_that_names_the_itcz_is_not_a_second_belt():
+    """"...within 90 nm of a line from 08N40W to 06N50W along the ITCZ" is
+    two full positions in a sentence that names the ITCZ -- and it is the
+    weather, not the axis. Only the clause before the weather words is a
+    position report; a sentence that states the axis and THEN its weather
+    keeps the axis."""
+    belts = SA.parse_itcz(_twd_belt(
+        "The ITCZ extends from 09N30W to 08N38W. Scattered moderate\n"
+        "convection is within 90 nm of a line from 08N40W to 06N50W along\n"
+        "the ITCZ. The ITCZ continues from 08N38W to 07N55W, with isolated\n"
+        "showers within 60 nm of 05N52W and 06N54W.", "AXNT20"), "atlantic")
+    assert [b["pts"] for b in belts] == [
+        [[-30.0, 9.0], [-38.0, 8.0]],
+        [[-38.0, 8.0], [-55.0, 7.0]]], belts
+
+
+def test_a_trough_the_desk_breaks_is_drawn_broken():
+    """"...to 16N118W, and from 12N125W to 15N140W" is two lines with a gap
+    the desk left, and "then continues SW of T.S. Norbert from 12N120W"
+    goes round a storm. Chained through, the parser drew a trough across
+    both gaps -- and the storm title's periods cut the sentence, so the
+    half past Norbert named no trough and was dropped. "It resumes from"
+    carries on the trough the sentence before named."""
+    runs = lambda t: [b["pts"] for b in SA.parse_itcz(_twd_belt(t), "epac")]
+    assert runs("The monsoon trough extends from 08N78W to 09N85W to "
+                "10N110W to 16N118W, and from 12N125W to 15N140W.") == [
+        [[-78.0, 8.0], [-85.0, 9.0], [-110.0, 10.0], [-118.0, 16.0]],
+        [[-125.0, 12.0], [-140.0, 15.0]]]
+    assert runs("The monsoon trough extends from 09N84W to 07N100W to\n"
+                "10N111W, then continues SW of T.S. Norbert from 12N120W to\n"
+                "10N140W.") == [
+        [[-84.0, 9.0], [-100.0, 7.0], [-111.0, 10.0]],
+        [[-120.0, 12.0], [-140.0, 10.0]]]
+    got = SA.parse_itcz(_twd_belt(
+        "The monsoon trough extends from 10N85W to 09N116W. It resumes\n"
+        "from 13N128W to 13N139W. Scattered moderate convection is noted\n"
+        "from 05N to 10N between 90W and 100W."), "epac")
+    assert [(b["kind"], b["pts"]) for b in got] == [
+        ("monsoon", [[-85.0, 10.0], [-116.0, 9.0]]),
+        ("monsoon", [[-128.0, 13.0], [-139.0, 13.0]])]
+    # ...and a "from" that restarts on the vertex it stopped at is no gap
+    assert runs("The monsoon trough extends from 10N85W to 09N100W, then "
+                "from 09N100W to 08N120W.") == [
+        [[-85.0, 10.0], [-100.0, 9.0], [-120.0, 8.0]]]
+
+
 def test_the_valid_time_is_the_chart_the_discussion_read_not_its_own_clock():
     """TAFB writes AXNT20 at 0830Z off the 0600Z analysis. Stamping the waves
     08Z would put them ninety minutes ahead of the fronts beside them."""

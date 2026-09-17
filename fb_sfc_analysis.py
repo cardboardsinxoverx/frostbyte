@@ -768,6 +768,20 @@ def parse_waves(text, basin=""):
     return out
 
 
+# The belt section's sentences. A period ends one, except the periods of a
+# storm's title: "continues SW of T.S. Norbert from 12N120W to 10N140W" was
+# cut after "T.S.", and the half carrying the positions named no trough, so
+# the western half of the East Pacific trough was dropped.
+_BELT_SENTENCE = re.compile(r"(?<=[.])(?<!\b[A-Z]\.[A-Z]\.)\s+")
+# Where the weather around the belt starts being described.
+_BELT_WX = re.compile(r"\b(?:convection|convecton|showers?|thunderstorms?|"
+                      r"tstms?|rain)\b|\bwithin\s+\d+\s*(?:nm|nautical)\b",
+                      re.I)
+# A sentence that carries on the trough the one before it named.
+_BELT_GOES_ON = re.compile(r"^\s*It\b|\bresumes\b", re.I)
+_BELT_RESTART = re.compile(r"\bfrom\b", re.I)
+
+
 def parse_itcz(text, basin=""):
     """The ITCZ / monsoon trough chain in one TWD.
 
@@ -791,31 +805,62 @@ def parse_itcz(text, basin=""):
     if not sec.strip():
         return []
     runs = []
-    for sentence in re.split(r"(?<=[.])\s+", " ".join(sec.split())):
-        up = sentence.upper()
+    last_kind = None
+    for sentence in _BELT_SENTENCE.split(" ".join(sec.split())):
+        # THE AXIS CLAUSE ONLY. Everything from the first weather word on
+        # is about the weather around the belt, and it is written with the
+        # same words: "Scattered moderate convection is within 90 nm of a
+        # line from 08N40W to 06N50W along the ITCZ" names the ITCZ and
+        # carries two full positions, and read whole it became a second
+        # 'ITCZ (TAFB)' run that fit_belts then bent to the field as if the
+        # desk had analyzed it. The feature has to be named BEFORE the
+        # weather too, so a line of showers "along the ITCZ" never counts.
+        wx = _BELT_WX.search(sentence)
+        axis = sentence[:wx.start()] if wx else sentence
+        up = axis.upper()
         if "MONSOON TROUGH" in up:
             kind = "monsoon"
         elif "ITCZ" in up or "INTERTROPICAL" in up:
             kind = "itcz"
+        elif last_kind and _BELT_GOES_ON.search(axis):
+            # "It resumes from 13N128W to 13N139W." -- the trough the last
+            # sentence named, picked up again past a break
+            kind = last_kind
         else:
+            last_kind = None
             continue
-        pts = []
-        for m in _POS.finditer(sentence):
+        last_kind = kind
+        chains, pts, prev_end = [], [], 0
+        for m in _POS.finditer(axis):
             lat = _signed(m.group(1), m.group(2))
             lon = _signed(m.group(3), m.group(4))
             if abs(lat) > 40.0:
                 continue     # not a belt position; the section names lows too
             p = [round(lon, 2), round(lat, 2)]
+            # A "from" AFTER the chain has started is the desk starting the
+            # line again somewhere else: "...to 16N118W, and from 12N125W
+            # to 15N140W", "then continues SW of T.S. Norbert from 12N120W".
+            # Chained through, that drew a trough across the gap the desk
+            # left (round a storm, as often as not). A restart at the very
+            # vertex the chain stopped on is no gap and stays one line.
+            if pts and _BELT_RESTART.search(axis, prev_end, m.start()) \
+                    and pts[-1] != p:
+                chains.append(pts)
+                pts = []
+            prev_end = m.end()
             if not pts or pts[-1] != p:
                 pts.append(p)
-        if len(pts) >= 2:
-            # `src` is what the viewer draws the difference with. TAFB's
-            # line is where a forecaster PUT the belt; the detector's is
-            # where the model's wind field says it is, and a map that let
-            # the two wear the same label would be flattening the
-            # difference between an analysis and a diagnosis.
-            runs.append({"kind": kind, "pts": pts, "basin": basin,
-                         "src": "tafb", "text": sentence[:400]})
+        chains.append(pts)
+        for pts in chains:
+            if len(pts) >= 2:
+                # `src` is what the viewer draws the difference with.
+                # TAFB's line is where a forecaster PUT the belt; the
+                # detector's is where the model's wind field says it is,
+                # and a map that let the two wear the same label would be
+                # flattening the difference between an analysis and a
+                # diagnosis.
+                runs.append({"kind": kind, "pts": pts, "basin": basin,
+                             "src": "tafb", "text": sentence[:400]})
     return runs
 
 
