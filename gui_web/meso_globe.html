@@ -869,23 +869,47 @@
   var RELIEF_BUSY = false;   /* the gray array is being built; see reliefGray */
   var BARE_RELIEF = false;   /* set per payload; see fieldRGBA's tail */
   var RELIEF_IMG = null;     /* the decoded picture, for the world sheet */
+  var RELIEF_SRC = null;     /* the meta.relief that picture is (or is being)
+                                decoded from */
   /* THE PICTURE, decoded as soon as the page opens -- the world sheet blits
-     it in one call and that is all most frames ever need of it. */
+     it in one call and that is all most frames ever need of it.
+
+     One decode PER PICTURE, not one per page. A payload swapped in through
+     FB_LOAD can carry different ground: the shipped seed globes are baked
+     with a 2048x1024 relief (make_seed_globes.py) and the live rebuild that
+     replaces them carries the full-resolution one, 8.5 times the bytes.
+     Decoding only once per page kept the seed's ~20 km/px terrain under the
+     live weather for the whole first session -- on the storm globe, every
+     first session. The old picture stays on screen until the new one has
+     decoded, so the swap never flashes bare. */
   function reliefReady() {
-    if (RELIEF_IMG !== null || RELIEF_WAIT || !D.meta || !D.meta.relief) return;
-    RELIEF_WAIT = true;              /* one decode, however often we are asked */
+    if (!D.meta || !D.meta.relief) return;
+    var src = D.meta.relief;
+    if (src === RELIEF_SRC) return;  /* decoded, or on its way */
+    RELIEF_SRC = src;
+    RELIEF_WAIT = true;
+    var ex = D.meta.relief_extent || [-180, 180, -90, 90];
     var img = new Image();
     img.onload = function () {
+      if (RELIEF_SRC !== src) return;   /* a newer payload's ground won */
       RELIEF_IMG = img;
-      RELIEF_EX = D.meta.relief_extent || [-180, 180, -90, 90];
+      RELIEF_EX = ex;
       RELIEF_WAIT = false;
+      /* the gray array was read off the old picture; the next reliefAt
+         rebuilds it from this one */
+      RELIEF = null;
       /* the sheet was built before the ground existed; on a bare-relief
          page that sheet IS the ground */
       COMP = null; COMPn = -1;
       draw();
     };
-    img.onerror = function () { RELIEF_WAIT = false; };
-    img.src = D.meta.relief;
+    img.onerror = function () {
+      if (RELIEF_SRC !== src) return;
+      RELIEF_WAIT = false;
+      /* forget it, so the next payload that carries it may try again */
+      RELIEF_SRC = null;
+    };
+    img.src = src;
   }
 
   /* ...and the GRAY ARRAY, built only when something actually samples the
