@@ -647,5 +647,6 @@
     "MO",
     "OK",
     "CO"
-  ]
+  ],
+  "tz": "America/Chicago"
 }

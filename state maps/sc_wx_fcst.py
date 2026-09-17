@@ -190,6 +190,13 @@ logging.info("INFO - Using HRRR surface temp as IR (professional quality)")
 # --- MAP CONFIGURATION ---
 MAP_EXTENT = [-83.75, -78.00, 31.55, 35.65]
 
+# The state's own clock (an IANA zone). The valid-time labels read in it, and
+# the afternoon-high and overnight-low instants are picked in it. It used to be
+# a fixed UTC-5 labeled "ET": an hour off all summer, and Eastern times on every
+# Central, Mountain and Pacific state. A state split across zones reads in its
+# capital's. scripts/state_port/inject_fcst.py sets it per state.
+STATE_TZ = "America/New_York"
+
 # --- SOUTH CAROLINA CITY LIST (pos = station dot + label seed; lon/lat) ---
 CITIES = {
     # --- UPSTATE ---
@@ -694,6 +701,54 @@ def determine_wpc_day_offset(target_time_utc):
     
     return 1 if is_day_1 else 2
 
+def _state_clock():
+    """tzinfo for STATE_TZ. zoneinfo reads the OS zone database, which a Windows
+    Python only has through the tzdata package; pytz carries its own copy and is
+    already a FrostByte dependency, so it is the fallback."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(STATE_TZ)
+    except Exception:
+        import pytz
+        return pytz.timezone(STATE_TZ)
+
+
+def _at_local_hour(day, hour, tz):
+    """`hour`:00 on `day`'s calendar date in `tz`, as an aware datetime. A pytz
+    zone needs localize(): replace(tzinfo=) would pin its first-ever offset (LMT)
+    instead of the one in force that day."""
+    naive = datetime(day.year, day.month, day.day, hour)
+    localize = getattr(tz, "localize", None)
+    return localize(naive) if localize else naive.replace(tzinfo=tz)
+
+
+def forecast_instants(now_utc):
+    """(afternoon, overnight) instants this map shows, as naive UTC datetimes.
+
+    4 PM local for the highs and 7 AM local the next morning for the lows, on the
+    state's own calendar day -- which rolls to tomorrow at 11 PM local, so a late
+    run maps the day ahead rather than one that is already over."""
+    tz = _state_clock()
+    now_local = now_utc.astimezone(tz)
+    target = now_local + timedelta(days=1) if now_local.hour >= 23 else now_local
+    day_instant = _at_local_hour(target, 16, tz)
+    night_instant = _at_local_hour(target + timedelta(days=1), 7, tz)
+    return (day_instant.astimezone(timezone.utc).replace(tzinfo=None),
+            night_instant.astimezone(timezone.utc).replace(tzinfo=None))
+
+
+def valid_time_label(dt_utc):
+    """'TUE AUG 04 5 AM PDT' for the map header: the state's own clock, with the
+    zone named, so a daylight-time hour cannot pass for a standard-time one."""
+    if dt_utc is None:
+        return "N/A"
+    if dt_utc.tzinfo is None:
+        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+    local = dt_utc.astimezone(_state_clock())
+    return "%s %s %s" % (local.strftime('%a %b %d').upper(),
+                         local.strftime('%I %p').lstrip('0'), local.strftime('%Z'))
+
+
 def fetch_ndfd_data():
     # 1. TRY LOADING FROM CACHE FIRST (1 Hour TTL)
     cache_file = f"ndfd_cache_{'_'.join(str(v) for v in MAP_EXTENT)}.pkl"
@@ -752,16 +807,7 @@ def fetch_ndfd_data():
         return None, None, None, None
         
     # --- PROCESSING (Standard Logic) ---
-    now_et = now.astimezone(timezone(timedelta(hours=-5)))
-    target_date = now_et
-    if now_et.hour >= 23:
-        target_date += timedelta(days=1)
-
-    day_instant = target_date.replace(hour=16, minute=0, second=0, microsecond=0)
-    night_instant = (day_instant + timedelta(days=1)).replace(hour=7, minute=0, second=0, microsecond=0)
-
-    day_instant_utc = day_instant.astimezone(timezone.utc).replace(tzinfo=None)
-    night_instant_utc = night_instant.astimezone(timezone.utc).replace(tzinfo=None)
+    day_instant_utc, night_instant_utc = forecast_instants(now)
     
     day_period = day_instant_utc 
     night_period = night_instant_utc
@@ -2457,17 +2503,8 @@ if __name__ == "__main__":
         logging.info("--- Starting Regional Forecast Map Gen (V70 - Hillshade & Aviation) ---")
         highs_data, lows_data, day_time, night_time = fetch_ndfd_data()
         
-        def to_et_str(dt_utc):
-            if dt_utc is None: return "N/A"
-            if dt_utc.tzinfo is None:
-                dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-            et_dt = dt_utc.astimezone(timezone(timedelta(hours=-5)))
-            date_part = et_dt.strftime('%a %b %d').upper()
-            time_part = et_dt.strftime('%I %p ET').lstrip('0')
-            return f"{date_part} {time_part}"
-
-        radar_day_str = to_et_str(day_time)
-        radar_night_str = to_et_str(night_time)
+        radar_day_str = valid_time_label(day_time)
+        radar_night_str = valid_time_label(night_time)
         
         nam_day, nam_night = None, None
         if highs_data and highs_data.get('temp') is not None:

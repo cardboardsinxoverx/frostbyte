@@ -1,63 +1,78 @@
 {
-  "_comment": "Per-state pieces the cartography agents do not author: the rivers the map labels, and the IEM fetch list (home state + the neighbours whose METARs frame the interpolation). Merged into each config at build time.",
+  "_comment": "Per-state pieces the cartography agents do not author: the rivers the map labels, the IEM fetch list (home state + the neighbours whose METARs frame the interpolation), and the IANA time zone the forecast map labels its valid times in (a split state takes its capital's). Merged into each config at build time.",
   "TX": {
     "rivers": ["Rio Grande", "Brazos", "Colorado", "Trinity", "Pecos", "Red", "Sabine", "Nueces", "Neches", "Guadalupe"],
-    "data_states": ["TX", "OK", "NM", "LA", "AR"]
+    "data_states": ["TX", "OK", "NM", "LA", "AR"],
+    "tz": "America/Chicago"
   },
   "CA": {
     "rivers": ["Sacramento", "San Joaquin", "Klamath", "Colorado", "Feather", "Kern", "Salinas", "Eel", "Pit", "Trinity"],
-    "data_states": ["CA", "NV", "OR", "AZ"]
+    "data_states": ["CA", "NV", "OR", "AZ"],
+    "tz": "America/Los_Angeles"
   },
   "MT": {
     "rivers": ["Missouri", "Yellowstone", "Clark Fork", "Flathead", "Milk", "Musselshell", "Bitterroot", "Marias", "Kootenai", "Madison"],
-    "data_states": ["MT", "ID", "WY", "ND", "SD"]
+    "data_states": ["MT", "ID", "WY", "ND", "SD"],
+    "tz": "America/Denver"
   },
   "MN": {
     "rivers": ["Mississippi", "Minnesota", "St. Croix", "Red", "Rainy", "St. Louis", "Crow Wing", "Root"],
-    "data_states": ["MN", "WI", "IA", "SD", "ND"]
+    "data_states": ["MN", "WI", "IA", "SD", "ND"],
+    "tz": "America/Chicago"
   },
   "OK": {
     "rivers": ["Arkansas", "Red", "Canadian", "Cimarron", "Washita", "North Canadian", "Neosho", "Verdigris"],
-    "data_states": ["OK", "TX", "KS", "AR", "MO", "NM"]
+    "data_states": ["OK", "TX", "KS", "AR", "MO", "NM"],
+    "tz": "America/Chicago"
   },
   "VA": {
     "rivers": ["Potomac", "James", "Shenandoah", "Rappahannock", "York", "Roanoke", "New", "Appomattox", "Chowan"],
-    "data_states": ["VA", "NC", "TN", "WV", "MD", "KY"]
+    "data_states": ["VA", "NC", "TN", "WV", "MD", "KY"],
+    "tz": "America/New_York"
   },
   "WV": {
     "rivers": ["Ohio", "Kanawha", "Monongahela", "Potomac", "Greenbrier", "Guyandotte", "Big Sandy", "Elk", "New"],
-    "data_states": ["WV", "OH", "PA", "MD", "VA", "KY"]
+    "data_states": ["WV", "OH", "PA", "MD", "VA", "KY"],
+    "tz": "America/New_York"
   },
   "KS": {
     "rivers": ["Arkansas", "Kansas", "Missouri", "Republican", "Smoky Hill", "Solomon", "Neosho", "Cimarron", "Saline"],
-    "data_states": ["KS", "NE", "MO", "OK", "CO"]
+    "data_states": ["KS", "NE", "MO", "OK", "CO"],
+    "tz": "America/Chicago"
   },
   "NE": {
     "rivers": ["Platte", "Missouri", "North Platte", "South Platte", "Niobrara", "Republican", "Loup", "Elkhorn"],
-    "data_states": ["NE", "KS", "IA", "SD", "WY", "MO"]
+    "data_states": ["NE", "KS", "IA", "SD", "WY", "MO"],
+    "tz": "America/Chicago"
   },
   "CO": {
     "rivers": ["Colorado", "Arkansas", "Rio Grande", "South Platte", "North Platte", "Gunnison", "Yampa", "San Juan", "Dolores"],
-    "data_states": ["CO", "WY", "NE", "KS", "NM", "UT"]
+    "data_states": ["CO", "WY", "NE", "KS", "NM", "UT"],
+    "tz": "America/Denver"
   },
   "MO": {
     "rivers": ["Missouri", "Mississippi", "Osage", "Gasconade", "Meramec", "White", "Current", "Grand", "Chariton"],
-    "data_states": ["MO", "KS", "IA", "IL", "AR", "OK", "NE", "TN", "KY"]
+    "data_states": ["MO", "KS", "IA", "IL", "AR", "OK", "NE", "TN", "KY"],
+    "tz": "America/Chicago"
   },
   "AR": {
     "rivers": ["Arkansas", "Mississippi", "White", "Ouachita", "Red", "St. Francis", "Black", "Buffalo", "Saline"],
-    "data_states": ["AR", "MO", "TN", "MS", "LA", "TX", "OK"]
+    "data_states": ["AR", "MO", "TN", "MS", "LA", "TX", "OK"],
+    "tz": "America/Chicago"
   },
   "IA": {
     "rivers": ["Mississippi", "Missouri", "Des Moines", "Cedar", "Iowa", "Wapsipinicon", "Skunk", "Raccoon", "Big Sioux"],
-    "data_states": ["IA", "MN", "WI", "IL", "MO", "NE", "SD"]
+    "data_states": ["IA", "MN", "WI", "IL", "MO", "NE", "SD"],
+    "tz": "America/Chicago"
   },
   "IL": {
     "rivers": ["Mississippi", "Illinois", "Ohio", "Wabash", "Rock", "Kaskaskia", "Sangamon", "Fox", "Embarras"],
-    "data_states": ["IL", "WI", "IA", "MO", "KY", "IN"]
+    "data_states": ["IL", "WI", "IA", "MO", "KY", "IN"],
+    "tz": "America/Chicago"
   },
   "OH": {
     "rivers": ["Ohio", "Scioto", "Muskingum", "Maumee", "Cuyahoga", "Great Miami", "Hocking", "Sandusky", "Tuscarawas"],
-    "data_states": ["OH", "MI", "IN", "KY", "WV", "PA"]
+    "data_states": ["OH", "MI", "IN", "KY", "WV", "PA"],
+    "tz": "America/New_York"
   }
 }

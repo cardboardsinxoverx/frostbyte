@@ -228,6 +228,7 @@ def test_the_urban_layer_tags_what_it_draws(fname):
 
 
 def test_urban_area_handle_answers_from_what_the_map_drew():
+    """(a48c3ed5) The helper every key asks."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.patches as mpatches
@@ -245,3 +246,122 @@ def test_urban_area_handle_answers_from_what_the_map_drew():
         assert handle is not None and handle.get_label() == "Urban Area"
     finally:
         plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Forecast valid times read in the state's own zone                 (5af34cc3)
+# ---------------------------------------------------------------------------
+# A state split across zones reads in its capital's (FL, KS, NE, TN, TX).
+ZONES = {
+    "al": "America/Chicago", "ar": "America/Chicago", "ca": "America/Los_Angeles",
+    "co": "America/Denver", "fl": "America/New_York", "ga": "America/New_York",
+    "ia": "America/Chicago", "il": "America/Chicago", "ks": "America/Chicago",
+    "la": "America/Chicago", "mn": "America/Chicago", "mo": "America/Chicago",
+    "ms": "America/Chicago", "mt": "America/Denver", "nc": "America/New_York",
+    "ne": "America/Chicago", "oh": "America/New_York", "ok": "America/Chicago",
+    "pa": "America/New_York", "sc": "America/New_York", "tn": "America/Chicago",
+    "tx": "America/Chicago", "va": "America/New_York", "wv": "America/New_York",
+}
+# What 1200Z on Tue 4 Aug 2026 is on each clock, and when that day's 4 PM
+# high and next morning's 7 AM low fall, in UTC.
+_LOCAL_12Z = {"America/New_York": "8 AM EDT", "America/Chicago": "7 AM CDT",
+              "America/Denver": "6 AM MDT", "America/Los_Angeles": "5 AM PDT"}
+_OFFSET_H = {"America/New_York": 4, "America/Chicago": 5, "America/Denver": 6,
+             "America/Los_Angeles": 7}
+
+
+def _clock_functions(fname):
+    """The forecast map's clock functions, compiled from its own source without
+    importing the module (which would fetch NDFD grids)."""
+    from datetime import datetime, timedelta, timezone
+    path = os.path.join(STATE_DIR, fname)
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    tree = ast.parse(src)
+    tz = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+              and getattr(n.targets[0], "id", "") == "STATE_TZ")
+    ns = {"STATE_TZ": tz, "datetime": datetime, "timedelta": timedelta,
+          "timezone": timezone}
+    wanted = ("_state_clock", "_at_local_hour", "forecast_instants", "valid_time_label")
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), path, "exec"), ns)
+    missing = [w for w in wanted if w not in ns]
+    assert not missing, f"{fname}: missing {missing}"
+    return ns
+
+
+@pytest.mark.parametrize("fname", FAMILY)
+def test_no_state_map_hard_codes_utc_minus_5(fname):
+    """timezone(timedelta(hours=-5)) labeled 'ET' was an hour off every summer
+    and put Eastern times on California's highs ('7 AM ET' for 12Z)."""
+    fixed = [n.lineno for n in ast.walk(_tree(fname))
+             if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "timedelta"
+             and any(k.arg == "hours" and isinstance(k.value, ast.UnaryOp)
+                     and isinstance(k.value.op, ast.USub) for k in n.keywords)]
+    assert not fixed, f"{fname}: fixed negative UTC offset at {fixed}"
+
+
+@pytest.mark.parametrize("fname", FCST)
+def test_a_forecast_map_labels_its_valid_time_on_its_own_clock(fname):
+    from datetime import datetime
+    ns = _clock_functions(fname)
+    zone = ZONES[fname[:2]]
+    assert ns["STATE_TZ"] == zone
+    assert ns["valid_time_label"](datetime(2026, 8, 4, 12)) == "TUE AUG 04 " + _LOCAL_12Z[zone]
+
+
+@pytest.mark.parametrize("fname", FCST)
+def test_a_forecast_map_picks_the_afternoon_and_night_on_its_own_clock(fname):
+    from datetime import datetime, timezone
+    ns = _clock_functions(fname)
+    off = _OFFSET_H[ZONES[fname[:2]]]
+    day, night = ns["forecast_instants"](datetime(2026, 8, 4, 18, tzinfo=timezone.utc))
+    assert day == datetime(2026, 8, 4, 16 + off)
+    assert night == datetime(2026, 8, 5, 7 + off)
+
+
+def test_the_day_rolls_over_at_11_pm_local_not_11_pm_eastern():
+    """California at 9:30 PM PDT is still today; the fixed-ET clock called it
+    12:30 AM and mapped tomorrow."""
+    from datetime import datetime, timezone
+    ns = _clock_functions("ca_wx_fcst.py")
+    day, _ = ns["forecast_instants"](datetime(2026, 8, 5, 4, 30, tzinfo=timezone.utc))
+    assert day == datetime(2026, 8, 4, 23)             # 4 PM PDT on the 4th
+    day, _ = ns["forecast_instants"](datetime(2026, 8, 5, 6, 30, tzinfo=timezone.utc))
+    assert day == datetime(2026, 8, 5, 23)             # 11:30 PM PDT: tomorrow
+
+
+def test_standard_time_reads_as_standard_time():
+    from datetime import datetime
+    ns = _clock_functions("wv_wx_fcst.py")
+    assert ns["valid_time_label"](datetime(2026, 1, 15, 12)) == "THU JAN 15 7 AM EST"
+
+
+def test_the_pytz_fallback_keeps_the_offset_in_force_that_day(monkeypatch):
+    """A Windows Python without tzdata has no zoneinfo database; the fallback is
+    pytz, whose zones need localize() or they carry LMT. 8 Mar 2026 is the
+    spring-forward day: 4 PM that afternoon is EDT (20Z), not EST."""
+    import sys
+    from datetime import datetime, timezone
+    monkeypatch.setitem(sys.modules, "zoneinfo", None)      # import raises
+    ns = _clock_functions("wv_wx_fcst.py")
+    assert type(ns["_state_clock"]()).__module__.startswith("pytz")
+    day, night = ns["forecast_instants"](datetime(2026, 3, 8, 14, tzinfo=timezone.utc))
+    assert day == datetime(2026, 3, 8, 20)
+    assert night == datetime(2026, 3, 9, 11)
+    assert ns["valid_time_label"](datetime(2026, 3, 8, 20)) == "SUN MAR 08 4 PM EDT"
+
+
+def test_the_porting_tools_carry_a_zone_for_every_state_they_build():
+    import json
+    meta_path = os.path.join(HERE, "scripts", "state_port", "state_meta.json")
+    with open(meta_path, encoding="utf-8") as f:
+        meta = json.load(f)
+    for ab, entry in meta.items():
+        if ab.startswith("_"):
+            continue
+        assert entry.get("tz") == ZONES[ab.lower()], ab
+    with open(os.path.join(HERE, "scripts", "state_port", "inject_fcst.py"),
+              encoding="utf-8") as f:
+        assert "STATE_TZ" in f.read()

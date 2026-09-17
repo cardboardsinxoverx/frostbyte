@@ -40,6 +40,8 @@ the build if South-Carolina-only content survives.
   keep the interpolation from curling at the border
 - `CUSTOM_LAYOUTS`, `GLOW_CITIES`, `INTERSTATE_LOCS`
 - `target_rivers`, `states`, the NWS zone default
+- `STATE_TZ` in the forecast module -- the IANA zone its valid times read in
+  (`tz` in `state_meta.json`; a state split across zones takes its capital's)
 
 **The canvas is computed, not chosen.** The map axes sit in a fixed slot
 (0.83 x 0.74 of the figure) and cartopy draws PlateCarree at equal aspect, so the
@@ -64,7 +66,7 @@ problem, not this table's.
 ## Config format
 
 One file per state in `configs/`. `configs/tx.json` is the worked reference.
-`rivers` and `data_states` come from `state_meta.json` and are merged in at build
+`rivers`, `data_states` and `tz` come from `state_meta.json` and are merged in at build
 time, so per-state configs do not carry them.
 
 ## Validation
@@ -105,5 +107,5 @@ What the validator cannot judge:
 | `derive_state.py` | mechanical renames from a ported template |
 | `inject_state.py` | swaps in the state's cartography; computes the canvas |
 | `validate_state.py` | ground-truths a config against IEM before it is used |
-| `state_meta.json` | per-state rivers + IEM fetch list |
+| `state_meta.json` | per-state rivers, IEM fetch list and time zone |
 | `configs/*.json` | the 15 states ported in `93dfde7` / `eeff988` |
