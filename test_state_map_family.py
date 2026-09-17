@@ -111,3 +111,45 @@ def test_a_forecast_map_with_no_grids_does_not_exit_0(fname):
             assert any(_exits_nonzero(s) for s in node.orelse), (
                 f"{fname}:{node.lineno} logs 'Maps not generated' and exits 0")
     assert found, f"{fname}: no 'Maps not generated' branch to check"
+
+
+# ---------------------------------------------------------------------------
+# Hazard chips: one shared placement, and a lost chip is recorded
+#                                                       (66bcd35c, 26094b77)
+# ---------------------------------------------------------------------------
+def _function(tree, name):
+    return next((n for n in ast.walk(tree)
+                 if isinstance(n, ast.FunctionDef) and n.name == name), None)
+
+
+def _calls(node):
+    out = set()
+    for c in ast.walk(node):
+        if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute):
+            out.add(f"{getattr(c.func.value, 'id', '?')}.{c.func.attr}")
+    return out
+
+
+@pytest.mark.parametrize("fname", WWA)
+def test_a_hazard_map_places_chips_with_the_shared_placer(fname):
+    """The old per-file rule walked a colliding chip up the map, 0.63 deg off its
+    box on Ohio; a state still carrying its own copy keeps doing that."""
+    fn = _function(_tree(fname), "_label_alert_polygon")
+    assert fn is not None, f"{fname}: no _label_alert_polygon"
+    assert "state_hazard_chips.draw_chip" in _calls(fn), (
+        f"{fname}: _label_alert_polygon does not place its chip through "
+        "state_hazard_chips.draw_chip")
+
+
+@pytest.mark.parametrize("fname", WWA)
+def test_a_lost_hazard_chip_is_recorded_not_just_logged(fname):
+    """A chip that raises used to leave a WARNING in the log and nothing in the
+    softfail ledger or census -- exactly how every chip vanished before bc43bcd."""
+    fn = _function(_tree(fname), "_label_alert_polygon")
+    handlers = [h for t in ast.walk(fn) if isinstance(t, ast.Try) for h in t.handlers]
+    assert handlers, f"{fname}: _label_alert_polygon has no handler"
+    for h in handlers:
+        body = ast.Module(body=h.body, type_ignores=[])
+        recorded = _calls(body) & {"state_hazard_chips.note_lost_chip", "fb_softfail.note",
+                                   "fb_softfail.note_current"}
+        assert recorded, f"{fname}:{h.lineno} swallows a lost chip without recording it"
