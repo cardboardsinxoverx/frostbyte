@@ -666,7 +666,7 @@ def frame_workers(n_jobs):
 
 
 def _render_frame_job(job):
-    """(index, hour, out_dir, capture) -> (index, hour, [png names], log).
+    """(index, hour, out_dir, capture) -> (index, hour, [png names], log, lost).
 
     Runs in a FORKED child, so it inherits the caller's resolved run, patched
     fetchers, warmed caches and loaded basemap geometry, and needs nothing
@@ -678,9 +678,21 @@ def _render_frame_job(job):
     the parent — hour 0 always, and every hour when the pool is off — logs
     LIVE. Buffering those was the reason a one-shot chart sat silent for the
     whole run and then dumped its log at the end, with nothing on screen to
-    say it was alive."""
+    say it was alive.
+
+    ``lost`` is the layers this frame lost, for a POOL WORKER only (None in
+    the parent, which counted them itself). A worker leaves through os._exit,
+    so fb_softfail's exit census never runs there; the parent merges this
+    instead, or eleven of a fan's twelve hours drop out of the count."""
     global OUTPUT_DIR
     idx, h, out_dir, capture = job
+    mark = None
+    if capture:
+        # The pending ledger this worker inherited across the fork is the
+        # parent's, and the parent attaches it to its own next figure; a
+        # frame that picked it up would file the same loss once per worker.
+        mark = fb_softfail.checkpoint()
+        fb_softfail.reset()
     _FRAME_SET_HOUR(h)
     os.makedirs(out_dir, exist_ok=True)
     OUTPUT_DIR = out_dir
@@ -703,7 +715,8 @@ def _render_frame_job(job):
                        if fn.lower().endswith('.png'))
     except OSError:
         names = []
-    return idx, h, names, (cap.getvalue() if capture else '')
+    lost = fb_softfail.since(mark) if capture else None
+    return idx, h, names, (cap.getvalue() if capture else ''), lost
 
 
 def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
@@ -746,7 +759,8 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
               + " =====", flush=True)
 
     def _emit(res, headed=False):
-        idx, h, names, log = res
+        idx, h, names, log, lost = res
+        fb_softfail.merge(lost)
         results[idx] = names
         done = len(results)
         if n > 1:
@@ -11768,6 +11782,7 @@ def generate_surface_rh_map():
             OUTPUT_DIR, sector_filename(f"surfrh_{run_date.strftime('%Y%m%d_%H%M')}.png"))
         with open(out_path, 'wb') as f:
             f.write(buf.getbuffer())
+        fb_softfail.attach(out_path)   # not saved through save_map_buf
         if callable(POST_SAVE_HOOK):
             try:
                 POST_SAVE_HOOK(out_path)
@@ -11810,6 +11825,7 @@ def generate_surface_dewpoint_map():
             OUTPUT_DIR, sector_filename(f"surfdew_{run_date.strftime('%Y%m%d_%H%M')}.png"))
         with open(out_path, 'wb') as f:
             f.write(buf.getbuffer())
+        fb_softfail.attach(out_path)   # not saved through save_map_buf
         if callable(POST_SAVE_HOOK):
             try:
                 POST_SAVE_HOOK(out_path)
@@ -17269,6 +17285,7 @@ def run_upper_air_pipeline(level, variable, cmap, title, cb_label, levels=None, 
             with open(out_path, 'wb') as f: 
                 f.write(buf.getbuffer())
             logging.info(f"✅ Generated {filename}")
+            fb_softfail.attach(out_path)   # not saved through save_map_buf
             # Optional per-adapter post-processing (e.g. Mideast side-crop). Runs
             # BEFORE the 'Saved' line so the GUI never previews an un-cropped file.
             if callable(POST_SAVE_HOOK):

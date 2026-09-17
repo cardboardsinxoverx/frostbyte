@@ -26,6 +26,7 @@ def _clean_ledger(monkeypatch):
     sf.reset()
     sf._TOTALS.clear()
     sf._TOTALS.update({sf.LAYER: 0, sf.COSMETIC: 0})
+    getattr(sf, "_LOST_NAMES", {}).clear()
     yield
     sf.reset()
 
@@ -196,6 +197,50 @@ def test_census_names_the_layers():
     assert "jet max hatching" in line and "850 mb dewpoint fill" in line
 
 
+def test_census_still_names_the_layers_after_a_figure_is_saved(tmp_path):
+    """attach() clears the pending ledger at every save. The exit line used to
+    read its names from that ledger, so a product wired to write sidecars
+    printed '2 layers lost' and named nothing."""
+    out = tmp_path / "us_300jet_20260915.png"
+    out.write_bytes(b"x")
+    for name in ("jet max hatching", "850 mb dewpoint fill"):
+        with sf.layer(name):
+            raise RuntimeError("boom")
+    sf.attach(str(out))
+    line = sf.census()
+    assert "2 layers lost" in line
+    assert "jet max hatching" in line and "850 mb dewpoint fill" in line
+
+
+def test_census_dedupes_before_it_trims():
+    """Nine frames losing the same hatch, then a different layer: one name
+    each, and the second is not hidden behind '...'."""
+    for _ in range(9):
+        with sf.layer("jet max hatching"):
+            raise RuntimeError("boom")
+    with sf.layer("300 mb streamlines"):
+        raise RuntimeError("boom")
+    line = sf.census()
+    assert line == "10 layers lost (jet max hatching, 300 mb streamlines)", line
+
+
+def test_a_worker_census_merges_into_the_parent():
+    """The shape render_hours uses: a checkpoint, losses, since(), merge()."""
+    with sf.layer("hour 0 hatch"):
+        raise RuntimeError("boom")
+    mark = sf.checkpoint()
+    with sf.layer("jet max hatching"):
+        raise RuntimeError("boom")
+    with sf.cosmetic("barb rim"):
+        raise RuntimeError("boom")
+    delta = sf.since(mark)
+    assert delta == {"totals": {sf.LAYER: 1, sf.COSMETIC: 1},
+                     "names": {"jet max hatching": 1}}
+    sf.merge(delta)
+    assert sf.totals() == {sf.LAYER: 3, sf.COSMETIC: 2}
+    assert sf.since(sf.checkpoint()) is None
+
+
 def test_report_is_quiet_on_a_clean_run(capsys):
     assert sf.report() == 0
     assert capsys.readouterr().err == ""
@@ -253,6 +298,23 @@ def test_process_exits_0_and_says_what_it_lost():
     assert "jet max hatching" in p.stderr
 
 
+def test_the_exit_line_names_the_script_not_misc(tmp_path):
+    """report() runs at exit, after CPython has deleted __main__.__file__. The
+    probe above runs `python -c`, which has no file to lose; a real product is
+    a script, and every census line in the rota logs said 'misc'."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    script = tmp_path / "us_300jet_probe.py"
+    script.write_text(_PROBE.format(root=root), encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("FB_SOFTFAIL", None)
+    env.pop("FB_STRICT_LAYERS", None)
+    p = subprocess.run([sys.executable, str(script)], capture_output=True,
+                       text=True, env=env, timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert "us_300jet_probe: 1 layer lost (jet max hatching)" in p.stderr, p.stderr
+    assert "misc" not in p.stderr
+
+
 def test_process_exits_1_under_strict():
     p = _run_probe({"FB_STRICT_LAYERS": "1"})
     assert p.returncode == 1
@@ -305,6 +367,60 @@ def test_a_clean_save_leaves_no_sidecar(wm, tmp_path):
     out = tmp_path / "clean.png"
     wm.save_map_buf(io.BytesIO(b"\x89PNG"), str(out))
     assert list(tmp_path.glob("*.softfail.json")) == []
+
+
+def test_frames_rendered_in_a_fork_pool_are_counted(wm, tmp_path, monkeypatch):
+    """render_hours draws hour 0 here and the rest in a fork Pool, whose
+    workers leave through os._exit and never run the exit census. A fan that
+    lost the jet hatching on every hour used to report '1 layer lost'."""
+    import multiprocessing as mp
+    if "fork" not in mp.get_all_start_methods():
+        pytest.skip("the frame pool is fork-only")
+    monkeypatch.setenv("FROSTBYTE_FRAME_WORKERS", "3")
+    hours = [0, 3, 6, 9, 12, 15, 18]
+
+    def set_hour(h):
+        set_hour.h = h
+
+    def dispatch():
+        with sf.layer("jet max hatching", fhr=set_hour.h):
+            raise KeyError("u")
+        with open(os.path.join(wm.OUTPUT_DIR, f"f{set_hour.h:03d}.png"), "wb") as fh:
+            fh.write(b"\x89PNG")
+
+    made = wm.render_hours(hours, set_hour, dispatch,
+                           lambda i: str(tmp_path / f".stage-{i:03d}"))
+    assert sorted(made) == list(range(len(hours)))
+    assert sf.totals()[sf.LAYER] == len(hours), sf.totals()
+    assert sf.census() == "7 layers lost (jet max hatching)"
+
+
+def test_the_writers_that_bypass_save_map_buf_attach_their_sidecar():
+    """forecast_maps' jets and surface charts, the upper-air pipeline and the
+    polar finish write their PNG themselves. Without their own attach() the
+    jet layer that motivated this module left no sidecar anywhere."""
+    import ast
+    root = os.path.dirname(os.path.abspath(__file__))
+
+    def attaches(path, func):
+        tree = ast.parse(open(os.path.join(root, path), encoding="utf-8").read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == func:
+                return any(isinstance(c, ast.Call)
+                           and isinstance(c.func, ast.Attribute)
+                           and c.func.attr == "attach"
+                           for c in ast.walk(node))
+        raise AssertionError(f"{path} has no {func}()")
+
+    for path, func in (("forecast_maps.py", "run_wind300"),
+                       ("forecast_maps.py", "run_wind200"),
+                       ("forecast_maps.py", "_fcst_save_surface"),
+                       ("forecast_maps.py", "run_mslp"),
+                       ("weather_maps.py", "run_upper_air_pipeline"),
+                       ("weather_maps.py", "generate_surface_rh_map"),
+                       ("weather_maps.py", "generate_surface_dewpoint_map"),
+                       ("antarctica_polar.py", "_finish")):
+        assert attaches(path, func), f"{path}:{func} saves a chart with no sidecar"
 
 
 def test_hatch_jet_max_records_instead_of_vanishing(wm):

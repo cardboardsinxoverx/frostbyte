@@ -71,6 +71,7 @@ from scipy.interpolate import griddata
 from siphon.catalog import TDSCatalog
 
 import weather_maps as wm
+import fb_softfail            # the sidecar _finish writes beside each chart
 import antarctica_weather_maps as ant   # reuse its PURE helpers + station list
 from fb_legend import attach_legend   # single-draw legend attach
 try:
@@ -653,6 +654,9 @@ def _finish(fig, ax, cf, cbar_label, title, valid_dt, product, lat_max, src_line
     out = os.path.join(wm.OUTPUT_DIR, f"{tag}_{valid_dt.strftime('%Y%m%d_%H%MZ')}.png")
     plt.savefig(out, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
+    # Saved without weather_maps.save_map_buf, so its sidecar hook is called
+    # here: what the layers above lost lands beside this chart.
+    fb_softfail.attach(out)
     logging.info(f"✅ Saved: {out}")
     print(f"✅ Saved: {out}", flush=True)
 
