@@ -340,8 +340,31 @@ _rv_calls = deque()
 _rv_pace_lock = threading.Lock()
 
 
-def _rv_pace():
-    """Block until another request fits inside the trailing 60 s window."""
+class Cancelled(Exception):
+    """The caller's `keep_going()` said no: nobody wants this tile any more."""
+
+
+def _still_wanted(keep_going):
+    """False once `keep_going()` says the fetch has been abandoned. A check
+    that raises counts as still wanted, so a broken one never blanks a map."""
+    if keep_going is None:
+        return True
+    try:
+        return bool(keep_going())
+    except Exception:                                        # noqa: BLE001
+        return True
+
+
+def _rv_pace(keep_going=None):
+    """Block until another request fits inside the trailing 60 s window.
+
+    `keep_going()`, if given, is asked again every half second of the wait,
+    and a no raises Cancelled WITHOUT taking a slot. The window is one deque
+    for the whole process, and the GUI's radar map sizes each loop to fill it
+    on its own (loop_budget): a loop the reader has already clicked away from
+    used to sit here and spend the next minute's requests on frames nobody
+    would see, while the loop they clicked through to waited behind it."""
+    logged = False
     while True:
         with _rv_pace_lock:
             now = time.monotonic()
@@ -351,17 +374,24 @@ def _rv_pace():
                 _rv_calls.append(now)
                 return
             wait = 60.0 - (now - _rv_calls[0])
-        log.info("Pacing against RainViewer's %d/min ceiling; %.0fs...",
-                 RV_RATE_LIMIT, wait)
-        time.sleep(max(0.1, min(wait, 60.0)))
+        if not _still_wanted(keep_going):
+            raise Cancelled()
+        if keep_going is None or not logged:
+            log.info("Pacing against RainViewer's %d/min ceiling; %.0fs...",
+                     RV_RATE_LIMIT, wait)
+            logged = True
+        time.sleep(max(0.1, min(wait, 60.0 if keep_going is None else 0.5)))
 
 
-def _rv_get(url):
+def _rv_get(url, keep_going=None):
     """GET a tile, paced under the rate ceiling, with 429 backoff on top.
-    Returns response bytes."""
+    Returns response bytes. Raises Cancelled once `keep_going()` says no
+    (see _rv_pace)."""
     s = _session()
     for attempt in range(4):
-        _rv_pace()
+        if not _still_wanted(keep_going):
+            raise Cancelled()
+        _rv_pace(keep_going)
         r = s.get(url, timeout=30)
         if r.status_code == 429:
             wait = 15 * (attempt + 1)
@@ -382,11 +412,12 @@ def _rv_get(url):
     raise RuntimeError("RainViewer tile fetch kept hitting the rate limit (429).")
 
 
-def _fetch_tile(host, path, z, x, y):
+def _fetch_tile(host, path, z, x, y, keep_going=None):
     """One tile as (512,512,4) uint8, slot-cached on disk. Tile URLs are
     immutable (the frame path embeds its timestamp hash), so the cache never
     goes stale inside its TTL; the color/options segment is fixed since the
-    server ignores it anyway."""
+    server ignores it anyway. `keep_going` reaches the download only (see
+    _rv_pace); a tile already on disk costs nothing to read."""
     url = f"{host}{path}/{TILE_SIZE}/{z}/{x}/{y}/2/1_1.png"
     cache_dir = tempfile.gettempdir()
     key = hashlib.sha1(url.encode()).hexdigest()[:12]
@@ -399,7 +430,7 @@ def _fetch_tile(host, path, z, x, y):
     except OSError:
         pass
     if data is None:
-        data = _rv_get(url)
+        data = _rv_get(url, keep_going=keep_going)
         part = f"{cpath}.part{os.getpid()}"
         try:
             with open(part, 'wb') as f:
@@ -424,12 +455,16 @@ def _sweep_tile_cache():
         pass
 
 
-def _stitch_tiles(host, path, extent, z, workers=6):
+def _stitch_tiles(host, path, extent, z, workers=6, keep_going=None):
     """Stitch all tiles covering `extent` at zoom `z` into one RGBA mosaic.
     Returns (lon_centers, lat_centers, rgba) cropped to the extent. Longitude
     centers are exactly linear; latitude centers follow the Mercator row
     positions, so a PlateCarree pcolormesh is an EXACT reprojection (nonuniform
-    cell edges, no resampling)."""
+    cell edges, no resampling).
+
+    `keep_going()`, if given, is asked before every tile and while a tile
+    waits on the pacer; once it says no, no further tile is read or requested
+    and this raises Cancelled rather than hand back a mosaic with holes."""
     lon0, lon1, lat0, lat1 = extent
     n = 2 ** z
     fx0, _ = _tile_xy(lon0, lat0, z); fx1, _ = _tile_xy(lon1, lat0, z)
@@ -443,7 +478,10 @@ def _stitch_tiles(host, path, extent, z, workers=6):
 
     def _one(txy_):
         tx, ty = txy_
-        return tx, ty, _fetch_tile(host, path, z, tx, ty)
+        if not _still_wanted(keep_going):
+            raise Cancelled()
+        return tx, ty, _fetch_tile(host, path, z, tx, ty,
+                                   keep_going=keep_going)
 
     with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as ex:
         for tx, ty, arr in ex.map(_one, jobs):

@@ -3901,13 +3901,154 @@ def geo_disk_extent(sat_id, trim=_LIMB_TRIM):
     return [meta["lon"] - lon_r, meta["lon"] + lon_r, -lat_r, lat_r]
 
 
+# THE WARP'S GEOMETRY IS BUILT ONCE PER VIEW, not once per frame. Where each
+# output pixel lands in a tile block depends only on the bird, the sector, the
+# map's extent and raster size, and which block of which zoom was fetched --
+# never on the slot, the product or the pixels. Every frame of a loop shares
+# all of those, and so do the two halves of a Sandwich, yet the projection was
+# run for each of them: 341 ms and a 191 MB float64 peak per block at the
+# 2.3 Mpx index view, so a 48-frame Sandwich spent about 33 s of CPU on
+# ninety-six copies of one answer, four workers at a time.
+#
+# Held as the `ok` mask plus one int32 source offset per drawn pixel, about
+# 11 MB at the index view, and bounded in BYTES because the entries are the
+# size of the map: a handful of views, which is what the panels, the loop's
+# composite mate and a CONUS frame's full-disk fill ask for at once.
+_WARP_INDEX_BYTES = 96 << 20
+# Rows projected per pass when an index is built. The whole grid at once was
+# the 191 MB peak -- meshgrid, both projected planes and every temporary the
+# size of the map, in float64 -- and a slice of rows is the same arithmetic
+# on the same numbers.
+_WARP_INDEX_ROWS = 256
+_warp_index_cache = OrderedDict()      # key -> (ok, src) or an in-flight Event
+_warp_index_lock = threading.Lock()
+
+
+def _warp_index(sat_id, sector, extent, out_w, out_h, zoom, T, tx0, ty0,
+                shape):
+    """(ok, src) for warping a tile block of `shape` (rows, cols) onto the
+    `extent` grid: `ok` (out_h, out_w) bool, False past the limb, outside a
+    sub-disk sector's scan or outside the block, and `src` the flat offset into
+    the block of every True pixel of `ok`, in C order. None if the projection
+    fails. Both arrays are shared between callers and read-only.
+
+    Memoized by exactly those inputs (see _WARP_INDEX_BYTES). The loop's
+    workers start together and all ask for the same view in the same instant,
+    so one of them builds it and the others wait for that one rather than each
+    paying the peak the cache is there to avoid."""
+    key = (sat_id, sector, tuple(float(v) for v in extent), int(out_w),
+           int(out_h), int(zoom), int(T), int(tx0), int(ty0),
+           tuple(int(v) for v in shape[:2]))
+    while True:
+        with _warp_index_lock:
+            hit = _warp_index_cache.get(key)
+            if hit is None:
+                claim = threading.Event()
+                _warp_index_cache[key] = claim
+                break
+            if not isinstance(hit, threading.Event):
+                _warp_index_cache.move_to_end(key)
+                return hit
+        hit.wait(60)            # another thread is building it
+    got = None
+    try:
+        got = _warp_index_build(sat_id, sector, extent, int(out_w),
+                                int(out_h), int(zoom), int(T), int(tx0),
+                                int(ty0), shape)
+    finally:
+        with _warp_index_lock:
+            if got is None:
+                _warp_index_cache.pop(key, None)
+            else:
+                _warp_index_cache[key] = got
+                _warp_index_cache.move_to_end(key)
+                _warp_index_trim()
+        claim.set()
+    return got
+
+
+def _warp_index_trim():
+    """Drop the least recently used views past _WARP_INDEX_BYTES. Caller holds
+    _warp_index_lock. An index still being built has no size yet and stays."""
+    def _size(v):
+        if isinstance(v, threading.Event):
+            return 0
+        return v[0].nbytes + v[1].nbytes
+    total = sum(_size(v) for v in _warp_index_cache.values())
+    for k in list(_warp_index_cache):
+        if total <= _WARP_INDEX_BYTES:
+            break
+        v = _warp_index_cache[k]
+        if isinstance(v, threading.Event):
+            continue
+        total -= _size(v)
+        del _warp_index_cache[k]
+
+
+def _warp_index_build(sat_id, sector, extent, out_w, out_h, zoom, T, tx0, ty0,
+                      shape):
+    """_warp_index without the memo: the projection itself."""
+    view = _slider_view(sat_id, sector)
+    if view is None:
+        return None
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        lon_row = _np.linspace(lon0, lon1, out_w)
+        lat_col = _np.linspace(lat1, lat0, out_h)            # row 0 = N
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
+                 sweep=view["sweep"], ellps="WGS84")
+        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
+        Wpx = (2 ** zoom) * T
+        rows, cols = int(shape[0]), int(shape[1])
+        idx_t = _np.int32 if rows * cols < 2 ** 31 else _np.int64
+        ok = _np.zeros((out_h, out_w), bool)
+        src = []
+        for r0 in range(0, out_h, _WARP_INDEX_ROWS):
+            r1 = min(out_h, r0 + _WARP_INDEX_ROWS)
+            lons, lats = _np.meshgrid(lon_row, lat_col[r0:r1])
+            gx, gy = p(lons, lats)
+            gx, gy = _np.asarray(gx), _np.asarray(gy)
+            # geos metres -> sector image pixels -> pixels inside the block
+            px = ((gx - view["left"]) / view["side"] * Wpx - tx0 * T)
+            py = ((view["top"] - gy) / view["side"] * Wpx - ty0 * T)
+            k = (_np.isfinite(px) & _np.isfinite(py)
+                 & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
+            # Drop the last 1.5% of the disk radius. Right at the limb one
+            # source column covers many degrees of ground, which warps into a
+            # smeared, aliased ring -- worse than no imagery, and on the
+            # composite birds it was masking ground the OTHER satellite sees
+            # at a sane angle.
+            k &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
+            if view["clip"] is not None:
+                # A sub-disk sector is a square pyramid around a WIDER-than-
+                # tall scan: the rows above and below the scan are black
+                # padding, and painting them would drape night over ground the
+                # bird simply didn't look at here.
+                cx0, cx1, cyb, cyt = view["clip"]
+                k &= (gx >= cx0) & (gx <= cx1) & (gy >= cyb) & (gy <= cyt)
+            pxi = _np.where(k, px, 0).astype(_np.int64)
+            pyi = _np.where(k, py, 0).astype(_np.int64)
+            k &= (pxi >= 0) & (pxi < cols) & (pyi >= 0) & (pyi < rows)
+            ok[r0:r1] = k
+            src.append((pyi[k] * cols + pxi[k]).astype(idx_t))
+        src = _np.concatenate(src) if src else _np.zeros(0, idx_t)
+        ok.flags.writeable = False
+        src.flags.writeable = False
+        return ok, src
+    except Exception:
+        return None
+
+
 def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                    product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
                    sector="full_disk", raw=False, cache_only=False,
                    keep_going=None):
-    """Where each output pixel of `extent` lands in a fetched tile block:
-    (canvas, pyi, pxi, ok, ts_str) or None, with `ok` False past the limb,
-    outside a sub-disk sector's scan, or outside the block.
+    """A fetched tile block and where each output pixel of `extent` lands in
+    it: (canvas, src, ok, ts_str) or None, with `ok` and `src` as _warp_index
+    gives them -- `canvas.reshape(-1, bands)[src]` is the picture for
+    `out[ok]`.
 
     The geometry half of _slider_warp, split out so the count plane the
     Sandwich blends from is sampled through exactly the same projection as the
@@ -3925,42 +4066,12 @@ def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
-    try:
-        import numpy as _np
-        from pyproj import Proj
-        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
-        lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
-                                  _np.linspace(lat1, lat0, out_h))  # row 0 = N
-        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
-                 sweep=view["sweep"], ellps="WGS84")
-        gx, gy = p(lons, lats)
-        gx, gy = _np.asarray(gx), _np.asarray(gy)
-        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
-        Wpx = (2 ** zoom) * T
-        # geos metres -> sector image pixels -> pixels inside the tile block
-        px = ((gx - view["left"]) / view["side"] * Wpx - tx0 * T)
-        py = ((view["top"] - gy) / view["side"] * Wpx - ty0 * T)
-        ok = (_np.isfinite(px) & _np.isfinite(py)
-              & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
-        # Drop the last 1.5% of the disk radius. Right at the limb one source
-        # column covers many degrees of ground, which warps into a smeared,
-        # aliased ring — worse than no imagery, and on the composite birds it
-        # was masking ground the OTHER satellite sees at a sane angle.
-        ok &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
-        if view["clip"] is not None:
-            # A sub-disk sector is a square pyramid around a WIDER-than-tall
-            # scan: the rows above and below the scan are black padding, and
-            # painting them would drape night over ground the bird simply
-            # didn't look at here.
-            cx0, cx1, cyb, cyt = view["clip"]
-            ok &= (gx >= cx0) & (gx <= cx1) & (gy >= cyb) & (gy <= cyt)
-        pxi = _np.where(ok, px, 0).astype(_np.int64)
-        pyi = _np.where(ok, py, 0).astype(_np.int64)
-        ok &= ((pxi >= 0) & (pxi < canvas.shape[1])
-               & (pyi >= 0) & (pyi < canvas.shape[0]))
-        return canvas, pyi, pxi, ok, ts_str
-    except Exception:
+    index = _warp_index(sat_id, sector, extent, out_w, out_h, zoom, T, tx0,
+                        ty0, canvas.shape)
+    if index is None:
         return None
+    ok, src = index
+    return canvas, src, ok, ts_str
 
 
 def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
@@ -3985,11 +4096,12 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                          keep_going=keep_going)
     if got is None:
         return None
-    canvas, pyi, pxi, ok, ts_str = got
+    canvas, src, ok, ts_str = got
     try:
         import numpy as _np
         out = _np.zeros((int(out_h), int(out_w), 4), _np.uint8)
-        out[ok, :3] = canvas[pyi[ok], pxi[ok], :3]
+        rgb = _np.ascontiguousarray(canvas[..., :3]).reshape(-1, 3)
+        out[ok, :3] = rgb[src]
         out[ok, 3] = 255
         return out, ts_str
     except Exception:
@@ -4000,19 +4112,20 @@ def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TI
                         product="band_13", ts_override=None,
                         sector="full_disk", cache_only=False, keep_going=None):
     """The same warp, carrying the channel's 8-bit COUNTS instead of a picture:
-    ((out_h, out_w) uint8, (out_h, out_w) bool valid, ts_str) or None."""
+    ((out_h, out_w) uint8, (out_h, out_w) bool valid, ts_str) or None. The
+    valid mask is the caller's own to keep or change."""
     got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                          product=product, ts_override=ts_override,
                          sector=sector, raw=True, cache_only=cache_only,
                          keep_going=keep_going)
     if got is None:
         return None
-    canvas, pyi, pxi, ok, ts_str = got
+    canvas, src, ok, ts_str = got
     try:
         import numpy as _np
         out = _np.zeros((int(out_h), int(out_w)), _np.uint8)
-        out[ok] = canvas[pyi[ok], pxi[ok]]
-        return out, ok, ts_str
+        out[ok] = _np.ascontiguousarray(canvas).reshape(-1)[src]
+        return out, ok.copy(), ts_str
     except Exception:
         return None
 
@@ -4527,6 +4640,35 @@ def _slider_nearest_ts(sat_id, product, target_ts, sector="full_disk",
         return None
 
 
+# Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
+# extra sharpness is invisible under a scene the user is about to zoom.
+_MAP_MAX_PX = 2_400_000
+# What one loop build may hold in pictures, all frames together. A frame at
+# the 2.4 Mpx ceiling is 9.6 MB, so the ceiling alone let a 96-frame loop hold
+# over 900 MB for a panel that shows the index view about 640 px tall. Under
+# this, loops of up to 48 frames keep the full raster, and a 96-frame loop is
+# warped a quarter smaller on each side -- still more pixels than the panel
+# draws it at until it is zoomed in.
+_LOOP_BYTES = 512 << 20
+
+
+def _fit_raster(out_w, out_h, max_px):
+    """(out_w, out_h) scaled down, aspect kept, to at most `max_px` pixels;
+    never below 16 on a side."""
+    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
+    if out_w * out_h > max_px:
+        s = math.sqrt(float(max_px) / (out_w * out_h))
+        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
+    return out_w, out_h
+
+
+def _loop_raster(out_w, out_h, n_frames):
+    """The raster a loop of `n_frames` is warped at: the panel's own, under
+    both the per-frame ceiling and _LOOP_BYTES shared across the loop."""
+    per_frame = _LOOP_BYTES // (4 * max(1, int(n_frames)))
+    return _fit_raster(out_w, out_h, min(_MAP_MAX_PX, per_frame))
+
+
 def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                      product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
                      sector=None, near_ts=None, cache_only=False,
@@ -4558,12 +4700,7 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
     Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None."""
     if sat_id not in _SLIDER_GEO or extent is None:
         return None
-    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
-    # Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
-    # extra sharpness is invisible under a scene the user is about to zoom.
-    if out_w * out_h > 2_400_000:
-        s = math.sqrt(2_400_000.0 / (out_w * out_h))
-        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
+    out_w, out_h = _fit_raster(out_w, out_h, _MAP_MAX_PX)
 
     if sector is not None:
         if ts_override is None and near_ts is not None:
@@ -4639,9 +4776,16 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                            num_frames=6, cache_only=False, progress=None,
-                           reuse=(), finish=None, keep_going=None):
+                           reuse=(), finish=None, keep_going=None, hold=None):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
+
+    `hold(frame)`, if given, runs on every freshly fetched frame after
+    `finish`, and what it returns is what the loop keeps, hands to `progress`
+    and returns in that frame's place -- how a caller that only wants the
+    finished picture turns each frame into one as it lands and lets the raster
+    go, instead of the loop holding every raster until the last one arrives.
+    It must keep the slot's stamp at [1]. Held `reuse` frames skip it.
 
     `keep_going()` is asked before every frame and inside every tile block
     (see _slider_fetch_tiles); once it says no, no frame starts, no tile
@@ -4704,6 +4848,11 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                 finish(fr)
             except Exception:                                # noqa: BLE001
                 pass            # an unblended frame still beats no frame
+        if fr is not None and hold is not None and not _cancelled(keep_going):
+            try:
+                fr = hold(fr)
+            except Exception:                                # noqa: BLE001
+                pass            # the raster itself is still a frame
         return fr
 
     def _fetch(ts):
@@ -5065,8 +5214,13 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
 
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6, cache_only=False,
-                                 progress=None, reuse=(), keep_going=None):
+                                 progress=None, reuse=(), keep_going=None,
+                                 hold=None):
     """fetch_map_imagery_loop with the same geometry blend, frame by frame.
+
+    `hold` as fetch_map_imagery_loop takes it, applied after the blend -- and
+    not at all when a Meteosat bird is blended in after the loop (below),
+    which needs every raster still in hand.
 
     `progress(done, total)` reports the PRIMARY bird's frames only. The
     blend birds behind it are a minority of the wait and counting them
@@ -5136,7 +5290,8 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                   progress=progress,
                                   reuse=reuse if len(ids) == 1 else (),
                                   finish=_finish if per_frame else None,
-                                  keep_going=keep_going)
+                                  keep_going=keep_going,
+                                  hold=None if after else hold)
     if not base or not after:
         return base
     h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
@@ -5506,8 +5661,17 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None, cache_only=False):
 
 
 def _eumetview_clamp(out_w, out_h):
-    """The WMS renders whatever size it is asked for; keep the ask sane."""
-    return int(max(16, min(2048, out_w))), int(max(16, min(2048, out_h)))
+    """The WMS renders whatever size it is asked for; keep the ask sane.
+
+    On the SLIDER half's rule first (_fit_raster at _MAP_MAX_PX, which is
+    fetch_slider_map's): the composite birds blend a Meteosat raster into a
+    GOES one pixel for pixel, and _blend_view_pair declines two grids that
+    differ, so a composite map past the ceiling would get one bird's coverage
+    instead of both. It also keeps the Meteosat maps' own frames to the size
+    every other bird's are (the 0-degree Africa view asked for 2.55 Mpx). The
+    per-side 2048 stays as the service's own limit."""
+    w, h = _fit_raster(out_w, out_h, _MAP_MAX_PX)
+    return min(2048, w), min(2048, h)
 
 
 def _eumetview_cfg_for(sat_id, product):
@@ -5569,6 +5733,15 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
     them -- which is when the imagery is actually from -- and the walk reaches
     back past `num_frames` slots to make the count up out of distinct ones.
 
+    DE-DUPLICATED AS THEY LAND, AND THE WALK STOPS WHEN IT HAS ENOUGH. The
+    reach used to be fetched whole -- min(2n, n + 12) full rasters held at once
+    before a single repeat was dropped, 60 of them for a 48-frame loop, about
+    600 MB on the Africa view -- with two more copies of each for its hash.
+    Slots now come back a few at a time, newest first, each one hashed and
+    folded in, and the walk ends once n + 1 distinct rasters are in hand: the
+    extra one is what proves the oldest kept frame's run of repeats is over,
+    so its stamp is still the earliest slot that served it.
+
     `keep_going` is asked before the anchor and before every older slot, and
     a loop it stops comes back [] (see fetch_map_imagery_loop). The anchor walk
     itself runs to the end once started."""
@@ -5584,8 +5757,19 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
         return []
     if anchor is None or _cancelled(keep_going):
         return []
-    arr, when, label = anchor
-    out = [(arr, when, label)]
+    # One entry per distinct raster, stamped with the earliest slot that served
+    # it.
+    best = {}
+
+    def _keep(a, w, lbl):
+        h = _rgb_digest(a)
+        prev = best.get(h)
+        if prev is None or w < prev[1]:
+            best[h] = (a, w, lbl)
+
+    when = anchor[1]
+    _keep(*anchor)
+    anchor = None
     if n > 1:
         step = _dt.timedelta(minutes=cfg[4])
         older = [when - step * i
@@ -5610,24 +5794,32 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
             return (a, w, lbl) if float((a[..., 3] > 0).mean()) >= floor else None
 
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(
-                max_workers=min(_EUMETVIEW_LOOP_WORKERS, len(older))) as pool:
-            out.extend(f for f in pool.map(_one, older) if f is not None)
+        batch = min(_EUMETVIEW_LOOP_WORKERS, len(older))
+        with ThreadPoolExecutor(max_workers=batch) as pool:
+            for i in range(0, len(older), batch):
+                if len(best) > n or _cancelled(keep_going):
+                    break
+                for f in pool.map(_one, older[i:i + batch]):
+                    if f is not None:
+                        _keep(*f)
         if _cancelled(keep_going):
             return []
 
-    # One entry per distinct raster, stamped with the earliest slot that served
-    # it, then the newest `n` of those.
-    import numpy as _np
-    best = {}
-    for a, w, lbl in out:
-        h = hashlib.md5(_np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
-        prev = best.get(h)
-        if prev is None or w < prev[1]:
-            best[h] = (a, w, lbl)
     picked = sorted(best.values(), key=lambda f: f[1])[-n:]
     return [(a, w.strftime("%Y-%m-%d %H:%M UTC"), lbl, missing)
             for a, w, lbl in picked]
+
+
+def _rgb_digest(a):
+    """md5 of an RGBA raster's color planes -- the same digest as hashing
+    `a[..., :3]` whole, fed a row at a time. The whole-raster version made a
+    contiguous copy of the three planes and then a bytes copy of that, two
+    full rasters per frame, to hash one."""
+    import numpy as _np
+    h = hashlib.md5()
+    for row in a[..., :3]:
+        h.update(_np.ascontiguousarray(row))
+    return h.hexdigest()
 
 
 def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None,
@@ -6887,6 +7079,13 @@ class _MapImageryMixin:
             self._img_token += 1
             token = self._img_token
             self._last_preview_at = time.monotonic()
+            # This build reads _num_frames when its worker runs, so it IS the
+            # deeper loop set_loop_shape banked while the panel was hidden.
+            # Left set, the banked ask outlived the build that answered it:
+            # warm() started the loop at the saved depth during boot, and the
+            # first show started the same loop again beside it -- two 48-frame
+            # builds on every launch with a saved depth other than 12.
+            self._loop_dirty = False
             self._set_caption(base=loading)
             sig = self._img_sig
 
@@ -7531,8 +7730,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         "  \u00b7  no GLM flashes in this window")
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
+            # The raster's own width, not the panel's: the fetches clamp what
+            # they warp (_MAP_MAX_PX, and a deep loop's _LOOP_BYTES), and the
+            # strip's number is what the drape was actually sampled at.
             return ([(panel, img)], cap,
-                    (f"{bird} \u00b7 {source}", ts, _res_note(ext, out_w)))
+                    (f"{bird} \u00b7 {source}", ts,
+                     _res_note(ext, arr.shape[1])))
 
         def _overlays(loop):
             """The overlay sets for a loop, fetched ONCE and handed to every
@@ -7546,8 +7749,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             """
             got = {"radar": (), "glm": None}
             if radar_on:
+                # On the grid the frames LANDED on: _alpha_over skips an
+                # overlay whose shape is not the frame's, and a clamped or
+                # budgeted loop is smaller than the panel.
+                oh, ow = (loop[-1][0].shape[:2]
+                          if loop and hasattr(loop[-1][0], "shape")
+                          else (out_h, out_w))
                 got["radar"] = tuple(fetch_mrms_overlay(
-                    ext, out_w, out_h,
+                    ext, ow, oh,
                     min(len(loop), self._RADAR_OVERLAY_FRAMES)))
             if glm_on:
                 newest = _ts_to_dt(loop[-1][1]) if loop else None
@@ -7557,6 +7766,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+            # A deep loop is warped smaller (see _LOOP_BYTES). The cache pass
+            # and the still come in at the same size, so every frame the
+            # player holds is on one grid.
+            lw, lh = _loop_raster(out_w, out_h, n_frames)
 
             def _wanted():
                 """Still the newest build of an open panel? Asked between
@@ -7566,6 +7779,21 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 _start_imagery). None back from here means exactly that."""
                 return (getattr(self, "_alive", True)
                         and token == getattr(self, "_img_token", None))
+
+            # EACH FRAME IS HELD ONCE. The panel only needs the finished
+            # picture, and until now every frame was held twice for the whole
+            # build -- the loop kept its raster until the last frame landed
+            # while _tick had already made the QImage from it -- and a
+            # composite built a third set at the end. With no overlay to add
+            # (MRMS and GLM are pulled once the loop is known, and need the
+            # rasters), a frame becomes its picture as it lands and the raster
+            # goes. Measured on 48 frames at the 2.3 Mpx index view: the build
+            # peaked 930 MB over where it started, and now 540, of which 445 is
+            # the loop the player keeps.
+            plain = not radar_on and not glm_on
+
+            def _hold(f):
+                return (_frame(*f), f[1], f[2], f[3])
 
             if not _wanted():
                 return None
@@ -7598,7 +7826,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # back itself (a held slot, see fetch_map_imagery_loop's `reuse`)
             # is kept as it stands.
             built, warm_loop, seeded = {}, [], {}
-            warm = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
+            warm = fetch_map_imagery_multi(ids, ext, lw, lh, product,
                                            cache_only=True, keep_going=_wanted)
             if warm is not None:
                 if hit is None:
@@ -7606,20 +7834,26 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     self._emit_imagery(
                         [(pairs, f"{cap}  \u00b7  refreshing\u2026", strip)],
                         "", token)
+                warm = None
                 cached = fetch_map_imagery_loop_multi(
-                    ids, ext, out_w, out_h, product, num_frames=n_frames,
+                    ids, ext, lw, lh, product, num_frames=n_frames,
                     cache_only=True, keep_going=_wanted)
                 if len(cached) > 1 and _wanted():
                     # Bare, like the still below: MRMS and GLM are network, and
                     # this is the pass that promised not to be.
-                    warm_loop = cached
                     for f in cached:
                         built[f[1]] = _frame(*f)
-                        seeded[f[1]] = f
+                        # A plain build keeps the seed's picture only: the
+                        # loop matches a held slot on its stamp, and the
+                        # finish reuses `built` (see `plain`).
+                        seed = (None,) + tuple(f[1:]) if plain else f
+                        seeded[f[1]] = seed
+                        warm_loop.append(seed)
                     out = [built[k] for k in sorted(built)]
                     pairs, cap, strip = out[-1]
                     out[-1] = (pairs, f"{cap}  \u00b7  refreshing\u2026", strip)
                     self._emit_imagery(out, "", token)
+                cached = out = None     # nothing here may pin the rasters
             # THE NEWEST FRAME FIRST, then the loop behind it. A 12-frame loop
             # is a dozen tile blocks off a shared public service -- half a
             # minute cold -- and waiting for all of them meant the map sat
@@ -7633,7 +7867,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 return None
             first = None
             if hit is None:
-                first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
+                first = fetch_map_imagery_multi(ids, ext, lw, lh, product,
                                                 keep_going=_wanted)
                 if first is not None and _wanted():
                     # Deliberately BARE. This still exists to get something on
@@ -7679,10 +7913,27 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             base_cap = (f"{bird} · "
                         f"{preview_product_label(ids[0], product)}")
             last_emit = [0.0]
+            # ONE TICK AT A TIME. _tick is the loop's progress callback and
+            # runs on its worker threads, up to four at once when their frames
+            # land together -- which they do, the first slots of a loop finish
+            # within milliseconds of each other. Unlocked, each worker saw the
+            # others' frames in `landed` before they were in `built` and built
+            # the same slot's QImage again (9 MB apiece at the index view, the
+            # extra copies thrown away), and each read `last_emit` before any
+            # of them wrote it, so several whole-loop drapes reached the GUI
+            # thread inside one _PARTIAL_EMIT_S. Held for a dict walk and at
+            # most a frame's QImage; the workers' wait is on the network.
+            tick_lock = threading.Lock()
 
             def _tick(done_n, total_n, landed):
                 if not _wanted():
                     return      # a superseded build builds no more pictures
+                with tick_lock:
+                    _tick_one(done_n, total_n, landed)
+
+            def _tick_one(done_n, total_n, landed):
+                if not _wanted():
+                    return
                 note = f"{base_cap}  ·  loading the loop… {done_n}/{total_n}"
                 if done_n == 1 or done_n == total_n:
                     print(f"[sector_map] loop {ids[0]} {product or 'default'}: "
@@ -7697,8 +7948,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         # whole loop (see _overlays), which cannot be done
                         # until the newest frame is known. The final drape
                         # below replaces these with the overlaid versions --
-                        # or reuses them verbatim when no overlay is on.
-                        built[f[1]] = _frame(*f)
+                        # or reuses them verbatim when no overlay is on. A
+                        # plain build's frame arrives as its picture already
+                        # (see `plain`).
+                        built[f[1]] = (f[0] if isinstance(f[0], tuple)
+                                       else _frame(*f))
                     # Either the live frame replaced its seed, or the loop
                     # held the seed itself and so vouched for it.
                     seeded.pop(f[1], None)
@@ -7725,11 +7979,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                            strip_l)
                 self._emit_imagery(out, "", token)
 
-            raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
+            raw_loop = fetch_map_imagery_loop_multi(ids, ext, lw, lh,
                                                     product, num_frames=n_frames,
                                                     progress=_tick,
                                                     reuse=warm_loop,
-                                                    keep_going=_wanted)
+                                                    keep_going=_wanted,
+                                                    hold=_hold if plain else None)
             if not _wanted():
                 return None     # before the overlays, which are network too
             if not raw_loop:
@@ -7739,30 +7994,34 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     return ([], "Live imagery unavailable right now.")
                 return [_frame(*first, **_overlays([first]))]
             ov = _overlays(raw_loop)
-            # REUSE ONLY WHAT IS STILL TRUE. _frame with no overlays is
-            # exactly what the partial passes already built, so a plain
-            # single-bird loop finishes as a dict lookup instead of 48 more
-            # QImage copies.
+            # REUSE ONLY WHAT IS STILL TRUE.
             #
-            # Not with a second bird, though. A SLIDER fill bird is blended
-            # before its frame reaches _tick, but `built` is also seeded from
-            # the cache-only pass, whose frames were blended out of whatever
-            # mates happened to be on disk -- and a Meteosat fill bird is only
-            # blended IN PLACE after the whole loop lands, while
-            # _qimage_from_array COPIES. Either way a partial-pass frame can be
-            # missing its second bird, and reusing it would ship the primary's
-            # unblended limb.
+            # A frame that came back as its picture (`_hold`) was made from
+            # the finished raster: after its SLIDER mate was blended in, with
+            # no overlay to add. It is the final frame as it stands, one bird
+            # or two -- which is what spares an East+West loop the third full
+            # set of QImages it used to be rebuilt into here.
             #
-            # And never a seed the live pass did not vouch for (see `seeded`):
-            # one still standing is a cache-pass frame, and a frame that did
-            # not come through _tick at all has nothing built for it. Those
-            # few are drawn from the loop's own frames instead.
-            if len(ids) == 1 and not radar_on and not glm_on:
-                frames_out = [built[f[1]]
-                              if f[1] in built and f[1] not in seeded
-                              else _frame(*f, **ov) for f in raw_loop]
-            else:
-                frames_out = [_frame(*f, **ov) for f in raw_loop]
+            # A seed the loop held (its raster already dropped) was vouched
+            # for by the loop itself, and its picture is in `built`.
+            #
+            # A frame still carrying its raster needs drawing unless a plain
+            # single-bird pass already drew exactly it: never a seed the live
+            # pass did not vouch for (see `seeded`), and never with a second
+            # bird, because a Meteosat fill bird is only blended IN PLACE
+            # after the whole loop lands, while _qimage_from_array COPIES, so
+            # a partial-pass picture would ship the primary's unblended limb.
+            frames_out = []
+            for f in raw_loop:
+                if isinstance(f[0], tuple):
+                    frames_out.append(f[0])
+                elif f[0] is None and f[1] in built:
+                    frames_out.append(built[f[1]])
+                elif (plain and len(ids) == 1 and f[1] in built
+                      and f[1] not in seeded):
+                    frames_out.append(built[f[1]])
+                elif f[0] is not None:
+                    frames_out.append(_frame(*f, **ov))
             if frames_out:
                 last = frames_out[-1]
                 self._cache_frame(want, last[0][0][1], last[1], last[2])
@@ -8392,6 +8651,14 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+
+            def _wanted():
+                """Still the newest build of an open panel? The same question
+                _mrms_loop and the satellite map ask (see _start_imagery),
+                handed down to every RainViewer frame and tile."""
+                return (getattr(self, "_alive", True)
+                        and token == getattr(self, "_img_token", None))
+
             # NOAA MRMS wherever the frame sits inside one of its mosaics --
             # the real 1 km composite on its own ~2-minute cadence. Everywhere
             # else (and on any failure) the worldwide RainViewer composite
@@ -8401,10 +8668,16 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             if mrms:
                 self._fill_insets(token)
                 return mrms
+            # An MRMS loop that was abandoned also comes back empty, and that
+            # is not a reason to go and fetch the whole world's instead.
+            if not _wanted():
+                return None
             rv_ident = "RainViewer Composite"
             have = {ts for ident, ts in prior if ident == rv_ident}
             mosaics = self._fetch_rv_mosaic_loop(ext, zoom, num_frames=n_frames,
-                                                 have=have)
+                                                 have=have, keep_going=_wanted)
+            if not _wanted():
+                return None
             if not mosaics:
                 return ([], "RainViewer returned no recent frames.")
             self._fill_insets(token)
@@ -8415,6 +8688,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                      f"rate ceiling at this width; drill in for the full loop)")
             frames_loop = []
             for lon_c, lat_c, rgba, ts in mosaics:
+                if not _wanted():
+                    return None     # no resample or QImage for a dead build
                 if rgba is None:
                     # Already on screen (see `have`); the caption is rebuilt
                     # so the short-loop note matches this fetch.
@@ -8544,7 +8819,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         return frames_loop
 
     @staticmethod
-    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6, have=()):
+    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6, have=(),
+                              keep_going=None):
         """Worker-thread helper: fetch recent `num_frames` RainViewer mosaics covering `extent` at `zoom`.
         Returns list of (lon_centres, lat_centres, rgba, ts_str) or [].
 
@@ -8556,10 +8832,20 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         A frame whose timestamp is in `have` is already on screen: it comes
         back as (None, None, None, ts) without a stitch.
+
+        `keep_going()` is asked before every frame and handed to every tile,
+        including the wait on radar_world's pacer. Once it says no, no tile is
+        requested and the loop comes back [] -- a loop cut short is not a
+        loop. Without it a superseded loop, sized to fill the minute's whole
+        budget by itself, went on spending that budget while the region the
+        reader clicked through to sat on "Loading" behind it for up to a
+        minute.
         """
         import datetime as _dt
         import numpy as _np
         import radar_world as _rw
+        if _cancelled(keep_going):
+            return []
         zoom, num_frames = _rw.loop_budget(extent, zoom, num_frames)
         man = _rw.fetch_manifest()
         host = man.get("host", "")
@@ -8569,18 +8855,21 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         recent = frames[-num_frames:]
         out = []
         for fr in recent:
+            if _cancelled(keep_going):
+                return []
             ts = _dt.datetime.fromtimestamp(
                 fr.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             if ts in have:
                 out.append((None, None, None, ts))
                 continue
             try:
-                lon_c, lat_c, rgba = _rw._stitch_tiles(host, fr["path"], extent, zoom)
+                lon_c, lat_c, rgba = _rw._stitch_tiles(host, fr["path"], extent,
+                                                       zoom, keep_going=keep_going)
                 out.append((_np.asarray(lon_c, dtype=float),
                             _np.asarray(lat_c, dtype=float), rgba, ts))
             except Exception:
                 pass
-        return out
+        return [] if _cancelled(keep_going) else out
 
     def _fill_insets(self, token):
         """Drape the OCONUS insets (Alaska / Hawaii / PR / Guam), each from its
@@ -10052,12 +10341,17 @@ class NexradSiteMapDialog(_BaseMapDialog):
     wants_generate_chk = False
     wants_loop_dials = False
 
+    # Every site in nexrad_sites has to sit inside one of these, or the map
+    # cannot reach it: _region_of falls back to CONUS and the dot is never
+    # drawn. Alaska runs east to -129 for the panhandle (PACG Sitka is at
+    # -135.5), and the two USFK radars on the Level III feed need Korea.
     REGIONS = {
         "CONUS": (-126.0, -65.0, 23.0, 50.5),
-        "Alaska": (-170.0, -140.0, 53.0, 67.5),
+        "Alaska": (-170.0, -129.0, 53.0, 67.5),
         "Hawaii": (-161.5, -153.5, 18.0, 23.0),
         "Puerto Rico": (-69.0, -63.5, 16.5, 20.0),
         "Guam": (142.5, 147.0, 11.5, 15.5),
+        "Korea": (124.0, 130.0, 33.0, 39.0),
     }
 
     def __init__(self, parent=None, current=None):
