@@ -1998,7 +1998,7 @@ def fetch_and_plot_gdot_urban_areas(ax):
                 ring = poly_coords[0]
                 poly_patch = mpatches.Polygon(ring, closed=True, transform=ccrs.PlateCarree(),
                                               facecolor=face_color, edgecolor='none', 
-                                              alpha=alpha_val, zorder=z_order)
+                                              alpha=alpha_val, zorder=z_order, gid=fb_statekey.URBAN_GID)
                 ax.add_patch(poly_patch)
                 count += 1
             except Exception: continue
@@ -2386,7 +2386,9 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
 
     flight_handles = [mlines.Line2D([], [], color=c, marker='o', ls='None', ms=12, mec='black', mfc=c, label=l) for l, c in [('VFR (Clear)', '#00FF00'), ('MVFR (Marginal)', '#0000FF'), ('IFR (Low Clouds/Vis)', '#FF0000'), ('LIFR (Very Low)', '#FF00FF')]]
     flight_handles.append(mlines.Line2D([], [], color='black', marker='>', ls='None', ms=12, mec='black', mfc='black', label='Wind Direction'))
-    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55, label='Urban Area')]
+    legend_handles = [mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='red', mew=2.0, ms=8, ls='None', label='Temperature'), mlines.Line2D([], [], color='black', marker='o', mfc='white', mec='#1E90FF', mew=2.0, ms=8, ls='None', label='Precip %'), mlines.Line2D([], [], color='blue', lw=2.5, label='Cold Front', path_effects=[ColdFront(size=6, spacing=1.0)]), mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=6, spacing=1.0)]), fb_statekey.urban_area_handle(ax)]
+    # No urban footprint on this map (every state but Georgia today), no swatch.
+    legend_handles = [h for h in legend_handles if h is not None]
 
     # Both keys are PLATE furniture now, not map furniture: a strip under the
     # frame, map-wide, entries laid across it (see fb_statekey). The room was

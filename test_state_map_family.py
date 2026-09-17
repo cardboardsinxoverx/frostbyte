@@ -190,3 +190,58 @@ def test_a_forecast_map_still_records_lost_wind_barbs(fname):
     names = [c.args[0].value for c in ast.walk(fn)
              if _call_name(c) in _NOTES and c.args and isinstance(c.args[0], ast.Constant)]
     assert names.count("wind barbs (forecast map)") == 1, (fname, names)
+
+
+# ---------------------------------------------------------------------------
+# The key names the urban footprint only on a map that drew one     (a48c3ed5)
+# ---------------------------------------------------------------------------
+SHARED_CHARTS = ["state_md.py", "state_ero.py", "state_flightcat.py"]
+
+
+@pytest.mark.parametrize("fname", FAMILY + SHARED_CHARTS)
+def test_no_key_hard_codes_an_urban_area_swatch(fname):
+    """GDOT's urban layer is Georgia-only; the other 23 states return before
+    drawing it, yet every key carried an 'Urban Area' swatch -- on a quiet day
+    the WV hazard map's key was that one entry, for shading nowhere on the map.
+    A key gets the swatch from fb_statekey.urban_area_handle(ax), which asks the
+    map."""
+    hard = [c.lineno for c in ast.walk(_tree(fname))
+            if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "Patch"
+            and any(k.arg == "label" and isinstance(k.value, ast.Constant)
+                    and k.value.value == "Urban Area" for k in c.keywords)]
+    assert not hard, f"{fname}: 'Urban Area' swatch built unconditionally at {hard}"
+
+
+@pytest.mark.parametrize("fname", WX + FCST)
+def test_the_urban_layer_tags_what_it_draws(fname):
+    """urban_area_handle finds the footprint by its gid, so the layer that draws
+    it has to set one -- including the 23 copies that return before drawing, so
+    wiring a real layer back in does not silently lose the key entry."""
+    fn = _function(_tree(fname), "fetch_and_plot_gdot_urban_areas")
+    polys = [c for c in ast.walk(fn)
+             if isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "Polygon"]
+    assert polys, f"{fname}: no urban footprint patch found"
+    for c in polys:
+        gid = [k for k in c.keywords if k.arg == "gid"]
+        assert gid and ast.unparse(gid[0].value) == "fb_statekey.URBAN_GID", (
+            f"{fname}:{c.lineno} draws an urban footprint the key cannot see")
+
+
+def test_urban_area_handle_answers_from_what_the_map_drew():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.patches as mpatches
+    import matplotlib.pyplot as plt
+
+    import fb_statekey
+
+    fig, ax = plt.subplots()
+    try:
+        ax.add_patch(mpatches.Polygon([(0, 0), (1, 0), (1, 1)], gid="something-else"))
+        assert fb_statekey.urban_area_handle(ax) is None
+        ax.add_patch(mpatches.Polygon([(0, 0), (1, 0), (0, 1)],
+                                      gid=fb_statekey.URBAN_GID))
+        handle = fb_statekey.urban_area_handle(ax)
+        assert handle is not None and handle.get_label() == "Urban Area"
+    finally:
+        plt.close(fig)

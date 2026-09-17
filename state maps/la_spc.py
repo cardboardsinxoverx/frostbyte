@@ -90,8 +90,10 @@ def generate_la_spc_map(day=1):
     # use): once the key is a strip under the map, a second plate on the map is
     # the very thing the strip exists to get rid of. Last entry, after the risk
     # categories, so it reads as base geography and not as another risk tier.
-    handles.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
-                                  lw=0.6, alpha=0.55, label='Urban Area'))
+    # ...and only when the base map drew an urban footprint to name.
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        handles.append(_urban)
 
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(handles, title=f"SPC Risk Categories · Day {day}",

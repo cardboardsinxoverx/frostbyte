@@ -541,10 +541,14 @@ def generate_co_wwa_map(kind='conv'):
     # quiet days, which is most days -- so the corner the band was built to free
     # was occupied nearly all the time anyway. On a quiet day the band now
     # carries the one entry, and the title follows suit: "Active Hazards" over a
-    # lone Urban Area swatch would be naming the wrong thing.
+    # lone Urban Area swatch would be naming the wrong thing. The swatch is there
+    # only when the base map drew an urban footprint (Georgia's GDOT layer is the
+    # only source today); a quiet day elsewhere has no band rather than a key
+    # for shading that is nowhere on the map.
     key_handles = sorted(alert_handles.values(), key=lambda x: x.get_label())
-    key_handles.append(mpatches.Patch(facecolor='#111111', edgecolor='#555555',
-                                      lw=0.6, alpha=0.55, label='Urban Area'))
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        key_handles.append(_urban)
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(key_handles,
                             title="Active Hazards" if alert_handles else "Map Key",

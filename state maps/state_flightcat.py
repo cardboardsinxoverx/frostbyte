@@ -258,8 +258,10 @@ def generate_state_flightcat(state, kind="vis"):
     key_handles = [mpatches.Patch(facecolor=color, edgecolor="black",
                                   label=f"{name}  ({rng})")
                    for name, rng, color in ladder.cats]
-    key_handles.append(mpatches.Patch(facecolor="#111111", edgecolor="#555555",
-                                      lw=0.6, alpha=0.55, label="Urban Area"))
+    # The swatch only when the base map drew an urban footprint to name.
+    _urban = fb_statekey.urban_area_handle(ax)
+    if _urban is not None:
+        key_handles.append(_urban)
     fb_statekey.draw_key_bands(fig, ax, [
         fb_statekey.KeySpec(key_handles, title=ladder.key_title,
                             rows=fb_statekey.MD_ROWS[0], fontsize=11,

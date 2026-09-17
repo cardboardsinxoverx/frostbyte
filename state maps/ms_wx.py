@@ -3699,7 +3699,7 @@ def fetch_and_plot_gdot_urban_areas(ax):
                     facecolor=face_color, 
                     edgecolor='none', 
                     alpha=alpha_val,
-                    zorder=z_order  
+                    zorder=z_order, gid=fb_statekey.URBAN_GID  
                 )
                 ax.add_patch(poly_patch)
                 count += 1
@@ -3904,8 +3904,9 @@ def add_urban_area_legend(ax, loc='lower right', bbox_to_anchor=(0.995, 0.02)):
     """
     try:
         from matplotlib.legend import Legend as _MplLegend
-        handle = mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6,
-                                alpha=0.55, label='Urban Area')
+        handle = fb_statekey.urban_area_handle(ax)
+        if handle is None:          # no footprint on this map: nothing to name
+            return None
         # Built directly rather than via ax.legend(): that setter would re-point
         # ax.legend_ (evicting whatever the caller made) AND, once add_artist'd,
         # draw the plate twice -- compositing framealpha/alpha over itself, so a
@@ -4908,12 +4909,10 @@ def generate_mississippi_weather_map():
         mlines.Line2D([], [], color='black', marker='|', ls='None', ms=10, mew=2, label='Wind Barb (RTMA)',
                       path_effects=[pe.withStroke(linewidth=3.4, foreground='#00BFFF'), pe.Normal()]),
         mpatches.Patch(color=MAJOR_ROAD_COLOR, label='Major Highway', alpha=0.7),
-        # Base-geography swatch for the GDOT/Census urban-area footprint that
-        # tints the terrain under the cities (zorder 0.6). Drawn here a touch
-        # denser than on the map (0.55 vs 0.35) so it still reads as a dark
-        # footprint against the white legend plate instead of washing out.
-        mpatches.Patch(facecolor='#111111', edgecolor='#555555', lw=0.6, alpha=0.55,
-                       label='Urban Area'),
+        # Base-geography swatch for the urban-area footprint that tints the
+        # terrain under the cities (zorder 0.6) -- None on a map that drew no
+        # footprint (every state but Georgia today), and dropped below.
+        fb_statekey.urban_area_handle(ax),
         
         # size/spacing tuned for the slimmed key's short (1.5) handles — at
         # size=6/spacing=1.0 no front symbol fits and they render as plain lines.
@@ -4921,6 +4920,7 @@ def generate_mississippi_weather_map():
         mlines.Line2D([], [], color='red', lw=2.5, label='Warm Front', path_effects=[WarmFront(size=5, spacing=0.5)]),
         mlines.Line2D([], [], color='purple', lw=2.5, label='Occluded Front', path_effects=[OccludedFront(size=5, spacing=0.5)]),
     ]
+    legend_handles = [h for h in legend_handles if h is not None]
 
     # SPC risk legend now lives on the dedicated ga_spc.py map.
 
