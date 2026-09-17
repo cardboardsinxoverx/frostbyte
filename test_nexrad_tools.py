@@ -73,6 +73,22 @@ def test_parse_warning_reads_the_cod_columns():
     assert nt.parse_warning(_feature(event="Heat Advisory")) is None
 
 
+def test_the_issuing_office_is_its_real_icao_id():
+    """'Issued by' was K + the AWIPS node for every office, so a Flash Flood
+    Warning from Anchorage read KAFC -- an office that does not exist -- beside
+    PAHG and PAIH radar buttons. Same for Fairbanks, Juneau, Honolulu, San
+    Juan, Guam and Pago Pago."""
+    for awips, office in (("TORPAH", "KPAH"), ("FFWAFC", "PAFC"),
+                          ("FFWAFG", "PAFG"), ("SVRAJK", "PAJK"),
+                          ("FFWHFO", "PHFO"), ("FFWSJU", "TJSJ"),
+                          ("FFWGUM", "PGUM"), ("FFWPPG", "NSTU")):
+        got = nt.parse_warning(_feature(AWIPSidentifier=[awips]))
+        assert got["office"] == office, awips
+    # no AWIPS id at all: the sender's own name
+    got = nt.parse_warning(_feature(AWIPSidentifier=[]))
+    assert got["office"] == "NWS Paducah KY"
+
+
 def test_active_warnings_sorts_tornadoes_first_and_says_when_the_feed_is_down(
         monkeypatch):
     import requests

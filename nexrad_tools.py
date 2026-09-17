@@ -233,6 +233,22 @@ def _utc(s):
         return None
 
 
+# The warning offices whose ICAO id is not K + their three-letter AWIPS
+# node: Alaska, Hawaii, Puerto Rico, Guam and American Samoa. (San Juan is
+# TJSJ, not a letter in front of SJU, so a prefix rule cannot do it.)
+_OFFICE_ICAO = {"AFC": "PAFC", "AFG": "PAFG", "AJK": "PAJK", "HFO": "PHFO",
+                "SJU": "TJSJ", "GUM": "PGUM", "PPG": "NSTU"}
+
+
+def office_icao(node):
+    """The issuing office's ICAO id from its three-letter AWIPS node
+    ('LOT' -> 'KLOT', 'AFC' -> 'PAFC'), or "" for none."""
+    node = str(node or "").strip().upper()
+    if not node:
+        return ""
+    return _OFFICE_ICAO.get(node, "K" + node)
+
+
 def parse_warning(feature):
     """One alerts-API feature -> the row the warnings table shows, or None
     for anything that is not one of WARNING_EVENTS."""
@@ -257,7 +273,7 @@ def parse_warning(feature):
         "hail": f"{hail} in" if hail and hail[0].isdigit() else hail,
         "wind": wind.upper() if wind else "",
         "radars": radars_for(ring),
-        "office": ("K" + sender) if sender else (p.get("senderName") or ""),
+        "office": office_icao(sender) or (p.get("senderName") or ""),
         "sender": p.get("senderName") or "",
         "issued": _utc(p.get("sent") or p.get("effective")),
         "expires": _utc(p.get("expires") or p.get("ends")),
