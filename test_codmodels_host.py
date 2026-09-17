@@ -721,7 +721,7 @@ def test_the_run_stamp_comes_from_the_card_or_the_sidecar(host, tmp_path):
                    "run": "2026091612"}, f)
     owner.warm = {"hours": frames, "skip": set(), "fps": 8, "age": 1}
     st = mb.payload()
-    assert st["run_stamp"] == "2026091612" and st["run_label"] == "16 Sep 12Z", \
+    assert st["run_stamp"] == "2026091612", \
         "'Latest' must still say which cycle it turned out to be"
     assert st["geo"]["native"] == [8, 6]
     # the run the index holds (the engine's ANIM_RUN) outranks the sidecar

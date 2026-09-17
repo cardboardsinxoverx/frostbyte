@@ -744,7 +744,30 @@ function syncHourUI() {
   tb.classList.toggle("empty", bh.length === 0);
   tb.classList.toggle("incomplete", bh.length > 0 && bh.length < hours().length - (S.skip || []).length);
   var gh = $("genhour");
-  if (gh && S.mode === "Forecast") gh.textContent = cur == null ? "Generate this hour" : "Generate F" + lab + " as a file";
+  if (gh && S.mode === "Forecast") genHourLabel(gh, lab);
+}
+/* Generate names the hour it makes. With an hour on screen that is the
+   hour. With none (nothing of this fan built yet) the host makes whatever
+   the Products card's hidden F-hr box holds — F024 by default, or a list
+   typed there weeks ago — so the button says THAT, and with nothing usable
+   there it does not offer to make anything. */
+function genHourLabel(gh, lab) {
+  var tip = "Make this hour as a file — it lands on the Preview tab, styled per the Saved look dropdown.";
+  gh.disabled = false;
+  if (cur != null) { gh.textContent = "Generate F" + lab + " as a file"; gh.title = tip; return; }
+  var hrs = String((S.output || {}).fhr || "").split(",").map(function (t) { return t.trim(); })
+      .filter(function (t) { return /^\d+$/.test(t); });
+  if (hrs.length === 1) {
+    gh.textContent = "Generate F" + pad3(hrs[0]) + " as a file";
+    gh.title = tip;
+  } else if (hrs.length > 1) {
+    gh.textContent = "Generate " + hrs.length + " hours as files";
+    gh.title = hrs.map(function (h) { return "F" + pad3(h); }).join(", ") + " — each lands on the Preview tab.";
+  } else {
+    gh.textContent = "Generate this hour";
+    gh.title = "No hour is on screen — pick a built hour in the grid first.";
+    gh.disabled = true;
+  }
 }
 /* The incomplete warning is COD's ten-second pulse. Re-armed by removing
    the class for a frame and putting it back, so every landed piece says
@@ -1079,6 +1102,7 @@ function buildGrid() {
   if (S.mode !== "Forecast") {
     host.style.display = "none"; fc.style.display = "none"; gl.style.display = "none";
     $("genhour").textContent = "Generate";
+    $("genhour").disabled = false;
     $("why").textContent = "";
     return;
   }

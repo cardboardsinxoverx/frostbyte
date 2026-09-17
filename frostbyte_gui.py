@@ -7664,9 +7664,6 @@ class ElidedLabel(QLabel):
         self.setToolTip(self._full)
         self._repaint_elided()
 
-    def fullText(self):                                        # noqa: N802
-        return self._full
-
     def resizeEvent(self, ev):                                 # noqa: N802
         super().resizeEvent(ev)
         self._repaint_elided()
@@ -11919,23 +11916,6 @@ class WeatherLauncherApp(QMainWindow):
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
 
-    def _preview_avail(self):
-        """Usable (w, h) inside the preview frame; falls back to the window size
-        minus fixed chrome when the frame isn't laid out yet."""
-        try:
-            w, h = self.preview_area.width(), self.preview_area.height()
-            if w > 80 and h > 80:
-                return max(w - 20, 300), max(h - 20, 300)
-        except Exception:
-            pass
-        try:
-            tw, th = self.width(), self.height()
-            if tw > 400 and th > 400:
-                return max(tw - 60, 300), max(th - 360, 300)
-        except Exception:
-            pass
-        return 1200, 650
-
     def _preview_reset(self):
         # A new job STARTING must not wipe results already in the deck — that
         # was the old single-pane clobber. Only show the placeholder when the
@@ -15702,20 +15682,6 @@ class WeatherLauncherApp(QMainWindow):
                "where it is; Browse keeps the globe.")
         self._tab_pages["Regional Maps"] = content
 
-    def on_open_map_window(self):
-        """Bring the browser up wherever it currently is -- in its tab, or in
-        the window it was popped out into."""
-        panel = getattr(self, "_meso", None)
-        if panel is None:
-            self._goto_meso_browse()
-            return
-        if panel.popped_out:
-            panel.show()
-            panel.raise_()
-            panel.activateWindow()
-        else:
-            self._goto_meso_browse()
-
     def _goto_meso_browse(self):
         """The Mesoanalysis tab with its Browse view frontmost — what every
         'open the map browser' entry point means, whichever sub-tab was up."""
@@ -17994,9 +17960,6 @@ class WeatherLauncherApp(QMainWindow):
         # forecast sites are FAA codes like 2I0, 8V7 or K13K — but require at
         # least one letter so a bare number never reads as a station.
         return bool(re.match(r'^(?=.*[A-Z])[A-Z0-9]{3,4}$', icao.upper()))
-
-    def validate_lat_lon(self, loc_str):
-        return bool(re.match(r'^-?\d+(\.\d+)?, *-?\d+(\.\d+)?$', loc_str.strip()))
 
     def validate_cross_section_loc(self, loc_str):
         loc_str = loc_str.strip()

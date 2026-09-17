@@ -1472,7 +1472,7 @@ def test_the_run_picker_pins_a_cycle_and_changes_the_recipe(page):
     cmd = spec["command"]
     assert cmd[cmd.index("--run") + 1] == "2026091506"
     st = mb.payload()
-    assert st["run_stamp"] == "2026091506" and st["run_label"] == "15 Sep 06Z"
+    assert st["run_stamp"] == "2026091506"
     win.fcst_run.setCurrentText("Latest")
 
 

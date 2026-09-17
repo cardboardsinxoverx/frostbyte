@@ -288,7 +288,6 @@ class ModelBrowser(QWidget):
                 if isinstance(note, (tuple, list)):
                     note = " ".join(str(x) for x in note)
                 out.append({"group": group, "name": name,
-                            "max": int(known.get(name, 384) or 384),
                             "note": (f"F{int(known.get(name, 384)):03d}"
                                      if known else ""),
                             "tip": str(note)})
@@ -338,19 +337,6 @@ class ModelBrowser(QWidget):
         items = [cb.itemText(i) for i in range(cb.count())]
         return ([{"label": lab, "key": lab} for lab in items],
                 cb.currentText(), caption)
-
-    @staticmethod
-    def _run_label(stamp):
-        """'16 Sep 12Z' off a YYYYMMDDHH cycle stamp, or ''."""
-        s = str(stamp or "")
-        if len(s) < 10 or not s[:10].isdigit():
-            return ""
-        from datetime import datetime
-        try:
-            d = datetime.strptime(s[:10], "%Y%m%d%H")
-        except ValueError:
-            return ""
-        return f"{d:%d %b %HZ}"
 
     def _rota(self, spec, hours, building):
         """What the rota is doing about this fan, in one word and one
@@ -479,14 +465,15 @@ class ModelBrowser(QWidget):
             "step": (step_cb.currentText() if step_cb is not None else "6"),
             "steps": list(STEPS), "window": window, "max_hour": max_hour,
             "geo": geo_,
-            "run_stamp": run_stamp, "run_label": self._run_label(run_stamp),
-            "label": (spec or {}).get("label", "") if spec else product,
+            "run_stamp": run_stamp,
             "why": why if (self._mode == "Forecast" and spec is None) else "",
             "building": building, "rota": rota, "rota_hint": rota_hint,
             "fan_enabled": bool(getattr(owner, "fan_prebuild_enabled", False)),
             "fronts": {"on": bool(fronts_cb.isChecked()) if fronts_cb is not None else False,
                        "enabled": bool(fronts_cb is not None and fcst_code == "CONUS"
                                        and "MSLP" in product)},
+            # what Generate makes when no hour is on screen: the card's F-hr
+            # box, which the page names on the button rather than hiding
             "output": {"mode": ("still" if still is None or still.isChecked() else "fan"),
                        "fhr": (fhr.text() if fhr is not None else "")},
             "empty": ("No hour of this fan is built yet — ↻ Build renders "
@@ -1220,13 +1207,6 @@ class ModelBrowser(QWidget):
         except Exception as e:                                # noqa: BLE001
             self._say(f"⚠ Could not save F{h:03d} — {e}")
         self.refresh()
-
-    def show_hour(self, h):
-        """Put the page on an hour from the Qt side (the launcher, a test).
-        The page ignores an hour that is not built, as it always did."""
-        if h in self._frames:
-            self._hour = h
-            self._run_js(f"window.FB_SHOW && FB_SHOW({int(h)});")
 
     def _build_fan(self):
         """Ask the rota for the NEXT PIECE of this fan now, through the

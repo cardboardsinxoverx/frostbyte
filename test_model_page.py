@@ -67,7 +67,7 @@ def _state(**over):
         "max_hour": 384,
         "geo": {"axes_px": [100, 50, 3500, 2250], "extent": [-130.0, -60.0, 20.0, 55.0],
                 "native": [3600, 2304]},
-        "run_stamp": "", "run_label": "", "label": "x", "building": "",
+        "run_stamp": "", "building": "",
         "rota": "idle", "rota_hint": "", "why": "",
         "fan_enabled": True, "fronts": {"on": False, "enabled": True},
         "output": {"mode": "fan", "fhr": "0"},
@@ -162,7 +162,7 @@ def test_the_grid_header_names_the_cycle_cods_way(page, tmp_path):
     """COD's header cell reads 'MM/DD/YYYY HHZ MODEL'. The stamp comes from
     the card when a cycle is pinned and from the engine's sidecars otherwise,
     so 'Latest' still says which run it turned out to be."""
-    st = _state(run_stamp="2026091606", run_label="16 Sep 06Z")
+    st = _state(run_stamp="2026091606")
     got = _run(page, """
       W.FB_SET(NEXT);
       console.log(JSON.stringify({head: E('hourhead').textContent}));
@@ -312,6 +312,33 @@ def test_the_rate_ladder_is_cods_minus_the_two_rungs_nobody_can_see(page, tmp_pa
     assert got["seen"][-1] == 500
     assert got["flash"] == "500ms"
     assert got["on"], "the settings panel does not show the rate in force"
+
+
+def test_generate_with_no_hour_on_screen_names_the_hour_it_makes(page, tmp_path):
+    """With nothing of the fan built there is no hour on screen, and 'Generate
+    this hour' made whatever the Products card's hidden F-hr box held — F024
+    by default, or a list typed there weeks ago — with nothing on the page
+    saying so. The button names it, and offers nothing when the box is empty."""
+    none = dict(built={}, output={"mode": "fan", "fhr": "24"})
+    got = _run(page, """
+      const g = () => ({text: r.el('genhour').textContent, off: !!r.el('genhour').disabled});
+      W.FB_SET(Object.assign({}, NEXT, NEXT.none)); events();
+      const one = g();
+      r.el('genhour').dispatch('click', {});
+      const ev = events();
+      W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: '0, 24,48'}}));
+      const many = g();
+      W.FB_SET(Object.assign({}, NEXT, NEXT.none, {output: {mode: 'fan', fhr: ''}}));
+      const empty = g();
+      W.FB_SET(Object.assign({}, NEXT, {output: {mode: 'fan', fhr: ''}}));
+      const built = g();
+      console.log(JSON.stringify({one, ev, many, empty, built, hour: S().hour}));
+    """, tmp_path, next_state=dict(_state(), none=none))
+    assert got["one"] == {"text": "Generate F024 as a file", "off": False}
+    assert got["ev"] == [{"kind": "generate", "what": "still", "hour": None}]
+    assert got["many"] == {"text": "Generate 3 hours as files", "off": False}
+    assert got["empty"]["off"] is True, "offered to make an hour it cannot name"
+    assert got["built"] == {"text": "Generate F000 as a file", "off": False} and got["hour"] == 0
 
 
 def test_play_with_fewer_than_two_built_hours_refuses(page, tmp_path):
