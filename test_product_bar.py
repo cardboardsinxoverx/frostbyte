@@ -1002,6 +1002,42 @@ def test_save_this_frame_keeps_one_hour_where_it_can_be_found(tmp_path,
     assert os.path.dirname(dest) == str(kept.parent)
 
 
+def test_save_this_frame_on_an_unlabeled_loop_is_named_for_the_frame():
+    """A loop whose labels were declined shows "2/3" on the bar. That is bar
+    text: handed to the keeper it was stripped to "…_23.png", which reads as
+    nothing. No label goes over, so the keeper uses the frame's own name."""
+    from PyQt6.QtGui import QImage
+    import tempfile
+    d = tempfile.mkdtemp()
+    for i in range(3):
+        img = QImage(8, 8, QImage.Format.Format_RGB32)
+        img.fill(0x202020)
+        assert img.save(os.path.join(d, f"frame_{i:03d}.png"))
+    asked = []
+
+    class _Owner:
+        def _keep_anim_frame(self, path, label=""):
+            asked.append((os.path.basename(path), label))
+            return os.path.join(d, "kept.png")
+
+        def _flash_status(self, *_a, **_k):
+            pass
+
+    w = G.AnimPlayer(_Owner())
+    assert w.load(d, fps=5, autoplay=False) is not False
+    w.scrub.setValue(1)
+    assert w.frame_label(1) == "2/3"              # the bar still counts
+    w.keep_frame()
+    assert asked == [("frame_001.png", "")], asked
+
+    # A labeled loop still sends the hour.
+    asked.clear()
+    w.load(d, fps=5, autoplay=False, labels=("F000", "F006", "F012"))
+    w.scrub.setValue(2)
+    w.keep_frame()
+    assert asked == [("frame_002.png", "F012")], asked
+
+
 def test_the_browse_door_says_what_it_is_for():
     """The control was named after its by-product. The MP4 is one of the
     things a range run makes; the other is the stack you slide through, which

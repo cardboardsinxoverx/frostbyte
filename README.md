@@ -80,11 +80,11 @@ and **Output tree** opens the whole output folder.
 station, level, model, region, switches — under a name, and put it all back in
 one click.
 
-**Scheduled batches** (Settings → Scheduled batches) go further: run a product
-the way you want it, add that run to a batch, give the batch a time, and your
-machine renders the whole set daily with nobody at the keyboard. Results land in
-the normal output folder and you get a notification when it's done. The same
-batches run from a terminal:
+**Scheduled batches** (Settings → System → Scheduled batches) go further: run a
+product the way you want it, add that run to a batch, give the batch a time, and
+your machine renders the whole set daily with nobody at the keyboard. Results
+land in the normal output folder and you get a notification when it's done. The
+same batches run from a terminal:
 
 ```bash
 python fb_batch.py --batch "Morning brief"
@@ -96,10 +96,10 @@ run it sleeps through is skipped, not deferred.
 
 ## Reporting a problem
 
-**Settings → Export diagnostics** collects your version, this machine's setup,
-and the logs of the jobs open in the app into one zip. API keys are replaced
-with a note that a key was present. Nothing is uploaded — you choose where the
-file goes and who sees it.
+**Settings → System → Export diagnostics** collects your version, this machine's
+setup, and the logs of the jobs open in the app into one zip. API keys are
+replaced with a note that a key was present. Nothing is uploaded — you choose
+where the file goes and who sees it.
 
 ## Known issues (beta)
 

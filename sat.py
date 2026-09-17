@@ -1156,36 +1156,12 @@ def resource_path(*parts):
     """Absolute path to a bundled asset, working both in dev and when frozen."""
     return os.path.join(_resource_dir(), *parts)
 
-def _writable_data_dir(app="frostbyte"):
-    """A per-user WRITABLE dir for caches/outputs (never inside a read-only bundle)."""
-    if sys.platform.startswith("win"):
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    elif sys.platform == "darwin":
-        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
-    d = os.path.join(base, app)
-    try:
-        os.makedirs(d, exist_ok=True)
-    except OSError:
-        d = os.path.abspath(".")  # last-ditch fallback
-    return d
-
-# Point cartopy's Natural Earth downloads at a writable cache *when frozen*, so
-# first-run feature fetches succeed even if the app is installed read-only. In
-# normal dev runs we leave cartopy's default cache alone (so your already-
-# downloaded data keeps working with no re-download). If you pre-bundle the data
-# in a 'cartopy_data' folder beside the app, cartopy uses it with no network.
-if getattr(sys, 'frozen', False):
-    try:
-        _CARTOPY_CACHE = os.path.join(_writable_data_dir(), "cartopy")
-        os.makedirs(_CARTOPY_CACHE, exist_ok=True)
-        cartopy.config['data_dir'] = _CARTOPY_CACHE
-        _BUNDLED_NE = resource_path('cartopy_data')
-        if os.path.isdir(_BUNDLED_NE):
-            cartopy.config['pre_existing_data_dir'] = _BUNDLED_NE
-    except Exception as e:
-        logging.warning(f"Could not configure cartopy cache dir: {e}")
+# Natural Earth is configured for EVERY process in cartopy_userconfig.py, not
+# here: a 'cartopy_data' folder shipped beside the app is used before any
+# download, and downloads land whole even with several lanes fetching the same
+# set on a first launch. This used to be a sat.py-only block that ran only in
+# a PyInstaller build, which the micromamba installers are not. cartopy's own
+# data_dir (~/.local/share/cartopy) is per-user and writable everywhere.
 
 # Archived plots go to the shared dated per-product folder --
 # <OUTPUT_DIR>/sat/<YYYYMMDD>/ -- which is where the GUI already sends animation

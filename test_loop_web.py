@@ -294,3 +294,54 @@ def test_ab_blink_needs_two_marks_and_then_alternates(page, tmp_path):
     assert got["lab"] == "A 2 · B 5"
     assert got["seen"] == [1, 4, 1, 4, 1], got["seen"]
     assert got["rate"] > 200, "blinking at the loop's fps is a strobe, not a comparison"
+
+
+_LIVE_TIMERS = """
+  // The harness's clearInterval forgets nothing; count the live timers here.
+  const live = new Set();
+  global.setInterval = (f, ms) => { const id = __timers.push({f, ms}); live.add(id); return id; };
+  global.clearInterval = (id) => { live.delete(id); };
+"""
+
+
+def test_blink_off_while_paused_stays_paused(page, tmp_path):
+    """Blink on, pause to study a frame, blink off: the loop used to start
+    moving again under a button still reading "▶ Play"."""
+    got = _run(page, _LIVE_TIMERS + """
+      __els['btn-play'].fire('click');                 // pause the startup loop
+      __els.scrub.value = 1; __els.scrub.fire('input');
+      __els['set-a'].fire('click');
+      __els.scrub.value = 3; __els.scrub.fire('input');
+      __els['set-b'].fire('click');
+      const key = (k) => global._h.keydown({key: k, preventDefault() {}});
+      key('k');                                        // blink on: plays
+      const blinkingLive = live.size;
+      key(' ');                                        // pause on a frame
+      const frame = +__els.scrub.value;
+      key('k');                                        // blink off
+      console.log(JSON.stringify({
+        blinkingLive, live: live.size, frame, after: +__els.scrub.value,
+        btn: __els['btn-play'].textContent}));
+    """, tmp_path)
+    assert got["blinkingLive"] == 1
+    assert got["btn"] == "▶ Play"
+    assert got["live"] == 0, "a timer is running under a paused button"
+    assert got["after"] == got["frame"]
+
+
+def test_blink_on_while_playing_blinks_at_the_blink_rate(page, tmp_path):
+    """play() returns early when already playing, so turning blink on during
+    playback kept the loop's own fps -- a strobe, not a comparison."""
+    got = _run(page, _LIVE_TIMERS + """
+      const key = (k) => global._h.keydown({key: k, preventDefault() {}});
+      key('a');                                        // A = the first frame, still playing
+      __timers[0].f();                                 // the loop moves on
+      key('b');                                        // B = the second
+      key('k');
+      const last = __timers[__timers.length - 1];
+      console.log(JSON.stringify({live: live.size, ms: last.ms,
+                                  btn: __els['btn-play'].textContent}));
+    """, tmp_path)
+    assert got["btn"].endswith("Pause")
+    assert got["live"] == 1
+    assert got["ms"] > 200, got

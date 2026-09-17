@@ -30,7 +30,13 @@ nothing wrong. The jump rule waits until the boot window closes (fb_splash
 calls arm()) or GRACE_S passes; the ceiling counts from the first sample.
 
 Reading /proc costs nothing; the stacks are taken only when something is
-already wrong. Nothing here changes what the app does.
+already wrong. Nothing here changes what the app does, except:
+
+The launcher calls pin_mmap_threshold first thing: glibc's sliding mmap
+threshold is why the GUI's resident size used to ratchet up to the busiest
+moment of a session and stay there. When the watch dumps it also hands free
+heap back with malloc_trim and logs the resident size before and after.
+
 
 WINDOWS. /proc is Linux, and the .exe is the build Evan cannot run himself, so
 the watch must not quietly vanish there. Without /proc the resident size and
@@ -94,6 +100,67 @@ def rss_mb(pid="self"):
     """Resident set size in MB: /proc where it exists, psutil elsewhere, 0 when
     neither can say."""
     return _rss_proc(pid) or _rss_psutil(pid)
+
+
+# glibc mallopt() parameter number for M_MMAP_THRESHOLD (malloc.h).
+M_MMAP_THRESHOLD = -3
+# Allocations at least this big get their own mapping, handed back to the OS
+# the moment they are freed. A frame raster is 9-32 MB and a warp grid more;
+# Python objects, Qt's small allocations and numpy's small arrays stay on the
+# heaps, where they are fast.
+MMAP_THRESHOLD_BYTES = 4 << 20
+
+
+def _glibc():
+    """The C library, when this process runs on glibc; None anywhere else
+    (Windows' NT heap, macOS, musl), where there is nothing here to tune."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        if not os.confstr("CS_GNU_LIBC_VERSION").startswith("glibc"):
+            return None
+        import ctypes
+        return ctypes.CDLL("libc.so.6")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def pin_mmap_threshold(nbytes=MMAP_THRESHOLD_BYTES):
+    """Fix glibc's mmap threshold at `nbytes`. True when it was set.
+
+    WHY. glibc serves an allocation above its mmap threshold (128 KB to start)
+    from a private mapping, and gives the mapping back on free. But freeing a
+    large mapped block RAISES the threshold to that block's size, up to 32 MB.
+    After the first frame a loop worker drops, every later raster, warp grid
+    and QImage buffer comes out of the main heap or a thread arena instead,
+    and a heap cannot shrink past anything still alive above the freed space.
+    Setting the threshold explicitly also turns the sliding adjustment off.
+
+    Left alone when MALLOC_MMAP_THRESHOLD_ is in the environment (glibc read
+    it at startup: someone chose), and a no-op off glibc."""
+    if os.environ.get("MALLOC_MMAP_THRESHOLD_"):
+        return False
+    libc = _glibc()
+    if libc is None:
+        return False
+    try:
+        return bool(libc.mallopt(M_MMAP_THRESHOLD, int(nbytes)))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def trim():
+    """Hand free malloc heap back to the OS. (rss_mb before, after), or None
+    off glibc."""
+    libc = _glibc()
+    if libc is None:
+        return None
+    before = rss_mb()
+    try:
+        libc.malloc_trim(0)
+    except (AttributeError, OSError):
+        return None
+    return before, rss_mb()
 
 
 def judge(samples, ceiling_mb=CEILING_MB, jump_mb=JUMP_MB, window_s=WINDOW_S):
@@ -227,7 +294,14 @@ def _loop(sample_s, window_s, grace_s=GRACE_S, clock=None, sleep=None,
                 dump = stacks()
             except Exception as e:                            # noqa: BLE001
                 dump = f"(no stacks: {e})"
-            log.warning("memory watch: %s — thread stacks:\n%s", reason, dump)
+            note = ""
+            try:
+                trimmed = trim()
+            except Exception:
+                trimmed = None
+            if trimmed:
+                note = f"; malloc_trim {trimmed[0]} -> {trimmed[1]} MB resident"
+            log.warning("memory watch: %s%s — thread stacks:\n%s", reason, note, dump)
             _cap_app_log()
         elif action == "note":
             log.warning("memory watch: %s — still standing; the stacks were "

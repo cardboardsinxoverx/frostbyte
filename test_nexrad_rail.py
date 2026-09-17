@@ -349,6 +349,10 @@ def test_a_stale_loop_is_caught_up_on_show_and_on_the_tick():
     frostbyte_gui.QProcess = _NoSpawn
     _NoSpawn.started.clear()
     v = win.nexrad_viewer
+    # The catch-up's feed check, answered "can't tell" at once and offline:
+    # a catch-up then renders, which is what this test follows. The check's
+    # own answers are test_nexrad_catchup.py's.
+    win._nexrad_probe_newest = lambda icao, code, done: done(None)
     try:
         _nexrad_reset(win)
         v.isVisible = lambda: True                   # the pane is on screen
@@ -378,8 +382,9 @@ def test_a_stale_loop_is_caught_up_on_show_and_on_the_tick():
         assert v.done() and not v._refreshing, "what landed was not settled"
     finally:
         frostbyte_gui.QProcess = real
-        try:
-            del v.isVisible
-        except AttributeError:
-            pass
+        for owner, name in ((v, "isVisible"), (win, "_nexrad_probe_newest")):
+            try:
+                delattr(owner, name)
+            except AttributeError:
+                pass
         _nexrad_reset(win)
