@@ -10867,7 +10867,14 @@ class NexradSiteViewer(QWidget):
     warnings) belongs to the rail; the launcher starts the --panel process
     and feeds frames in through add_frame()."""
 
-    _PIX_CACHE_MAX = 48       # decoded frames held; 200-frame loops re-decode
+    # Decoded frames held while the pane is on screen; hideEvent drops them
+    # all. A panel frame decodes to 1150 x 1175 at 32 bpp, 5.4 MB, so the old
+    # 48 held about 260 MB -- and kept it in the GUI process for the rest of
+    # the session once the reader went to another tab. 24 is the rail's
+    # default loop: it plays from memory after one pass. Smaller, a default
+    # loop re-decodes a ~20 ms PNG on the GUI thread for every frame it
+    # plays; a deeper loop does that past the first 24 either way.
+    _PIX_CACHE_MAX = 24
     # The sector maps' clocks (sector_map._MapImageryMixin), for the same
     # reason: a loop left up for an hour used to still end at the scan it
     # opened on. Five minutes is one volume in precipitation mode; the
@@ -11028,6 +11035,12 @@ class NexradSiteViewer(QWidget):
 
     def hideEvent(self, ev):
         self._auto_timer.stop()
+        # Nobody can see the loop, so nothing needs it decoded: a flip to
+        # Mosaics or another tab hands the memory back rather than holding a
+        # loop's worth of full-resolution frames all session. The scan on
+        # screen stays (the view holds its own reference), and the rest
+        # decode again as the loop reaches them.
+        self._pix.clear()
         super().hideEvent(ev)
 
     def _tick(self):
@@ -11081,11 +11094,26 @@ class NexradSiteViewer(QWidget):
         """One rendered scan arrived. Frames come newest-first while the
         backfill runs, so they are kept sorted by valid time; the display
         follows the NEWEST frame until someone parks the loop or plays."""
-        if any(p == path for _v, p in self._frames):
+        self.add_frames([(valid_iso, path)])
+
+    def add_frames(self, frames):
+        """Several scans at once -- what a cached replay is: the lane speaks
+        every cached frame in the same instant, oldest first, so each one
+        was the newest yet and add_frame decoded and showed them one by one.
+        A 200-scan replay held the whole GUI for ~4.7 s doing that. Here the
+        list is merged and sorted once and ONE frame is shown."""
+        have = {p for _v, p in self._frames}
+        new = []
+        for valid_iso, path in frames:
+            if path in have:
+                continue
+            have.add(path)
+            new.append((valid_iso or "", path))
+        if not new:
             return
         cur = (self._frames[self._idx][1]
                if 0 <= self._idx < len(self._frames) else None)
-        self._frames.append((valid_iso or "", path))
+        self._frames.extend(new)
         self._frames.sort(key=lambda vp: vp[0])
         self._slider.setRange(0, len(self._frames) - 1)
         if self._playing:
@@ -33280,19 +33308,32 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 "utf-8", "replace")
         except Exception:                                # noqa: BLE001
             return
+        # Frames that arrive together are handed over together (see
+        # NexradSiteViewer.add_frames): a warm replay speaks a whole cached
+        # loop in one read. Any other line lands them first, so the pane
+        # sees everything in the order the lane said it.
+        batch = []
+
+        def _land():
+            if batch:
+                viewer.add_frames(list(batch))
+                batch.clear()
         while "\n" in self._nexrad_buf:
             line, self._nexrad_buf = self._nexrad_buf.split("\n", 1)
             line = line.strip()
             if line.startswith("PANEL_FRAME "):
                 parts = line.split(" ", 2)
                 if len(parts) == 3:
-                    viewer.add_frame(parts[1], parts[2])
-            elif line.startswith("PANEL_NOTE "):
+                    batch.append((parts[1], parts[2]))
+                continue
+            _land()
+            if line.startswith("PANEL_NOTE "):
                 viewer.set_status(line[len("PANEL_NOTE "):])
             elif line.startswith("PANEL_ERROR "):
                 viewer.show_problem(line[len("PANEL_ERROR "):])
             elif line.startswith("PANEL_DONE"):
                 viewer.finish()
+        _land()
 
     def _on_nexrad_panel_finished(self, _code=0, _status=None):
         self._nexrad_proc = None

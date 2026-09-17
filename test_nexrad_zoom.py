@@ -363,3 +363,66 @@ def test_a_failed_catch_up_keeps_the_loop_and_says_why(scans):
     # the scan is still what the picture shows
     assert v._img._pix is not None and not v._img._pix.isNull()
 
+
+# --- a cached replay ---------------------------------------------------------
+def test_a_cached_replay_decodes_one_frame_not_the_whole_loop(scans, tmp_path):
+    """A warm lane speaks every cached PANEL_FRAME in the same instant,
+    oldest first. Handed over one at a time, each was the newest yet, so
+    every one of them was decoded on the GUI thread: ~4.7 s of frozen app
+    for a 200-scan replay."""
+    v = NexradSiteViewer()
+    v.resize(800, 400)
+    v.show()
+    _kept.append(v)
+    v.begin("KVWX · Base Reflectivity (N0B) · last 200 scans", depth=200)
+    decoded = []
+    real = v._pixmap
+    v._pixmap = lambda path: (decoded.append(path), real(path))[1]
+    from datetime import datetime, timedelta, timezone
+    t0 = datetime(2026, 9, 16, 7, 25, tzinfo=timezone.utc)
+    stamps = [(t0 + timedelta(minutes=5 * k)).isoformat() for k in range(200)]
+    # oldest first, as the lane speaks a cached loop; only the newest exists
+    lines = [f"PANEL_FRAME {when} {tmp_path / f'f{k:03d}.png'}"
+             for k, when in enumerate(stamps[:-1])]
+    lines.append(f"PANEL_FRAME {stamps[-1]} {scans[0][1]}")
+    _feed(v, "PANEL_NOTE listing…\n" + "\n".join(lines)
+          + "\nPANEL_DONE 200\n")
+    assert v.frame_count() == 200
+    assert decoded == [scans[0][1]], len(decoded)
+    assert v.current_frame() == (stamps[-1], scans[0][1])
+    assert v._status.text() == "200 scans · ▶ plays"
+
+
+def test_frames_split_by_other_lines_keep_the_lane_s_order(scans):
+    v = NexradSiteViewer()
+    v.resize(800, 400)
+    v.show()
+    _kept.append(v)
+    v.begin("KVWX · Base Reflectivity (N0B) · last 4 scans", depth=4)
+    _feed(v, "".join(f"PANEL_FRAME {valid} {path}\n"
+                     for valid, path in scans[:2])
+          + "PANEL_NOTE fetching 2 scans…\n"
+          + "".join(f"PANEL_FRAME {valid} {path}\n"
+                    for valid, path in scans[2:]), finished=False)
+    assert v.frame_paths() == [p for _v, p in scans]
+    assert v.current_frame() == scans[-1]
+
+
+def test_a_hidden_pane_lets_its_decoded_frames_go(scans):
+    """The pixmap cache held up to 48 full-resolution frames (~260 MB) for
+    the rest of the session once the reader left the Radar page or flipped
+    to Mosaics. Hidden, it holds none; the scan on screen stays up."""
+    v = _pane(scans)
+    for i in range(4):
+        v._show(i)
+    assert v._pix
+    v.hide()
+    app.processEvents()
+    assert v._pix == {}
+    assert frostbyte_gui.NexradSiteViewer._PIX_CACHE_MAX <= 24
+    v.show()
+    app.processEvents()
+    assert v._img._pix is not None and not v._img._pix.isNull()
+    v._show(0)
+    assert len(v._pix) == 1
+
