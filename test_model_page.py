@@ -91,7 +91,13 @@ class Image {
 global.Image = Image;
 function flush() { const p = pending.splice(0); p.forEach(i => i.onload && i.onload()); return p.length; }
 const hop = () => new Promise(res => setImmediate(res));
-const r = H.run(fs.readFileSync(%(page)s, 'utf8'), {width: 1200, height: 800});
+// The slider's bar and handle get their real proportions: with every element
+// the full pane, the handle was as wide as the bar and every press on it
+// clamped to the first or last hour.
+const r = H.run(fs.readFileSync(%(page)s, 'utf8'),
+                {width: 1200, height: 800,
+                 boxes: {timerBar: {x: 0, y: 760, width: 1200, height: 25},
+                         slider: {x: 0, y: 760, width: 40, height: 25}}});
 const W = r.window, E = id => W.FB_EL(id), S = () => W.FB_STATE();
 const events = () => JSON.parse(W.FB_TAKE_EVENTS() || '[]');
 const bar = () => r.el('timerBar');
@@ -298,17 +304,29 @@ def test_a_press_on_the_bar_jumps_and_a_drag_resumes_the_loop(page, tmp_path):
       flush();
       W.FB_PLAY(true);
       // the bar is 1200 wide under the harness, the handle 40; hours 0,6,12,18
-      const right = r.el('timerBar').getBoundingClientRect().left + 1200 - 25;
+      const left = r.el('timerBar').getBoundingClientRect().left;
+      const right = left + 1200 - 25;
       bar().dispatch('mousedown', {clientX: right, clientY: 5, preventDefault(){}});
       const mid = S();                       // paused, handle at the far end
+      // the handle's centre travels 20..1180, so a third of the way along
+      // that travel is the second of four hours, and two thirds the third
+      r.fire('mousemove', {clientX: left + 20 + 1160 / 3, clientY: 5});
+      const third = S().hour;
+      r.fire('mousemove', {clientX: left + 20 + 2 * 1160 / 3 - 30, clientY: 5});
+      const twoThirds = S().hour;
       r.fire('mousemove', {clientX: 20, clientY: 5});
       const moved = S().hour;
       r.fire('mouseup', {});
       const after = S();
-      console.log(JSON.stringify({hourMid: mid.hour, pausedMid: mid.playing, moved, resumed: after.playing}));
+      console.log(JSON.stringify({hourMid: mid.hour, pausedMid: mid.playing,
+                                  third, twoThirds, moved,
+                                  resumed: after.playing}));
     """, tmp_path)
     assert got["hourMid"] == 18, "a press on the bar must jump the handle to the cursor"
     assert got["pausedMid"] is False, "a hand on the bar pauses the loop (the button reads stopped, COD's way)"
+    assert got["third"] == 6 and got["twoThirds"] == 12, (
+        "the handle arithmetic does not scale the bar to the built hours: %r"
+        % (got,))
     assert got["moved"] == 0, "dragging the handle scrubs the built hours"
     assert got["resumed"] is True, "releasing the handle resumes a loop that was running"
 

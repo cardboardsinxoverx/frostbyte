@@ -301,6 +301,9 @@ Doc.prototype.addEventListener = function () {};
  * Execute an emitted viewer page under the stub.
  *
  * opts.width/height  size of the plot pane (and of every element's box)
+ * opts.boxes         {id: {x, y, width, height}}: a real box for the elements
+ *                    whose size the page measures (a slider's handle)
+ * opts.storage       a localStorage stand-in shared across runs
  * opts.settle        when false, the ResizeObserver never fires — used to
  *                    reproduce the pre-layout draw the observer exists to fix
  */
@@ -313,6 +316,18 @@ function run(html, opts) {
   doc._all.forEach(function (el) { el.box = {x: 0, y: 0, width: W, height: H}; });
   var pane = doc.getElementById("plot-pane");
   if (pane) pane.box = {x: 0, y: 0, width: W, height: H};
+  // ...and opts.boxes {id: {x, y, width, height}} for the elements whose
+  // size a page's own arithmetic reads. With every element the full pane,
+  // a slider handle was as wide as its bar: the model page's hourAtX
+  // divides by (bar - handle), which came out 0, so every press clamped
+  // to the first or last hour and a scaling bug in between could never
+  // fail a test.
+  Object.keys(opts.boxes || {}).forEach(function (id) {
+    var b = opts.boxes[id], el = doc.get(id);
+    el.box = {x: b.x || 0, y: b.y || 0,
+              width: b.width === undefined ? W : b.width,
+              height: b.height === undefined ? H : b.height};
+  });
 
   var raf = [];
   var observers = [];
