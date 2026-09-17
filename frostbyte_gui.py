@@ -26682,7 +26682,7 @@ class WeatherLauncherApp(QMainWindow):
             msg = f"Version {found['version']} is available."
             if lbl is not None:
                 lbl.setText(msg + "  Open the releases page to get it.")
-            self._flash_status(msg + "  See Settings → About.")
+            self._flash_status(msg + "  See Settings › System › About.")
             # A modal on launch would be an interruption; the user asked for
             # this one, so answer it in the same breath.
             if announce:
