@@ -16764,11 +16764,21 @@ class WeatherLauncherApp(QMainWindow):
                      if ln.startswith("ANIM_FRAMES_DIR ")), None)
         aimed_away = (getattr(self, "_fan_seen", (None, 0.0))[0]
                       != spec["key"])
-        if code != 0 and aimed_away and not fdir:
-            # Killed by _fan_aim because the user moved on. Not a failure —
-            # booking one would cool down a product that never misbehaved,
-            # and the next thing to do is start on what they DID ask for,
-            # now: this is the gap the person is watching.
+        # Killed by the Pre-build switch going OFF. Judged by WHICH process
+        # the switch killed, not by the switch's state now: OFF then ON again
+        # before this finish arrives is the same kill, and it must not read
+        # as a recipe that failed either.
+        switched_off = (proc is not None
+                        and proc is getattr(self, "_fan_switched_off", None))
+        if switched_off:
+            self._fan_switched_off = None
+        if code != 0 and (aimed_away or switched_off) and not fdir:
+            # Killed by _fan_aim because the user moved on, or by the switch.
+            # Not a failure — booking one would cool down a product that never
+            # misbehaved (for half an hour, on the very recipe a switch turned
+            # back on is about to ask for), and the next thing to do is start
+            # on what they DID ask for, now: this is the gap the person is
+            # watching. The tick is a no-op while the switch is off.
             self._fan_tick()
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
@@ -26277,11 +26287,18 @@ class WeatherLauncherApp(QMainWindow):
             self._error(f"Could not save the setting: {e}")
             return
         if on:
-            self._fan_seen = (None, 0.0)      # settle from now, not from then
-            QTimer.singleShot(FAN_SETTLE_S * 1000 + 500, self._fan_tick)
+            # AN AIM, not a first look. The switch is a deliberate act, so the
+            # settle is spent here and the build starts now if every other gate
+            # allows it; if one does not, the minute tick finds the recipe
+            # already settled. (The first look used to only RECORD the recipe,
+            # so ON did nothing until the tick after it -- up to two minutes.)
+            self._fan_aim()
             return
         proc = getattr(self, "_fan_proc", None)
         if proc is not None:
+            # Remembered, so _fan_done files this kill as the switch's and not
+            # as a failure of the recipe it was rendering.
+            self._fan_switched_off = proc
             try:
                 proc.kill()
             except RuntimeError:
