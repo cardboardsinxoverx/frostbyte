@@ -1542,9 +1542,19 @@ class MesoPanel(QWidget):
 
     def _on_render_switch(self):
         """Roads, Boxology or Temps changed -- same parameter, different
-        chart (each is in the cache key; see key_for)."""
+        chart (each is in the cache key; see key_for).
+
+        A CHART question only. With the globe on screen, Boxology and Roads
+        already repainted the page through their own FB_BOX / FB_LAYER
+        connections, and Temps draws nothing on a globe. Asking for the
+        checked product again on top of that re-sent the whole payload
+        (~0.4 s of renderer time on a thickness page), overwrote the status
+        line, could start a watch build, and -- parked on the rail --
+        stopped a playing loop and started a frame build. The prefetch is
+        still re-keyed either way: its queue is charts."""
         self._drop_prefetch()
-        self._show_checked()
+        if not self._showing_globe():
+            self._show_checked()
         self._queue_prefetch()
 
     def _on_category(self):

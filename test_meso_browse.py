@@ -318,3 +318,64 @@ def test_a_refused_chart_does_not_stall_the_queue():
     p._queue_prefetch()
     queued = {k[2] for k in p._queue} | {rendered[-1]}
     assert not queued & set(RAP_ONLY_ON_THE_GLOBE), queued
+
+
+# --- the render switches with the globe up ---------------------------------
+class _RailOwner(_Owner):
+    """An owner with the time rail's frame hooks, recording builds."""
+
+    def __init__(self, pages=None, frames=()):
+        super().__init__(pages)
+        self.framelist = list(frames)
+        self.builds = []
+
+    def _mapwin_globe_frame_path(self, sub, stamp):
+        return dict(self.framelist).get(stamp)
+
+    def _mapwin_globe_frame_build(self, sub, stamp, done):
+        self.builds.append((sub, stamp, done))
+
+    def _mapwin_globe_frame_list(self, sub):
+        return list(self.framelist)
+
+
+@pytest.mark.parametrize("switch,painted", [
+    ("boxology", "FB_BOX(true)"), ("roads", "FB_LAYER('roads', true)"),
+    ("temp_stamps", None)])
+def test_a_render_switch_repaints_the_globe_and_nothing_else(
+        tmp_path, switch, painted):
+    thick = _page_file(tmp_path, "global_thickness.html")
+    owner = _Owner({"thickness": thick})
+    p = _armed(owner, thick)
+    p._check_only(_button(p, "thickness"))
+    p.status.setText("the reader's last message")
+    box = getattr(p, switch)
+    box.setChecked(not box.isChecked())
+    scripts = owner.web._page.scripts
+    assert not [s for s in scripts if "FB_LOAD" in s], \
+        "a render switch re-sent the whole payload"
+    if painted:
+        assert any(painted in s for s in scripts), scripts
+    assert owner.watch == [], "a render switch started a watch build"
+    assert owner.web.urls == [thick]
+    assert p.status.text() == "the reader's last message"
+
+
+def test_a_render_switch_does_not_stop_a_playing_loop(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    top = datetime.now(timezone.utc).replace(minute=0, second=0,
+                                             microsecond=0)
+    frames = [((top - timedelta(hours=h)).strftime("%Y%m%d%H"),
+               _page_file(tmp_path, f"f{h}.html")) for h in (3, 2)]
+    owner = _RailOwner(frames=frames)
+    p = _armed(owner, frames[0][1])
+    p._check_only(_button(p, "wind300"))
+    p._globe_play_toggle()
+    try:
+        assert p._globe_playing
+        p.roads.setChecked(True)
+        assert p._globe_playing, "flipping Roads stopped the loop"
+        assert owner.builds == [], "flipping Roads started a frame build"
+    finally:
+        p._globe_play_stop()
+        p.roads.setChecked(False)
