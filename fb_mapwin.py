@@ -606,6 +606,11 @@ class MesoPanel(QWidget):
         # time rail's target hour, served by frame pages the launcher
         # builds in a subprocess. See _globe_step / _globe_go.
         self._globe_when = None
+        # The hour whose frame is BUILDING for the rail, while one is: the
+        # rail is aimed there (_globe_when) but the pane still shows the hour
+        # it left, and the readout says "building" until the frame lands. A
+        # refused or failed build puts the rail back (see _globe_go).
+        self._globe_building = None
         # ▶ loop playback over the built frames: the timer (made on first
         # play), whether it is running, and where on the speed ladder.
         self._globe_play_timer = None
@@ -2016,7 +2021,8 @@ class MesoPanel(QWidget):
 
     def _globe_click(self, btn):
         """Route one parameter click onto the globe. Returns False when the
-        product has no globe form (the caller says so). The newest built page
+        product has no globe form, or when the parked time rail refused it
+        (and said why). The newest built page
         for the product shows instantly; with nothing on disk the build
         starts, under all the usual engine guards.
 
@@ -2035,9 +2041,9 @@ class MesoPanel(QWidget):
         if self._globe_when is not None:
             # Parked on the rail. A parameter click browses THAT hour:
             # switching products must not silently snap the clock back to
-            # now. ⦿ Now is the way home.
-            self._globe_go(self._globe_when, btn=btn)
-            return True
+            # now. ⦿ Now is the way home. False when the rail refused it (in
+            # words), so the caller keeps the highlight on the old product.
+            return self._globe_go(self._globe_when, btn=btn)
         newest = getattr(self._owner, "_mapwin_globe_product_path",
                          lambda s: None)(sub)
         if newest and self.show_globe(newest):
@@ -2135,6 +2141,7 @@ class MesoPanel(QWidget):
         away from — untouched, constantly refreshed, overlays allowed."""
         self._globe_play_stop()
         self._globe_when = None
+        self._globe_building = None
         self._globe_time_label()
         btn = self._checked()
         if btn is not None and self._globe_click(btn):
@@ -2162,6 +2169,11 @@ class MesoPanel(QWidget):
             return
         if not parked:
             lab.setText("⦿ live analysis")
+        elif self._globe_building == self._globe_when:
+            # Aimed, not there yet: the pane still shows the hour it left,
+            # and a readout naming the new hour over it would be a time
+            # stamp that does not match the field.
+            lab.setText(f"🕐 building {self._globe_when:%a %d %b %HZ}…")
         else:
             now = datetime.now(timezone.utc)
             dh = int(round((self._globe_when - now).total_seconds()
@@ -2172,9 +2184,17 @@ class MesoPanel(QWidget):
         """Land the pane on the checked product at `target`: the built
         frame off disk when one exists, else a launcher subprocess build
         that lands here when done (the status line narrates the wait).
-        Sets the parked hour either way, so stepping again walks on from
-        where you aimed, found or not. Deliberate navigation, so a running
-        ▶ loop stops here — manual control always wins the timer."""
+        Deliberate navigation, so a running ▶ loop stops here — manual
+        control always wins the timer.
+
+        The rail is aimed at `target` while its build runs, so stepping
+        again walks on from where you aimed, and the readout says the hour
+        is BUILDING rather than naming it over the old picture. A build the
+        launcher refuses (another hour holds the frame slot) or that fails
+        puts the rail back where it was — the hour on screen — and says why:
+        a valid-time label that does not match the field is wrong, not
+        merely early. Returns False when nothing was shown and no build is
+        on its way."""
         self._globe_play_stop()
         btn = btn if btn is not None else self._checked()
         sub = getattr(btn, "subcommand", None) if btn is not None else None
@@ -2187,7 +2207,7 @@ class MesoPanel(QWidget):
             self.status.setText(
                 "⚠ Pick a globe product first — the time rail steps the "
                 "product on screen.")
-            return
+            return False
         # Hours a product cannot honestly wear are refused HERE, in words,
         # before a subprocess is ever spawned to fail — the parcel and
         # composite families keep the 3-hour ladder (see fb_meso_global.
@@ -2201,7 +2221,7 @@ class MesoPanel(QWidget):
                 f"🕐 {target:%d %b %HZ} has not happened yet — the rail "
                 f"browses the archive; the forecast is on the Products "
                 f"view's model page.")
-            return
+            return False
         try:
             import fb_meso_global
             why = fb_meso_global.hour_served(sub, target)
@@ -2209,41 +2229,57 @@ class MesoPanel(QWidget):
             why = ""
         if why:
             self.status.setText(f"🕐 {why}.")
-            return
-        self._globe_when = target
-        self._globe_time_label()
+            return False
         owner = self._owner
         stamp = target.strftime("%Y%m%d%H")
         find = getattr(owner, "_mapwin_globe_frame_path", None)
         path = find(sub, stamp) if callable(find) else None
         if path and self.show_globe(path):
+            self._globe_when, self._globe_building = target, None
+            self._globe_time_label()
             self.status.setText(
                 f"🕐 {btn.text()} — {self._globe_when_words(target)}.")
-            return
+            return True
         build = getattr(owner, "_mapwin_globe_frame_build", None)
         if not callable(build):
             self.status.setText(
                 "⚠ The time rail needs the launcher's frame builder, "
                 "which is not available here.")
-            return
+            return False
+        # Where the rail stands now, pending build and all: what a refusal
+        # or a failure of THIS build puts back.
+        back = (self._globe_when, self._globe_building)
+        self._globe_when, self._globe_building = target, target
+        self._globe_time_label()
         self.status.setText(
             f"🕐 Building {btn.text()} {self._globe_when_words(target)} — "
             f"a few minutes in the background; it lands here when done.")
+        refused = []
 
         def _landed(fpath, err):
             if self._globe_when != target:
                 return                     # the rail moved on; say nothing
-            if err:
-                self.status.setText(f"⚠ Time rail: {err}")
-                return
             cur = self._checked()
-            if getattr(cur, "subcommand", None) == sub and fpath \
+            if not err and fpath and getattr(cur, "subcommand", None) == sub \
                     and self.show_globe(fpath):
+                self._globe_building = None
+                self._globe_time_label()
                 self.status.setText(
                     f"🕐 {btn.text()} — "
                     f"{self._globe_when_words(target)}.")
+                return
+            # Nothing of this hour reached the screen: the rail goes back to
+            # the hour that is on it, and the readout with it.
+            refused.append(True)
+            self._globe_when, self._globe_building = back
+            self._globe_time_label()
+            if err:
+                self.status.setText(f"⚠ Time rail: {err}")
 
         build(sub, stamp, _landed)
+        # The launcher refuses a busy frame slot synchronously, inside the
+        # call above; a build that is really on its way has not answered.
+        return not refused
 
     def globe_frames_wanted(self):
         """(subcommand, stamp) pairs the background rota may pre-build.
@@ -2396,7 +2432,7 @@ class MesoPanel(QWidget):
                 tzinfo=timezone.utc)
         except ValueError:
             return                    # a name that is not an hour; skip
-        self._globe_when = when
+        self._globe_when, self._globe_building = when, None
         self._globe_time_label()
         self.show_globe(nxt[1])
 

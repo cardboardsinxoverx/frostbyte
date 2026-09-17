@@ -322,7 +322,8 @@ def test_a_refused_chart_does_not_stall_the_queue():
 
 # --- the render switches with the globe up ---------------------------------
 class _RailOwner(_Owner):
-    """An owner with the time rail's frame hooks, recording builds."""
+    """An owner with the time rail's frame hooks, recording builds. The
+    frames on disk are the 300 mb jet's."""
 
     def __init__(self, pages=None, frames=()):
         super().__init__(pages)
@@ -330,7 +331,7 @@ class _RailOwner(_Owner):
         self.builds = []
 
     def _mapwin_globe_frame_path(self, sub, stamp):
-        return dict(self.framelist).get(stamp)
+        return dict(self.framelist).get(stamp) if sub == "wind300" else None
 
     def _mapwin_globe_frame_build(self, sub, stamp, done):
         self.builds.append((sub, stamp, done))
@@ -436,6 +437,119 @@ def test_a_sector_change_turns_the_globe_to_the_engines_own_box(tmp_path):
     n = len(_aims(owner))
     p.region.setCurrentText("Global")
     assert len(_aims(owner)) == n, "Global has no box; the camera stays"
+
+
+# --- the time rail names only an hour that is on screen ---------------------
+class _FrameSlot(_RailOwner):
+    """The launcher's frame builder as it behaves: ONE build at a time, a
+    second ask for the same frame joins it, and any other ask is refused
+    synchronously, inside the call."""
+
+    def __init__(self, pages=None, frames=()):
+        super().__init__(pages, frames)
+        self.slot = None
+
+    def _mapwin_globe_frame_build(self, sub, stamp, done):
+        self.builds.append((sub, stamp, done))
+        if self.slot is not None:
+            if self.slot[:2] == (sub, stamp):
+                self.slot[2].append(done)
+                return
+            done("", "another hour is still building — try again when it "
+                     "lands (watch ▸ Engine log)")
+            return
+        self.slot = (sub, stamp, [done])
+
+    def land(self, path="", err=""):
+        _sub, _stamp, cbs = self.slot
+        self.slot = None
+        for cb in cbs:
+            cb(path, err)
+
+
+def _top_hour():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(minute=0, second=0,
+                                              microsecond=0)
+
+
+@pytest.fixture()
+def rail(tmp_path):
+    live = _page_file(tmp_path, "global_300mb.html")
+    owner = _FrameSlot({"wind300": live})
+    p = _armed(owner, live)
+    p._check_only(_button(p, "wind300"))
+    return p, owner
+
+
+def test_a_refused_step_leaves_the_rail_on_the_hour_on_screen(rail):
+    p, owner = rail
+    owner.slot = ("wind300", "the rota's neighbor frame", [])
+    p._globe_step(-3)
+    assert owner.builds, "the step never asked for its frame"
+    assert p._globe_when is None, "the rail stayed aimed at a refused hour"
+    assert p._globe_time_lab.text() == "⦿ live analysis"
+    assert not p.globe_time_fwd.isEnabled()
+    assert "another hour is still building" in p.status.text()
+
+
+def test_a_building_hour_is_labeled_building_until_its_frame_lands(
+        rail, tmp_path):
+    from datetime import timedelta
+    p, owner = rail
+    p._globe_step(-2)
+    target = _top_hour() - timedelta(hours=2)
+    assert p._globe_when == target
+    assert p._globe_time_lab.text().startswith("🕐 building "), \
+        p._globe_time_lab.text()
+    assert "(-2 h)" not in p._globe_time_lab.text()
+    frame = _page_file(tmp_path, "global_300mb_v.html")
+    owner.land(frame)
+    assert p._globe_path == frame
+    assert p._globe_time_lab.text().endswith("(-2 h)"), \
+        p._globe_time_lab.text()
+
+
+def test_a_failed_build_puts_the_rail_back(rail):
+    p, owner = rail
+    p._globe_step(-2)
+    owner.land("", "the frame build failed (exit 1)")
+    assert p._globe_when is None
+    assert p._globe_time_lab.text() == "⦿ live analysis"
+    assert "exit 1" in p.status.text()
+
+
+def test_a_step_refused_behind_your_own_build_keeps_that_build(rail,
+                                                               tmp_path):
+    from datetime import timedelta
+    p, owner = rail
+    p._globe_step(-1)
+    first = _top_hour() - timedelta(hours=1)
+    p._globe_step(-1)                     # the slot is busy with `first`
+    assert p._globe_when == first
+    assert p._globe_time_lab.text().startswith("🕐 building ")
+    owner.land(_page_file(tmp_path, "f1.html"))
+    assert p._globe_when == first
+    assert p._globe_path.endswith("f1.html"), \
+        "the build still running was forgotten by the refused step"
+    assert p._globe_time_lab.text().endswith("(-1 h)")
+
+
+def test_a_product_click_the_rail_refuses_keeps_the_highlight(rail,
+                                                              tmp_path):
+    from datetime import timedelta
+    p, owner = rail
+    t = _top_hour() - timedelta(hours=6)
+    frame = _page_file(tmp_path, "f6.html")
+    owner.framelist = [(t.strftime("%Y%m%d%H"), frame)]
+    p._globe_go(t)
+    assert p._globe_path == frame
+    owner.slot = ("wind300", "the rota's neighbor frame", [])
+    _button(p, "temp850").click()            # no temp850 frame; slot busy
+    assert p._checked().subcommand == "wind300", \
+        "the highlight moved to a product the rail refused"
+    assert p._globe_when == t
+    assert p._globe_time_lab.text().endswith("(-6 h)")
 
 
 # --- the Options card in the app -------------------------------------------
