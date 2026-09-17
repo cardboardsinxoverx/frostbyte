@@ -462,6 +462,92 @@ def test_a_failed_keep_does_not_claim_success(win, no_real_builds,
     assert "could not save" in panel.status.text()
 
 
+def test_two_saves_the_same_day_do_not_overwrite_each_other(win, tmp_path,
+                                                           monkeypatch):
+    """Every build of a page is the same file in the scratch
+    (space/<YYYYMMDD>/space_astro_globe.html), and Save copied it to the
+    same place in the output tree -- so the evening's globe replaced the
+    morning's, and a sky over one airport replaced the sky over another,
+    without a word. The kept copy is named for what it is: the place and
+    any pinned Date/Time for the sky, and the UTC time it was built."""
+    panel = win._sky_panel
+    prev, out = tmp_path / "preview", tmp_path / "output"
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(prev))
+    monkeypatch.setattr(G.fb_paths, "OUTPUT_DIR", str(out))
+    # the real copy, not a double: what lands where IS the question
+    monkeypatch.setattr(win, "_keep_preview",
+                        G.WeatherLauncherApp._keep_preview, raising=False)
+    day = prev / "space" / "20260917"
+    day.mkdir(parents=True)
+    built_0300 = 1789614000.0                    # 2026-09-17 0300Z
+    globe = day / "space_astro_globe.html"
+    for text, at in (("<html>morning</html>", built_0300),
+                     ("<html>evening</html>", built_0300 + 15 * 3600)):
+        globe.write_text(text)                   # the rebuild overwrites it
+        panel._built["globe"] = {"path": str(globe), "at": at, "for": None,
+                                 "when": ("", "")}
+        panel._kept.discard("globe")
+        panel._kind = "globe"
+        panel._keep_clicked()
+    kept = {p.name: p.read_text() for p in (out / "space" / "20260917").iterdir()}
+    assert sorted(kept.values()) == ["<html>evening</html>",
+                                     "<html>morning</html>"], kept
+    assert "space_astro_globe_0300Z.html" in kept, kept
+    # and nothing is left behind in the scratch but the build itself
+    assert [p.name for p in day.iterdir()] == ["space_astro_globe.html"]
+
+    # the sky's name carries the place and the pinned instant
+    sky = day / "live_sky.html"
+    sky.write_text("<html>sky</html>")
+    panel._built["sky"] = {"path": str(sky), "at": built_0300, "for": None,
+                           "when": ("20260930", "14:00")}
+    panel._kept.discard("sky")
+    panel._kind = "sky"
+    panel._shown_at = "KVPC (Cartersville Airport)"
+    panel._keep_clicked()
+    assert (out / "space" / "20260917" /
+            "live_sky_KVPC_Cartersville_Airport_for_20260930_1400_0300Z.html"
+            ).read_text() == "<html>sky</html>"
+    assert "saved" in panel.status.text(), panel.status.text()
+
+
+def test_a_failed_build_leaves_save_on_the_page_on_screen(win, tmp_path,
+                                                          monkeypatch):
+    """show_page points the panel at the page it is BUILDING. When that
+    build failed -- every Space & Astro feed down, say -- the old page stayed
+    on screen while Save, Now and the title went on naming the one that
+    failed: Save copied an older globe into the output tree, or did nothing
+    at all. They come back to the page that is showing."""
+    _goto(win)
+    panel = win._sky_panel
+    panel.show_page("sky", force=True)             # the sky is on screen
+    sky_path = panel._built["sky"]["path"]
+    panel._built.pop("globe", None)
+    # the globe is asked for, and its build fails
+    panel._kind = "globe"
+    panel._proc = QProcess(panel)
+    panel._pending = None
+    panel._want = None
+    panel._out = "RuntimeError: no Space & Astro feed answered\n"
+    panel._done(1, "globe", str(tmp_path), QProcess.ExitStatus.NormalExit)
+    assert "failed" in panel.status.text(), panel.status.text()
+    assert panel._kind == "sky"
+    assert panel.windowTitle().startswith("FrostByte — Live Sky"), \
+        panel.windowTitle()
+    assert panel._bar.save.isEnabled(), "the sky on screen cannot be saved"
+    seen = []
+    monkeypatch.setattr(win, "_keep_preview",
+                        lambda p: seen.append(p) or "/tmp/x.html", raising=False)
+    panel._keep_clicked()
+    assert seen == [sky_path], seen
+    # and the same for a build that never starts
+    panel._kept.discard("sky")
+    panel._kind = "swx"
+    panel._proc = QProcess(panel)
+    panel._failed_to_start()
+    assert panel._kind == "sky"
+
+
 def test_nothing_to_save_before_anything_is_built(win):
     """The button must not offer to keep a page that does not exist."""
     panel = G.SpaceViewPanel(win)

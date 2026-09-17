@@ -5393,6 +5393,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         self._pending = None       # (kind, location) asked for mid-build
         self._out = ""             # the builder's narration, part-read
         self._kept = set()         # kinds already copied into the output tree
+        self._shown_kind = None    # the page actually on screen (see _restore_shown)
         self._shown_at = None      # the spot the page on screen is drawn for
         self._want_when = ("", "")  # and the instant, when one was asked for
         lay = QVBoxLayout(self)
@@ -5435,11 +5436,75 @@ class SpaceViewPanel(QWidget, PopsOut):
     def _keep_clicked(self):
         """Promote the page on screen out of the scratch and into the tree."""
         rec = self._built.get(self._kind)
-        if keep_to_output(self._owner, rec and rec.get("path"),
-                          self.status.setText) is None:
+        path = rec and rec.get("path")
+        named = self._named_for_keeping(self._kind, rec) if path else None
+        try:
+            kept = keep_to_output(self._owner, named or path,
+                                  self.status.setText)
+        finally:
+            # the named twin was only ever the vehicle; the page on screen
+            # is still the build's own file
+            if named and named != path:
+                try:
+                    os.remove(named)
+                except OSError:
+                    pass
+        if kept is None:
             return
         self._kept.add(self._kind)
         self._sync_keep()
+
+    def _named_for_keeping(self, kind, rec):
+        """A twin of the built page in the scratch, named for what it is OF,
+        so the copy lands in the output tree under that name. Returns its
+        path, or None to keep the build under its own name.
+
+        WHY. A build is always `<scratch>/space/<YYYYMMDD>/live_sky.html` (or
+        the globe's or the dashboard's fixed name), and a save copies it to
+        the same place in the output tree -- so the evening's sky saved over
+        the morning's, and a Cartersville sky over a Reykjavik one, without
+        a word. The kept name carries the place (the sky), the pinned
+        Date/Time when there is one, and the UTC time the page was built.
+        The run-stamp form _run_companions keys on is avoided on purpose:
+        nothing rides along with these pages.
+
+        A hard link where the filesystem has them (no second 10 MB file) and
+        a copy where it does not.
+        """
+        try:
+            src = rec["path"]
+            if not os.path.isfile(src):
+                return None
+            spec = self.PAGES[kind]
+            stem, ext = os.path.splitext(os.path.basename(src))
+            bits = [stem]
+            if spec["located"] and self._shown_at:
+                place = re.sub(r"[^A-Za-z0-9]+", "_", self._shown_at).strip("_")
+                if place:
+                    bits.append(place[:40].strip("_"))
+            if spec["located"]:
+                when = [re.sub(r"[^A-Za-z0-9]+", "", a)
+                        for a in tuple(rec.get("when", ("", ""))) if a]
+                when = [w for w in when if w]
+                if when:
+                    bits.append("for_" + "_".join(when))
+            at = rec.get("at") or time.time()
+            bits.append(datetime.fromtimestamp(at, timezone.utc)
+                        .strftime("%H%MZ"))
+            dst = os.path.join(os.path.dirname(src), "_".join(bits) + ext)
+            if os.path.abspath(dst) == os.path.abspath(src):
+                return None
+            if os.path.lexists(dst):
+                os.remove(dst)
+            try:
+                os.link(src, dst)
+            except (OSError, AttributeError, NotImplementedError):
+                shutil.copy2(src, dst)
+            return dst
+        except Exception as e:                                 # noqa: BLE001
+            logging.warning("space view: saving under the build's own name "
+                            "(%s)", e)
+            return None
 
     def _sync_keep(self):
         """Reflect whether the page on screen is already in the output tree.
@@ -5600,6 +5665,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         spec = self.PAGES[kind]
         script = SCRIPT_FILES.get(spec["script"])
         if not (script and os.path.exists(script)):
+            self._restore_shown()
             self.status.setText(f"{spec['script']}.py not found")
             return
         out_dir = os.path.join(PREVIEW_ROOT, "space",
@@ -5607,6 +5673,7 @@ class SpaceViewPanel(QWidget, PopsOut):
         try:
             os.makedirs(out_dir, exist_ok=True)
         except OSError as e:
+            self._restore_shown()
             self.status.setText(f"cannot write the preview dir ({e})")
             return
         self.status.setText("building " + spec["label"] + "…")
@@ -5685,8 +5752,25 @@ class SpaceViewPanel(QWidget, PopsOut):
             pass
         self._proc = None
         self._pending = None
+        self._restore_shown()
         self.status.setText("the build could not start — see the Engine log")
         logging.warning("space view: the build process failed to start")
+
+    def _restore_shown(self):
+        """A build that was asked for did not land: point _kind back at the
+        page that is still on screen.
+
+        show_page sets _kind to the page it is BUILDING before the build
+        runs, because Save, Now and the title have to follow the ask once it
+        lands. When it does not land, the old page stays up while _kind
+        names the one that failed -- so Save copied an older file of the
+        other page into the output tree (or silently did nothing), and the
+        title and the Save button described a page nobody could see."""
+        if self._proc is None and self._shown_kind \
+                and self._kind != self._shown_kind:
+            self._kind = self._shown_kind
+        self._sync_keep()
+        self._sync_title()
 
     def _done(self, code, kind, out_dir, status=None):
         proc, self._proc = self._proc, None
@@ -5709,6 +5793,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             tail = [l for l in self._out.splitlines() if l.strip()]
             why = ("the builder was killed (out of its memory lane?)" if crashed
                    else tail[-1][:120] if tail else f"exit {code}")
+            if self._kind == kind:
+                self._restore_shown()
             self.status.setText(f"{spec['label']} failed — {why}")
             logging.warning("space view: %s build exited %s%s", kind, code,
                             " (killed)" if crashed else "")
@@ -5787,6 +5873,7 @@ class SpaceViewPanel(QWidget, PopsOut):
             (where[2] if (where and spec["located"]) else spec["label"]) +
             self._pinned_text(kind) + built + hint.get(kind, ""))
         self._shown_at = where[2] if (where and spec["located"]) else None
+        self._shown_kind = kind
         self._sync_title()
         self._sync_keep()
         try:
