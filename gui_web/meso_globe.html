@@ -8523,6 +8523,15 @@
     if (code > tm.steps)
       return tm.why[String(code)] ? who + " · " + tm.why[String(code)]
                                   : who;
+    /* THE ENDS OF THE SCALE ARE BOUNDS, NOT READINGS. box_time_bytes clips
+       every time to lo_h..hi_h before it quantizes, so the top code is
+       "this long or longer" -- a loose box whose rate works out to 200
+       hours carries it -- and the bottom one "this short or shorter".
+       Printed bare they read as measurements: "48 h per box". */
+    if (code === tm.steps)
+      return who + " · ≥ " + fmtBoxHours(tm.hi_h) + " per box";
+    if (code === 1)
+      return who + " · ≤ " + fmtBoxHours(tm.lo_h) + " per box";
     var lo = Math.log(tm.lo_h), hi = Math.log(tm.hi_h);
     var h = Math.exp(lo + (code - 1) / (tm.steps - 1) * (hi - lo));
     return who + " · " + fmtBoxHours(h) + " per box";
