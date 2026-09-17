@@ -14,7 +14,11 @@ import nexrad_sites
 def test_product_menu_is_the_cod_table():
     """Read live off weather.cod.edu/satrad/nexrad (table#prodSelect,
     2026-09-07). If COD renames a code this pin goes stale together with the
-    THREDDS directory it names — update both."""
+    THREDDS directory it names — update both.
+
+    One deliberate departure: Storm Total is DTA, not COD's DSP. The legacy
+    DSP is absent from the feed at most sites between storms; DTA is always
+    there (Evan, 2026-09-16)."""
     assert rn.PRODUCT_MENU == (
         ("Base Reflectivity", (("N0B", "1"), ("N1B", "2"), ("N2B", "3"), ("N3B", "4"))),
         ("Base Velocity", (("N0G", "1"), ("N1G", "2"), ("N2U", "3"), ("N3U", "4"))),
@@ -22,7 +26,7 @@ def test_product_menu_is_the_cod_table():
         ("Differential Reflectivity", (("N0X", "1"), ("N1X", "2"), ("N2X", "3"), ("N3X", "4"))),
         ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
         ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
-        ("Precipitation", (("OHA", "1 hour"), ("DSP", "Storm Total"))),
+        ("Precipitation", (("OHA", "1 hour"), ("DTA", "Storm Total"))),
         ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
     )
     assert rn.IMAGE_COUNTS == (6, 12, 24, 48, 96, 200)
@@ -207,3 +211,26 @@ def test_a_dictated_window_still_draws_its_range_rings(monkeypatch, tmp_path):
     rn.render_ppi("unused.nids", "KVWX", "N0B", str(out), wwa=False,
                   counties=False, view_km=230.0)
     assert out.exists() and out.stat().st_size > 0
+
+
+def test_storm_total_reads_in_inches(monkeypatch):
+    """DTA (product 172) comes out of MetPy as raw hundredths of an inch;
+    unscaled, a 5-inch storm total paints as 500 and saturates the ramp."""
+    import types
+    import numpy as np
+
+    class _Fake:
+        def __init__(self, path):
+            self.metadata = {}
+            self.prod_desc = types.SimpleNamespace(prod_code=172)
+            self.sym_block = [[{"data": [[2, 500]], "start_az": [0.0],
+                                "end_az": [1.0]}]]
+            self.max_range = 230.0
+
+        def map_data(self, raw):
+            return np.asarray(raw, dtype=float)
+
+    monkeypatch.setattr(rn, "Level3File", _Fake)
+    got = rn.read_level3("unused.nids")
+    assert got["kind"] == "radial"
+    assert np.allclose(got["data"], [[0.02, 5.0]])

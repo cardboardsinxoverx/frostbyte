@@ -21653,7 +21653,7 @@ class WeatherLauncherApp(QMainWindow):
         ("Specific Differential Phase: Select Tilt",
          (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
         ("Precipitation",
-         (("OHA", "1 hour"), ("DSP", "Storm Total"))),
+         (("OHA", "1 hour"), ("DTA", "Storm Total"))),
         ("Other Products",
          (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
     )
@@ -21674,8 +21674,8 @@ class WeatherLauncherApp(QMainWindow):
         "kdp": "Specific differential phase (°/km) — liquid water content; "
                "the heavy-rain finder.",
         "OHA": "Radar-estimated rainfall over the last hour (in).",
-        "DSP": "Radar-estimated storm total rainfall (in) since the last "
-               "reset.",
+        "DTA": "Radar-estimated storm total rainfall (in) since the rain "
+               "began (the digital storm total, DTA).",
         "DVL": "Vertically integrated liquid (kg/m²) — a hail-potential "
                "proxy.",
         "EET": "Enhanced echo tops (kft) — how deep the updrafts are.",
@@ -21693,7 +21693,7 @@ class WeatherLauncherApp(QMainWindow):
     @staticmethod
     def _nexrad_tip_key(code):
         """Which _NEXRAD_PROD_TIPS entry a code reads from."""
-        if code in ("OHA", "DSP", "DVL", "EET", "NVW", "HHC"):
+        if code in ("OHA", "DTA", "DVL", "EET", "NVW", "HHC"):
             return code
         return {"B": "refl", "G": "vel", "U": "vel", "S": "srm",
                 "X": "zdr", "C": "cc", "K": "kdp"}[code[-1]]
@@ -24160,6 +24160,8 @@ class WeatherLauncherApp(QMainWindow):
         self._radar_mode = ("mosaic" if data.get("radar_mode") == "mosaic"
                             else "nexrad")
         prod = str(data.get("radar_nexrad_prod", "") or "")
+        if prod == "DSP":
+            prod = "DTA"            # Storm Total's old code; DSP sat idle
         self._radar_nexrad_prod = (prod if prod in
                                    self._nexrad_product_codes() else "N0B")
         try:

@@ -94,7 +94,7 @@ PRODUCT_MENU = (
     ("Differential Reflectivity", (("N0X", "1"), ("N1X", "2"), ("N2X", "3"), ("N3X", "4"))),
     ("Correlation Coefficient", (("N0C", "1"), ("N1C", "2"), ("N2C", "3"), ("N3C", "4"))),
     ("Specific Differential Phase", (("N0K", "1"), ("N1K", "2"), ("N2K", "3"), ("N3K", "4"))),
-    ("Precipitation", (("OHA", "1 hour"), ("DSP", "Storm Total"))),
+    ("Precipitation", (("OHA", "1 hour"), ("DTA", "Storm Total"))),
     ("Other Products", (("DVL", "VIL"), ("EET", "Echo Tops"), ("NVW", "VWP"), ("HHC", "HHC"))),
 )
 
@@ -126,7 +126,7 @@ PRODUCTS = {
     "N2K": ("Specific Differential Phase", "°/km", "kdp"),
     "N3K": ("Specific Differential Phase", "°/km", "kdp"),
     "OHA": ("One-Hour Precipitation", "in", "precip"),
-    "DSP": ("Storm Total Precipitation", "in", "precip"),
+    "DTA": ("Storm Total Precipitation", "in", "precip"),
     "DVL": ("Vertically Integrated Liquid", "kg/m²", "vil"),
     "EET": ("Enhanced Echo Tops", "kft", "eet"),
     "NVW": ("VAD Wind Profile", "kt", "vad"),
@@ -250,7 +250,7 @@ def _cache_dir(icao, code):
 
 def _day_files(code, icao, day, timeout=30):
     """[(filename, url)] for one UTC day, oldest -> newest. Missing day (no
-    catalog, product idle) is just an empty list — DSP resets with the storm
+    catalog, product idle) is just an empty list — OHA goes quiet between
     and OHA goes quiet with the rain, neither is an error."""
     s3 = site3(icao)
     base = f"{THREDDS}/catalog/nexrad/level3/{code}/{s3}/{day}"
@@ -269,7 +269,7 @@ def _day_files(code, icao, day, timeout=30):
 def recent_nexrad_files(icao, code, n, max_days=4):
     """The N most recent NIDS files for one site+product, oldest -> newest,
     walking back day by day until the count is met (a 200-image loop spans
-    two calendar days; DSP may not have produced for several)."""
+    two calendar days; a quiet product may not have produced for several)."""
     now = datetime.now(timezone.utc)
     files = []
     for back in range(max_days):
@@ -350,6 +350,11 @@ def read_level3(path):
         return out
 
     data = np.asarray(f.map_data(pkt['data']), dtype=float)
+    if f.prod_desc.prod_code == 172:
+        # DTA (digital storm total): MetPy's generic digital mapper hands back
+        # the raw count, which is hundredths of an inch -- the header's own
+        # 'max' reads 5.0 over a field whose largest value is 500.
+        data = data * 0.01
     if data.ndim == 3:
         # EET ships two planes per radial (tops + the "topped" flag);
         # the first plane is the picture.
@@ -766,7 +771,7 @@ def panel(icao, code, n, wwa=True, counties=True):
     files = recent_nexrad_files(icao, code, n)
     if not files:
         _say("PANEL_NOTE", f"no recent {code} files for {icao} — the "
-             "product may be idle at this site (DSP/OHA between storms)")
+             "product may be idle at this site (OHA between storms)")
         _say("PANEL_DONE", 0)
         return 0
 
@@ -885,7 +890,7 @@ def render_frame(icao, code, out_path, wwa=True, counties=True,
     if not files:
         raise RuntimeError(
             f"THREDDS lists no recent {code} files for {icao} — the product "
-            "may be idle at this site (DSP/OHA between storms), or the feed "
+            "may be idle at this site (OHA between storms), or the feed "
             "is behind.")
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
