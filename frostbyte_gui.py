@@ -17900,16 +17900,19 @@ class WeatherLauncherApp(QMainWindow):
     }
 
     def _conus_sector_label(self, key):
-        """The SPC sector combo's label for an engine --sector key, or None.
+        """The SPC sector combo's label for an engine --sector key, or None
+        for a key this page's CONUS row cannot draw.
 
         fb_mapwin names a sector the way the engine's flag does ("nw"); this
-        page's combo is labelled the way SPC's own nav is ("NW"). One table
+        page's combo is labeled the way SPC's own nav is ("NW"). One table
         already pairs them -- read it backwards rather than giving the browser
-        a second set of names to keep in step."""
-        if not key:
-            return None
+        a second set of names to keep in step.
+
+        No key is the whole domain, "CONUS" (the table's None). It used to
+        answer None, which the caller read as "leave the sector alone", so a
+        CONUS handoff after a Midwest one kept MW and Generate drew MW."""
         for label, sect in self._CONUS_SECTORS.items():
-            if sect == key:
+            if (sect or None) == (key or None):
                 return label
         return None
 
@@ -17969,10 +17972,19 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:                                # noqa: BLE001
             return False, f"could not arm the Products page ({e})"
 
+    # The analysis rows whose second picker is a DOMAIN Browse also offers
+    # (fb_mapwin.REGIONS' "--domain" lists), by the row's key.
+    _ANALYSIS_DOMAIN_ROW = {"au": "au_domain", "arctic": "arc_domain",
+                            "antarctica": "ant_domain"}
+
     def _arm_analysis_row(self, subcommand, key, code, sector,
                           boxology=None):
         """The analysis card's region row, armed and flashed -- and, on
-        thickness, its Boxology switch (see _mapwin_in_products)."""
+        thickness, its Boxology switch (see _mapwin_in_products).
+
+        `sector` is Browse's second picker: the engine's --sector key on the
+        United States (None for the whole CONUS domain), or the --domain on
+        Australia, the Arctic and Antarctica."""
         spec = self._MESO_MENU_ROWS.get(key)
         groups = (self._analysis_groups(code)
                   if getattr(self, "_analysis_groups", None) else None)
@@ -17986,15 +17998,44 @@ class WeatherLauncherApp(QMainWindow):
         pcb = getattr(self, spec[1], None)
         if pcb is None:
             return False, f"the {code} row is not built in this window."
+        # THE BOX, decided before anything is armed. The tooltip promises
+        # "exactly what is on screen here", and Generate draws whatever the
+        # row's second picker says — so it is set every time, never left on
+        # what an earlier handoff or the saved pickers put there.
+        where, box_cb, box_value = "", None, None
+        if key == "conus":
+            label_s = self._conus_sector_label(sector)
+            if label_s is None:
+                # Hawaii, Alaska, Puerto Rico and the US overview are GFS
+                # sectors Browse draws with us_weather_maps. This row is the
+                # RAP CONUS engine and its SPC sectors; arming it would
+                # quietly draw some other box under the name of this one.
+                name = sector
+                try:
+                    import fb_mapwin
+                    name = next((lab for lab, _eng, k in fb_mapwin.US_SECTORS
+                                 if k == sector), sector)
+                except Exception:                             # noqa: BLE001
+                    pass
+                return False, (f"the Products page's United States row draws "
+                               f"CONUS and its SPC sectors only, so it has no "
+                               f"{name} chart.")
+            box_cb, box_value = getattr(self, "conus_sector", None), label_s
+            if label_s != "CONUS":
+                where = f", {label_s} sector"
+        elif key in self._ANALYSIS_DOMAIN_ROW and sector:
+            box_cb = getattr(self, self._ANALYSIS_DOMAIN_ROW[key], None)
+            box_value = str(sector)
+            if box_cb is not None and box_cb.findText(box_value) < 0:
+                return False, (f"the Products page's {code} row has no "
+                               f"{box_value} domain.")
+            where = f", {box_value} domain"
         self._goto_tab("Regional Maps")
         if gcb is not None:
             gcb.setCurrentText(cat)
         pcb.setCurrentText(label)
-        # The SPC sector zoom is CONUS's alone; every other row's second
-        # picker is a domain the browser has no equivalent of.
-        label_s = self._conus_sector_label(sector)
-        if key == "conus" and label_s and hasattr(self, "conus_sector"):
-            self.conus_sector.setCurrentText(label_s)
+        if box_cb is not None and box_value:
+            box_cb.setCurrentText(box_value)
         self._ensure_visible(pcb)
         self._flash_widget(pcb)
         # Said on the status line, because the switch it set is out of sight.
@@ -18003,7 +18044,7 @@ class WeatherLauncherApp(QMainWindow):
         if subcommand == "thickness" and boxology is not None and sw is not None:
             sw.setChecked(bool(boxology))
             box = ", Boxology on" if boxology else ", Boxology off"
-        msg = f"{label} — {code} analysis{box}. Press Generate."
+        msg = f"{label} — {code} analysis{where}{box}. Press Generate."
         # THE ROW ABOVE IS OUT OF SIGHT when the model page is built: the page
         # hides the launcher column, and _ensure_visible only scrolls a
         # scroller, it never shows one. So the flash lands on nothing, and the
