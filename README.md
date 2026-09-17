@@ -20,7 +20,9 @@ FrostByte builds professional-grade weather graphics **on demand** — analysis
 and forecast maps, satellite and radar imagery, hurricane/typhoon guidance,
 Skew-T soundings, ocean and space-weather products, and more — all drawn from
 official public data (NOAA/NWS, GOES/Himawari/Meteosat, MRMS, NHC/CPHC/JTWC,
-SWPC, and others) at the moment you request them.
+SWPC, and others) when you ask for them. Some, such as the globe and the
+tropical products, the app also keeps building in the background, so they are
+ready when you look.
 
 Everything the app needs — the Python runtime, the scientific stack, and the
 bundled helper tools — ships **inside the installer**. Nothing else to install.
@@ -57,14 +59,20 @@ Uninstall with `sudo dpkg -r frostbyte`.
 
 ## Where your maps go
 
-Finished images and animations are saved automatically to:
+Every finished render shows up on the **Preview** tab first. With **Preview
+before saving** on (the default, under Settings → General), it waits in a
+scratch area until you press **Save this** (or **Save all**) on the Preview tab,
+which copies it into:
 
 ```
 Documents/FrostByte/<product>/<YYYYMMDD>/
 ```
 
-— one folder per product, split by date. The **Open output folder** button (the
-folder icon in the Jobs panel) jumps straight there.
+— one folder per product, split by date. Anything you don't save is swept after
+3 days. Turn the switch off to send every render straight to that folder, or
+point the output folder somewhere else in the same Settings page. In the ribbon's
+**Folders** group, **This product** opens the folder for the product on screen
+and **Output tree** opens the whole output folder.
 
 ## Setting a product up once
 
@@ -104,26 +112,26 @@ file goes and who sees it.
   the install folder — `C:\Users\<you>\AppData\Local\FrostByte\` — and for the
   setup `.exe` itself, and reinstall if needed. Signing the installer (which
   removes these warnings) is planned for a later release.
-- **The Preview tab is buggy in this build** — the in-app flashing/animation
-  preview does not display correctly yet. Your renders are unaffected: they're
-  still saved to the output folder (use **Open output folder** to view them). A
-  fix is planned.
 - **Satellite & radar loops: set the animation speed to ~5 FPS** for smooth
-  playback in this build. The slider defaults higher; 5 FPS is the recommended
-  setting for now.
+  playback in this build. The speed control on the Satellite and Radar pages
+  (**−** / **+** under *Choose Animation Speed*) starts at 10 FPS; 5 FPS is the
+  recommended setting for now.
 
 ## Documentation
 
 | Document | What's in it |
 | --- | --- |
-| **[User Guide](docs/userguide/frostbyte_userguide.pdf)** | The complete manual: installing and getting started, the field-by-field interface tour, and a walkthrough of every product family with real screenshots. The app opens it from the Jobs bar on any tab. |
-| **[Theory & Math](docs/theory/frostbyte_theory.pdf)** | The physics and numerics behind the products — what each diagnostic actually computes. Also on the Jobs bar. |
+| **[User Guide](docs/userguide/frostbyte_userguide.pdf)** | The complete manual: installing and getting started, the field-by-field interface tour, and a walkthrough of every product family with real screenshots. The app opens it from the ribbon's Reference group (**User Guide**) on any tab. |
+| **[Theory & Math](docs/theory/frostbyte_theory.pdf)** | The physics and numerics behind the products — what each diagnostic actually computes. Also in the Reference group (**Theory & Math**). |
 | **[README.txt](README.txt)** | Post-install essentials: internet requirement, first-render-is-slow, caching, disk use, troubleshooting. |
 
 ## System requirements
 
 - Windows 10/11 (64-bit) or a modern 64-bit Linux desktop
-- 4+ CPU cores recommended; **8 GB RAM minimum, 16 GB+ recommended**
+- 4+ CPU cores recommended
+- **16 GB RAM minimum, 32 GB recommended** — the app itself holds roughly
+  2–4.5 GB in steady use, and the products it builds in the background come on
+  top of that (on default settings the whole app peaked near 10 GB in testing)
 - ~6 GB free disk for the app, plus several GB for the data cache in active use
 - An **active internet connection** (products are built from live data on demand)
 
