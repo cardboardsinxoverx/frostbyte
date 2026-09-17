@@ -566,6 +566,35 @@ def test_a_step_refused_behind_your_own_build_keeps_that_build(rail,
     assert _names(p, first), p._globe_time_lab.text()
 
 
+@pytest.mark.parametrize("err", ["", "the frame build failed (exit 1)"])
+def test_a_build_landing_late_leaves_a_rail_that_moved_to_another_product(
+        rail, tmp_path, err):
+    """A build lands for the hour the rail is STILL on, but for a product the
+    reader has since clicked away from -- and that product's own frame for the
+    same hour was already on disk, so the rail is parked with a picture to
+    match. Rolling the rail back here put the readout on "live analysis" over
+    an archived frame, and the next overlay push draped the live sky on it:
+    the very mismatch the parked rail exists to prevent."""
+    from datetime import timedelta
+    p, owner = rail
+    t = _top_hour() - timedelta(hours=2)
+    stamp = t.strftime("%Y%m%d%H")
+    p._globe_step(-2)                      # no wind300 frame: a build starts
+    assert p._globe_when == t and owner.slot, "the step never asked to build"
+    other = _page_file(tmp_path, "t2.html")
+    owner._mapwin_globe_frame_path = (
+        lambda sub, st, f=other, s=stamp: f if (sub == "temp850" and st == s)
+        else None)
+    _button(p, "temp850").click()          # its frame for this hour is on disk
+    assert p._globe_path == other, "the built frame of the clicked product"
+    assert p._globe_when == t and _names(p, t), p._globe_time_lab.text()
+    owner.land(_page_file(tmp_path, "w2.html") if not err else "", err)
+    assert p._globe_when == t, \
+        "the late build un-parked a rail that had moved to another product"
+    assert p._globe_path == other, "the late build overwrote what is on screen"
+    assert _names(p, t), p._globe_time_lab.text()
+
+
 def test_a_product_click_the_rail_refuses_keeps_the_highlight(rail,
                                                               tmp_path):
     from datetime import timedelta

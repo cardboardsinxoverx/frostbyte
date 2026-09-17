@@ -2263,8 +2263,14 @@ class MesoPanel(QWidget):
         refused = []
 
         def _landed(fpath, err):
-            if self._globe_when != target:
-                return                     # the rail moved on; say nothing
+            if self._globe_when != target or self._globe_building != target:
+                # The rail moved on, or it is no longer waiting on THIS build:
+                # a product whose frame for the same hour was already on disk
+                # has since been clicked, so the rail is parked on that hour
+                # with a picture to match. Rolling back here would put the
+                # readout back on live analysis over an archived frame, and
+                # the next overlay push would drape the live sky on it.
+                return
             cur = self._checked()
             if not err and fpath and getattr(cur, "subcommand", None) == sub \
                     and self.show_globe(fpath):
