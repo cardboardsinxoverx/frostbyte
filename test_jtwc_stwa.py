@@ -362,6 +362,43 @@ def test_a_window_across_a_month_boundary_dates_the_issue_right():
     assert got["valid"][1] == datetime(2021, 3, 1, 6, 0, tzinfo=timezone.utc)
 
 
+def _utc(*a):
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_every_shape_of_the_validity_window_reads():
+    """Around every month end JTWC writes the month on BOTH ends of the
+    window, and has dropped the start's Z and mistyped the end's month.
+    Each of these read as no window at all, so a month-end card lost its
+    'N h ago' and the issue stamp the globe keys it by."""
+    for subj, start, end in (
+            ("311800ZAUG2026-010600ZSEP2026",
+             _utc(2026, 8, 31, 18, 0), _utc(2026, 9, 1, 6, 0)),
+            ("310600ZAUG2023-010600ZSEP2023",
+             _utc(2023, 8, 31, 6, 0), _utc(2023, 9, 1, 6, 0)),
+            # no 31 April: the end is the same day as the start
+            ("310400ZMAR2022-311800ZAPR2022",
+             _utc(2022, 3, 31, 4, 0), _utc(2022, 3, 31, 18, 0)),
+            ("130030-130600ZOCT2021",
+             _utc(2021, 10, 13, 0, 30), _utc(2021, 10, 13, 6, 0)),
+            ("292130Z-300600ZJUL2019",
+             _utc(2019, 7, 29, 21, 30), _utc(2019, 7, 30, 6, 0)),
+            ("311800Z-010600ZJAN2027",
+             _utc(2026, 12, 31, 18, 0), _utc(2027, 1, 1, 6, 0))):
+        assert J._valid_window(subj) == (start, end), subj
+
+
+def test_a_month_end_bulletin_keeps_its_issue_time():
+    text = (REISSUE_2024
+            .replace("ABPW10 PGTW 230330", "ABPW10 PGTW 311800", 1)
+            .replace("230330Z-230600ZOCT2024", "311800ZAUG2026-010600ZSEP2026"))
+    got = J.parse(text)
+    assert got["issued"] == _utc(2026, 8, 31, 18, 0)
+    assert got["valid"] == (_utc(2026, 8, 31, 18, 0), _utc(2026, 9, 1, 6, 0))
+    assert got["subject"] == ("SIGNIFICANT TROPICAL WEATHER ADVISORY FOR THE "
+                              "WESTERN AND SOUTH PACIFIC OCEANS")
+
+
 def test_the_south_pacific_is_its_own_area_in_the_sh_basin():
     it = _by_invest(SOUTH_PACIFIC_2021)["99P"]
     assert it["region"] == "South Pacific" and it["basin"] == "SH"

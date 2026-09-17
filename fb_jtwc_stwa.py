@@ -158,23 +158,45 @@ def _when(dtg, month, year):
         return None
 
 
+# The SUBJ line's validity window, in every shape it has gone out in:
+# "292130Z-300600ZJUL2019" (month and year once, on the end),
+# "311800ZAUG2026-010600ZSEP2026" (the start carries its own),
+# "310400ZMAR2022-311800ZAPR2022" (so does the start, and the end's month is
+# a typo: there is no 31 April) and "130030-130600ZOCT2021" (the start's Z
+# forgotten). Only the first shape used to read, so a month-end bulletin --
+# 57 of 1,684 in the archive -- lost its issue time, and with it the card's
+# age and the key the storm globe closes a renumbered card by.
+_WINDOW_RE = re.compile(
+    r"(?<!\d)(\d{6})Z?\s*(?:([A-Z]{3})\s*(\d{4}))?\s*-\s*"
+    r"(\d{6})Z\s*([A-Z]{3})\s*(\d{4})")
+
+
 def _valid_window(subject):
-    """(start, end) of the bulletin's validity, off the SUBJ line's
-    '292130Z-300600ZJUL2019'. The month and year are written once, on the
-    END; a window that starts on the 31st and ends on the 1st started in
-    the month before."""
-    m = re.search(r"(\d{6})Z\s*-\s*(\d{6})Z\s*([A-Z]{3})\s*(\d{4})", subject)
+    """(start, end) of the bulletin's validity, off the SUBJ line's window
+    (see _WINDOW_RE). A start that writes its own month and year is read in
+    them. One that does not is read in the END's, except that a window
+    starting on the 31st and ending on the 1st started in the month before.
+    An end its own month does not have is read as the one nearest the
+    start."""
+    m = _WINDOW_RE.search(subject or "")
     if not m:
         return None, None
-    mon = _MONTHS.get(m.group(3))
+    mon = _MONTHS.get(m.group(5))
     if not mon:
         return None, None
-    year = int(m.group(4))
-    end = _when(m.group(2), mon, year)
-    smon, syear = mon, year
-    if int(m.group(1)[:2]) > int(m.group(2)[:2]):
-        smon, syear = (12, year - 1) if mon == 1 else (mon - 1, year)
-    return _when(m.group(1), smon, syear), end
+    year = int(m.group(6))
+    end = _when(m.group(4), mon, year)
+    if m.group(2):
+        smon = _MONTHS.get(m.group(2))
+        start = _when(m.group(1), smon, int(m.group(3))) if smon else None
+    else:
+        smon, syear = mon, year
+        if int(m.group(1)[:2]) > int(m.group(4)[:2]):
+            smon, syear = (12, year - 1) if mon == 1 else (mon - 1, year)
+        start = _when(m.group(1), smon, syear)
+    if end is None and start is not None:
+        end = _dtg_near(m.group(4), start)
+    return start, end
 
 
 def _refs(head):
@@ -386,7 +408,9 @@ def parse(text):
     start, end = _valid_window(subject)
     dtg = hm.group(3)
     issued = None
-    if end is not None:
+    if end is None and start is not None:
+        issued = _dtg_near(dtg, start)
+    elif end is not None:
         issued = _when(dtg, end.month, end.year)
         if issued is None or issued > end + timedelta(hours=1):
             # stamped in the month before the window's end (a 31st that the
@@ -404,7 +428,7 @@ def parse(text):
             "CORRECTED" in subject or hm.group(4) == "COR"),
         "subject": _squash(re.sub(
             r"\b(?:REISSUED|CORRECTED)\b|/", " ",
-            re.sub(r"\s*/?\s*\d{6}Z\s*-.*$", "", subject))),
+            _WINDOW_RE.sub("", subject).rstrip(" /"))),
         "refs": refs, "items": [], "text": raw.strip(),
     }
 
