@@ -1485,7 +1485,8 @@ TAB_HINTS = {
                     "dropdown — Broadcast (TV) or Minimal.",
     "Preview": "Preview — where every product a run makes lands: charts, live "
                "figures and animation loops, newest first. Page through them with "
-               "‹ ›, and ⧉ Enlarge takes the one on screen to its own window.",
+               "‹ ›. ⧉ Enlarge takes the whole deck to its own window, and "
+               "⧉ Put back returns it here.",
     "Utilities": "Utilities — text products and observations (METAR, TAF, PIREP, "
                  "discussions, buoys and ships), the feed-status board, the desk "
                  "calculators, and housekeeping for the cache and output folders.",
