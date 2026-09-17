@@ -11319,6 +11319,61 @@ class NexradSiteViewer(QWidget):
         self._show(value)
 
 
+_LEGACY_STRIDES = {"all": 1, "2n": 2, "4n": 4, "6n": 6, "12n": 12}
+
+
+def _legacy_satrad_loop(ui_state):
+    """(frames, stride) from the loop dials a 0.4.0 settings file kept, or
+    (None, None) when it kept none.
+
+    Up to 0.4.0 each Satellite & Radar map had its own player bar with a
+    frames combo ("12 f") and an interval combo ("all", "2n"), saved in the
+    tab's picker state. The rail's one set of dials replaced them, under new
+    keys and a default of 6 frames, and nothing read the old combos: every
+    upgrader's loop halved to 6 frames, and one set to "48 f" at "2n" came
+    back at 6 and all. Two picker-state shapes have shipped -- a dict keyed
+    by widget path, and before that one positional list -- and both are
+    read. The satellite map's player wins over the radar's; the old frames
+    combo defaulted to 12, which is what a file carrying the player but no
+    readable frames value gets."""
+    tab = (ui_state or {}).get("Satellite & Radar") if isinstance(
+        ui_state, dict) else None
+    if isinstance(tab, dict):
+        combos = [(k, v[1]) for k, v in tab.items()
+                  if "MapPlayerControls" in str(k)
+                  and isinstance(v, (list, tuple)) and len(v) >= 2
+                  and v[0] == "combo"]
+        # the satellite page's player first, then anything else
+        combos.sort(key=lambda kv: 0 if "SatSectorMapPanel" in str(kv[0])
+                    else 1)
+        texts = [str(t) for _k, t in combos]
+    elif isinstance(tab, list):
+        texts = [str(e[1]) for e in tab
+                 if isinstance(e, (list, tuple)) and len(e) >= 2
+                 and e[0] == "combo"]
+    else:
+        return None, None
+    frames = stride = None
+    seen_player = False
+    for i, text in enumerate(texts):
+        m = re.fullmatch(r"\s*(\d+)\s*f\s*", text)
+        if m is None:
+            continue
+        seen_player = True
+        n = int(m.group(1))
+        if frames is None and n in (6, 12, 24, 48, 96):
+            frames = n
+        # the interval combo sat right after the frames combo
+        nxt = texts[i + 1].strip().lower() if i + 1 < len(texts) else ""
+        if stride is None and nxt in _LEGACY_STRIDES:
+            stride = _LEGACY_STRIDES[nxt]
+        if frames is not None and stride is not None:
+            break
+    if not seen_player:
+        return None, None
+    return (frames or 12), (stride or 1)
+
+
 class WeatherLauncherApp(QMainWindow):
     # Marshals an arbitrary callable onto the GUI thread (replaces tk .after(0)).
     sig_invoke = pyqtSignal(object)
@@ -24696,13 +24751,19 @@ class WeatherLauncherApp(QMainWindow):
         # how many scans apart ("please put the loop options in the side
         # bar" / "it can go to 96"). Clamped to the offered rungs so a
         # hand-edited config cannot ask the wire for a thousand frames.
+        # A file from before these keys existed brings its old player's
+        # dials across (see _legacy_satrad_loop).
+        old_lf, old_ls = (None, None)
+        if ("satrad_loop_frames" not in data
+                or "satrad_loop_stride" not in data):
+            old_lf, old_ls = _legacy_satrad_loop(data.get("ui_state"))
         try:
-            lf = int(data.get("satrad_loop_frames", 6))
+            lf = int(data.get("satrad_loop_frames", old_lf or 6))
         except (TypeError, ValueError):
             lf = 6
         self._satrad_loop_frames = lf if lf in (6, 12, 24, 48, 96) else 6
         try:
-            ls = int(data.get("satrad_loop_stride", 1))
+            ls = int(data.get("satrad_loop_stride", old_ls or 1))
         except (TypeError, ValueError):
             ls = 1
         self._satrad_loop_stride = ls if ls in (1, 2, 4, 6, 12) else 1
