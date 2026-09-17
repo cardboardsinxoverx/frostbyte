@@ -181,6 +181,14 @@ _EET_COLORS = ['#28285a', '#283c96', '#2864c8', '#28a0dc', '#28c8b4',
                '#28c85a', '#78d228', '#c8dc28', '#f0c828', '#f08c28',
                '#e65028', '#d21e78', '#f078f0']
 
+# Range-folded gates, on every product that flags them. MetPy decodes a
+# folded gate to NaN, the same as "no return", so left alone the folded
+# sectors of a velocity scan (and the HHC's class 15) came out transparent and
+# read as clear air -- while the velocity note and the HHC key both promised
+# purple. read_level3 recovers them from the raw levels and render_ppi paints
+# them this one color: AWIPS's range-folded purple, and the HHC key's swatch.
+RANGE_FOLD_COLOR = '#77007d'
+
 # HHC classes: the file's mapped value is class/10 (scale in the threshold
 # block), so 1 = biological ... 15 = range folded.
 HHC_CLASSES = {
@@ -198,7 +206,7 @@ HHC_CLASSES = {
     12: ("Giant hail", '#780a28'),
     13: ("—", '#404040'),
     14: ("Unknown", '#b478f0'),
-    15: ("Range folded", '#502878'),
+    15: ("Range folded", RANGE_FOLD_COLOR),
 }
 
 
@@ -248,20 +256,41 @@ def _cache_dir(icao, code):
     return d
 
 
+class FeedUnreachable(RuntimeError):
+    """THREDDS answered a listing with an error, or did not answer at all.
+
+    A different answer from an empty day. Both used to come back as [], so
+    a 503 or a hung server walked back four days (a 30 s timeout each) and
+    then told the reader the product might be idle."""
+
+    def __init__(self, why):
+        super().__init__(f"the Unidata THREDDS radar feed is not answering "
+                         f"({why})")
+        self.why = why
+
+
 def _day_files(code, icao, day, timeout=30):
-    """[(filename, url)] for one UTC day, oldest -> newest. Missing day (no
-    catalog, product idle) is just an empty list — OHA goes quiet between
-    and OHA goes quiet with the rain, neither is an error."""
+    """[(filename, url)] for one UTC day, oldest -> newest. A missing day
+    (THREDDS answers 404) is just an empty list — OHA goes quiet with the
+    rain and DTA resets between events; neither is an error. Any other
+    failure raises FeedUnreachable."""
     s3 = site3(icao)
     base = f"{THREDDS}/catalog/nexrad/level3/{code}/{s3}/{day}"
     try:
         r = requests.get(f"{base}/catalog.xml", timeout=timeout)
-        if r.status_code != 200:
-            return []
-        names = sorted(set(_CAT_RE.findall(r.text)))
+    except requests.Timeout as e:
+        log.warning("THREDDS catalog %s/%s/%s: %s", code, s3, day, e)
+        raise FeedUnreachable(f"no answer in {timeout} s") from e
     except requests.RequestException as e:
         log.warning("THREDDS catalog %s/%s/%s: %s", code, s3, day, e)
+        raise FeedUnreachable("could not connect") from e
+    if r.status_code == 404:
         return []
+    if r.status_code != 200:
+        log.warning("THREDDS catalog %s/%s/%s: HTTP %s", code, s3, day,
+                    r.status_code)
+        raise FeedUnreachable(f"HTTP {r.status_code}")
+    names = sorted(set(_CAT_RE.findall(r.text)))
     return [(n, f"{THREDDS}/fileServer/nexrad/level3/{code}/{s3}/{day}/{n}")
             for n in names]
 
@@ -269,15 +298,41 @@ def _day_files(code, icao, day, timeout=30):
 def recent_nexrad_files(icao, code, n, max_days=4):
     """The N most recent NIDS files for one site+product, oldest -> newest,
     walking back day by day until the count is met (a 200-image loop spans
-    two calendar days; a quiet product may not have produced for several)."""
+    two calendar days; a quiet product may not have produced for several).
+
+    The walk stops at the first listing THREDDS fails: a feed that is down
+    for today is down for yesterday too, and every step of the walk is
+    another timeout. With nothing listed yet that raises FeedUnreachable;
+    with some days already listed, the loop is what they hold."""
     now = datetime.now(timezone.utc)
     files = []
     for back in range(max_days):
         day = (now - timedelta(days=back)).strftime('%Y%m%d')
-        files = _day_files(code, icao, day) + files
+        try:
+            got = _day_files(code, icao, day)
+        except FeedUnreachable:
+            if not files:
+                raise
+            break
+        files = got + files
         if len(files) >= n:
             break
     return files[-n:]
+
+
+# Products that can simply stop producing while nothing is happening. Any
+# other product with no files in four days means the radar (or its feed) is
+# down, and the status message says which.
+_IDLE_PRODUCTS = ("OHA", "DTA")
+
+
+def _no_files_note(icao, code):
+    """What to tell the reader when THREDDS lists no recent files."""
+    if code in _IDLE_PRODUCTS:
+        return (f"no recent {code} files for {icao} — the product may be "
+                "idle at this site")
+    return (f"no {code} files for {icao} in four days — the radar may be "
+            "down; its status message (!) says why")
 
 
 def download_nids(url, fname, icao, code, timeout=60):
@@ -297,15 +352,50 @@ def download_nids(url, fname, icao, code, timeout=60):
     return path
 
 
-def _prune_cache(d, keep=260):
-    """A 200-frame loop plus headroom; beyond that the oldest files go."""
+# A write killed partway (a lane stopped mid-render, a dropped download)
+# leaves its temp file behind, and nothing renames it later. Older than this,
+# nobody is still writing it.
+_STALE_TEMP_S = 10 * 60
+_TEMP_SUFFIXES = ('.part', '.tmp.png')
+
+
+def _prune_cache(d, keep=260, suffix='.nids', protect=()):
+    """A 200-frame loop plus headroom; beyond that the oldest files go.
+
+    `suffix` is what the directory holds: the NIDS dirs keep .nids, the
+    panel dirs keep .png. It used to be .nids everywhere, and the panel
+    dirs hold nothing else, so every panel prune was a no-op and a site
+    left on screen grew its frame cache by a megabyte a scan for good.
+    `protect` names files the caller has just handed out (a replayed loop
+    whose oldest frames were rendered yesterday) and are never removed.
+    Temp files a killed write left behind go once they are stale."""
     try:
-        entries = sorted((os.path.getmtime(os.path.join(d, f)), f)
-                         for f in os.listdir(d) if f.endswith('.nids'))
-        for _, f in entries[:-keep]:
-            os.remove(os.path.join(d, f))
+        names = os.listdir(d)
     except OSError:
-        pass
+        return
+    keepers = {os.path.abspath(p) for p in protect}
+    now = time.time()
+    entries = []
+    for f in names:
+        path = os.path.join(d, f)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue                      # gone already (another lane)
+        if f.endswith(_TEMP_SUFFIXES):
+            if now - mtime > _STALE_TEMP_S:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            continue
+        if f.endswith(suffix):
+            entries.append((mtime, f))
+    entries.sort()
+    for _, f in entries[:-keep]:
+        path = os.path.join(d, f)
+        if os.path.abspath(path) in keepers:
+            continue
+        with contextlib.suppress(OSError):
+            os.remove(path)
 
 
 def _parse_valid(fname):
@@ -321,6 +411,36 @@ def _parse_valid(fname):
 # honest "empty").
 # --------------------------------------------------------------------------
 MS_TO_KT = 1.0 / 0.514444     # exact: 1 kt = 1852 m / 3600 s
+
+
+def _range_fold_level(mapper, thresholds):
+    """The raw data level a product uses for range-folded gates, or None
+    for a product that has none.
+
+    MetPy knows which level it is -- each of these mappers sends it to its
+    RANGE_FOLD, which is NaN, indistinguishable from "no return" once
+    decoded -- so this reads the same facts off the same classes. By class
+    NAME, so a MetPy that moves its mappers between modules costs the purple
+    and never the decode."""
+    name = type(mapper).__name__
+    if name == 'DigitalVelMapper':
+        # N0G/N1G (154), N2U/N3U (99): 0 is below threshold, 1 is folded.
+        return 1
+    if name == 'DigitalHMCMapper':
+        # HHC (177): level 150 is class 15, "range folded".
+        return 150
+    if name == 'GenericDigitalMapper':
+        # The dual-pol tilts (159/161/163): level 1 is folded whenever the
+        # product declares two leading flag levels; DTA declares one.
+        try:
+            return 1 if int(thresholds[6]) > 1 else None
+        except (TypeError, ValueError, IndexError):
+            return None
+    if name == 'LegacyMapper':
+        # SRM (56): the threshold table names its RF level.
+        labels = list(getattr(mapper, 'labels', None) or [])
+        return labels.index('RF') if 'RF' in labels else None
+    return None
 
 
 def read_level3(path):
@@ -352,7 +472,12 @@ def read_level3(path):
         out.update(kind='empty')
         return out
 
-    data = np.asarray(f.map_data(pkt['data']), dtype=float)
+    raw = np.asarray(pkt['data'])
+    data = np.asarray(f.map_data(raw), dtype=float)
+    rf = None
+    level = _range_fold_level(f.map_data, getattr(f, 'thresholds', None))
+    if level is not None and raw.shape == data.shape:
+        rf = raw == level
     if getattr(f.map_data, 'units', None) == 'm/s':
         # Digital velocity (N0G/N1G = product 154, N2U/N3U = 99): MetPy's
         # DigitalVelMapper decodes meters per second, and this page draws
@@ -374,7 +499,10 @@ def read_level3(path):
     az = np.array(list(pkt['start_az']) + [pkt['end_az'][-1]], dtype=float)
     rng = np.linspace(0, float(f.max_range), data.shape[-1] + 1)
     data = np.ma.masked_invalid(data)
-    out.update(kind='radial', az=az, rng=rng, data=data)
+    # `rf`: which gates were range folded (a bool array shaped like `data`),
+    # or None for a product that never folds.
+    out.update(kind='radial', az=az, rng=rng, data=data,
+               rf=rf if rf is not None and rf.any() else None)
     return out
 
 
@@ -481,15 +609,17 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     # that with its neighbours' 300 km is the same 1150 px showing different
     # ground. Nobody could see it while each frame was shown whole; a shared
     # zoom lands the odd frame somewhere else entirely.
+    #
+    # The range-limit ring is the PRODUCT'S reach either way, never the
+    # window. Drawn at a dictated window it was a circle inscribed in the
+    # frame, touching all four edges, on every panel frame and on no CLI
+    # frame of the same scan -- a ring that looked like a range mark and was
+    # neither COD's 50/100 NMI nor the product's limit.
+    max_km = 230.0
+    if decoded['kind'] == 'radial':
+        max_km = float(decoded['rng'][-1])
     if view_km is None:
-        max_km = 230.0
-        if decoded['kind'] == 'radial':
-            max_km = float(decoded['rng'][-1])
         view_km = min(max_km, 300.0)
-    else:
-        # The rings still need a reach. Past the window they are clipped by
-        # the axes anyway, so the window is the ring range too.
-        max_km = float(view_km)
     extent_deg = _degree_extent(lat, lon, view_km)
 
     proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)
@@ -534,6 +664,15 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
         else:
             ax.pcolormesh(x, y, data, cmap=pstyle['cmap'], norm=pstyle['norm'],
                           shading='flat', zorder=1.5)
+        rf = decoded.get('rf')
+        if rf is not None:
+            # Painted, not left blank: a folded sector is a place the radar
+            # could not measure, and transparent it reads as a place with
+            # nothing in it. Its gates are masked in `data`, so the two
+            # meshes never overlap.
+            ax.pcolormesh(x, y, np.ma.masked_where(~rf, np.ones(rf.shape)),
+                          cmap=ListedColormap([RANGE_FOLD_COLOR]),
+                          vmin=0.0, vmax=2.0, shading='flat', zorder=1.5)
     else:
         box = dict(boxstyle='round,pad=0.6', facecolor='#0b1016',
                    edgecolor=GLASS_ACCENT, alpha=0.92)
@@ -754,6 +893,10 @@ def panel_dir(icao, code):
     return d
 
 
+# The style keys whose products carry a range-fold level (_range_fold_level).
+_FOLDING_KEYS = ("vel", "zdr", "cc", "kdp", "hhc")
+
+
 def panel_frame_path(icao, code, valid, wwa):
     """Cache slot for one panel frame. The wwa tag is part of the name:
     a frame with warning polygons baked on is a different picture from the
@@ -761,10 +904,15 @@ def panel_frame_path(icao, code, valid, wwa):
     wrong one."""
     stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
     tag = 'w' if wwa else 'nw'
+    key = PRODUCTS.get(code.upper(), ("", "", ""))[2]
     # Velocity frames cached before read_level3 converted m/s to knots were
     # painted at half speed; a new name means they are never replayed.
-    if PRODUCTS.get(code.upper(), ("", "", ""))[2] == "vel":
+    if key == "vel":
         tag += "_kt"
+    # Nor are frames of a product that folds, drawn before folded gates were
+    # painted: a loop mixing them would blink its purple sectors on and off.
+    if key in _FOLDING_KEYS:
+        tag += "_rf"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 
@@ -780,14 +928,21 @@ def panel(icao, code, n, wwa=True, counties=True):
     then the missing renders, newest scan first):
         PANEL_FRAME <valid-iso> <abs path>
         PANEL_DONE <count>
-    and PANEL_NOTE <text> for anything the pane should tell the reader."""
+    PANEL_NOTE <text> for progress the pane should tell the reader, and
+    PANEL_ERROR <text> for why a load brought nothing (or nothing new): the
+    feed not answering, or no files to show. The pane puts that one in the
+    picture when it has no picture."""
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
-    files = recent_nexrad_files(icao, code, n)
+    try:
+        files = recent_nexrad_files(icao, code, n)
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
     if not files:
-        _say("PANEL_NOTE", f"no recent {code} files for {icao} — the "
-             "product may be idle at this site (OHA between storms)")
+        _say("PANEL_ERROR", _no_files_note(icao, code))
         _say("PANEL_DONE", 0)
         return 0
 
@@ -798,14 +953,14 @@ def panel(icao, code, n, wwa=True, counties=True):
     # seconds. The listing above is the one wait they share, because it is
     # what says which scans the loop holds.
     todo = []
-    served = 0
+    served = []
     for fname, url in files:
         valid = _parse_valid(fname)
         out = panel_frame_path(icao, code, valid, bool(wwa))
         if os.path.exists(out) and os.path.getsize(out) > 0:
             _say("PANEL_FRAME", valid.isoformat() if valid else "?",
                  os.path.abspath(out))
-            served += 1
+            served.append(out)
         else:
             todo.append((valid, fname, url, out))
 
@@ -816,6 +971,7 @@ def panel(icao, code, n, wwa=True, counties=True):
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
         paths = {}
+        failed = None
         with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
             futs = {ex.submit(download_nids, url, fname, icao, code): k
                     for k, (_v, fname, url, _o) in enumerate(todo)}
@@ -824,8 +980,13 @@ def panel(icao, code, n, wwa=True, counties=True):
                     paths[futs[fut]] = fut.result()
                 except Exception as e:                   # noqa: BLE001
                     log.warning("fetch failed: %s", e)
+                    failed = failed or e
         ready = [(valid, paths[k], out)
                  for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
+        if not ready:
+            _say("PANEL_ERROR", "the Unidata THREDDS radar feed listed "
+                 f"{len(todo)} new scans but would not serve them "
+                 f"({_fetch_why(failed)})")
 
     # Warnings only for frames that will actually be drawn, and only where
     # the NWS issues any: fetch_alerts resolves the national feed's zone
@@ -867,10 +1028,22 @@ def panel(icao, code, n, wwa=True, counties=True):
             continue
         _say("PANEL_FRAME", valid.isoformat() if valid else "?",
              os.path.abspath(out))
-        served += 1
-    _prune_cache(panel_dir(icao, code))
-    _say("PANEL_DONE", served)
-    return served
+        served.append(out)
+    # The pane holds every frame just spoken, and decodes them lazily.
+    _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
+    _say("PANEL_DONE", len(served))
+    return len(served)
+
+
+def _fetch_why(e):
+    """A download failure in a few words: the HTTP status when there was
+    one, else the kind of failure."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status:
+        return f"HTTP {status}"
+    if isinstance(e, requests.Timeout):
+        return "no answer"
+    return type(e).__name__ if e is not None else "unknown"
 
 
 def _panel_window_km(nids_path):
@@ -890,12 +1063,24 @@ def _panel_vwp(icao, n):
     """The VWP is one time-height wall, not a loop — the pane gets a single
     frame whose cache slot is keyed by the newest volume AND the width asked
     for (a 48-column wall is not a 12-column wall rendered lazily)."""
-    files = recent_nexrad_files(icao, "NVW", max(2, n))
-    if not files:
-        _say("PANEL_NOTE", f"no NVW files for {icao}")
+    try:
+        files = recent_nexrad_files(icao, "NVW", max(2, n))
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
         _say("PANEL_DONE", 0)
         return 0
-    paths = [download_nids(url, fn, icao, "NVW") for fn, url in files]
+    if not files:
+        _say("PANEL_ERROR", _no_files_note(icao, "NVW"))
+        _say("PANEL_DONE", 0)
+        return 0
+    try:
+        paths = [download_nids(url, fn, icao, "NVW") for fn, url in files]
+    except Exception as e:                               # noqa: BLE001
+        log.warning("NVW fetch failed: %s", e)
+        _say("PANEL_ERROR", "the Unidata THREDDS radar feed listed the VAD "
+             f"tables but would not serve them ({_fetch_why(e)})")
+        _say("PANEL_DONE", 0)
+        return 0
     newest = _parse_valid(files[-1][0])
     stamp = newest.strftime('%Y%m%d_%H%M') if newest else 'unknown'
     out = os.path.join(panel_dir(icao, "NVW"),
@@ -907,7 +1092,7 @@ def _panel_vwp(icao, n):
         os.replace(tmp, out)
     _say("PANEL_FRAME", newest.isoformat() if newest else "?",
          os.path.abspath(out))
-    _prune_cache(panel_dir(icao, "NVW"))
+    _prune_cache(panel_dir(icao, "NVW"), suffix='.png', protect=(out,))
     _say("PANEL_DONE", 1)
     return 1
 
@@ -920,10 +1105,7 @@ def render_frame(icao, code, out_path, wwa=True, counties=True,
                  style="simple"):
     files = recent_nexrad_files(icao, code, 1)
     if not files:
-        raise RuntimeError(
-            f"THREDDS lists no recent {code} files for {icao} — the product "
-            "may be idle at this site (OHA between storms), or the feed "
-            "is behind.")
+        raise RuntimeError(_no_files_note(icao, code))
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
     return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,

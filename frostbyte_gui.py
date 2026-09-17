@@ -2042,11 +2042,6 @@ GLOBE_REFRESH_S = 45 * 60
 # backoff below.
 GLOBE_BUILD_DEADLINE_S = 90 * 60
 
-# After a failed build the product COOLS DOWN instead of retrying next
-# tick. Without this a product that always fails is always the stalest,
-# wins every slot, and starves the rest of the rota — the second half of
-# how two days produced five pages. Linear per consecutive failure,
-# capped: a upstream outage backs off to an hourly knock, not silence.
 # THE FORECAST FAN ROTA. College of DuPage's slider is instant because every
 # hour is already rendered on their servers when you arrive; ours renders on
 # demand, so the same feel has to come from building the fan BEFORE it is
@@ -2097,6 +2092,12 @@ FAN_MAX_FRAMES = 200
 # would start a fan for a combination that existed for 40 ms. The rota waits
 # for the recipe to hold still.
 FAN_SETTLE_S = 45
+
+# After a failed build the product COOLS DOWN instead of retrying next
+# tick. Without this a product that always fails is always the stalest,
+# wins every slot, and starves the rest of the rota — the second half of
+# how two days produced five pages. Linear per consecutive failure,
+# capped: an upstream outage backs off to an hourly knock, not silence.
 GLOBE_FAIL_COOLDOWN_S = 20 * 60
 GLOBE_FAIL_COOLDOWN_MAX_S = 3 * 3600
 
@@ -3668,7 +3669,132 @@ if QWebEnginePage is not None:
         the next "the X doesn't appear at times" has a stack behind it.
         Info and warning levels go to DEBUG, because a page that narrates
         itself would otherwise flood the log every frame.
+
+        AND A RENDERER THAT DIES IS BROUGHT BACK. Chromium's renderers carry
+        oom_score_adj 300, so under memory pressure they are the first thing
+        the kernel kills (the soak saw two go in three minutes). The page
+        then paints nothing, every FB_* push after it goes nowhere, and
+        nothing reloaded it: the landing globe, the Satellite & Radar globe,
+        the storm globe and the sky stayed blank until something happened to
+        rebuild that exact product, hours later with a full rota. Now the
+        page reloads itself on the model page's clock (fb_codmodels
+        ModelBrowser.RELOAD_BACKOFF_S): 2, 10, then 60 seconds, and a fourth
+        death inside five minutes stops the retries until the view is shown
+        again. A page whose view nobody can see waits to be shown, since a
+        renderer respawned for a hidden tab under memory pressure is simply
+        the next one killed.
+
+        An owner that keeps what is on screen apart from the URL it last
+        navigated to (a globe that swaps payloads in place) sets `fb_reload`
+        to its own loader; one that handles the crash itself (the model page)
+        sets `fb_reload_on_crash` False.
         """
+
+        RELOAD_BACKOFF_S = (2, 10, 60)
+        RELOAD_WINDOW_S = 300
+
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.fb_reload = None            # owner hook: bring this page back
+            self.fb_reload_on_crash = True   # False: the owner handles it
+            self._fb_deaths = []             # monotonic, inside the window
+            self._fb_gave_up = False
+            self._fb_wait_for_show = False
+            self._fb_reload_timer = None
+            self.renderProcessTerminated.connect(self._fb_renderer_ended)
+            self.loadFinished.connect(self._fb_loaded)
+
+        def _fb_view(self):
+            """The widget showing this page (its parent), or None."""
+            parent = self.parent()
+            return parent if isinstance(parent, QWidget) else None
+
+        def _fb_watch_show(self):
+            """Hear the view's next Show. Installed only while a reload is
+            waiting on it, so a healthy globe's every event does not detour
+            through Python."""
+            view = self._fb_view()
+            if view is not None:
+                view.installEventFilter(self)
+
+        def _fb_where(self):
+            src = self.url().toString() if not self.url().isEmpty() else ""
+            return ("page" if not src or src.startswith("data:")
+                    else os.path.basename(src.split("?")[0]) or "page")
+
+        def _fb_renderer_ended(self, status=None, code=None):
+            """The render process died: book it, and reload on the clock."""
+            if not self.fb_reload_on_crash:
+                return
+            now = time.monotonic()
+            self._fb_deaths = [t for t in self._fb_deaths
+                               if now - t < self.RELOAD_WINDOW_S] + [now]
+            n = len(self._fb_deaths)
+            timer = self._fb_reload_timer
+            if n > len(self.RELOAD_BACKOFF_S):
+                if timer is not None:
+                    timer.stop()
+                if not self._fb_gave_up:
+                    logging.warning(
+                        "web page %s: the renderer ended again (%s, exit %s) "
+                        "-- %d times in %d min; not reloading it until it is "
+                        "shown again", self._fb_where(),
+                        getattr(status, "name", status), code, n,
+                        self.RELOAD_WINDOW_S // 60)
+                self._fb_gave_up = True
+                self._fb_watch_show()
+                return
+            delay = self.RELOAD_BACKOFF_S[n - 1]
+            logging.warning("web page %s: the renderer ended (%s, exit %s) "
+                            "-- reloading in %d s", self._fb_where(),
+                            getattr(status, "name", status), code, delay)
+            if timer is None:
+                timer = self._fb_reload_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._fb_reload_now)
+            timer.start(int(delay * 1000))
+
+        def _fb_reload_now(self):
+            """The clock ran out (or the view came back into sight)."""
+            if self._fb_gave_up:
+                return
+            try:
+                view = self._fb_view()
+                if view is not None and not view.isVisible():
+                    self._fb_wait_for_show = True
+                    self._fb_watch_show()
+                    return
+                self._fb_wait_for_show = False
+                if callable(self.fb_reload):
+                    self.fb_reload()
+                elif not self.url().isEmpty():
+                    self.triggerAction(QWebEnginePage.WebAction.Reload)
+            except RuntimeError:
+                pass                     # the view went away under the timer
+
+        def _fb_loaded(self, ok):
+            if not ok:
+                return
+            # A page that loads again -- its owner navigated, or the reload
+            # worked -- needs no reload still pending, and is not given up
+            # on: the next death gets the clock, counted inside the window.
+            self._fb_gave_up = False
+            self._fb_wait_for_show = False
+            timer = self._fb_reload_timer
+            if timer is not None:
+                timer.stop()
+
+        def eventFilter(self, obj, ev):
+            if ev.type() == QEvent.Type.Show and obj is self._fb_view():
+                obj.removeEventFilter(self)
+                if self._fb_gave_up or self._fb_wait_for_show:
+                    if self._fb_gave_up:
+                        # Shown again after it stopped trying: a fresh count,
+                        # the model page's rule.
+                        self._fb_deaths = []
+                        self._fb_gave_up = False
+                    QTimer.singleShot(0, self._fb_reload_now)
+            return False
 
         def javaScriptConsoleMessage(self, level, message, line, source):
             try:
@@ -4734,6 +4860,10 @@ class StormGlobeWindow(QWidget, PopsOut):
 
         self._view, self._page = make_web_view()
         lay.addWidget(self._view, 1)
+        if self._page is not None:
+            # A killed renderer reloads THIS window's page, not the URL the
+            # view last navigated to: a payload swap moves on from that.
+            self._page.fb_reload = self._reload_after_crash
         self._ready = False
         # A load that FINISHED, however it went, and whether one was ever
         # STARTED. Both separate from _ready, which means "a page loaded
@@ -4961,6 +5091,17 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._up = False
         self._navigated = True
         self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+
+    def _reload_after_crash(self):
+        """The page's renderer died (see _FBWebPage): load the globe this
+        window holds now. `_path` follows every payload swap; the view's
+        own URL is still the first file it navigated to."""
+        if not self._path or not os.path.exists(self._path):
+            return
+        self._ready = False
+        self._up = False
+        self._navigated = True
+        self._view.setUrl(QUrl.fromLocalFile(os.path.abspath(self._path)))
 
     _DATA_TAG = '<script type="application/json" id="fb-data">'
 
@@ -10672,9 +10813,11 @@ class ZoomPanImage(QWidget):
     """
 
     # A ceiling the scan can stand behind. The panel render is 1150 px across
-    # a ~460 km frame -- about 400 m a pixel -- and the pane shows it a good
-    # deal smaller than that, so 8x is already past native and well past the
-    # 250 m gates the data actually has. Further in is not more information,
+    # a 600 km window (radar_nexrad caps the view at 300 km of range; the
+    # 230 km products get a 460 km one) -- about 520 m a pixel, 400 m on
+    # those -- and the pane shows it a good deal smaller than that, so 8x is
+    # already past native and well past the 250 m gates the data actually
+    # has. Further in is not more information,
     # it is a bigger picture of the same bins, which is why the interpolation
     # is switched off at 4x rather than carried all the way up.
     _MAX_ZOOM = 8.0
@@ -10693,6 +10836,7 @@ class ZoomPanImage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = None
+        self._placeholder = ""           # said in the picture while it has none
         self._zoom = 1.0
         self._cx, self._cy = 0.5, 0.5
         self._press = None
@@ -10732,6 +10876,16 @@ class ZoomPanImage(QWidget):
     def clear_frame(self):
         self._pix = None
         self.update()
+
+    def set_placeholder(self, text):
+        """A sentence painted where the picture goes, for as long as there is
+        no picture -- why a load brought nothing, in type a reader will see
+        rather than the bar's 10 px status line."""
+        self._placeholder = str(text or "")
+        self.update()
+
+    def placeholder(self):
+        return self._placeholder
 
     def zoom(self):
         return self._zoom
@@ -10823,6 +10977,16 @@ class ZoomPanImage(QWidget):
         painter.fillRect(self.rect(), QColor("#000000"))
         p = self._placement()
         if p is None:
+            if self._pix is None and self._placeholder:
+                painter.setPen(QColor("#00BFFF"))
+                f = painter.font()
+                f.setPointSizeF(max(f.pointSizeF(), 11.0))
+                painter.setFont(f)
+                painter.drawText(
+                    self.rect().adjusted(60, 20, -20, -20),
+                    int(Qt.AlignmentFlag.AlignCenter
+                        | Qt.TextFlag.TextWordWrap),
+                    self._placeholder)
             painter.end()
             return
         scale, ox, oy, dw, dh = p
@@ -10934,7 +11098,14 @@ class NexradSiteViewer(QWidget):
     warnings) belongs to the rail; the launcher starts the --panel process
     and feeds frames in through add_frame()."""
 
-    _PIX_CACHE_MAX = 48       # decoded frames held; 200-frame loops re-decode
+    # Decoded frames held while the pane is on screen; hideEvent drops them
+    # all. A panel frame decodes to 1150 x 1175 at 32 bpp, 5.4 MB, so the old
+    # 48 held about 260 MB -- and kept it in the GUI process for the rest of
+    # the session once the reader went to another tab. 24 is the rail's
+    # default loop: it plays from memory after one pass. Smaller, a default
+    # loop re-decodes a ~20 ms PNG on the GUI thread for every frame it
+    # plays; a deeper loop does that past the first 24 either way.
+    _PIX_CACHE_MAX = 24
     # The sector maps' clocks (sector_map._MapImageryMixin), for the same
     # reason: a loop left up for an hour used to still end at the scan it
     # opened on. Five minutes is one volume in precipitation mode; the
@@ -10960,6 +11131,7 @@ class NexradSiteViewer(QWidget):
         self._loaded_at = 0.0          # monotonic: when the feed was last asked
         self._refreshing = False       # a catch-up is adding to the loop that is up
         self._parked = False           # the reader stopped on a scan of their own
+        self._problem = ""             # why this load brought nothing (PANEL_ERROR)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._advance)
         self._auto_timer = QTimer(self)
@@ -10970,8 +11142,8 @@ class NexradSiteViewer(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
         # The scan, under the mouse: scroll to zoom, drag to pan, double-click
-        # to reset. A WSR-88D frame is 230 km across and the thing being looked
-        # at is often one county of it.
+        # to reset. A panel frame is up to 600 km across and the thing being
+        # looked at is often one county of it.
         self._img = ZoomPanImage()
         self._img.on_zoom_changed = self._on_zoom_changed
         self._img.setToolTip(
@@ -11094,6 +11266,12 @@ class NexradSiteViewer(QWidget):
 
     def hideEvent(self, ev):
         self._auto_timer.stop()
+        # Nobody can see the loop, so nothing needs it decoded: a flip to
+        # Mosaics or another tab hands the memory back rather than holding a
+        # loop's worth of full-resolution frames all session. The scan on
+        # screen stays (the view holds its own reference), and the rest
+        # decode again as the loop reaches them.
+        self._pix.clear()
         super().hideEvent(ev)
 
     def _tick(self):
@@ -11123,6 +11301,8 @@ class NexradSiteViewer(QWidget):
         self._done = False
         self._refreshing = False
         self._parked = False
+        self._problem = ""
+        self._img.set_placeholder("")
         self._depth = int(depth or 0)
         self._loaded_at = time.monotonic()
         self._title = title
@@ -11145,11 +11325,26 @@ class NexradSiteViewer(QWidget):
         """One rendered scan arrived. Frames come newest-first while the
         backfill runs, so they are kept sorted by valid time; the display
         follows the NEWEST frame until someone parks the loop or plays."""
-        if any(p == path for _v, p in self._frames):
+        self.add_frames([(valid_iso, path)])
+
+    def add_frames(self, frames):
+        """Several scans at once -- what a cached replay is: the lane speaks
+        every cached frame in the same instant, oldest first, so each one
+        was the newest yet and add_frame decoded and showed them one by one.
+        A 200-scan replay held the whole GUI for ~4.7 s doing that. Here the
+        list is merged and sorted once and ONE frame is shown."""
+        have = {p for _v, p in self._frames}
+        new = []
+        for valid_iso, path in frames:
+            if path in have:
+                continue
+            have.add(path)
+            new.append((valid_iso or "", path))
+        if not new:
             return
         cur = (self._frames[self._idx][1]
                if 0 <= self._idx < len(self._frames) else None)
-        self._frames.append((valid_iso or "", path))
+        self._frames.extend(new)
         self._frames.sort(key=lambda vp: vp[0])
         self._slider.setRange(0, len(self._frames) - 1)
         if self._playing:
@@ -11173,6 +11368,7 @@ class NexradSiteViewer(QWidget):
         having broken something, which is the sector maps' reason too."""
         self._refreshing = True
         self._done = False
+        self._problem = ""
         self._loaded_at = time.monotonic()
         self._status.setText("checking for new scans…")
 
@@ -11181,7 +11377,31 @@ class NexradSiteViewer(QWidget):
         if self._refreshing:
             self._refreshing = False
             self._trim()
-        self._status.setText(note or f"{len(self._frames)} scans · ▶ plays")
+        n = len(self._frames)
+        if not note and self._problem:
+            # The load's own account of what went wrong outlives its
+            # PANEL_DONE; a catch-up that failed keeps the loop it had.
+            note = (f"{n} scans · {self._problem}" if n else self._problem)
+        self._status.setText(note or f"{n} scans · ▶ plays")
+
+    def show_problem(self, text):
+        """Why this load brought nothing, or nothing new: the feed is not
+        answering, or there are no files to show. On the status line, and
+        -- while there is no scan to look at -- in the picture itself, with
+        when the pane will ask again. A dead feed used to be a black picture
+        over a 10 px grey line that read like the product being idle."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        mins = int(round(self._AUTO_REFRESH_S / 60.0))
+        self._problem = f"{text} — trying again in {mins} minutes"
+        self._status.setText(self._problem)
+        if not self._frames:
+            self._img.set_placeholder(self._problem)
+
+    def problem(self):
+        """What the last load said went wrong, or ""."""
+        return self._problem
 
     def _index_of(self, path, default):
         for i, (_v, p) in enumerate(self._frames):
@@ -11328,6 +11548,61 @@ class NexradSiteViewer(QWidget):
         self.stop_playback()
         self._parked = True
         self._show(value)
+
+
+_LEGACY_STRIDES = {"all": 1, "2n": 2, "4n": 4, "6n": 6, "12n": 12}
+
+
+def _legacy_satrad_loop(ui_state):
+    """(frames, stride) from the loop dials a 0.4.0 settings file kept, or
+    (None, None) when it kept none.
+
+    Up to 0.4.0 each Satellite & Radar map had its own player bar with a
+    frames combo ("12 f") and an interval combo ("all", "2n"), saved in the
+    tab's picker state. The rail's one set of dials replaced them, under new
+    keys and a default of 6 frames, and nothing read the old combos: every
+    upgrader's loop halved to 6 frames, and one set to "48 f" at "2n" came
+    back at 6 and all. Two picker-state shapes have shipped -- a dict keyed
+    by widget path, and before that one positional list -- and both are
+    read. The satellite map's player wins over the radar's; the old frames
+    combo defaulted to 12, which is what a file carrying the player but no
+    readable frames value gets."""
+    tab = (ui_state or {}).get("Satellite & Radar") if isinstance(
+        ui_state, dict) else None
+    if isinstance(tab, dict):
+        combos = [(k, v[1]) for k, v in tab.items()
+                  if "MapPlayerControls" in str(k)
+                  and isinstance(v, (list, tuple)) and len(v) >= 2
+                  and v[0] == "combo"]
+        # the satellite page's player first, then anything else
+        combos.sort(key=lambda kv: 0 if "SatSectorMapPanel" in str(kv[0])
+                    else 1)
+        texts = [str(t) for _k, t in combos]
+    elif isinstance(tab, list):
+        texts = [str(e[1]) for e in tab
+                 if isinstance(e, (list, tuple)) and len(e) >= 2
+                 and e[0] == "combo"]
+    else:
+        return None, None
+    frames = stride = None
+    seen_player = False
+    for i, text in enumerate(texts):
+        m = re.fullmatch(r"\s*(\d+)\s*f\s*", text)
+        if m is None:
+            continue
+        seen_player = True
+        n = int(m.group(1))
+        if frames is None and n in (6, 12, 24, 48, 96):
+            frames = n
+        # the interval combo sat right after the frames combo
+        nxt = texts[i + 1].strip().lower() if i + 1 < len(texts) else ""
+        if stride is None and nxt in _LEGACY_STRIDES:
+            stride = _LEGACY_STRIDES[nxt]
+        if frames is not None and stride is not None:
+            break
+    if not seen_player:
+        return None, None
+    return (frames or 12), (stride or 1)
 
 
 class WeatherLauncherApp(QMainWindow):
@@ -15311,18 +15586,26 @@ class WeatherLauncherApp(QMainWindow):
     def _reveal_in_file_browser(self, path):
         """Open the OS file browser at `path`'s containing folder, selecting the
         file itself where the platform supports it (Finder -R / Explorer
-        /select / freedesktop ShowItems); otherwise just open the folder."""
+        /select / freedesktop ShowItems); otherwise just open the folder.
+
+        Returns whether a file browser was started, so a caller can say where
+        the file is instead of a button that silently does nothing."""
         path = os.path.abspath(path)
         folder = path if os.path.isdir(path) else os.path.dirname(path)
         is_file = os.path.isfile(path)
         try:
             if sys.platform.startswith("darwin"):
-                subprocess.run(["open", "-R", path] if is_file else ["open", folder])
+                r = subprocess.run(["open", "-R", path] if is_file
+                                   else ["open", folder])
+                return r.returncode == 0
             elif os.name == "nt":
                 if is_file:
+                    # explorer.exe exits 1 even when the window opened, so
+                    # only failing to start it at all counts as a failure.
                     subprocess.run(["explorer", f"/select,{os.path.normpath(path)}"])
                 else:
                     os.startfile(folder)  # type: ignore[attr-defined]
+                return True
             else:
                 # Linux: the freedesktop "show items" call opens the folder with
                 # the file selected in most managers (Nautilus, Dolphin, Nemo…);
@@ -15343,9 +15626,11 @@ class WeatherLauncherApp(QMainWindow):
                     except Exception:
                         revealed = False
                 if not revealed:
-                    subprocess.run(["xdg-open", folder])
+                    return subprocess.run(["xdg-open", folder]).returncode == 0
+                return True
         except Exception as e:
             print(f"[GUI] could not reveal {path}: {e}")
+            return False
 
     def _open_doc(self, path, human_name, hint=None):
         """Open a bundled documentation PDF in the OS viewer. Same cross-platform
@@ -19158,10 +19443,6 @@ class WeatherLauncherApp(QMainWindow):
                 self._meso_grid_columns(2 if not show else 1)
             tog.setText("Hide map" if show else "Show map")
 
-        # _reveal_view_host presses this when a product docks into a half
-        # the reader had folded away — the button and the state it drives
-        # stay in one place rather than being re-implemented at the call.
-        self._meso_map_toggle = _toggle
         self._region_map_card = card
         lay.addWidget(card)
 
@@ -24715,13 +24996,19 @@ class WeatherLauncherApp(QMainWindow):
         # how many scans apart ("please put the loop options in the side
         # bar" / "it can go to 96"). Clamped to the offered rungs so a
         # hand-edited config cannot ask the wire for a thousand frames.
+        # A file from before these keys existed brings its old player's
+        # dials across (see _legacy_satrad_loop).
+        old_lf, old_ls = (None, None)
+        if ("satrad_loop_frames" not in data
+                or "satrad_loop_stride" not in data):
+            old_lf, old_ls = _legacy_satrad_loop(data.get("ui_state"))
         try:
-            lf = int(data.get("satrad_loop_frames", 6))
+            lf = int(data.get("satrad_loop_frames", old_lf or 6))
         except (TypeError, ValueError):
             lf = 6
         self._satrad_loop_frames = lf if lf in (6, 12, 24, 48, 96) else 6
         try:
-            ls = int(data.get("satrad_loop_stride", 1))
+            ls = int(data.get("satrad_loop_stride", old_ls or 1))
         except (TypeError, ValueError):
             ls = 1
         self._satrad_loop_stride = ls if ls in (1, 2, 4, 6, 12) else 1
@@ -33269,7 +33556,13 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             cur = viewer.current_frame()
             a_img = menu.addAction("Copy this scan as an image")
             a_img.setEnabled(cur is not None)
-            a_cod = menu.addAction("Copy the COD link for this view")
+            link = nexrad_tools.cod_link(icao, code, n)
+            # Grayed, and saying why, for a radar COD does not carry: its
+            # page would open on Chicago without a word.
+            a_cod = menu.addAction(
+                "Copy the COD link for this view" if link else
+                f"Copy the COD link — COD does not carry {icao}")
+            a_cod.setEnabled(link is not None)
             where = (button.mapToGlobal(button.rect().topRight())
                      if button is not None else QCursor.pos())
             picked = menu.exec(where)
@@ -33277,8 +33570,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             if picked is a_img and cur is not None:
                 clip.setPixmap(QPixmap(cur[1]))
                 viewer.set_status("scan copied to the clipboard")
-            elif picked is a_cod:
-                clip.setText(nexrad_tools.cod_link(icao, code, n))
+            elif picked is a_cod and link:
+                clip.setText(link)
                 viewer.set_status("COD link copied to the clipboard")
         elif name == "save":
             self._nexrad_save(icao, code, label)
@@ -33300,8 +33593,10 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             when = datetime.fromisoformat(newest)
         except (TypeError, ValueError):
             when = None
+        # radar_nexrad: the product folder a Generate from this same page
+        # files into, so one site's radar lives in one place in the tree.
         out = os.path.join(
-            fb_paths.output_dir("nexrad"),
+            fb_paths.output_dir("radar_nexrad"),
             nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
         fps = self._nexrad_fps_value()
         kind = dlg.kind
@@ -33309,7 +33604,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
 
         def _done(got):
             if isinstance(got, Exception):
-                viewer.set_status(f"save failed — {got}")
+                logging.warning("NEXRAD loop save failed (%s): %s", out, got)
+                viewer.set_status(nexrad_tools.save_error_text(got))
                 return
             viewer.set_status(f"saved {os.path.basename(got)}")
             box = QMessageBox(self)
@@ -33320,10 +33616,23 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             box.addButton(QMessageBox.StandardButton.Close)
             box.exec()
             if box.clickedButton() is open_btn:
-                subprocess.Popen(["xdg-open", os.path.dirname(got)])
+                self._nexrad_open_saved(got)
 
         self._nexrad_save_relay = ntg.run_off_thread(
             self, lambda: nexrad_tools.save_loop(keep, out, kind, fps), _done)
+
+    def _nexrad_open_saved(self, path):
+        """Show a saved loop in the OS file browser (Explorer, Finder, or the
+        desktop's own on Linux), picked out where the platform can. This
+        used to run xdg-open, which does not exist on Windows or macOS, and
+        a button that does nothing reads as a save that went nowhere; where
+        no browser will open, the reader is told where the file is."""
+        if self._reveal_in_file_browser(path):
+            return True
+        self._info("Could not open the folder",
+                   "No file browser could be opened here. The loop is "
+                   f"saved at:\n\n{path}")
+        return False
 
     def _nexrad_product_label(self, code):
         return dict((c, f"{sec.split(':')[0]}")
@@ -33379,17 +33688,32 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                 "utf-8", "replace")
         except Exception:                                # noqa: BLE001
             return
+        # Frames that arrive together are handed over together (see
+        # NexradSiteViewer.add_frames): a warm replay speaks a whole cached
+        # loop in one read. Any other line lands them first, so the pane
+        # sees everything in the order the lane said it.
+        batch = []
+
+        def _land():
+            if batch:
+                viewer.add_frames(list(batch))
+                batch.clear()
         while "\n" in self._nexrad_buf:
             line, self._nexrad_buf = self._nexrad_buf.split("\n", 1)
             line = line.strip()
             if line.startswith("PANEL_FRAME "):
                 parts = line.split(" ", 2)
                 if len(parts) == 3:
-                    viewer.add_frame(parts[1], parts[2])
-            elif line.startswith("PANEL_NOTE "):
+                    batch.append((parts[1], parts[2]))
+                continue
+            _land()
+            if line.startswith("PANEL_NOTE "):
                 viewer.set_status(line[len("PANEL_NOTE "):])
+            elif line.startswith("PANEL_ERROR "):
+                viewer.show_problem(line[len("PANEL_ERROR "):])
             elif line.startswith("PANEL_DONE"):
                 viewer.finish()
+        _land()
 
     def _on_nexrad_panel_finished(self, _code=0, _status=None):
         self._nexrad_proc = None
@@ -33397,8 +33721,10 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if viewer is None:
             return
         if viewer.frame_count() == 0:
-            viewer.set_status("nothing came back — feed down, or the "
-                              "product is idle at this site")
+            if not viewer.problem():
+                # The lane ended without saying why (killed, crashed).
+                viewer.show_problem("nothing came back from the radar "
+                                    "renderer")
         elif not viewer.done():
             # A render that died before its PANEL_DONE (killed, crashed)
             # still settles what landed -- a catch-up must trim either way.

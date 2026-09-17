@@ -755,6 +755,58 @@ def test_satrad_loop_fps_survives_a_relaunch(tmp_path):
         assert cfg._satrad_loop_fps == reads, wrote
 
 
+def test_an_upgrade_keeps_the_old_players_loop_dials(tmp_path):
+    """0.4.0 kept each map's loop depth and interval in its player bar's two
+    combos, saved in the tab's picker state; the rail's dials replaced them
+    under new keys with a default of 6, and nothing read the old ones. Every
+    upgrader's loop halved, and a 48 f / 2n reader came back at 6 / all."""
+    App = frostbyte_gui.WeatherLauncherApp
+
+    class _Cfg:
+        NEXRAD_PRODUCT_MENU = App.NEXRAD_PRODUCT_MENU
+        NEXRAD_IMAGE_COUNTS = App.NEXRAD_IMAGE_COUNTS
+        _nexrad_product_codes = App._nexrad_product_codes
+        _load_settings = App._load_settings
+
+        def _config_path(self):
+            return str(tmp_path / "settings.json")
+
+    def load(data):
+        (tmp_path / "settings.json").write_text(json.dumps(data))
+        cfg = _Cfg()
+        cfg._load_settings()
+        return cfg._satrad_loop_frames, cfg._satrad_loop_stride
+
+    sat = ("QStackedWidget@tab:Satellite/QWidget@0/SatSectorMapPanel@1/"
+           "MapPlayerControls@4/QComboBox@")
+    rad = ("QStackedWidget@tab:Radar/QWidget@0/RadarMapPanel@1/"
+           "MapPlayerControls@4/QComboBox@")
+    keyed = {"Satellite & Radar": {
+        "@sat_sat": ["combo", "GOES-19 (East)"],
+        rad + "6": ["combo", "24 f"], rad + "7": ["combo", "4n"],
+        sat + "6": ["combo", "48 f"], sat + "7": ["combo", "2n"]}}
+    assert load({"ui_state": keyed}) == (48, 2)
+
+    # the older positional snapshot
+    positional = {"Satellite & Radar": [
+        ["combo", "GOES-19 (East)"], ["check", True], ["combo", "96 f"],
+        ["combo", "12n"], ["line", "12"], ["combo", "12 f"], ["combo", "all"]]}
+    assert load({"ui_state": positional}) == (96, 12)
+
+    # an untouched 0.4.0 player: its own defaults, not the new 6
+    fresh = {"Satellite & Radar": {sat + "6": ["combo", "12 f"],
+                                   sat + "7": ["combo", "all"]}}
+    assert load({"ui_state": fresh}) == (12, 1)
+
+    # the new keys win whenever they are there, and a file with no old
+    # player (a fresh install, or one saved since) keeps the new default
+    assert load({"ui_state": keyed, "satrad_loop_frames": 24,
+                 "satrad_loop_stride": 1}) == (24, 1)
+    assert load({"ui_state": {"Satellite & Radar": {
+        "@sat_sat": ["combo", "GOES-19 (East)"]}}}) == (6, 1)
+    assert load({}) == (6, 1)
+
+
 # ---------------------------------------------------------------------------
 # 7. the status line belongs to the page
 # ---------------------------------------------------------------------------

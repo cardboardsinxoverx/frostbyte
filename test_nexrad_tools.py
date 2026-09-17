@@ -24,6 +24,20 @@ def test_cod_link_uses_cods_codes():
     assert "-DSP-" in nt.cod_link("KVWX", "DTA", 12)
 
 
+def test_no_cod_link_for_a_radar_cod_does_not_carry():
+    """COD has no Kunsan or Camp Humphreys; asked for either it opens its
+    Chicago page and says nothing, after the pane had already announced the
+    link copied. Every other radar on the feed is on COD."""
+    import nexrad_sites
+    assert nt.cod_link("RKJK", "N0B", 24) is None
+    assert nt.cod_link("rksg", "N0B", 24) is None
+    for icao in nexrad_sites.SITES:
+        if icao in ("RKJK", "RKSG"):
+            continue
+        link = nt.cod_link(icao, "N0B", 24)
+        assert link and f"={icao[1:]}-N0B-" in link, icao
+
+
 def test_radars_for_a_warning_are_the_ones_in_reach_nearest_first():
     # A box around Evansville: KVWX sits in it, KPAH/KHPX/KLVX are near.
     ring = [(-87.8, 38.0), (-87.4, 38.0), (-87.4, 38.3), (-87.8, 38.3)]
@@ -57,6 +71,22 @@ def test_parse_warning_reads_the_cod_columns():
     assert w["issued"] == datetime(2026, 9, 17, 1, 0, tzinfo=timezone.utc)
     assert "TAKE COVER NOW" in w["text"]
     assert nt.parse_warning(_feature(event="Heat Advisory")) is None
+
+
+def test_the_issuing_office_is_its_real_icao_id():
+    """'Issued by' was K + the AWIPS node for every office, so a Flash Flood
+    Warning from Anchorage read KAFC -- an office that does not exist -- beside
+    PAHG and PAIH radar buttons. Same for Fairbanks, Juneau, Honolulu, San
+    Juan, Guam and Pago Pago."""
+    for awips, office in (("TORPAH", "KPAH"), ("FFWAFC", "PAFC"),
+                          ("FFWAFG", "PAFG"), ("SVRAJK", "PAJK"),
+                          ("FFWHFO", "PHFO"), ("FFWSJU", "TJSJ"),
+                          ("FFWGUM", "PGUM"), ("FFWPPG", "NSTU")):
+        got = nt.parse_warning(_feature(AWIPSidentifier=[awips]))
+        assert got["office"] == office, awips
+    # no AWIPS id at all: the sender's own name
+    got = nt.parse_warning(_feature(AWIPSidentifier=[]))
+    assert got["office"] == "NWS Paducah KY"
 
 
 def test_active_warnings_sorts_tornadoes_first_and_says_when_the_feed_is_down(
@@ -126,6 +156,118 @@ def test_save_loop_writes_a_gif_and_a_zip(tmp_path):
                         datetime(2026, 9, 17, 0, 23)) == "kvwx_n0b_24f_20260917_0023.gif"
 
 
+def _scans(tmp_path, n, size=(64, 48)):
+    """`n` distinct frames: a moving block over a fixed background, so the
+    writer has real deltas to crop."""
+    from PIL import Image, ImageDraw
+    out = []
+    for i in range(n):
+        im = Image.new("RGB", size, (10, 20, 40))
+        d = ImageDraw.Draw(im)
+        d.rectangle([4 + 3 * (i % 12), 8, 20 + 3 * (i % 12), 30],
+                    fill=(230, 40 + 20 * (i % 8), 30))
+        d.line([0, size[1] - 3, size[0], size[1] - 3], fill=(0, 190, 255))
+        p = tmp_path / f"scan{i:03d}.png"
+        im.save(p)
+        out.append(str(p))
+    return out
+
+
+def test_the_gif_is_the_loop_frame_for_frame(tmp_path):
+    """Every frame decodes to its scan on the shared palette, the newest is
+    held four times as long, and it loops forever."""
+    import numpy as np
+    from PIL import Image, ImageSequence
+    paths = _scans(tmp_path, 9)
+    gif = nt.save_loop(paths, str(tmp_path / "loop.gif"), "gif", fps=5)
+    with Image.open(gif) as im:
+        assert im.n_frames == 9 and im.info.get("loop") == 0
+        got, durations = [], []
+        for f in ImageSequence.Iterator(im):
+            got.append(np.asarray(f.convert("RGB")).astype(int))
+            durations.append(f.info.get("duration"))
+    assert durations == [200] * 8 + [800]
+    for frame, p in zip(got, paths):
+        src = np.asarray(Image.open(p).convert("RGB")).astype(int)
+        assert np.abs(frame - src).max() <= 24
+
+
+def test_the_gif_holds_one_scan_at_a_time(monkeypatch, tmp_path):
+    """The whole loop used to be quantized into a list and handed to
+    Pillow, which keeps its own copy of every frame until the last: ~0.56 GB
+    inside the GUI process for a 200-scan save. Now at most the frame being
+    written and the one before it are alive."""
+    import weakref
+    from PIL import Image
+    live = {"now": 0, "max": 0}
+    real = Image.Image.quantize
+
+    def gone():
+        live["now"] -= 1
+
+    def counted(self, *a, **k):
+        out = real(self, *a, **k)
+        if k.get("palette") is not None:          # a frame, not the palette
+            live["now"] += 1
+            live["max"] = max(live["max"], live["now"])
+            weakref.finalize(out, gone)
+        return out
+    monkeypatch.setattr(Image.Image, "quantize", counted)
+    nt.save_loop(_scans(tmp_path, 30), str(tmp_path / "loop.gif"), "gif")
+    assert live["max"] <= 2, live
+
+
+def test_a_failed_write_leaves_no_part_file(monkeypatch, tmp_path):
+    """A full disk, a locked file or an encoder error used to leave a
+    20-60 MB .gif.part in the reader's output folder, with nothing to sweep
+    it. The status line said the OS's own words."""
+    import errno
+    paths = _scans(tmp_path, 10)
+    out = tmp_path / "out" / "loop.gif"
+
+    def full(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(nt.os, "replace", full)
+    for kind in ("gif", "zip"):
+        with pytest.raises(OSError) as e:
+            nt.save_loop(paths, str(out.with_suffix("." + kind)), kind)
+        assert os.listdir(out.parent) == [], kind
+        assert nt.save_error_text(e.value) == "save failed — the disk is full"
+    monkeypatch.undo()
+
+    # a scan that cannot be read partway through the loop (not one of the
+    # four the palette is sampled from, so the GIF is already being written)
+    (tmp_path / "scan004.png").write_bytes(b"not a png")
+    with pytest.raises(Exception):
+        nt.save_loop(paths, str(out), "gif")
+    assert os.listdir(out.parent) == []
+
+
+def test_a_locked_target_takes_the_next_free_name(monkeypatch, tmp_path):
+    """Saving twice before a new scan lands gives the same name, and on
+    Windows a GIF still open in a viewer (or being uploaded by OneDrive)
+    refuses the rename. The loop lands beside it instead of failing."""
+    paths = _scans(tmp_path, 3)
+    out = str(tmp_path / "kvwx_n0b_3f_20260917_0023.gif")
+    real = os.replace
+    locked = {out}
+
+    def replace(src, dst):
+        if dst in locked:
+            raise PermissionError(13, "The process cannot access the file "
+                                      "because it is being used by another "
+                                      "process")
+        return real(src, dst)
+    monkeypatch.setattr(nt.os, "replace", replace)
+    got = nt.save_loop(paths, out, "gif")
+    assert got == out[:-4] + "_2.gif" and os.path.exists(got)
+    got = nt.save_loop(paths, out, "gif")
+    assert got == out[:-4] + "_3.gif"
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".part")]
+    assert "open in another program" in nt.save_error_text(
+        PermissionError(13, "denied"))
+
+
 _kept = []
 
 
@@ -146,3 +288,110 @@ def test_the_strip_is_cods_six_buttons_in_cods_order():
     assert [n for n, _b in fired] == ["map", "warnings", "info", "status",
                                       "share", "save"]
     assert all(b is strip.buttons[n] for n, b in fired)
+
+
+# --- where a saved loop goes, and finding it --------------------------------
+def _gui():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import frostbyte_gui
+    return frostbyte_gui
+
+
+def test_a_saved_loop_files_under_the_radar_nexrad_product(monkeypatch,
+                                                         tmp_path):
+    """The pane's save went to output/nexrad/<day>/ while a Generate of the
+    same site from the same page files under output/radar_nexrad/<day>/:
+    one site's radar split across two sibling folders."""
+    import types
+    G = _gui()
+    import fb_paths
+    import fb_nexrad_tools_gui as ntg
+    from PIL import Image
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path))
+    frames = []
+    for i in range(3):
+        p = tmp_path / f"scan{i}.png"
+        Image.new("RGB", (20, 20), "red").save(p)
+        frames.append((f"2026-09-17T00:{10 + i:02d}:00+00:00", str(p)))
+
+    class _Dialog:
+        def __init__(self, parent, loaded):
+            self.kind = "zip"
+            self.frames = types.SimpleNamespace(value=lambda: 2)
+
+        def exec(self):
+            return True
+
+    ran = {}
+    monkeypatch.setattr(ntg, "SaveDialog", _Dialog)
+    monkeypatch.setattr(ntg, "run_off_thread",
+                        lambda owner, work, done: ran.update(work=work))
+    viewer = types.SimpleNamespace(
+        _frames=frames, frame_paths=lambda: [p for _v, p in frames],
+        set_status=lambda text: None)
+    host = types.SimpleNamespace(nexrad_viewer=viewer,
+                                 _nexrad_fps_value=lambda: 8)
+    G.WeatherLauncherApp._nexrad_save(host, "KVWX", "N0B", "KVWX · N0B")
+    out = ran["work"]()
+    assert os.path.dirname(os.path.dirname(out)) == \
+        os.path.join(str(tmp_path), "radar_nexrad"), out
+    assert os.path.basename(out) == "kvwx_n0b_2f_20260917_0012.zip"
+
+
+def test_open_folder_says_where_the_loop_is_when_no_browser_opens():
+    import types
+    G = _gui()
+    said = []
+    host = types.SimpleNamespace(_reveal_in_file_browser=lambda p: False,
+                                 _info=lambda title, msg: said.append(msg))
+    assert G.WeatherLauncherApp._nexrad_open_saved(host, "/x/kvwx.gif") is False
+    assert said and "/x/kvwx.gif" in said[0]
+    host._reveal_in_file_browser = lambda p: True
+    said.clear()
+    assert G.WeatherLauncherApp._nexrad_open_saved(host, "/x/kvwx.gif")
+    assert not said
+
+
+def test_revealing_a_folder_uses_each_platform_s_own_opener(monkeypatch,
+                                                            tmp_path):
+    """Explorer on Windows, open on macOS, xdg-open on Linux -- and a False
+    back when the opener is missing or fails, instead of a print nobody
+    reads."""
+    import subprocess
+    import sys
+    G = _gui()
+    reveal = G.WeatherLauncherApp._reveal_in_file_browser
+    runs = []
+
+    def run(cmd, **kw):
+        runs.append(cmd[0])
+        if plan["missing"]:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, plan["rc"])
+    plan = {"missing": False, "rc": 0}
+    monkeypatch.setattr(subprocess, "run", run)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert reveal(None, str(tmp_path)) is True and runs == ["xdg-open"]
+    plan["rc"] = 4
+    assert reveal(None, str(tmp_path)) is False
+    plan["missing"] = True
+    assert reveal(None, str(tmp_path)) is False
+
+    plan.update(missing=False, rc=0)
+    runs.clear()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert reveal(None, str(tmp_path)) is True and runs == ["open"]
+
+    started = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(os, "startfile", started.append, raising=False)
+    assert reveal(None, str(tmp_path)) is True
+    assert started == [str(tmp_path)]
+
+    def refuse(path):
+        raise OSError("no association")
+    monkeypatch.setattr(os, "startfile", refuse, raising=False)
+    assert reveal(None, str(tmp_path)) is False
+

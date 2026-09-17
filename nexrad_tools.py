@@ -10,9 +10,11 @@ and must not pay for the render stack to do it.
     active_warnings()        TOR / SVR / FFW / SQW out now, with the radars that see them
     radar_status(icao)       the site's latest FTM (radar status / outage notice)
     product_note(code)       what the product is and how to read it
-    cod_link(icao, code, n)  the same view on weather.cod.edu
+    cod_link(icao, code, n)  the same view on weather.cod.edu (None off COD)
     save_loop(paths, ...)    the loaded scans as a GIF or a ZIP
 """
+import contextlib
+import errno
 import math
 import os
 import zipfile
@@ -104,7 +106,8 @@ _NOTES = {
     "DTA": (
         "Storm Total Precipitation",
         "Radar-estimated accumulation since the start of the current "
-        "precipitation event, in inches (the digital DTA, 0.01 in resolution). "
+        "precipitation event, in inches (the digital DTA, which this feed "
+        "carries in 0.02 in steps). "
         "The event resets after an hour with no rain over the domain, so the "
         "start time differs site to site.\n\n"
         "The same dual-pol QPE as the one-hour product, with the same "
@@ -163,9 +166,20 @@ def product_note(code):
 # COD's own menu still says DSP for Storm Total; we load DTA (see radar_nexrad).
 _COD_CODE = {"DTA": "DSP"}
 
+# Radars on the Level III feed that COD's NEXRAD page does not carry. Asked
+# for one, COD does not say so: it quietly shows Chicago (the page title
+# reads "COD NEXRAD: LOT"). Checked 2026-09-17 against COD's site map (154
+# sites) and the page each of our 158 opens: only the two Korean radars fall
+# back. San Juan and Guam are carried although the US map has no dot for them,
+# and COD moves Alaska and Hawaii to their own regions by itself.
+COD_MISSING = frozenset({"RKJK", "RKSG"})
+
 
 def cod_link(icao, code, n=24):
-    """The same site, product and loop length on COD's NEXRAD page."""
+    """The same site, product and loop length on COD's NEXRAD page, or None
+    for a radar COD does not carry."""
+    if str(icao or "").upper() in COD_MISSING:
+        return None
     return ("https://weather.cod.edu/satrad/nexrad/?parms="
             f"{site3(icao)}-{_COD_CODE.get(code, code)}-1-{int(n)}-100-usa-rad")
 
@@ -219,6 +233,22 @@ def _utc(s):
         return None
 
 
+# The warning offices whose ICAO id is not K + their three-letter AWIPS
+# node: Alaska, Hawaii, Puerto Rico, Guam and American Samoa. (San Juan is
+# TJSJ, not a letter in front of SJU, so a prefix rule cannot do it.)
+_OFFICE_ICAO = {"AFC": "PAFC", "AFG": "PAFG", "AJK": "PAJK", "HFO": "PHFO",
+                "SJU": "TJSJ", "GUM": "PGUM", "PPG": "NSTU"}
+
+
+def office_icao(node):
+    """The issuing office's ICAO id from its three-letter AWIPS node
+    ('LOT' -> 'KLOT', 'AFC' -> 'PAFC'), or "" for none."""
+    node = str(node or "").strip().upper()
+    if not node:
+        return ""
+    return _OFFICE_ICAO.get(node, "K" + node)
+
+
 def parse_warning(feature):
     """One alerts-API feature -> the row the warnings table shows, or None
     for anything that is not one of WARNING_EVENTS."""
@@ -243,7 +273,7 @@ def parse_warning(feature):
         "hail": f"{hail} in" if hail and hail[0].isdigit() else hail,
         "wind": wind.upper() if wind else "",
         "radars": radars_for(ring),
-        "office": ("K" + sender) if sender else (p.get("senderName") or ""),
+        "office": office_icao(sender) or (p.get("senderName") or ""),
         "sender": p.get("senderName") or "",
         "issued": _utc(p.get("sent") or p.get("effective")),
         "expires": _utc(p.get("expires") or p.get("ends")),
@@ -316,51 +346,130 @@ def save_name(icao, code, n, kind, when=None):
 
 def save_loop(paths, out_path, kind="gif", fps=8):
     """Write the scans in `paths` (oldest first) as an animated GIF or a ZIP
-    of the PNGs. Returns out_path.
+    of the PNGs. Returns the path written: `out_path`, or a numbered
+    neighbor of it (kvwx_n0b_24f_..._2.gif) when `out_path` is held open by
+    another program.
 
     The GIF shares one palette, so the colorbar and the map do not shimmer
     from frame to frame the way per-frame quantizing makes them. It is built
     from a strip of scans sampled across the loop, not the newest alone: an
     echo only the older scans carry would otherwise snap to the nearest
-    color the newest one had."""
+    color the newest one had.
+
+    Everything is written to a .part file first and moved into place at the
+    end; a write that fails for any reason removes it, rather than leaving
+    tens of megabytes of half a GIF in the reader's output folder."""
+    if kind not in ("gif", "zip"):
+        raise ValueError(f"unknown kind {kind!r}")
     paths = [p for p in paths if p and os.path.exists(p)]
     if not paths:
         raise ValueError("no frames to save")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp = out_path + ".part"
-    if kind == "zip":
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
-            for p in paths:
-                z.write(p, os.path.basename(p))
-    elif kind == "gif":
-        from PIL import Image
-        picks = sorted({0, len(paths) // 3, (2 * len(paths)) // 3,
-                        len(paths) - 1})
-        thumbs = []
-        for i in picks:
-            with Image.open(paths[i]) as im:
-                t = im.convert("RGB")
-                t.thumbnail((400, 400))
-                thumbs.append(t)
-        strip = Image.new("RGB", (sum(t.width for t in thumbs),
-                                  max(t.height for t in thumbs)))
-        x = 0
-        for t in thumbs:
-            strip.paste(t, (x, 0))
-            x += t.width
-        base = strip.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
-        frames = []
-        for p in paths:
+    try:
+        if kind == "zip":
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
+                for p in paths:
+                    z.write(p, os.path.basename(p))
+        else:
+            _write_gif(paths, tmp, fps)
+        return _move_into_place(tmp, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def _write_gif(paths, tmp, fps):
+    """The loop as a GIF, one frame in memory at a time.
+
+    Pillow's save_all holds every frame of the animation until it has seen
+    the last one, and this used to hand it a list besides: a 200-scan save
+    held both, about 0.56 GB, inside the GUI process. The frames are written
+    here as they are decoded instead, each cropped to what changed since the
+    one before (the delta Pillow's own writer takes), through Pillow's GIF
+    header and frame encoders."""
+    from PIL import GifImagePlugin, Image, ImageChops
+    picks = sorted({0, len(paths) // 3, (2 * len(paths)) // 3,
+                    len(paths) - 1})
+    thumbs = []
+    for i in picks:
+        with Image.open(paths[i]) as im:
+            t = im.convert("RGB")
+            t.thumbnail((400, 400))
+            thumbs.append(t)
+    strip = Image.new("RGB", (sum(t.width for t in thumbs),
+                              max(t.height for t in thumbs)))
+    x = 0
+    for t in thumbs:
+        strip.paste(t, (x, 0))
+        x += t.width
+    base = strip.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
+    ms = int(round(1000.0 / max(1, int(fps))))
+    last = len(paths) - 1
+    prev = None
+    with open(tmp, "wb") as fp:
+        for k, p in enumerate(paths):
             with Image.open(p) as im:
-                frames.append(im.convert("RGB").quantize(
-                    palette=base, dither=Image.Dither.NONE))
-        ms = int(round(1000.0 / max(1, int(fps))))
-        # Hold the newest scan, as COD's loop does, so the end reads as "now".
-        durations = [ms] * (len(frames) - 1) + [ms * 4]
-        frames[0].save(tmp, format="GIF", save_all=True,
-                       append_images=frames[1:], duration=durations,
-                       loop=0, optimize=False, disposal=1)
-    else:
-        raise ValueError(f"unknown kind {kind!r}")
-    os.replace(tmp, out_path)
-    return out_path
+                frame = im.convert("RGB").quantize(
+                    palette=base, dither=Image.Dither.NONE)
+            if prev is None:
+                # The first frame's size is the canvas; its palette (every
+                # frame's, quantized to `base`) is the global color table.
+                header, _used = GifImagePlugin.getheader(frame,
+                                                         info={"loop": 0})
+                for chunk in header:
+                    fp.write(chunk)
+                box = (0, 0) + frame.size
+            elif frame.size != prev.size:
+                raise ValueError("the scans are not all the same size")
+            else:
+                box = (ImageChops.subtract_modulo(frame, prev).getbbox()
+                       or (0, 0, 1, 1))       # identical: a 1 px no-op frame
+            piece = frame if box == (0, 0) + frame.size else frame.crop(box)
+            # Hold the newest scan, as COD's loop does, so the end reads as
+            # "now".
+            for chunk in GifImagePlugin.getdata(
+                    piece, offset=box[:2], disposal=1,
+                    duration=ms * 4 if k == last else ms):
+                fp.write(chunk)
+            prev = frame
+        fp.write(b";")
+
+
+def _move_into_place(tmp, out_path, tries=20):
+    """os.replace, except that a file of the same name held open elsewhere --
+    the last save still up in a viewer, a sync client uploading it -- makes
+    Windows refuse the rename. Saving twice before a new scan lands gives the
+    same name, so that is not rare; the loop then takes the next free
+    numbered name beside it instead of failing."""
+    try:
+        os.replace(tmp, out_path)
+        return out_path
+    except PermissionError:
+        stem, ext = os.path.splitext(out_path)
+        for k in range(2, tries + 2):
+            alt = f"{stem}_{k}{ext}"
+            if os.path.exists(alt):
+                continue
+            try:
+                os.replace(tmp, alt)
+                return alt
+            except PermissionError:
+                continue
+        raise
+
+
+def save_error_text(e):
+    """A failed save, in a sentence for the pane's status line rather than
+    the OS's own wording."""
+    if isinstance(e, PermissionError):
+        return ("save failed — the file is open in another program, or the "
+                "folder is read-only; close it and save again")
+    if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+        return "save failed — the disk is full"
+    if isinstance(e, OSError):
+        return "save failed — the file could not be written"
+    if isinstance(e, ValueError) and "no frames" in str(e):
+        return "save failed — none of the loaded scans are on disk any more"
+    return f"save failed — {e}"

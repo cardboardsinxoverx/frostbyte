@@ -575,6 +575,137 @@ def test_the_page_comes_back_because_someone_has_to_hold_it():
 
 
 # ---------------------------------------------------------------------------
+# A renderer the kernel kills
+# ---------------------------------------------------------------------------
+def _renderer_dies(page):
+    from PyQt6.QtWebEngineCore import QWebEnginePage
+    page.renderProcessTerminated.emit(
+        QWebEnginePage.RenderProcessTerminationStatus.KilledTerminationStatus,
+        9)
+
+
+def _page_with_hook(view_widget=None):
+    if G._FBWebPage is None:
+        pytest.skip("no QtWebEngine in this environment")
+    view, page = G.make_web_view()
+    reloads = []
+    page.fb_reload = lambda: reloads.append(1)
+    # the view the page answers to: None is "no view to wait on"
+    page._fb_view = lambda: view_widget
+    # the view comes back too: it owns the page, and dropping it deletes both
+    return view, page, reloads
+
+
+def test_a_killed_renderer_is_reloaded_on_the_model_pages_clock():
+    """Only the model page heard renderProcessTerminated. Renderers carry
+    oom_score_adj 300 and die first under memory pressure, which left the
+    landing globe, the Satellite & Radar globe, the storm globe and the sky
+    blank -- every push after it going nowhere -- until the rota happened to
+    rebuild that exact product. Now every product page reloads itself, on
+    the model page's backoff, and stops trying after the fourth death inside
+    the window."""
+    import fb_codmodels
+    _view, page, reloads = _page_with_hook()
+    for n, delay in enumerate((2, 10, 60), start=1):
+        _renderer_dies(page)
+        timer = getattr(page, "_fb_reload_timer", None)
+        assert timer is not None and timer.isActive(), "nothing reloads it"
+        assert timer.interval() == delay * 1000
+        assert len(reloads) == n - 1, "reloaded in the turn it died"
+        timer.stop()
+        page._fb_reload_now()                     # the clock runs out
+        assert len(reloads) == n
+    _renderer_dies(page)                          # a fourth, inside 5 min
+    assert not page._fb_reload_timer.isActive()
+    page._fb_reload_now()
+    assert len(reloads) == 3, "kept reloading a renderer that keeps dying"
+    # the model page's own clock, one number in two places
+    assert tuple(G._FBWebPage.RELOAD_BACKOFF_S) == \
+        tuple(fb_codmodels.ModelBrowser.RELOAD_BACKOFF_S)
+    assert G._FBWebPage.RELOAD_WINDOW_S == \
+        fb_codmodels.ModelBrowser.RELOAD_WINDOW_S
+
+
+def test_a_hidden_page_waits_to_be_seen_and_showing_it_starts_afresh():
+    """A renderer respawned for a tab nobody is looking at, under memory
+    pressure, is the next one killed: it waits for its view to be shown.
+    A page that gave up tries again, with a fresh count, when shown."""
+    stub = QWidget()
+    _view, page, reloads = _page_with_hook(stub)
+    _renderer_dies(page)
+    page._fb_reload_timer.stop()
+    page._fb_reload_now()
+    assert reloads == [], "a hidden page was brought back"
+    stub.show()
+    QApplication.processEvents()
+    assert reloads == [1]
+
+    stub2 = QWidget()
+    stub2.show()
+    _view2, page2, reloads2 = _page_with_hook(stub2)
+    for _ in range(4):
+        _renderer_dies(page2)
+    page2._fb_reload_timer.stop()
+    assert page2._fb_gave_up and reloads2 == []
+    stub2.hide()
+    stub2.show()
+    QApplication.processEvents()
+    assert reloads2 == [1] and not page2._fb_gave_up
+    assert page2._fb_deaths == []
+
+
+def test_a_page_with_no_hook_reloads_its_url_and_an_owner_can_opt_out():
+    from PyQt6.QtCore import QUrl
+    from PyQt6.QtWebEngineCore import QWebEnginePage
+    _view, page, _reloads = _page_with_hook()
+    page.fb_reload = None
+    acts = []
+    page.triggerAction = lambda action, checked=False: acts.append(action)
+    page.url = lambda: QUrl.fromLocalFile("/tmp/meso_globe.html")
+    _renderer_dies(page)
+    page._fb_reload_timer.stop()
+    page._fb_reload_now()
+    assert acts == [QWebEnginePage.WebAction.Reload]
+
+    _view2, mine, reloads = _page_with_hook()
+    mine.fb_reload_on_crash = False               # the model page's own
+    _renderer_dies(mine)
+    assert mine._fb_reload_timer is None and reloads == []
+    import inspect
+    import fb_codmodels
+    assert "fb_reload_on_crash = False" in inspect.getsource(
+        fb_codmodels.ModelBrowser._ensure_web)
+
+
+def test_a_swapping_globe_reloads_the_product_it_holds_now(tmp_path):
+    """The meso pane and the storm globe swap each new product's payload
+    into the live page, so the view's URL is still the FIRST file it
+    navigated to. A plain reload would put hours-old weather back on screen
+    as if it were current; they reload what they hold now."""
+    import inspect
+    import types
+    import fb_mapwin
+    now = tmp_path / "global_500mb_now.html"
+    now.write_text("<html></html>")
+    urls = []
+    web = types.SimpleNamespace(setUrl=lambda u: urls.append(u.toLocalFile()))
+
+    storm = types.SimpleNamespace(_path=str(now), _view=web, _ready=True,
+                                  _up=True, _navigated=False)
+    G.StormGlobeWindow._reload_after_crash(storm)
+    assert urls == [str(now)] and not storm._ready and not storm._up
+    assert "self._page.fb_reload = self._reload_after_crash" in \
+        inspect.getsource(G.StormGlobeWindow.__init__)
+
+    meso = types.SimpleNamespace(_globe_path=str(now), _globe_web=web,
+                                 _globe_web_ready=True, _globe_up=True)
+    fb_mapwin.MesoPanel._globe_reload_after_crash(meso)
+    assert urls[-1] == str(now) and not meso._globe_web_ready
+    assert "page.fb_reload = self._globe_reload_after_crash" in \
+        inspect.getsource(fb_mapwin.MesoPanel)
+
+
+# ---------------------------------------------------------------------------
 # A panel whose page can change underneath it
 # ---------------------------------------------------------------------------
 def test_the_way_home_can_move_while_it_is_out():

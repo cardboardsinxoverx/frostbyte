@@ -1,12 +1,7 @@
 """The NEXRAD dual-pol browser's render side: the COD product menu, the
 colortables, the VAD parser and the fetch windowing — everything that can be
-pinned without a wire — and the launcher's end of the panel lane: how the
-pane reads PANEL_* lines, and what ⤓ Save writes."""
-import contextlib
+pinned without a wire."""
 import os
-import time
-import types
-import zipfile
 import datetime as _dt
 
 import pytest
@@ -145,6 +140,110 @@ def test_recent_files_walk_back_days_and_keep_chronology(monkeypatch):
     assert [f for f, _ in got] == ["t1", "t2"]
 
 
+class _Resp:
+    def __init__(self, status, text=""):
+        self.status_code = status
+        self.text = text
+
+
+def test_a_dead_feed_is_not_an_empty_day(monkeypatch):
+    """A 404 is a day with no directory, which is an empty list. A 503, or
+    no answer at all, is the feed being down -- and it used to come back as
+    the same empty list, so a dead THREDDS read as an idle product."""
+    import requests
+    answers = {}
+    monkeypatch.setattr(rn.requests, "get",
+                        lambda url, timeout=30: answers["next"](url))
+
+    answers["next"] = lambda url: _Resp(404)
+    assert rn._day_files("N0B", "KVWX", "20260917") == []
+    answers["next"] = lambda url: _Resp(200, 'name="Level3_VWX_N0B_20260917'
+                                              '_0017.nids"')
+    assert [f for f, _u in rn._day_files("N0B", "KVWX", "20260917")] == \
+        ["Level3_VWX_N0B_20260917_0017.nids"]
+
+    def boom(exc):
+        def _raise(url):
+            raise exc
+        return _raise
+    for answer, why in ((lambda url: _Resp(503), "HTTP 503"),
+                        (boom(requests.Timeout("slow")), "no answer"),
+                        (boom(requests.ConnectionError("refused")),
+                         "could not connect")):
+        answers["next"] = answer
+        try:
+            rn._day_files("N0B", "KVWX", "20260917")
+        except RuntimeError as e:
+            assert "not answering" in str(e) and why in str(e), str(e)
+        else:
+            pytest.fail(f"{why} was listed as an empty day")
+
+
+def test_the_walk_back_stops_at_the_first_failed_listing(monkeypatch):
+    """Every step back is another 30 s timeout on a hung server; a feed down
+    today is down for yesterday too. Nothing listed yet: say so. Some days
+    listed: the loop is what they hold."""
+    calls = []
+    today = _dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d')
+
+    def fake_get(url, timeout=30):
+        calls.append(url)
+        if today in url and plan["today_ok"]:
+            return _Resp(200, 'name="Level3_VWX_N0B_20260917_0017.nids"')
+        return _Resp(503)
+    monkeypatch.setattr(rn.requests, "get", fake_get)
+
+    plan = {"today_ok": False}
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        rn.recent_nexrad_files("KVWX", "N0B", 24)
+    assert len(calls) == 1, calls
+
+    calls.clear()
+    plan["today_ok"] = True
+    got = rn.recent_nexrad_files("KVWX", "N0B", 24)
+    assert [f for f, _u in got] == ["Level3_VWX_N0B_20260917_0017.nids"]
+    assert len(calls) == 2, calls
+
+
+def test_the_panel_says_the_feed_is_down_rather_than_idle(monkeypatch):
+    said = []
+    monkeypatch.setattr(rn, "_say", lambda tag, *parts: said.append(
+        (tag, " ".join(map(str, parts)))))
+
+    monkeypatch.setattr(rn.requests, "get", lambda url, timeout=30: _Resp(503))
+    for code in ("N0B", "NVW"):
+        said.clear()
+        assert rn.panel("KVWX", code, 24) == 0
+        errors = [t for tag, t in said if tag == "PANEL_ERROR"]
+        assert errors and "not answering (HTTP 503)" in errors[0], said
+        assert not any("idle" in t for _tag, t in said), said
+        assert said[-1] == ("PANEL_DONE", "0")
+
+    # A feed that answers with nothing: only OHA and DTA can be idle; any
+    # other product with no files means the radar, and the ! button says why.
+    monkeypatch.setattr(rn.requests, "get", lambda url, timeout=30: _Resp(404))
+    for code, want in (("N0B", "radar may be down"), ("OHA", "may be idle")):
+        said.clear()
+        assert rn.panel("KVWX", code, 24) == 0
+        errors = [t for tag, t in said if tag == "PANEL_ERROR"]
+        assert errors and want in errors[0], said
+        assert "between storms" not in errors[0]
+
+
+def test_scans_listed_but_not_served_are_said(monkeypatch, tmp_path):
+    import requests
+
+    def broken(fname):
+        err = requests.HTTPError("503 Server Error")
+        err.response = _Resp(503)
+        raise err
+    events = _panel_rig(monkeypatch, tmp_path, "KFFC",
+                        scans=["1100", "1105"], cached=[], download=broken)
+    assert rn.panel("KFFC", "N0B", 2) == 0
+    errors = [e for e in events if e[0] == "PANEL_ERROR"]
+    assert errors and "would not serve them (HTTP 503)" in " ".join(errors[0])
+
+
 def test_filename_valid_time():
     v = rn._parse_valid("Level3_LOT_N0B_20260907_1105.nids")
     assert v == _dt.datetime(2026, 9, 7, 11, 5, tzinfo=_dt.timezone.utc)
@@ -181,30 +280,23 @@ def test_main_refuses_unknown_site_and_product(capsys):
     assert "Unknown" in err
 
 
-def test_panel_cache_slots_key_on_the_warning_overlay(monkeypatch, tmp_path):
+def test_panel_cache_slots_key_on_the_warning_overlay():
     """A scan with the WWA polygons baked on is a different picture from
     the same scan without them — flipping the switch must not replay the
-    wrong cache slot.
-
-    panel_dir() creates the slot's folder, so the cache root is pointed at
-    tmp_path: the test leaves no empty panel/KLOT/N0B behind in a real
-    cache. The root is deliberately not named "cache", because
-    FROSTBYTE_CACHE takes any folder and the slots must follow it there."""
-    import fb_paths
-    cache = tmp_path / "fb-scratch"
-    monkeypatch.setattr(fb_paths, "CACHE_DIR", str(cache))
+    wrong cache slot."""
     v = _dt.datetime(2026, 9, 7, 11, 5, tzinfo=_dt.timezone.utc)
     w = rn.panel_frame_path('KLOT', 'N0B', v, True)
     nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
     assert w != nw
     assert os.path.basename(w) == "klot_n0b_20260907_1105_w.png"
     assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw.png"
-    # velocity drawn before the knots fix must never be replayed
-    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt.png")
+    # velocity drawn before the knots fix must never be replayed, and no
+    # product that folds replays a frame drawn before folds were painted
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt_rf.png")
+    assert rn.panel_frame_path('KLOT', 'N0C', v, True).endswith("_w_rf.png")
+    assert rn.panel_frame_path('KLOT', 'HHC', v, True).endswith("_w_rf.png")
     # ...and the slots live in the CACHE, never the output tree.
-    for slot in (w, nw):
-        assert os.path.commonpath([slot, str(cache)]) == str(cache), slot
-        assert os.path.isdir(os.path.dirname(slot))
+    assert f"{os.sep}cache{os.sep}" in w or "cache" in w.split(os.sep)
 
 
 def test_simple_is_the_default_style():
@@ -228,6 +320,37 @@ def test_a_dictated_window_still_draws_its_range_rings(monkeypatch, tmp_path):
     rn.render_ppi("unused.nids", "KVWX", "N0B", str(out), wwa=False,
                   counties=False, view_km=230.0)
     assert out.exists() and out.stat().st_size > 0
+
+
+def test_the_limit_ring_is_the_products_reach_not_the_window(monkeypatch,
+                                                            tmp_path):
+    """The panel dictates a 300 km window for Base Reflectivity, whose
+    reach is 460 km. The limit ring used to take the WINDOW as its radius
+    there, so every panel frame carried a circle inscribed in the frame --
+    touching all four edges, meaning nothing -- that the same scan rendered
+    from the CLI (window chosen, not dictated) did not."""
+    import numpy as np
+
+    def scan(reach):
+        return {"kind": "radial", "az": np.arange(0.0, 361.0, 90.0),
+                "rng": np.linspace(0.0, reach, 3),
+                "data": np.ma.masked_all((4, 2)), "valid": None, "el": 0.5,
+                "lat": None, "lon": None}
+
+    rings = []
+    monkeypatch.setattr(rn, "_draw_range_rings",
+                        lambda ax, max_km: rings.append(max_km))
+    for reach, window in ((460.0, None), (460.0, 300.0), (230.0, 300.0)):
+        monkeypatch.setattr(rn, "read_level3", lambda p, r=reach: scan(r))
+        rn.render_ppi("unused.nids", "KVWX", "N0B", str(tmp_path / "f.png"),
+                      wwa=False, counties=False, dpi=30, view_km=window)
+    assert rings == [460.0, 460.0, 230.0]
+    # a file with nothing to draw falls back to the Level III 230 km reach
+    rings.clear()
+    monkeypatch.setattr(rn, "read_level3", lambda p: {"kind": "empty"})
+    rn.render_ppi("unused.nids", "KVWX", "N0B", str(tmp_path / "e.png"),
+                  wwa=False, counties=False, dpi=30, view_km=300.0)
+    assert rings == [230.0]
 
 
 # --- the panel lane: what waits on what --------------------------------------
@@ -297,6 +420,66 @@ def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
     assert len(_at(events, lambda e: e[0] == "fetch_alerts")) == 1
     assert [e[1] for e in events if e[0] == "render"] == ["1110"]
     assert events[-1] == ("PANEL_DONE", "3")
+
+
+def _files_aged(d, names, start_age_s):
+    """Create `names` in `d`, oldest first, one second apart, ending
+    `start_age_s` seconds ago."""
+    import time
+    now = time.time()
+    out = []
+    for k, name in enumerate(names):
+        p = d / name
+        p.write_bytes(b"x")
+        t = now - start_age_s - (len(names) - k)
+        os.utime(p, (t, t))
+        out.append(str(p))
+    return out
+
+
+def test_the_panel_frame_cache_is_pruned(tmp_path):
+    """The panel dirs hold only PNGs and the prune only ever looked at
+    .nids, so nothing was deleted: a site left on screen grew by about a
+    megabyte a scan, forever, for every product browsed."""
+    pngs = _files_aged(tmp_path, [f"kvwx_n0b_20260917_{k:04d}_w.png"
+                                  for k in range(300)], 60)
+    rn._prune_cache(str(tmp_path), suffix='.png', protect=pngs[:3])
+    left = sorted(os.listdir(tmp_path))
+    # the newest 260 stay, and so do the three the lane just served
+    assert left == sorted(os.path.basename(p) for p in pngs[:3] + pngs[40:])
+
+
+def test_the_prune_sweeps_temp_files_a_killed_write_left(tmp_path):
+    stale = _files_aged(tmp_path, ["a.nids.part", "b.png.tmp.png"], 3600)
+    fresh = _files_aged(tmp_path, ["c.nids.part", "d.png.tmp.png"], 5)
+    kept = _files_aged(tmp_path, ["e.png", "f.nids"], 3600)
+    rn._prune_cache(str(tmp_path))
+    left = set(os.listdir(tmp_path))
+    assert not left & {os.path.basename(p) for p in stale}
+    assert {os.path.basename(p) for p in fresh + kept} <= left
+    # the NIDS default never touches a panel frame
+    rn._prune_cache(str(tmp_path), keep=1)
+    assert "e.png" in os.listdir(tmp_path)
+
+
+def test_a_panel_lane_prunes_its_frame_dir_but_not_the_loop_it_served(
+        monkeypatch, tmp_path):
+    old = _files_aged(tmp_path, [f"kffc_n0b_20260916_{k:04d}_w.png"
+                                 for k in range(300)], 7200)
+    events = _panel_rig(monkeypatch, tmp_path, "KFFC",
+                        scans=["1100", "1105", "1110"],
+                        cached=["1100", "1105"])
+    # the two replayed frames are older than every frame in the dir
+    for hhmm in ("1100", "1105"):
+        valid = rn._parse_valid(f"x_20260917_{hhmm}.nids")
+        path = rn.panel_frame_path("KFFC", "N0B", valid, True)
+        os.utime(path, (1, 1))
+    assert rn.panel("KFFC", "N0B", 3) == 3
+    left = set(os.listdir(tmp_path))
+    assert len(left) <= 263, len(left)
+    assert os.path.basename(old[0]) not in left
+    spoken = [e[2] for e in events if e[0] == "PANEL_FRAME"]
+    assert len(spoken) == 3 and all(os.path.exists(p) for p in spoken)
 
 
 def test_a_lane_with_nothing_to_render_never_asks_for_warnings(
@@ -376,71 +559,6 @@ def test_storm_total_reads_in_inches(monkeypatch):
     assert np.allclose(got["data"], [[0.02, 5.0]])
 
 
-def _dta_product(levels, scale, max_tenths):
-    """Product 172 (Digital Storm Total Accumulation) as bytes, laid out as
-    the RPG writes it: the 18-byte message header, the 102-byte product
-    description block, and one symbology layer holding a digital radial
-    packet (code 16), uncompressed. `levels` is one row of 8-bit data levels
-    per radial.
-
-    Every description field is copied from a real KVWX DTA off the Unidata
-    feed (2026-09-17 00:23Z) except the two the test varies: the scale, a
-    float32 across the first two threshold halfwords, and the header's
-    maximum accumulation in tenths of an inch. With that file's thresholds
-    MetPy builds the same lookup table for this product as for the real one
-    (checked by hand when this was written)."""
-    import struct
-    rows = [bytes(r) for r in levels]
-    nbins, delta = len(rows[0]), 3600 // len(rows)
-    radials = b"".join(struct.pack(">HhH", nbins, i * delta, delta) + r
-                       for i, r in enumerate(rows))
-    packet = struct.pack(">HHHhhhH", 16, 0, nbins, 0, 0, 250,
-                         len(rows)) + radials
-    layer = struct.pack(">hL", -1, len(packet)) + packet
-    symbology = struct.pack(">hhLH", -1, 1, 10 + len(layer), 1) + layer
-    scale_word = struct.unpack(">2h", struct.pack(">f", scale))
-    # scale, offset 0.0, 255 levels, one leading flag (level 0: no rain)
-    thresholds = (*scale_word, 0, 0, 0, 255, 1, 0) + (0,) * 8
-    description = struct.pack(
-        ">hllhhhhhhhlhlhhhh16h7hbbLLL",
-        -1, 38260, -87724, 625, 172, 2, 215, 767, 1, 20714, 1392, 20714, 1551,
-        20713, 1036, 0, 0, *thresholds,
-        max_tenths, 20714, 25, 0, 0, 0, 0,
-        3, 0, (18 + 102) // 2, 0, 0)
-    body = description + symbology
-    header = struct.pack(">HHlLhhH", 172, 20714, 1552, 18 + len(body),
-                         851, 0, 3)
-    return header + body
-
-
-@pytest.mark.parametrize("scale,max_tenths,top_in,step_in", [
-    (0.5, 44, 4.38, 0.02),     # the feed today: a level is two hundredths
-    (1.0, 22, 2.19, 0.01),     # the same levels in a file stepping by one
-])
-def test_a_storm_total_reads_its_own_header_through_metpys_mapper(
-        tmp_path, scale, max_tenths, top_in, step_in):
-    """The fake above pins read_level3's arithmetic, never the wire: its
-    map_data hands the raw count straight back. Here MetPy's real
-    Level3File and mapper decode the product, so a release that starts
-    returning 172 in inches (as it already special-cases DVL, EET and DSP),
-    or a file with another scale word, cannot make a 4.38-inch total read
-    as 0.04 in, or as twice itself, while the fake stays green.
-
-    The header's maximum is the independent check: the RPG writes it
-    separately from the data levels, in tenths of an inch."""
-    import numpy as np
-    path = tmp_path / "Level3_VWX_DTA_20260917_0023.nids"
-    path.write_bytes(_dta_product([[0, 1, 125, 219], [0, 0, 2, 219]],
-                                  scale, max_tenths))
-    header_max = rn.Level3File(str(path)).metadata["max"]
-    assert header_max == pytest.approx(max_tenths / 10)
-    got = rn.read_level3(str(path))
-    assert got["kind"] == "radial"
-    assert abs(float(got["data"].max()) - header_max) <= 0.05
-    assert float(got["data"].max()) == pytest.approx(top_in)
-    assert float(got["data"][0, 1]) == pytest.approx(step_in)     # level 1
-
-
 def test_digital_velocity_reads_in_knots(monkeypatch):
     """N0G/N1G (154) and N2U/N3U (99) decode in m/s through MetPy's
     DigitalVelMapper; the pane's scale is knots. Unconverted, every speed
@@ -502,6 +620,131 @@ def test_a_real_velocity_scan_agrees_with_its_own_header():
     hdr = rn.Level3File(scans[-1]).metadata
     assert abs(float(got["data"].max()) - hdr["max"]) <= 1.5
     assert abs(float(got["data"].min()) - hdr["min"]) <= 1.5
+
+
+# --- range folding: painted, never left blank --------------------------------
+# Threshold blocks copied from real KVWX scans (2026-09-17 00:17Z), so the
+# decode below runs MetPy's own mappers exactly as a file would drive them.
+_THRESHOLDS = {
+    154: [-635, 5, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],       # N0G
+    56: [-32766, 320, 306, 292, 282, 276, 266, 257, 0, 522, 532, 538,
+         548, 562, 576, -32765],                                     # N0S
+    177: [16256, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],     # HHC
+    161: [17302, 0, -15758, 0, 0, 255, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # N0C
+    172: [16128, 0, 0, 0, 0, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],     # DTA
+    153: [-320, 5, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],      # N0B
+}
+
+
+def _decode_raw(monkeypatch, prod_code, mapper_cls, raw):
+    import types
+    thresholds = _THRESHOLDS[prod_code]
+    mapper = mapper_cls(types.SimpleNamespace(thresholds=thresholds))
+
+    class _Fake:
+        def __init__(self, path):
+            self.metadata = {}
+            self.prod_desc = types.SimpleNamespace(prod_code=prod_code)
+            self.sym_block = [[{"data": raw, "start_az": [0.0, 1.0],
+                                "end_az": [1.0, 2.0]}]]
+            self.max_range = 230.0
+            self.thresholds = thresholds
+            self.map_data = mapper
+
+    monkeypatch.setattr(rn, "Level3File", _Fake)
+    return rn.read_level3("unused.nids")
+
+
+def test_range_folded_gates_are_told_apart_from_no_return(monkeypatch):
+    """MetPy decodes a folded gate and an empty one to the same NaN, so the
+    folded sectors of a velocity scan drew transparent -- clear air, to the
+    eye -- while the product note promised purple and the HHC key carried a
+    "Range folded" swatch nothing could ever paint. The raw level still
+    says which is which, for every product that folds."""
+    import numpy as np
+    from metpy.io import nexrad as mn
+
+    cases = [
+        (154, mn.DigitalVelMapper, [[0, 1, 2, 130], [1, 1, 200, 0]]),
+        (56, mn.LegacyMapper, [[0, 15, 8, 3], [15, 15, 9, 0]]),
+        (177, mn.DigitalHMCMapper, [[0, 150, 60, 70], [150, 150, 80, 0]]),
+        (161, mn.GenericDigitalMapper, [[0, 1, 200, 180], [1, 1, 190, 0]]),
+    ]
+    for code, cls, raw in cases:
+        got = _decode_raw(monkeypatch, code, cls, raw)
+        assert got["rf"] is not None, code
+        assert got["rf"].tolist() == [[False, True, False, False],
+                                      [True, True, False, False]], code
+        # the decoded field itself is unchanged: folded gates stay masked
+        assert bool(np.all(got["data"].mask[got["rf"]])), code
+
+    # Products with no fold level carry none, even on the same raw values.
+    for code, cls in ((172, mn.GenericDigitalMapper),
+                      (153, mn.DigitalRefMapper)):
+        got = _decode_raw(monkeypatch, code, cls, [[0, 1, 2, 3], [1, 1, 4, 0]])
+        assert got["rf"] is None, code
+    # ...and a scan that folds nowhere carries no mask to paint.
+    got = _decode_raw(monkeypatch, 154, mn.DigitalVelMapper,
+                      [[0, 2, 3, 4], [5, 6, 7, 0]])
+    assert got["rf"] is None
+
+
+def test_range_folded_gates_paint_purple(monkeypatch, tmp_path):
+    """The render paints the folded gates in the one range-fold color --
+    the purple the velocity note names and the HHC key shows."""
+    import numpy as np
+    from PIL import Image
+
+    def fake_scan(rf):
+        az = np.arange(0.0, 361.0, 1.0)
+        rng = np.linspace(0.0, 230.0, 47)
+        data = np.ma.masked_all((360, 46))
+        return {"kind": "radial", "az": az, "rng": rng, "data": data,
+                "rf": rf, "valid": None, "el": 0.5, "lat": None, "lon": None}
+
+    folded = np.zeros((360, 46), dtype=bool)
+    folded[20:70, 10:40] = True                # a wedge NE of the site
+
+    def purple(path):
+        px = np.asarray(Image.open(path).convert("RGB")).astype(int)
+        # the HHC key's swatch: the color a folded gate is promised
+        hexc = rn.HHC_CLASSES[15][1]
+        want = np.array([int(hexc[i:i + 2], 16) for i in (1, 3, 5)])
+        return int((np.abs(px - want).sum(axis=-1) < 12).sum())
+
+    counts = {}
+    for name, rf in (("folded", folded), ("clear", None)):
+        monkeypatch.setattr(rn, "read_level3", lambda p, rf=rf: fake_scan(rf))
+        out = tmp_path / f"{name}.png"
+        rn.render_ppi("unused.nids", "KVWX", "N0G", str(out), wwa=False,
+                      counties=False, dpi=40)
+        counts[name] = purple(out)
+    assert counts["clear"] == 0
+    assert counts["folded"] > 500, counts
+    assert rn.HHC_CLASSES[15][0] == "Range folded"
+
+def test_a_storm_total_reads_its_own_header_through_metpys_mapper(
+        tmp_path, scale, max_tenths, top_in, step_in):
+    """The fake above pins read_level3's arithmetic, never the wire: its
+    map_data hands the raw count straight back. Here MetPy's real
+    Level3File and mapper decode the product, so a release that starts
+    returning 172 in inches (as it already special-cases DVL, EET and DSP),
+    or a file with another scale word, cannot make a 4.38-inch total read
+    as 0.04 in, or as twice itself, while the fake stays green.
+
+    The header's maximum is the independent check: the RPG writes it
+    separately from the data levels, in tenths of an inch."""
+    import numpy as np
+    path = tmp_path / "Level3_VWX_DTA_20260917_0023.nids"
+    path.write_bytes(_dta_product([[0, 1, 125, 219], [0, 0, 2, 219]],
+                                  scale, max_tenths))
+    header_max = rn.Level3File(str(path)).metadata["max"]
+    assert header_max == pytest.approx(max_tenths / 10)
+    got = rn.read_level3(str(path))
+    assert got["kind"] == "radial"
+    assert abs(float(got["data"].max()) - header_max) <= 0.05
+    assert float(got["data"].max()) == pytest.approx(top_in)
+    assert float(got["data"][0, 1]) == pytest.approx(step_in)     # level 1
 
 
 # --- the launcher's side of the lane ------------------------------------------

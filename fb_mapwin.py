@@ -2420,6 +2420,14 @@ class MesoPanel(QWidget):
             if hasattr(sig, "connect"):
                 sig.connect(self._globe_load_done)
                 self._globe_watches_load = True
+            # A renderer the kernel kills is brought back by the page itself
+            # (frostbyte_gui._FBWebPage, on a backoff). What it has to load
+            # is the product on screen NOW: every product switch swaps the
+            # payload in place, so the view's URL is still the first file.
+            page = getattr(web, "page", None)
+            page = page() if callable(page) else None
+            if hasattr(page, "fb_reload"):
+                page.fb_reload = self._globe_reload_after_crash
             self.stack.addWidget(pane)
         if self._swap_payload(path):
             # The viewer is live: hand it the new payload in place. Every
@@ -2454,6 +2462,15 @@ class MesoPanel(QWidget):
         self.stack.setCurrentWidget(self._globe_pane)
         self._globe_hold = True
         return True
+
+    def _globe_reload_after_crash(self):
+        """The globe's renderer died: load the product the pane holds now."""
+        path = self._globe_path
+        if self._globe_web is None or not path or not os.path.exists(path):
+            return
+        self._globe_web_ready = False
+        self._globe_up = False
+        self._globe_web.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
 
     def _globe_load_done(self, ok):
         """A real page load finished in the pane. Arm the payload-swap road
