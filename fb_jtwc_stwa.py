@@ -625,17 +625,41 @@ def fetch(which="ABPW10", timeout=20):
     return fetch_url(URLS[which], "SIGNIFICANT TROPICAL", timeout=timeout)
 
 
+# When the server says each product fetch_url last brought back was posted
+# (its Last-Modified), by URL. JTWC reuses invest numbers all season and an
+# alert's own stamps carry no month, so a file left over from an earlier
+# invest can otherwise only be dated by its DDHHMM landing near the
+# bulletin's -- a thin margin. The server's date is not thin.
+_MODIFIED = {}
+
+
+def last_modified(url):
+    """The aware UTC Last-Modified of what fetch_url last returned for
+    `url`, or None (never fetched, the fetch failed, or no header)."""
+    return _MODIFIED.get(url)
+
+
 def fetch_url(url, marker, timeout=20):
     """A JTWC text product, or "" on any failure -- including a 200 that is
-    not the product (`marker` is a phrase every real one carries).
+    not the product (`marker` is a phrase every real one carries). The
+    product's Last-Modified is kept for last_modified.
 
     verify=False for the reason every JTWC fetch in the suite uses it: the
     metoc.navy.mil chain does not validate against the certifi bundle."""
     import requests
+    from email.utils import parsedate_to_datetime
+    _MODIFIED.pop(url, None)
     try:
         r = requests.get(url, headers={"User-Agent": "FrostByte/1.0"},
                          verify=False, timeout=timeout)
         if r.status_code == 200 and marker in r.text.upper():
+            try:
+                when = parsedate_to_datetime(r.headers.get("Last-Modified"))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                _MODIFIED[url] = when.astimezone(timezone.utc)
+            except (TypeError, ValueError, IndexError):
+                pass
             return r.text
     except Exception as e:                                     # noqa: BLE001
         logger.info("JTWC: %s unavailable (%s)", url.rsplit("/", 1)[-1], e)

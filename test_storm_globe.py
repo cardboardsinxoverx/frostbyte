@@ -1306,6 +1306,48 @@ def test_the_jtwc_card_says_where_the_ring_is_and_why(page):
             "Western North Pacific") in got["two"]
 
 
+def test_an_alert_file_the_server_dates_before_the_citation_is_not_drawn(
+        monkeypatch):
+    """The DDHHMM window alone lets through an earlier invest's alert whose
+    stamp lands within the hour before the one the bulletin cites -- 98W's
+    June and August 2022 alerts were 186 nm apart. The file's Last-Modified
+    dates it outright."""
+    import fb_jtwc_stwa
+    import test_jtwc_stwa as T
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"
+    recycled = T.TCFA_99W_2020.replace("WTPN21 PGTW 271100",
+                                       "WTPN21 PGTW 271030")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, recycled)
+    monkeypatch.setattr(fb_jtwc_stwa, "_MODIFIED", {})
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1, (
+        "with no Last-Modified the window rule alone decides, as before")
+    monkeypatch.setitem(fb_jtwc_stwa._MODIFIED, url, _utc(2020, 8, 27, 10, 35))
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "a file posted two months before the bulletin was drawn")
+    # the alert the bulletin cites, posted when it was issued, still is
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    monkeypatch.setitem(fb_jtwc_stwa._MODIFIED, url,
+                        _utc(2020, 10, 27, 10, 58))
+    assert len(G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"]) == 1
+
+
+def test_fetch_url_keeps_the_products_last_modified(monkeypatch):
+    import types
+    import requests
+    import fb_jtwc_stwa
+    import test_jtwc_stwa as T
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9926web.txt"
+    headers = {"Last-Modified": "Wed, 26 Aug 2026 08:15:09 GMT"}
+    monkeypatch.setattr(fb_jtwc_stwa, "_MODIFIED", {})
+    monkeypatch.setattr(requests, "get", lambda *a, **k: types.SimpleNamespace(
+        status_code=200, text=T.TCFA_99W_2020, headers=headers))
+    assert fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT")
+    assert fb_jtwc_stwa.last_modified(url) == _utc(2026, 8, 26, 8, 15, 9)
+    headers.clear()
+    assert fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT")
+    assert fb_jtwc_stwa.last_modified(url) is None, "a stale date was kept"
+
+
 def test_a_cancelled_alert_is_not_drawn(monkeypatch):
     import test_jtwc_stwa as T
     cancel = T.TCFA_CANCEL_2021.replace("93S", "99W")

@@ -2299,11 +2299,18 @@ def _fetch_jtwc_tcfa(url, timeout=20):
     return fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT", timeout=timeout)
 
 
-def _tcfa_for(area, item, bulletin, text, url, now):
+def _tcfa_for(area, item, bulletin, text, url, now, modified=None):
     """The alert payload for one suspect area, or None if `text` is not an
-    alert this map should draw for it (see the rules above)."""
+    alert this map should draw for it (see the rules above).
+
+    `modified` is the file's Last-Modified, when the server gave one. It
+    dates the alert outright: the DDHHMM is read as the one nearest the day
+    the file was posted, not the bulletin's, so an earlier invest's alert
+    under a recycled number cannot pass for this one's by landing within
+    the hour before the citation."""
     ref = bulletin["issued"] or now
-    a = fb_jtwc_stwa.parse_tcfa(text, ref=ref) if text else None
+    a = (fb_jtwc_stwa.parse_tcfa(text, ref=modified or ref) if text
+         else None)
     if a is None or a["cancelled"] or a["shape"] not in ("line", "radius"):
         return None
     at = a["center"] or (a["point"] if a["shape"] == "radius"
@@ -2323,6 +2330,8 @@ def _tcfa_for(area, item, bulletin, text, url, now):
     if not (floor - timedelta(hours=1) <= issued
             <= max(floor, ref) + timedelta(hours=TCFA_REISSUE_H)):
         return None
+    if modified is not None and modified < floor - timedelta(hours=1):
+        return None                   # the file predates the alert cited
     if a["expires"] and a["expires"] < now - timedelta(hours=TCFA_LAPSE_GRACE_H):
         return None
     # The alert is about THIS disturbance when its center is near where the
@@ -2428,7 +2437,8 @@ def jtwc_areas(timeout=20, now=None):
             texts = dict(zip(urls, pool.map(
                 lambda u: _fetch_jtwc_tcfa(u, timeout), urls)))
         for area, it, b, url in wanted:
-            al = _tcfa_for(area, it, b, texts.get(url, ""), url, now)
+            al = _tcfa_for(area, it, b, texts.get(url, ""), url, now,
+                           modified=fb_jtwc_stwa.last_modified(url))
             if al is None:
                 logger.info("storm globe: no current Formation Alert drawn "
                             "for %s (%s)", it["invest"], url)
