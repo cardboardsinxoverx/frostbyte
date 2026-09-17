@@ -363,9 +363,10 @@ class ModelBrowser(QWidget):
             return "whole", "Every hour of this fan is built."
         cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
         if spec and int(spec.get("frames") or 0) > cap:
+            # No "or press ↻ Build": Build refuses a window over the cap too.
             return "over_cap", (f"This window is {spec.get('frames')} charts; the "
-                                f"rota builds up to {cap} unasked. Narrow the window "
-                                "in ⚙, or press ↻ Build for the next piece.")
+                                f"rota builds up to {cap}. Narrow the window "
+                                "in ⚙ to build it.")
         if getattr(owner, "_runners", None):
             return "user_run", "Your own run is in flight; the rota waits for it."
         cool = (getattr(owner, "_fan_fail", None) or {}).get((spec or {}).get("key"))
@@ -1252,9 +1253,18 @@ class ModelBrowser(QWidget):
                 return
             # A piece of some OTHER product is rendering. Pressing this is
             # asking for THIS one, so it takes the lane rather than being
-            # told no about a chart that is not on screen.
-            self._aim()
-            self._say("starting on this product…")
+            # told no about a chart that is not on screen — through the aim,
+            # which kills that piece and starts this one. With Auto-update
+            # off the aim does nothing at all, so saying "starting" was a
+            # promise nothing kept.
+            if getattr(owner, "fan_prebuild_enabled", False):
+                self._aim()
+                self._say("starting on this product…")
+            else:
+                other = (busy or {}).get("label") or "Another fan"
+                self._say(f"⚠ {other} is still rendering, and with Auto-update "
+                          "off it is not stopped for this one — press ↻ Build "
+                          "again when it finishes.")
             self.refresh()
             return
         cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)
@@ -1292,8 +1302,17 @@ class ModelBrowser(QWidget):
         self._aim()
         if getattr(owner, "_fan_proc", None) is None:
             build(piece)
-        self._say(f"building {piece.get('frames', '?')} hours in the "
-                  f"background — the rest follow piece by piece…")
+        if getattr(owner, "fan_prebuild_enabled", False):
+            self._say(f"building {piece.get('frames', '?')} hours in the "
+                      f"background — the rest follow piece by piece…")
+        else:
+            # Auto-update off: the rota's tick declines the next piece just as
+            # its aim declined this one, so nothing follows on its own.
+            hrs = sorted(int(h) for h in (piece.get("hours") or []))
+            span = (f"F{hrs[0]:03d}–F{hrs[-1]:03d}" if hrs
+                    else f"{piece.get('frames', '?')} hours")
+            self._say(f"building {span} — Auto-update is off, so press "
+                      "↻ Build again for the next piece.")
         self.refresh()
 
     # -- the proxies --------------------------------------------------------

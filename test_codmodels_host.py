@@ -287,6 +287,38 @@ class RotaOwner(Owner):
     _job_out_root = W._job_out_root
 
 
+def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
+    """With Auto-update off the rota's aim and tick both return at their
+    gate, so '↻ Build' on a product while another fan renders said
+    'starting on this product…' and started nothing, and a built piece said
+    'the rest follow piece by piece' when none would. And the over-cap hint
+    offered '↻ Build for the next piece', which Build refuses."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    owner.fan_prebuild_enabled = False
+    owner._fan_proc = object()
+    owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
+    mb.apply_event({"kind": "build"})
+    st = mb.payload()["status"]
+    assert "starting" not in st and "500 mb Vorticity" in st and "again" in st, st
+    owner._fan_proc = owner._fan_spec = None
+    mb.apply_event({"kind": "build"})
+    st = mb.payload()["status"]
+    assert st.startswith("building F000–F048") and "follow" not in st and "again" in st, st
+    owner.fan_prebuild_enabled = True
+    mb.apply_event({"kind": "build"})
+    assert "follow piece by piece" in mb.payload()["status"]
+    owner._fan_proc = object()
+    owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
+    mb.apply_event({"kind": "build"})
+    assert mb.payload()["status"] == "starting on this product…"
+    owner._fan_proc = owner._fan_spec = None
+    owner.frames_cap = 385
+    st = mb.payload()
+    assert st["rota"] == "over_cap" and "Build" not in st["rota_hint"], st["rota_hint"]
+
+
 def test_one_build_press_starts_one_render_and_a_stale_finish_is_ignored(
         app, tmp_path, monkeypatch):
     """With Pre-build on and the lane idle, ↻ Build aimed the rota — whose
