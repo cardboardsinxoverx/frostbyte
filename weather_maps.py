@@ -639,22 +639,42 @@ _FRAME_SET_HOUR = None      # callback: install the caller's per-frame state
 _FRAME_DISPATCH = None      # callback: render the current product
 
 
+# What one forked frame worker costs on top of what it shares with its parent,
+# and what is kept back for everything else on the machine before any worker
+# is counted. Measured in the 2026-09-16 soak: six forecast_maps workers at
+# 719-872 MB RSS each added 2.4-3.8 GB in one burst -- the session's peak --
+# from a lane the cross-lane budget counts as ONE render. Sized at the high
+# end, so a busy machine gets fewer workers rather than an OOM kill.
+FRAME_WORKER_MB = 900
+FRAME_RESERVE_MB = 1500
+
+
+def _available_mb():
+    """Memory the OS could hand out now (MB), or None when it can't say."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available / 2 ** 20
+    except Exception:
+        return None
+
+
 def frame_workers(n_jobs):
     """How many frames to render at once.
 
     fork ONLY. A spawned child would re-import the world and lose the resolved
     cycle, the patched fetchers and every warmed cache, so Windows and
-    macOS-spawn keep the sequential path they have always had. Capped well
-    under the core count — each worker holds its own figure and fields — and
-    overridable with FROSTBYTE_FRAME_WORKERS."""
+    macOS-spawn keep the sequential path they have always had -- and that
+    holds for FROSTBYTE_FRAME_WORKERS too, which used to be returned before
+    the fork check and would have sent render_hours to a start method that
+    does not exist there.
+
+    Capped well under the core count (each worker holds its own figure and
+    fields), at FROSTBYTE_FRAME_WORKERS when set, and ALWAYS by the memory
+    actually available: FRAME_WORKER_MB per worker after FRAME_RESERVE_MB is
+    left for the GUI and the other lanes. A machine that can't afford a second
+    worker renders sequentially in this process."""
     if n_jobs < 2:
         return 1
-    env = os.environ.get('FROSTBYTE_FRAME_WORKERS', '').strip()
-    if env:
-        try:
-            return max(1, min(int(env), n_jobs))
-        except ValueError:
-            pass
     try:
         import multiprocessing as mp
         if 'fork' not in mp.get_all_start_methods():
@@ -662,7 +682,63 @@ def frame_workers(n_jobs):
         cores = mp.cpu_count() or 1
     except Exception:
         return 1
-    return max(1, min(n_jobs, cores // 2, 6))
+    want = max(1, min(n_jobs, cores // 2, 6))
+    env = os.environ.get('FROSTBYTE_FRAME_WORKERS', '').strip()
+    if env:
+        try:
+            want = max(1, min(int(env), n_jobs))
+        except ValueError:
+            pass
+    avail = _available_mb()
+    if avail is not None and want > 1:
+        afford = max(1, int((avail - FRAME_RESERVE_MB) // FRAME_WORKER_MB))
+        if afford < want:
+            logging.info(f"Rendering {afford} frame(s) at a time, not {want}: "
+                         f"{avail / 1024:.1f} GB of memory is free, and each "
+                         f"extra frame worker needs about "
+                         f"{FRAME_WORKER_MB} MB.")
+            want = afford
+    return want
+
+
+def _frame_worker_dies_with(parent_pid):
+    """Pool initializer: a frame worker never outlives the engine that forked it.
+
+    A lane is killed with SIGKILL (the model page re-aiming the fan rota, the
+    three-hour watchdog, closing the app), which reaches the engine and nothing
+    under it. Its forked workers -- each a copy of a process holding fields,
+    basemap geometry and a 3600-px figure -- were reparented to init and kept
+    rendering frames nobody would collect, outside every lane budget, while the
+    rota started the next piece beside them.
+
+    Two ways, because neither covers every case alone. On Linux the kernel
+    delivers SIGKILL the moment the parent dies (PR_SET_PDEATHSIG), even to a
+    worker deep in a C call that never returns to Python. Everywhere fork
+    exists, a daemon thread also checks once a second that the parent is still
+    the one that forked it, and exits if not; that is the whole mechanism on
+    macOS, and the backstop for the moment between fork and the prctl. (There
+    is no pool on Windows at all -- frame_workers keeps it sequential.)"""
+    if sys.platform.startswith('linux'):
+        try:
+            import ctypes
+            import signal
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)     # 1 = PR_SET_PDEATHSIG
+        except Exception:
+            pass
+    if os.getppid() != parent_pid:
+        os._exit(1)                     # the parent died before we got here
+
+    def _watch():
+        import time as _time
+        while True:
+            _time.sleep(1.0)
+            if os.getppid() != parent_pid:
+                os._exit(1)
+
+    import threading
+    threading.Thread(target=_watch, name='frame-worker-parent-watch',
+                     daemon=True).start()
 
 
 def _render_frame_job(job):
@@ -773,7 +849,9 @@ def render_hours(hours, set_hour, dispatch, out_dir_for, valid_label=None,
             logging.info(f"Rendering the remaining {len(rest)} frames {n_w} "
                          f"at a time (they don't depend on each other).")
             import multiprocessing as mp
-            with mp.get_context('fork').Pool(n_w) as pool:
+            with mp.get_context('fork').Pool(
+                    n_w, initializer=_frame_worker_dies_with,
+                    initargs=(os.getpid(),)) as pool:
                 for res in pool.imap_unordered(
                         _render_frame_job, [j + (True,) for j in rest]):
                     _emit(res)
