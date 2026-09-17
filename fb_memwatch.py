@@ -18,7 +18,14 @@ culprit the first time; anything a person can do to a Qt app in the seconds
 before the kill is in one of those stacks.
 
 Reading /proc costs nothing; the stacks are taken only when something is
-already wrong. Nothing here changes what the app does.
+already wrong. The watch itself changes nothing the app does.
+
+The one thing in here that DOES change the process is pin_mmap_threshold,
+which the launcher calls first thing: glibc's sliding mmap threshold is why
+the GUI's resident size used to ratchet up to the busiest moment of a session
+and stay there (see its docstring). When the watch alarms it also hands free
+heap back with malloc_trim and logs the resident size before and after, so a
+log from the desk says how much of a runaway was only malloc keeping pages.
 """
 
 import logging
@@ -39,6 +46,14 @@ FRAMES = 10            # innermost frames kept per thread
 
 _thread = None
 
+# glibc mallopt() parameter number for M_MMAP_THRESHOLD (malloc.h).
+M_MMAP_THRESHOLD = -3
+# Allocations at least this big get their own mapping, handed back to the OS
+# the moment they are freed. A frame raster is 9-32 MB and a warp grid more;
+# Python objects, Qt's small allocations and numpy's small arrays stay on the
+# heaps, where they are fast.
+MMAP_THRESHOLD_BYTES = 4 << 20
+
 
 def rss_mb(pid="self"):
     """Resident set size in MB off /proc, or 0 where /proc is not a thing."""
@@ -50,6 +65,69 @@ def rss_mb(pid="self"):
     except (OSError, ValueError, IndexError):
         pass
     return 0
+
+
+def _glibc():
+    """The C library, when this process runs on glibc; None anywhere else
+    (Windows' NT heap, macOS, musl), where there is nothing here to tune."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        if not os.confstr("CS_GNU_LIBC_VERSION").startswith("glibc"):
+            return None
+        import ctypes
+        return ctypes.CDLL("libc.so.6")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def pin_mmap_threshold(nbytes=MMAP_THRESHOLD_BYTES):
+    """Fix glibc's mmap threshold at `nbytes`. True when it was set.
+
+    WHY. glibc serves an allocation above its mmap threshold (128 KB to start)
+    from a private mapping, and gives the mapping back on free. But freeing a
+    large mapped block RAISES the threshold to that block's size, up to 32 MB.
+    After the first frame a loop worker drops, every later raster, warp grid
+    and QImage buffer comes out of the main heap or a thread arena instead,
+    and a heap cannot shrink past anything still alive above the freed space.
+    The GUI's resident size therefore climbed to the busiest moment of the
+    session and stayed: Evan's launcher sat at 4.46 GB after 50 minutes with
+    about 2.6 GB of it in malloc heaps. Setting the threshold explicitly also
+    turns the sliding adjustment off.
+
+    Measured (scratch churn: 32 MB grids freed, 9 MB rasters on four worker
+    threads, a few small survivors, everything dropped): 190-210 MB left
+    resident by default, 7 MB with the threshold at 4 MB; the round-1 probe of
+    24 frames x 5 product changes went from 2073 MB to 826 MB after drain.
+    The price is fresh pages for every big allocation: the churn, which does
+    nothing BUT allocate, ran 10-14 s against 8-11 s; round 1's real warp work
+    ran 28 s against 26-28 s.
+
+    Left alone when MALLOC_MMAP_THRESHOLD_ is in the environment (glibc read
+    it at startup: someone chose), and a no-op off glibc."""
+    if os.environ.get("MALLOC_MMAP_THRESHOLD_"):
+        return False
+    libc = _glibc()
+    if libc is None:
+        return False
+    try:
+        return bool(libc.mallopt(M_MMAP_THRESHOLD, int(nbytes)))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def trim():
+    """Hand free malloc heap back to the OS. (rss_mb before, after), or None
+    off glibc."""
+    libc = _glibc()
+    if libc is None:
+        return None
+    before = rss_mb()
+    try:
+        libc.malloc_trim(0)
+    except (AttributeError, OSError):
+        return None
+    return before, rss_mb()
 
 
 def judge(samples, ceiling_mb=CEILING_MB, jump_mb=JUMP_MB, window_s=WINDOW_S):
@@ -108,6 +186,23 @@ def stacks(limit=FRAMES):
     return "\n".join(out)
 
 
+def alarm_report(reason):
+    """What an alarm writes: the reason, what malloc_trim gave back, and every
+    thread's stack. The stacks come first, so they show the moment the alarm
+    fired rather than the moment after a trim."""
+    try:
+        dump = stacks()
+    except Exception as e:                                    # noqa: BLE001
+        dump = f"(no stacks: {e})"
+    try:
+        trimmed = trim()
+    except Exception:                                         # noqa: BLE001
+        trimmed = None
+    note = (f"; malloc_trim {trimmed[0]} -> {trimmed[1]} MB resident"
+            if trimmed else "")
+    return f"{reason}{note} — thread stacks:\n{dump}"
+
+
 def _loop(sample_s, window_s):
     samples = []
     last_dump = 0.0
@@ -119,11 +214,7 @@ def _loop(sample_s, window_s):
         reason, _growth = judge(samples, window_s=window_s)
         if reason and now - last_dump >= QUIET_S:
             last_dump = now
-            try:
-                dump = stacks()
-            except Exception as e:                            # noqa: BLE001
-                dump = f"(no stacks: {e})"
-            log.warning("memory watch: %s — thread stacks:\n%s", reason, dump)
+            log.warning("memory watch: %s", alarm_report(reason))
 
 
 def start(sample_s=SAMPLE_S, window_s=WINDOW_S):

@@ -45,6 +45,18 @@ if __name__ == "__main__" and fb_watchdog is not None:
     except Exception as _wd_err:
         print(f"[FrostByte] diagnostics unavailable: {_wd_err}", file=_sys.stderr)
 
+# Big allocations on their own mappings, so a freed frame raster goes back to
+# the OS instead of pinning the launcher's resident size at the session's
+# busiest moment (glibc only; see fb_memwatch.pin_mmap_threshold). Before the
+# heavy imports and the boot window, so as little as possible has been
+# allocated under the old rule. Only for a real launch, like the line above.
+if __name__ == "__main__":
+    try:
+        import fb_memwatch as _fb_memwatch
+        _fb_memwatch.pin_mmap_threshold()
+    except Exception as _mm_err:
+        print(f"[FrostByte] malloc tuning skipped: {_mm_err}", file=_sys.stderr)
+
 # Data-only NWS CLI site catalog (state -> climate-report stations). Guarded:
 # a missing catalog only degrades the climate-report pickers, never the GUI.
 try:
