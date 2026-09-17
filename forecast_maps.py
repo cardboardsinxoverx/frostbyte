@@ -1575,6 +1575,7 @@ def run_mslp():
         draw_dynamic_background(fig, panels=None)
     plt.savefig(out_path, dpi=wm.FIG_DPI, facecolor=fig.get_facecolor())
     plt.close(fig)
+    fb_softfail.attach(out_path)   # not saved through wm.save_map_buf
     if callable(wm.POST_SAVE_HOOK):
         try:
             wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -1625,6 +1626,7 @@ def _fcst_save_surface(buf, tag, run_date):
             f"fcst_{MODEL}_{tag}_f{FHR:03d}_{run_date.strftime('%Y%m%d_%H%M')}.png"))
     with open(out_path, 'wb') as f:
         f.write(buf.getbuffer())
+    fb_softfail.attach(out_path)   # not saved through wm.save_map_buf
     if callable(wm.POST_SAVE_HOOK):
         try:
             wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -4523,6 +4525,9 @@ def run_wind300():
         out_path = os.path.join(wm.OUTPUT_DIR, fn)
         with open(out_path, 'wb') as f:
             f.write(buf.getbuffer())
+        # The jet charts that motivated fb_softfail save here, not through
+        # wm.save_map_buf, so they attach their own sidecar.
+        fb_softfail.attach(out_path)
         if callable(wm.POST_SAVE_HOOK):
             try:
                 wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity
@@ -4554,6 +4559,9 @@ def run_wind200():
         out_path = os.path.join(wm.OUTPUT_DIR, fn)
         with open(out_path, 'wb') as f:
             f.write(buf.getbuffer())
+        # The jet charts that motivated fb_softfail save here, not through
+        # wm.save_map_buf, so they attach their own sidecar.
+        fb_softfail.attach(out_path)
         if callable(wm.POST_SAVE_HOOK):
             try:
                 wm.POST_SAVE_HOOK(out_path)   # --sector side-crop parity

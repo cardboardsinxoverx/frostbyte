@@ -58,15 +58,24 @@ import datetime as dt
 # How many previous runs' logs to keep beside the current one.
 KEEP_LOGS = 5
 
+# The live log's size cap. Rotation is per launch, so a session that runs for
+# days (or a memory watch dumping stacks) grew one file without limit. Past
+# this, the log is copy-truncated into the generations, like any rota log.
+LOG_CAP_MB = 50
+LOG_CAP_CHECK_S = 60
+
 _LOG_FP = None
 _LOG_PATH = ""
 _STDIO_CAPTURED = False
 _INSTALLED = False
 _PINNED_SOCKETS = ()        # a GC'd socketpair closes the wakeup fd: keep refs
+_QUIT = threading.Event()   # a watched signal asked FrostByte to close
+_CAP_LOCK = threading.Lock()  # one log rotation at a time; see cap_log
 
 # The signals worth catching. SIGHUP included deliberately: an instance still
 # attached to a terminal SHOULD go down with it, and going down cleanly beats
-# being killed mid-write.
+# being killed mid-write -- unless whoever started it asked otherwise; see
+# install_signals on a signal that arrives already ignored.
 _WATCHED = tuple(s for s in (getattr(signal, n, None)
                              for n in ("SIGINT", "SIGTERM", "SIGHUP"))
                  if s is not None)
@@ -128,6 +137,27 @@ def _rotate(path, keep=KEEP_LOGS):
         pass            # a log we cannot rotate is not worth failing over
 
 
+_HEADER = "=== FrostByte "
+
+
+def _header_only(path, limit=16 * 1024):
+    """True when `path` holds nothing but launch headers.
+
+    That is what a run with a terminal leaves behind: its output went to the
+    terminal, so the file got the header and nothing else. Rotating one of
+    those spent a generation on 64 bytes, and five quick relaunches (a proof
+    run, a capped launch, a dev launch) pushed the log of the run that wedged
+    off the end -- the one log this module exists to keep."""
+    try:
+        if os.path.getsize(path) > limit:
+            return False
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+    except OSError:
+        return False
+    return all(ln.startswith(_HEADER) for ln in lines)
+
+
 def log_path():
     """Where this run is writing, or "" if the log could not be opened."""
     return _LOG_PATH
@@ -142,7 +172,12 @@ def open_log():
         d = os.path.join(_config_dir(), "logs")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, "frostbyte.log")
-        _rotate(path)
+        if _header_only(path):
+            # Nothing but a previous launch's header: reuse the file rather
+            # than spend a generation on it.
+            open(path, "w").close()
+        else:
+            _rotate(path)
         # Line buffered on purpose: a block-buffered log loses its last and
         # most interesting 8KB exactly when the process is killed.
         fp = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
@@ -150,11 +185,65 @@ def open_log():
         return ""
     _LOG_FP, _LOG_PATH = fp, path
     try:
-        fp.write("\n=== FrostByte %s  pid=%d  %s\n"
-                 % (_stamp(), os.getpid(), " ".join(sys.argv[:3])))
+        fp.write("\n%s%s  pid=%d  %s\n"
+                 % (_HEADER, _stamp(), os.getpid(), " ".join(sys.argv[:3])))
     except Exception:
         pass
     return _LOG_PATH
+
+
+def cap_log(max_mb=LOG_CAP_MB):
+    """Copy-truncate this run's log into the generations once it is larger
+    than `max_mb`. Returns True if it did.
+
+    Copy-truncate, not a rename, because fds 1 and 2 are dup2'd onto the file
+    (capture_stdio): they follow the inode, and every write after a rename
+    would land in the rotated copy. The file is open for append, so writes
+    after the truncate start again at the top. The part of the run that moved
+    is frostbyte.log.1, and a header line says so.
+
+    Two threads call this (the log-cap thread, and the memory watch right
+    after a dump); one rotation at a time, and a caller that finds another
+    one under way simply leaves it to finish."""
+    if _LOG_FP is None or not _LOG_PATH:
+        return False
+    if not _CAP_LOCK.acquire(blocking=False):
+        return False
+    try:
+        return _cap_log_locked(max_mb)
+    finally:
+        _CAP_LOCK.release()
+
+
+def _cap_log_locked(max_mb):
+    try:
+        if os.fstat(_LOG_FP.fileno()).st_size <= max_mb * 2 ** 20:
+            return False
+        _LOG_FP.flush()
+        import fb_logrotate
+        if not fb_logrotate.rotate(_LOG_PATH, max_mb=max_mb, keep=KEEP_LOGS):
+            return False
+    except Exception:
+        return False
+    try:
+        _LOG_FP.write("\n=== FrostByte %s  pid=%d  continued (the earlier part of "
+                      "this run is %s.1)\n"
+                      % (_stamp(), os.getpid(), os.path.basename(_LOG_PATH)))
+    except Exception:
+        pass
+    return True
+
+
+def _start_log_cap():
+    """A daemon thread that keeps the captured log under LOG_CAP_MB."""
+    def _run():
+        while True:
+            time.sleep(LOG_CAP_CHECK_S)
+            cap_log()
+    try:
+        threading.Thread(target=_run, name="fb-logcap", daemon=True).start()
+    except Exception:
+        pass
 
 
 def _has_terminal():
@@ -187,6 +276,14 @@ def capture_stdio(force=False):
     at the FILE DESCRIPTOR, not by swapping sys.stdout, so that Qt's and
     Chromium's own writes to fd 2 land in the log too; they are the half of the
     output that a Python-level tee would miss.
+
+    Qt only writes to fd 2 when it believes a console is attached. On Windows
+    under pythonw (how the .exe starts) there is none, and Qt's default
+    message handler sends every warning -- a WebEngine page's JS errors
+    included -- to OutputDebugString, where no log ever sees it. So a capture
+    also sets QT_FORCE_STDERR_LOGGING before the QApplication exists (Qt reads
+    it once), which keeps those lines in the log on every platform. Reasoned
+    from the Qt and UCRT sources; not yet run on Windows.
     """
     global _STDIO_CAPTURED
     if _STDIO_CAPTURED or (not force and _has_terminal()):
@@ -199,6 +296,7 @@ def capture_stdio(force=False):
         os.dup2(fd, 2)
     except OSError:
         return ""
+    os.environ.setdefault("QT_FORCE_STDERR_LOGGING", "1")
     for name in ("stdout", "stderr"):
         stream = getattr(sys, name, None)
         try:
@@ -268,6 +366,34 @@ def _note(msg):
             pass
 
 
+def kill_descendants():
+    """SIGKILL every process this one started, however deep, and nothing else.
+    Returns True if it could tell which those were.
+
+    Ownership used to be inferred from the process group, which is wrong both
+    ways. Started from the desktop menu, the app shares the session manager's
+    group, so it never led one and the forced exit stranded every lane and
+    render. Started through Restart, it does lead its group -- and so does
+    anything xdg-open handed a file to (gio starts the viewer in the caller's
+    group), so the forced exit took the user's video player or PDF viewer down
+    with it. The process TREE is the honest answer: what is still our
+    descendant we started, and a viewer whose launcher already returned has
+    been reparented away. The list is taken before anything dies, because a
+    killed parent's children are reparented too. psutil works the same on
+    Windows, which has no process groups to signal."""
+    try:
+        import psutil
+        victims = psutil.Process().children(recursive=True)
+    except Exception:
+        return False
+    for proc in victims:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return True
+
+
 def _die(why):
     """Last resort: say why, leave the stacks behind, and go — with the
     children, so a forced exit never strands the QtWebEngine renderers or a
@@ -281,15 +407,26 @@ def _die(why):
     except Exception:
         pass
     try:
-        # Only when we LEAD the group, which after start_new_session we do:
-        # then the group is ours by definition and contains nothing but this
-        # app and what it started. Sharing a group (a dev shell without job
-        # control) makes it someone else's to kill, so we just leave.
-        if hasattr(os, "killpg") and os.getpgid(0) == os.getpid():
-            os.killpg(0, signal.SIGKILL)
+        if not kill_descendants():
+            # No psutil: fall back to the group, and only when we LEAD it
+            # (after start_new_session we do). Sharing a group makes it
+            # someone else's to kill, so then we just leave.
+            if hasattr(os, "killpg") and os.getpgid(0) == os.getpid():
+                os.killpg(0, signal.SIGKILL)
     except Exception:
         pass
     os._exit(1)
+
+
+def quit_requested():
+    """True once a watched signal has asked FrostByte to close.
+
+    For the boot window. Its waits run nested event loops BEFORE app.exec(),
+    and in Qt 6 QCoreApplication.quit() does nothing until exec() is running,
+    so the quit the reaper queues is dropped there: a logout during a cold
+    start sat out the whole grace period and was SIGKILLed with a stack dump.
+    fb_splash polls this beside its own cancel flag and unwinds the boot."""
+    return _QUIT.is_set()
 
 
 def _ask_qt_to_quit(app):
@@ -332,6 +469,13 @@ def install_signals(app, grace=8.0):
             """
 
         for s in _WATCHED:
+            # A signal that is already ignored was ignored ON PURPOSE by
+            # whoever started us: `nohup` sets SIGHUP to SIG_IGN, a shell's
+            # background job ignores SIGINT. Installing a handler would undo
+            # that, and `nohup python3 frostbyte_gui.py &` closed with its
+            # terminal. The POSIX convention is to leave those alone.
+            if signal.getsignal(s) is signal.SIG_IGN:
+                continue
             signal.signal(s, _noop)
     except Exception as e:                                     # noqa: BLE001
         _note("signal handler unavailable: %r" % (e,))
@@ -360,6 +504,7 @@ def install_signals(app, grace=8.0):
             if first:
                 first = False
                 _note("%s — closing FrostByte (send it again to force)" % name)
+                _QUIT.set()
                 if not _ask_qt_to_quit(app):
                     _die("%s: no Qt application to close" % name)
                 threading.Thread(target=_force_after, args=(grace, name),
@@ -375,6 +520,9 @@ def install_signals(app, grace=8.0):
 def install_early():
     """stdio + faulthandler, before anything else has printed a word."""
     open_log()
-    capture_stdio()
+    if capture_stdio():
+        # Only a captured log is where the output goes; a terminal run's log
+        # holds a header and the odd note.
+        _start_log_cap()
     install_faulthandler()
     return _LOG_PATH

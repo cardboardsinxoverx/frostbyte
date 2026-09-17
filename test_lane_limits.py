@@ -42,6 +42,15 @@ def test_child_env_respects_an_explicit_override():
     assert env["OPENBLAS_NUM_THREADS"] == "1"    # the rest still get pinned
 
 
+def test_a_strict_layers_proof_run_is_not_handed_to_spawned_renders():
+    """FB_STRICT_LAYERS turns a lost layer into exit 1. The GUI reads exit 1 as
+    'Failed.' and never previews the chart the run wrote, so a shell that
+    exported it for a proof run must not pass it to what the app spawns."""
+    env = fb_limits.child_env(base={"FB_STRICT_LAYERS": "1", "PATH": "/usr/bin"})
+    assert "FB_STRICT_LAYERS" not in env
+    assert env["PATH"] == "/usr/bin"
+
+
 def test_child_env_threads_is_tunable():
     env = fb_limits.child_env(base={}, threads=3)
     assert env["MKL_NUM_THREADS"] == "3"
@@ -102,6 +111,12 @@ def test_lane_child_runs_at_background_priority(qapp):
     """A fan-out of renders must never cost the desktop its responsiveness."""
     out = _run_lane(qapp, "import os;print(os.getpriority(os.PRIO_PROCESS,0))")
     assert int(out) == fb_limits.LANE_NICE
+
+
+def test_a_lane_child_does_not_inherit_strict_layers(qapp, monkeypatch):
+    monkeypatch.setenv("FB_STRICT_LAYERS", "1")
+    out = _run_lane(qapp, "import os;print(os.environ.get('FB_STRICT_LAYERS'))")
+    assert out == "None"
 
 
 def test_a_lane_can_be_told_where_to_write(qapp):
@@ -189,3 +204,140 @@ def test_the_budget_fails_open(monkeypatch):
     monkeypatch.setattr(fb_limits, "lanes_running",
                         lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert fb_limits.may_start_lane() is True
+
+
+# --- background priority where there is no nice ----------------------------
+
+def test_renice_uses_a_priority_class_where_there_is_no_nice(monkeypatch):
+    """Windows has no os.setpriority. The AttributeError used to be swallowed,
+    so every lane on the .exe ran at normal priority beside the GUI thread."""
+    psutil = pytest.importorskip("psutil")
+    monkeypatch.delattr(os, "setpriority", raising=False)
+    monkeypatch.setattr(psutil, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False)
+    monkeypatch.setattr(psutil, "IDLE_PRIORITY_CLASS", 0x40, raising=False)
+    monkeypatch.setattr(psutil, "NORMAL_PRIORITY_CLASS", 0x20, raising=False)
+    asked = []
+
+    class _Proc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def nice(self, value):
+            asked.append((self.pid, value))
+
+    monkeypatch.setattr(psutil, "Process", _Proc)
+    assert fb_limits.renice(4242) is True
+    assert fb_limits.renice(4343, 19) is True
+    assert asked == [(4242, 0x4000), (4343, 0x40)]
+
+
+# --- a lane that never starts ----------------------------------------------
+
+def _pump(qapp, until, seconds=10.0):
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and not until():
+        qapp.processEvents()
+        time.sleep(0.01)
+
+
+def test_a_lane_that_cannot_start_still_finishes(qapp):
+    """A QProcess that fails to START emits errorOccurred and never finished.
+    Every rota clears its 'one build at a time' attribute in its finished
+    handler, so one failed start wedged that rota for the whole session."""
+    from PyQt6.QtCore import QProcess
+    proc = QProcess()
+    got = []
+    proc.finished.connect(lambda code, status: got.append((code, status)))
+    fb_limits.start_lane(proc, "/nonexistent/frostbyte/python3", ["x.py"])
+    _pump(qapp, lambda: got)
+    assert got == [(-1, QProcess.ExitStatus.CrashExit)]
+    assert proc.state() == QProcess.ProcessState.NotRunning
+
+
+def test_a_caller_that_handles_the_failed_start_gets_no_second_completion(qapp):
+    """The Space panel connects errorOccurred itself and releases its guard
+    there; a synthetic finished on top would report the build a second time."""
+    from PyQt6.QtCore import QProcess
+    proc = QProcess()
+    errors, done = [], []
+    proc.errorOccurred.connect(errors.append)
+    proc.finished.connect(lambda *a: done.append(a))
+    fb_limits.start_lane(proc, "/nonexistent/frostbyte/python3", ["x.py"])
+    _pump(qapp, lambda: errors)
+    _pump(qapp, lambda: False, seconds=0.3)
+    assert errors == [QProcess.ProcessError.FailedToStart]
+    assert done == []
+
+
+# --- a capped launch keeps its renders inside the cap ----------------------
+
+def test_a_capped_caller_keeps_its_jobs_inside_the_cap(monkeypatch):
+    """A user scope is a SIBLING of the caller's, not a child. Launched under
+    `systemd-run --scope -p MemoryMax=8G`, the GUI used to move every Generate
+    into a fresh scope capped at 82% of RAM -- outside the proof run's cap."""
+    monkeypatch.setattr(fb_limits, "scopes_available", lambda: True)
+    monkeypatch.setattr(fb_limits, "enclosing_memory_max",
+                        lambda *a, **k: 8 * 2 ** 30, raising=False)
+    monkeypatch.setattr(fb_limits, "_total_ram_gb", lambda: 46.0)
+    assert fb_limits.wrap_command(["python3", "x.py"]) == ["python3", "x.py"]
+
+
+def test_an_uncapped_caller_still_gets_its_scope(monkeypatch):
+    monkeypatch.setattr(fb_limits, "scopes_available", lambda: True)
+    monkeypatch.setattr(fb_limits, "enclosing_memory_max", lambda *a, **k: None)
+    argv = fb_limits.wrap_command(["python3", "x.py"])
+    assert argv[:3] == ["systemd-run", "--user", "--scope"]
+    assert argv[-2:] == ["python3", "x.py"]
+    # A cap looser than the scope's own does not stop the wrap either.
+    monkeypatch.setattr(fb_limits, "enclosing_memory_max", lambda *a, **k: 2 ** 50)
+    assert fb_limits.wrap_command(["python3"])[0] == "systemd-run"
+
+
+def test_enclosing_memory_max_reads_the_tightest_ancestor(tmp_path):
+    cg = tmp_path / "cgroup"
+    cg.write_text("0::/user.slice/app.slice/run-r1.scope\n")
+    root = tmp_path / "sys"
+    for rel, value in (("user.slice", "max"),
+                       ("user.slice/app.slice", "4294967296"),
+                       ("user.slice/app.slice/run-r1.scope", "8589934592")):
+        (root / rel).mkdir(parents=True, exist_ok=True)
+        (root / rel / "memory.max").write_text(value + "\n")
+    assert fb_limits.enclosing_memory_max(str(cg), str(root)) == 4294967296
+    (root / "user.slice/app.slice/memory.max").write_text("max\n")
+    (root / "user.slice/app.slice/run-r1.scope/memory.max").write_text("max\n")
+    assert fb_limits.enclosing_memory_max(str(cg), str(root)) is None
+    assert fb_limits.enclosing_memory_max(str(tmp_path / "absent"), str(root)) is None
+
+
+# --- the capability line agrees with the wrapper ---------------------------
+
+def test_the_capability_line_does_not_claim_ceilings_the_jobs_did_not_get(monkeypatch):
+    """systemd-run on PATH is not enough: from a cron shell, a container or WSL
+    the probe fails and every render runs uncapped. The diagnostic used to
+    say job_limits=True there and offer no reason."""
+    import shutil
+    import fb_platform
+    monkeypatch.setattr(fb_platform, "IS_LINUX", True)
+    monkeypatch.setattr(fb_platform, "IS_WINDOWS", False)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/" + name)
+    monkeypatch.setattr(fb_limits, "scopes_available", lambda: False)
+    monkeypatch.setattr(fb_limits, "why_no_scopes",
+                        lambda: "There is no user D-Bus session here.", raising=False)
+    assert fb_platform.can_limit_jobs() is False
+    assert "job_limits=False" in fb_platform.summary()
+    assert fb_platform.why_no_job_limits() == "There is no user D-Bus session here."
+
+
+def test_why_no_scopes_names_the_missing_session(monkeypatch):
+    import shutil
+    monkeypatch.delenv("FROSTBYTE_NO_CGROUP", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/" + name)
+    fb_limits.why_no_scopes.cache_clear()
+    try:
+        assert "D-Bus" in fb_limits.why_no_scopes()
+        assert fb_limits.scopes_available() is False
+    finally:
+        fb_limits.why_no_scopes.cache_clear()

@@ -730,6 +730,20 @@ def bake(template_path, out_path, payload, placeholder, assets=None):
     html = _stamp_title(html, payload)
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(html)
+    # Written aside and renamed into place. A globe page is ~20 MB, and a
+    # build killed mid-write (app close, the build watchdog, an OOM kill) used
+    # to leave a truncated page carrying the newest mtime -- the one Browse
+    # opens, and one the rota then counted as fresh for 45 minutes. The temp
+    # name ends in .tmp, so no *.html census ever picks up a half-written one.
+    tmp = "%s.%d.tmp" % (out_path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return out_path

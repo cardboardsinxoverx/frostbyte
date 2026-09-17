@@ -24,6 +24,15 @@ Kill semantics are preserved: `--scope` runs the payload as a direct child of
 systemd-run (no setsid), so a caller that Popens this with start_new_session=True
 still has pgid==systemd-run.pid and os.killpg() reaches systemd-run, the payload,
 and its pool workers. The emptied scope is then auto-collected (--collect).
+
+A SCOPE IS A SIBLING, NOT A CHILD. A user scope lands in app.slice next to the
+scope of whoever asked for it, never inside it. So when FrostByte itself was
+started under a cap -- the capped proof launch, `systemd-run --user --scope
+-p MemoryMax=8G ... frostbyte_gui.py` -- a wrapped render used to leave that
+cap for a fresh scope sized at 82% of RAM, and a proof run that clicked
+Generate could still take the machine down. wrap_command therefore leaves the
+command bare whenever an enclosing cgroup already caps memory at or below what
+the scope would: the render stays in the caller's cgroup and inside its cap.
 """
 import os
 import shutil
@@ -48,30 +57,91 @@ def _cores():
 
 
 @functools.lru_cache(maxsize=1)
-def scopes_available():
-    """True iff a `--user --scope` can actually be launched right now. Cached:
-    the probe runs a real (empty) scope, which is cheap but not free."""
+def why_no_scopes():
+    """'' when a `--user --scope` can actually be launched right now, else the
+    plain-English reason it cannot. Cached: the probe runs a real (empty)
+    scope, which is cheap but not free. fb_platform's capability line reads
+    this, so a diagnostic says the same thing the renders experienced."""
     if os.environ.get("FROSTBYTE_NO_CGROUP"):
-        return False
+        return "FROSTBYTE_NO_CGROUP is set, so jobs run without a memory or CPU ceiling."
     if not shutil.which("systemd-run"):
-        return False
+        return ("systemd-run isn't available, so jobs run without a memory or "
+                "CPU ceiling.")
     # user scopes talk to the per-user systemd over the session bus; a bare cron
     # shell usually has neither of these set and the probe below would hang/fail.
     if not (os.environ.get("XDG_RUNTIME_DIR") or
             os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
-        return False
+        return ("There is no user D-Bus session here (XDG_RUNTIME_DIR and "
+                "DBUS_SESSION_BUS_ADDRESS are unset, as in a cron shell), so "
+                "jobs run without a memory or CPU ceiling.")
     try:
         r = subprocess.run(
             ["systemd-run", "--user", "--scope", "--quiet", "--collect", "/bin/true"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-        return r.returncode == 0
-    except Exception:
-        return False
+        if r.returncode == 0:
+            return ""
+        why = "it exited %d" % r.returncode
+    except Exception as e:                                   # noqa: BLE001
+        why = "it could not run (%s)" % e
+    return ("A test `systemd-run --user --scope` failed (%s) -- usually no "
+            "per-user systemd instance, as in a container or WSL -- so jobs "
+            "run without a memory or CPU ceiling." % why)
+
+
+def scopes_available():
+    """True iff a `--user --scope` can actually be launched right now."""
+    return not why_no_scopes()
+
+
+def _parse_bytes(spec):
+    """'37.7G' / '2048M' / '2147483648' -> bytes; None for 'infinity' or junk."""
+    try:
+        text = str(spec).strip().upper()
+        if not text or text in ("INFINITY", "MAX"):
+            return None
+        scale = {"K": 2 ** 10, "M": 2 ** 20, "G": 2 ** 30, "T": 2 ** 40}.get(text[-1])
+        if scale:
+            return int(float(text[:-1]) * scale)
+        return int(float(text))
+    except (TypeError, ValueError):
+        return None
+
+
+def enclosing_memory_max(proc_cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """The tightest memory.max, in bytes, over this process's cgroup (v2) and
+    every cgroup above it; None when nothing above us caps memory or cgroup v2
+    is not a thing here (Windows, macOS, a v1-only host)."""
+    try:
+        with open(proc_cgroup, encoding="utf-8") as fh:
+            rel = next((ln[3:].strip() for ln in fh if ln.startswith("0::")), None)
+    except OSError:
+        return None
+    if not rel:
+        return None
+    tightest = None
+    path = rel
+    while True:
+        try:
+            with open(os.path.join(root, path.lstrip("/"), "memory.max"),
+                      encoding="utf-8") as fh:
+                raw = fh.read().strip()
+            if raw != "max":
+                tightest = int(raw) if tightest is None else min(tightest, int(raw))
+        except (OSError, ValueError):
+            pass            # the root cgroup has no memory.max; nor does v1
+        if path in ("/", ""):
+            break
+        path = os.path.dirname(path)
+    return tightest
 
 
 def default_limits(profile="default"):
-    """Sensible ceilings derived from the box. `profile` only nudges the CPU
-    share; the memory cap is a whole-machine guard either way.
+    """Sensible ceilings derived from the box.
+
+    `profile` is accepted from the callers that tell an animation from a single
+    chart ("anim" / "default"), and today both get the same ceilings: the CPU
+    quota below is the utilization contract for every render, and the memory
+    cap is a whole-machine guard either way.
 
     MemorySwapMax=0 is deliberate and load-bearing: with swap enabled, MemoryMax
     alone is escapable (a runaway just spills to swap and thrashes the box), and
@@ -100,13 +170,23 @@ def default_limits(profile="default"):
 def wrap_command(cmd, profile="default", limits=None, name=None):
     """Return `cmd` (an argv list) prefixed with a resource-capped systemd-run
     scope, or `cmd` unchanged if scopes aren't available. `limits` overrides
-    individual properties (e.g. {"MemoryMax": "20G"})."""
+    individual properties (e.g. {"MemoryMax": "20G"}).
+
+    Also unchanged when this process already runs under a memory cap at least
+    as tight as the scope's: a new scope would be a SIBLING of ours and escape
+    that cap (see the module docstring), while a bare child stays inside it."""
     cmd = list(cmd)
     if not scopes_available():
         return cmd
     lim = default_limits(profile)
     if limits:
         lim.update(limits)
+    enclosing = enclosing_memory_max()
+    wanted = _parse_bytes(lim.get("MemoryMax"))
+    if enclosing is not None and (wanted is None or enclosing <= wanted):
+        logging.debug("fb_limits: already capped at %.1f GB; the job stays in "
+                      "this cgroup rather than a sibling scope", enclosing / 2 ** 30)
+        return cmd
     argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
     if name:
         argv += ["--unit", name]
@@ -150,12 +230,22 @@ _THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
 LANE_NICE = 10
 
 
+# Variables a spawned render must never inherit. FB_STRICT_LAYERS makes a
+# product exit 1 when it loses a layer (see fb_softfail), which is for a proof
+# run typed at a shell. The GUI and the batch runner read exit 1 as "Failed."
+# and discard the chart the run did write, so a shell that exported it and
+# then launched the app must not hand it on.
+_NOT_INHERITED = ("FB_STRICT_LAYERS",)
+
+
 def child_env(base=None, threads=1):
     """`base` (default: this process's environment) with the BLAS/OpenMP thread
     ceilings pinned to `threads`. Returns a plain dict, ready for Popen(env=)."""
     env = dict(os.environ if base is None else base)
     for var in _THREAD_VARS:
         env.setdefault(var, str(threads))
+    for var in _NOT_INHERITED:
+        env.pop(var, None)
     return env
 
 
@@ -166,15 +256,57 @@ def qt_environment(threads=1):
     for var in _THREAD_VARS:
         if not qenv.contains(var):
             qenv.insert(var, str(threads))
+    for var in _NOT_INHERITED:
+        qenv.remove(var)
     return qenv
 
 
+_SAID = set()
+
+
+def _say_once(key, msg, *args):
+    """A platform gap is worth one line in the log, not one per lane."""
+    if key not in _SAID:
+        _SAID.add(key)
+        logging.info(msg, *args)
+
+
 def renice(pid, value=LANE_NICE):
-    """Drop `pid` to background priority. No-op where that isn't a thing."""
+    """Drop `pid` to background priority. Returns True if that happened.
+
+    POSIX has nice. Windows has none -- os.setpriority does not exist there,
+    and swallowing that AttributeError left every lane on the .exe at normal
+    priority, competing with the GUI thread on the laptops most users have.
+    There the value maps onto a priority class through psutil (already a
+    dependency): BELOW_NORMAL for an ordinary lane, IDLE from 15 up."""
     try:
-        os.setpriority(os.PRIO_PROCESS, int(pid), int(value))
-    except (AttributeError, OSError, ValueError, TypeError):
-        pass
+        pid, value = int(pid), int(value)
+    except (ValueError, TypeError):
+        return False
+    setpriority = getattr(os, "setpriority", None)
+    if setpriority is not None:
+        try:
+            setpriority(os.PRIO_PROCESS, pid, value)
+            return True
+        except (AttributeError, OSError):
+            return False          # the child already exited, or not permitted
+    try:
+        import psutil
+        if value >= 15:
+            cls = psutil.IDLE_PRIORITY_CLASS
+        elif value > 0:
+            cls = psutil.BELOW_NORMAL_PRIORITY_CLASS
+        else:
+            cls = psutil.NORMAL_PRIORITY_CLASS
+    except (ImportError, AttributeError):
+        _say_once("renice", "fb_limits: no way to lower a process's priority on "
+                  "this platform; background jobs run at normal priority")
+        return False
+    try:
+        psutil.Process(pid).nice(cls)
+        return True
+    except Exception:                                        # noqa: BLE001
+        return False              # the child already exited, or access denied
 
 
 def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE,
@@ -182,8 +314,10 @@ def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE,
     """Start a background QProcess lane under FrostByte's resource ceilings.
 
     Does what every lane used to do by hand (`proc.start(program, args)`) plus
-    the two things none of them did: pins the child's BLAS/OpenMP pools so one
-    lane means roughly one core, and drops the child to background priority.
+    the things none of them did: pins the child's BLAS/OpenMP pools so one
+    lane means roughly one core, drops the child to background priority (a
+    priority class on Windows), and turns a failed start into a `finished`
+    (see _finish_on_failed_start).
 
     The renice rides on the `started` signal rather than a waitForStarted():
     QProcess.start() is asynchronous and the pid isn't known until the child is
@@ -215,12 +349,69 @@ def start_lane(proc, program, arguments=None, threads=1, nice=LANE_NICE,
             proc.started.connect(lambda p=proc, n=nice: renice(p.processId(), n))
         except Exception:
             logging.debug("fb_limits: no renice on this lane", exc_info=True)
+    _finish_on_failed_start(proc, program)
     proc.start(program, list(arguments or []))
     try:
         _LANES.add(proc)          # for the cross-lane budget; see may_start_lane
     except TypeError:
         pass                      # a stand-in that can't be weak-referenced
     return proc
+
+
+def _finish_on_failed_start(proc, program):
+    """Make a lane that never starts still deliver `finished`.
+
+    A QProcess that fails to START (the interpreter gone mid-upgrade, a spawn
+    refused under memory or fd pressure, an antivirus lock on Windows) emits
+    errorOccurred(FailedToStart) and never `finished`. Every rota holds its
+    child in an attribute that only its finished handler clears, so one
+    failed start wedged that rota for the session: each later tick said a
+    build was already running, and the watchdogs' kill() on a process that
+    is not running emits nothing. Here the failure is logged and `finished`
+    is emitted by hand (-1, CrashExit), so the rota books its ordinary failed
+    run and its cooldown.
+
+    A caller that connected errorOccurred itself before starting the lane
+    (the Space panel does) already handles this; it gets the log line and no
+    second completion."""
+    try:
+        import weakref
+        from PyQt6.QtCore import QProcess, QTimer
+        handled = proc.receivers(proc.errorOccurred) > 0
+        ref = weakref.ref(proc)
+    except Exception:
+        return                    # not a QProcess: a test's stand-in
+
+    def _on_error(err):
+        if err != QProcess.ProcessError.FailedToStart:
+            return                # Crashed and the rest are followed by finished
+        p = ref()
+        try:
+            detail = p.errorString() if p is not None else ""
+        except RuntimeError:
+            detail = ""
+        logging.warning("fb_limits: %s failed to start%s", program,
+                        f" ({detail})" if detail else "")
+        if handled:
+            return
+
+        def _emit():
+            q = ref()
+            if q is None:
+                return
+            try:
+                q.finished.emit(-1, QProcess.ExitStatus.CrashExit)
+            except RuntimeError:
+                pass              # the C++ half went first; nobody to tell
+
+        # Deferred: the error can be raised inside start(), before a caller
+        # that connects `finished` after start_lane() returns has done so.
+        QTimer.singleShot(0, _emit)
+
+    try:
+        proc.errorOccurred.connect(_on_error)
+    except Exception:
+        logging.debug("fb_limits: no start-failure hook on this lane", exc_info=True)
 
 
 # ---------------------------------------------------------------------------

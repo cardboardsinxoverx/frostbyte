@@ -50,9 +50,18 @@ def can_limit_jobs():
     """True when a spawned job can be given a hard memory/CPU ceiling.
 
     Linux only, and only with a user D-Bus session — a cron shell without one
-    has no `systemd-run --user`, which is why this probes rather than assuming.
+    has no `systemd-run --user`. Asks fb_limits, the module that actually wraps
+    the jobs, so the capability line can never claim ceilings the renders in
+    the same session did not get (it used to check only that the binary was
+    on PATH).
     """
-    return bool(IS_LINUX and shutil.which("systemd-run"))
+    if not IS_LINUX:
+        return False
+    try:
+        import fb_limits
+        return bool(fb_limits.scopes_available())
+    except Exception:                                 # noqa: BLE001
+        return False        # without fb_limits nothing wraps a job at all
 
 
 def scheduler():
@@ -91,8 +100,16 @@ def why_no_job_limits():
         return ("Per-job memory and CPU ceilings are Linux-only (systemd). Jobs "
                 "on Windows run unbounded — a very large render can use as much "
                 "memory as it wants.")
-    return ("systemd-run isn't available, so jobs run without a memory or CPU "
-            "ceiling.")
+    if not IS_LINUX:
+        return ("Per-job memory and CPU ceilings are Linux-only (systemd), so "
+                "jobs run without one here.")
+    try:
+        import fb_limits
+        why = fb_limits.why_no_scopes()
+    except Exception:                                 # noqa: BLE001
+        why = ""
+    return why or ("systemd-run isn't available, so jobs run without a memory "
+                   "or CPU ceiling.")
 
 
 # ===========================================================================

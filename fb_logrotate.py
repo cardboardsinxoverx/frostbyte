@@ -30,6 +30,15 @@ The cost of copy-truncate is a race: anything written between the copy and the
 truncate is lost. For a log written a few times an hour by one cron job holding
 a flock, that window is not worth engineering around.
 
+A FULL DISK
+-----------
+The end state this module exists to prevent is also the state it has to work
+in. The copy goes to a temporary name first, and the generations are shuffled
+only once it is whole, so a copy that fails leaves every older generation as it
+was. If it failed because the disk is full, the live log is truncated anyway:
+freeing the space matters more than keeping the text, and a log that never
+shrinks keeps the disk full for every run after it.
+
 USE
 ---
 From a shell script, before it starts appending:
@@ -47,6 +56,7 @@ every single run, which is the only way rotation ever actually happens.
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import shutil
 import sys
@@ -65,25 +75,54 @@ def rotate(path, max_mb=DEFAULT_MAX_MB, keep=DEFAULT_KEEP):
         cap = int(max_mb * 1024 * 1024)
         if cap <= 0 or os.path.getsize(path) <= cap:
             return False
+        keep = int(keep)
 
-        # Shuffle the generations down: .2 -> .3, .1 -> .2, ...
-        for n in range(int(keep), 0, -1):
-            older = "%s.%d" % (path, n + 1)
-            cur = "%s.%d" % (path, n)
-            if n == int(keep) and os.path.exists(cur):
-                os.remove(cur)                       # the oldest falls off
-            elif os.path.exists(cur):
-                os.replace(cur, older)
-
-        if int(keep) >= 1:
-            shutil.copy2(path, "%s.1" % path)
+        tmp = "%s.1.tmp" % path
+        if keep >= 1:
+            # Copy FIRST, under a temporary name. Shuffling the generations
+            # before a copy that then failed (a full disk) deleted the oldest
+            # generation on every run and never truncated anything.
+            try:
+                shutil.copy2(path, tmp)
+            except OSError as e:
+                _discard(tmp)
+                if e.errno not in _DISK_FULL:
+                    return False
+                _truncate(path)                      # see "A FULL DISK" above
+                return True
 
         # Truncate in place so an already-open append fd keeps working.
-        with open(path, "r+b") as fh:
-            fh.truncate(0)
+        _truncate(path)
+
+        if keep >= 1:
+            # Shuffle the generations down: .2 -> .3, .1 -> .2, ...
+            for n in range(keep, 0, -1):
+                older = "%s.%d" % (path, n + 1)
+                cur = "%s.%d" % (path, n)
+                if n == keep and os.path.exists(cur):
+                    os.remove(cur)                   # the oldest falls off
+                elif os.path.exists(cur):
+                    os.replace(cur, older)
+            os.replace(tmp, "%s.1" % path)
         return True
     except Exception:
         return False
+
+
+_DISK_FULL = tuple(e for e in (errno.ENOSPC, getattr(errno, "EDQUOT", None))
+                   if e is not None)
+
+
+def _truncate(path):
+    with open(path, "r+b") as fh:
+        fh.truncate(0)
+
+
+def _discard(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def rotate_own_output(max_mb=DEFAULT_MAX_MB, keep=DEFAULT_KEEP, stream=None):

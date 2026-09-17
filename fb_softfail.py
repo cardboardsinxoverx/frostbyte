@@ -68,9 +68,13 @@ WHEN THE SIDECAR IS WRITTEN
 ---------------------------
 ``attach(out_path)`` flushes the ledger into ``<out_path>.softfail.json`` and
 clears it, so each figure carries its own losses and the next figure starts
-clean. weather_maps.save_map_buf calls it -- the single choke point every jet
-writer routes through -- so every product on that path is covered without
-touching the product. A clean figure writes no sidecar at all: absence of the
+clean. weather_maps.save_map_buf calls it, so every product on that path is
+covered without touching the product. The writers that save a figure without
+it call attach() themselves: weather_maps' upper-air pipeline and surface RH /
+dewpoint charts, forecast_maps' 300/200 mb jets and surface charts, and
+antarctica_polar's _finish. A product that saves some other way (the state
+maps, the tropical charts) writes no sidecar; its losses still reach the exit
+census line. A clean figure writes no sidecar at all: absence of the
 file means nothing was lost, which keeps the output tree readable and makes
 "find every degraded product today" a plain find(1).
 
@@ -81,10 +85,17 @@ that is the figure they damaged.
 STRICT MODE
 -----------
 ``FB_STRICT_LAYERS=1`` makes a layer-bearing loss fatal at ``report()``: the
-census prints and the process exits 1. That is for the test lanes and for a
-deliberate "prove this build is whole" run, NOT for the rotas -- a rota whose
-job is to publish something rather than nothing is right to publish the chart
-with a layer missing and say so. Off by default for that reason.
+census prints and the process exits 1. That is for a deliberate "prove this
+build is whole" run of a product from a shell, NOT for the rotas -- a rota
+whose job is to publish something rather than nothing is right to publish the
+chart with a layer missing and say so. Off by default for that reason, and
+nothing in the tree (no lane, CI job or script) sets it.
+
+It must never reach a product that the GUI or the batch runner starts: both
+read a nonzero exit as "Failed.", and the GUI then never previews the chart
+the run did write. So fb_limits.child_env() and qt_environment(), which every
+spawned render's environment is built from, drop the variable -- a shell that
+exported it for a proof run can still launch the app from the same prompt.
 
 ``FB_SOFTFAIL=0`` disables recording outright. The ledger is a few dict appends
 and cannot plausibly cost anything, but a product that needs to be certain it
@@ -111,7 +122,7 @@ __all__ = [
     "layer", "cosmetic", "note", "note_cosmetic", "record",
     "note_current", "note_cosmetic_current",
     "attach", "entries", "degraded", "census", "reset", "report",
-    "enabled", "strict",
+    "enabled", "strict", "totals", "checkpoint", "since", "merge",
 ]
 
 # Kinds, in the order a reader cares about them.
@@ -121,6 +132,14 @@ COSMETIC = "cosmetic"
 _LOCK = threading.Lock()
 _LEDGER: list[dict] = []          # losses since the last attach()
 _TOTALS = {LAYER: 0, COSMETIC: 0}  # process lifetime, for the exit census
+# Every LAYER name lost in the process lifetime, first seen first, for the exit
+# census. Kept apart from _LEDGER because attach() clears that one at every
+# save, and a census read from it named nothing for exactly the products that
+# are wired to write sidecars. A dict, not a list: a twelve-frame fan losing
+# the same layer every hour is one name, and the size is bounded by how many
+# distinct layers exist rather than by how long the process runs.
+_LOST_NAMES: dict = {}
+_MAX_NAMES = 200
 
 
 def _truthy(name, default=False):
@@ -144,8 +163,13 @@ def strict():
     return _truthy("FB_STRICT_LAYERS", False)
 
 
-def _product():
-    """The running script's name, matching fb_paths.output_dir's default."""
+def _product_now():
+    """The running script's name, matching fb_paths.output_dir's default.
+
+    Reads __main__.__file__ and falls back to sys.argv[0]. Only right while the
+    script is still running: CPython deletes __main__.__file__ once the script
+    body has finished, before the atexit handlers run -- which is exactly when
+    report() prints -- so every census line used to say 'misc'. See _product()."""
     try:
         import __main__
         f = getattr(__main__, "__file__", None)
@@ -153,7 +177,25 @@ def _product():
             return os.path.splitext(os.path.basename(f))[0]
     except Exception:
         pass
+    try:
+        arg0 = sys.argv[0] if sys.argv else ""
+        # '-c' and '' (an interactive or embedded interpreter) name nothing.
+        if arg0 and arg0 not in ("-c", "-") and not arg0.startswith("-"):
+            return os.path.splitext(os.path.basename(arg0))[0] or "misc"
+    except Exception:
+        pass
     return "misc"
+
+
+# Snapshot at import. Products import this module at the top of the script,
+# while __main__.__file__ still exists; by the time report() runs at exit it
+# does not.
+_PRODUCT = _product_now()
+
+
+def _product():
+    """The product name taken at import, re-read if that found nothing."""
+    return _PRODUCT if _PRODUCT != "misc" else _product_now()
 
 
 def _where(depth):
@@ -173,6 +215,14 @@ def _describe(exc):
         return "%s: %s" % (name, text[:300]) if text else name
     except Exception:
         return "?"
+
+
+def _remember_name(name):
+    """Add a lost layer's name to the process census. Caller holds _LOCK."""
+    if name in _LOST_NAMES:
+        _LOST_NAMES[name] += 1
+    elif len(_LOST_NAMES) < _MAX_NAMES:
+        _LOST_NAMES[name] = 1
 
 
 def record(kind, name, exc=None, _depth=2, **ctx):
@@ -209,6 +259,8 @@ def record(kind, name, exc=None, _depth=2, **ctx):
         with _LOCK:
             _LEDGER.append(entry)
             _TOTALS[entry["kind"]] = _TOTALS.get(entry["kind"], 0) + 1
+            if entry["kind"] == LAYER:
+                _remember_name(entry["name"])
         return entry
     except Exception:
         return None
@@ -322,6 +374,61 @@ def totals():
         return dict(_TOTALS)
 
 
+# --- fork-pool workers ------------------------------------------------------
+#
+# weather_maps.render_hours renders hour 0 here and the rest in a fork Pool.
+# A pool worker leaves through os._exit, so its atexit never runs and whatever
+# it recorded died with it: a fan that lost the jet hatching on all twelve
+# hours used to report "1 layer lost". The worker takes a checkpoint() when a
+# frame starts, returns since() with the frame's result, and the parent
+# merge()s it. Deltas, not totals: a forked worker inherits the parent's
+# counts, and a pool reuses one worker for several frames.
+
+def checkpoint():
+    """An opaque marker of this process's census so far, for since()."""
+    try:
+        with _LOCK:
+            return (dict(_TOTALS), dict(_LOST_NAMES))
+    except Exception:
+        return ({}, {})
+
+
+def since(mark):
+    """What this process lost after `mark` -- a small plain dict that pickles
+    across a pool, or None when nothing was lost."""
+    try:
+        base_totals, base_names = mark
+        with _LOCK:
+            counts = {k: v - base_totals.get(k, 0) for k, v in _TOTALS.items()}
+            names = {k: v - base_names.get(k, 0) for k, v in _LOST_NAMES.items()}
+        counts = {k: v for k, v in counts.items() if v > 0}
+        names = {k: v for k, v in names.items() if v > 0}
+        if not counts:
+            return None
+        return {"totals": counts, "names": names}
+    except Exception:
+        return None
+
+
+def merge(delta):
+    """Fold another process's since() into this process's exit census. The
+    sidecars need nothing: a worker writes its own frame's sidecar itself."""
+    try:
+        if not delta:
+            return
+        with _LOCK:
+            for kind, n in (delta.get("totals") or {}).items():
+                if kind in (LAYER, COSMETIC) and int(n) > 0:
+                    _TOTALS[kind] = _TOTALS.get(kind, 0) + int(n)
+            for name, n in (delta.get("names") or {}).items():
+                if name in _LOST_NAMES:
+                    _LOST_NAMES[name] += int(n)
+                elif len(_LOST_NAMES) < _MAX_NAMES:
+                    _LOST_NAMES[name] = int(n)
+    except Exception:
+        pass
+
+
 def reset():
     """Drop the pending ledger without writing it. For tests, and for a caller
     that has deliberately handled the losses itself."""
@@ -371,7 +478,7 @@ def census(totals_=None):
     try:
         with _LOCK:
             counts = dict(totals_ or _TOTALS)
-            names = [e["name"] for e in _LEDGER if e.get("kind") == LAYER]
+            names = list(_LOST_NAMES)       # distinct, first seen first
         n_layer = counts.get(LAYER, 0)
         n_cos = counts.get(COSMETIC, 0)
         if not (n_layer or n_cos):
@@ -383,7 +490,7 @@ def census(totals_=None):
             bits.append("%d cosmetic" % n_cos)
         line = "%s lost" % " and ".join(bits)
         if names:
-            shown = ", ".join(dict.fromkeys(names[:4]))
+            shown = ", ".join(names[:4])
             line += " (%s%s)" % (shown, ", ..." if len(names) > 4 else "")
         return line
     except Exception:
@@ -411,18 +518,42 @@ def report(stream=None):
         return 0
 
 
+def _run_skipped_exit_handlers():
+    """Run the two standard-library exit handlers os._exit would skip.
+
+    atexit runs LIFO, and a product imports logging (and often multiprocessing)
+    BEFORE this module, so their handlers were registered earlier and would
+    run AFTER this one -- which os._exit prevents. Without logging.shutdown()
+    a buffered handler (a MemoryHandler, a queue listener) loses its tail on
+    exactly the run that failed; without multiprocessing's exit function the
+    daemonic children are never stopped. Only the modules already imported
+    are touched."""
+    mp_util = sys.modules.get("multiprocessing.util")
+    if mp_util is not None:
+        try:
+            mp_util._exit_function()
+        except Exception:
+            pass
+    logging_mod = sys.modules.get("logging")
+    if logging_mod is not None:
+        try:
+            logging_mod.shutdown()
+        except Exception:
+            pass
+
+
 def _at_exit():
     """Print the census last, and under strict mode make the status say so.
 
     os._exit rather than sys.exit: CPython IGNORES a SystemExit raised inside an
     atexit callback -- it prints "Exception ignored in atexit callback" and
     still exits 0, which is the exact silence this module exists to break. The
-    usual objection to os._exit is that it skips the other handlers and drops
-    buffered output; neither applies here. atexit runs LIFO and this registers
-    at import, so by the time it fires every other handler has already run, and
-    the streams are flushed by hand on the line above."""
+    cost of os._exit is that it skips every handler still waiting to run, so
+    the ones that matter are run by hand first (see
+    _run_skipped_exit_handlers) and the streams are flushed."""
     code = report()
     if code:
+        _run_skipped_exit_handlers()
         try:
             sys.stderr.flush()
             sys.stdout.flush()

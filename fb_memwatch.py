@@ -13,12 +13,29 @@ desk. This is it.
 A daemon thread reads VmRSS every SAMPLE_S. When the number climbs faster
 than JUMP_MB in a minute, or past CEILING_MB, it writes the Python stack of
 every thread — the main thread first, then the busiest — to the log at
-WARNING, at most once a minute. That is the line that would have named the
-culprit the first time; anything a person can do to a Qt app in the seconds
-before the kill is in one of those stacks.
+WARNING. That is the line that would have named the culprit the first time;
+anything a person can do to a Qt app in the seconds before the kill is in one
+of those stacks.
+
+ONE DUMP PER CLIMB, NOT PER MINUTE. The ceiling is a standing condition, and it
+used to re-dump every QUIET_S for as long as it stood: a session parked at
+13 GB wrote ~4,700 lines of near-identical stacks a minute, ~100 MB a day, and
+the dump that mattered was buried in hundreds that did not. Now a high that
+holds dumps once; it dumps again only after another REDUMP_MB of growth, and
+otherwise says it is still there in one line every NOTE_S.
+
+NOT THE BOOT. The launcher's normal start allocates ~3 GB inside a minute,
+which is exactly the jump rule, so every launch used to book a full dump of
+nothing wrong. The jump rule waits until the boot window closes (fb_splash
+calls arm()) or GRACE_S passes; the ceiling counts from the first sample.
 
 Reading /proc costs nothing; the stacks are taken only when something is
 already wrong. Nothing here changes what the app does.
+
+WINDOWS. /proc is Linux, and the .exe is the build Evan cannot run himself, so
+the watch must not quietly vanish there. Without /proc the resident size and
+the per-thread CPU come from psutil (already a dependency); /proc stays the
+fast path where it exists. A platform with neither says so once in the log.
 """
 
 import logging
@@ -35,13 +52,23 @@ WINDOW_S = 60          # the growth window the jump is judged over
 JUMP_MB = 3000         # this much growth inside the window is a runaway
 CEILING_MB = 12000     # ...and so is standing above this at all
 QUIET_S = 60           # at most one stack dump per this many seconds
+REDUMP_MB = JUMP_MB // 4   # a high that holds dumps again only after this growth
+NOTE_S = 15 * 60       # ...and otherwise says it is still there this often
+GRACE_S = 300          # the jump rule waits for arm() or this long after start
 FRAMES = 10            # innermost frames kept per thread
 
 _thread = None
+_armed = threading.Event()
 
 
-def rss_mb(pid="self"):
-    """Resident set size in MB off /proc, or 0 where /proc is not a thing."""
+def arm():
+    """The boot is over: from here on a fast climb is a runaway, not the app
+    loading itself. fb_splash calls this when the boot window closes."""
+    _armed.set()
+
+
+def _rss_proc(pid="self"):
+    """VmRSS in MB off /proc, or 0 where /proc is not a thing."""
     try:
         with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
             for line in fh:
@@ -50,6 +77,23 @@ def rss_mb(pid="self"):
     except (OSError, ValueError, IndexError):
         pass
     return 0
+
+
+def _rss_psutil(pid="self"):
+    """The same number through psutil, for Windows and anything else with no
+    /proc. 0 if psutil is missing or the process cannot be read."""
+    try:
+        import psutil
+        proc = psutil.Process(None if pid == "self" else int(pid))
+        return int(proc.memory_info().rss) // 2 ** 20
+    except Exception:                                         # noqa: BLE001
+        return 0
+
+
+def rss_mb(pid="self"):
+    """Resident set size in MB: /proc where it exists, psutil elsewhere, 0 when
+    neither can say."""
+    return _rss_proc(pid) or _rss_psutil(pid)
 
 
 def judge(samples, ceiling_mb=CEILING_MB, jump_mb=JUMP_MB, window_s=WINDOW_S):
@@ -72,7 +116,8 @@ def judge(samples, ceiling_mb=CEILING_MB, jump_mb=JUMP_MB, window_s=WINDOW_S):
 
 
 def _busy_ticks():
-    """{native tid: cpu ticks} for every thread of this process."""
+    """{native tid: cpu ticks} for every thread of this process. psutil's
+    per-thread seconds, in hundredths, where there is no /proc."""
     out = {}
     try:
         for t in os.listdir("/proc/self/task"):
@@ -82,7 +127,14 @@ def _busy_ticks():
                 out[int(t)] = int(parts[11]) + int(parts[12])
             except (OSError, ValueError, IndexError):
                 continue
+        return out
     except OSError:
+        pass
+    try:
+        import psutil
+        for th in psutil.Process().threads():
+            out[int(th.id)] = int(round((th.user_time + th.system_time) * 100))
+    except Exception:                                         # noqa: BLE001
         pass
     return out
 
@@ -108,32 +160,106 @@ def stacks(limit=FRAMES):
     return "\n".join(out)
 
 
-def _loop(sample_s, window_s):
+class _DumpGate:
+    """Decides when a reason to dump becomes a dump. See the module docstring.
+
+    An EPISODE is a run of samples that all have a reason. Its first sample
+    dumps (at most one dump per QUIET_S across episodes). Inside it, another
+    dump needs REDUMP_MB more resident memory than the last one showed; short
+    of that, one line every NOTE_S says the high is still standing."""
+
+    def __init__(self):
+        self.in_episode = False
+        self.last_dump_t = None
+        self.last_dump_rss = 0
+        self.last_note_t = None
+
+    def decide(self, reason, rss, now):
+        """'dump', 'note' or None."""
+        if not reason:
+            self.in_episode = False
+            return None
+        quiet = self.last_dump_t is not None and now - self.last_dump_t < QUIET_S
+        if not self.in_episode:
+            if quiet:
+                return None
+            self.in_episode = True
+            return self._dump(rss, now)
+        if rss - self.last_dump_rss >= REDUMP_MB and not quiet:
+            return self._dump(rss, now)
+        if now - self.last_note_t >= NOTE_S:
+            self.last_note_t = now
+            return "note"
+        return None
+
+    def _dump(self, rss, now):
+        self.last_dump_t = self.last_note_t = now
+        self.last_dump_rss = rss
+        return "dump"
+
+
+def _loop(sample_s, window_s, grace_s=GRACE_S, clock=None, sleep=None,
+          sample=None):
+    """The watch. `clock`, `sleep` and `sample` default to the real time and
+    rss_mb(); a test hands in its own so an hour passes in a moment."""
+    clock = clock or time.time
+    sleep = sleep or time.sleep
+    started = clock()
+    booting = True
     samples = []
-    last_dump = 0.0
+    gate = _DumpGate()
     while True:
-        time.sleep(sample_s)
-        now = time.time()
-        samples.append((now, rss_mb()))
+        sleep(sample_s)
+        now = clock()
+        rss = (sample or rss_mb)()
+        if booting and (_armed.is_set() or now - started >= grace_s):
+            booting = False
+            samples = []        # the boot's own climb is no baseline for a jump
+        samples.append((now, rss))
         samples = [(t, r) for t, r in samples if now - t <= window_s * 2]
-        reason, _growth = judge(samples, window_s=window_s)
-        if reason and now - last_dump >= QUIET_S:
-            last_dump = now
+        if booting:
+            reason = f"{rss} MB resident" if rss >= CEILING_MB else ""
+        else:
+            reason, _growth = judge(samples, window_s=window_s)
+        action = gate.decide(reason, rss, now)
+        if action == "dump":
             try:
                 dump = stacks()
             except Exception as e:                            # noqa: BLE001
                 dump = f"(no stacks: {e})"
             log.warning("memory watch: %s — thread stacks:\n%s", reason, dump)
+            _cap_app_log()
+        elif action == "note":
+            log.warning("memory watch: %s — still standing; the stacks were "
+                        "last written %s, at %d MB", reason,
+                        time.strftime("%H:%M", time.localtime(gate.last_dump_t)),
+                        gate.last_dump_rss)
 
 
-def start(sample_s=SAMPLE_S, window_s=WINDOW_S):
-    """Start the watch once. Safe to call twice; a no-op without /proc."""
+def _cap_app_log():
+    """A dump is the biggest single thing written to the app log; keep that
+    log inside its size cap right after one (see fb_watchdog.cap_log)."""
+    wd = sys.modules.get("fb_watchdog")
+    if wd is not None:
+        try:
+            wd.cap_log()
+        except Exception:                                     # noqa: BLE001
+            pass
+
+
+def start(sample_s=SAMPLE_S, window_s=WINDOW_S, grace_s=GRACE_S):
+    """Start the watch once. Safe to call twice. A no-op, said once in the log,
+    where this process's memory cannot be read at all."""
     global _thread
     if _thread is not None and _thread.is_alive():
         return _thread
     if not rss_mb():
+        log.warning("memory watch: this process's memory cannot be read here "
+                    "(no /proc, no psutil) -- the watch is off")
         return None
-    _thread = threading.Thread(target=_loop, args=(sample_s, window_s),
+    if not _rss_proc():
+        log.info("memory watch: no /proc here; reading memory through psutil")
+    _thread = threading.Thread(target=_loop, args=(sample_s, window_s, grace_s),
                                name="fb-memwatch", daemon=True)
     _thread.start()
     return _thread
