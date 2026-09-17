@@ -215,8 +215,6 @@ TRACK_ERROR_NM = {0: 0, 12: 25, 24: 37, 36: 48, 48: 56, 60: 66, 72: 78, 96: 106,
 # actual uncertainty) and the TRACK_ERROR_NM table -- is scaled by this factor.
 DANGER_ERROR_SCALE = 1.65
 
-_US_ROAD_GEOMS = None              # lazy cache: None = untried, [] = tried & unavailable
-
 
 # On the cone product, after the 34-kt danger swath is drawn the map is refit tightly around it:
 # this is the MINIMUM breathing buffer (degrees) added on the snug side; the other axis is then

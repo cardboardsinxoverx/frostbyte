@@ -387,6 +387,7 @@ COUNTY_ROAD_MAX_SPAN = 22.0        # deg lon; above this the layers are skipped 
 COUNTY_LINE_COLOR = '#00BFFF'      # same accent as the state lines, but fainter (see alpha below)
 
 ROAD_COLOR = '#E8A33D'             # muted amber for interstates -- visible on land, not garish
+_US_ROAD_GEOMS = None              # lazy cache: None = untried, [] = tried & unavailable
 
 def _get_us_road_geoms():
     """TIGER 2023 US primary roads (Interstates + US/state highways) as a cached geometry list,
