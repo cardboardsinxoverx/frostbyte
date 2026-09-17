@@ -20014,7 +20014,7 @@ class WeatherLauncherApp(QMainWindow):
             "Render the whole range at once and land it on the Preview tab as "
             "a stack you SCRUB — College of DuPage's sliding bar, over this "
             "suite's own charts. The slider is labelled by forecast hour, and "
-            "💾 This frame keeps just the hour you stopped on; 💾 Save keeps "
+            "💾 Save this frame keeps just the hour you stopped on; 💾 Save keeps "
             "the whole loop, and an MP4 is encoded alongside it.\n\n"
             "Every frame is a real render, so a wide range at a fine step is "
             "a long job — the Jobs dock counts them down.")
@@ -20057,8 +20057,8 @@ class WeatherLauncherApp(QMainWindow):
             "One fan at a time, at background priority, and never while a run "
             "of yours is going. It follows these pickers: leave the card on "
             "the product you watch and it keeps that one current, once per "
-            "model cycle. It only runs while this card is set to Browse "
-            "hours, and ranges over "
+            "model cycle — whichever Output this card is set to, Still frame "
+            "or Browse hours. Ranges over "
             f"{FAN_MAX_FRAMES} frames are left for you to ask for.")
         self.fan_prebuild.toggled.connect(self._save_fan_prebuild_pref)
         bot.addWidget(self.fan_prebuild)
