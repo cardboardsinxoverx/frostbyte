@@ -4998,9 +4998,9 @@ def _find_ffmpeg():
         return None
 
 
-def _live_frame_move(frames_dir, idx, hour, out_dir, names):
-    """One rendered hour into the animation folder NOW, with its web proxy,
-    announced on a line the fan rota reads:
+def _live_frame_move(frames_dir, idx, hour, out_dir, names, run=None):
+    """One rendered hour into the animation folder NOW, with its web proxy
+    and its georeference sidecar, announced on a line the fan rota reads:
 
         ANIM_FRAME <index> <hour> <path>
 
@@ -5021,6 +5021,15 @@ def _live_frame_move(frames_dir, idx, hour, out_dir, names):
     except OSError as e:
         logging.warning(f"F{hour:03d}: could not place frame {idx} ({e})")
         return None
+    # The frame's OWN sidecar, stamped with the run, before the page hears of
+    # it: the one under the still's name stays in the stage until the piece
+    # ends and then joins every other lap's in the day folder, where nothing
+    # ties it to this fan (see fb_model_web.geo).
+    try:
+        import fb_model_web
+        fb_model_web.adopt_sidecar(src, dst, run)
+    except Exception as e:                                    # noqa: BLE001
+        logging.debug(f"F{hour:03d}: no frame sidecar ({e})")
     try:
         import fb_model_web
         fb_model_web.make_proxies([dst])
@@ -5707,8 +5716,11 @@ def main(argv=None):
     live = animate and bool(os.environ.get("FB_FRAMES_LIVE"))
     live_moved = {}
 
+    run_tag = f"{RUN_DT:%Y%m%d%H}" if (animate and RUN_DT is not None) else None
+
     def _live_frame(idx, h, names):
-        dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names)
+        dst = _live_frame_move(frames_dir, idx, h, _out_for(idx), names,
+                               run=run_tag)
         if dst:
             live_moved[idx] = dst
 
@@ -5740,8 +5752,14 @@ def main(argv=None):
                 dst = os.path.join(frames_dir, name)
                 shutil.move(os.path.join(sdir, fn), dst)
                 frames.append(dst)
+                try:
+                    import fb_model_web
+                    fb_model_web.adopt_sidecar(os.path.join(sdir, fn), dst, run_tag)
+                except Exception as e:                        # noqa: BLE001
+                    logging.debug(f"{name}: no frame sidecar ({e})")
             # Sidecars (e.g. .geo.json click-inspect georefs) go where they
-            # always landed: the real output dir.
+            # always landed: the real output dir. Each frame has a copy of its
+            # own beside it (fb_model_web.adopt_sidecar).
             try:
                 for fn in os.listdir(sdir):
                     s = os.path.join(sdir, fn)

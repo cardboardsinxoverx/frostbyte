@@ -65,6 +65,19 @@ def test_a_landed_hour_is_moved_proxied_and_announced(tmp_path, capsys):
     out = capsys.readouterr().out.splitlines()
     assert f"ANIM_FRAME 4 12 {dst}" in out
 
+    # A frame with a map carries its own georeference sidecar, stamped with
+    # the run, the moment it lands — the still's copy stays in the stage for
+    # the end-of-run sweep into the day folder.
+    import json
+    name = "nw_fcst_gfs_vorticity_f015_500mb_20260916_2100Z.png"
+    _png(stage / name, 900, 576)
+    (stage / (name + ".geo.json")).write_text(json.dumps(
+        {"axes_px": [10, 10, 800, 500], "extent": [-129.0, -100.75, 36.75, 52.0]}))
+    dst = fm._live_frame_move(str(frames_dir), 5, 15, str(stage), [name], run="2026091606")
+    assert fb_model_web.geo(dst)["extent"] == [-129.0, -100.75, 36.75, 52.0]
+    assert fb_model_web.run_stamp(dst) == "2026091606"
+    assert os.path.exists(stage / (name + ".geo.json"))
+
     # an hour that yielded two files is left to the end-of-run move
     _png(stage / "a.png"); _png(stage / "b.png")
     assert fm._live_frame_move(str(frames_dir), 5, 15, str(stage), ["a.png", "b.png"]) is None

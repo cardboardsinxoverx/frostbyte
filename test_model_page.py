@@ -758,16 +758,85 @@ def test_geo_reads_the_native_size_beside_the_box(tmp_path):
     assert re.match(r"^:root\{--fb-bg:#[0-9A-Fa-f]{6};", fb_model_web.theme_css())
 
 
-def test_the_run_stamp_is_read_off_the_engines_own_sidecar(tmp_path):
-    """'Latest' is a request, not a cycle. The frames say nothing about time
-    (frame_000.png upward), but the engine's sidecar beside them names the
-    valid time and the hour, and valid minus hour is the run."""
+CONUS_BOX = [-125.0, -66.5, 20.0, 50.0]
+NW_BOX = [-129.0, -100.75, 36.75, 52.0]
+
+
+def _chart(folder, name, extent, size=(36, 23)):
+    """A chart and its sidecar the way the engine leaves them in a stage dir."""
     from PIL import Image
-    d = tmp_path / "forecast_maps" / "20260916"
-    anim = d / "anim_fcst_gfs_mslp_20260916120000"
-    anim.mkdir(parents=True)
-    Image.new("RGB", (36, 23), (0, 0, 0)).save(anim / "frame_000.png")
-    (d / "fcst_gfs_mslp_f036_20260918_0000.png.geo.json").write_text(
-        json.dumps({"axes_px": [1, 1, 30, 20], "extent": [-130, -60, 20, 55]}))
-    assert fb_model_web.run_stamp(str(anim / "frame_000.png")) == "2026091612"
+    folder.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, (0, 0, 0)).save(folder / name)
+    (folder / (name + ".geo.json")).write_text(json.dumps(
+        {"image_w": size[0], "image_h": size[1], "axes_px": [1, 1, 30, 20],
+         "extent": extent, "proj": "platecarree"}))
+    return folder / name
+
+
+def test_a_fan_frame_carries_its_own_sidecar_and_run(tmp_path):
+    """Pinned to the engine's REAL names. The card's default product is 500 mb
+    vorticity: its anim folder is named for the command (vort500) and its
+    charts for the tag and level (fcst_gfs_vorticity_f006_500mb_...Z), so a
+    prefix match one directory out found nothing — no readout, no cycle. The
+    frame's own copy of its sidecar answers both, stamped with the run."""
+    day = tmp_path / "forecast_maps" / "20260916"
+    anim = day / "anim_fcst_gfs_vort500_20260916193000"
+    src = _chart(anim / ".stage-000", "fcst_gfs_vorticity_f006_500mb_20260916_1800Z.png",
+                 CONUS_BOX)
+    anim.mkdir(exist_ok=True)
+    frame = anim / "frame_000.png"
+    os.replace(src, frame)
+    assert fb_model_web.geo(str(frame)) is None, "precondition: nothing ties the still's name to it"
+    side = fb_model_web.adopt_sidecar(str(src), str(frame), "2026091612")
+    assert side == str(frame) + ".geo.json"
+    assert os.path.exists(str(src) + ".geo.json"), "the still's sidecar must stay where it landed"
+    g = fb_model_web.geo(str(frame))
+    assert g["extent"] == CONUS_BOX and g["native"] == [36, 23]
+    assert fb_model_web.run_stamp(str(frame)) == "2026091612"
+    # a chart that wrote no sidecar gives the frame none, and a bad run is not stamped
+    assert fb_model_web.adopt_sidecar(str(tmp_path / "nomap.png"), str(frame)) is None
+    fb_model_web.adopt_sidecar(str(src), str(frame), "latest")
+    assert fb_model_web.run_stamp(str(frame)) == ""
+
+
+def test_a_sector_fan_never_borrows_the_full_conus_sidecar(tmp_path):
+    """The anim folder carries no sector; a sector's sidecars are named
+    nw_fcst_.... With the CONUS lap of the same product in the day folder, an
+    NW frame without a sidecar of its own was answered with the CONUS box, and
+    the readout at the middle of the NW chart said 31.70N 96.61W. It gets its
+    own box when it has one, and no answer rather than the wrong one."""
+    day = tmp_path / "forecast_maps" / "20260916"
+    _chart(day, "fcst_gfs_mslp_temp_f000_20260916_1200.png", CONUS_BOX)
+    _chart(day, "nw_fcst_gfs_mslp_temp_f000_20260916_1200.png", NW_BOX)
+    anim = day / "anim_fcst_gfs_mslp_20260916131500"
+    frame = _chart(anim, "frame_000.png", NW_BOX)
+    os.remove(str(frame) + ".geo.json")
+    assert fb_model_web.geo(str(frame)) is None, \
+        "a sector fan was answered with another region's projection"
+    nw_src = day / "nw_fcst_gfs_mslp_temp_f000_20260916_1200.png"
+    fb_model_web.adopt_sidecar(str(nw_src), str(frame), "2026091612")
+    assert fb_model_web.geo(str(frame))["extent"] == NW_BOX
+    # A day folder holding one region's laps only still answers an old frame.
+    solo = tmp_path / "solo" / "20260916"
+    _chart(solo, "fcst_gfs_mslp_temp_f003_20260916_1500.png", CONUS_BOX)
+    old = _chart(solo / "anim_fcst_gfs_mslp_20260916120000", "frame_000.png", CONUS_BOX)
+    os.remove(str(old) + ".geo.json")
+    assert fb_model_web.geo(str(old))["extent"] == CONUS_BOX
+
+
+def test_the_run_stamp_never_names_another_laps_cycle(tmp_path):
+    """Every lap files its sidecars into the same local-day folder, and the
+    first name that sorts is the lowest hour of the day's OLDEST cycle: the
+    header read '09/16/2026 00Z GFS' over 12Z frames. A frame says its own
+    run or nothing."""
+    day = tmp_path / "forecast_maps" / "20260916"
+    for valid in ("20260916_0000", "20260916_0600", "20260916_1200"):
+        _chart(day, f"fcst_gfs_mslp_temp_f000_{valid}.png", CONUS_BOX)
+    anim = day / "anim_fcst_gfs_mslp_20260916131500"
+    frame = _chart(anim, "frame_000.png", CONUS_BOX)
+    os.remove(str(frame) + ".geo.json")
+    assert fb_model_web.run_stamp(str(frame)) == "", "a lap's cycle was guessed off a neighbor"
+    fb_model_web.adopt_sidecar(str(day / "fcst_gfs_mslp_temp_f000_20260916_1200.png"),
+                               str(frame), "2026091612")
+    assert fb_model_web.run_stamp(str(frame)) == "2026091612"
     assert fb_model_web.run_stamp(str(tmp_path / "nowhere" / "frame_000.png")) == ""

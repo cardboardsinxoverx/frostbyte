@@ -427,8 +427,8 @@ class ModelBrowser(QWidget):
             first = self._frames[min(self._frames)]
             geo_ = fb_model_web.geo(first)
             # The cycle the rota filed these hours under, which the engine
-            # named — and only then the sidecar guess, which reads whichever
-            # of the product's sidecars sorts first, from any run.
+            # named — and only then the first frame's own sidecar, which the
+            # engine stamps with the same run (fb_model_web.run_stamp).
             run_stamp = (str((warm or {}).get("run") or "")
                          or fb_model_web.run_stamp(first))
 

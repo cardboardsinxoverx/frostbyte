@@ -607,14 +607,18 @@ def test_the_run_stamp_comes_from_the_card_or_the_sidecar(host, tmp_path):
     owner, mb = host
     hours = owner._fcst_anim_spec()[0]["hours"]
     frames = _frames(tmp_path, hours[:2])
-    d = tmp_path / "preview" / "forecast_maps" / "20260916"
-    (d / "fcst_gfs_mslp_f000_20260916_1200.png.geo.json").write_text(
-        json.dumps({"axes_px": [1, 1, 7, 5], "extent": [-130, -60, 20, 55]}))
+    # the frame's own sidecar, as the engine copies it beside the frame
+    with open(frames[0] + ".geo.json", "w", encoding="utf-8") as f:
+        json.dump({"axes_px": [1, 1, 7, 5], "extent": [-130, -60, 20, 55],
+                   "run": "2026091612"}, f)
     owner.warm = {"hours": frames, "skip": set(), "fps": 8, "age": 1}
     st = mb.payload()
     assert st["run_stamp"] == "2026091612" and st["run_label"] == "16 Sep 12Z", \
         "'Latest' must still say which cycle it turned out to be"
     assert st["geo"]["native"] == [8, 6]
+    # the run the index holds (the engine's ANIM_RUN) outranks the sidecar
+    owner.warm = dict(owner.warm, run="2026091618")
+    assert mb.payload()["run_stamp"] == "2026091618"
     owner.fcst_run.addItems(["06Z Wed 16 Sep"])
     owner._fcst_run_stamps = {"06Z Wed 16 Sep": "2026091606"}
     mb.apply_event({"kind": "run", "value": "06Z Wed 16 Sep"})
