@@ -3,11 +3,18 @@ name: build-linux
 # Builds the Linux .deb installer on an Ubuntu runner (conda-pack env + the
 # git-archived app -> dpkg-deb, via packaging/linux/build_deb.sh).
 #
-# MANUAL, and rarely needed. The .deb is normally built on the dev box with
+# MANUAL. The .deb can also be built on the dev box with
 # packaging/linux/build_deb_local.sh, which mirrors this workflow step-for-step
-# and costs no Actions minutes (private-repo Actions time is metered). This
-# workflow is the fallback for when a local build isn't an option: Actions tab
-# -> build-linux -> Run workflow -> pick the branch.
+# and costs no Actions minutes (private-repo Actions time is metered) -- but
+# that only makes a file; it attaches nothing to a release. Actions tab ->
+# build-linux -> Run workflow -> pick the branch.
+#
+# EVERY RELEASE NEEDS ITS .deb ATTACHED: dispatch this alongside build-windows,
+# or upload the local build with `gh release upload vX.Y.Z dist/*.deb`. An
+# install running an older fb_updates announces any new version tag, so a
+# release carrying only the .exe (as v0.4.0 did) sends Linux users to a page
+# with nothing for them. Newer installs skip such a release, which is quieter
+# but still leaves them behind.
 #
 # The .exe has no local equivalent on a Linux dev box, so it is built on Actions
 # as a matter of course -- see build-windows.yml. Neither installer auto-builds
