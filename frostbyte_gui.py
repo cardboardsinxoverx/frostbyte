@@ -23957,6 +23957,11 @@ class WeatherLauncherApp(QMainWindow):
         """Empty the run picker back to 'Latest' (stale cycles from another
         model would silently pin the wrong run)."""
         if hasattr(self, "fcst_run"):
+            # A listing still in flight is for the model or region just left;
+            # its answer must not land in this one's list (see on_refresh_runs).
+            self._fcst_runs_resets = getattr(self, "_fcst_runs_resets", 0) + 1
+            self._fcst_runs_loading = False
+            self._fcst_runs_error = ""
             self._fcst_run_stamps = {}
             self.fcst_run.blockSignals(True)
             self.fcst_run.clear()
@@ -23964,7 +23969,7 @@ class WeatherLauncherApp(QMainWindow):
             self.fcst_run.setCurrentText("Latest")
             self.fcst_run.blockSignals(False)
 
-    def on_refresh_runs(self, select_newest=True):
+    def on_refresh_runs(self, select_newest=True, quiet=False):
         """⟳: list the selected model's posted cycles off the UI thread
         (forecast_maps.py `runs --model X` prints 'RUN <stamp> <label>'
         lines) and fill the run picker.
@@ -23972,20 +23977,46 @@ class WeatherLauncherApp(QMainWindow):
         `select_newest` is the card's ⟳ meaning — "load the latest run" once
         you have pressed it. The model page opening its Select Run list is
         NOT that: it is asking to see the cycles, and pinning one on the way
-        would change the recipe under the fan it is showing."""
+        would change the recipe under the fan it is showing — and so is
+        UNPINNING one. Listed again with a cycle pinned, the pin and the list
+        stay where they are while the new list is fetched ("Loading…" in its
+        place is no cycle at all, so the recipe dropped --run for as long as
+        NOMADS took), and the pin is put back by its stamp when the new list
+        lands. It used to come back as 'Latest', silently: the fan reset, and
+        the slider kept the pinned synoptic run's 0-48 over a Latest that
+        reaches F018, so the rota asked for hours no hourly cycle posts.
+
+        `quiet` is the page's as well: opening Select Run is a glance, not a
+        command, and a failed listing (offline, NOMADS past the timeout) is
+        kept for the run panel to say (_fcst_runs_error) instead of a modal
+        critical dialog arriving some minutes later over whatever the reader
+        is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
                      "HRRR": "hrrr", "ECMWF": "ecmwf"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
+        page = getattr(self, "model_browser", None)
         script_name = SCRIPT_FILES.get("fcst_maps")
         if not (script_name and os.path.exists(script_name)):
-            self._error(f"Script not found: {script_name}")
+            if quiet:
+                self._fcst_runs_error = f"Script not found: {script_name}"
+                if page is not None:
+                    page.refresh()
+            else:
+                self._error(f"Script not found: {script_name}")
             return
+        keep = (None if select_newest else
+                self._fcst_run_stamps.get(self.fcst_run.currentText()))
+        self._fcst_runs_gen = gen = getattr(self, "_fcst_runs_gen", 0) + 1
+        resets = getattr(self, "_fcst_runs_resets", 0)
+        self._fcst_runs_error = ""
         self.fcst_run_btn.setEnabled(False)
-        self.fcst_run.blockSignals(True)
-        self.fcst_run.clear()
-        self.fcst_run.addItem("Loading…")
-        self.fcst_run.blockSignals(False)
-        page = getattr(self, "model_browser", None)
+        if keep:
+            self._fcst_runs_loading = True
+        else:
+            self.fcst_run.blockSignals(True)
+            self.fcst_run.clear()
+            self.fcst_run.addItem("Loading…")
+            self.fcst_run.blockSignals(False)
         if page is not None:
             page.refresh()               # the list says "Loading…" meanwhile
 
@@ -24007,24 +24038,53 @@ class WeatherLauncherApp(QMainWindow):
                 err = str(e)
 
             def _apply():
-                self.fcst_run_btn.setEnabled(True)
-                self._fcst_run_stamps = {}
-                self.fcst_run.blockSignals(True)
-                self.fcst_run.clear()
-                self.fcst_run.addItem("Latest")
-                for stamp, label in rows:
-                    self._fcst_run_stamps[label] = stamp
-                    self.fcst_run.addItem(label)
-                self.fcst_run.blockSignals(False)
-                if rows and select_newest:
-                    # newest posted cycle preselected — that's what "load the
-                    # latest run" means once you've hit refresh
-                    self.fcst_run.setCurrentIndex(1)
-                elif err and not rows:
-                    self._error(f"Couldn't list {model} cycles: {err}")
+                pg = getattr(self, "model_browser", None)
+                if getattr(self, "_fcst_runs_gen", 0) != gen:
+                    return               # a newer listing answers for the list
+                self.fcst_run_btn.setEnabled(self.fcst_run.isEnabled())
+                self._fcst_runs_loading = False
+                if getattr(self, "_fcst_runs_resets", 0) != resets:
+                    # The model or region moved while this was fetched, and
+                    # the list was emptied for it: these cycles are not its.
+                    if pg is not None:
+                        pg.refresh()
+                    return
+                if keep and not rows:
+                    # Nothing came back: the pinned cycle and its list stay.
+                    pass
+                else:
+                    self._fcst_run_stamps = {}
+                    self.fcst_run.blockSignals(True)
+                    self.fcst_run.clear()
+                    self.fcst_run.addItem("Latest")
+                    for stamp, label in rows:
+                        self._fcst_run_stamps[label] = stamp
+                        self.fcst_run.addItem(label)
+                    self.fcst_run.blockSignals(False)
+                    want = 0
+                    if rows and select_newest:
+                        # newest posted cycle preselected — that's what "load
+                        # the latest run" means once you've hit refresh
+                        want = 1
+                    elif keep:
+                        want = next((i + 1 for i, (stamp, _l) in enumerate(rows)
+                                     if stamp == keep), 0)
+                    if want:
+                        # Not under blockSignals: the caps, the hint and the
+                        # page all follow the pick, as they do a click.
+                        self.fcst_run.setCurrentIndex(want)
+                    elif keep:
+                        # The pinned cycle is no longer posted, so this is
+                        # Latest now — and Latest's reach, not the pin's.
+                        self._refresh_fcst_caps()
+                if err and not rows:
+                    say = f"Couldn't list {model} cycles: {err}"
+                    if quiet:
+                        self._fcst_runs_error = say
+                    else:
+                        self._error(say)
                 # Landed (or failed) under blockSignals: nothing else tells
                 # the page the list changed.
-                pg = getattr(self, "model_browser", None)
                 if pg is not None:
                     pg.refresh()
             self.sig_invoke.emit(_apply)

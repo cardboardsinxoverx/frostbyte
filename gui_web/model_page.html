@@ -86,6 +86,8 @@ button{font-family:inherit}
 #runPanel td.empty{cursor:default}
 #runPanel td.empty:hover{background:transparent;color:var(--fb-text)}
 #runPanel .item.reload{color:var(--fb-muted);font-size:11px;text-align:center}
+#runPanel .item.error{color:var(--fb-warn);font-size:11px;white-space:normal;cursor:default}
+#runPanel .item.error:hover{background:transparent;color:var(--fb-warn)}
 #nav .row{display:flex;align-items:center;gap:6px;padding:4px 8px;font-size:12px;color:var(--fb-muted)}
 #nav .row label{flex:0 0 46px}
 #nav .row select{flex:1 1 auto;min-width:0;height:24px;background:var(--fb-inset);color:var(--fb-text);
@@ -996,7 +998,10 @@ function buildRuns() {
     });
     p.appendChild(table);
   }
-  var again = mk("div", "runReload", "item reload", "↻ list the cycles again");
+  /* a listing that failed says so HERE, where it was asked for — never in a
+     dialog over whatever the reader went on to do meanwhile */
+  if (r.error) p.appendChild(mk("div", "runError", "item error", r.error));
+  var again = mk("div", "runReload", "item reload", r.error ? "↻ try again" : "↻ list the cycles again");
   again.addEventListener("click", function () { emit({kind: "runs_open", force: true}); });
   p.appendChild(again);
   var pill = $("currun");

@@ -125,8 +125,9 @@ class Owner(QWidget):
     def on_run_fcst(self):
         self.generated += 1
 
-    def on_refresh_runs(self, select_newest=True):
+    def on_refresh_runs(self, select_newest=True, quiet=False):
         self.runs_listed.append(select_newest)
+        self.quiet_asks = getattr(self, "quiet_asks", []) + [quiet]
 
     def _show_model_browser(self, on):
         self.swapped = on
@@ -709,6 +710,133 @@ def test_runs_are_listed_without_pinning_the_newest(host):
     mb.apply_event({"kind": "region", "value": "United States"})
     mb.apply_event({"kind": "runs_open"})
     assert owner.runs_listed == [False, False, False]
+
+
+class RunsCard(Owner):
+    """The stub card with the launcher's REAL run listing and caps on it; the
+    NOMADS listing itself is faked at subprocess.run."""
+    W = G.WeatherLauncherApp
+    on_refresh_runs = W.on_refresh_runs
+    _reset_fcst_runs = W._reset_fcst_runs
+    _refresh_fcst_caps = W._refresh_fcst_caps
+    _fcst_effective_max = W._fcst_effective_max
+
+    def __init__(self):
+        super().__init__()
+        from PyQt6.QtWidgets import QPushButton
+        self.fcst_run_btn = QPushButton(self)
+        self.errors = []
+        self.sig_invoke = type("Sig", (), {"emit": staticmethod(lambda fn: fn())})()
+        self.fcst_run.currentTextChanged.connect(lambda _t: self._refresh_fcst_caps())
+
+    def _update_fcst_hint(self):
+        pass
+
+    def _error(self, msg, title="Error"):
+        self.errors.append(msg)
+
+
+def _listing(monkeypatch, lines, err=""):
+    """Fake the `forecast_maps.py runs` subprocess, and hold the worker
+    thread so a test can look at the card WHILE the list is being fetched."""
+    import subprocess
+    import types
+    held = []
+    monkeypatch.setattr(G.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        stdout="".join(f"RUN {s} {lab}\n" for s, lab in lines), stderr=err, returncode=0))
+
+    class Held:
+        def __init__(self, target=None, daemon=None):
+            self.target = target
+
+        def start(self):
+            held.append(self.target)
+    monkeypatch.setattr(G.threading, "Thread", Held)
+    assert subprocess.run is G.subprocess.run
+    return held
+
+
+def test_listing_the_cycles_again_keeps_the_pinned_run(app, tmp_path, monkeypatch):
+    """'↻ list the cycles again' on the page cleared the list to 'Loading…'
+    and refilled it with 'Latest' at the top, all under blockSignals: the
+    pinned cycle was dropped from the recipe, silently, and the slider kept
+    the pinned 12Z run's F048 over a Latest HRRR that reaches F018 — hours the
+    rota then asked for and skip-listed. The pin stays through the fetch and
+    after it, and a cycle that is no longer posted gives Latest's reach."""
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    monkeypatch.setitem(G.SCRIPT_FILES, "fcst_maps", G.__file__)
+    card = RunsCard()
+    card.fcst_model.addItems(["HRRR"])
+    card.fcst_model.setCurrentText("HRRR")
+    card._fcst_run_stamps = {"12Z Wed 16 Sep": "2026091612", "11Z Wed 16 Sep": "2026091611"}
+    card.fcst_run.addItems(["12Z Wed 16 Sep", "11Z Wed 16 Sep"])
+    card.fcst_run.setCurrentText("12Z Wed 16 Sep")
+    card.fcst_rng.set_range(0, 48)
+    card.fcst_rng.set_handles(0, 48)
+    mb = fb_codmodels.ModelBrowser(card)
+    pinned = card._fcst_anim_spec()[0]["key"]
+    posted = [("2026091613", "13Z Wed 16 Sep"), ("2026091612", "12Z Wed 16 Sep")]
+    held = _listing(monkeypatch, posted)
+
+    mb.apply_event({"kind": "runs_open", "force": True})
+    assert len(held) == 1
+    assert card.fcst_run.currentText() == "12Z Wed 16 Sep" and \
+        card._fcst_anim_spec()[0]["key"] == pinned, "the pin was dropped while the list was fetched"
+    assert mb.payload()["runs"]["loading"], "the page was not told the list is being fetched"
+    held.pop()()                                     # the list lands
+    assert card.fcst_run.currentText() == "12Z Wed 16 Sep", "listing the cycles unpinned the run"
+    assert card._fcst_anim_spec()[0]["key"] == pinned
+    assert [card.fcst_run.itemText(i) for i in range(card.fcst_run.count())] == \
+        ["Latest", "13Z Wed 16 Sep", "12Z Wed 16 Sep"]
+    assert card.fcst_rng.get() == (0, 48) and not mb.payload()["runs"]["loading"]
+
+    # The pinned cycle has aged off NOMADS: Latest, with Latest's reach.
+    held = _listing(monkeypatch, [("2026091614", "14Z Wed 16 Sep")])
+    mb.apply_event({"kind": "runs_open", "force": True})
+    held.pop()()
+    assert card.fcst_run.currentText() == "Latest"
+    assert card.fcst_rng.get() == (0, 18), "the slider kept a pinned synoptic run's F048 over Latest"
+    assert not card.errors
+
+
+def test_a_failed_cycle_listing_is_said_in_the_run_panel_not_a_dialog(app, tmp_path, monkeypatch):
+    """Opening Select Run offline, or with NOMADS past its timeout, ended in a
+    modal critical dialog some minutes later over whatever the reader was
+    doing. The page's listing is quiet: the panel says it and offers another
+    try, a pinned run and its list stay, and the card's own ⟳ still says it
+    out loud."""
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    monkeypatch.setitem(G.SCRIPT_FILES, "fcst_maps", G.__file__)
+    card = RunsCard()
+    mb = fb_codmodels.ModelBrowser(card)
+    held = _listing(monkeypatch, [], err="Traceback...\nURLError: timed out")
+    mb.apply_event({"kind": "runs_open"})
+    held.pop()()
+    assert not card.errors, "a glance at Select Run popped a modal dialog"
+    runs = mb.payload()["runs"]
+    assert "timed out" in runs["error"] and runs["items"] == [{"label": "Latest", "stamp": ""}]
+    # a pinned run survives a failed listing, list and all
+    card._fcst_run_stamps = {"12Z Wed 16 Sep": "2026091612"}
+    card.fcst_run.addItems(["12Z Wed 16 Sep"])
+    card.fcst_run.setCurrentText("12Z Wed 16 Sep")
+    held = _listing(monkeypatch, [], err="URLError: timed out")
+    mb.apply_event({"kind": "runs_open", "force": True})
+    assert mb.payload()["runs"]["error"] == "", "an old error outlived a new try"
+    held.pop()()
+    assert card.fcst_run.currentText() == "12Z Wed 16 Sep" and card.fcst_run.count() == 2
+    assert card.fcst_run_btn.isEnabled()
+    # the card's own ⟳ is a command, and says so
+    held = _listing(monkeypatch, [], err="URLError: timed out")
+    card.on_refresh_runs()
+    held.pop()()
+    assert card.errors and "timed out" in card.errors[-1]
+    # a listing that lands after the model moved does not fill the new model's list
+    held = _listing(monkeypatch, [("2026091612", "12Z Wed 16 Sep")])
+    mb.apply_event({"kind": "runs_open", "force": True})
+    card._reset_fcst_runs()                          # the model changed meanwhile
+    held.pop()()
+    assert [card.fcst_run.itemText(i) for i in range(card.fcst_run.count())] == ["Latest"]
+    assert card.fcst_run_btn.isEnabled()
 
 
 def test_the_run_stamp_comes_from_the_card_or_the_sidecar(host, tmp_path):

@@ -619,6 +619,28 @@ def test_models_and_runs_go_quiet_where_the_card_says_so(page, tmp_path):
     assert got["off"] and got["qmOff"] and got["frontsOff"]
 
 
+def test_a_failed_cycle_listing_is_said_in_the_run_panel(page, tmp_path):
+    """Offline, opening Select Run ended in a modal dialog minutes later. The
+    host keeps the failure for the panel, which says it where it was asked
+    and offers another try."""
+    st = _state(runs={"items": [{"label": "Latest", "stamp": ""}], "current": "Latest",
+                      "enabled": True, "tip": "t", "loading": False,
+                      "error": "Couldn't list hrrr cycles: URLError: timed out"})
+    got = _run(page, """
+      W.FB_SET(NEXT);
+      events();
+      E('runReload').dispatch('click', {});
+      const said = E('runError') ? E('runError').textContent : '';
+      const again = E('runReload').textContent;
+      const ev = events();
+      W.FB_SET(Object.assign({}, NEXT, {runs: Object.assign({}, NEXT.runs, {error: ''})}));
+      console.log(JSON.stringify({said, again, ev, after: E('runReload').textContent}));
+    """, tmp_path, next_state=st)
+    assert "timed out" in got["said"]
+    assert got["again"] == "↻ try again" and got["after"] == "↻ list the cycles again"
+    assert got["ev"] == [{"kind": "runs_open", "force": True}]
+
+
 def test_the_run_panel_is_cods_per_date_table(page, tmp_path):
     """One header row per date, the cycles as cells newest-RIGHTMOST, the
     pinned one selected and the newest marked; 'Latest' stands alone above."""

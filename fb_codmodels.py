@@ -307,7 +307,11 @@ class ModelBrowser(QWidget):
         items = [{"label": t, "stamp": str(stamps.get(t) or "")} for t in labels]
         on = bool(cb.isEnabled())
         return {"items": items, "current": cb.currentText(), "enabled": on,
-                "loading": labels == ["Loading…"],
+                # "Loading…" in the combo, or a pinned list being fetched
+                # again behind the pin (see the launcher's on_refresh_runs)
+                "loading": (labels == ["Loading…"]
+                            or bool(getattr(owner, "_fcst_runs_loading", False))),
+                "error": str(getattr(owner, "_fcst_runs_error", "") or ""),
                 "tip": (
                     "Which posted cycle to read. Open it and the model's "
                     "cycles are listed — Latest lets each product pick the "
@@ -1122,10 +1126,18 @@ class ModelBrowser(QWidget):
         fn = getattr(owner, "on_refresh_runs", None)
         if not callable(fn):
             return
+        # QUIET: a failed listing is said in the run panel, not in a modal
+        # dialog over whatever the reader is doing (an older launcher's
+        # on_refresh_runs takes no such word, and is asked without it).
+        import inspect
         try:
-            fn(select_newest=False)
-        except TypeError:
-            fn()
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kw = {"select_newest": False}
+        if "quiet" in params:
+            kw["quiet"] = True
+        fn(**kw)
 
     def _pick_run(self, text):
         """A cycle picked here is a cycle pinned on the card — and a different
