@@ -170,6 +170,61 @@ def _threads_alive(p):
     return [tok for tok, th in p.__dict__.get("builds", []) if th.is_alive()]
 
 
+# --- a superseded build stops ------------------------------------------------
+
+
+def test_a_product_change_stops_the_build_it_replaced(monkeypatch,
+                                                      quiet_basemap):
+    """The reader picks another channel while a 12-frame loop is still coming
+    in. The loop they left stops asking for tiles, its worker ends, and only
+    the build they switched to reaches the map.
+
+    Parked, not raced: after the still and two frames the old channel's
+    tiles wait on an Event, so its build is caught mid-loop with a request on
+    every loop worker, the product changes through the real debounce, and only
+    then are its requests let go."""
+    net = _Slider(monkeypatch, delay_s=0.005)
+    net.held["band_02"] = 3
+    p = _panel(frames=12, product="2")
+    try:
+        p.warm()                                   # boot: build 1, Red Visible
+        workers = sector_map._SLIDER_LOOP_WORKERS
+        assert _spin_until(lambda: net.count("band_02") >= 3 + workers, 30), \
+            "the first build never got going"
+        first = p.builds[0]
+        p.set_product("9")                         # Mid-Level WV, debounced
+        assert _spin_until(lambda: len(p.builds) >= 2, 10), \
+            "the product change never started a build"
+        second = p.builds[1]
+        assert second[0] > first[0]
+        parked = net.count("band_02")
+        released_at = time.monotonic()
+        net.release.set()                          # the old tiles come back
+
+        first[1].join(10)
+        assert not first[1].is_alive(), \
+            "the superseded build kept running after its tiles came back"
+        # No new request after the ones already on the wire. A full loop is a
+        # still and twelve frames, one tile each.
+        assert net.count("band_02") == parked < 13, dict(net.gets)
+
+        assert _spin_until(lambda: not second[1].is_alive(), 60)
+        _spin(0.2)                                 # deliver the queued drapes
+        assert _threads_alive(p) == []
+        # The new loop, whole: twelve slots, the newest shared with its still.
+        assert net.count("band_09") == 12
+        # The old build handed nothing over once it was replaced, and the loop
+        # on screen is the new channel's, all twelve frames.
+        late = [tok for tok, at in p.__dict__.get("emitted", [])
+                if tok == first[0] and at >= released_at]
+        assert late == []
+        assert len(p._anim_frames) == 12
+        assert all("Mid-Level WV" in fr[1] for fr in p._anim_frames)
+    finally:
+        net.release.set()
+        _retire(p)
+
+
 # --- a banked loop depth is spent once ---------------------------------------
 
 
