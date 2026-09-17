@@ -1166,15 +1166,32 @@ def _wrap_runs(xs, ys, tol=0.02):
     xw = ((np.asarray(xs, dtype="float64") + 180.0) % 360.0) - 180.0
     yw = np.asarray(ys, dtype="float64")
     runs, start = [], 0
+    # Each cut ENDS the western piece and STARTS the eastern one on the
+    # antimeridian itself, at the latitude the segment it cut crosses it.
+    # Cut between two vertices and no more, the segment that spanned the
+    # line was simply lost: the west Pacific belt broke 27 km short of
+    # 180 on every analysis, and a warm front off New Zealand stopped 63 km
+    # short and restarted on the far side.
+    head, tail = {}, {}
     for i in range(1, xw.size):
-        if abs(xw[i] - xw[i - 1]) > 180.0:
+        step = xw[i] - xw[i - 1]
+        if abs(step) > 180.0:
+            east = step < 0.0             # 179.8 -> -179.5 travels east
+            edge = 180.0 if east else -180.0
+            reach = step + 360.0 if east else step - 360.0
+            t = (edge - xw[i - 1]) / reach if reach else 0.0
+            lat = float(yw[i - 1] + t * (yw[i] - yw[i - 1]))
+            tail[len(runs)] = [edge, round(lat, 2)]
+            head[len(runs) + 1] = [-edge, round(lat, 2)]
             runs.append((start, i))
             start = i
     runs.append((start, xw.size))
     out = []
-    for a, b in runs:
+    for k, (a, b) in enumerate(runs):
         pts = [[round(float(x), 2), round(float(y), 2)]
                for x, y in zip(xw[a:b], yw[a:b])]
+        pts = ([head[k]] if k in head else []) + pts \
+            + ([tail[k]] if k in tail else [])
         # Straight decimation by distance, kept simple: the detector already
         # hands back at most ~300 vertices per axis (its own `step`), and
         # the line it draws is smooth by construction (gaussian_filter1d at
@@ -1185,6 +1202,13 @@ def _wrap_runs(xs, ys, tol=0.02):
             if not keep or abs(p[0] - keep[-1][0]) > tol \
                     or abs(p[1] - keep[-1][1]) > tol:
                 keep.append(p)
+        # ...but a run cut at the dateline has to END on it, so a vertex
+        # the thinning would drop there moves onto the line instead
+        if k in tail and keep and keep[-1] != tail[k]:
+            if len(keep) >= 2:
+                keep[-1] = tail[k]
+            else:
+                keep.append(tail[k])
         if len(keep) >= 2:
             out.append(keep)
     return out

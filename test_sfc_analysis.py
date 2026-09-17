@@ -705,6 +705,34 @@ def test_an_axis_across_the_dateline_is_cut_there_for_the_wire():
     assert all(-180.0 <= p[0] <= 180.0 for r in runs for p in r)
 
 
+def test_the_two_pieces_of_a_dateline_cut_meet_on_the_line():
+    """Cut between two vertices and no more, the segment that spanned the
+    antimeridian was lost: the west Pacific belt broke 27 km short of 180 on
+    every analysis. Each piece now ends ON the line, at the latitude the cut
+    segment crosses it -- going east and going west, since a front's vertex
+    order is its orientation and runs either way."""
+    import numpy as np
+    xs = np.array([178.9, 179.78, 180.49, 181.3])       # 180.49 is -179.51
+    ys = np.array([-37.3, -37.11, -37.09, -37.0])
+    east = SA._wrap_runs(xs, ys)
+    assert len(east) == 2
+    lat = -37.11 + (180.0 - 179.78) / (180.49 - 179.78) * (-37.09 + 37.11)
+    assert east[0][-1] == [180.0, round(lat, 2)], east[0]
+    assert east[1][0] == [-180.0, round(lat, 2)], east[1]
+
+    west = SA._wrap_runs(xs[::-1], ys[::-1])
+    assert west[0][-1] == [-180.0, round(lat, 2)], west[0]
+    assert west[1][0] == [180.0, round(lat, 2)], west[1]
+    # the order of travel survives the cut
+    assert west[0][0][0] < 0 and west[1][-1][0] > 0
+
+    # a vertex the thinning would have dropped next to the line still
+    # leaves the run ending on it
+    tight = SA._wrap_runs(np.array([179.0, 179.995, 180.6]),
+                          np.array([10.0, 10.0, 10.0]))
+    assert tight[0][-1] == [180.0, 10.0], tight
+
+
 def test_a_belt_that_does_not_cross_the_seam_stays_one_run():
     import numpy as np
     xs = np.arange(60.0, 100.0, 0.5)
