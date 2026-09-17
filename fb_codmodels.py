@@ -150,6 +150,13 @@ class ModelBrowser(QWidget):
         self._last_push = None       # the last state JSON the page was given
         self._shown = False
         self._refresh_pending = False
+        # a page that will not come up (see _page_went_down)
+        self._page_down = False      # waiting on the retry clock
+        self._downs = []             # when it failed, inside RELOAD_WINDOW_S
+        self._gave_up = False        # stopped until the page is shown again
+        self._overdue = False        # the load watchdog ran out
+        self._reload_wanted = False  # load the page on disk again
+        self._retry_at = 0.0
         # the proxy lane
         self._proxy_proc = None
         self._proxy_asked = set()
@@ -642,8 +649,12 @@ class ModelBrowser(QWidget):
         t.start(int(self.LOAD_WATCHDOG_S * 1000))
 
     def _load_overdue(self):
-        if self._web_ready or self.web is None:
+        if self._web_ready or self.web is None or self._page_down:
             return
+        # Not reloaded on its own: a slow first load that answers late is
+        # still an answer. Showing this half again reloads it (showEvent),
+        # which is the "try again" the sentence below offers.
+        self._overdue = True
         logger.warning("model page: no answer from the page after %ss "
                        "(path=%s)", self.LOAD_WATCHDOG_S, self._page_path)
         self._say_on_stage(
@@ -670,8 +681,15 @@ class ModelBrowser(QWidget):
 
         A bake that fails is said ONCE, on the stage, and not retried until
         the template changes — a failing bake on every refresh is a log
-        filling up with the same traceback."""
+        filling up with the same traceback.
+
+        A page that is DOWN (its renderer died, its load failed) is left
+        alone here: every refresh used to bring it straight back, and where
+        a renderer cannot start at all that was a reload loop at 250 a
+        second. Only the retry clock reloads it (_page_went_down)."""
         import fb_model_web
+        if self._page_down:
+            return
         sig = fb_model_web.template_sig()
         if (self._page_path is None or sig != self._page_sig
                 or not os.path.exists(self._page_path)):
@@ -687,14 +705,19 @@ class ModelBrowser(QWidget):
                 return
             self._page_failed = None
             self._page_path, self._page_sig = path, sig
-            self._web_ready = False
-            self._last_push = None
-            self._say_on_stage("Loading the model page…")
-            self._hide_web()
-            self._arm_watchdog()
-            self.web.setUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+        elif not self._reload_wanted:
+            self._push(state)
             return
-        self._push(state)
+        # A fresh bake, or a retry of the page already on disk: the file is
+        # only rewritten when the template changed, not for every reload.
+        self._reload_wanted = False
+        self._web_ready = False
+        self._last_push = None
+        self._overdue = False
+        self._say_on_stage("Loading the model page…")
+        self._hide_web()
+        self._arm_watchdog()
+        self.web.setUrl(QUrl.fromLocalFile(os.path.abspath(self._page_path)))
 
     def _say_on_stage(self, text):
         """A sentence in place of the page — loading, a failed bake, a
@@ -722,31 +745,26 @@ class ModelBrowser(QWidget):
         self._run_js("window.FB_SET && window.FB_SET(" + blob + ");")
 
     def _web_loaded(self, ok=True):
-        """A load finished. If it FAILED, the page is not there to push into
-        and the next refresh bakes and loads it again. If it worked, the
+        """A load finished. If it FAILED, the page is not there to push into:
+        it is baked and loaded again on the retry clock. If it worked, the
         page is asked whether it answers to FB_SET before anything is sent —
         a page that loaded but is not this page (an old file, a blank
         document after a crash) takes a push in silence."""
         if not ok:
-            self._web_ready = False
-            self._page_path = None
-            self._last_push = None
-            logger.warning("model page: the page failed to load; it will be "
-                           "baked and loaded again on the next refresh")
-            self._say_on_stage("The model page failed to load — retrying.")
-            self._hide_web()
+            self._page_went_down("The model page failed to load",
+                                 "the page failed to load", rebake=True)
             return
         self._run_js("typeof window.FB_SET === 'function'", self._page_answered)
 
     def _page_answered(self, answer):
         if not answer:
-            logger.warning("model page: the loaded page has no FB_SET")
-            self._say_on_stage("The page that loaded is not the model page — "
-                               "it will be baked again on the next refresh.")
-            self._page_path = None
+            self._page_went_down("The page that loaded is not the model page",
+                                 "the loaded page has no FB_SET", rebake=True)
             return
         self._web_ready = True
         self._last_push = None
+        self._overdue = False
+        self._gave_up = False
         t = getattr(self, "_watchdog", None)
         if t is not None:
             t.stop()
@@ -768,16 +786,98 @@ class ModelBrowser(QWidget):
         self._focus_page()
 
     def _page_crashed(self, status=None, code=None):
-        """The renderer went away. Say so, forget the page, and bring a
-        fresh one up on the next turn — with the hour the reader was on."""
-        logger.warning("model page: the render process ended (%s, exit %s) — "
-                       "reloading", status, code)
+        """The renderer went away. Say so, and bring the page back on the
+        retry clock — with the hour the reader was on. The page file on disk
+        is still good; only the process drawing it died."""
+        self._page_went_down(
+            "The model page crashed",
+            f"the render process ended ({status}, exit {code})")
+
+    # A page that will not come up is retried on a CLOCK, never at once. The
+    # reload used to follow the crash in the same turn of the event loop, and
+    # where a renderer cannot start at all (a sandbox that refuses user
+    # namespaces, a dead zygote, a logout reaching the renderers first) each
+    # reload failed as fast as it was made: about 250 a second, a rebaked
+    # page and a log line each time, on the GUI thread, for the whole
+    # session. Three reloads, spaced out; a fourth failure inside the window
+    # stops, and says so, until the page is shown again.
+    RELOAD_BACKOFF_S = (2, 10, 60)
+    RELOAD_WINDOW_S = 300
+
+    def _page_went_down(self, sentence, why, rebake=False):
+        """Book one failure of the page to come up, take it off screen, and
+        schedule its reload. `sentence` is what the stage says; `why` is what
+        the log says. More bad news about a page already waiting on its
+        reload (a crash, and then the same load failing) is said, not
+        counted."""
         self._web_ready = False
-        self._page_path = None
         self._last_push = None
-        self._say_on_stage("The model page crashed — reloading…")
         self._hide_web()
-        self.refresh()
+        t = getattr(self, "_watchdog", None)
+        if t is not None:
+            t.stop()
+        if rebake:
+            self._page_path = None
+        now = time.time()
+        if self._gave_up:
+            return
+        if self._page_down:
+            wait = max(1, int(round(self._retry_at - now)))
+            self._say_on_stage(f"{sentence} — reloading in {wait} s…")
+            return
+        self._page_down = True
+        self._downs = [at for at in self._downs
+                       if now - at < self.RELOAD_WINDOW_S] + [now]
+        n = len(self._downs)
+        timer = getattr(self, "_reload_timer", None)
+        if n > len(self.RELOAD_BACKOFF_S):
+            self._gave_up = True
+            if timer is not None:
+                timer.stop()
+            logger.warning("model page: %s — %d failures in %d min; not "
+                           "reloading again until the page is shown again",
+                           why, n, self.RELOAD_WINDOW_S // 60)
+            self._say_on_stage(
+                "The model page keeps failing to come up — see the log. "
+                "⚙ Rows brings the launcher rows back; 🗺 and 📈 swap this "
+                "half and try again.")
+            return
+        delay = self.RELOAD_BACKOFF_S[n - 1]
+        logger.warning("model page: %s — reloading in %d s", why, delay)
+        self._say_on_stage(f"{sentence} — reloading in {delay} s…")
+        self._retry_at = now + delay
+        if timer is None:
+            timer = self._reload_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._reload_page)
+        timer.start(int(delay * 1000))
+
+    def _reload_page(self):
+        """The retry clock ran out: load the page again."""
+        if self.web is None or self._gave_up or not self._page_down:
+            return
+        self._page_down = False
+        self._reload_wanted = True
+        try:
+            self.refresh(now=True)
+        except RuntimeError:
+            pass                       # the window went away under the timer
+
+    def retry(self):
+        """Load a page that would not come up NOW, with its attempts counted
+        afresh — what showing this half again does after the page gave up or
+        never answered."""
+        if self.web is None:
+            return
+        timer = getattr(self, "_reload_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._downs = []
+        self._gave_up = False
+        self._overdue = False
+        self._page_down = False
+        self._reload_wanted = True
+        self.refresh(now=True)
 
     def _focus_page(self):
         """The page owns the keys (Space, arrows, +/-), and a QWebEngineView
@@ -1229,6 +1329,11 @@ class ModelBrowser(QWidget):
         if first:
             self.refresh()
         if self.web is not None:
+            if not first and (self._gave_up or self._overdue):
+                # The page stopped trying, or never answered, and the stage
+                # told the reader to swap this half back to try again: this
+                # is that.
+                self.retry()
             self._poll.start()
             QTimer.singleShot(0, self._focus_page)
 

@@ -371,15 +371,86 @@ def test_the_load_handler_probes_before_it_pushes_and_carries_the_hour(host, tmp
 
 def test_a_crashed_renderer_is_said_and_reloaded(host, app):
     owner, mb = host
-    mb.web = FakeView()
-    mb._web_ready = True
-    mb._page_path = "/nowhere/model_page.html"
-    mb._last_push = "x"
+    view = FakeView()
+    mb.web = view
+    mb._sync_web(mb.payload())                     # baked and loading
+    mb._web_loaded(True)
+    assert mb._web_ready and len(view.urls) == 1
+    page = mb._page_path
     mb._page_crashed("Crashed", 9)
-    assert not mb._web_ready and mb._page_path is None and mb._last_push is None
+    assert not mb._web_ready and mb._last_push is None
     assert "crashed" in mb.stage.text() and not mb.stage.isHidden()
-    assert not mb.web.visible, "a dead renderer stayed on screen"
-    assert mb._refresh_pending, "the reload was not scheduled"
+    assert not view.visible, "a dead renderer stayed on screen"
+    assert mb._reload_timer.isActive(), "the reload was not scheduled"
+    # Waiting on the clock, a refresh does not reload it.
+    mb.refresh(now=True)
+    assert len(view.urls) == 1
+    mb._reload_page()                               # the clock runs out
+    assert len(view.urls) == 2 and mb._page_path == page, \
+        "the page on disk is still good; only its renderer died"
+    mb._web_loaded(True)
+    assert mb._web_ready and view.visible
+
+
+def test_a_renderer_that_cannot_start_is_not_reloaded_in_a_hot_loop(
+        host, app, monkeypatch):
+    """Where a renderer cannot start at all, each reload failed as fast as it
+    was made — about 250 a second, a rebaked page and a WARNING each time, on
+    the GUI thread, until the app was killed. Reloads wait 2, 10, then 60
+    seconds; a fourth failure inside five minutes stops them, says so, and
+    showing the page again tries afresh."""
+    owner, mb = host
+    view = FakeView()
+    mb.web = view
+    bakes = []
+    real_emit = fb_model_web.emit
+    monkeypatch.setattr(fb_model_web, "emit",
+                        lambda out, st: bakes.append(out) or real_emit(out, st))
+    mb._sync_web(mb.payload())
+    assert len(view.urls) == 1 and len(bakes) == 1
+    waits = []
+    for attempt in range(3):
+        # the renderer dies, and the load it was making fails with it
+        mb._page_crashed("AbnormalTerminationStatus", 1002)
+        mb._web_loaded(False)
+        assert mb._reload_timer.isActive()
+        waits.append(mb._reload_timer.interval() // 1000)
+        for _ in range(50):                         # a busy card meanwhile
+            mb.refresh(now=True)
+        assert len(view.urls) == 1 + attempt, "a refresh reloaded a page that is down"
+        mb._reload_page()                           # the clock runs out
+        assert len(view.urls) == 2 + attempt
+    assert waits == [2, 10, 60], waits
+    mb._page_crashed("AbnormalTerminationStatus", 1002)
+    assert mb._gave_up and not mb._reload_timer.isActive()
+    assert "keeps failing" in mb.stage.text() and not mb.stage.isHidden()
+    baked = len(bakes)
+    mb._reload_page()
+    for _ in range(50):
+        mb.refresh(now=True)
+    assert len(view.urls) == 4, "it went on reloading after giving up"
+    assert len(bakes) == baked, "it went on rewriting the page after giving up"
+
+    # Showing this half again is the "try again" the stage offers.
+    from PyQt6.QtGui import QShowEvent
+    mb._shown = True                                # shown before, not first
+    mb.showEvent(QShowEvent())
+    mb._poll.stop()
+    assert len(view.urls) == 5 and not mb._gave_up
+    mb._web_loaded(True)
+    assert mb._web_ready and view.visible and mb.stage.isHidden()
+    mb.showEvent(QShowEvent())                      # a page that is up is left be
+    mb._poll.stop()
+    assert len(view.urls) == 5
+
+    # ...and so is a page that never answered, which is otherwise only said.
+    mb._sync_web(dict(mb.payload(), label="changed"))   # push, not a load
+    mb._web_ready = False
+    mb._load_overdue()
+    assert "has not answered" in mb.stage.text() and len(view.urls) == 5
+    mb.showEvent(QShowEvent())
+    mb._poll.stop()
+    assert len(view.urls) == 6, "swapping back did not try the page again"
 
 
 def test_a_bake_that_fails_is_said_once(host, monkeypatch, tmp_path):
