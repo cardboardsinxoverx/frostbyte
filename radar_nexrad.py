@@ -527,15 +527,17 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
     # that with its neighbours' 300 km is the same 1150 px showing different
     # ground. Nobody could see it while each frame was shown whole; a shared
     # zoom lands the odd frame somewhere else entirely.
+    #
+    # The range-limit ring is the PRODUCT'S reach either way, never the
+    # window. Drawn at a dictated window it was a circle inscribed in the
+    # frame, touching all four edges, on every panel frame and on no CLI
+    # frame of the same scan -- a ring that looked like a range mark and was
+    # neither COD's 50/100 NMI nor the product's limit.
+    max_km = 230.0
+    if decoded['kind'] == 'radial':
+        max_km = float(decoded['rng'][-1])
     if view_km is None:
-        max_km = 230.0
-        if decoded['kind'] == 'radial':
-            max_km = float(decoded['rng'][-1])
         view_km = min(max_km, 300.0)
-    else:
-        # The rings still need a reach. Past the window they are clipped by
-        # the axes anyway, so the window is the ring range too.
-        max_km = float(view_km)
     extent_deg = _degree_extent(lat, lon, view_km)
 
     proj = ccrs.AzimuthalEquidistant(central_longitude=lon, central_latitude=lat)

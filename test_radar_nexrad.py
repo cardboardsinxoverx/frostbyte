@@ -218,6 +218,37 @@ def test_a_dictated_window_still_draws_its_range_rings(monkeypatch, tmp_path):
     assert out.exists() and out.stat().st_size > 0
 
 
+def test_the_limit_ring_is_the_products_reach_not_the_window(monkeypatch,
+                                                            tmp_path):
+    """The panel dictates a 300 km window for Base Reflectivity, whose
+    reach is 460 km. The limit ring used to take the WINDOW as its radius
+    there, so every panel frame carried a circle inscribed in the frame --
+    touching all four edges, meaning nothing -- that the same scan rendered
+    from the CLI (window chosen, not dictated) did not."""
+    import numpy as np
+
+    def scan(reach):
+        return {"kind": "radial", "az": np.arange(0.0, 361.0, 90.0),
+                "rng": np.linspace(0.0, reach, 3),
+                "data": np.ma.masked_all((4, 2)), "valid": None, "el": 0.5,
+                "lat": None, "lon": None}
+
+    rings = []
+    monkeypatch.setattr(rn, "_draw_range_rings",
+                        lambda ax, max_km: rings.append(max_km))
+    for reach, window in ((460.0, None), (460.0, 300.0), (230.0, 300.0)):
+        monkeypatch.setattr(rn, "read_level3", lambda p, r=reach: scan(r))
+        rn.render_ppi("unused.nids", "KVWX", "N0B", str(tmp_path / "f.png"),
+                      wwa=False, counties=False, dpi=30, view_km=window)
+    assert rings == [460.0, 460.0, 230.0]
+    # a file with nothing to draw falls back to the Level III 230 km reach
+    rings.clear()
+    monkeypatch.setattr(rn, "read_level3", lambda p: {"kind": "empty"})
+    rn.render_ppi("unused.nids", "KVWX", "N0B", str(tmp_path / "e.png"),
+                  wwa=False, counties=False, dpi=30, view_km=300.0)
+    assert rings == [230.0]
+
+
 # --- the panel lane: what waits on what --------------------------------------
 def _panel_rig(monkeypatch, tmp_path, icao, scans, cached, download=None):
     """panel() with every wire and the renderer stubbed, recording one
