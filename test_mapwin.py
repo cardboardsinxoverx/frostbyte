@@ -381,7 +381,11 @@ def test_a_disabled_parameter_cannot_stay_selected(win):
     """Standing on effective shear and moving to Hawaii would otherwise leave a
     highlighted parameter that does not match the chart on screen."""
     win.sector.setCurrentText("CONUS")
-    click(win, "Effective Bulk Shear")
+    # Highlighted directly: a CLICK on a product with no globe form leaves
+    # the highlight on the globe on screen (MesoPanel._on_param), so it can
+    # no longer be how effective shear becomes the checked product.
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Effective Bulk Shear"))
     win.sector.setCurrentText("Hawaii")
     assert win._checked().text() == fb_mapwin.DEFAULT_PARAM
     assert win._checked().isEnabled()
@@ -1340,7 +1344,10 @@ def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
     later. (CAPE, the composites and MSLP all left this list as their
     globe builds landed.)"""
     for label in ("Effective Bulk Shear", "Sfc-6 km Shear"):
-        click(win, label)
+        # Highlighted directly: a click on a no-globe product leaves the
+        # highlight where it was (MesoPanel._on_param).
+        win._check_only(next(b for b in all_buttons(win)
+                             if b.text() == label))
         assert win._globe_level_pa() is None, label
         win._active = None
         win._globe_busy = False
@@ -1938,7 +1945,8 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         assert not calls, "a global build jumped the engine"
         win._active = None
 
-        click(win, "Sfc-6 km Shear")
+        win._check_only(next(b for b in all_buttons(win)
+                             if b.text() == "Sfc-6 km Shear"))
         win._active = None
         win._build_global()
         assert not calls, "the shear ladder has no globe form but built"

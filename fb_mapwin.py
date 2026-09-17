@@ -1585,26 +1585,73 @@ class MesoPanel(QWidget):
         if not btn.isEnabled():
             btn.setChecked(False)
             return
-        self._check_only(btn)
+        # Qt has already flipped this button's check by the time `clicked`
+        # lands, so the product on screen is the OTHER checked button -- or
+        # this one, when the click was on the product already highlighted.
+        prev = next((b for btns in self.buttons.values() for b in btns
+                     if b is not btn and b.isChecked()), None)
+        if prev is None and not btn.isChecked():
+            prev = btn
         self._browsed = True
-        # EVERY click lands on the GLOBE. The Browse pane IS the earth; the flat PlateCarree chart of the same
-        # product is a thing you MAKE, on the Products page, and 🗺 Chart is
-        # the door. A product with no globe form says so and stays put rather
-        # than quietly swapping the globe out for a picture.
-        if self._globe_click(btn):
+        # EVERY click lands on the GLOBE. The Browse pane IS the earth; the
+        # flat PlateCarree chart of the same product is a thing you MAKE, on
+        # the Products page, and 🗺 Chart in Products is the door.
+        #
+        # THE HIGHLIGHT FOLLOWS THE PICTURE. A product with no globe form
+        # says so and the highlight stays on the globe that is still up.
+        # Moving it anyway is how a capture of the 300 mb jet was filed as
+        # "Sfc-6 km Shear" and a Broadcast save rendered a shear chart
+        # nobody had seen: Save, Capture, the rail and 🌐 Global all read
+        # the checked button as "what is on screen".
+        if not self._has_globe_form(btn):
+            self._check_only(prev)
+            self._no_globe_form(btn)
             return
-        self._no_globe_form(btn)
+        self._check_only(btn)
+        if not self._globe_click(btn):
+            # The time rail refused this product at the parked hour, and
+            # said why; the old product is still the one on screen.
+            self._check_only(prev)
+
+    @staticmethod
+    def _has_globe_form(btn):
+        """Can fb_meso_global build this button's product as a globe?"""
+        sub = getattr(btn, "subcommand", None)
+        try:
+            import fb_meso_global
+            return bool(sub) and bool(fb_meso_global.supports(sub))
+        except Exception:                                     # noqa: BLE001
+            return False
 
     def _no_globe_form(self, btn):
         """Say, on the status line, that this product has no globe -- and
         where it is made instead. It does NOT draw a chart over the earth:
         that is the behavior this panel gave up (see _globe_click), and a
         product the globe cannot wear is precisely the one the Products page
-        exists for. The shear ladder is the whole of it today."""
-        self.status.setText(
-            f"⚠ {btn.text()} has no globe form yet — it is a chart. "
-            f"🗺 Chart in Products arms it on the Products page, one press "
-            f"of Generate away.")
+        exists for. The shear ladder is the whole of it today.
+
+        The highlight stays on the globe on screen (see _on_param), so the
+        offer is kept separately: 🗺 Chart in Products arms THIS product for
+        as long as the sentence making the offer is still on the status
+        line. Anything that says something newer has moved on, and the
+        button goes back to meaning the highlighted product."""
+        text = (f"⚠ {btn.text()} has no globe form yet — it is a chart. "
+                f"🗺 Chart in Products arms it on the Products page, one "
+                f"press of Generate away.")
+        self.status.setText(text)
+        self._chart_offer = (btn, text)
+
+    def _chart_offered(self):
+        """The product 🗺 Chart in Products should arm: the one a no-globe
+        click just offered, while that offer is still what the status line
+        says, else the highlighted one."""
+        offer = getattr(self, "_chart_offer", None)
+        if offer is not None:
+            btn, text = offer
+            if btn.isEnabled() and self.status.text() == text:
+                return btn
+            self._chart_offer = None
+        return self._checked()
 
     def _show_checked(self):
         """Put the highlighted parameter back on screen under the new
@@ -2206,8 +2253,13 @@ class MesoPanel(QWidget):
 
         With no launcher behind the panel (a bare MesoPanel in a test, a host
         with no Products page) it falls back to drawing in the chart pane,
-        which is what this button did before -- degrade, never dead-end."""
-        btn = self._checked()
+        which is what this button did before -- degrade, never dead-end.
+
+        A product with no globe form is never highlighted (the globe it
+        cannot replace stays up, see _on_param), so the one such a click
+        just offered is what this arms while the offer is on the status
+        line (_chart_offered)."""
+        btn = self._chart_offered()
         if btn is None:
             self.status.setText("⚠ Pick a parameter first.")
             return
