@@ -17068,13 +17068,14 @@ class WeatherLauncherApp(QMainWindow):
             # and 30% regeneration area were both gone, was still queued for
             # a tracker, a shear trend, a recon plot that could only ever be
             # a no-op, and a PAID AI discussion. fb_storm_globe.is_advised
-            # is the test; invests are dropped here (they are a genesis
-            # candidate, not a product set) which is what this path always
-            # did.
+            # is the test. Invests stay in: the planner already works them
+            # after the named systems and leaves off the rows that need an
+            # official forecast. Dropping them here left an invest the tab was
+            # aimed at with nothing ever made for it -- 98L sat under "No
+            # products yet" while its guidance was up on the globe.
             try:
                 if fb_storm_globe is not None:
-                    return [s for s in (fb_storm_globe.active_systems() or [])
-                            if not s.get("invest")]
+                    return list(fb_storm_globe.active_systems() or [])
                 import tc_discussion
                 # No globe module: the advised test is unavailable, so this
                 # falls back to the raw worldwide list and may briefly carry

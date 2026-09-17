@@ -1152,7 +1152,7 @@ def test_the_schedule_does_not_build_for_a_storm_nobody_is_advising(monkeypatch)
     monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [
         {"id": "al042026", "name": "dolly", "lat": 17.9, "lon": -64.1,
          "vmax": 30, "type": "DB"}])
-    live = [s for s in (G.active_systems() or []) if not s.get("invest")]
+    live = list(G.active_systems() or [])
     keys = {j.key for j in T.plan(live, _script_for, ai_ok=True,
                                   include_fresh=True, root="/nonexistent")}
     assert "discussion:AL052026" in keys
