@@ -260,6 +260,14 @@ def capture_stdio(force=False):
     at the FILE DESCRIPTOR, not by swapping sys.stdout, so that Qt's and
     Chromium's own writes to fd 2 land in the log too; they are the half of the
     output that a Python-level tee would miss.
+
+    Qt only writes to fd 2 when it believes a console is attached. On Windows
+    under pythonw (how the .exe starts) there is none, and Qt's default
+    message handler sends every warning -- a WebEngine page's JS errors
+    included -- to OutputDebugString, where no log ever sees it. So a capture
+    also sets QT_FORCE_STDERR_LOGGING before the QApplication exists (Qt reads
+    it once), which keeps those lines in the log on every platform. Reasoned
+    from the Qt and UCRT sources; not yet run on Windows.
     """
     global _STDIO_CAPTURED
     if _STDIO_CAPTURED or (not force and _has_terminal()):
@@ -272,6 +280,7 @@ def capture_stdio(force=False):
         os.dup2(fd, 2)
     except OSError:
         return ""
+    os.environ.setdefault("QT_FORCE_STDERR_LOGGING", "1")
     for name in ("stdout", "stderr"):
         stream = getattr(sys, name, None)
         try:

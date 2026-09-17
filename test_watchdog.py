@@ -6,8 +6,20 @@ the parts of that which can be proven without a desktop: what the log keeps,
 which signals it takes over, and what a forced exit takes down with it.
 """
 import os
+import subprocess
+import sys
 
 import fb_watchdog as W
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _helper_env(tmp_path, **extra):
+    env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "xdg"),
+               QT_QPA_PLATFORM="offscreen")
+    env.pop("QT_FORCE_STDERR_LOGGING", None)
+    env.update(extra)
+    return env
 
 
 def _fresh_log(tmp_path, monkeypatch):
@@ -68,3 +80,18 @@ def test_the_app_log_is_capped_by_size(tmp_path, monkeypatch):
         assert W.cap_log(max_mb=0.001) is False      # under the cap again
     finally:
         W._LOG_FP.close()
+
+
+def test_a_captured_log_also_catches_qt_messages(tmp_path):
+    """Under pythonw there is no console, so Qt's default handler sends its
+    warnings to OutputDebugString and a Windows crash log had none of them.
+    A capture forces Qt's logging onto stderr, which is the log."""
+    probe = tmp_path / "env.txt"
+    code = ("import os, sys; sys.path.insert(0, %r); import fb_watchdog;"
+            "assert fb_watchdog.capture_stdio(force=True);"
+            "open(%r, 'w').write(str(os.environ.get('QT_FORCE_STDERR_LOGGING')))"
+            % (HERE, str(probe)))
+    p = subprocess.run([sys.executable, "-c", code], env=_helper_env(tmp_path),
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert probe.read_text() == "1"
