@@ -2304,8 +2304,9 @@ PREVIEW_RUN_STAMP = re.compile(r"_(\d{4}-\d{2}-\d{2}_\d{6}|\d{8}_\d{6})(?=\.|_|$
 # that yesterday's leftover twin is never carried in place of today's.
 PREVIEW_TWIN_WINDOW = 900
 
-# How many dated folders "📁 Find my map" will step back through looking for one
-# that actually holds a file, when there is no result on screen to answer with.
+# How many dated folders "📁 This product" will step back through looking for
+# one that actually holds a file, when there is no result on screen to answer
+# with.
 # A handful covers the empty folders a cancelled or failed run leaves behind
 # without turning a button press into a walk of the whole tree.
 _NEWEST_OUTPUT_TRIES = 8
@@ -2409,7 +2410,6 @@ class ScriptRunner(QObject):
     sig_status = pyqtSignal(str)
     sig_progress = pyqtSignal(float)
     sig_clear_log = pyqtSignal()
-    sig_preview_reset = pyqtSignal()
     sig_preview_image = pyqtSignal(str)
     sig_preview_batch = pyqtSignal(list)   # every product path this run saved
     sig_preview_text = pyqtSignal(str)
@@ -2519,9 +2519,6 @@ class ScriptRunner(QObject):
         try:
             self._set_bar(0.0)
             self.sig_clear_log.emit()
-            if self.want_preview:
-                self.sig_preview_reset.emit()
-
             self.sig_status.emit("Launching...")
             self.sig_log.emit("FrostByte Terminal > " + " ".join(self.command) + "\n")
             self.sig_log.emit("=" * 60 + "\n")
@@ -11403,7 +11400,6 @@ class WeatherLauncherApp(QMainWindow):
         self._ai_workers = set()       # keep in-flight AiWorker threads alive
         self._explain_dlg = None       # the one reusable ExplainDialog
         atexit.register(self._kill_all_jobs)   # belt-and-braces vs. closeEvent
-        self._deck_web_page = None     # interactive copy of the slide on screen
         self._interactive_switches = []   # every switch onto the same mode
         self._saved_look_combos = []   # every combo onto the Saved-look choice
 
@@ -11537,15 +11533,16 @@ class WeatherLauncherApp(QMainWindow):
         # dated run of it. This used to open the ROOT of the output tree and be
         # called "Open output folder", which is what people pressed when they
         # wanted their map — and the root is a hundred product folders none of
-        # which is obviously theirs. The map itself is 📁 Find my map on the
-        # Preview deck; this is the browse-around button, and says so.
+        # which is obviously theirs. The map itself is 📁 Folder on the product
+        # bar; this is the browse-around button, and says so.
         parent_btn = _btn("\U0001F4C1 This product", self._open_parent_product_folder,
                           width=None, kind="ghost")
         parent_btn.setToolTip(
             "Open the product folder for the result on screen — one level up "
             "from the map, so you see every dated run of that product. Nothing "
             "on screen: the product of your most recent saved result.\n"
-            "For the map itself, use 📁 Find my map on the Preview deck.")
+            "For the map itself, use 📁 Folder on the Preview tab's product "
+            "bar.")
         # The whole tree. It was buried three clicks deep in Settings, which is
         # a strange place to keep the folder all your work lands in.
         tree_btn = _btn("\U0001F5C2 Output tree", self._open_output_folder,
@@ -11646,12 +11643,9 @@ class WeatherLauncherApp(QMainWindow):
             self.tabs.addTab(host, name.replace("&", "&&"))
             self._tab_pages[name] = content
 
-        # --- Preview tab result deck ---
-        # What is LEFT on the tab after the product window took the products:
-        # text results, and the point-locator map you click to pick a spot.
-        # Both are things you read or click, not things you save.
-        # WHERE A PRODUCT LANDS. One entry, "Preview", filled by
-        # _build_preview_tab and read by _view_host.
+        # --- Preview tab: WHERE A PRODUCT LANDS ---
+        # One entry, "Preview", filled by _build_preview_tab and read by
+        # _view_host.
         #
         # THIS WAS A SLOT PER TAB -- Mesoanalysis' Products half, both
         # Satellite & Radar pages, every Specialty rail -- so a finished run
@@ -11662,19 +11656,17 @@ class WeatherLauncherApp(QMainWindow):
         # was tropical; it was there because that is where he was standing.
         # A product has one home again, and a tab keeps its own view.
         self._view_hosts = {}
-        self._results = []          # list of result descriptors (dicts)
-        self._result_idx = -1       # index of the slide currently on screen
-        self._deck_max = 12         # keep the newest N; oldest ages out
 
         # Every product a run makes goes to the product window: stills, live
-        # figures and loops alike. ONE window, kept across closes; the list
-        # holds the live ref so it isn't GC'd, and the last batch lets
+        # figures, loops and text alike. ONE window, kept across closes; the
+        # list holds the live ref so it isn't GC'd, and the last batch lets
         # "⧉ Products" put it back after it's been closed.
         self._product_popups = []
         self._product_win = None           # the one ProductWindow
         self._last_product_batch = None    # (title, [paths])
-
-
+        # tag -> the slides the newest run carrying that tag put in the
+        # window (_spawn_job(..., tag=...)); a row's own Find/Save reads it.
+        self._tagged_slides = {}
 
         self._build_preview_tab()
 
@@ -11823,11 +11815,6 @@ class WeatherLauncherApp(QMainWindow):
         nothing to look at. Two bars over one chart, each with its own Save,
         is the shape this tab had the first time and the reason it was worth
         losing; it is not coming back with it.
-
-        The old deck widgets are still BUILT, into a host that is never
-        shown, so every deck_* attribute, _push_result caller and test that
-        names one keeps working while the remaining references are unwound.
-        Nothing routes to them.
         """
         # --- the slot: where every run's products dock ----------------------
         tab = self._tab_pages["Preview"]
@@ -11852,152 +11839,6 @@ class WeatherLauncherApp(QMainWindow):
         view._fb_product_home = True
         self._preview_view = view
         self._view_hosts["Preview"] = view
-
-        # --- the old result deck: built, never shown ------------------------
-        page = QWidget()
-        page.setVisible(False)
-        QVBoxLayout(page)
-        self._preview_host = page          # kept alive; deliberately unparented
-        lay = page.layout()
-        # Imagery wants every pixel: drop the shared 8px page padding down to a
-        # sliver (the frame draws its own border, so it still reads as inset).
-        lay.setContentsMargins(2, 2, 2, 2)
-        frame = QFrame()
-        frame.setObjectName("Surface")
-        frame.setStyleSheet(f"QFrame#Surface {{ background:{C('surface')}; "
-                            f"border:2px solid {C('accent')}; border-radius:10px; }}")
-        self.preview_area = frame
-        fl = QVBoxLayout(frame)
-        fl.setContentsMargins(4, 4, 4, 4)
-
-        # --- Result deck nav bar: page through concurrent job results -------
-        deck_bar = QFrame()
-        deck_bar.setObjectName("Inset")
-        dbl = QHBoxLayout(deck_bar)
-        dbl.setContentsMargins(6, 3, 6, 3)
-        dbl.setSpacing(6)
-        # Always-available clickable basemap: drops a locator into the deck so
-        # you can pick a point (briefing / meteogram / plume / gauge / watch)
-        # WITHOUT having to render a product first just to get a map to click.
-        self.deck_locator_btn = _btn("📍 Pick a point ▾", self._pick_locator_region,
-                                     width=146, kind="outline")
-        self.deck_locator_btn.setToolTip(
-            "Open a clickable basemap (CONUS or World), then click anywhere on it "
-            "to run a point product there (weather briefing, meteogram, GEFS "
-            "plume, river gauge, or watch a location) — no need to make a product "
-            "first")
-        # Rendered products open in their own pop-out window; this reopens the
-        # most recent run's window after it's been closed.
-        self.deck_popout_btn = _btn("⧉ Products", self._reopen_last_products,
-                                    width=104, kind="outline")
-        self.deck_popout_btn.setToolTip("Bring the most recent run's products "
-                                        "back up on the Preview tab")
-        self.deck_popout_btn.setEnabled(False)
-        self.deck_prev_btn = _btn("‹", self._result_prev, width=34)
-        self.deck_prev_btn.setToolTip("Previous result (older)")
-        self.deck_counter = QLabel("0 / 0")
-        self.deck_counter.setFixedWidth(66)
-        self.deck_counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.deck_next_btn = _btn("›", self._result_next, width=34)
-        self.deck_next_btn.setToolTip("Next result (newer)")
-        self.deck_title = QLabel("")
-        self.deck_title.setStyleSheet(f"color:{C('text_muted')};")
-        self.deck_gis_btn = _btn("⤓ GIS", self.on_export_gis, width=66,
-                                 kind="outline")
-        self.deck_gis_btn.setToolTip("Export this map as GeoTIFF + KMZ + world "
-                                     "file (for QGIS / Google Earth)")
-        self.deck_gis_btn.setEnabled(False)
-        # AI read of the chart on screen. Enabled only when an Anthropic key is
-        # configured — the feature is optional and never a dead button.
-        self.deck_explain_btn = _btn("✨ Explain", self.on_explain_map, width=88,
-                                     kind="outline")
-        self.deck_explain_btn.setEnabled(False)
-        # Opens the file browser at the exact per-product/date subfolder holding
-        # THIS slide's file (…/output/<product>/<YYYYMMDD>/), selecting the file
-        # itself where the OS supports it — no more hunting from the root. Named
-        # for the question people were actually asking when they pressed the
-        # bottom bar's folder button and got a wall of product folders.
-        self.deck_folder_btn = _btn("📁 Find my map", self._find_my_output,
-                                    width=140, kind="outline")
-        self.deck_folder_btn.setToolTip("Open the folder for this result — the "
-                                        "specific product/date subfolder, with "
-                                        "the file selected")
-        self.deck_folder_btn.setEnabled(False)
-        # The browser-side copy of the result on screen, for the products that
-        # write one (the Skew-T, the meteograms, the plume and track pages).
-        # It belongs here rather than beside the button that PLOTS the product:
-        # this bar is where you act on the thing you are looking at, and the
-        # interactive copy is the same sounding, not a second run.
-        self.deck_web_btn = _btn("🌐 Interactive", self._open_deck_web,
-                                 width=118, kind="outline")
-        self.deck_web_btn.setVisible(False)
-        # Renders land in the preview scratch; this is what puts one in the
-        # output folder. Hidden entirely when preview-first is off — then a
-        # render is already saved and a Save button would be a lie.
-        self.deck_save_btn = _btn("💾 Save", self._save_current_result,
-                                  width=84, kind="outline")
-        self.deck_save_btn.setToolTip(
-            "Keep this result: copy it into your output folder "
-            "(product/date subfolder). Until you do, it lives in the preview "
-            "scratch and is swept after a few days.")
-        self.deck_save_btn.setEnabled(False)
-        self.deck_close_btn = _btn("✕ this", self._result_remove_current,
-                                   width=66, kind="outline")
-        self.deck_close_btn.setToolTip("Remove the slide currently on screen")
-        self.deck_clear_btn = _btn("Clear all", self._result_clear,
-                                   width=80, kind="outline")
-        self.deck_clear_btn.setToolTip("Drop every result slide")
-        dbl.addWidget(self.deck_locator_btn)
-        dbl.addWidget(self.deck_popout_btn)
-        dbl.addSpacing(10)
-        dbl.addWidget(self.deck_prev_btn)
-        dbl.addWidget(self.deck_counter)
-        dbl.addWidget(self.deck_next_btn)
-        dbl.addSpacing(8)
-        dbl.addWidget(self.deck_title, 1)
-        dbl.addWidget(self.deck_explain_btn)
-        dbl.addWidget(self.deck_gis_btn)
-        dbl.addWidget(self.deck_web_btn)
-        dbl.addWidget(self.deck_save_btn)
-        dbl.addWidget(self.deck_folder_btn)
-        dbl.addWidget(self.deck_close_btn)
-        dbl.addWidget(self.deck_clear_btn)
-        self._deck_bar = deck_bar
-        fl.addWidget(deck_bar)
-
-        self.preview_label = PreviewLabel(
-            "Text results and the point picker appear here.\n\n"
-            "Every chart a run makes — stills, live figures and loops —\n"
-            "goes to the Preview tab; ⧉ Products brings it back.")
-        self.preview_label.on_map_click = self._on_preview_map_click
-
-        # Text products (alerts, discussions, METAR/TAF …) get their own pane:
-        # a QLabel just clips everything past the frame, so a long alert list
-        # was unreadable below the fold. Read-only, so it scrolls and the text
-        # can still be selected and copied.
-        self.preview_text = QPlainTextEdit()
-        self.preview_text.setReadOnly(True)
-        self.preview_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        _pf = QFont("DejaVu Sans Mono")
-        _pf.setStyleHint(QFont.StyleHint.Monospace)
-        _pf.setPointSize(10)
-        self.preview_text.setFont(_pf)
-        self.preview_text.setStyleSheet(
-            f"QPlainTextEdit {{ background:{C('surface')}; color:{C('text')}; "
-            f"border:none; }}")
-
-        # One pane visible at a time: the image/animation label, or the text
-        # view. Stacked (not shown/hidden in place) so the label keeps its full
-        # geometry for the animation refit math.
-        self.preview_stack = QStackedWidget()
-        self.preview_stack.addWidget(self.preview_label)
-        self.preview_stack.addWidget(self.preview_text)
-        fl.addWidget(self.preview_stack, 1)
-
-        # (The product reading guides used to float here on the preview frame;
-        # they now have their own buttons on the Guides tab — see setup_guides_tab.)
-        lay.addWidget(frame, 1)
-        self._update_deck_nav()
 
     def _show_guide(self, base, title):
         """Pop an illustrated RGB reading guide (pages built by make_rgb_guides.py /
@@ -12074,48 +11915,7 @@ class WeatherLauncherApp(QMainWindow):
         self._show_html(os.path.join(GUIDES_DIR, "weather-school.html"),
                         "FrostByte Weather School", key="weather-school")
 
-    def _preview_avail(self):
-        """Usable (w, h) inside the preview frame; falls back to the window size
-        minus fixed chrome when the frame isn't laid out yet."""
-        try:
-            w, h = self.preview_area.width(), self.preview_area.height()
-            if w > 80 and h > 80:
-                return max(w - 20, 300), max(h - 20, 300)
-        except Exception:
-            pass
-        try:
-            tw, th = self.width(), self.height()
-            if tw > 400 and th > 400:
-                return max(tw - 60, 300), max(th - 360, 300)
-        except Exception:
-            pass
-        return 1200, 650
-
-    def _preview_reset(self):
-        # A new job STARTING must not wipe results already in the deck — that
-        # was the old single-pane clobber. Only show the placeholder when the
-        # deck is genuinely empty (first run, or after Clear all).
-        if self._results:
-            return
-        self._preview_show_label()
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.clear_source(
-                "Text results and the point picker appear here.\n\n"
-                "Every chart a run makes — stills, live figures and loops —\n"
-                "goes to the Preview tab; ⧉ Products brings it back.")
-        self._update_deck_nav()
-
-    def _preview_show_label(self):
-        """Bring the image/animation pane forward (the text pane covers it)."""
-        try:
-            self.preview_stack.setCurrentWidget(self.preview_label)
-        except (AttributeError, RuntimeError):
-            pass
-
-    # -- result deck: one slide per finished job, arrow-navigable ------------
-    def _on_image_result(self, path, title="", tag=None):
-        self._push_result({"kind": "image", "path": path, "title": title, "tag": tag})
-
+    # -- a finished run's results: all into the product window --------------
     def _on_text_result(self, text, title=""):
         """A run that answered in words. Goes to the product window, same as
         one that answered in a picture.
@@ -12128,7 +11928,7 @@ class WeatherLauncherApp(QMainWindow):
         win.add_text(text, title)
         win.surface()
         self._last_product_batch = (title, [])
-        self._update_deck_nav()
+        self._sync_products_btn()
 
     def _on_anim_result(self, frames_dir, count, fps, mp4_path, mp4_note, title="",
                         tag=None, labels=(), key="", command=(), paths=(),
@@ -12148,88 +11948,9 @@ class WeatherLauncherApp(QMainWindow):
         win = self._product_window()
         win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title,
                      labels=labels, paths=paths)
+        self._remember_tagged(tag, 1)
         win.surface()
-        self._update_deck_nav()
-
-    def _push_result(self, desc):
-        """Append a new result as a slide. First result (or one landing on an
-        empty deck) is shown immediately; otherwise we STAY on the slide the
-        user is viewing and just badge/flash that a newer one arrived."""
-        was_empty = not self._results
-        old_idx = self._result_idx
-        self._results.append(desc)
-        dropped = 0
-        while len(self._results) > self._deck_max:
-            self._results.pop(0)
-            dropped += 1
-        if was_empty:
-            self._result_idx = 0
-            self._render_current(flash=True)
-            return
-        new_idx = old_idx - dropped
-        if new_idx < 0:
-            # The slide you were viewing just aged out of the capped deck;
-            # land on the new oldest rather than a stale index.
-            self._result_idx = 0
-            self._render_current(flash=False)
-        else:
-            # "Stay put, badge it": keep the current slide on screen (a playing
-            # loop keeps playing), bump the counter, pulse the tab.
-            self._result_idx = new_idx
-            self._update_deck_nav()
-        self.flash_preview_tab()
-
-    def _render_current(self, flash=False):
-        """Paint whatever slide _result_idx points at (placeholder if empty)."""
-        if not (0 <= self._result_idx < len(self._results)):
-            self._preview_show_label()
-            self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.preview_label.clear_source(
-                "Text results and the point picker appear here.\n\n"
-                "Every chart a run makes — stills, live figures and loops —\n"
-                "goes to the Preview tab; ⧉ Products brings it back.")
-            self._update_deck_nav()
-            return
-        desc = self._results[self._result_idx]
-        if desc.get("kind") == "image":
-            self._render_image(desc)
-        else:
-            self._render_text(desc)
-        if flash:
-            self.flash_preview_tab()
-        self._update_deck_nav()
-
-    def _render_image(self, desc):
-        self._preview_show_label()
-        path = desc.get("path", "")
-        pix = _load_pixmap(path)
-        if pix is None:
-            self.preview_label.clear_source(f"Preview failed: {path}")
-            return
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.set_source(pix)
-        # Enable click-to-inspect + GIS export when this map carries a
-        # georeference sidecar.
-        self._preview_geo_path = path
-        clickable = bool(path) and os.path.exists(path + ".geo.json")
-        self.preview_label.setCursor(
-            Qt.CursorShape.PointingHandCursor if clickable
-            else Qt.CursorShape.ArrowCursor)
-        self.preview_label.setToolTip(
-            "Click anywhere on the map for a point forecast (plume / meteogram)"
-            if clickable else "")
-        if hasattr(self, "deck_gis_btn"):
-            self.deck_gis_btn.setEnabled(clickable)
-
-    def _on_preview_map_click(self, fx, fy):
-        """A click on the preview at fractional source coords (fx, fy). If the
-        shown map has a georeference sidecar and the click landed inside the map
-        axes (not the margins/colorbar), convert to lat/lon and offer point
-        products there."""
-        ll = self._latlon_from_sidecar(getattr(self, "_preview_geo_path", None),
-                                       fx, fy)
-        if ll is not None:
-            self._show_point_inspect_menu(*ll)
+        self._sync_products_btn()
 
     def _latlon_from_sidecar(self, path, fx, fy):
         """Map a fractional (fx, fy) click on a product PNG to (lat, lon) via its
@@ -12486,20 +12207,6 @@ class WeatherLauncherApp(QMainWindow):
                         + list(extra_args), "DYNAMIC_CONUS")
 
     # -- AI: explain the map on screen --------------------------------------
-    def _update_explain_tip(self):
-        """Keep the Explain tooltip honest about why it is or isn't available."""
-        if fb_ai is None:
-            tip = "AI features are unavailable in this install."
-        elif not fb_ai.available("vision"):
-            tip = fb_ai.unavailable_reason("vision")
-        elif not self.deck_explain_btn.isEnabled():
-            tip = ("Explain reads a still map — bring an image result on screen "
-                   "(animations and text cards can't be read).")
-        else:
-            tip = ("Have Claude read this chart and explain what's on it, in "
-                   "plain language. Uses your Anthropic API key (a few cents).")
-        self.deck_explain_btn.setToolTip(tip)
-
     def _explain_meta(self, desc):
         """What the app already knows about the slide on screen, handed to the
         model so it doesn't have to infer the chart's identity from the title
@@ -12523,19 +12230,8 @@ class WeatherLauncherApp(QMainWindow):
             pass
         return meta
 
-    def on_explain_map(self):
-        """Send the image slide on screen to Claude and show its read of it."""
-        if not (0 <= self._result_idx < len(self._results)):
-            return
-        desc = self._results[self._result_idx]
-        if desc.get("kind") != "image":
-            self._error("There's no map image on screen to explain.")
-            return
-        self.explain_image(desc.get("path", ""), desc.get("title", ""))
-
     def explain_image(self, path, title=""):
-        """Explain one product PNG. Shared by the Preview tab's deck bar and the
-        pop-out product windows, which is where multi-product runs land."""
+        """Explain one product PNG -- the product window's ✨ Explain."""
         if not path or not os.path.exists(path):
             self._error("There's no map image on screen to explain.")
             return
@@ -12549,7 +12245,6 @@ class WeatherLauncherApp(QMainWindow):
         if getattr(self, "_explain_dlg", None) is None:
             self._explain_dlg = ExplainDialog(self)
         self._explain_dlg.show_pending(title)
-        self.deck_explain_btn.setEnabled(False)
 
         meta = self._explain_meta({"path": path, "title": title})
 
@@ -12562,19 +12257,13 @@ class WeatherLauncherApp(QMainWindow):
                     "Couldn't read that map — the request failed or was declined. "
                     "Check your API key in Settings and your network connection; "
                     "the terminal log has the specific error.")
-            self._update_deck_nav()
 
         self._run_ai(lambda: fb_ai.explain_map(path, meta), _finished)
 
-    def on_export_gis(self):
-        """Export the map currently on the Preview tab to GeoTIFF + KMZ + world
-        file (into a 'gis' folder beside the source PNG)."""
-        self._run_gis_export(getattr(self, "_preview_geo_path", None))
-
     def _run_gis_export(self, path):
         """Export `path` (a product PNG carrying a `.geo.json` sidecar) to
-        GeoTIFF + KMZ + world file in a sibling 'gis' folder. Shared by the
-        Preview tab's GIS button and the pop-out product windows."""
+        GeoTIFF + KMZ + world file in a sibling 'gis' folder. The product
+        window's ⤓ GIS."""
         if not path or not os.path.exists(path + ".geo.json"):
             self._error("This map isn't georeferenced — GIS export is only "
                         "available for maps that carry a location sidecar.")
@@ -12593,7 +12282,6 @@ class WeatherLauncherApp(QMainWindow):
             except OSError as e:
                 self._error(f"Could not save this map before exporting:\n{e}")
                 return
-            self._mark_result_saved(path, kept)
             path = kept
         outdir = os.path.join(os.path.dirname(path) or ".", "gis")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -12850,36 +12538,6 @@ class WeatherLauncherApp(QMainWindow):
         self._open_product_popup(
             [png], f"Point Locator ({label}) — click anywhere to pick a point")
 
-    def _render_text(self, desc):
-        """Text slide: into the scrollable pane, parked at the top."""
-        self.preview_text.setPlainText(desc.get("text", ""))
-        self.preview_text.moveCursor(QTextCursor.MoveOperation.Start)
-        self.preview_text.verticalScrollBar().setValue(0)
-        self.preview_stack.setCurrentWidget(self.preview_text)
-
-    def _result_prev(self):
-        if self._result_idx > 0:
-            self._result_idx -= 1
-            self._render_current(flash=False)
-
-    def _result_next(self):
-        if self._result_idx < len(self._results) - 1:
-            self._result_idx += 1
-            self._render_current(flash=False)
-
-    def _result_remove_current(self):
-        if not (0 <= self._result_idx < len(self._results)):
-            return
-        self._results.pop(self._result_idx)
-        if self._result_idx >= len(self._results):
-            self._result_idx = len(self._results) - 1
-        self._render_current(flash=False)
-
-    def _result_clear(self):
-        self._results = []
-        self._result_idx = -1
-        self._render_current(flash=False)   # falls through to the placeholder
-
     # -- preview routing: multi-product pops out, single stays inline --------
     def _route_preview_batch(self, paths, title="", tag=None):
         """A finished run reported its product(s): they go to the Preview tab.
@@ -12894,6 +12552,28 @@ class WeatherLauncherApp(QMainWindow):
         if not paths:
             return
         self._open_product_popup(paths, title)
+        self._remember_tagged(tag, len(paths))
+
+    def _remember_tagged(self, tag, count):
+        """File the slides a run carrying `tag` just added (the newest `count`
+        in the product window), so a row's own Find and Save can come back to
+        them after other runs have landed on top."""
+        win = getattr(self, "_product_win", None)
+        if not tag or win is None or count <= 0:
+            return
+        self._tagged_slides[tag] = list(win._slides[-count:])
+
+    def _tagged_slide(self, tag):
+        """(window, index) of the newest slide from a run carrying `tag` that
+        is still in the product window, or None."""
+        win = getattr(self, "_product_win", None)
+        if win is None:
+            return None
+        for s in reversed(getattr(self, "_tagged_slides", {}).get(tag) or []):
+            for i, t in enumerate(win._slides):
+                if t is s:
+                    return win, i
+        return None
 
     # -- the pop-out product window: ONE, restocked per run ------------------
     def _product_window(self):
@@ -12958,7 +12638,7 @@ class WeatherLauncherApp(QMainWindow):
         # Space & Astro pages had; the answer is one place that is always the
         # same place -- with ⧉ Enlarge left for when they want the monitor.
         win.surface()
-        self._update_deck_nav()          # light up the ⧉ Products reopen button
+        self._sync_products_btn()        # light up the ⧉ Products reopen button
 
     def _reopen_last_products(self):
         """Bring the most recent run's products back up on the Preview tab
@@ -12981,162 +12661,24 @@ class WeatherLauncherApp(QMainWindow):
         except ValueError:
             pass
 
-    def _update_deck_nav(self):
-        n = len(self._results)
-        i = self._result_idx
-        # The two ⧉ Products reopen buttons — one on this bar, one in the
-        # header — track the last pop-out batch, not the deck's own slides.
-        for b in ("deck_popout_btn", "header_products_btn"):
-            btn = getattr(self, b, None)
-            if btn is not None:
-                btn.setEnabled(bool(self._last_product_batch))
-        if n == 0:
-            self.deck_counter.setText("0 / 0")
-            self.deck_title.setText("")
-            for b in (self.deck_prev_btn, self.deck_next_btn,
-                      self.deck_close_btn, self.deck_clear_btn,
-                      self.deck_folder_btn, self.deck_explain_btn,
-                      self.deck_save_btn):
-                b.setEnabled(False)
-            self._refresh_save_btn(None)
-            self._refresh_web_btn(None)
-            self._update_explain_tip()
-            self._set_deck_badge(False)
-            return
-        self.deck_counter.setText(f"{i + 1} / {n}")
-        self.deck_prev_btn.setEnabled(i > 0)
-        self.deck_next_btn.setEnabled(i < n - 1)
-        self.deck_close_btn.setEnabled(True)
-        self.deck_clear_btn.setEnabled(True)
-        # Folder button is live whenever the slide on screen is backed by a
-        # real file (images + animations; text results have none).
-        cur_path = self._current_result_path()
-        self.deck_folder_btn.setEnabled(bool(cur_path))
-        # …and the interactive copy, if this product wrote one, sits beside it.
-        self._refresh_web_btn(cur_path)
-        # Explain reads a still image, so it is offered for image slides only
-        # (an animation's frames and a text card have nothing to look at), and
-        # only when an engine that can actually see an image is configured —
-        # which today means Claude, not the bundled local model.
-        cur = self._results[i] if 0 <= i < n else {}
-        self.deck_explain_btn.setEnabled(
-            cur.get("kind") == "image" and bool(cur.get("path"))
-            and fb_ai is not None and fb_ai.available("vision"))
-        self._update_explain_tip()
-        self.deck_title.setText(cur.get("title", ""))
-        self._refresh_save_btn(cur)
-        # Badge when newer slides exist to the right of the one on screen.
-        self._set_deck_badge(0 <= i < n - 1)
-
-    def _refresh_save_btn(self, desc):
-        """Three states, and only one of them is a button worth pressing:
-        offered for an unkept preview, spent once it has been kept, and gone
-        entirely when preview-first is off (the render is already in the output
-        tree, so there is nothing to save)."""
-        btn = getattr(self, "deck_save_btn", None)
-        if btn is None:
-            return
-        if not getattr(self, "preview_first", True):
-            btn.setVisible(False)
-            return
-        btn.setVisible(True)
-        desc = desc or {}
-        if desc.get("saved"):
-            btn.setText("✓ Saved")
-            btn.setEnabled(False)
-            return
-        src = desc.get("dir") if desc.get("kind") == "anim" else desc.get("path")
-        unkept = bool(src and self._is_preview_path(src) and os.path.exists(src))
-        btn.setText("💾 Save")
-        btn.setEnabled(unkept)
-        # Say what Find my map will do while a result is still a preview: there
-        # is no folder in the output tree to open yet, so it says so and offers
-        # the Save that makes one, rather than opening the scratch unannounced.
-        self.deck_folder_btn.setToolTip(
-            "This result hasn't been saved yet, so it isn't in your output "
-            "folder — pressing this says so and offers to 💾 Save it first."
-            if unkept else
-            "Open the folder for this result — the specific product/date "
-            "subfolder, with the file selected")
-
-    @staticmethod
-    def _interactive_copy_for(path):
-        """The browser-side viewer belonging to a result, or None.
-
-        A product that writes one puts it beside the image under the same stem
-        — the same convention _keep_preview carries across when a preview is
-        saved, so the pair stays together into the output tree and this keeps
-        finding it after 💾 Save."""
-        if not path:
-            return None
-        side = os.path.splitext(path)[0] + ".html"
-        return side if side != path and os.path.isfile(side) else None
-
-    def _refresh_web_btn(self, path):
-        """🌐 Interactive is offered only for a result that HAS an interactive
-        copy. Hidden rather than disabled: most products never write one, and a
-        permanently dead button on this bar is furniture nobody can use."""
-        btn = getattr(self, "deck_web_btn", None)
-        if btn is None:
-            return
-        page = self._interactive_copy_for(path)
-        self._deck_web_page = page
-        btn.setVisible(page is not None)
-        if page:
-            btn.setToolTip(
-                "Open the interactive copy of this product in a browser pane. "
-                "On a sounding: click a level to lift a parcel from it, drag to "
-                "measure a layer's shear, SRH and lapse rate.\n    "
-                f"{os.path.splitext(os.path.basename(page))[0]}")
-
-    def _open_deck_web(self):
-        """One pane, repopulated as you page the deck — keyed by kind rather
-        than by file, so stepping through a run's slides doesn't leave a window
-        open per product."""
-        page = getattr(self, "_deck_web_page", None)
-        if page and os.path.exists(page):
-            self._show_html(page, os.path.splitext(os.path.basename(page))[0],
-                            key="preview-interactive")
-
-    def _set_deck_badge(self, on):
-        col = C("cyan") if on else C("text_muted")
-        self.deck_counter.setStyleSheet(f"color:{col}; font-weight:600;")
-        self.deck_next_btn.setToolTip("Newer result available →" if on
-                                      else "Next result (newer)")
+    def _sync_products_btn(self):
+        """The header's ⧉ Products reopen button tracks the last batch."""
+        btn = getattr(self, "header_products_btn", None)
+        if btn is not None:
+            btn.setEnabled(bool(self._last_product_batch))
 
     def _init_tab_text_colors(self):
         """Set the muted base color for every tab label programmatically.
 
         The QSS deliberately omits `color:` on QTabBar::tab so that
         setTabTextColor() actually takes effect (a stylesheet color would
-        override it and kill the Preview flash). That means we have to supply
+        override it). That means we have to supply
         the unselected tabs' muted color ourselves here; the :selected /
         :hover QSS states still recolor their own text when active."""
         bar = self.tabs.tabBar()
         muted = QColor(C("text_muted"))
         for i in range(self.tabs.count()):
             bar.setTabTextColor(i, muted)
-
-    def flash_preview_tab(self, pulses=6):
-        """Pulse the Preview tab label cyan when new imagery lands."""
-        idx = None
-        for i in range(self.tabs.count()):
-            if self.tabs.tabText(i) == "Preview":
-                idx = i
-                break
-        if idx is None:
-            return
-        bar = self.tabs.tabBar()
-        base = QColor(C("text_muted"))
-        cyan = QColor(C("cyan"))
-
-        def _tick(n):
-            if self.tabs.currentIndex() == idx or n <= 0:
-                bar.setTabTextColor(idx, base)
-                return
-            bar.setTabTextColor(idx, cyan if n % 2 == 0 else base)
-            QTimer.singleShot(350, lambda: _tick(n - 1))
-        _tick(pulses)
 
     # ----------------------------------------------------------------------
     # Global product search (Ctrl+K command palette) + navigation helpers
@@ -14373,52 +13915,13 @@ class WeatherLauncherApp(QMainWindow):
     # --- "where is my map?" -------------------------------------------------
     # The root of the output tree is a bad answer to that question. It holds one
     # folder per product and a dated folder inside each of those, so a hundred
-    # folders open and none of them is obviously yours — and with preview-first
-    # on, the render still on screen is not in the tree AT ALL until 💾 Save.
-    # People pressed the bottom-bar button, got the root, and concluded their
-    # product hadn't been made. So the bottom-bar button lands on the file
-    # itself; the plain root opener stays on the Settings and Utilities buttons,
-    # where the root is what was actually asked for.
-    def _find_my_output(self):
-        path = self._current_result_path()
-        if path and os.path.exists(path) and not self._is_preview_path(path):
-            self._reveal_in_file_browser(path)
-            self._flash_status(f"📁 Opened {os.path.dirname(os.path.abspath(path))}")
-            return
-
-        # On screen but never kept: say so, rather than opening a folder it
-        # isn't in and letting the empty listing do the explaining.
-        if 0 <= self._result_idx < len(self._results):
-            d = self._results[self._result_idx]
-            src = d.get("dir") if d.get("kind") == "anim" else d.get("path")
-            if src and self._is_preview_path(src) and os.path.exists(src):
-                self._offer_save_then_reveal()
-                return
-
-        # Nothing usable on screen: the most recent thing actually saved is the
-        # next best answer.
-        newest = self._newest_saved_path()
-        if newest:
-            self._reveal_in_file_browser(newest)
-            self._flash_status(f"📁 Opened your most recent saved result — "
-                               f"{os.path.dirname(newest)}")
-            return
-
-        self._open_output_folder()
-        self._info("Nothing saved yet",
-                   "Your output folder is empty:\n\n"
-                   f"{fb_paths.OUTPUT_DIR}\n\n"
-                   "Renders show up in the Preview deck first and land here only "
-                   "when you press 💾 Save. Once you do, they are filed as\n"
-                   "output/<product>/<date>/ — one folder per product, one per "
-                   "day inside it.\n\n"
-                   "Turn this off under Settings → Preview before saving if you "
-                   "would rather every render went straight to the folder.")
-
+    # folders open and none of them is obviously yours. The map itself is the
+    # product window's 📁 Folder; this is the product's own folder, one up.
     def _open_parent_product_folder(self):
         """📁 Parent product folder: one level up from the map — the product's
         own folder, holding every dated run of it. The answer to "what else have
-        I made of this?", where Find my map answers "where is this one?".
+        I made of this?", where the product window's 📁 Folder answers "where
+        is this one?".
 
         A preview that was never saved names a product with no folder in the
         output tree yet; that falls back to the root and says why, rather than
@@ -14460,35 +13963,9 @@ class WeatherLauncherApp(QMainWindow):
         return None
 
     def _newest_saved_path(self):
-        """Most recent result that is actually in the output tree: this session's
-        slides first, then the tree itself. None when nothing has been saved."""
-        for d in reversed(self._results):
-            kept = d.get("saved")
-            if kept and os.path.exists(kept):
-                return os.path.abspath(kept)
+        """Most recent result that is actually in the output tree. None when
+        nothing has been saved."""
         return self._newest_output_file()
-
-    def _offer_save_then_reveal(self):
-        """The on-screen result is still an unkept preview. Explain that in the
-        one place the user will read it, and offer the press that fixes it."""
-        resp = QMessageBox.question(
-            self, "Not saved yet",
-            "The result on screen hasn't been saved, so it isn't in your output "
-            "folder yet — that's why it isn't there.\n\n"
-            "Renders wait in the preview scratch while you look at them; 💾 Save "
-            "is what copies one into output/<product>/<date>/.\n\n"
-            "Save it now and open its folder?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes)
-        if resp != QMessageBox.StandardButton.Yes:
-            self._open_output_folder()
-            return
-        self._save_current_result()
-        path = self._current_result_path()
-        if path and os.path.exists(path) and not self._is_preview_path(path):
-            self._reveal_in_file_browser(path)
-        else:                                 # save failed and already said so
-            self._open_output_folder()
 
     @staticmethod
     def _newest_output_file():
@@ -14659,16 +14136,6 @@ class WeatherLauncherApp(QMainWindow):
     def _preview_paths(self, paths):
         """Which of `paths` are still unkept previews."""
         return [p for p in (paths or []) if self._is_preview_path(p)]
-
-    def _mark_result_saved(self, src, kept):
-        """Record that the deck slide backed by `src` now has a copy at `kept`,
-        so its Save button reads ✓ Saved and Folder reveals the real file. Used
-        by the paths that keep a preview as a side effect of something else
-        (GIS export)."""
-        for d in self._results:
-            if d.get("path") == src or d.get("dir") == src or d.get("mp4") == src:
-                d["saved"] = kept
-        self._update_deck_nav()
 
     @staticmethod
     def _keep_preview(path):
@@ -15235,11 +14702,13 @@ class WeatherLauncherApp(QMainWindow):
             self._flash_status("The preview scratch is already empty.")
             self._refresh_scratch_status()
             return
-        # The slides on the deck are the ones a user can still see and save, so
-        # they get counted by name rather than folded into the file total.
-        unkept = sum(
-            1 for d in self._results if not d.get("saved") and self._is_preview_path(
-                d.get("dir") if d.get("kind") == "anim" else d.get("path")))
+        # The products on the Preview tab are the ones a user can still see and
+        # save, so they get counted by name rather than folded into the total.
+        win = getattr(self, "_product_win", None)
+        try:
+            unkept = len(win._unkept()) if win is not None else 0
+        except (RuntimeError, AttributeError):
+            unkept = 0
         count = f"{files:,}" if complete else f"at least {files:,}"
         size = ("" if not total else
                 f" ({self._fmt_bytes(total)}{'' if complete else '+'})")
@@ -15264,7 +14733,7 @@ class WeatherLauncherApp(QMainWindow):
             self._scratch_clear_btn.setEnabled(True)
             # A slide whose file just went away loses its 💾 Save button rather
             # than offering a copy that would fail.
-            self._update_deck_nav()
+            self._sync_product_window()
             self._refresh_scratch_status()
             if failed:
                 self._error(f"{failed:,} item{'' if failed == 1 else 's'} could "
@@ -15281,46 +14750,30 @@ class WeatherLauncherApp(QMainWindow):
 
         threading.Thread(target=_thread, daemon=True).start()
 
-    def _save_current_result(self):
-        """💾 Save: keep the slide on screen. Animations keep their whole frames
-        folder (the MP4 lives inside it), so the deck's player still works off
-        the copy the next time it is opened."""
-        if not (0 <= self._result_idx < len(self._results)):
-            return
-        d = self._results[self._result_idx]
-        src = d.get("dir") if d.get("kind") == "anim" else d.get("path")
-        if not (src and self._is_preview_path(src) and os.path.exists(src)):
+    def _sync_product_window(self):
+        """Re-read the product window's bar after something outside it moved:
+        the scratch emptied, an AI key added, the preview-first switch."""
+        win = getattr(self, "_product_win", None)
+        if win is None:
             return
         try:
-            kept = self._keep_preview(src)
-        except OSError as e:
-            self._error(f"Could not save to your output folder:\n{e}")
-            return
-        d["saved"] = kept
-        self._update_deck_nav()
-        self._flash_status(f"💾 Saved to {kept}")
-
-    def _find_last_result(self, tag):
-        """Newest deck slide carrying `tag` (set by _spawn_job(..., tag=...)
-        at generate time), or None. Lets a row-local control find its own
-        latest result without hunting through every other product's slides."""
-        for i in range(len(self._results) - 1, -1, -1):
-            if self._results[i].get("tag") == tag:
-                return i
-        return None
+            win._sync()
+        except RuntimeError:
+            pass                          # torn down with the launcher
 
     def _jump_to_tagged_result(self, tag, no_result_msg):
-        """Bring the newest slide carrying `tag` on screen (Preview tab) and
-        return it, or flash `no_result_msg` and return None if nothing with
-        that tag has been generated yet this session."""
-        i = self._find_last_result(tag)
-        if i is None:
+        """Bring the newest product a run carrying `tag` made back on screen
+        (the product window, on the Preview tab) and return (window, slide),
+        or flash `no_result_msg` and return None when there is none left --
+        never generated this session, or dropped since."""
+        found = self._tagged_slide(tag)
+        if found is None:
             self._flash_status(no_result_msg)
             return None
-        self._result_idx = i
-        self._render_current(flash=True)
-        self._goto_tab("Preview")
-        return self._results[i]
+        win, i = found
+        win._goto(i)
+        win.surface()
+        return win, win._slides[i]
 
     def _flash_status(self, msg, seconds=6):
         """Say something on the always-on helper strip, then hand the strip
@@ -15332,39 +14785,24 @@ class WeatherLauncherApp(QMainWindow):
             pass
 
     def _current_result_path(self):
-        """Filesystem path backing the slide currently on screen, or None.
+        """Filesystem path backing the product on screen in the product
+        window, or None (nothing up, a text answer, or the window gone).
 
-        Images resolve to the PNG; animations to the saved MP4 (or the frames
-        dir if no MP4); text results have no file.
-
-        THE PRODUCT WINDOW ANSWERS FIRST. Charts stopped coming to the deck
-        when _route_preview_batch started sending every run's products to the
-        product window, so this read an empty list and its callers fell
-        through to _newest_saved_path -- the newest file ANYWHERE in the
-        output tree. That made "📁 This product" (and Ctrl+Shift+O) open an
-        unrelated product's folder while confidently reporting it had opened
-        the one on screen. Ask the window that actually holds the slide."""
+        ASK THE WINDOW THAT HOLDS THE SLIDE. This used to read the Preview
+        tab's old deck, which nothing had fed since every run's products went
+        to the product window, so its callers fell through to
+        _newest_saved_path -- the newest file ANYWHERE in the output tree --
+        and "📁 This product" (and Ctrl+Shift+O) opened an unrelated product's
+        folder while reporting it had opened the one on screen."""
         win = getattr(self, "_product_win", None)
-        if win is not None:
-            try:
-                s = win._current()
-                if s is not None and s.path and os.path.exists(s.path):
-                    return s.path
-            except (RuntimeError, AttributeError):
-                pass                      # window torn down; fall through
-        if not (0 <= self._result_idx < len(self._results)):
+        if win is None:
             return None
-        d = self._results[self._result_idx]
-        kind = d.get("kind")
-        # Once a preview has been kept, every path-shaped action (Folder, GIS)
-        # points at the copy in the output tree rather than the scratch.
-        kept = d.get("saved")
-        if kept and os.path.exists(kept):
-            return kept
-        if kind == "image":
-            return d.get("path") or None
-        if kind == "anim":
-            return d.get("mp4") or d.get("dir") or None
+        try:
+            s = win._current()
+        except (RuntimeError, AttributeError):
+            return None                   # window torn down
+        if s is not None and s.path and os.path.exists(s.path):
+            return s.path
         return None
 
     def _reveal_in_file_browser(self, path):
@@ -15459,7 +14897,8 @@ class WeatherLauncherApp(QMainWindow):
 
         `tag` marks the result(s) this run produces so a row-local control
         (e.g. the CONUS/mesoanalysis Save + Find buttons) can find its own
-        latest slide in the shared deck without guessing from the title."""
+        latest product in the product window without guessing from the
+        title."""
         card = self._make_job_card(self._job_title(command), closable=True)
         self._dispatch_to_card(card, command, output_image_name, want_anim,
                                interactive, tag)
@@ -15599,7 +15038,6 @@ class WeatherLauncherApp(QMainWindow):
         runner.sig_progress.connect(card.set_progress)
         runner.sig_done.connect(card.mark_done)
         title = self._job_title(command)
-        runner.sig_preview_reset.connect(self._preview_reset)
         runner.sig_preview_batch.connect(
             lambda paths, t=title, g=tag: self._route_preview_batch(paths, t, g))
         runner.sig_preview_text.connect(lambda s, t=title: self._on_text_result(s, t))
@@ -19618,10 +19056,10 @@ class WeatherLauncherApp(QMainWindow):
         cell.addStretch(1)
         cell.addWidget(_btn("Generate", self.on_run_conus, width=90))
         # Save + Find act on the last SPC mesoscale sector map this row (or
-        # the Archive row below it) produced — the shared result deck stays
-        # put on whatever slide is on screen when a new one lands, so these
-        # jump straight to it instead of making you page through every other
-        # product that ran in between.
+        # the Archive row below it) produced — the product window shows
+        # whatever landed last, so these jump straight back to this row's map
+        # instead of making you page through every other product that ran in
+        # between.
         conus_find_b = _btn("📁 Find", self.on_conus_find_result, width=68,
                             kind="outline")
         conus_find_b.setToolTip(
@@ -23885,22 +23323,34 @@ class WeatherLauncherApp(QMainWindow):
         self._spawn_job(cmd, want_anim=True, tag="conus_meso")
 
     def on_conus_find_result(self):
-        """CONUS/mesoanalysis row: jump the deck to the last SPC mesoscale
-        sector map generated from this row or the Archive row below it,
-        without paging through whatever else has run since."""
+        """CONUS/mesoanalysis row: bring back the last SPC mesoscale sector map
+        generated from this row or the Archive row below it, without paging
+        the product window through whatever else has run since."""
         self._jump_to_tagged_result(
             "conus_meso",
             "No mesoanalysis map generated yet — press Generate first.")
 
     def on_conus_save_result(self):
-        """CONUS/mesoanalysis row: jump to the last sector map from this row
-        (same as Find) and keep it — copies the preview into the output
-        folder, same as the deck's own 💾 Save."""
-        desc = self._jump_to_tagged_result(
+        """CONUS/mesoanalysis row: bring back the last sector map from this row
+        (same as Find) and keep it -- the product window's own 💾 Save, so a
+        preview is copied into the output folder and a kept one is not asked
+        again."""
+        found = self._jump_to_tagged_result(
             "conus_meso",
             "No mesoanalysis map generated yet — press Generate first.")
-        if desc is not None:
-            self._save_current_result()
+        if found is None:
+            return
+        win, slide = found
+        if not win._slide_unkept(slide):
+            self._flash_status("That map is already in your output folder.")
+            return
+        try:
+            kept = win._keep_slide(slide)
+        except OSError as e:
+            self._error(f"Could not save to your output folder:\n{e}")
+            return
+        win._sync()
+        self._flash_status(f"💾 Saved to {kept}")
 
     def on_run_au(self):
         # Analysis only (0-hr latest run). AU forecasts run from the Forecast card.
@@ -25808,8 +25258,8 @@ class WeatherLauncherApp(QMainWindow):
             "Every rendered map, animation and data file lands here, sorted into "
             "one folder per product and per day.\n"
             "  •  With Preview before saving on (below), a render arrives here "
-            "when you press 💾 Save — the Preview deck's 📁 Find my map then "
-            "goes straight to it\n"
+            "when you press 💾 Save — 📁 Folder on the Preview tab's product "
+            "bar then goes straight to it\n"
             "  •  Point it at a big drive, a network share, or a folder your "
             "other software already watches\n"
             "  •  Applies to everything from the next run on — products launched "
@@ -26376,8 +25826,8 @@ class WeatherLauncherApp(QMainWindow):
 
     def _save_preview_pref(self, on):
         """Preview-first switch. Takes effect on the NEXT run — a job already
-        in flight keeps writing where it was told to, and results already in
-        the deck keep whatever Save state they have."""
+        in flight keeps writing where it was told to, and products already in
+        the product window keep whatever Save state they have."""
         on = bool(on)
         self.preview_first = on
         try:
@@ -26385,7 +25835,7 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:                            # noqa: BLE001
             self._error(f"Could not save the setting: {e}")
             return
-        self._update_deck_nav()
+        self._sync_product_window()
         self._flash_status(
             "Renders will show in the app first — press 💾 Save to keep one."
             if on else
@@ -27029,7 +26479,7 @@ class WeatherLauncherApp(QMainWindow):
         restarting the app. Called once at startup too, which is what disables
         them on an install with no engine at all."""
         try:
-            self._update_deck_nav()             # ✨ Explain on the preview deck
+            self._sync_product_window()         # ✨ Explain on the product bar
         except Exception:
             pass
         try:

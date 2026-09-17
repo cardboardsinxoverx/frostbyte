@@ -1,5 +1,5 @@
 """Interactive Skew-T export: the payload has to survive a real sounding, and
-the button has to know when there is nothing to open.
+the page has to travel with the chart it belongs to.
 
 THE BUGS THESE PIN.
 
@@ -13,10 +13,8 @@ THE BUGS THESE PIN.
 
 2. The viewer file is only written when the plot run reaches the export, and it
    lands beside the PNG under the same stem. That stem is the whole contract:
-   the preview bar's Interactive button is offered for the slide on screen by
-   looking for it, and shows itself only when it is really there. Clicking
-   through to an empty web pane reads as a broken product rather than a step
-   that has not happened yet.
+   💾 Save finds the viewer by it and carries it into the output tree with the
+   PNG, so a saved sounding keeps its interactive copy.
 """
 import json
 import os
@@ -203,84 +201,13 @@ def test_viewer_thermodynamics_still_match_sharppy(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# GUI wiring
+# Keeping it
+#
+# (The Preview tab's old result deck had its own 🌐 Interactive button, and
+# four tests here drove it. That deck was never on screen once every run's
+# products went to the product window, and it is gone; the button a reader
+# actually has is the job card's, which test_interactive_button.py pins.)
 # ---------------------------------------------------------------------------
-_win = None
-
-
-def window():
-    """The main window, built once and shared — it costs seconds to build."""
-    global _win
-    if _win is None:
-        _win = frostbyte_gui.WeatherLauncherApp()
-    return _win
-
-
-def _sounding(tmp_path, stem="skewt_KFFC_12Z", viewer=True):
-    """A plotted sounding on disk: the PNG, and beside it the viewer the run
-    would have written."""
-    png = tmp_path / f"{stem}.png"
-    png.write_bytes(b"png")
-    if viewer:
-        (tmp_path / f"{stem}.html").write_text("<html></html>", encoding="utf-8")
-    return str(png)
-
-
-def test_the_button_is_hidden_until_a_slide_has_an_interactive_copy(tmp_path):
-    """Bug 2. Most products never write one, and the sounding has none until it
-    has been plotted — an empty deck, and a product without a viewer, must both
-    leave the button away rather than opening an empty web pane."""
-    win = window()
-    win._refresh_web_btn(None)                      # empty deck
-    assert win.deck_web_btn.isHidden() is True
-    assert win._deck_web_page is None
-    win._open_deck_web()                            # a no-op, not a traceback
-
-    win._refresh_web_btn(_sounding(tmp_path, "surface_conus", viewer=False))
-    assert win.deck_web_btn.isHidden() is True
-
-
-def test_the_slide_on_screen_finds_its_viewer_beside_it(tmp_path):
-    """The button belongs to the RESULT, not to the run that made it: it reads
-    the sounding on screen and finds the viewer under the same stem, which is
-    the pairing _keep_preview also relies on."""
-    win = window()
-    png = _sounding(tmp_path)
-    try:
-        win._refresh_web_btn(png)
-        assert win._deck_web_page == str(tmp_path / "skewt_KFFC_12Z.html")
-        assert "skewt_KFFC_12Z" in win.deck_web_btn.toolTip()
-    finally:
-        win._refresh_web_btn(None)
-
-
-def test_paging_to_a_product_without_a_viewer_takes_the_button_away(tmp_path):
-    """A deck holds whatever has been run. Stepping off the sounding onto a map
-    that has no interactive copy must not leave the previous one's button —
-    and its page — sitting there to be opened."""
-    win = window()
-    win._refresh_web_btn(_sounding(tmp_path))
-    assert win._deck_web_page is not None
-
-    win._refresh_web_btn(_sounding(tmp_path, "surface_conus", viewer=False))
-    assert win.deck_web_btn.isHidden() is True
-    assert win._deck_web_page is None
-
-
-def test_the_deck_lights_the_button_for_a_real_sounding_slide(tmp_path):
-    """End to end through the deck: a Skew-T run's PNG arrives as a slide and
-    the preview bar offers its interactive copy without anyone telling it the
-    product was a sounding."""
-    win = window()
-    png = _sounding(tmp_path, "skewt_FFC_HRRR_Analysis")
-    try:
-        win._on_image_result(png, "skewt · FFC")
-        assert win.deck_web_btn.isHidden() is False
-        assert win._deck_web_page.endswith("skewt_FFC_HRRR_Analysis.html")
-    finally:
-        win._result_clear()
-
-
 def test_the_saved_sounding_takes_its_viewer_with_it(tmp_path, monkeypatch):
     """With preview-first on, the sounding is written into the scratch and only
     reaches the output tree when 💾 Save copies it — and the sweep deletes

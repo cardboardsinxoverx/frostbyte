@@ -219,6 +219,61 @@ def test_fitrow_forgets_a_chip_it_gave_back():
         host.hide()
 
 
+# --- the retired result deck ---------------------------------------------------
+def test_the_retired_result_deck_is_not_built():
+    """Every launch used to build a second product bar and preview stack into
+    a hidden, unparented widget nobody could see, and every deck_* attribute
+    on it looked live. Products have one home: the product window docked on
+    the Preview tab."""
+    win = window()
+    for name in ("_preview_host", "preview_area", "preview_label",
+                 "preview_text", "preview_stack", "deck_save_btn",
+                 "deck_explain_btn", "deck_web_btn", "deck_counter",
+                 "_results", "_result_idx"):
+        assert not hasattr(win, name), f"{name} is still built"
+    assert win._preview_view is win._view_host()
+
+
+def test_a_rows_find_and_save_come_back_to_its_own_product(tmp_path, monkeypatch):
+    """The CONUS row's 📁 Find and 💾 Save searched the retired deck, which
+    nothing fed, so after any mesoanalysis run they said "No mesoanalysis map
+    generated yet". They now come back to that run's product in the product
+    window, even with other products landed on top of it."""
+    scratch, out = tmp_path / "scratch", tmp_path / "out"
+    monkeypatch.setattr(frostbyte_gui, "PREVIEW_ROOT", str(scratch))
+    monkeypatch.setattr(frostbyte_gui.fb_paths, "OUTPUT_DIR", str(out))
+    day = scratch / "weather_maps" / "20260917"
+    day.mkdir(parents=True)
+    meso, other = day / "meso_sector_mw.png", day / "surface_conus.png"
+    for p in (meso, other):
+        p.write_bytes(b"\x89PNG not really")
+    flashes = []
+    win = window()
+    monkeypatch.setattr(win, "_flash_status",
+                        lambda msg, *a, **k: flashes.append(msg))
+    try:
+        win._route_preview_batch([str(meso)], "weather_maps · meso", "conus_meso")
+        win._route_preview_batch([str(other)], "weather_maps · sfc")
+        assert win.header_products_btn.isEnabled()
+        pw = win._product_win
+        assert pw._current().path == str(other)
+
+        win.on_conus_find_result()
+        assert pw._current().path == str(meso), flashes
+
+        win._route_preview_batch([str(other)], "weather_maps · sfc")
+        win.on_conus_save_result()
+        kept = out / "weather_maps" / "20260917" / "meso_sector_mw.png"
+        assert kept.exists(), flashes
+        assert pw._current().path == str(kept)
+        win.on_conus_save_result()                    # already kept: said so
+        assert "already" in flashes[-1]
+    finally:
+        if win._product_win is not None:
+            win._product_win.clear_all()
+        getattr(win, "_tagged_slides", {}).clear()
+
+
 def test_the_shortcut_sheet_still_lists_ctrl_k():
     win = window()
     rows = [r for _g, items in win._shortcut_table() for r in items]
