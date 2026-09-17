@@ -32,7 +32,7 @@ class _SatMapStandIn:
         self.bird_combo = types.SimpleNamespace(currentText=lambda: "Test Bird")
         self._geo_panel = types.SimpleNamespace(extent=list(extent), width=w,
                                                 height=h)
-        self._sat_id = sat_id
+        self._sat_id = sat_id               # one bird, or a composite's list
         self._num_frames = frames
         self._product_code = product
         self._img_token = 0
@@ -40,6 +40,8 @@ class _SatMapStandIn:
         self.worker = None
 
     def _imagery_ids_for_bird(self, bird):
+        if isinstance(self._sat_id, (list, tuple)):
+            return list(self._sat_id)
         return [self._sat_id]
 
     def _cached_frame(self, key):
@@ -300,3 +302,146 @@ def test_building_the_index_view_stays_off_the_old_peak(monkeypatch):
         tracemalloc.stop()
     assert got is not None
     assert peak < 100e6, f"{peak / 1e6:.0f} MB"
+
+
+# --- each frame is held once, and a deep loop fits a budget -----------------
+
+_SLOTS_10 = [int(time.strftime("%Y%m%d%H%M%S", time.gmtime(1789560000 - 600 * i)))
+             for i in range(120)]
+
+
+def _stamp(slot):
+    s = str(slot)
+    return f"{s[0:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]} UTC"
+
+
+class _FakeSlider:
+    """fetch_slider_map without tiles: a flat raster per call, of the size
+    asked for, at the slot asked for. Each bird paints its own level; every
+    raster made is watched through a weak reference."""
+
+    def __init__(self, monkeypatch, levels=None, on_fetch=None):
+        import weakref
+        self.levels = levels or {}
+        self.refs, self.sizes, self.lock = [], [], threading.Lock()
+
+        def _fetch(sat_id, extent, ow, oh, max_tiles=16, product="geocolor",
+                   ts_override=None, sector=None, near_ts=None,
+                   cache_only=False, keep_going=None):
+            if cache_only:
+                return None
+            slot = ts_override or near_ts or _SLOTS_10[0]
+            a = np.full((oh, ow, 4), self.levels.get(sat_id, 128), np.uint8)
+            a[..., 3] = 255
+            with self.lock:
+                self.refs.append(weakref.ref(a))
+                self.sizes.append((ow, oh))
+                n = len(self.refs)
+            if on_fetch is not None:
+                on_fetch(n)
+            return a, _stamp(slot)
+
+        monkeypatch.setattr(sector_map, "fetch_slider_map", _fetch)
+        monkeypatch.setattr(sector_map, "_slider_slots",
+                            lambda sat, product, sector, cache_only=False:
+                            [] if cache_only else list(_SLOTS_10))
+
+    def alive(self):
+        import gc
+        gc.collect()
+        with self.lock:
+            return sum(r() is not None for r in self.refs)
+
+
+def test_a_plain_loop_lets_each_raster_go_once_its_picture_is_made(
+        monkeypatch):
+    """With no overlay to add, a frame is turned into its picture as it lands
+    and its raster is let go. By the time the last frame of a 12-frame loop is
+    being fetched, no more rasters are alive than the loop workers have in
+    hand, plus the still.
+
+    Regression: the loop kept every raster until the last one arrived while
+    _tick had already built each picture, so a 48-frame loop at the index
+    view held about 445 MB of rasters and 445 MB of QImages at once."""
+    frames = 12
+    m = _SatMapStandIn("goes-19", [-40.0, -10.0, -40.0, -10.0], 160, 120,
+                       frames=frames)
+    at_last = []
+    fake = _FakeSlider(monkeypatch,
+                       on_fetch=lambda n: at_last.append(fake.alive())
+                       if n == frames + 1 else None)
+    token, work = m.build()
+    out = work(token)
+
+    assert len(out) == frames
+    assert len(fake.refs) == frames + 1           # the still, then the loop
+    assert at_last and at_last[0] <= 1 + sector_map._SLIDER_LOOP_WORKERS, \
+        at_last
+    assert fake.alive() <= 1                      # the still, at most
+
+
+def test_an_east_west_loop_is_drawn_once_not_again_at_the_end(monkeypatch):
+    """GOES-18 is blended into each East+West frame as it lands, so the picture
+    made then is the finished frame. The loop ships those pictures instead of
+    building a third full set at the end -- and they carry both birds."""
+    frames = 6
+    ext = [-160.0, -60.0, 10.0, 50.0]
+    m = _SatMapStandIn(["goes-19", "goes-18"], ext, 200, 80, frames=frames)
+    _FakeSlider(monkeypatch, levels={"goes-19": 60, "goes-18": 220})
+    pictures = []
+    real = sector_map._qimage_from_array
+    monkeypatch.setattr(sector_map, "_qimage_from_array",
+                        lambda a: pictures.append(1) or real(a))
+    token, work = m.build()
+    out = work(token)
+
+    assert len(out) == frames
+    assert len(pictures) <= frames + 1, len(pictures)   # the still + the loop
+    for fr in out:
+        drawn = sector_map._qimage_to_array(fr[0][0][1])
+        assert drawn[40, 2, 0] > 180, "the west end is not GOES-18's"
+        assert drawn[40, -2, 0] < 100, "the east end is not GOES-19's"
+
+
+def test_the_loop_budget_leaves_up_to_48_frames_alone_and_shrinks_96():
+    assert sector_map._loop_raster(1500, 1543, 12) == (1500, 1543)
+    assert sector_map._loop_raster(1500, 1543, 48) == (1500, 1543)
+    w, h = sector_map._loop_raster(1500, 1543, 96)
+    assert w * h * 4 * 96 <= sector_map._LOOP_BYTES
+    assert w < 1500 and abs(w / h - 1500 / 1543) < 0.01
+    # and never past the per-frame ceiling, however short the loop
+    w, h = sector_map._loop_raster(3000, 2000, 1)
+    assert w * h <= sector_map._MAP_MAX_PX
+
+
+def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
+    """Past the budget every frame of the build -- still, loop and the radar
+    overlay laid over them -- is on the one smaller grid, and the strip says
+    what the drape was sampled at. An overlay on the panel's grid instead
+    would be skipped by _alpha_over as the wrong shape."""
+    monkeypatch.setattr(sector_map, "_LOOP_BYTES", 4 << 20)
+    frames, ext = 24, [-100.0, -80.0, 30.0, 45.0]
+    m = _SatMapStandIn("goes-19", ext, 400, 300, frames=frames)
+    m._overlay_radar = True
+    fake = _FakeSlider(monkeypatch)
+    asked = []
+
+    def _mrms(extent, ow, oh, n_frames=1):
+        asked.append((ow, oh))
+        echo = np.zeros((oh, ow, 4), np.uint8)
+        echo[..., 0], echo[..., 3] = 250, 255
+        return [(sector_map._ts_to_dt(_stamp(_SLOTS_10[0])), echo)]
+
+    monkeypatch.setattr(sector_map, "fetch_mrms_overlay", _mrms)
+    token, work = m.build()
+    out = work(token)
+
+    lw, lh = sector_map._loop_raster(400, 300, frames)
+    assert (lw, lh) != (400, 300) and lw * lh * 4 * frames <= 4 << 20
+    assert set(fake.sizes) == {(lw, lh)}
+    assert asked == [(lw, lh)]
+    assert len(out) == frames
+    drawn = sector_map._qimage_to_array(out[-1][0][0][1])
+    assert drawn.shape[:2] == (lh, lw)
+    assert int(drawn[lh // 2, lw // 2, 0]) == 250, "the echoes were dropped"
+    assert out[-1][2][2] == sector_map._res_note(ext, lw)

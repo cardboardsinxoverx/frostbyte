@@ -4640,6 +4640,35 @@ def _slider_nearest_ts(sat_id, product, target_ts, sector="full_disk",
         return None
 
 
+# Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
+# extra sharpness is invisible under a scene the user is about to zoom.
+_MAP_MAX_PX = 2_400_000
+# What one loop build may hold in pictures, all frames together. A frame at
+# the 2.4 Mpx ceiling is 9.6 MB, so the ceiling alone let a 96-frame loop hold
+# over 900 MB for a panel that shows the index view about 640 px tall. Under
+# this, loops of up to 48 frames keep the full raster, and a 96-frame loop is
+# warped a quarter smaller on each side -- still more pixels than the panel
+# draws it at until it is zoomed in.
+_LOOP_BYTES = 512 << 20
+
+
+def _fit_raster(out_w, out_h, max_px):
+    """(out_w, out_h) scaled down, aspect kept, to at most `max_px` pixels;
+    never below 16 on a side."""
+    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
+    if out_w * out_h > max_px:
+        s = math.sqrt(float(max_px) / (out_w * out_h))
+        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
+    return out_w, out_h
+
+
+def _loop_raster(out_w, out_h, n_frames):
+    """The raster a loop of `n_frames` is warped at: the panel's own, under
+    both the per-frame ceiling and _LOOP_BYTES shared across the loop."""
+    per_frame = _LOOP_BYTES // (4 * max(1, int(n_frames)))
+    return _fit_raster(out_w, out_h, min(_MAP_MAX_PX, per_frame))
+
+
 def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                      product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
                      sector=None, near_ts=None, cache_only=False,
@@ -4671,12 +4700,7 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
     Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None."""
     if sat_id not in _SLIDER_GEO or extent is None:
         return None
-    out_w, out_h = int(max(16, out_w)), int(max(16, out_h))
-    # Warp cost (and peak memory) scales with the output grid; past ~2.4 Mpx the
-    # extra sharpness is invisible under a scene the user is about to zoom.
-    if out_w * out_h > 2_400_000:
-        s = math.sqrt(2_400_000.0 / (out_w * out_h))
-        out_w, out_h = max(16, int(out_w * s)), max(16, int(out_h * s))
+    out_w, out_h = _fit_raster(out_w, out_h, _MAP_MAX_PX)
 
     if sector is not None:
         if ts_override is None and near_ts is not None:
@@ -4752,9 +4776,16 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                            num_frames=6, cache_only=False, progress=None,
-                           reuse=(), finish=None, keep_going=None):
+                           reuse=(), finish=None, keep_going=None, hold=None):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
+
+    `hold(frame)`, if given, runs on every freshly fetched frame after
+    `finish`, and what it returns is what the loop keeps, hands to `progress`
+    and returns in that frame's place -- how a caller that only wants the
+    finished picture turns each frame into one as it lands and lets the raster
+    go, instead of the loop holding every raster until the last one arrives.
+    It must keep the slot's stamp at [1]. Held `reuse` frames skip it.
 
     `keep_going()` is asked before every frame and inside every tile block
     (see _slider_fetch_tiles); once it says no, no frame starts, no tile
@@ -4817,6 +4848,11 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                 finish(fr)
             except Exception:                                # noqa: BLE001
                 pass            # an unblended frame still beats no frame
+        if fr is not None and hold is not None and not _cancelled(keep_going):
+            try:
+                fr = hold(fr)
+            except Exception:                                # noqa: BLE001
+                pass            # the raster itself is still a frame
         return fr
 
     def _fetch(ts):
@@ -5178,8 +5214,13 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
 
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6, cache_only=False,
-                                 progress=None, reuse=(), keep_going=None):
+                                 progress=None, reuse=(), keep_going=None,
+                                 hold=None):
     """fetch_map_imagery_loop with the same geometry blend, frame by frame.
+
+    `hold` as fetch_map_imagery_loop takes it, applied after the blend -- and
+    not at all when a Meteosat bird is blended in after the loop (below),
+    which needs every raster still in hand.
 
     `progress(done, total)` reports the PRIMARY bird's frames only. The
     blend birds behind it are a minority of the wait and counting them
@@ -5249,7 +5290,8 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                   progress=progress,
                                   reuse=reuse if len(ids) == 1 else (),
                                   finish=_finish if per_frame else None,
-                                  keep_going=keep_going)
+                                  keep_going=keep_going,
+                                  hold=None if after else hold)
     if not base or not after:
         return base
     h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
@@ -7651,8 +7693,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         "  \u00b7  no GLM flashes in this window")
             if ids[0] in _EUMETVIEW_LAYERS:
                 cap += "\n" + _eumetsat_credit()
+            # The raster's own width, not the panel's: the fetches clamp what
+            # they warp (_MAP_MAX_PX, and a deep loop's _LOOP_BYTES), and the
+            # strip's number is what the drape was actually sampled at.
             return ([(panel, img)], cap,
-                    (f"{bird} \u00b7 {source}", ts, _res_note(ext, out_w)))
+                    (f"{bird} \u00b7 {source}", ts,
+                     _res_note(ext, arr.shape[1])))
 
         def _overlays(loop):
             """The overlay sets for a loop, fetched ONCE and handed to every
@@ -7666,8 +7712,14 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             """
             got = {"radar": (), "glm": None}
             if radar_on:
+                # On the grid the frames LANDED on: _alpha_over skips an
+                # overlay whose shape is not the frame's, and a clamped or
+                # budgeted loop is smaller than the panel.
+                oh, ow = (loop[-1][0].shape[:2]
+                          if loop and hasattr(loop[-1][0], "shape")
+                          else (out_h, out_w))
                 got["radar"] = tuple(fetch_mrms_overlay(
-                    ext, out_w, out_h,
+                    ext, ow, oh,
                     min(len(loop), self._RADAR_OVERLAY_FRAMES)))
             if glm_on:
                 newest = _ts_to_dt(loop[-1][1]) if loop else None
@@ -7677,6 +7729,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+            # A deep loop is warped smaller (see _LOOP_BYTES). The cache pass
+            # and the still come in at the same size, so every frame the
+            # player holds is on one grid.
+            lw, lh = _loop_raster(out_w, out_h, n_frames)
 
             def _wanted():
                 """Still the newest build of an open panel? Asked between
@@ -7686,6 +7742,21 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 _start_imagery). None back from here means exactly that."""
                 return (getattr(self, "_alive", True)
                         and token == getattr(self, "_img_token", None))
+
+            # EACH FRAME IS HELD ONCE. The panel only needs the finished
+            # picture, and until now every frame was held twice for the whole
+            # build -- the loop kept its raster until the last frame landed
+            # while _tick had already made the QImage from it -- and a
+            # composite built a third set at the end. With no overlay to add
+            # (MRMS and GLM are pulled once the loop is known, and need the
+            # rasters), a frame becomes its picture as it lands and the raster
+            # goes. Measured on 48 frames at the 2.3 Mpx index view: the build
+            # peaked 930 MB over where it started, and now 540, of which 445 is
+            # the loop the player keeps.
+            plain = not radar_on and not glm_on
+
+            def _hold(f):
+                return (_frame(*f), f[1], f[2], f[3])
 
             if not _wanted():
                 return None
@@ -7718,7 +7789,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # back itself (a held slot, see fetch_map_imagery_loop's `reuse`)
             # is kept as it stands.
             built, warm_loop, seeded = {}, [], {}
-            warm = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
+            warm = fetch_map_imagery_multi(ids, ext, lw, lh, product,
                                            cache_only=True, keep_going=_wanted)
             if warm is not None:
                 if hit is None:
@@ -7726,20 +7797,26 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     self._emit_imagery(
                         [(pairs, f"{cap}  \u00b7  refreshing\u2026", strip)],
                         "", token)
+                warm = None
                 cached = fetch_map_imagery_loop_multi(
-                    ids, ext, out_w, out_h, product, num_frames=n_frames,
+                    ids, ext, lw, lh, product, num_frames=n_frames,
                     cache_only=True, keep_going=_wanted)
                 if len(cached) > 1 and _wanted():
                     # Bare, like the still below: MRMS and GLM are network, and
                     # this is the pass that promised not to be.
-                    warm_loop = cached
                     for f in cached:
                         built[f[1]] = _frame(*f)
-                        seeded[f[1]] = f
+                        # A plain build keeps the seed's picture only: the
+                        # loop matches a held slot on its stamp, and the
+                        # finish reuses `built` (see `plain`).
+                        seed = (None,) + tuple(f[1:]) if plain else f
+                        seeded[f[1]] = seed
+                        warm_loop.append(seed)
                     out = [built[k] for k in sorted(built)]
                     pairs, cap, strip = out[-1]
                     out[-1] = (pairs, f"{cap}  \u00b7  refreshing\u2026", strip)
                     self._emit_imagery(out, "", token)
+                cached = out = None     # nothing here may pin the rasters
             # THE NEWEST FRAME FIRST, then the loop behind it. A 12-frame loop
             # is a dozen tile blocks off a shared public service -- half a
             # minute cold -- and waiting for all of them meant the map sat
@@ -7753,7 +7830,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 return None
             first = None
             if hit is None:
-                first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
+                first = fetch_map_imagery_multi(ids, ext, lw, lh, product,
                                                 keep_going=_wanted)
                 if first is not None and _wanted():
                     # Deliberately BARE. This still exists to get something on
@@ -7834,8 +7911,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         # whole loop (see _overlays), which cannot be done
                         # until the newest frame is known. The final drape
                         # below replaces these with the overlaid versions --
-                        # or reuses them verbatim when no overlay is on.
-                        built[f[1]] = _frame(*f)
+                        # or reuses them verbatim when no overlay is on. A
+                        # plain build's frame arrives as its picture already
+                        # (see `plain`).
+                        built[f[1]] = (f[0] if isinstance(f[0], tuple)
+                                       else _frame(*f))
                     # Either the live frame replaced its seed, or the loop
                     # held the seed itself and so vouched for it.
                     seeded.pop(f[1], None)
@@ -7862,11 +7942,12 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                            strip_l)
                 self._emit_imagery(out, "", token)
 
-            raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
+            raw_loop = fetch_map_imagery_loop_multi(ids, ext, lw, lh,
                                                     product, num_frames=n_frames,
                                                     progress=_tick,
                                                     reuse=warm_loop,
-                                                    keep_going=_wanted)
+                                                    keep_going=_wanted,
+                                                    hold=_hold if plain else None)
             if not _wanted():
                 return None     # before the overlays, which are network too
             if not raw_loop:
@@ -7876,30 +7957,34 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     return ([], "Live imagery unavailable right now.")
                 return [_frame(*first, **_overlays([first]))]
             ov = _overlays(raw_loop)
-            # REUSE ONLY WHAT IS STILL TRUE. _frame with no overlays is
-            # exactly what the partial passes already built, so a plain
-            # single-bird loop finishes as a dict lookup instead of 48 more
-            # QImage copies.
+            # REUSE ONLY WHAT IS STILL TRUE.
             #
-            # Not with a second bird, though. A SLIDER fill bird is blended
-            # before its frame reaches _tick, but `built` is also seeded from
-            # the cache-only pass, whose frames were blended out of whatever
-            # mates happened to be on disk -- and a Meteosat fill bird is only
-            # blended IN PLACE after the whole loop lands, while
-            # _qimage_from_array COPIES. Either way a partial-pass frame can be
-            # missing its second bird, and reusing it would ship the primary's
-            # unblended limb.
+            # A frame that came back as its picture (`_hold`) was made from
+            # the finished raster: after its SLIDER mate was blended in, with
+            # no overlay to add. It is the final frame as it stands, one bird
+            # or two -- which is what spares an East+West loop the third full
+            # set of QImages it used to be rebuilt into here.
             #
-            # And never a seed the live pass did not vouch for (see `seeded`):
-            # one still standing is a cache-pass frame, and a frame that did
-            # not come through _tick at all has nothing built for it. Those
-            # few are drawn from the loop's own frames instead.
-            if len(ids) == 1 and not radar_on and not glm_on:
-                frames_out = [built[f[1]]
-                              if f[1] in built and f[1] not in seeded
-                              else _frame(*f, **ov) for f in raw_loop]
-            else:
-                frames_out = [_frame(*f, **ov) for f in raw_loop]
+            # A seed the loop held (its raster already dropped) was vouched
+            # for by the loop itself, and its picture is in `built`.
+            #
+            # A frame still carrying its raster needs drawing unless a plain
+            # single-bird pass already drew exactly it: never a seed the live
+            # pass did not vouch for (see `seeded`), and never with a second
+            # bird, because a Meteosat fill bird is only blended IN PLACE
+            # after the whole loop lands, while _qimage_from_array COPIES, so
+            # a partial-pass picture would ship the primary's unblended limb.
+            frames_out = []
+            for f in raw_loop:
+                if isinstance(f[0], tuple):
+                    frames_out.append(f[0])
+                elif f[0] is None and f[1] in built:
+                    frames_out.append(built[f[1]])
+                elif (plain and len(ids) == 1 and f[1] in built
+                      and f[1] not in seeded):
+                    frames_out.append(built[f[1]])
+                elif f[0] is not None:
+                    frames_out.append(_frame(*f, **ov))
             if frames_out:
                 last = frames_out[-1]
                 self._cache_frame(want, last[0][0][1], last[1], last[2])
