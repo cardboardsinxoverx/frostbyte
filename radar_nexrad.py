@@ -305,15 +305,50 @@ def download_nids(url, fname, icao, code, timeout=60):
     return path
 
 
-def _prune_cache(d, keep=260):
-    """A 200-frame loop plus headroom; beyond that the oldest files go."""
+# A write killed partway (a lane stopped mid-render, a dropped download)
+# leaves its temp file behind, and nothing renames it later. Older than this,
+# nobody is still writing it.
+_STALE_TEMP_S = 10 * 60
+_TEMP_SUFFIXES = ('.part', '.tmp.png')
+
+
+def _prune_cache(d, keep=260, suffix='.nids', protect=()):
+    """A 200-frame loop plus headroom; beyond that the oldest files go.
+
+    `suffix` is what the directory holds: the NIDS dirs keep .nids, the
+    panel dirs keep .png. It used to be .nids everywhere, and the panel
+    dirs hold nothing else, so every panel prune was a no-op and a site
+    left on screen grew its frame cache by a megabyte a scan for good.
+    `protect` names files the caller has just handed out (a replayed loop
+    whose oldest frames were rendered yesterday) and are never removed.
+    Temp files a killed write left behind go once they are stale."""
     try:
-        entries = sorted((os.path.getmtime(os.path.join(d, f)), f)
-                         for f in os.listdir(d) if f.endswith('.nids'))
-        for _, f in entries[:-keep]:
-            os.remove(os.path.join(d, f))
+        names = os.listdir(d)
     except OSError:
-        pass
+        return
+    keepers = {os.path.abspath(p) for p in protect}
+    now = time.time()
+    entries = []
+    for f in names:
+        path = os.path.join(d, f)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue                      # gone already (another lane)
+        if f.endswith(_TEMP_SUFFIXES):
+            if now - mtime > _STALE_TEMP_S:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+            continue
+        if f.endswith(suffix):
+            entries.append((mtime, f))
+    entries.sort()
+    for _, f in entries[:-keep]:
+        path = os.path.join(d, f)
+        if os.path.abspath(path) in keepers:
+            continue
+        with contextlib.suppress(OSError):
+            os.remove(path)
 
 
 def _parse_valid(fname):
@@ -864,14 +899,14 @@ def panel(icao, code, n, wwa=True, counties=True):
     # seconds. The listing above is the one wait they share, because it is
     # what says which scans the loop holds.
     todo = []
-    served = 0
+    served = []
     for fname, url in files:
         valid = _parse_valid(fname)
         out = panel_frame_path(icao, code, valid, bool(wwa))
         if os.path.exists(out) and os.path.getsize(out) > 0:
             _say("PANEL_FRAME", valid.isoformat() if valid else "?",
                  os.path.abspath(out))
-            served += 1
+            served.append(out)
         else:
             todo.append((valid, fname, url, out))
 
@@ -933,10 +968,11 @@ def panel(icao, code, n, wwa=True, counties=True):
             continue
         _say("PANEL_FRAME", valid.isoformat() if valid else "?",
              os.path.abspath(out))
-        served += 1
-    _prune_cache(panel_dir(icao, code))
-    _say("PANEL_DONE", served)
-    return served
+        served.append(out)
+    # The pane holds every frame just spoken, and decodes them lazily.
+    _prune_cache(panel_dir(icao, code), suffix='.png', protect=served)
+    _say("PANEL_DONE", len(served))
+    return len(served)
 
 
 def _panel_window_km(nids_path):
@@ -973,7 +1009,7 @@ def _panel_vwp(icao, n):
         os.replace(tmp, out)
     _say("PANEL_FRAME", newest.isoformat() if newest else "?",
          os.path.abspath(out))
-    _prune_cache(panel_dir(icao, "NVW"))
+    _prune_cache(panel_dir(icao, "NVW"), suffix='.png', protect=(out,))
     _say("PANEL_DONE", 1)
     return 1
 

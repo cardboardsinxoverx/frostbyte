@@ -318,6 +318,66 @@ def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
     assert events[-1] == ("PANEL_DONE", "3")
 
 
+def _files_aged(d, names, start_age_s):
+    """Create `names` in `d`, oldest first, one second apart, ending
+    `start_age_s` seconds ago."""
+    import time
+    now = time.time()
+    out = []
+    for k, name in enumerate(names):
+        p = d / name
+        p.write_bytes(b"x")
+        t = now - start_age_s - (len(names) - k)
+        os.utime(p, (t, t))
+        out.append(str(p))
+    return out
+
+
+def test_the_panel_frame_cache_is_pruned(tmp_path):
+    """The panel dirs hold only PNGs and the prune only ever looked at
+    .nids, so nothing was deleted: a site left on screen grew by about a
+    megabyte a scan, forever, for every product browsed."""
+    pngs = _files_aged(tmp_path, [f"kvwx_n0b_20260917_{k:04d}_w.png"
+                                  for k in range(300)], 60)
+    rn._prune_cache(str(tmp_path), suffix='.png', protect=pngs[:3])
+    left = sorted(os.listdir(tmp_path))
+    # the newest 260 stay, and so do the three the lane just served
+    assert left == sorted(os.path.basename(p) for p in pngs[:3] + pngs[40:])
+
+
+def test_the_prune_sweeps_temp_files_a_killed_write_left(tmp_path):
+    stale = _files_aged(tmp_path, ["a.nids.part", "b.png.tmp.png"], 3600)
+    fresh = _files_aged(tmp_path, ["c.nids.part", "d.png.tmp.png"], 5)
+    kept = _files_aged(tmp_path, ["e.png", "f.nids"], 3600)
+    rn._prune_cache(str(tmp_path))
+    left = set(os.listdir(tmp_path))
+    assert not left & {os.path.basename(p) for p in stale}
+    assert {os.path.basename(p) for p in fresh + kept} <= left
+    # the NIDS default never touches a panel frame
+    rn._prune_cache(str(tmp_path), keep=1)
+    assert "e.png" in os.listdir(tmp_path)
+
+
+def test_a_panel_lane_prunes_its_frame_dir_but_not_the_loop_it_served(
+        monkeypatch, tmp_path):
+    old = _files_aged(tmp_path, [f"kffc_n0b_20260916_{k:04d}_w.png"
+                                 for k in range(300)], 7200)
+    events = _panel_rig(monkeypatch, tmp_path, "KFFC",
+                        scans=["1100", "1105", "1110"],
+                        cached=["1100", "1105"])
+    # the two replayed frames are older than every frame in the dir
+    for hhmm in ("1100", "1105"):
+        valid = rn._parse_valid(f"x_20260917_{hhmm}.nids")
+        path = rn.panel_frame_path("KFFC", "N0B", valid, True)
+        os.utime(path, (1, 1))
+    assert rn.panel("KFFC", "N0B", 3) == 3
+    left = set(os.listdir(tmp_path))
+    assert len(left) <= 263, len(left)
+    assert os.path.basename(old[0]) not in left
+    spoken = [e[2] for e in events if e[0] == "PANEL_FRAME"]
+    assert len(spoken) == 3 and all(os.path.exists(p) for p in spoken)
+
+
 def test_a_lane_with_nothing_to_render_never_asks_for_warnings(
         monkeypatch, tmp_path):
     """Every frame cached: nothing to draw polygons on, so no downloads and
