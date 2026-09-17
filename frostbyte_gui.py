@@ -15286,18 +15286,26 @@ class WeatherLauncherApp(QMainWindow):
     def _reveal_in_file_browser(self, path):
         """Open the OS file browser at `path`'s containing folder, selecting the
         file itself where the platform supports it (Finder -R / Explorer
-        /select / freedesktop ShowItems); otherwise just open the folder."""
+        /select / freedesktop ShowItems); otherwise just open the folder.
+
+        Returns whether a file browser was started, so a caller can say where
+        the file is instead of a button that silently does nothing."""
         path = os.path.abspath(path)
         folder = path if os.path.isdir(path) else os.path.dirname(path)
         is_file = os.path.isfile(path)
         try:
             if sys.platform.startswith("darwin"):
-                subprocess.run(["open", "-R", path] if is_file else ["open", folder])
+                r = subprocess.run(["open", "-R", path] if is_file
+                                   else ["open", folder])
+                return r.returncode == 0
             elif os.name == "nt":
                 if is_file:
+                    # explorer.exe exits 1 even when the window opened, so
+                    # only failing to start it at all counts as a failure.
                     subprocess.run(["explorer", f"/select,{os.path.normpath(path)}"])
                 else:
                     os.startfile(folder)  # type: ignore[attr-defined]
+                return True
             else:
                 # Linux: the freedesktop "show items" call opens the folder with
                 # the file selected in most managers (Nautilus, Dolphin, Nemo…);
@@ -15318,9 +15326,11 @@ class WeatherLauncherApp(QMainWindow):
                     except Exception:
                         revealed = False
                 if not revealed:
-                    subprocess.run(["xdg-open", folder])
+                    return subprocess.run(["xdg-open", folder]).returncode == 0
+                return True
         except Exception as e:
             print(f"[GUI] could not reveal {path}: {e}")
+            return False
 
     def _open_doc(self, path, human_name, hint=None):
         """Open a bundled documentation PDF in the OS viewer. Same cross-platform
@@ -33229,8 +33239,10 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             when = datetime.fromisoformat(newest)
         except (TypeError, ValueError):
             when = None
+        # radar_nexrad: the product folder a Generate from this same page
+        # files into, so one site's radar lives in one place in the tree.
         out = os.path.join(
-            fb_paths.output_dir("nexrad"),
+            fb_paths.output_dir("radar_nexrad"),
             nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
         fps = self._nexrad_fps_value()
         kind = dlg.kind
@@ -33249,10 +33261,23 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             box.addButton(QMessageBox.StandardButton.Close)
             box.exec()
             if box.clickedButton() is open_btn:
-                subprocess.Popen(["xdg-open", os.path.dirname(got)])
+                self._nexrad_open_saved(got)
 
         self._nexrad_save_relay = ntg.run_off_thread(
             self, lambda: nexrad_tools.save_loop(keep, out, kind, fps), _done)
+
+    def _nexrad_open_saved(self, path):
+        """Show a saved loop in the OS file browser (Explorer, Finder, or the
+        desktop's own on Linux), picked out where the platform can. This
+        used to run xdg-open, which does not exist on Windows or macOS, and
+        a button that does nothing reads as a save that went nowhere; where
+        no browser will open, the reader is told where the file is."""
+        if self._reveal_in_file_browser(path):
+            return True
+        self._info("Could not open the folder",
+                   "No file browser could be opened here. The loop is "
+                   f"saved at:\n\n{path}")
+        return False
 
     def _nexrad_product_label(self, code):
         return dict((c, f"{sec.split(':')[0]}")

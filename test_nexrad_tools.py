@@ -146,3 +146,110 @@ def test_the_strip_is_cods_six_buttons_in_cods_order():
     assert [n for n, _b in fired] == ["map", "warnings", "info", "status",
                                       "share", "save"]
     assert all(b is strip.buttons[n] for n, b in fired)
+
+
+# --- where a saved loop goes, and finding it --------------------------------
+def _gui():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import frostbyte_gui
+    return frostbyte_gui
+
+
+def test_a_saved_loop_files_under_the_radar_nexrad_product(monkeypatch,
+                                                         tmp_path):
+    """The pane's save went to output/nexrad/<day>/ while a Generate of the
+    same site from the same page files under output/radar_nexrad/<day>/:
+    one site's radar split across two sibling folders."""
+    import types
+    G = _gui()
+    import fb_paths
+    import fb_nexrad_tools_gui as ntg
+    from PIL import Image
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path))
+    frames = []
+    for i in range(3):
+        p = tmp_path / f"scan{i}.png"
+        Image.new("RGB", (20, 20), "red").save(p)
+        frames.append((f"2026-09-17T00:{10 + i:02d}:00+00:00", str(p)))
+
+    class _Dialog:
+        def __init__(self, parent, loaded):
+            self.kind = "zip"
+            self.frames = types.SimpleNamespace(value=lambda: 2)
+
+        def exec(self):
+            return True
+
+    ran = {}
+    monkeypatch.setattr(ntg, "SaveDialog", _Dialog)
+    monkeypatch.setattr(ntg, "run_off_thread",
+                        lambda owner, work, done: ran.update(work=work))
+    viewer = types.SimpleNamespace(
+        _frames=frames, frame_paths=lambda: [p for _v, p in frames],
+        set_status=lambda text: None)
+    host = types.SimpleNamespace(nexrad_viewer=viewer,
+                                 _nexrad_fps_value=lambda: 8)
+    G.WeatherLauncherApp._nexrad_save(host, "KVWX", "N0B", "KVWX · N0B")
+    out = ran["work"]()
+    assert os.path.dirname(os.path.dirname(out)) == \
+        os.path.join(str(tmp_path), "radar_nexrad"), out
+    assert os.path.basename(out) == "kvwx_n0b_2f_20260917_0012.zip"
+
+
+def test_open_folder_says_where_the_loop_is_when_no_browser_opens():
+    import types
+    G = _gui()
+    said = []
+    host = types.SimpleNamespace(_reveal_in_file_browser=lambda p: False,
+                                 _info=lambda title, msg: said.append(msg))
+    assert G.WeatherLauncherApp._nexrad_open_saved(host, "/x/kvwx.gif") is False
+    assert said and "/x/kvwx.gif" in said[0]
+    host._reveal_in_file_browser = lambda p: True
+    said.clear()
+    assert G.WeatherLauncherApp._nexrad_open_saved(host, "/x/kvwx.gif")
+    assert not said
+
+
+def test_revealing_a_folder_uses_each_platform_s_own_opener(monkeypatch,
+                                                            tmp_path):
+    """Explorer on Windows, open on macOS, xdg-open on Linux -- and a False
+    back when the opener is missing or fails, instead of a print nobody
+    reads."""
+    import subprocess
+    import sys
+    G = _gui()
+    reveal = G.WeatherLauncherApp._reveal_in_file_browser
+    runs = []
+
+    def run(cmd, **kw):
+        runs.append(cmd[0])
+        if plan["missing"]:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, plan["rc"])
+    plan = {"missing": False, "rc": 0}
+    monkeypatch.setattr(subprocess, "run", run)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert reveal(None, str(tmp_path)) is True and runs == ["xdg-open"]
+    plan["rc"] = 4
+    assert reveal(None, str(tmp_path)) is False
+    plan["missing"] = True
+    assert reveal(None, str(tmp_path)) is False
+
+    plan.update(missing=False, rc=0)
+    runs.clear()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert reveal(None, str(tmp_path)) is True and runs == ["open"]
+
+    started = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(os, "startfile", started.append, raising=False)
+    assert reveal(None, str(tmp_path)) is True
+    assert started == [str(tmp_path)]
+
+    def refuse(path):
+        raise OSError("no association")
+    monkeypatch.setattr(os, "startfile", refuse, raising=False)
+    assert reveal(None, str(tmp_path)) is False
+
