@@ -284,16 +284,55 @@ def lanes_running():
     return n
 
 
-def may_start_lane(slots=None):
+# TAKING TURNS. A budget alone decides HOW MANY renders run, not WHOSE turn
+# it is, so the slot went to whichever rota happened to tick first after one
+# freed. The fan rota asks again 1.5 s after each piece lands and the globe
+# rota is never idle; on a machine with one slot the tropical build's once-a-
+# minute tick almost never landed in the gap, and "products should already be
+# made" never happened on the Tropical tab. So a rota that names itself (`who`)
+# and is refused is remembered, and a free slot goes to the rotas refused
+# longest ago first. A rota that has stopped asking -- it found nothing to do,
+# or its switch went off -- is forgotten after WAIT_FORGET_S: half again the
+# longest rota tick (60 s), so a rota still asking is never dropped and one
+# that has stopped holds the queue for a minute and a half at most.
+#
+# A caller that does NOT name itself (a status line reading the budget, a
+# button a person pressed) is answered on the count alone, as before: a click
+# never waits behind the background.
+WAIT_FORGET_S = 90
+_WAITING = {}                # who -> (refused first at, asked last at)
+
+
+def may_start_lane(slots=None, who=None):
     """True if a background rota may start a child right now.
 
     Callers must be able to take no for an answer and try again later; see the
     note above. Returns True on anything unexpected -- a budget that fails
     closed would stop the app building products, which is a worse bug than the
-    one it is guarding against."""
+    one it is guarding against.
+
+    `who` names the rota asking, and makes it take its turn: see TAKING TURNS
+    above. Ask only when there is something to start -- a granted turn that
+    starts nothing is a turn wasted until the next tick."""
     try:
         limit = lane_slots() if slots is None else max(1, int(slots))
-        return lanes_running() < limit
+        free = limit - lanes_running()
     except Exception:
         logging.debug("fb_limits: lane budget unavailable", exc_info=True)
         return True
+    if who is None:
+        return free > 0
+    import time
+    now = time.monotonic()
+    for name, (_first, last) in list(_WAITING.items()):
+        if now - last > WAIT_FORGET_S:
+            _WAITING.pop(name, None)
+    mine = _WAITING.get(who)
+    first = mine[0] if mine else now
+    ahead = sum(1 for name, (since, _last) in _WAITING.items()
+                if name != who and since < first)
+    if free > ahead:
+        _WAITING.pop(who, None)
+        return True
+    _WAITING[who] = (first, now)
+    return False

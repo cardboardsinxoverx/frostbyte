@@ -118,7 +118,7 @@ class Card(QWidget):
     def _error(self, text):
         self.errors.append(text)
 
-    def _fan_tick(self):
+    def _fan_tick(self, asked=False):
         self.ticks += 1
 
 
@@ -499,3 +499,29 @@ def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
         args, _kw = card.served[-1]
         assert bool(args[8]) is filed, \
             f"a {look} loop was {'not ' if filed else ''}filed under the recipe"
+
+
+# ---------------------------------------------------------------------------
+# d3bd2d85 — the fan rota takes its turn at the lane budget
+# ---------------------------------------------------------------------------
+def test_the_fan_rota_asks_for_its_turn_only_with_a_piece_to_build(card,
+                                                                  tmp_path,
+                                                                  monkeypatch):
+    """Rotas take turns for a free slot (fb_limits.may_start_lane(who=)), so
+    a tick that asks and then builds nothing wastes a turn another rota was
+    waiting for; and a person's click is answered on the count alone."""
+    asked, built = [], []
+    monkeypatch.setattr(G, "_may_start_lane",
+                        lambda *a, **k: asked.append(k.get("who")) or True)
+    card._fan_build = lambda spec: built.append(spec)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_seen = (spec["key"], 0.0)          # aimed: already settled
+    W._fan_tick(card)
+    assert asked == ["fan"] and len(built) == 1
+    W._fan_tick(card, asked=True)
+    assert asked == ["fan", None], "a click was queued behind the background"
+    asked.clear()
+    built.clear()
+    _whole_fan(card, tmp_path)
+    W._fan_tick(card)
+    assert not built and not asked, "a tick with nothing to build took a turn"

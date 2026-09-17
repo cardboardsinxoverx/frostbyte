@@ -6808,7 +6808,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         boot_warm = getattr(self._owner, "satrad_warm_running", None)
         if boot_warm is not None and boot_warm():
             return              # the splash's warm is already on it
-        if not _may_start_lane():
+        if not _may_start_lane(who="satellite prewarm"):
             # Filling in the rest of the globe is the most deferrable work in
             # the app: nobody is waiting on it and the tick comes back. If the
             # box is already holding its budget of renders, this is the one
@@ -16619,14 +16619,14 @@ class WeatherLauncherApp(QMainWindow):
                 # stand-in process object, which fb_limits.start_lane
                 # documents as a thing callers may hand it.
                 self._fan_proc = None
-                self._fan_tick()
+                self._fan_tick(asked=True)
             return
         # STRAIGHT AWAY, not on the next turn of the event loop. A click is
         # the one moment a person is watching for something to happen, and
         # the tick only reads the pickers it was just handed.
-        self._fan_tick()
+        self._fan_tick(asked=True)
 
-    def _fan_tick(self):
+    def _fan_tick(self, asked=False):
         """One step of the fan rota. Every gate here is a way of NOT starting
         a build, and each is load-bearing:
 
@@ -16642,6 +16642,12 @@ class WeatherLauncherApp(QMainWindow):
           already warm    — the answer is already on disk
           cooling down    — a recipe that failed sits out rather than winning
                             every slot forever
+
+        The budget is asked LAST, once there is a piece to build, and by name
+        so the rota takes its turn with the others (fb_limits, TAKING TURNS):
+        a turn granted to a tick that then starts nothing is a turn lost.
+        `asked` is a person's click (_fan_aim), which is answered on the
+        count alone rather than queued behind the background.
         """
         if not getattr(self, "fan_prebuild_enabled", False):
             return
@@ -16656,8 +16662,6 @@ class WeatherLauncherApp(QMainWindow):
         # them load automatically. i shouldn't have to tell you this."
         if getattr(self, "_runners", None):
             return                       # the user is running something
-        if not _may_start_lane():
-            return
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
@@ -16683,6 +16687,8 @@ class WeatherLauncherApp(QMainWindow):
         piece = self._fan_next_piece(spec)
         if piece is None:
             return                       # every hour of it is already built
+        if not (_may_start_lane() if asked else _may_start_lane(who="fan")):
+            return
         self._fan_build(piece)
 
     def _fan_next_piece(self, spec):
@@ -16942,7 +16948,7 @@ class WeatherLauncherApp(QMainWindow):
             # booking one would cool down a product that never misbehaved,
             # and the next thing to do is start on what they DID ask for,
             # now: this is the gap the person is watching.
-            self._fan_tick()
+            self._fan_tick(asked=True)
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
             n = cool.get(spec["key"], (0, 0.0))[0] + 1
@@ -17044,6 +17050,12 @@ class WeatherLauncherApp(QMainWindow):
             # page off disk rather than a minutes-long wait.
             self._globe_auto_frames(panel)
             return
+        # THE BUDGET, once there is a product to build. This rota never asked:
+        # it is never idle (45 products against a 45-minute refresh), so on a
+        # one-slot machine it held the slot the tropical build was waiting
+        # for, beside however many other lanes, far past the budget.
+        if not _may_start_lane(who="globe"):
+            return
         out_dir = os.path.join(PREVIEW_ROOT, "globe",
                                datetime.now(timezone.utc).strftime("%Y%m%d"))
         os.makedirs(out_dir, exist_ok=True)
@@ -17093,6 +17105,11 @@ class WeatherLauncherApp(QMainWindow):
         for sub, stamp in want:
             if self._mapwin_globe_frame_path(sub, stamp):
                 continue                             # already on disk
+            # The most deferrable build the globe has: nobody asked for it.
+            # A reader's own step on the rail builds through the same slot
+            # without asking (a click has no tick to come back on).
+            if not _may_start_lane(who="globe"):
+                return
             self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
             return
 
@@ -17348,6 +17365,14 @@ class WeatherLauncherApp(QMainWindow):
         # straight away.
         whole = bool(getattr(self, "_globe_overlay_blob", "")) and not (
             set(want) - set(getattr(self, "_globe_overlay_want", ()) or ()))
+        # THE BUDGET, for the periodic refresh only: a bundle already on
+        # screen, carrying every layer switched on, gone stale by age with the
+        # view where it was. A switch just turned on, a new layer, or a view
+        # the reader has moved is the reader's own ask, and is not queued
+        # behind the background (it has no tick of its own to wait for).
+        if (whole and not self._focus_drifted(box)
+                and not _may_start_lane(who="globe overlays")):
+            return
         if box and not whole:
             box = None
         from PyQt6.QtCore import QProcess
@@ -17748,7 +17773,7 @@ class WeatherLauncherApp(QMainWindow):
                 self._trop_auto_log("everything is current — nothing to build")
             return
         self._trop_auto_idle = False
-        if not _may_start_lane():
+        if not _may_start_lane(who="tropical"):
             # The heartbeat is every 60 s and the ledger is untouched, so this
             # is a deferral, not a skip: the same job is still first in line
             # next tick. Nothing is prepared or banked until it really starts.
