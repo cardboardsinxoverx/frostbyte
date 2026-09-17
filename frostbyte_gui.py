@@ -33180,8 +33180,13 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         prev = self._nexrad_panel_sig
         self._nexrad_panel_sig = sig
         self._nexrad_stop_proc()
+        # The VWP is ONE picture: a time-height wall whose columns already
+        # are the last n volumes, filed under a new name each volume. Kept
+        # to a depth of n, every catch-up added another whole wall beside the
+        # last, and an hour on the page made a "loop" of twelve walls that ▶
+        # flipped through and Save exported. Depth 1 keeps the newest wall.
         viewer.begin(f"{icao} · {self._nexrad_product_label(code)} ({code}) · "
-                     f"last {n} scans", depth=n,
+                     f"last {n} scans", depth=1 if code == "NVW" else n,
                      new_ground=prev is None or prev[:2] != sig[:2])
         viewer.set_fps(self._nexrad_fps_value())
         self._nexrad_spawn(icao, code, n, wwa)
