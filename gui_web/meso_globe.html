@@ -7010,16 +7010,32 @@
     f = Math.max(0, Math.min(1, f));
     var tr = trEl("trtrack"), w = tr.clientWidth || 1;
     trEl("trthumb").style.left = (f * w) + "px";
-    var nowf = span > 0 ? ((SUN.now || SUN.t0) - SUN.t0) / span : 0.5;
+    var built = SUN.now || SUN.t0;
+    var nowf = span > 0 ? (built - SUN.t0) / span : 0.5;
     trEl("trnow").style.left = (Math.max(0, Math.min(1, nowf)) * w) + "px";
-    var dt = Math.round((SUN_T - (SUN.now || SUN.t0)) / 60);
-    var off = dt === 0 ? "now"
+    /* The rail's home is the instant the page was BUILT for, and that is
+       only "now" while the page is fresh. A docked globe waits up to half
+       an hour for its rebuild and a saved copy can be opened a week later,
+       and both went on labelling the build instant "(now)". So the label
+       measures from the build and, once the build is more than
+       TR_FRESH_S off the reader's clock, says so and gives the wall
+       clock beside it -- both times, as the note above promises. */
+    var wall = Date.now() / 1000;
+    var fresh = Math.abs(wall - built) < TR_FRESH_S;
+    var dt = Math.round((SUN_T - built) / 60);
+    var off = dt === 0 ? (fresh ? "now" : "as built")
               : (dt > 0 ? "+" : "−") +
                 Math.floor(Math.abs(dt) / 60) + "h" +
-                (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "");
-    trEl("trlab").textContent = "☀ " + tsUTC(SUN_T) + "  (" + off + ")";
+                (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "") +
+                (fresh ? "" : " from build");
+    trEl("trlab").textContent = "☀ " + tsUTC(SUN_T) + "  (" + off +
+      (fresh ? "" : " · now " + tsUTC(wall)) + ")";
+    trEl("trnowb").textContent = fresh ? "now" : "built";
     trDayStrip();
   }
+  /* how far the build may sit from the wall clock and still be "now":
+     ten minutes of terminator is two and a half degrees */
+  var TR_FRESH_S = 600;
   /* The rail's own daylight strip: the Sun's altitude across the window
      AT THE POINT THE MAP IS CENTRED ON, as a gradient behind the thumb.
      It answers "where in this window is it dark HERE" without dragging
@@ -7090,6 +7106,10 @@
        redraws it -- keyed, so a spin that stays over the same degree
        costs one string compare */
     window.addEventListener("resize", function () { timeRailSync(); });
+    /* ...and the label ages with the page: a globe left open past its
+       rebuild stops calling its build instant "now" without being
+       touched */
+    setInterval(function () { if (SUN) timeRailSync(); }, 60000);
   })();
 
   function draw() {
