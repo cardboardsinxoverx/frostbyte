@@ -301,7 +301,7 @@ def test_build_says_only_what_the_rota_will_do(host, tmp_path, monkeypatch):
     owner._fan_spec = {"key": "other", "label": "500 mb Vorticity"}
     mb.apply_event({"kind": "build"})
     st = mb.payload()["status"]
-    assert "starting" not in st and "500 mb Vorticity" in st and "again" in st, st
+    assert st == "starting on this product…"
     owner._fan_proc = owner._fan_spec = None
     mb.apply_event({"kind": "build"})
     st = mb.payload()["status"]
@@ -1229,3 +1229,23 @@ def test_a_page_that_recovered_starts_its_count_afresh(host, app, monkeypatch):
         mb._reload_page()
     assert waits == [10, 60], waits
     assert mb._gave_up, "crashes faster than the page can settle never gave up"
+
+
+def test_save_hour_routes_to_preview_tab(host, tmp_path):
+    """Saving an hour from the model page copies the frame to the output folder
+    and routes it directly to the Preview tab."""
+    owner, mb = host
+    frame = tmp_path / "frame_012.png"
+    frame.write_bytes(b"PNG...")
+    mb._frames = {12: str(frame)}
+    dest_path = tmp_path / "out_012.png"
+    dest_path.write_bytes(b"PNG...")
+
+    saved_pop = []
+    owner._keep_anim_frame = lambda path, label: str(dest_path)
+    owner._open_product_popup = lambda paths, title: saved_pop.append((paths, title))
+
+    mb._save_hour(12)
+    assert len(saved_pop) == 1
+    assert saved_pop[0][0] == [str(dest_path)]
+    assert "F012" in saved_pop[0][1]

@@ -8166,14 +8166,14 @@
     if (!r0.height) return 0;
     var sy = cv.height / r0.height;
     var most = 0;
-    var ids = ["animbar", "hud"];
+    var ids = ["animbar", "hud", "timerail"];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
       if (!el) continue;
       /* display:none plates measure 0x0, so the height test covers both */
       var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       if (!r || !r.height) continue;
-      most = Math.max(most, r.height * sy);
+      most = Math.max(most, (r0.bottom - r.top) * sy);
     }
     return most;
   }
@@ -8183,7 +8183,6 @@
      an export keeps it. */
   function drawWatermark() {
     if (typeof PRINTING !== "undefined" && PRINTING) return;
-    if (!(OV && OV.sat && OV.sat.opaque && LY.sat)) return;
     ctx.save();
     ctx.globalAlpha = 0.32;
     /* 15 CSS px, whatever the device ratio. A flat 15 canvas px is 15 CSS

@@ -342,15 +342,26 @@ def make_proxy(png_path, width=PROXY_WIDTH, quality=PROXY_QUALITY):
 def make_proxies(paths, width=PROXY_WIDTH, quality=PROXY_QUALITY, say=None):
     """Proxies for every frame that lacks one. `say` (optional) is told each
     path as it lands — the CLI prints "PROXY <path>" lines the host reads."""
+    todo = [p for p in paths if not has_proxy(p)]
+    if not todo:
+        return []
     made = []
-    for p in paths:
-        if has_proxy(p):
-            continue
+    import concurrent.futures
+    def _worker(p):
         out = make_proxy(p, width, quality)
-        if out:
-            made.append(out)
-            if say:
+        if out and say:
+            try:
                 say(out)
+            except Exception:
+                pass
+        return out
+
+    max_workers = min(len(todo), max(2, os.cpu_count() or 4))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        results = ex.map(_worker, todo)
+        for r in results:
+            if r:
+                made.append(r)
     return made
 
 

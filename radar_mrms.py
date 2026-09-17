@@ -52,9 +52,10 @@ import matplotlib.patches as mpatches
 import matplotlib.patheffects as pe
 from matplotlib.cm import ScalarMappable
 try:
-    from fb_watermark import draw_dynamic_background
-except Exception:
+    from fb_watermark import draw_dynamic_background, draw_map_watermark
+except Exception:                                          # pragma: no cover
     draw_dynamic_background = None
+    draw_map_watermark = None
 from matplotlib.colors import (ListedColormap, BoundaryNorm,
                                LinearSegmentedColormap, Normalize)
 import cartopy.crs as ccrs
@@ -1334,6 +1335,8 @@ def render_from_grib(grib_path, region, out_path, valid, product=DEFAULT_PRODUCT
     os.makedirs(os.path.dirname(out_path) or '.', exist_ok=True)
     if draw_dynamic_background:
         draw_dynamic_background(fig, panels=None)
+    if draw_map_watermark:
+        draw_map_watermark(ax)
     # Save with the figure's OWN facecolor (draw_dynamic_background retones it to
     # the texture's dark vignette edge, '#171b26') so nothing outside the texture
     # is bare black. pad_inches=0 is the key: any pad is drawn OUTSIDE the

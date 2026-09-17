@@ -4249,6 +4249,88 @@ class PopsOut:
         self.show()
 
 
+    def screenshot(self):
+        """Capture the globe on screen and send it to the product window.
+
+        The pixels come from the PAGE (fbExportPNG), not from grabbing the
+        widget: a QWebEngineView renders through its own compositor, and a
+        nested one grabs back blank white on at least one platform here
+        (fb_mapwin's _keep_globe_preview carries the long version). The
+        page also knows its own title, which is the caption — asked for in
+        the same trip, because a second round trip to the page for two
+        strings is a second chance to race a reload.
+
+        A seeded or older page on disk may have no exporter in it, so the
+        widget grab stays as the fallback, checked for blankness."""
+        page = self._view.page()
+        run = getattr(page, "runJavaScript", None)
+        if not callable(run):
+            self._shot_captured(None, None)
+            return
+        self._set_status("capturing the globe…")
+        run("JSON.stringify({"
+            "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
+            "title: ((document.getElementById('title')||{}).textContent||''),"
+            "sub: ((document.getElementById('sub')||{}).textContent||'')})",
+            self._shot_reply)
+
+    def _shot_reply(self, blob):
+        """Unpack what the page sent back. A page that answered with
+        anything but our JSON still gets a capture — off the widget grab —
+        so a viewer too old to carry the exporter is not a dead button."""
+        got = {}
+        if isinstance(blob, str) and blob.startswith("{"):
+            try:
+                got = json.loads(blob) or {}
+            except ValueError:
+                got = {}
+        self._shot_captured(got.get("png"),
+                            (got.get("title"), got.get("sub")))
+
+    def _shot_captured(self, data_url, caption):
+        """The page handed its pixels back (or did not, and the widget grab
+        gets its turn). Runs from runJavaScript's callback, so every way out
+        of here has to report — there is no caller left to."""
+        pm = None
+        if isinstance(data_url, str) and "," in data_url:
+            raw = QByteArray.fromBase64(
+                data_url.split(",", 1)[1].encode("ascii"))
+            got = QPixmap()
+            if got.loadFromData(raw, "PNG") and not got.isNull():
+                pm = got
+        if pm is None:
+            got = self._view.grab()
+            if got is not None and not got.isNull() and not _blank_capture(got):
+                pm = got
+        if pm is None:
+            self._set_status("could not capture the globe — nothing was saved")
+            return
+        title, sub = caption if caption else (None, None)
+        label = (title or "Tropical Systems").strip()
+        # The page's subtitle is the caption -- it carries the advisory time,
+        # which is what dates the picture. A page that had none is captioned
+        # with the moment it was taken instead, NOT with the status line: by
+        # here that reads "capturing the globe…", which is not a where.
+        where = ((sub or "").strip()
+                 or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
+        keep = getattr(self._owner, "_keep_globe_capture", None)
+        if not callable(keep):
+            self._set_status("nowhere to save the screenshot into")
+            return
+        # product="globe": the interactive page this is a picture OF is
+        # already filed under globe/<YYYYMMDD>/, and the capture belongs
+        # beside it rather than in the mesoanalysis tree.
+        path = keep(pm, label, where, product="globe")
+        if path:
+            self._set_status(f"📸 sent to the Preview tab — {label}")
+            route = getattr(self._owner, "_route_preview_batch", None)
+            if callable(route):
+                route([path], label)
+        else:
+            self._set_status("could not save the screenshot")
+
+
+
 class HtmlWindow(QDialog):
     """In-app browser pane (QWebEngineView) for local HTML/JS content — Weather
     School and the interactive regional/specialty product outputs. Non-modal so
@@ -4966,25 +5048,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._status.setObjectName("Muted")
         bar.addWidget(self._status)
         bar.addStretch(1)
-        # The mesoanalysis globe's capture, on the tropical one. Leftmost of
-        # the three because it acts on WHAT IS ON SCREEN NOW, which Refresh
-        # is about to replace.
-        self._shot_btn = QPushButton("\U0001f4f8 Screenshot")
-        self._shot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._shot_btn.setToolTip(
-            "Keep the globe exactly as it stands \u2014 this camera angle, these "
-            "layers, these systems \u2014 as a picture, and send it to the "
-            "Preview tab, where \U0001f4be Save files it in your output "
-            "folder.\n"
-            "A SCREENSHOT, not a rendered product: the pixels already in "
-            "front of you, plus the page's own title card and category key. "
-            "Instant, and it asks no feed for anything. The Mesoanalysis "
-            "Saved-look dropdown (Broadcast / Minimal) restyles files an "
-            "ENGINE draws and has no say over this.\n"
-            "The interactive page itself is a different keep \u2014 it is already "
-            "filed under globe/ by the build.")
-        self._shot_btn.clicked.connect(self.screenshot)
-        bar.addWidget(self._shot_btn)
+
         # THE PAGE IS A PREVIEW UNTIL IT IS SAVED, and this window had no
         # way to say so. The globe is built into the preview scratch like
         # every other page, so the 3-day sweep takes it -- and the only save
@@ -4995,15 +5059,18 @@ class StormGlobeWindow(QWidget, PopsOut):
         self._bar = ProductBar(
             bar,
             on_now=lambda: self.rebuild(force=True),
-            on_save=self._keep_clicked,
+            on_save=self.screenshot,
             on_enlarge=self.toggle_popout,
             now_tip=("Re-ask both feeds and rebuild every track, forecast "
                      "and field. The advisories move on a six-hourly cycle, "
                      "so this is worth a click after a synoptic hour and "
                      "rarely between them."),
-            save_tip=("The page itself, still spinnable — not the "
-                      "\U0001f4f8 Screenshot beside it, which files a "
-                      "picture of this camera angle."))
+            save_tip=("Keep the globe exactly as it stands \u2014 this camera angle, these "
+                      "layers, these systems \u2014 as a picture, and send it to the "
+                      "Preview tab, where \U0001f4be Save files it in your output "
+                      "folder.\n"
+                      "A SCREENSHOT, not a rendered product: the pixels already in "
+                      "front of you, plus the page's own title card and category key."))
         self._bar.set_saved(False, False)
         lay.addLayout(bar)
 
@@ -5047,15 +5114,6 @@ class StormGlobeWindow(QWidget, PopsOut):
     # which does the same trip for the mesoanalysis pane.
     def _pop_title(self):
         return "The storm globe"
-
-    # -- keeping the page ---------------------------------------------------
-    def _keep_clicked(self):
-        """Promote the globe out of the preview scratch and into the tree."""
-        if keep_to_output(self._owner, self._path,
-                          self._status.setText) is None:
-            return
-        self._kept = True
-        self._sync_keep()
 
     def _sync_keep(self):
         """A REBUILD IS A NEW DOCUMENT: the file on disk has been overwritten
@@ -5337,81 +5395,6 @@ class StormGlobeWindow(QWidget, PopsOut):
     # live storm globe has no engine to re-run — its build is an HTML page,
     # not a plate. So this is the one thing the button can honestly be, and
     # it says so on its face: a screenshot.
-
-    def screenshot(self):
-        """Capture the globe on screen and send it to the product window.
-
-        The pixels come from the PAGE (fbExportPNG), not from grabbing the
-        widget: a QWebEngineView renders through its own compositor, and a
-        nested one grabs back blank white on at least one platform here
-        (fb_mapwin's _keep_globe_preview carries the long version). The
-        page also knows its own title, which is the caption — asked for in
-        the same trip, because a second round trip to the page for two
-        strings is a second chance to race a reload.
-
-        A seeded or older page on disk may have no exporter in it, so the
-        widget grab stays as the fallback, checked for blankness."""
-        page = self._view.page()
-        run = getattr(page, "runJavaScript", None)
-        if not callable(run):
-            self._shot_captured(None, None)
-            return
-        self._set_status("capturing the globe…")
-        run("JSON.stringify({"
-            "png: (window.fbExportPNG ? window.fbExportPNG() : null),"
-            "title: ((document.getElementById('title')||{}).textContent||''),"
-            "sub: ((document.getElementById('sub')||{}).textContent||'')})",
-            self._shot_reply)
-
-    def _shot_reply(self, blob):
-        """Unpack what the page sent back. A page that answered with
-        anything but our JSON still gets a capture — off the widget grab —
-        so a viewer too old to carry the exporter is not a dead button."""
-        got = {}
-        if isinstance(blob, str) and blob.startswith("{"):
-            try:
-                got = json.loads(blob) or {}
-            except ValueError:
-                got = {}
-        self._shot_captured(got.get("png"),
-                            (got.get("title"), got.get("sub")))
-
-    def _shot_captured(self, data_url, caption):
-        """The page handed its pixels back (or did not, and the widget grab
-        gets its turn). Runs from runJavaScript's callback, so every way out
-        of here has to report — there is no caller left to."""
-        pm = None
-        if isinstance(data_url, str) and "," in data_url:
-            raw = QByteArray.fromBase64(
-                data_url.split(",", 1)[1].encode("ascii"))
-            got = QPixmap()
-            if got.loadFromData(raw, "PNG") and not got.isNull():
-                pm = got
-        if pm is None:
-            got = self._view.grab()
-            if got is not None and not got.isNull() and not _blank_capture(got):
-                pm = got
-        if pm is None:
-            self._set_status("could not capture the globe — nothing was saved")
-            return
-        title, sub = caption if caption else (None, None)
-        label = (title or "Tropical Systems").strip()
-        # The page's subtitle is the caption -- it carries the advisory time,
-        # which is what dates the picture. A page that had none is captioned
-        # with the moment it was taken instead, NOT with the status line: by
-        # here that reads "capturing the globe…", which is not a where.
-        where = ((sub or "").strip()
-                 or datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"))
-        keep = getattr(self._owner, "_keep_globe_capture", None)
-        if not callable(keep):
-            self._set_status("nowhere to save the screenshot into")
-            return
-        # product="globe": the interactive page this is a picture OF is
-        # already filed under globe/<YYYYMMDD>/, and the capture belongs
-        # beside it rather than in the mesoanalysis tree.
-        path = keep(pm, label, where, product="globe")
-        self._set_status(f"📸 sent to the Preview tab — {label}"
-                         if path else "could not save the screenshot")
 
     def _load_done(self, ok):
         # Whatever the outcome: the load is OVER, and a page that failed is
@@ -5752,6 +5735,11 @@ class SpaceViewPanel(QWidget, PopsOut):
                     pass
         if kept is None:
             return
+        route = getattr(self._owner, "_route_preview_batch", None)
+        if callable(route):
+            spec = self.PAGES.get(self._kind, {})
+            title = spec.get("title", "Space & Astro")
+            route([kept], title)
         self._kept.add(self._kind)
         self._sync_keep()
 
@@ -6498,8 +6486,12 @@ class SatRadGlobePanel(QWidget, PopsOut):
             self.status.setText("nothing to save yet — the sky has not "
                                 "arrived")
             return
-        if keep_to_output(self._owner, path, self.status.setText) is None:
+        dst = keep_to_output(self._owner, path, self.status.setText)
+        if dst is None:
             return
+        route = getattr(self._owner, "_route_preview_batch", None)
+        if callable(route):
+            route([dst], "Satellite & Radar Globe")
         self._kept = True
         self._sync_keep()
 
@@ -7558,7 +7550,9 @@ class SatRadGlobePanel(QWidget, PopsOut):
         # reader is waiting on.
         self._run_js(
             "JSON.stringify({pick: window.FB_TAKE_SECTOR ? "
-            "(window.FB_TAKE_SECTOR() || null) : null, on: !!(window.FB_LAYER "
+            "(window.FB_TAKE_SECTOR() || null) : null, "
+            "storm_pick: window.FB_TAKE_PICK ? (window.FB_TAKE_PICK() || null) : null, "
+            "on: !!(window.FB_LAYER "
             "&& window.FB_LAYER().sectors), play: !!(window.FB_TAKE_PLAY "
             "&& window.FB_TAKE_PLAY()), loop: window.FB_LOOP_STATE ? "
             "window.FB_LOOP_STATE() : null})", self._sector_picked)
@@ -7577,6 +7571,16 @@ class SatRadGlobePanel(QWidget, PopsOut):
             rec = json.loads(text or "null") or {}
         except (TypeError, ValueError):
             return
+        
+        storm_pick = rec.get("storm_pick")
+        if isinstance(storm_pick, dict):
+            sid = str(storm_pick.get("id") or "")
+            if sid:
+                # Delegate storm picking to the launcher
+                app = self.window()
+                if hasattr(app, "_apply_active_storm"):
+                    app._apply_active_storm(sid, str(storm_pick.get("name") or ""))
+
         loop = rec.get("loop")
         self._loop_page = loop if isinstance(loop, dict) else None
         self._loop_status()
@@ -15357,9 +15361,9 @@ class WeatherLauncherApp(QMainWindow):
 
         def _done(failed):
             self._scratch_clear_btn.setEnabled(True)
-            # A slide whose file just went away loses its 💾 Save button rather
-            # than offering a copy that would fail.
-            self._sync_product_window()
+            fn = getattr(self, "_sync_product_window", None)
+            if callable(fn):
+                fn()
             # The model page draws fan frames that live in the scratch; told
             # now, its grid goes dark for the hours that are gone instead of
             # waiting on a refresh that, with the rota off, may never come.
@@ -16619,7 +16623,7 @@ class WeatherLauncherApp(QMainWindow):
             + ("just now" if mins < 2 else f"{mins} min ago")
             + ", no render and no MP4. Scrub it and keep the hour you want.")
 
-    def _fan_aim(self):
+    def _fan_aim(self, force=False):
         """Point the rota at what is ON SCREEN, now.
 
         THE RULE THIS IMPLEMENTS is one this app already keeps twice — the
@@ -16637,8 +16641,6 @@ class WeatherLauncherApp(QMainWindow):
         build in flight for a DIFFERENT product is killed, because it is no
         longer what anyone is looking at; the pieces it already filed keep
         (they file as they land), and only the piece in progress is lost."""
-        if not getattr(self, "fan_prebuild_enabled", False):
-            return
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
@@ -16660,10 +16662,8 @@ class WeatherLauncherApp(QMainWindow):
                 self._fan_proc = None
                 self._fan_tick(asked=True)
             return
-        # STRAIGHT AWAY, not on the next turn of the event loop. A click is
-        # the one moment a person is watching for something to happen, and
-        # the tick only reads the pickers it was just handed.
-        self._fan_tick(asked=True)
+        if getattr(self, "fan_prebuild_enabled", False) or force:
+            self._fan_tick(asked=True)
 
     def _fan_tick(self, asked=False):
         """One step of the fan rota. Every gate here is a way of NOT starting
@@ -16688,7 +16688,7 @@ class WeatherLauncherApp(QMainWindow):
         `asked` is a person's click (_fan_aim), which is answered on the
         count alone rather than queued behind the background.
         """
-        if not getattr(self, "fan_prebuild_enabled", False):
+        if not getattr(self, "fan_prebuild_enabled", False) and not asked:
             return
         if getattr(self, "_fan_proc", None) is not None:
             return
@@ -16997,7 +16997,7 @@ class WeatherLauncherApp(QMainWindow):
             # back on is about to ask for), and the next thing to do is start
             # on what they DID ask for, now: this is the gap the person is
             # watching. The tick is a no-op while the switch is off.
-            self._fan_tick(asked=True)
+            self._fan_tick(asked=aimed_away)
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
             n = cool.get(spec["key"], (0, 0.0))[0] + 1
@@ -19728,9 +19728,11 @@ class WeatherLauncherApp(QMainWindow):
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
-                            "Column Smoke (HRRR)",
-                            "Surface Visibility & Fog",
-                            "Cloud Ceiling & Flight Category"]
+                            "Column Smoke (HRRR)"]
+                groups["Aviation Wx"] = [
+                    "Surface Visibility & Fog",
+                    "Cloud Ceiling & Flight Category"
+                ]
                 groups["Outlooks"] = list(OUTLOOK_ITEMS)
                 # NWS Watches/Warnings/Advisories + SPC watches (weather_maps.py
                 # wwa) and the dedicated Mesoscale Discussions chart -- SPC MCDs +
@@ -19776,10 +19778,16 @@ class WeatherLauncherApp(QMainWindow):
                 severe += SHEAR_ITEMS
                 surface += ["Dust / Blowing Dust", "Haboob Potential",
                             "Near-Surface Smoke (HRRR)",
-                            "Column Smoke (HRRR)",
-                            "Surface Visibility & Fog",
-                            "Cloud Ceiling & Flight Category"]
+                            "Column Smoke (HRRR)"]
                 groups["Precip & Clouds"] = list(PRECIP_ITEMS)
+                groups["Winter Wx"] = [
+                    "MSLP / Thickness / Precip",
+                    "850 mb Frontogenesis",
+                ]
+                groups["Aviation Wx"] = [
+                    "Surface Visibility & Fog",
+                    "Cloud Ceiling & Flight Category",
+                ]
             if region == "MIDEAST":
                 surface.append("Dust / Shamal Potential")
             groups["Upper Air"] = _by_level(upper)
@@ -20326,7 +20334,7 @@ class WeatherLauncherApp(QMainWindow):
         # SPC mesoscale sector zoom — forecast_maps.py --sector rides the
         # same wm engine state as the analysis row's combo. CONUS-only
         # (grayed out elsewhere; the OCONUS scripts have no sectors).
-        self.fcst_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=78)
+        self.fcst_sector = _combo(list(self._CONUS_SECTORS), "CONUS", width=150)
         self.fcst_sector.setToolTip("SPC mesoscale sector zoom "
                                     "(CONUS forecasts only)")
         top.addWidget(self.fcst_sector)
@@ -21817,6 +21825,11 @@ class WeatherLauncherApp(QMainWindow):
                     "Mesoscale Floater 1": "east_meso1", "Mesoscale Floater 2": "east_meso2",
                     "Northern Hemisphere": "northern_hemisphere",
                     "Southern Hemisphere": "southern_hemisphere",
+                    "South America": "south_america",
+                    "North Atlantic Ocean": "north_atlantic",
+                    "South Atlantic Ocean": "south_atlantic",
+                    "Tropical Atlantic": "tropical_atlantic",
+                    "SE Pacific Ocean": "se_pacific",
                     "Northeast US": "northeast", "Southeast US": "southeast",
                     "Gulf Coast": "gulfcoast", "Florida": "florida", "Texas": "texas",
                     "North GA + North AL": "north_ga_al",
@@ -21860,6 +21873,7 @@ class WeatherLauncherApp(QMainWindow):
                     "Desert Southwest": "west_desertsw",
                     "Hawaii": "west_hawaii",
                     "Eastern Pacific": "west_epac",
+                    "South Pacific Ocean": "west_spac",
                     "Alaska": "west_alaska",
                     # Canada — GOES-West single-bird, native-res full-disk crops.
                     # West sits at 137°W, so it's the SHARP option for the western
@@ -23944,12 +23958,33 @@ class WeatherLauncherApp(QMainWindow):
         "torn1", "torn2", "hail1", "hail2", "wind1", "wind2", "prob3",
         "cpc610t", "cpc610p", "cpc814t", "cpc814p"})
 
-    # SPC mesoanalysis sector zooms (weather_maps.py --sector). Labels follow
-    # SPC's own nav tabs; "CONUS" = full domain (no flag passed).
     _CONUS_SECTORS = {
-        "CONUS": None, "NW": "nw", "SW": "sw", "GB": "gb",
+        "CONUS": None,
+        "NW": "nw", "SW": "sw", "GB": "gb",
         "N Plns": "nplains", "C Plns": "cplains", "S Plns": "splains",
         "MW": "mw", "GL": "gl", "NE": "ne", "E Cntrl": "ec", "SE": "se",
+        "SPC: Pacific Northwest": "nw",
+        "SPC: Southwest": "sw",
+        "SPC: Great Basin": "gb",
+        "SPC: Northern Plains": "nplains",
+        "SPC: Central Plains": "cplains",
+        "SPC: Southern Plains": "splains",
+        "SPC: Midwest": "mw",
+        "SPC: Great Lakes": "gl",
+        "SPC: Northeast": "ne",
+        "SPC: East Central": "ec",
+        "SPC: Southeast": "se",
+        "Pacific Northwest": "nw",
+        "Southwest": "sw",
+        "Great Basin": "gb",
+        "Northern Plains": "nplains",
+        "Central Plains": "cplains",
+        "Southern Plains": "splains",
+        "Midwest": "mw",
+        "Great Lakes": "gl",
+        "Northeast": "ne",
+        "East Central": "ec",
+        "Southeast": "se",
     }
 
     def _maybe_itcz(self, cmd, subcommand):
@@ -24559,7 +24594,8 @@ class WeatherLauncherApp(QMainWindow):
         critical dialog arriving some minutes later over whatever the reader
         is doing."""
         model_map = {"GFS": "gfs", "NAM": "nam", "NAM 3km": "nam3k",
-                     "HRRR": "hrrr", "ECMWF": "ecmwf"}
+                     "HRRR": "hrrr", "ECMWF": "ecmwf",
+                     "GEFS Ensemble": "gefs", "CFS": "cfs"}
         model = model_map.get(self.fcst_model.currentText(), "gfs")
         page = getattr(self, "model_browser", None)
         script_name = SCRIPT_FILES.get("fcst_maps")
@@ -30643,6 +30679,7 @@ class WeatherLauncherApp(QMainWindow):
         self._wire_storm_validation(self.meso_storm)
         self._wire_storm_validation(self.tcdiag_storm)
         self._wire_storm_validation(self.tcdisc_storm, allow_name=True)
+        self._wire_storm_sync()
 
         trop.addWidget(_section_header(
             "Basin Environment",
@@ -31744,9 +31781,17 @@ class WeatherLauncherApp(QMainWindow):
                 return
             nhc, nrl, errs = result["nhc"], result["nrl"], result["errs"]
             if not nhc and not nrl:
-                if errs:
+                if len(errs) >= 2:
+                    # Both feeds errored — a real connectivity problem.
                     self._error("Could not reach either storm feed.\n\n"
                                 + "\n".join(errs))
+                elif errs:
+                    # One feed errored but the other was reachable and empty —
+                    # most likely a quiet basin rather than a total outage.
+                    self._info("No active storms",
+                               "No active storms found. One feed was "
+                               "unreachable but the other reported no "
+                               "current systems.\n\n" + "\n".join(errs))
                 else:
                     self._info("No active storms",
                                "Neither NHC nor the NRL worldwide feed has "
@@ -32091,6 +32136,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         """Aim every per-storm row at `sid` (a full ATCF id, AL052026)."""
         for entry in (self.trop_storm_id, self.meso_storm, self.tcdiag_storm):
             entry.setText(sid)
+        self.sat_storm.setCurrentText(sid)
         if self.tcace_product.currentText().startswith("Storm"):
             # ACE row only when it's already in Storm mode — in season mode
             # the box holds a basin, not a storm id.
@@ -32142,6 +32188,19 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                            + ("\nAn active storm's name works too."
                               if allow_name else ""))
         entry.textChanged.connect(_check)
+
+    def _wire_storm_sync(self):
+        """Sync manually typed storm IDs to all other storm input fields."""
+        def sync_from(sender):
+            text = sender.text().strip().upper()
+            if not text:
+                return
+            if not self._normalize_storm_id(text)[0] and not re.fullmatch(r"[A-Z]{2}\d{1,6}", text) and not re.fullmatch(r"[A-Za-z][A-Za-z\- ]*", text):
+                 return
+            self._apply_active_storm(text)
+            
+        for entry in (self.trop_storm_id, self.meso_storm, self.tcdiag_storm, self.tcdisc_storm, self.recon_storm):
+            entry.editingFinished.connect(lambda e=entry: sync_from(e))
 
     def _wire_date_entry(self, entry, fmt):
         """Friendly date entry: while typing, a parseable value tints good

@@ -54,7 +54,9 @@ def _no_cartopy(monkeypatch):
     """The basemap under the drape is not what these tests are about, and a
     cold cache would render it with cartopy on a background thread."""
     def _fake(path, extent, ppd, lines=False):
-        im = QImage(8, 8, QImage.Format.Format_ARGB32)
+        w = max(64, int(round((extent[1] - extent[0]) * ppd)))
+        h = max(64, int(round((extent[3] - extent[2]) * ppd)))
+        im = QImage(w, h, QImage.Format.Format_ARGB32)
         im.fill(QColor(0, 0, 0, 0) if lines else QColor("#123456"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         im.save(path, "PNG")

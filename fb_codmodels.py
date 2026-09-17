@@ -89,7 +89,8 @@ RAIL_W = 250
 MODEL_GROUPS = (
     ("Short Range", ("HRRR", "NAM 3km")),
     ("Medium Range", ("NAM",)),
-    ("Long Range", ("GFS", "ECMWF")),
+    ("Long Range", ("GFS", "ECMWF", "GEFS Ensemble")),
+    ("Climate", ("CFS",)),
     ("Blend", ("FrostByte Blend",)),
 )
 
@@ -388,6 +389,42 @@ class ModelBrowser(QWidget):
             pass
         return "idle", "The rota builds the missing hours in the background; ↻ Build starts the next piece now."
 
+    def _find_analysis_frames(self):
+        """Find the newest built analysis image or frame for the CURRENT product & region."""
+        import glob
+        import os
+        owner = self._owner
+        _g, type_cb, _run = self._row()
+        product = type_cb.currentText() if type_cb is not None else ""
+        if not product:
+            return {}
+
+        cmd_map = getattr(owner, "_ANALYSIS_CMD", {}) or {}
+        subcommand = dict(cmd_map).get(product, product)
+        if subcommand == "Surface Analysis (MSLP)":
+            subcommand = "mslp"
+
+        try:
+            from fb_paths import CACHE_DIR, OUTPUT_DIR
+            preview_root = os.path.join(CACHE_DIR, "preview")
+            stem = str(subcommand).lower().replace(" ", "_").replace("(", "").replace(")", "")
+            pats = [
+                os.path.join(preview_root, "mesoanalysis", "*", f"*{stem}*.png"),
+                os.path.join(preview_root, "*", "*", f"*{stem}*.png"),
+                os.path.join(OUTPUT_DIR, "*", f"*{stem}*.png"),
+            ]
+            cands = [p for pat in pats for p in glob.glob(pat) if os.path.exists(p)]
+            if cands:
+                best = max(cands, key=os.path.getmtime)
+                return {0: best}
+        except Exception:
+            pass
+        return {}
+
+    def _auto_generate_analysis(self):
+        if self._mode == "Analysis" and not self._frames:
+            self._generate(what="analysis")
+
     def payload(self):
         """The page's whole state, as one dict. Cheap enough to build on any
         change — the only filesystem work is one index read, a header read
@@ -396,22 +433,21 @@ class ModelBrowser(QWidget):
         owner = self._owner
         self._region_label = self._region_from_card()
         spec, why = self._spec() if self._mode == "Forecast" else (None, "")
-        hours = self._hours(spec)
-        warm = self._fan(spec) if self._mode == "Forecast" else None
-        hset = set(hours)
-        # EXACT, not zipped. The index is hour -> frame now, because the rota
-        # builds a long fan in pieces and pairing a sorted filename list with
-        # a wanted-hour list only works while they are the same length.
-        self._frames = {h: p for h, p in (warm or {}).get("hours", {}).items()
-                        if h in hset}
-        # HOURS THIS MODEL DOES NOT POST. Ask NAM for F37 and it answers with
-        # F36: past F36 the ladder is three-hourly, not hourly. Those squares
-        # can never light, so they say so instead of sitting dim next to the
-        # ones that are merely still rendering — and they come out of the
-        # denominator, or the count could never reach its own total.
-        self._skip = set((warm or {}).get("skip") or ()) & hset
-        if self._hour not in self._frames:
-            self._hour = next(iter(sorted(self._frames)), None)
+        if self._mode == "Forecast":
+            hours = self._hours(spec)
+            warm = self._fan(spec)
+            hset = set(hours)
+            self._frames = {h: p for h, p in (warm or {}).get("hours", {}).items()
+                            if h in hset}
+            self._skip = set((warm or {}).get("skip") or ()) & hset
+            if self._hour not in self._frames:
+                self._hour = next(iter(sorted(self._frames)), None)
+        else:
+            hours = []
+            self._skip = set()
+            self._hour = 0
+            self._frames = self._find_analysis_frames()
+            warm = None
         built = {str(h): fb_model_web.frame_url(p)
                  for h, p in sorted(self._frames.items())}
         geo_, run_stamp = None, ""
@@ -483,7 +519,8 @@ class ModelBrowser(QWidget):
                        "fhr": (fhr.text() if fhr is not None else "")},
             "empty": ("No hour of this fan is built yet — ↻ Build renders "
                       "the missing hours in the background, and the squares "
-                      "light up as they land."),
+                      "light up as they land." if self._mode == "Forecast"
+                      else f"Loading {product} analysis data..."),
             "status": self._status, "status_seq": self._status_seq,
         }
         return state
@@ -524,8 +561,9 @@ class ModelBrowser(QWidget):
         n, total = len(self._frames), len(state["hours"]) - len(self._skip)
         if self._mode != "Forecast":
             self.stage.setText(
-                f"{state['product']}\n\nAnalysis products are made, not "
-                "browsed — press Generate and it lands on the Preview tab.")
+                f"{state['product']} (Analysis)\n\n"
+                f"{'Analysis chart ready.' if self._frames else 'Loading analysis chart...'}\n\n"
+                "This page shows the live SPC-style analysis data for the selected product.")
         else:
             self.stage.setText(
                 f"{state['product']} — {state['model']}\n\n"
@@ -1015,16 +1053,21 @@ class ModelBrowser(QWidget):
                 fn(False)
 
     # -- acting -----------------------------------------------------------
-    def _aim(self):
+    def _aim(self, force=False):
         """Tell the rota that what is on screen just changed. A click is not
         a picker burst — it does not wait out the settle, and it outranks a
         piece still rendering for the product you just left."""
         fn = getattr(self._owner, "_fan_aim", None)
         if callable(fn):
-            fn()
+            try:
+                fn(force=force)
+            except TypeError:
+                fn()
 
     def _pick_mode(self, name):
         self._mode = "Analysis" if name == "Analysis" else "Forecast"
+        if self._mode == "Analysis":
+            self._auto_generate_analysis()
         self.refresh()
 
     def _pick_region(self, label):
@@ -1033,6 +1076,8 @@ class ModelBrowser(QWidget):
         if not self._move_region(label):
             return
         self._aim()
+        if self._mode == "Analysis":
+            self._auto_generate_analysis()
         self.refresh()
 
     def _move_region(self, label):
@@ -1087,6 +1132,8 @@ class ModelBrowser(QWidget):
             return
         cb.setCurrentText(str(value))
         self._aim()
+        if self._mode == "Analysis":
+            self._auto_generate_analysis()
         self.refresh()
 
     def _generate(self, what="", hour=None):
@@ -1183,6 +1230,8 @@ class ModelBrowser(QWidget):
         except Exception:                                     # noqa: BLE001
             pass
         self._aim()
+        if self._mode == "Analysis":
+            self._auto_generate_analysis()
         self.refresh()
 
     def _pick_step(self, value):
@@ -1233,6 +1282,10 @@ class ModelBrowser(QWidget):
         try:
             dest = keep(path, f"F{h:03d}")
             self._say(f"💾 Saved F{h:03d} · {os.path.dirname(dest)}")
+            if dest and os.path.exists(dest):
+                pop = getattr(self._owner, "_open_product_popup", None)
+                if callable(pop):
+                    pop([dest], f"Model Frame (F{h:03d})")
         except Exception as e:                                # noqa: BLE001
             self._say(f"⚠ Could not save F{h:03d} — {e}")
         self.refresh()
@@ -1257,20 +1310,11 @@ class ModelBrowser(QWidget):
                           "as the hours land")
                 self.refresh()
                 return
-            # A piece of some OTHER product is rendering. Pressing this is
-            # asking for THIS one, so it takes the lane rather than being
-            # told no about a chart that is not on screen — through the aim,
-            # which kills that piece and starts this one. With Auto-update
-            # off the aim does nothing at all, so saying "starting" was a
-            # promise nothing kept.
-            if getattr(owner, "fan_prebuild_enabled", False):
-                self._aim()
-                self._say("starting on this product…")
-            else:
-                other = (busy or {}).get("label") or "Another fan"
-                self._say(f"⚠ {other} is still rendering, and with Auto-update "
-                          "off it is not stopped for this one — press ↻ Build "
-                          "again when it finishes.")
+            # A piece of some OTHER product is rendering. Pressing ↻ Build is
+            # asking for THIS one, so drop what was rendering before and start
+            # this product immediately.
+            self._aim(force=True)
+            self._say("starting on this product…")
             self.refresh()
             return
         cap = getattr(_gui(self._owner), "FAN_MAX_FRAMES", 200)

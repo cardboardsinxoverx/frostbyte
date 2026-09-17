@@ -410,6 +410,8 @@ function load() {
 function hours() { return (S.hours || []).map(Number); }
 function builtHours() {
   var b = S.built || {};
+  var keys = Object.keys(b).map(Number);
+  if (keys.length) return keys;
   return hours().filter(function (h) { return b[String(h)]; });
 }
 function isBuilt(h) { return !!((S.built || {})[String(h)]); }
@@ -1219,8 +1221,14 @@ function buildModes() {
   if (!fc) popup(null);
   var em = $("emptyMsg");
   if (!fc) {
-    em.textContent = (S.product || "") + "\n\nAnalysis products are made, not browsed — press Generate and it lands on the Preview tab. The hour grid belongs to the Forecast side.";
-    em.classList.add("show");
+    if (!builtHours().length) {
+      var msg = S.empty ? (S.empty + " — Preview tab.") : ((S.product || "Analysis") + " — Preview tab. Loading analysis product...");
+      em.textContent = (S.why ? S.why + "\n\n" : "") + msg;
+      em.classList.add("show");
+    } else {
+      em.textContent = "";
+      em.classList.remove("show");
+    }
   } else if (!builtHours().length) {
     em.textContent = (S.why ? S.why + "\n\n" : "") + (S.empty || "No hour of this fan is built yet.");
     em.classList.add("show");

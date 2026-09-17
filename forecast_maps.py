@@ -57,6 +57,7 @@ import sys
 import argparse
 import tempfile
 from datetime import datetime, timedelta, timezone
+import concurrent.futures
 
 import numpy as np
 import matplotlib
@@ -160,6 +161,14 @@ MODELS = {
         base='https://data.ecmwf.int/forecasts',
         step_note='every 3 hours out to hour 144, then every 6 hours out to '
                   'hour 360 (00Z and 12Z runs only)'),
+    'gefs': dict(
+        kind='thredds', label='GEFS 0.5\u00b0 Ensemble', max_fhr=384, stride=6,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GEFS/Global_1p0deg_Ensemble/member/latest.xml',
+        step_note='every 6 hours out to hour 384 (00Z, 06Z, 12Z, 18Z cycles)'),
+    'cfs': dict(
+        kind='thredds', label='CFS v2 Climate', max_fhr=720, stride=6,
+        cat='https://thredds.ucar.edu/thredds/catalog/grib/NCEP/CFS/Global_0.5deg/latest.xml',
+        step_note='every 6 hours out to hour 720 (00Z, 06Z, 12Z, 18Z cycles)'),
 }
 
 # --- Run state (set in main) ----------------------------------------
@@ -233,35 +242,39 @@ def _thredds_run_refs():
 
 
 def _hrrr_nomads_posted(run, fhr=0):
-    """Has NOMADS posted this HRRR cycle out to hour ``fhr``? HEADs the
+    """Has NOMADS or AWS S3 posted this HRRR cycle out to hour ``fhr``? HEADs the
     file's .idx — a few kB against the wrfsfc file's ~130 MB, and NCEP writes
     it only once the grib2 beside it is complete."""
     md = MODELS['hrrr']
     url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
            + md['file_tpl'].format(hh=run.hour, fhr=int(fhr)) + '.idx')
-    try:
-        return _retry(lambda: requests.head(url, timeout=15,
-                                            allow_redirects=True).status_code,
-                      'HRRR cycle probe', tries=1) == 200
-    except Exception:
-        return False
+    s3_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{run.strftime('%Y%m%d')}/conus/hrrr.t{run.hour:02d}z.wrfsfcf{int(fhr):02d}.grib2.idx"
+    for target in (url, s3_url):
+        try:
+            if _retry(lambda u=target: requests.head(u, timeout=10,
+                                                    allow_redirects=True).status_code,
+                      'HRRR cycle probe', tries=1) == 200:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _hrrr_nomads_latest(need_fhr=0):
     """Newest HRRR cycle NOMADS carries THROUGH hour ``need_fhr`` -> run
-    datetime, or None when the site answers nothing at all.
-
-    Probing the hour the request actually needs is the whole point: the cycle
-    being written right now answers for f00 a good while before it answers
-    for f18, and half a run is worse than the previous whole one. Every HRRR
-    cycle reaches F18, so that's the ceiling worth probing — past it,
-    _preflight_hours does the 00/06/12/18Z trimming as it always has."""
+    datetime, or None when the site answers nothing at all. Probes cycles concurrently."""
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     need = max(0, min(int(need_fhr), 18))
-    for back in range(0, 8):
-        run = now - timedelta(hours=back)
-        if _hrrr_nomads_posted(run, need):
-            return run
+    candidates = [now - timedelta(hours=back) for back in range(0, 8)]
+
+    def _check(run):
+        return run if _hrrr_nomads_posted(run, need) else None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 8)) as ex:
+        results = list(ex.map(_check, candidates))
+        for r in results:
+            if r is not None:
+                return r
     return None
 
 
@@ -371,6 +384,7 @@ def list_runs():
     else:
         now = datetime.now(timezone.utc)
         days = 3 if md['kind'] == 'ecmwf' else 2
+        candidates = []
         for back in range(0, days):
             day = now - timedelta(days=back)
             for hh in sorted(md['cycles'], reverse=True):
@@ -380,15 +394,32 @@ def list_runs():
                 if md['kind'] == 'nomads_filter':
                     url = (md['pub'].format(ymd=run.strftime('%Y%m%d'))
                            + md['file_tpl'].format(hh=hh, fhr=0) + '.idx')
+                    fb_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{run.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef00.tm00.grib2.idx"
                 else:
                     url = _ecmwf_index_url(_ecmwf_url(run, 0))
+                    fb_url = None
+                candidates.append((run, url, fb_url))
+
+        def _probe_cand(item):
+            run, u, fb = item
+            targets = [u]
+            if fb:
+                targets.append(fb)
+            for t in targets:
                 try:
-                    if _retry(lambda u=url: requests.head(
-                            u, timeout=15, allow_redirects=True).status_code,
+                    if _retry(lambda target=t: requests.head(
+                            target, timeout=10, allow_redirects=True).status_code,
                             'runs probe', tries=1) == 200:
-                        runs.append(run)
+                        return run
                 except Exception:
                     continue
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 8)) as ex:
+            results = list(ex.map(_probe_cand, candidates))
+            for r in results:
+                if r is not None:
+                    runs.append(r)
     if not runs:
         # Raise instead of returning: the GUI's run-picker refresh reads the
         # exit code, and a zero-cycle listing that exits 0 reads as "the model
@@ -1851,7 +1882,7 @@ FRONT_LAT_MIN = 10.0      # deg: no fronts equatorward of this. A front is an
                           # the ITCZ layer's, and a T-gradient zero line there
                           # is the monsoon, not a front
 FRONT_EDGE_DEG = 0.7      # keep fronts this far off the display-extent frame
-FRONT_MAX_COUNT = 10      # busiest maps keep only the N with the strongest
+FRONT_MAX_COUNT = 5       # busiest maps keep only the N with the strongest
                           # wind shift, weighted mildly by length
 
 
@@ -2271,8 +2302,8 @@ def _locate_fronts(grid_x, grid_y, u850, v850, t850, rh850, mslp=None,
             # on, and _find_mslp_lows for what counts as a low.
             if anchor_applies and not _anchored(piece, lows):
                 continue
-            xs = gaussian_filter1d(piece[:, 0], 2)[::3]
-            ys = gaussian_filter1d(piece[:, 1], 2)[::3]
+            xs = gaussian_filter1d(piece[:, 0], 5)[::3]
+            ys = gaussian_filter1d(piece[:, 1], 5)[::3]
             if len(xs) < 2:
                 continue
             xs, ys = oriented(kind, xs, ys)
@@ -3327,12 +3358,18 @@ def _overlay_thickness_lines(ax):
         if gx is None or h500 is None or h1000 is None:
             return False
         thk = gaussian_filter((np.asarray(h500) - np.asarray(h1000)) / 10.0, 1.5)
-        # Same weights as the analysis thickness block in weather_maps: this
-        # is the same chart drawn from a forecast field, and the two sat at
-        # different line weights.
-        for lv, color, lw in [(np.arange(438, 540, 6), '#2E7DFF', 0.9),
-                              (np.arange(546, 649, 6), '#FF4536', 0.9),
-                              ([540], '#2E7DFF', 2.0)]:
+        _accent = {528, 540, 570, 600}
+        blue_bg = [v for v in np.arange(438, 540, 6) if v not in _accent]
+        red_bg  = [v for v in np.arange(546, 649, 6) if v not in _accent]
+        line_specs = [
+            (blue_bg, '#2E7DFF', 0.9),
+            (red_bg,  '#FF4536', 0.9),
+            ([528],   '#B84DFF', 1.8),
+            ([540],   '#2E7DFF', 2.0),
+            ([570],   '#FF8C1A', 1.8),
+            ([600],   '#D62728', 2.0),
+        ]
+        for lv, color, lw in line_specs:
             cs = ax.contour(gx, gy, thk, levels=lv, colors=color,
                             linewidths=lw, linestyles='dashed', zorder=2.2,
                             transform=ccrs.PlateCarree())
@@ -3457,6 +3494,54 @@ def _finish_chart(fig, ax, tray, title, file_tag, src_line=None):
 
 
 # ---------------------- the products themselves -----------------------
+def _fetch_ptype():
+    """Categorical precip at VALID_DT for the active model -> (csnow, cice, cfrzr, lat2d, lon2d) or None.
+    Returned arrays are 1 for that precipitation type and 0 otherwise."""
+    md = _md()
+    try:
+        if _hrrr_off_thredds_span():
+            got = _hrrr_wrfsfc(('csnow', 'cice', 'cfrzr'))
+            if got['csnow'] is None: return None
+            return (got['csnow'][0], got['cice'][0], got['cfrzr'][0], got['csnow'][1], got['csnow'][2])
+        if md['kind'] == 'thredds':
+            sn = _thredds_at_valid(['Categorical_snow_surface', 'csnow'])
+            ic = _thredds_at_valid(['Categorical_ice_pellets_surface', 'cice'])
+            fz = _thredds_at_valid(['Categorical_freezing_rain_surface', 'cfrzr'])
+            if sn is None: return None
+            return (sn[0], ic[0] if ic else np.zeros_like(sn[0]), fz[0] if fz else np.zeros_like(sn[0]), sn[1], sn[2])
+        if md['kind'] == 'nomads_filter':
+            sn = _nam3k_field({'lev_surface': 'on', 'var_CSNOW': 'on'}, ('csnow',), what='CSNOW')
+            ic = _nam3k_field({'lev_surface': 'on', 'var_CICEP': 'on'}, ('cicep',), what='CICEP')
+            fz = _nam3k_field({'lev_surface': 'on', 'var_CFRZR': 'on'}, ('cfrzr',), what='CFRZR')
+            if sn is None: return None
+            return (sn[0], ic[0] if ic else np.zeros_like(sn[0]), fz[0] if fz else np.zeros_like(sn[0]), sn[1], sn[2])
+    except Exception as e:
+        pass
+
+    # FALLBACK: a model with no categorical snow/ice/freezing-rain fields
+    # still has a 2 m temperature, and the state maps type precipitation off
+    # it. The loaders are the SAME three this module's surface pipeline uses
+    # (a dict literal is built eagerly, so naming a loader that does not
+    # exist raised NameError here for every model, and the handler below
+    # swallowed it: the fallback never ran at all).
+    try:
+        extent = list(wm.EXTENT)
+        raw = {'thredds': _thredds_surface,
+               'nomads_filter': _nomads_surface,
+               'ecmwf': _ecmwf_surface}.get(md['kind'], lambda _e: None)(extent)
+        if raw and raw.get('t_k') is not None:
+            t_k = np.asarray(raw['t_k'])
+            temp_f = (t_k - 273.15) * 9.0 / 5.0 + 32.0
+            sn = np.where(temp_f <= 30, 1.0, 0.0)
+            fz = np.where((temp_f > 30) & (temp_f <= 33), 1.0, 0.0) # Wintry Mix / Ice Zone -> cfrzr
+            ic = np.where((temp_f > 33) & (temp_f <= 35), 1.0, 0.0) # Sleet Zone -> cice
+            return (sn, ic, fz, raw['lat2d'], raw['lon2d'])
+    except Exception as e:
+        logging.warning(f"P-type fallback unavailable ({e}).")
+
+    return None
+
+
 def run_slpprecip():
     """MSLP, 1000-500 hPa thickness lines & latest-step precip — the classic
     COD-style surface QPF panel at the forecast valid time. The fill is the
@@ -3478,22 +3563,108 @@ def run_slpprecip():
         logging.error("Neither the rainfall nor the pressure field came "
                       "back from the server, so there is nothing to draw.")
         return
+    
+    ptype = _fetch_ptype()
     fig, ax, tray = _open_chart()
+    
     pf = None
     if precip is not None:
         mm, la, lo = precip
-        inches = np.ma.masked_invalid(np.ma.masked_less(mm / 25.4, _PR_LEVELS[0]))
-        cmap, norm = _listed_cmap(_PR_COLORS, _PR_LEVELS, over='#e86ae8')
-        pf = ax.contourf(lo, la, inches, levels=_PR_LEVELS, cmap=cmap,
-                         norm=norm, transform=ccrs.PlateCarree(),
-                         extend='max', alpha=0.92, zorder=1.6)
+        inches = np.asarray(mm) / 25.4
+        
+        # Determine masks based on ptype
+        is_snow = is_ice = is_fzra = None
+        if ptype is not None:
+            cat_snow, cat_ice, cat_fzra, hlat, hlon = ptype
+            try:
+                from scipy.interpolate import NearestNDInterpolator
+                HLAT = np.asarray(hlat, dtype=np.float32)
+                HLON = np.asarray(hlon, dtype=np.float32)
+                HLON = np.where(HLON > 180, HLON - 360, HLON)
+                if HLAT.ndim == 1 and np.asarray(cat_snow).ndim == 2:
+                    HLON, HLAT = np.meshgrid(HLON, HLAT)
+                pts = np.column_stack([HLON.ravel(), HLAT.ravel()])
+
+                def _interp(cat):
+                    v = np.nan_to_num(np.asarray(cat, dtype=np.float32).ravel(), nan=0.0)
+                    return NearestNDInterpolator(pts, v)(lo, la)
+
+                is_snow = _interp(cat_snow) >= 0.5
+                is_ice  = _interp(cat_ice)  >= 0.5
+                is_fzra = _interp(cat_fzra) >= 0.5
+            except Exception as e:
+                logging.warning(f"P-type interpolation failed ({e}); precip shown as rain only.")
+                is_snow = is_ice = is_fzra = None
+
+        finite = (inches >= _PR_LEVELS[0]) & ~np.isnan(inches)
+        
+        if is_snow is None:
+            cats = [(finite, _PR_COLORS, '#e86ae8')]
+        else:
+            fz = finite & is_fzra
+            ic = finite & is_ice  & ~fz
+            sn = finite & is_snow & ~fz & ~ic
+            rn = finite & ~fz & ~ic & ~sn
+            
+            # Using discrete palette mapped from matplotlib colormaps
+            _SNOW_COLORS = ['#e6f2ff', '#b3d9ff', '#80bfff', '#4da6ff', '#1a8cff', '#0073e6', '#0059b3', '#004080', '#00264d', '#001a33', '#000d1a', '#000000', '#000000', '#000000']
+            _ICE_COLORS = ['#f2e6ff', '#d9b3ff', '#bf80ff', '#a64dff', '#8c1aff', '#7300e6', '#5900b3', '#400080', '#26004d', '#1a0033', '#0d001a', '#000000', '#000000', '#000000']
+            _FZRA_COLORS = ['#ffe6f2', '#ffb3d9', '#ff80bf', '#ff4da6', '#ff1a8c', '#e60073', '#b30059', '#800040', '#4d0026', '#33001a', '#1a000d', '#000000', '#000000', '#000000']
+            
+            cats = [
+                (rn, _PR_COLORS, '#e86ae8'),
+                (sn, _SNOW_COLORS, '#000000'),
+                (ic, _ICE_COLORS, '#000000'),
+                (fz, _FZRA_COLORS, '#000000'),
+            ]
+
+        for mask, colors, over_color in cats:
+            if not np.any(mask):
+                continue
+            arr = np.ma.masked_where(~mask, inches)
+            cmap, norm = _listed_cmap(colors, _PR_LEVELS, over=over_color)
+            pf_layer = ax.contourf(lo, la, arr, levels=_PR_LEVELS, cmap=cmap,
+                                   norm=norm, transform=ccrs.PlateCarree(),
+                                   extend='max', alpha=0.92, zorder=1.6)
+            if colors == _PR_COLORS:
+                pf = pf_layer
+
     _overlay_thickness_lines(ax)
     _draw_mslp_overlay(ax, mslp)
     src = (f"{_md()['label']} · fill: F{max(F - step, 0):03d}→F{F:03d} "
            f"precip · dashed: 1000-500 thickness (dam) · white: MSLP")
-    if pf is not None:
-        _glass_cbar(fig, ax, pf, f'{step}-h Precipitation (in)',
-                    ticks=_PR_LEVELS, extend='max')
+           
+    if True:
+        # Draw 4 side-by-side colorbars for the winter types ALWAYS, even at F=0
+        pos = ax.get_position()
+        w = (pos.width - 0.02 - 0.008) / 4.0
+        labels = ['Rain (in)', 'Snow', 'Ice/Sleet', 'Frz Rain']
+        
+        _SNOW_COLORS = ['#e6f2ff', '#b3d9ff', '#80bfff', '#4da6ff', '#1a8cff', '#0073e6', '#0059b3', '#004080', '#00264d', '#001a33', '#000d1a', '#000000', '#000000', '#000000']
+        _ICE_COLORS = ['#f2e6ff', '#d9b3ff', '#bf80ff', '#a64dff', '#8c1aff', '#7300e6', '#5900b3', '#400080', '#26004d', '#1a0033', '#0d001a', '#000000', '#000000', '#000000']
+        _FZRA_COLORS = ['#ffe6f2', '#ffb3d9', '#ff80bf', '#ff4da6', '#ff1a8c', '#e60073', '#b30059', '#800040', '#4d0026', '#33001a', '#1a000d', '#000000', '#000000', '#000000']
+        col_list = [_PR_COLORS, _SNOW_COLORS, _ICE_COLORS, _FZRA_COLORS]
+        over_list = ['#e86ae8', '#000000', '#000000', '#000000']
+        
+        for i, (lbl, col, over) in enumerate(zip(labels, col_list, over_list)):
+            cax = fig.add_axes([pos.x0 + 0.004 + i*(w + 0.006), 0.095, w, 0.025])
+            cmap, norm = _listed_cmap(col, _PR_LEVELS, over=over)
+            sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
+            sm.set_array([])
+            cb = fig.colorbar(sm, cax=cax, orientation='horizontal', extend='max', extendfrac=0.012)
+            cb.set_label(lbl, fontsize=10, fontweight='bold', color=wm.GLASS_ACCENT, labelpad=2, path_effects=wm.TEXT_OUTLINE)
+            cb.set_ticks(list(_PR_LEVELS)[::2])  # Skip every other tick to fit
+            cb.ax.tick_params(axis='x', length=0, colors='white')
+            for tl in cb.ax.get_xticklabels():
+                tl.set_fontsize(8)
+                tl.set_fontweight('bold')
+                tl.set_color('white')
+                tl.set_path_effects(wm.TEXT_OUTLINE)
+            try:
+                wm.glassify_colorbar(fig, cb)
+            except Exception:
+                pass
+
     _finish_chart(fig, ax, tray,
                   _title(f'MSLP, Thickness & {step}-h Precip'),
                   f"fcst_{MODEL}_slpprecip_f{F:03d}", src_line=src)

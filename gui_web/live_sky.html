@@ -1042,6 +1042,7 @@ function drawSky() {
   layer("ground", false, function () { drawHorizon(t, o); });
   layer("compass", false, function () { drawCompass(); });
   if (SEL) layer("selection", false, function () { ringSelection(t, o); });
+  layer("watermark", false, function () { drawWatermark(); });
   frameDone(hadBad);
 }
 
@@ -1050,6 +1051,41 @@ function drawSky() {
 function frameDone(hadBad) {
   if (_frameBad.length || hadBad) { _statusLim = undefined; setStatus(); }
 }
+
+
+  function bottomChromePx() {
+    var r0 = skycv.getBoundingClientRect();
+    if (!r0.height) return 0;
+    var sy = skycv.height / r0.height;
+    var most = 0;
+    var ids = ["rail"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el) continue;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || !r.height) continue;
+      most = Math.max(most, (r0.bottom - r.top) * sy);
+    }
+    return most;
+  }
+
+  function drawWatermark() {
+    if (typeof PRINTING !== "undefined" && PRINTING) return;
+    ctx.save();
+    ctx.globalAlpha = 0.32;
+    var r0 = skycv.getBoundingClientRect();
+    var sy = (r0.height ? skycv.height / r0.height : 1);
+    var px = Math.max(11, Math.round(15 * sy));
+    ctx.font = "bold " + px + "px 'DejaVu Sans Mono',Consolas,monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.shadowColor = "rgba(0,0,0,.8)";
+    ctx.shadowBlur = 3;
+    ctx.fillStyle = "#dff4fb";
+    var y = H2 - bottomChromePx() - Math.round(px * 1.5);
+    ctx.fillText("FrostByte", Math.round(px * 0.9), Math.max(px, y));
+    ctx.restore();
+  }
 
 /* ---- the altitude/azimuth wireframe --------------------------------- */
 function drawGrid(t, o) {

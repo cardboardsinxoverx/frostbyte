@@ -30,6 +30,7 @@ import sys
 import pandas as pd
 from datetime import datetime, timezone, timedelta
 import requests
+import concurrent.futures
 import argparse
 
 import matplotlib
@@ -9187,7 +9188,8 @@ def _nam3k_resolve(target_dt):
         key = key.replace(tzinfo=timezone.utc)
     if key in _nam3k_run_cache:
         return _nam3k_run_cache[key]
-    result = None
+
+    candidates = []
     for back in range(0, 4):                 # up to ~3 days back (NOMADS depth)
         day = key - timedelta(days=back)
         for hh in sorted(_NAM3K_CYCLES, reverse=True):
@@ -9199,15 +9201,27 @@ def _nam3k_resolve(target_dt):
                 continue
             url = (_NAM3K_PUB.format(ymd=cycle.strftime('%Y%m%d'))
                    + _NAM3K_FILE.format(hh=hh, fhr=fhr) + '.idx')
+            s3_url = f"https://noaa-nam-pds.s3.amazonaws.com/nam.{cycle.strftime('%Y%m%d')}/nam.t{hh:02d}z.conusnest.gef{fhr:02d}.tm00.grib2.idx"
+            candidates.append((cycle, fhr, url, s3_url))
+
+    def _check(item):
+        cycle, fhr, u, s3_u = item
+        for target in (u, s3_u):
             try:
-                if requests.head(url, timeout=15,
-                                 allow_redirects=True).status_code == 200:
-                    result = (cycle, fhr)
-                    break
+                if requests.head(target, timeout=10, allow_redirects=True).status_code == 200:
+                    return (cycle, fhr)
             except Exception:
                 continue
-        if result:
-            break
+        return None
+
+    result = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 8) or 1) as ex:
+        results = list(ex.map(_check, candidates))
+        for r in results:
+            if r is not None:
+                result = r
+                break
+
     _nam3k_run_cache[key] = result
     return result
 
@@ -12747,11 +12761,14 @@ def _resolve_rtma_run():
     def posted(run):
         url = (_RTMA_PUB.format(ymd=run.strftime('%Y%m%d'))
                + _RTMA_FILE.format(hh=run.strftime('%H')) + '.idx')
-        try:
-            return requests.head(url, timeout=20,
-                                 allow_redirects=True).status_code == 200
-        except Exception:
-            return False
+        s3_url = f"https://noaa-rtma-pds.s3.amazonaws.com/rtma2p5.{run.strftime('%Y%m%d')}/rtma2p5.t{run.strftime('%H')}z.2dfld2p5.grib2.idx"
+        for target in (url, s3_url):
+            try:
+                if requests.head(target, timeout=10, allow_redirects=True).status_code == 200:
+                    return True
+            except Exception:
+                continue
+        return False
 
     if ANALYSIS_DT is not None:
         run = ANALYSIS_DT.replace(minute=0, second=0, microsecond=0)
@@ -12761,10 +12778,12 @@ def _resolve_rtma_run():
                                f"back to the model tiers for this hour.")
         return run
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    for back in range(0, 5):
-        run = now - timedelta(hours=back)
-        if posted(run):
-            return run
+    candidates = [now - timedelta(hours=back) for back in range(0, 5)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 5)) as ex:
+        results = list(ex.map(lambda r: r if posted(r) else None, candidates))
+        for r in results:
+            if r is not None:
+                return r
     raise RuntimeError("No recent RTMA cycle reachable on NOMADS.")
 
 
@@ -13717,25 +13736,31 @@ def _resolve_hrrr_smoke_run():
     """Cycle whose F00 serves the analysis hour: ANALYSIS_DT's own cycle
     under --past (HRRR runs hourly, so the archive hour IS a cycle), else
     the newest cycle whose wrfsfcf00 is posted."""
-    if ANALYSIS_DT is not None:
-        run = ANALYSIS_DT
+    def posted(run):
         url = (_HRRR_PUB.format(ymd=run.strftime('%Y%m%d'))
                + f'hrrr.t{run:%H}z.wrfsfcf00.grib2.idx')
-        if requests.head(url, timeout=20, allow_redirects=True).status_code != 200:
+        s3_url = f"https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{run.strftime('%Y%m%d')}/conus/hrrr.t{run.strftime('%H')}z.wrfsfcf00.grib2.idx"
+        for target in (url, s3_url):
+            try:
+                if requests.head(target, timeout=10, allow_redirects=True).status_code == 200:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    if ANALYSIS_DT is not None:
+        run = ANALYSIS_DT
+        if not posted(run):
             raise RuntimeError(f"HRRR {run:%Y-%m-%d %HZ} is no longer on NOMADS "
                                f"(~2-day retention); smoke archive ends there.")
         return run
     now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    for back in range(0, 4):
-        run = now - timedelta(hours=back)
-        url = (_HRRR_PUB.format(ymd=run.strftime('%Y%m%d'))
-               + f'hrrr.t{run:%H}z.wrfsfcf00.grib2.idx')
-        try:
-            if requests.head(url, timeout=20,
-                             allow_redirects=True).status_code == 200:
-                return run
-        except Exception:
-            continue
+    candidates = [now - timedelta(hours=back) for back in range(0, 4)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 4)) as ex:
+        results = list(ex.map(lambda r: r if posted(r) else None, candidates))
+        for r in results:
+            if r is not None:
+                return r
     raise RuntimeError("No recent HRRR cycle reachable on NOMADS.")
 
 
@@ -17727,7 +17752,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
         # The HIERARCHY is the point of this family and survives intact: the
         # three reference lines still run at roughly twice the background
         # weight, they are just no longer twice the weight of a height contour.
-        _accent = {528, 540, 570}
+        _accent = {528, 540, 570, 600}
         blue_bg = [v for v in np.arange(438, 540, 6) if v not in _accent]
         red_bg  = [v for v in np.arange(546, 649, 6) if v not in _accent]
         line_specs = [
@@ -17736,6 +17761,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
             ([528],   '#B84DFF', 1.8),   # purple: deep-cold / reliable-snow line
             ([540],   '#2E7DFF', 2.0),   # blue (bold): classic rain/snow line
             ([570],   '#FF8C1A', 1.8),   # orange: warm-side airmass boundary
+            ([600],   '#D62728', 2.0),   # crimson (bold): 600 dam sub-tropical ridge / heat dome
         ]
         for lv, color, lw in line_specs:
             cs = ax.contour(grid_x, grid_y, thk, levels=lv, colors=color,
@@ -17749,7 +17775,7 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                 lb.set_path_effects([pe.withStroke(linewidth=CONTOUR_LABEL_STROKE,
                                                    foreground='black'), pe.Normal()])
 
-        # Compact key for the three accented reference lines (self-documents
+        # Compact key for the accented reference lines (self-documents
         # the color code without the reader needing to know the convention).
         # Built here, drawn in the band under the map after the header.
         _thk_key = []
@@ -17762,6 +17788,8 @@ def run_thickness_pipeline(title=None, file_tag='thickness', run_date=None):
                        label='540 — rain/snow line'),
                 Line2D([0], [0], color='#FF8C1A', lw=3.0, ls='--',
                        label='570 — warm-side airmass edge'),
+                Line2D([0], [0], color='#D62728', lw=3.4, ls='--',
+                       label='600 — sub-tropical ridge / heat dome'),
             ]
         except Exception as _e:
             logging.warning(f"Thickness: reference-line key skipped ({_e}).")

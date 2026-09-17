@@ -402,8 +402,8 @@ def test_thickness_line_specs_and_boxology_are_the_charts_own():
     esrc = open(wm.__file__, encoding="utf-8").read()
     assert "1000.0 + np.asarray(hgt1000) / 8.0" in gsrc
     assert "1000.0 + np.asarray(hgt1000) / 8.0" in esrc
-    for probe in ("#2E7DFF", "#FF4536", "#B84DFF", "#FF8C1A",
-                  "{528, 540, 570}"):
+    for probe in ("#2E7DFF", "#FF4536", "#B84DFF", "#FF8C1A", "#D62728",
+                  "{528, 540, 570, 600}"):
         assert probe in gsrc and probe in esrc, probe
     assert "fb_boxology.WARM_COLOR" in gsrc and "fb_boxology.COLD_COLOR" in gsrc
     # one body: the chart shades via shade_boxes, whose bands come from

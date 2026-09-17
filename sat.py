@@ -867,6 +867,13 @@ def save_product(fig, ax, title_top, title_bottom, preview, archive=None,
     kw = dict(facecolor=fig.get_facecolor(), dpi=200)
     if bbox is not None:
         kw["bbox_inches"] = bbox
+    try:
+        from fb_watermark import draw_map_watermark
+        if draw_map_watermark:
+            draw_map_watermark(ax)
+    except Exception:
+        pass
+
     wrote = None
     if simple_style():
         wrote = save_bare_image(ax, title_top, title_bottom, preview,
@@ -2141,6 +2148,11 @@ WEST_REGIONAL_CROPS = (
 HEMISPHERE_REGIONS = {
     'northern_hemisphere': [-135, -20, 2, 58],   # N. America + Caribbean + N. S.America
     'southern_hemisphere': [-100, -20, -58, 4],  # S. America + S. Atlantic / Pacific
+    'south_america':     [-85, -33, -56, 13],    # South America Continent
+    'north_atlantic':    [-80, -15, 20, 62],    # North Atlantic Ocean
+    'south_atlantic':    [-70, -10, -58, 4],    # South Atlantic Ocean
+    'tropical_atlantic': [-85, -15, 2, 32],     # Tropical Atlantic / MDR
+    'se_pacific':        [-125, -68, -56, 10],   # SE Pacific Ocean (GOES-East)
     # These two sit below the CONUS grid's ~14.6N southern edge, so they ride the
     # GOES-East FULL DISK feed and get cropped natively, same as the hemispheres.
     'caribbean':       [-90, -58, 8, 28],
@@ -2158,6 +2170,7 @@ HEMISPHERE_REGIONS = {
 WEST_HEMI_REGIONS = {
     'west_hawaii': [-161.5, -153.5, 18, 23.5],   # Hawaiian Islands
     'west_epac':   [-140, -95, 5, 33],           # E. Pacific tropical / subtropical
+    'west_spac':   [-175, -85, -60, 5],          # South Pacific Ocean (GOES-West)
     'west_alaska': [-170, -134, 51, 71],         # Alaska + Aleutians (limb-distorted N.)
 
     # SPC mesoanalysis sectors, GOES-West single-bird: the 3 WESTERN SPC sectors
@@ -5195,6 +5208,12 @@ def plot_goes(ds, arr, var_name, units_str, region, output_path_preview, ds_glm=
         'west_gb': 'Great Basin (GOES-West)',
         'northern_hemisphere': 'GOES-East Northern Hemisphere',
         'southern_hemisphere': 'GOES-East Southern Hemisphere',
+        'south_america': 'GOES-East South America',
+        'north_atlantic': 'GOES-East North Atlantic Ocean',
+        'south_atlantic': 'GOES-East South Atlantic Ocean',
+        'tropical_atlantic': 'GOES-East Tropical Atlantic',
+        'se_pacific': 'GOES-East SE Pacific Ocean',
+        'west_spac': 'GOES-West South Pacific Ocean',
         # Canada, GOES-East single-bird (native full-disk crops)
         'ca_e_national':  'Canada (GOES-East)',
         'ca_e_prairies':  'Canada — Prairies (GOES-East)',
@@ -6409,8 +6428,9 @@ def build_composite_grid(product_code, sector='composite_conus', offset=0, *,
     if sev_idx is None:
         progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[0]]['short']} data...")
         sides[0] = _fetch_bird(birds[0])
+        _b0_t = _parse_ts_dt(sides[0][4])
         progress(0.35, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} data...")
-        sides[1] = _fetch_bird(birds[1])
+        sides[1] = _fetch_bird(birds[1], target_time=_b0_t)
     else:
         other = 1 - sev_idx
         progress(0.10, f"Locating {COMPOSITE_BIRDS[birds[sev_idx]]['short']} data...")
@@ -6544,8 +6564,9 @@ def build_composite_rgb_grid(product_code, sector='composite_conus', offset=0, *
         b0['sat_id'], b0['bucket'], chans, scan, ext, offset, skip)
     progress(0.30, f"Locating {COMPOSITE_BIRDS[birds[1]]['short']} multi-band data...")
     b1 = COMPOSITE_BIRDS[birds[1]]
+    _w_t = _parse_ts_dt(wts)
     ex, ey, eproj, evals, ets, _ = _composite_fetch_side(
-        b1['sat_id'], b1['bucket'], chans, scan, ext, offset, skip)
+        b1['sat_id'], b1['bucket'], chans, scan, ext, offset, skip, target_time=_w_t)
 
     progress(0.52, "Resampling recipe bands to common grid...")
     tgt_lon = np.arange(ext[0], ext[1], res)
@@ -7736,6 +7757,8 @@ def sat(region: str, product_code: int, output_path: str = "sat_preview.jpg", ov
         product_codes.setdefault(_ck, product_codes['goes_composite'])
     # Canada single-bird crops (EAST_HEMI ca_e_* + WEST_HEMI ca_w_*) share the
     # standard GOES 3-product menu; RGBs/extra bands get added by the loop below.
+    for _ck in HEMISPHERE_REGIONS:
+        product_codes.setdefault(_ck, dict(product_codes['goes_east_fd']))
     for _ck in EAST_HEMI_REGIONS:
         product_codes.setdefault(_ck, dict(product_codes['goes_east_fd']))
     for _ck in WEST_HEMI_REGIONS:

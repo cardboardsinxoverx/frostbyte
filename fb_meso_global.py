@@ -2706,7 +2706,7 @@ def build_thickness_tile():
         cg_t = contourpy.contour_generator(
             np.asarray(grid_x)[::sy, ::sx], np.asarray(grid_y)[::sy, ::sx],
             np.ma.masked_invalid(np.asarray(thk)[::sy, ::sx]))
-        _accent = {528, 540, 570}
+        _accent = {528, 540, 570, 600}
         line_specs = [
             ([v for v in range(438, 540, 6) if v not in _accent],
              "#2E7DFF", 0.9),
@@ -2715,6 +2715,7 @@ def build_thickness_tile():
             ([528], "#B84DFF", 1.8),
             ([540], "#2E7DFF", 2.0),
             ([570], "#FF8C1A", 1.8),
+            ([600], "#D62728", 2.0),
         ]
         tl = [{"dam": float(lvl), "color": color, "lw": lw, "pts": pts}
               for lvls, color, lw in line_specs

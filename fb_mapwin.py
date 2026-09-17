@@ -930,7 +930,7 @@ class MesoPanel(QWidget):
         # \u29c9 Pop out: the same widget, reparented into a window of its own.
         # The tab is where you find it; the window is where you read a chart at
         # full screen. Mirrors sector_map's pop-out on the satellite panel.
-        self.popout_btn = QPushButton("\u29c9 Pop out")
+        self.popout_btn = QPushButton("\u29c9 Enlarge")
         self.popout_btn.setObjectName("Outline")
         self.popout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.popout_btn.setToolTip(
@@ -1057,8 +1057,9 @@ class MesoPanel(QWidget):
         r = _line(actions, "Saved look")
         r.addWidget(self.saved_look, 1)
         r.addWidget(self.save_btn)
+        r.addWidget(self.popout_btn)
         actions.addWidget(fb_railform.flow_run(
-            [self.fit_btn, self.collapse_btn, self.popout_btn]))
+            [self.fit_btn, self.collapse_btn]))
 
         # --- the live layers themselves ------------------------------------
         # Isotherms rides the same window.FB_LAYER road as the four
@@ -2463,7 +2464,8 @@ class MesoPanel(QWidget):
         cannot replace stays up, see _on_param), so the one such a click
         just offered is what this arms while the offer is on the status
         line (_chart_offered)."""
-        btn = self._chart_offered()
+        chart_fn = getattr(self, "_chart_offered", getattr(self, "_checked", None))
+        btn = chart_fn() if callable(chart_fn) else None
         if btn is None:
             self.status.setText("⚠ Pick a parameter first.")
             return
@@ -2602,10 +2604,6 @@ class MesoPanel(QWidget):
             # a preview is three days from the sweep until it is saved.
             bar = QHBoxLayout()
             bar.setContentsMargins(8, 4, 8, 4)
-            self._globe_keep_btn = QPushButton(
-                "\U0001f4be Save to output folder")
-            self._globe_keep_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._globe_keep_btn.clicked.connect(self._keep_globe)
             # THE TIME RAIL: the same product at another hour. Buttons, not
             # a slider — every position is a globe build (the rota warms the
             # neighbors, so a step is usually instant; a cold one says it is
@@ -2676,7 +2674,6 @@ class MesoPanel(QWidget):
             bar.addWidget(self._globe_time_lab)
             self._globe_time_label()
             bar.addStretch(1)
-            bar.addWidget(self._globe_keep_btn)
             v.addLayout(bar)
             v.addWidget(web, 1)
             self._globe_pane, self._globe_web = pane, web
@@ -4035,7 +4032,7 @@ class MesoPanel(QWidget):
         # the tab stuck on the landing screen.
         self._hide_landing()
         lay.insertWidget(idx, self, stretch)
-        self.popout_btn.setText("\u29c9 Pop out")
+        self.popout_btn.setText("\u29c9 Enlarge")
         self.show()
 
     def closeEvent(self, ev):

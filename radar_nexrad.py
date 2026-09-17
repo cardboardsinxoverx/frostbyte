@@ -67,9 +67,10 @@ if _HAVE_THEME:
 if _HAVE_WWA:
     import wwa_overlay
 try:
-    from fb_watermark import draw_dynamic_background
+    from fb_watermark import draw_dynamic_background, draw_map_watermark
 except Exception:                                          # pragma: no cover
     draw_dynamic_background = None
+    draw_map_watermark = None
 try:
     import fb_databar
 except Exception:                                          # pragma: no cover
@@ -762,6 +763,8 @@ def render_ppi(nids_path, icao, code, out_path, wwa=True, wwa_alerts=None,
             fig.suptitle(title_top + "\n" + title_bot, color='white')
         if draw_dynamic_background:
             draw_dynamic_background(fig, panels=None)
+        if draw_map_watermark:
+            draw_map_watermark(ax)
         fig.savefig(out_path, dpi=dpi, facecolor=fig.get_facecolor(),
                     bbox_inches='tight', pad_inches=0)
     plt.close(fig)
