@@ -42,6 +42,15 @@ def test_child_env_respects_an_explicit_override():
     assert env["OPENBLAS_NUM_THREADS"] == "1"    # the rest still get pinned
 
 
+def test_a_strict_layers_proof_run_is_not_handed_to_spawned_renders():
+    """FB_STRICT_LAYERS turns a lost layer into exit 1. The GUI reads exit 1 as
+    'Failed.' and never previews the chart the run wrote, so a shell that
+    exported it for a proof run must not pass it to what the app spawns."""
+    env = fb_limits.child_env(base={"FB_STRICT_LAYERS": "1", "PATH": "/usr/bin"})
+    assert "FB_STRICT_LAYERS" not in env
+    assert env["PATH"] == "/usr/bin"
+
+
 def test_child_env_threads_is_tunable():
     env = fb_limits.child_env(base={}, threads=3)
     assert env["MKL_NUM_THREADS"] == "3"
@@ -102,6 +111,12 @@ def test_lane_child_runs_at_background_priority(qapp):
     """A fan-out of renders must never cost the desktop its responsiveness."""
     out = _run_lane(qapp, "import os;print(os.getpriority(os.PRIO_PROCESS,0))")
     assert int(out) == fb_limits.LANE_NICE
+
+
+def test_a_lane_child_does_not_inherit_strict_layers(qapp, monkeypatch):
+    monkeypatch.setenv("FB_STRICT_LAYERS", "1")
+    out = _run_lane(qapp, "import os;print(os.environ.get('FB_STRICT_LAYERS'))")
+    assert out == "None"
 
 
 def test_a_lane_can_be_told_where_to_write(qapp):

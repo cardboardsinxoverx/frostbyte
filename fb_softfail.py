@@ -85,10 +85,17 @@ that is the figure they damaged.
 STRICT MODE
 -----------
 ``FB_STRICT_LAYERS=1`` makes a layer-bearing loss fatal at ``report()``: the
-census prints and the process exits 1. That is for the test lanes and for a
-deliberate "prove this build is whole" run, NOT for the rotas -- a rota whose
-job is to publish something rather than nothing is right to publish the chart
-with a layer missing and say so. Off by default for that reason.
+census prints and the process exits 1. That is for a deliberate "prove this
+build is whole" run of a product from a shell, NOT for the rotas -- a rota
+whose job is to publish something rather than nothing is right to publish the
+chart with a layer missing and say so. Off by default for that reason, and
+nothing in the tree (no lane, CI job or script) sets it.
+
+It must never reach a product that the GUI or the batch runner starts: both
+read a nonzero exit as "Failed.", and the GUI then never previews the chart
+the run did write. So fb_limits.child_env() and qt_environment(), which every
+spawned render's environment is built from, drop the variable -- a shell that
+exported it for a proof run can still launch the app from the same prompt.
 
 ``FB_SOFTFAIL=0`` disables recording outright. The ledger is a few dict appends
 and cannot plausibly cost anything, but a product that needs to be certain it
@@ -511,18 +518,42 @@ def report(stream=None):
         return 0
 
 
+def _run_skipped_exit_handlers():
+    """Run the two standard-library exit handlers os._exit would skip.
+
+    atexit runs LIFO, and a product imports logging (and often multiprocessing)
+    BEFORE this module, so their handlers were registered earlier and would
+    run AFTER this one -- which os._exit prevents. Without logging.shutdown()
+    a buffered handler (a MemoryHandler, a queue listener) loses its tail on
+    exactly the run that failed; without multiprocessing's exit function the
+    daemonic children are never stopped. Only the modules already imported
+    are touched."""
+    mp_util = sys.modules.get("multiprocessing.util")
+    if mp_util is not None:
+        try:
+            mp_util._exit_function()
+        except Exception:
+            pass
+    logging_mod = sys.modules.get("logging")
+    if logging_mod is not None:
+        try:
+            logging_mod.shutdown()
+        except Exception:
+            pass
+
+
 def _at_exit():
     """Print the census last, and under strict mode make the status say so.
 
     os._exit rather than sys.exit: CPython IGNORES a SystemExit raised inside an
     atexit callback -- it prints "Exception ignored in atexit callback" and
     still exits 0, which is the exact silence this module exists to break. The
-    usual objection to os._exit is that it skips the other handlers and drops
-    buffered output; neither applies here. atexit runs LIFO and this registers
-    at import, so by the time it fires every other handler has already run, and
-    the streams are flushed by hand on the line above."""
+    cost of os._exit is that it skips every handler still waiting to run, so
+    the ones that matter are run by hand first (see
+    _run_skipped_exit_handlers) and the streams are flushed."""
     code = report()
     if code:
+        _run_skipped_exit_handlers()
         try:
             sys.stderr.flush()
             sys.stdout.flush()

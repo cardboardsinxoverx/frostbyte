@@ -322,6 +322,32 @@ def test_process_exits_1_under_strict():
     assert "jet max hatching" in p.stderr
 
 
+def test_strict_exit_still_flushes_buffered_logging(tmp_path):
+    """os._exit skips every atexit handler still waiting, and logging's was
+    registered first, so it was always still waiting. A buffered handler lost
+    its tail on the one run that failed strictly."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    log = tmp_path / "product.log"
+    script = tmp_path / "strict_probe.py"
+    script.write_text(
+        "import logging, logging.handlers, sys\n"
+        f"sys.path.insert(0, {root!r})\n"
+        f"target = logging.FileHandler({str(log)!r})\n"
+        "logging.getLogger().addHandler(\n"
+        "    logging.handlers.MemoryHandler(1000, target=target))\n"
+        "logging.getLogger().setLevel(logging.INFO)\n"
+        "import fb_softfail\n"
+        "with fb_softfail.layer('jet max hatching'):\n"
+        "    raise KeyError('u')\n"
+        "logging.info('the last words of the run')\n", encoding="utf-8")
+    env = dict(os.environ, FB_STRICT_LAYERS="1")
+    env.pop("FB_SOFTFAIL", None)
+    p = subprocess.run([sys.executable, str(script)], capture_output=True,
+                       text=True, env=env, timeout=120)
+    assert p.returncode == 1, p.stderr
+    assert "the last words of the run" in log.read_text(), "the log lost its tail"
+
+
 def test_strict_exit_does_not_print_an_ignored_exception():
     """sys.exit inside atexit is swallowed by CPython with a noisy traceback;
     the module uses os._exit for that reason. Pin it, because a refactor back

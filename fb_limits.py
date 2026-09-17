@@ -150,12 +150,22 @@ _THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
 LANE_NICE = 10
 
 
+# Variables a spawned render must never inherit. FB_STRICT_LAYERS makes a
+# product exit 1 when it loses a layer (see fb_softfail), which is for a proof
+# run typed at a shell. The GUI and the batch runner read exit 1 as "Failed."
+# and discard the chart the run did write, so a shell that exported it and
+# then launched the app must not hand it on.
+_NOT_INHERITED = ("FB_STRICT_LAYERS",)
+
+
 def child_env(base=None, threads=1):
     """`base` (default: this process's environment) with the BLAS/OpenMP thread
     ceilings pinned to `threads`. Returns a plain dict, ready for Popen(env=)."""
     env = dict(os.environ if base is None else base)
     for var in _THREAD_VARS:
         env.setdefault(var, str(threads))
+    for var in _NOT_INHERITED:
+        env.pop(var, None)
     return env
 
 
@@ -166,6 +176,8 @@ def qt_environment(threads=1):
     for var in _THREAD_VARS:
         if not qenv.contains(var):
             qenv.insert(var, str(threads))
+    for var in _NOT_INHERITED:
+        qenv.remove(var)
     return qenv
 
 
