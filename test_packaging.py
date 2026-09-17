@@ -13,7 +13,9 @@ past every dev run and CI run:
   * the .deb was zstd-compressed, which dpkg older than 1.21.18 (Debian 11)
     cannot unpack;
   * nothing byte-compiled the root-owned /opt/frostbyte/app, so every launch
-    and every chart subprocess re-parsed its modules.
+    and every chart subprocess re-parsed its modules;
+  * the app never told the desktop it was FrostByte, so GNOME could not match
+    its window to the menu entry.
 
 The maintainer-script tests run the real postinst, prerm and build_deb.sh
 with their /opt and /usr paths moved into tmp_path. They need a POSIX shell
@@ -416,3 +418,59 @@ def test_prerm_removes_the_bytecode_dpkg_does_not_know_about(root):
 def test_prerm_never_blocks_a_removal(root):
     r = _run_script(_redirected("prerm", root), "remove")   # no app dir at all
     assert r.returncode == 0, r.stderr
+
+
+# --- the desktop knows the window is FrostByte -----------------------------------
+
+def _desktop_entry():
+    entry = {}
+    with open(os.path.join(LINUX, "frostbyte.desktop"), encoding="utf-8") as fh:
+        for line in fh:
+            if "=" in line and not line.startswith("#"):
+                key, value = line.rstrip("\n").split("=", 1)
+                entry[key] = value
+    return entry
+
+
+def test_desktop_entry_matches_the_name_the_app_gives_itself():
+    """X11 matches a window to its menu entry by StartupWMClass against the
+    window class (Qt's application name); Wayland by the app id (Qt's desktop
+    file name) against the .desktop file's own name."""
+    import fb_splash
+    assert _desktop_entry().get("StartupWMClass") == fb_splash.APP_NAME
+    with open(os.path.join(LINUX, "build_deb.sh"), encoding="utf-8") as fh:
+        build = fh.read()
+    assert f"usr/share/applications/{fb_splash.DESKTOP_FILE_NAME}.desktop" in build
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows groups by AppUserModelID")
+def test_set_app_identity_names_the_application():
+    from PyQt6.QtWidgets import QApplication
+    import fb_splash
+    before = QApplication.applicationName(), QApplication.desktopFileName()
+    try:
+        fb_splash.set_app_identity()
+        assert QApplication.applicationName() == "FrostByte"
+        assert QApplication.desktopFileName() == "frostbyte"
+    finally:
+        QApplication.setApplicationName(before[0])
+        QApplication.setDesktopFileName(before[1])
+
+
+def test_boot_names_the_app_before_creating_it(monkeypatch):
+    """Qt reads the window class when the first window is created, and
+    fb_splash.begin() creates both the QApplication and that window."""
+    import fb_splash
+    calls = []
+    monkeypatch.setattr(fb_splash, "set_app_identity",
+                        lambda: calls.append("identity"))
+
+    class _NoApp:
+        @staticmethod
+        def instance():
+            calls.append("application")
+            raise RuntimeError("stop before any window")
+
+    monkeypatch.setattr(fb_splash, "QApplication", _NoApp)
+    assert fb_splash.begin(["frostbyte"]) is None
+    assert calls == ["identity", "application"]
