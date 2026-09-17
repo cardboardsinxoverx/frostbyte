@@ -5525,8 +5525,13 @@
       return '<div class="vr"><span class="vk">' + k + '</span>  ' + v +
              '</div>';
     }
-    var nm = (st.name && st.name !== "INVEST") ? st.name : st.id;
-    var h = '<div class="vh">' + (st.cls ? st.cls + " " : "") + nm + '</div>';
+    /* Every string here is a network feed's (NHC, NRL, ATCF through
+       fb_storm_globe), and this plate is markup: escaped, as the outlook
+       cards beside it already are, so a name carrying '<' or '&' reads as
+       text in a file:// page rather than as HTML. */
+    var nm = hEsc((st.name && st.name !== "INVEST") ? st.name : st.id);
+    var h = '<div class="vh">' + (st.cls ? hEsc(st.cls) + " " : "") + nm +
+            '</div>';
     if (st.vmax)
       h += row("WINDS   ", st.vmax.toFixed(0) + " kt \u00b7 " +
                            Math.round(st.vmax * 1.15078) + " mph");
@@ -5535,14 +5540,14 @@
        quoting -- the advisories call that stationary, and so do we */
     if (st.mkt || st.mkt === 0)
       h += row("MOTION  ", st.mdir
-               ? st.mdir + " at " + st.mkt.toFixed(0) + " kt"
+               ? hEsc(st.mdir) + " at " + (+st.mkt).toFixed(0) + " kt"
                : "stationary");
     if (st.lat !== null && st.lon !== null)
       h += row("POSITION", fmtLat(st.lat) + " " + fmtLon(st.lon) +
                            (fixWhen(st) ? "  \u00b7  " + fixWhen(st) : ""));
-    var tail = [st.id];
-    if (st.cycle) tail.push(st.cycle);
-    if (st.agency) tail.push(st.agency);
+    var tail = [hEsc(st.id)];
+    if (st.cycle) tail.push(hEsc(st.cycle));
+    if (st.agency) tail.push(hEsc(st.agency));
     h += '<div class="vx">' + tail.join("  \u00b7  ") + '</div>';
     el.innerHTML = h;
     el.style.display = "block";
@@ -6492,8 +6497,11 @@
     var html = [];
     for (i = 0; i < rows.length; i++) {
       var r = rows[i];
-      if (r[0] === "grp") { html.push('<div class="grp">' + r[1] + "</div>"); continue; }
-      var key = r[1], val = r[2], label = r[3], n = r[4];
+      if (r[0] === "grp") { html.push('<div class="grp">' + hEsc(r[1]) + "</div>"); continue; }
+      /* ESCAPED, labels and values both: the environment rows carry the
+         payload's own layer_label / iso_label and layer keys, and this
+         rack is built as markup */
+      var key = r[1], val = r[2], label = hEsc(r[3]), n = r[4];
       if (r[0] === "range") {
         /* A SLIDER, not a switch: `data-r` rather than `data-k`, so nothing
            that enumerates the rack's switches counts it as one. The wheel
@@ -6516,10 +6524,10 @@
         : !!LY[key];
       var dead = !n;
       var one = '<label class="' + (dead ? "dead" : on ? "" : "off") +
-                '" data-k="' + key + '" data-v="' + (val === null ? "" : val) +
+                '" data-k="' + hEsc(key) + '" data-v="' + hEsc(val) +
                 '" data-t="' + r[0] + '">' +
                 '<input type="' + (r[0] === "radio" ? "radio" : "checkbox") +
-                '"' + (r[0] === "radio" ? ' name="' + key + '"' : "") +
+                '"' + (r[0] === "radio" ? ' name="' + hEsc(key) + '"' : "") +
                 (on ? " checked" : "") + (dead ? " disabled" : "") + ">" +
                 label + (n > 1 ? ' <span class="cnt">' + n + "</span>" : "") +
                 "</label>";
@@ -6538,11 +6546,11 @@
         var oon = (o[0] === "radio") ? String(LY[okey]) === String(oval)
                                      : !!LY[okey];
         html.push('<label class="' + (oon ? "" : "off") +
-                  '" data-k="' + okey + '" data-v="' +
-                  (oval === null ? "" : oval) + '" data-t="' + o[0] + '">' +
+                  '" data-k="' + hEsc(okey) + '" data-v="' +
+                  hEsc(oval) + '" data-t="' + o[0] + '">' +
                   '<input type="' + (o[0] === "radio" ? "radio" : "checkbox") +
-                  '"' + (o[0] === "radio" ? ' name="' + okey + '"' : "") +
-                  (oon ? " checked" : "") + ">" + o[3] + "</label>");
+                  '"' + (o[0] === "radio" ? ' name="' + hEsc(okey) + '"' : "") +
+                  (oon ? " checked" : "") + ">" + hEsc(o[3]) + "</label>");
       }
       html.push("</div>");
     }
@@ -9798,7 +9806,9 @@
           (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
           (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))
       bits.push("GFS 850 hPa " + OV.sfc.model);
-    return bits.length ? "<br>" + bits.join(" · ") : "";
+    /* plain words, but the valid strings in them are the overlay wire's,
+       and setKeys sets this line as markup */
+    return bits.length ? "<br>" + bits.map(hEsc).join(" · ") : "";
   }
 
   /* ---- export ---------------------------------------------------------

@@ -2554,6 +2554,55 @@ def test_clicking_a_system_pins_its_vitals(page):
         "the pinned vitals followed the pointer away")
 
 
+def test_feed_strings_reach_the_plates_as_text_not_markup(page):
+    """The storm's name, class, motion, id, cycle and agency come off
+    NHC/NRL/ATCF feeds, the rack's field names off the payload, the key
+    line's valid times off the overlay wire -- and all three plates are
+    built as markup in a file:// page. The outlook cards already escape
+    what they show; these did not."""
+    got = _run(page, """
+      const html = fs.readFileSync(%s, 'utf8');
+      const p = JSON.parse(html.match(
+        /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+      p.storms.forEach(function (s) {
+        s.name = '<img src=x onerror=alert(1)>'; s.cls = 'HU<b>';
+        s.mdir = 'W&<i>'; s.cycle = '28/18Z<u>'; s.agency = 'NHC<s>';
+        s.id = s.id + '<em>';
+      });
+      p.tiles[0].layer_label = '<script>SST';
+      r.window.FB_LOAD(p);
+      r.window.FB_OVERLAY({sfc: {fronts: [], centers: [], waves: [],
+                                 itcz: [], storms: [], sym: {},
+                                 valid: '06Z <b>9 Sep</b>', valid_fill: '',
+                                 tafb: '', model: '', source: 'fixture',
+                                 colors: {}}});
+      r.window.FB_LAYER('fronts', true);
+      const cv = r.el('cv');
+      let spot = null;
+      outer:
+      for (var y = 20; y < 780; y += 7) {
+        for (var x = 20; x < 1260; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          if (r.el('hud').textContent.indexOf('right-click') >= 0) {
+            spot = [x, y]; break outer;
+          }
+        }
+      }
+      cv.dispatch('click', {clientX: spot[0], clientY: spot[1]});
+      console.log(JSON.stringify({vitals: r.el('vitals').innerHTML,
+                                  rack: r.el('lay').innerHTML,
+                                  keys: r.el('keys').innerHTML}));
+    """ % json.dumps(str(page)))
+    v = got["vitals"]
+    for raw in ("<img", "<b>", "<i>", "<u>", "<s>", "<em>"):
+        assert raw not in v, (raw, v)
+    assert "&lt;img src=x onerror=alert(1)&gt;" in v, v
+    assert "HU&lt;b&gt;" in v and "W&amp;&lt;i&gt; at 12 kt" in v, v
+    assert "&lt;u&gt;" in v and "NHC&lt;s&gt;" in v, v
+    assert "<script>" not in got["rack"] and "&lt;script&gt;SST" in got["rack"]
+    assert "<b>9 Sep</b>" not in got["keys"], got["keys"]
+
+
 def test_the_forecast_wind_field_draws_dashed_along_the_track(page):
     """The advisory forecasts the SIZE of the storm as well as its track,
     and the cone says nothing about it. Off by default — it is a lot of ink
