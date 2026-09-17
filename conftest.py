@@ -20,15 +20,49 @@ stale the first time a file is added, and the failure mode is silent (tests
 that quietly stop running). So we classify each file by reading its source —
 never by importing it, which is the very thing that explodes:
 
-  collect it only if it declares top-level `test_*` functions or `Test*`
-  classes (pytest's own rule) AND has no module-level exit.
+  * a PYTEST MODULE declares top-level `test_*` functions, `Test*` classes or
+    `unittest.TestCase` subclasses under any name (pytest's own rules) AND
+    has no module-level exit. pytest collects it the normal way.
+  * a CHECK SCRIPT declares none of those but reports through its exit
+    status, at module scope or under its `__main__` guard. It is collected as
+    ONE item that runs the script in a child interpreter and fails when the
+    script exits non-zero. It is never imported into the pytest process, so
+    its exit cannot abort the session -- and that now holds when the script
+    is named on the command line too, which pytest_ignore_collect alone never
+    covered.
+  * anything else named test_*.py (a smoke script that prints and exits 0
+    whatever happened) is left out: running it could only ever pass.
+
+Before the check scripts ran as items they ran only when someone remembered to
+run them by hand, and one had already rotted in silence
+(state maps/test_city_cards.py still looked for a reserved-corner argument the
+state scripts had dropped).
 
 Both groups keep working the way they always have. The scripts stay runnable
 directly (`python test_surge.py`), the suite runs as a suite, and a new file of
 either kind is handled with no bookkeeping here.
+
+LIVE TESTS. A test that needs the network or loads the local language model is
+marked `@pytest.mark.live` and is skipped unless the run asks for it with
+`pytest --live` or FROSTBYTE_LIVE_TESTS=1. A bare `pytest` -- CI's command, and
+the one a developer types -- must never download GRIB or cold-load a 13 GB
+model next to a running app.
+
+THE CACHE. The suite runs on a throwaway FROSTBYTE_CACHE unless the caller
+names one. Otherwise every GUI test that builds a web view opens the real
+cache/webstore: LevelDB refuses the second lock while the desk app is running,
+so persisted page state silently goes in-memory, and a test passes or fails on
+whether the app happens to be open.
 """
 import ast
+import atexit
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import pytest
 
 # Same class of problem as the SystemExit above, from the other direction. A
 # test module that builds a QApplication at import (test_job_cancel.py) does not
@@ -69,6 +103,15 @@ try:
 except Exception:                                            # noqa: BLE001
     pass
 
+# The cache, isolated before anything can import fb_paths (which reads
+# FROSTBYTE_CACHE once, at import). Only when unset: a caller who points the
+# suite at a cache on purpose still gets that cache. The processes a test
+# spawns inherit the same throwaway directory through the environment.
+if not os.environ.get("FROSTBYTE_CACHE"):
+    _SUITE_CACHE = tempfile.mkdtemp(prefix="frostbyte-test-cache-")
+    os.environ["FROSTBYTE_CACHE"] = _SUITE_CACHE
+    atexit.register(shutil.rmtree, _SUITE_CACHE, ignore_errors=True)
+
 
 def _top_level_body(tree):
     """Module-level statements, descending into `if`/`try`/`with`/loops but NOT
@@ -88,13 +131,30 @@ def _top_level_body(tree):
     return out
 
 
+def _is_testcase_subclass(node):
+    """`class ParseTests(unittest.TestCase)`. pytest collects a TestCase
+    subclass whatever it is called, so the Test* name rule alone drops it --
+    which is how test_tc_ace.py's sixteen tests went uncollected."""
+    for base in node.bases:
+        if isinstance(base, ast.Attribute):
+            name = base.attr
+        elif isinstance(base, ast.Name):
+            name = base.id
+        else:
+            continue
+        if name.endswith("TestCase"):
+            return True
+    return False
+
+
 def _declares_tests(tree):
     """True when pytest would find something to run in this module."""
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name.startswith("test_"):
                 return True
-        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+        elif isinstance(node, ast.ClassDef) and (
+                node.name.startswith("Test") or _is_testcase_subclass(node)):
             return True
     return False
 
@@ -104,9 +164,14 @@ def _exits_at_import(tree):
 
     Covers both spellings the check scripts use: `raise SystemExit(...)` and a
     bare `sys.exit(...)` / `exit(...)` call at module scope. A `__main__` guard
-    is excluded — that body does not run under import.
+    is excluded by the caller — that body does not run under import.
     """
-    for node in _top_level_body(tree):
+    return _exits(tree.body)
+
+
+def _exits(body):
+    """True when these statements, run top to bottom, can end in an exit."""
+    for node in _top_level_body(ast.Module(body=list(body), type_ignores=[])):
         if isinstance(node, ast.Raise):
             exc = node.exc
             name = exc.func if isinstance(exc, ast.Call) else exc
@@ -131,25 +196,139 @@ def _is_main_guard(node):
     return test.left.id == "__name__"
 
 
-def _collectable(path):
+def _parse(path):
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            tree = ast.parse(fh.read(), filename=path)
-    except (OSError, SyntaxError):
-        return False          # unreadable or broken: leave it out, don't crash
+            return ast.parse(fh.read(), filename=path)
+    except (OSError, SyntaxError, ValueError):
+        return None           # unreadable or broken: leave it out, don't crash
+
+
+def _collectable(path):
+    """True for a pytest module: something to collect, no exit at import."""
+    tree = _parse(path)
+    if tree is None:
+        return False
     tree.body = [n for n in tree.body if not _is_main_guard(n)]
     return _declares_tests(tree) and not _exits_at_import(tree)
 
 
+def _is_check_script(path):
+    """True for a standalone check script: not a pytest module, and it reports
+    pass or fail through its exit status, at module scope or under its
+    `__main__` guard. A script that never exits with a status is not a check
+    (the CRTM smoke script prints SUCCESS or FAILURE and exits 0 either way)."""
+    if _collectable(path):
+        return False
+    tree = _parse(path)
+    if tree is None:
+        return False
+    return any(_exits(node.body) if _is_main_guard(node) else _exits([node])
+               for node in tree.body)
+
+
+def _is_test_file(path):
+    return path.name.startswith("test_") and path.name.endswith(".py")
+
+
 def pytest_ignore_collect(collection_path, config):
-    """Skip every test_*.py that is a check script rather than a test module.
+    """Leave out every test_*.py that is neither a test module nor a check
+    script.
 
     A hook rather than a `collect_ignore` list so the rule covers the whole
     tree, not just this directory: `state maps/` carries a CRTM smoke script
     named test_crtm_fix.py, and future ones will land wherever they land.
-    Returning None (not False) leaves the decision to pytest's normal rules.
+    Returning None (not False) leaves the decision to pytest's normal rules;
+    a check script goes on to pytest_pycollect_makemodule below.
     """
-    name = collection_path.name
-    if not (name.startswith("test_") and name.endswith(".py")):
+    if not _is_test_file(collection_path):
         return None
-    return True if not _collectable(str(collection_path)) else None
+    path = str(collection_path)
+    if _collectable(path) or _is_check_script(path):
+        return None
+    return True
+
+
+class CheckScriptFailed(Exception):
+    """A check script exited non-zero; carries what it printed."""
+
+
+class CheckScriptItem(pytest.Item):
+    """Runs one check script the way its own docstring says to: in its own
+    interpreter, from its own directory, judged by its exit status."""
+
+    TIMEOUT_S = 600
+
+    def runtest(self):
+        env = dict(os.environ)
+        env.setdefault("MPLBACKEND", "Agg")
+        # The scripts print dashes and degree signs; a Windows console code
+        # page would otherwise turn a passing script into an encoding error.
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        try:
+            proc = subprocess.run(
+                [sys.executable, self.path.name], cwd=str(self.path.parent),
+                env=env, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=self.TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            raise CheckScriptFailed(
+                f"did not finish in {self.TIMEOUT_S} s\n{exc.stdout or ''}")
+        if proc.returncode != 0:
+            raise CheckScriptFailed(
+                f"exited {proc.returncode}\n{proc.stdout}{proc.stderr}")
+
+    def repr_failure(self, excinfo):
+        if isinstance(excinfo.value, CheckScriptFailed):
+            # The tail is where the scripts print their FAIL lines, a
+            # traceback, and the summary.
+            first, *rest = str(excinfo.value).splitlines()
+            return "\n".join([f"check script {self.path.name} {first}",
+                              *rest[-80:]])
+        return super().repr_failure(excinfo)
+
+    def reportinfo(self):
+        return self.path, None, f"check script {self.path.name}"
+
+
+class CheckScript(pytest.File):
+    def collect(self):
+        yield CheckScriptItem.from_parent(self, name="script")
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    """Hand a check script to CheckScript instead of letting pytest import it.
+
+    Unlike pytest_ignore_collect, this hook also runs for a file named on the
+    command line: `pytest test_surge.py` used to import the script and abort
+    the whole session with INTERNALERROR on its module-level SystemExit.
+    """
+    if _is_test_file(module_path) and _is_check_script(str(module_path)):
+        return CheckScript.from_parent(parent, path=module_path)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Live tests: network downloads and the local language model, opt-in only.
+# ---------------------------------------------------------------------------
+def pytest_addoption(parser):
+    parser.addoption(
+        "--live", action="store_true", default=False,
+        help="also run the tests marked `live` (network downloads, the local "
+             "language model). FROSTBYTE_LIVE_TESTS=1 does the same.")
+
+
+def _live_requested(config):
+    if config.getoption("--live", default=False):
+        return True
+    return os.environ.get("FROSTBYTE_LIVE_TESTS", "").strip() not in ("", "0")
+
+
+def pytest_collection_modifyitems(config, items):
+    if _live_requested(config):
+        return
+    skip = pytest.mark.skip(
+        reason="live test (network or local model): run with --live or "
+               "FROSTBYTE_LIVE_TESTS=1")
+    for item in items:
+        if item.get_closest_marker("live") is not None:
+            item.add_marker(skip)

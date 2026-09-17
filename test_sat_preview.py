@@ -2386,6 +2386,48 @@ def test_a_warm_refresh_still_warps_only_the_new_scan(monkeypatch):
     assert set(net.asked_slots) == {new}
 
 
+def _loop_tone(frame):
+    """A loop tuple's mean gray over the pixels it drew, whether the loop
+    hands its picture back as an RGBA array or as an image."""
+    pic = frame[0]
+    if isinstance(pic, np.ndarray):
+        return int(round(float(pic[..., 0][pic[..., 3] > 0].mean())))
+    a = sector_map._qimage_to_array(pic)
+    return int(round(float(a[..., 0][a.sum(axis=-1) > 0].mean())))
+
+
+def test_a_loop_reusing_the_cache_pass_still_ships_its_own_zoom(monkeypatch):
+    """The promise `reuse` rests on, checked at the loop fetch itself rather
+    than through the map's worker: whatever the cache-only pass hands back,
+    a live loop given it to reuse ships the zoom it would have fetched.
+
+    Regression: with only the index view's zoom-2 tiles on disk, the cache
+    pass walked down the pyramid to them and returned them upscaled under
+    each slot's time. The live pass, given those frames, held every one
+    (a held frame is matched on its slot alone), never asked for a zoom-3
+    tile, and the drilled-in loop stayed soft until its slots aged out."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 60 if z <= 2 else None,   # the index view's
+        served=lambda p, s, z: 200 if z >= 3 else 60)
+    frames = 4
+    cached = sector_map.fetch_map_imagery_loop_multi(
+        ["himawari"], _JAPAN, 800, 640, None, num_frames=frames,
+        cache_only=True)
+    # Nothing downloaded yet, so a sharp live frame below can only have come
+    # from the live pass.
+    assert not net.asked, dict(net.asked)
+    live = sector_map.fetch_map_imagery_loop_multi(
+        ["himawari"], _JAPAN, 800, 640, None, num_frames=frames,
+        reuse=cached, progress=lambda *a: None)
+    assert len(live) == frames
+    assert [_loop_tone(f) for f in live] == [200] * frames, \
+        "the cache pass's soft frames were held"
+    assert set(net.asked_slots) == set(_SLOTS_10_MIN[:frames]), \
+        "a slot was held instead of fetched at its own zoom"
+    assert all(z >= 3 for _p, _s, z in net.asked), dict(net.asked)
+
+
 # --- a superseded build stops ------------------------------------------------
 
 

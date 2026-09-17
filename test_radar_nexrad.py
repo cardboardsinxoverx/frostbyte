@@ -1,7 +1,12 @@
 """The NEXRAD dual-pol browser's render side: the COD product menu, the
 colortables, the VAD parser and the fetch windowing — everything that can be
-pinned without a wire."""
+pinned without a wire — and the launcher's end of the panel lane: how the
+pane reads PANEL_* lines, and what ⤓ Save writes."""
+import contextlib
 import os
+import time
+import types
+import zipfile
 import datetime as _dt
 
 import pytest
@@ -176,10 +181,18 @@ def test_main_refuses_unknown_site_and_product(capsys):
     assert "Unknown" in err
 
 
-def test_panel_cache_slots_key_on_the_warning_overlay():
+def test_panel_cache_slots_key_on_the_warning_overlay(monkeypatch, tmp_path):
     """A scan with the WWA polygons baked on is a different picture from
     the same scan without them — flipping the switch must not replay the
-    wrong cache slot."""
+    wrong cache slot.
+
+    panel_dir() creates the slot's folder, so the cache root is pointed at
+    tmp_path: the test leaves no empty panel/KLOT/N0B behind in a real
+    cache. The root is deliberately not named "cache", because
+    FROSTBYTE_CACHE takes any folder and the slots must follow it there."""
+    import fb_paths
+    cache = tmp_path / "fb-scratch"
+    monkeypatch.setattr(fb_paths, "CACHE_DIR", str(cache))
     v = _dt.datetime(2026, 9, 7, 11, 5, tzinfo=_dt.timezone.utc)
     w = rn.panel_frame_path('KLOT', 'N0B', v, True)
     nw = rn.panel_frame_path('KLOT', 'N0B', v, False)
@@ -189,7 +202,9 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     # velocity drawn before the knots fix must never be replayed
     assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt.png")
     # ...and the slots live in the CACHE, never the output tree.
-    assert f"{os.sep}cache{os.sep}" in w or "cache" in w.split(os.sep)
+    for slot in (w, nw):
+        assert os.path.commonpath([slot, str(cache)]) == str(cache), slot
+        assert os.path.isdir(os.path.dirname(slot))
 
 
 def test_simple_is_the_default_style():
@@ -361,6 +376,71 @@ def test_storm_total_reads_in_inches(monkeypatch):
     assert np.allclose(got["data"], [[0.02, 5.0]])
 
 
+def _dta_product(levels, scale, max_tenths):
+    """Product 172 (Digital Storm Total Accumulation) as bytes, laid out as
+    the RPG writes it: the 18-byte message header, the 102-byte product
+    description block, and one symbology layer holding a digital radial
+    packet (code 16), uncompressed. `levels` is one row of 8-bit data levels
+    per radial.
+
+    Every description field is copied from a real KVWX DTA off the Unidata
+    feed (2026-09-17 00:23Z) except the two the test varies: the scale, a
+    float32 across the first two threshold halfwords, and the header's
+    maximum accumulation in tenths of an inch. With that file's thresholds
+    MetPy builds the same lookup table for this product as for the real one
+    (checked by hand when this was written)."""
+    import struct
+    rows = [bytes(r) for r in levels]
+    nbins, delta = len(rows[0]), 3600 // len(rows)
+    radials = b"".join(struct.pack(">HhH", nbins, i * delta, delta) + r
+                       for i, r in enumerate(rows))
+    packet = struct.pack(">HHHhhhH", 16, 0, nbins, 0, 0, 250,
+                         len(rows)) + radials
+    layer = struct.pack(">hL", -1, len(packet)) + packet
+    symbology = struct.pack(">hhLH", -1, 1, 10 + len(layer), 1) + layer
+    scale_word = struct.unpack(">2h", struct.pack(">f", scale))
+    # scale, offset 0.0, 255 levels, one leading flag (level 0: no rain)
+    thresholds = (*scale_word, 0, 0, 0, 255, 1, 0) + (0,) * 8
+    description = struct.pack(
+        ">hllhhhhhhhlhlhhhh16h7hbbLLL",
+        -1, 38260, -87724, 625, 172, 2, 215, 767, 1, 20714, 1392, 20714, 1551,
+        20713, 1036, 0, 0, *thresholds,
+        max_tenths, 20714, 25, 0, 0, 0, 0,
+        3, 0, (18 + 102) // 2, 0, 0)
+    body = description + symbology
+    header = struct.pack(">HHlLhhH", 172, 20714, 1552, 18 + len(body),
+                         851, 0, 3)
+    return header + body
+
+
+@pytest.mark.parametrize("scale,max_tenths,top_in,step_in", [
+    (0.5, 44, 4.38, 0.02),     # the feed today: a level is two hundredths
+    (1.0, 22, 2.19, 0.01),     # the same levels in a file stepping by one
+])
+def test_a_storm_total_reads_its_own_header_through_metpys_mapper(
+        tmp_path, scale, max_tenths, top_in, step_in):
+    """The fake above pins read_level3's arithmetic, never the wire: its
+    map_data hands the raw count straight back. Here MetPy's real
+    Level3File and mapper decode the product, so a release that starts
+    returning 172 in inches (as it already special-cases DVL, EET and DSP),
+    or a file with another scale word, cannot make a 4.38-inch total read
+    as 0.04 in, or as twice itself, while the fake stays green.
+
+    The header's maximum is the independent check: the RPG writes it
+    separately from the data levels, in tenths of an inch."""
+    import numpy as np
+    path = tmp_path / "Level3_VWX_DTA_20260917_0023.nids"
+    path.write_bytes(_dta_product([[0, 1, 125, 219], [0, 0, 2, 219]],
+                                  scale, max_tenths))
+    header_max = rn.Level3File(str(path)).metadata["max"]
+    assert header_max == pytest.approx(max_tenths / 10)
+    got = rn.read_level3(str(path))
+    assert got["kind"] == "radial"
+    assert abs(float(got["data"].max()) - header_max) <= 0.05
+    assert float(got["data"].max()) == pytest.approx(top_in)
+    assert float(got["data"][0, 1]) == pytest.approx(step_in)     # level 1
+
+
 def test_digital_velocity_reads_in_knots(monkeypatch):
     """N0G/N1G (154) and N2U/N3U (99) decode in m/s through MetPy's
     DigitalVelMapper; the pane's scale is knots. Unconverted, every speed
@@ -422,3 +502,229 @@ def test_a_real_velocity_scan_agrees_with_its_own_header():
     hdr = rn.Level3File(scans[-1]).metadata
     assert abs(float(got["data"].max()) - hdr["max"]) <= 1.5
     assert abs(float(got["data"].min()) - hdr["min"]) <= 1.5
+
+
+# --- the launcher's side of the lane ------------------------------------------
+# frostbyte_gui is imported by these tests alone, so the render-side tests
+# above never pay for the launcher or a QApplication. Widgets are kept for Qt
+# to reap at exit rather than collected mid-teardown.
+_qt_kept = []
+
+
+def _qt():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import frostbyte_gui                  # WebEngine before the QApplication
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication(["frostbyte-tests"])
+    _qt_kept.append(app)
+    return frostbyte_gui, app
+
+
+def _scan_files(folder, stamps):
+    """Real little PNGs, one per HHMM stamp, and their PANEL_FRAME valid
+    times, oldest first. The pane decodes each with QPixmap."""
+    from PyQt6.QtGui import QColor, QPixmap
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for i, hhmm in enumerate(stamps):
+        path = os.path.join(folder, f"kffc_n0b_20260909_{hhmm}_w.png")
+        pm = QPixmap(16, 16)
+        pm.fill(QColor(40 * i, 80, 120))
+        assert pm.save(path)
+        out.append((f"2026-09-09T{hhmm[:2]}:{hhmm[2:]}:00+00:00", path))
+    return out
+
+
+class _Lane:
+    """The --panel QProcess as the reader sees it: whatever the pipe held
+    when readyRead fired, which need not end on a line boundary."""
+
+    def __init__(self):
+        self.pending = b""
+
+    def readAllStandardOutput(self):
+        out, self.pending = self.pending, b""
+        return out
+
+
+def test_the_pane_reads_the_lanes_lines_however_the_pipe_splits_them(
+        tmp_path):
+    """_on_nexrad_panel_output is the only reader of the PANEL_* lines that
+    panel() speaks. A readyRead hands over whatever the pipe held, so one
+    line can arrive in two pieces; stdout and stderr are merged, so a stray
+    warning can sit between two frames; Python on Windows ends each line
+    with CRLF; and a cache under a profile like C:\\Users\\Jane Doe\\ puts
+    a space in every frame's path."""
+    gui, app = _qt()
+    viewer = gui.NexradSiteViewer()
+    _qt_kept.append(viewer)
+    viewer.begin("KFFC · Reflectivity (N0B) · last 2 scans", depth=2)
+    (old_v, old_p), (new_v, new_p) = _scan_files(
+        str(tmp_path / "Jane Doe" / "panel"), ["1405", "1410"])
+    lane = _Lane()
+    host = types.SimpleNamespace(_nexrad_proc=lane, nexrad_viewer=viewer,
+                                 _nexrad_buf="")
+
+    def feed(text):
+        lane.pending = text.encode("utf-8")
+        gui.WeatherLauncherApp._on_nexrad_panel_output(host)
+        app.processEvents()
+
+    def pane_text():
+        from PyQt6.QtWidgets import QLabel
+        return [lbl.text() for lbl in viewer.findChildren(QLabel)]
+
+    cut = len(new_p) // 2
+    feed(f"PANEL_NOTE fetching 2 scans…\nPANEL_FRAME {new_v} {new_p[:cut]}")
+    assert viewer.frame_count() == 0, "half a line was read as a frame"
+    # Somewhere on the pane; which line of it carries a note is its own call.
+    assert "fetching 2 scans…" in pane_text()
+
+    feed(f"{new_p[cut:]}\r\n"
+         "UserWarning: a library said something on stderr\n"
+         f"PANEL_FRAME {old_v} {old_p}\r\n")
+    # Newest first off the wire, oldest first in the loop, paths whole.
+    assert viewer.frame_paths() == [old_p, new_p]
+    assert not viewer.done()
+
+    feed("PANEL_DONE 2\r\n")
+    assert viewer.done()
+
+    # A lane already stopped (a readyRead queued behind the kill) is ignored.
+    host._nexrad_proc = None
+    lane.pending = f"PANEL_FRAME 2026-09-09T14:15:00+00:00 {new_p}x\n".encode()
+    gui.WeatherLauncherApp._on_nexrad_panel_output(host)
+    assert viewer.frame_paths() == [old_p, new_p]
+
+
+@contextlib.contextmanager
+def _modals_answered(answer):
+    """Hand every modal the code under test opens to answer(widget), once
+    each, from inside that modal's own exec() loop, so no test blocks."""
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication
+    seen = []
+
+    def _poll():
+        w = QApplication.activeModalWidget()
+        if w is not None and not any(w is s for s in seen):
+            seen.append(w)
+            answer(w)
+
+    timer = QTimer()
+    timer.timeout.connect(_poll)
+    timer.start(10)
+    try:
+        yield seen
+    finally:
+        timer.stop()
+
+
+def _save_host(gui, tmp_path, monkeypatch, frames):
+    """A bare QWidget standing in for the launcher (the save's dialogs and
+    relay need a real parent), carrying a pane loaded with `frames`. The
+    output root is tmp_path, and Popen is stubbed so no run of this test
+    can open a file manager on the desk it runs on."""
+    import fb_paths
+    from PyQt6.QtWidgets import QWidget
+    out_root = tmp_path / "output"
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out_root))
+    monkeypatch.setenv("FROSTBYTE_OUTPUT", str(out_root))
+    opened = []
+    monkeypatch.setattr(gui.subprocess, "Popen",
+                        lambda *a, **k: opened.append(a))
+    viewer = gui.NexradSiteViewer()
+    viewer.begin("KFFC · Reflectivity (N0B)", depth=len(frames))
+    for valid, path in frames:
+        viewer.add_frame(valid, path)
+    viewer.finish()
+    host = QWidget()
+    host.nexrad_viewer = viewer
+    host._nexrad_fps_value = lambda: 8
+    _qt_kept.extend([viewer, host])
+    return host, viewer, str(out_root), opened
+
+
+def _files_under(root):
+    return [os.path.join(d, f) for d, _s, names in os.walk(root)
+            for f in names]
+
+
+def test_a_saved_loop_is_the_newest_scans_named_for_the_newest(
+        monkeypatch, tmp_path):
+    """⤓ Save keeps the NEWEST scans when the reader asks for fewer than are
+    loaded (the dialog promises exactly that), keeps them in loop order, and
+    names the file for the newest scan in the loop rather than the wall
+    clock. ZIP, because its members are the frames themselves and can be
+    read back by name. Which folder under the output root it lands in, and
+    how the write is run, are left open here."""
+    gui, app = _qt()
+    import fb_nexrad_tools_gui as ntg
+    from PyQt6.QtWidgets import QPushButton
+    frames = _scan_files(str(tmp_path / "panel"), ["1400", "1405", "1410"])
+    host, viewer, out_root, opened = _save_host(gui, tmp_path, monkeypatch,
+                                                frames)
+
+    def answer(w):
+        if isinstance(w, ntg.SaveDialog):
+            w.frames.setValue(2)
+            next(b for b in w.findChildren(QPushButton)
+                 if b.text() == "ZIP").click()
+        else:
+            w.reject()                   # the "Saved" box: Close, not Open
+
+    with _modals_answered(answer) as seen:
+        gui.WeatherLauncherApp._nexrad_save(host, "KFFC", "N0B",
+                                            "KFFC · Reflectivity (N0B)")
+        deadline = time.monotonic() + 20
+        while (viewer._status.text().startswith("saving")
+               and time.monotonic() < deadline):
+            app.processEvents()
+            time.sleep(0.01)
+    assert seen and isinstance(seen[0], ntg.SaveDialog)
+    assert viewer._status.text().startswith("saved"), viewer._status.text()
+    written = _files_under(out_root)
+    assert [os.path.basename(p) for p in written] == [
+        "kffc_n0b_2f_20260909_1410.zip"]
+    with zipfile.ZipFile(written[0]) as z:
+        assert z.namelist() == [os.path.basename(p) for _v, p in frames[1:]]
+    assert not opened
+
+
+def test_save_with_nothing_loaded_or_a_cancelled_dialog_writes_nothing(
+        monkeypatch, tmp_path):
+    """An empty pane is not asked how many of its zero scans to keep, and
+    Cancel in the dialog is a cancel: no save starts and nothing is
+    written."""
+    gui, app = _qt()
+    import nexrad_tools
+    import fb_nexrad_tools_gui as ntg
+    from PyQt6.QtWidgets import QPushButton
+    saves = []
+    monkeypatch.setattr(nexrad_tools, "save_loop",
+                        lambda *a, **k: saves.append(a))
+
+    host, viewer, out_root, _opened = _save_host(gui, tmp_path, monkeypatch,
+                                                 [])
+    with _modals_answered(lambda w: w.reject()) as seen:
+        gui.WeatherLauncherApp._nexrad_save(host, "KFFC", "N0B", "KFFC")
+        app.processEvents()
+    assert seen == [], "an empty pane opened the save dialog"
+    assert "nothing" in viewer._status.text()
+
+    frames = _scan_files(str(tmp_path / "panel"), ["1400", "1405"])
+    host, viewer, out_root, _opened = _save_host(gui, tmp_path, monkeypatch,
+                                                 frames)
+
+    def cancel(w):
+        next(b for b in w.findChildren(QPushButton)
+             if b.text() == "Cancel").click()
+
+    with _modals_answered(cancel) as seen:
+        gui.WeatherLauncherApp._nexrad_save(host, "KFFC", "N0B", "KFFC")
+        for _ in range(20):
+            app.processEvents()
+            time.sleep(0.01)
+    assert len(seen) == 1 and isinstance(seen[0], ntg.SaveDialog)
+    assert saves == []
+    assert _files_under(out_root) == []

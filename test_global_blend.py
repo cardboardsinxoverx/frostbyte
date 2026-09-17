@@ -46,19 +46,27 @@ def _flat(val, box, step=0.5):
             'temp': f, 'rh': f}
 
 
-@pytest.fixture
-def world(monkeypatch):
-    """A global frame with a synthetic ladder: GFS 0, ICON 1, NAM 2."""
-    monkeypatch.setitem(wm.__dict__, 'EXTENT', list(GLOBAL_EXTENT))
-    monkeypatch.setattr(wm, 'fetch_upper_air_model',
-                        lambda level: _flat(0, GLOBAL_EXTENT))
-    monkeypatch.setattr(wm, 'fetch_icon_upper',
-                        lambda level, extent: _flat(1, ICON_BOX))
-    monkeypatch.setattr(wm, 'UA_EXTRA_TIERS',
-                        ((lambda level, extent: _flat(2, NAM_BOX), 'NAM'),))
-    monkeypatch.setattr(wm, '_ICON_BLEND', True)
-    monkeypatch.setattr(wm, 'FORECAST_HOUR', 0)
-    gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(30000, GLOBAL_EXTENT)
+@pytest.fixture(scope="module")
+def world():
+    """A global frame with a synthetic ladder: GFS 0, ICON 1, NAM 2.
+
+    Blended ONCE for the module: the blend is about nine seconds, and the
+    five tests that read it only sample the finished field. The patches are
+    undone as soon as the blend returns, inside this fixture, so a
+    module-scoped fixture leaks no engine state into the tests that run
+    between its users."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(wm.__dict__, 'EXTENT', list(GLOBAL_EXTENT))
+        mp.setattr(wm, 'fetch_upper_air_model',
+                   lambda level: _flat(0, GLOBAL_EXTENT))
+        mp.setattr(wm, 'fetch_icon_upper',
+                   lambda level, extent: _flat(1, ICON_BOX))
+        mp.setattr(wm, 'UA_EXTRA_TIERS',
+                   ((lambda level, extent: _flat(2, NAM_BOX), 'NAM'),))
+        mp.setattr(wm, '_ICON_BLEND', True)
+        mp.setattr(wm, 'FORECAST_HOUR', 0)
+        gx, gy, hgt, u, v, temp, rh = wm.blend_upper_air_models(30000,
+                                                                GLOBAL_EXTENT)
     assert hgt is not None, "the base fetch itself failed"
 
     def at(lon, lat):

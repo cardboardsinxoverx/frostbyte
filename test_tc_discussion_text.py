@@ -29,12 +29,18 @@ logging.disable(logging.CRITICAL)
 import tc_discussion as td
 
 _RESULTS = []
+# main() turns this on. Run as a script, every check prints and main() turns
+# the tally into the exit code. Under pytest nothing reads the tally, so a
+# failed check has to raise, or the test passes whatever the check found.
+_SCRIPT = False
 
 
 def check(name, cond, detail=""):
     _RESULTS.append(bool(cond))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}"
           + (f"  --  {detail}" if detail else ""))
+    if not cond and not _SCRIPT:
+        raise AssertionError(name + (f"  --  {detail}" if detail else ""))
 
 
 DATA = {
@@ -149,9 +155,11 @@ def test_editor_can_break_things_safely():
     check("the empty-section placeholder is prose, not content",
           _round_trip(blank)[1][td.SECTIONS[1][0]] == "")
 
+    # The no-raise verdict sits in `else`, outside the try: check() raises
+    # under pytest, and the broad handler below would otherwise catch that
+    # AssertionError and report it as the parser raising the wrong type.
     try:
         td.parse_discussion_text("just some notes I typed")
-        check("a file that is not ours is refused", False, "no raise")
     except ValueError as e:
         # ValueError specifically: main() catches (OSError, ValueError) and
         # prints the message. This raised NameError until the message's own
@@ -161,6 +169,8 @@ def test_editor_can_break_things_safely():
     except Exception as e:                                    # noqa: BLE001
         check("a file that is not ours is refused with a ValueError", False,
               f"raised {type(e).__name__}: {e}")
+    else:
+        check("a file that is not ours is refused", False, "no raise")
 
 
 def test_the_post_pack():
@@ -203,6 +213,8 @@ def test_the_two_files_find_each_other():
 
 
 def main():
+    global _SCRIPT
+    _SCRIPT = True
     print("=" * 70)
     print("tc_discussion — editable text round trip")
     print("=" * 70)
