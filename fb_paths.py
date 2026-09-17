@@ -82,6 +82,32 @@ def _harden_eccodes():
 _harden_eccodes()
 
 
+# --- cartopy: Natural Earth downloads that land whole ------------------------
+def _harden_cartopy():
+    """Apply cartopy_userconfig to a cartopy imported before this folder was
+    on sys.path.
+
+    cartopy applies cartopy_userconfig by itself when it is imported with the
+    app folder on the path, which is every script at the app's root. The
+    "state maps/" scripts import cartopy first and put the app folder on the
+    path afterwards, just before they import this module, so their cartopy
+    never saw it; this is the late call for them. Without it a first launch
+    could still hand one of those lanes a half-written shapefile set, or
+    leave one behind for good when the lane is killed mid-download (see
+    cartopy_userconfig). Never imports cartopy itself, and never fails."""
+    mod = sys.modules.get("cartopy")
+    if mod is None or not hasattr(mod, "config"):
+        return
+    try:
+        import cartopy_userconfig
+        cartopy_userconfig.update_config(mod.config)
+    except Exception:
+        pass   # a cartopy detail is never a reason a product does not run
+
+
+_harden_cartopy()
+
+
 # --- Base dir: read-only assets --------------------------------------------
 BASE_DIR = os.environ.get("FROSTBYTE_HOME") or os.path.dirname(os.path.abspath(__file__))
 
