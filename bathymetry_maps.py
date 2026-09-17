@@ -526,7 +526,7 @@ def render_area(product, bbox, label, output, max_px=512, contours=True,
                     t.set_color('white')
                     t.set_path_effects(sc['text_outline'])
             except Exception:                                  # noqa: BLE001
-                fb_softfail.note_current('contour labels (area)')                # unlabellable contours are not worth failing over
+                fb_softfail.note_cosmetic_current('contour labels (area)')       # unlabellable contours are not worth failing over
 
     _draw_frame(ax, sc)
 

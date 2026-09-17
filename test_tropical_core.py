@@ -73,3 +73,68 @@ def test_a_storm_zoomed_map_draws_interstates(monkeypatch):
         assert drawn, "no interstate layer was added to a Florida-scale view"
     finally:
         plt.close(fig)
+
+
+@pytest.fixture
+def offline_chart(monkeypatch, tmp_path):
+    """Render one create_plot offline; returns (title plate lines, every text drawn,
+    fb_softfail entries, output dir)."""
+    import asyncio
+    import socket
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import fb_softfail
+
+    def _no_net(self, *a, **k):
+        raise OSError("no network in tests")
+    monkeypatch.setattr(socket.socket, "connect", _no_net)
+    monkeypatch.setitem(sys.modules, "metpy.plots", types.ModuleType("metpy.plots"))
+
+    def _render(modname, sid, suffix, *, cone=False, official=None, name="INVEST",
+                vmax=25):
+        mod = __import__(modname)
+        monkeypatch.setattr(mod, "USE_SATELLITE", False)
+        plates, texts = [], []
+        real_plate = mod.draw_title_plate
+
+        def _plate(fig, x, y, h, main, accent, **k):
+            plates.append((main, accent))
+            return real_plate(fig, x, y, h, main, accent, **k)
+        monkeypatch.setattr(mod, "draw_title_plate", _plate)
+        real_close = plt.close
+
+        def _close(*a):
+            fig = plt.gcf()
+            texts.extend(t.get_text() for t in fig.findobj(matplotlib.text.Text))
+            return real_close(*a)
+        monkeypatch.setattr(plt, "close", _close)
+        lat, lon = ((25.0, -60.0) if sid[:2] == "AL" else
+                    (15.0, -145.0) if sid[:2] in ("EP", "CP") else (15.0, 140.0))
+        track = {"lat": [lat, lat + 1, lat + 2], "lon": [lon, lon - 1, lon - 2],
+                 "fhr": [0, 12, 24], "vmax": [25, 30, 35], "mslp": [1008, 1005, 1000],
+                 "init": 2026091612}
+        kw = {"output_dir": str(tmp_path)}
+        if cone:
+            kw.update(show_cone_and_forecast=True, consensus_forecast={
+                k: np.asarray(v, dtype=float) for k, v in track.items() if k != "init"})
+        before = len(fb_softfail.entries())
+        asyncio.run(mod.create_plot({} if cone else {"GFS": track}, suffix, None, name,
+                                    sid, vmax, 1008, [lat - 1, lat], [lon + 1, lon],
+                                    lat, lon, official, {}, {}, "NW", 10, **kw))
+        return plates, texts, fb_softfail.entries()[before:], tmp_path
+    return _render
+
+
+@pytest.mark.parametrize("modname, sid", [("tropical_atl", "AL052026"),
+                                          ("tropical_epac", "EP052026"),
+                                          ("tropical_wpac", "WP242026")])
+def test_a_chart_that_draws_no_sst_loses_no_sst_layer(offline_chart, modname, sid):
+    """SST lives on the ocean product only. The other charts reached that decision by
+    raising inside the SST try -- a handler the soft-failure sweep records as a lost
+    layer -- so every tracker run reported 'filled contours (create plot)' lost on nine
+    charts, burying real losses, and would exit 1 under FB_STRICT_LAYERS."""
+    _plates, _texts, lost, _out = offline_chart(modname, sid, "Tropical Storm TEST Model "
+                                                "Track Guidance", name="TEST", vmax=45)
+    assert lost == [], lost

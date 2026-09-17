@@ -2648,33 +2648,37 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         lats_oc = lons_oc = w_temp = w_u = w_v = salinity = None
 
     _sst_drawn = False
-    try:
-        if product_kind != 'ocean':
-            raise RuntimeError('SST layers live on the ocean product only')
-        color_stops_data = [(-100, "#F0F0F0"), (-80, "#000058"), (-60, "#0202BB"), (-40, "#15589B"), (-20, "#4180BB"), (-10, "#AD006B"), (-5, "#B6009E"), (0, "#FF01FF"), (5, "#7F1BB1"), (10, "#BA55D3"), (15, "#DA70D6"), (20, "#E0B0FF"), (25, "#AFEEEE"), (30, "#00FFFF"), (35, "#00FF00"), (40, "#32CD32"), (45, "#7CFC00"), (50, "#ADFF2F"), (55, "#FFFF00"), (60, "#FFD700"), (65, "#FFA500"), (70, "#FF8C00"), (75, "#FF4500"), (80, "#FF0000"), (85, "#DC143C"), (90, "#B22222"), (95, "#8B0000"), (100, "#A52A2A"), (105, "#8B4513"), (110, "#A0522D"), (115, "#CD853F"), (120, "#D2B48C"), (125, "#FFDDC1"), (130, "#FFFFFF")]
-        sst_cmap = mcolors.LinearSegmentedColormap.from_list('ga_temp_cmap', [((v - -100) / (130 - -100), c) for v, c in color_stops_data])
-        sst_norm = mcolors.Normalize(vmin=-73.333, vmax=54.444)
-        sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{datetime.now(timezone.utc).year}.nc"
-        with xr.open_dataset(sst_url) as ds:
-            sst = ds['sst'].isel(time=-1).sortby('lat').sortby('lon')
-            lon_slice_min = (EXTENT_LON_MIN - 5) % 360
-            lon_slice_max = (EXTENT_LON_MAX + 5) % 360
+    # SST + currents are the ocean product's alone. This used to be a raise inside the
+    # try, caught by the handler below -- which the soft-failure sweep had turned into
+    # a recorded layer loss, so every guidance, ensemble and cone chart booked a lost
+    # 'filled contours' layer it was never meant to draw, burying real losses in the
+    # census (and failing every run under FB_STRICT_LAYERS).
+    if product_kind == 'ocean':
+        try:
+            color_stops_data = [(-100, "#F0F0F0"), (-80, "#000058"), (-60, "#0202BB"), (-40, "#15589B"), (-20, "#4180BB"), (-10, "#AD006B"), (-5, "#B6009E"), (0, "#FF01FF"), (5, "#7F1BB1"), (10, "#BA55D3"), (15, "#DA70D6"), (20, "#E0B0FF"), (25, "#AFEEEE"), (30, "#00FFFF"), (35, "#00FF00"), (40, "#32CD32"), (45, "#7CFC00"), (50, "#ADFF2F"), (55, "#FFFF00"), (60, "#FFD700"), (65, "#FFA500"), (70, "#FF8C00"), (75, "#FF4500"), (80, "#FF0000"), (85, "#DC143C"), (90, "#B22222"), (95, "#8B0000"), (100, "#A52A2A"), (105, "#8B4513"), (110, "#A0522D"), (115, "#CD853F"), (120, "#D2B48C"), (125, "#FFDDC1"), (130, "#FFFFFF")]
+            sst_cmap = mcolors.LinearSegmentedColormap.from_list('ga_temp_cmap', [((v - -100) / (130 - -100), c) for v, c in color_stops_data])
+            sst_norm = mcolors.Normalize(vmin=-73.333, vmax=54.444)
+            sst_url = f"https://psl.noaa.gov/thredds/dodsC/Datasets/noaa.oisst.v2.highres/sst.day.mean.{datetime.now(timezone.utc).year}.nc"
+            with xr.open_dataset(sst_url) as ds:
+                sst = ds['sst'].isel(time=-1).sortby('lat').sortby('lon')
+                lon_slice_min = (EXTENT_LON_MIN - 5) % 360
+                lon_slice_max = (EXTENT_LON_MAX + 5) % 360
             
-            if lon_slice_max < lon_slice_min:
-                sst1 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, 360))
-                sst2 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(0, lon_slice_max))
-                sst_region = xr.concat([sst1, sst2], dim='lon')
-            else:
-                sst_region = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, lon_slice_max))
+                if lon_slice_max < lon_slice_min:
+                    sst1 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, 360))
+                    sst2 = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(0, lon_slice_max))
+                    sst_region = xr.concat([sst1, sst2], dim='lon')
+                else:
+                    sst_region = sst.sel(lat=slice(EXTENT_LAT_MIN - 5, EXTENT_LAT_MAX + 5), lon=slice(lon_slice_min, lon_slice_max))
                 
-            levels = np.arange(-10, 35, 1)
-            ax.contourf(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, alpha=1.0, zorder=0.5)
-            sst_contours = ax.contour(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, linewidths=1.5, alpha=0.9, zorder=2.5)
-            for label in ax.clabel(sst_contours, inline=True, fontsize=9, fmt='%1.0f°C'):
-                label.set_path_effects(text_outline)
-                label.set_fontweight('bold')
-            _sst_drawn = True
-    except Exception as e: fb_softfail.note_current('filled contours (create plot)')
+                levels = np.arange(-10, 35, 1)
+                ax.contourf(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, alpha=1.0, zorder=0.5)
+                sst_contours = ax.contour(sst_region.lon, sst_region.lat, sst_region, transform=ccrs.PlateCarree(), levels=levels, cmap=sst_cmap, norm=sst_norm, linewidths=1.5, alpha=0.9, zorder=2.5)
+                for label in ax.clabel(sst_contours, inline=True, fontsize=9, fmt='%1.0f°C'):
+                    label.set_path_effects(text_outline)
+                    label.set_fontweight('bold')
+                _sst_drawn = True
+        except Exception as e: fb_softfail.note_current('SST fill (ocean product)')
 
     # --- SATELLITE BACKGROUND; sits over the SST fill, under the SST lines. ---
     # GOES-West IR: already a lon/lat grid -> plain PlateCarree imshow, grayscale
