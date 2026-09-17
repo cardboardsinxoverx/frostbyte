@@ -489,6 +489,31 @@ def rail(tmp_path):
     return p, owner
 
 
+def test_stepping_onto_a_built_frame_never_drapes_the_live_overlays(
+        rail, tmp_path):
+    """The payload swap re-pushes the overlay switches, and a parked rail
+    must push them OFF: the bundle is the sky of now. The rail has to be
+    parked BEFORE the frame goes in, not after."""
+    from datetime import timedelta
+    p, owner = rail
+    owner.globe_overlay_json = lambda: '{"sat":{"label":"s"}}'
+    p.globe_sat.setChecked(True)
+    t = _top_hour() - timedelta(hours=4)
+    owner.framelist = [(t.strftime("%Y%m%d%H"), _page_file(tmp_path,
+                                                           "f4.html"))]
+    owner.web._page.scripts.clear()
+    try:
+        p._globe_go(t)
+        scripts = owner.web._page.scripts
+        assert any("FB_LOAD" in s for s in scripts), "the frame never swapped"
+        assert not [s for s in scripts if "FB_OVERLAY(" in s], \
+            "the live overlay bundle went into an archived frame"
+        assert not [s for s in scripts if "'sat', true" in s], \
+            "the satellite layer was switched on over an archived frame"
+    finally:
+        p.globe_sat.setChecked(False)
+
+
 def test_a_refused_step_leaves_the_rail_on_the_hour_on_screen(rail):
     p, owner = rail
     owner.slot = ("wind300", "the rota's neighbor frame", [])

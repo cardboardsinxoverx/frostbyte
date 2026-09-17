@@ -1270,9 +1270,9 @@ class MesoPanel(QWidget):
         # stays off: a saved PNG asks for them with --temp-stamps. This is a
         # panel decision, not a suite one.)
         #
-        # The GLOBE draws no temperature stamps, so in the app \u2014 where every
-        # click lands on the globe and no chart is drawn in this pane \u2014 what
-        # this switch styles is the chart a Broadcast (TV) \ud83d\udcbe Save renders
+        # The GLOBE draws no temperature stamps, so in the app (where every
+        # click lands on the globe and no chart is drawn in this pane) what
+        # this switch styles is the chart a Broadcast (TV) Save renders
         # (build_command). The tooltip says that rather than promising a
         # re-render of a chart the reader is not looking at.
         self.temp_stamps = QCheckBox("Temps")
@@ -2234,21 +2234,26 @@ class MesoPanel(QWidget):
         stamp = target.strftime("%Y%m%d%H")
         find = getattr(owner, "_mapwin_globe_frame_path", None)
         path = find(sub, stamp) if callable(find) else None
-        if path and self.show_globe(path):
+        # Where the rail stands now, pending build and all: what a refusal
+        # or a failure below puts back.
+        back = (self._globe_when, self._globe_building)
+        if path:
+            # Parked BEFORE the frame goes in: the payload swap re-pushes the
+            # overlay switches, and only a parked rail pushes them off -- the
+            # bundle is the sky of now, not of this hour.
             self._globe_when, self._globe_building = target, None
-            self._globe_time_label()
-            self.status.setText(
-                f"🕐 {btn.text()} — {self._globe_when_words(target)}.")
-            return True
+            if self.show_globe(path):
+                self._globe_time_label()
+                self.status.setText(
+                    f"🕐 {btn.text()} — {self._globe_when_words(target)}.")
+                return True
+            self._globe_when, self._globe_building = back
         build = getattr(owner, "_mapwin_globe_frame_build", None)
         if not callable(build):
             self.status.setText(
                 "⚠ The time rail needs the launcher's frame builder, "
                 "which is not available here.")
             return False
-        # Where the rail stands now, pending build and all: what a refusal
-        # or a failure of THIS build puts back.
-        back = (self._globe_when, self._globe_building)
         self._globe_when, self._globe_building = target, target
         self._globe_time_label()
         self.status.setText(
