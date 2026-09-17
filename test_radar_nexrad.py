@@ -1,7 +1,11 @@
 """The NEXRAD dual-pol browser's render side: the COD product menu, the
 colortables, the VAD parser and the fetch windowing — everything that can be
 pinned without a wire."""
+import contextlib
 import os
+import time
+import types
+import zipfile
 import datetime as _dt
 
 import pytest
@@ -723,6 +727,40 @@ def test_range_folded_gates_paint_purple(monkeypatch, tmp_path):
     assert counts["folded"] > 500, counts
     assert rn.HHC_CLASSES[15][0] == "Range folded"
 
+
+def _dta_product(levels, scale, max_tenths):
+    """Product 172 (Digital Storm Total Accumulation) as bytes, laid out as
+    the RPG writes it: the 18-byte message header, the 102-byte product
+    description block, and one symbology layer holding a digital radial
+    packet (code 16), uncompressed. `levels` is one row of 8-bit data levels
+    per radial."""
+    import struct
+    rows = [bytes(r) for r in levels]
+    nbins, delta = len(rows[0]), 3600 // len(rows)
+    radials = b"".join(struct.pack(">HhH", nbins, i * delta, delta) + r
+                       for i, r in enumerate(rows))
+    packet = struct.pack(">HHHhhhH", 16, 0, nbins, 0, 0, 250,
+                         len(rows)) + radials
+    layer = struct.pack(">hL", -1, len(packet)) + packet
+    symbology = struct.pack(">hhLH", -1, 1, 10 + len(layer), 1) + layer
+    scale_word = struct.unpack(">2h", struct.pack(">f", scale))
+    thresholds = (*scale_word, 0, 0, 0, 255, 1, 0) + (0,) * 8
+    description = struct.pack(
+        ">hllhhhhhhhlhlhhhh16h7hbbLLL",
+        -1, 38260, -87724, 625, 172, 2, 215, 767, 1, 20714, 1392, 20714, 1551,
+        20713, 1036, 0, 0, *thresholds,
+        max_tenths, 20714, 25, 0, 0, 0, 0,
+        3, 0, (18 + 102) // 2, 0, 0)
+    body = description + symbology
+    header = struct.pack(">HHlLhhH", 172, 20714, 1552, 18 + len(body),
+                         851, 0, 3)
+    return header + body
+
+
+@pytest.mark.parametrize("scale,max_tenths,top_in,step_in", [
+    (0.5, 44, 4.38, 0.02),
+    (1.0, 22, 2.19, 0.01),
+])
 def test_a_storm_total_reads_its_own_header_through_metpys_mapper(
         tmp_path, scale, max_tenths, top_in, step_in):
     """The fake above pins read_level3's arithmetic, never the wire: its
