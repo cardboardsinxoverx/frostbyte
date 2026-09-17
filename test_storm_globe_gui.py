@@ -1147,6 +1147,20 @@ def _frames(tmp_path, n=4, name="loop"):
     return str(d)
 
 
+def _decoded(player, seconds=20):
+    """Wait for the player to finish decoding its loop. Frame 0 is on screen
+    when the loop lands; the rest decode off the GUI thread and arrive over
+    the event loop (AnimPlayer._decode_loop), and playback steps over frames
+    still on their way — so a transport test drives a loaded loop."""
+    import time
+    end = time.time() + seconds
+    while getattr(player, "_loading", False) and time.time() < end:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    assert all(f is not None for f in player._frames), "the loop never finished"
+
+
 def test_a_loop_lands_in_the_product_window(launcher, tmp_path):
     launcher._product_win = None
     launcher._product_popups = []
@@ -1216,11 +1230,14 @@ def test_the_loop_transport_plays_pauses_and_scrubs(launcher, tmp_path):
     launcher._on_anim_result(_frames(tmp_path, 6), 6, 8, "", "", "loop")
     win = launcher._product_win
     player = win.stack.widget(1)
+    _decoded(player)
     assert player._playing and player.play_btn.text().startswith("⏸")
     player.toggle()
     assert not player._playing and player.play_btn.text().startswith("▶")
+    at = player._idx                      # where the wait left it playing
     player._advance()                     # paused: must not move
-    assert player._idx == 0
+    assert player._idx == at
+    player._show(0)
     player.play()
     player._advance()
     assert player._idx == 1
@@ -1236,6 +1253,7 @@ def test_a_loop_wraps_only_when_loop_is_ticked(launcher, tmp_path):
     launcher._on_anim_result(_frames(tmp_path, 3), 3, 8, "", "", "loop")
     win = launcher._product_win
     player = win.stack.widget(1)
+    _decoded(player)
     player.loop_check.setChecked(False)
     player._show(2)
     player.play()

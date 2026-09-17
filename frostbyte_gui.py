@@ -5707,7 +5707,7 @@ class SpaceViewPanel(QWidget, PopsOut):
             # the builder's own last words, so the panel can say WHY -- and
             # a killed builder has none, so say that it was killed
             tail = [l for l in self._out.splitlines() if l.strip()]
-            why = ("the builder was stopped before it finished (it may "
+            why = ("the builder was killed before it finished (it may "
                    "have run out of memory)" if crashed
                    else tail[-1][:120] if tail else f"exit {code}")
             self.status.setText(f"{spec['label']} failed — {why}")
