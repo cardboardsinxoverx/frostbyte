@@ -415,6 +415,40 @@ def latest_dataset(catalog_url):
     return ds
 
 
+def ncss_reply_times(data):
+    """([valid times], [reference times]) read back out of an NCSS netCDF
+    reply, as UTC datetimes; empty lists where the reply doesn't say.
+
+    NCSS never refuses a time it doesn't have -- it answers with the NEAREST
+    one. Asked for F001 of a GFS run (3-hourly) it returns F000's fields, and
+    nothing in the reply's shape says so except these coordinates. A fetcher
+    that titles a chart with the hour it ASKED for has to read them back."""
+    valid, ref = [], []
+    try:
+        import netCDF4
+        for name, var in data.variables.items():
+            if name.endswith('_bounds'):
+                continue
+            if name.startswith('time'):
+                bucket = valid
+            elif name.startswith('reftime'):
+                bucket = ref
+            else:
+                continue
+            units = getattr(var, 'units', None)
+            if not units or ' since ' not in str(units).lower():
+                continue
+            vals = np.ma.filled(np.ma.asarray(var[:], dtype='float64'), np.nan)
+            for x in np.ravel(vals):
+                if np.isfinite(x):
+                    d = netCDF4.num2date(float(x), units)
+                    bucket.append(datetime(d.year, d.month, d.day, d.hour,
+                                           d.minute, tzinfo=timezone.utc))
+    except Exception as e:
+        logging.debug(f"NCSS reply times unreadable: {e}")
+    return valid, ref
+
+
 def _apply_analysis_time(query):
     """Add the archive-hour time filter to an NCSS query when --past is in
     effect. Returns True when a filter was applied."""
@@ -8886,7 +8920,8 @@ def fetch_gfs_sfc(extent, buffer=8.0):
         return None
 
 
-def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
+def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0, catalog=None,
+                   reply_check=None):
     """GFS 0.25deg PWAT over ``extent``. With valid_dt=None (default) it asks
     for the hour the chart is drawing (analysis_stamp) — the same tier, the
     same fringe and the same correction as fetch_gfs_sfc, which is written up
@@ -8894,7 +8929,13 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
     f000 was arriving hours stale under a plate stamped now. Passing a
     ``valid_dt`` requests that FORECAST valid time instead (NCSS snaps to the
     nearest available step), which is how the overseas adapters serve their
-    PWAT product at --fhr."""
+    PWAT product at --fhr.
+
+    ``catalog`` opens a pinned run's own catalog instead of latest.xml, and
+    ``reply_check(data)`` is handed the raw NCSS reply before anything is read
+    from it; raising there refuses the reply (logged, None returned). The
+    polar disc engines use both, so a forecast frame is drawn from the run
+    it is titled with and at the hour it is titled with."""
     if valid_dt is None and ANALYSIS_DT is not None:
         valid_dt = ANALYSIS_DT   # --past archive hour, served by the Best series
     logging.info("Fetching GFS 0.25 PWAT"
@@ -8903,7 +8944,7 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
                  + "...")
     try:
         bbox = [extent[2]-buffer, extent[3]+buffer, extent[0]-buffer, extent[1]+buffer]
-        gfs_cat = 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
+        gfs_cat = catalog or 'https://thredds.ucar.edu/thredds/catalog/grib/NCEP/GFS/Global_0p25deg/latest.xml'
         if ANALYSIS_DT is not None:
             ncss = _tds_subset(gfs_cat)
             ds_name = ''
@@ -8921,6 +8962,8 @@ def fetch_gfs_pwat(extent, valid_dt=None, buffer=8.0):
         want = want.replace(minute=0, second=0, microsecond=0)
         query.time(want.replace(tzinfo=None) if want.tzinfo else want)
         data = ncss.get_data(query)
+        if reply_check is not None:
+            reply_check(data)
         _got = _ncss_valid_time(data)
         if _got is not None:
             logging.info("GFS PWAT: asked %s, served %s%s",
