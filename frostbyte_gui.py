@@ -8403,15 +8403,20 @@ class AnimPlayer(QWidget):
         return f"{i + 1}/{len(self._frames) or 1}"
 
     def keep_frame(self):
-        """💾 This frame — the one on screen, into the output tree."""
+        """💾 Save this frame — the one on screen, into the output tree."""
         if not self._paths:
             return
         i = max(0, min(len(self._paths) - 1, self._idx))
         keep = getattr(self.owner, "_keep_anim_frame", None)
         if not callable(keep):
             return
+        # The hour when the loop has one, and NOTHING otherwise: frame_label's
+        # "7/13" is bar text, and stripped down to a filename it came out as
+        # "…_713.png", a name that says nothing. With no label the keeper
+        # names the file for the frame itself (…_frame_006.png).
+        label = self._labels[i] if 0 <= i < len(self._labels) else ""
         try:
-            dest = keep(self._paths[i], self.frame_label(i))
+            dest = keep(self._paths[i], label)
         except OSError as e:
             self.owner._error(f"Could not save that frame:\n{e}")
             return
@@ -20117,8 +20122,8 @@ class WeatherLauncherApp(QMainWindow):
             "Render the whole range at once and land it on the Preview tab as "
             "a stack you SCRUB — College of DuPage's sliding bar, over this "
             "suite's own charts. The slider is labelled by forecast hour, and "
-            "💾 This frame keeps just the hour you stopped on; 💾 Save keeps "
-            "the whole loop, and an MP4 is encoded alongside it.\n\n"
+            "💾 Save this frame keeps just the hour you stopped on; 💾 Save "
+            "keeps the whole loop, and an MP4 is encoded alongside it.\n\n"
             "Every frame is a real render, so a wide range at a fine step is "
             "a long job — the Jobs dock counts them down.")
         self._fcst_mode_grp = QButtonGroup(self)
