@@ -32,7 +32,10 @@ WHAT IT COMPARES. bake() is a token substitution, so a seed is the template
 with each __FB_*__ placeholder swapped for its payload/asset text and the
 <title> restamped from meta.title. Everything BETWEEN those substitutions is
 the template verbatim -- and that is the drawing code. So the test asserts
-the template's literal segments appear, in order, in the seed. Asset content
+the template's literal segments appear, in order, in the seed. Two of the
+substitutions are drawing code too: gui_web/fb_core.css and fb_core.js, the
+shared core every globe calls into, which bake() inlines at __FB_CORE_CSS__
+and __FB_CORE_JS__. Those are compared verbatim as well. Asset content
 (coastlines, borders) is deliberately not compared: those are data, they cost
 minutes to rebuild here, and a seed carrying older borders still draws the
 way the app draws.
@@ -105,6 +108,46 @@ def test_the_shipped_seed_carries_the_current_viewer(name):
                 "    .venv-1/bin/python3 packaging/make_seed_globes.py"
                 % (name, i + 1, len(segs), lost[:120]))
         pos = at + len(seg)
+
+
+# The core the template inlines, by token. Code, not data, and small (about
+# 7 KB and 16 KB), so unlike the vector assets it is compared byte for byte.
+_CORE = (("__FB_CORE_CSS__", "fb_core.css"), ("__FB_CORE_JS__", "fb_core.js"))
+
+
+@pytest.mark.parametrize("name", _seeds() or ["<none shipped>"])
+def test_the_shipped_seed_carries_the_current_core(name):
+    """The segment walk above splits the template on EVERY __FB_*__ token,
+    the two core tokens included, so it never looks at what was inlined
+    there. An edit to fb_core.js (FB.fit, FB.observe, FB.payload, the
+    theming every globe calls) without a re-bake left it green while the
+    installer shipped first-launch globes drawing with the old core. So the
+    current core must sit in the seed verbatim, in the order its tokens
+    take in the template."""
+    if name == "<none shipped>":
+        pytest.skip("no seed/globe/*.html in this checkout")
+    with open(TEMPLATE, encoding="utf-8") as fh:
+        template = fh.read()
+    with open(os.path.join(SEED_DIR, name), encoding="utf-8") as fh:
+        seed = fh.read()
+
+    missing = [tok for tok, _f in _CORE if tok not in template]
+    assert not missing, (
+        "gui_web/meso_globe.html no longer inlines %s -- update _CORE here "
+        "so the seed's core is still compared" % ", ".join(missing))
+
+    pos = 0
+    for tok, fname in sorted(_CORE, key=lambda c: template.index(c[0])):
+        with open(os.path.join(HERE, "gui_web", fname), encoding="utf-8") as fh:
+            core = fh.read()
+        at = seed.find(core, pos)
+        if at < 0:
+            pytest.fail(
+                "%s carries an OLDER gui_web/%s than this checkout (the text "
+                "inlined at %s differs).\nRe-bake it and commit what it "
+                "writes:\n    .venv-1/bin/python3 packaging/make_seed_globes.py"
+                % (name, fname, tok))
+        pos = at + len(core)
 
 
 @pytest.mark.parametrize("name", _seeds() or ["<none shipped>"])
