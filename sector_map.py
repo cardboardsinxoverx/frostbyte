@@ -3630,7 +3630,8 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=_SLIDER_BLOCK_TILES,
     `cache_only` builds the block only if every tile is already here, and
     since checking a slot then costs nothing it reaches further back through
     the list -- the newest complete cached frame is what it wants, not
-    necessarily the newest published one.
+    necessarily the newest published one. It never walks DOWN the pyramid,
+    though; see the walk below.
 
     Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None; `raw` makes the
     canvas the 8-bit count plane instead of RGB (see _slider_fetch_tiles). Tile
@@ -3718,6 +3719,18 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=_SLIDER_BLOCK_TILES,
                   f"out twice — the link is busy, not the pyramid. Dropping a "
                   f"zoom, so this frame draws soft.", file=sys.stderr)
         if zoom == 0:
+            break
+        if cache_only:
+            # THE CACHE ANSWERS AT THIS ZOOM OR NOT AT ALL. Walking down is how
+            # the live fetch finds the level the service really publishes; on
+            # the disk it finds whatever a WIDER view left there -- the index
+            # view's zoom-2 blocks under a sector drilled into from it -- and
+            # hands that picture back upscaled, stamped with this slot's time.
+            # The loop then holds the soft frame as if it were the real one
+            # (fetch_map_imagery_loop's `reuse`), so the sharp tiles for that
+            # slot were never asked for until it aged out of the loop, hours
+            # later. A miss here costs the instant paint one frame, and the
+            # live pass behind it draws that frame at the right zoom.
             break
         zoom -= 1        # silent, like every other miss in this module
         retried = False
@@ -4529,12 +4542,18 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
         if got is not None:
             rgba, ts_str = got
             if cover < 0.985:
-                # Best effort either way, and in the instant pass it stays
-                # free: a gap the cache cannot fill is left to the live fetch
-                # a moment later rather than paid for in a download now.
-                _slider_fill_gap(rgba, sat_id, extent, out_w, out_h,
-                                 max_tiles, product, ts_override,
-                                 cache_only=cache_only)
+                # Best effort on the live fetch. In the instant pass it stays
+                # free, and a gap the cache cannot fill makes the frame a MISS
+                # rather than a frame with a bald strip across the top: the
+                # loop holds cache-pass frames instead of fetching them again
+                # (fetch_map_imagery_loop's `reuse`), so a strip left for "the
+                # live fetch a moment later" was never filled at all -- the
+                # live fetch skipped that slot.
+                filled = _slider_fill_gap(rgba, sat_id, extent, out_w, out_h,
+                                          max_tiles, product, ts_override,
+                                          cache_only=cache_only)
+                if cache_only and not filled:
+                    return None
             return rgba, ts_str
         # No CONUS tiles for this product/slot (the sector doesn't carry every
         # product the full disk does) — the full disk still does.
@@ -4547,7 +4566,8 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
                      conus_ts, cache_only=False):
     """Paint the full disk into whatever the CONUS scan left transparent, in
     place. Best effort: if the fill doesn't come back the map just keeps the
-    basemap there, which is what it would have had anyway."""
+    basemap there, which is what it would have had anyway. Returns whether
+    the fill came back (see fetch_slider_map's cache-only pass)."""
     fd_ts = (_slider_nearest_ts(sat_id, product, conus_ts,
                                 cache_only=cache_only)
              if conus_ts is not None else None)
@@ -4555,10 +4575,11 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
                        product=product, ts_override=fd_ts, sector="full_disk",
                        cache_only=cache_only)
     if got is None:
-        return
+        return False
     fill = got[0]
     gap = (rgba[..., 3] == 0) & (fill[..., 3] > 0)
     rgba[gap] = fill[gap]
+    return True
 
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
@@ -4577,6 +4598,13 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
     handed back as-is instead of warped again, so a new scan landing costs
     ONE frame, not the whole loop. Fallback frames (a product that had not
     rendered yet) are not reused: the slot may have it by now.
+
+    A held frame is matched on its slot ALONE, so it has to be the frame the
+    live fetch would have drawn -- nothing checks its zoom or its fill. The
+    cache_only pass is built to guarantee that: it answers at the zoom the
+    live fetch starts at or not at all (_slider_block), and a CONUS frame
+    whose full-disk fill is not on disk is a miss (fetch_slider_map). Anything
+    softer would be held until its slot aged out of the loop.
 
     The frames are the SLOTS THE SECTOR PUBLISHES, so the loop steps at the
     cadence the instrument really scans this map on: 5 minutes where the CONUS
@@ -7412,7 +7440,18 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # below re-emit this dict. Seeded from the cached loop, so a
             # refresh for one new scan keeps every frame already on screen
             # instead of collapsing to a still and counting back up from 1.
-            built, warm_loop = {}, []
+            #
+            # A SEED IS A STAND-IN UNTIL THE LIVE PASS SAYS OTHERWISE, which
+            # is what `seeded` tracks (timestamp -> the cache-pass frame).
+            # Matched on the timestamp alone, a cached frame used to win over
+            # the live one for good: a product whose tiles were not on disk
+            # seeds GeoColor under "no live <product>" at the same stamp the
+            # real channel then lands at, and the live frame was skipped
+            # because its slot was "already built". So the live still and
+            # every live frame REPLACE their seed; only a seed the loop hands
+            # back itself (a held slot, see fetch_map_imagery_loop's `reuse`)
+            # is kept as it stands.
+            built, warm_loop, seeded = {}, [], {}
             warm = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
                                            cache_only=True)
             if warm is not None:
@@ -7430,6 +7469,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     warm_loop = cached
                     for f in cached:
                         built[f[1]] = _frame(*f)
+                        seeded[f[1]] = f
                     out = [built[k] for k in sorted(built)]
                     pairs, cap, strip = out[-1]
                     out[-1] = (pairs, f"{cap}  \u00b7  refreshing\u2026", strip)
@@ -7454,9 +7494,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     if len(built) > 1:
                         # A loop is already up: the new scan JOINS it, the
                         # oldest slot drops off the far end, and nothing the
-                        # reader was watching goes away.
-                        if first[1] not in built:
+                        # reader was watching goes away. A slot the cache pass
+                        # drew is replaced rather than kept (see `seeded`).
+                        if first[1] not in built or first[1] in seeded:
                             built[first[1]] = _frame(*first)
+                            seeded.pop(first[1], None)
                             out = [built[k]
                                    for k in sorted(built)][-n_frames:]
                             pairs, cap, strip = out[-1]
@@ -7495,7 +7537,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     print(f"[sector_map] loop {ids[0]} {product or 'default'}: "
                           f"{done_n}/{total_n} frames", file=sys.stderr)
                 for f in landed:
-                    if f[1] not in built:
+                    seed = seeded.get(f[1])
+                    if seed is None and f[1] in built:
+                        continue            # a live frame, built already
+                    if seed is not f:
                         # BARE, like the cached and still passes above: MRMS
                         # and GLM are network and are pulled once for the
                         # whole loop (see _overlays), which cannot be done
@@ -7503,6 +7548,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         # below replaces these with the overlaid versions --
                         # or reuses them verbatim when no overlay is on.
                         built[f[1]] = _frame(*f)
+                    # Either the live frame replaced its seed, or the loop
+                    # held the seed itself and so vouched for it.
+                    seeded.pop(f[1], None)
                 # The last tick is the loop finishing; the real drape is one
                 # statement away and carries the overlays, so let it do it.
                 now = time.monotonic()
@@ -7550,10 +7598,15 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # _qimage_from_array COPIES. Either way a partial-pass frame can be
             # missing its second bird, and reusing it would ship the primary's
             # unblended limb.
-            reusable = (len(ids) == 1 and not radar_on and not glm_on
-                        and len(built) >= len(raw_loop))
-            if reusable:
-                frames_out = [built[f[1]] for f in raw_loop if f[1] in built]
+            #
+            # And never a seed the live pass did not vouch for (see `seeded`):
+            # one still standing is a cache-pass frame, and a frame that did
+            # not come through _tick at all has nothing built for it. Those
+            # few are drawn from the loop's own frames instead.
+            if len(ids) == 1 and not radar_on and not glm_on:
+                frames_out = [built[f[1]]
+                              if f[1] in built and f[1] not in seeded
+                              else _frame(*f, **ov) for f in raw_loop]
             else:
                 frames_out = [_frame(*f, **ov) for f in raw_loop]
             if frames_out:

@@ -2111,3 +2111,241 @@ def test_a_new_mrms_scan_joins_the_radar_loop(monkeypatch):
         "2026-09-16 20:30 UTC", "2026-09-16 20:32 UTC", "2026-09-16 20:34 UTC"]
     assert [sector_map._anim_frame_ts(f) for f in loop] == [
         "2026-09-16 20:30 UTC", "2026-09-16 20:32 UTC", "2026-09-16 20:34 UTC"]
+
+
+# --- what the loop SHIPS, told by the tiles it was drawn from ----------------
+# Stubbed at the transport and nowhere above it -- the tile files on disk and
+# the HTTP session -- so the zoom walk, the CONUS fill, the loop's `reuse` and
+# _refresh_imagery's seeding all run as they ship. A tile's gray level says
+# where it came from, so a frame's brightness says which tiles made it.
+# test_a_new_scan_costs_one_frame_not_the_loop stubs the whole warp and cannot
+# see any of that.
+
+_SLOTS_10_MIN = [int((dt.datetime(2026, 9, 16, 12, 0)
+                      - dt.timedelta(minutes=10 * i)).strftime("%Y%m%d%H%M%S"))
+                 for i in range(24)]
+
+
+class _SliderTransport:
+    """A disk and a network for SLIDER tiles. `on_disk(product, sector, zoom)`
+    and `served(...)` answer a gray level, or None for no tile there;
+    `disk_slots`, if given, is the only slots the disk holds anything for."""
+
+    def __init__(self, monkeypatch, on_disk, served, disk_slots=None):
+        import collections
+        import io
+        import re
+        import threading
+        from PIL import Image as PILImage
+
+        self.asked = collections.Counter()      # (product, sector, zoom) -> n
+        self.asked_slots = collections.Counter()
+        self.lock = threading.Lock()
+        pngs, disk = {}, {}
+
+        def png(level, sector):
+            px = 625 if sector == "conus" else 678
+            if (level, px) not in pngs:
+                b = io.BytesIO()
+                PILImage.fromarray(np.full((px, px, 3), level, np.uint8)).save(
+                    b, "PNG")
+                pngs[(level, px)] = b.getvalue()
+            return pngs[(level, px)]
+
+        def parse(url):
+            m = re.search(r"---(\w+)/(\w+)/\d{14}/(\d\d)/\d{3}_\d{3}\.png$", url)
+            return m.group(2), m.group(1), int(m.group(3))
+
+        def slot(url):
+            return int(re.search(r"/(\d{14})/\d\d/", url).group(1))
+
+        def read(url):
+            if url in disk:
+                return disk[url]
+            if disk_slots is not None and slot(url) not in disk_slots:
+                return None
+            product, sector, zoom = parse(url)
+            level = on_disk(product, sector, zoom)
+            return None if level is None else png(level, sector)
+
+        def write(url, blob):
+            disk[url] = blob
+
+        transport = self
+
+        class _Resp:
+            def __init__(self, level, sector):
+                self.status_code = 200 if level is not None else 404
+                self.headers = {"Content-Type": "image/png"
+                                if level is not None else "text/html"}
+                self.content = png(level, sector) if level is not None else b""
+
+        class _Session:
+            def get(self, url, timeout=None, **_k):
+                key = parse(url)
+                with transport.lock:
+                    transport.asked[key] += 1
+                    transport.asked_slots[slot(url)] += 1
+                return _Resp(served(*key), key[1])
+
+        session = _Session()
+        monkeypatch.setattr(sector_map, "_slider_disk_read", read)
+        monkeypatch.setattr(sector_map, "_slider_disk_write", write)
+        monkeypatch.setattr(sector_map, "_slider_http", lambda: session)
+        monkeypatch.setattr(sector_map, "_slider_slots",
+                            lambda sat, product, sector, cache_only=False:
+                            list(_SLOTS_10_MIN))
+        monkeypatch.setattr(sector_map, "_slider_tiles",
+                            type(sector_map._slider_tiles)())
+        monkeypatch.setattr(sector_map, "_slider_tile_px", {})
+
+
+class _SatMapStandIn:
+    """Just enough of SatSectorMapDialog for its own _refresh_imagery to build
+    the fetch worker, which the test then runs where it likes."""
+    _STALE_S = sector_map._MapImageryMixin._STALE_S
+    _PARTIAL_EMIT_S = sector_map._MapImageryMixin._PARTIAL_EMIT_S
+    _RADAR_OVERLAY_FRAMES = sector_map.SatSectorMapDialog._RADAR_OVERLAY_FRAMES
+    _overlay_glm = False
+    _overlay_radar = False
+    _alive = True
+
+    def __init__(self, sat_id, extent, w, h, frames, product=None):
+        import types
+        self.bird_combo = types.SimpleNamespace(currentText=lambda: "Test Bird")
+        self._geo_panel = types.SimpleNamespace(extent=list(extent), width=w,
+                                                height=h)
+        self._sat_id = sat_id
+        self._num_frames = frames
+        self._product_code = product
+        self._img_token = 0
+        self.emitted = []                       # (token, frames)
+        self.worker = None
+
+    def _imagery_ids_for_bird(self, bird):
+        return [self._sat_id]
+
+    def _cached_frame(self, key):
+        return None
+
+    def _cache_frame(self, *a, **k):
+        pass
+
+    def _emit_imagery(self, pairs, caption, token):
+        self.emitted.append((token, pairs))
+
+    def _emit_note(self, text, token):
+        pass
+
+    def _fetch_soon(self, worker, loading, debounce_ms=0):
+        self.worker = worker
+
+    def build(self):
+        """What _start_imagery does before its thread: the worker, and a
+        token that is now the current one."""
+        sector_map.SatSectorMapDialog._refresh_imagery(self, force=True)
+        self._img_token += 1
+        return self._img_token, self.worker
+
+
+def _drawn(frame):
+    """A player frame's picture as (H, W, 3); transparent pixels read black."""
+    return sector_map._qimage_to_array(frame[0][0][1])
+
+
+def _tone(frame):
+    a = _drawn(frame)
+    return int(round(float(a[..., 0][a.sum(axis=-1) > 0].mean())))
+
+
+_JAPAN = [123.0, 152.0, 26.4, 49.6]          # a Himawari sector, drilled into
+
+
+def test_a_drilled_in_loop_ships_the_zoom_it_asked_for(monkeypatch):
+    """Drilling into a sector from the index view must not keep the index's
+    tiles, upscaled.
+
+    Regression: the cache-only pass walked DOWN the pyramid, found the zoom-2
+    blocks the index view had left on disk, and returned them as this sector's
+    frames. The live loop then held those (matched on the slot alone) and
+    never asked for the zoom-3 tiles, and the sharp live still was dropped
+    because its slot was already built -- so a loop captioned as fetched at
+    this sector's own extent stayed soft until its slots aged out."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 60 if z <= 2 else None,   # the index view's
+        served=lambda p, s, z: 200 if z >= 3 else 60)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=4)
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    assert [_tone(f) for f in frames] == [200] * 4, "soft index tiles shipped"
+    assert net.asked and all(z >= 3 for _p, _s, z in net.asked), dict(net.asked)
+
+
+def test_a_product_the_cache_lacks_ships_the_live_channel(monkeypatch):
+    """A cached GeoColor stand-in is replaced by the channel that was asked for
+    the moment the live pass has it.
+
+    Regression: the cache-only pass had no IR tiles, fell back to GeoColor at
+    the same timestamps, and seeded the loop with those. The live pass then
+    downloaded every IR frame and threw each one away because its slot was
+    "already built", and shipped GeoColor under "no live IR Window"."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 60 if p == "geocolor" else None,
+        served=lambda p, s, z: 150 if p == "band_14" else 60)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=4, product="14")
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    assert [_tone(f) for f in frames] == [150] * 4, "the stand-in shipped"
+    assert not any("no live" in f[1] for f in frames), frames[-1][1]
+    assert net.asked[("band_14", "full_disk", 3)] > 0, dict(net.asked)
+
+
+def test_a_cached_conus_frame_is_not_held_without_its_fill(monkeypatch):
+    """A CONUS frame the cache cannot finish -- its full-disk fill north of
+    the scan is not on disk -- is not a frame the loop may hold.
+
+    Regression: the cache-only pass returned it with a bald strip across the
+    top, leaving the strip to the live fetch; the live fetch held the frame
+    instead and never filled it."""
+    net = _SliderTransport(
+        monkeypatch,
+        on_disk=lambda p, s, z: 90 if s == "conus" else None,
+        served=lambda p, s, z: 90 if s == "conus" else 220)
+    ext = [-100.0, -80.0, 35.0, 55.0]            # reaches past 51 N
+    assert 0.55 < sector_map._conus_cover("goes-19", ext) < 0.985
+    m = _SatMapStandIn("goes-19", ext, 400, 400, frames=4)
+    token, work = m.build()
+    frames = work(token)
+    assert len(frames) == 4
+    for f in frames:
+        assert (_drawn(f)[..., 0] == 220).any(), f"{f[1]}: strip never filled"
+    assert net.asked[("geocolor", "full_disk", 2)] > 0, dict(net.asked)
+
+
+def test_a_warm_refresh_still_warps_only_the_new_scan(monkeypatch):
+    """The other side of the three above. A cache that DOES hold this view's
+    own tiles is still trusted, so a refresh for one new scan downloads one
+    block and warps one loop frame, not the whole loop."""
+    new = _SLOTS_10_MIN[0]
+    net = _SliderTransport(monkeypatch,
+                           on_disk=lambda p, s, z: 200,
+                           served=lambda p, s, z: 200,
+                           disk_slots=set(_SLOTS_10_MIN[1:]))
+    real, warped = sector_map.fetch_slider_map, []
+
+    def _counting(*a, **k):
+        if not k.get("cache_only") and k.get("ts_override") is not None:
+            warped.append(k["ts_override"])         # a loop frame, live
+        return real(*a, **k)
+
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _counting)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=4)
+    token, work = m.build()
+    frames = work(token)
+    assert [_tone(f) for f in frames] == [200] * 4
+    assert warped == [new]
+    assert set(net.asked_slots) == {new}
