@@ -10,7 +10,7 @@ and must not pay for the render stack to do it.
     active_warnings()        TOR / SVR / FFW / SQW out now, with the radars that see them
     radar_status(icao)       the site's latest FTM (radar status / outage notice)
     product_note(code)       what the product is and how to read it
-    cod_link(icao, code, n)  the same view on weather.cod.edu
+    cod_link(icao, code, n)  the same view on weather.cod.edu (None off COD)
     save_loop(paths, ...)    the loaded scans as a GIF or a ZIP
 """
 import contextlib
@@ -166,9 +166,20 @@ def product_note(code):
 # COD's own menu still says DSP for Storm Total; we load DTA (see radar_nexrad).
 _COD_CODE = {"DTA": "DSP"}
 
+# Radars on the Level III feed that COD's NEXRAD page does not carry. Asked
+# for one, COD does not say so: it quietly shows Chicago (the page title
+# reads "COD NEXRAD: LOT"). Checked 2026-09-17 against COD's site map (154
+# sites) and the page each of our 158 opens: only the two Korean radars fall
+# back. San Juan and Guam are carried although the US map has no dot for them,
+# and COD moves Alaska and Hawaii to their own regions by itself.
+COD_MISSING = frozenset({"RKJK", "RKSG"})
+
 
 def cod_link(icao, code, n=24):
-    """The same site, product and loop length on COD's NEXRAD page."""
+    """The same site, product and loop length on COD's NEXRAD page, or None
+    for a radar COD does not carry."""
+    if str(icao or "").upper() in COD_MISSING:
+        return None
     return ("https://weather.cod.edu/satrad/nexrad/?parms="
             f"{site3(icao)}-{_COD_CODE.get(code, code)}-1-{int(n)}-100-usa-rad")
 

@@ -24,6 +24,20 @@ def test_cod_link_uses_cods_codes():
     assert "-DSP-" in nt.cod_link("KVWX", "DTA", 12)
 
 
+def test_no_cod_link_for_a_radar_cod_does_not_carry():
+    """COD has no Kunsan or Camp Humphreys; asked for either it opens its
+    Chicago page and says nothing, after the pane had already announced the
+    link copied. Every other radar on the feed is on COD."""
+    import nexrad_sites
+    assert nt.cod_link("RKJK", "N0B", 24) is None
+    assert nt.cod_link("rksg", "N0B", 24) is None
+    for icao in nexrad_sites.SITES:
+        if icao in ("RKJK", "RKSG"):
+            continue
+        link = nt.cod_link(icao, "N0B", 24)
+        assert link and f"={icao[1:]}-N0B-" in link, icao
+
+
 def test_radars_for_a_warning_are_the_ones_in_reach_nearest_first():
     # A box around Evansville: KVWX sits in it, KPAH/KHPX/KLVX are near.
     ring = [(-87.8, 38.0), (-87.4, 38.0), (-87.4, 38.3), (-87.8, 38.3)]

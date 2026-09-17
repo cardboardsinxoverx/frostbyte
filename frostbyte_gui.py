@@ -33208,7 +33208,13 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             cur = viewer.current_frame()
             a_img = menu.addAction("Copy this scan as an image")
             a_img.setEnabled(cur is not None)
-            a_cod = menu.addAction("Copy the COD link for this view")
+            link = nexrad_tools.cod_link(icao, code, n)
+            # Grayed, and saying why, for a radar COD does not carry: its
+            # page would open on Chicago without a word.
+            a_cod = menu.addAction(
+                "Copy the COD link for this view" if link else
+                f"Copy the COD link — COD does not carry {icao}")
+            a_cod.setEnabled(link is not None)
             where = (button.mapToGlobal(button.rect().topRight())
                      if button is not None else QCursor.pos())
             picked = menu.exec(where)
@@ -33216,8 +33222,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             if picked is a_img and cur is not None:
                 clip.setPixmap(QPixmap(cur[1]))
                 viewer.set_status("scan copied to the clipboard")
-            elif picked is a_cod:
-                clip.setText(nexrad_tools.cod_link(icao, code, n))
+            elif picked is a_cod and link:
+                clip.setText(link)
                 viewer.set_status("COD link copied to the clipboard")
         elif name == "save":
             self._nexrad_save(icao, code, label)
