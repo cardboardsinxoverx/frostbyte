@@ -122,12 +122,15 @@ def _function(tree, name):
                  if isinstance(n, ast.FunctionDef) and n.name == name), None)
 
 
+def _call_name(c):
+    """'module.func' for a call like fb_softfail.note(...), else None."""
+    if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute):
+        return f"{getattr(c.func.value, 'id', '?')}.{c.func.attr}"
+    return None
+
+
 def _calls(node):
-    out = set()
-    for c in ast.walk(node):
-        if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute):
-            out.add(f"{getattr(c.func.value, 'id', '?')}.{c.func.attr}")
-    return out
+    return {n for n in map(_call_name, ast.walk(node)) if n}
 
 
 @pytest.mark.parametrize("fname", WWA)
@@ -153,3 +156,37 @@ def test_a_lost_hazard_chip_is_recorded_not_just_logged(fname):
         recorded = _calls(body) & {"state_hazard_chips.note_lost_chip", "fb_softfail.note",
                                    "fb_softfail.note_current"}
         assert recorded, f"{fname}:{h.lineno} swallows a lost chip without recording it"
+
+
+# ---------------------------------------------------------------------------
+# One lost field is one lost layer, not one per city                (383a8e1c)
+# ---------------------------------------------------------------------------
+_NOTES = {"fb_softfail.note", "fb_softfail.note_current", "fb_softfail.note_cosmetic",
+          "fb_softfail.note_cosmetic_current"}
+
+
+@pytest.mark.parametrize("fname", FAMILY)
+def test_no_loss_is_recorded_once_per_city(fname):
+    """fb_softfail's census counts every record. A missing NDFD wind grid made
+    each city's barb fail and record, so the exit line read '17 layers lost
+    (wind barbs (forecast map))' for one field. Record after the city loop."""
+    per_city = []
+    for loop in ast.walk(_tree(fname)):
+        if not isinstance(loop, ast.For):
+            continue
+        it = loop.iter
+        if not (isinstance(it, ast.Call) and getattr(it.func, "attr", "") == "items"
+                and getattr(it.func.value, "id", "") == "CITIES"):
+            continue
+        body = ast.Module(body=loop.body, type_ignores=[])
+        if _calls(body) & _NOTES:
+            per_city.append(loop.lineno)
+    assert not per_city, f"{fname}: softfail records inside the CITIES loop at {per_city}"
+
+
+@pytest.mark.parametrize("fname", FCST)
+def test_a_forecast_map_still_records_lost_wind_barbs(fname):
+    fn = _function(_tree(fname), "plot_forecast_map")
+    names = [c.args[0].value for c in ast.walk(fn)
+             if _call_name(c) in _NOTES and c.args and isinstance(c.args[0], ast.Constant)]
+    assert names.count("wind barbs (forecast map)") == 1, (fname, names)

@@ -2325,6 +2325,10 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             priority=GLOW_CITIES,
         )
 
+        # A missing wind grid fails EVERY city's barb. Keep the first failure and
+        # record it once after the loop: one lost field is one lost layer, and
+        # a ledger entry per city made the exit census read '17 layers lost'.
+        _barbs_lost = None
         for city, layout_data in CITIES.items():
             lon, lat = layout_data['pos']
             if not (MAP_EXTENT[0]-0.5 < lon < MAP_EXTENT[1]+0.5 and MAP_EXTENT[2]-0.5 < lat < MAP_EXTENT[3]+0.5): 
@@ -2357,7 +2361,9 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             try:
                 u, v = wind_components(w_spd * units.knots, w_dir * units.degrees)
                 safe_clip(ax.barbs(lon, lat, u.m, v.m, length=7, pivot='tip', zorder=21, color='#3500C7', linewidth=2.0, transform=ccrs.PlateCarree()))
-            except: fb_softfail.note_current('wind barbs (forecast map)')
+            except:
+                if _barbs_lost is None:
+                    _barbs_lost = _sys.exc_info()[1]
             
 
             if city in GLOW_CITIES:
@@ -2415,6 +2421,8 @@ def plot_forecast_map(title, forecast_data_dict, nam_overlays, radar_time_str, f
             grid_ab = make_card_annotation(master_packer, (lon, lat),
                                            _card_slots.get(city), zorder=26)
             ax.add_artist(grid_ab)
+        if _barbs_lost is not None:
+            fb_softfail.note('wind barbs (forecast map)', _barbs_lost)
 
     # --- KEYS: mirror ar_wx.py's layout -- both keys ride in the band
     #     under the map (fb_statekey) rather than on it, so no card can
