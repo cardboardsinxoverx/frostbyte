@@ -13,6 +13,7 @@ per-city footgun the registry exists to remove.
 
 Run (offline, instant):  ./.venv-1/bin/python test_fb_cities.py
 """
+import os
 import sys
 import logging
 
@@ -20,12 +21,23 @@ logging.disable(logging.CRITICAL)
 
 import fb_cities as fc
 
+# Beside this file, not the working directory: run from anywhere else, a
+# relative path quietly skipped the whole engine check.
+_STATE_MAPS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state maps")
+_ENGINE = os.path.join(_STATE_MAPS, "7dayrome.py")
+
 _RESULTS = []
+# main() turns this on. Run as a script, every check prints and main() turns
+# the tally into the exit code. Under pytest nothing reads the tally, so a
+# failed check has to raise, or the test passes whatever the check found.
+_SCRIPT = False
 
 
 def check(name, cond, detail=""):
     _RESULTS.append(bool(cond))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f"  --  {detail}" if detail else ""))
+    if not cond and not _SCRIPT:
+        raise AssertionError(name + (f"  --  {detail}" if detail else ""))
 
 
 class _Entry:
@@ -58,12 +70,64 @@ def _problems_for(cfg, key="tmptest"):
 
 
 # ===========================================================================
+def _launcher_cities():
+    """The cities with a shipped `7day<city>.py` launcher, read from the
+    launchers themselves: each passes `--city <key>` to the engine, and the
+    engine's own file starts on `_apply_city("<key>")`. Those filenames are
+    shipped, so these keys can never leave the catalog or the fallback."""
+    import glob
+    import re
+    keys = set()
+    for path in glob.glob(os.path.join(_STATE_MAPS, "7day*.py")):
+        src = open(path, encoding="utf-8").read()
+        m = (re.search(r'"--city",\s*"(\w+)"', src)
+             or re.search(r'^_apply_city\("(\w+)"\)', src, re.M))
+        if m:
+            keys.add(m.group(1))
+    return keys
+
+
+def _engine_fallback():
+    """The literal CITIES dict 7dayrome.py falls back to when fb_cities cannot
+    be imported, read from the source rather than by making the import fail."""
+    import ast
+    src = open(_ENGINE, encoding="utf-8").read()
+    for node in ast.parse(src).body:
+        if not isinstance(node, ast.Try):
+            continue
+        if not any(isinstance(n, ast.Import) and n.names[0].name == "fb_cities"
+                   for n in node.body):
+            continue
+        for handler in node.handlers:
+            for stmt in handler.body:
+                if (isinstance(stmt, ast.Assign)
+                        and getattr(stmt.targets[0], "id", "") == "CITIES"):
+                    return ast.literal_eval(stmt.value)
+    return None
+
+
+# ===========================================================================
 def test_shipped_catalog_is_clean():
+    """What must hold of ANY catalog, not a head count. The catalog grows in
+    batches: this used to assert the July catalog's five cities in three
+    states, and from the 2026-08-03 batch (eighteen cities, five states) it
+    failed quietly on every run."""
     print("\nshipped catalog")
     problems = fc.validate(check_sounding=False, verbose=False)
     check("every shipped city validates", not problems, "; ".join(problems))
-    check("five cities", len(fc.CITIES) == 5, str(len(fc.CITIES)))
-    check("three states", fc.states() == ["FL", "GA", "MS"], str(fc.states()))
+    launched = _launcher_cities()
+    check("the launchers name cities (the probe found them)", len(launched) >= 5,
+          str(sorted(launched)))
+    check("every city with a shipped launcher is in the catalog",
+          launched <= set(fc.CITIES), str(sorted(launched - set(fc.CITIES))))
+    filed = sorted({c["state"] for c in fc.CITIES.values()})
+    check("states() is exactly the states cities are filed under",
+          fc.states() == filed, f"{fc.states()} vs {filed}")
+    check("every state has a full name for the poster",
+          all(s in fc.STATE_NAMES for s in fc.states()))
+    labels = [fc.label(k) for k in fc.CITIES]
+    check("no two cities share a picker label", len(set(labels)) == len(labels),
+          "find() resolves a label to the first key that wears it")
 
 
 def test_preset_fills_region():
@@ -92,7 +156,11 @@ def test_lookup_helpers():
     check("find rejects unknown", fc.find("Nowhere, ZZ") is None)
     check("find handles empty", fc.find("") is None and fc.find(None) is None)
     ga = [k for k, _l in fc.by_state("GA")]
-    check("by_state returns that state only", set(ga) == {"atlanta", "rome", "savannah"})
+    check("by_state returns that state only",
+          set(ga) == {k for k, c in fc.CITIES.items() if c["state"] == "GA"},
+          str(ga))
+    check("by_state includes the Georgia poster cities",
+          {"atlanta", "rome", "savannah"} <= set(ga), str(ga))
     check("by_state is sorted by city name",
           [l for _k, l in fc.by_state("GA")] == sorted(l for _k, l in fc.by_state("GA")))
     check("by_state of an empty state is empty", fc.by_state("ZZ") == [])
@@ -126,22 +194,39 @@ def test_validator_catches_real_mistakes():
 
 
 def test_engine_fallback_matches():
-    """7dayrome.py keeps a literal fallback; it must not have drifted."""
+    """7dayrome.py keeps a literal fallback; it must not have drifted.
+
+    The fallback is deliberately NOT where cities are added (its own comment
+    says so), so it is not expected to carry the whole catalog -- that
+    expectation went red with the first batch of new cities. What it must
+    carry is every city a shipped launcher can ask for, with the same data
+    the catalog gives that city."""
     print("\nengine fallback")
-    import os
-    path = os.path.join("state maps", "7dayrome.py")
-    if not os.path.exists(path):
+    if not os.path.exists(_ENGINE):
         print("  [SKIP] engine not found")
         return
-    src = open(path, encoding="utf-8").read()
+    src = open(_ENGINE, encoding="utf-8").read()
     check("engine imports the catalog", "import fb_cities" in src)
     check("engine builds CITIES from preset()", "_fb_cities.preset(" in src)
-    for key in fc.CITIES:
-        check(f"fallback still carries '{key}'", f'"{key}"' in src,
+    fallback = _engine_fallback()
+    check("the fallback literal is found", isinstance(fallback, dict))
+    fallback = fallback or {}
+    for key in sorted(_launcher_cities()):
+        check(f"fallback still carries '{key}'", key in fallback,
               "the fallback is the copy-elsewhere safety net")
+    check("fallback carries no city the catalog lacks",
+          set(fallback) <= set(fc.CITIES), str(sorted(set(fallback) - set(fc.CITIES))))
+    for key in sorted(set(fallback) & set(fc.CITIES)):
+        want = fc.preset(key)
+        drift = {f: (fallback[key].get(f), want.get(f))
+                 for f in ("title", "station", "lat", "lon", "loc", "region", "tz")
+                 if fallback[key].get(f) != want.get(f)}
+        check(f"fallback '{key}' matches the catalog", not drift, str(drift))
 
 
 def main():
+    global _SCRIPT
+    _SCRIPT = True
     print("=" * 70)
     print("fb_cities — city catalog")
     print("=" * 70)

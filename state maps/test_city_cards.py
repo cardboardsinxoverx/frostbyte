@@ -32,9 +32,17 @@ MAX_OVERLAP_FRAC = 0.25
 
 def reserved_from_source(src):
     """The reserved_axes_fracs literal from the script's own plan_card_slots
-    call -- the test must reserve exactly what production reserves."""
+    call -- the test must reserve exactly what production reserves.
+
+    Production reserves nothing now: the hazard keys moved off the map into
+    the band beneath it (bca9b40), and the calls dropped the argument. So no
+    mention at all means no reserved corner, while a mention this regex cannot
+    read is still an error -- guessing [] there would test a layout the
+    script does not draw."""
+    if 'reserved_axes_fracs' not in src:
+        return []
     m = re.search(r'reserved_axes_fracs=\[(.*?)\]', src, re.S)
-    assert m, 'no reserved_axes_fracs found'
+    assert m, 'reserved_axes_fracs is passed in a form this check cannot read'
     body = re.sub(r'#[^\n]*', '', m.group(1))
     return ast.literal_eval('[' + body + ']')
 

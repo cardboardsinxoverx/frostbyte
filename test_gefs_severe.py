@@ -35,12 +35,18 @@ import numpy as np
 import gefs_severe as gs
 
 _RESULTS = []
+# main() turns this on. Run as a script, every check prints and main() turns
+# the tally into the exit code. Under pytest nothing reads the tally, so a
+# failed check has to raise, or the test passes whatever the check found.
+_SCRIPT = False
 
 
 def check(name, cond, detail=""):
     _RESULTS.append(bool(cond))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}"
           + (f"  --  {detail}" if detail else ""))
+    if not cond and not _SCRIPT:
+        raise AssertionError(name + (f"  --  {detail}" if detail else ""))
 
 
 # ===========================================================================
@@ -223,6 +229,8 @@ def test_recipe_identity():
 
 
 def main():
+    global _SCRIPT
+    _SCRIPT = True
     print("=" * 70)
     print("gefs_severe — severe probability construction")
     print("=" * 70)

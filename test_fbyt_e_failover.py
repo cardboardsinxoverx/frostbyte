@@ -18,10 +18,29 @@ logging.disable(logging.CRITICAL)
 
 import fbyt_e as fe
 
+try:
+    import pytest
+    # A live test downloads a real GRIB frame. Under pytest it runs only with
+    # --live or FROSTBYTE_LIVE_TESTS=1 (see conftest.py); as a script, main()
+    # has its own --live switch.
+    live = pytest.mark.live
+except ImportError:                  # script mode in an env with no pytest
+    def live(fn):
+        return fn
+
 _RESULTS = []
+# main() turns this on. Run as a script, every check prints and main() turns
+# the tally into the exit code. Under pytest nothing reads the tally, so a
+# failed check has to raise, or the test passes whatever the check found.
+_SCRIPT = False
+
+
 def check(name, cond, detail=""):
     _RESULTS.append(bool(cond))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f"  --  {detail}" if detail else ""))
+    if not cond and not _SCRIPT:
+        raise AssertionError(name + (f"  --  {detail}" if detail else ""))
+
 
 def _now_cyc():
     return fe._newest_00_12z(dt.datetime.now(dt.timezone.utc))
@@ -101,6 +120,7 @@ def test_retrieve_bounded_and_error_safe():
           f"returned in {dt_s:.1f}s (cap 2.0s)")
 
 
+@live
 def test_live_forced_fallback():
     """--live only: force the ECMWF portal to 'fail' and prove a mirror actually
     serves a real GRIB frame over the network."""
@@ -131,6 +151,8 @@ def test_live_forced_fallback():
 
 
 def main():
+    global _SCRIPT
+    _SCRIPT = True
     live = '--live' in sys.argv[1:]
     test_failfast_patches_and_injects()
     test_retrieve_any_fallback_order()
