@@ -2288,17 +2288,25 @@ class ScriptRunner(QObject):
     def start(self):
         threading.Thread(target=self._execute, daemon=True).start()
 
-    def kill_tree(self, sig=signal.SIGTERM):
+    def kill_tree(self, hard=False):
         """Terminate the job's WHOLE process group — the script plus anything
         it spawned (frame-render pool workers, per-product children, resource
-        trackers). Safe to call repeatedly / after the job already exited."""
+        trackers). Safe to call repeatedly / after the job already exited.
+
+        `hard` is SIGKILL rather than SIGTERM. It is a flag and not a signal
+        because Windows has no SIGKILL: a caller that named signal.SIGKILL
+        raised AttributeError there before this method ever ran, which put an
+        error box up 2.5 s after every cancel and cut closeEvent short."""
         self.cancelled = True
         p = self.process
         if p is None or p.poll() is not None:
             return
         try:
             if os.name == "posix":
-                os.killpg(p.pid, sig)  # pgid == pid: start_new_session=True
+                # pgid == pid: start_new_session=True
+                os.killpg(p.pid, signal.SIGKILL if hard else signal.SIGTERM)
+            elif hard:
+                p.kill()
             else:
                 p.terminate()
         except (ProcessLookupError, PermissionError, OSError):
@@ -13946,7 +13954,7 @@ class WeatherLauncherApp(QMainWindow):
             time.sleep(0.05)
         for r in live:
             if r.process.poll() is None:
-                r.kill_tree(signal.SIGKILL)
+                r.kill_tree(hard=True)
 
     # ----------------------------------------------------------------------
     # Window sizing / maximize
@@ -14112,7 +14120,7 @@ class WeatherLauncherApp(QMainWindow):
                 and getattr(runner, "process", None) is not None
                 and runner.process.poll() is None):
             runner.kill_tree()
-            QTimer.singleShot(2500, lambda r=runner: r.kill_tree(signal.SIGKILL))
+            QTimer.singleShot(2500, lambda r=runner: r.kill_tree(hard=True))
         self._remove_job_card(card)
 
     def _remove_job_card(self, card):
@@ -16202,7 +16210,7 @@ class WeatherLauncherApp(QMainWindow):
         # them load automatically. i shouldn't have to tell you this."
         if getattr(self, "_runners", None):
             return                       # the user is running something
-        if not _may_start_lane("fan"):
+        if not _may_start_lane():
             return
         try:
             spec, _why = self._fcst_anim_spec()
