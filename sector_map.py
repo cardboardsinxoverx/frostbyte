@@ -3400,7 +3400,7 @@ def _slider_disk_sweep():
 
 def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                         timeout=12, sector="full_disk", raw=False,
-                        report=None, cache_only=False):
+                        report=None, cache_only=False, keep_going=None):
     """Stitch tiles [ty0..ty1]x[tx0..tx1] of the `zoom` grid into one RGB
     array. ALL tiles must exist (a partial timeslot shows black wedges --
     caller falls back to an older slot). Returns (canvas, tile_px) or None.
@@ -3409,6 +3409,12 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
     the tile files on disk -- and returns None the moment a tile would have to
     be downloaded. That is the browser's own trick: paint what the cache holds
     NOW, then go and see whether the sky has moved on. See _refresh_imagery.
+
+    `keep_going()`, if given, is asked before every download, and a False
+    answer makes this block a miss without another request going out. It is
+    how a map build nobody is waiting for any more stops spending the shared
+    connection ceiling (_slider_http_sem) on tiles it will throw away; see
+    _MapImageryMixin._start_imagery.
 
     `report`, if given, is a dict this sets "transport" in when a tile failed
     to ARRIVE (timeout, reset, refused) rather than failing to exist. The two
@@ -3469,6 +3475,11 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                 return cell, None       # would have cost a download; stop
             try:
                 with _slider_http_sem:  # shared ceiling across concurrent frames
+                    # Asked AFTER the wait for a slot, not before it: a build
+                    # that was superseded while it queued here must hand the
+                    # slot straight to the build that replaced it.
+                    if _cancelled(keep_going):
+                        return cell, None
                     r = _slider_http().get(url, timeout=timeout)
             except Exception:
                 if report is not None:
@@ -3506,6 +3517,8 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                     _slider_tiles.popitem(last=False)
         missing = []
     if missing:
+        if _cancelled(keep_going):
+            return None                 # nobody is waiting for this block
         with ThreadPoolExecutor(
                 max_workers=min(_SLIDER_TILE_WORKERS, len(missing))) as pool:
             for cell, arr in pool.map(_one, missing):
@@ -3529,6 +3542,18 @@ def _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1, tx0, tx1,
                (tx - tx0) * tile_px:(tx - tx0 + 1) * tile_px] = (
             a[:tile_px, :tile_px] if raw else a[:tile_px, :tile_px, :3])
     return canvas, tile_px
+
+
+def _cancelled(keep_going):
+    """True when the build asking has been superseded (see keep_going on
+    _slider_fetch_tiles). A callable that raises counts as still wanted: a
+    broken check must not quietly blank a map someone is looking at."""
+    if keep_going is None:
+        return False
+    try:
+        return not keep_going()
+    except Exception:                                        # noqa: BLE001
+        return False
 
 
 def _slider_view(sat_id, sector="full_disk"):
@@ -3622,7 +3647,8 @@ def _geos_frac_box(sat_id, extent, pad=0.02, sector="full_disk"):
 
 def _slider_block(sat_id, frac, target_px=440, max_tiles=_SLIDER_BLOCK_TILES,
                   product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                  sector="full_disk", raw=False, cache_only=False):
+                  sector="full_disk", raw=False, cache_only=False,
+                  keep_going=None):
     """Fetch the smallest tile block covering `frac` (None -> the whole disk) at
     a zoom that renders it near `target_px` wide, walking back through the last
     few timeslots if the newest one is still uploading.
@@ -3632,6 +3658,11 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=_SLIDER_BLOCK_TILES,
     the list -- the newest complete cached frame is what it wants, not
     necessarily the newest published one. It never walks DOWN the pyramid,
     though; see the walk below.
+
+    `keep_going` (see _slider_fetch_tiles) ends the walk the moment it says
+    no: a block abandoned mid-download looks like a miss, and walking on to an
+    older slot or a shallower zoom would download a whole new block for a map
+    nobody is waiting on.
 
     Returns (canvas, tile_px, zoom, tx0, ty0, ts_str) or None; `raw` makes the
     canvas the 8-bit count plane instead of RGB (see _slider_fetch_tiles). Tile
@@ -3693,10 +3724,13 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=_SLIDER_BLOCK_TILES,
             ty0 = min(n - 1, max(0, int(frac[2] * n)))
             ty1 = min(n - 1, max(0, int(frac[3] * n)))
         for ts in tslist[:(_SLIDER_CACHE_SLOTS if cache_only else 3)]:
+            if _cancelled(keep_going):
+                return None
             report = {}
             got = _slider_fetch_tiles(sat_id, product, ts, zoom, ty0, ty1,
                                       tx0, tx1, sector=sector, raw=raw,
-                                      report=report, cache_only=cache_only)
+                                      report=report, cache_only=cache_only,
+                                      keep_going=keep_going)
             if got is not None:
                 canvas, T = got
                 _slider_tile_px[(sat_id, sector)] = T
@@ -3704,6 +3738,8 @@ def _slider_block(sat_id, frac, target_px=440, max_tiles=_SLIDER_BLOCK_TILES,
                 return (canvas, T, zoom, tx0, ty0,
                         f"{tsS[0:4]}-{tsS[4:6]}-{tsS[6:8]} "
                         f"{tsS[8:10]}:{tsS[10:12]} UTC")
+            if _cancelled(keep_going):
+                return None      # abandoned, not missing: no walk, no warning
             if report.get("transport"):
                 slow = True
                 break            # the slot is not the problem; the link is
@@ -3867,7 +3903,8 @@ def geo_disk_extent(sat_id, trim=_LIMB_TRIM):
 
 def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                    product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                   sector="full_disk", raw=False, cache_only=False):
+                   sector="full_disk", raw=False, cache_only=False,
+                   keep_going=None):
     """Where each output pixel of `extent` lands in a fetched tile block:
     (canvas, pyi, pxi, ok, ts_str) or None, with `ok` False past the limb,
     outside a sub-disk sector's scan, or outside the block.
@@ -3884,7 +3921,7 @@ def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
         return None                     # extent doesn't touch this bird's disk
     got = _slider_block(sat_id, frac, target_px=out_w, max_tiles=max_tiles,
                         product=product, ts_override=ts_override, sector=sector,
-                        raw=raw, cache_only=cache_only)
+                        raw=raw, cache_only=cache_only, keep_going=keep_going)
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
@@ -3928,7 +3965,7 @@ def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
 
 def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                  product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                 sector="full_disk", cache_only=False):
+                 sector="full_disk", cache_only=False, keep_going=None):
     """One sector's imagery for `extent`, WARPED out of the geostationary plane
     onto the plate-carrée grid a MapPanel draws on — this is what lets the
     embedded panels use the imagery as the map itself instead of showing it
@@ -3941,10 +3978,11 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
     if product == _SLIDER_SANDWICH:
         return _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                               ts_override=ts_override, sector=sector,
-                              cache_only=cache_only)
+                              cache_only=cache_only, keep_going=keep_going)
     got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                          product=product, ts_override=ts_override,
-                         sector=sector, cache_only=cache_only)
+                         sector=sector, cache_only=cache_only,
+                         keep_going=keep_going)
     if got is None:
         return None
     canvas, pyi, pxi, ok, ts_str = got
@@ -3960,12 +3998,13 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
 
 def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                         product="band_13", ts_override=None,
-                        sector="full_disk", cache_only=False):
+                        sector="full_disk", cache_only=False, keep_going=None):
     """The same warp, carrying the channel's 8-bit COUNTS instead of a picture:
     ((out_h, out_w) uint8, (out_h, out_w) bool valid, ts_str) or None."""
     got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                          product=product, ts_override=ts_override,
-                         sector=sector, raw=True, cache_only=cache_only)
+                         sector=sector, raw=True, cache_only=cache_only,
+                         keep_going=keep_going)
     if got is None:
         return None
     canvas, pyi, pxi, ok, ts_str = got
@@ -4342,7 +4381,7 @@ def _sandwich_blend(base_rgba, counts, ok):
 
 def _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES, ts_override=None,
                    cache_only=False,
-                   sector="full_disk"):
+                   sector="full_disk", keep_going=None):
     """The Sandwich for `extent`, on the same grid and with the same
     ((out_h, out_w, 4) uint8, ts_str) contract every other product's warp
     returns -- which is the whole point of doing it here: fetch_slider_map's
@@ -4362,6 +4401,8 @@ def _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES, 
         cands = (_slider_slots(sat_id, ir_pid, sector, cache_only) or [])[
             :(_SLIDER_CACHE_SLOTS if cache_only else 3)]
     for ts in cands:
+        if _cancelled(keep_going):
+            return None                 # superseded: no older slot either
         # Settled off the (cached) slot lists BEFORE either block is fetched: a
         # scan the base hasn't been rendered for is not going to become
         # blendable once its IR tiles are in hand, and that is a whole tile
@@ -4373,13 +4414,14 @@ def _sandwich_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES, 
         got = _slider_warp_counts(sat_id, extent, out_w, out_h,
                                   max_tiles=max_tiles, product=ir_pid,
                                   ts_override=ts, sector=sector,
-                                  cache_only=cache_only)
+                                  cache_only=cache_only, keep_going=keep_going)
         if got is None:
             continue                    # slot still uploading; try an older one
         counts, ok, ts_str = got
         base = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                             product=base_pid, ts_override=base_ts,
-                            sector=sector, cache_only=cache_only)
+                            sector=sector, cache_only=cache_only,
+                            keep_going=keep_going)
         if base is None:
             continue
         blended = _sandwich_blend(base[0], counts, ok)
@@ -4487,7 +4529,8 @@ def _slider_nearest_ts(sat_id, product, target_ts, sector="full_disk",
 
 def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                      product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
-                     sector=None, near_ts=None, cache_only=False):
+                     sector=None, near_ts=None, cache_only=False,
+                     keep_going=None):
     """Live imagery for `extent` in SLIDER's `product` (GeoColor, a single band,
     an RGB composite…), on the plate-carrée grid a MapPanel draws on.
 
@@ -4509,6 +4552,9 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
 
     `cache_only` draws only from tiles already on disk and never reaches the
     network -- the instant first paint, which the live fetch then replaces.
+
+    `keep_going` (see _slider_fetch_tiles) makes a superseded fetch come back
+    None -- never a CONUS frame missing the fill it was abandoned in.
     Returns ((out_h, out_w, 4) uint8 RGBA, ts_str) or None."""
     if sat_id not in _SLIDER_GEO or extent is None:
         return None
@@ -4526,7 +4572,8 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
                                              cache_only=cache_only)
         return _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                             product=product, ts_override=ts_override,
-                            sector=sector, cache_only=cache_only)
+                            sector=sector, cache_only=cache_only,
+                            keep_going=keep_going)
 
     picked, cover = _slider_pick_sector(sat_id, extent, product,
                                         cache_only=cache_only)
@@ -4538,7 +4585,8 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
     if picked == "conus":
         got = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                            product=product, ts_override=ts_override,
-                           sector="conus", cache_only=cache_only)
+                           sector="conus", cache_only=cache_only,
+                           keep_going=keep_going)
         if got is not None:
             rgba, ts_str = got
             if cover < 0.985:
@@ -4551,19 +4599,26 @@ def fetch_slider_map(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES
                 # live fetch skipped that slot.
                 filled = _slider_fill_gap(rgba, sat_id, extent, out_w, out_h,
                                           max_tiles, product, ts_override,
-                                          cache_only=cache_only)
+                                          cache_only=cache_only,
+                                          keep_going=keep_going)
                 if cache_only and not filled:
                     return None
+            if _cancelled(keep_going):
+                return None
             return rgba, ts_str
         # No CONUS tiles for this product/slot (the sector doesn't carry every
-        # product the full disk does) — the full disk still does.
+        # product the full disk does) — the full disk still does. Unless the
+        # miss was this fetch being abandoned, which the full disk won't fix.
+        if _cancelled(keep_going):
+            return None
     return _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                         product=product, ts_override=ts_override,
-                        sector="full_disk", cache_only=cache_only)
+                        sector="full_disk", cache_only=cache_only,
+                        keep_going=keep_going)
 
 
 def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
-                     conus_ts, cache_only=False):
+                     conus_ts, cache_only=False, keep_going=None):
     """Paint the full disk into whatever the CONUS scan left transparent, in
     place. Best effort: if the fill doesn't come back the map just keeps the
     basemap there, which is what it would have had anyway. Returns whether
@@ -4573,7 +4628,7 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
              if conus_ts is not None else None)
     got = _slider_warp(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                        product=product, ts_override=fd_ts, sector="full_disk",
-                       cache_only=cache_only)
+                       cache_only=cache_only, keep_going=keep_going)
     if got is None:
         return False
     fill = got[0]
@@ -4584,9 +4639,14 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
                            num_frames=6, cache_only=False, progress=None,
-                           reuse=(), finish=None):
+                           reuse=(), finish=None, keep_going=None):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
+
+    `keep_going()` is asked before every frame and inside every tile block
+    (see _slider_fetch_tiles); once it says no, no frame starts, no tile
+    request goes out, and the loop comes back [] -- a loop cut short is not a
+    loop, and nobody asked for one any more.
 
     `finish(frame)` runs on every freshly fetched frame before it is counted
     or handed to `progress` -- how a composite blends its second bird into
@@ -4613,7 +4673,8 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
         if cache_only:
             return []                    # the WMS half has no free frames
         return fetch_eumetview_loop(sat_id, extent, out_w, out_h, product,
-                                    num_frames=num_frames)
+                                    num_frames=num_frames,
+                                    keep_going=keep_going)
 
     pid, label, missing = _slider_product_for(sat_id, product)
     # The same sector fetch_slider_map's auto path will pick for these frames --
@@ -4633,10 +4694,12 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
     def _one(ts):
         """One slot, or None. A slot the product hasn't rendered yet falls back
         to GeoColor, which is what the caption then says it is."""
+        if _cancelled(keep_going):
+            return None
         if str(ts)[:12] in held:
             return held[str(ts)[:12]]
         fr = _fetch(ts)
-        if fr is not None and finish is not None:
+        if fr is not None and finish is not None and not _cancelled(keep_going):
             try:
                 finish(fr)
             except Exception:                                # noqa: BLE001
@@ -4645,13 +4708,14 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
 
     def _fetch(ts):
         got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
-                               ts_override=ts, cache_only=cache_only)
+                               ts_override=ts, cache_only=cache_only,
+                               keep_going=keep_going)
         if got is not None:
             return (got[0], got[1], label, missing)
-        if pid == _SLIDER_DEFAULT_PRODUCT:
+        if pid == _SLIDER_DEFAULT_PRODUCT or _cancelled(keep_going):
             return None
         got = fetch_slider_map(sat_id, extent, out_w, out_h, ts_override=ts,
-                               cache_only=cache_only)
+                               cache_only=cache_only, keep_going=keep_going)
         if got is None:
             return None
         return (got[0], got[1], "GeoColor",
@@ -4663,7 +4727,8 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
     if cache_only:
         # Nothing to overlap: these are file reads and warps, and the pool
         # would only add threads to contend for the same CPU.
-        return [f for f in (_one(ts) for ts in ts_subset) if f is not None]
+        out = [f for f in (_one(ts) for ts in ts_subset) if f is not None]
+        return [] if _cancelled(keep_going) else out
 
     # HANDED OVER AS THEY LAND, because a 48-frame loop off a shared public
     # service is a minute of silence otherwise and the reader has no way to
@@ -4681,7 +4746,7 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
 
     def _counted(ts):
         got = _one(ts)
-        if progress is not None:
+        if progress is not None and not _cancelled(keep_going):
             with seen:
                 done[0] += 1
                 n = done[0]
@@ -4699,7 +4764,8 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(
             max_workers=min(_SLIDER_LOOP_WORKERS, len(ts_subset))) as pool:
-        return [f for f in pool.map(_counted, ts_subset) if f is not None]
+        out = [f for f in pool.map(_counted, ts_subset) if f is not None]
+    return [] if _cancelled(keep_going) else out
 
 
 # --- more than one disk under one map ---------------------------------------
@@ -4957,7 +5023,7 @@ def _blend_view_pair(base, base_rad, fill, fill_rad):
 
 
 def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
-                            cache_only=False):
+                            cache_only=False, keep_going=None):
     """fetch_map_imagery for every bird that answers, merged into one map by
     view geometry (see _blend_view_pair). Same return shape, so a one-bird list
     behaves exactly as fetch_map_imagery does -- caption and timestamp stay the
@@ -4966,17 +5032,22 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
     The later disks are asked for the primary's scan minute, not their own
     newest: the birds run ten minutes out of step, and the blend band is over
     ground BOTH of them see well, which is exactly where two frames ten minutes
-    apart would draw the same storm twice."""
+    apart would draw the same storm twice.
+
+    `keep_going` as fetch_map_imagery_loop takes it: a superseded fetch comes
+    back None rather than as one bird of two."""
     out = None
     best = None                          # best view angle so far, per pixel
     probe = None                         # the same, coarse, to decide on fetches
     for sat_id in ids:
+        if _cancelled(keep_going):
+            return None
         coarse = _view_radius(sat_id, extent, *_VIEW_PROBE)
         if out is not None and not _view_helps(probe, coarse):
             continue                     # nothing to add here -- don't fetch it
         got = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
                                 near_ts=_slot_of(out[1]) if out else None,
-                                cache_only=cache_only)
+                                cache_only=cache_only, keep_going=keep_going)
         if got is None:
             continue
         # Sized off the raster that ARRIVED, not the one asked for: the fetch
@@ -4989,17 +5060,20 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
         else:
             _blend_view_pair(out[0], best, got[0], rad)
             best, probe = _merge_rad(best, rad), _merge_rad(probe, coarse)
-    return out
+    return None if _cancelled(keep_going) else out
 
 
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6, cache_only=False,
-                                 progress=None, reuse=()):
+                                 progress=None, reuse=(), keep_going=None):
     """fetch_map_imagery_loop with the same geometry blend, frame by frame.
 
     `progress(done, total)` reports the PRIMARY bird's frames only. The
     blend birds behind it are a minority of the wait and counting them
     would make the number run backwards when a second bird joins.
+
+    `keep_going` reaches every bird's frames and tile blocks, and a loop it
+    stops comes back [] (see fetch_map_imagery_loop).
 
     `reuse` only applies to a single bird: a held composite frame may have
     been blended out of the cache alone, with its mate missing.
@@ -5046,9 +5120,12 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
             if i == 0:
                 best = rad
                 continue
+            if _cancelled(keep_going):
+                return
             mate = fetch_map_imagery(sat_id, extent, out_w, out_h, product,
                                      near_ts=_slot_of(fr[1]),
-                                     cache_only=cache_only)
+                                     cache_only=cache_only,
+                                     keep_going=keep_going)
             if mate is None:
                 continue
             _blend_view_pair(fr[0], best, mate[0], rad)
@@ -5058,7 +5135,8 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                   num_frames=num_frames, cache_only=cache_only,
                                   progress=progress,
                                   reuse=reuse if len(ids) == 1 else (),
-                                  finish=_finish if per_frame else None)
+                                  finish=_finish if per_frame else None,
+                                  keep_going=keep_going)
     if not base or not after:
         return base
     h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
@@ -5068,7 +5146,10 @@ def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
     for sat_id in after:
         other = fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product,
                                        num_frames=num_frames,
-                                       cache_only=cache_only)
+                                       cache_only=cache_only,
+                                       keep_going=keep_going)
+        if _cancelled(keep_going):
+            return []
         if not other:
             continue
         oh, ow = other[-1][0].shape[:2]
@@ -5459,7 +5540,8 @@ _EUMETVIEW_LOOP_WORKERS = 4
 _EUMETVIEW_LOOP_REACH = 2
 
 
-def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=6):
+def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=6,
+                         keep_going=None):
     """`num_frames` consecutive EUMETView slots for `sat_id`, oldest to newest,
     in fetch_map_imagery_loop's tuple shape.
 
@@ -5485,10 +5567,14 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
     GeoColour mosaic returned one raster for both 05:20 and 05:30). Frames are
     therefore de-duplicated on content and keep the EARLIEST slot that served
     them -- which is when the imagery is actually from -- and the walk reaches
-    back past `num_frames` slots to make the count up out of distinct ones."""
+    back past `num_frames` slots to make the count up out of distinct ones.
+
+    `keep_going` is asked before the anchor and before every older slot, and
+    a loop it stops comes back [] (see fetch_map_imagery_loop). The anchor walk
+    itself runs to the end once started."""
     import datetime as _dt
     cfg, missing = _eumetview_cfg_for(sat_id, product)
-    if cfg is None or extent is None:
+    if cfg is None or extent is None or _cancelled(keep_going):
         return []
     out_w, out_h = _eumetview_clamp(out_w, out_h)
     n = max(1, int(num_frames))
@@ -5496,7 +5582,7 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
         anchor = _eumetview_walk(cfg, extent, out_w, out_h, sat_id)
     except Exception:
         return []
-    if anchor is None:
+    if anchor is None or _cancelled(keep_going):
         return []
     arr, when, label = anchor
     out = [(arr, when, label)]
@@ -5512,6 +5598,8 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
         floor = 0.5 if want is None else 0.97 * want
 
         def _one(w):
+            if _cancelled(keep_going):
+                return None
             try:
                 got = _eumetview_frame(cfg, extent, out_w, out_h, w)
             except Exception:
@@ -5525,6 +5613,8 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
         with ThreadPoolExecutor(
                 max_workers=min(_EUMETVIEW_LOOP_WORKERS, len(older))) as pool:
             out.extend(f for f in pool.map(_one, older) if f is not None)
+        if _cancelled(keep_going):
+            return []
 
     # One entry per distinct raster, stamped with the earliest slot that served
     # it, then the newest `n` of those.
@@ -5564,7 +5654,7 @@ def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None,
 
 
 def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None,
-                      cache_only=False):
+                      cache_only=False, keep_going=None):
     """Live imagery for `extent` on a plate-carrée grid, from whichever service
     actually serves this bird, in the satellite card's currently picked
     `product` (a card product code; None -> the bird's default view).
@@ -5578,19 +5668,29 @@ def fetch_map_imagery(sat_id, extent, out_w, out_h, product=None, near_ts=None,
     Returns (rgba, ts_str, source_label, unavailable) or None. `unavailable` is
     the card's name for the picked product when the service has no equivalent
     and the default view was drawn instead — the caption owes the user that
-    much, since a map draped in the wrong channel looks like working imagery."""
+    much, since a map draped in the wrong channel looks like working imagery.
+
+    `keep_going` (see _slider_fetch_tiles) reaches the SLIDER tile blocks; a
+    fetch it stops is None, and does not go on to the GeoColor stand-in."""
     if sat_id in _EUMETVIEW_LAYERS:
+        if _cancelled(keep_going):
+            return None
         return fetch_eumetview_map(sat_id, extent, out_w, out_h, product,
                                    cache_only=cache_only)
     pid, label, missing = _slider_product_for(sat_id, product)
     got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
-                           near_ts=near_ts, cache_only=cache_only)
+                           near_ts=near_ts, cache_only=cache_only,
+                           keep_going=keep_going)
+    if _cancelled(keep_going):
+        return None
     if got is None and pid != _SLIDER_DEFAULT_PRODUCT:
         # The product exists in the menu but not in the tiles right now (a band
         # whose newest slots are still uploading, an RGB this bird doesn't
         # render). A GeoColor map beats an empty one.
         got = fetch_slider_map(sat_id, extent, out_w, out_h, near_ts=near_ts,
-                               cache_only=cache_only)
+                               cache_only=cache_only, keep_going=keep_going)
+        if _cancelled(keep_going):
+            return None
         if got is not None:
             label, missing = "GeoColor", _PRODUCT_CARD_LABELS.get(
                 (product or "").strip(), label)
@@ -6033,7 +6133,9 @@ class _MapImageryMixin:
     # How long a product change waits before it actually fetches. Arrowing or
     # scrolling through the menu walks every entry on the way past, and each
     # step would otherwise be its own block of tiles off a shared public
-    # service -- the token check drops the RESULTS but the requests still ran.
+    # service. A superseded build now stops at its next frame or tile block
+    # (see _start_imagery), but whatever it had already put on the wire by
+    # then still ran; waiting for the menu to settle means it never starts.
     _DEBOUNCE_MS = 300
     # How often a still-arriving loop redraws. Every landed frame would be
     # 48 full drapes of a growing list -- the panel would spend the fetch
@@ -6753,7 +6855,20 @@ class _MapImageryMixin:
     def _start_imagery(self, worker, loading="Loading current imagery…"):
         """Run `worker(token)` off-thread; it returns (pairs, caption) where
         `pairs` is [(MapPanel, QImage), …] to drape. Deferred until the panel is
-        first shown (_EmbeddedMixin._gate), and superseded results are dropped."""
+        first shown (_EmbeddedMixin._gate), and superseded results are dropped.
+
+        SUPERSEDED BUILDS MUST ALSO STOP, not just go undelivered. Every change
+        of product, bird, region or drilled-in sector starts a build here, and
+        the token only ever gated what a build DELIVERED: an old one kept
+        fetching its whole loop to the end and was thrown away on arrival.
+        Arrowing through the product menu or resting on a few sector boxes
+        stacked eight 48-frame builds at once -- nine were caught in one
+        session's memory dump at 15.6 GB -- all sharing one connection ceiling,
+        so the loop the reader was actually waiting on crawled. So a worker
+        checks, between every stage, frame and tile block, that its token is
+        still the newest and the panel still open (the same test
+        RadarMapDialog._mrms_loop makes), and gives up the moment it is not;
+        and what a superseded worker returns is not even emitted."""
         self._imagery_init()
 
         def _go():
@@ -6783,6 +6898,9 @@ class _MapImageryMixin:
                     print("[sector_map] imagery fetch failed:", file=sys.stderr)
                     traceback.print_exc()
                     out = ([], f"Live imagery unavailable ({type(e).__name__}).")
+                if not (getattr(self, "_alive", True)
+                        and token == getattr(self, "_img_token", None)):
+                    return          # superseded or closed: nobody to hand it to
                 if isinstance(out, list) and out and isinstance(out[0], tuple) and len(out[0]) >= 2:
                     pairs, cap = out, ""
                 elif isinstance(out, tuple) and len(out) == 2:
@@ -7423,6 +7541,18 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
         def _work(token):
             n_frames = getattr(self, "_num_frames", 12)
+
+            def _wanted():
+                """Still the newest build of an open panel? Asked between
+                every stage below and handed down to every frame and tile
+                block, so a build that was superseded stops fetching instead
+                of running its loop to the end for nothing (see
+                _start_imagery). None back from here means exactly that."""
+                return (getattr(self, "_alive", True)
+                        and token == getattr(self, "_img_token", None))
+
+            if not _wanted():
+                return None
             # THE CACHE ANSWERS FIRST, AND IT ANSWERS IN MILLISECONDS.
             #
             # This is the whole of what makes a tile website feel instant: the
@@ -7453,7 +7583,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # is kept as it stands.
             built, warm_loop, seeded = {}, [], {}
             warm = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
-                                           cache_only=True)
+                                           cache_only=True, keep_going=_wanted)
             if warm is not None:
                 if hit is None:
                     pairs, cap, strip = _frame(*warm)
@@ -7462,8 +7592,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                         "", token)
                 cached = fetch_map_imagery_loop_multi(
                     ids, ext, out_w, out_h, product, num_frames=n_frames,
-                    cache_only=True)
-                if len(cached) > 1:
+                    cache_only=True, keep_going=_wanted)
+                if len(cached) > 1 and _wanted():
                     # Bare, like the still below: MRMS and GLM are network, and
                     # this is the pass that promised not to be.
                     warm_loop = cached
@@ -7483,10 +7613,13 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # the app now opens with the sky on the map and the loop fills in
             # underneath. Skipped when a cached still is already draped as the
             # bridge (above) -- that frame is doing this job already.
+            if not _wanted():
+                return None
             first = None
             if hit is None:
-                first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product)
-                if first is not None:
+                first = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
+                                                keep_going=_wanted)
+                if first is not None and _wanted():
                     # Deliberately BARE. This still exists to get something on
                     # screen inside the boot window's ten seconds, and an MRMS
                     # decode plus a GLM pull in front of it would spend that
@@ -7532,6 +7665,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             last_emit = [0.0]
 
             def _tick(done_n, total_n, landed):
+                if not _wanted():
+                    return      # a superseded build builds no more pictures
                 note = f"{base_cap}  ·  loading the loop… {done_n}/{total_n}"
                 if done_n == 1 or done_n == total_n:
                     print(f"[sector_map] loop {ids[0]} {product or 'default'}: "
@@ -7577,7 +7712,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
                                                     product, num_frames=n_frames,
                                                     progress=_tick,
-                                                    reuse=warm_loop)
+                                                    reuse=warm_loop,
+                                                    keep_going=_wanted)
+            if not _wanted():
+                return None     # before the overlays, which are network too
             if not raw_loop:
                 # The still may already be up; don't paint over it with an
                 # error the map has just disproved.

@@ -1632,7 +1632,7 @@ def test_composite_loop_frames_land_already_blended(monkeypatch):
         return a, stamps[i]
 
     def _fill(sat_id, extent, ow, oh, product=None, near_ts=None,
-              cache_only=False):
+              cache_only=False, **_k):
         assert sat_id == "goes-18"
         asked.append(near_ts)
         a = np.zeros((h, w, 4), np.uint8)
@@ -2129,9 +2129,11 @@ _SLOTS_10_MIN = [int((dt.datetime(2026, 9, 16, 12, 0)
 class _SliderTransport:
     """A disk and a network for SLIDER tiles. `on_disk(product, sector, zoom)`
     and `served(...)` answer a gray level, or None for no tile there;
-    `disk_slots`, if given, is the only slots the disk holds anything for."""
+    `disk_slots`, if given, is the only slots the disk holds anything for.
+    Every request waits `delay_s`, and `on_get(key)` sees it go out."""
 
-    def __init__(self, monkeypatch, on_disk, served, disk_slots=None):
+    def __init__(self, monkeypatch, on_disk, served, disk_slots=None,
+                 delay_s=0.0, on_get=None):
         import collections
         import io
         import re
@@ -2186,6 +2188,10 @@ class _SliderTransport:
                 with transport.lock:
                     transport.asked[key] += 1
                     transport.asked_slots[slot(url)] += 1
+                if on_get is not None:
+                    on_get(key)
+                if delay_s:
+                    time.sleep(delay_s)
                 return _Resp(served(*key), key[1])
 
         session = _Session()
@@ -2349,3 +2355,89 @@ def test_a_warm_refresh_still_warps_only_the_new_scan(monkeypatch):
     assert [_tone(f) for f in frames] == [200] * 4
     assert warped == [new]
     assert set(net.asked_slots) == {new}
+
+
+# --- a superseded build stops ------------------------------------------------
+
+
+def test_a_superseded_loop_stops_fetching_and_the_new_one_lands_whole(
+        monkeypatch):
+    """A product change while a loop is still downloading ends that loop's
+    downloads there and then, and the build that replaced it runs untouched.
+
+    Regression: the token only gated what a build DELIVERED. Every earlier
+    build ran its whole loop to the end and was thrown away on arrival, so a
+    reader arrowing through products stacked one 48-frame build per step --
+    nine at once in one session's memory dump at 15.6 GB -- all sharing the
+    connection ceiling with the loop they were actually waiting on."""
+    import threading
+    frames, ir_tiles = 12, ("band_14", "full_disk", 3)
+    m = _SatMapStandIn("himawari", _JAPAN, 800, 640, frames=frames,
+                       product="14")
+    ir_token, ir_work = m.build()
+    swapped, geo = threading.Event(), {}
+
+    def _on_get(key):
+        # Twenty IR tiles in -- the still and a frame or two of the loop --
+        # the reader picks GeoColor, which is a new build and a new token.
+        if key == ir_tiles and net.asked[key] >= 20 and not swapped.is_set():
+            swapped.set()
+            m._product_code = None
+            geo["build"] = m.build()
+
+    net = _SliderTransport(monkeypatch,
+                           on_disk=lambda p, s, z: None,
+                           served=lambda p, s, z: 150 if p == "band_14" else 200,
+                           delay_s=0.01, on_get=_on_get)
+    got = {}
+    ir = threading.Thread(target=lambda: got.__setitem__("ir",
+                                                         ir_work(ir_token)),
+                          daemon=True)
+    ir.start()
+    assert swapped.wait(60), "the IR build never got going"
+    geo_token, geo_work = geo["build"]
+    got["geo"] = geo_work(geo_token)
+    ir.join(60)
+    assert not ir.is_alive()
+
+    # One IR loop is a still and twelve frames of nine tiles each, 117
+    # requests. What may still come after the swap is what was already on
+    # the wire: no more than the shared connection ceiling.
+    full = 9 * (frames + 1)
+    assert net.asked[ir_tiles] <= 20 + sector_map._SLIDER_HTTP_CAP < full, \
+        dict(net.asked)
+    assert got["ir"] is None, "a superseded build still handed back a loop"
+    # ...and the build that took over is the whole loop, in its own channel,
+    # in everything it put on screen along the way.
+    assert len(got["geo"]) == frames
+    assert [_tone(f) for f in got["geo"]] == [200] * frames
+    for token, drape in m.emitted:
+        if token == geo_token:
+            assert all(_tone(f) == 200 for f in drape)
+
+
+def test_an_abandoned_block_is_not_a_missing_one(monkeypatch):
+    """A tile block a superseded build walked away from is not a slot still
+    uploading or a zoom the service lacks, so it must not send the fetch on
+    to an older slot or down a zoom -- each of those is another whole block
+    for a map nobody is waiting on."""
+    wanted = [True]
+    blocks = []
+    real = sector_map._slider_fetch_tiles
+
+    def _counting(*a, **k):
+        blocks.append(a[3])                       # the zoom it was asked at
+        return real(*a, **k)
+
+    def _on_get(key):
+        wanted[0] = False               # superseded while its tiles were out
+
+    monkeypatch.setattr(sector_map, "_slider_fetch_tiles", _counting)
+    net = _SliderTransport(monkeypatch, on_disk=lambda p, s, z: None,
+                           served=lambda p, s, z: 200, delay_s=0.01,
+                           on_get=_on_get)
+    got = sector_map.fetch_slider_map("himawari", _JAPAN, 800, 640,
+                                      keep_going=lambda: wanted[0])
+    assert got is None
+    assert blocks == [3], blocks                   # one block, no walk
+    assert sum(net.asked.values()) <= sector_map._SLIDER_HTTP_CAP
