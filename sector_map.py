@@ -10052,12 +10052,17 @@ class NexradSiteMapDialog(_BaseMapDialog):
     wants_generate_chk = False
     wants_loop_dials = False
 
+    # Every site in nexrad_sites has to sit inside one of these, or the map
+    # cannot reach it: _region_of falls back to CONUS and the dot is never
+    # drawn. Alaska runs east to -129 for the panhandle (PACG Sitka is at
+    # -135.5), and the two USFK radars on the Level III feed need Korea.
     REGIONS = {
         "CONUS": (-126.0, -65.0, 23.0, 50.5),
-        "Alaska": (-170.0, -140.0, 53.0, 67.5),
+        "Alaska": (-170.0, -129.0, 53.0, 67.5),
         "Hawaii": (-161.5, -153.5, 18.0, 23.0),
         "Puerto Rico": (-69.0, -63.5, 16.5, 20.0),
         "Guam": (142.5, 147.0, 11.5, 15.5),
+        "Korea": (124.0, 130.0, 33.0, 39.0),
     }
 
     def __init__(self, parent=None, current=None):
