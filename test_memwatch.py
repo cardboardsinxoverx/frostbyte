@@ -88,6 +88,7 @@ def _drive(monkeypatch, series, grace_s=0, armed=False):
     if armed:
         armed_event.set()
     monkeypatch.setattr(M, "_armed", armed_event)
+    monkeypatch.setattr(M, "trim", lambda: None)
     logged = []
 
     class _Grab(logging.Handler):
@@ -120,7 +121,7 @@ def test_a_standing_high_dumps_once_and_then_only_says_so(monkeypatch):
 def test_a_high_that_keeps_climbing_dumps_again(monkeypatch):
     series = [13000] * 8 + [13400] * 4 + [13800] * 8 + [16000] * 4
     dumps, _notes = _drive(monkeypatch, series)
-    assert [d.split(" — ")[0] for d in dumps] == [
+    assert [d.split(" — ")[0].split(";")[0] for d in dumps] == [
         "memory watch: 13000 MB resident",
         "memory watch: 13800 MB resident",
         "memory watch: 16000 MB resident"]

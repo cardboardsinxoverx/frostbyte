@@ -265,6 +265,23 @@ class _DumpGate:
         return "dump"
 
 
+def alarm_report(reason):
+    """What an alarm writes: the reason, what malloc_trim gave back, and every
+    thread's stack. Trim runs after the stacks so the log can say how much of
+    a runaway was only malloc keeping pages."""
+    try:
+        dump = stacks()
+    except Exception as e:                                    # noqa: BLE001
+        dump = f"(no stacks: {e})"
+    try:
+        trimmed = trim()
+    except Exception:                                         # noqa: BLE001
+        trimmed = None
+    note = (f"; malloc_trim {trimmed[0]} -> {trimmed[1]} MB resident"
+            if trimmed else "")
+    return f"{reason}{note} — thread stacks:\n{dump}"
+
+
 def _loop(sample_s, window_s, grace_s=GRACE_S, clock=None, sleep=None,
           sample=None):
     """The watch. `clock`, `sleep` and `sample` default to the real time and
@@ -290,18 +307,7 @@ def _loop(sample_s, window_s, grace_s=GRACE_S, clock=None, sleep=None,
             reason, _growth = judge(samples, window_s=window_s)
         action = gate.decide(reason, rss, now)
         if action == "dump":
-            try:
-                dump = stacks()
-            except Exception as e:                            # noqa: BLE001
-                dump = f"(no stacks: {e})"
-            note = ""
-            try:
-                trimmed = trim()
-            except Exception:
-                trimmed = None
-            if trimmed:
-                note = f"; malloc_trim {trimmed[0]} -> {trimmed[1]} MB resident"
-            log.warning("memory watch: %s%s — thread stacks:\n%s", reason, note, dump)
+            log.warning("memory watch: %s", alarm_report(reason))
             _cap_app_log()
         elif action == "note":
             log.warning("memory watch: %s — still standing; the stacks were "

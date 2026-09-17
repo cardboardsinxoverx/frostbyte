@@ -38,7 +38,10 @@ class _Viewer:
         self.frames, self.notes, self.finished = [], [], False
 
     def add_frame(self, when, path):
-        self.frames.append((when, path))
+        self.add_frames([(when, path)])
+
+    def add_frames(self, frames):
+        self.frames.extend(frames)
 
     def set_status(self, text):
         self.notes.append(text)
