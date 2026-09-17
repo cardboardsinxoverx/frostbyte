@@ -2,8 +2,8 @@
 
 Evan: "can you make it so i can zoom in on the image and pan around."
 
-A WSR-88D frame is 230 km across and the thing being looked at is usually one
-county of it, shown in a pane half a screen wide. The pane was a QLabel with
+A panel frame is up to 600 km across and the thing being looked at is usually
+one county of it, shown in a pane half a screen wide. The pane was a QLabel with
 the scan scaled to fit and no way in.
 
 The load-bearing property is not the zoom, it is that the zoom STAYS: the loop

@@ -2042,11 +2042,6 @@ GLOBE_REFRESH_S = 45 * 60
 # backoff below.
 GLOBE_BUILD_DEADLINE_S = 90 * 60
 
-# After a failed build the product COOLS DOWN instead of retrying next
-# tick. Without this a product that always fails is always the stalest,
-# wins every slot, and starves the rest of the rota — the second half of
-# how two days produced five pages. Linear per consecutive failure,
-# capped: a upstream outage backs off to an hourly knock, not silence.
 # THE FORECAST FAN ROTA. College of DuPage's slider is instant because every
 # hour is already rendered on their servers when you arrive; ours renders on
 # demand, so the same feel has to come from building the fan BEFORE it is
@@ -2097,6 +2092,12 @@ FAN_MAX_FRAMES = 200
 # would start a fan for a combination that existed for 40 ms. The rota waits
 # for the recipe to hold still.
 FAN_SETTLE_S = 45
+
+# After a failed build the product COOLS DOWN instead of retrying next
+# tick. Without this a product that always fails is always the stalest,
+# wins every slot, and starves the rest of the rota — the second half of
+# how two days produced five pages. Linear per consecutive failure,
+# capped: an upstream outage backs off to an hourly knock, not silence.
 GLOBE_FAIL_COOLDOWN_S = 20 * 60
 GLOBE_FAIL_COOLDOWN_MAX_S = 3 * 3600
 
@@ -10581,9 +10582,11 @@ class ZoomPanImage(QWidget):
     """
 
     # A ceiling the scan can stand behind. The panel render is 1150 px across
-    # a ~460 km frame -- about 400 m a pixel -- and the pane shows it a good
-    # deal smaller than that, so 8x is already past native and well past the
-    # 250 m gates the data actually has. Further in is not more information,
+    # a 600 km window (radar_nexrad caps the view at 300 km of range; the
+    # 230 km products get a 460 km one) -- about 520 m a pixel, 400 m on
+    # those -- and the pane shows it a good deal smaller than that, so 8x is
+    # already past native and well past the 250 m gates the data actually
+    # has. Further in is not more information,
     # it is a bigger picture of the same bins, which is why the interpolation
     # is switched off at 4x rather than carried all the way up.
     _MAX_ZOOM = 8.0
@@ -10879,8 +10882,8 @@ class NexradSiteViewer(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
         # The scan, under the mouse: scroll to zoom, drag to pan, double-click
-        # to reset. A WSR-88D frame is 230 km across and the thing being looked
-        # at is often one county of it.
+        # to reset. A panel frame is up to 600 km across and the thing being
+        # looked at is often one county of it.
         self._img = ZoomPanImage()
         self._img.on_zoom_changed = self._on_zoom_changed
         self._img.setToolTip(
@@ -19053,10 +19056,6 @@ class WeatherLauncherApp(QMainWindow):
                 self._meso_grid_columns(2 if not show else 1)
             tog.setText("Hide map" if show else "Show map")
 
-        # _reveal_view_host presses this when a product docks into a half
-        # the reader had folded away — the button and the state it drives
-        # stay in one place rather than being re-implemented at the call.
-        self._meso_map_toggle = _toggle
         self._region_map_card = card
         lay.addWidget(card)
 
