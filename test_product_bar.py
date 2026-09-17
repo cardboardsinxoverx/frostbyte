@@ -25,10 +25,10 @@ WHAT IS DELIBERATELY NOT UNIFORM, so a later reader does not "fix" it:
     two things under one name, which is the problem, not the cure.
   * The product window keeps Save this AND Save all, because it has a deck.
     Both are in the family.
-  * The Satellite & Radar globe has no Save: its page carries no weather (the
-    imagery is pushed in from Qt), so a file copy would save an empty globe.
-    It has no Enlarge either, because one panel serves two pages and is
-    rehomed between them, which PopsOut's remembered slot cannot survive.
+  * The Satellite & Radar globe's Save is not a file copy: its page carries
+    no weather (the imagery is pushed in from Qt), so a copy would save an
+    empty globe. It WRITES a page with this moment's sky baked in, and keeps
+    that one.
 """
 import os
 
@@ -317,14 +317,218 @@ def test_the_panels_that_can_pop_out_share_one_implementation():
         assert "def put_back" not in src, cls.__name__
 
 
-def test_the_storm_globe_can_now_keep_its_own_page():
-    """The one that was missing outright. Its bar had a Screenshot, which
-    files a PICTURE of the globe, and nothing that kept the page you can
-    still spin -- so the interactive one quietly expired in the scratch."""
-    import inspect
-    src = inspect.getsource(G.StormGlobeWindow)
-    assert "on_save=self._keep_clicked" in src
-    assert "keep_to_output(" in src
+# ---------------------------------------------------------------------------
+# Pressing Save, the way a reader does
+#
+# A grep stood here. It asked whether the storm globe's source said
+# "on_save=self._keep_clicked" and "keep_to_output(", and on 2026-09-10 it did
+# -- in a line that passed `self.status.setText` to a window whose label is
+# `_status`. The argument is evaluated before keep_to_output runs, so every
+# Save click raised AttributeError for six days while that grep and every
+# storm globe test stayed green (d3fd13e fixed the line and added no test).
+# Only running that line could have caught it, so these press the button:
+# through its own signal, which also proves Save is wired to the handler, on
+# a real surface with no launcher behind it.
+# ---------------------------------------------------------------------------
+class _Keeper(_Owner):
+    """The launcher's half of a keep, without the launcher. `_keep_preview`
+    records what it was handed and reports where a copy would have gone;
+    `_is_preview_path` is the launcher's real check. Every page pressed below
+    sits in the test's own preview tree, so whichever of the two the keep road
+    asks, the page is one the launcher would agree is still a preview."""
+    _is_preview_path = staticmethod(G.WeatherLauncherApp._is_preview_path)
+
+
+@pytest.fixture
+def scratch(tmp_path, monkeypatch):
+    """A preview tree of the test's own."""
+    prev = tmp_path / "preview"
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(prev))
+    return prev
+
+
+@pytest.fixture
+def press(monkeypatch):
+    """Click a button through its signal, and fail with whatever the slot
+    raised.
+
+    PyQt hands an exception raised inside a slot to sys.excepthook, and with
+    the default hook installed it aborts the process -- which reads as a
+    crashed session rather than a failed test. So the hook is swapped for a
+    list for the length of the test, and the list is the verdict."""
+    import sys
+    import traceback
+    raised = []
+    monkeypatch.setattr(sys, "excepthook", lambda *exc: raised.append(exc))
+
+    def _press(button):
+        assert button.isEnabled(), "Save was not offered, so it cannot be pressed"
+        del raised[:]
+        button.click()
+        if raised:
+            pytest.fail("pressing Save raised:\n"
+                        + "".join(traceback.format_exception(*raised[0])))
+    return _press
+
+
+def _said(widget):
+    """Every label on the surface. The status line is read the way the reader
+    reads it rather than by the attribute that holds it, because the name of
+    that attribute is exactly what the bug got wrong."""
+    return [lab.text() for lab in widget.findChildren(QLabel)]
+
+
+def _gone(widget):
+    """Close the surface and really delete it. deleteLater alone does nothing
+    here: pytest never runs the event loop that delivers DeferredDelete, so the
+    web view and its page would live until the interpreter tears down."""
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    widget.close()
+    widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def _storm_globe(scratch, owner):
+    page = scratch / "globe" / "20260910" / "storm_globe.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("<html>storms</html>", encoding="utf-8")
+    win = G.StormGlobeWindow()             # no parent, so no launcher
+    win._owner = owner
+    win._path = str(page)
+    win._sync_keep()
+    return win, str(page)
+
+
+def test_the_storm_globe_save_keeps_its_page_and_says_where(scratch, press):
+    """The one surface whose Save shipped broken. Pressed, it hands the page
+    on screen to the launcher's keep, stops offering to save what is already
+    saved, and names the folder on its own status line."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    kept = os.path.join("kept", "globe", "20260910", "storm_globe.html")
+    owner = _Keeper(dst=kept)
+    win, page = _storm_globe(scratch, owner)
+    try:
+        press(win._bar.save)
+        assert owner.asked == [page], "the keep was not handed the page on screen"
+        assert win._kept
+        assert win._bar.save.text() == G.ProductBar.SAVED
+        assert not win._bar.save.isEnabled()
+        assert any(t.startswith("saved · ") and os.path.dirname(kept) in t
+                   for t in _said(win)), _said(win)
+    finally:
+        _gone(win)
+
+
+def test_a_storm_globe_save_that_fails_leaves_the_button_live(scratch, press):
+    """A keep that raises is a sentence on the status line, and the page is
+    still unsaved: ✓ Saved there would tell the reader the page was safe
+    while the sweep still had it."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    owner = _Keeper(boom="the output folder is read-only")
+    win, page = _storm_globe(scratch, owner)
+    try:
+        press(win._bar.save)
+        assert owner.asked == [page]
+        assert not win._kept
+        assert win._bar.save.text() == G.ProductBar.SAVE
+        assert win._bar.save.isEnabled()
+        assert any("could not save" in t and "read-only" in t
+                   for t in _said(win)), _said(win)
+    finally:
+        _gone(win)
+
+
+def test_the_satrad_save_keeps_the_page_it_baked(scratch, press):
+    """This Save is two steps, and pressing it has to get through both: bake
+    the chrome and this moment's sky into a page of its own, then hand THAT
+    page -- not the bare chrome, which is an empty globe -- to the keep every
+    other surface uses. Its label is `status`, where the storm globe's is
+    `_status`, which is the mix-up a press finds and a grep does not."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    panel = G.SatRadGlobePanel()
+    try:
+        chrome = panel._page_path()
+        os.makedirs(os.path.dirname(chrome))
+        with open(chrome, "w", encoding="utf-8") as fh:
+            fh.write("<html><body>chrome</body>\n"
+                     "<script>/* the viewer */</script>\n")
+        panel._blob = '{"sat": {"label": "the sky at 1200"}}'
+        kept = os.path.join("kept", "globe", "20260910", "satrad_globe.html")
+        owner = _Keeper(dst=kept)
+        panel._owner = owner
+        panel._sync_keep()
+        press(panel._bar.save)
+        assert len(owner.asked) == 1, owner.asked
+        handed = owner.asked[0]
+        assert os.path.abspath(handed) != os.path.abspath(chrome), \
+            "the bare chrome was kept, which is an empty globe"
+        with open(handed, encoding="utf-8") as fh:
+            assert "the sky at 1200" in fh.read(), "the sky was not baked in"
+        assert panel._kept
+        assert panel._bar.save.text() == G.ProductBar.SAVED
+        assert not panel._bar.save.isEnabled()
+        assert any(t.startswith("saved · ") and os.path.dirname(kept) in t
+                   for t in _said(panel)), _said(panel)
+    finally:
+        panel.teardown()
+        _gone(panel)
+
+
+def test_an_html_window_save_hands_its_document_to_the_hook(tmp_path, press):
+    """The stitched-globe window keeps through the hook it was built with
+    (the launcher passes its _keep_preview) and has no status line, so the
+    button reading ✓ Saved for THIS document is the whole answer."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    doc = tmp_path / "global_300mb.html"
+    doc.write_text("<html>field</html>", encoding="utf-8")
+    asked = []
+
+    def _keep(path):
+        asked.append(path)
+        return str(tmp_path / "kept" / "global_300mb.html")
+
+    win = G.HtmlWindow("FrostByte — Globe", str(doc), on_keep=_keep)
+    try:
+        press(win._bar.save)
+        assert asked == [str(doc)]
+        assert win._bar.save.text() == G.ProductBar.SAVED
+        assert not win._bar.save.isEnabled()
+    finally:
+        _gone(win)
+
+
+def test_an_html_window_save_that_fails_says_so_and_stays_live(tmp_path,
+                                                               press,
+                                                               monkeypatch):
+    """The hook raises OSError for a copy that will not land. The window
+    puts that in front of the reader and leaves the button offering the
+    save, rather than greying it as if the copy had worked."""
+    if not G.HAVE_WEBENGINE:
+        pytest.skip("no QtWebEngine in this environment")
+    import types
+    warned = []
+    # A real QMessageBox is modal and would wait forever for a click.
+    monkeypatch.setattr(G, "QMessageBox", types.SimpleNamespace(
+        warning=lambda *a: warned.append(a)))
+    doc = tmp_path / "global_300mb.html"
+    doc.write_text("<html>field</html>", encoding="utf-8")
+
+    def _keep(path):
+        raise OSError("the output folder is read-only")
+
+    win = G.HtmlWindow("FrostByte — Globe", str(doc), on_keep=_keep)
+    try:
+        press(win._bar.save)
+        assert warned, "the failure was not shown"
+        assert any("read-only" in str(part) for part in warned[-1])
+        assert win._bar.save.text() == G.ProductBar.SAVE
+        assert win._bar.save.isEnabled()
+    finally:
+        _gone(win)
 
 
 # ---------------------------------------------------------------------------
