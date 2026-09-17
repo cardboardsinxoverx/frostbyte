@@ -592,6 +592,101 @@ def _ribbon_group(widgets, title, spacing=PAD_S, stretch=False):
     return w
 
 
+from PyQt6.QtCore import QRect                                  # noqa: E402
+from PyQt6.QtWidgets import QLayout                             # noqa: E402
+
+
+class FitRow(QLayout):
+    """A one-line row that shows as many of its widgets, in order, as fit
+    the width it is given, and hides the rest. It never asks for more width
+    than nothing.
+
+    WHY THE RIBBON NEEDS IT. The Recent group is five product chips in a
+    row, about 850 px of them, and a QHBoxLayout makes its minimum width the
+    sum of its children's. That one row held the whole launcher at a
+    minimum of ~1800 px, wider than a 1366, 1440 or 1600 px screen and wider
+    than the 1536 px a 1920 display gives at Windows' default 125% scaling,
+    so Jobs, Reference and the right edge of every tab sat off-screen. A
+    shortcut row that loses its last chips on a narrow screen is the cost;
+    a window that does not fit is not a cost anyone should pay for one.
+
+    WHY HIDE RATHER THAN WRAP OR SQUEEZE. Wrapping changes the ribbon's
+    height as the window resizes, which moves every tab under it, and a
+    squeezed chip is a clipped label. The order is kept -- the first chips
+    are the most recent -- so nothing after a chip that did not fit is shown
+    in its place.
+
+    NO FEEDBACK LOOP. Hiding or showing a widget invalidates this layout,
+    which calls setGeometry again. Two things make that pass a no-op: the
+    size hints are read off the widgets, not the items (a hidden widget's
+    item reports 0x0, which would make it "fit" and flip back), and a
+    widget's visibility is compared with what THIS layout last set, not
+    with the widget -- the shape of the FlowLayout wedge of 2026-09-09
+    (see fb_flow.py), where a guard read state that a layout pass wipes."""
+
+    def __init__(self, parent=None, spacing=PAD_S):
+        super().__init__(parent)
+        self._items = []
+        self._shown = {}                 # widget -> the visibility WE last set
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+
+    def addItem(self, item):                                   # noqa: N802
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):                                       # noqa: N802
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):                                       # noqa: N802
+        if not 0 <= i < len(self._items):
+            return None
+        item = self._items.pop(i)
+        self._shown.pop(item.widget(), None)
+        return item
+
+    def expandingDirections(self):                             # noqa: N802
+        return Qt.Orientation(0)
+
+    @staticmethod
+    def _hint(item):
+        w = item.widget()
+        if w is None:
+            return item.sizeHint()
+        return w.sizeHint().expandedTo(w.minimumSize()).boundedTo(w.maximumSize())
+
+    def sizeHint(self):                                        # noqa: N802
+        m = self.contentsMargins()
+        hints = [self._hint(it) for it in self._items]
+        width = sum(h.width() for h in hints) + self.spacing() * max(0, len(hints) - 1)
+        height = max((h.height() for h in hints), default=0)
+        return QSize(width + m.left() + m.right(), height + m.top() + m.bottom())
+
+    def minimumSize(self):                                     # noqa: N802
+        m = self.contentsMargins()
+        height = max((self._hint(it).height() for it in self._items), default=0)
+        return QSize(m.left() + m.right(), height + m.top() + m.bottom())
+
+    def setGeometry(self, rect):                               # noqa: N802
+        super().setGeometry(rect)
+        r = self.contentsRect()
+        x, right, fits = r.x(), r.x() + r.width(), True
+        for item in self._items:
+            hint = self._hint(item)
+            fits = fits and x + hint.width() <= right
+            w = item.widget()
+            if w is not None and self._shown.get(w) is not fits:
+                self._shown[w] = fits
+                w.setVisible(fits)
+            if fits:
+                h = min(hint.height(), r.height()) if r.height() > 0 else hint.height()
+                item.setGeometry(QRect(x, r.y() + (r.height() - h) // 2,
+                                       hint.width(), h))
+                x += hint.width() + self.spacing()
+
+
 def _btn_grid(buttons, cols):
     """A block of same-shaped buttons on a grid, `cols` across, every cell the
     same width. A dozen full-width buttons stacked in a column is a wall; the
@@ -11375,10 +11470,11 @@ class WeatherLauncherApp(QMainWindow):
         # once the product index exists — a click reveals the tab and arms the
         # pickers but deliberately does NOT run, so a stray click can't fire a
         # job (and the forecaster still gets to set the hour/model first).
+        # A FitRow, not a box: the chips show while they fit and the tail ones
+        # step out on a narrow window, instead of five chips' width becoming
+        # the whole launcher's minimum (see FitRow).
         chip_host = QWidget()
-        self._chip_bar = QHBoxLayout(chip_host)
-        self._chip_bar.setContentsMargins(0, 0, 0, 0)
-        self._chip_bar.setSpacing(PAD_S)
+        self._chip_bar = FitRow(chip_host, spacing=PAD_S)
         rib.addWidget(_ribbon_group([chip_host], "Recent", stretch=True), 1)
         rib.addWidget(_rule(vertical=True))
 
@@ -11648,6 +11744,10 @@ class WeatherLauncherApp(QMainWindow):
         # Sweep unsaved renders from previous sessions. Daemon thread, no Qt:
         # a scratch sweep is never a reason the window is slow to come up.
         threading.Thread(target=self._sweep_preview_scratch, daemon=True).start()
+        # Sized again now that every tab exists: only now is the layout's own
+        # minimum known, and a window centered at a width below it is pushed
+        # wider by the layout, off-center and past the screen's right edge.
+        self._apply_default_geometry()
 
     # ----------------------------------------------------------------------
     # Preview tab (static image / animation player)
@@ -14014,14 +14114,23 @@ class WeatherLauncherApp(QMainWindow):
         """Open at a sensible size for the current screen and center it.
 
         The old fixed ``resize(900, 900)`` opened small, square, and off-center
-        — and below the layout's own ~1153 px minimum width, so the window
-        manager clamped it oddly. Size to a large fraction of the *available*
-        screen (work area, excluding panels/taskbar) instead, clamped so it
-        always fits and never comes up cramped."""
+        — and below the layout's own minimum width, so the window manager
+        clamped it oddly. Size to a large fraction of the *available* screen
+        (work area, excluding panels/taskbar) instead, clamped so it always
+        fits and never comes up cramped.
+
+        Runs twice: first thing in __init__, so the tabs build at about their
+        final size, and again at the end, once the layout's minimum is known.
+        A size under that minimum is one the layout overrides after the window
+        was centered for it, so it is taken as a floor here -- still never
+        past the work area."""
         screen = self.screen() or QApplication.primaryScreen()
         avail = screen.availableGeometry()
-        w = min(max(1200, int(avail.width() * 0.82)), avail.width())
-        h = min(max(820, int(avail.height() * 0.90)), avail.height())
+        floor = self.minimumSizeHint()
+        w = min(max(1200, int(avail.width() * 0.82), floor.width()),
+                avail.width())
+        h = min(max(820, int(avail.height() * 0.90), floor.height()),
+                avail.height())
         self.resize(w, h)
         self.move(avail.x() + (avail.width() - w) // 2,
                   avail.y() + (avail.height() - h) // 2)
