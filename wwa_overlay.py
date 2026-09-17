@@ -80,6 +80,7 @@ except ImportError:
     _ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
 # NWS asks every client to send a descriptive User-Agent with contact info.
 _UA = "FrostByte-WX/1.0 (weather map overlay; usmclane92@gmail.com)"
+NWS_USER_AGENT = _UA        # the same identity for other api.weather.gov callers
 
 # Many WWAs are ZONE-based -- they carry NO polygon in the alerts feed and
 # instead list forecast/county (UGC) zones: the whole winter/cold suite, the
@@ -1118,6 +1119,25 @@ def _resolve_zone_geoms(zone_ids, timeout=15):
             log.info("Resolved %d/%d new or flat-era NWS zone geometries.",
                      got, len(missing))
     return cache
+
+
+def zone_shapes(zone_ids, timeout=15):
+    """{zone_id: shapely geometry} for UGC zone ids, through the same on-disk
+    cache as everything above: misses are fetched in parallel and kept, so a
+    zone is fetched once per install rather than once per render.
+
+    For callers that union zones themselves -- the 24 state hazard maps, which
+    used to fetch each zone one GET at a time on every run and throw the shapes
+    away at exit. A zone the endpoint would not answer is simply absent."""
+    ids = sorted(set(zone_ids))
+    geoms = _resolve_zone_geoms(ids, timeout=timeout)
+    out = {}
+    for zid in ids:
+        shapes = [s for s in map(_zone_shape, _zone_polys(geoms.get(zid)))
+                  if s is not None and not s.is_empty]
+        if shapes:
+            out[zid] = shapes[0] if len(shapes) == 1 else unary_union(shapes)
+    return out
 
 
 def _shape_rings(geom):

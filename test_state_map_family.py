@@ -9,7 +9,8 @@ keeping the old code. Each check below reads every file in the family.
 
 It reads the files and never imports them: importing a state map pulls in
 cartopy, the radar stack and a network fetch at module level. (Same approach as
-test_state_wwa_area.py.)
+test_state_wwa_area.py.) Where behavior has to be run, a check compiles the one
+small pure function it needs straight out of each file's source.
 """
 import ast
 import glob
@@ -365,3 +366,138 @@ def test_the_porting_tools_carry_a_zone_for_every_state_they_build():
     with open(os.path.join(HERE, "scripts", "state_port", "inject_fcst.py"),
               encoding="utf-8") as f:
         assert "STATE_TZ" in f.read()
+
+
+# ---------------------------------------------------------------------------
+# Alert zones: one shared, persistent, parallel lookup              (d2f48d04)
+# ---------------------------------------------------------------------------
+def _strings(node):
+    return [n.value for n in ast.walk(node)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+@pytest.mark.parametrize("fname", WX)
+def test_no_surface_map_asks_the_zone_list_for_shapes(fname):
+    """api.weather.gov/zones?area=<state> returns no geometry, so the bulk load
+    always came back empty, cached {} (which the next run read as a miss), and
+    every zone was then fetched one at a time on every run."""
+    urls = [s for s in _strings(_tree(fname)) if s.startswith("https://api.weather.gov/zones?")]
+    assert not urls, f"{fname} still bulk-loads the zone list"
+
+
+@pytest.mark.parametrize("fname", WX)
+def test_alert_zones_resolve_up_front_not_one_request_per_zone(fname):
+    fn = _function(_tree(fname), "get_nws_alerts")
+    assert fn is not None
+    loops_that_fetch = [
+        loop.lineno for loop in ast.walk(fn) if isinstance(loop, (ast.For, ast.While))
+        and any(isinstance(c, ast.Call) and getattr(c.func, "attr", "") == "get"
+                and getattr(c.func.value, "id", "") == "requests" for c in ast.walk(loop))]
+    nested = [n.name for n in ast.walk(fn) if isinstance(n, ast.FunctionDef) and n is not fn]
+    assert not loops_that_fetch and not nested, (
+        f"{fname}: get_nws_alerts fetches inside a loop {loops_that_fetch} / {nested}")
+    assert "_resolve_zone_shapes" in {getattr(c.func, "id", "") for c in ast.walk(fn)
+                                      if isinstance(c, ast.Call)}
+
+
+@pytest.mark.parametrize("fname", WX)
+def test_every_nws_request_names_the_app(fname):
+    """The alerts GET sent no User-Agent and the zone GETs a placeholder contact,
+    so throttling earned by one install landed on all of them."""
+    tree = _tree(fname)
+    text = " ".join(_strings(tree))
+    for placeholder in ("my_weather_map", "contact@email.com"):
+        assert placeholder not in text, fname
+    fn = _function(tree, "get_nws_alerts")
+    gets = [c for c in ast.walk(fn) if isinstance(c, ast.Call)
+            and getattr(c.func, "attr", "") == "get" and getattr(c.func.value, "id", "") == "requests"]
+    assert gets and all(any(k.arg == "headers" for k in c.keywords) for c in gets), fname
+
+
+class _FakeSoftfail:
+    def __init__(self):
+        self.notes = []
+
+    def note(self, name, exc=None, **ctx):
+        self.notes.append((name, exc))
+
+
+def _resolver(fname):
+    """_resolve_zone_shapes compiled out of a surface map without importing the
+    map (module-level network). The caller puts a stand-in wwa_overlay in
+    sys.modules for its `import`."""
+    import logging
+    tree = _tree(fname)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
+              and n.name == "_resolve_zone_shapes")
+    ns = {"logging": logging, "fb_softfail": _FakeSoftfail()}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), fname, "exec"), ns)
+    return ns
+
+
+@pytest.mark.parametrize("fname", ["wv_wx.py", "mo_wx.py", "ga_wx_old.py"])
+def test_zone_shapes_come_from_the_shared_cache_once(fname, monkeypatch):
+    import sys
+    import types
+    calls = []
+    fake = types.SimpleNamespace(
+        zone_shapes=lambda ids: calls.append(list(ids)) or {z: f"shape:{z}" for z in ids
+                                                            if z != "MOZ999"})
+    monkeypatch.setitem(sys.modules, "wwa_overlay", fake)
+    ns = _resolver(fname)
+    lookup = {"MOZ001": "have"}
+    ns["_resolve_zone_shapes"]({"MOZ001", "MOZ002", "MOC003", "MOZ999"}, lookup)
+    assert calls == [["MOC003", "MOZ002", "MOZ999"]]      # one batch, only the misses
+    assert lookup == {"MOZ001": "have", "MOZ002": "shape:MOZ002", "MOC003": "shape:MOC003"}
+    ns["_resolve_zone_shapes"]({"MOZ001", "MOZ002"}, lookup)
+    assert len(calls) == 1                                 # nothing missing, no call
+
+
+def test_a_failed_zone_lookup_is_a_recorded_loss(monkeypatch):
+    import sys
+    import types
+
+    def boom(ids):
+        raise OSError("offline")
+    fake = types.SimpleNamespace(zone_shapes=boom)
+    monkeypatch.setitem(sys.modules, "wwa_overlay", fake)
+    ns = _resolver("wv_wx.py")
+    lookup = {}
+    ns["_resolve_zone_shapes"]({"WVZ001"}, lookup)          # never raises
+    assert lookup == {}
+    assert [n for n, _ in ns["fb_softfail"].notes] == ["NWS alert zones"]
+
+
+def test_wwa_overlay_zone_shapes_fetches_misses_once_and_keeps_them(monkeypatch, tmp_path):
+    """The shared cache the state maps now use: a zone is fetched on the first
+    run and read from disk after that; a zone the endpoint refuses is absent."""
+    import json
+    from unittest import mock
+
+    import wwa_overlay as W
+
+    monkeypatch.setattr(W, "_ZONE_CACHE_FILE", str(tmp_path / "nws_zone_geom.json"))
+    monkeypatch.setattr(W, "_zone_cache", None)
+    ring = [[-80.0, 38.0], [-79.5, 38.0], [-79.5, 38.5], [-80.0, 38.5], [-80.0, 38.0]]
+
+    def fake_get(url, **kw):
+        assert kw.get("headers", {}).get("User-Agent") == W.NWS_USER_AGENT
+        r = mock.Mock()
+        if url.endswith("/WVZ999"):
+            r.status_code = 404
+            return r
+        r.status_code = 200
+        r.json.return_value = {"geometry": {"type": "Polygon", "coordinates": [ring]}}
+        return r
+
+    with mock.patch.object(W.requests, "get", side_effect=fake_get) as got:
+        shapes = W.zone_shapes(["WVZ001", "WVC003", "WVZ999"])
+        assert sorted(shapes) == ["WVC003", "WVZ001"]
+        assert shapes["WVZ001"].area == pytest.approx(0.25)
+        urls = sorted(c.args[0] for c in got.call_args_list)
+        assert urls[0].endswith("/county/WVC003") and urls[1].endswith("/forecast/WVZ001")
+        n_first = got.call_count
+        W.zone_shapes(["WVZ001", "WVC003"])
+        assert got.call_count == n_first                    # served from the cache
+    with open(tmp_path / "nws_zone_geom.json") as f:
+        assert {"WVZ001", "WVC003"} <= set(json.load(f))
