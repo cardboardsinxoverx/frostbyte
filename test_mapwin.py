@@ -72,7 +72,16 @@ def owner():
 
 @pytest.fixture
 def win():
-    """A FRESH map window per test, with rendering stubbed out.
+    """A FRESH map window per test, with rendering stubbed out, and with
+    MesoPanel._globe_click REPLACED by a stub that draws a chart.
+
+    So a test on this fixture covers the chart FALLBACK: the chart, prefetch
+    queue and cache machinery that only warm_start's first-launch chart (no
+    globe on disk) and Chart in Products with no launcher behind the panel
+    can reach. It does NOT cover Browse as shipped. In the app a launcher
+    owner is always there, and every click goes to the globe and never
+    reaches the chart. Browse as shipped, with no _globe_click override, a
+    stub owner and a recording web page, is test_mapwin_shipped.py.
 
     Fresh because almost everything here is about render/cache/queue state, and
     a window carried between tests would make each one depend on the last.
@@ -82,11 +91,12 @@ def win():
     w.calls = []
     w._render = lambda cmd, ok, log, err: w.calls.append((cmd, ok, log, err))
     w._paint = lambda page: None            # no real canvas in a test
-    # The legacy suite exercises the CHART path. The panel now opens on
-    # Global and routes EVERY click onto the globe, so pin the region back
-    # and stand the chart road up in the globe's place here; the globe-first
-    # behavior has its own tests below (test_the_panel_opens_on_the_globe and
-    # friends).
+    # The legacy suite exercises the CHART FALLBACK, not the shipped click.
+    # The panel opens on Global and routes EVERY click onto the globe, so
+    # this pins the region back and stands the chart road up in the globe's
+    # place. A test on this fixture therefore says nothing about what a click
+    # does in the app; the globe-first behavior is pinned in
+    # test_mapwin_shipped.py (and test_the_panel_opens_on_the_globe below).
     #
     # The stub RENDERS rather than declining, because declining no longer
     # falls through to a chart: a product the globe cannot wear now says so
