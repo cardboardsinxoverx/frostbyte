@@ -391,7 +391,7 @@ def generate_ne_wwa_map(kind='conv'):
     print("• Fetching NWS alerts...", flush=True)
     nws_zone_lookup = load_nws_zone_lookup(state="NE")
     cached_alerts = load_json_cache("alerts_ne_cache.json", ALERT_CACHE_DURATION)
-    alerts = cached_alerts if cached_alerts else get_nws_alerts('SC', nws_zone_lookup)
+    alerts = cached_alerts if cached_alerts else get_nws_alerts('NE', nws_zone_lookup)
     if alerts and not cached_alerts:
         save_json_cache("alerts_ne_cache.json", alerts)
     # Recompute display colors on every render (incl. cache-loaded) so color
@@ -460,7 +460,7 @@ def generate_ne_wwa_map(kind='conv'):
     #     the SC slice of any multi-state alert is drawn, so no other states'
     #     WWAs appear. Opacity is bumped vs. the old main-map overlay since alerts
     #     are the whole point of this map. ---
-    print("• Plotting alert polygons (SC-clipped)...", flush=True)
+    print("• Plotting alert polygons (NE-clipped)...", flush=True)
     alert_handles = {}
     label_spots = []                                # chip anti-collision (see _label_alert_polygon)
     fl_alert_count = 0
@@ -534,7 +534,7 @@ def generate_ne_wwa_map(kind='conv'):
 
     # --- SPC watches (parallelogram boxes). WFO county-based watches
     #     already arrive via the NWS alerts feed above; this adds the
-    #     SPC-issued watch OUTLINE, SC-clipped so no out-of-state area
+    #     SPC-issued watch OUTLINE, NE-clipped so no out-of-state area
     #     shows. Mesoscale discussions live on the `md` chart now. ---
     # SPC watches are convective by definition -- convective map only. They were
     # fetched above, before the banner, so the headline could see them.
@@ -567,7 +567,7 @@ def generate_ne_wwa_map(kind='conv'):
                     facecolor=mcolors.to_rgba(color, 0.15), edgecolor=color,
                     linewidth=2.2, label=label)
     if not advisory:
-        print(f"  {n_watch} SPC watch(es) over SC.")
+        print(f"  {n_watch} SPC watch(es) over NE.")
 
     # --- All-clear banner (the message, not a key -- it stays on the map) ---
     if not alert_handles:

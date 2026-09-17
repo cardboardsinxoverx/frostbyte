@@ -42,6 +42,13 @@ def derive(src_text, src_name, src_ab, dst_name, dst_ab):
         # SPC/WWA siblings draw alerts for somewhere else entirely.
         (f'load_nws_zone_lookup(state="{src_ab}")',
          f'load_nws_zone_lookup(state="{dst_ab}")'),
+        # ...and the alert fetch itself. The WWA sibling asks api.weather.gov
+        # for `?area=<state>`; left on the template's code it clips another
+        # state's alerts to this one and draws an all-clear over live warnings.
+        # Fifteen states shipped that way before this rule existed.
+        (f"get_nws_alerts('{src_ab}'", f"get_nws_alerts('{dst_ab}'"),
+        (f"{src_ab}-clipped", f"{dst_ab}-clipped"),
+        (f"over {src_ab}.", f"over {dst_ab}."),
         # --- sibling modules (spc / wwa / wx_fcst) ---
         # `{s}_wx` also rewrites `{s}_wx_fcst`, which is what we want: the
         # siblings import the base module by name, so getting this wrong makes
