@@ -290,6 +290,47 @@ def test_play_with_fewer_than_two_built_hours_refuses(page, tmp_path):
     assert got["loadRequired"] is True, "COD's orange play button: hours have to be made first"
 
 
+def test_a_lit_hour_that_will_not_load_says_so_instead_of_wearing_the_last_chart(page, tmp_path):
+    """The page learns a frame is gone (the preview scratch cleared under it)
+    only when the load fails. It used to keep the previous hour's chart up
+    under the new hour's label, with 'Loading: 100%' over it for good, and
+    never tried that URL again. It says which hour could not be read, marks
+    the cell, and the next push tries again."""
+    got = _run(page, """
+      const fail = re => { const i = pending.findIndex(im => re.test(im.src));
+                           const im = pending.splice(i, 1)[0]; im.onerror && im.onerror(); };
+      fail(/frame_018/);
+      flush(); r.settle();
+      E('fh12').dispatch('click', {}); r.settle();
+      const before = r.ops('cv').filter(o => o.op === 'drawImage').length;
+      const pg0 = r.ops('progress').length;
+      E('fh18').dispatch('click', {}); r.settle();
+      const cv = r.ops('cv').slice();
+      const lastDraw = cv.map(o => o.op).lastIndexOf('drawImage');
+      const lastClear = cv.map(o => o.op).lastIndexOf('clearRect');
+      const loading = r.ops('progress').slice(pg0).filter(o => o.op === 'fillText'
+                         && String(o.args[0]).indexOf('Loading') >= 0).length;
+      const said = r.el('emptyMsg').textContent, shown = r.el('emptyMsg').classList.contains('show');
+      const cell = E('fh18').classList.contains('err');
+      const retries0 = pending.filter(im => /frame_018/.test(im.src)).length;
+      W.FB_SET(NEXT);                               // the next push tries again...
+      const retries1 = pending.filter(im => /frame_018/.test(im.src)).length;
+      flush(); r.settle();                          // ...and this time it loads
+      console.log(JSON.stringify({hour: S().hour, before, drawnAfter: cv.filter(o => o.op === 'drawImage').length,
+                                  clearedLast: lastClear > lastDraw, loading, said, shown, cell,
+                                  retries0, retries1, gone: r.el('emptyMsg').classList.contains('show'),
+                                  decoded: S().decoded}));
+    """, tmp_path, next_state=_state())
+    assert got["hour"] == 18
+    assert got["clearedLast"], "the previous hour's chart stayed up under F018's label"
+    assert got["drawnAfter"] == got["before"], "something was drawn for an hour that has no picture"
+    assert got["loading"] == 0, "'Loading: 100%' over a frame that failed"
+    assert got["shown"] and got["said"].startswith("F018 could not be read")
+    assert got["cell"], "the grid still shows F018 as an ordinary lit hour"
+    assert got["retries0"] == 0 and got["retries1"] == 1, "a push did not try the frame again"
+    assert got["gone"] is False and 18 in got["decoded"]
+
+
 # ---------------------------------------------------------------------------
 # The slider: drag pauses and resumes, a press on the bar jumps
 # ---------------------------------------------------------------------------

@@ -104,6 +104,7 @@ button{font-family:inherit}
 #fcsthrs td.unavailable{color:var(--fb-faint);cursor:not-allowed}
 #fcsthrs td.omit{color:var(--fb-faint);cursor:not-allowed;
   background:repeating-linear-gradient(135deg,transparent 0 3px,var(--fb-surface) 3px 4px)}
+#fcsthrs td.err{color:var(--fb-danger);text-decoration:line-through}
 #fcsthrs td.selected{background:var(--fb-accent);color:var(--fb-text);font-weight:700;border-color:var(--fb-cyan-bright)}
 #hourfoot{display:flex;align-items:center;gap:6px;padding:4px 8px;font-size:11px;color:var(--fb-muted)}
 #hourfoot span{flex:1 1 auto}
@@ -524,7 +525,15 @@ function ensure(h) {
       landed();
     }
   };
-  im.onerror = function () { if (f.img === im) { f.err = true; f.img = null; paintProgress(); } };
+  im.onerror = function () {
+    if (f.img !== im) return;
+    f.err = true;
+    f.img = null;
+    var td = (EL.__hourcells || {})[h];
+    if (td) { td.classList.add("err"); td.title = "F" + pad3(h) + " — could not be read"; }
+    if (cur === h) draw();                 // say so, instead of the last picture
+    paintProgress();
+  };
   im.src = f.url;
   return f;
 }
@@ -558,11 +567,38 @@ function draw() {
   drawQueued = true;
   requestAnimationFrame(function () { drawQueued = false; drawNow(); });
 }
+/* A LIT HOUR WHOSE FILE WILL NOT LOAD. The page learns that a frame is gone
+   (Settings › Clear preview scratch, a sweep) only when its load fails, and
+   the next push is where Qt drops it from the grid. Until then the canvas
+   used to keep the LAST hour's chart up under this hour's label, with
+   "Loading: 100%" over it for good. It says which hour could not be read. */
+var unreadable = null;
+function sayUnreadable(h) {
+  var em = $("emptyMsg");
+  unreadable = h;
+  em.textContent = "F" + pad3(h) + " could not be read.\n\nIts file is missing or unreadable " +
+      "(the preview scratch may have been cleared); the grid catches up on the next refresh.";
+  em.classList.add("show");
+}
+function unsayUnreadable() {
+  if (unreadable == null) return;
+  unreadable = null;
+  var em = $("emptyMsg");
+  em.textContent = "";
+  em.classList.remove("show");
+}
 function drawNow() {
   var s = cvSize();
   var cv = $("cv");
   var ctx = cv.getContext("2d");
   var f = cur != null ? frames[cur] : null;
+  if (f && f.err) {
+    ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
+    ctx.clearRect(0, 0, s.W, s.H);
+    sayUnreadable(cur);
+    paintProgress();
+    return;
+  }
   if (!ready(f)) {
     /* The LAST picture stays up until the next one has decoded — what a
        browser does when an <img> changes src, and what COD's page looks
@@ -573,6 +609,7 @@ function drawNow() {
     paintProgress();
     return;
   }
+  unsayUnreadable();
   ctx.setTransform(s.dpr, 0, 0, s.dpr, 0, 0);
   ctx.clearRect(0, 0, s.W, s.H);
   if (!natW) { natW = f.w; natH = f.h; }
@@ -599,7 +636,7 @@ function paintProgress() {
     if (frames[k] && (frames[k].img || frames[k].bmp)) { want++; if (frames[k].ok) have++; }
   }
   var f = cur != null ? frames[cur] : null;
-  if (want === 0 || (have >= want && ready(f))) return;
+  if (want === 0 || (have >= want && ready(f)) || (f && f.err)) return;
   var per = want ? have / want : 0;
   var bw = Math.max(120, s.W / 4), bh = 6;
   var bx = (s.W - bw) / 2, by = s.H - 35;
@@ -1142,6 +1179,10 @@ function sameGeo(a, b) {
 window.FB_SET = function (state) {
   var prev = S || {};
   S = state || {};
+  /* A push is where a frame that failed to load is tried again: the file
+     may be back (re-rendered), and one that is still gone fails fast. */
+  for (var e in frames) if (frames[e] && frames[e].err) delete frames[e];
+  unsayUnreadable();
   var same = prev.key && S.key === prev.key && prev.mode === S.mode;
   var prevBuilt = prev.built ? Object.keys(prev.built).length : 0;
   if (!same) {

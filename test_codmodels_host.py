@@ -564,6 +564,59 @@ def test_a_proxy_lane_that_cannot_start_does_not_block_every_later_one(
     assert mb._proxy_proc is live, "a stale finish cleared the running lane"
 
 
+def test_clearing_the_preview_scratch_tells_the_model_page(app, tmp_path, monkeypatch):
+    """The fan frames the page draws live in the preview scratch. Cleared
+    from Settings, the page kept its lit squares — every one a file that
+    was gone — until a refresh that, with the rota off, might never come."""
+    W = G.WeatherLauncherApp
+    root = tmp_path / "preview"
+    (root / "forecast_maps").mkdir(parents=True)
+    (root / "forecast_maps" / "frame_000.png").write_bytes(b"x" * 10)
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(root))
+    monkeypatch.setattr(G.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: G.QMessageBox.StandardButton.Yes))
+
+    class Now:
+        def __init__(self, target=None, daemon=None):
+            self.target = target
+
+        def start(self):
+            self.target()
+    monkeypatch.setattr(G.threading, "Thread", Now)
+    refreshed = []
+
+    class Card(QWidget):
+        _is_preview_path = staticmethod(W._is_preview_path)
+        _fmt_bytes = staticmethod(W._fmt_bytes)
+        _scan_tree = classmethod(W._scan_tree.__func__)
+        _MIGRATE_SCAN_SECONDS = W._MIGRATE_SCAN_SECONDS
+        _empty_scratch = staticmethod(W._empty_scratch)
+        _clear_preview_scratch = W._clear_preview_scratch
+
+        def __init__(self):
+            super().__init__()
+            self._job_cards, self._results = [], []
+            self._scratch_clear_btn = QCheckBox(self)
+            self.scratch_status_label = QLineEdit(self)
+            self.sig_invoke = type("Sig", (), {"emit": staticmethod(lambda fn: fn())})()
+            self.model_browser = type("MB", (), {"refresh": lambda _s: refreshed.append(1)})()
+
+        def _update_deck_nav(self):
+            pass
+
+        def _refresh_scratch_status(self):
+            pass
+
+        def _flash_status(self, *_a):
+            pass
+
+        def _error(self, *_a, **_k):
+            pass
+    Card()._clear_preview_scratch()
+    assert not (root / "forecast_maps").exists(), "precondition: the scratch was cleared"
+    assert refreshed, "the model page was not told the frames it draws are gone"
+
+
 def test_generate_says_what_it_makes(host, tmp_path):
     owner, mb = host
     hours = owner._fcst_anim_spec()[0]["hours"]

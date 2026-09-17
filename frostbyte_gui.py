@@ -15101,6 +15101,12 @@ class WeatherLauncherApp(QMainWindow):
             # A slide whose file just went away loses its 💾 Save button rather
             # than offering a copy that would fail.
             self._update_deck_nav()
+            # The model page draws fan frames that live in the scratch; told
+            # now, its grid goes dark for the hours that are gone instead of
+            # waiting on a refresh that, with the rota off, may never come.
+            page = getattr(self, "model_browser", None)
+            if page is not None:
+                page.refresh()
             self._refresh_scratch_status()
             if failed:
                 self._error(f"{failed:,} item{'' if failed == 1 else 's'} could "
