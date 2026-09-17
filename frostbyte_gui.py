@@ -16466,6 +16466,23 @@ class WeatherLauncherApp(QMainWindow):
             logging.info("fan rota: %s asked for while a piece is already "
                          "rendering — not starting a second", spec["label"])
             return
+        # INTO THE SCRATCH, like every other run the GUI starts. fb_paths reads
+        # FROSTBYTE_OUTPUT, and ScriptRunner sets it for a job; a raw lane has
+        # to say so itself, or the rota quietly files sixty-five charts nobody
+        # asked for into the real output tree every cycle.
+        #
+        # ALWAYS the scratch, and not _job_out_root(): that answers where a
+        # person's own run goes, and with Settings' "preview first" off it
+        # says the output tree. Nobody asked for the rota's frames, so that
+        # switch has no say over them — they are browsed off the model page
+        # and 💾 Save is what files one. A scratch that cannot be made is a
+        # piece not started, never a piece written somewhere else.
+        try:
+            os.makedirs(PREVIEW_ROOT, exist_ok=True)
+        except OSError as e:
+            logging.warning("fan rota: no preview scratch (%s) — not "
+                            "building %s", e, spec["label"])
+            return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._fan_proc = proc
@@ -16478,12 +16495,7 @@ class WeatherLauncherApp(QMainWindow):
         proc.finished.connect(
             lambda code, _st, sp=spec, p=proc: self._fan_done(sp, code, p))
         cmd = list(spec["command"])
-        # INTO THE SCRATCH, like every other run the GUI starts. fb_paths reads
-        # FROSTBYTE_OUTPUT, and ScriptRunner sets it for a job; a raw lane has
-        # to say so itself, or the rota quietly files sixty-five charts nobody
-        # asked for into the real output tree every cycle.
-        root = self._job_out_root()
-        env = {"FROSTBYTE_OUTPUT": root} if root else {}
+        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT}
         # MINIMAL, ALWAYS. A fan is browsed, not filed: these frames go on the
         # model page, and the broadcast plate is furniture for a chart that
         # LEAVES the app — an inch of gloss, an emblem and a byline restating

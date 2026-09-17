@@ -1,0 +1,170 @@
+"""The forecast card's fan rota and Generate, on a card made of the real
+methods and only the widgets they read.
+
+test_meso_products_layout.py drives the same code through a whole
+WeatherLauncherApp (five gigabytes, a minute to build). This tier borrows the
+launcher's own recipe and rota methods onto a bare QWidget, the way
+test_codmodels_host.PolarCard does, so each rule here runs in milliseconds and
+without a lane: _start_lane is always stubbed, and nothing renders.
+"""
+import json
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox,   # noqa: E402
+                             QLineEdit, QRadioButton, QWidget)
+
+import frostbyte_gui as G                                          # noqa: E402
+
+W = G.WeatherLauncherApp
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+class _Page:
+    """The model page, as far as the rota talks to it."""
+    def __init__(self):
+        self.refreshes = 0
+
+    def refresh(self, now=False):
+        self.refreshes += 1
+
+
+class Card(QWidget):
+    """The forecast card with the launcher's REAL recipe, rota and Generate
+    methods on it."""
+    for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
+               "_FCST_REGION_SCRIPT", "_FCST_CMD", "_FCST_MODEL_ARG",
+               "_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
+               "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_LATENCY_H",
+               "_CONUS_SECTORS", "_fcst_is_polar", "_fcst_script_cmd",
+               "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
+               "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
+               "on_run_fcst", "_fan_index_path", "_fan_index", "_fan_on_run",
+               "_fan_current", "_fan_skips", "_fan_register",
+               "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
+               "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
+               "_fan_done", "_fan_serve", "_job_out_root", "_saved_look_env",
+               "saved_look"):
+        if _n in W.__dict__:
+            locals()[_n] = W.__dict__[_n]
+    del _n
+
+    def __init__(self):
+        super().__init__()
+
+        def combo(items, cur):
+            c = QComboBox(self)
+            c.addItems(items)
+            c.setCurrentText(cur)
+            return c
+        self.fcst_region = combo(["CONUS", "ATL", "GLOBAL"], "CONUS")
+        self.fcst_sector = combo(list(W._CONUS_SECTORS), "CONUS")
+        self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
+        self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
+        self.fcst_au_domain = combo(["AU"], "AU")
+        self.fcst_model = combo(["FrostByte Blend", "GFS", "NAM", "NAM 3km",
+                                 "HRRR", "ECMWF"], "GFS")
+        self.fcst_run = combo(["Latest"], "Latest")
+        self.fcst_map_type = combo(["500 mb Relative Vorticity",
+                                    "Surface Forecast (MSLP)"],
+                                   "500 mb Relative Vorticity")
+        self.fcst_step = combo(["1", "3", "6", "12"], "6")
+        self.fcst_rng = G.RangeSlider(0, 384, 6)
+        self.fcst_rng.set_handles(0, 24)
+        self.fcst_fps = QLineEdit("8", self)
+        self.fcst_fhr = QLineEdit("24", self)
+        self.fcst_fronts = QCheckBox(self)
+        self.regional_roads = QCheckBox(self)
+        self.regional_roads.setChecked(True)
+        self.fcst_still = QRadioButton(self)
+        self.fcst_anim = QRadioButton(self)
+        self.fcst_still.setChecked(True)
+        self._fcst_run_stamps = {}
+        self._saved_look_pref = "minimal"
+        self.preview_first = True
+        self.fan_prebuild_enabled = True
+        self._fan_proc = None
+        self._fan_spec = None
+        self._fan_fail = {}
+        self._fan_seen = (None, 0.0)
+        self._runners = set()
+        self.model_browser = _Page()
+        self.spawned = []
+        self.served = []
+        self.flashes = []
+        self.errors = []
+        self.ticks = 0
+
+    # the launcher's surroundings, recorded rather than run
+    def _spawn_job(self, command, output_image_name=None, want_anim=False,
+                   **_kw):
+        self.spawned.append((list(command), want_anim))
+
+    def _on_anim_result(self, *a, **k):
+        self.served.append((a, k))
+
+    def _flash_status(self, text, *_a, **_k):
+        self.flashes.append(text)
+
+    def _error(self, text):
+        self.errors.append(text)
+
+    def _fan_tick(self):
+        self.ticks += 1
+
+
+class _Proc:
+    """What _fan_done asks of the lane's process."""
+    def deleteLater(self):
+        pass
+
+
+@pytest.fixture
+def card(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    return Card()
+
+
+def _frames(tmp_path, name, n):
+    from PyQt6.QtGui import QImage
+    d = tmp_path / "preview" / "forecast_maps" / "20260917" / name
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        img = QImage(8, 6, QImage.Format.Format_RGB32)
+        img.fill(0x101010 * (i + 1))
+        assert img.save(str(d / f"frame_{i:03d}.png"))
+    return d
+
+
+# ---------------------------------------------------------------------------
+# e5cc2df5 — the rota writes into the scratch whatever "preview first" says
+# ---------------------------------------------------------------------------
+def test_the_rota_writes_into_the_scratch_with_preview_first_off(card,
+                                                                 monkeypatch):
+    """Settings' "preview first" decides where a person's OWN run goes. With
+    it off _job_out_root() says the output tree, and the rota took its root
+    from there: up to sixty-five unrequested charts per recipe filed into
+    output/forecast/<date> every cycle."""
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            env=dict(env or {})))
+    card.preview_first = False
+    assert card._job_out_root() is None, "the switch no longer means this"
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    card._fan_build(spec)
+    card._fan_proc = None
+    assert seen, "the lane never started"
+    assert seen["env"].get("FROSTBYTE_OUTPUT") == G.PREVIEW_ROOT, \
+        "with preview first off the rota wrote into the real output tree"
+    assert os.path.isdir(G.PREVIEW_ROOT)
