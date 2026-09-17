@@ -1586,41 +1586,19 @@ def fetch_and_plot_topography(ax, extent):
     """
     logging.info("Adding Topography/Terrain overlay with Hillshading...")
 
-    # --- 1. CONFIG: Correct 10m URL ---
-    SR_URL = "https://naturalearth.s3.amazonaws.com/10m_raster/NE1_HR_LC_SR_W_DR.zip"
-    SR_FILENAME = "NE1_HR_LC_SR_W_DR.tif"
-    
-    if CACHE_DIR:
-        zip_path = os.path.join(CACHE_DIR, "NE1_HR_LC_SR_W_DR.zip")
-        tif_path = os.path.join(CACHE_DIR, SR_FILENAME)
-    else:
-        return 
+    if not CACHE_DIR:
+        return
 
-    # --- 2. DOWNLOAD (If needed) ---
-    if not os.path.exists(tif_path):
-        logging.info("Downloading High-Res Terrain (160MB)... This may take 1-2 mins...")
-        try:
-            headers = {"User-Agent": "Mozilla/5.0"}
-            r = requests.get(SR_URL, headers=headers, stream=True, timeout=120)
-            if r.status_code == 200:
-                with open(zip_path, 'wb') as f:
-                    r.raw.decode_content = True
-                    shutil.copyfileobj(r.raw, f)
-                
-                logging.info("Extracting High-Res data...")
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    for file in zip_ref.namelist():
-                        if file.endswith(".tif"):
-                            with open(tif_path, 'wb') as target, zip_ref.open(file) as source:
-                                shutil.copyfileobj(source, target)
-                            break
-                logging.info("Topography ready.")
-            else:
-                logging.error(f"Download failed: {r.status_code}")
-                return
-        except Exception as e:
-            logging.error(f"Error fetching topography: {e}")
-            return
+    # --- 1-2. THE RASTER (fetched once per install) ---
+    # fb_relief_raster downloads the 324 MB zip and unpacks the 700 MB tif whole
+    # (a canceled or concurrent run can no longer leave a truncated tif that
+    # blocks every later attempt), makes a second map wait for the first one's
+    # download, and prints PROGRESS lines so the job card shows it arriving.
+    import fb_relief_raster
+    tif_path = fb_relief_raster.relief_tif(CACHE_DIR)
+    if not tif_path:
+        fb_softfail.note('terrain relief (not downloaded)')
+        return
 
     # --- 3. PLOTTING WITH HILLSHADE ---
     try:

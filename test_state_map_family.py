@@ -501,3 +501,23 @@ def test_wwa_overlay_zone_shapes_fetches_misses_once_and_keeps_them(monkeypatch,
         assert got.call_count == n_first                    # served from the cache
     with open(tmp_path / "nws_zone_geom.json") as f:
         assert {"WVZ001", "WVC003"} <= set(json.load(f))
+
+
+# ---------------------------------------------------------------------------
+# The terrain raster arrives whole, through one fetcher             (8b882fa8)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("fname", WX + FCST)
+def test_terrain_relief_comes_through_the_shared_fetcher(fname):
+    """48 copies of fetch_and_plot_topography each wrote the 324 MB zip and the
+    700 MB tif straight to their final names, so a canceled unpack left a
+    truncated tif that no later run would replace (test_relief_raster.py pins
+    the fetcher itself)."""
+    fn = _function(_tree(fname), "fetch_and_plot_topography")
+    assert fn is not None, fname
+    assert "fb_relief_raster.relief_tif" in _calls(fn), (
+        f"{fname}: fetch_and_plot_topography does not fetch through fb_relief_raster")
+    writers = [c.lineno for c in ast.walk(fn) if isinstance(c, ast.Call)
+               and getattr(c.func, "id", "") == "open"
+               and any(isinstance(a, ast.Constant) and "w" in str(a.value) for a in c.args[1:])]
+    assert not writers, f"{fname}: still writes the raster itself at {writers}"
+    assert not any("naturalearth" in s for s in _strings(fn)), fname
