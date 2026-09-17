@@ -552,6 +552,29 @@ def test_a_product_click_the_rail_refuses_keeps_the_highlight(rail,
     assert p._globe_time_lab.text().endswith("(-6 h)")
 
 
+# --- the pane's keep button on the shipped sample ---------------------------
+def test_the_shipped_sample_does_not_read_saved(tmp_path):
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    seed = _page_file(seed_dir, "global_300mb.html")
+    preview = _page_file(tmp_path, "global_300mb.html")
+    kept = _page_file(tmp_path, "kept_300mb.html")
+    owner = _Owner()
+    owner.is_seed_globe = lambda path: os.path.dirname(
+        os.path.abspath(path)) == str(seed_dir)
+    owner._is_preview_path = lambda path: path == preview
+    p = _panel(owner)
+    assert p.show_globe(seed)
+    btn = p._globe_keep_btn
+    assert "Saved" not in btn.text(), "a globe nobody saved reads Saved"
+    assert "Sample" in btn.text() and not btn.isEnabled()
+    assert "sample" in p.status.text().lower()
+    assert p.show_globe(preview)          # the live build replaces it
+    assert "Save to output folder" in btn.text() and btn.isEnabled()
+    assert p.show_globe(kept)             # a page reopened from the tree
+    assert btn.text() == "✓ Saved" and not btn.isEnabled()
+
+
 # --- the Options card in the app -------------------------------------------
 class _ProductsHost(QLabel):
     """A widget owner with a Products page behind it, the way the launcher

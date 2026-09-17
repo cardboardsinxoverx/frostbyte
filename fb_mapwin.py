@@ -2690,15 +2690,21 @@ class MesoPanel(QWidget):
             self._globe_web_ready = False
             self._globe_up = False
             self._globe_web.reload()
+        seed = getattr(owner, "is_seed_globe", lambda p: False)(path)
         is_prev = getattr(owner, "_is_preview_path", None)
-        self._set_globe_saved(not is_prev(path) if is_prev else False)
+        # "Not a preview" means kept -- except the shipped sample, which is
+        # neither: it lives in the install, and on a first launch the
+        # button beside "Shipped sample" read "✓ Saved" for a globe nobody
+        # had saved.
+        self._set_globe_saved(not is_prev(path) if is_prev else False,
+                              sample=seed)
         # A SHIPPED page must never pass for current weather. It is a real
         # map of the right product -- which is what makes a first launch open
         # on something rather than nothing -- but it is the sky on the day
         # the installer was cut, and the only person who can tell is the one
         # reading the header. Say it outright for as long as it is up; the
         # refresh replaces it within the minute and the line goes with it.
-        if getattr(owner, "is_seed_globe", lambda p: False)(path):
+        if seed:
             self.status.setText(
                 "\U0001f310 Shipped sample — this is the sky from the day "
                 "this build was made, not live weather. A current one is "
@@ -3413,9 +3419,21 @@ class MesoPanel(QWidget):
         self._keep_globe_preview(label)
         return True
 
-    def _set_globe_saved(self, saved):
+    def _set_globe_saved(self, saved, sample=False):
+        """The pane's keep button: Save, ✓ Saved, or -- on the shipped
+        sample -- disabled and saying there is nothing of yours to keep
+        (the seed is not weather worth filing, and it lives outside the
+        output tree a save resolves against)."""
         if self._globe_keep_btn is None:
             return
+        if sample:
+            self._globe_keep_btn.setText("Sample — nothing to save")
+            self._globe_keep_btn.setToolTip(
+                "This is the sample globe that ships with FrostByte. The "
+                "current build that replaces it can be saved.")
+            self._globe_keep_btn.setEnabled(False)
+            return
+        self._globe_keep_btn.setToolTip("")
         self._globe_keep_btn.setText(
             "✓ Saved" if saved else "\U0001f4be Save to output folder")
         self._globe_keep_btn.setEnabled(not saved)
