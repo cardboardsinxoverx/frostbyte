@@ -391,7 +391,11 @@ def test_a_disabled_parameter_cannot_stay_selected(win):
     """Standing on effective shear and moving to Hawaii would otherwise leave a
     highlighted parameter that does not match the chart on screen."""
     win.sector.setCurrentText("CONUS")
-    click(win, "Effective Bulk Shear")
+    # Highlighted directly: a CLICK on a product with no globe form leaves
+    # the highlight on the globe on screen (MesoPanel._on_param), so it can
+    # no longer be how effective shear becomes the checked product.
+    win._check_only(next(b for b in all_buttons(win)
+                         if b.text() == "Effective Bulk Shear"))
     win.sector.setCurrentText("Hawaii")
     assert win._checked().text() == fb_mapwin.DEFAULT_PARAM
     assert win._checked().isEnabled()
@@ -1350,7 +1354,10 @@ def test_a_parameter_with_no_level_refuses_rather_than_guessing(win):
     later. (CAPE, the composites and MSLP all left this list as their
     globe builds landed.)"""
     for label in ("Effective Bulk Shear", "Sfc-6 km Shear"):
-        click(win, label)
+        # Highlighted directly: a click on a no-globe product leaves the
+        # highlight where it was (MesoPanel._on_param).
+        win._check_only(next(b for b in all_buttons(win)
+                             if b.text() == label))
         assert win._globe_level_pa() is None, label
         win._active = None
         win._globe_busy = False
@@ -1948,7 +1955,8 @@ def test_the_global_view_shares_the_stitchs_engine_guards(win):
         assert not calls, "a global build jumped the engine"
         win._active = None
 
-        click(win, "Sfc-6 km Shear")
+        win._check_only(next(b for b in all_buttons(win)
+                             if b.text() == "Sfc-6 km Shear"))
         win._active = None
         win._build_global()
         assert not calls, "the shear ladder has no globe form but built"
@@ -2241,7 +2249,7 @@ def test_save_on_the_globe_lands_on_the_preview_deck(save_win):
     w._save_current()
     assert got, "the globe never reached the product window"
     assert got[0][:2] == (8, 6), "what was kept is not the page's own pixels"
-    assert "Sent to the product window" in w.status.text()
+    assert "Sent to the Preview tab" in w.status.text()
     assert not host.kept, "a globe must not go down the chart's figure path"
 
 
@@ -2468,16 +2476,21 @@ def test_a_page_from_a_newer_viewer_is_loaded_not_swapped_into(
     blob = '{"meta":{"title":"x"},"tiles":[]}'
     tag = '<script type="application/json" id="fb-data">'
 
-    def bake(viewer_js):
-        return ("<html><script>" + viewer_js + "</script>"
+    def bake(viewer_js, title):
+        # Each page wears its own product's <title>, the way
+        # fb_web_assets.bake stamps it: the title is not part of the viewer.
+        return ("<html><head><title>FrostByte — " + title + "</title></head>"
+                "<script>" + viewer_js + "</script>"
                 + tag + blob + "</script></html>")
 
     old = tmp_path / "global_300mb.html"
-    old.write_text(bake("function draw(){/* v1 */}"))
+    old.write_text(bake("function draw(){/* v1 */}", "Global 300 mb Wind"))
     same = tmp_path / "global_vort500.html"       # same viewer, other product
-    same.write_text(bake("function draw(){/* v1 */}"))
+    same.write_text(bake("function draw(){/* v1 */}",
+                         "Global 500 mb Vorticity"))
     newer = tmp_path / "global_mslp.html"         # viewer changed underneath
-    newer.write_text(bake("function draw(){/* v2, station models */}"))
+    newer.write_text(bake("function draw(){/* v2, station models */}",
+                          "Global Surface Analysis"))
 
     web = _SwapWeb()
     monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,
