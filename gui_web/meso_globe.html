@@ -8967,6 +8967,13 @@
      cartopy's own o'clock, drag to rotate lon0 exactly like the products'
      --lon0 flag. Same payload, same layers; only the projection is theirs. */
   window.addEventListener("keydown", function (e) {
+    /* A key typed INTO a field is the field's. This handler sits on the
+       window beside the sketch's, and the sketch's own tag guard cannot
+       stop it: typing "Snow" or "SST warm" into the pencil's note box
+       flipped the whole globe to a polar disc on the first S. */
+    var tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+        (e.target && e.target.isContentEditable)) return;
     /* Esc puts an open outlook card away first: it is the thing on top. */
     if (e.key === "Escape" && gcardClose()) return;
     /* Esc backs out of the sector chooser without picking anything —
@@ -8982,6 +8989,8 @@
       return;
     }
     if (e.key !== "n" && e.key !== "N" && e.key !== "s" && e.key !== "S") return;
+    /* ...and Ctrl+S is a save, not a south pole */
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (!GLOBAL_DATA) return;
     mode = (e.key === "n" || e.key === "N") ? "npolar" : "spolar";
     P.lon0 = 0;

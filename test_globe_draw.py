@@ -287,3 +287,28 @@ def test_the_keyboard_arms_disarms_and_undoes(tmp_path):
     assert got["armed"] == "pen"
     assert got["off"] is None
     assert got["undone"] == 0
+
+
+def test_typing_a_note_never_turns_the_globe_into_a_polar_disc(tmp_path):
+    """N and S open the polar discs from the map. Typed into the pencil's
+    note box ("Snow", "SST warm") they are letters: the window-level polar
+    handler used to flip the whole globe to a disc under the note on the
+    first S. The map's own N still works, and Ctrl+S is not a pole."""
+    got = _run(_page(tmp_path), """
+      const box = {tagName: 'INPUT', id: 'sktext'};
+      const v0 = W.FB_VIEW().mode;
+      'Snow SST warm'.split('').forEach(function (k) {
+        r.fire('keydown', {key: k, target: box});
+      });
+      const typed = W.FB_VIEW().mode;
+      r.fire('keydown', {key: 's', ctrlKey: true, target: {tagName: 'CANVAS'}});
+      const saved = W.FB_VIEW().mode;
+      r.fire('keydown', {key: 'N', target: {tagName: 'CANVAS'}});
+      const pole = W.FB_VIEW().mode;
+      console.log(JSON.stringify({v0: v0, typed: typed, saved: saved,
+                                  pole: pole}));
+    """)
+    assert got["v0"] == "ortho"
+    assert got["typed"] == "ortho", "typing a note re-projected the globe"
+    assert got["saved"] == "ortho", "Ctrl+S opened the south polar disc"
+    assert got["pole"] == "npolar", "the map's own N stopped working"
