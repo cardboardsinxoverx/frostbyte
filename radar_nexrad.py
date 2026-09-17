@@ -320,6 +320,9 @@ def _parse_valid(fname):
 # Decode: one NIDS file -> the mesh a PPI needs (or the VAD table, or an
 # honest "empty").
 # --------------------------------------------------------------------------
+MS_TO_KT = 1.0 / 0.514444     # exact: 1 kt = 1852 m / 3600 s
+
+
 def read_level3(path):
     """Decode one Level III file.
 
@@ -350,6 +353,15 @@ def read_level3(path):
         return out
 
     data = np.asarray(f.map_data(pkt['data']), dtype=float)
+    if getattr(f.map_data, 'units', None) == 'm/s':
+        # Digital velocity (N0G/N1G = product 154, N2U/N3U = 99): MetPy's
+        # DigitalVelMapper decodes meters per second, and this page draws
+        # velocity on a knots scale like NEXLAB. Unconverted, a 70 kt gate
+        # painted in the 30-40 kt bin -- every couplet read at half strength,
+        # and flipping to SRM (legacy product 56, already knots) on the same
+        # scan seemed to double the speeds. The product header's own max/min
+        # are in knots, which is how this was caught and how it is tested.
+        data = data * MS_TO_KT
     if f.prod_desc.prod_code == 172:
         # DTA (digital storm total): MetPy's generic digital mapper hands back
         # the raw count, which is hundredths of an inch -- the header's own
@@ -749,6 +761,10 @@ def panel_frame_path(icao, code, valid, wwa):
     wrong one."""
     stamp = valid.strftime('%Y%m%d_%H%M') if valid else 'unknown'
     tag = 'w' if wwa else 'nw'
+    # Velocity frames cached before read_level3 converted m/s to knots were
+    # painted at half speed; a new name means they are never replayed.
+    if PRODUCTS.get(code.upper(), ("", "", ""))[2] == "vel":
+        tag += "_kt"
     return os.path.join(panel_dir(icao, code),
                         f"{icao.lower()}_{code.lower()}_{stamp}_{tag}.png")
 

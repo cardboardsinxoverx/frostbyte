@@ -186,6 +186,8 @@ def test_panel_cache_slots_key_on_the_warning_overlay():
     assert w != nw
     assert os.path.basename(w) == "klot_n0b_20260907_1105_w.png"
     assert os.path.basename(nw) == "klot_n0b_20260907_1105_nw.png"
+    # velocity drawn before the knots fix must never be replayed
+    assert rn.panel_frame_path('KLOT', 'N0G', v, False).endswith("_nw_kt.png")
     # ...and the slots live in the CACHE, never the output tree.
     assert f"{os.sep}cache{os.sep}" in w or "cache" in w.split(os.sep)
 
@@ -234,3 +236,66 @@ def test_storm_total_reads_in_inches(monkeypatch):
     got = rn.read_level3("unused.nids")
     assert got["kind"] == "radial"
     assert np.allclose(got["data"], [[0.02, 5.0]])
+
+
+def test_digital_velocity_reads_in_knots(monkeypatch):
+    """N0G/N1G (154) and N2U/N3U (99) decode in m/s through MetPy's
+    DigitalVelMapper; the pane's scale is knots. Unconverted, every speed
+    drew at about half its value."""
+    import types
+    import numpy as np
+
+    class _Mapper:
+        units = 'm/s'
+
+        def __call__(self, raw):
+            return np.asarray(raw, dtype=float)
+
+    class _Fake:
+        def __init__(self, path):
+            self.metadata = {}
+            self.prod_desc = types.SimpleNamespace(prod_code=154)
+            self.sym_block = [[{"data": [[-32.5, 36.0]], "start_az": [0.0],
+                                "end_az": [1.0]}]]
+            self.max_range = 300.0
+            self.map_data = _Mapper()
+
+    monkeypatch.setattr(rn, "Level3File", _Fake)
+    got = rn.read_level3("unused.nids")
+    assert np.allclose(got["data"], [[-63.17, 69.98]], atol=0.02)
+
+
+def test_a_legacy_velocity_product_is_left_in_knots(monkeypatch):
+    """SRM (N0S, product 56) already comes out of MetPy in knots."""
+    import types
+    import numpy as np
+
+    class _Fake:
+        def __init__(self, path):
+            self.metadata = {}
+            self.prod_desc = types.SimpleNamespace(prod_code=56)
+            self.sym_block = [[{"data": [[-64.0, 64.0]], "start_az": [0.0],
+                                "end_az": [1.0]}]]
+            self.max_range = 230.0
+
+        def map_data(self, raw):
+            return np.asarray(raw, dtype=float)
+
+    monkeypatch.setattr(rn, "Level3File", _Fake)
+    assert np.allclose(rn.read_level3("unused.nids")["data"], [[-64.0, 64.0]])
+
+
+def test_a_real_velocity_scan_agrees_with_its_own_header():
+    """Against the wire, when a cached scan is on disk: the product header
+    carries the scan's peak inbound/outbound speed in knots, independently of
+    MetPy's decode, so the converted field has to reach it."""
+    import glob
+    import numpy as np
+    here = os.path.dirname(os.path.abspath(__file__))
+    scans = sorted(glob.glob(os.path.join(here, "cache", "nexrad_l3", "*", "N0G", "*.nids")))
+    if not scans:
+        pytest.skip("no cached N0G scan on this machine")
+    got = rn.read_level3(scans[-1])
+    hdr = rn.Level3File(scans[-1]).metadata
+    assert abs(float(got["data"].max()) - hdr["max"]) <= 1.5
+    assert abs(float(got["data"].min()) - hdr["min"]) <= 1.5
