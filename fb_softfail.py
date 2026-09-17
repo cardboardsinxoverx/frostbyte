@@ -110,7 +110,7 @@ from datetime import datetime, timezone
 __all__ = [
     "layer", "cosmetic", "note", "note_cosmetic", "record",
     "note_current", "note_cosmetic_current",
-    "attach", "entries", "degraded", "census", "reset", "report",
+    "attach", "follow", "entries", "degraded", "census", "reset", "report",
     "enabled", "strict",
 ]
 
@@ -359,6 +359,39 @@ def attach(out_path, product=None):
             fh.write("\n")
         os.replace(tmp, sidecar)
         return sidecar
+    except Exception:
+        return None
+
+
+def follow(old_path, new_path):
+    """Move '<old_path>.softfail.json' to '<new_path>.softfail.json', for a
+    figure that was saved under one name and then moved to another.
+
+    An animation renders each hour into a staging folder and moves the PNG
+    into the animation folder as frame_NNN.png. Without this the sidecar
+    stayed behind under the stage name -- swept into the output dir beside a
+    file that does not exist, while the degraded frame carried no marker.
+    The 'output' field is rewritten to the new name. Returns the new sidecar
+    path, or None when there was none to move. Never raises."""
+    try:
+        src = "%s.softfail.json" % old_path
+        if not os.path.isfile(src):
+            return None
+        dst = "%s.softfail.json" % new_path
+        try:
+            with open(src, encoding="utf-8") as fh:
+                payload = json.load(fh)
+            payload["output"] = os.path.basename(new_path)
+            tmp = dst + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+            os.replace(tmp, dst)
+            os.remove(src)
+        except (OSError, ValueError, TypeError, AttributeError):
+            # unreadable JSON: move it as it is rather than lose it
+            os.replace(src, dst)
+        return dst
     except Exception:
         return None
 

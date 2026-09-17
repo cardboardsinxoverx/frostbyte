@@ -5050,6 +5050,7 @@ def _live_frame_move(frames_dir, idx, hour, out_dir, names):
     except OSError as e:
         logging.warning(f"F{hour:03d}: could not place frame {idx} ({e})")
         return None
+    fb_softfail.follow(src, dst)          # a lost layer stays marked on the frame
     try:
         import fb_model_web
         fb_model_web.make_proxies([dst])
@@ -5761,9 +5762,11 @@ def main(argv=None):
                     name = f"frame_{len(frames):03d}.png"
                 dst = os.path.join(frames_dir, name)
                 shutil.move(os.path.join(sdir, fn), dst)
+                # its lost-layer ledger goes with it, renamed to match
+                fb_softfail.follow(os.path.join(sdir, fn), dst)
                 frames.append(dst)
-            # Sidecars (e.g. .geo.json click-inspect georefs) go where they
-            # always landed: the real output dir.
+            # Other sidecars (e.g. .geo.json click-inspect georefs) go where
+            # they always landed: the real output dir.
             try:
                 for fn in os.listdir(sdir):
                     s = os.path.join(sdir, fn)
