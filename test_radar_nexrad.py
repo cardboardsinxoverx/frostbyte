@@ -215,6 +215,129 @@ def test_a_dictated_window_still_draws_its_range_rings(monkeypatch, tmp_path):
     assert out.exists() and out.stat().st_size > 0
 
 
+# --- the panel lane: what waits on what --------------------------------------
+def _panel_rig(monkeypatch, tmp_path, icao, scans, cached, download=None):
+    """panel() with every wire and the renderer stubbed, recording one
+    ordered event log: what it said, which scans it fetched, when it asked
+    for warnings, and what it rendered with. `scans` are HHMM stamps, oldest
+    first; `cached` the ones whose frame is already in the cache."""
+    if not getattr(rn, "_HAVE_WWA", False):
+        pytest.skip("wwa_overlay does not import in this env")
+    events = []
+    files = [(f"Level3_{icao[1:]}_N0B_20260917_{hhmm}.nids", f"u-{hhmm}")
+             for hhmm in scans]
+    monkeypatch.setattr(rn, "recent_nexrad_files", lambda i, c, n: files[-n:])
+    monkeypatch.setattr(rn, "panel_dir", lambda i, c: str(tmp_path))
+    for hhmm in cached:
+        valid = rn._parse_valid(f"x_20260917_{hhmm}.nids")
+        with open(rn.panel_frame_path(icao, "N0B", valid, True), "wb") as f:
+            f.write(b"png")
+
+    def fake_download(url, fname, icao_, code, timeout=60):
+        events.append(("download", fname[-9:-5]))
+        if download is not None:
+            return download(fname)
+        return str(tmp_path / fname)
+
+    def fake_fetch_alerts(extent, **kw):
+        events.append(("fetch_alerts",))
+        return [], "12:00 UTC"
+
+    def fake_render(nids, icao_, code, out, wwa=True, wwa_alerts=None, **kw):
+        events.append(("render", nids[-9:-5], wwa_alerts))
+        with open(out, "wb") as f:
+            f.write(b"png")
+
+    monkeypatch.setattr(rn, "download_nids", fake_download)
+    monkeypatch.setattr(rn.wwa_overlay, "fetch_alerts", fake_fetch_alerts)
+    monkeypatch.setattr(rn, "render_ppi", fake_render)
+    monkeypatch.setattr(rn, "_panel_window_km", lambda p: 230.0)
+    monkeypatch.setattr(rn, "_say", lambda tag, *parts: events.append(
+        (tag, *map(str, parts))))
+    return events
+
+
+def _at(events, pred):
+    return [i for i, e in enumerate(events) if pred(e)]
+
+
+def test_cached_frames_replay_before_any_scan_or_warning_is_fetched(
+        monkeypatch, tmp_path):
+    """A product browsed an hour ago replays before a single new pixel is
+    drawn -- and before the lane waits on the network for anything but the
+    listing. The warning fetch used to run first, and resolving the national
+    feed's zone geometry held a fully cached loop back by ten seconds and
+    more."""
+    events = _panel_rig(monkeypatch, tmp_path, "KFFC",
+                        scans=["1100", "1105", "1110"],
+                        cached=["1100", "1105"])
+    assert rn.panel("KFFC", "N0B", 3) == 3
+    cached = _at(events, lambda e: e[0] == "PANEL_FRAME"
+                 and e[2].endswith(("_1100_w.png", "_1105_w.png")))
+    fetched = _at(events, lambda e: e[0] in ("download", "fetch_alerts"))
+    assert len(cached) == 2 and fetched
+    assert max(cached) < min(fetched), events
+    assert [e[1] for e in events if e[0] == "download"] == ["1110"], \
+        "a scan whose frame is cached was downloaded anyway"
+    assert len(_at(events, lambda e: e[0] == "fetch_alerts")) == 1
+    assert [e[1] for e in events if e[0] == "render"] == ["1110"]
+    assert events[-1] == ("PANEL_DONE", "3")
+
+
+def test_a_lane_with_nothing_to_render_never_asks_for_warnings(
+        monkeypatch, tmp_path):
+    """Every frame cached: nothing to draw polygons on, so no downloads and
+    no warning fetch. Every download failed: the same."""
+    (tmp_path / "a").mkdir()
+    events = _panel_rig(monkeypatch, tmp_path / "a", "KFFC",
+                        scans=["1100", "1105"], cached=["1100", "1105"])
+    assert rn.panel("KFFC", "N0B", 2) == 2
+    assert not _at(events, lambda e: e[0] in ("download", "fetch_alerts")), \
+        events
+
+    def broken(fname):
+        raise OSError("THREDDS 503")
+    (tmp_path / "b").mkdir()
+    events = _panel_rig(monkeypatch, tmp_path / "b", "KFFC",
+                        scans=["1100", "1105"], cached=[], download=broken)
+    assert rn.panel("KFFC", "N0B", 2) == 0
+    assert not _at(events, lambda e: e[0] == "fetch_alerts"), events
+    assert events[-1] == ("PANEL_DONE", "0")
+
+
+def test_a_site_the_nws_does_not_cover_renders_without_asking_it(
+        monkeypatch, tmp_path):
+    """Camp Humphreys is in Korea: no NWS alert can fall in its view, so the
+    lane does not pull the national feed to find that out, and it hands the
+    renderer an empty list -- None would send render_ppi to fetch them
+    itself, once per frame."""
+    events = _panel_rig(monkeypatch, tmp_path, "RKSG",
+                        scans=["1100", "1105"], cached=[])
+    assert rn.panel("RKSG", "N0B", 2) == 2
+    assert not _at(events, lambda e: e[0] == "fetch_alerts"), events
+    renders = [e for e in events if e[0] == "render"]
+    assert [e[1] for e in renders] == ["1105", "1100"]
+    assert all(e[2] == [] for e in renders)
+
+
+def test_the_warning_gate_reaches_every_site_the_nws_covers():
+    """nws_alerts_can_reach must never say no to a place the NWS warns for:
+    a false no is a warning silently missing from the map. Every WSR-88D's
+    panel view but the two in Korea is one of those."""
+    import wwa_overlay
+    abroad = {"RKJK", "RKSG"}
+    for icao, (_name, _st, lat, lon) in nexrad_sites.SITES.items():
+        view = rn._degree_extent(lat, lon, 230.0)
+        assert wwa_overlay.nws_alerts_can_reach(view) is (icao not in abroad), \
+            icao
+    # Across the dateline, from either side: the western Aleutians.
+    assert wwa_overlay.nws_alerts_can_reach([178.0, 182.0, 50.0, 54.0])
+    assert wwa_overlay.nws_alerts_can_reach([-182.0, -178.0, 50.0, 54.0])
+    assert not wwa_overlay.nws_alerts_can_reach([-10.0, 5.0, 45.0, 55.0])
+    # A view it cannot read costs a fetch, never a warning.
+    assert wwa_overlay.nws_alerts_can_reach(None)
+
+
 def test_storm_total_reads_in_inches(monkeypatch):
     """DTA (product 172) comes out of MetPy as raw hundredths of an inch;
     unscaled, a 5-inch storm total paints as 500 and saturates the ramp."""

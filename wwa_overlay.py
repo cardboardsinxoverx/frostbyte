@@ -66,7 +66,18 @@ ZONE_URL = "https://api.weather.gov/zones"
 # Persistent cache of resolved zone geometry. Forecast/county zones are static
 # (NWS revises them a few times a year), so once a zone is fetched it never needs
 # refetching -- the file just accumulates coverage across renders.
-_ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
+#
+# It lives under fb_paths.CACHE_DIR, not next to this file: an installed app's
+# code dir is read-only (/opt/frostbyte/app in the .deb), so a cache rooted
+# there could never be written, and every render -- every NEXRAD panel lane
+# among them -- re-fetched each zone-based alert's geometry, some 260 GETs to
+# api.weather.gov. A dev checkout resolves CACHE_DIR back to <repo>/cache, the
+# same file as before.
+try:
+    import fb_paths
+    _ZONE_CACHE_FILE = os.path.join(fb_paths.CACHE_DIR, "nws_zone_geom.json")
+except ImportError:
+    _ZONE_CACHE_FILE = os.path.join(HERE, "cache", "nws_zone_geom.json")
 # NWS asks every client to send a descriptive User-Agent with contact info.
 _UA = "FrostByte-WX/1.0 (weather map overlay; usmclane92@gmail.com)"
 
@@ -990,6 +1001,7 @@ def fetch_active_alerts(extent, timeout=15, events=None, statements=True,
 # list endpoint drops geometry), cached to disk since zone shapes are static.
 # ---------------------------------------------------------------------------
 _zone_cache = None
+_zone_cache_save_warned = False
 
 
 def _load_zone_cache():
@@ -1008,15 +1020,23 @@ def _save_zone_cache():
     # rendering at once can't interleave into a half-written file -- a torn
     # nws_zone_geom.json would fail to parse next load and silently drop the whole
     # accumulated cache. os.replace is atomic on the same filesystem.
+    global _zone_cache_save_warned
+    tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
     try:
-        d = os.path.dirname(_ZONE_CACHE_FILE)
-        os.makedirs(d, exist_ok=True)
-        tmp = f"{_ZONE_CACHE_FILE}.{os.getpid()}.tmp"
+        os.makedirs(os.path.dirname(_ZONE_CACHE_FILE), exist_ok=True)
         with open(tmp, "w") as f:
             json.dump(_zone_cache, f)
         os.replace(tmp, _ZONE_CACHE_FILE)
     except Exception as e:
-        log.debug("zone cache save skipped (%s)", e)
+        # A WARNING, and once: an unwritable cache is not a cosmetic miss --
+        # every later run fetches the same zones all over again, and at
+        # DEBUG that is how the .deb crawled api.weather.gov unnoticed.
+        # Once, because a long-lived process saves after every resolve.
+        if not _zone_cache_save_warned:
+            _zone_cache_save_warned = True
+            log.warning("NWS zone geometry cache not saved to %s (%s); "
+                        "zone-based alerts will be re-fetched next run.",
+                        _ZONE_CACHE_FILE, e)
         try:
             os.remove(tmp)
         except Exception:
@@ -1289,6 +1309,42 @@ def fetch_zone_alerts(extent, timeout=20, events=None, statements=True,
     return _build_zone_alerts(feats, extent, timeout=min(timeout, 15), keep=keep,
                               statements=statements, tiers=tiers,
                               convective=convective)
+
+
+# Where an NWS alert can be at all: the states, the territories and the marine
+# zones around them, as lon/lat boxes (lon W, lon E, lat S, lat N). Generous on
+# purpose -- a box too big costs one pointless fetch, a box too small silently
+# drops a live warning -- so the first box runs south to the equator and east
+# to 50W to take in the NHC offshore zones of the Caribbean and the tropical
+# Atlantic, and the Guam box spans the Micronesian zones WFO Guam covers.
+NWS_ALERT_AREAS = (
+    (-180.0, -50.0, 0.0, 75.0),      # CONUS, Alaska, Hawaii, PR/USVI + waters
+    (160.0, 180.0, 45.0, 60.0),      # Aleutians and Bering Sea past the dateline
+    (130.0, 175.0, 0.0, 25.0),       # Guam, the CNMI and Micronesia
+    (-175.0, -165.0, -17.0, -10.0),  # American Samoa
+)
+
+
+def nws_alerts_can_reach(extent):
+    """True when `extent` (lon_min, lon_max, lat_min, lat_max) overlaps an
+    area the NWS issues alerts for (NWS_ALERT_AREAS).
+
+    fetch_alerts downloads the national feed and resolves every zone-based
+    product in it to geometry before it can filter by extent, so a view
+    abroad (the WSR-88Ds in Korea) pays all of that to draw nothing. Callers
+    ask this first. A view across the dateline is also tried shifted by 360
+    degrees, and an extent that cannot be read answers True, so a doubt
+    costs a fetch rather than a warning."""
+    try:
+        x0, x1, y0, y1 = (float(v) for v in extent)
+    except (TypeError, ValueError):
+        return True
+    for shift in (0.0, 360.0, -360.0):
+        for bx0, bx1, by0, by1 in NWS_ALERT_AREAS:
+            if (x0 + shift < bx1 and x1 + shift > bx0
+                    and y0 < by1 and y1 > by0):
+                return True
+    return False
 
 
 def fetch_alerts(extent, timeout=15, winter=True, statements=True, tiers=None,

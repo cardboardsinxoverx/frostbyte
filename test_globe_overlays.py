@@ -41,6 +41,7 @@ import numpy as np                                       # noqa: E402
 import pytest                                            # noqa: E402
 
 import fb_globe_overlays as GO                           # noqa: E402
+import fb_paths                                          # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HEADLESS = os.path.join(HERE, "gui_web", "fb_headless.js")
@@ -457,7 +458,8 @@ def test_the_cap_sketch_survives_a_dead_zone_endpoint():
     assert len(alerts) == 1, "the light path lost its watch"
 
 
-ZONE_CACHE = os.path.join(HERE, "cache", "nws_zone_geom.json")
+# Where wwa_overlay keeps it: under the cache root, not beside the code.
+ZONE_CACHE = os.path.join(fb_paths.CACHE_DIR, "nws_zone_geom.json")
 KAUAI_WATERS = ("PHZ110", "PHZ111", "PHZ112", "PHZ113")
 LIHUE = (-159.37, 21.97)           # on Kauai, inside the marine union's hole
 WINDWARD = (-159.6, 22.35)         # off the north shore, genuinely covered

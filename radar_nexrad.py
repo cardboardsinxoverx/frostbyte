@@ -791,38 +791,15 @@ def panel(icao, code, n, wwa=True, counties=True):
         _say("PANEL_DONE", 0)
         return 0
 
-    _say("PANEL_NOTE", f"fetching {len(files)} scans…")
-    panel_view_km = None
-    paths = {}
-    with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
-        futs = {ex.submit(download_nids, url, fn, icao, code): i
-                for i, (fn, url) in enumerate(files)}
-        for fut in as_completed(futs):
-            try:
-                paths[futs[fut]] = fut.result()
-            except Exception as e:                       # noqa: BLE001
-                log.warning("fetch failed: %s", e)
-
-    wwa_alerts = None
-    if wwa and _HAVE_WWA:
-        _lat, _lon = SITES[icao][2], SITES[icao][3]
-        try:
-            wwa_alerts, _ = wwa_overlay.fetch_alerts(
-                _degree_extent(_lat, _lon, 230.0), winter=True,
-                tiers=WWA_TIERS)
-        except Exception as e:                           # noqa: BLE001
-            log.warning("WWA fetch failed (%s); frames render without.", e)
-            wwa_alerts = []
-
     # Cached frames speak first — a product browsed an hour ago replays
-    # before a single new pixel is drawn. Then the missing renders, newest
-    # scan first, so the pane's picture is current in seconds and the loop
-    # deepens backward behind it.
+    # before a single new pixel is drawn. First means ahead of the scan
+    # downloads and the warning fetch too: a cached picture needs neither,
+    # and the warning fetch alone has held a fully cached loop back by ten
+    # seconds. The listing above is the one wait they share, because it is
+    # what says which scans the loop holds.
     todo = []
     served = 0
-    for i, (fname, _url) in enumerate(files):
-        if i not in paths:
-            continue
+    for fname, url in files:
         valid = _parse_valid(fname)
         out = panel_frame_path(icao, code, valid, bool(wwa))
         if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -830,9 +807,48 @@ def panel(icao, code, n, wwa=True, counties=True):
                  os.path.abspath(out))
             served += 1
         else:
-            todo.append((valid, paths[i], out))
-    for k, (valid, nids, out) in enumerate(reversed(todo)):
-        _say("PANEL_NOTE", f"rendering {k + 1}/{len(todo)}…")
+            todo.append((valid, fname, url, out))
+
+    # Then the missing renders, newest scan first, so the pane's picture is
+    # current in seconds and the loop deepens backward behind it. Only their
+    # scans are fetched.
+    ready = []
+    if todo:
+        _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
+        paths = {}
+        with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+            futs = {ex.submit(download_nids, url, fname, icao, code): k
+                    for k, (_v, fname, url, _o) in enumerate(todo)}
+            for fut in as_completed(futs):
+                try:
+                    paths[futs[fut]] = fut.result()
+                except Exception as e:                   # noqa: BLE001
+                    log.warning("fetch failed: %s", e)
+        ready = [(valid, paths[k], out)
+                 for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
+
+    # Warnings only for frames that will actually be drawn, and only where
+    # the NWS issues any: fetch_alerts resolves the national feed's zone
+    # products before it can filter by place, so a replay-only lane, or a
+    # site abroad, would pay all of that for nothing. An empty list rather
+    # than None tells render_ppi not to go and fetch them itself.
+    wwa_alerts = None
+    if ready and wwa and _HAVE_WWA:
+        _lat, _lon = SITES[icao][2], SITES[icao][3]
+        extent = _degree_extent(_lat, _lon, 230.0)
+        wwa_alerts = []
+        if wwa_overlay.nws_alerts_can_reach(extent):
+            try:
+                wwa_alerts, _ = wwa_overlay.fetch_alerts(
+                    extent, winter=True, tiers=WWA_TIERS)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("WWA fetch failed (%s); frames render without.",
+                            e)
+                wwa_alerts = []
+
+    panel_view_km = None
+    for k, (valid, nids, out) in enumerate(reversed(ready)):
+        _say("PANEL_NOTE", f"rendering {k + 1}/{len(ready)}…")
         tmp = out + ".tmp.png"
         # The window is settled by the first scan that can name one and then
         # imposed on the rest, so the frames of one loop are registered pixel
