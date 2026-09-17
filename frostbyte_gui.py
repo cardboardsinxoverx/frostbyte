@@ -16261,7 +16261,9 @@ class WeatherLauncherApp(QMainWindow):
         step = spec.get("step", 1)
         if a == b:
             b = a + step                 # --animate needs a RANGE, not an hour
-        return self._fcst_anim_spec(a=a, b=b)[0] or None
+        # The WHOLE fan's lead, so the piece runs the model the fan names and
+        # files under the fan's own key (see _fcst_anim_spec).
+        return self._fcst_anim_spec(a=a, b=b, lead=spec.get("lead"))[0] or None
 
     def _fan_build(self, spec):
         """Run one fan in a background lane and file it when it lands.
@@ -23951,7 +23953,7 @@ class WeatherLauncherApp(QMainWindow):
             extra += ["--sector", "global"]
         return extra
 
-    def _fcst_anim_spec(self, a=None, b=None):
+    def _fcst_anim_spec(self, a=None, b=None, lead=None):
         """What a Browse-hours run IS, as data: ({command, key, frames, fps},
         None) or (None, why-not).
 
@@ -23960,7 +23962,15 @@ class WeatherLauncherApp(QMainWindow):
         already on disk, while changing the model, the hour window or the
         product does. Both the rota and Generate read this one function, which
         is what makes "is this fan already built" a question with an honest
-        answer."""
+        answer.
+
+        `lead` is the hour the blend is resolved against, and it defaults to
+        this window's far end. A PIECE of a fan passes the WHOLE fan's (the
+        spec's own `lead`): resolved against its own far end, the first twelve
+        hours of a 0-120 Blend fan said --model hrrr while the fan said
+        --model gfs, so every piece filed under a key the rota never looked
+        up, and the same piece rendered again for ever — HRRR frames in a GFS
+        fan, had it ever been found."""
         region = self.fcst_region.currentText()
         script, subcommand = self._fcst_script_cmd(region)
         polar = self._fcst_is_polar(region)
@@ -23976,7 +23986,8 @@ class WeatherLauncherApp(QMainWindow):
             step = max(1, int(self.fcst_step.currentText() or 6))
         except (TypeError, ValueError):
             step = 6
-        args = ([subcommand] + self._fcst_region_args(region, b)
+        lead = b if lead is None else int(lead)
+        args = ([subcommand] + self._fcst_region_args(region, lead)
                 + ["--fhr", f"{a}-{b}/{step}"])
         if (region == "CONUS" and subcommand == "mslp"
                 and self.fcst_fronts.isChecked()):
@@ -23991,6 +24002,7 @@ class WeatherLauncherApp(QMainWindow):
                 "frames": (b - a) // step + 1,
                 "hours": list(range(a, b + 1, step)),
                 "step": step,
+                "lead": lead,
                 "fps": fps,
                 "label": f"{self.fcst_map_type.currentText()} — {region} "
                          f"F{a:03d}–F{b:03d}"}, None

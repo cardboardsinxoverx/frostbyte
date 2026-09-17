@@ -1154,6 +1154,54 @@ def test_the_rota_stops_asking_for_hours_the_model_will_not_post(fan, tmp_path):
         "the rota went back for hours the model had already declined"
 
 
+def test_a_blend_fan_is_built_in_pieces_of_the_model_the_fan_names(fan,
+                                                                   tmp_path):
+    """The Blend is resolved against a window's far end, and a piece used to
+    be resolved against ITS OWN far end: F000-F011 of a 0-120 Blend fan came
+    out --model hrrr while the fan said --model gfs. The piece filed under a
+    key nobody looked up, so the next tick found nothing and rendered the same
+    twelve hours again, for ever — and the page never said "building…",
+    because the busy key was not the page's."""
+    win, built = fan
+    try:
+        win.fcst_region.setCurrentText("CONUS")
+        win.fcst_model.setCurrentText("FrostByte Blend")
+        win.fcst_step.setCurrentText("1")
+        _window(win, 0, 120)
+        spec, why = win._fcst_anim_spec()
+        assert spec is not None, why
+        cmd = spec["command"]
+        assert cmd[cmd.index("--model") + 1] == "gfs", "past F048 the blend is GFS"
+
+        piece = win._fan_next_piece(spec)
+        assert piece["hours"] == list(range(0, _G.FAN_CHUNK))
+        assert piece["key"] == spec["key"], \
+            "a piece of the fan filed under a different recipe than the fan"
+        pcmd = piece["command"]
+        assert pcmd[pcmd.index("--model") + 1] == "gfs"
+
+        # ...and once that piece has landed, the rota moves on to the next.
+        d = tmp_path / "preview" / "forecast_maps" / "20260916" / "anim_blend"
+        d.mkdir(parents=True)
+        from PyQt6.QtGui import QImage
+        for i in range(len(piece["hours"])):
+            img = QImage(8, 6, QImage.Format.Format_RGB32)
+            img.fill(0x101010)
+            assert img.save(str(d / f"frame_{i:03d}.png"))
+        win._fan_register(piece["key"], str(d), 8, command=piece["command"],
+                          hours=piece["hours"], asked=piece["hours"])
+        nxt = win._fan_next_piece(spec)
+        assert nxt["hours"][0] == _G.FAN_CHUNK, \
+            "the rota went back for the piece that had just landed"
+        _settle(win)
+        win._fan_tick()
+        assert built and built[-1]["key"] == spec["key"]
+    finally:
+        win.fcst_model.setCurrentText("GFS")
+        win.fcst_step.setCurrentText("6")
+        _window(win, 0, 24)
+
+
 
 # ---------------------------------------------------------------------------
 # Picking a model RUN
