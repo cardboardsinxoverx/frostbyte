@@ -23961,8 +23961,16 @@ class WeatherLauncherApp(QMainWindow):
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def _read_fhr(self, entry):
+        """The F-hr box as the engine's --fhr, "" when it is empty (the
+        caller's default), or None after saying why it cannot be read.
+
+        An explicit 0 is F000 and stays "0". It used to come back "" like an
+        empty box, so on_run_fcst drew its default F024 while the hint beside
+        the box read the run's own time — and the model page's "Generate this
+        hour" on the F000 square (which types 0 here) made a chart a day
+        later than the square it was pressed on."""
         raw = entry.text().strip()
-        if not raw or raw == "0":
+        if not raw:
             return ""
         if not re.match(r'^[\d,\-/\s]+$', raw):
             self._error("F-hr(s) must look like '24', '0,24,48', or '0-120/24'.")

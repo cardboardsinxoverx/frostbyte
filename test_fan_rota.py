@@ -390,3 +390,29 @@ def test_the_blends_off_thredds_list_is_the_engines():
     engine = {c for c in fm.COMMANDS if fm._hrrr_off_thredds(c)}
     assert engine <= W._HRRR_OFF_THREDDS, engine - W._HRRR_OFF_THREDDS
     assert all(fm._hrrr_off_thredds(c) for c in W._HRRR_OFF_THREDDS)
+
+
+# ---------------------------------------------------------------------------
+# d24edf2c — a still at F-hr 0 is F000
+# ---------------------------------------------------------------------------
+def test_a_still_at_hour_zero_is_hour_zero(card):
+    """Typing 0 (or pressing Generate this hour on the model page's F000
+    square, which types it) drew F024: 0 read back as an empty box, and an
+    empty box means the default. The hint beside the box said the run's own
+    time; the chart was valid a day later."""
+    card.fcst_still.setChecked(True)
+    card.fcst_fhr.setText("0")
+    card.on_run_fcst()
+    argv = card.spawned[-1][0]
+    assert argv[argv.index("--fhr") + 1] == "0", "F-hr 0 did not draw F000"
+    # an empty box is still the default
+    card.fcst_fhr.setText("")
+    card.on_run_fcst()
+    argv = card.spawned[-1][0]
+    assert argv[argv.index("--fhr") + 1] == "24"
+    # a list that starts at 0 was always fine, and stays so
+    card.fcst_fhr.setText("0,24")
+    card.on_run_fcst()
+    argv = card.spawned[-1][0]
+    assert argv[argv.index("--fhr") + 1] == "0,24"
+    assert not card.errors
