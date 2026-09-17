@@ -209,6 +209,35 @@ def test_imagery_debounce():
     assert panel._img_pending is None
 
 
+def test_the_auto_refresh_waits_for_the_build_still_in_flight():
+    """The five-minute tick leaves a build that is still running alone.
+
+    Regression: the tick's only guard was a gap measured from when the last
+    fetch STARTED, and a 96-frame composite outlasts the tick -- so a second
+    build started beside it. Now that a new build cancels the one before it,
+    the same tick would throw a long loop away every five minutes, forever."""
+    import threading
+    panel = DummyImageryPanel()
+    panel.isVisible = lambda: True
+    refreshes = []
+    panel._refresh_imagery = lambda force=False, **_k: refreshes.append(force)
+    release = threading.Event()
+    before = threading.active_count()
+    panel._start_imagery(lambda token: release.wait(10) and ([], "done"))
+    # A long loop: it started well over the minimum gap ago.
+    panel._last_preview_at = time.monotonic() - 10 * panel._AUTO_MIN_GAP_S
+    panel._auto_refresh()
+    assert refreshes == [], "the tick started over on a build still running"
+
+    panel._img_sig.ready.disconnect()     # nothing here to drape it on
+    release.set()
+    deadline = time.monotonic() + 10
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.01)
+    panel._auto_refresh()
+    assert refreshes == [True], "the tick did nothing once the build was done"
+
+
 def test_map_player_controls():
     controls = sector_map.MapPlayerControls()
     assert not controls._playing

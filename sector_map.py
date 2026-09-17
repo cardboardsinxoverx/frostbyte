@@ -6121,7 +6121,7 @@ class _MapImageryMixin:
     # lands -- the tiles come back off _slider_tiles, so an unchanged slot
     # costs a timestamp query rather than a download.
     _AUTO_REFRESH_S = 300.0
-    _AUTO_MIN_GAP_S = 60.0   # never stack a reload on a fetch already in flight
+    _AUTO_MIN_GAP_S = 60.0   # a fetch that started this recently is new enough
     # Frames already fetched this session, so stepping the Product combo back
     # to something you just looked at (or back into a region you just left) is
     # instant instead of another round trip. Bounded in BYTES rather than
@@ -6210,7 +6210,19 @@ class _MapImageryMixin:
             return                 # belt and braces; hideEvent stops the timer
         if (time.monotonic() - getattr(self, "_last_preview_at", 0.0)
                 < self._AUTO_MIN_GAP_S):
-            return                 # a fetch is still landing
+            return                 # the last fetch is new enough
+        # NOT WHILE THE LAST ONE IS STILL BUILDING. The gap above is measured
+        # from when a fetch STARTED, and a 96-frame East+West Sandwich takes
+        # longer than this tick: measured at over two minutes for 48 frames
+        # (see fetch_map_imagery_loop_multi). A tick that lands on it used to
+        # start a second build beside it; now that a new build cancels the
+        # one before it (_start_imagery), it would throw that loop away and
+        # start over, every five minutes, and never finish. The build in
+        # flight is already fetching the newest scans, so it IS the refresh.
+        flight = getattr(self, "_img_flight", None)
+        if (flight is not None and flight[1].is_alive()
+                and flight[0] == getattr(self, "_img_token", None)):
+            return
         # The whole point of the tick is a NEWER frame, so nothing cached
         # survives it -- at the 5-minute tick a GOES entry is a full scan
         # cycle old, and a slower bird's re-fetch lands back on the slot it
@@ -6911,7 +6923,11 @@ class _MapImageryMixin:
                     sig.ready.emit(pairs, cap, token)
                 except Exception:
                     pass                        # panel already torn down
-            threading.Thread(target=_work, daemon=True).start()
+            thread = threading.Thread(target=_work, daemon=True)
+            # Which build is running, for _auto_refresh to wait on. Set here on
+            # the GUI thread only, so it never races a worker.
+            self._img_flight = (token, thread)
+            thread.start()
         self._gate("imagery", _go)
 
     def _settle_imagery(self, caption):
