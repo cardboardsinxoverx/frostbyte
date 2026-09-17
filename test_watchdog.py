@@ -242,3 +242,35 @@ def test_sigterm_during_the_boot_window_closes_the_app_promptly(tmp_path):
                 os.kill(int(lane.group(1)), 9)
             except OSError:
                 pass
+
+
+def test_two_threads_capping_the_log_rotate_it_once(tmp_path, monkeypatch):
+    """The log-cap thread and the memory watch both call cap_log(); two
+    rotations racing on the generation shuffle could lose one."""
+    import threading
+    import fb_logrotate
+    _fresh_log(tmp_path, monkeypatch)
+    W.open_log()
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    real_rotate = fb_logrotate.rotate
+
+    def slow_rotate(*a, **k):
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+        return real_rotate(*a, **k)
+
+    monkeypatch.setattr(fb_logrotate, "rotate", slow_rotate)
+    try:
+        W._LOG_FP.write("x" * 3000 + "\n")
+        first = threading.Thread(target=W.cap_log, kwargs={"max_mb": 0.001})
+        first.start()
+        assert entered.wait(5)
+        assert W.cap_log(max_mb=0.001) is False
+        release.set()
+        first.join(5)
+        assert calls == [1]
+    finally:
+        release.set()
+        W._LOG_FP.close()

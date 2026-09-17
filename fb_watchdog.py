@@ -70,6 +70,7 @@ _STDIO_CAPTURED = False
 _INSTALLED = False
 _PINNED_SOCKETS = ()        # a GC'd socketpair closes the wakeup fd: keep refs
 _QUIT = threading.Event()   # a watched signal asked FrostByte to close
+_CAP_LOCK = threading.Lock()  # one log rotation at a time; see cap_log
 
 # The signals worth catching. SIGHUP included deliberately: an instance still
 # attached to a terminal SHOULD go down with it, and going down cleanly beats
@@ -199,9 +200,22 @@ def cap_log(max_mb=LOG_CAP_MB):
     (capture_stdio): they follow the inode, and every write after a rename
     would land in the rotated copy. The file is open for append, so writes
     after the truncate start again at the top. The part of the run that moved
-    is frostbyte.log.1, and a header line says so."""
+    is frostbyte.log.1, and a header line says so.
+
+    Two threads call this (the log-cap thread, and the memory watch right
+    after a dump); one rotation at a time, and a caller that finds another
+    one under way simply leaves it to finish."""
     if _LOG_FP is None or not _LOG_PATH:
         return False
+    if not _CAP_LOCK.acquire(blocking=False):
+        return False
+    try:
+        return _cap_log_locked(max_mb)
+    finally:
+        _CAP_LOCK.release()
+
+
+def _cap_log_locked(max_mb):
     try:
         if os.fstat(_LOG_FP.fileno()).st_size <= max_mb * 2 ** 20:
             return False
