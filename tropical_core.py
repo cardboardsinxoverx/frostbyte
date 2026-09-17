@@ -1335,6 +1335,7 @@ def fetch_ocean_currents(extent):
     cache_dir = fb_paths.CACHE_DIR
     os.makedirs(cache_dir, exist_ok=True)
     temp_file = os.path.join(cache_dir, "rtofs_today.nc")
+    part_file = f"{temp_file}.{os.getpid()}.part"
     download_needed = True
 
     if os.path.exists(temp_file):
@@ -1377,7 +1378,12 @@ def fetch_ocean_currents(extent):
                         done = 0
                         next_mark = 16 * 1024 * 1024
                         t0 = time.time()
-                        with open(temp_file, 'wb') as f:
+                        # Into a private .part, moved into place only once whole. Every
+                        # basin's tracker shares rtofs_today.nc and trusts any file over
+                        # 10 MB and under 12 h old, so a download streamed straight into it
+                        # handed a second tracker (the auto-build's, say, beside a hand
+                        # click) a half-written file -- and a truncated one stuck for 12 h.
+                        with open(part_file, 'wb') as f:
                             for chunk in r.iter_content(chunk_size=8192):
                                 if not chunk: continue
                                 f.write(chunk)
@@ -1387,6 +1393,9 @@ def fetch_ocean_currents(extent):
                                     rate = done / max(time.time() - t0, 1e-6) / 1024
                                     pct = f" ({100*done/total:.0f}%)" if total else ""
                                     print(f"[DEBUG] RTOFS: {done/1e6:.0f}/{total/1e6:.0f} MB{pct} at {rate:.0f} KB/s", flush=True)
+                        if total and done != total:
+                            raise IOError(f"short download: {done} of {total} bytes")
+                        os.replace(part_file, temp_file)
                         success = True
                         print(f"[DEBUG] RTOFS download done ({done/1e6:.0f} MB in {time.time()-t0:.0f}s).", flush=True)
                         break
@@ -1394,9 +1403,9 @@ def fetch_ocean_currents(extent):
                         print(f"[DEBUG] Failed (Status: {r.status_code}).", flush=True)
                 except Exception as e:
                     print(f"[DEBUG] Error ({e}).", flush=True)
-                    if os.path.exists(temp_file):
-                        try: os.remove(temp_file)
-                        except: pass
+                    if os.path.exists(part_file):
+                        try: os.remove(part_file)
+                        except OSError: pass
                     continue
         
         if not success:
@@ -1406,6 +1415,14 @@ def fetch_ocean_currents(extent):
     print("[DEBUG] Extracting RTOFS data...", end=" ", flush=True)
     try:
         ds = nc.Dataset(temp_file, 'r')
+    except Exception as e:
+        # A cached file that will not open is a truncated or corrupt one, and left in place
+        # it would be trusted -- and fail -- for every basin for the next 12 hours.
+        print(f"Error opening the RTOFS file ({e}); removing it so the next run refetches.")
+        try: os.remove(temp_file)
+        except OSError: pass
+        return None, None, None, None, None, None
+    try:
         lat_var = next((v for v in ['lat', 'Latitude', 'latitude'] if v in ds.variables), None)
         lon_var = next((v for v in ['lon', 'Longitude', 'longitude'] if v in ds.variables), None)
 

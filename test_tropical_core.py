@@ -252,3 +252,59 @@ def test_a_cphc_cone_bylines_cphc_in_hawaii_time(offline_chart, monkeypatch):
     main, accent = plates[-1]
     assert "Central Pacific Hurricane Center" in main, main
     assert "HST" in accent and accent.startswith("Valid: "), accent
+
+
+# --- the shared RTOFS cache ---------------------------------------------------------------
+
+class _RtofsSession:
+    """requests.Session for the RTOFS fetch: HEAD says `total` bytes, GET streams
+    `sent` of them."""
+
+    def __init__(self, total, sent):
+        self.total, self.sent = total, sent
+        self.headers = {}
+
+    def head(self, url, timeout=None):
+        return types.SimpleNamespace(status_code=200,
+                                     headers={"Content-Length": str(self.total)})
+
+    def get(self, url, stream=False, timeout=None):
+        body = b"x" * self.sent
+        return types.SimpleNamespace(
+            status_code=200,
+            iter_content=lambda chunk_size=8192: iter(
+                [body[i:i + chunk_size] for i in range(0, len(body), chunk_size)]))
+
+
+@pytest.fixture
+def rtofs_cache(monkeypatch, tmp_path):
+    import tropical_core as tc
+    monkeypatch.setattr(tc.fb_paths, "CACHE_DIR", str(tmp_path))
+    return tc, os.path.join(str(tmp_path), "rtofs_today.nc")
+
+
+def test_a_short_rtofs_download_never_lands_in_the_shared_cache(rtofs_cache, monkeypatch):
+    """Every basin's tracker trusts rtofs_today.nc when it is over 10 MB and under 12 h
+    old. Streamed straight into that path, a download in progress -- or one cut short --
+    was that file."""
+    tc, path = rtofs_cache
+    monkeypatch.setattr(tc.requests, "Session", lambda: _RtofsSession(20_000_000, 12_000_000))
+    assert tc.fetch_ocean_currents([-80, -60, 20, 30]) == (None,) * 6
+    assert not os.path.exists(path), "a truncated download was left as the cache"
+    assert not [f for f in os.listdir(os.path.dirname(path)) if f.endswith(".part")]
+
+
+def test_a_cached_rtofs_file_that_will_not_open_is_thrown_away(rtofs_cache):
+    """A corrupt file over 10 MB was trusted, failed, and stayed -- losing SST and currents
+    for every basin for 12 hours."""
+    tc, path = rtofs_cache
+    with open(path, "wb") as fh:
+        fh.truncate(11_000_000)                    # fresh, big enough, and not netCDF
+    assert tc.fetch_ocean_currents([-80, -60, 20, 30]) == (None,) * 6
+    assert not os.path.exists(path)
+
+
+def test_the_west_pacific_shares_the_careful_rtofs_fetch():
+    import tropical_core as tc
+    import tropical_wpac as W
+    assert W.fetch_ocean_currents is tc.fetch_ocean_currents
