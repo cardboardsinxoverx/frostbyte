@@ -3,7 +3,8 @@
 # FrostByte .deb post-install:
 #   1. conda-unpack — rewrites the bundled env's hardcoded build paths to this
 #      machine's /opt/frostbyte/env (required after a conda-pack relocation).
-#   2. refresh the desktop menu database so the launcher icon shows up.
+#   2. byte-compile the app, which no user can do for it later.
+#   3. refresh the desktop menu database so the launcher icon shows up.
 # ============================================================================
 set -e
 
@@ -15,6 +16,28 @@ if [ -x /opt/frostbyte/env/bin/conda-unpack ]; then
     # the bundled interpreter so it always runs.
     /opt/frostbyte/env/bin/python /opt/frostbyte/env/bin/conda-unpack \
         || echo "frostbyte: conda-unpack failed; env paths may be unrelocated" >&2
+fi
+
+# /opt/frostbyte/app is root-owned, so the desktop user's Python can never write
+# __pycache__ there: without this, every launch re-parses the 34k-line GUI
+# (about half a second) and every chart subprocess re-parses its product
+# modules (0.1 to 0.6 s more, on every rota tick). The package holds no .pyc
+# (git archive leaves them out), so this is the only place they can be made.
+# Same interpreter the launcher runs, so the cache tag matches; -E so a root
+# shell's PYTHONPYCACHEPREFIX cannot send the files somewhere the launcher
+# will not look. The parallel pass needs
+# working process pools (a bare chroot may not have them), so a failure is
+# retried serially; files already written are skipped as up to date.
+#
+# An optimization, never a reason to fail the install: whatever is left
+# uncompiled runs exactly as it did before this step existed. prerm removes
+# what this writes, since dpkg does not know about it.
+if [ -x /opt/frostbyte/env/bin/python ]; then
+    /opt/frostbyte/env/bin/python -E -s -m compileall -q -j0 /opt/frostbyte/app \
+        >/dev/null 2>&1 \
+        || /opt/frostbyte/env/bin/python -E -s -m compileall -q /opt/frostbyte/app \
+        >/dev/null 2>&1 \
+        || echo "frostbyte: byte-compiling the app failed; it will start slower" >&2
 fi
 
 chmod 0755 /opt/frostbyte/frostbyte 2>/dev/null || true

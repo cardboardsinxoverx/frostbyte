@@ -14,3 +14,28 @@
 # make_radio_guide.py produces and what stays in step with the products.
 GUIDES/.restyled-v2-backup export-ignore
 GUIDES/.restyled-v2-backup/** export-ignore
+
+# The test suite and its configuration. Tests run from a checkout (CI and the
+# dev box), never from an install: 130-odd test_*.py modules and check scripts
+# rode along into every .deb and .exe. Nothing the app runs imports or launches
+# one -- test_packaging.py checks that against the GUI's SCRIPT_FILES and every
+# module those reach, so a product named test_*.py would fail the suite rather
+# than vanish from the installers.
+test_*.py export-ignore
+conftest.py export-ignore
+pytest.ini export-ignore
+ruff.toml export-ignore
+
+# Build inputs. The vendored wheels are pip-installed into the bundled env at
+# build time (see the workflows); a second copy inside app/ is 14 MB of nothing.
+packaging/wheels/** export-ignore
+
+# Dev-box leftovers: a front-detector before/after dump, and the cron
+# collectors/watchers that run against the dev checkout with its caches.
+# watch_locations.sh is NOT here -- the Location watches dialog installs an
+# hourly cron entry that runs it (ManageWatchesDialog), so it has to ship.
+cmp.json export-ignore
+collect_fbyt_verify.sh export-ignore
+collect_severe_verify.sh export-ignore
+watch_adeck.sh export-ignore
+watch_wpac.sh export-ignore

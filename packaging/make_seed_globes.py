@@ -19,11 +19,21 @@ the status line for as long as it is on screen (see _seed_globe_path and the
 "shipped sample" notice). The page's own header carries the valid time it was
 built for, so a seeded map is self-dating on its face as well.
 
-SMALL ON PURPOSE. The relief is the bulk of a globe page -- 4.1 MB of base64
-at the shipping resolution -- and a map that lives for two minutes does not
-need 6 km terrain. FB_RELIEF_PX drops the seed to the 2048x1024 base, which
-costs about a third of a megabyte and looks right at the zoom a landing view
-opens at. The live rebuild brings the full-resolution ground with it.
+WHAT A SEED WEIGHS. About 24 MB for the meso page and 22 MB for the storm
+globe (measured on the September 2026 bake), so some 45 MB of every
+installer. The terrain is NOT the bulk any more. A map that lives for two
+minutes does not need 6 km terrain, so FB_RELIEF_PX (RELIEF_PX below) drops
+the seed's relief to the 2048x1024 base -- about half a megabyte of base64
+instead of the 4.1 MB the shipping resolution costs -- and the live rebuild
+brings the full-resolution ground with it. Turning that knob further moves
+next to nothing. The weight is what every live page carries too:
+  * the vector layers, inlined at full 10m fidelity -- borders, coastlines,
+    roads, counties, rivers, lakes and cities, about 16 MB together;
+  * the data payload with its baked overlays, about 7 MB on the meso page
+    and 5 MB on the storm globe.
+There is no seed-only switch for either, so the size is accepted as it is.
+A smaller seed would need a lower-fidelity copy of the vector layers made
+just for it.
 
 USAGE (from the repo root, in the dev env):
 
@@ -51,7 +61,7 @@ SEED = os.path.join(REPO, "seed", "globe")
 # turns a blank first launch into a drawn one.
 MESO_PRODUCT = "wind300"
 
-# The seed's terrain. See the module docstring: a third of a megabyte instead
+# The seed's terrain. See the module docstring: about half a megabyte instead
 # of four, for a map that is replaced within the minute.
 RELIEF_PX = "2048x1024"
 

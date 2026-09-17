@@ -80,6 +80,34 @@ def _runtime_line():
         return ""
 
 
+# Who the app is to a Linux desktop. Left unset, Qt names the application after
+# argv[0], so the window class was "frostbyte_gui.py": GNOME could not tie the
+# window to frostbyte.desktop (generic icon in the dock, "Add to Favorites"
+# pinning the wrong thing) and Qt's per-app folders came out as
+# ~/.local/share/frostbyte_gui.py. The X11 window class is the application name
+# and the Wayland app id is the desktop file name, so both are set, and
+# packaging/linux/frostbyte.desktop's StartupWMClass has to match APP_NAME
+# (test_packaging.py holds the two together).
+APP_NAME = "FrostByte"
+DESKTOP_FILE_NAME = "frostbyte"
+
+
+def set_app_identity():
+    """Name the application for the desktop before any window exists.
+
+    Not on Windows: taskbar grouping there is the AppUserModelID set in
+    begin(), and Qt's per-app cache folder would be
+    %LOCALAPPDATA%\\FrostByte\\cache -- inside the per-user install directory.
+    """
+    if os.name == "nt":
+        return
+    try:
+        QApplication.setApplicationName(APP_NAME)
+        QApplication.setDesktopFileName(DESKTOP_FILE_NAME)
+    except Exception:
+        pass       # cosmetic; never a reason to lose the boot window
+
+
 def app_icon():
     """The FrostByte icon at every generated size (empty QIcon if absent)."""
     ic = QIcon()
@@ -347,6 +375,9 @@ def begin(argv=None):
                     "FrostByte.WeatherLauncher")
             except Exception:
                 pass
+        # Before the QApplication, as Qt recommends; the window class is read
+        # when the first window is created, which is the BootWindow below.
+        set_app_identity()
         app = QApplication.instance() or QApplication(argv)
         app.setWindowIcon(app_icon())
         win = BootWindow()

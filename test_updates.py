@@ -19,6 +19,7 @@ Nothing here touches the network: urlopen is replaced with a canned payload, so
 these run offline and cannot be flaked by GitHub rate limiting.
 """
 import json
+import os
 import urllib.error
 
 import pytest
@@ -44,11 +45,23 @@ class _FakeResponse:
         return False
 
 
-def _release(tag, draft=False, prerelease=False):
+def _asset(name, state="uploaded"):
+    return {"name": name, "state": state}
+
+
+def _both_installers(tag):
+    """The assets a release has once both installer workflows have run."""
+    ver = tag.lstrip("vV")
+    return [_asset(f"FrostByte-{ver}-Setup.exe"),
+            _asset(f"frostbyte_{ver}_amd64.deb")]
+
+
+def _release(tag, draft=False, prerelease=False, assets=None):
     return {"tag_name": tag,
             "html_url": f"https://example.invalid/releases/{tag}",
             "draft": draft,
-            "prerelease": prerelease}
+            "prerelease": prerelease,
+            "assets": _both_installers(tag) if assets is None else assets}
 
 
 def _no_requests(req, timeout=None):
@@ -111,6 +124,89 @@ def test_empty_release_list_stays_quiet(api):
 def test_leading_v_is_stripped_for_display(api):
     api([_release("v1.0.0")])
     assert fb_updates.check(current="0.3.6", repo=REPO)["version"] == "1.0.0"
+
+
+# --- a release has to carry this OS's installer ---------------------------
+#
+# v0.4.0 was published with only the .exe, and a .deb user was told it was
+# available and sent to a page with nothing for them. The release that counts
+# is the highest one with an installer for the OS doing the asking.
+
+def test_linux_passes_over_a_release_with_no_deb(api):
+    api([_release("v0.4.0", assets=[_asset("FrostByte-0.4.0-Setup.exe")]),
+         _release("v0.3.9")])
+    found = fb_updates.check(current="0.3.6", repo=REPO, platform="linux")
+    assert found == {"version": "0.3.9",
+                     "url": "https://example.invalid/releases/v0.3.9"}
+
+
+def test_windows_passes_over_a_release_with_no_exe(api):
+    api([_release("v0.4.1", assets=[_asset("frostbyte_0.4.1_amd64.deb")]),
+         _release("v0.4.0")])
+    found = fb_updates.check(current="0.3.6", repo=REPO, platform="win32")
+    assert found["version"] == "0.4.0"
+
+
+def test_only_the_other_os_installer_stays_quiet(api):
+    api([_release("v0.4.0", assets=[_asset("FrostByte-0.4.0-Setup.exe")])])
+    assert fb_updates.check(current="0.3.8", repo=REPO, platform="linux") is None
+
+
+def test_release_with_no_assets_is_not_announced(api):
+    api([_release("v0.4.0", assets=[])])
+    assert fb_updates.check(current="0.3.8", repo=REPO, platform="win32") is None
+
+
+def test_an_installer_still_uploading_does_not_count(api):
+    """The release goes public before a near-gigabyte .exe finishes landing."""
+    api([_release("v0.4.0",
+                  assets=[_asset("FrostByte-0.4.0-Setup.exe", state="open")])])
+    assert fb_updates.check(current="0.3.8", repo=REPO, platform="win32") is None
+
+
+def test_an_os_with_no_installer_takes_any_release(api):
+    """Nothing is built for a Mac, so no asset can be required there."""
+    api([_release("v0.4.0", assets=[])])
+    found = fb_updates.check(current="0.3.8", repo=REPO, platform="darwin")
+    assert found["version"] == "0.4.0"
+
+
+def test_default_platform_is_the_running_one(api, monkeypatch):
+    """The GUI calls check() with no platform; it must still filter."""
+    monkeypatch.setattr(fb_updates.sys, "platform", "linux")
+    api([_release("v0.4.0", assets=[_asset("FrostByte-0.4.0-Setup.exe")])])
+    assert fb_updates.check(current="0.3.8", repo=REPO) is None
+
+
+@pytest.mark.parametrize("platform,suffix", [
+    ("linux", "_amd64.deb"),
+    ("win32", "-Setup.exe"),
+    ("darwin", None),
+])
+def test_installer_suffix_per_platform(platform, suffix):
+    assert fb_updates.installer_suffix(platform) == suffix
+
+
+@pytest.mark.parametrize("path,platform", [
+    (".github/workflows/build-linux.yml", "linux"),
+    (".github/workflows/build-windows.yml", "win32"),
+])
+def test_suffix_matches_what_the_workflow_uploads(path, platform):
+    """Renaming an installer in a workflow would silently make every release
+    look like it has nothing for that OS; this holds the two together."""
+    yaml = pytest.importorskip("yaml")
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, *path.split("/")), encoding="utf-8") as fh:
+        workflow = yaml.safe_load(fh)
+    globs = [s["with"]["files"]
+             for job in workflow["jobs"].values() for s in job["steps"]
+             if str(s.get("uses", "")).startswith("softprops/action-gh-release")]
+    assert globs, f"{path} publishes nothing"
+    suffix = fb_updates.installer_suffix(platform)
+    for pattern in globs:
+        assert pattern.endswith(suffix), (
+            f"{path} uploads {pattern!r}, which fb_updates would not recognize "
+            f"as the {platform} installer (*{suffix})")
 
 
 # --- the quiet paths ------------------------------------------------------
