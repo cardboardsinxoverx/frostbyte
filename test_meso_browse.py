@@ -25,11 +25,13 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QLabel        # noqa: E402
-
 import pytest                                           # noqa: E402
 
+# frostbyte_gui BEFORE any QApplication exists: QtWebEngine refuses to load
+# once one does (see conftest.py). Importing it builds no window.
+import frostbyte_gui                                    # noqa: E402
 import fb_mapwin                                        # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel        # noqa: E402
 
 app = QApplication.instance() or QApplication(["frostbyte-tests"])
 
@@ -172,3 +174,75 @@ def test_chart_in_products_still_takes_the_product_the_status_offered(conus):
     _button(conus, "wind300").click()           # the status moves on
     conus._chart_in_products()
     assert conus._owner.armed == ["shear6", "wind300"]
+
+
+# --- the viewer signature: reload or payload swap --------------------------
+def _armed(owner, path):
+    """A panel whose pane has loaded `path` and answered the FB_LOAD probe
+    — the state every product switch after the first one starts from."""
+    p = _panel(owner)
+    assert p.show_globe(path)
+    assert owner.web.urls == [path], "the first show must be a page load"
+    p._globe_load_done(True)
+    assert p._globe_web_ready and p._globe_sig
+    owner.web._page.scripts.clear()
+    return p
+
+
+def test_a_product_switch_swaps_the_payload_whatever_the_title_says(
+        tmp_path):
+    """fb_web_assets.bake stamps each product's name into <title>. Two
+    products off one viewer are still one viewer, so the switch is a
+    payload swap: no page load, the camera stays."""
+    jet = _page_file(tmp_path, "global_300mb.html",
+                     title="FrostByte — Global 300 mb Wind")
+    rh = _page_file(tmp_path, "global_rh500.html",
+                    title="FrostByte — Global 500 mb Relative Humidity",
+                    blob='{"meta":{"rh":1},"tiles":[]}')
+    assert fb_mapwin.MesoPanel._viewer_sig(jet) == \
+        fb_mapwin.MesoPanel._viewer_sig(rh)
+    owner = _Owner()
+    p = _armed(owner, jet)
+    assert p.show_globe(rh)
+    assert owner.web.urls == [jet], "a product switch reloaded the page"
+    assert any(s.startswith('window.FB_LOAD && window.FB_LOAD({"meta":{"rh"')
+               for s in owner.web._page.scripts), "the payload never went in"
+
+
+def test_a_newer_viewer_is_still_loaded_not_swapped_into(tmp_path):
+    old = _page_file(tmp_path, "global_300mb.html", title="A",
+                     viewer="function draw(){/* v1 */}")
+    new = _page_file(tmp_path, "global_mslp.html", title="B",
+                     viewer="function draw(){/* v2 */}")
+    owner = _Owner()
+    p = _armed(owner, old)
+    assert p.show_globe(new)
+    assert owner.web.urls == [old, new]
+
+
+def test_the_shipped_sample_is_left_by_a_page_load(tmp_path, monkeypatch):
+    """The seed's relief is shrunk on purpose, and a swap keeps the page's
+    ground — so the first live page replaces a seed by loading."""
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    seed = _page_file(seed_dir, "global_300mb.html", title="seed")
+    live = _page_file(tmp_path, "global_300mb.html", title="live")
+    other = _page_file(tmp_path, "global_rh500.html", title="rh")
+    owner = _Owner()
+    owner.is_seed_globe = lambda path: os.path.dirname(
+        os.path.abspath(path)) == str(seed_dir)
+    p = _armed(owner, seed)
+    assert p.show_globe(live)
+    assert owner.web.urls == [seed, live], "live data went into the seed page"
+    p._globe_load_done(True)
+    assert p.show_globe(other)
+    assert owner.web.urls == [seed, live], "live to live must still swap"
+
+
+def test_the_storm_globe_signature_ignores_the_title_too(tmp_path):
+    a = _page_file(tmp_path, "a.html", title="FrostByte — storms at 12Z")
+    b = _page_file(tmp_path, "b.html", title="FrostByte — storms at 18Z")
+    c = _page_file(tmp_path, "c.html", title="x", viewer="var RACK=[1];")
+    sig = frostbyte_gui.StormGlobeWindow._viewer_sig
+    assert sig(a) == sig(b)
+    assert sig(a) != sig(c)

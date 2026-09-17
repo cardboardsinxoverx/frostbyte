@@ -2466,16 +2466,21 @@ def test_a_page_from_a_newer_viewer_is_loaded_not_swapped_into(
     blob = '{"meta":{"title":"x"},"tiles":[]}'
     tag = '<script type="application/json" id="fb-data">'
 
-    def bake(viewer_js):
-        return ("<html><script>" + viewer_js + "</script>"
+    def bake(viewer_js, title):
+        # Each page wears its own product's <title>, the way
+        # fb_web_assets.bake stamps it: the title is not part of the viewer.
+        return ("<html><head><title>FrostByte — " + title + "</title></head>"
+                "<script>" + viewer_js + "</script>"
                 + tag + blob + "</script></html>")
 
     old = tmp_path / "global_300mb.html"
-    old.write_text(bake("function draw(){/* v1 */}"))
+    old.write_text(bake("function draw(){/* v1 */}", "Global 300 mb Wind"))
     same = tmp_path / "global_vort500.html"       # same viewer, other product
-    same.write_text(bake("function draw(){/* v1 */}"))
+    same.write_text(bake("function draw(){/* v1 */}",
+                         "Global 500 mb Vorticity"))
     newer = tmp_path / "global_mslp.html"         # viewer changed underneath
-    newer.write_text(bake("function draw(){/* v2, station models */}"))
+    newer.write_text(bake("function draw(){/* v2, station models */}",
+                          "Global Surface Analysis"))
 
     web = _SwapWeb()
     monkeypatch.setattr(owner(), "_mapwin_web_view", lambda: web,

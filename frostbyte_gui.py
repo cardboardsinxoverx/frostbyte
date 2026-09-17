@@ -4970,19 +4970,29 @@ class StormGlobeWindow(QWidget, PopsOut):
         return html[:i] + html[j:], html[i:j].strip()
 
     @classmethod
+    def _viewer_hash(cls, viewer):
+        """The signature of a viewer half, with its <title> blanked --
+        MesoPanel._viewer_hash's twin. The title is stamped from the
+        payload's meta.title at bake time, so it is data about the weather,
+        not drawing code, and a page naming a different storm or product is
+        still the same viewer."""
+        import hashlib
+        viewer = _VIEWER_TITLE_RE.sub("<title></title>", viewer, count=1)
+        return hashlib.blake2b(viewer.encode("utf-8", "replace"),
+                               digest_size=16).hexdigest()
+
+    @classmethod
     def _viewer_sig(cls, path):
         """Fingerprint of the VIEWER a built page carries -- the file with
         its payload cut out, so two pages of the same vintage match however
         different their weather is. None when the page cannot be read or has
         no payload tag."""
-        import hashlib
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 viewer, _blob = cls._split_baked(fh.read())
         except (OSError, ValueError):
             return None
-        return hashlib.blake2b(viewer.encode("utf-8", "replace"),
-                               digest_size=16).hexdigest()
+        return cls._viewer_hash(viewer)
 
     def _swap_payload(self, path):
         """Hand the page's payload to the loaded viewer through FB_LOAD.
@@ -5015,10 +5025,7 @@ class StormGlobeWindow(QWidget, PopsOut):
         if not blob.startswith("{"):
             return False
         if self._sig is not None:
-            import hashlib
-            sig = hashlib.blake2b(viewer.encode("utf-8", "replace"),
-                                  digest_size=16).hexdigest()
-            if sig != self._sig:
+            if self._viewer_hash(viewer) != self._sig:
                 return False       # newer/older viewer -- load it, don't swap
         try:
             run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")

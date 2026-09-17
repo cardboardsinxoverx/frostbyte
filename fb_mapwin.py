@@ -2797,6 +2797,7 @@ class MesoPanel(QWidget):
         self._push_globe_overlay_layers()
 
     _DATA_TAG = '<script type="application/json" id="fb-data">'
+    _TITLE_RE = re.compile(r"<title>.*?</title>", re.I | re.S)
 
     @classmethod
     def _split_baked(cls, html):
@@ -2808,19 +2809,32 @@ class MesoPanel(QWidget):
         return html[:i] + html[j:], html[i:j].strip()
 
     @classmethod
+    def _viewer_hash(cls, viewer):
+        """The signature of a viewer half, with its <title> blanked.
+
+        fb_web_assets.bake stamps each product's own name into <title>
+        ("FrostByte — Global 500 mb Relative Humidity"), so hashing the
+        title made every product a different viewer: _swap_payload refused
+        every product switch and the pane reloaded the whole 25-30 MB page
+        each click, losing the camera. The title is data about the payload,
+        not drawing code."""
+        import hashlib
+        viewer = cls._TITLE_RE.sub("<title></title>", viewer, count=1)
+        return hashlib.blake2b(viewer.encode("utf-8", "replace"),
+                               digest_size=16).hexdigest()
+
+    @classmethod
     def _viewer_sig(cls, path):
         """Fingerprint of the VIEWER a built page carries — the file with its
         payload cut out, so two pages of the same vintage match however
-        different their weather is. None when the page cannot be read or has
-        no payload tag."""
-        import hashlib
+        different their weather is (or whatever product their title names).
+        None when the page cannot be read or has no payload tag."""
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 viewer, _blob = cls._split_baked(fh.read())
         except (OSError, ValueError):
             return None
-        return hashlib.blake2b(viewer.encode("utf-8", "replace"),
-                               digest_size=16).hexdigest()
+        return cls._viewer_hash(viewer)
 
     def _swap_payload(self, path):
         """Hand a built page's payload to the ALREADY LOADED viewer via
@@ -2841,8 +2855,19 @@ class MesoPanel(QWidget):
         stayed invisible for a whole session against freshly built pages
         that carried them: the pane had landed on a page baked before the
         viewer changed. Falling through to setUrl/reload here costs one page
-        load, once, the first time a newer viewer shows up."""
+        load, once, the first time a newer viewer shows up.
+
+        REFUSES TO SWAP OUT OF THE SHIPPED SAMPLE, for the same kind of
+        reason. The seed pages carry a deliberately shrunken relief
+        (packaging/make_seed_globes.py), and a swap keeps the page's ground:
+        the viewer decodes the relief once and never again, so the first
+        live build poured into a seed page would wear the seed's coarse
+        terrain for the rest of the session. One page load, once per first
+        launch, brings the live page's full-resolution ground with it."""
         if not self._globe_web_ready or self._globe_web is None:
+            return False
+        seed = getattr(self._owner, "is_seed_globe", None)
+        if callable(seed) and seed(self._globe_path) and not seed(path):
             return False
         page = getattr(self._globe_web, "page", None)
         page = page() if callable(page) else None
@@ -2859,10 +2884,7 @@ class MesoPanel(QWidget):
         if not blob.startswith("{"):
             return False
         if self._globe_sig is not None:
-            import hashlib
-            sig = hashlib.blake2b(viewer.encode("utf-8", "replace"),
-                                  digest_size=16).hexdigest()
-            if sig != self._globe_sig:
+            if self._viewer_hash(viewer) != self._globe_sig:
                 return False       # newer/older viewer — load it, don't swap
         try:
             run("window.FB_LOAD && window.FB_LOAD(" + blob + ");")
