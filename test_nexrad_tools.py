@@ -126,6 +126,118 @@ def test_save_loop_writes_a_gif_and_a_zip(tmp_path):
                         datetime(2026, 9, 17, 0, 23)) == "kvwx_n0b_24f_20260917_0023.gif"
 
 
+def _scans(tmp_path, n, size=(64, 48)):
+    """`n` distinct frames: a moving block over a fixed background, so the
+    writer has real deltas to crop."""
+    from PIL import Image, ImageDraw
+    out = []
+    for i in range(n):
+        im = Image.new("RGB", size, (10, 20, 40))
+        d = ImageDraw.Draw(im)
+        d.rectangle([4 + 3 * (i % 12), 8, 20 + 3 * (i % 12), 30],
+                    fill=(230, 40 + 20 * (i % 8), 30))
+        d.line([0, size[1] - 3, size[0], size[1] - 3], fill=(0, 190, 255))
+        p = tmp_path / f"scan{i:03d}.png"
+        im.save(p)
+        out.append(str(p))
+    return out
+
+
+def test_the_gif_is_the_loop_frame_for_frame(tmp_path):
+    """Every frame decodes to its scan on the shared palette, the newest is
+    held four times as long, and it loops forever."""
+    import numpy as np
+    from PIL import Image, ImageSequence
+    paths = _scans(tmp_path, 9)
+    gif = nt.save_loop(paths, str(tmp_path / "loop.gif"), "gif", fps=5)
+    with Image.open(gif) as im:
+        assert im.n_frames == 9 and im.info.get("loop") == 0
+        got, durations = [], []
+        for f in ImageSequence.Iterator(im):
+            got.append(np.asarray(f.convert("RGB")).astype(int))
+            durations.append(f.info.get("duration"))
+    assert durations == [200] * 8 + [800]
+    for frame, p in zip(got, paths):
+        src = np.asarray(Image.open(p).convert("RGB")).astype(int)
+        assert np.abs(frame - src).max() <= 24
+
+
+def test_the_gif_holds_one_scan_at_a_time(monkeypatch, tmp_path):
+    """The whole loop used to be quantized into a list and handed to
+    Pillow, which keeps its own copy of every frame until the last: ~0.56 GB
+    inside the GUI process for a 200-scan save. Now at most the frame being
+    written and the one before it are alive."""
+    import weakref
+    from PIL import Image
+    live = {"now": 0, "max": 0}
+    real = Image.Image.quantize
+
+    def gone():
+        live["now"] -= 1
+
+    def counted(self, *a, **k):
+        out = real(self, *a, **k)
+        if k.get("palette") is not None:          # a frame, not the palette
+            live["now"] += 1
+            live["max"] = max(live["max"], live["now"])
+            weakref.finalize(out, gone)
+        return out
+    monkeypatch.setattr(Image.Image, "quantize", counted)
+    nt.save_loop(_scans(tmp_path, 30), str(tmp_path / "loop.gif"), "gif")
+    assert live["max"] <= 2, live
+
+
+def test_a_failed_write_leaves_no_part_file(monkeypatch, tmp_path):
+    """A full disk, a locked file or an encoder error used to leave a
+    20-60 MB .gif.part in the reader's output folder, with nothing to sweep
+    it. The status line said the OS's own words."""
+    import errno
+    paths = _scans(tmp_path, 10)
+    out = tmp_path / "out" / "loop.gif"
+
+    def full(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(nt.os, "replace", full)
+    for kind in ("gif", "zip"):
+        with pytest.raises(OSError) as e:
+            nt.save_loop(paths, str(out.with_suffix("." + kind)), kind)
+        assert os.listdir(out.parent) == [], kind
+        assert nt.save_error_text(e.value) == "save failed — the disk is full"
+    monkeypatch.undo()
+
+    # a scan that cannot be read partway through the loop (not one of the
+    # four the palette is sampled from, so the GIF is already being written)
+    (tmp_path / "scan004.png").write_bytes(b"not a png")
+    with pytest.raises(Exception):
+        nt.save_loop(paths, str(out), "gif")
+    assert os.listdir(out.parent) == []
+
+
+def test_a_locked_target_takes_the_next_free_name(monkeypatch, tmp_path):
+    """Saving twice before a new scan lands gives the same name, and on
+    Windows a GIF still open in a viewer (or being uploaded by OneDrive)
+    refuses the rename. The loop lands beside it instead of failing."""
+    paths = _scans(tmp_path, 3)
+    out = str(tmp_path / "kvwx_n0b_3f_20260917_0023.gif")
+    real = os.replace
+    locked = {out}
+
+    def replace(src, dst):
+        if dst in locked:
+            raise PermissionError(13, "The process cannot access the file "
+                                      "because it is being used by another "
+                                      "process")
+        return real(src, dst)
+    monkeypatch.setattr(nt.os, "replace", replace)
+    got = nt.save_loop(paths, out, "gif")
+    assert got == out[:-4] + "_2.gif" and os.path.exists(got)
+    got = nt.save_loop(paths, out, "gif")
+    assert got == out[:-4] + "_3.gif"
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".part")]
+    assert "open in another program" in nt.save_error_text(
+        PermissionError(13, "denied"))
+
+
 _kept = []
 
 

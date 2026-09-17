@@ -33250,7 +33250,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
 
         def _done(got):
             if isinstance(got, Exception):
-                viewer.set_status(f"save failed — {got}")
+                logging.warning("NEXRAD loop save failed (%s): %s", out, got)
+                viewer.set_status(nexrad_tools.save_error_text(got))
                 return
             viewer.set_status(f"saved {os.path.basename(got)}")
             box = QMessageBox(self)
