@@ -4752,7 +4752,7 @@ class StormGlobeWindow(QWidget, PopsOut):
     def _keep_clicked(self):
         """Promote the globe out of the preview scratch and into the tree."""
         if keep_to_output(self._owner, self._path,
-                          self.status.setText) is None:
+                          self._status.setText) is None:
             return
         self._kept = True
         self._sync_keep()
