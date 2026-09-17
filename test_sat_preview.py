@@ -1992,3 +1992,72 @@ def test_the_whole_conus_scan_gets_the_pyramids_deepest_level():
 
     # 2500 px of scan under a 1300 px panel, against 1250 before.
     assert sector_map._SLIDER_BLOCK_TILES >= 16
+
+
+def test_a_new_scan_costs_one_frame_not_the_loop(monkeypatch):
+    """The auto-refresh hands the loop the frames it already holds; only the
+    slot nobody has yet is fetched. A fallback frame is fetched again, since
+    the product may have rendered since."""
+    calls = []
+
+    def _fetch(sat, ext, w, h, product=None, ts_override=None, **k):
+        calls.append(ts_override)
+        t = ts_override
+        return ("new", f"{t[:4]}-{t[4:6]}-{t[6:8]} {t[8:10]}:{t[10:12]} UTC")
+
+    monkeypatch.setattr(sector_map, "_slider_product_for",
+                        lambda s, p: ("band_13", "IR", None))
+    monkeypatch.setattr(sector_map, "_slider_pick_sector",
+                        lambda *a, **k: ("conus", 1.0))
+    monkeypatch.setattr(sector_map, "_slider_slots", lambda *a, **k: [
+        "20260916203117", "20260916202617", "20260916202117",
+        "20260916201617"])
+    monkeypatch.setattr(sector_map, "fetch_slider_map", _fetch)
+    held = [("held", "2026-09-16 20:16 UTC", "IR", None),  # pushed off the end
+            ("held", "2026-09-16 20:21 UTC", "IR", "Visible"),  # a fallback
+            ("held", "2026-09-16 20:26 UTC", "IR", None)]
+    out = sector_map.fetch_map_imagery_loop(
+        "goes-19", [0, 1, 0, 1], 10, 10, "14", num_frames=3, reuse=held,
+        progress=lambda *a: None)
+    assert sorted(calls) == ["20260916202117", "20260916203117"]
+    assert [f[0] for f in out] == ["new", "held", "new"]
+
+
+def test_a_new_mrms_scan_joins_the_radar_loop(monkeypatch):
+    """The radar map's refresh adds the newest scan to the loop that is up
+    instead of draping it alone, and reuses the frames it already drew."""
+    import types
+    import radar_mrms
+
+    grids = [(None, None, "rgba", f"2026-09-16 20:{m:02d} UTC")
+             for m in (30, 32, 34)]
+
+    def _frames(ext, n_frames, product, domain, on_frame, keep_going):
+        on_frame(*grids[-1])
+        return grids
+
+    monkeypatch.setattr(radar_mrms, "domain_for_extent", lambda e: "")
+    monkeypatch.setattr(radar_mrms, "panel_frames", _frames)
+    resampled = []
+    monkeypatch.setattr(sector_map, "resample_rgba_to_extent",
+                        lambda rgba, lo, la, ext, w, h:
+                        resampled.append(1) or np.zeros((4, 4, 4), np.uint8))
+    emitted = []
+    fake = types.SimpleNamespace(
+        _alive=True, _img_token=7,
+        _MRMS_PANEL_PRODUCT=sector_map.RadarMapDialog._MRMS_PANEL_PRODUCT,
+        _emit_imagery=lambda out, cap, tok: emitted.append(out))
+    label = radar_mrms.PRODUCT_TITLE.get(fake._MRMS_PANEL_PRODUCT,
+                                         "Reflectivity")
+    ident = f"NOAA MRMS CONUS · {label}"
+    prior = {(ident, ts): ("pairs", "cap", (ident, ts, ""))
+             for ts in ("2026-09-16 20:28 UTC", "2026-09-16 20:30 UTC",
+                        "2026-09-16 20:32 UTC")}
+    loop = sector_map.RadarMapDialog._mrms_loop(
+        fake, "main", [0, 1, 0, 1], 4, 4, 3, "", 7, prior=prior)
+
+    assert len(resampled) == 1                    # only the new scan is drawn
+    assert [sector_map._anim_frame_ts(f) for f in emitted[0]] == [
+        "2026-09-16 20:30 UTC", "2026-09-16 20:32 UTC", "2026-09-16 20:34 UTC"]
+    assert [sector_map._anim_frame_ts(f) for f in loop] == [
+        "2026-09-16 20:30 UTC", "2026-09-16 20:32 UTC", "2026-09-16 20:34 UTC"]

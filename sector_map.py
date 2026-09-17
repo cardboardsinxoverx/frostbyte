@@ -4562,9 +4562,16 @@ def _slider_fill_gap(rgba, sat_id, extent, out_w, out_h, max_tiles, product,
 
 
 def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
-                           num_frames=6, cache_only=False, progress=None):
+                           num_frames=6, cache_only=False, progress=None,
+                           reuse=()):
     """Fetch recent `num_frames` scan frames for `sat_id` and `product`.
     Returns list of (rgba, ts_str, source_label, unavailable) tuples (oldest to newest).
+
+    `reuse` is frames the caller already holds (this function's own tuples,
+    typically the cache_only pass). A slot one of them already answers is
+    handed back as-is instead of warped again, so a new scan landing costs
+    ONE frame, not the whole loop. Fallback frames (a product that had not
+    rendered yet) are not reused: the slot may have it by now.
 
     The frames are the SLOTS THE SECTOR PUBLISHES, so the loop steps at the
     cadence the instrument really scans this map on: 5 minutes where the CONUS
@@ -4584,10 +4591,17 @@ def fetch_map_imagery_loop(sat_id, extent, out_w, out_h, product=None,
     if not tslist:
         return []
     ts_subset = sorted(tslist[:num_frames])
+    held = {}
+    for f in reuse or ():
+        slot = _slot_of(f[1])
+        if slot and not f[3]:
+            held[slot[:12]] = f
 
     def _one(ts):
         """One slot, or None. A slot the product hasn't rendered yet falls back
         to GeoColor, which is what the caption then says it is."""
+        if str(ts)[:12] in held:
+            return held[str(ts)[:12]]
         got = fetch_slider_map(sat_id, extent, out_w, out_h, product=pid,
                                ts_override=ts, cache_only=cache_only)
         if got is not None:
@@ -4938,15 +4952,19 @@ def fetch_map_imagery_multi(ids, extent, out_w, out_h, product=None,
 
 def fetch_map_imagery_loop_multi(ids, extent, out_w, out_h, product=None,
                                  num_frames=6, cache_only=False,
-                                 progress=None):
+                                 progress=None, reuse=()):
     """fetch_map_imagery_loop with the same geometry blend, frame by frame.
 
     `progress(done, total)` reports the PRIMARY bird's frames only. The
     blend birds behind it are a minority of the wait and counting them
-    would make the number run backwards when a second bird joins."""
+    would make the number run backwards when a second bird joins.
+
+    `reuse` only applies to a single bird: a held composite frame is already
+    blended, and the pass below blends base frames IN PLACE a second time."""
     base = fetch_map_imagery_loop(ids[0], extent, out_w, out_h, product,
                                   num_frames=num_frames, cache_only=cache_only,
-                                  progress=progress)
+                                  progress=progress,
+                                  reuse=reuse if len(ids) == 1 else ())
     if not base or len(ids) < 2:
         return base
     h, w = base[-1][0].shape[:2]         # the grid the frames actually landed on
@@ -7326,6 +7344,11 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # Measured on a 15-degree Southeast box: 4.05 s live against 0.16 s
             # out of the cache, same frame. So: paint the cached frame, hand
             # the player its cached loop, and only then go and see what is new.
+            # Built ONCE per frame and keyed by timestamp; the partial drapes
+            # below re-emit this dict. Seeded from the cached loop, so a
+            # refresh for one new scan keeps every frame already on screen
+            # instead of collapsing to a still and counting back up from 1.
+            built, warm_loop = {}, []
             warm = fetch_map_imagery_multi(ids, ext, out_w, out_h, product,
                                            cache_only=True)
             if warm is not None:
@@ -7340,7 +7363,10 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                 if len(cached) > 1:
                     # Bare, like the still below: MRMS and GLM are network, and
                     # this is the pass that promised not to be.
-                    out = [_frame(*f) for f in cached]
+                    warm_loop = cached
+                    for f in cached:
+                        built[f[1]] = _frame(*f)
+                    out = [built[k] for k in sorted(built)]
                     pairs, cap, strip = out[-1]
                     out[-1] = (pairs, f"{cap}  \u00b7  refreshing\u2026", strip)
                     self._emit_imagery(out, "", token)
@@ -7361,13 +7387,27 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     # screen inside the boot window's ten seconds, and an MRMS
                     # decode plus a GLM pull in front of it would spend that
                     # budget on a frame the loop replaces moments later.
-                    pairs, cap, strip = _frame(*first)
-                    # Say the animation is still coming. Play works off the
-                    # frames that have landed, so pressing it on the still
-                    # looks like a dead button unless the caption owns up.
-                    self._emit_imagery(
-                        [(pairs, f"{cap}  ·  loading the loop…", strip)],
-                        "", token)
+                    if len(built) > 1:
+                        # A loop is already up: the new scan JOINS it, the
+                        # oldest slot drops off the far end, and nothing the
+                        # reader was watching goes away.
+                        if first[1] not in built:
+                            built[first[1]] = _frame(*first)
+                            out = [built[k]
+                                   for k in sorted(built)][-n_frames:]
+                            pairs, cap, strip = out[-1]
+                            out[-1] = (pairs,
+                                       f"{cap}  ·  refreshing…", strip)
+                            self._emit_imagery(out, "", token)
+                    else:
+                        pairs, cap, strip = _frame(*first)
+                        # Say the animation is still coming. Play works off
+                        # the frames that have landed, so pressing it on the
+                        # still looks like a dead button unless the caption
+                        # owns up.
+                        self._emit_imagery(
+                            [(pairs, f"{cap}  ·  loading the loop…", strip)],
+                            "", token)
             # THE LOOP FILLS IN AS IT ARRIVES. n_frames is whatever the
             # player's count combo says -- 48 and 96 are on that menu -- and
             # every one of them is a tile block off CIRA, so this is the
@@ -7383,7 +7423,7 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             # long, and the QImage copy is the expensive half.
             base_cap = (f"{bird} · "
                         f"{preview_product_label(ids[0], product)}")
-            built, last_emit = {}, [0.0]
+            last_emit = [0.0]
 
             def _tick(done_n, total_n, landed):
                 note = f"{base_cap}  ·  loading the loop… {done_n}/{total_n}"
@@ -7409,7 +7449,9 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
                     self._emit_note(note, token)
                     return
                 last_emit[0] = now
-                out = [built[k] for k in sorted(built)]
+                # Trimmed to the loop length: seeded from the cached loop,
+                # `built` can hold the slot the new scan pushed off the end.
+                out = [built[k] for k in sorted(built)][-n_frames:]
                 # Say how far along ON THE FRAME, not only in the note: the
                 # caption the reader sees is whichever frame is showing, so
                 # a count parked in the note alone disappears the moment the
@@ -7422,7 +7464,8 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
 
             raw_loop = fetch_map_imagery_loop_multi(ids, ext, out_w, out_h,
                                                     product, num_frames=n_frames,
-                                                    progress=_tick)
+                                                    progress=_tick,
+                                                    reuse=warm_loop)
             if not raw_loop:
                 # The still may already be up; don't paint over it with an
                 # error the map has just disproved.
@@ -8031,7 +8074,22 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                  <= self._STALE_S)
         if not force and want == getattr(self, "_img_want", None) and fresh:
             return
+        # THE LOOP ON SCREEN, when this fetch is for the same map. A refresh
+        # for one new scan then keeps it: the newest scan joins it instead of
+        # replacing it with a one-frame still, and frames already drawn are
+        # not resampled again. Keyed (ident, valid) off the data bar, so an
+        # MRMS frame never stands in for a RainViewer one at the same minute.
+        prior = {}
+        if (want == getattr(self, "_img_want", None)
+                and getattr(self, "_rv_loop_panel", None) is main):
+            for fr in getattr(self, "_anim_frames", None) or []:
+                ts = _anim_frame_ts(fr)
+                if ts:
+                    prior[(str(fr[2][0]), ts)] = fr
+            if len(prior) < 2:
+                prior = {}
         self._img_want = want
+        self._rv_loop_panel = main
         out_w, out_h = main.width, main.height
 
         region = self._region
@@ -8066,11 +8124,15 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             # the real 1 km composite on its own ~2-minute cadence. Everywhere
             # else (and on any failure) the worldwide RainViewer composite
             # below, which is the only radar there is outside the US anyway.
-            mrms = self._mrms_loop(main, ext, out_w, out_h, n_frames, tail, token)
+            mrms = self._mrms_loop(main, ext, out_w, out_h, n_frames, tail,
+                                   token, prior=prior)
             if mrms:
                 self._fill_insets(token)
                 return mrms
-            mosaics = self._fetch_rv_mosaic_loop(ext, zoom, num_frames=n_frames)
+            rv_ident = "RainViewer Composite"
+            have = {ts for ident, ts in prior if ident == rv_ident}
+            mosaics = self._fetch_rv_mosaic_loop(ext, zoom, num_frames=n_frames,
+                                                 have=have)
             if not mosaics:
                 return ([], "RainViewer returned no recent frames.")
             self._fill_insets(token)
@@ -8081,6 +8143,14 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
                      f"rate ceiling at this width; drill in for the full loop)")
             frames_loop = []
             for lon_c, lat_c, rgba, ts in mosaics:
+                if rgba is None:
+                    # Already on screen (see `have`); the caption is rebuilt
+                    # so the short-loop note matches this fetch.
+                    old = prior[(rv_ident, ts)]
+                    cap = (f"RainViewer composite \u00b7 {ts}{short} \u2014 live echoes "
+                           f"under the sector boxes.{tail}")
+                    frames_loop.append((old[0], cap, old[2]))
+                    continue
                 arr = resample_rgba_to_extent(_recolor_rainviewer(rgba),
                                               lon_c, lat_c, ext, out_w, out_h)
                 if arr is not None:
@@ -8105,7 +8175,8 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
     # watching echoes move.
     _MRMS_PANEL_PRODUCT = "MergedReflectivityQCComposite"
 
-    def _mrms_loop(self, main, ext, out_w, out_h, n_frames, tail, token):
+    def _mrms_loop(self, main, ext, out_w, out_h, n_frames, tail, token,
+                   prior=None):
         """The US frames, drawn from the same NOAA MRMS grids the rendered
         radar products come off. Returns the player's frame list, or [] to send
         the caller to the worldwide composite instead.
@@ -8122,7 +8193,12 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         [] on anything at all going wrong. The worldwide composite covers this
         map too, and a panel with someone else's echoes on it beats a panel
         with an error where the weather should be.
+
+        `prior` is the loop already on screen for this map, keyed (ident,
+        valid) -- see _refresh_imagery. Its frames are reused as they stand,
+        and the newest scan is added to it rather than shown alone.
         """
+        prior = prior or {}
         try:
             import radar_mrms as _rm
         except Exception:
@@ -8138,7 +8214,14 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         def _alive():
             return self._alive and token == getattr(self, "_img_token", 0)
 
+        ident = f"NOAA MRMS {dom_name} · {label}"
+
+        drawn = {}                     # the still, so the loop doesn't redraw it
+
         def _frame(lon_c, lat_c, rgba, ts):
+            old = prior.get((ident, ts)) or drawn.get(ts)
+            if old is not None:
+                return old
             arr = resample_rgba_to_extent(rgba, lon_c, lat_c, ext, out_w, out_h)
             if arr is None:
                 return None
@@ -8147,15 +8230,28 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
             # The strip takes the identity and the scan time only; the caption's
             # tail ("live echoes under the sector boxes", the hazard note) is
             # instruction, not what the picture is.
-            return ([(main, _qimage_from_array(arr))], cap,
-                    (f"NOAA MRMS {dom_name} · {label}", ts,
-                     _res_note(ext, out_w)))
+            drawn[ts] = ([(main, _qimage_from_array(arr))], cap,
+                         (ident, ts, _res_note(ext, out_w)))
+            return drawn[ts]
 
         def _still(lon_c, lat_c, rgba, ts):
             """The newest scan, painted the moment it decodes -- the loop
             behind it takes several more seconds, and this is what the boot
             window is waiting on (see _on_imagery_ready)."""
             got = _frame(lon_c, lat_c, rgba, ts)
+            mine = sorted((fr for (i, _t), fr in prior.items() if i == ident),
+                          key=_anim_frame_ts)
+            if got is not None and len(mine) > 1:
+                # A loop of this map is up: the new scan joins its newest end
+                # and the oldest drops off, so a refresh never collapses the
+                # animation to one frame while the rest are checked.
+                if (ident, ts) in prior or not _alive():
+                    return
+                out = (mine + [got])[-n_frames:]
+                pairs, cap, strip = out[-1]
+                out[-1] = (pairs, f"{cap}  ·  refreshing…", strip)
+                self._emit_imagery(out, "", token)
+                return
             if got is not None and _alive():
                 # Emitted as a ONE-FRAME LOOP rather than as bare pairs: that
                 # is the shape that carries a data bar (see _on_imagery_ready),
@@ -8176,7 +8272,7 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         return frames_loop
 
     @staticmethod
-    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6):
+    def _fetch_rv_mosaic_loop(extent, zoom=4, num_frames=6, have=()):
         """Worker-thread helper: fetch recent `num_frames` RainViewer mosaics covering `extent` at `zoom`.
         Returns list of (lon_centres, lat_centres, rgba, ts_str) or [].
 
@@ -8185,6 +8281,9 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         requests -- nearly four minutes of paced fetching for a map that
         refetches itself every five -- so a wide frame comes back as a short
         loop rather than a long wait. Drilling in buys the frames back.
+
+        A frame whose timestamp is in `have` is already on screen: it comes
+        back as (None, None, None, ts) without a stitch.
         """
         import datetime as _dt
         import numpy as _np
@@ -8200,6 +8299,9 @@ class RadarMapDialog(_MapImageryMixin, _BaseMapDialog):
         for fr in recent:
             ts = _dt.datetime.fromtimestamp(
                 fr.get("time", 0), _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if ts in have:
+                out.append((None, None, None, ts))
+                continue
             try:
                 lon_c, lat_c, rgba = _rw._stitch_tiles(host, fr["path"], extent, zoom)
                 out.append((_np.asarray(lon_c, dtype=float),
