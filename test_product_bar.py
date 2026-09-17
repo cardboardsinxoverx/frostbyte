@@ -549,6 +549,80 @@ def test_the_player_shows_the_hour_and_falls_back_to_the_count():
         "labels shorter than the decoded frames were used anyway"
 
 
+def _wait_loaded(w, seconds=20):
+    import time as _t
+    end = _t.time() + seconds
+    while getattr(w, "_loading", False) and _t.time() < end:
+        app.processEvents()
+        _t.sleep(0.005)
+    app.processEvents()
+
+
+def test_a_long_loop_shows_frame_zero_now_and_decodes_the_rest_off_the_gui_thread(
+        tmp_path):
+    """A fan is 65 to 200 frames of 2600-pixel PNG. load() decoded and
+    smooth-scaled every one of them on the GUI thread, every time the slide
+    was paged to: an 8 to 36 second freeze of the whole app. Frame 0 is on
+    screen when load() returns; the rest arrive as they decode."""
+    from PyQt6.QtGui import QImage
+    n = 24
+    for i in range(n):
+        img = QImage(64, 48, QImage.Format.Format_RGB32)
+        img.fill(0x101010 * (i % 12 + 1))
+        assert img.save(str(tmp_path / f"frame_{i:03d}.png"))
+    (tmp_path / "frame_007.png").write_bytes(b"not a png")   # one bad frame
+    labels = tuple(f"F{3 * i:03d}" for i in range(n))
+
+    class _Owner:
+        pass
+    w = G.AnimPlayer(_Owner())
+    assert w.load(str(tmp_path), fps=10, autoplay=True, labels=labels)
+    decoded = sum(1 for f in w._frames if f is not None)
+    assert decoded == 1, \
+        f"load() decoded {decoded} of {n} frames before returning"
+    assert w.frame_count_label.text() == "F000"
+    assert w.label.pixmap() is not None and not w.label.pixmap().isNull()
+
+    # scrubbing ahead of the decode says so, under the right label
+    w.scrub.setValue(20)
+    assert w.frame_count_label.text() == "F060"
+
+    _wait_loaded(w)
+    assert not w._loading
+    assert len(w._frames) == n - 1 and all(f is not None for f in w._frames), \
+        "the unreadable frame was not dropped, or a frame never arrived"
+    # labels followed their frames past the dropped one
+    assert w._labels[6] == "F018" and w._labels[7] == "F024"
+    assert w.frame_count_label.text() == w._labels[w._idx]
+    # and it plays
+    w.play()
+    before = w._idx
+    w._advance()
+    assert w._idx == (before + 1) % len(w._frames)
+    w.reset()
+
+
+def test_the_player_reads_the_model_pages_proxy_when_it_is_current(tmp_path):
+    """The model page already writes a 1600-pixel JPEG beside each fan frame;
+    decoding that instead of the full PNG is most of the cost gone."""
+    from PyQt6.QtCore import QSize
+    from PyQt6.QtGui import QImage
+    import fb_model_web
+    png = tmp_path / "frame_000.png"
+    img = QImage(80, 60, QImage.Format.Format_RGB32)
+    img.fill(0xFF0000)
+    assert img.save(str(png))
+    got = G.AnimPlayer._decode(str(png), QSize(40, 30))
+    assert got is not None and got.pixelColor(20, 15).red() > 200
+    proxy = QImage(80, 60, QImage.Format.Format_RGB32)
+    proxy.fill(0x0000FF)
+    assert proxy.save(fb_model_web.proxy_path(str(png)), "JPG")
+    assert fb_model_web.has_proxy(str(png))
+    got = G.AnimPlayer._decode(str(png), QSize(40, 30))
+    assert got.pixelColor(20, 15).blue() > 200, "the proxy was not read"
+    assert G.AnimPlayer._decode(str(tmp_path / "gone.png"), QSize(40, 30)) is None
+
+
 def test_save_this_frame_keeps_one_hour_where_it_can_be_found(tmp_path,
                                                              monkeypatch):
     """The downloading half. 💾 Save on the bar above keeps the whole frames

@@ -8211,13 +8211,31 @@ class AnimPlayer(QWidget):
     which for a 13-frame radar loop is tens of megabytes; `reset()` gives it
     all back. The product window calls those as you page onto and off the
     slide, so a deck of twelve results never holds more than one loop decoded.
+
+    AND OFF THE GUI THREAD past the first frame. A fan is 65 to 200 frames of
+    2600-pixel PNG, and decoding and smooth-scaling every one of them inside
+    `load()` froze the whole app for 8 to 36 seconds each time the slide was
+    paged to (see _decode_loop). Frame 0 is on screen at once; the rest land
+    as they decode, and playback steps over the ones still on their way.
     """
+
+    # A decoded frame back from the worker: (load token, index, QImage or
+    # None), and the worker's "that was the last one" (token). Queued across
+    # threads by Qt, so the slots run on the GUI thread.
+    _sig_frame = pyqtSignal(int, int, object)
+    _sig_loaded = pyqtSignal(int)
 
     def __init__(self, owner, parent=None):
         super().__init__(parent)
         self.owner = owner
-        self._frames = []          # display-scaled frames for the current box
+        # display-scaled frames for the current box, one per path — None for
+        # a frame the worker has not delivered yet
+        self._frames = []
         self._paths = []           # source PNGs (full res) for refits
+        self._load_token = 0       # bumped by reset(): a stale worker stops
+        self._loading = False      # the worker is still delivering frames
+        self._failed = set()       # indexes that would not decode
+        self._refit_pending = False
         self._box = QSize(0, 0)
         self._idx = 0
         self._playing = False
@@ -8228,6 +8246,8 @@ class AnimPlayer(QWidget):
         self._labels = ()          # per-frame time labels, or () — see
                                    # anim_frame_labels for when they are ()
         self._refit_token = 0
+        self._sig_frame.connect(self._on_frame_decoded)
+        self._sig_loaded.connect(self._on_frames_loaded)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
@@ -8329,6 +8349,10 @@ class AnimPlayer(QWidget):
         self._timer.stop()
         self._refit_timer.stop()
         self._refit_token += 1          # invalidate any in-flight refit worker
+        self._load_token += 1           # ...and any frames still decoding
+        self._loading = False
+        self._failed = set()
+        self._refit_pending = False
         self._playing = False
         self._frames = []
         self._paths = []
@@ -8338,19 +8362,24 @@ class AnimPlayer(QWidget):
 
     def load(self, frames_dir="", fps=10, mp4="", note="", autoplay=True,
              labels=(), paths=()):
-        """Decode this loop into the player.
+        """Put this loop in the player: frame 0 now, the rest as they decode.
 
         Frames come from the run's own timestamped folder, re-globbed so two
         concurrent loops never share frames — OR from an explicit `paths`
         list, which is how a fan built in pieces is played: its hours live in
-        several folders by then, and only the caller knows the order."""
+        several folders by then, and only the caller knows the order.
+
+        `labels` belong to the frames they were written for, one each: a frame
+        that is missing or will not decode takes its own label with it, so no
+        label slides onto the wrong picture. A list that does not match the
+        frames one for one is not used at all."""
         self.reset()
         self._fps = max(1, int(fps or 10))
         self._mp4 = mp4 or ""
         self._mp4_note = note or ""
         self._dir = frames_dir or ""
         if paths:
-            paths = [p for p in paths if os.path.exists(p)]
+            cand = [str(p) for p in paths]
         else:
             try:
                 names = sorted(n for n in os.listdir(frames_dir)
@@ -8358,28 +8387,31 @@ class AnimPlayer(QWidget):
                                and not n.startswith("_"))
             except OSError:
                 names = []
-            paths = [os.path.join(frames_dir, n) for n in names]
-        if len(paths) < 2:
+            cand = [os.path.join(frames_dir, n) for n in names]
+        labels = tuple(labels or ())
+        paired = len(labels) == len(cand)
+        kept = [(pth, labels[i] if paired else None)
+                for i, pth in enumerate(cand) if os.path.exists(pth)]
+        if len(kept) < 2:
             self.label.clear_source("Animation load failed (frames missing).")
             return False
         box = self._target_box()
-        frames, kept = [], []
-        for p in paths:
-            pix = QPixmap(p)
-            if pix.isNull():
-                continue
-            kept.append(p)
-            frames.append(pix.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                     Qt.TransformationMode.SmoothTransformation))
-        if len(frames) < 2:
+        # FRAME 0 ON THIS THREAD, and only frame 0: it is what the slide
+        # shows the moment it is paged to. The first that decodes, strictly.
+        first = None
+        while kept:
+            first = self._decode(kept[0][0], box)
+            if first is not None:
+                break
+            kept.pop(0)
+        if first is None or len(kept) < 2:
             self.reset()
             self.label.clear_source("Animation load failed (frames unreadable).")
             return False
-        self._frames, self._paths, self._box = frames, kept, box
-        # Labels are indexed against the frames that actually DECODED, so a
-        # corrupt PNG dropped above would slide every label after it onto the
-        # wrong picture. Kept only when nothing was dropped.
-        self._labels = tuple(labels) if len(labels) == len(frames) else ()
+        self._paths = [pth for pth, _l in kept]
+        self._labels = tuple(lab for _p, lab in kept) if paired else ()
+        self._frames = [QPixmap.fromImage(first)] + [None] * (len(kept) - 1)
+        self._box = box
         self._idx = 0
         self.fps_slider.blockSignals(True)
         self.fps_slider.setValue(self._fps)
@@ -8391,9 +8423,100 @@ class AnimPlayer(QWidget):
         self.scrub.blockSignals(False)
         self.mp4_btn.setEnabled(True)
         self._show(0)
+        self._decode_loop(box)
         if autoplay:
             self.play()
         return True
+
+    @staticmethod
+    def _decode(path, box):
+        """`path` as a QImage scaled into `box`, or None when it will not
+        decode. QImage, not QPixmap, so it is safe on a worker thread.
+
+        THE MODEL PAGE'S PROXY when it has one that is current and at least
+        as wide as the frame will be shown: a 1600-pixel JPEG decodes in a
+        fraction of the time of a 2600-pixel PNG and scales to the same
+        picture at any box this pane gets. The full PNG otherwise, and
+        always for 💾 and 🌐 Save, which read `_paths`."""
+        src = str(path)
+        try:
+            import fb_model_web
+            if fb_model_web.has_proxy(src):
+                size = fb_model_web.png_size(src)
+                if size and size[1]:
+                    shown = min(box.width(), box.height() * size[0] / size[1])
+                    if shown <= fb_model_web.PROXY_WIDTH:
+                        src = fb_model_web.proxy_path(src)
+        except Exception:                                     # noqa: BLE001
+            src = str(path)
+        im = QImage(src)
+        if im.isNull() and src != str(path):
+            im = QImage(str(path))
+        if im.isNull():
+            return None
+        return im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+
+    def _decode_loop(self, box):
+        """Frames 1..n on a worker, each handed back as it decodes."""
+        token = self._load_token
+        todo = list(enumerate(self._paths))[1:]
+        self._loading = True
+
+        def _work():
+            for i, pth in todo:
+                if token != self._load_token:
+                    return                      # paged away, or reloaded
+                img = self._decode(pth, box)
+                try:
+                    self._sig_frame.emit(token, i, img)
+                except RuntimeError:
+                    return                      # the player itself is gone
+            try:
+                self._sig_loaded.emit(token)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_frame_decoded(self, token, i, img):
+        if token != self._load_token or not 0 <= i < len(self._frames):
+            return
+        if img is None:
+            self._failed.add(i)
+            return
+        self._frames[i] = QPixmap.fromImage(img)
+        if i == self._idx:
+            self._show(i)
+
+    def _on_frames_loaded(self, token):
+        """The worker is done: drop the frames that would not decode (each
+        with its own label), then catch up on a resize that came meanwhile."""
+        if token != self._load_token:
+            return
+        self._loading = False
+        if self._failed:
+            keep = [i for i in range(len(self._frames)) if i not in self._failed]
+            cur = self._idx
+            self._idx = max(0, sum(1 for i in keep if i < cur))
+            if self._labels:
+                self._labels = tuple(self._labels[i] for i in keep)
+            self._frames = [self._frames[i] for i in keep]
+            self._paths = [self._paths[i] for i in keep]
+            self._failed = set()
+            if len(self._frames) < 2:
+                self.reset()
+                self.label.clear_source(
+                    "Animation load failed (frames unreadable).")
+                return
+            self.scrub.blockSignals(True)
+            self.scrub.setRange(0, len(self._frames) - 1)
+            self.scrub.setValue(min(self._idx, len(self._frames) - 1))
+            self.scrub.blockSignals(False)
+            self._show(self._idx)
+        if self._refit_pending:
+            self._refit_pending = False
+            self._refit()
 
     def _target_box(self):
         """Box the frames should fill: the player's own label. Falls back to
@@ -8417,6 +8540,14 @@ class AnimPlayer(QWidget):
         self._idx = i
         pix = self._frames[i]
         lab = self.label
+        if pix is None:
+            # Still decoding. Say so rather than leave the last picture up
+            # under this frame's label; it is shown the moment it lands.
+            lab.clear_source(f"Loading {self.frame_label(i)}…")
+            self.frame_count_label.setText(self.frame_label(i))
+            self.frame_count_label.setToolTip(
+                f"frame {i + 1} of {len(self._frames)}")
+            return
         # Never clip: if the cached scale outsizes the pane (load-time estimate
         # was generous, or the window shrank), squeeze the displayed copy while
         # the debounced refit rebuilds the cache at the proper size.
@@ -8432,13 +8563,25 @@ class AnimPlayer(QWidget):
         if not self._playing or not self._frames:
             self.pause()
             return
-        nxt = self._idx + 1
-        if nxt >= len(self._frames):
-            if self.loop_check.isChecked():
-                nxt = 0
-            else:
-                self.pause()
-                return
+        n = len(self._frames)
+        # The next frame that is ON SCREEN material: while the worker is
+        # still delivering, a loop plays the frames it has and steps over
+        # the rest rather than flashing "Loading" at the frame rate.
+        ahead = [j for j in range(self._idx + 1, n)
+                 if self._frames[j] is not None]
+        behind = [j for j in range(0, self._idx)
+                  if self._frames[j] is not None]
+        if ahead:
+            nxt = ahead[0]
+        elif self._loading and not self.loop_check.isChecked():
+            return                          # the rest are on their way
+        elif self.loop_check.isChecked() and (behind or self._idx != 0):
+            nxt = behind[0] if behind else self._idx
+        elif self.loop_check.isChecked():
+            return
+        else:
+            self.pause()
+            return
         self._show(nxt)
         self.scrub.blockSignals(True)
         self.scrub.setValue(nxt)
@@ -8482,13 +8625,19 @@ class AnimPlayer(QWidget):
     def _refit(self):
         if not self._paths:
             return
+        if self._loading:
+            # Two workers decoding the same loop at two sizes; the first
+            # finishing and then the next frame of the other would leave a
+            # mixed set. One refit when the load is done covers it.
+            self._refit_pending = True
+            return
         box = self._target_box()
         if box.width() < 80 or box.height() < 80:
             return
         # Rebuild when frames overhang the pane (else _show squeezes a copy
         # every tick) or when there's meaningfully more room to fill; ignore
         # couple-pixel growth so resize wiggles don't churn rebuilds.
-        f0 = self._frames[0] if self._frames else None
+        f0 = next((f for f in self._frames if f is not None), None)
         overhang = f0 is not None and (f0.width() > box.width() or
                                        f0.height() > box.height())
         grown = (box.width() > self._box.width() + 11 or
@@ -8506,10 +8655,7 @@ class AnimPlayer(QWidget):
             for p in paths:
                 if token != self._refit_token:
                     return              # superseded by a newer resize/load
-                im = QImage(p)
-                imgs.append(None if im.isNull() else
-                            im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation))
+                imgs.append(self._decode(p, box))
             self.owner.sig_invoke.emit(
                 lambda: self._refit_apply(token, box, imgs))
 
