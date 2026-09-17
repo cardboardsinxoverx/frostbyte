@@ -114,5 +114,12 @@ def test_the_rota_scripts_actually_call_it():
     for script in ("collect_fbyt_verify.sh", "watch_wpac.sh"):
         text = open(os.path.join(HERE, script), encoding="utf-8").read()
         assert "fb_logrotate.py" in text, f"{script} no longer rotates its log"
+        # ...and only the lock holder rotates. Before the flock, an overlapping cron
+        # fire truncated the log under the run still writing to it.
+        lines = text.splitlines()
+        flock_at = next(i for i, ln in enumerate(lines) if "flock -n 9" in ln)
+        rotate_at = next(i for i, ln in enumerate(lines)
+                         if "fb_logrotate.py" in ln and not ln.lstrip().startswith("#"))
+        assert rotate_at > flock_at, f"{script} rotates its log before taking the lock"
     prefetch = open(os.path.join(HERE, "goes_prefetch.py"), encoding="utf-8").read()
     assert "rotate_own_output" in prefetch, "goes_prefetch.py no longer rotates"
