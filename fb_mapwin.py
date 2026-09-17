@@ -368,6 +368,80 @@ _WORLD_KEY_TO_REGION = {
     "global": "Global",
 }
 
+# Where the GLOBE turns when Region or Sector changes under it (see
+# MesoPanel._show_where). The boxes are the engines' own framing, read out of
+# their scripts' literal tables rather than copied here: the SPC sectors off
+# radar_mrms.REGIONS (the same boxes as weather_maps.SPC_SECTORS by design,
+# in a file a fifth the size), the GFS US sectors off us_weather_maps, the
+# domain regions off each adapter's DOMAINS. The plain regions use the world
+# picker's boxes, which are drawn to be recognizable, and a camera wants
+# exactly that.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_DOMAIN_SCRIPTS = {"Australia": "au_weather_maps.py",
+                   "Arctic": "arctic_weather_maps.py",
+                   "Antarctica": "antarctica_weather_maps.py"}
+_ENGINE_TABLES = {}
+
+
+def _engine_table(script, name):
+    """The top-level literal dict `name = {...}` in an engine script, or {}.
+
+    Read with ast, never imported: importing an engine pulls matplotlib and
+    cartopy and re-points weather_maps' module globals, which this panel
+    must not do from a combo change. Parsed once per session."""
+    key = (script, name)
+    if key not in _ENGINE_TABLES:
+        import ast
+        table = {}
+        try:
+            with open(os.path.join(_HERE, script), "r",
+                      encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=script)
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(
+                        getattr(t, "id", None) == name for t in node.targets):
+                    val = ast.literal_eval(node.value)
+                    table = val if isinstance(val, dict) else {}
+                    break
+        except (OSError, SyntaxError, ValueError):
+            table = {}
+        _ENGINE_TABLES[key] = table
+    return _ENGINE_TABLES[key]
+
+
+def where_box(region, sector):
+    """[W, E, S, N] for a Browse Region and Sector label, or None.
+
+    None for Global (the whole planet has no box to turn to) and for any
+    table that cannot be read -- the camera then simply stays put."""
+    try:
+        if region == GLOBAL_REGION:
+            return None
+        if region == "United States":
+            row = next((r for r in US_SECTORS if r[0] == sector), None)
+            if row is None:
+                return None
+            _label, eng, key = row
+            if eng == "gfs":
+                box = _engine_table("us_weather_maps.py",
+                                    "US_SECTORS").get(key)[1]
+            else:
+                box = _engine_table("radar_mrms.py",
+                                    "REGIONS").get(key or "conus")
+        elif region in _DOMAIN_SCRIPTS:
+            box = _engine_table(_DOMAIN_SCRIPTS[region],
+                                "DOMAINS").get(sector)["extent"]
+        else:
+            key = next((k for k, lab in _WORLD_KEY_TO_REGION.items()
+                        if lab == region), None)
+            box = next((row[2] for row in fb_pickmap_data.REGIONS
+                        if row[0] == key), None)
+        box = [float(v) for v in box[:4]]
+    except (TypeError, ValueError, IndexError, KeyError, AttributeError):
+        return None
+    return box if len(box) == 4 else None
+
+
 # The GLOBE's time rail: browse the analysis back through its own past
 # without leaving the data view. HOURLY steps (Evan, 2026-09-06: "finer
 # stepping with hourly frames") — the on-3-hour rungs ride the Best series
@@ -1531,14 +1605,47 @@ class MesoPanel(QWidget):
             self.region.setCurrentText(label)
 
     def _on_region(self):
+        was = self._checked()
         self._sync_region()
         self._drop_prefetch()
-        self._show_checked()
+        self._show_where(was)
 
     def _on_sector(self):
+        was = self._checked()
         self._sync_buttons()
         self._drop_prefetch()
-        self._show_checked()
+        self._show_where(was)
+
+    def _show_where(self, was):
+        """Region or Sector moved. With the globe on screen that is a CAMERA
+        move: window.FB_AIM turns the page to the picked box, and the page
+        -- the same planet whichever box was picked -- is not sent again.
+        Asking for the product instead re-sent the whole payload through
+        FB_LOAD (twice for a region change then a sector change), never
+        moved the camera, and repeated "the newest build, off disk" on the
+        status line. Only a product that changed under the move (a
+        highlighted button the new sector greys out, see _sync_buttons)
+        asks for its page. With no globe up it is the chart question it
+        always was (_show_checked)."""
+        if not self._showing_globe():
+            self._show_checked()
+            return
+        btn = self._checked()
+        if btn is not None and btn is not was:
+            self._globe_click(btn)
+        region = self._region()
+        where = region + (f" · {self.sector.currentText()}"
+                          if self.sector.isEnabled() else "")
+        box = where_box(region, self.sector.currentText())
+        if box is None:
+            if region == GLOBAL_REGION:
+                self.status.setText(
+                    "\U0001f310 Global — the whole planet is on the globe; "
+                    "spin it wherever you want to look.")
+            return
+        self._run_js("window.FB_AIM && window.FB_AIM(%.3f, %.3f, %.3f, %.3f);"
+                     % tuple(box))
+        self.status.setText(f"\U0001f310 Turned the globe to {where}.")
 
     def _on_render_switch(self):
         """Roads, Boxology or Temps changed -- same parameter, different

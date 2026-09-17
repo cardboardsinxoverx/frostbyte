@@ -379,3 +379,60 @@ def test_a_render_switch_does_not_stop_a_playing_loop(tmp_path):
     finally:
         p._globe_play_stop()
         p.roads.setChecked(False)
+
+
+# --- Region and Sector turn the globe --------------------------------------
+def _aims(owner):
+    return [s for s in owner.web._page.scripts if "FB_AIM" in s]
+
+
+def test_every_region_and_sector_has_a_box_to_turn_to():
+    """Every Region/Sector pair but Global resolves to a sane box, read off
+    the engines' own tables."""
+    p = _panel()
+    for region in fb_mapwin.REGIONS:
+        p.region.setCurrentText(region)
+        for i in range(p.sector.count()):
+            sector = p.sector.itemText(i)
+            box = fb_mapwin.where_box(region, sector)
+            if region == fb_mapwin.GLOBAL_REGION:
+                assert box is None
+                continue
+            assert box is not None, (region, sector)
+            w, e, s, n = box
+            assert -180 <= w < e <= 180 and -90 <= s < n <= 90, \
+                (region, sector, box)
+
+
+def test_a_region_change_turns_the_globe_and_sends_no_page(tmp_path):
+    jet = _page_file(tmp_path, "global_300mb.html")
+    owner = _Owner({"wind300": jet})
+    p = _armed(owner, jet)
+    p.region.setCurrentText("Europe")
+    scripts = owner.web._page.scripts
+    assert not [s for s in scripts if "FB_LOAD" in s], \
+        "a region change re-sent the payload"
+    assert owner.web.urls == [jet]
+    assert _aims(owner) == [
+        "window.FB_AIM && window.FB_AIM(-15.000, 42.000, 34.000, 72.000);"]
+    assert "Europe" in p.status.text()
+
+
+def test_a_sector_change_turns_the_globe_to_the_engines_own_box(tmp_path):
+    jet = _page_file(tmp_path, "global_300mb.html")
+    owner = _Owner({"wind300": jet})
+    p = _armed(owner, jet)
+    p.region.setCurrentText("United States")
+    p.sector.setCurrentText("SPC: Southern Plains")
+    assert _aims(owner)[-1] == ("window.FB_AIM && window.FB_AIM("
+                                "-110.000, -85.000, 25.250, 39.500);")
+    p.sector.setCurrentText("Hawaii")
+    assert _aims(owner)[-1] == ("window.FB_AIM && window.FB_AIM("
+                                "-163.000, -152.000, 16.500, 24.500);")
+    p.region.setCurrentText("Arctic")                 # opens on Greenland
+    assert _aims(owner)[-1] == ("window.FB_AIM && window.FB_AIM("
+                                "-75.000, -5.000, 58.000, 84.000);")
+    assert not [s for s in owner.web._page.scripts if "FB_LOAD" in s]
+    n = len(_aims(owner))
+    p.region.setCurrentText("Global")
+    assert len(_aims(owner)) == n, "Global has no box; the camera stays"
