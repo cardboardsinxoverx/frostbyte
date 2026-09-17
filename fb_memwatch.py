@@ -19,6 +19,11 @@ before the kill is in one of those stacks.
 
 Reading /proc costs nothing; the stacks are taken only when something is
 already wrong. Nothing here changes what the app does.
+
+WINDOWS. /proc is Linux, and the .exe is the build Evan cannot run himself, so
+the watch must not quietly vanish there. Without /proc the resident size and
+the per-thread CPU come from psutil (already a dependency); /proc stays the
+fast path where it exists. A platform with neither says so once in the log.
 """
 
 import logging
@@ -40,8 +45,8 @@ FRAMES = 10            # innermost frames kept per thread
 _thread = None
 
 
-def rss_mb(pid="self"):
-    """Resident set size in MB off /proc, or 0 where /proc is not a thing."""
+def _rss_proc(pid="self"):
+    """VmRSS in MB off /proc, or 0 where /proc is not a thing."""
     try:
         with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
             for line in fh:
@@ -50,6 +55,23 @@ def rss_mb(pid="self"):
     except (OSError, ValueError, IndexError):
         pass
     return 0
+
+
+def _rss_psutil(pid="self"):
+    """The same number through psutil, for Windows and anything else with no
+    /proc. 0 if psutil is missing or the process cannot be read."""
+    try:
+        import psutil
+        proc = psutil.Process(None if pid == "self" else int(pid))
+        return int(proc.memory_info().rss) // 2 ** 20
+    except Exception:                                         # noqa: BLE001
+        return 0
+
+
+def rss_mb(pid="self"):
+    """Resident set size in MB: /proc where it exists, psutil elsewhere, 0 when
+    neither can say."""
+    return _rss_proc(pid) or _rss_psutil(pid)
 
 
 def judge(samples, ceiling_mb=CEILING_MB, jump_mb=JUMP_MB, window_s=WINDOW_S):
@@ -72,7 +94,8 @@ def judge(samples, ceiling_mb=CEILING_MB, jump_mb=JUMP_MB, window_s=WINDOW_S):
 
 
 def _busy_ticks():
-    """{native tid: cpu ticks} for every thread of this process."""
+    """{native tid: cpu ticks} for every thread of this process. psutil's
+    per-thread seconds, in hundredths, where there is no /proc."""
     out = {}
     try:
         for t in os.listdir("/proc/self/task"):
@@ -82,7 +105,14 @@ def _busy_ticks():
                 out[int(t)] = int(parts[11]) + int(parts[12])
             except (OSError, ValueError, IndexError):
                 continue
+        return out
     except OSError:
+        pass
+    try:
+        import psutil
+        for th in psutil.Process().threads():
+            out[int(th.id)] = int(round((th.user_time + th.system_time) * 100))
+    except Exception:                                         # noqa: BLE001
         pass
     return out
 
@@ -127,12 +157,17 @@ def _loop(sample_s, window_s):
 
 
 def start(sample_s=SAMPLE_S, window_s=WINDOW_S):
-    """Start the watch once. Safe to call twice; a no-op without /proc."""
+    """Start the watch once. Safe to call twice. A no-op, said once in the log,
+    where this process's memory cannot be read at all."""
     global _thread
     if _thread is not None and _thread.is_alive():
         return _thread
     if not rss_mb():
+        log.warning("memory watch: this process's memory cannot be read here "
+                    "(no /proc, no psutil) -- the watch is off")
         return None
+    if not _rss_proc():
+        log.info("memory watch: no /proc here; reading memory through psutil")
     _thread = threading.Thread(target=_loop, args=(sample_s, window_s),
                                name="fb-memwatch", daemon=True)
     _thread.start()

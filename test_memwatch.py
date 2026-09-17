@@ -58,3 +58,46 @@ def test_start_is_idempotent_and_the_loop_logs_a_runaway(monkeypatch, caplog):
     hits = [r for r in caplog.records if "memory watch" in r.message]
     assert hits, "a 5 GB jump went unsaid"
     assert "+5000 MB" in hits[0].message and "--- MainThread" in hits[0].message
+
+
+def _hide_proc(monkeypatch):
+    """Make this process look like Windows to the watch: no /proc at all."""
+    import builtins
+    import os
+    real_open, real_listdir = builtins.open, os.listdir
+
+    def no_proc_open(path, *a, **k):
+        if str(path).startswith("/proc"):
+            raise FileNotFoundError(path)
+        return real_open(path, *a, **k)
+
+    class _OsWithoutProc:
+        """os, as fb_memwatch sees it -- psutil keeps the real one."""
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def listdir(path="."):
+            if str(path).startswith("/proc"):
+                raise FileNotFoundError(path)
+            return real_listdir(path)
+
+    monkeypatch.setattr(M, "open", no_proc_open, raising=False)
+    monkeypatch.setattr(M, "os", _OsWithoutProc())
+
+
+def test_without_proc_the_watch_still_reads_memory(monkeypatch):
+    """The .exe has no /proc. rss_mb() returned 0 there, start() took that as
+    'nothing to watch', and the build Evan cannot run had no memory watch."""
+    import pytest
+    pytest.importorskip("psutil")
+    _hide_proc(monkeypatch)
+    assert M.rss_mb() > 0
+
+
+def test_without_proc_the_dump_still_ranks_threads_by_cpu(monkeypatch):
+    import pytest
+    pytest.importorskip("psutil")
+    _hide_proc(monkeypatch)
+    ticks = M._busy_ticks()
+    assert threading.main_thread().native_id in ticks
