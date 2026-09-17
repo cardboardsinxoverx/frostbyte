@@ -870,6 +870,254 @@ def test_a_detected_front_is_oriented_with_the_warm_air_on_its_left():
         assert r["pts"][-1][0] > r["pts"][0][0], r["pts"][:2]
 
 
+# --- Where the 850 hPa level is underground ---------------------------------
+# Over an ice sheet or a plateau the model's 850 hPa temperature is a
+# lapse-rate extrapolation, and the rim of it is a standing thermal step that
+# clears the gradient gate and the wind-shift gate alike -- the 1219 km
+# "stationary front" along the Wilkes Land coast was one. detect_fronts builds
+# a coverage mask from the surface pressure and hands it to the detector as
+# `cover`. These lay the textbook front above under a plateau.
+SOUTH_PACIFIC_FRONTS = (("south pacific", (180.0, 280.0, -70.0, -10.0)),)
+PLATEAU_RIM_E = 230.0     # the plateau is everything west of this, 0..360
+
+
+def _front_mesh_over(sfcp):
+    """_front_mesh with a surface pressure in it. `sfcp` is in hPa: a number
+    for the whole grid, or a function of the 0..360 longitude mesh."""
+    import numpy as np
+    mesh = _front_mesh()
+    gx, _ = np.meshgrid(mesh["lon"], mesh["lat"])
+    mesh["sfcp"] = (sfcp(gx) if callable(sfcp)
+                    else np.full(gx.shape, float(sfcp)))
+    return mesh
+
+
+def test_a_front_running_onto_a_plateau_stops_at_the_plateau_edge():
+    """West of the rim the ground is at 700 hPa, so the 850 hPa temperature
+    there describes no air mass. The front over the open ocean east of the
+    rim is still drawn up to the rim: the mask cuts the line, it does not
+    throw the whole line away. And no vertex of it lies over the plateau."""
+    import numpy as np
+    rim = PLATEAU_RIM_E - 360.0                 # the wire's signed frame
+    plain, _ = SA.detect_fronts(mesh=_front_mesh(),
+                                boxes=SOUTH_PACIFIC_FRONTS)
+    assert len(plain) == 1, plain
+    plain_lons = [p[0] for p in plain[0]["pts"]]
+    assert min(plain_lons) < rim - 40.0, "premise: unmasked, it crosses it"
+
+    runs, _ = SA.detect_fronts(
+        mesh=_front_mesh_over(
+            lambda lon: np.where(lon < PLATEAU_RIM_E, 700.0, 1000.0)),
+        boxes=SOUTH_PACIFIC_FRONTS)
+    assert len(runs) == 1, runs
+    lons = [p[0] for p in runs[0]["pts"]]
+    assert min(lons) >= rim, \
+        f"drawn {rim - min(lons):.2f} deg onto the plateau"
+    assert min(lons) < rim + 1.0, \
+        f"stopped {min(lons) - rim:.2f} deg short of the plateau edge"
+    assert abs(max(lons) - max(plain_lons)) < 0.5, \
+        "the end over the open ocean moved"
+    assert runs[0]["kind"] == "cold"
+
+
+def test_where_850_is_underground_everywhere_no_front_is_drawn():
+    """The whole box on a plateau, and a surface one hPa short of the level:
+    either way the 850 hPa field is extrapolated everywhere, and the
+    textbook front in it is not a front."""
+    for hpa in (700.0, SA.ITCZ_LEVEL_HPA - 1.0):
+        runs, _ = SA.detect_fronts(mesh=_front_mesh_over(hpa),
+                                   boxes=SOUTH_PACIFIC_FRONTS)
+        assert runs == [], (hpa, runs)
+
+
+def test_a_mesh_without_surface_pressure_detects_what_it_always_did():
+    """The tests' own mesh, and any fetch from before the surface pressure
+    was asked for, carry no sfcp. That has to mean no mask, not an empty
+    one. And a mask that is true everywhere (the ground below the 850 hPa
+    level in every cell, even by one hPa) must change nothing at all."""
+    plain, _ = SA.detect_fronts(mesh=_front_mesh(),
+                                boxes=SOUTH_PACIFIC_FRONTS)
+    assert len(plain) == 1, plain
+    for hpa in (1000.0, SA.ITCZ_LEVEL_HPA + 1.0):
+        runs, _ = SA.detect_fronts(mesh=_front_mesh_over(hpa),
+                                   boxes=SOUTH_PACIFIC_FRONTS)
+        assert runs == plain, hpa
+
+
+# --- The seams between the front boxes --------------------------------------
+# The boxes tile the world, and _locate_fronts masks FRONT_EDGE_DEG off every
+# extent it is given, so a front lying across a seam used to come out severed,
+# each half classified and oriented on its own. detect_fronts widens each box
+# over the neighbor it abuts (_widen), gives each run back to the box its
+# middle lies in (_owns), and drops a run that lies on top of another one
+# (_drop_seam_twins).
+def _front_seams(boxes):
+    """Every meridian two front boxes share, as ((name, box) west,
+    (name, box) east): the west box's east edge and the east box's west edge
+    a whole number of turns apart, over latitudes both boxes cover."""
+    seams = []
+    for wname, wbox in boxes:
+        for ename, ebox in boxes:
+            turns = (wbox[1] - ebox[0]) / 360.0
+            if wname != ename and abs(turns - round(turns)) < 1e-9 \
+                    and min(wbox[3], ebox[3]) > max(wbox[2], ebox[2]):
+                seams.append(((wname, wbox), (ename, ebox)))
+    return seams
+
+
+def _zonal_run(basin, lon0, lon1, lat, step=0.25):
+    import numpy as np
+    xs = np.arange(lon0, lon1 + step / 2.0, step)
+    return {"kind": "cold", "basin": basin, "src": "gfs",
+            "pts": [[round(float(x), 2), lat] for x in xs]}
+
+
+def _median_separation(a, b):
+    """How far run `a` lies from run `b`, in degrees of arc: the median over
+    a's vertices of the distance to b's nearest vertex."""
+    import numpy as np
+    pa = np.asarray(a["pts"], dtype="float64")
+    pb = np.asarray(b["pts"], dtype="float64")
+    dx = ((pa[:, None, 0] - pb[None, :, 0] + 180.0) % 360.0) - 180.0
+    dx = dx * np.cos(np.radians(pa[:, None, 1]))
+    dy = pa[:, None, 1] - pb[None, :, 1]
+    return float(np.median(np.min(np.hypot(dx, dy), axis=1)))
+
+
+def test_a_front_box_reaches_over_its_neighbors_and_never_past_the_bulletin():
+    """A box is widened by FRONT_SEAM_OVERLAP_DEG on each side another box
+    abuts, and only there. In the north, Greenwich and 180 are the coded
+    bulletin's own boundary, and a box reaching across either would put a
+    detected front beside an analyst's -- even at 180, where the south
+    pacific box starts on the same meridian in the other hemisphere. The
+    southern boxes ring the world, so every one of them reaches both ways,
+    the south atlantic box in its own frame past 360."""
+    pad = SA.FRONT_SEAM_OVERLAP_DEG
+    seams = _front_seams(SA.FRONT_BOXES)
+    assert sum(1 for west, _ in seams if west[1][3] < 0.0) == 4, \
+        "the southern boxes no longer close round the world"
+    has_west = {east[0] for _, east in seams}
+    has_east = {west[0] for west, _ in seams}
+    for name, box in SA.FRONT_BOXES:
+        w, e, s, n = box
+        got = SA._widen(box, SA.FRONT_BOXES)
+        assert got == (w - pad if name in has_west else w,
+                       e + pad if name in has_east else e, s, n), (name, got)
+        if n > 0.0:
+            assert 0.0 <= got[0] and got[1] <= 180.0, (name, got)
+        else:
+            assert (got[0], got[1]) == (w - pad, e + pad), (name, got)
+    south_atlantic = dict(SA.FRONT_BOXES)["south atlantic"]
+    assert SA._widen(south_atlantic, SA.FRONT_BOXES) \
+        == (280.0 - pad, 380.0 + pad, -70.0, -10.0)
+
+
+def test_a_run_at_a_seam_has_exactly_one_owner_in_any_frame():
+    """Ownership goes by where a run's arc-length middle falls in each box's
+    DECLARED span, half-open, so the two boxes at a seam can never both
+    claim a run from the strip they share, nor both refuse it. A run can
+    also be written a whole turn away from a box's frame -- the south
+    atlantic box is declared 280..380, and 20E is 20 on the wire -- so the
+    middle is folded into the widened frame before it is compared."""
+    import numpy as np
+    boxes = SA.FRONT_BOXES
+    wide = {name: SA._widen(box, boxes) for name, box in boxes}
+    seams = _front_seams(boxes)
+    assert seams
+    for (wname, wbox), (ename, ebox) in seams:
+        seam = wbox[1]                          # in the west box's frame
+        lat = (max(wbox[2], ebox[2]) + min(wbox[3], ebox[3])) / 2.0
+        # every one of these runs lies wholly inside the shared strip
+        for off in (-1.5, -0.05, 0.05, 1.5):
+            xs = np.linspace(seam + off - 2.0, seam + off + 2.0, 9)
+            ys = np.full(xs.shape, lat)
+            for turn in (-360.0, 0.0, 360.0):
+                owners = [name for name, box in ((wname, wbox), (ename, ebox))
+                          if SA._owns(box, wide[name], xs + turn, ys)]
+                assert owners == [wname if off < 0.0 else ename], \
+                    (f"{wname}|{ename}", off, turn, owners)
+    # The middle is measured ALONG the line. This one runs 3.5 deg east
+    # across the 100E seam and then 10 deg south on the far side: most of it,
+    # though not most of its vertices or its longitude span, is east.
+    xs = np.r_[np.linspace(97.0, 100.5, 8), np.full(4, 100.5)]
+    ys = np.r_[np.full(8, -40.0), np.linspace(-42.5, -50.0, 4)]
+    owners = [name for name, box in boxes
+              if name in ("south indian", "australia")
+              and SA._owns(box, wide[name], xs, ys)]
+    assert owners == ["australia"], owners
+
+
+def test_a_front_seen_whole_from_both_sides_of_a_seam_is_drawn_once():
+    """Two copies of one front a fraction of FRONT_TWIN_SEP_DEG apart are
+    one front, and the copy with more vertices saw more of it. The copy that
+    goes is dropped whole; the one that stays, and a front nowhere near
+    either, come through untouched and in their order."""
+    tol = SA.FRONT_TWIN_SEP_DEG
+    whole = _zonal_run("south atlantic", 10.0, 24.0, -45.0)
+    twin = _zonal_run("south indian", 16.0, 24.0, -45.0 + tol / 2.0)
+    elsewhere = _zonal_run("australia", 120.0, 140.0, -50.0)
+    assert SA._drop_seam_twins([twin, elsewhere, whole]) == [elsewhere, whole]
+
+
+def test_two_fronts_further_apart_than_a_twin_are_both_drawn():
+    """Two real fronts close together do happen in an occluding cyclone, and
+    the wrong call there is to delete one, which is why FRONT_TWIN_SEP_DEG
+    is tight. Twice that apart, over the same stretch, is two fronts."""
+    tol = SA.FRONT_TWIN_SEP_DEG
+    one = _zonal_run("south atlantic", 10.0, 24.0, -45.0)
+    two = _zonal_run("south indian", 16.0, 24.0, -45.0 + 2.0 * tol)
+    assert SA._drop_seam_twins([one, two]) == [one, two]
+
+
+def test_a_front_two_boxes_both_claim_is_drawn_once():
+    """The twin net inside detect_fronts itself. Ownership is the first
+    guard, so the net only shows where ownership cannot tell the copies
+    apart: here, the same ground listed under two names."""
+    plain, _ = SA.detect_fronts(mesh=_front_mesh(),
+                                boxes=SOUTH_PACIFIC_FRONTS)
+    box = SOUTH_PACIFIC_FRONTS[0][1]
+    runs, _ = SA.detect_fronts(
+        mesh=_front_mesh(),
+        boxes=SOUTH_PACIFIC_FRONTS + (("south pacific, again", box),))
+    assert len(plain) == 1 and len(runs) == 1, (len(plain), len(runs))
+    assert runs[0]["pts"] == plain[0]["pts"]
+
+
+def test_a_front_across_the_20e_seam_is_drawn_up_to_it_from_both_sides():
+    """The textbook front lying straight across the seam between the south
+    atlantic box (declared 280..380) and the south indian one. What a reader
+    relies on, whatever detect_fronts does with the strip the two widened
+    boxes share: the line is not severed at the seam -- unwidened, the two
+    FRONT_EDGE_DEG masks that meet there cut it -- every run belongs to
+    exactly one box, and no run is another one drawn a second time. How far
+    into the shared strip each run reaches is not pinned here."""
+    import numpy as np
+    import forecast_maps as FM
+    boxes = tuple((name, box) for name, box in SA.FRONT_BOXES
+                  if name in ("south atlantic", "south indian"))
+    seam = dict(boxes)["south indian"][0]                       # 20E
+    runs, _ = SA.detect_fronts(mesh=_front_mesh(), boxes=boxes)
+    assert {r["basin"] for r in runs} == {"south atlantic", "south indian"}, \
+        [(r["basin"], r["pts"][0], r["pts"][-1]) for r in runs]
+    assert {r["kind"] for r in runs} == {"cold"}
+    for r in runs:
+        xs = [p[0] for p in r["pts"]]
+        ys = [p[1] for p in r["pts"]]
+        owners = [name for name, box in boxes
+                  if SA._owns(box, SA._widen(box, boxes), xs, ys)]
+        assert owners == [r["basin"]], (r["basin"], owners)
+    near = sorted(p[0] for r in runs for p in r["pts"]
+                  if abs(p[0] - seam) <= 5.0)
+    assert near and near[0] < seam - 2.0 and near[-1] > seam + 2.0, near
+    gap = float(np.max(np.diff(near)))
+    assert gap < 2.0 * FM.FRONT_EDGE_DEG, \
+        f"the front breaks for {gap:.2f} deg at the {seam:g}E seam"
+    for i, a in enumerate(runs):
+        for b in runs[i + 1:]:
+            assert min(_median_separation(a, b), _median_separation(b, a)) \
+                >= SA.FRONT_TWIN_SEP_DEG, (a["basin"], b["basin"])
+
+
 def test_the_build_fetches_the_gfs_once_for_both_detectors(monkeypatch):
     calls = []
 
