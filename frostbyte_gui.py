@@ -16661,6 +16661,17 @@ class WeatherLauncherApp(QMainWindow):
                      if ln.startswith("ANIM_FRAMES_DIR ")), None)
         aimed_away = (getattr(self, "_fan_seen", (None, 0.0))[0]
                       != spec["key"])
+        # The hour grid is the rota's own readout, and THE PAGE HEARS EVERY
+        # ENDING, not only the good one. It was showing "building N hours…"
+        # with ↻ Build disabled off the lane cleared above, and it has no
+        # timer of its own that would ever ask again — so a piece that failed,
+        # was killed by the watchdog or stopped by the Pre-build switch left
+        # the page saying "building" until someone touched a picker.
+        # refresh() is coalesced: a tick below that starts the next piece
+        # and pushes again costs one push, not two.
+        page = getattr(self, "model_browser", None)
+        if page is not None:
+            page.refresh()
         if code != 0 and aimed_away and not fdir:
             # Killed by _fan_aim because the user moved on. Not a failure —
             # booking one would cool down a product that never misbehaved,
@@ -16678,8 +16689,6 @@ class WeatherLauncherApp(QMainWindow):
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
                                    asked=spec.get("hours"), run=run)
-        # The hour grid is the rota's own readout: light the squares.
-        page = getattr(self, "model_browser", None)
         if filed == "behind":
             # The piece drew an OLDER cycle than the hours already filed —
             # 'Latest' resolved per piece, and this one's feed had not posted

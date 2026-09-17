@@ -168,3 +168,26 @@ def test_the_rota_writes_into_the_scratch_with_preview_first_off(card,
     assert seen["env"].get("FROSTBYTE_OUTPUT") == G.PREVIEW_ROOT, \
         "with preview first off the rota wrote into the real output tree"
     assert os.path.isdir(G.PREVIEW_ROOT)
+
+
+# ---------------------------------------------------------------------------
+# 6064cfd2 — every ending of a piece reaches the page
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("ending", ["failed", "killed_aimed_away"])
+def test_a_piece_that_did_not_land_still_refreshes_the_page(card, ending):
+    """The page said "building 9 hours…" with ↻ Build disabled while the
+    piece ran, and only a landed piece pushed a new state. A failure, a
+    watchdog kill or the Pre-build switch turned off left it saying so until
+    someone touched a picker: the page has no timer that asks again."""
+    spec, _why = card._fcst_anim_spec()
+    proc = _Proc()
+    card._fan_proc, card._fan_spec = proc, spec
+    card._fan_out, card._fan_hours, card._fan_live = [], [], {}
+    card._fan_run = ""
+    card._fan_seen = (spec["key"] if ending == "failed" else "elsewhere", 0.0)
+    card._fan_done(spec, 1, proc)
+    assert card._fan_proc is None
+    assert card.model_browser.refreshes >= 1, \
+        f"a {ending} piece never told the page the lane was free"
+    if ending == "failed":
+        assert card._fan_fail.get(spec["key"]), "the failure was not booked"
