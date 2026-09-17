@@ -949,8 +949,9 @@ class MesoPanel(QWidget):
             "frontogenesis at their levels — each through its own chart "
             "colormap. The 300/200 mb jets carry the full analysis: streak "
             "rings, traced axes, jet-max stars.\n\n"
-            "Surface and thermodynamic products have no globe form yet — "
-            "they stay charts.")
+            "The bulk-shear products and the Middle East's dust product "
+            "have no globe form yet — they are charts, made on the Products "
+            "page.")
         self.globe_world_btn.clicked.connect(self._build_global)
 
         # The PlateCarree charts became a CREATED thing when the globe became
@@ -2337,10 +2338,10 @@ class MesoPanel(QWidget):
             return
         btn = self._checked()
         sub = getattr(btn, "subcommand", None) if btn is not None else None
-        # Which products ride the globe is fb_meso_global's call (the whole
-        # upper-air family; surface/thermo have no data path yet) — asked
-        # HERE so an unsupported click answers on the status line instead of
-        # spawning a worker to fail two minutes later.
+        # Which products ride the globe is fb_meso_global's call (everything
+        # but the RAP-native shear ladder and dust) — asked HERE so an
+        # unsupported click answers on the status line instead of spawning a
+        # worker to fail two minutes later.
         try:
             import fb_meso_global
             ok = bool(sub) and fb_meso_global.supports(sub)
@@ -2349,7 +2350,8 @@ class MesoPanel(QWidget):
         if not ok:
             self.status.setText(
                 f"⚠ {btn.text() if btn is not None else 'That product'} has "
-                f"no globe form yet — the Upper Air products do.")
+                f"no globe form yet — it is a chart, made on the Products "
+                f"page.")
             return
 
         build = getattr(self._owner, "_mapwin_global", None)
