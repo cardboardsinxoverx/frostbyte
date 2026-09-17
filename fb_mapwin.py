@@ -2705,13 +2705,41 @@ class MesoPanel(QWidget):
         # reading the header. Say it outright for as long as it is up; the
         # refresh replaces it within the minute and the line goes with it.
         if seed:
-            self.status.setText(
-                "\U0001f310 Shipped sample — this is the sky from the day "
-                "this build was made, not live weather. A current one is "
-                "building now and will replace it.")
+            self.status.setText(self._seed_note())
         self.stack.setCurrentWidget(self._globe_pane)
         self._globe_hold = True
         return True
+
+    _SEED_HEAD = ("\U0001f310 Shipped sample — this is the sky from the day "
+                  "this build was made, not live weather.")
+
+    def _seed_note(self):
+        """The status line under a shipped sample globe. It promises a
+        current build only while the feeds can be reached: offline, that
+        promise was the last thing a first launch said, after holding the
+        splash, and nothing was ever going to keep it."""
+        down = getattr(self._owner, "globe_feeds_down", None)
+        try:
+            down = bool(down()) if callable(down) else False
+        except Exception:                                     # noqa: BLE001
+            down = False
+        if down:
+            return (self._SEED_HEAD + " FrostByte could not reach its live "
+                    "feeds — check the internet connection; a current globe "
+                    "replaces this once they answer.")
+        return (self._SEED_HEAD + " A current one is building now and will "
+                "replace it.")
+
+    def refresh_seed_note(self):
+        """Say the sample note again, now that the launcher knows whether
+        the feeds answered. Only while the sample is on screen and its note
+        is still the line up -- anything said since is newer news."""
+        seed = getattr(self._owner, "is_seed_globe", None)
+        if not (callable(seed) and seed(self._globe_path)
+                and self._showing_globe()):
+            return
+        if self.status.text().startswith(self._SEED_HEAD):
+            self.status.setText(self._seed_note())
 
     def _globe_load_done(self, ok):
         """A real page load finished in the pane. Arm the payload-swap road

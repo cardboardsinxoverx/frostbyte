@@ -5869,6 +5869,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         self._have = ()              # which layers that bundle carries
         self._focus = None           # the box the fine sheets were built for
         self._stamp = None           # what the live page was last handed
+        self._sky_failed = False     # the last finished fetch brought no sky
         self._aim_hot = False        # an aim() earned one tick while hidden
         self._out_buf = ""           # the builder's narration, part-read
         self._prewarm = None         # the background globe warm, if running
@@ -6430,8 +6431,25 @@ class SatRadGlobePanel(QWidget, PopsOut):
     def sky_ready(self):
         """Has a bundle with real satellite content been pushed to the
         page? What the splash holds for — and instantly true on a warm
-        relaunch, where _adopt pushes the last session's bundle."""
+        relaunch, where _adopt pushes the last session's bundle.
+
+        ALSO TRUE ONCE A FETCH HAS COME BACK WITHOUT ONE. The splash is
+        waiting for a sky that is coming; a fetch that failed, or finished
+        with no satellite in it, is the answer that none is. Offline (a
+        captive portal, a firewall, a laptop with no link) the builder
+        fails in seconds, and without this the splash sat out its whole
+        75 s leash on a line that said the look "is fetched fresh". The
+        fetch retries on its own tick behind the open window."""
+        if self._sky_failed:
+            return True
         return self._stamp is not None and '"sat":{' in (self._blob or "")
+
+    def feeds_down(self):
+        """Did the last finished live fetch fail, or bring no satellite
+        back? The launcher's answer to "can this machine reach the feeds
+        right now", for the lines that would otherwise promise a refresh
+        that cannot happen (see WeatherLauncherApp.globe_feeds_down)."""
+        return bool(self._sky_failed)
 
     def wake(self):
         """Look now rather than at the next minute boundary. Idempotent —
@@ -6979,6 +6997,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
             resume()            # the sweep the fetch preempted picks back up
         if code != 0:
             logging.warning("satrad globe: fetch failed (exit %s)", code)
+            self._sky_failed = True
             self.status.setText("The live fetch failed — retrying on the "
                                 "next tick.")
             return
@@ -6987,9 +7006,15 @@ class SatRadGlobePanel(QWidget, PopsOut):
                 blob = fh.read().strip()
         except OSError as e:
             logging.warning("satrad globe: built but unreadable (%s)", e)
+            self._sky_failed = True
             return
         if not blob.startswith("{"):
+            self._sky_failed = True
             return
+        # A pass that asked for the satellite and came back without one is
+        # a sky that is not coming this time (offline, or every bird's feed
+        # down): say so to anything waiting on it. See sky_ready.
+        self._sky_failed = "sat" in want and '"sat":{' not in blob
         # payload_json's escaping rule: this string is pasted into a
         # <script>-hosted JS call, and a "</" in headline text would end
         # the enclosing element early.
@@ -17534,6 +17559,18 @@ class WeatherLauncherApp(QMainWindow):
         exists to avoid."""
         return is_seed_globe(path)
 
+    def globe_feeds_down(self):
+        """Could the last live fetch not reach the feeds? Read off the
+        imagery globe, which is the first thing a launch fetches (and waits
+        on). The Browse panel asks, so a shipped sample on an offline first
+        launch does not promise "a current one is building now"."""
+        pane = getattr(self, "satrad_globe", None)
+        down = getattr(pane, "feeds_down", None)
+        try:
+            return bool(down()) if callable(down) else False
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def _mapwin_globe_product_path(self, subcommand):
         """The newest built globe page for ONE product, or None. What a
         parameter click shows instantly; 🌐 Global is the rebuild."""
@@ -20782,6 +20819,15 @@ class WeatherLauncherApp(QMainWindow):
                                  "relaunch reuses the last one")
             except Exception as e:                       # noqa: BLE001
                 logging.warning(f"Sky wait skipped: {e}")
+            # The Browse globe landed (on the shipped sample, on a first
+            # launch) before this wait, promising a current build; if the
+            # sky could not be fetched, that promise is re-said honestly.
+            meso = getattr(self, "_meso", None)
+            if meso is not None and hasattr(meso, "refresh_seed_note"):
+                try:
+                    meso.refresh_seed_note()
+                except Exception:                        # noqa: BLE001
+                    pass
 
     def _layout_web_tabs(self):
         """Give the tabs that carry a web view real geometry, briefly.

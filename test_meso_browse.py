@@ -581,6 +581,76 @@ def test_the_shipped_sample_does_not_read_saved(tmp_path):
     assert btn.text() == "✓ Saved" and not btn.isEnabled()
 
 
+# --- an offline first launch -----------------------------------------------
+def _sky_stub(bundle_path):
+    """Just the SatRadGlobePanel state _fetch_done and sky_ready touch."""
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QCheckBox
+    nothing = (lambda *a, **k: None)
+    return SimpleNamespace(
+        _proc=None, _owner=None, _stamp=None, _blob="", _sky_failed=False,
+        _bundle_path=lambda: bundle_path, _frames_have=1, _loop_pass=0,
+        _loop_key=nothing, loop_expect=nothing, _push_bundle=nothing,
+        _push_layers=nothing, _push_more_frames=nothing,
+        sw_loop=QCheckBox(), status=QLabel())
+
+
+def test_the_splash_stops_waiting_for_a_sky_that_is_not_coming(tmp_path):
+    """sky_ready is what the boot window polls for 75 s. A fetch that
+    failed, or finished with no satellite in it, is the answer that no sky
+    is coming — offline, the splash sat out the whole leash."""
+    Sat = frostbyte_gui.SatRadGlobePanel
+    bundle = tmp_path / "satrad_overlay.json"
+    pane = _sky_stub(str(bundle))
+    assert Sat.sky_ready(pane) is False
+    Sat._fetch_done(pane, ("sat", "radar"), 1)            # the builder died
+    assert Sat.sky_ready(pane) is True
+    assert Sat.feeds_down(pane) is True
+
+    pane = _sky_stub(str(bundle))
+    bundle.write_text('{"built":"x","sat":null,"radar":null}')
+    Sat._fetch_done(pane, ("sat", "radar"), 0)            # ran, got nothing
+    assert Sat.sky_ready(pane) is True and Sat.feeds_down(pane) is True
+
+    bundle.write_text('{"built":"x","sat":{"label":"s"}}')
+    Sat._fetch_done(pane, ("sat",), 0)                    # the feeds answer
+    assert Sat.feeds_down(pane) is False
+    pane._stamp = None
+    assert Sat.sky_ready(pane) is False, \
+        "a real sky still has to reach the page before the wait ends"
+
+
+def test_the_launcher_reads_the_feeds_off_the_imagery_globe():
+    from types import SimpleNamespace
+    G = frostbyte_gui.WeatherLauncherApp
+    down = SimpleNamespace(satrad_globe=SimpleNamespace(feeds_down=lambda: True))
+    assert G.globe_feeds_down(down) is True
+    assert G.globe_feeds_down(SimpleNamespace(satrad_globe=None)) is False
+
+
+def test_the_sample_globe_does_not_promise_a_build_it_cannot_get(tmp_path):
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    seed = _page_file(seed_dir, "global_300mb.html")
+    owner = _Owner()
+    owner.is_seed_globe = lambda path: os.path.dirname(
+        os.path.abspath(path)) == str(seed_dir)
+    feeds = {"down": False}
+    owner.globe_feeds_down = lambda: feeds["down"]
+    p = _panel(owner)
+    assert p.show_globe(seed)
+    assert "building now" in p.status.text()
+    feeds["down"] = True                    # the boot's sky fetch failed
+    p.refresh_seed_note()
+    said = p.status.text()
+    assert "sample" in said.lower() and "not live" in said
+    assert "building now" not in said, said
+    assert "could not reach" in said and "connection" in said, said
+    p.status.setText("something newer")     # a newer line is not overwritten
+    p.refresh_seed_note()
+    assert p.status.text() == "something newer"
+
+
 # --- where a save says it went ---------------------------------------------
 def test_a_save_names_the_preview_tab_it_lands_on():
     """Captures dock on the Preview tab (_route_preview_batch), and the
