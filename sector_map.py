@@ -7686,10 +7686,27 @@ class SatSectorMapDialog(_MapImageryMixin, _BaseMapDialog):
             base_cap = (f"{bird} · "
                         f"{preview_product_label(ids[0], product)}")
             last_emit = [0.0]
+            # ONE TICK AT A TIME. _tick is the loop's progress callback and
+            # runs on its worker threads, up to four at once when their frames
+            # land together -- which they do, the first slots of a loop finish
+            # within milliseconds of each other. Unlocked, each worker saw the
+            # others' frames in `landed` before they were in `built` and built
+            # the same slot's QImage again (9 MB apiece at the index view, the
+            # extra copies thrown away), and each read `last_emit` before any
+            # of them wrote it, so several whole-loop drapes reached the GUI
+            # thread inside one _PARTIAL_EMIT_S. Held for a dict walk and at
+            # most a frame's QImage; the workers' wait is on the network.
+            tick_lock = threading.Lock()
 
             def _tick(done_n, total_n, landed):
                 if not _wanted():
                     return      # a superseded build builds no more pictures
+                with tick_lock:
+                    _tick_one(done_n, total_n, landed)
+
+            def _tick_one(done_n, total_n, landed):
+                if not _wanted():
+                    return
                 note = f"{base_cap}  ·  loading the loop… {done_n}/{total_n}"
                 if done_n == 1 or done_n == total_n:
                     print(f"[sector_map] loop {ids[0]} {product or 'default'}: "
