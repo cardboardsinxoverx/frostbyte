@@ -9759,6 +9759,96 @@ class StationMapDialog(_BaseMapDialog):
             d.set_tag_visible(show)
 
 
+class _RadarDotItem(StationDotItem):
+    """A radar site dot: the ICAO is the key already, so the readout does not
+    repeat it the way a sounding station's WMO-code-plus-ICAO line does."""
+
+    def readout_text(self):
+        ns = "S" if self.lat < 0 else "N"
+        ew = "W" if self.lon < 0 else "E"
+        return (f"{self.key} — {self.city}   ·   "
+                f"{abs(self.lat):.2f}°{ns} {abs(self.lon):.2f}°{ew}"
+                + (f"   ·   {self.note}" if self.note else ""))
+
+
+class NexradSiteMapDialog(_BaseMapDialog):
+    """Pick a WSR-88D on a map -- COD's "Dual-Pol Radar Site Selection" box,
+    for the Radar page's NEXRAD pane. One dot per site the Level III feed
+    carries (nexrad_sites), framed by COD's regions; the site on screen now
+    is lit. picked_key is the ICAO."""
+
+    wants_generate_chk = False
+    wants_loop_dials = False
+
+    REGIONS = {
+        "CONUS": (-126.0, -65.0, 23.0, 50.5),
+        "Alaska": (-170.0, -140.0, 53.0, 67.5),
+        "Hawaii": (-161.5, -153.5, 18.0, 23.0),
+        "Puerto Rico": (-69.0, -63.5, 16.5, 20.0),
+        "Guam": (142.5, 147.0, 11.5, 15.5),
+    }
+
+    def __init__(self, parent=None, current=None):
+        super().__init__(parent, "Select NEXRAD site on map")
+        from nexrad_sites import SITES
+        self._sites = SITES
+        self._current = (current or "").upper()
+        self._hint = ("Hover a radar for its site · click to load it · "
+                      "scroll to zoom, drag to pan")
+        self.readout.setText(self._hint)
+        self._tags_on = True
+        self.top_row.addWidget(QLabel("Dual-pol radar sites — region"))
+        self.region_combo = QComboBox()
+        self.region_combo.addItems(list(self.REGIONS))
+        self.region_combo.setCurrentText(self._region_of(self._current))
+        self.region_combo.currentTextChanged.connect(lambda _t: self._rebuild())
+        self.top_row.addWidget(self.region_combo)
+        self.count_lbl = QLabel("")
+        self.count_lbl.setStyleSheet(f"color:{PAL['muted']};")
+        self.top_row.addWidget(self.count_lbl)
+        self.top_row.addStretch(1)
+        self.side_scroll.setVisible(False)
+        self._rebuild()
+
+    def _region_of(self, icao):
+        v = self._sites.get(icao)
+        if v:
+            for name, (x0, x1, y0, y1) in self.REGIONS.items():
+                if x0 <= v[3] <= x1 and y0 <= v[2] <= y1:
+                    return name
+        return "CONUS"
+
+    def _rebuild(self):
+        for p in getattr(self, "_live_map_panels", []):
+            p._cancelled = True
+        self.scene.clear()
+        self.live_dots = {}
+        name = self.region_combo.currentText()
+        ext = list(self.REGIONS.get(name, self.REGIONS["CONUS"]))
+        panel = MapPanel(self.scene, self, ext, {},
+                         1500.0 / (ext[1] - ext[0]))
+        for icao, (city, st, lat, lon) in sorted(self._sites.items()):
+            if not (ext[0] <= lon <= ext[1] and ext[2] <= lat <= ext[3]):
+                continue
+            here = icao == self._current
+            dot = _RadarDotItem(icao, f"{city}, {st}" if st else city, icao,
+                                 lat, lon, panel.pos_for(lon, lat), self,
+                                 note="on screen now" if here else "")
+            self.scene.addItem(dot)
+            self.live_dots[icao] = dot
+            if here:
+                dot.set_hot(True)
+        self.count_lbl.setText(f"· {len(self.live_dots)} radars")
+        self.view.fit_all()
+
+    def on_hover(self, item):
+        super().on_hover(item)
+        # The site on screen stays lit after the mouse leaves it.
+        cur = self.live_dots.get(self._current)
+        if item is None and cur is not None:
+            cur.set_hot(True)
+
+
 # ---------------------------------------------------------------------------
 # Airport catalog (airportsdata) — nearest-station lookups for the meteogram/
 # windrose pickers and ICAO snapping in the cross-section route builder.
