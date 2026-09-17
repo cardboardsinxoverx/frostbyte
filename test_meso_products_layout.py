@@ -420,6 +420,107 @@ def test_browse_arms_this_page_on_what_it_is_looking_at(win):
     assert win.conus_sector.currentText() == "MW"
 
 
+def test_browse_hands_over_the_box_it_is_on_every_time(win):
+    """Midwest, then CONUS: the second handoff left the sector on MW, because
+    the whole domain came over as "no sector" and that read as "leave it".
+    The status said "CONUS analysis" and Generate drew the Midwest. Hawaii
+    (a GFS sector this row cannot draw) armed the CONUS row on whatever box
+    was left there, and Australia/Arctic/Antarctica never sent their domain
+    at all."""
+    ok, why = win._mapwin_in_products("vort500", "United States", "mw")
+    assert ok, why
+    assert win.conus_sector.currentText() == "MW" and "MW sector" in why, why
+
+    ok, why = win._mapwin_in_products("vort500", "United States", None)
+    assert ok, why
+    assert win.conus_sector.currentText() == "CONUS", \
+        "a CONUS handoff kept the Midwest box from the one before"
+    assert "sector" not in why, why
+
+    win.conus_sector.setCurrentText("SE")
+    armed = (win.conus_sector.currentText(), win.conus_map_type.currentText())
+    ok, why = win._mapwin_in_products("wind300", "United States", "hawaii")
+    assert not ok, "Hawaii armed the CONUS RAP row"
+    assert "Hawaii" in why, why
+    assert (win.conus_sector.currentText(),
+            win.conus_map_type.currentText()) == armed, \
+        "a refused handoff still moved the row"
+    win.conus_sector.setCurrentText("CONUS")
+
+    for region, attr, domain in (("Australia", "au_domain", "SY"),
+                                 ("Arctic", "arc_domain", "GS"),
+                                 ("Antarctica", "ant_domain", "WD")):
+        cb = getattr(win, attr)
+        cb.setCurrentIndex(0)
+        assert cb.currentText() != domain
+        ok, why = win._mapwin_in_products("vort500", region, domain)
+        assert ok, why
+        assert cb.currentText() == domain, f"{region}'s domain did not travel"
+        assert f"{domain} domain" in why, why
+        cb.setCurrentIndex(0)
+
+
+def test_chart_in_products_sends_the_domain_the_browser_is_on():
+    """The browser half: only the US tab passed its second picker."""
+    import fb_mapwin
+    sent = []
+
+    class _Btn:
+        subcommand = "vort500"
+
+    class _Combo:
+        def __init__(self, text, index=0):
+            self._t, self._i = text, index
+
+        def currentText(self):
+            return self._t
+
+        def currentIndex(self):
+            return self._i
+
+        def isChecked(self):
+            return False
+
+    class _Owner:
+        def _mapwin_in_products(self, sub, region, sector=None,
+                                boxology=None):
+            sent.append((sub, region, sector))
+            return True, "armed"
+
+    class _Label:
+        def setText(self, _t):
+            pass
+
+    class _Panel:
+        _owner = _Owner()
+        status = _Label()
+        boxology = _Combo("")
+        _region_now = "Australia"
+
+        def _checked(self):
+            return _Btn()
+
+        def _globe_play_stop(self):
+            pass
+
+        def _region(self):
+            return self._region_now
+
+        def _is_us(self):
+            return self._region_now == "United States"
+
+    p = _Panel()
+    p.sector = _Combo("SY", 1)
+    fb_mapwin.MesoPanel._chart_in_products(p)
+    p._region_now, p.sector = "United States", _Combo("SPC: Midwest", 7)
+    fb_mapwin.MesoPanel._chart_in_products(p)
+    p._region_now, p.sector = "Atlantic", _Combo("", -1)
+    fb_mapwin.MesoPanel._chart_in_products(p)
+    assert sent == [("vort500", "Australia", "SY"),
+                    ("vort500", "United States", "mw"),
+                    ("vort500", "Atlantic", None)]
+
+
 def test_browse_hands_over_no_forecast_hour():
     """Browse is the analysis only since 2026-09-16 (Evan: "get rid of the
     forecast stuff in the mesoanalysis tab, it takes too long to work"), so
@@ -548,6 +649,9 @@ def fan(win, monkeypatch, tmp_path):
     monkeypatch.setattr(win, "_may_start_lane", lambda *a, **k: True,
                         raising=False)
     monkeypatch.setattr(GG, "_may_start_lane", lambda *a, **k: True)
+    # The rota's look. A pre-built fan answers only a Generate that would draw
+    # the same frames (see on_run_fcst); a Broadcast one renders instead.
+    monkeypatch.setattr(win, "_saved_look_pref", "minimal", raising=False)
     win.fan_prebuild_enabled = True
     win._fan_proc = None
     win._fan_seen = (None, 0.0)

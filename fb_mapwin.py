@@ -2219,9 +2219,16 @@ class MesoPanel(QWidget):
             self._show(btn)
             self._queue_prefetch()
             return
+        # The SECOND PICKER travels too: the sector key on the US tab, the
+        # domain where the region has one (Australia, the Arctic,
+        # Antarctica). Without it the launcher's row kept whatever box it
+        # was last left on, and Generate drew that under this one's name.
         sector = None
         if self._is_us():
             sector = US_SECTORS[self.sector.currentIndex()][2]
+        elif (REGIONS.get(self._region(), (None, None, None))[1]
+              == "--domain"):
+            sector = self.sector.currentText() or None
         # Boxology goes too: on a thickness globe it is part of what is on
         # screen. The launcher applies it to thickness alone.
         ok, why = arm(btn.subcommand, self._region(), sector,

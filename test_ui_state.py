@@ -660,3 +660,68 @@ def test_a_settings_file_written_by_0_4_0_restores_every_key_it_still_can(
         elif not restored:
             problems.append(f"{where}: saved {saved!r}, restored {value!r}")
     assert not problems, "\n".join(problems)
+
+# the forecast model, and the switches that keep their own settings
+# --------------------------------------------------------------------------
+def test_the_forecast_model_is_saved_and_restored():
+    """The model row's buttons are a view of a hidden combo, and that combo
+    had no parent: the snapshot walks the tab page's children, so the model
+    was never written at close nor restored at launch. A 0.4.0 settings file's
+    '@fcst_model' was dropped, presets lost it, and every relaunch came back
+    on GFS."""
+    win = window()
+    win.fan_prebuild_enabled = False          # no rota builds from this test
+    tab = "Regional Maps"
+    page = win._tab_pages[tab]
+    assert page.isAncestorOf(win.fcst_model), "the model combo is nobody's child"
+    assert not win.fcst_model.isVisible()
+    win.fcst_region.setCurrentText("CONUS")
+    win.fcst_model.setCurrentText("HRRR")
+    _settle(50)
+    snap = win._capture_ui_state()
+    assert snap[tab].get("@fcst_model") == ["combo", "HRRR"]
+    win.fcst_model.setCurrentText("GFS")
+    _settle(50)
+    win._apply_ui_state(snap)                 # a relaunch, or a ★ preset
+    _settle(50)
+    assert win.fcst_model.currentText() == "HRRR"
+    # what a 0.4.0 settings.json wrote comes back too
+    win.fcst_model.setCurrentText("GFS")
+    win._apply_ui_state({tab: {"@fcst_region": ["combo", "CONUS"],
+                               "@fcst_model": ["combo", "NAM"]}})
+    assert win.fcst_model.currentText() == "NAM"
+    win.fcst_model.setCurrentText("GFS")
+
+
+def test_a_control_with_its_own_setting_is_left_out_of_the_snapshot(
+        monkeypatch):
+    """🔁 Pre-build writes fan_prebuild_enabled when flipped, and the
+    snapshot is written only at a clean close. After a crash the stale
+    snapshot switched a user's OFF back ON, and loading a preset did the same
+    and started the rota. The Interactive switches and the Saved-look combos
+    are the same two-place shape."""
+    win = window()
+    writes = []
+    monkeypatch.setattr(win, "_update_config",
+                        lambda **kw: writes.append(kw), raising=False)
+    own = [win.fan_prebuild] + list(win._interactive_switches) \
+        + list(win._saved_look_combos)
+    snap = win._capture_ui_state()
+    for tab in win._UI_STATE_TABS:
+        keys = dict(win._ui_state_slots(tab))
+        for w in own:
+            if w in keys:
+                assert keys[w] not in snap[tab], \
+                    f"{keys[w]} is saved in the picker snapshot too"
+    assert "@fan_prebuild" not in snap["Regional Maps"]
+
+    win.fan_prebuild.blockSignals(True)
+    win.fan_prebuild.setChecked(False)
+    win.fan_prebuild.blockSignals(False)
+    win.fan_prebuild_enabled = False
+    stale = {"Regional Maps": {"@fan_prebuild": ["check", True]}}
+    win._apply_ui_state(stale)                # a stale close, or a preset
+    _settle(50)
+    assert not win.fan_prebuild.isChecked(), "a stale snapshot turned it back on"
+    assert not win.fan_prebuild_enabled
+    assert not [w for w in writes if "fan_prebuild_enabled" in w]

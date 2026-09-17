@@ -1,0 +1,527 @@
+"""The forecast card's fan rota and Generate, on a card made of the real
+methods and only the widgets they read.
+
+test_meso_products_layout.py drives the same code through a whole
+WeatherLauncherApp (five gigabytes, a minute to build). This tier borrows the
+launcher's own recipe and rota methods onto a bare QWidget, the way
+test_codmodels_host.PolarCard does, so each rule here runs in milliseconds and
+without a lane: _start_lane is always stubbed, and nothing renders.
+"""
+import json
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox,   # noqa: E402
+                             QLineEdit, QRadioButton, QWidget)
+
+import frostbyte_gui as G                                          # noqa: E402
+
+W = G.WeatherLauncherApp
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+class _Page:
+    """The model page, as far as the rota talks to it."""
+    def __init__(self):
+        self.refreshes = 0
+
+    def refresh(self, now=False):
+        self.refreshes += 1
+
+
+class Card(QWidget):
+    """The forecast card with the launcher's REAL recipe, rota and Generate
+    methods on it."""
+    for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
+               "_FCST_REGION_SCRIPT", "_FCST_CMD", "_FCST_MODEL_ARG",
+               "_FCST_BLEND_LABEL", "_FCST_BLEND_NEAR", "_FCST_BLEND_FAR",
+               "_HRRR_HOURLY_MAX", "_HRRR_SYNOPTIC_MAX", "_HRRR_OFF_THREDDS",
+               "_HRRR_LATENCY_H", "_CONUS_SECTORS", "_fcst_is_polar",
+               "_fcst_script_cmd",
+               "_fcst_region_args", "_fcst_blend_base", "_fcst_anim_spec",
+               "_read_fps", "_read_fhr", "_maybe_boxology", "_maybe_roads",
+               "on_run_fcst", "_fan_index_path", "_fan_index", "_fan_on_run",
+               "_fan_current", "_fan_skips", "_fan_register", "_fan_keep_s",
+               "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
+               "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
+               "_fan_done", "_fan_serve", "_job_out_root", "_saved_look_env",
+               "saved_look", "_FAN_SERVED_MP4_NOTE"):
+        if _n in W.__dict__:
+            locals()[_n] = W.__dict__[_n]
+    del _n
+
+    def __init__(self):
+        super().__init__()
+
+        def combo(items, cur):
+            c = QComboBox(self)
+            c.addItems(items)
+            c.setCurrentText(cur)
+            return c
+        self.fcst_region = combo(["CONUS", "ATL", "GLOBAL"], "CONUS")
+        self.fcst_sector = combo(list(W._CONUS_SECTORS), "CONUS")
+        self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
+        self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
+        self.fcst_au_domain = combo(["AU"], "AU")
+        self.fcst_model = combo(["FrostByte Blend", "GFS", "NAM", "NAM 3km",
+                                 "HRRR", "ECMWF"], "GFS")
+        self.fcst_run = combo(["Latest"], "Latest")
+        self.fcst_map_type = combo(["500 mb Relative Vorticity",
+                                    "Surface Forecast (MSLP)"],
+                                   "500 mb Relative Vorticity")
+        self.fcst_step = combo(["1", "3", "6", "12"], "6")
+        self.fcst_rng = G.RangeSlider(0, 384, 6)
+        self.fcst_rng.set_handles(0, 24)
+        self.fcst_fps = QLineEdit("8", self)
+        self.fcst_fhr = QLineEdit("24", self)
+        self.fcst_fronts = QCheckBox(self)
+        self.regional_roads = QCheckBox(self)
+        self.regional_roads.setChecked(True)
+        self.fcst_still = QRadioButton(self)
+        self.fcst_anim = QRadioButton(self)
+        self.fcst_still.setChecked(True)
+        self._fcst_run_stamps = {}
+        self._saved_look_pref = "minimal"
+        self.preview_first = True
+        self.fan_prebuild_enabled = True
+        self._fan_proc = None
+        self._fan_spec = None
+        self._fan_fail = {}
+        self._fan_seen = (None, 0.0)
+        self._runners = set()
+        self.model_browser = _Page()
+        self.spawned = []
+        self.served = []
+        self.flashes = []
+        self.errors = []
+        self.ticks = 0
+
+    # the launcher's surroundings, recorded rather than run
+    def _spawn_job(self, command, output_image_name=None, want_anim=False,
+                   **_kw):
+        self.spawned.append((list(command), want_anim))
+
+    def _on_anim_result(self, *a, **k):
+        self.served.append((a, k))
+
+    def _flash_status(self, text, *_a, **_k):
+        self.flashes.append(text)
+
+    def _error(self, text):
+        self.errors.append(text)
+
+    def _fan_tick(self, asked=False):
+        self.ticks += 1
+
+
+class _Proc:
+    """What _fan_done asks of the lane's process."""
+    def deleteLater(self):
+        pass
+
+
+@pytest.fixture
+def card(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path / "preview"))
+    return Card()
+
+
+def _frames(tmp_path, name, n):
+    from PyQt6.QtGui import QImage
+    d = tmp_path / "preview" / "forecast_maps" / "20260917" / name
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        img = QImage(8, 6, QImage.Format.Format_RGB32)
+        img.fill(0x101010 * (i + 1))
+        assert img.save(str(d / f"frame_{i:03d}.png"))
+    return d
+
+
+# ---------------------------------------------------------------------------
+# e5cc2df5 — the rota writes into the scratch whatever "preview first" says
+# ---------------------------------------------------------------------------
+def test_the_rota_writes_into_the_scratch_with_preview_first_off(card,
+                                                                 monkeypatch):
+    """Settings' "preview first" decides where a person's OWN run goes. With
+    it off _job_out_root() says the output tree, and the rota took its root
+    from there: up to sixty-five unrequested charts per recipe filed into
+    output/forecast/<date> every cycle."""
+    seen = {}
+    monkeypatch.setattr(
+        G, "_start_lane",
+        lambda proc, program, args=None, env=None, **k: seen.update(
+            env=dict(env or {})))
+    card.preview_first = False
+    assert card._job_out_root() is None, "the switch no longer means this"
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    card._fan_build(spec)
+    card._fan_proc = None
+    assert seen, "the lane never started"
+    assert seen["env"].get("FROSTBYTE_OUTPUT") == G.PREVIEW_ROOT, \
+        "with preview first off the rota wrote into the real output tree"
+    assert os.path.isdir(G.PREVIEW_ROOT)
+
+
+# ---------------------------------------------------------------------------
+# 6064cfd2 — every ending of a piece reaches the page
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("ending", ["failed", "killed_aimed_away"])
+def test_a_piece_that_did_not_land_still_refreshes_the_page(card, ending):
+    """The page said "building 9 hours…" with ↻ Build disabled while the
+    piece ran, and only a landed piece pushed a new state. A failure, a
+    watchdog kill or the Pre-build switch turned off left it saying so until
+    someone touched a picker: the page has no timer that asks again."""
+    spec, _why = card._fcst_anim_spec()
+    proc = _Proc()
+    card._fan_proc, card._fan_spec = proc, spec
+    card._fan_out, card._fan_hours, card._fan_live = [], [], {}
+    card._fan_run = ""
+    card._fan_seen = (spec["key"] if ending == "failed" else "elsewhere", 0.0)
+    card._fan_done(spec, 1, proc)
+    assert card._fan_proc is None
+    assert card.model_browser.refreshes >= 1, \
+        f"a {ending} piece never told the page the lane was free"
+    if ending == "failed":
+        assert card._fan_fail.get(spec["key"]), "the failure was not booked"
+
+
+# ---------------------------------------------------------------------------
+# 9d3003b4 — a regional piece that cannot be paired is not "Pre-built"
+# ---------------------------------------------------------------------------
+def _lane_ending(card, spec, lines, announced=None, hours=None):
+    proc = _Proc()
+    card._fan_proc, card._fan_spec = proc, spec
+    card._fan_out = list(lines)
+    card._fan_hours = list(hours or [])
+    card._fan_live = dict(announced or {})
+    card._fan_run = "2026091700"
+    card._fan_seen = (spec["key"], 0.0)
+    return proc
+
+
+def test_an_announced_regional_piece_files_every_hour_it_placed(card,
+                                                                tmp_path):
+    """ATL's first piece: F000's still has no _fNNN tag, so the narration
+    names only the later hours, and one frame (F018) did not render. The
+    count could not be paired, nothing was filed, and the rota flashed
+    "Pre-built" and rendered the same piece again, every lap. The adapter now
+    announces each frame it placed (ANIM_FRAME), and those are filed as they
+    are."""
+    card.fcst_region.setCurrentText("ATL")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "atl_weather_maps.py" in spec["key"]
+    hours = spec["hours"]                          # 0, 6, 12, 18, 24
+    d = _frames(tmp_path, "anim_atl_vort500_20260917", 4)
+    placed = [0, 6, 12, 24]                        # F018 failed
+    announced = {h: str(d / f"frame_{i:03d}.png")
+                 for i, h in enumerate(placed)}
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"], announced,
+                        hours=[6, 12, 24])         # all the tags could say
+    card._fan_done(spec, 0, proc)
+    warm = card._fan_lookup(spec["key"])
+    assert warm, "an announced piece filed nothing"
+    assert warm["hours"] == {h: announced[h] for h in placed}
+    assert warm["skip"] == {18}, \
+        "only the hour that did not come back is skipped"
+    assert card.flashes and "Pre-built" in card.flashes[-1]
+    assert not card._fan_fail.get(spec["key"])
+    assert card._fan_next_piece(spec) is None or \
+        card._fan_next_piece(spec)["hours"][0] != hours[0], \
+        "the rota went back for the piece it had just filed"
+
+
+def test_a_piece_nothing_of_which_can_be_paired_cools_down_quietly(card,
+                                                                  tmp_path):
+    """No announcements and a count that does not match the ladder: nothing
+    can be put on an hour. That is a failure as far as the rota goes — no
+    "Pre-built" flash, no straight-back-for-the-next-piece, and a cooldown
+    so the same piece is not rendered again next minute."""
+    card.fcst_region.setCurrentText("ATL")
+    spec, _why = card._fcst_anim_spec()
+    d = _frames(tmp_path, "anim_atl_vort500_short", 4)   # 5 asked, 4 made
+    proc = _lane_ending(card, spec, [f"ANIM_FRAMES_DIR {d}"],
+                        hours=[6, 12, 24])
+    card._fan_done(spec, 0, proc)
+    assert card._fan_lookup(spec["key"]) is None
+    assert not [f for f in card.flashes if "Pre-built" in f], \
+        "a piece that filed nothing was announced as pre-built"
+    cool = card._fan_fail.get(spec["key"])
+    assert cool and cool[1] > time.time(), "no cooldown was booked"
+    assert spec["key"] not in card._fan_index(), \
+        "hours the model posted went into the skip list"
+
+
+# ---------------------------------------------------------------------------
+# 214aadd1 — a fan pinned to one cycle does not expire on the model's clock
+# ---------------------------------------------------------------------------
+def _age_hours(card, key, seconds):
+    """Put every hour (and skip) of `key` `seconds` into the past."""
+    idx = card._fan_index()
+    rec = idx[key]
+    then = time.time() - seconds
+    rec["stamps"] = {h: then for h in rec["stamps"]}
+    rec["built"] = then
+    with open(card._fan_index_path(), "w", encoding="utf-8") as f:
+        json.dump(idx, f)
+
+
+def test_a_pinned_cycle_stays_built_past_the_models_cadence(card, tmp_path):
+    """Pin NAM 3km 12Z: an hour after each hour was built it stopped being
+    served, the page's grid went dark from F000, and the rota rendered the
+    same finished run again, once an hour, for as long as it stayed pinned.
+    A cycle that is pinned never changes."""
+    card.fcst_model.setCurrentText("NAM 3km")
+    card.fcst_run.addItem("16 Sep 12Z")
+    card._fcst_run_stamps = {"16 Sep 12Z": "2026091612"}
+    card.fcst_run.setCurrentText("16 Sep 12Z")
+    spec, why = card._fcst_anim_spec()
+    assert spec is not None, why
+    assert "--run" in spec["key"].split()
+    hours = spec["hours"]
+    d = _frames(tmp_path, "anim_fcst_nam3k_pinned", len(hours))
+    assert card._fan_register(spec["key"], str(d), 8,
+                              command=spec["command"], hours=hours,
+                              asked=hours, run="2026091612") == "filed"
+    _age_hours(card, spec["key"], 5 * card._fan_refresh_s())
+    warm = card._fan_lookup(spec["key"])
+    assert warm and sorted(warm["hours"]) == hours, \
+        "a pinned run's hours aged out on the model's hourly cadence"
+    assert card._fan_next_piece(spec) is None, \
+        "the rota was about to render a finished pinned run again"
+    # another piece of the same pinned fan keeps the old hours beside it
+    e = _frames(tmp_path, "anim_fcst_nam3k_pinned_b", 1)
+    card._fan_register_live(spec["key"], 30, str(e / "frame_000.png"),
+                            run="2026091612")
+    assert sorted(card._fan_lookup(spec["key"])["hours"]) == hours + [30]
+
+    # 'Latest' still ages on the cadence: a newer cycle is due by then.
+    card.fcst_run.setCurrentText("Latest")
+    latest, _why = card._fcst_anim_spec()
+    assert "--run" not in latest["key"].split()
+    f = _frames(tmp_path, "anim_fcst_nam3k_latest", len(hours))
+    card._fan_register(latest["key"], str(f), 8, command=latest["command"],
+                       hours=hours, asked=hours, run="2026091612")
+    _age_hours(card, latest["key"], 2 * card._fan_refresh_s())
+    assert card._fan_lookup(latest["key"]) is None
+
+
+# ---------------------------------------------------------------------------
+# 6bc7ab45 — the Blend sends a lead past F018 to HRRR only where HRRR has it
+# ---------------------------------------------------------------------------
+def _model(argv):
+    return argv[argv.index("--model") + 1]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Set the wall clock's UTC hour (datetime.datetime.now), for code that
+    reads it."""
+    import datetime as _dt
+
+    class _At(_dt.datetime):
+        hour_now = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            return _dt.datetime(2026, 9, 17, cls.hour_now, 5, tzinfo=tz)
+    monkeypatch.setattr(_dt, "datetime", _At)
+    return _At
+
+
+def test_the_blend_does_not_follow_the_clock_past_hrrrs_thredds_horizon(
+        card, clock):
+    """At 02/08/14/20Z the blend sent leads 19-48 to HRRR for EVERY product.
+    forecast_maps drops HRRR past F018 for anything on the THREDDS feed, so a
+    500 mb vorticity F036 failed at 02Z and worked at 03Z, and a 0-36 fan's
+    recipe key flipped between --model gfs and --model hrrr with the clock,
+    orphaning the fan that was built."""
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    card.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
+    card.fcst_rng.set_handles(0, 36)
+    keys = set()
+    for hour in range(24):
+        clock.hour_now = hour
+        assert card._fcst_blend_base(36) == "gfs", \
+            f"vort500 F036 went to HRRR at {hour:02d}Z"
+        spec, _why = card._fcst_anim_spec()
+        keys.add(spec["key"])
+        card.fcst_fhr.setText("36")
+        card.fcst_still.setChecked(True)
+        card.on_run_fcst()
+        assert _model(card.spawned[-1][0]) == "gfs"
+    assert len(keys) == 1, f"one recipe, {len(keys)} keys over a day: {keys}"
+    assert card._fcst_blend_base(18) == "hrrr"
+    assert card._fcst_blend_base(49) == "gfs"
+
+
+def test_the_blend_reaches_f048_on_hrrr_only_where_the_engine_does(card):
+    """HRRR serves F019-F048 for the NCEP-file products, and only off a
+    pinned 00/06/12/18Z run. 'Latest' resolves to the newest HRRR cycle,
+    usually an hourly one that stops at F018."""
+    card.fcst_model.setCurrentText("FrostByte Blend")
+    assert card._fcst_blend_base(36, "simsat") == "gfs", "Latest is not a synoptic run"
+    card._fcst_run_stamps = {"17 Sep 12Z": "2026091712",
+                             "17 Sep 13Z": "2026091713"}
+    card.fcst_run.addItems(list(card._fcst_run_stamps))
+    card.fcst_run.setCurrentText("17 Sep 12Z")
+    assert card._fcst_blend_base(36, "simsat") == "hrrr"
+    assert card._fcst_blend_base(36, "vort500") == "gfs"
+    card.fcst_run.setCurrentText("17 Sep 13Z")
+    assert card._fcst_blend_base(36, "simsat") == "gfs"
+    # read off the card when the caller does not name the product
+    card.fcst_run.setCurrentText("17 Sep 12Z")
+    card.fcst_map_type.addItem("Simulated IR Satellite (HRRR/NAM3k)")
+    card.fcst_map_type.setCurrentText("Simulated IR Satellite (HRRR/NAM3k)")
+    assert card._fcst_blend_base(36) == "hrrr"
+
+
+def test_the_blends_off_thredds_list_is_the_engines():
+    import forecast_maps as fm
+    engine = {c for c in fm.COMMANDS if fm._hrrr_off_thredds(c)}
+    assert engine <= W._HRRR_OFF_THREDDS, engine - W._HRRR_OFF_THREDDS
+    assert all(fm._hrrr_off_thredds(c) for c in W._HRRR_OFF_THREDDS)
+
+
+# ---------------------------------------------------------------------------
+# d24edf2c — a still at F-hr 0 is F000
+# ---------------------------------------------------------------------------
+def test_a_still_at_hour_zero_is_hour_zero(card):
+    """Typing 0 (or pressing Generate this hour on the model page's F000
+    square, which types it) drew F024: 0 read back as an empty box, and an
+    empty box means the default. The hint beside the box said the run's own
+    time; the chart was valid a day later."""
+    card.fcst_still.setChecked(True)
+    card.fcst_fhr.setText("0")
+    card.on_run_fcst()
+    argv = card.spawned[-1][0]
+    assert argv[argv.index("--fhr") + 1] == "0", "F-hr 0 did not draw F000"
+    # an empty box is still the default
+    card.fcst_fhr.setText("")
+    card.on_run_fcst()
+    argv = card.spawned[-1][0]
+    assert argv[argv.index("--fhr") + 1] == "24"
+    # a list that starts at 0 was always fine, and stays so
+    card.fcst_fhr.setText("0,24")
+    card.on_run_fcst()
+    argv = card.spawned[-1][0]
+    assert argv[argv.index("--fhr") + 1] == "0,24"
+    assert not card.errors
+
+
+# ---------------------------------------------------------------------------
+# 4f27cc51 — the warm fan answers only a Generate in the look it was drawn in
+# ---------------------------------------------------------------------------
+def _whole_fan(card, tmp_path):
+    spec, _why = card._fcst_anim_spec()
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_whole", len(spec["hours"]))
+    assert card._fan_register(spec["key"], str(d), 8, command=spec["command"],
+                              hours=spec["hours"], asked=spec["hours"],
+                              run="2026091700") == "filed"
+    return spec
+
+
+def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
+        card, tmp_path):
+    """The rota's frames are always the minimal look with no MP4, and the
+    recipe key is argv, which carries no look. With Saved look on Broadcast
+    (the default), Browse hours was answered with plate-less, watermark-less
+    frames and no MP4 under a radio that reads "+ MP4"."""
+    _whole_fan(card, tmp_path)
+    card.fcst_anim.setChecked(True)
+    card._saved_look_pref = "tv"
+    card.on_run_fcst()
+    assert not card.served, "a Broadcast Generate got the rota's minimal frames"
+    assert card.spawned and card.spawned[-1][1], "it did not render the loop"
+
+    card.spawned.clear()
+    card._saved_look_pref = "minimal"
+    card.on_run_fcst()
+    assert card.served and not card.spawned, \
+        "a Minimal Generate paid for a render the rota had already made"
+    args, _kw = card.served[-1]
+    assert args[3] == "" and "pre-built" in args[4], \
+        "the served loop does not say why it has no MP4"
+    assert "no MP4" in card.flashes[-1]
+
+
+def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
+                                                           monkeypatch):
+    """A person's own Browse hours run is filed under the same recipe key the
+    rota uses, so the next ask finds it warm. A Broadcast one filed there is
+    served to the model page and to the next Minimal Generate as if it were
+    the minimal look."""
+    import sys
+    for n in ("_attach_runner",):
+        monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
+    card._job_title = lambda cmd: "loop"
+    card._route_preview_batch = card._preview_reset = lambda *a, **k: None
+    card._on_text_result = card._job_error = lambda *a, **k: None
+    card._open_interactive = lambda *a, **k: None
+    monkeypatch.setattr(G.ScriptRunner, "start", lambda self: self._execute())
+    frames = tmp_path / "anim_hand"
+    frames.mkdir()
+    for i in range(2):
+        (frames / f"frame_{i:03d}.png").write_bytes(b"\x89PNG")
+    eng = tmp_path / "forecast_maps.py"          # a governed engine's name
+    eng.write_text(
+        "print('ANIM_RUN 2026091700', flush=True)\n"
+        f"print('ANIM_FRAMES_DIR {frames}')\n"
+        "print('ANIM_FRAME_COUNT 2')\n"
+        "print('ANIM_FPS 8')\n"
+        "print('ANIM_MP4 NONE', flush=True)\n", encoding="utf-8")
+
+    class _JobCard:
+        runner = None
+
+        def append_log(self, *_a):
+            pass
+        clear_log = set_status = set_progress = mark_done = append_log
+
+        def add_interactive(self, *_a):
+            pass
+
+    cmd = [sys.executable, str(eng), "vort500", "--fhr", "0-6/6", "--animate"]
+    for look, filed in (("tv", False), ("minimal", True)):
+        card._saved_look_pref = look
+        card.served.clear()
+        card._attach_runner(_JobCard(), cmd, None, True)
+        assert card.served, "the loop never came back"
+        args, _kw = card.served[-1]
+        assert bool(args[8]) is filed, \
+            f"a {look} loop was {'not ' if filed else ''}filed under the recipe"
+
+
+# ---------------------------------------------------------------------------
+# d3bd2d85 — the fan rota takes its turn at the lane budget
+# ---------------------------------------------------------------------------
+def test_the_fan_rota_asks_for_its_turn_only_with_a_piece_to_build(card,
+                                                                  tmp_path,
+                                                                  monkeypatch):
+    """Rotas take turns for a free slot (fb_limits.may_start_lane(who=)), so
+    a tick that asks and then builds nothing wastes a turn another rota was
+    waiting for; and a person's click is answered on the count alone."""
+    asked, built = [], []
+    monkeypatch.setattr(G, "_may_start_lane",
+                        lambda *a, **k: asked.append(k.get("who")) or True)
+    card._fan_build = lambda spec: built.append(spec)
+    spec, _why = card._fcst_anim_spec()
+    card._fan_seen = (spec["key"], 0.0)          # aimed: already settled
+    W._fan_tick(card)
+    assert asked == ["fan"] and len(built) == 1
+    W._fan_tick(card, asked=True)
+    assert asked == ["fan", None], "a click was queued behind the background"
+    asked.clear()
+    built.clear()
+    _whole_fan(card, tmp_path)
+    W._fan_tick(card)
+    assert not built and not asked, "a tick with nothing to build took a turn"

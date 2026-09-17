@@ -1784,6 +1784,7 @@ def main(argv=None):
         # Assemble in HOUR order, never completion order. Frame it, then park
         # the still in the real output dir (same keep-the-stills behavior as
         # before the staging guard).
+        announce = bool(os.environ.get("FB_FRAMES_LIVE"))
         for i, h in enumerate(hours):
             sdir = _out_for(i)
             for fn in made.get(i, []):
@@ -1791,6 +1792,15 @@ def main(argv=None):
                 shutil.copy2(os.path.join(sdir, fn), dst)
                 os.replace(os.path.join(sdir, fn), os.path.join(real_out, fn))
                 frames.append(dst)
+            # THE FAN ROTA'S CONTRACT (FB_FRAMES_LIVE, forecast_maps'
+            # ANIM_FRAME line): say which hour each frame IS. F000's still
+            # carries no _fNNN tag and a frame that failed shifts every later
+            # one, so the GUI cannot pair frames with hours by counting, and
+            # a piece it cannot pair is a piece it rebuilds. An hour that
+            # yielded more than one file is not announced, as there.
+            if announce and len(made.get(i, [])) == 1:
+                print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}",
+                      flush=True)
             # Sidecars (e.g. .geo.json click-inspect georefs) follow their
             # parked stills into the real output dir.
             try:

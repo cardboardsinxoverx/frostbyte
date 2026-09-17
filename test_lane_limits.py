@@ -341,3 +341,128 @@ def test_why_no_scopes_names_the_missing_session(monkeypatch):
         assert fb_limits.scopes_available() is False
     finally:
         fb_limits.why_no_scopes.cache_clear()
+
+# --- taking turns ------------------------------------------------------------
+
+def test_rotas_take_turns_for_a_free_slot(monkeypatch):
+    """On a one-slot machine (anything under 24 GB) the tropical build waited
+    "for the box" forever: the fan rota asks again 1.5 s after each piece and
+    the globe rota is never idle, so a free slot went to whoever ticked first
+    and the once-a-minute tropical tick almost never did. A rota that names
+    itself and is refused now gets the next free slot before rotas refused
+    after it."""
+    monkeypatch.setenv("FROSTBYTE_LANE_SLOTS", "1")
+    monkeypatch.setattr(fb_limits, "_WAITING", {})
+    running = [1]
+    monkeypatch.setattr(fb_limits, "lanes_running", lambda: running[0])
+
+    assert not fb_limits.may_start_lane(who="tropical")   # the fan holds it
+    running[0] = 0                                        # the piece lands
+    assert not fb_limits.may_start_lane(who="fan"), \
+        "the fan's quick re-tick took the slot the tropical build waited for"
+    assert not fb_limits.may_start_lane(who="globe")
+    assert fb_limits.may_start_lane(who="tropical"), \
+        "the rota refused longest ago did not get the free slot"
+    running[0] = 1                                        # tropical builds
+    assert not fb_limits.may_start_lane(who="globe")
+    running[0] = 0                                        # ...and lands
+    assert not fb_limits.may_start_lane(who="globe"), "the globe jumped the fan"
+    assert fb_limits.may_start_lane(who="fan"), "the fan waited longer"
+    running[0] = 1                                        # the fan builds
+    running[0] = 0                                        # ...and lands
+    assert fb_limits.may_start_lane(who="globe")
+
+    # a person's click, or a status line, is answered on the count alone
+    running[0] = 1
+    assert not fb_limits.may_start_lane(who="tropical")   # waiting again
+    running[0] = 0
+    assert fb_limits.may_start_lane(), "an anonymous ask was queued"
+
+    # two free slots serve the two rotas waiting longest
+    monkeypatch.setenv("FROSTBYTE_LANE_SLOTS", "2")
+    monkeypatch.setattr(fb_limits, "_WAITING", {})
+    running[0] = 2
+    assert not fb_limits.may_start_lane(who="a")
+    assert not fb_limits.may_start_lane(who="b")
+    running[0] = 0
+    assert fb_limits.may_start_lane(who="b"), "a second free slot sat idle"
+
+    # a rota that stopped asking does not hold the queue
+    monkeypatch.setenv("FROSTBYTE_LANE_SLOTS", "1")
+    monkeypatch.setattr(fb_limits, "_WAITING", {})
+    running[0] = 1
+    assert not fb_limits.may_start_lane(who="gone quiet")
+    running[0] = 0
+    monkeypatch.setattr(fb_limits, "WAIT_FORGET_S", -1)
+    assert fb_limits.may_start_lane(who="still asking")
+
+
+def test_the_globe_rota_and_its_idle_frames_ask_the_budget(qapp, monkeypatch,
+                                                         tmp_path):
+    """The globe rota started a build every time it found a stale product,
+    whatever the budget said, and so did its idle time-rail frames: two to
+    five lanes at once on a one-slot machine, holding the slot the tropical
+    build asked for."""
+    import frostbyte_gui as G
+    from PyQt6.QtCore import QObject
+    monkeypatch.setattr(G, "PREVIEW_ROOT", str(tmp_path))
+    started, asked = [], []
+    monkeypatch.setattr(G, "_start_lane",
+                        lambda proc, prog, args=None, **k: started.append(args))
+    answer = [False]
+    monkeypatch.setattr(G, "_may_start_lane",
+                        lambda *a, **k: asked.append(k.get("who")) or answer[0])
+
+    class _Switch:
+        def isChecked(self):
+            return True
+
+    class _Panel:
+        globe_auto = _Switch()
+
+        def _checked(self):
+            return None
+
+        def globe_frames_wanted(self):
+            return (("wind300", "2026091509"),)
+
+    class _Launcher(QObject):
+        W = G.WeatherLauncherApp
+        _globe_auto_tick = W._globe_auto_tick
+        _globe_auto_frames = W._globe_auto_frames
+
+        def __init__(self):
+            super().__init__()
+            self._meso = _Panel()
+            self._globe_auto_proc = None
+            self._globe_frame_proc = None
+            self._globe_auto_fail = {}
+            self.frames = []
+
+        def _mapwin_globe_product_path(self, sub):
+            return None                      # every product is stale
+
+        def _globe_build_watchdog(self, *a):
+            pass
+
+        def _mapwin_globe_frame_path(self, sub, stamp):
+            return None
+
+        def _mapwin_globe_frame_build(self, sub, stamp, done):
+            self.frames.append((sub, stamp))
+
+    app_ = _Launcher()
+    app_._globe_auto_tick()
+    assert not started, "the globe rota built past a full budget"
+    assert asked and asked[-1] == "globe"
+    answer[0] = True
+    app_._globe_auto_tick()
+    assert started, "a free slot did not start the stale product"
+    app_._globe_auto_proc = None
+
+    answer[0] = False
+    app_._globe_auto_frames(app_._meso)
+    assert not app_.frames, "an idle rail frame was built past a full budget"
+    answer[0] = True
+    app_._globe_auto_frames(app_._meso)
+    assert app_.frames == [("wind300", "2026091509")]

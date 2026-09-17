@@ -5943,7 +5943,8 @@ class SpaceViewPanel(QWidget, PopsOut):
             # the builder's own last words, so the panel can say WHY -- and
             # a killed builder has none, so say that it was killed
             tail = [l for l in self._out.splitlines() if l.strip()]
-            why = ("the builder was killed (out of its memory lane?)" if crashed
+            why = ("the builder was killed before it finished (it may "
+                   "have run out of memory)" if crashed
                    else tail[-1][:120] if tail else f"exit {code}")
             if self._kind == kind:
                 self._restore_shown()
@@ -7046,7 +7047,7 @@ class SatRadGlobePanel(QWidget, PopsOut):
         boot_warm = getattr(self._owner, "satrad_warm_running", None)
         if boot_warm is not None and boot_warm():
             return              # the splash's warm is already on it
-        if not _may_start_lane():
+        if not _may_start_lane(who="satellite prewarm"):
             # Filling in the rest of the globe is the most deferrable work in
             # the app: nobody is waiting on it and the tick comes back. If the
             # box is already holding its budget of renders, this is the one
@@ -8446,13 +8447,31 @@ class AnimPlayer(QWidget):
     which for a 13-frame radar loop is tens of megabytes; `reset()` gives it
     all back. The product window calls those as you page onto and off the
     slide, so a deck of twelve results never holds more than one loop decoded.
+
+    AND OFF THE GUI THREAD past the first frame. A fan is 65 to 200 frames of
+    2600-pixel PNG, and decoding and smooth-scaling every one of them inside
+    `load()` froze the whole app for 8 to 36 seconds each time the slide was
+    paged to (see _decode_loop). Frame 0 is on screen at once; the rest land
+    as they decode, and playback steps over the ones still on their way.
     """
+
+    # A decoded frame back from the worker: (load token, index, QImage or
+    # None), and the worker's "that was the last one" (token). Queued across
+    # threads by Qt, so the slots run on the GUI thread.
+    _sig_frame = pyqtSignal(int, int, object)
+    _sig_loaded = pyqtSignal(int)
 
     def __init__(self, owner, parent=None):
         super().__init__(parent)
         self.owner = owner
-        self._frames = []          # display-scaled frames for the current box
+        # display-scaled frames for the current box, one per path — None for
+        # a frame the worker has not delivered yet
+        self._frames = []
         self._paths = []           # source PNGs (full res) for refits
+        self._load_token = 0       # bumped by reset(): a stale worker stops
+        self._loading = False      # the worker is still delivering frames
+        self._failed = set()       # indexes that would not decode
+        self._refit_pending = False
         self._box = QSize(0, 0)
         self._idx = 0
         self._playing = False
@@ -8463,6 +8482,8 @@ class AnimPlayer(QWidget):
         self._labels = ()          # per-frame time labels, or () — see
                                    # anim_frame_labels for when they are ()
         self._refit_token = 0
+        self._sig_frame.connect(self._on_frame_decoded)
+        self._sig_loaded.connect(self._on_frames_loaded)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
@@ -8564,6 +8585,10 @@ class AnimPlayer(QWidget):
         self._timer.stop()
         self._refit_timer.stop()
         self._refit_token += 1          # invalidate any in-flight refit worker
+        self._load_token += 1           # ...and any frames still decoding
+        self._loading = False
+        self._failed = set()
+        self._refit_pending = False
         self._playing = False
         self._frames = []
         self._paths = []
@@ -8573,19 +8598,24 @@ class AnimPlayer(QWidget):
 
     def load(self, frames_dir="", fps=10, mp4="", note="", autoplay=True,
              labels=(), paths=()):
-        """Decode this loop into the player.
+        """Put this loop in the player: frame 0 now, the rest as they decode.
 
         Frames come from the run's own timestamped folder, re-globbed so two
         concurrent loops never share frames — OR from an explicit `paths`
         list, which is how a fan built in pieces is played: its hours live in
-        several folders by then, and only the caller knows the order."""
+        several folders by then, and only the caller knows the order.
+
+        `labels` belong to the frames they were written for, one each: a frame
+        that is missing or will not decode takes its own label with it, so no
+        label slides onto the wrong picture. A list that does not match the
+        frames one for one is not used at all."""
         self.reset()
         self._fps = max(1, int(fps or 10))
         self._mp4 = mp4 or ""
         self._mp4_note = note or ""
         self._dir = frames_dir or ""
         if paths:
-            paths = [p for p in paths if os.path.exists(p)]
+            cand = [str(p) for p in paths]
         else:
             try:
                 names = sorted(n for n in os.listdir(frames_dir)
@@ -8593,28 +8623,31 @@ class AnimPlayer(QWidget):
                                and not n.startswith("_"))
             except OSError:
                 names = []
-            paths = [os.path.join(frames_dir, n) for n in names]
-        if len(paths) < 2:
+            cand = [os.path.join(frames_dir, n) for n in names]
+        labels = tuple(labels or ())
+        paired = len(labels) == len(cand)
+        kept = [(pth, labels[i] if paired else None)
+                for i, pth in enumerate(cand) if os.path.exists(pth)]
+        if len(kept) < 2:
             self.label.clear_source("Animation load failed (frames missing).")
             return False
         box = self._target_box()
-        frames, kept = [], []
-        for p in paths:
-            pix = QPixmap(p)
-            if pix.isNull():
-                continue
-            kept.append(p)
-            frames.append(pix.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                     Qt.TransformationMode.SmoothTransformation))
-        if len(frames) < 2:
+        # FRAME 0 ON THIS THREAD, and only frame 0: it is what the slide
+        # shows the moment it is paged to. The first that decodes, strictly.
+        first = None
+        while kept:
+            first = self._decode(kept[0][0], box)
+            if first is not None:
+                break
+            kept.pop(0)
+        if first is None or len(kept) < 2:
             self.reset()
             self.label.clear_source("Animation load failed (frames unreadable).")
             return False
-        self._frames, self._paths, self._box = frames, kept, box
-        # Labels are indexed against the frames that actually DECODED, so a
-        # corrupt PNG dropped above would slide every label after it onto the
-        # wrong picture. Kept only when nothing was dropped.
-        self._labels = tuple(labels) if len(labels) == len(frames) else ()
+        self._paths = [pth for pth, _l in kept]
+        self._labels = tuple(lab for _p, lab in kept) if paired else ()
+        self._frames = [QPixmap.fromImage(first)] + [None] * (len(kept) - 1)
+        self._box = box
         self._idx = 0
         self.fps_slider.blockSignals(True)
         self.fps_slider.setValue(self._fps)
@@ -8626,9 +8659,100 @@ class AnimPlayer(QWidget):
         self.scrub.blockSignals(False)
         self.mp4_btn.setEnabled(True)
         self._show(0)
+        self._decode_loop(box)
         if autoplay:
             self.play()
         return True
+
+    @staticmethod
+    def _decode(path, box):
+        """`path` as a QImage scaled into `box`, or None when it will not
+        decode. QImage, not QPixmap, so it is safe on a worker thread.
+
+        THE MODEL PAGE'S PROXY when it has one that is current and at least
+        as wide as the frame will be shown: a 1600-pixel JPEG decodes in a
+        fraction of the time of a 2600-pixel PNG and scales to the same
+        picture at any box this pane gets. The full PNG otherwise, and
+        always for 💾 and 🌐 Save, which read `_paths`."""
+        src = str(path)
+        try:
+            import fb_model_web
+            if fb_model_web.has_proxy(src):
+                size = fb_model_web.png_size(src)
+                if size and size[1]:
+                    shown = min(box.width(), box.height() * size[0] / size[1])
+                    if shown <= fb_model_web.PROXY_WIDTH:
+                        src = fb_model_web.proxy_path(src)
+        except Exception:                                     # noqa: BLE001
+            src = str(path)
+        im = QImage(src)
+        if im.isNull() and src != str(path):
+            im = QImage(str(path))
+        if im.isNull():
+            return None
+        return im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+
+    def _decode_loop(self, box):
+        """Frames 1..n on a worker, each handed back as it decodes."""
+        token = self._load_token
+        todo = list(enumerate(self._paths))[1:]
+        self._loading = True
+
+        def _work():
+            for i, pth in todo:
+                if token != self._load_token:
+                    return                      # paged away, or reloaded
+                img = self._decode(pth, box)
+                try:
+                    self._sig_frame.emit(token, i, img)
+                except RuntimeError:
+                    return                      # the player itself is gone
+            try:
+                self._sig_loaded.emit(token)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_frame_decoded(self, token, i, img):
+        if token != self._load_token or not 0 <= i < len(self._frames):
+            return
+        if img is None:
+            self._failed.add(i)
+            return
+        self._frames[i] = QPixmap.fromImage(img)
+        if i == self._idx:
+            self._show(i)
+
+    def _on_frames_loaded(self, token):
+        """The worker is done: drop the frames that would not decode (each
+        with its own label), then catch up on a resize that came meanwhile."""
+        if token != self._load_token:
+            return
+        self._loading = False
+        if self._failed:
+            keep = [i for i in range(len(self._frames)) if i not in self._failed]
+            cur = self._idx
+            self._idx = max(0, sum(1 for i in keep if i < cur))
+            if self._labels:
+                self._labels = tuple(self._labels[i] for i in keep)
+            self._frames = [self._frames[i] for i in keep]
+            self._paths = [self._paths[i] for i in keep]
+            self._failed = set()
+            if len(self._frames) < 2:
+                self.reset()
+                self.label.clear_source(
+                    "Animation load failed (frames unreadable).")
+                return
+            self.scrub.blockSignals(True)
+            self.scrub.setRange(0, len(self._frames) - 1)
+            self.scrub.setValue(min(self._idx, len(self._frames) - 1))
+            self.scrub.blockSignals(False)
+            self._show(self._idx)
+        if self._refit_pending:
+            self._refit_pending = False
+            self._refit()
 
     def _target_box(self):
         """Box the frames should fill: the player's own label. Falls back to
@@ -8652,6 +8776,14 @@ class AnimPlayer(QWidget):
         self._idx = i
         pix = self._frames[i]
         lab = self.label
+        if pix is None:
+            # Still decoding. Say so rather than leave the last picture up
+            # under this frame's label; it is shown the moment it lands.
+            lab.clear_source(f"Loading {self.frame_label(i)}…")
+            self.frame_count_label.setText(self.frame_label(i))
+            self.frame_count_label.setToolTip(
+                f"frame {i + 1} of {len(self._frames)}")
+            return
         # Never clip: if the cached scale outsizes the pane (load-time estimate
         # was generous, or the window shrank), squeeze the displayed copy while
         # the debounced refit rebuilds the cache at the proper size.
@@ -8667,13 +8799,25 @@ class AnimPlayer(QWidget):
         if not self._playing or not self._frames:
             self.pause()
             return
-        nxt = self._idx + 1
-        if nxt >= len(self._frames):
-            if self.loop_check.isChecked():
-                nxt = 0
-            else:
-                self.pause()
-                return
+        n = len(self._frames)
+        # The next frame that is ON SCREEN material: while the worker is
+        # still delivering, a loop plays the frames it has and steps over
+        # the rest rather than flashing "Loading" at the frame rate.
+        ahead = [j for j in range(self._idx + 1, n)
+                 if self._frames[j] is not None]
+        behind = [j for j in range(0, self._idx)
+                  if self._frames[j] is not None]
+        if ahead:
+            nxt = ahead[0]
+        elif self._loading and not self.loop_check.isChecked():
+            return                          # the rest are on their way
+        elif self.loop_check.isChecked() and (behind or self._idx != 0):
+            nxt = behind[0] if behind else self._idx
+        elif self.loop_check.isChecked():
+            return
+        else:
+            self.pause()
+            return
         self._show(nxt)
         self.scrub.blockSignals(True)
         self.scrub.setValue(nxt)
@@ -8717,13 +8861,19 @@ class AnimPlayer(QWidget):
     def _refit(self):
         if not self._paths:
             return
+        if self._loading:
+            # Two workers decoding the same loop at two sizes; the first
+            # finishing and then the next frame of the other would leave a
+            # mixed set. One refit when the load is done covers it.
+            self._refit_pending = True
+            return
         box = self._target_box()
         if box.width() < 80 or box.height() < 80:
             return
         # Rebuild when frames overhang the pane (else _show squeezes a copy
         # every tick) or when there's meaningfully more room to fill; ignore
         # couple-pixel growth so resize wiggles don't churn rebuilds.
-        f0 = self._frames[0] if self._frames else None
+        f0 = next((f for f in self._frames if f is not None), None)
         overhang = f0 is not None and (f0.width() > box.width() or
                                        f0.height() > box.height())
         grown = (box.width() > self._box.width() + 11 or
@@ -8741,10 +8891,7 @@ class AnimPlayer(QWidget):
             for p in paths:
                 if token != self._refit_token:
                     return              # superseded by a newer resize/load
-                im = QImage(p)
-                imgs.append(None if im.isNull() else
-                            im.scaled(box, Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation))
+                imgs.append(self._decode(p, box))
             self.owner.sig_invoke.emit(
                 lambda: self._refit_apply(token, box, imgs))
 
@@ -8823,12 +8970,18 @@ class AnimPlayer(QWidget):
             return
         note = self._mp4_note or "No MP4 was created for this animation."
         frames_dir = self._dir or "the animation folder"
+        # The install advice only where a missing ffmpeg is the reason. A
+        # loop that was never meant to carry one (a pre-built fan) says why
+        # in its own note, and "install ffmpeg" there is a wild goose chase.
+        fix = ("To enable MP4 export, do ONE of:\n"
+               "  - Install ffmpeg and make sure it's on your PATH, or\n"
+               "  - pip install imageio-ffmpeg\nthen run the animation again."
+               if (not self._mp4_note or "ffmpeg" in self._mp4_note.lower())
+               else "")
         self.owner._info(
             "MP4 not available",
-            f"{note}\n\nThe PNG frames are still here:\n{frames_dir}\n\n"
-            f"To enable MP4 export, do ONE of:\n"
-            f"  - Install ffmpeg and make sure it's on your PATH, or\n"
-            f"  - pip install imageio-ffmpeg\nthen run the animation again.")
+            f"{note}\n\nThe PNG frames are still here:\n{frames_dir}"
+            + (f"\n\n{fix}" if fix else ""))
 
 
 class _Slide:
@@ -9785,7 +9938,7 @@ class ProductWindow(QWidget):
             except OSError as e:
                 self.owner._error(f"Could not save to your output folder:\n{e}")
                 return
-            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._last_product_batch = (self._run_title, self.batch())
             self.owner._flash_status(f"💾 Saved to {os.path.dirname(s.path)}")
             self._sync()
             return
@@ -9886,7 +10039,7 @@ class ProductWindow(QWidget):
             self._export_all()
             return
         if kept:
-            self.owner._last_product_batch = (self._run_title, self.paths())
+            self.owner._last_product_batch = (self._run_title, self.batch())
             self.owner._flash_status(f"💾 Saved {kept} product(s) to {where}")
         # Not "✓ Saved" and disabled any more: the stack is now IN the output
         # tree, which is exactly when the buttons become an export. Leaving
@@ -9894,10 +10047,26 @@ class ProductWindow(QWidget):
         self._sync()
 
     def paths(self):
-        """The files this window is backed by, for the launcher's "reopen the
-        last batch" handle. Live slides that have not been kept have no file
-        and are simply not in it."""
+        """The files this window is backed by. Live slides that have not been
+        kept have no file and are simply not in it."""
         return [s.path for s in self._slides if s.path]
+
+    def batch(self):
+        """What the launcher's ⧉ Products reopen brings back (its
+        _last_product_batch): a still's path, or a LOOP as {"title", "anim"}.
+
+        A loop's path is a frames folder, so as a bare path it came back as a
+        still slide that failed to load a directory as a PNG ("Preview
+        failed"); and a fan the rota built in pieces lives in one folder per
+        piece, so only the loop's own descriptor (its listed frames and hour
+        labels) can bring the whole thing back."""
+        out = []
+        for s in self._slides:
+            if s.is_anim and s.path:
+                out.append({"title": s.title, "anim": dict(s.anim)})
+            elif s.path:
+                out.append(s.path)
+        return out
 
     # -- clicking the map ----------------------------------------------------
     # Both kinds of slide can hand back a lat/lon, by different routes: a PNG
@@ -12342,7 +12511,13 @@ class WeatherLauncherApp(QMainWindow):
         rebuilds what the other half just made."""
         if key:
             self._fan_register(key, frames_dir, fps, command=command, run=run)
-        self._last_product_batch = (title, [frames_dir])
+        # The LOOP, not its folder: see ProductWindow.batch.
+        self._last_product_batch = (title, [{
+            "title": title or os.path.basename(str(frames_dir).rstrip(os.sep)),
+            "anim": {"dir": frames_dir, "count": count, "fps": fps,
+                     "mp4": mp4_path, "note": mp4_note,
+                     "labels": tuple(labels or ()),
+                     "paths": tuple(paths or ())}}])
         win = self._product_window()
         win.add_anim(frames_dir, count, fps, mp4_path, mp4_note, title,
                      labels=labels, paths=paths)
@@ -13154,13 +13329,29 @@ class WeatherLauncherApp(QMainWindow):
         """Show the products of ONE run in the product window, so you can page
         through every map the script made (cone, spaghetti, shear, closeup…)
         with Save + GIS + Folder handy — instead of a single tab slide, and
-        instead of another window on the pile."""
-        paths = [p for p in (paths or []) if p and os.path.exists(p)]
+        instead of another window on the pile.
+
+        An entry may also be a loop, as ProductWindow.batch writes it
+        ({"title", "anim"}), and it comes back as the loop it was."""
+        def _there(item):
+            if isinstance(item, dict):
+                anim = item.get("anim") or {}
+                return (os.path.isdir(str(anim.get("dir") or ""))
+                        or any(os.path.exists(str(f))
+                               for f in anim.get("paths") or ()))
+            return bool(item) and os.path.exists(item)
+        paths = [p for p in (paths or []) if _there(p)]
         if not paths:
             return
         self._last_product_batch = (title, list(paths))
         win = self._product_window()
-        win.set_stack(title, paths)
+        if any(isinstance(p, dict) for p in paths):
+            win.add_slides([
+                _Slide(title=p.get("title") or "", path=p["anim"].get("dir"),
+                       anim=p["anim"]) if isinstance(p, dict)
+                else _Slide(path=p) for p in paths], title)
+        else:
+            win.set_stack(title, paths)
         # ON THE PREVIEW TAB, which surface() raises as it docks (in its own
         # window only if that tab is not built yet). A product that lands
         # somewhere you have to go and find was the complaint the three
@@ -15826,9 +16017,16 @@ class WeatherLauncherApp(QMainWindow):
 
     def _attach_runner(self, card, command, output_image_name, want_anim, tag=None):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
+        look_env = self._saved_look_env(command)
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
                               out_root=self._job_out_root(),
-                              extra_env=self._saved_look_env(command))
+                              extra_env=look_env)
+        # A loop is filed in the fan index only when it drew the look the
+        # index holds: the rota's frames are always minimal (FB_LITE=1, see
+        # _fan_build), and the recipe key is argv, which says nothing about
+        # the look. A Broadcast loop filed under that key would be served to
+        # the model page, and to the next Minimal Generate, as if it were one.
+        fan_look = bool((look_env or {}).get("FB_LITE"))
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -15844,9 +16042,11 @@ class WeatherLauncherApp(QMainWindow):
         # The frame labels are read off the argv HERE, where the command that
         # made them is still in hand — see anim_frame_labels.
         runner.sig_anim.connect(
-            lambda d, c, f, m, n, r, t=title, g=tag, cmd=list(command):
+            lambda d, c, f, m, n, r, t=title, g=tag, cmd=list(command),
+            fl=fan_look:
             self._on_anim_result(d, c, f, m, n, t, g,
-                                 anim_frame_labels(cmd, c), fan_key(cmd),
+                                 anim_frame_labels(cmd, c),
+                                 fan_key(cmd) if fl else "",
                                  cmd, run=r))
         runner.sig_error_box.connect(self._job_error)
         runner.sig_interactive.connect(
@@ -15877,6 +16077,9 @@ class WeatherLauncherApp(QMainWindow):
             "their own charts (the SPC/WPC outlooks) fall back to a normal run.")
         sw.setChecked(self._interactive_pref)
         sw.toggled.connect(self._set_interactive)
+        # Its own settings key (interactive_mode) is its memory, not the
+        # picker snapshot: see _ui_state_owned_elsewhere.
+        sw.setProperty(self._UI_STATE_SKIP, True)
         self._interactive_switches.append(sw)
         return sw
 
@@ -15922,6 +16125,7 @@ class WeatherLauncherApp(QMainWindow):
             "already on screen and never re-run an engine.")
         cb.currentIndexChanged.connect(
             lambda _i, w=cb: self.set_saved_look(w.currentData()))
+        cb.setProperty(self._UI_STATE_SKIP, True)   # saved_look is its memory
         self._saved_look_combos.append(cb)
         return cb
 
@@ -16034,6 +16238,7 @@ class WeatherLauncherApp(QMainWindow):
             # The strip's Saved-look combo joins the shared registry so it and
             # the Products page's twin can never disagree (see set_saved_look).
             self._saved_look_combos.append(self._meso.saved_look)
+            self._meso.saved_look.setProperty(self._UI_STATE_SKIP, True)
 
         # -- Products: the launcher, scroll-wrapped like a normal tab page --
         # (Its content can run past a short window; the Browse map cannot be
@@ -16549,10 +16754,17 @@ class WeatherLauncherApp(QMainWindow):
         return out
 
     def _fan_register(self, key, frames_dir, fps=8, command=None, hours=None,
-                      asked=None, run=""):
+                      asked=None, run="", frames=None):
         """File a built piece of a fan, HOUR BY HOUR, under its product key.
         Returns "filed", "behind" (the piece is off an older cycle than the
-        hours already filed, so nothing was), or None (nothing to file).
+        hours already filed, so nothing was), or None (nothing of THIS piece
+        could be filed — the hours already in the index are left as they
+        were, and no hour is recorded as one the model will not post).
+
+        `frames` is {hour: path} for the frames the engine announced as it
+        placed them (ANIM_FRAME, heard by _fan_read). Those are paired by the
+        engine itself, so they are taken as they are; the frame names in the
+        folder are paired with `hours` only for what was not announced.
 
         MERGED, not replaced, and that is the change that lets a long fan be
         built in pieces: run F000-F033 and then F036-F069 and the index holds
@@ -16580,23 +16792,45 @@ class WeatherLauncherApp(QMainWindow):
             real = [int(t[1:]) for t in anim_frame_labels(command or [],
                                                           len(names))
                     if t.startswith("F")]
+        # WHICH HOUR EACH FRAME IS. The announced frames first: the regional
+        # adapters tag no hour on F000's file name, so the narration above
+        # never names it, and a single frame that failed to render left the
+        # count one short — the ladder could not be paired at all and a
+        # whole piece filed nothing, every lap. The folder's names fill in
+        # only the hours and files the engine did not announce.
+        pairs = {}
+        for h, pth in (frames or {}).items():
+            try:
+                if os.path.isfile(str(pth)):
+                    pairs[int(h)] = str(pth)
+            except (TypeError, ValueError):
+                continue
+        announced = set(pairs.values())
+        for h, name in zip(real, names):
+            pth = os.path.join(frames_dir, name)
+            if int(h) not in pairs and pth not in announced:
+                pairs[int(h)] = pth
         idx = self._fan_index()
         now_ = time.time()
         stale_s = self._fan_refresh_s()
         rec = self._fan_on_run(
-            self._fan_current(idx.get(key), now_, stale_s), run)
+            self._fan_current(idx.get(key), now_, self._fan_keep_s(key)), run)
         if rec is None:
             logging.info("fan index: %s drawn off the %s run, older than the "
                          "hours already filed — not filed", key,
                          run or "unnamed")
             return "behind"
+        if not pairs:
+            # Rendered, but no frame of it can be put on an hour. Filing the
+            # record anyway would write every asked-for hour into the skip
+            # list below — hours the model DID post, marked as ones it will
+            # not — and tell the caller a piece landed that did not.
+            return None
         got = dict(rec.get("hours") or {})
         stamps = dict(rec.get("stamps") or {})
-        for h, name in zip(real, names):
-            got[str(int(h))] = os.path.join(frames_dir, name)
-            stamps[str(int(h))] = now_
-        if not got:
-            return None
+        for h, pth in pairs.items():
+            got[str(h)] = pth
+            stamps[str(h)] = now_
         # WHAT THE MODEL WILL NOT POST, remembered. Asking GFS for F243 gets
         # F252 instead, for ever — so an hour that was asked for and did not
         # come back is recorded, and the rota stops asking. Without this the
@@ -16643,6 +16877,26 @@ class WeatherLauncherApp(QMainWindow):
                  if hasattr(self, "fcst_model") else "GFS")
         return FAN_REFRESH_S.get(model, FAN_DEFAULT_REFRESH_S)
 
+    def _fan_keep_s(self, key):
+        """How long a filed HOUR of `key` stays worth serving.
+
+        The model's cadence, for a 'Latest' fan: a newer cycle is due by
+        then. Forever, for a fan pinned to one cycle (--run in the recipe):
+        that run never changes, so there is nothing newer for its hours to
+        be replaced by. Aged on the cadence like a Latest fan, a pinned NAM
+        3km 12Z fan went dark from F000 an hour after each hour was built and
+        the rota rendered the same finished run again, once an hour, for as
+        long as it stayed pinned. The files still have to be on disk — the
+        preview sweep is what retires a pinned fan.
+
+        The skip list keeps the cadence either way (see _fan_register): an
+        hour a pinned run did not return is still asked for again once a
+        cycle, since a soft-caught miss looks the same as a hole in the
+        model's ladder."""
+        if "--run" in str(key or "").split():
+            return float("inf")
+        return self._fan_refresh_s()
+
     def _fan_lookup(self, key, max_age=None):
         """{hour: frame path} for `key`, or None when nothing usable is filed.
 
@@ -16654,7 +16908,7 @@ class WeatherLauncherApp(QMainWindow):
         rec = self._fan_index().get(key or "")
         if not isinstance(rec, dict):
             return None
-        limit = self._fan_refresh_s() if max_age is None else max_age
+        limit = self._fan_keep_s(key) if max_age is None else max_age
         now_ = time.time()
         built = float(rec.get("built", 0) or 0)
         stamps = rec.get("stamps") or {}
@@ -16680,6 +16934,12 @@ class WeatherLauncherApp(QMainWindow):
                 # the engine did not say) — see _fan_on_run
                 "run": str(rec.get("run") or "")}
 
+    _FAN_SERVED_MP4_NOTE = (
+        "This loop was pre-built in the background, which makes the frames "
+        "and not an MP4. \U0001f310 Save loop keeps it as one shareable page. "
+        "An MP4 comes with a loop that Generate renders, which it always "
+        "does with Saved look on Broadcast.")
+
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.
 
@@ -16696,14 +16956,17 @@ class WeatherLauncherApp(QMainWindow):
         # again would stamp it built-now every time it was looked at, and a fan
         # you keep opening would never age out of its model's cycle — it would
         # just quietly become last night's run wearing today's timestamp.
+        # NO MP4 either, and the loop says so in its own words: the rota
+        # never encodes one, and "Open MP4" on a served fan otherwise told
+        # the reader to go and install ffmpeg.
         self._on_anim_result(
             os.path.dirname(paths[0]) if paths else "", len(paths),
-            warm["fps"], "", "", spec["label"], None,
+            warm["fps"], "", self._FAN_SERVED_MP4_NOTE, spec["label"], None,
             tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
         self._flash_status(
             f"\U0001f39e {spec['label']} — pre-built "
             + ("just now" if mins < 2 else f"{mins} min ago")
-            + ", no render. Scrub it and keep the hour you want.")
+            + ", no render and no MP4. Scrub it and keep the hour you want.")
 
     def _fan_aim(self):
         """Point the rota at what is ON SCREEN, now.
@@ -16744,14 +17007,14 @@ class WeatherLauncherApp(QMainWindow):
                 # stand-in process object, which fb_limits.start_lane
                 # documents as a thing callers may hand it.
                 self._fan_proc = None
-                self._fan_tick()
+                self._fan_tick(asked=True)
             return
         # STRAIGHT AWAY, not on the next turn of the event loop. A click is
         # the one moment a person is watching for something to happen, and
         # the tick only reads the pickers it was just handed.
-        self._fan_tick()
+        self._fan_tick(asked=True)
 
-    def _fan_tick(self):
+    def _fan_tick(self, asked=False):
         """One step of the fan rota. Every gate here is a way of NOT starting
         a build, and each is load-bearing:
 
@@ -16767,6 +17030,12 @@ class WeatherLauncherApp(QMainWindow):
           already warm    — the answer is already on disk
           cooling down    — a recipe that failed sits out rather than winning
                             every slot forever
+
+        The budget is asked LAST, once there is a piece to build, and by name
+        so the rota takes its turn with the others (fb_limits, TAKING TURNS):
+        a turn granted to a tick that then starts nothing is a turn lost.
+        `asked` is a person's click (_fan_aim), which is answered on the
+        count alone rather than queued behind the background.
         """
         if not getattr(self, "fan_prebuild_enabled", False):
             return
@@ -16781,8 +17050,6 @@ class WeatherLauncherApp(QMainWindow):
         # them load automatically. i shouldn't have to tell you this."
         if getattr(self, "_runners", None):
             return                       # the user is running something
-        if not _may_start_lane():
-            return
         try:
             spec, _why = self._fcst_anim_spec()
         except RuntimeError:
@@ -16808,6 +17075,8 @@ class WeatherLauncherApp(QMainWindow):
         piece = self._fan_next_piece(spec)
         if piece is None:
             return                       # every hour of it is already built
+        if not (_may_start_lane() if asked else _may_start_lane(who="fan")):
+            return
         self._fan_build(piece)
 
     def _fan_next_piece(self, spec):
@@ -16854,6 +17123,23 @@ class WeatherLauncherApp(QMainWindow):
             logging.info("fan rota: %s asked for while a piece is already "
                          "rendering — not starting a second", spec["label"])
             return
+        # INTO THE SCRATCH, like every other run the GUI starts. fb_paths reads
+        # FROSTBYTE_OUTPUT, and ScriptRunner sets it for a job; a raw lane has
+        # to say so itself, or the rota quietly files sixty-five charts nobody
+        # asked for into the real output tree every cycle.
+        #
+        # ALWAYS the scratch, and not _job_out_root(): that answers where a
+        # person's own run goes, and with Settings' "preview first" off it
+        # says the output tree. Nobody asked for the rota's frames, so that
+        # switch has no say over them — they are browsed off the model page
+        # and 💾 Save is what files one. A scratch that cannot be made is a
+        # piece not started, never a piece written somewhere else.
+        try:
+            os.makedirs(PREVIEW_ROOT, exist_ok=True)
+        except OSError as e:
+            logging.warning("fan rota: no preview scratch (%s) — not "
+                            "building %s", e, spec["label"])
+            return
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._fan_proc = proc
@@ -16866,12 +17152,7 @@ class WeatherLauncherApp(QMainWindow):
         proc.finished.connect(
             lambda code, _st, sp=spec, p=proc: self._fan_done(sp, code, p))
         cmd = list(spec["command"])
-        # INTO THE SCRATCH, like every other run the GUI starts. fb_paths reads
-        # FROSTBYTE_OUTPUT, and ScriptRunner sets it for a job; a raw lane has
-        # to say so itself, or the rota quietly files sixty-five charts nobody
-        # asked for into the real output tree every cycle.
-        root = self._job_out_root()
-        env = {"FROSTBYTE_OUTPUT": root} if root else {}
+        env = {"FROSTBYTE_OUTPUT": PREVIEW_ROOT}
         # MINIMAL, ALWAYS. A fan is browsed, not filed: these frames go on the
         # model page, and the broadcast plate is furniture for a chart that
         # LEAVES the app — an inch of gloss, an emblem and a byline restating
@@ -16970,7 +17251,7 @@ class WeatherLauncherApp(QMainWindow):
         idx = self._fan_index()
         now_ = time.time()
         rec = self._fan_on_run(
-            self._fan_current(idx.get(key), now_, self._fan_refresh_s()), run)
+            self._fan_current(idx.get(key), now_, self._fan_keep_s(key)), run)
         if rec is None:
             return False
         hours = dict(rec.get("hours") or {})
@@ -17016,6 +17297,8 @@ class WeatherLauncherApp(QMainWindow):
             return
         lines = list(getattr(self, "_fan_out", []))
         made = sorted(getattr(self, "_fan_hours", []))
+        # {hour: path} the engine announced as it placed each frame
+        announced = dict(getattr(self, "_fan_live", None) or {})
         run = getattr(self, "_fan_run", "") or next(
             (ln.split()[1] for ln in lines
              if re.match(r"ANIM_RUN \d{10}\s*$", ln)), "")
@@ -17037,12 +17320,23 @@ class WeatherLauncherApp(QMainWindow):
                      if ln.startswith("ANIM_FRAMES_DIR ")), None)
         aimed_away = (getattr(self, "_fan_seen", (None, 0.0))[0]
                       != spec["key"])
+        # The hour grid is the rota's own readout, and THE PAGE HEARS EVERY
+        # ENDING, not only the good one. It was showing "building N hours…"
+        # with ↻ Build disabled off the lane cleared above, and it has no
+        # timer of its own that would ever ask again — so a piece that failed,
+        # was killed by the watchdog or stopped by the Pre-build switch left
+        # the page saying "building" until someone touched a picker.
+        # refresh() is coalesced: a tick below that starts the next piece
+        # and pushes again costs one push, not two.
+        page = getattr(self, "model_browser", None)
+        if page is not None:
+            page.refresh()
         if code != 0 and aimed_away and not fdir:
             # Killed by _fan_aim because the user moved on. Not a failure —
             # booking one would cool down a product that never misbehaved,
             # and the next thing to do is start on what they DID ask for,
             # now: this is the gap the person is watching.
-            self._fan_tick()
+            self._fan_tick(asked=True)
             return
         if code != 0 or not fdir or not os.path.isdir(fdir):
             n = cool.get(spec["key"], (0, 0.0))[0] + 1
@@ -17053,9 +17347,21 @@ class WeatherLauncherApp(QMainWindow):
             return
         filed = self._fan_register(spec["key"], fdir, spec["fps"],
                                    command=spec["command"], hours=made,
-                                   asked=spec.get("hours"), run=run)
-        # The hour grid is the rota's own readout: light the squares.
-        page = getattr(self, "model_browser", None)
+                                   asked=spec.get("hours"), run=run,
+                                   frames=announced)
+        if filed is None:
+            # RENDERED, BUT NOTHING FILED: no frame of the piece could be put
+            # on an hour. Announcing "Pre-built" and going straight back for
+            # the next piece handed back this same piece, because none of its
+            # hours were filed — the same render, every lap, forever. It is a
+            # failure as far as the rota is concerned, and cools down like one.
+            n = cool.get(spec["key"], (0, 0.0))[0] + 1
+            cool[spec["key"]] = (n, time.time() + FAN_FAIL_COOLDOWN_S * n)
+            logging.warning("fan rota: %s rendered, but none of its frames "
+                            "could be matched to an hour — cooling down %d "
+                            "min (failure #%d)", spec["label"],
+                            FAN_FAIL_COOLDOWN_S * n // 60, n)
+            return
         if filed == "behind":
             # The piece drew an OLDER cycle than the hours already filed —
             # 'Latest' resolved per piece, and this one's feed had not posted
@@ -17132,6 +17438,12 @@ class WeatherLauncherApp(QMainWindow):
             # page off disk rather than a minutes-long wait.
             self._globe_auto_frames(panel)
             return
+        # THE BUDGET, once there is a product to build. This rota never asked:
+        # it is never idle (45 products against a 45-minute refresh), so on a
+        # one-slot machine it held the slot the tropical build was waiting
+        # for, beside however many other lanes, far past the budget.
+        if not _may_start_lane(who="globe"):
+            return
         out_dir = os.path.join(PREVIEW_ROOT, "globe",
                                datetime.now(timezone.utc).strftime("%Y%m%d"))
         os.makedirs(out_dir, exist_ok=True)
@@ -17181,6 +17493,11 @@ class WeatherLauncherApp(QMainWindow):
         for sub, stamp in want:
             if self._mapwin_globe_frame_path(sub, stamp):
                 continue                             # already on disk
+            # The most deferrable build the globe has: nobody asked for it.
+            # A reader's own step on the rail builds through the same slot
+            # without asking (a click has no tick to come back on).
+            if not _may_start_lane(who="globe"):
+                return
             self._mapwin_globe_frame_build(sub, stamp, lambda *_a: None)
             return
 
@@ -17436,6 +17753,14 @@ class WeatherLauncherApp(QMainWindow):
         # straight away.
         whole = bool(getattr(self, "_globe_overlay_blob", "")) and not (
             set(want) - set(getattr(self, "_globe_overlay_want", ()) or ()))
+        # THE BUDGET, for the periodic refresh only: a bundle already on
+        # screen, carrying every layer switched on, gone stale by age with the
+        # view where it was. A switch just turned on, a new layer, or a view
+        # the reader has moved is the reader's own ask, and is not queued
+        # behind the background (it has no tick of its own to wait for).
+        if (whole and not self._focus_drifted(box)
+                and not _may_start_lane(who="globe overlays")):
+            return
         if box and not whole:
             box = None
         from PyQt6.QtCore import QProcess
@@ -17858,7 +18183,7 @@ class WeatherLauncherApp(QMainWindow):
                 self._trop_auto_log("everything is current — nothing to build")
             return
         self._trop_auto_idle = False
-        if not _may_start_lane():
+        if not _may_start_lane(who="tropical"):
             # The heartbeat is every 60 s and the ledger is untouched, so this
             # is a deferral, not a skip: the same job is still first in line
             # next tick. Nothing is prepared or banked until it really starts.
@@ -18164,16 +18489,19 @@ class WeatherLauncherApp(QMainWindow):
     }
 
     def _conus_sector_label(self, key):
-        """The SPC sector combo's label for an engine --sector key, or None.
+        """The SPC sector combo's label for an engine --sector key, or None
+        for a key this page's CONUS row cannot draw.
 
         fb_mapwin names a sector the way the engine's flag does ("nw"); this
-        page's combo is labelled the way SPC's own nav is ("NW"). One table
+        page's combo is labeled the way SPC's own nav is ("NW"). One table
         already pairs them -- read it backwards rather than giving the browser
-        a second set of names to keep in step."""
-        if not key:
-            return None
+        a second set of names to keep in step.
+
+        No key is the whole domain, "CONUS" (the table's None). It used to
+        answer None, which the caller read as "leave the sector alone", so a
+        CONUS handoff after a Midwest one kept MW and Generate drew MW."""
         for label, sect in self._CONUS_SECTORS.items():
-            if sect == key:
+            if (sect or None) == (key or None):
                 return label
         return None
 
@@ -18233,10 +18561,19 @@ class WeatherLauncherApp(QMainWindow):
         except Exception as e:                                # noqa: BLE001
             return False, f"could not arm the Products page ({e})"
 
+    # The analysis rows whose second picker is a DOMAIN Browse also offers
+    # (fb_mapwin.REGIONS' "--domain" lists), by the row's key.
+    _ANALYSIS_DOMAIN_ROW = {"au": "au_domain", "arctic": "arc_domain",
+                            "antarctica": "ant_domain"}
+
     def _arm_analysis_row(self, subcommand, key, code, sector,
                           boxology=None):
         """The analysis card's region row, armed and flashed -- and, on
-        thickness, its Boxology switch (see _mapwin_in_products)."""
+        thickness, its Boxology switch (see _mapwin_in_products).
+
+        `sector` is Browse's second picker: the engine's --sector key on the
+        United States (None for the whole CONUS domain), or the --domain on
+        Australia, the Arctic and Antarctica."""
         spec = self._MESO_MENU_ROWS.get(key)
         groups = (self._analysis_groups(code)
                   if getattr(self, "_analysis_groups", None) else None)
@@ -18250,15 +18587,44 @@ class WeatherLauncherApp(QMainWindow):
         pcb = getattr(self, spec[1], None)
         if pcb is None:
             return False, f"the {code} row is not built in this window."
+        # THE BOX, decided before anything is armed. The tooltip promises
+        # "exactly what is on screen here", and Generate draws whatever the
+        # row's second picker says — so it is set every time, never left on
+        # what an earlier handoff or the saved pickers put there.
+        where, box_cb, box_value = "", None, None
+        if key == "conus":
+            label_s = self._conus_sector_label(sector)
+            if label_s is None:
+                # Hawaii, Alaska, Puerto Rico and the US overview are GFS
+                # sectors Browse draws with us_weather_maps. This row is the
+                # RAP CONUS engine and its SPC sectors; arming it would
+                # quietly draw some other box under the name of this one.
+                name = sector
+                try:
+                    import fb_mapwin
+                    name = next((lab for lab, _eng, k in fb_mapwin.US_SECTORS
+                                 if k == sector), sector)
+                except Exception:                             # noqa: BLE001
+                    pass
+                return False, (f"the Products page's United States row draws "
+                               f"CONUS and its SPC sectors only, so it has no "
+                               f"{name} chart.")
+            box_cb, box_value = getattr(self, "conus_sector", None), label_s
+            if label_s != "CONUS":
+                where = f", {label_s} sector"
+        elif key in self._ANALYSIS_DOMAIN_ROW and sector:
+            box_cb = getattr(self, self._ANALYSIS_DOMAIN_ROW[key], None)
+            box_value = str(sector)
+            if box_cb is not None and box_cb.findText(box_value) < 0:
+                return False, (f"the Products page's {code} row has no "
+                               f"{box_value} domain.")
+            where = f", {box_value} domain"
         self._goto_tab("Regional Maps")
         if gcb is not None:
             gcb.setCurrentText(cat)
         pcb.setCurrentText(label)
-        # The SPC sector zoom is CONUS's alone; every other row's second
-        # picker is a domain the browser has no equivalent of.
-        label_s = self._conus_sector_label(sector)
-        if key == "conus" and label_s and hasattr(self, "conus_sector"):
-            self.conus_sector.setCurrentText(label_s)
+        if box_cb is not None and box_value:
+            box_cb.setCurrentText(box_value)
         self._ensure_visible(pcb)
         self._flash_widget(pcb)
         # Said on the status line, because the switch it set is out of sight.
@@ -18267,7 +18633,7 @@ class WeatherLauncherApp(QMainWindow):
         if subcommand == "thickness" and boxology is not None and sw is not None:
             sw.setChecked(bool(boxology))
             box = ", Boxology on" if boxology else ", Boxology off"
-        msg = f"{label} — {code} analysis{box}. Press Generate."
+        msg = f"{label} — {code} analysis{where}{box}. Press Generate."
         # THE ROW ABOVE IS OUT OF SIGHT when the model page is built: the page
         # hides the launcher column, and _ensure_visible only scrolls a
         # scroller, it never shows one. So the flash lands on nothing, and the
@@ -19233,10 +19599,11 @@ class WeatherLauncherApp(QMainWindow):
             "box for what that region carries, click one to put the model "
             "page on that region and bring the page back.")
         self._mb_page_btn.setToolTip(
-            "NEXLAB's model page over this suite's own engines: the models "
+            "The forecast model page, laid out after College of DuPage's "
+            "NEXLAB page and drawn by this app's own engines: the models "
             "across the top, the parameters by level down the side, and the "
-            "forecast hours as a grid. A lit hour is one the fan rota has "
-            "already rendered — clicking it is instant.")
+            "forecast hours as a grid. A lit hour is already built in the "
+            "background — clicking it is instant.")
         row.addWidget(self._mb_map_btn)
         row.addWidget(self._mb_page_btn)
         row.addStretch(1)
@@ -19286,7 +19653,7 @@ class WeatherLauncherApp(QMainWindow):
                 tab, "Make files, on the model page: Analysis or Forecast, "
                      "the region, Select Model and Select Run, a parameter, "
                      "and the forecast hours as a grid (a lit hour is one "
-                     "the background rota already built). Generate this hour "
+                     "already built in the background). Generate this hour "
                      "or Generate the loop + MP4, styled per the Saved-look "
                      "dropdown; every chart a run makes lands on the Preview "
                      "tab. 🗺 Region map swaps the world picker into this "
@@ -20340,6 +20707,16 @@ class WeatherLauncherApp(QMainWindow):
         # Browse view's handoff all read fcst_model.currentText(), and the
         # buttons are a view of it rather than a second copy.
         self.fcst_model = _combo(list(self._FCST_MODEL_MAX.keys()), "GFS", width=95)
+        # PARENTED, though never laid out. The saved-picker state walks the
+        # tab page's children, and a combo with no parent is nobody's child:
+        # the model was neither saved at close nor restored at launch (a
+        # 0.4.0 settings file's '@fcst_model' was dropped, and every
+        # relaunch, preset and the fan rota came back on GFS). Parented to
+        # this row, right after the region and sector, it keeps its place in
+        # the restore order too — region first, since a non-CONUS region
+        # forces the model back to GFS. Not added to the row's FlowLayout: a
+        # hidden item there is layout work for a widget nobody sees.
+        self.fcst_model.setParent(top.parentWidget())
         self.fcst_model.setVisible(False)
         # Run picker: "Latest" or a specific posted cycle (hourly for HRRR).
         # ⟳ asks forecast_maps.py `runs --model X` for what's actually up and
@@ -20417,9 +20794,12 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_anim.setToolTip(
             "Render the whole range at once and land it on the Preview tab as "
             "a stack you SCRUB — College of DuPage's sliding bar, over this "
-            "suite's own charts. The slider is labelled by forecast hour, and "
+            "suite's own charts. The slider is labeled by forecast hour, and "
             "💾 This frame keeps just the hour you stopped on; 💾 Save keeps "
             "the whole loop, and an MP4 is encoded alongside it.\n\n"
+            "With Saved look on Minimal, a loop the background pre-build "
+            "already made opens at once instead, as frames with no MP4. "
+            "Broadcast always renders, plate, watermark and MP4 included.\n\n"
             "Every frame is a real render, so a wide range at a fine step is "
             "a long job — the Jobs dock counts them down.")
         self._fcst_mode_grp = QButtonGroup(self)
@@ -20461,10 +20841,12 @@ class WeatherLauncherApp(QMainWindow):
             "One fan at a time, at background priority, and never while a run "
             "of yours is going. It follows these pickers: leave the card on "
             "the product you watch and it keeps that one current, once per "
-            "model cycle. It only runs while this card is set to Browse "
-            "hours, and ranges over "
+            "model cycle. Ranges over "
             f"{FAN_MAX_FRAMES} frames are left for you to ask for.")
         self.fan_prebuild.toggled.connect(self._save_fan_prebuild_pref)
+        # fan_prebuild_enabled is this switch's memory, written the moment it
+        # is flipped; the picker snapshot is not (_ui_state_owned_elsewhere).
+        self.fan_prebuild.setProperty(self._UI_STATE_SKIP, True)
         bot.addWidget(self.fan_prebuild)
         # -- live hint: what Generate will actually do --
         self.fcst_hint = QLabel(""); self.fcst_hint.setObjectName("Muted")
@@ -21051,8 +21433,8 @@ class WeatherLauncherApp(QMainWindow):
             try:
                 boot.wait(model_page.page_ready, timeout=8.0,
                           text="Opening the model page…", upto=0.995,
-                          detail="College of DuPage's forecast page over "
-                                 "the fan rota's frames")
+                          detail="the forecast hours already built in the "
+                                 "background")
             except Exception as e:                            # noqa: BLE001
                 logging.warning(f"Model page landing wait skipped: {e}")
 
@@ -24286,8 +24668,16 @@ class WeatherLauncherApp(QMainWindow):
         self._spawn_job(cmd, output_image_name="DYNAMIC_CONUS")
 
     def _read_fhr(self, entry):
+        """The F-hr box as the engine's --fhr, "" when it is empty (the
+        caller's default), or None after saying why it cannot be read.
+
+        An explicit 0 is F000 and stays "0". It used to come back "" like an
+        empty box, so on_run_fcst drew its default F024 while the hint beside
+        the box read the run's own time — and the model page's "Generate this
+        hour" on the F000 square (which types 0 here) made a chart a day
+        later than the square it was pressed on."""
         raw = entry.text().strip()
-        if not raw or raw == "0":
+        if not raw:
             return ""
         if not re.match(r'^[\d,\-/\s]+$', raw):
             self._error("F-hr(s) must look like '24', '0,24,48', or '0-120/24'.")
@@ -24316,22 +24706,62 @@ class WeatherLauncherApp(QMainWindow):
                        "HRRR": "hrrr", "ECMWF": "ecmwf"}
     _FCST_BLEND_LABEL = "FrostByte Blend"
     _FCST_BLEND_NEAR, _FCST_BLEND_FAR = "hrrr", "gfs"
-    _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX, _HRRR_LATENCY_H = 18, 48, 2
+    _HRRR_HOURLY_MAX, _HRRR_SYNOPTIC_MAX = 18, 48
+    # The HRRR products forecast_maps reads off NCEP's own files rather than
+    # the THREDDS feed, which stops at F18 on EVERY cycle. Only these reach
+    # F48, and only on a 00/06/12/18Z run: forecast_maps._hrrr_off_thredds
+    # (_HRRR_NOMADS_CMDS, _PROFILE_CMDS and the two shallow shear layers),
+    # mirrored here because the launcher does not import the engine.
+    # test_fan_rota pins the two copies together.
+    _HRRR_OFF_THREDDS = frozenset({
+        "simsat", "simwv", "smoke", "smokecol", "refc", "slpprecip",
+        "ptotal", "p6", "p12", "p24", "vis", "ceil",
+        "ncape", "dcape", "cape3", "tropo", "eshear", "shear6", "shear8",
+        "muli", "scp", "scplm", "sigtor", "sigtorf", "mueshear", "mleshear",
+        "sbshear", "shear1", "shear3"})
 
-    def _fcst_blend_base(self, lead):
+    def _fcst_blend_base(self, lead, subcommand=None):
         """Which real model the blend resolves to at `lead` hours out.
 
         For an ANIMATION the lead handed in is the window's FAR end, not its
         near one: every frame in the range has to exist, and a range that
         reaches past HRRR's horizon is a GFS range even where its first frames
-        could have been HRRR."""
+        could have been HRRR.
+
+        PAST F018 ONLY WHERE THE ENGINE CAN SERVE IT. This used to send
+        leads 19-48 to HRRR whenever the wall clock put the newest HRRR cycle
+        on a synoptic hour: one hour in six, for every product. forecast_maps
+        cuts HRRR at F018 for anything on the THREDDS feed, so an F036
+        vorticity chart failed ("Pick a forecast hour of 18 or less") at 02Z
+        and worked at 03Z as GFS, and a fan's recipe key flipped between
+        --model gfs and --model hrrr on the same clock, orphaning the built
+        fan. 'Latest' is no better past F018 even for the products that can
+        go further: the engine resolves it to the newest HRRR cycle, which is
+        usually an hourly one that stops at F018. So HRRR past F018 is the
+        answer only when the product is one of _HRRR_OFF_THREDDS AND a
+        00/06/12/18Z run is pinned. None of that reads the clock, so one
+        recipe is one model for as long as its pickers hold still.
+
+        `subcommand` is the product; None reads it off the card."""
         lead = 0 if lead is None else int(lead)
         if lead <= self._HRRR_HOURLY_MAX:
             return self._FCST_BLEND_NEAR
-        from datetime import datetime, timedelta, timezone
-        cycle = (datetime.now(timezone.utc)
-                 - timedelta(hours=self._HRRR_LATENCY_H)).hour
-        if cycle % 6 == 0 and lead <= self._HRRR_SYNOPTIC_MAX:
+        if lead > self._HRRR_SYNOPTIC_MAX:
+            return self._FCST_BLEND_FAR
+        if subcommand is None:
+            try:
+                region = (self.fcst_region.currentText()
+                          if hasattr(self, "fcst_region") else "CONUS")
+                subcommand = self._fcst_script_cmd(region)[1]
+            except Exception:                                 # noqa: BLE001
+                subcommand = None
+        stamp = (self._fcst_run_stamps.get(self.fcst_run.currentText())
+                 if hasattr(self, "fcst_run") else None)
+        try:
+            synoptic = bool(stamp) and int(str(stamp)[8:10]) % 6 == 0
+        except ValueError:
+            synoptic = False
+        if synoptic and subcommand in self._HRRR_OFF_THREDDS:
             return self._FCST_BLEND_NEAR
         return self._FCST_BLEND_FAR
 
@@ -24778,7 +25208,14 @@ class WeatherLauncherApp(QMainWindow):
             # exact recipe and it is still inside the model's cadence, browse
             # it now instead of rendering it again — which is the whole point
             # of pre-building, and the only place the user ever sees it.
-            warm = self._fan_lookup(spec["key"])
+            #
+            # ONLY IN THE LOOK THIS GENERATE WOULD DRAW. Every frame in the
+            # index is the minimal look, and the recipe key is argv, which
+            # carries no look: with Saved look on Broadcast, a Generate was
+            # answered with plate-less, watermark-less frames and no MP4. So
+            # a Broadcast Generate renders, as the dropdown says it does.
+            warm = (self._fan_lookup(spec["key"])
+                    if self._saved_look_env(spec["command"]) else None)
             # WHOLE, or not at all. A part-built fan is exactly right to
             # browse on the model page, where the missing squares are visible
             # and say so — and exactly wrong to hand to a player as "your
@@ -24811,8 +25248,9 @@ class WeatherLauncherApp(QMainWindow):
     # Horizon reminders shown next to the Output row (HRRR's is built
     # dynamically — its reach depends on WHICH cycle is pinned).
     _FCST_MODEL_NOTES = {
-        "FrostByte Blend": ("Blend: HRRR out to F018 (F048 off 00/06/12/18Z), "
-                            "GFS beyond — 0–384 h"),
+        "FrostByte Blend": ("Blend: HRRR out to F018 (F048 for its precip, "
+                            "simulated imagery and severe products on a "
+                            "pinned 00/06/12/18Z run), GFS beyond — 0–384 h"),
         "GFS": "GFS: 0–384 h (3-hrly)",
         "NAM": "NAM: 0–84 h (hrly to F36, 3-hrly after)",
         "NAM 3km": "NAM 3km: 0–60 h, hourly runs",
@@ -25198,6 +25636,30 @@ class WeatherLauncherApp(QMainWindow):
     _UI_STATE_TABS = ("State Maps", "Regional Maps",
                       "Satellite & Radar", "Specialty Plots", "Utilities")
 
+    # A control that keeps its OWN settings key, written the moment it moves,
+    # carries this property and the picker snapshot leaves it alone.
+    _UI_STATE_SKIP = "fb_state_skip"
+
+    def _ui_state_owned_elsewhere(self, w):
+        """True for a control whose value lives in its own settings key.
+
+        TWO MEMORIES OF ONE SWITCH DISAGREE. 🔁 Pre-build writes
+        fan_prebuild_enabled when it is flipped, but the snapshot is written
+        only at a clean close — so after a crash, an OOM kill or the
+        watchdog's exit, the stale snapshot switched it back ON at the next
+        launch, and its toggle wrote that over the user's OFF. Loading a
+        ★ preset flipped it too (and started the rota, under a comment
+        promising nothing is launched). The Interactive switches and the
+        Saved-look combos have the same two-place shape. Their own keys are
+        the truth, so the snapshot neither captures nor applies them.
+
+        Still counted by _ui_state_widgets, so an old positional snapshot
+        lines up exactly as it did when it was written."""
+        try:
+            return bool(w.property(self._UI_STATE_SKIP))
+        except (RuntimeError, AttributeError):
+            return False
+
     def _ui_state_widgets(self, tab):
         page = self._tab_pages.get(tab)
         if page is None:
@@ -25327,6 +25789,8 @@ class WeatherLauncherApp(QMainWindow):
         for tab in self._UI_STATE_TABS:
             entries = {}
             for w, key in self._ui_state_slots(tab):
+                if self._ui_state_owned_elsewhere(w):
+                    continue
                 kind = self._ui_state_kind(w)
                 if kind == "combo":
                     entries[key] = [kind, w.currentText()]
@@ -25516,6 +25980,8 @@ class WeatherLauncherApp(QMainWindow):
             # still restores. What the key can't rule out is a slot that now
             # holds a different class of widget, hence the kind check.
             for w, key in slots:
+                if self._ui_state_owned_elsewhere(w):
+                    continue
                 ent = entries.get(key)
                 if not isinstance(ent, (list, tuple)) or len(ent) < 2:
                     continue
@@ -33679,8 +34145,9 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             when = datetime.fromisoformat(newest)
         except (TypeError, ValueError):
             when = None
-        # radar_nexrad: the product folder a Generate from this same page
-        # files into, so one site's radar lives in one place in the tree.
+        # radar_nexrad/<date>, the folder radar_nexrad.py files this site's
+        # stills and loops in: one product, one folder in the output tree,
+        # rather than a sibling "nexrad" folder for the loops saved here.
         out = os.path.join(
             fb_paths.output_dir("radar_nexrad"),
             nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
@@ -33721,6 +34188,22 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         return False
 
     def _nexrad_product_label(self, code):
+        """The product's name ("Enhanced Echo Tops") for the pane's caption,
+        the boot splash and the Saved box.
+
+        It was the menu band's heading, which names a product only for the
+        tilt bands ("Base Reflectivity: Select Tilt"): the six side-button
+        products all read "Precipitation" or "Other Products". nexrad_tools
+        is Qt-free and already carries every menu code's title (its tests
+        pin that); the band heading stays as the fallback for a code it does
+        not know."""
+        try:
+            import nexrad_tools
+            note = nexrad_tools.product_note(code)
+        except Exception:                                     # noqa: BLE001
+            note = None
+        if note and note[0]:
+            return note[0]
         return dict((c, f"{sec.split(':')[0]}")
                     for sec, entries in self.NEXRAD_PRODUCT_MENU
                     for c, _b in entries).get(code, code)
