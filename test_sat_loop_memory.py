@@ -445,3 +445,106 @@ def test_a_deep_loop_warps_on_its_budget_and_its_overlays_follow(monkeypatch):
     assert drawn.shape[:2] == (lh, lw)
     assert int(drawn[lh // 2, lw // 2, 0]) == 250, "the echoes were dropped"
     assert out[-1][2][2] == sector_map._res_note(ext, lw)
+
+
+# --- a Meteosat loop holds what it keeps, not its whole reach ---------------
+
+
+def _distinct_eumetview(monkeypatch, serves=lambda back: back, cadence=10,
+                        on_frame=None):
+    """The WMS as test_sat_preview's stub has it -- `serves(back)` is which
+    raster the slot `back` cadences before the anchor answers with, so a
+    repeat is two slots serving one -- with every raster it hands out watched
+    through a weak reference."""
+    import datetime as _dt
+    import weakref
+    anchor = _dt.datetime(2026, 8, 11, 5, 30)
+    refs, lock = [], threading.Lock()
+
+    def _raster(slot_ix):
+        a = np.zeros((40, 60, 4), np.uint8)
+        a[..., :3] = (slot_ix * 7) % 251
+        a[..., 3] = 255
+        with lock:
+            refs.append(weakref.ref(a))
+        return a
+
+    def _frame(cfg, extent, w, h, when):
+        back = int((anchor - when).total_seconds() // 60) // cadence
+        a = _raster(serves(back))
+        if on_frame is not None:
+            on_frame(refs)
+        return a, "MTG-I GeoColour"
+
+    monkeypatch.setattr(sector_map, "_eumetview_frame", _frame)
+    monkeypatch.setattr(sector_map, "_eumetview_walk",
+                        lambda cfg, e, w, h, sid=None:
+                        (_raster(0), anchor, "MTG-I GeoColour"))
+    monkeypatch.setattr(sector_map, "_eumetview_cov", {})
+    return refs
+
+
+def test_a_meteosat_loop_stops_walking_once_it_has_its_frames(monkeypatch):
+    """A 24-frame Meteosat loop reaches 35 slots back to make its count up out
+    of distinct rasters. When every slot is distinct it needs 25 of them, and
+    it holds no more than that plus the few in flight -- not all 36.
+
+    Regression: the whole reach was fetched and held before one repeat was
+    dropped: 60 full rasters for a 48-frame loop, about 600 MB on the Africa
+    view."""
+    import gc
+    n, workers = 24, sector_map._EUMETVIEW_LOOP_WORKERS
+    peak = [0]
+
+    def _watch(refs):
+        gc.collect()
+        peak[0] = max(peak[0], sum(r() is not None for r in refs))
+
+    refs = _distinct_eumetview(monkeypatch, on_frame=_watch)
+    fr = sector_map.fetch_map_imagery_loop("meteosat-0deg", [-20, 50, -35, 35],
+                                           700, 370, num_frames=n)
+    assert len(fr) == n
+    assert len({f[1] for f in fr}) == n
+    fetched = len(refs) - 1                        # less the anchor
+    reach = min(sector_map._EUMETVIEW_LOOP_REACH * n, n + 12) - 1
+    assert fetched <= n + workers < reach, (fetched, reach)
+    assert peak[0] <= n + 1 + workers, peak[0]
+
+
+def test_a_meteosat_loop_that_stops_early_still_stamps_the_earliest_slot(
+        monkeypatch):
+    """Stopping early must not cut the oldest kept frame's run of repeats
+    short. Five frames wanted; the fifth raster answered two slots, 04:50 and
+    04:40, and the first slots fetched together end on 04:50 with five
+    distinct rasters in hand. The walk goes on until a sixth proves that run
+    is over, so the frame is stamped 04:40, when its imagery is from."""
+    _distinct_eumetview(monkeypatch,
+                        serves=lambda back: back if back < 5 else back - 1)
+    fr = sector_map.fetch_map_imagery_loop("meteosat-0deg", [-20, 50, -35, 35],
+                                           700, 370, num_frames=5)
+    stamps = [f[1][11:16] for f in fr]
+    assert stamps == ["04:40", "05:00", "05:10", "05:20", "05:30"], stamps
+
+
+def test_the_meteosat_raster_is_asked_for_on_the_slider_grid():
+    """A composite blends its Meteosat half into its GOES half pixel for pixel,
+    and declines two grids that differ -- so the WMS is asked for the raster
+    size fetch_slider_map would warp to, past the megapixel ceiling too."""
+    # Every map this app draws: the index views are 1500 wide, a drilled-in
+    # frame 1200, and nothing is wider than the WMS's own 2048 per side.
+    for w, h in ((1500, 1699), (1500, 852), (1200, 1920), (1500, 1543),
+                 (300, 200)):
+        assert (sector_map._eumetview_clamp(w, h)
+                == sector_map._fit_raster(w, h, sector_map._MAP_MAX_PX)), (w, h)
+    w, h = sector_map._eumetview_clamp(1500, 1699)
+    assert w * h <= sector_map._MAP_MAX_PX
+
+
+def test_the_row_by_row_digest_is_the_whole_raster_digest():
+    import hashlib
+    a = np.random.default_rng(1).integers(0, 256, (37, 53, 4), dtype=np.uint8)
+    whole = hashlib.md5(np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
+    assert sector_map._rgb_digest(a) == whole
+    b = a.copy()
+    b[..., 3] = 0                                   # alpha is not the picture
+    assert sector_map._rgb_digest(b) == whole

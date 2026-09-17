@@ -5661,8 +5661,17 @@ def _eumetview_walk(cfg, extent, out_w, out_h, sat_id=None, cache_only=False):
 
 
 def _eumetview_clamp(out_w, out_h):
-    """The WMS renders whatever size it is asked for; keep the ask sane."""
-    return int(max(16, min(2048, out_w))), int(max(16, min(2048, out_h)))
+    """The WMS renders whatever size it is asked for; keep the ask sane.
+
+    On the SLIDER half's rule first (_fit_raster at _MAP_MAX_PX, which is
+    fetch_slider_map's): the composite birds blend a Meteosat raster into a
+    GOES one pixel for pixel, and _blend_view_pair declines two grids that
+    differ, so a composite map past the ceiling would get one bird's coverage
+    instead of both. It also keeps the Meteosat maps' own frames to the size
+    every other bird's are (the 0-degree Africa view asked for 2.55 Mpx). The
+    per-side 2048 stays as the service's own limit."""
+    w, h = _fit_raster(out_w, out_h, _MAP_MAX_PX)
+    return min(2048, w), min(2048, h)
 
 
 def _eumetview_cfg_for(sat_id, product):
@@ -5724,6 +5733,15 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
     them -- which is when the imagery is actually from -- and the walk reaches
     back past `num_frames` slots to make the count up out of distinct ones.
 
+    DE-DUPLICATED AS THEY LAND, AND THE WALK STOPS WHEN IT HAS ENOUGH. The
+    reach used to be fetched whole -- min(2n, n + 12) full rasters held at once
+    before a single repeat was dropped, 60 of them for a 48-frame loop, about
+    600 MB on the Africa view -- with two more copies of each for its hash.
+    Slots now come back a few at a time, newest first, each one hashed and
+    folded in, and the walk ends once n + 1 distinct rasters are in hand: the
+    extra one is what proves the oldest kept frame's run of repeats is over,
+    so its stamp is still the earliest slot that served it.
+
     `keep_going` is asked before the anchor and before every older slot, and
     a loop it stops comes back [] (see fetch_map_imagery_loop). The anchor walk
     itself runs to the end once started."""
@@ -5739,8 +5757,19 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
         return []
     if anchor is None or _cancelled(keep_going):
         return []
-    arr, when, label = anchor
-    out = [(arr, when, label)]
+    # One entry per distinct raster, stamped with the earliest slot that served
+    # it.
+    best = {}
+
+    def _keep(a, w, lbl):
+        h = _rgb_digest(a)
+        prev = best.get(h)
+        if prev is None or w < prev[1]:
+            best[h] = (a, w, lbl)
+
+    when = anchor[1]
+    _keep(*anchor)
+    anchor = None
     if n > 1:
         step = _dt.timedelta(minutes=cfg[4])
         older = [when - step * i
@@ -5765,24 +5794,32 @@ def fetch_eumetview_loop(sat_id, extent, out_w, out_h, product=None, num_frames=
             return (a, w, lbl) if float((a[..., 3] > 0).mean()) >= floor else None
 
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(
-                max_workers=min(_EUMETVIEW_LOOP_WORKERS, len(older))) as pool:
-            out.extend(f for f in pool.map(_one, older) if f is not None)
+        batch = min(_EUMETVIEW_LOOP_WORKERS, len(older))
+        with ThreadPoolExecutor(max_workers=batch) as pool:
+            for i in range(0, len(older), batch):
+                if len(best) > n or _cancelled(keep_going):
+                    break
+                for f in pool.map(_one, older[i:i + batch]):
+                    if f is not None:
+                        _keep(*f)
         if _cancelled(keep_going):
             return []
 
-    # One entry per distinct raster, stamped with the earliest slot that served
-    # it, then the newest `n` of those.
-    import numpy as _np
-    best = {}
-    for a, w, lbl in out:
-        h = hashlib.md5(_np.ascontiguousarray(a[..., :3]).tobytes()).hexdigest()
-        prev = best.get(h)
-        if prev is None or w < prev[1]:
-            best[h] = (a, w, lbl)
     picked = sorted(best.values(), key=lambda f: f[1])[-n:]
     return [(a, w.strftime("%Y-%m-%d %H:%M UTC"), lbl, missing)
             for a, w, lbl in picked]
+
+
+def _rgb_digest(a):
+    """md5 of an RGBA raster's color planes -- the same digest as hashing
+    `a[..., :3]` whole, fed a row at a time. The whole-raster version made a
+    contiguous copy of the three planes and then a bytes copy of that, two
+    full rasters per frame, to hash one."""
+    import numpy as _np
+    h = hashlib.md5()
+    for row in a[..., :3]:
+        h.update(_np.ascontiguousarray(row))
+    return h.hexdigest()
 
 
 def fetch_eumetview_map(sat_id, extent, out_w, out_h, product=None,
