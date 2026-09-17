@@ -1044,6 +1044,101 @@ def test_an_area_paragraph_stops_where_the_area_does():
     assert got["forecaster"] == "Beven"
 
 
+# 2026-08-31 00Z (the archived zip's two_atl_text_202608302354.rtf, area 2
+# trimmed): AL97 written in two paragraphs, the second opening with its
+# number again and carrying the watch/warning and recon words and the odds.
+_TWO_ATL_SPLIT = """ZCZC MIATWOAT ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+800 PM EDT Sun Aug 30 2026
+
+For the North Atlantic...Caribbean Sea and the Gulf of America:
+
+1. Northern Gulf of America (AL97):
+An area of low pressure located over the northern Gulf of America,
+about 125 miles south of the coast of southeastern Louisiana,
+continues to become better defined, and the associated shower and
+thunderstorm activity is gradually increasing. Continued gradual
+development is expected as the low moves slowly west-northwestward,
+and a short-lived tropical depression or tropical storm is likely to
+form before the system reaches the Upper Texas or southwestern
+Louisiana coasts on Tuesday or Tuesday night.
+
+1. Interests along the southwest Louisiana and Upper Texas coasts
+should monitor the progress of this system, as tropical storm
+watches or warnings could be required for portions of the area later
+tonight or Monday morning. Regardless of development, this system is
+expected to bring locally heavy rainfall to portions of the Upper
+Texas and southwestern Louisiana coasts during the next several
+days. An Air Force Reserve reconnaissance aircraft is scheduled to
+investigate the low-pressure area on Monday morning.
+* Formation chance through 48 hours...high...70 percent.
+* Formation chance through 7 days...high...70 percent.
+
+2. Near Puerto Rico and the Virgin Islands (Remnants of Dolly):
+A strong tropical wave, the remnants of Tropical Storm Dolly, is
+producing an area of showers and thunderstorms from Puerto Rico
+eastward across the Virgin Islands and the northern Leeward Islands.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+
+Forecaster Kelly
+"""
+
+# 2025-07-23 00Z (two_pac_text_202507222345.rtf): the odds split off after a
+# blank line under a repeated "1.".
+_TWO_PAC_SPLIT = """ZCZC MIATWOEP ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+500 PM PDT Tue Jul 22 2025
+
+For the eastern and central North Pacific east of 180 longitude:
+
+1. Well Southeast of the Hawaiian Islands:
+An area of low pressure is expected to form well southeast of the
+Hawaiian Islands this weekend.  Thereafter, some gradual development
+is possible as the system moves generally westward at 10 to 15 mph.
+
+1. * Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+
+Forecaster Papin/Gibbs
+"""
+
+
+def test_an_area_written_in_two_paragraphs_keeps_both_and_its_odds():
+    """On a landfall day NHC writes an area in two paragraphs, the second
+    repeating the number. The card calls its text verbatim, so the watch
+    and recon words and both odds lines have to be in it -- they were cut
+    off at the blank line."""
+    got = G.outlook_paragraphs(_TWO_ATL_SPLIT)
+    assert sorted(got["areas"]) == ["1", "2"]
+    one = got["areas"]["1"]
+    assert one["title"] == "Northern Gulf of America (AL97)"
+    lines = one["body"].splitlines()
+    assert lines[0].startswith("An area of low pressure located over")
+    assert "" in lines, "the paragraph break is gone"
+    assert lines[lines.index("") + 1] == (
+        "Interests along the southwest Louisiana and Upper Texas coasts"), (
+        "the repeated '1.' was left on the second paragraph")
+    assert "An Air Force Reserve reconnaissance aircraft" in one["body"]
+    assert lines[-2:] == [
+        "* Formation chance through 48 hours...high...70 percent.",
+        "* Formation chance through 7 days...high...70 percent."]
+    assert got["areas"]["2"]["body"].startswith("A strong tropical wave")
+
+    pac = G.outlook_paragraphs(_TWO_PAC_SPLIT)["areas"]["1"]["body"]
+    assert pac.splitlines()[-2:] == [
+        "* Formation chance through 48 hours...low...near 0 percent.",
+        "* Formation chance through 7 days...low...20 percent."]
+
+
 def test_an_rtf_outlook_is_read_as_its_words():
     """The zip names these files .rtf and ships plain text. Should a real
     RTF ever arrive under that name, it is stripped to its words."""

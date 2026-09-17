@@ -1829,6 +1829,9 @@ def _rtf_plain(text):
     return re.sub(r"[{}]", "", t)
 
 
+_SEVEN_DAY_RE = re.compile(r"Formation chance through 7 days", re.I)
+
+
 def outlook_paragraphs(text):
     """What a Tropical Weather Outlook SAYS about each numbered area.
 
@@ -1883,21 +1886,46 @@ def outlook_paragraphs(text):
         if not hm:
             i += 1
             continue
+        num = hm.group(1)
         body = [hm.group(3).strip()] if hm.group(3).strip() else []
         i += 1
+        # An area runs to the next area's number, not to the first blank
+        # line. On a landfall day NHC writes an area in two paragraphs --
+        # the watch/warning and recon words after a blank line, the second
+        # one opening with the SAME number again ("1. Interests along the
+        # southwest Louisiana and Upper Texas coasts should monitor...",
+        # "1. * Formation chance through 48 hours") -- and stopping at the
+        # blank line lost that paragraph and both odds lines from a card
+        # that calls its text verbatim: 10 of 335 archived issuances.
         while i < len(lines):
             nxt = lines[i]
-            if heading.match(nxt) or re.match(r"^\s*(\$\$|&&|Forecasters?\b)", nxt):
+            if re.match(r"^\s*(\$\$|&&|Forecasters?\b)", nxt):
+                break
+            again = re.match(r"^\s*(\d{1,2})\.\s+", nxt)
+            if again and again.group(1) != num and heading.match(nxt):
                 break
             if not nxt.strip():
-                if body:
-                    break
+                if body and body[-1]:
+                    body.append("")
                 i += 1
                 continue
+            if again and again.group(1) == num:
+                nxt = nxt[again.end():]
             body.append(nxt.strip())
             i += 1
-        out["areas"][hm.group(1)] = {"title": hm.group(2).strip(),
-                                     "body": "\n".join(body)}
+        # ...and a paragraph after the area's last odds line belongs to no
+        # area: the High Seas note under the last one. An area with no odds
+        # line at all keeps only its first paragraph, as it always did.
+        last = max((k for k, b in enumerate(body)
+                    if _SEVEN_DAY_RE.search(b)), default=None)
+        if last is not None:
+            body = body[:last + 1]
+        elif "" in body:
+            body = body[:body.index("")]
+        while body and not body[-1]:
+            body.pop()
+        out["areas"][num] = {"title": hm.group(2).strip(),
+                             "body": "\n".join(body)}
     return out
 
 
