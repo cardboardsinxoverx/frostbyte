@@ -3901,13 +3901,154 @@ def geo_disk_extent(sat_id, trim=_LIMB_TRIM):
     return [meta["lon"] - lon_r, meta["lon"] + lon_r, -lat_r, lat_r]
 
 
+# THE WARP'S GEOMETRY IS BUILT ONCE PER VIEW, not once per frame. Where each
+# output pixel lands in a tile block depends only on the bird, the sector, the
+# map's extent and raster size, and which block of which zoom was fetched --
+# never on the slot, the product or the pixels. Every frame of a loop shares
+# all of those, and so do the two halves of a Sandwich, yet the projection was
+# run for each of them: 341 ms and a 191 MB float64 peak per block at the
+# 2.3 Mpx index view, so a 48-frame Sandwich spent about 33 s of CPU on
+# ninety-six copies of one answer, four workers at a time.
+#
+# Held as the `ok` mask plus one int32 source offset per drawn pixel, about
+# 11 MB at the index view, and bounded in BYTES because the entries are the
+# size of the map: a handful of views, which is what the panels, the loop's
+# composite mate and a CONUS frame's full-disk fill ask for at once.
+_WARP_INDEX_BYTES = 96 << 20
+# Rows projected per pass when an index is built. The whole grid at once was
+# the 191 MB peak -- meshgrid, both projected planes and every temporary the
+# size of the map, in float64 -- and a slice of rows is the same arithmetic
+# on the same numbers.
+_WARP_INDEX_ROWS = 256
+_warp_index_cache = OrderedDict()      # key -> (ok, src) or an in-flight Event
+_warp_index_lock = threading.Lock()
+
+
+def _warp_index(sat_id, sector, extent, out_w, out_h, zoom, T, tx0, ty0,
+                shape):
+    """(ok, src) for warping a tile block of `shape` (rows, cols) onto the
+    `extent` grid: `ok` (out_h, out_w) bool, False past the limb, outside a
+    sub-disk sector's scan or outside the block, and `src` the flat offset into
+    the block of every True pixel of `ok`, in C order. None if the projection
+    fails. Both arrays are shared between callers and read-only.
+
+    Memoized by exactly those inputs (see _WARP_INDEX_BYTES). The loop's
+    workers start together and all ask for the same view in the same instant,
+    so one of them builds it and the others wait for that one rather than each
+    paying the peak the cache is there to avoid."""
+    key = (sat_id, sector, tuple(float(v) for v in extent), int(out_w),
+           int(out_h), int(zoom), int(T), int(tx0), int(ty0),
+           tuple(int(v) for v in shape[:2]))
+    while True:
+        with _warp_index_lock:
+            hit = _warp_index_cache.get(key)
+            if hit is None:
+                claim = threading.Event()
+                _warp_index_cache[key] = claim
+                break
+            if not isinstance(hit, threading.Event):
+                _warp_index_cache.move_to_end(key)
+                return hit
+        hit.wait(60)            # another thread is building it
+    got = None
+    try:
+        got = _warp_index_build(sat_id, sector, extent, int(out_w),
+                                int(out_h), int(zoom), int(T), int(tx0),
+                                int(ty0), shape)
+    finally:
+        with _warp_index_lock:
+            if got is None:
+                _warp_index_cache.pop(key, None)
+            else:
+                _warp_index_cache[key] = got
+                _warp_index_cache.move_to_end(key)
+                _warp_index_trim()
+        claim.set()
+    return got
+
+
+def _warp_index_trim():
+    """Drop the least recently used views past _WARP_INDEX_BYTES. Caller holds
+    _warp_index_lock. An index still being built has no size yet and stays."""
+    def _size(v):
+        if isinstance(v, threading.Event):
+            return 0
+        return v[0].nbytes + v[1].nbytes
+    total = sum(_size(v) for v in _warp_index_cache.values())
+    for k in list(_warp_index_cache):
+        if total <= _WARP_INDEX_BYTES:
+            break
+        v = _warp_index_cache[k]
+        if isinstance(v, threading.Event):
+            continue
+        total -= _size(v)
+        del _warp_index_cache[k]
+
+
+def _warp_index_build(sat_id, sector, extent, out_w, out_h, zoom, T, tx0, ty0,
+                      shape):
+    """_warp_index without the memo: the projection itself."""
+    view = _slider_view(sat_id, sector)
+    if view is None:
+        return None
+    try:
+        import numpy as _np
+        from pyproj import Proj
+        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
+        lon_row = _np.linspace(lon0, lon1, out_w)
+        lat_col = _np.linspace(lat1, lat0, out_h)            # row 0 = N
+        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
+                 sweep=view["sweep"], ellps="WGS84")
+        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
+        Wpx = (2 ** zoom) * T
+        rows, cols = int(shape[0]), int(shape[1])
+        idx_t = _np.int32 if rows * cols < 2 ** 31 else _np.int64
+        ok = _np.zeros((out_h, out_w), bool)
+        src = []
+        for r0 in range(0, out_h, _WARP_INDEX_ROWS):
+            r1 = min(out_h, r0 + _WARP_INDEX_ROWS)
+            lons, lats = _np.meshgrid(lon_row, lat_col[r0:r1])
+            gx, gy = p(lons, lats)
+            gx, gy = _np.asarray(gx), _np.asarray(gy)
+            # geos metres -> sector image pixels -> pixels inside the block
+            px = ((gx - view["left"]) / view["side"] * Wpx - tx0 * T)
+            py = ((view["top"] - gy) / view["side"] * Wpx - ty0 * T)
+            k = (_np.isfinite(px) & _np.isfinite(py)
+                 & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
+            # Drop the last 1.5% of the disk radius. Right at the limb one
+            # source column covers many degrees of ground, which warps into a
+            # smeared, aliased ring -- worse than no imagery, and on the
+            # composite birds it was masking ground the OTHER satellite sees
+            # at a sane angle.
+            k &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
+            if view["clip"] is not None:
+                # A sub-disk sector is a square pyramid around a WIDER-than-
+                # tall scan: the rows above and below the scan are black
+                # padding, and painting them would drape night over ground the
+                # bird simply didn't look at here.
+                cx0, cx1, cyb, cyt = view["clip"]
+                k &= (gx >= cx0) & (gx <= cx1) & (gy >= cyb) & (gy <= cyt)
+            pxi = _np.where(k, px, 0).astype(_np.int64)
+            pyi = _np.where(k, py, 0).astype(_np.int64)
+            k &= (pxi >= 0) & (pxi < cols) & (pyi >= 0) & (pyi < rows)
+            ok[r0:r1] = k
+            src.append((pyi[k] * cols + pxi[k]).astype(idx_t))
+        src = _np.concatenate(src) if src else _np.zeros(0, idx_t)
+        ok.flags.writeable = False
+        src.flags.writeable = False
+        return ok, src
+    except Exception:
+        return None
+
+
 def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                    product=_SLIDER_DEFAULT_PRODUCT, ts_override=None,
                    sector="full_disk", raw=False, cache_only=False,
                    keep_going=None):
-    """Where each output pixel of `extent` lands in a fetched tile block:
-    (canvas, pyi, pxi, ok, ts_str) or None, with `ok` False past the limb,
-    outside a sub-disk sector's scan, or outside the block.
+    """A fetched tile block and where each output pixel of `extent` lands in
+    it: (canvas, src, ok, ts_str) or None, with `ok` and `src` as _warp_index
+    gives them -- `canvas.reshape(-1, bands)[src]` is the picture for
+    `out[ok]`.
 
     The geometry half of _slider_warp, split out so the count plane the
     Sandwich blends from is sampled through exactly the same projection as the
@@ -3925,42 +4066,12 @@ def _slider_sample(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
     if got is None:
         return None
     canvas, T, zoom, tx0, ty0, ts_str = got
-    try:
-        import numpy as _np
-        from pyproj import Proj
-        lon0, lon1, lat0, lat1 = (float(v) for v in extent)
-        lons, lats = _np.meshgrid(_np.linspace(lon0, lon1, out_w),
-                                  _np.linspace(lat1, lat0, out_h))  # row 0 = N
-        p = Proj(proj="geos", h=_SLIDER_H, lon_0=view["lon"],
-                 sweep=view["sweep"], ellps="WGS84")
-        gx, gy = p(lons, lats)
-        gx, gy = _np.asarray(gx), _np.asarray(gy)
-        X = _SLIDER_H * _SLIDER_GEO[sat_id]["half"]
-        Wpx = (2 ** zoom) * T
-        # geos metres -> sector image pixels -> pixels inside the tile block
-        px = ((gx - view["left"]) / view["side"] * Wpx - tx0 * T)
-        py = ((view["top"] - gy) / view["side"] * Wpx - ty0 * T)
-        ok = (_np.isfinite(px) & _np.isfinite(py)
-              & (_np.abs(gx) < 1e12) & (_np.abs(gy) < 1e12))
-        # Drop the last 1.5% of the disk radius. Right at the limb one source
-        # column covers many degrees of ground, which warps into a smeared,
-        # aliased ring — worse than no imagery, and on the composite birds it
-        # was masking ground the OTHER satellite sees at a sane angle.
-        ok &= (gx * gx + gy * gy) <= (_LIMB_TRIM * X) ** 2
-        if view["clip"] is not None:
-            # A sub-disk sector is a square pyramid around a WIDER-than-tall
-            # scan: the rows above and below the scan are black padding, and
-            # painting them would drape night over ground the bird simply
-            # didn't look at here.
-            cx0, cx1, cyb, cyt = view["clip"]
-            ok &= (gx >= cx0) & (gx <= cx1) & (gy >= cyb) & (gy <= cyt)
-        pxi = _np.where(ok, px, 0).astype(_np.int64)
-        pyi = _np.where(ok, py, 0).astype(_np.int64)
-        ok &= ((pxi >= 0) & (pxi < canvas.shape[1])
-               & (pyi >= 0) & (pyi < canvas.shape[0]))
-        return canvas, pyi, pxi, ok, ts_str
-    except Exception:
+    index = _warp_index(sat_id, sector, extent, out_w, out_h, zoom, T, tx0,
+                        ty0, canvas.shape)
+    if index is None:
         return None
+    ok, src = index
+    return canvas, src, ok, ts_str
 
 
 def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
@@ -3985,11 +4096,12 @@ def _slider_warp(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TILES,
                          keep_going=keep_going)
     if got is None:
         return None
-    canvas, pyi, pxi, ok, ts_str = got
+    canvas, src, ok, ts_str = got
     try:
         import numpy as _np
         out = _np.zeros((int(out_h), int(out_w), 4), _np.uint8)
-        out[ok, :3] = canvas[pyi[ok], pxi[ok], :3]
+        rgb = _np.ascontiguousarray(canvas[..., :3]).reshape(-1, 3)
+        out[ok, :3] = rgb[src]
         out[ok, 3] = 255
         return out, ts_str
     except Exception:
@@ -4000,19 +4112,20 @@ def _slider_warp_counts(sat_id, extent, out_w, out_h, max_tiles=_SLIDER_BLOCK_TI
                         product="band_13", ts_override=None,
                         sector="full_disk", cache_only=False, keep_going=None):
     """The same warp, carrying the channel's 8-bit COUNTS instead of a picture:
-    ((out_h, out_w) uint8, (out_h, out_w) bool valid, ts_str) or None."""
+    ((out_h, out_w) uint8, (out_h, out_w) bool valid, ts_str) or None. The
+    valid mask is the caller's own to keep or change."""
     got = _slider_sample(sat_id, extent, out_w, out_h, max_tiles=max_tiles,
                          product=product, ts_override=ts_override,
                          sector=sector, raw=True, cache_only=cache_only,
                          keep_going=keep_going)
     if got is None:
         return None
-    canvas, pyi, pxi, ok, ts_str = got
+    canvas, src, ok, ts_str = got
     try:
         import numpy as _np
         out = _np.zeros((int(out_h), int(out_w)), _np.uint8)
-        out[ok] = canvas[pyi[ok], pxi[ok]]
-        return out, ok, ts_str
+        out[ok] = _np.ascontiguousarray(canvas).reshape(-1)[src]
+        return out, ok.copy(), ts_str
     except Exception:
         return None
 

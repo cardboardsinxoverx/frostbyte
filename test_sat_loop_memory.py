@@ -8,6 +8,7 @@ together, and drawn to the panel no more often than _PARTIAL_EMIT_S allows.
 import threading
 import time
 import types
+from collections import OrderedDict
 
 import numpy as np
 from PyQt6.QtWidgets import QApplication
@@ -124,3 +125,178 @@ def test_frames_landing_together_are_each_built_once_and_drawn_once(
     assert len(out) == 4
     assert sorted(during["built"]) == [40, 41, 42, 43], during["built"]
     assert len(during["drapes"]) <= 1, len(during["drapes"])
+
+
+# --- the warp's geometry is projected once per view --------------------------
+
+
+class _Projections:
+    """Counts the map-grid points pyproj is asked to project (the 41x41 box
+    probe _geos_frac_box makes per call is not the warp, and is left out)."""
+
+    def __init__(self, monkeypatch):
+        import pyproj
+        real = pyproj.Proj
+        self.points = []
+        counter = self
+
+        class _Proj:
+            def __init__(self, *a, **k):
+                self._p = real(*a, **k)
+
+            def __call__(self, x, y, *a, **k):
+                if np.size(x) > 41 * 41:
+                    counter.points.append(int(np.size(x)))
+                return self._p(x, y, *a, **k)
+
+        monkeypatch.setattr(pyproj, "Proj", _Proj)
+        monkeypatch.setattr(sector_map, "_warp_index_cache", OrderedDict(),
+                            raising=False)
+
+
+def _fake_blocks(monkeypatch, seed=3):
+    """Tile blocks without tiles: a random canvas per (sector, raw) at zoom 2,
+    covering the tiles the real block would, stamped with the slot asked."""
+    rng = np.random.default_rng(seed)
+    canvases = {}
+
+    def _block(sat_id, frac, target_px=440, max_tiles=16, product="geocolor",
+               ts_override=None, sector="full_disk", raw=False,
+               cache_only=False, keep_going=None):
+        T, zoom = (625 if sector == "conus" else 678), 2
+        n = 2 ** zoom
+        tx0, tx1 = (min(n - 1, max(0, int(frac[i] * n))) for i in (0, 1))
+        ty0, ty1 = (min(n - 1, max(0, int(frac[i] * n))) for i in (2, 3))
+        shape = ((ty1 - ty0 + 1) * T, (tx1 - tx0 + 1) * T) + (
+            () if raw else (3,))
+        if (sector, raw, shape) not in canvases:
+            canvases[(sector, raw, shape)] = rng.integers(
+                0, 256, size=shape, dtype=np.uint8)
+        return (canvases[(sector, raw, shape)], T, zoom, tx0, ty0,
+                f"slot {ts_override}")
+
+    monkeypatch.setattr(sector_map, "_slider_block", _block)
+    return _block
+
+
+def _reference_warp(sat_id, sector, extent, w, h, block, raw=False):
+    """The warp done the plain way, whole grid at once, for comparison."""
+    from pyproj import Proj
+    view = sector_map._slider_view(sat_id, sector)
+    frac = sector_map._geos_frac_box(sat_id, extent, sector=sector)
+    canvas, T, zoom, tx0, ty0, _ts = block(sat_id, frac, sector=sector,
+                                           raw=raw)
+    lons, lats = np.meshgrid(np.linspace(extent[0], extent[1], w),
+                             np.linspace(extent[3], extent[2], h))
+    p = Proj(proj="geos", h=sector_map._SLIDER_H, lon_0=view["lon"],
+             sweep=view["sweep"], ellps="WGS84")
+    gx, gy = (np.asarray(v) for v in p(lons, lats))
+    X = sector_map._SLIDER_H * sector_map._SLIDER_GEO[sat_id]["half"]
+    Wpx = (2 ** zoom) * T
+    px = (gx - view["left"]) / view["side"] * Wpx - tx0 * T
+    py = (view["top"] - gy) / view["side"] * Wpx - ty0 * T
+    ok = (np.isfinite(px) & np.isfinite(py)
+          & (np.abs(gx) < 1e12) & (np.abs(gy) < 1e12)
+          & ((gx * gx + gy * gy) <= (sector_map._LIMB_TRIM * X) ** 2))
+    if view["clip"] is not None:
+        cx0, cx1, cyb, cyt = view["clip"]
+        ok &= (gx >= cx0) & (gx <= cx1) & (gy >= cyb) & (gy <= cyt)
+    pxi = np.where(ok, px, 0).astype(np.int64)
+    pyi = np.where(ok, py, 0).astype(np.int64)
+    ok &= ((pxi >= 0) & (pxi < canvas.shape[1])
+           & (pyi >= 0) & (pyi < canvas.shape[0]))
+    if raw:
+        out = np.zeros((h, w), np.uint8)
+        out[ok] = canvas[pyi[ok], pxi[ok]]
+        return out, ok
+    out = np.zeros((h, w, 4), np.uint8)
+    out[ok, :3] = canvas[pyi[ok], pxi[ok], :3]
+    out[ok, 3] = 255
+    return out
+
+
+def test_a_loop_projects_its_map_grid_once_not_once_a_frame(monkeypatch):
+    """Where each map pixel lands in a tile block depends on the bird, the
+    view and the block -- not on the slot. Six frames of one view, and both
+    halves of each Sandwich-style count plane, project the grid once."""
+    proj = _Projections(monkeypatch)
+    _fake_blocks(monkeypatch)
+    ext, w, h = [-110.0, -70.0, 20.0, 50.0], 600, 450
+    for slot in range(6):
+        assert sector_map._slider_warp("goes-19", ext, w, h,
+                                       ts_override=slot) is not None
+        assert sector_map._slider_warp_counts("goes-19", ext, w, h,
+                                              ts_override=slot) is not None
+    assert sum(proj.points) == w * h, proj.points
+
+
+def test_loop_workers_starting_together_project_the_view_once(monkeypatch):
+    """The loop's four workers start in the same instant and all need the
+    same view. One builds it; the others wait for it instead of each paying
+    the projection and its peak."""
+    proj = _Projections(monkeypatch)
+    _fake_blocks(monkeypatch)
+    ext, w, h = [-110.0, -70.0, 20.0, 50.0], 900, 700
+    go = threading.Barrier(4)
+    got = []
+
+    def _frame(slot):
+        go.wait(5)
+        got.append(sector_map._slider_warp("goes-19", ext, w, h,
+                                           ts_override=slot))
+
+    threads = [threading.Thread(target=_frame, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(got) == 4 and all(g is not None for g in got)
+    assert sum(proj.points) == w * h, proj.points
+
+
+def test_the_memoized_warp_draws_what_the_plain_projection_draws(monkeypatch):
+    """Same pixels as the whole-grid projection, across the row chunks the
+    index is built in, on the full disk, past the limb and on a CONUS scan's
+    clip box -- pictures and count planes both."""
+    block = _fake_blocks(monkeypatch)
+    monkeypatch.setattr(sector_map, "_WARP_INDEX_ROWS", 37, raising=False)
+    monkeypatch.setattr(sector_map, "_warp_index_cache", OrderedDict(),
+                        raising=False)
+    cases = [("goes-19", "full_disk", [-146.5, -3.5, -72.7, 74.5], 300, 309),
+             ("goes-18", "full_disk", [-170.0, -50.0, 10.0, 82.0], 301, 180),
+             ("goes-19", "conus", [-126.0, -65.0, 23.0, 50.5], 260, 117),
+             ("himawari", "full_disk", [123.0, 152.0, 26.4, 49.6], 160, 128)]
+    for sat_id, sector, ext, w, h in cases:
+        for _ in range(2):                    # built, then served from memo
+            pic = sector_map._slider_warp(sat_id, ext, w, h, sector=sector)
+            want = _reference_warp(sat_id, sector, ext, w, h, block)
+            assert np.array_equal(pic[0], want), (sat_id, sector)
+            cnt = sector_map._slider_warp_counts(sat_id, ext, w, h,
+                                                 sector=sector)
+            want_c, want_ok = _reference_warp(sat_id, sector, ext, w, h,
+                                              block, raw=True)
+            assert np.array_equal(cnt[0], want_c), (sat_id, sector)
+            assert np.array_equal(cnt[1], want_ok), (sat_id, sector)
+            cnt[1][:] = False                 # the caller's own copy
+        assert 0.1 < float(want_ok.mean()) <= 1.0
+
+
+def test_building_the_index_view_stays_off_the_old_peak(monkeypatch):
+    """The first frame at the 2.3 Mpx index view projected the whole grid in
+    one float64 pass: 170-190 MB of temporaries per block. Row by row it is a
+    fraction of that."""
+    import tracemalloc
+    _fake_blocks(monkeypatch)
+    monkeypatch.setattr(sector_map, "_warp_index_cache", OrderedDict(),
+                        raising=False)
+    ext, w, h = [-146.5, -3.5, -72.7, 74.5], 1500, 1543
+    frac = sector_map._geos_frac_box("goes-19", ext)
+    sector_map._slider_block("goes-19", frac)        # the canvas, up front
+    tracemalloc.start()
+    try:
+        got = sector_map._slider_warp("goes-19", ext, w, h)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert got is not None
+    assert peak < 100e6, f"{peak / 1e6:.0f} MB"
