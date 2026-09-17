@@ -1704,10 +1704,37 @@ class MesoPanel(QWidget):
                 bool(self.temp_stamps.isChecked())
                 and subcommand in TEMP_STAMP_PARAMS)
 
+    def _engine_for(self, subcommand):
+        """The CATEGORIES engine column for `subcommand`: 'rap' or 'any'."""
+        for btns in self.buttons.values():
+            for b in btns:
+                if b.subcommand == subcommand:
+                    return b.engine
+        return "any"
+
     def build_command(self, subcommand):
         """(argv, why-not) for the analysis chart of `subcommand` on the
         region and sector on screen. Mirrors the launcher's dispatch
-        exactly."""
+        exactly.
+
+        A RAP-only product on a GFS frame is refused HERE, in words. Its
+        button stays enabled because the GLOBE builds it (_sync_buttons),
+        but no GFS adapter has the subcommand: us_weather_maps.py and every
+        OCONUS script reject 'thetae850' at argparse. Every caller of this
+        -- the Broadcast save above all, which is a launcher job the user
+        only sees fail in the Jobs dock -- gets the refusal instead of a
+        job that dies on its first line."""
+        if (self._engine_for(subcommand) == "rap"
+                and self._sector_engine() == "gfs"):
+            label = next((b.text() for btns in self.buttons.values()
+                          for b in btns if b.subcommand == subcommand),
+                         subcommand)
+            where = self._region() + (f" · {self.sector.currentText()}"
+                                      if self.sector.isEnabled() else "")
+            return None, (f"{label} is computed from RAP's native levels, "
+                          f"so its chart is drawn only over the CONUS "
+                          f"sectors (United States, CONUS or an SPC "
+                          f"sector) — {where} is drawn from GFS.")
         analysis_key, flag, domains = REGIONS[self._region()]
         args = []
         if self._is_us():
@@ -1810,6 +1837,8 @@ class MesoPanel(QWidget):
             # switch prefetch off exactly when it is doing its job.
             if not b.isEnabled() or b.isHidden():
                 continue
+            if b.engine == "rap" and self._sector_engine() == "gfs":
+                continue        # enabled for the globe; no chart here
             _add(self.key_for(b.subcommand))
         self._pump()
 
@@ -3256,7 +3285,10 @@ class MesoPanel(QWidget):
         subcommand = key[2]
         cmd, why = self.build_command(subcommand)
         if cmd is None:
-            self.status.setText(f"⚠ {why}")
+            # A refusal is a failed job, not a stop sign for the queue: the
+            # wanted chart says why on the status line, a prefetch is
+            # counted, and the next job still runs (see _failed).
+            self._failed(key, why)
             return
         self._active = key
         self._update_queue_label()
@@ -3526,7 +3558,10 @@ class MesoPanel(QWidget):
                     return
                 cmd, why = self.build_command(btn.subcommand)
                 if cmd is None:
-                    self.status.setText(f"⚠ {why}")
+                    self.status.setText(
+                        f"⚠ {why}"
+                        + (" Minimal saves the globe on screen."
+                           if self._showing_globe() else ""))
                     return
                 spawn([sys.executable] + cmd,
                       output_image_name="DYNAMIC_CONUS", interactive=False)

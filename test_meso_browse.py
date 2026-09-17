@@ -246,3 +246,75 @@ def test_the_storm_globe_signature_ignores_the_title_too(tmp_path):
     sig = frostbyte_gui.StormGlobeWindow._viewer_sig
     assert sig(a) == sig(b)
     assert sig(a) != sig(c)
+
+
+# --- RAP-only products on a GFS frame --------------------------------------
+RAP_ONLY_ON_THE_GLOBE = ("wind925", "dew925", "tAdv925", "mAdv925",
+                         "thetae850", "thetae700")
+
+
+@pytest.mark.parametrize("region,sector", [
+    ("Global", None), ("United States", "Hawaii"),
+    ("United States", "United States Overview"), ("Europe", None)])
+def test_a_rap_only_chart_is_refused_on_a_gfs_frame(region, sector):
+    p = _panel()
+    p.region.setCurrentText(region)
+    if sector:
+        p.sector.setCurrentText(sector)
+    for sub in RAP_ONLY_ON_THE_GLOBE:
+        assert _button(p, sub).isEnabled(), f"{sub} is a globe product"
+        cmd, why = p.build_command(sub)
+        assert cmd is None, f"{sub} on {region} built {cmd}"
+        assert "RAP" in why and "CONUS" in why, why
+    cmd, why = p.build_command("wind850")
+    assert cmd and why is None, "an any-engine product was refused"
+
+
+def test_a_rap_only_chart_still_builds_on_a_rap_sector():
+    p = _panel()
+    p.region.setCurrentText("United States")
+    p.sector.setCurrentText("SPC: Southern Plains")
+    cmd, why = p.build_command("thetae850")
+    assert why is None
+    assert cmd[:2] == ["/scripts/conus_maps.py", "thetae850"]
+    assert cmd[2:4] == ["--sector", "splains"]
+
+
+def test_broadcast_save_of_theta_e_on_global_says_why_and_spawns_nothing(
+        tmp_path):
+    owner = _Owner({"thetae850": _page_file(tmp_path, "global_te850.html")})
+    p = _panel(owner)
+    assert p._region() == "Global"
+    _button(p, "thetae850").click()
+    assert p._showing_globe()
+    p.saved_look.setCurrentIndex(p.saved_look.findData("tv"))
+    p._save_current()
+    assert owner.spawned == [], \
+        "a job us_weather_maps rejects at argparse was spawned"
+    said = p.status.text()
+    assert said.startswith("⚠") and "RAP" in said, said
+    assert "Minimal saves the globe" in said, said
+
+
+def test_a_refused_chart_does_not_stall_the_queue():
+    """The chart queue (a host with no Products page) treats a refusal as a
+    failed job and moves on, and prefetch never queues a chart the frame
+    cannot draw."""
+    p = _panel()
+    rendered = []
+    p._render = lambda cmd, ok, log, err: rendered.append(cmd[1])
+    p.region.setCurrentText("United States")
+    p.sector.setCurrentText("Hawaii")
+    p._queue.extend([p.key_for("thetae850"), p.key_for("wind850")])
+    p._pump()
+    assert rendered == ["wind850"], rendered
+    assert len(p._failures) == 1
+    p._active = None
+    p._queue.clear()
+    p._user_clicked = True
+    p.prefetch.setChecked(True)
+    p.tabs.setCurrentIndex(list(p.buttons).index("Upper Air"))
+    p._check_only(_button(p, "wind850"))
+    p._queue_prefetch()
+    queued = {k[2] for k in p._queue} | {rendered[-1]}
+    assert not queued & set(RAP_ONLY_ON_THE_GLOBE), queued
