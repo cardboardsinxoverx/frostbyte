@@ -218,8 +218,14 @@ function toggleBlink() {
   status.textContent = blinking
     ? "Blinking " + (A + 1) + " against " + (B + 1) + " — what moves is what changed."
     : "Ready.";
-  if (blinking) { show(A); blinkOnA = true; play(); }
-  else restart();
+  // The timer follows `playing`, never the other way round. Blink ON starts
+  // the loop (or, already playing, re-times it to the blink rate -- play()
+  // alone returns early and left it strobing at the loop's fps). Blink OFF
+  // re-times a running loop and leaves a paused one paused: restarting it
+  // there set the frames moving under a button that still said "▶ Play".
+  if (blinking) { show(A); blinkOnA = true; if (playing) restart(); else play(); }
+  else if (playing) restart();
+  else if (timer) { clearInterval(timer); timer = null; }
 }
 
 /* ------------------------------------------------------------ controls */
