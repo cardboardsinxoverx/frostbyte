@@ -1044,6 +1044,113 @@ def test_a_detected_front_is_oriented_with_the_warm_air_on_its_left():
         assert r["pts"][-1][0] > r["pts"][0][0], r["pts"][:2]
 
 
+def test_a_front_across_a_seam_is_drawn_once_and_meets_itself_there():
+    """Two boxes each own their own copy of a front long on both sides of
+    their seam, and each copy used to keep its reach past the seam: ~6.6
+    degrees of the same front stroked twice, with two pip walks. Each copy
+    now stops on the seam, where the other one starts."""
+    import numpy as np
+    boxes = (("south indian", (20.0, 100.0, -70.0, -10.0)),
+             ("australia", (100.0, 180.0, -70.0, -10.0)))
+    runs, _ = SA.detect_fronts(mesh=_front_mesh(), boxes=boxes)
+    west = [r for r in runs if r["basin"] == "south indian"]
+    east = [r for r in runs if r["basin"] == "australia"]
+    assert west and east, runs
+    # nothing drawn twice: no run reaches past the seam into the other box
+    assert max(p[0] for r in west for p in r["pts"]) <= 100.0
+    assert min(p[0] for r in east for p in r["pts"]) >= 100.0
+    # ...and nothing lost at it: the two meet on the seam, end to start
+    # (the front travels east, warm air on its left)
+    w_end = max((r["pts"][-1] for r in west), key=lambda p: p[0])
+    e_start = min((r["pts"][0] for r in east), key=lambda p: p[0])
+    assert w_end[0] == 100.0 and e_start[0] == 100.0, (w_end, e_start)
+    assert abs(w_end[1] - e_start[1]) < 0.3, (w_end, e_start)
+    # ...while the reach into ground nobody else draws is still what the
+    # widening buys: the same front stopped at 103E is owned by the west
+    # box alone, and keeps its three degrees past the seam
+    m = _front_mesh()
+    gx, gy = np.meshgrid(m["lon"], m["lat"])
+    win = 0.5 * (np.tanh(gx - 60.0) - np.tanh(gx - 103.0))
+    step = np.tanh((gy + 40.0 - 1.5 * np.sin(2.0 * np.pi * gx / 20.0)) / 1.5)
+    m["t"] = 283.0 + 8.0 * step * win
+    m["u"] = 6.0 * step * win
+    short, _ = SA.detect_fronts(mesh=m, boxes=boxes)
+    assert [r["basin"] for r in short] == ["south indian"], short
+    assert max(p[0] for p in short[0]["pts"]) > 102.0, short
+
+
+def _front_mesh_with_low(axis_lat, low):
+    """_front_mesh with its front moved to `axis_lat` and one closed MSLP
+    low dug at `low` (lon 0-360, lat), 14 hPa deep."""
+    import numpy as np
+    m = _front_mesh()
+    gx, gy = np.meshgrid(m["lon"], m["lat"])
+    axis = axis_lat + 1.5 * np.sin(2.0 * np.pi * gx / 20.0)
+    step = np.tanh((gy - axis) / 1.5)
+    m["t"] = 283.0 + 8.0 * step
+    m["u"] = 6.0 * step
+    lx, ly = low
+    d2 = ((((gx - lx + 180.0) % 360.0) - 180.0) * np.cos(np.radians(ly))) ** 2 \
+        + (gy - ly) ** 2
+    m["prmsl"] = 1016.0 - 14.0 * np.exp(-d2 / 8.0)
+    return m
+
+
+def test_a_front_anchored_only_by_a_subtropical_heat_low_is_not_drawn():
+    """forecast_maps keeps a front with a closed low near one end, and the
+    Sahel, Sudan and Angola heat lows pass that all summer: a warm front
+    along the Sahel, a cold one down the Angolan coast. A low equatorward of
+    FRONT_ANCHOR_LAT_MIN no longer anchors one; a cyclone poleward of it
+    still does, in the same place."""
+    box = (("south pacific", (180.0, 280.0, -70.0, -10.0)),)
+    heat, _ = SA.detect_fronts(mesh=_front_mesh_with_low(-22.0, (185.0, -15.0)),
+                               boxes=box)
+    assert heat == [], heat
+    cyclone, _ = SA.detect_fronts(
+        mesh=_front_mesh_with_low(-22.0, (185.0, -30.0)), boxes=box)
+    assert cyclone and {r["kind"] for r in cyclone} == {"cold"}, cyclone
+
+
+_BELT_NI = {"kind": "itcz", "src": "gfs", "basin": "north indian",
+            "pts": [[float(x), 20.0 + 3.0 * ((x - 40.0) / 65.0)]
+                    for x in range(40, 106, 5)]}
+
+
+def test_a_detected_front_on_the_belt_is_the_belt_read_twice():
+    """The 16 Sep 18Z Arabian Sea: a GFS 'stationary front' along the GFS
+    north indian belt at a median 0.58 deg -- and a cold front down
+    peninsular India on the monsoon side of it. Both are the trough. A
+    front poleward of the belt, and anything an analyst drew, stay."""
+    on_belt = {"kind": "stnry", "src": "gfs", "basin": "europe & africa",
+               "pts": [[x, 20.0 + 3.0 * ((x - 40.0) / 65.0) - 0.5]
+                       for x in (46.0, 50.0, 55.0, 60.0, 64.0)]}
+    monsoon_side = {"kind": "cold", "src": "gfs", "basin": "europe & africa",
+                    "pts": [[77.0, 18.7], [76.0, 16.0], [75.0, 13.5],
+                            [74.0, 11.2]]}
+    poleward = {"kind": "cold", "src": "gfs", "basin": "europe & africa",
+                "pts": [[60.0, 38.0], [64.0, 34.0], [68.0, 31.0]]}
+    analyzed = {"kind": "stnry", "pts": on_belt["pts"]}
+    got = SA._drop_fronts_on_belts(
+        [on_belt, monsoon_side, poleward, analyzed], [_BELT_NI])
+    assert got == [poleward, analyzed], got
+    # no belt on the map, nothing to weigh against
+    assert SA._drop_fronts_on_belts([on_belt], []) == [on_belt]
+
+
+def test_the_build_weighs_the_detected_fronts_against_every_belt(monkeypatch):
+    on_belt = {"kind": "stnry", "src": "gfs", "basin": "europe & africa",
+               "pts": [[50.0, 20.5], [55.0, 20.7], [60.0, 21.0]]}
+    far = {"kind": "cold", "src": "gfs", "basin": "south pacific",
+           "pts": [[-150.0, -45.0], [-140.0, -40.0]]}
+    monkeypatch.setattr(SA, "products", lambda wmo, timeout=20, back=1: [])
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: _front_mesh())
+    monkeypatch.setattr(SA, "detect_itcz", lambda **k: ([_BELT_NI], None))
+    monkeypatch.setattr(SA, "detect_fronts", lambda **k: ([on_belt, far], None))
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    assert got["fronts"] == [far], got["fronts"]
+    assert got["itcz"] == [_BELT_NI]
+
+
 def test_the_build_fetches_the_gfs_once_for_both_detectors(monkeypatch):
     calls = []
 

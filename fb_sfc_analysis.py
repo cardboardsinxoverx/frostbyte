@@ -1454,6 +1454,27 @@ FRONT_SEAM_OVERLAP_DEG = 4.0
 # a degree apart do happen in an occluding cyclone and the wrong call there is
 # to delete one of them.
 FRONT_TWIN_SEP_DEG = 0.6
+# How close to a convergence belt a detected front may lie before it is the
+# belt read a second time. The 850 hPa monsoon trough is a temperature and
+# wind-shift boundary like any other, and forecast_maps' gates pass it: on
+# the 16 Sep 2026 18Z analysis a 1972 km "stationary front" lay along the
+# GFS north indian belt over the Arabian Sea at a median 0.58 deg, and on
+# 14 Sep 12Z the same trough at 1.47 deg. A JUDGMENT CALL sized off those
+# two: a real front runs poleward of the belt, not along it.
+FRONT_BELT_SEP_DEG = 1.5
+# The latitude a closed low has to be poleward of before it can anchor a
+# detected front. forecast_maps keeps a front only if one end lies within
+# FRONT_LOW_ANCHOR_KM of a closed low below 1008 hPa, and the subtropical
+# HEAT lows pass that test all summer: on the three analyses measured for
+# this (14 Sep 12Z, 16 Sep 18Z, 17 Sep 00Z 2026) the fronts anchored ONLY by
+# lows equatorward of 25 deg were a warm front along the Sahel at 14N, a
+# stationary one across Libya at 26N and a cold one down the Angolan coast
+# at 16S -- heat troughs every one, anchored by Sahel, Sudan and Angola
+# lows of 1006-1008 hPa -- and no front anchored by a poleward low was
+# lost. Depth does not tell them apart (the Sahel low stood 4.2 hPa below
+# its 500 km ring, a deeper mark than several Southern Ocean cyclones), so
+# the test is where the low is. A tropical cyclone has no fronts either.
+FRONT_ANCHOR_LAT_MIN = 25.0
 
 
 def _abuts(a, b):
@@ -1535,6 +1556,132 @@ def _drop_seam_twins(runs, tol=FRONT_TWIN_SEP_DEG):
     return [runs[i] for i in sorted(keep)]
 
 
+def _trim_seam_reach(runs, tol=FRONT_TWIN_SEP_DEG):
+    """Each owned run, minus the reach past its own box that a neighbour's
+    run already draws.
+
+    `runs` carry `xs`/`ys` in the widened frame their box was detected in
+    and `span`, the box's declared (w, e) in that frame. The widening lets a
+    box see a front whole across the seam, and _owns gives each run to one
+    box -- but a front long on BOTH sides of a seam is owned twice, once by
+    each box, and each copy kept its reach of up to FRONT_SEAM_OVERLAP_DEG -
+    FRONT_EDGE_DEG past the seam. So ~6.6 deg of the same front was stroked
+    twice with two out-of-phase pip walks, and where the boxes classified it
+    differently a cold and a warm front rode the same line. _drop_seam_twins
+    only drops a run that is a twin along most of its length.
+
+    A vertex is trimmed only if it lies OUTSIDE the run's own box AND within
+    `tol` of a run from another box, and only from the ends of the run
+    inward: the reach into ground nobody else drew is exactly what the
+    widening is for, and it stays. Where a run is trimmed it is ended on
+    the box edge itself, interpolated, so the two halves meet at the seam
+    instead of leaving a gap one vertex step wide."""
+    import numpy as np
+
+    def near_any(i):
+        r = runs[i]
+        hit = np.zeros(r["xs"].size, dtype=bool)
+        for j, o in enumerate(runs):
+            if j == i or o["basin"] == r["basin"]:
+                continue
+            dx = ((r["xs"][:, None] - o["xs"][None, :] + 180.0) % 360.0) - 180.0
+            dx = dx * np.cos(np.radians(r["ys"][:, None]))
+            dy = r["ys"][:, None] - o["ys"][None, :]
+            hit |= np.min(np.hypot(dx, dy), axis=1) < tol
+        return hit
+
+    out = []
+    for i, r in enumerate(runs):
+        x, y = r["xs"], r["ys"]
+        w, e = r["span"]
+        inside = (x >= w) & (x <= e)
+        drop = ~inside & near_any(i)
+        a, b = 0, x.size
+        while a < b and drop[a]:
+            a += 1
+        while b > a and drop[b - 1]:
+            b -= 1
+        if a == 0 and b == x.size:
+            out.append(r)
+            continue
+        nx, ny = list(x[a:b]), list(y[a:b])
+
+        def on_edge(k_out, k_in):
+            """where the segment from an outside vertex to an inside one
+            crosses the box edge"""
+            edge = w if x[k_out] < w else e
+            span = x[k_in] - x[k_out]
+            t = (edge - x[k_out]) / span if span else 1.0
+            return edge, y[k_out] + min(max(t, 0.0), 1.0) * (y[k_in] - y[k_out])
+
+        if a > 0 and b > a and inside[a]:
+            ex, ey = on_edge(a - 1, a)
+            nx.insert(0, ex)
+            ny.insert(0, ey)
+        if b < x.size and b > a and inside[b - 1]:
+            ex, ey = on_edge(b, b - 1)
+            nx.append(ex)
+            ny.append(ey)
+        if len(nx) >= 2:
+            out.append({**r, "xs": np.asarray(nx, dtype="float64"),
+                        "ys": np.asarray(ny, dtype="float64")})
+    return out
+
+
+def _drop_fronts_on_belts(fronts, belts, sep=FRONT_BELT_SEP_DEG):
+    """The detected fronts, minus the ones that are a convergence belt read
+    a second time.
+
+    The GFS front boxes start at 10N and 10S, and the detector belt boxes
+    run to 25 degrees either side of the equator, so they share ground --
+    and the monsoon trough is a thermal and wind-shift boundary the front
+    gates pass. Over the Arabian Sea the globe drew the same trough twice,
+    a magenta 'ITCZ (GFS)' line with a 'Stationary front' on top of it, and
+    a cold front down peninsular India on the monsoon side of the trough.
+
+    A GFS front goes when EITHER its median vertex lies within `sep` of a
+    belt run (the doubled line), OR most of its vertices lie on the
+    equatorward side of a belt run over the same longitudes, `sep` of
+    margin included (the monsoon side of the trough, where there is no
+    frontal air mass to bound). Belts of either source count; an analyst's
+    front is never touched."""
+    import numpy as np
+    runs = [np.asarray(b["pts"], dtype="float64") for b in belts
+            if len(b.get("pts") or []) >= 2]
+    if not runs:
+        return list(fronts)
+    lines = []
+    for p in runs:
+        o = np.argsort(p[:, 0])
+        lines.append((p[o, 0], p[o, 1], np.sign(np.mean(p[:, 1]))))
+    out = []
+    for f in fronts:
+        if f.get("src") != "gfs" or len(f.get("pts") or []) < 2:
+            out.append(f)
+            continue
+        q = np.asarray(f["pts"], dtype="float64")
+        close, side = False, np.zeros(len(q), dtype=bool)
+        for bx, by, hemi in lines:
+            dx = ((q[:, None, 0] - bx[None, :] + 180.0) % 360.0) - 180.0
+            dx = dx * np.cos(np.radians(q[:, None, 1]))
+            d = np.min(np.hypot(dx, q[:, None, 1] - by[None, :]), axis=1)
+            if float(np.median(d)) < sep:
+                close = True
+                break
+            over = (q[:, 0] >= bx[0]) & (q[:, 0] <= bx[-1]) \
+                & (np.sign(q[:, 1]) == hemi)
+            if over.any():
+                at = np.interp(q[:, 0], bx, by)
+                side |= over & (np.abs(q[:, 1]) < np.abs(at) + sep)
+        if close or side.mean() > 0.5:
+            log.info("surface analysis: the GFS %s front over %s is a "
+                     "convergence belt read twice -- dropped", f["kind"],
+                     f.get("basin", "?"))
+            continue
+        out.append(f)
+    return out
+
+
 def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
     """Fronts where no desk publishes any, as wire polylines tagged gfs.
 
@@ -1577,7 +1724,7 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
     sfcp = got.get("sfcp")
     aloft = None if sfcp is None else (
         np.asarray(sfcp, dtype="float64") > float(ITCZ_LEVEL_HPA))
-    out = []
+    owned = []
     for basin, box in boxes:
         # THE SEAM. The boxes tile the globe, and _locate_fronts masks
         # FRONT_EDGE_DEG off whatever extent it is given -- so a front lying
@@ -1607,6 +1754,19 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
             log.warning("surface analysis: front detector failed over %s "
                         "(%s)", basin, e)
             continue
+        # The lows that may ANCHOR a front here: forecast_maps' own closed
+        # lows, off the same cut, minus the subtropical heat lows (see
+        # FRONT_ANCHOR_LAT_MIN). Only asked where forecast_maps asked --
+        # a box with no closed low at all never applied the anchor rule.
+        try:
+            dlat = float(np.median(np.abs(np.diff(lat2d[:, 0])))) or 0.25
+            lows = FM._find_mslp_lows(lon2d, lat2d, p, cell_deg=dlat)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: closed lows unreadable over %s "
+                        "(%s)", basin, e)
+            lows = []
+        cyclones = [(lx, ly) for lx, ly in lows
+                    if abs(ly) >= FRONT_ANCHOR_LAT_MIN]
         for kind, xs, ys in fronts:
             wire_kind = FRONT_KIND_WIRE.get(kind)
             if not wire_kind:
@@ -1615,15 +1775,42 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
             # box's OWN declared span -- so a front across a seam is drawn
             # once, whole, by the box it mostly belongs to, and its truncated
             # twin in the neighbour is dropped rather than deduped after the
-            # fact.
+            # fact. A front long on BOTH sides is owned by both boxes; the
+            # two copies are trimmed to meet at the seam below
+            # (_trim_seam_reach).
             if not _owns(box, wide, xs, ys):
                 continue
-            # Cut at the dateline like the belt is, and thinned the same
-            # way. The vertex ORDER is the front's orientation (the pips go
-            # on the left of travel), and a run keeps its order.
-            for pts in _wrap_runs(xs, ys):
-                out.append({"kind": wire_kind, "pts": pts, "basin": basin,
-                            "src": "gfs"})
+            # Dropped only when a low DOES anchor it and none of those lows
+            # is a cyclone. The ends forecast_maps tested are the raw
+            # piece's, a little outside the smoothed ones it hands back, so
+            # a front it anchored at the edge of the radius can read as
+            # anchored by nothing here -- and that is its call, not a heat
+            # low's.
+            piece = list(zip(xs, ys))
+            if lows and FM._anchored(piece, lows) \
+                    and not FM._anchored(piece, cyclones):
+                log.info("surface analysis: the GFS %s front over %s is "
+                         "anchored only by a subtropical heat low -- "
+                         "dropped", wire_kind, basin)
+                continue
+            owned.append({"kind": wire_kind, "basin": basin,
+                          "xs": np.asarray(xs, dtype="float64"),
+                          "ys": np.asarray(ys, dtype="float64"),
+                          "span": (box[0], box[1])})
+    # A run that is its neighbour's twin along most of its length goes
+    # FIRST, whole, so the survivor still draws the front across the seam
+    # in one piece; only what is left overlapping in PART is trimmed back
+    # to its own box.
+    for r in owned:
+        r["pts"] = np.column_stack([r["xs"], r["ys"]])
+    out = []
+    for r in _trim_seam_reach(_drop_seam_twins(owned)):
+        # Cut at the dateline like the belt is, and thinned the same way.
+        # The vertex ORDER is the front's orientation (the pips go on the
+        # left of travel), and a run keeps its order.
+        for pts in _wrap_runs(r["xs"], r["ys"]):
+            out.append({"kind": r["kind"], "pts": pts, "basin": r["basin"],
+                        "src": "gfs"})
     out = _drop_seam_twins(out)
     log.info("surface analysis: detector drew %d front run(s) over %d "
              "basins", len(out), len(boxes))
@@ -1883,6 +2070,9 @@ def _build(timeout=25, want_storms=True, want_model=True):
             out["itcz"] = fit_belts(out["itcz"], mesh)
         fitted = sum(1 for z in out["itcz"] if z.get("fit"))
         out["itcz"] = out["itcz"] + belts
+        # ...and a detected front that is only the belt read twice goes,
+        # weighed against every belt on the map, the desks' and the model's
+        fronts = _drop_fronts_on_belts(fronts, out["itcz"])
         out["fronts"] = out["fronts"] + fronts
         did = ([]
                + (["detectors (ITCZ, fronts) where no desk analyzes"]
