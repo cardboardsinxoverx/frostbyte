@@ -923,6 +923,26 @@ def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
     win._show_model_browser(True)
 
 
+def test_a_restored_polar_region_opens_on_the_round_chart(page):
+    """settings.json carried fcst_region ANTARCTICA + fcst_ant_domain AP;
+    the restore put the sector back and the page reopened on it."""
+    win, mb = page
+    saved = getattr(win, "_saved_ui_state", None)
+    win._saved_ui_state = {"Regional Maps": {
+        "@fcst_region": ["combo", "ANTARCTICA"],
+        "@fcst_ant_domain": ["combo", "AP"]}}
+    try:
+        win._restore_ui_state()
+        assert win.fcst_region.currentText() == "ANTARCTICA"
+        assert win.fcst_ant_domain.currentText() == "POLAR"
+        spec, why = win._fcst_anim_spec()
+        assert spec is not None, why
+        assert os.path.basename(spec["command"][1]) == "antarctica_polar.py"
+    finally:
+        win._saved_ui_state = saved
+        win.fcst_region.setCurrentText("CONUS")
+
+
 def test_a_sector_step_and_window_land_on_the_card(page):
     win, mb = page
     mb.apply_event({"kind": "sector", "value": "MW"})

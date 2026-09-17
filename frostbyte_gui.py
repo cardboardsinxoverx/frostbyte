@@ -10830,6 +10830,16 @@ class NexradSiteViewer(QWidget):
             "The zoom stays put as the loop plays and as new scans land, so "
             "you can sit on a storm and watch it move.")
         v.addWidget(self._img, 1)
+        # COD's six side buttons (site map, warnings, ?, !, share, save),
+        # down the scan's left edge. The launcher answers them: it owns
+        # what is loaded. See fb_nexrad_tools_gui.
+        from fb_nexrad_tools_gui import NexradToolStrip
+        self.on_tool = None            # launcher hook: (name, button)
+        self._tools = NexradToolStrip(self._img)
+        self._tools.on_tool = lambda name, btn: (
+            self.on_tool(name, btn) if self.on_tool is not None else None)
+        self._img.installEventFilter(self)
+        self._place_tools()
 
         bar = QWidget()
         bar.setStyleSheet(
@@ -10894,6 +10904,33 @@ class NexradSiteViewer(QWidget):
         row.addWidget(self._status)
         bv.addLayout(row)
         v.addWidget(bar)
+
+    def eventFilter(self, obj, ev):
+        if obj is self._img and ev.type() == QEvent.Type.Resize:
+            self._place_tools()
+        return super().eventFilter(obj, ev)
+
+    def _place_tools(self):
+        """Pin the strip inside the scan's left edge, where COD puts it --
+        or the pane's, while the frame is zoomed past it or not up yet."""
+        p = self._img._placement()
+        x = 10.0
+        y = 10.0
+        if p is not None:
+            _s, ox, oy, _dw, _dh = p
+            x, y = max(10.0, ox + 10.0), max(10.0, oy + 10.0)
+        self._tools.move(int(x), int(y))
+        self._tools.raise_()
+
+    def frame_paths(self):
+        """The loaded scans' files, oldest first."""
+        return [p for _v, p in self._frames]
+
+    def current_frame(self):
+        """(valid_iso, path) of the scan on screen, or None."""
+        if 0 <= self._idx < len(self._frames):
+            return self._frames[self._idx]
+        return None
 
     # ---- lifecycle -------------------------------------------------------
     # The sector maps' rule, exactly: the feed is asked on every show (the
@@ -11059,6 +11096,7 @@ class NexradSiteViewer(QWidget):
         zoomed = z > 1.0001
         self._zoom_pill.setText(f"{z:.1f}\u00d7" if zoomed else "")
         self._fit_btn.setEnabled(zoomed)
+        self._place_tools()
 
     def zoom(self):
         """How far into the scan the view is; 1.0 is the whole frame."""
@@ -11106,6 +11144,7 @@ class NexradSiteViewer(QWidget):
         self._slider.setValue(idx)
         self._slider.blockSignals(False)
         self._pill.setText(f"{idx + 1}/{len(self._frames)}")
+        self._place_tools()
 
     # (No resizeEvent: the view places the frame itself on every paint and
     # re-clamps its own centre, so a resize no longer costs a rescale of the
@@ -19967,6 +20006,7 @@ class WeatherLauncherApp(QMainWindow):
         self.nexrad_viewer.hide()
         self.nexrad_viewer.on_show = self._nexrad_panel_reload
         self.nexrad_viewer.on_tick = self._nexrad_panel_refresh
+        self.nexrad_viewer.on_tool = self._nexrad_tool
         rv.addWidget(self.nexrad_viewer, 1)
         self._nexrad_proc = None
         self._nexrad_buf = ""
@@ -24502,6 +24542,17 @@ class WeatherLauncherApp(QMainWindow):
     def _restore_ui_state(self):
         """Re-apply last session's pickers, saved on close."""
         self._apply_ui_state(getattr(self, "_saved_ui_state", None) or {})
+        # A polar region opens on its round chart. Last session's sector
+        # (AP/GR) would otherwise come back with the region and the model
+        # page would reopen on the plate-carree cut Evan called "next to
+        # useless" -- the region-pick override never runs on a restore.
+        region = getattr(self, "fcst_region", None)
+        region = region.currentText() if region is not None else ""
+        if region in self._FCST_POLAR_SCRIPT:
+            dom = getattr(self, "fcst_arc_domain" if region == "ARCTIC"
+                          else "fcst_ant_domain", None)
+            if dom is not None:
+                dom.setCurrentText(self._FCST_POLAR)
 
     @staticmethod
     def _ui_state_subtab_of(path):
@@ -32704,6 +32755,107 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         icao, code, n, wwa = sig
         viewer.refresh()
         self._nexrad_spawn(icao, code, n, wwa)
+
+    # ---- COD's side buttons on the NEXRAD pane -------------------------
+    def _nexrad_site_now(self):
+        return self.radar_site.currentText().split("—")[0].strip().upper()
+
+    def _nexrad_load_site(self, icao):
+        """Point the rail's site combo at `icao`; its change signal loads it."""
+        if icao in NEXRAD_SITES:
+            self.radar_site.setCurrentText(nexrad_site_label(icao))
+
+    def _nexrad_tool(self, name, button=None):
+        """Answer one of the pane's six buttons (fb_nexrad_tools_gui.TOOLS)."""
+        import nexrad_tools
+        import fb_nexrad_tools_gui as ntg
+        icao = self._nexrad_site_now()
+        code = getattr(self, "_radar_nexrad_prod", "N0B")
+        n = getattr(self, "_radar_nexrad_count", 24)
+        viewer = self.nexrad_viewer
+        label = f"{icao} · {self._nexrad_product_label(code)} ({code})"
+        if name == "map":
+            from sector_map import NexradSiteMapDialog
+            dlg = NexradSiteMapDialog(self, current=icao)
+            if dlg.exec() and dlg.picked_key:
+                self._nexrad_load_site(dlg.picked_key)
+        elif name == "warnings":
+            ntg.WarningsDialog(self, self._nexrad_load_site,
+                               current=icao).exec()
+        elif name == "info":
+            title, text = nexrad_tools.product_note(code) or (code, "")
+            ntg.TextDialog(self, "Product Description",
+                           f"{title} ({code})", text).exec()
+        elif name == "status":
+            dlg = ntg.TextDialog(self, "Radar Status Message",
+                                 f"{icao} — {NEXRAD_SITES[icao][0]}"
+                                 if icao in NEXRAD_SITES else icao,
+                                 "Checking the NWS product feed…", mono=True)
+            dlg._relay = ntg.run_off_thread(
+                dlg, lambda: nexrad_tools.radar_status(icao),
+                lambda got: dlg.set_text(ntg.status_text(
+                    icao, None if isinstance(got, Exception) else got)))
+            dlg.exec()
+        elif name == "share":
+            menu = QMenu(self)
+            cur = viewer.current_frame()
+            a_img = menu.addAction("Copy this scan as an image")
+            a_img.setEnabled(cur is not None)
+            a_cod = menu.addAction("Copy the COD link for this view")
+            where = (button.mapToGlobal(button.rect().topRight())
+                     if button is not None else QCursor.pos())
+            picked = menu.exec(where)
+            clip = QApplication.clipboard()
+            if picked is a_img and cur is not None:
+                clip.setPixmap(QPixmap(cur[1]))
+                viewer.set_status("scan copied to the clipboard")
+            elif picked is a_cod:
+                clip.setText(nexrad_tools.cod_link(icao, code, n))
+                viewer.set_status("COD link copied to the clipboard")
+        elif name == "save":
+            self._nexrad_save(icao, code, label)
+
+    def _nexrad_save(self, icao, code, label):
+        import nexrad_tools
+        import fb_nexrad_tools_gui as ntg
+        viewer = self.nexrad_viewer
+        paths = viewer.frame_paths()
+        if not paths:
+            viewer.set_status("nothing loaded to save yet")
+            return
+        dlg = ntg.SaveDialog(self, len(paths))
+        if not dlg.exec() or not dlg.kind:
+            return
+        keep = paths[-dlg.frames.value():]
+        newest = viewer._frames[-1][0] if viewer._frames else ""
+        try:
+            when = datetime.fromisoformat(newest)
+        except (TypeError, ValueError):
+            when = None
+        out = os.path.join(
+            fb_paths.output_dir("nexrad"),
+            nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
+        fps = self._nexrad_fps_value()
+        kind = dlg.kind
+        viewer.set_status(f"saving {len(keep)} scans as {kind.upper()}…")
+
+        def _done(got):
+            if isinstance(got, Exception):
+                viewer.set_status(f"save failed — {got}")
+                return
+            viewer.set_status(f"saved {os.path.basename(got)}")
+            box = QMessageBox(self)
+            box.setWindowTitle("Saved")
+            box.setText(f"{label}\n{len(keep)} scans → {got}")
+            open_btn = box.addButton("Open folder",
+                                     QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Close)
+            box.exec()
+            if box.clickedButton() is open_btn:
+                subprocess.Popen(["xdg-open", os.path.dirname(got)])
+
+        self._nexrad_save_relay = ntg.run_off_thread(
+            self, lambda: nexrad_tools.save_loop(keep, out, kind, fps), _done)
 
     def _nexrad_product_label(self, code):
         return dict((c, f"{sec.split(':')[0]}")

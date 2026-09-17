@@ -1118,7 +1118,11 @@ def _finish_animation(frames_dir, frames, fps):
     in-window flip-player (Play/Pause, scrub, Loop, Speed, Open MP4)."""
     mp4_path = ""
     exe = _find_ffmpeg()
-    if not exe:
+    if os.environ.get("FB_NO_MP4"):
+        # The fan rota's lane browses the frames; nothing plays a per-piece
+        # MP4 (see forecast_maps._finish_animation).
+        print("ANIM_MP4_NOTE skipped (FB_NO_MP4)", flush=True)
+    elif not exe:
         print("ANIM_MP4_NOTE ffmpeg not found. Install ffmpeg, or: "
               "pip install imageio-ffmpeg", flush=True)
     else:

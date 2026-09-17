@@ -1491,6 +1491,15 @@ def main():
             dst = os.path.join(frames_dir, f"frame_{len(frames):03d}.png")
             shutil.copy2(os.path.join(wm.OUTPUT_DIR, fn), dst)
             frames.append(dst)
+        if len(new) == 1:
+            # Light this hour's square on the model page NOW rather than when
+            # the whole piece lands (forecast_maps._live_frame_move's line).
+            try:
+                import fb_model_web
+                fb_model_web.make_proxies([frames[-1]])
+            except Exception as e:                            # noqa: BLE001
+                logging.debug(f"F{h:03d}: no web proxy ({e})")
+            print(f"ANIM_FRAME {len(frames) - 1} {h} {frames[-1]}", flush=True)
     if len(frames) >= 2:
         print("PROGRESS 0.95 Encoding animation...", flush=True)
         ant._finish_animation(frames_dir, frames, fps)
