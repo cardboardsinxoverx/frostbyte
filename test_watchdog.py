@@ -189,3 +189,56 @@ def test_a_nohup_run_survives_its_terminal(tmp_path):
                        timeout=120)
     assert p.returncode == 0, p.stderr
     assert "still running" in p.stdout
+
+
+_BOOT_HELPER = """
+import os, signal, sys, threading, time
+sys.path.insert(0, {here!r})
+from PyQt6.QtWidgets import QApplication
+import fb_watchdog
+import fb_splash
+boot = fb_splash.begin(["frostbyte"])
+assert boot is not None
+assert fb_watchdog.install_signals(boot.app, grace=6.0)
+import subprocess
+lane = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL)
+print("lane", lane.pid, flush=True)
+threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
+t0 = time.monotonic()
+try:
+    boot.wait(lambda: False, timeout=30.0, text="Building the globe...")
+    print("the wait ran out", flush=True)
+except SystemExit:
+    print("boot unwound after %.1f s" % (time.monotonic() - t0), flush=True)
+    raise
+"""
+
+
+def test_sigterm_during_the_boot_window_closes_the_app_promptly(tmp_path):
+    """The boot's waits are nested event loops before app.exec(), where Qt 6
+    drops a queued quit(). A logout during a cold start sat out the grace
+    period and was SIGKILLed with a stack dump, skipping every clean exit."""
+    import re
+    import pytest
+    pytest.importorskip("PyQt6.QtWidgets")
+    if os.name == "nt":
+        pytest.skip("POSIX signals")
+    p = subprocess.run([sys.executable, "-c", _BOOT_HELPER.format(here=HERE)],
+                       env=_helper_env(tmp_path), capture_output=True, text=True,
+                       timeout=120)
+    lane = re.search(r"lane (\d+)", p.stdout)
+    try:
+        m = re.search(r"boot unwound after ([0-9.]+) s", p.stdout)
+        assert m, (p.returncode, p.stdout, p.stderr[-2000:])
+        assert float(m.group(1)) < 3.0
+        assert p.returncode == 0
+        assert "still here" not in p.stderr
+        assert _wait_dead(int(lane.group(1))), "the boot's lane outlived the app"
+    finally:
+        if lane:
+            try:
+                os.kill(int(lane.group(1)), 9)
+            except OSError:
+                pass

@@ -69,6 +69,7 @@ _LOG_PATH = ""
 _STDIO_CAPTURED = False
 _INSTALLED = False
 _PINNED_SOCKETS = ()        # a GC'd socketpair closes the wakeup fd: keep refs
+_QUIT = threading.Event()   # a watched signal asked FrostByte to close
 
 # The signals worth catching. SIGHUP included deliberately: an instance still
 # attached to a terminal SHOULD go down with it, and going down cleanly beats
@@ -351,7 +352,7 @@ def _note(msg):
             pass
 
 
-def _kill_descendants():
+def kill_descendants():
     """SIGKILL every process this one started, however deep, and nothing else.
     Returns True if it could tell which those were.
 
@@ -392,7 +393,7 @@ def _die(why):
     except Exception:
         pass
     try:
-        if not _kill_descendants():
+        if not kill_descendants():
             # No psutil: fall back to the group, and only when we LEAD it
             # (after start_new_session we do). Sharing a group makes it
             # someone else's to kill, so then we just leave.
@@ -401,6 +402,17 @@ def _die(why):
     except Exception:
         pass
     os._exit(1)
+
+
+def quit_requested():
+    """True once a watched signal has asked FrostByte to close.
+
+    For the boot window. Its waits run nested event loops BEFORE app.exec(),
+    and in Qt 6 QCoreApplication.quit() does nothing until exec() is running,
+    so the quit the reaper queues is dropped there: a logout during a cold
+    start sat out the whole grace period and was SIGKILLed with a stack dump.
+    fb_splash polls this beside its own cancel flag and unwinds the boot."""
+    return _QUIT.is_set()
 
 
 def _ask_qt_to_quit(app):
@@ -478,6 +490,7 @@ def install_signals(app, grace=8.0):
             if first:
                 first = False
                 _note("%s — closing FrostByte (send it again to force)" % name)
+                _QUIT.set()
                 if not _ask_qt_to_quit(app):
                     _die("%s: no Qt application to close" % name)
                 threading.Thread(target=_force_after, args=(grace, name),

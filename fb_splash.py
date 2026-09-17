@@ -90,6 +90,17 @@ def app_icon():
     return ic
 
 
+def _quit_requested():
+    """Has SIGTERM/SIGINT/SIGHUP asked the app to close? Read off fb_watchdog
+    through sys.modules rather than imported: this module stays import-light,
+    and without the watchdog there is no such request to honor."""
+    watchdog = sys.modules.get("fb_watchdog")
+    try:
+        return bool(watchdog is not None and watchdog.quit_requested())
+    except Exception:
+        return False
+
+
 class BootWindow(QWidget):
     """The loading box: emblem, title, status line, bar.
 
@@ -286,7 +297,10 @@ class Boot:
                 state["ok"] = True
                 loop.quit()
                 return
-            if self.win.cancelled or time.monotonic() >= deadline:
+            # A signal's quit is checked here too: before app.exec() runs,
+            # the QCoreApplication.quit() the watchdog queues is a no-op.
+            if (self.win.cancelled or _quit_requested()
+                    or time.monotonic() >= deadline):
                 loop.quit()
                 return
             if upto is not None:
@@ -329,7 +343,19 @@ class Boot:
             pass
 
     def _bail_if_cancelled(self):
-        if getattr(self.win, "cancelled", False):
+        """The user closed the boot box, or a signal asked the app to close:
+        either way the launch is abandoned the same way."""
+        signalled = _quit_requested()
+        if signalled:
+            # The watchdog's forced exit used to take the lanes the boot had
+            # started (the world-base warm, above all) down with it; a boot
+            # that now unwinds cleanly must not leave them running instead.
+            watchdog = sys.modules.get("fb_watchdog")
+            try:
+                watchdog.kill_descendants()
+            except Exception:
+                pass
+        if getattr(self.win, "cancelled", False) or signalled:
             # SystemExit unwinds cleanly from wherever the boot happens to be,
             # including out of a module-level import in frostbyte_gui.
             sys.exit(0)
