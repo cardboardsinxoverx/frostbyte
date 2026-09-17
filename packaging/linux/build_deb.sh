@@ -42,16 +42,23 @@ install -m0755 "$HERE/frostbyte" "$ROOT/opt/frostbyte/frostbyte"
 ln -sf /opt/frostbyte/frostbyte "$ROOT/usr/bin/frostbyte"
 cp "$HERE/frostbyte.desktop" "$ROOT/usr/share/applications/frostbyte.desktop"
 
-echo "[3/4] control + postinst..."
+echo "[3/4] control + postinst + prerm..."
 sed "s/@VERSION@/$VERSION/" "$HERE/control" > "$ROOT/DEBIAN/control"
 if grep -q '@VERSION@' "$ROOT/DEBIAN/control"; then
     echo "ERROR: @VERSION@ survived substitution in DEBIAN/control" >&2
     exit 1
 fi
 install -m0755 "$HERE/postinst" "$ROOT/DEBIAN/postinst"
+# postinst byte-compiles the app; prerm removes that bytecode again.
+install -m0755 "$HERE/prerm" "$ROOT/DEBIAN/prerm"
 
 echo "[4/4] dpkg-deb --build..."
 DEB="$OUTDIR/frostbyte_${VERSION}_amd64.deb"
-dpkg-deb --build --root-owner-group -Zzstd "$ROOT" "$DEB"
+# xz, not zstd: dpkg only learned to unpack zstd members in 1.21.18 (Debian
+# 12), so a zstd .deb fails on Debian 11 with "unknown compression for member
+# data.tar.zst" -- and README.md offers the .deb to the whole Debian/Ubuntu
+# family. xz has been readable by every dpkg in service for a decade; it
+# costs build time, not install compatibility.
+dpkg-deb --build --root-owner-group -Zxz "$ROOT" "$DEB"
 rm -rf "$WORK"
 echo "DONE: $DEB"

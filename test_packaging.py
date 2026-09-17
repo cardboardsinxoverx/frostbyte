@@ -9,14 +9,27 @@ past every dev run and CI run:
     rode along into every install (.gitattributes export-ignore keeps them out
     now, and nothing the app runs may be caught by those rules);
   * a module that keeps a cache next to its own code works in every dev and
-    CI run (the checkout is writable) and silently never caches in the .deb.
+    CI run (the checkout is writable) and silently never caches in the .deb;
+  * the .deb was zstd-compressed, which dpkg older than 1.21.18 (Debian 11)
+    cannot unpack;
+  * nothing byte-compiled the root-owned /opt/frostbyte/app, so every launch
+    and every chart subprocess re-parsed its modules.
+
+The maintainer-script tests run the real postinst, prerm and build_deb.sh
+with their /opt and /usr paths moved into tmp_path. They need a POSIX shell
+(and dpkg-deb for the build) and skip where there is none.
 """
 import ast
 import fnmatch
 import functools
+import glob
+import io
 import os
 import re
+import shutil
 import subprocess
+import sys
+import tarfile
 
 import pytest
 
@@ -270,3 +283,136 @@ def test_nothing_the_app_runs_keeps_a_cache_next_to_its_code():
 def test_the_cache_scan_bites(src, flagged):
     """The scan above passing means something only if it can fail."""
     assert bool(_code_dir_writes(ast.parse(src))) is flagged
+
+
+# --- the .deb itself ------------------------------------------------------------
+
+needs_sh = pytest.mark.skipif(os.name == "nt" or shutil.which("sh") is None,
+                              reason="the maintainer scripts need a POSIX shell")
+
+
+def _ar_members(blob):
+    """{member name: bytes} of an ar archive, which is what a .deb is."""
+    assert blob[:8] == b"!<arch>\n", "not an ar archive"
+    pos, members = 8, {}
+    while pos + 60 <= len(blob):
+        header = blob[pos:pos + 60]
+        name = header[:16].decode("ascii").strip().rstrip("/")
+        size = int(header[48:58].decode("ascii").strip())
+        pos += 60
+        members[name] = blob[pos:pos + size]
+        pos += size + (size % 2)
+    return members
+
+
+@needs_sh
+@pytest.mark.skipif(shutil.which("dpkg-deb") is None or shutil.which("bash") is None,
+                    reason="building a .deb needs dpkg-deb and bash")
+def test_the_deb_installs_on_older_dpkg_and_carries_its_scripts(tmp_path):
+    """dpkg learned zstd members in 1.21.18, so a zstd .deb fails on Debian 11
+    ("unknown compression for member data.tar.zst"). And postinst's bytecode
+    is only cleaned up if prerm makes it into the package."""
+    env = tmp_path / "env"
+    (env / "bin").mkdir(parents=True)
+    (env / "bin" / "python").write_text("#!/bin/sh\n")
+    tarball = tmp_path / "fb-env.tar.gz"
+    with tarfile.open(tarball, "w:gz") as tf:
+        tf.add(env, arcname=".")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "frostbyte_gui.py").write_text("")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    r = subprocess.run(
+        ["bash", os.path.join(LINUX, "build_deb.sh"), str(tarball), str(stage),
+         str(dist)],
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    debs = sorted(dist.glob("frostbyte_*_amd64.deb"))
+    assert len(debs) == 1, debs
+    members = _ar_members(debs[0].read_bytes())
+    names = sorted(members)
+    assert "data.tar.xz" in names, (
+        f"the .deb's members are {names}; only xz (or gzip) unpacks on every "
+        "dpkg the README's Debian/Ubuntu promise covers")
+    control = next(n for n in members if n.startswith("control.tar"))
+    assert not control.endswith(".zst"), control
+    with tarfile.open(fileobj=io.BytesIO(members[control])) as tf:
+        scripts = {os.path.basename(n) for n in tf.getnames()}
+    assert {"control", "postinst", "prerm"} <= scripts, sorted(scripts)
+
+
+def _redirected(script, root):
+    """A copy of a maintainer script with /opt/frostbyte and the system menu
+    folder moved under `root`, so it can run as a normal user."""
+    with open(os.path.join(LINUX, script), encoding="utf-8") as fh:
+        text = fh.read()
+    text = (text.replace("/opt/frostbyte", str(root / "opt" / "frostbyte"))
+                .replace("/usr/share/applications", str(root / "applications")))
+    path = root / script
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _fake_env_python(root, body):
+    py = root / "opt" / "frostbyte" / "env" / "bin" / "python"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text("#!/bin/sh\n" + body + "\n")
+    py.chmod(0o755)
+
+
+def _run_script(path, *args):
+    return subprocess.run(["sh", str(path), *args], capture_output=True,
+                          text=True, timeout=300)
+
+
+@pytest.fixture
+def root(tmp_path):
+    if any(c.isspace() for c in str(tmp_path)):
+        pytest.skip("the maintainer scripts use unquoted /opt paths")
+    return tmp_path
+
+
+@needs_sh
+def test_postinst_byte_compiles_the_app(root):
+    """The desktop user cannot write __pycache__ under the root-owned app dir,
+    so without this every launch and every chart subprocess re-parses."""
+    app = root / "opt" / "frostbyte" / "app"
+    (app / "state maps").mkdir(parents=True)
+    (app / "frostbyte_gui.py").write_text("X = 1\n")
+    (app / "state maps" / "ga_wwa.py").write_text("Y = 2\n")
+    _fake_env_python(root, f'exec "{sys.executable}" "$@"')
+    r = _run_script(_redirected("postinst", root), "configure")
+    assert r.returncode == 0, r.stderr
+    assert glob.glob(str(app / "__pycache__" / "frostbyte_gui.*.pyc")), (
+        "postinst did not byte-compile the app")
+    assert glob.glob(str(app / "state maps" / "__pycache__" / "ga_wwa.*.pyc"))
+
+
+@needs_sh
+def test_postinst_never_fails_the_install_over_bytecode(root):
+    (root / "opt" / "frostbyte" / "app").mkdir(parents=True)
+    _fake_env_python(root, "exit 3")          # compileall blows up every time
+    r = _run_script(_redirected("postinst", root), "configure")
+    assert r.returncode == 0, r.stderr
+    assert "byte-compiling the app failed" in r.stderr
+
+
+@needs_sh
+def test_prerm_removes_the_bytecode_dpkg_does_not_know_about(root):
+    app = root / "opt" / "frostbyte" / "app"
+    for d in (app / "__pycache__", app / "state maps" / "__pycache__"):
+        d.mkdir(parents=True)
+        (d / "m.cpython-312.pyc").write_bytes(b"\0")
+    (app / "m.py").write_text("")
+    r = _run_script(_redirected("prerm", root), "remove")
+    assert r.returncode == 0, r.stderr
+    assert not glob.glob(str(app / "**" / "__pycache__"), recursive=True)
+    assert (app / "m.py").exists(), "prerm removed more than the bytecode"
+
+
+@needs_sh
+def test_prerm_never_blocks_a_removal(root):
+    r = _run_script(_redirected("prerm", root), "remove")   # no app dir at all
+    assert r.returncode == 0, r.stderr
