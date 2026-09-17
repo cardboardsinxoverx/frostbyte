@@ -20077,6 +20077,16 @@ class WeatherLauncherApp(QMainWindow):
         # Browse view's handoff all read fcst_model.currentText(), and the
         # buttons are a view of it rather than a second copy.
         self.fcst_model = _combo(list(self._FCST_MODEL_MAX.keys()), "GFS", width=95)
+        # PARENTED, though never laid out. The saved-picker state walks the
+        # tab page's children, and a combo with no parent is nobody's child:
+        # the model was neither saved at close nor restored at launch (a
+        # 0.4.0 settings file's '@fcst_model' was dropped, and every
+        # relaunch, preset and the fan rota came back on GFS). Parented to
+        # this row, right after the region and sector, it keeps its place in
+        # the restore order too — region first, since a non-CONUS region
+        # forces the model back to GFS. Not added to the row's FlowLayout: a
+        # hidden item there is layout work for a widget nobody sees.
+        self.fcst_model.setParent(top.parentWidget())
         self.fcst_model.setVisible(False)
         # Run picker: "Latest" or a specific posted cycle (hourly for HRRR).
         # ⟳ asks forecast_maps.py `runs --model X` for what's actually up and
