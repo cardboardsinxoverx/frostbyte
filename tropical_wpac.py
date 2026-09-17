@@ -5366,7 +5366,12 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                  if (show_cone_and_forecast and isinstance(official_forecast, dict)) else None)
     time_str = (_advisory_valid_str(_adv_disp, storm_id) if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
-    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nJoint Typhoon Warning Center Pearl Harbor, HI\nValid: {time_str}'
+    # A consensus cone is FrostByte's stand-in until JTWC's warning is out -- it is not a
+    # JTWC product, so it must not wear JTWC's name in the title plate.
+    _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast'
+                    if (show_cone_and_forecast and cone_is_consensus)
+                    else 'Joint Typhoon Warning Center Pearl Harbor, HI')
+    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's JTWC's official forecast. JTWC disseminates on the 03/09/15/21Z cycle (3 h
@@ -7503,7 +7508,10 @@ async def marine_key_messages_WPAC(storm_id: Optional[str] = None):
             if _icon_left is None:
                 _icon_left = pnl_x0 + pnl_w - 0.125
                 draw_frostbyte_banner(fig, _icon_left, _band_bottom, 0.125, 0.050)
-            _agency = "Joint Typhoon Warning Center  Pearl Harbor, HI"
+            # No official forecast yet -> this chart is FrostByte's read of the fixes, not an
+            # office product, so it must not wear the office's name in the title plate.
+            _agency = ("Joint Typhoon Warning Center  Pearl Harbor, HI" if _has_fcst
+                       else "FrostByte Marine Guidance  \u00b7  Awaiting JTWC Official Forecast")
             _acc = f'Storm data valid: {now:%H%M UTC %a %b %d %Y}'
             if wave_cycle is not None:
                 _acc += f'  |  Seas: {_wave_src} {wave_cycle:%d/%H}z analysis'

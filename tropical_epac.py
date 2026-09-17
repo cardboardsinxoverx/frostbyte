@@ -3634,6 +3634,9 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                 if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
     _office_line = _OFFICE_NAME[_office]
+    if show_cone_and_forecast and cone_is_consensus:
+        # FrostByte's stand-in until the official cone is out -- not the office's product.
+        _office_line = f'FrostByte Consensus Guidance  \u00b7  Awaiting {_office} Official Forecast'
     title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
 
     # "Initialized" cycle handling differs by product:
@@ -5767,8 +5770,11 @@ async def marine_key_messages_EPAC(storm_id: Optional[str] = None):
             if _icon_left is None:
                 _icon_left = pnl_x0 + pnl_w - 0.125
                 draw_frostbyte_banner(fig, _icon_left, _band_bottom, 0.125, 0.050)
-            _agency = _OFFICE_NAME[_advisory_office(
-                storm_id, (official_forecast or {}).get('pub_adv'))]
+            _mk_office = _advisory_office(storm_id, (official_forecast or {}).get('pub_adv'))
+            # No official forecast yet -> this chart is FrostByte's read of the fixes, not an
+            # office product, so it must not wear the office's name in the title plate.
+            _agency = (_OFFICE_NAME[_mk_office] if _has_fcst
+                       else f'FrostByte Marine Guidance  \u00b7  Awaiting {_mk_office} Official Forecast')
             _acc = f'Storm data valid: {now:%H%M UTC %a %b %d %Y}'
             if wave_cycle is not None:
                 _acc += f'  |  Seas: {_wave_src} {wave_cycle:%d/%H}z analysis'

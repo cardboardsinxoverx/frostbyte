@@ -3498,7 +3498,12 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     time_str = (_advisory_valid_str(_adv_disp, storm_id, tz_abbr=_pa.get('tz'))
                 if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
-    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nNational Hurricane Center Miami, FL\nValid: {time_str}'
+    # A consensus cone is FrostByte's stand-in until NHC's cone is out -- it is not an NHC
+    # product, so it must not wear NHC's name in the title plate.
+    _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting NHC Official Forecast'
+                    if (show_cone_and_forecast and cone_is_consensus)
+                    else 'National Hurricane Center Miami, FL')
+    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's NHC's official forecast. NHC issues the full advisory on the
@@ -5626,7 +5631,10 @@ async def marine_key_messages_ATL(storm_id: Optional[str] = None):
             if _icon_left is None:
                 _icon_left = pnl_x0 + pnl_w - 0.125
                 draw_frostbyte_banner(fig, _icon_left, _band_bottom, 0.125, 0.050)
-            _agency = "National Hurricane Center  Miami, FL"
+            # No official forecast yet -> this chart is FrostByte's read of the fixes, not an
+            # office product, so it must not wear the office's name in the title plate.
+            _agency = ("National Hurricane Center  Miami, FL" if _has_fcst
+                       else "FrostByte Marine Guidance  \u00b7  Awaiting NHC Official Forecast")
             _acc = f'Storm data valid: {now:%H%M UTC %a %b %d %Y}'
             if wave_cycle is not None:
                 _acc += f'  |  Seas: {_wave_src} {wave_cycle:%d/%H}z analysis'
