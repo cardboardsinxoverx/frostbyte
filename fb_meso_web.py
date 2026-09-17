@@ -163,7 +163,7 @@ def _thin(grid_x, grid_y, step_deg):
 def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
          hgt_lines=None, streaks=None, field=None, fmeta=None, marks=None,
          hgt_unit="dam", centers=None, obs=None, step_deg=None,
-         tlines=None, box=None, box_meta=None,
+         tlines=None, box=None, box_meta=None, box_time=None,
          pcp=None, pcp_meta=None, topo=None, topo_meta=None,
          iso=None, iso_unit="", iso_step=None, swax=None):
     """One product as a TILE: its own field on its own extent, with the model
@@ -213,6 +213,15 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
         _bb = (np.asarray(box)[::sy, ::sx].astype("int16") + 8)
         bq = base64.b64encode(np.clip(_bb, 0, 16)
                               .astype("uint8").tobytes()).decode("ascii")
+    # ...and its readout's time, one byte per node beside the band byte
+    # (fb_boxology.box_time_bytes: hours per box on a log scale, or the code
+    # for why a shaded box carries none). Codes, not values -- the viewer
+    # reads them NEAREST like the band, and the words for each held-back
+    # code ride in box_meta["time"].
+    btq = None
+    if bq is not None and box_time is not None:
+        btq = base64.b64encode(np.asarray(box_time, dtype="uint8")[::sy, ::sx]
+                               .tobytes()).decode("ascii")
     # The precip-rate layer, same treatment: the chart draws it through a
     # BoundaryNorm, so a band INDEX per node (0 dry, 1..n the ladder, n+1
     # the over color) reproduces its exact banding — categorical, nearest.
@@ -276,6 +285,7 @@ def tile(grid_x, grid_y, u, v, name="", source="", axes=None, cores=None,
                    for t2 in (tlines or []) if len(t2.get("pts", [])) >= 2],
         "box": bq,
         "box_meta": (dict(box_meta) if (bq is not None and box_meta) else None),
+        "boxt": btq,
         "pcp": pq,
         "pcp_meta": (dict(pcp_meta) if (pq is not None and pcp_meta) else None),
         "topo": tq,
@@ -456,7 +466,7 @@ def map_tile(fig, ax, name="", source="", grid_x=None, grid_y=None,
          "hgt_unit": "dam", "centers": [], "obs": [],
          "iso": [], "iso_unit": "", "iso_step": None, "swax": [],
          "axes": [], "cores": [], "hgt": [], "streaks": [],
-         "tlines": [], "box": None, "box_meta": None,
+         "tlines": [], "box": None, "box_meta": None, "boxt": None,
          "pcp": None, "pcp_meta": None, "topo": None, "topo_meta": None}
     if grid_x is not None and u is not None and v is not None:
         field = tile(grid_x, grid_y, u, v, name, source, axes, cores)

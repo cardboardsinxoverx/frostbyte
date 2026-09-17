@@ -170,6 +170,49 @@ DEF_DTHK_DAM = 6.0       # thickness interval on the house thickness charts
 ZORDER = 1.75            # over the thickness fill (1.2) and precip (1.6),
                          # under the contour lines (2.2) and the H/L stamps
 
+# HOURS PER BOX, the readout's number. The two isobars around a box are
+# geostrophic streamlines, so the flow between them carries a FIXED transport,
+# g dZ0 / f per unit depth; a box is the stretch of that channel between two
+# thickness lines; and the box's area over that transport is how long the flow
+# takes to carry one thickness interval past a point:
+#
+#     hours per box  =  f A_box / (g dZ0)  =  24 dT_line / rate
+#
+# dT_line = (g / (R ln2)) dh is the layer-mean temperature one thickness
+# interval stands for (2.96 K for the house 6 dam). Box COUNT carries the
+# integral; box AREA, read this way, is a clock.
+#
+# A shaded box gets NO number in two places, and the readout says why:
+#   * the premise is fading in it (box-mean taper under FULL_TAPER). The shade
+#     dims there, and a time stretched by that dimming would be a corrected
+#     guess -- the one thing the tapers exist to refuse (Evan, 2026-09-16:
+#     "No number in fades").
+#   * the grid cannot measure it (under MIN_TIMED_CELLS cells). A box's area
+#     is a count of the cells it covers, so a small box's area -- and its
+#     time -- is set by where the grid points happened to fall. Measured
+#     against the box-mean pointwise field on 70,000 synthetic boxes on the
+#     globe's 0.25-deg grid, the 90th-percentile scatter was 60% at 4-6
+#     cells, 36% at 6-9, 27% at 9-16, 14% at 16-36 and 11% beyond. Evan,
+#     2026-09-16: 16 cells. On that day's globe 0.6% of the shaded area read
+#     "below grid scale" -- the knots under ~90 km a 0.25-deg grid cannot
+#     time -- and the fastest box that kept a number took 13 minutes.
+FULL_TAPER = 0.99
+MIN_TIMED_CELLS = 16
+WHY_TIMED, WHY_SUBGRID, WHY_LATITUDE, WHY_CURVATURE, WHY_TERRAIN = range(5)
+WHY_TEXT = {WHY_SUBGRID: 'below grid scale',
+            WHY_LATITUDE: 'faded (low latitude)',
+            WHY_CURVATURE: 'faded (curved flow)',
+            WHY_TERRAIN: 'faded (high ground)'}
+
+# ...and on the wire, ONE byte per node beside the band byte:
+#   0                   no box here, or no time (the band byte says which)
+#   1..TIME_STEPS       hours per box, log-spaced TIME_LO_H..TIME_HI_H
+#   TIME_STEPS + why    a shaded box with no time, and why (WHY_TEXT)
+# Log steps because the ladder is geometric; 250 of them from a minute to two
+# days is 3.2% a step, finer than the readout rounds to.
+TIME_STEPS = 250
+TIME_LO_H, TIME_HI_H = 1.0 / 60.0, 48.0
+
 
 def _metric(lon2d, lat2d):
     """dx, dy in metres for a lon/lat mesh (lon along axis 1, lat along axis 0
@@ -261,11 +304,14 @@ def sample_dem(lon2d, lat2d):
 def _advection_parts(lon2d, lat2d, mslp_hpa, thk_dam,
                      mslp_sigma=3.0, thk_sigma=0.0,
                      curvature_taper=True, elev_m=None):
-    """The shared core: returns (advection masked array, taper field, belt).
+    """The shared core: returns (advection masked array, taper field, belt,
+    parts).
 
     The taper field is the product of every premise guard -- latitude,
     curvature, terrain -- and is what box_shading averages per box so the
-    box rate fades exactly where the pointwise field does."""
+    box rate fades exactly where the pointwise field does. ``parts`` holds
+    each guard's own factor (None for one that did not run), so a readout
+    can say WHICH premise is failing where a box has faded."""
     lat = np.asarray(lat2d, dtype='float64')
     p = np.asarray(mslp_hpa, dtype='float64')
     h = np.asarray(thk_dam, dtype='float64') * 10.0        # dam -> m
@@ -298,15 +344,18 @@ def _advection_parts(lon2d, lat2d, mslp_hpa, thk_dam,
     f = 2.0 * OMEGA * np.sin(np.radians(lat))
     f = np.where(belt, np.nan, f)
     taper = np.clip((a - LAT_FADE_LO) / (LAT_FADE_HI - LAT_FADE_LO), 0.0, 1.0)
+    parts = {'latitude': taper, 'curvature': None, 'terrain': None}
     if curvature_taper:
-        taper = taper * _curvature_taper(dzdx, dzdy, dx, dy, f)
+        parts['curvature'] = _curvature_taper(dzdx, dzdy, dx, dy, f)
+        taper = taper * parts['curvature']
     if elev_m is not None:
-        taper = taper * _terrain_taper(elev_m)
+        parts['terrain'] = _terrain_taper(elev_m)
+        taper = taper * parts['terrain']
     with np.errstate(divide='ignore', invalid='ignore'):
         adv = -(_K / f) * jac * taper * 86400.0             # K/day
 
     adv = np.ma.masked_invalid(np.ma.masked_where(belt, adv))
-    return adv, taper, belt
+    return adv, taper, belt, parts
 
 
 def advection_field(lon2d, lat2d, mslp_hpa, thk_dam,
@@ -328,7 +377,7 @@ def advection_field(lon2d, lat2d, mslp_hpa, thk_dam,
     ``curvature_taper`` is pure arithmetic and defaults on. ``elev_m`` is an
     elevation field on the same mesh (sample_dem() supplies one); None skips
     the terrain taper."""
-    adv, _taper, _belt = _advection_parts(
+    adv, _taper, _belt, _parts = _advection_parts(
         lon2d, lat2d, mslp_hpa, thk_dam, mslp_sigma, thk_sigma,
         curvature_taper, elev_m)
     return adv
@@ -417,7 +466,28 @@ def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
     advection core; the box rate is scaled by the box-MEAN taper, so a box
     fades exactly as much as the pointwise field inside it does and the two
     renderings never disagree about where the premise holds.
+
+    This is box_fields' band; the globe, which also wants the time, calls
+    box_fields and pays for the labelling once.
     """
+    return box_fields(lon2d, lat2d, mslp_hpa, thk_dam, dp_hpa, dthk_dam,
+                      drop_edge, **kw)['band']
+
+
+def box_fields(lon2d, lat2d, mslp_hpa, thk_dam,
+               dp_hpa=DEF_DP_HPA, dthk_dam=DEF_DTHK_DAM,
+               drop_edge=True, **kw):
+    """box_shading's band AND the readout's time, from ONE labelling pass.
+
+    Returns a dict of per-node arrays, every cell carrying its box's values:
+
+        band   int16    0 unshaded, +k warm band k, -k cold band k
+        hours  float64  hours per box (see HOURS PER BOX), NaN where untimed
+        why    int8     WHY_TIMED, or why a SHADED box carries no hours --
+                        the fade that dims it most, or below grid scale
+
+    The hours come off the same rate the band is binned from, so a number is
+    never shown for a box the shade does not draw."""
     from scipy.ndimage import mean as _lmean, sum as _lsum
 
     # label_boxes cuts geometry from the two contoured fields alone -- the
@@ -426,13 +496,19 @@ def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
     elev_m = kw.pop('elev_m', None)
     labels, n = label_boxes(lon2d, lat2d, mslp_hpa, thk_dam,
                             dp_hpa, dthk_dam, **kw)
-    out = np.zeros(labels.shape, dtype=np.int16)
+    # Per-LABEL tables, read back through `labels` at the end: one pass over
+    # the mesh instead of one full-mesh comparison per shaded box. Label 0
+    # (unboxed) keeps the defaults.
+    band_of = np.zeros(n + 1, dtype=np.int16)
+    hours_of = np.full(n + 1, np.nan)
+    why_of = np.zeros(n + 1, dtype=np.int8)
     if not n:
-        return out
+        return {'band': band_of[labels], 'hours': hours_of[labels],
+                'why': why_of[labels]}
 
-    adv, taper, _belt = _advection_parts(lon2d, lat2d, mslp_hpa, thk_dam,
-                                         curvature_taper=curv, elev_m=elev_m,
-                                         **kw)
+    adv, taper, _belt, parts = _advection_parts(
+        lon2d, lat2d, mslp_hpa, thk_dam, curvature_taper=curv,
+        elev_m=elev_m, **kw)
     lat = np.asarray(lat2d, dtype='float64')
     dx, dy = _metric(lon2d, lat)
     cell = np.abs(dx * dy)                                  # m^2 per grid cell
@@ -456,6 +532,17 @@ def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
     else:
         edge = set()
 
+    # For the readout: each box's cell count, each guard's own box mean (the
+    # lowest names the fade), and the temperature one thickness line is.
+    cells = np.bincount(labels.ravel(), minlength=n + 1)[1:]
+    guard_means = [(why, np.asarray(_lmean(np.nan_to_num(parts[key]),
+                                           labels, idx)))
+                   for why, key in ((WHY_LATITUDE, 'latitude'),
+                                    (WHY_CURVATURE, 'curvature'),
+                                    (WHY_TERRAIN, 'terrain'))
+                   if parts[key] is not None]
+    dt_line = G / (R_D * LN2) * (dthk_dam * 10.0)          # K per interval
+
     lo_edges = np.array([b[0] for b in BANDS])
     for i, lab in enumerate(idx):
         r = rate[i]
@@ -464,8 +551,39 @@ def box_shading(lon2d, lat2d, mslp_hpa, thk_dam,
         if signed[i] == 0.0:
             continue
         band = int(np.searchsorted(lo_edges, r, side='right'))   # 1..len(BANDS)
-        out[labels == lab] = band if signed[i] > 0 else -band
+        band_of[lab] = band if signed[i] > 0 else -band
+        if tbar[i] < FULL_TAPER:
+            why_of[lab] = min(guard_means, key=lambda wm: wm[1][i])[0]
+        elif cells[i] < MIN_TIMED_CELLS:
+            why_of[lab] = WHY_SUBGRID
+        else:
+            hours_of[lab] = 24.0 * dt_line / r
+    return {'band': band_of[labels], 'hours': hours_of[labels],
+            'why': why_of[labels]}
+
+
+def box_time_bytes(hours, why):
+    """box_fields' hours and why as the wire's one byte per node (see TIME_STEPS
+    above): 0 untimed, 1..TIME_STEPS log-quantized hours, TIME_STEPS + why for
+    a shaded box that carries no number."""
+    h = np.asarray(hours, dtype='float64')
+    w = np.asarray(why, dtype='int16')
+    out = np.zeros(h.shape, dtype=np.uint8)
+    timed = np.isfinite(h) & (h > 0)
+    lo, hi = np.log(TIME_LO_H), np.log(TIME_HI_H)
+    step = np.rint((np.log(np.clip(h[timed], TIME_LO_H, TIME_HI_H)) - lo)
+                   / (hi - lo) * (TIME_STEPS - 1))
+    out[timed] = (step + 1).astype(np.uint8)
+    held = ~timed & (w > WHY_TIMED)
+    out[held] = (TIME_STEPS + w[held]).astype(np.uint8)
     return out
+
+
+def box_time_meta():
+    """What the viewer needs to read box_time_bytes back: the log scale, and
+    the words for every held-back code."""
+    return {'steps': TIME_STEPS, 'lo_h': TIME_LO_H, 'hi_h': TIME_HI_H,
+            'why': {str(TIME_STEPS + k): text for k, text in WHY_TEXT.items()}}
 
 
 def shade_boxes(ax, lon2d, lat2d, mslp_hpa, thk_dam, *,

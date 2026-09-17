@@ -407,8 +407,8 @@ def test_thickness_line_specs_and_boxology_are_the_charts_own():
         assert probe in gsrc and probe in esrc, probe
     assert "fb_boxology.WARM_COLOR" in gsrc and "fb_boxology.COLD_COLOR" in gsrc
     # one body: the chart shades via shade_boxes, whose bands come from
-    # box_shading — the globe ships box_shading's field directly
-    assert "fb_boxology.box_shading" in gsrc
+    # box_shading — box_fields' band, which the globe ships directly
+    assert "fb_boxology.box_fields" in gsrc
     assert "fb_boxology.shade_boxes" in esrc
     # ...and one terrain taper: both fade over the ground sample_dem reads
     probe = "elev_m=fb_boxology.sample_dem(grid_x, grid_y)"
@@ -423,7 +423,7 @@ def test_the_globe_boxology_carries_the_charts_terrain_taper(monkeypatch):
     """The chart has faded boxology over high ground since the 09-07 tapers.
     The globe's call predated them and never got elev_m, so the globe shaded
     every plateau the chart withdraws -- 593 top-rung knots on Antarctica
-    on 09-16. The page must hand box_shading the elevation sample_dem reads
+    on 09-16. The page must hand box_fields the elevation sample_dem reads
     for its own mesh."""
     import fb_boxology
     gx, gy, *_ = _world()
@@ -439,7 +439,7 @@ def test_the_globe_boxology_carries_the_charts_terrain_taper(monkeypatch):
         meshes.append((np.asarray(lon2d).shape, np.asarray(lat2d).shape))
         return ground
 
-    real = fb_boxology.box_shading
+    real = fb_boxology.box_fields
 
     def spy(*a, **kw):
         seen.update(kw)
@@ -447,10 +447,49 @@ def test_the_globe_boxology_carries_the_charts_terrain_taper(monkeypatch):
 
     monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
     monkeypatch.setattr(fb_boxology, "sample_dem", fake_sample)
-    monkeypatch.setattr(fb_boxology, "box_shading", spy)
+    monkeypatch.setattr(fb_boxology, "box_fields", spy)
     fb_meso_global.build_thickness_tile()
     assert seen.get("elev_m") is ground
     assert meshes == [(gx.shape, gy.shape)]      # the blend's own mesh
+
+
+def test_the_thickness_page_ships_each_boxs_time_beside_its_band(monkeypatch):
+    """The hover's hours per box ride the wire as their own byte per node,
+    decoded by the words and scale in box_meta["time"]: a code exactly where
+    a box is shaded, 0 everywhere else, so the readout can never time a box
+    the shade does not draw."""
+    import base64
+    import fb_boxology
+    lon = np.arange(-180.0, 180.01, 0.5)
+    lat = np.arange(-60.0, 60.01, 0.5)
+    gx, gy = np.meshgrid(lon, lat)
+    x = np.radians(gx) * fb_boxology.EARTH_R * np.cos(np.radians(gy))
+    y = np.radians(gy) * fb_boxology.EARTH_R
+
+    def fake_blend(level, extent):
+        # 1000 hPa heights rising east (4 hPa per 300 km), thickness falling
+        # poleward (6 dam per 300 km): isobars crossing thickness lines in
+        # ~300 km boxes, ~9 K/day at 45N and ~40 cells of this mesh apiece
+        z1000 = 32.0 * x / 3e5
+        if level == 100000:
+            return gx, gy, z1000, None, None, None, None
+        if level == 50000:
+            return gx, gy, z1000 + 5500.0 - 60.0 * np.abs(y) / 3e5, \
+                None, None, None, None
+        return gx, gy, z1000, None, None, None, None
+
+    monkeypatch.setattr(wm, "blend_upper_air_models", fake_blend)
+    t = fb_meso_global.build_thickness_tile()
+    ny, nx = t["shape"]
+    band = np.frombuffer(base64.b64decode(t["box"]), dtype="uint8"
+                         ).reshape(ny, nx).astype(int) - 8
+    code = np.frombuffer(base64.b64decode(t["boxt"]), dtype="uint8"
+                         ).reshape(ny, nx)
+    assert (band != 0).any(), "the fixture shades nothing to time"
+    assert np.array_equal(code > 0, band != 0)
+    meta = t["box_meta"]["time"]
+    assert meta == fb_boxology.box_time_meta()
+    assert (code[band != 0] <= meta["steps"]).any(), "nothing was timed"
 
 
 def test_surface_rh_uses_the_engines_own_conversion(monkeypatch):

@@ -2741,10 +2741,12 @@ def build_thickness_tile():
         except Exception as e:                                 # noqa: BLE001
             logging.warning("global thickness: precip layer unavailable "
                             "(%s)", e)
-        # Boxology: the chart's band-index field (fb_boxology.box_shading —
-        # the SAME derivation the --boxology chart shades), shipped whole
-        # with the module's own colors. The viewer keeps it dark until the
-        # GUI's Boxology switch asks — the chart's opt-in semantics.
+        # Boxology: the chart's band-index field (fb_boxology.box_fields'
+        # band is box_shading's — the SAME derivation the --boxology chart
+        # shades), shipped whole with the module's own colors, and beside it
+        # the hover readout's HOURS PER BOX off the same pass. The viewer
+        # keeps both dark until the GUI's Boxology switch asks — the chart's
+        # opt-in semantics.
         #
         # elev_m is the chart's own terrain taper, from the chart's own
         # sample_dem. This call predates the tapers (08-29 vs 09-07) and
@@ -2752,15 +2754,18 @@ def build_thickness_tile():
         # withdraws: 1,171 top-rung knots on 09-16, most a pixel or two,
         # 593 of them on Antarctica. A None (offline, NCEI down) skips the
         # taper, never the page — the same contract the chart keeps.
-        box = box_meta = None
+        box = box_meta = box_time = None
         try:
             import fb_boxology
-            box = fb_boxology.box_shading(
+            bf = fb_boxology.box_fields(
                 grid_x, grid_y, mslp, thk,
                 elev_m=fb_boxology.sample_dem(grid_x, grid_y))
+            box = bf["band"]
+            box_time = fb_boxology.box_time_bytes(bf["hours"], bf["why"])
             box_meta = {"warm": fb_boxology.WARM_COLOR,
                         "cold": fb_boxology.COLD_COLOR,
-                        "alpha": [float(a) for a in fb_boxology.FILL_ALPHA]}
+                        "alpha": [float(a) for a in fb_boxology.FILL_ALPHA],
+                        "time": fb_boxology.box_time_meta()}
         except Exception as e:                                 # noqa: BLE001
             logging.warning("global thickness: boxology skipped (%s)", e)
         logging.info("global thickness: field ready")
@@ -2770,6 +2775,7 @@ def build_thickness_tile():
                                 hgt_lines=lines, hgt_unit="mb",
                                 field=thk, fmeta=dict(fm, alpha=0.60),
                                 tlines=tl, box=box, box_meta=box_meta,
+                                box_time=box_time,
                                 pcp=pcp, pcp_meta=pcp_meta,
                                 step_deg=0.25)
     finally:

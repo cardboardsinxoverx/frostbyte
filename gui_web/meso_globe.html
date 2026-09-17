@@ -590,7 +590,7 @@
                  A payload built before it went on the wire (the seed
                  globes) has its step inferred from the values instead. */
               isos: t.iso_step || isoStep(t.iso),
-              box: null, boxm: null, pcp: null, pcpm: null,
+              box: null, boxm: null, boxt: null, pcp: null, pcpm: null,
               img: t.img || null, cv: null, ready: false});
       if (t.box && t.box_meta) {
         var tb = T[T.length - 1];
@@ -603,7 +603,19 @@
         }
         tb.box = bqa;                       /* byte = band + 8; 8 = clear */
         tb.boxm = {warm: hx(t.box_meta.warm), cold: hx(t.box_meta.cold),
-                   alpha: t.box_meta.alpha || []};
+                   alpha: t.box_meta.alpha || [],
+                   /* the readout's hours-per-box scale and the words for
+                      every held-back code (fb_boxology.box_time_meta) */
+                   time: t.box_meta.time || null};
+        /* ...and the readout's time byte per node, same grid, same NEAREST
+           read. A page baked before it rode the wire has none, and its
+           readout names the box without a time. */
+        if (t.boxt) {
+          var btbin = atob(t.boxt), btn = btbin.length,
+              btqa = new Uint8Array(btn);
+          for (var bti = 0; bti < btn; bti++) btqa[bti] = btbin.charCodeAt(bti);
+          tb.boxt = btqa;
+        }
       }
       if (t.pcp && t.pcp_meta) {
         var tp2 = T[T.length - 1];
@@ -8422,9 +8434,46 @@
               /* the PRODUCT value, in its own units, when one rides */
               fv: tt3.fld ? tt3.fld.at(k) : NaN,
               flabel: tt3.fmeta ? tt3.fmeta.label : "",
+              /* the box under the cursor, off the SAME tile and node --
+                 empty unless the Boxology switch has the bands drawn */
+              bx: boxReadout(tt3, k),
               name: tt3.name, source: tt3.source};
     }
     return null;
+  }
+  /* HOURS PER BOX, for the readout. A box is the stretch of an isobar
+     channel between two thickness lines, and the channel carries a fixed
+     geostrophic transport, so the box's area over it is how long the flow
+     takes to carry one thickness interval past this point (fb_boxology,
+     HOURS PER BOX). Read only where the bands are DRAWN: a number for a box
+     the reader cannot see would be a claim about a layer that is off.
+
+     A shaded box with no time says why instead -- its premise is fading
+     (the shade dims there, and a stretched time would be a corrected guess)
+     or the grid is too coarse to measure it; the words ride the payload. */
+  function boxReadout(tt, k) {
+    if (!FB_BOX_ON || !tt.box || !tt.boxm) return "";
+    var band = tt.box[k] - 8;
+    if (!band) return "";
+    var who = band > 0 ? "warm box" : "cold box";
+    var tm = tt.boxm.time, code = tt.boxt ? tt.boxt[k] : 0;
+    if (!tm || !code) return who;
+    if (code > tm.steps)
+      return tm.why[String(code)] ? who + " · " + tm.why[String(code)]
+                                  : who;
+    var lo = Math.log(tm.lo_h), hi = Math.log(tm.hi_h);
+    var h = Math.exp(lo + (code - 1) / (tm.steps - 1) * (hi - lo));
+    return who + " · " + fmtBoxHours(h) + " per box";
+  }
+  /* Minutes under the hour, tenths under ten, whole hours past that. The
+     wire's log step is 3.2%, so a tenth can land one either side of the
+     computed time -- well inside the ~14% a box's own area scatters by at
+     the size cutoff, so no reading turns on that last digit. */
+  function fmtBoxHours(h) {
+    var m = Math.round(h * 60);
+    if (m < 60) return Math.max(1, m) + " min";
+    var t = Math.round(h * 10) / 10;
+    return t < 10 ? t.toFixed(1) + " h" : Math.round(h) + " h";
   }
   function fmtLat(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "S" : "N"); }
   function fmtLon(v) { return Math.abs(v).toFixed(1) + (v < 0 ? "W" : "E"); }
@@ -8627,6 +8676,8 @@
         ? "     " + s.flabel.replace(/\s*\(.*\)$/, "") + " " +
           (Math.abs(s.fv) < 10 ? s.fv.toFixed(1) : s.fv.toFixed(0))
         : "") +
+      /* ...and the box it sits in, when Boxology is drawn */
+      (s.bx ? "     " + s.bx : "") +
       wind +
       /* WHICH product answered — 44 kt from RAP and 44 kt from GFS are
          not the same claim, and the map must not hide which one it is. */
@@ -10324,6 +10375,14 @@
      this point. Reads the LAYER SWITCHES like the readout does, so a test
      (or the panel) gets the same answer the hover would give. */
   window.FB_SFC_AT = function (lon, lat) { return sfcAt(lon, lat); };
+  /* ...and for boxology: the words the hover appends for the box at this
+     point ("warm box · 5.2 h per box"), or null where the readout would
+     add nothing -- no box there, or the Boxology switch is off. Same
+     sample() the hover reads, so the two cannot disagree. */
+  window.FB_BOX_AT = function (lon, lat) {
+    var s = sample(Number(lon), Number(lat));
+    return s && s.bx ? s.bx : null;
+  };
   /* FLY THE CAMERA TO A LON/LAT BOX — the launcher's voice when a sector
      is picked on the Satellite & Radar tab's flat maps: the globe turns to
      face that ground and stands close enough that it fills the pane, so

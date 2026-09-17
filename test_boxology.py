@@ -515,3 +515,263 @@ def test_fill_alpha_covers_the_ladder_and_climbs():
     assert len(bx.FILL_ALPHA) == len(bx.BANDS)
     assert bx.FILL_ALPHA == sorted(bx.FILL_ALPHA)
     assert bx.FILL_ALPHA[-1] < 1.0, "an opaque box hides the chart under it"
+
+
+# --------------------------------------------------------------------------
+# Hours per box -- the globe readout's number
+#
+# A box is the stretch of an isobar channel between two thickness lines, and
+# the channel carries a fixed geostrophic transport, so its area over that
+# transport is how long the flow takes to carry one thickness interval past
+# a point. The physics test times a PARCEL along the isobar instead, so it
+# checks the claim rather than the formula restated.
+# --------------------------------------------------------------------------
+
+def _steep_patch(lat0=45.0, spacing_km=100.0, n=241, span=3.0):
+    """Both contour families every ``spacing_km``, crossing at 90 degrees:
+    N-S isobars (4 hPa) against E-W thickness lines (6 dam) falling north --
+    southerly flow over a warm south, so every box is warm."""
+    lats = lat0 + np.linspace(-span, span, n)
+    lons = np.linspace(-span, span, n) / np.cos(np.radians(lat0))
+    LO, LA = np.meshgrid(lons, lats)
+    x = np.radians(LO) * bx.EARTH_R * np.cos(np.radians(lat0))
+    y = np.radians(LA - lat0) * bx.EARTH_R
+    gz = 32.0 / (spacing_km * 1e3)
+    gh = 60.0 / (spacing_km * 1e3)
+    return LO, LA, 1000.0 + gz * x / bx.HPA_TO_GPM, 540.0 - gh * y / 10.0
+
+
+def test_box_fields_band_is_box_shading():
+    """One labelling pass feeds both; the band must be box_shading's to the
+    bit, tapers and all, or the globe's shade and the chart's disagree."""
+    lats = np.linspace(35.0, 55.0, 121)
+    lons = np.linspace(-15.0, 15.0, 121)
+    LO, LA = np.meshgrid(lons, lats)
+    x = np.radians(LO) * bx.EARTH_R * np.cos(np.radians(45.0))
+    y = np.radians(LA - 45.0) * bx.EARTH_R
+    mslp = 1000.0 + 60.0 * np.sin(x / 8e5) * np.cos(y / 6e5) / bx.HPA_TO_GPM
+    thk = 540.0 + 30.0 * np.cos(x / 7e5 + 1.0) * np.sin(y / 9e5)
+    elev = np.clip(4000.0 * np.sin(x / 5e5) ** 2, 0.0, None)
+    fields = bx.box_fields(LO, LA, mslp, thk, elev_m=elev)
+    band = bx.box_shading(LO, LA, mslp, thk, elev_m=elev)
+    assert band.any(), "the fixture shades nothing"
+    assert fields["band"].dtype == band.dtype
+    assert np.array_equal(fields["band"], band)
+
+
+def test_hours_per_box_is_a_parcels_trip_along_the_isobar():
+    """The whole claim: the box's time is how long a parcel riding the
+    surface geostrophic wind takes to cross it, from one thickness line to
+    the next. 100 km boxes at 45N with a 4 hPa isobar interval: ~55 minutes.
+    Within 6%, the cell-count error of a box's edges on this mesh."""
+    from scipy.ndimage import mean as lmean
+    LO, LA, mslp, thk = _steep_patch()
+    fields = bx.box_fields(LO, LA, mslp, thk, mslp_sigma=0, thk_sigma=0)
+    labels, n = bx.label_boxes(LO, LA, mslp, thk, mslp_sigma=0, thk_sigma=0)
+    idx = np.arange(1, n + 1)
+    hours = np.asarray(lmean(fields["hours"], labels, idx))
+    timed = np.isfinite(hours)
+    assert timed.sum() >= 16
+    # the parcel: the gradient is fixed in the patch's own x, so the box's
+    # isobar spacing runs with cos(lat0)/cos(lat); the thickness-line spacing
+    # it rides across is 100 km
+    phi = np.asarray(lmean(LA, labels, idx))
+    f = np.asarray(lmean(np.abs(2.0 * bx.OMEGA * np.sin(np.radians(LA))),
+                         labels, idx))
+    stretch = np.cos(np.radians(45.0)) / np.cos(np.radians(phi))
+    v0 = (bx.G / f) * (32.0 / 1e5) * stretch             # m/s along the isobar
+    trip_h = 1e5 / v0 / 3600.0
+    np.testing.assert_allclose(hours[timed], trip_h[timed], rtol=0.06)
+    assert np.all(fields["why"][fields["band"] != 0] == bx.WHY_TIMED)
+    # never a time where there is no shade
+    assert not np.isfinite(fields["hours"][fields["band"] == 0]).any()
+
+
+@pytest.mark.parametrize("fade,why", [
+    ("terrain", bx.WHY_TERRAIN),
+    ("latitude", bx.WHY_LATITUDE),
+    ("curvature", bx.WHY_CURVATURE),
+])
+def test_a_faded_box_names_its_fade_and_carries_no_time(fade, why):
+    """Evan, 2026-09-16: no number in fades. The shade dims where a premise
+    fails, and a time stretched by that dimming is a corrected guess -- so a
+    faded box says which premise is failing instead."""
+    if fade == "terrain":
+        LO, LA, mslp, thk = _steep_patch()
+        fields = bx.box_fields(LO, LA, mslp, thk, mslp_sigma=0, thk_sigma=0,
+                               elev_m=np.full_like(LO, 1500.0))
+    elif fade == "latitude":
+        LO, LA, mslp, thk = _steep_patch(lat0=16.0, span=2.5)
+        fields = bx.box_fields(LO, LA, mslp, thk, mslp_sigma=0, thk_sigma=0)
+    else:
+        LO, LA, mslp, thk = _bowl_patch(ro=2.0, n=241)
+        fields = bx.box_fields(LO, LA, mslp, thk, mslp_sigma=0, thk_sigma=0)
+    shaded = fields["band"] != 0
+    assert shaded.any(), "the fade silenced everything -- nothing to name"
+    assert np.all(fields["why"][shaded] == why)
+    assert not np.isfinite(fields["hours"][shaded]).any()
+
+
+def test_a_box_the_grid_cannot_measure_is_below_grid_scale():
+    """On the globe's 0.25-degree mesh a 60 km box covers ~10 cells, and its
+    area -- so its time -- is set by where the grid points fell. Boxes under
+    MIN_TIMED_CELLS say so; a 250 km box on the same mesh is timed."""
+    lats = 45.0 + np.arange(-8.0, 8.0 + 1e-9, 0.25)
+    lons = np.arange(-12.0, 12.0 + 1e-9, 0.25)
+    LO, LA = np.meshgrid(lons, lats)
+    x = np.radians(LO) * bx.EARTH_R * np.cos(np.radians(45.0))
+    y = np.radians(LA - 45.0) * bx.EARTH_R
+    theta = np.radians(50.0)
+    for spacing_km, small in ((60.0, True), (250.0, False)):
+        gz, gh = 32.0 / (spacing_km * 1e3), 60.0 / (spacing_km * 1e3)
+        mslp = 1000.0 + gz * x / bx.HPA_TO_GPM
+        thk = 540.0 + gh * (np.cos(theta) * x - np.sin(theta) * y) / 10.0
+        fields = bx.box_fields(LO, LA, mslp, thk, mslp_sigma=0, thk_sigma=0)
+        labels, n = bx.label_boxes(LO, LA, mslp, thk,
+                                   mslp_sigma=0, thk_sigma=0)
+        cells = np.bincount(labels.ravel(), minlength=n + 1)[labels]
+        shaded = fields["band"] != 0
+        assert shaded.any()
+        assert np.all((cells[shaded] < bx.MIN_TIMED_CELLS) == small)
+        if small:
+            assert np.all(fields["why"][shaded] == bx.WHY_SUBGRID)
+            assert not np.isfinite(fields["hours"][shaded]).any()
+        else:
+            assert np.isfinite(fields["hours"][shaded]).all()
+
+
+def test_the_time_byte_carries_hours_and_every_reason():
+    """The wire: log-quantized hours within half a step (1.6%), a code per
+    held-back reason with its words in the meta, and 0 wherever the readout
+    has nothing to say."""
+    hours = np.array([13.0 / 60.0, 1.0, 5.2, 23.6, np.nan, np.nan, np.nan,
+                      np.nan, np.nan])
+    why = np.array([0, 0, 0, 0, bx.WHY_TIMED, bx.WHY_SUBGRID,
+                    bx.WHY_LATITUDE, bx.WHY_CURVATURE, bx.WHY_TERRAIN])
+    code = bx.box_time_bytes(hours, why)
+    meta = bx.box_time_meta()
+    assert code.dtype == np.uint8
+    timed = code[:4].astype(float)
+    assert np.all((timed >= 1) & (timed <= meta["steps"]))
+    lo, hi = np.log(meta["lo_h"]), np.log(meta["hi_h"])
+    step = (hi - lo) / (meta["steps"] - 1)
+    back = np.exp(lo + (timed - 1) * step)
+    assert np.all(np.abs(np.log(back / hours[:4])) <= step / 2 + 1e-9)
+    assert np.exp(step) - 1 < 0.033, "the log step grew coarser than 3.3%"
+    assert code[4] == 0, "an untimed, unexplained node must stay silent"
+    assert [meta["why"][str(c)] for c in code[5:]] == [
+        "below grid scale", "faded (low latitude)", "faded (curved flow)",
+        "faded (high ground)"]
+
+
+# --------------------------------------------------------------------------
+# ...and the page: the hover says it, only while the bands are drawn
+# --------------------------------------------------------------------------
+
+def _readout_page(tmp_path):
+    """A regional thickness-style tile with three boxes laid in by hand: a
+    timed warm box west, a knot too small to time in the middle, a warm box
+    faded over high ground east -- and an unshaded strip along the top."""
+    import fb_meso_web
+    lon = np.arange(-100.0, -59.0, 1.0)
+    lat = np.arange(30.0, 51.0, 1.0)
+    gx, gy = np.meshgrid(lon, lat)
+    band = np.where(gx < -87, 3, np.where(gx < -73, -8, 2)).astype(np.int16)
+    band[gy > 48] = 0
+    hours = np.where(band == 3, 5.2, np.nan)
+    why = np.where(band == -8, bx.WHY_SUBGRID,
+                   np.where(band == 2, bx.WHY_TERRAIN, bx.WHY_TIMED))
+    why[band == 0] = bx.WHY_TIMED
+    code = bx.box_time_bytes(hours, why)
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="CONUS", source="fixture", step_deg=1.0,
+        field=np.full(gx.shape, 546.0),
+        fmeta={"label": "1000-500 mb Thickness (dam)", "lo": 474.0,
+               "hi": 600.0, "ramp": [[0, 0, 255], [255, 0, 0]]},
+        box=band, box_time=code,
+        box_meta={"warm": bx.WARM_COLOR, "cold": bx.COLD_COLOR,
+                  "alpha": [float(a) for a in bx.FILL_ALPHA],
+                  "time": bx.box_time_meta()})
+    page = fb_meso_web.emit(str(tmp_path), "boxology_readout", [t],
+                            meta={"title": "Thickness", "source": "fixture",
+                                  "valid": "16 Sep 2026 23Z"})
+    return page, int(code[band == 3][0])
+
+
+def _node_run(page, script):
+    import json
+    import os
+    import shutil
+    import subprocess
+    node = shutil.which("node") or shutil.which("nodejs")
+    if node is None:
+        pytest.skip("node not installed")
+    headless = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "gui_web", "fb_headless.js")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    global.Image = function () {
+      this.onload = null; this.onerror = null;
+      Object.defineProperty(this, 'src', {set: function () {}});
+    };
+    const r = H.run(fs.readFileSync(%s, 'utf8'), {width: 1280, height: 800});
+    %s
+    """ % (json.dumps(headless), json.dumps(str(page)), script)
+    res = subprocess.run([node, "-e", harness], capture_output=True,
+                         text=True, timeout=180)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def _hours_text(code):
+    """The viewer's decode and rounding, restated -- so the page is held to
+    exactly what the byte carries."""
+    meta = bx.box_time_meta()
+    lo, hi = np.log(meta["lo_h"]), np.log(meta["hi_h"])
+    h = float(np.exp(lo + (code - 1) / (meta["steps"] - 1) * (hi - lo)))
+    m = round(h * 60)
+    if m < 60:
+        return f"{max(1, m)} min"
+    t = round(h * 10) / 10
+    return f"{t:.1f} h" if t < 10 else f"{round(h)} h"
+
+
+def test_the_hover_times_the_box_only_while_boxology_is_drawn(tmp_path):
+    page, code = _readout_page(tmp_path)
+    got = _node_run(page, """
+      const at = () => ({west: r.window.FB_BOX_AT(-95, 40),
+                         mid: r.window.FB_BOX_AT(-80, 40),
+                         east: r.window.FB_BOX_AT(-65, 40),
+                         clear: r.window.FB_BOX_AT(-95, 49.6)});
+      function sweep() {
+        const cv = r.el('cv'), seen = {};
+        for (var y = 20; y < 780; y += 20)
+          for (var x = 20; x < 1260; x += 20) {
+            cv.dispatch('mousemove', {clientX: x, clientY: y});
+            seen[r.el('hud').textContent] = 1;
+          }
+        return Object.keys(seen);
+      }
+      const off = {at: at(), hud: sweep()};
+      r.window.FB_BOX(true);
+      const on = {at: at(), hud: sweep()};
+      r.window.FB_BOX(false);
+      const again = {at: at(), hud: sweep()};
+      console.log(JSON.stringify({off: off, on: on, again: again}));
+    """)
+    timed = "warm box · " + _hours_text(code) + " per box"
+    assert got["on"]["at"] == {"west": timed,
+                               "mid": "cold box · below grid scale",
+                               "east": "warm box · faded (high ground)",
+                               "clear": None}
+    # the hover carries the same words, after the thickness it sits in
+    for words in (timed, "cold box · below grid scale",
+                  "warm box · faded (high ground)"):
+        hits = [h for h in got["on"]["hud"] if words in h]
+        assert hits, f"the hover never said {words!r}"
+        assert all(h.index("Thickness") < h.index(words) for h in hits)
+    # switched off -- before, and after -- the readout says nothing of boxes
+    for state in ("off", "again"):
+        assert set(got[state]["at"].values()) == {None}
+        assert not [h for h in got[state]["hud"] if " box" in h]
