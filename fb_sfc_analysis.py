@@ -113,7 +113,19 @@ API = "https://api.weather.gov"
 # only moves every three hours, and that is not a difference a reader can
 # see. The builder runs in a fresh SUBPROCESS every time, so the cache has to
 # outlive the process; a module-level memo would never be hit.
-CACHE_FILE = os.path.join(HERE, "cache", "sfc_analysis.json")
+#
+# It lives under fb_paths.CACHE_DIR, not next to this file. An installed
+# app's code dir is read-only (/opt/frostbyte/app in the .deb), so a cache
+# rooted there was never written: every five-minute overlay subprocess and
+# every view move refetched CODSUS, both TAFB discussions and a global GFS
+# GRIB, 25-60 s each, and the satellite and radar sheets behind it arrived
+# that much late. A dev checkout resolves CACHE_DIR back to <repo>/cache,
+# the same file as before.
+try:
+    import fb_paths
+    CACHE_FILE = os.path.join(fb_paths.CACHE_DIR, "sfc_analysis.json")
+except ImportError:
+    CACHE_FILE = os.path.join(HERE, "cache", "sfc_analysis.json")
 CACHE_FRESH_S = 20 * 60
 # The coded surface bulletin, best precision first. ASUS02 codes every vertex
 # in tenths of a degree (7 digits: LLLGGGG); ASUS01 is the same analysis
@@ -1538,20 +1550,31 @@ def analysis(timeout=25, want_storms=True, want_model=True,
     caller wants when it is checking whether a new issuance has landed.
     `want_model=False` leaves the detected belt out, so a caller can have
     the hand analysis alone without paying for a GRIB.
+
+    The build on disk is reused only by a caller that asked for the same
+    families it was built with (`built_with`). There is one cache file for
+    every caller, and a `--no-detector` CLI run used to leave a build with
+    no GFS fronts or belts in it that the app then served for twenty
+    minutes; the other way round, a caller that said no to the detector got
+    the app's detector output back.
     """
-    got = _cached(fresh_s)
+    built_with = {"storms": bool(want_storms), "model": bool(want_model)}
+    got = _cached(fresh_s, built_with)
     if got is not None:
         return got
     got = _build(timeout=timeout, want_storms=want_storms,
                  want_model=want_model)
+    got["built_with"] = built_with
     _keep(got)
     return got
 
 
-def _cached(fresh_s):
-    """The last build, if it is younger than `fresh_s`. Any failure to read
-    it is simply a miss: a corrupt cache costs one fetch, never a traceback
-    on the overlay path."""
+def _cached(fresh_s, built_with=None):
+    """The last build, if it is younger than `fresh_s` and was built with
+    the families `built_with` names. Any failure to read it is simply a
+    miss: a corrupt cache costs one fetch, never a traceback on the overlay
+    path. A build from before `built_with` was recorded is a miss too, which
+    costs one fetch once."""
     if fresh_s <= 0:
         return None
     try:
@@ -1559,18 +1582,38 @@ def _cached(fresh_s):
             return None
         with open(CACHE_FILE, encoding="utf-8") as fh:
             got = json.load(fh)
-        return got if isinstance(got, dict) and "fronts" in got else None
+        if not (isinstance(got, dict) and "fronts" in got):
+            return None
+        if built_with is not None and got.get("built_with") != built_with:
+            return None
+        return got
     except (OSError, ValueError):
         return None
 
 
 def _keep(got):
+    """Write the build where the next subprocess will look for it.
+
+    Through a temporary file in the same directory and os.replace, never by
+    rewriting CACHE_FILE in place. The meso pane, the storm globe and the
+    satellite and space panels each run their own overlay subprocess, and
+    two of them can find the cache stale in the same minute. An in-place
+    rewrite truncates the file first, so a reader that lands mid-dump got a
+    torn JSON, counted it a miss and started a third build -- a third GRIB
+    off a NOMADS host that already rate-limits. os.replace is atomic on one
+    filesystem: a reader sees the old build or the new one, whole."""
+    tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-        with open(CACHE_FILE, "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(got, fh)
+        os.replace(tmp, CACHE_FILE)
     except (OSError, TypeError, ValueError) as e:               # noqa: BLE001
         log.warning("surface analysis: cache not written (%s)", e)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _build(timeout=25, want_storms=True, want_model=True):

@@ -1071,6 +1071,87 @@ def test_a_corrupt_cache_costs_one_fetch_and_not_a_traceback(monkeypatch,
     assert SA.analysis(want_storms=False)["fronts"]
 
 
+def test_the_cache_lives_in_the_per_user_cache_dir_not_beside_the_code(
+        tmp_path):
+    """An installed app's code dir is read-only (/opt/frostbyte/app in the
+    .deb). A cache rooted there is never written, so every overlay
+    subprocess paid the whole 25-60 s build again. The fixture above
+    replaces CACHE_FILE for every other test, which is exactly why this one
+    asks a fresh interpreter where the module puts it."""
+    import sys
+    env = dict(os.environ, FROSTBYTE_CACHE=str(tmp_path / "usercache"))
+    got = subprocess.run(
+        [sys.executable, "-c",
+         "import fb_sfc_analysis as SA, fb_paths as P; "
+         "print(SA.CACHE_FILE); print(P.CACHE_DIR)"],
+        cwd=HERE, env=env, capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr
+    cache_file, cache_dir = got.stdout.split("\n")[:2]
+    assert cache_dir == str(tmp_path / "usercache")
+    assert cache_file == os.path.join(cache_dir, "sfc_analysis.json")
+    assert not cache_file.startswith(os.path.join(HERE, "cache")), cache_file
+
+
+def test_a_write_that_dies_midway_leaves_the_last_build_readable(
+        monkeypatch, tmp_path):
+    """The cache is replaced whole, never rewritten in place. Two overlay
+    subprocesses can build in the same minute, and a reader landing on a
+    file the writer had truncated got torn JSON, missed, and paid for a
+    third build. A dump that fails halfway is the same moment frozen: the
+    reader must still find the previous build, and no temporary is left."""
+    monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc.json"))
+    good = {"fronts": [{"kind": "cold", "pts": [[0, 40], [5, 42]]}],
+            "built_with": {"storms": True, "model": True}}
+    SA._keep(good)
+    assert SA._cached(600) == good
+
+    class _Unserializable:
+        pass
+
+    # json.dump streams: the opening of the object is written before it
+    # reaches the value it cannot encode
+    SA._keep({"fronts": [{"kind": "cold"}, _Unserializable()]})
+    assert SA._cached(600) == good, \
+        "a failed write destroyed the build a reader was about to use"
+    assert os.listdir(tmp_path) == ["sfc.json"], os.listdir(tmp_path)
+
+
+def test_a_build_is_reused_only_by_a_caller_that_asked_for_the_same_layers(
+        monkeypatch, tmp_path):
+    """One cache file serves every caller. A `--no-detector` run must not
+    strip the app's GFS fronts and belts for twenty minutes, and a caller
+    that said no to the detector must not be handed its output."""
+    calls = []
+
+    def fake(wmo, timeout=20):
+        calls.append(wmo)
+        return ({"ASUS02": (CODSUS_02, _issued(CODSUS_02))}
+                .get(wmo, (None, None)))
+
+    fields = []
+    monkeypatch.setattr(SA, "products", _as_products(fake))
+    monkeypatch.setattr(SA, "_gfs_fields",
+                        lambda **k: fields.append(1) or _front_mesh())
+    monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc.json"))
+
+    bare = SA.analysis(want_storms=False, want_model=False)
+    assert fields == [] and not any(f.get("src") == "gfs"
+                                    for f in bare["fronts"])
+    # the app's own call, inside the twenty minutes: a different ask
+    full = SA.analysis(want_storms=False)
+    assert fields == [1], "the hand-analysis-only build was served to the app"
+    assert any(f.get("src") == "gfs" for f in full["fronts"])
+    # ...and the reverse
+    calls.clear()
+    again = SA.analysis(want_storms=False, want_model=False)
+    assert calls, "a caller that said no to the detector got its output"
+    assert not any(f.get("src") == "gfs" for f in again["fronts"])
+    # the same ask twice is still one build
+    calls.clear()
+    SA.analysis(want_storms=False, want_model=False)
+    assert calls == []
+
+
 def test_the_bundle_carries_the_layer_and_a_failure_is_a_dead_switch(
         monkeypatch):
     import fb_globe_overlays as GO
