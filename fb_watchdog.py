@@ -350,6 +350,34 @@ def _note(msg):
             pass
 
 
+def _kill_descendants():
+    """SIGKILL every process this one started, however deep, and nothing else.
+    Returns True if it could tell which those were.
+
+    Ownership used to be inferred from the process group, which is wrong both
+    ways. Started from the desktop menu, the app shares the session manager's
+    group, so it never led one and the forced exit stranded every lane and
+    render. Started through Restart, it does lead its group -- and so does
+    anything xdg-open handed a file to (gio starts the viewer in the caller's
+    group), so the forced exit took the user's video player or PDF viewer down
+    with it. The process TREE is the honest answer: what is still our
+    descendant we started, and a viewer whose launcher already returned has
+    been reparented away. The list is taken before anything dies, because a
+    killed parent's children are reparented too. psutil works the same on
+    Windows, which has no process groups to signal."""
+    try:
+        import psutil
+        victims = psutil.Process().children(recursive=True)
+    except Exception:
+        return False
+    for proc in victims:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    return True
+
+
 def _die(why):
     """Last resort: say why, leave the stacks behind, and go — with the
     children, so a forced exit never strands the QtWebEngine renderers or a
@@ -363,12 +391,12 @@ def _die(why):
     except Exception:
         pass
     try:
-        # Only when we LEAD the group, which after start_new_session we do:
-        # then the group is ours by definition and contains nothing but this
-        # app and what it started. Sharing a group (a dev shell without job
-        # control) makes it someone else's to kill, so we just leave.
-        if hasattr(os, "killpg") and os.getpgid(0) == os.getpid():
-            os.killpg(0, signal.SIGKILL)
+        if not _kill_descendants():
+            # No psutil: fall back to the group, and only when we LEAD it
+            # (after start_new_session we do). Sharing a group makes it
+            # someone else's to kill, so then we just leave.
+            if hasattr(os, "killpg") and os.getpgid(0) == os.getpid():
+                os.killpg(0, signal.SIGKILL)
     except Exception:
         pass
     os._exit(1)

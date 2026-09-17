@@ -95,3 +95,72 @@ def test_a_captured_log_also_catches_qt_messages(tmp_path):
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stderr
     assert probe.read_text() == "1"
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid) as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _wait_dead(pid, seconds=5.0):
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+_DIE_HELPER = """
+import os, subprocess, sys, time
+sys.path.insert(0, {here!r})
+import fb_watchdog
+quiet = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+kid = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                       start_new_session=True, stdout=subprocess.DEVNULL, **quiet)
+# A process in OUR group that is not our descendant: its launcher exited and
+# it was reparented, the way a viewer xdg-open started ends up.
+mid = subprocess.Popen([sys.executable, "-c",
+    "import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', "
+    "'import time; time.sleep(120)'], stdin=subprocess.DEVNULL, "
+    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(p.pid, flush=True)"],
+    stdout=subprocess.PIPE, text=True, **quiet)
+orphan = int(mid.stdout.readline())
+mid.wait()
+print(kid.pid, orphan, flush=True)
+time.sleep(0.3)
+fb_watchdog._die("test")
+"""
+
+
+def test_a_forced_exit_takes_its_children_and_spares_strangers(tmp_path):
+    """Started from the menu the app does not lead its process group, so the
+    old rule killed nothing and stranded every lane; started through Restart
+    it does, and killpg took down whatever xdg-open had launched too."""
+    import pytest
+    pytest.importorskip("psutil")
+    if os.name != "posix":
+        pytest.skip("POSIX process check")
+    for leader in (False, True):
+        p = subprocess.run([sys.executable, "-c", _DIE_HELPER.format(here=HERE)],
+                           env=_helper_env(tmp_path), capture_output=True,
+                           text=True, timeout=120, start_new_session=leader)
+        kid, orphan = (int(x) for x in p.stdout.split())
+        try:
+            assert p.returncode == 1, p.stderr
+            assert _wait_dead(kid), "a forced exit stranded its own child (leader=%s)" % leader
+            assert _alive(orphan), "a forced exit killed a process it did not start (leader=%s)" % leader
+        finally:
+            for pid in (kid, orphan):
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
