@@ -33180,6 +33180,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         prev = self._nexrad_panel_sig
         self._nexrad_panel_sig = sig
         self._nexrad_stop_proc()
+        self._nexrad_probe = None        # a catch-up check out now answers nobody
         # The VWP is ONE picture: a time-height wall whose columns already
         # are the last n volumes, filed under a new name each volume. Kept
         # to a depth of n, every catch-up added another whole wall beside the
@@ -33199,8 +33200,10 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         cleared: the renderer replays the scans it has from cache (the pane
         holds those already and ignores them) and draws only the new ones,
         and the loop is trimmed back to the rail's count when it is done.
-        Never stacked on a render in flight, and never a substitute for a
-        load: a pane with nothing up yet takes the plain load instead."""
+        The renderer only starts when the feed lists a scan newer than the
+        loop's newest (see _nexrad_catch_up). Never stacked on a render or a
+        check in flight, and never a substitute for a load: a pane with
+        nothing up yet takes the plain load instead."""
         viewer = getattr(self, "nexrad_viewer", None)
         if viewer is None or getattr(self, "_radar_mode", "nexrad") != "nexrad":
             return
@@ -33210,9 +33213,59 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if sig is None or not viewer.frame_count():
             self._nexrad_panel_reload()
             return
-        icao, code, n, wwa = sig
+        if getattr(self, "_nexrad_probe", None) is not None:
+            return                       # the last check has not answered yet
+        icao, code, _n, _wwa = sig
         viewer.refresh()
-        self._nexrad_spawn(icao, code, n, wwa)
+        # ASK BEFORE RENDERING. The renderer is a whole interpreter with the
+        # plotting stack behind it -- ~10 s of a core and a few hundred MB to
+        # list the catalog and re-announce the scans the pane already holds --
+        # and in clear air half the catch-ups find no new volume. One catalog
+        # GET off the GUI thread says whether there is anything to render.
+        token = object()
+        self._nexrad_probe = token
+
+        def _answer(listed):
+            if getattr(self, "_nexrad_probe", None) is not token:
+                return                   # a new load has replaced this check
+            self._nexrad_probe = None
+            self._nexrad_catch_up(sig, listed)
+        self._nexrad_probe_newest(icao, code, _answer)
+
+    def _nexrad_probe_newest(self, icao, code, done):
+        """nexrad_tools.newest_scan on a daemon thread; `done(valid or None)`
+        comes back on the GUI thread."""
+        def _work():
+            try:
+                import nexrad_tools
+                got = nexrad_tools.newest_scan(icao, code)
+            except Exception:                            # noqa: BLE001
+                got = None
+            self.sig_invoke.emit(lambda: done(got))
+        threading.Thread(target=_work, daemon=True,
+                         name="nexrad-catch-up-check").start()
+
+    def _nexrad_catch_up(self, sig, listed):
+        """Render the catch-up the check asked for -- or settle it with no
+        render when the newest listed scan is one the loop already holds.
+        Anything the check could not tell (None) renders, as before."""
+        viewer = getattr(self, "nexrad_viewer", None)
+        if (viewer is None or sig != self._nexrad_panel_sig
+                or getattr(self, "_nexrad_proc", None) is not None
+                or not getattr(viewer, "_refreshing", False)):
+            return                       # moved on while the check was out
+        held = None
+        paths = viewer._frames
+        if paths:
+            try:
+                held = datetime.fromisoformat(paths[-1][0])
+            except (TypeError, ValueError):
+                held = None
+        if (listed is not None and held is not None and held.tzinfo is not None
+                and listed <= held):
+            viewer.finish()              # nothing newer on the feed
+            return
+        self._nexrad_spawn(*sig)
 
     # ---- COD's side buttons on the NEXRAD pane -------------------------
     def _nexrad_site_now(self):

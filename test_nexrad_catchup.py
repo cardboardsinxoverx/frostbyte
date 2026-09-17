@@ -9,7 +9,14 @@ WHAT THIS PINS.
 1. The VWP is one wall, not a loop. Each catch-up's wall is filed under the
    newest volume's name, and a pane kept to the rail's depth held every one
    of them: an hour on the page was a twelve-frame "loop" of stale walls.
+
+2. A catch-up asks before it renders. Every five minutes the pane started a
+   whole radar_nexrad --panel interpreter (~10 s of a core, a few hundred MB)
+   to learn, about half the time in clear air, that there was no new scan.
+   One catalog GET (nexrad_tools.newest_scan) answers that first; the
+   renderer runs only for a newer scan, or when the check cannot tell.
 """
+from datetime import datetime, timezone
 import os
 
 from PyQt6.QtWidgets import QApplication, QCheckBox, QComboBox
@@ -25,6 +32,7 @@ class _Owner:
     _nexrad_panel_reload = W._nexrad_panel_reload
     _nexrad_panel_refresh = W._nexrad_panel_refresh
     _nexrad_product_label = W._nexrad_product_label
+    _nexrad_catch_up = getattr(W, "_nexrad_catch_up", None)
     NEXRAD_PRODUCT_MENU = W.NEXRAD_PRODUCT_MENU
 
     def __init__(self, code="N0B", n=24, icao="KVWX"):
@@ -39,6 +47,14 @@ class _Owner:
         self._nexrad_panel_sig = None
         self._nexrad_proc = None
         self.spawned = []
+        self.listed = None             # what the catalog check will answer
+        self.checks = []               # (icao, code, done) of checks sent
+        self.answer_now = True
+
+    def _nexrad_probe_newest(self, icao, code, done):
+        self.checks.append((icao, code, done))
+        if self.answer_now:
+            done(self.listed)
 
     def _nexrad_stop_proc(self):
         self._nexrad_proc = None
@@ -82,3 +98,99 @@ def test_a_scan_loop_still_keeps_the_count_the_rail_asked_for():
     o._nexrad_panel_refresh()
     o.land("2026-09-17T12:03:00+00:00", "/nowhere/3.png")
     assert v.frame_paths() == ["/nowhere/1.png", "/nowhere/2.png", "/nowhere/3.png"]
+
+
+# --- the check before a catch-up -------------------------------------------
+def _loaded(o, stamps=("12:00", "12:05")):
+    o._nexrad_panel_reload()
+    for hm in stamps:
+        o.nexrad_viewer.add_frame(f"2026-09-17T{hm}:00+00:00",
+                                  f"/nowhere/{hm.replace(':', '')}.png")
+    o.nexrad_viewer.finish()
+    o._nexrad_proc = None
+    return len(o.spawned)
+
+
+def _utc(hm):
+    return datetime(2026, 9, 17, int(hm[:2]), int(hm[3:]), tzinfo=timezone.utc)
+
+
+def test_no_new_scan_means_no_render():
+    o = _Owner(code="N0B", n=24)
+    before = _loaded(o)
+    o.listed = _utc("12:05")                       # the scan the loop ends on
+    o._nexrad_panel_refresh()
+    assert o.checks, "the catch-up did not ask the feed"
+    assert len(o.spawned) == before, "a renderer started with nothing new to draw"
+    v = o.nexrad_viewer
+    assert v.done() and not v._refreshing and v.frame_count() == 2
+
+
+def test_a_newer_scan_starts_the_render():
+    o = _Owner(code="N0B", n=24)
+    before = _loaded(o)
+    o.listed = _utc("12:10")
+    o._nexrad_panel_refresh()
+    assert len(o.spawned) == before + 1
+    assert o.spawned[-1] == ("KVWX", "N0B", 24, False)
+
+
+def test_a_check_that_cannot_tell_renders_as_before():
+    o = _Owner(code="N0B", n=24)
+    before = _loaded(o)
+    o.listed = None
+    o._nexrad_panel_refresh()
+    assert len(o.spawned) == before + 1
+
+
+def test_checks_are_not_stacked_and_a_new_load_outranks_one():
+    o = _Owner(code="N0B", n=24)
+    before = _loaded(o)
+    o.answer_now = False
+    o._nexrad_panel_refresh()
+    o._nexrad_panel_refresh()                      # the tick again, check still out
+    assert len(o.checks) == 1
+    # The reader picks the count again meanwhile: a real load begins.
+    o._nexrad_panel_reload(force=True)
+    assert len(o.spawned) == before + 1
+    _icao, _code, done = o.checks[0]
+    done(_utc("12:30"))                            # the late answer
+    assert len(o.spawned) == before + 1, "a stale check started a second render"
+
+
+def test_newest_scan_reads_the_catalog(monkeypatch):
+    import requests
+    import nexrad_tools
+
+    class _R:
+        def __init__(self, status, text=""):
+            self.status_code, self.text = status, text
+
+    cat = ('<dataset name="Level3_VWX_N0B_20260917_1155.nids"/>'
+           '<dataset name="Level3_VWX_N0B_20260917_1207.nids"/>'
+           '<dataset name="Level3_VWX_N0B_20260917_1201.nids"/>')
+    urls = []
+
+    def _get(url, **_kw):
+        urls.append(url)
+        return _R(200, cat)
+    monkeypatch.setattr(requests, "get", _get)
+    now = datetime(2026, 9, 17, 12, 9, tzinfo=timezone.utc)
+    assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) == _utc("12:07")
+    assert urls == [f"{nexrad_tools.THREDDS_L3}/N0B/VWX/20260917/catalog.xml"]
+
+    # Just past 00Z: today's directory is not there yet, yesterday's is.
+    replies = [_R(404), _R(200, cat.replace("20260917", "20260916"))]
+    monkeypatch.setattr(requests, "get", lambda url, **_kw: replies.pop(0))
+    got = nexrad_tools.newest_scan("KVWX", "N0B", now=now)
+    assert got == datetime(2026, 9, 16, 12, 7, tzinfo=timezone.utc)
+
+    # Trouble is "don't know", never "nothing new".
+    def _boom(url, **_kw):
+        raise requests.ConnectionError("down")
+    monkeypatch.setattr(requests, "get", _boom)
+    assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
+    monkeypatch.setattr(requests, "get", lambda url, **_kw: _R(503))
+    assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
+    monkeypatch.setattr(requests, "get", lambda url, **_kw: _R(200, "<catalog/>"))
+    assert nexrad_tools.newest_scan("KVWX", "N0B", now=now) is None
