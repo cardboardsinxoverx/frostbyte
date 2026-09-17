@@ -296,18 +296,25 @@ def fetch_himawari_geocolor(zoom=2, timeout=20):
 
 
 # ===========================================================================
-# JTWC ABPW10 PARSER  (replaces the NHC GTWO shapefile feed)
+# JTWC ABPW10 READER  (replaces the NHC GTWO shapefile feed)
 # ===========================================================================
 async def fetch_abpw_disturbances(session):
-    """Download + parse the ABPW10 text bulletin. Returns a list of dicts:
-        {'invest_id': '95W'|None, 'lat': float, 'lon': float,
-         'potential': 'LOW'|'MEDIUM'|'HIGH', 'subtropical': bool}
-    Only the Western North Pacific section (180 -> Malay Peninsula) is used.
-    Both the "B. TROPICAL DISTURBANCE SUMMARY" (tropical invests) and the
-    "C. SUBTROPICAL SYSTEM SUMMARY" (subtropical invests, e.g. the cyan "SD 91W"
-    ring on the JTWC graphic) subsections are read; the latter are tagged
-    subtropical=True so they plot as cyan "SD" rings instead of the tropical ramp.
+    """Download the ABPW10 bulletin and return its West Pacific suspect areas:
+        ({'invest_id': '95W'|None, 'lat': float, 'lon': float,
+          'potential': 'LOW'|'MEDIUM'|'HIGH', 'subtropical': bool}, ...),
+        issue stamp 'DDHHMM' | None
+    Only the Western North Pacific area (180 -> Malay Peninsula) inside the
+    chart's extent. Both the "B. TROPICAL DISTURBANCE SUMMARY" (tropical
+    invests) and the "C. SUBTROPICAL SYSTEM SUMMARY" (the cyan "SD" rings)
+    are read.
+
+    The READING lives in fb_jtwc_stwa, shared with the storm globe, so the
+    two products cannot disagree about which invests exist. It also retired
+    four bugs this reader had -- an invest whose rating was "UPGRADED TO
+    MEDIUM" was taken for a promoted system and dropped, among them; the
+    module's docstring has the list and the archive run that found them.
     """
+    import fb_jtwc_stwa
     headers = {'User-Agent': 'Mozilla/5.0 Frostbyte/1.0'}
     text = None
     try:
@@ -319,97 +326,30 @@ async def fetch_abpw_disturbances(session):
     if not text:
         return [], None
 
-    up = text.upper()
-
-    # Issuance stamp e.g. "ABPW10 PGTW 300600" -> DDHHMM
-    issue_stamp = None
-    mstamp = re.search(r'ABPW10\s+PGTW\s+(\d{6})', up)
-    if mstamp:
-        issue_stamp = mstamp.group(1)
-
-    # Isolate the Western North Pacific section, then its two disturbance
-    # subsections. JTWC splits invests into "B. TROPICAL DISTURBANCE SUMMARY"
-    # (the LOW/MEDIUM/HIGH tropical ramp) and "C. SUBTROPICAL SYSTEM SUMMARY"
-    # (subtropical systems, drawn as cyan "SD" rings). The old parse read only
-    # B and used C as a stop boundary, so every subtropical invest was dropped.
-    sec = re.search(r'1\.\s*WESTERN NORTH PACIFIC AREA(.*?)(?:\n\s*2\.\s*SOUTH PACIFIC AREA|\Z)', up, re.S)
-    block = sec.group(1) if sec else up
-    dsub = re.search(r'B\.\s*TROPICAL DISTURBANCE SUMMARY(.*?)(?:\n\s*C\.\s*SUB|\n\s*2\.\s|\Z)', block, re.S)
-    trop_block = dsub.group(1) if dsub else ""
-    ssub = re.search(r'C\.\s*SUBTROPICAL\s+SYSTEM\s+SUMMARY(.*?)(?:\n\s*2\.\s|\Z)', block, re.S)
-    subt_block = ssub.group(1) if ssub else ""
+    bulletin = fb_jtwc_stwa.parse(text)
+    if bulletin is None:
+        logging.warning("ABPW10: the server answered with something that is "
+                        "not a Significant Tropical Weather Advisory.")
+        return [], None
 
     disturbances = []
-
-    def _parse_items(dist_block, subtropical):
-        # Split on numbered items "(1) ... (2) ..." and append one dict each.
-        for item in re.split(r'\(\d+\)\s', dist_block):
-            it = item.strip()
-            if not it:
-                continue
-            # "NO OTHER SUSPECT AREAS" (tropical) / "NO OTHER SUBTROPICAL SYSTEMS"
-            # (subtropical) are the empty-subsection sentinels — skip them.
-            if ('NO OTHER SUSPECT' in it or 'NO SUSPECT AREAS' in it
-                    or 'NO OTHER SUBTROPICAL' in it or 'NO SUBTROPICAL' in it
-                    or it.startswith('NONE')):
-                continue
-            if 'AREA OF CONVECTION' not in it and 'INVEST' not in it:
-                continue
-            # Drop invests that are no longer a live suspect area. Two cases, and
-            # in BOTH the item still says "AREA OF CONVECTION (INVEST NNW)" with no
-            # LOW/MEDIUM/HIGH rating -> it would default to LOW and keep plotting a
-            # canned yellow ring unless we catch it here:
-            #   * Cancelled/dissipated: JTWC keeps the item but flags it
-            #     "HAS DISSIPATED" / "NO LONGER SUSPECT".
-            #   * Promoted to a warning: once the invest is upgraded to a numbered
-            #     TC the item reads "(INVEST 92W) PREVIOUSLY LOCATED NEAR ... IS NOW
-            #     THE SUBJECT OF A TROPICAL CYCLONE WARNING". The system is now drawn
-            #     from the active-storm feed (e.g. the TD 11W badge); a number-based
-            #     dedupe can't match it because the ATCF number changes on upgrade
-            #     (92W -> 11W), so left in it plots a stale LOW ring right beside its
-            #     own upgraded self.
-            dead = ('DISSIPATED' in it or 'NO LONGER SUSPECT' in it
-                    or 'NO LONGER A SUSPECT' in it)
-            promoted = ('SUBJECT OF A TROPICAL CYCLONE WARNING' in it
-                        or 'SUBJECT OF A WARNING' in it
-                        or 'UPGRADED TO' in it or 'REDESIGNATED' in it
-                        or 'HAS BECOME A TROPICAL' in it)
-            if dead or promoted:
-                mdead = re.search(r'INVEST\s+(\d{2}\s*[WCE])', it)
-                tag = ' ' + mdead.group(1).replace(' ', '') if mdead else ''
-                logging.info(f"ABPW: skipping {'promoted' if promoted else 'dissipated/canceled'}"
-                             f" disturbance{tag}.")
-                continue
-
-            # Invest ID (optional — early disturbances may be un-numbered)
-            mid = re.search(r'INVEST\s+(\d{2}\s*[WCE])', it)
-            invest_id = mid.group(1).replace(' ', '') if mid else None
-
-            # Use the LAST "NEAR <lat><N/S> <lon><E/W>" = the current ("NOW LOCATED") position
-            poss = re.findall(r'NEAR\s+(\d+\.?\d*)\s*([NS])\s+(\d+\.?\d*)\s*([EW])', it)
-            if not poss:
-                continue
-            latv, lath, lonv, lonh = poss[-1]
-            lat = float(latv) * (1 if lath == 'N' else -1)
-            lon = float(lonv) * (1 if lonh == 'E' else -1)
-
-            # Development potential within next 24h. For subtropical systems this
-            # is the tropical-transition probability; the ring stays cyan either
-            # way but the value is kept for logging/label use.
-            if 'FORMATION ALERT' in it or 'TCFA' in it:
-                potential = 'HIGH'
-            else:
-                mp = re.search(r'NEXT\s+24\s+HOURS.{0,80}?(LOW|MEDIUM|HIGH)', it, re.S)
-                potential = mp.group(1) if mp else 'LOW'
-
-            if EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX and EXTENT_LAT_MIN - 3 <= lat <= EXTENT_LAT_MAX:
-                disturbances.append({'invest_id': invest_id, 'lat': lat, 'lon': lon,
-                                     'potential': potential, 'subtropical': subtropical})
-
-    _parse_items(trop_block, False)
-    _parse_items(subt_block, True)
-
-    return disturbances, issue_stamp
+    for it in bulletin["items"]:
+        if it["region"] != "Western North Pacific":
+            continue
+        if it["status"] != "active" or it["lat"] is None:
+            logging.info(f"ABPW: skipping {it['status']} disturbance "
+                         f"{it['invest'] or it['para']}.")
+            continue
+        lat, lon = it["lat"], it["lon"]
+        if not (EXTENT_LON_MIN <= lon <= EXTENT_LON_MAX
+                and EXTENT_LAT_MIN - 3 <= lat <= EXTENT_LAT_MAX):
+            continue
+        # An item with no rating sentence at all (it happens) keeps the ring
+        # this chart always gave one: LOW.
+        disturbances.append({'invest_id': it["invest"], 'lat': lat, 'lon': lon,
+                             'potential': it["potential"] or 'LOW',
+                             'subtropical': it["kind"] == "subtropical"})
+    return disturbances, bulletin["dtg"]
 
 
 # ===========================================================================

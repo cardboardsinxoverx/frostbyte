@@ -816,9 +816,11 @@ def test_a_layer_whose_field_is_missing_is_not_offered():
 # ---------------------------------------------------------------------------
 # The genesis outlook's motion arrows
 # ---------------------------------------------------------------------------
-def _gtwo_zip(lines_reversed=False, line_basin="Atlantic", line_area="2"):
+def _gtwo_zip(lines_reversed=False, line_basin="Atlantic", line_area="2",
+              texts=None):
     """A miniature gtwo_shapefiles.zip: two basins, both numbering their
-    areas from 1, with one motion line."""
+    areas from 1, with one motion line -- and, when `texts` names them, the
+    outlook text files the real zip ships beside the shapes."""
     shapefile = pytest.importorskip("shapefile")
     import io
     import zipfile
@@ -861,6 +863,8 @@ def _gtwo_zip(lines_reversed=False, line_basin="Atlantic", line_area="2"):
                       _pack("gtwo_lines_x", shapefile.POLYLINE, _lines)):
             for n, b in files.items():
                 zf.writestr(n, b)
+        for n, body in (texts or {}).items():
+            zf.writestr(n, body)
     return buf.getvalue()
 
 
@@ -926,6 +930,348 @@ def test_an_area_nhc_left_unmarked_gets_no_arrow(gtwo, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# What the outlook SAYS about each area
+# ---------------------------------------------------------------------------
+# The Pacific text as it came inside the live zip on 2026-09-16 (a US
+# Government product), trimmed to two of its three areas.
+_TWO_PAC = """ZCZC MIATWOEP ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+Issued by the NWS Weather Prediction Center College Park MD
+1100 AM PDT Wed Sep 16 2026
+
+For the eastern and central North Pacific east of 180 longitude:
+
+1. Northwestern Mexico:
+An area of low pressure has moved inland over the western 
+portions of Sonora during the last few hours.  While development 
+chances have ended, the risk of heavy rains and flash flooding 
+continues to portions of Sonora and into the Southwestern deserts of 
+the United States. 
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...near 0 percent.
+
+2. Southwest of Southwestern Mexico:
+An area of low pressure could form well offshore of southwestern 
+Mexico within the next few days.  Environmental conditions appear 
+conducive for some gradual development, and this system could 
+become a tropical depression early next week while it moves slowly 
+northwestward or northward.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...medium...60 percent.
+
+
+Forecaster Gallina/Blake
+"""
+
+# Shaped like an Atlantic outlook on a busy day: an Active Systems preamble
+# that is not an area, and a High Seas note after the last one that is not
+# part of it.
+_TWO_ATL = """ZCZC MIATWOAT ALL
+TTAA00 KNHC DDHHMM
+
+Tropical Weather Outlook
+NWS National Hurricane Center Miami FL
+200 AM EDT Thu Sep 17 2026
+
+For the North Atlantic...Caribbean Sea and the Gulf of America:
+
+Active Systems:
+The National Hurricane Center is issuing advisories on a hurricane
+over the central subtropical Atlantic.
+
+1. Central Subtropical Atlantic (AL98):
+A small area of low pressure located several hundred miles east of 
+Bermuda has become better defined over the last 24 hours. 
+* Formation chance through 48 hours...low...20 percent.
+* Formation chance through 7 days...low...30 percent.
+
+2. Eastern Tropical Atlantic:
+A tropical wave is forecast to move off the west coast of Africa
+by the end of the week.
+* Formation chance through 48 hours...low...near 0 percent.
+* Formation chance through 7 days...low...20 percent.
+
+High Seas Forecasts issued by the National Weather Service can be
+found under AWIPS header NFDHSFAT1, WMO header FZNT01 KWBC.
+
+$$
+Forecaster Beven
+"""
+
+
+def test_the_outlook_text_is_read_by_area_number():
+    """The zip's copy of the outlook is the only one that numbers its
+    paragraphs, and the number is what ties a paragraph to its polygon."""
+    got = G.outlook_paragraphs(_TWO_PAC)
+    assert got["product"] == "MIATWOEP" and got["basin"] == "Pacific"
+    assert sorted(got["areas"]) == ["1", "2"]
+    two = got["areas"]["2"]
+    assert two["title"] == "Southwest of Southwestern Mexico"
+    assert two["body"].startswith("An area of low pressure could form")
+    assert two["body"].splitlines()[-1] == (
+        "* Formation chance through 7 days...medium...60 percent.")
+    assert got["office"] == [
+        "NWS National Hurricane Center Miami FL",
+        "Issued by the NWS Weather Prediction Center College Park MD"]
+    assert got["forecaster"] == "Gallina/Blake"
+    assert got["scope"].startswith("For the eastern and central North Pacific")
+
+
+def test_the_outlooks_local_time_is_turned_into_utc():
+    """1100 AM PDT is 18Z, 200 AM EDT is 06Z -- the page ages the paragraph
+    off this, so a wrong zone is a paragraph reading hours fresher or
+    staler than it is."""
+    assert G.outlook_paragraphs(_TWO_PAC)["issued"] == "2026-09-16T18:00Z"
+    assert G.outlook_paragraphs(_TWO_ATL)["issued"] == "2026-09-17T06:00Z"
+    assert G._local_to_iso("1200", "AM", "HST", "Sep", "16", "2026") == (
+        "2026-09-16T10:00Z")
+    assert G._local_to_iso("1200", "PM", "EDT", "Sep", "16", "2026") == (
+        "2026-09-16T16:00Z")
+    assert G._local_to_iso("800", "AM", "XYZ", "Sep", "16", "2026") == ""
+
+
+def test_an_area_paragraph_stops_where_the_area_does():
+    """Neither the Active Systems preamble nor the High Seas note after the
+    last area is any area's words."""
+    got = G.outlook_paragraphs(_TWO_ATL)
+    assert sorted(got["areas"]) == ["1", "2"]
+    assert got["areas"]["1"]["title"] == "Central Subtropical Atlantic (AL98)"
+    assert "High Seas" not in got["areas"]["2"]["body"]
+    assert "advisories on" not in got["areas"]["1"]["body"]
+    assert got["forecaster"] == "Beven"
+
+
+def test_an_rtf_outlook_is_read_as_its_words():
+    """The zip names these files .rtf and ships plain text. Should a real
+    RTF ever arrive under that name, it is stripped to its words."""
+    rtf = ("{\\rtf1\\ansi{\\fonttbl\\f0\\fmodern Courier;}\\f0 "
+           + _TWO_PAC.replace("\n", "\\par\n") + "}")
+    got = G.outlook_paragraphs(rtf)
+    assert got["areas"]["2"]["title"] == "Southwest of Southwestern Mexico"
+    assert "\\" not in got["areas"]["2"]["body"]
+
+
+def test_genesis_areas_carry_their_words(gtwo):
+    """Each shape learns where its paragraph is (`tkey`) and which office's
+    outlook a right-click should ask for (`atcf`)."""
+    got = gtwo(texts={"two_atl_text_202609161757.rtf": _TWO_ATL,
+                      "two_pac_text_202609161757.rtf": _TWO_PAC})
+    assert sorted(got["text"]) == ["Atlantic", "Pacific"]
+    by = {(a["basin"], a["area"]): a for a in got["areas"]}
+    assert by[("Atlantic", "2")]["tkey"] == "Atlantic"
+    assert by[("Atlantic", "2")]["atcf"] == "AL"
+    assert by[("Pacific", "1")]["tkey"] == "Pacific"
+    assert by[("Pacific", "1")]["atcf"] == "EP"
+    assert {p["tkey"] for p in got["points"]} == {"Atlantic", "Pacific"}
+
+
+def test_an_area_never_borrows_another_basins_paragraph(gtwo):
+    """NHC numbers per basin: "1" is a Gulf low and a Mexican one on the
+    same day. With only the Atlantic text in the zip, the Pacific's area 1
+    gets NO words -- not the Atlantic's paragraph 1."""
+    got = gtwo(texts={"two_atl_text_202609161757.rtf": _TWO_ATL})
+    pac = [a for a in got["areas"] if a["basin"] == "Pacific"][0]
+    assert pac["tkey"] == ""
+    atl = [a for a in got["areas"] if a["basin"] == "Atlantic"][0]
+    assert atl["tkey"] == "Atlantic"
+
+
+def test_a_zip_without_text_still_draws_its_areas(gtwo):
+    got = gtwo()
+    assert got["text"] == {}
+    assert got["areas"] and all(a["tkey"] == "" for a in got["areas"])
+
+
+def test_a_jtwc_ring_is_a_true_circle_about_the_bulletins_point():
+    """The bulletin gives a point; the ring is the West Pacific chart's
+    2.3 degrees about it, as a real circle on the sphere."""
+    ring = G._nm_ring(135.0, 15.0, G.JTWC_RING_NM)
+    assert ring[0] == ring[-1] and len(ring) == 49
+    for lon, lat in ring:
+        assert abs(G._haversine_nm(15.0, 135.0, lat, lon)
+                   - G.JTWC_RING_NM) < 1.0
+
+
+def test_a_ring_across_the_date_line_stays_one_ring():
+    """Folded at 180 a ring round an invest at 179E is two slivers, and a
+    polygon filled from both spans the planet."""
+    ring = G._nm_ring(179.0, 10.0, G.JTWC_RING_NM)
+    assert max(p[0] for p in ring) > 180.0
+    assert all(abs(b[0] - a[0]) < 10.0 for a, b in zip(ring, ring[1:]))
+
+
+def test_jtwc_areas_are_both_bulletins_suspect_areas(monkeypatch):
+    """Everything JTWC is still watching, from both bulletins, as rings
+    with their paragraphs -- and nothing it has stopped watching."""
+    import test_jtwc_stwa as T
+    texts = {"abpwweb": T.ALERT_AND_CANCEL_2024,
+             "abioweb": T.INDIAN_OCEAN_2022}
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: texts[url.rsplit("/", 1)[-1][:7]])
+    # 99W is HIGH, so its alert is asked for: answered empty, never online
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    got = G.jtwc_areas()
+    assert sorted(got["bulletins"]) == ["ABIO10", "ABPW10"]
+    assert got["bulletins"]["ABPW10"]["issued"] == "2024-12-22T03:30Z"
+    assert got["bulletins"]["ABPW10"]["reissued"] is True
+    by = {a["invest"]: a for a in got["areas"]}
+    assert sorted(by) == ["98W", "99W"], "a dropped invest was drawn"
+    hi = by["99W"]
+    assert hi["potential"] == "HIGH" and hi["tcfa"] == "WTPN21 PGTW 220330"
+    assert hi["key"] == "ABPW10 1.B.(2)" and hi["basin"] == "WP"
+    assert hi["text"].startswith("AN AREA OF CONVECTION (INVEST 99W)")
+    assert len(hi["pts"]) == 49
+    assert by["98W"]["potential"] == "LOW" and by["98W"]["tcfa"] == ""
+
+
+def test_a_bulletin_that_did_not_come_back_is_absent_not_empty(monkeypatch):
+    """"JTWC has nothing out" and "JTWC did not answer" are different facts,
+    and `bulletins` is how the page tells them apart."""
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: T.QUIET_2026 if "abio" in url else "")
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    got = G.jtwc_areas()
+    assert got["areas"] == []
+    assert sorted(got["bulletins"]) == ["ABIO10"]
+
+
+def test_the_alert_box_is_the_box_jtwc_draws():
+    """"WITHIN 130 NM EITHER SIDE OF A LINE FROM 15.7N 141.7E TO 16.1N
+    137.8E" (99W, 2020-10-27). JTWC's own graphic draws a rotated rectangle
+    with the line down its middle and its SHORT sides on the two points;
+    its corners, read off that graphic, are pinned here."""
+    ring, axis = G._tcfa_box(((15.7, 141.7), (16.1, 137.8)), 130)
+    assert axis[0] == [141.7, 15.7] and axis[-1] == [137.8, 16.1]
+    corners = [ring[0], ring[12], ring[13], ring[25]]
+    assert ring[0] == ring[-1], "the box is not closed"
+    jtwc_gif = [(141.4, 13.5), (137.55, 13.95), (138.05, 18.25), (142.0, 17.8)]
+    for (lon, lat), (glon, glat) in zip(corners, jtwc_gif):
+        assert G._haversine_nm(lat, lon, glat, glon) < 25.0, (
+            "corner (%.2f, %.2f) is off JTWC's (%.2f, %.2f)"
+            % (lon, lat, glon, glat))
+    # each corner sits exactly the stated distance off its end of the line
+    for (lon, lat), (alon, alat) in ((ring[0], axis[0]), (ring[25], axis[0]),
+                                     (ring[12], axis[-1]),
+                                     (ring[13], axis[-1])):
+        assert abs(G._haversine_nm(lat, lon, alat, alon) - 130.0) < 1.0
+
+
+def test_a_box_across_the_date_line_stays_one_box():
+    ring, axis = G._tcfa_box(((10.0, 178.5), (12.0, -178.0)), 120)
+    assert max(p[0] for p in ring) > 180.0
+    for pts in (ring, axis):
+        assert all(abs(b[0] - a[0]) < 10.0 for a, b in zip(pts, pts[1:]))
+
+
+def _jtwc_pair(monkeypatch, stwa, tcfa):
+    """JTWC's two feeds answered from text: the bulletin, and whatever sits
+    at the invest's alert address."""
+    asked = []
+    monkeypatch.setattr(G, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: stwa if "abpw" in url else "")
+
+    def _tcfa(url, timeout=20):
+        asked.append(url)
+        return tcfa
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", _tcfa)
+    return asked
+
+
+def _utc(*a):
+    from datetime import datetime, timezone
+    return datetime(*a, tzinfo=timezone.utc)
+
+
+def test_the_alert_the_bulletin_points_at_is_drawn(monkeypatch):
+    """99W, 2020-10-27: the bulletin rates it HIGH and cites WTPN21 PGTW
+    271100; that alert is fetched from the invest's own address and rides
+    beside the ring, tied to it."""
+    import test_jtwc_stwa as T
+    asked = _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    got = G.jtwc_areas(now=_utc(2020, 10, 27, 12))
+    assert asked == ["https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"]
+    assert len(got["alerts"]) == 1
+    al = got["alerts"][0]
+    area = got["areas"][0]
+    assert area["alert"] == al["key"] and al["area"] == area["key"]
+    assert al["header"] == "WTPN21 PGTW 271100"
+    assert (al["issued"], al["expires"]) == ("2020-10-27T11:00Z",
+                                             "2020-10-28T11:00Z")
+    assert (al["shape"], al["width_nm"]) == ("line", 130)
+    assert al["line"] == [[141.7, 15.7], [137.8, 16.1]]
+    assert al["center"] == [141.4, 15.8]
+    assert len(al["pts"]) == 27 and len(al["axis"]) == 13
+    assert al["summary"].startswith("FORMATION OF A SIGNIFICANT")
+    assert al["expiry"].startswith("THIS ALERT WILL BE REISSUED")
+
+
+def test_an_alert_past_its_own_time_is_not_drawn(monkeypatch):
+    import test_jtwc_stwa as T
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, T.TCFA_99W_2020)
+    assert G.jtwc_areas(now=_utc(2020, 11, 3, 12))["alerts"] == []
+
+
+def test_an_earlier_invests_alert_under_the_same_number_is_not_drawn(
+        monkeypatch):
+    """JTWC reuses 90-99 all season, and an alert's stamps have no month.
+    The file at 99W's address holding an alert from a DIFFERENT 99W -- an
+    older issue, or one somewhere else -- must not become this 99W's box."""
+    import test_jtwc_stwa as T
+    older = T.TCFA_99W_2020.replace("WTPN21 PGTW 271100",
+                                    "WTPN21 PGTW 151100")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, older)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "an alert older than the one the bulletin cites was drawn")
+    elsewhere = (T.TCFA_99W_2020
+                 .replace("15.7N 141.7E TO 16.1N 137.8E",
+                          "25.7N 161.7E TO 26.1N 157.8E")
+                 .replace("NEAR 15.8N 141.4E", "NEAR 25.8N 161.4E"))
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, elsewhere)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == [], (
+        "an alert for a disturbance 1,200 nm away was drawn")
+
+
+def test_a_cancelled_alert_is_not_drawn(monkeypatch):
+    import test_jtwc_stwa as T
+    cancel = T.TCFA_CANCEL_2021.replace("93S", "99W")
+    _jtwc_pair(monkeypatch, T.STWA_99W_2020, cancel)
+    assert G.jtwc_areas(now=_utc(2020, 10, 27, 12))["alerts"] == []
+
+
+def test_a_high_area_whose_paragraph_cites_no_alert_still_gets_its_box(
+        monkeypatch):
+    """HIGH means an alert is out, and a bulletin has shipped HIGH with the
+    alert only on its REF line and never in the paragraph. The alert is
+    still fetched and matched by time and place."""
+    import test_jtwc_stwa as T
+    uncited = T.STWA_99W_2020.replace(
+        " SEE REF B (WTPN21 PGTW 271100) FOR FURTHER DETAILS.", "")
+    assert "WTPN21" not in uncited.split("RMKS/")[1]
+    _jtwc_pair(monkeypatch, uncited, T.TCFA_99W_2020)
+    got = G.jtwc_areas(now=_utc(2020, 10, 27, 12))
+    assert len(got["alerts"]) == 1 and got["areas"][0]["tcfa"] == ""
+
+
+def test_the_box_right_click_brings_the_alert_ahead_of_the_bulletin(
+        monkeypatch):
+    urls = _text_stubs(monkeypatch, abpw=_BODY)
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa",
+                        lambda url, timeout=20: _BODY.replace(
+                            "WTNT34 KNHC", "WTPN21 PGTW"))
+    ask = {"id": "JTWC TCFA 99W", "name": "INVEST 99W", "agency": "JTWC",
+           "basin": "WP", "invest": True, "outlook": True, "lon": 141.4,
+           "tcfa_url": "https://www.metoc.navy.mil/jtwc/products/wp9920web.txt"}
+    assert [p["title"] for p in G.official_text(ask)] == [
+        "Formation Alert", "Significant Tropical Weather Advisory"]
+
+
+# ---------------------------------------------------------------------------
 # The payload
 # ---------------------------------------------------------------------------
 @pytest.fixture
@@ -944,6 +1290,14 @@ def payload(stubbed, monkeypatch):
                        "basin": "Atlantic"}],
             "points": [{"lon": -35.0, "lat": 15.0, "d2": 0, "d7": 0,
                         "basin": "Atlantic"}]})
+    # JTWC's outlook read for real, off a real bulletin -- never off JTWC's
+    # server in the middle of a test run
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: (T.ALERT_AND_CANCEL_2024 if "abpw" in url
+                                 else ""))
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
     monkeypatch.setattr(G, "env_tiles", lambda which=(), progress=None: [])
     return G.build_payload(env=False, decks=True)
 
@@ -976,7 +1330,7 @@ def test_the_payload_says_it_is_a_picker(payload):
     map you can read and not one you can pick from."""
     assert payload["meta"]["pick"] is True
     assert payload["meta"]["counts"] == {"storms": 2, "invests": 1,
-                                         "areas": 1}
+                                         "areas": 1, "jtwc": 2, "tcfa": 0}
 
 
 def test_bare_relief_is_asked_for_by_the_storm_page_only(payload):
@@ -999,6 +1353,14 @@ def test_invests_are_flagged_for_the_launcher(payload):
 
 def test_the_theme_rides_every_payload(payload):
     assert payload["theme"]["ramp"], "an emit without the suite's look"
+
+
+def test_jtwcs_outlook_rides_the_payload(payload):
+    """The JTWC basins' genesis layer ships beside NHC's."""
+    jt = payload["jtwc"]
+    assert [a["invest"] for a in jt["areas"]] == ["98W", "99W"]
+    assert "ABPW10" in jt["bulletins"]
+    assert "JTWC outlooks" in payload["meta"]["source"]
 
 
 # ---------------------------------------------------------------------------
@@ -1045,8 +1407,20 @@ def _run(html_path, script, width=1280, height=800):
         det:     ops.filter(o => o.op === 'stroke' &&
                                  o.stroke === 'rgba(200,215,235,.75)').length,
         cons:    ops.filter(o => o.op === 'stroke' && o.stroke === '#41E4FF').length,
+        // NHC's areas wash at .20 and JTWC's rings at .16, in the same
+        // three colors (and cyan for a subtropical ring)
         gtwo:    ops.filter(o => o.op === 'fill' &&
-                                 /rgba\\(255,(69|149|214)/.test(String(o.fill))).length,
+                                 /^rgba\\((255,69,0|255,149,0|255,214,64),\\.20\\)$/
+                                   .test(String(o.fill))).length,
+        // JTWC's alert box, and the line down its middle: its crimson, at
+        // each one's weight
+        tcfa:    ops.filter(o => o.op === 'stroke' && o.stroke === '#FF5C8A' &&
+                                 Math.abs(o.lw - 3.0) < 0.01).length,
+        tcfaAxis: ops.filter(o => o.op === 'stroke' && o.stroke === '#FF5C8A' &&
+                                  Math.abs(o.lw - 1.5) < 0.01).length,
+        jtwc:    ops.filter(o => o.op === 'fill' &&
+                                 /^rgba\\((255,69,0|255,149,0|255,214,64|0,229,255),\\.16\\)$/
+                                   .test(String(o.fill))).length,
         labels:  ops.filter(o => o.op === 'fillText').map(o => String(o.args[0])),
         dashed:  ops.filter(o => o.op === 'setLineDash' &&
                                  (o.args[0] || []).length).length,
@@ -1130,6 +1504,8 @@ def page(tmp_path_factory):
                       "64": [30, 25, None, 20]},
         }
 
+    # 99W's alert box, built the way the builder builds one
+    _box = G._tcfa_box(((15.0, 136.0), (16.0, 131.0)), 120)
     sst_tile = _field("Sea Surface Temperature (°C)", "sst", 0, 34,
                       [40, 90, 160])
     sst_tile["iso"] = _iso(range(0, 34, 2))
@@ -1148,12 +1524,71 @@ def page(tmp_path_factory):
                    _storm("AL972026", "INVEST", -25.0, 11.0, invest=True)],
         "gtwo": {"areas": [{"pts": [[-45.0, 5.0], [-35.0, 5.0], [-35.0, 9.0],
                                     [-45.0, 9.0]],
-                            "d2": 20, "d7": 70, "basin": "Atlantic",
-                            "area": "1"}],
+                            "d2": 20, "d7": 70, "r2": "low", "r7": "high",
+                            "basin": "Atlantic", "area": "1",
+                            "tkey": "Atlantic", "atcf": "AL"}],
                  "points": [{"lon": -50.0, "lat": 7.0, "d2": 0, "d7": 0,
-                             "basin": "Atlantic", "area": "1"}],
+                             "r2": "low", "r7": "high",
+                             "basin": "Atlantic", "area": "1",
+                             "tkey": "Atlantic", "atcf": "AL"}],
                  "lines": [{"pts": [[-50.0, 7.0], [-44.0, 6.5], [-40.0, 6.0]],
-                            "basin": "Atlantic", "area": "1"}]},
+                            "basin": "Atlantic", "area": "1"}],
+                 "text": {"Atlantic": {
+                     "product": "MIATWOAT", "basin": "Atlantic",
+                     "office": ["NWS National Hurricane Center Miami FL"],
+                     "issued_local": "200 PM EDT Fri Aug 28 2026",
+                     "issued": "2026-08-28T18:00Z",
+                     "scope": "For the North Atlantic",
+                     "forecaster": "Beven",
+                     "areas": {"1": {
+                         "title": "Central Tropical Atlantic",
+                         "body": ("A tropical wave is producing a broad area "
+                                  "of\nshowers and <thunderstorms>.\n"
+                                  "* Formation chance through 48 hours"
+                                  "...low...20 percent.\n"
+                                  "* Formation chance through 7 days"
+                                  "...high...70 percent.")}}}}},
+        "jtwc": {"areas": [{
+                     "key": "ABPW10 1.B.(2)", "bulletin": "ABPW10",
+                     "para": "1.B.(2)", "region": "Western North Pacific",
+                     "basin": "WP", "invest": "99W", "kind": "tropical",
+                     "lon": 135.0, "lat": 15.0, "placed": "current",
+                     "potential": "HIGH", "trend": "upgraded",
+                     "tcfa": "WTPN21 PGTW 281530",
+                     "pts": G._nm_ring(135.0, 15.0, G.JTWC_RING_NM),
+                     "text": ("AN AREA OF CONVECTION (INVEST 99W) HAS "
+                              "PERSISTED NEAR 15.0N\n135.0E. THE POTENTIAL "
+                              "FOR THE DEVELOPMENT OF A SIGNIFICANT\n"
+                              "TROPICAL CYCLONE WITHIN THE NEXT 24 HOURS IS "
+                              "UPGRADED TO HIGH."),
+                     "alert": "ABPW10 1.B.(2) TCFA"}],
+                 "alerts": [{
+                     "key": "ABPW10 1.B.(2) TCFA", "area": "ABPW10 1.B.(2)",
+                     "invest": "99W", "region": "Western North Pacific",
+                     "basin": "WP", "bulletin": "ABPW10",
+                     "header": "WTPN21 PGTW 281530",
+                     "issued": "2026-08-28T15:30Z",
+                     "expires": "2026-08-29T15:30Z",
+                     "reissued": False, "corrected": False,
+                     "shape": "line", "width_nm": 120,
+                     "line": [[136.0, 15.0], [131.0, 16.0]], "point": [],
+                     "center": [135.0, 15.0],
+                     "motion": "MOVING WESTWARD AT 10 KNOTS",
+                     "winds": "20 TO 25 KNOTS", "window": "12 TO 24 HOURS",
+                     "pts": _box[0], "axis": _box[1],
+                     "summary": ("FORMATION OF A SIGNIFICANT TROPICAL CYCLONE "
+                                 "IS POSSIBLE WITHIN\n120 NM EITHER SIDE OF A "
+                                 "LINE FROM 15.0N 136.0E TO 16.0N 131.0E\n"
+                                 "WITHIN THE NEXT 12 TO 24 HOURS."),
+                     "expiry": ("THIS ALERT WILL BE REISSUED, UPGRADED TO "
+                                "WARNING OR CANCELLED BY\n291530Z."),
+                     "url": ("https://www.metoc.navy.mil/jtwc/products/"
+                             "wp9926web.txt")}],
+                 "bulletins": {"ABPW10": {
+                     "header": "ABPW10 PGTW 281530",
+                     "issued": "2026-08-28T15:30Z",
+                     "valid": ["2026-08-28T15:30Z", "2026-08-29T06:00Z"],
+                     "reissued": True, "corrected": False}}},
     }
     out = tmp_path_factory.mktemp("sg") / "storm_globe.html"
     return fb_meso_web.write_viewer(pay, str(out))
@@ -1643,6 +2078,345 @@ def test_right_clicking_a_system_asks_for_the_agencys_words(page):
         "the request has to carry what the fetch needs: %r" % (first,))
     assert got["second"] is None, "the request was handed over twice"
     assert "asking" in got["hud"], got["hud"]
+
+
+# ---------------------------------------------------------------------------
+# The outlook areas are things with words behind them
+# ---------------------------------------------------------------------------
+# JS shared by the tests below: frame one area so its middle is the middle
+# of the canvas, then point at it.
+_AIM_NHC = "r.window.FB_AIM(-45, -35, 5, 9);"      # the fixture's area 1
+_AIM_JTWC = "r.window.FB_AIM(130, 140, 10, 20);"   # 99W's ring
+_POINT = """
+      const cv = r.el('cv');
+      function at(ev, x, y, extra) {
+        cv.dispatch(ev, Object.assign({clientX: x, clientY: y,
+                                       preventDefault: function () {}},
+                                      extra || {}));
+      }
+"""
+
+
+def test_the_jtwc_rings_draw_and_switch(page):
+    """JTWC's suspect areas are drawn where the bulletin put them, and the
+    rack's switch takes them off -- a switch the census cannot see move is
+    a switch that does nothing."""
+    got = _run(page, """
+      reset(); %s
+      const on = census().jtwc;
+      reset(); r.window.FB_LAYER('jtwc', false);
+      const off = census().jtwc;
+      r.window.FB_LAYER('jtwc', true);
+      console.log(JSON.stringify({on: on, off: off,
+                                  rack: r.el('lay').innerHTML}));
+    """ % _AIM_JTWC)
+    assert got["on"] >= 1, "the JTWC ring was not drawn"
+    assert got["off"] == 0, "the ring outlived its switch"
+    assert "JTWC outlook" in got["rack"] and "NHC outlook" in got["rack"]
+
+
+def test_hovering_an_nhc_area_names_it_without_losing_the_readout(page):
+    """The areas are large, so the SST under the pointer is still the
+    reading: the area rides on the END of the line, with its odds and the
+    click that reads it."""
+    got = _run(page, _POINT + """
+      %s
+      at('mousemove', 640, 400);
+      console.log(JSON.stringify({hud: r.el('hud').textContent,
+                                  cursor: cv.style.cursor}));
+    """ % _AIM_NHC)
+    assert "NHC outlook area 1" in got["hud"], got["hud"]
+    assert "7 day 70% high" in got["hud"], got["hud"]
+    assert "click to read it" in got["hud"], got["hud"]
+    assert got["hud"].index("NHC outlook") > 5, (
+        "the area replaced the field readout instead of riding after it")
+    assert got["cursor"] == "pointer"
+
+
+def test_clicking_an_nhc_area_opens_what_nhc_wrote(page):
+    """THE ASK. Click the area NHC circled and read the paragraph NHC wrote
+    about it -- from the same issue as the shape, under NHC's name and the
+    issue time. The click is a READ: it must not re-aim the rows or drop
+    the storm being worked."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      const card = r.window.FB_GENESIS_CARD();
+      console.log(JSON.stringify({
+        card: card, shown: r.el('gcard').style.display,
+        point: r.window.FB_TAKE_POINT(), pick: r.window.FB_TAKE_PICK(),
+        hud: r.el('hud').textContent}));
+    """ % _AIM_NHC)
+    card = got["card"]
+    assert card, "no card opened on the area"
+    assert card["keys"][0].startswith("NHC|Atlantic|1|"), card["keys"]
+    html = card["html"]
+    assert "Tropical Weather Outlook" in html
+    assert "Central Tropical Atlantic" in html
+    assert "A tropical wave is producing a broad area of showers" in html, (
+        "the teletype line breaks were not taken out of the prose")
+    assert "Formation chance through 7 days...high...70 percent." in html
+    assert "200 PM EDT Fri Aug 28 2026" in html and "Beven" in html
+    assert got["shown"] == "block"
+    assert got["point"] is None and got["pick"] is None, (
+        "reading an area re-aimed the rows")
+    assert "reading NHC outlook area 1" in got["hud"], got["hud"]
+
+
+def test_the_card_shows_the_offices_words_escaped(page):
+    """Verbatim means as TEXT: a "<" in a product must not become markup."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD().html));
+    """ % _AIM_NHC)
+    assert "&lt;thunderstorms&gt;" in got and "<thunderstorms>" not in got
+
+
+def test_clicking_a_jtwc_ring_opens_the_bulletin_paragraph(page):
+    got = _run(page, _POINT + """
+      %s
+      at('mousemove', 640, 400);
+      const hud = r.el('hud').textContent;
+      at('click', 640, 400);
+      console.log(JSON.stringify({hud: hud,
+                                  card: r.window.FB_GENESIS_CARD()}));
+    """ % _AIM_JTWC)
+    assert "JTWC INVEST 99W" in got["hud"] and "HIGH within 24 h" in got["hud"]
+    card = got["card"]
+    assert card and card["keys"][0].startswith("JTWC|ABPW10 1.B.(2)|")
+    html = card["html"]
+    assert "Significant Tropical Weather Advisory" in html
+    assert "INVEST 99W" in html and "Western North Pacific" in html
+    assert ">HIGH<" in html and "upgraded" in html
+    assert "Formation Alert out" in html and "WTPN21 PGTW 281530" in html
+    assert ("AN AREA OF CONVECTION (INVEST 99W) HAS PERSISTED NEAR 15.0N "
+            "135.0E.") in html
+    assert "ABPW10 PGTW 281530" in html and "reissued" in html
+    assert "paragraph 1.B.(2)" in html
+
+
+def test_the_open_card_lights_the_shape_it_is_about(page):
+    got = _run(page, _POINT + """
+      %s
+      reset(); r.window.FB_DRAW();
+      function lit() {
+        return r.ops('cv').filter(o => o.op === 'stroke' &&
+                                       o.stroke === 'rgba(255,255,255,.9)' &&
+                                       Math.abs(o.lw - 4.4) < 0.01).length;
+      }
+      const before = lit();
+      reset(); at('click', 640, 400);
+      const open = lit();
+      reset(); r.fire('keydown', {key: 'Escape'});
+      const shut = lit();
+      console.log(JSON.stringify({before: before, open: open, shut: shut,
+                                  card: r.window.FB_GENESIS_CARD()}));
+    """ % _AIM_NHC)
+    assert got["before"] == 0
+    assert got["open"] >= 1, "the area its card is about did not light up"
+    assert got["card"] is None, "Esc did not put the card away"
+    assert got["shut"] == 0
+
+
+def test_a_click_on_open_water_puts_the_card_away(page):
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      const opened = !!r.window.FB_GENESIS_CARD();
+      at('click', 640, 90);          // north of the area, still on the disc
+      console.log(JSON.stringify({opened: opened,
+                                  card: r.window.FB_GENESIS_CARD(),
+                                  point: r.window.FB_TAKE_POINT()}));
+    """ % _AIM_NHC)
+    assert got["opened"]
+    assert got["card"] is None
+    assert got["point"], "the open-water click stopped aiming the rows"
+
+
+def test_right_clicking_an_outlook_area_asks_for_the_whole_outlook(page):
+    """The card is the paragraph from the issue that drew the shape; the
+    right-click is the office's WHOLE product, fetched now, through the
+    same window a storm's discussion opens in."""
+    got = _run(page, _POINT + """
+      %s
+      at('contextmenu', 640, 400);
+      const nhc = r.window.FB_TAKE_TEXT();
+      %s
+      at('contextmenu', 640, 400);
+      const jtwc = r.window.FB_TAKE_TEXT();
+      console.log(JSON.stringify({nhc: nhc, jtwc: jtwc,
+                                  again: r.window.FB_TAKE_TEXT()}));
+    """ % (_AIM_NHC, _AIM_JTWC))
+    nhc, jtwc = got["nhc"], got["jtwc"]
+    assert nhc["agency"] == "NHC" and nhc["basin"] == "AL"
+    assert nhc["invest"] is True and nhc["outlook"] is True
+    assert nhc["name"] == "Central Tropical Atlantic" and nhc["id"]
+    assert jtwc["agency"] == "JTWC" and jtwc["basin"] == "WP"
+    assert jtwc["invest"] is True and jtwc["lon"] == 135.0
+    assert jtwc["name"] == "INVEST 99W"
+    assert got["again"] is None, "the request was handed over twice"
+
+
+def test_the_whole_outlook_request_fetches_the_basins_outlook(monkeypatch):
+    """What the page sends for an area is exactly an invest-shaped ask, and
+    official_text answers it with the right basin's outlook."""
+    urls = _text_stubs(monkeypatch, two=_BODY, abpw=_BODY)
+    nhc = {"id": "NHC area 2", "name": "Southwest of Southwestern Mexico",
+           "agency": "NHC", "basin": "EP", "invest": True, "outlook": True}
+    assert [p["title"] for p in G.official_text(nhc)] == [
+        "Tropical Weather Outlook"]
+    assert any("MIATWOEP" in u for u in urls), urls
+    jt = {"id": "JTWC 1.B.(2)", "name": "INVEST 99W", "agency": "JTWC",
+          "basin": "WP", "invest": True, "outlook": True, "lon": 135.0}
+    assert [p["title"] for p in G.official_text(jt)] == [
+        "Significant Tropical Weather Advisory"]
+
+
+def test_a_rebuild_keeps_the_card_and_a_new_outlook_closes_it(page):
+    """The card is rebuilt from the payload by key. The same outlook landing
+    again (the twenty-minute rebuild) keeps it open; a NEW issue closes it,
+    because a newer outlook's area 1 may be another disturbance."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      r.window.FB_LOAD(JSON.parse(JSON.stringify(d)));
+      const same = r.window.FB_GENESIS_CARD();
+      d.gtwo.text.Atlantic.issued = "2026-08-29T00:00Z";
+      r.window.FB_LOAD(d);
+      console.log(JSON.stringify({same: same,
+                                  newer: r.window.FB_GENESIS_CARD(),
+                                  shown: r.el('gcard').style.display}));
+    """ % _AIM_NHC)
+    assert got["same"], "a rebuild of the same outlook closed the card"
+    assert got["newer"] is None, "a new outlook left an old paragraph open"
+    assert got["shown"] == "none"
+
+
+def test_an_area_whose_words_did_not_come_says_so(page):
+    """No paragraph under the number: the card shows the odds the shape
+    itself carries and says the words did not come -- it does not borrow
+    another area's."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      d.gtwo.areas[0].tkey = ""; d.gtwo.points[0].tkey = "";
+      r.window.FB_LOAD(d);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD().html));
+    """ % _AIM_NHC)
+    assert "did not come with this area" in got
+    assert "70%" in got and "Central Tropical Atlantic" not in got
+
+
+def test_a_switched_off_outlook_cannot_be_clicked(page):
+    """Only what is drawn answers the pointer."""
+    got = _run(page, _POINT + """
+      r.window.FB_LAYER('gtwo', false);
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD()));
+    """ % _AIM_NHC)
+    assert got is None
+
+
+def test_an_older_payloads_area_still_asks_the_right_office(page):
+    """A payload built before the areas carried `atcf` must not send an
+    Atlantic area's right-click to JTWC by way of its id."""
+    got = _run(page, _POINT + """
+      const d = JSON.parse(r.doc.getElementById('fb-data').textContent);
+      delete d.gtwo.areas[0].atcf; delete d.gtwo.points[0].atcf;
+      r.window.FB_LOAD(d);
+      %s
+      at('contextmenu', 640, 400);
+      console.log(JSON.stringify(r.window.FB_TAKE_TEXT()));
+    """ % _AIM_NHC)
+    assert got["basin"] == "AL" and got["agency"] == "NHC", got
+
+
+_AIM_BOX_WEST = "r.window.FB_AIM(131, 133, 14.8, 16.8);"   # in the box, off 99W's ring
+
+
+def test_the_formation_alert_box_draws_and_switches(page):
+    got = _run(page, """
+      reset(); r.window.FB_AIM(128, 140, 9, 22);
+      const c = census();
+      reset(); r.window.FB_LAYER('tcfa', false);
+      const c2 = census();
+      r.window.FB_LAYER('tcfa', true);
+      console.log(JSON.stringify({on: [c.tcfa, c.tcfaAxis],
+                                  off: [c2.tcfa, c2.tcfaAxis],
+                                  rack: r.el('lay').innerHTML}));
+    """)
+    assert got["on"][0] >= 1, "the alert box was not drawn"
+    assert got["on"][1] >= 1, "the line down its middle was not drawn"
+    assert got["off"] == [0, 0], "the box outlived its switch"
+    assert "JTWC alerts" in got["rack"]
+
+
+def test_hovering_the_box_names_the_alert(page):
+    got = _run(page, _POINT + """
+      %s
+      at('mousemove', 640, 400);
+      console.log(JSON.stringify(r.el('hud').textContent));
+    """ % _AIM_BOX_WEST)
+    assert "JTWC formation alert" in got and "INVEST 99W" in got, got
+    assert "runs to 291530Z" in got, got
+
+
+def test_clicking_in_the_box_reads_the_alert_and_then_its_invest(page):
+    """The alert's statement is the box; JTWC's discussion of the invest is
+    in the bulletin. A click anywhere in the box reads both -- the alert
+    first, because the box is what was clicked."""
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD()));
+    """ % _AIM_BOX_WEST)
+    assert got, "no card opened in the box"
+    keys = got["keys"]
+    assert len(keys) == 2, keys
+    assert keys[0].startswith("TCFA|ABPW10 1.B.(2) TCFA|"), keys
+    assert keys[1].startswith("JTWC|ABPW10 1.B.(2)|"), keys
+    html = got["html"]
+    assert html.index("Tropical Cyclone Formation Alert") < html.index(
+        "Significant Tropical Weather Advisory")
+    assert ("FORMATION OF A SIGNIFICANT TROPICAL CYCLONE IS POSSIBLE WITHIN "
+            "120 NM EITHER SIDE OF A LINE FROM 15.0N 136.0E TO 16.0N 131.0E")\
+        in html
+    assert "reissued, upgraded or canceled by 291530Z" in html
+    assert "WTPN21 PGTW 281530" in html
+
+
+def test_a_click_on_the_ring_inside_the_box_still_opens_on_the_ring(page):
+    got = _run(page, _POINT + """
+      %s
+      at('click', 640, 400);
+      console.log(JSON.stringify(r.window.FB_GENESIS_CARD().keys));
+    """ % _AIM_JTWC)
+    assert got[0].startswith("JTWC|ABPW10 1.B.(2)|"), got
+    assert any(k.startswith("TCFA|") for k in got), (
+        "the ring sits inside its alert box, and the card left the box out")
+
+
+def test_right_clicking_the_box_asks_for_the_alert_itself(page):
+    got = _run(page, _POINT + """
+      %s
+      at('contextmenu', 640, 400);
+      const box = r.window.FB_TAKE_TEXT();
+      %s
+      at('contextmenu', 640, 400);
+      const ring = r.window.FB_TAKE_TEXT();
+      console.log(JSON.stringify({box: box, ring: ring}));
+    """ % (_AIM_BOX_WEST, _AIM_JTWC))
+    url = "https://www.metoc.navy.mil/jtwc/products/wp9926web.txt"
+    for which in ("box", "ring"):
+        ask = got[which]
+        assert ask["tcfa_url"] == url, (which, ask)
+        assert ask["agency"] == "JTWC" and ask["basin"] == "WP", ask
+        assert ask["invest"] is True and ask["lon"] == 135.0, ask
+    assert got["box"]["id"] == "JTWC TCFA 99W"
 
 
 def test_a_layer_with_options_wears_a_gear(page):

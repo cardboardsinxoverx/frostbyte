@@ -35,7 +35,11 @@ Nothing in this file re-derives science that already exists in the suite:
                            fills the drawn spaghetti maps give their dots
   * the cone               NHC's own GIS polygon when the storm has one
   * genesis areas          NHC's gtwo_shapefiles.zip, the same source
-                           tropical_outlook_atl reads (all basins here)
+                           tropical_outlook_atl reads (all basins here),
+                           with the outlook's own words for each area out
+                           of the same zip
+  * JTWC suspect areas     fb_jtwc_stwa, the ABPW10/ABIO10 reader the West
+                           Pacific outlook chart draws its rings from
   * deep-layer shear       tropical_shear_atl.fetch_gfs_shear on a world
                            extent, binned on tc_diagnostics._SHEAR_BINS —
                            the identical favorability ladder the per-storm
@@ -49,7 +53,12 @@ What the page gets
     payload["storms"]   one entry per live system: where it is, what it is,
                         its history, its official forecast, its cone, its
                         guidance members, its 34/50/64 kt wind radii
-    payload["gtwo"]     NHC genesis areas (2-day and 7-day) and 0% points
+    payload["gtwo"]     NHC genesis areas (2-day and 7-day) and 0% points,
+                        and under "text" what the outlook SAYS about each
+                        numbered area -- the page shows it on a click
+    payload["jtwc"]     JTWC's suspect areas (LOW/MEDIUM/HIGH, 24 h) as
+                        rings, each with its bulletin paragraph, and under
+                        "alerts" the Formation Alert box on any HIGH one
     payload["tiles"]    the environment fills, each tagged `layer` so the
                         viewer paints ONE of them and the toggles switch
     payload["meta"]     title/source/valid, the terrain base, and the flag
@@ -71,6 +80,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+import fb_jtwc_stwa
 import fb_meso_web
 import fb_web_assets
 
@@ -1658,8 +1668,8 @@ _TWO_URL = {
 # bulletin's box it falls in. The first cut served ABPW10 to everything,
 # which handed a Bay of Bengal invest a West Pacific bulletin that does not
 # mention it.
-_ABPW_URL = "https://www.metoc.navy.mil/jtwc/products/abpwweb.txt"
-_ABIO_URL = "https://www.metoc.navy.mil/jtwc/products/abioweb.txt"
+_ABPW_URL = fb_jtwc_stwa.URLS["ABPW10"]
+_ABIO_URL = fb_jtwc_stwa.URLS["ABIO10"]
 
 
 def jtwc_outlook_url(basin, lon=None):
@@ -1692,18 +1702,12 @@ def _clean_product(text):
 
 def _fetch_jtwc_outlook(url, timeout=20):
     """JTWC's Significant Tropical Weather Advisory — the JTWC-basin twin of
-    NHC's outlook, and the only prose that covers a bare invest. Same
-    bulletin family tropical_outlook_wpac parses its disturbance rings
-    from."""
-    import requests
-    try:
-        r = requests.get(url, headers=_HDRS, verify=False, timeout=timeout)
-        if r.status_code == 200 and "SIGNIFICANT TROPICAL" in r.text.upper():
-            return r.text
-    except Exception as e:                                     # noqa: BLE001
-        logger.info("storm globe: %s unavailable (%s)",
-                    url.rsplit("/", 1)[-1], e)
-    return ""
+    NHC's outlook, and the only prose that covers a bare invest. The same
+    bulletin the suspect-area rings are read from (fb_jtwc_stwa), fetched
+    by the same function."""
+    which = next((k for k, u in fb_jtwc_stwa.URLS.items() if u == url),
+                 "ABPW10")
+    return fb_jtwc_stwa.fetch(which, timeout=timeout)
 
 
 def official_text(storm, timeout=20):
@@ -1771,6 +1775,12 @@ def official_text(storm, timeout=20):
             except Exception as e:                             # noqa: BLE001
                 logger.info("storm globe: %s warning failed (%s)", sid, e)
 
+    # A Formation Alert box asks for the alert itself, ahead of the outlook
+    # that points at it.
+    if storm.get("tcfa_url"):
+        _add("Formation Alert", _fetch_jtwc_tcfa(storm["tcfa_url"], timeout),
+             "JTWC")
+
     # The basin outlook: the whole answer for an invest, and a useful last
     # resort for a named system whose own products did not come back.
     if not out or storm.get("invest"):
@@ -1792,6 +1802,130 @@ def official_text(storm, timeout=20):
 # ---------------------------------------------------------------------------
 # WHERE NOTHING IS SPINNING YET
 # ---------------------------------------------------------------------------
+# Which basin a TWO text is, by the product it names. The zip calls its text
+# files two_atl_text / two_pac_text, and the DBF calls the same basins
+# "Atlantic" and "Pacific" -- the product id is the one name all three share.
+_TWO_BASIN = {"MIATWOAT": "Atlantic", "MIATWOEP": "Pacific",
+              "HFOTWOCP": "Central Pacific"}
+# The zones NHC and CPHC stamp an outlook in, as hours from UTC.
+_TZ_H = {"EDT": -4, "EST": -5, "AST": -4, "CDT": -5, "CST": -6, "MDT": -6,
+         "MST": -7, "PDT": -7, "PST": -8, "HDT": -9, "HST": -10,
+         "UTC": 0, "GMT": 0}
+_MON = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+     "Nov", "Dec"), start=1)}
+
+
+def _rtf_plain(text):
+    """The zip names its outlook text .rtf and ships plain text. If a real
+    RTF ever turns up under that name, strip it to its words rather than
+    showing control codes."""
+    t = text or ""
+    if not t.lstrip().startswith("{\\rtf"):
+        return t
+    t = re.sub(r"\\pard?\b ?", "\n", t)
+    t = re.sub(r"\\'[0-9a-fA-F]{2}", "", t)
+    t = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", t)
+    return re.sub(r"[{}]", "", t)
+
+
+def outlook_paragraphs(text):
+    """What a Tropical Weather Outlook SAYS about each numbered area.
+
+    NHC's graphical outlook draws an area and gives it a number; the text
+    outlook says what it is ("An area of low pressure could form well
+    offshore of southwestern Mexico...") under the same number. The copy of
+    the text inside gtwo_shapefiles.zip is the only one that NUMBERS its
+    paragraphs -- the web page's copy drops the "1." -- and it is from the
+    same issuance as the polygons beside it, so the words can be tied to
+    the shape they describe with no guessing and no race against a newer
+    outlook.
+
+    Returns {"product", "basin", "office": [lines], "issued_local",
+    "issued" (ISO UTC or ""), "scope", "forecaster",
+    "areas": {"1": {"title", "body"}}} -- body verbatim, NHC's own line
+    breaks, formation-chance bullets included.
+    """
+    t = _rtf_plain(text).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in t.split("\n")]
+    out = {"product": "", "basin": "", "office": [], "issued_local": "",
+           "issued": "", "scope": "", "forecaster": "", "areas": {}}
+    m = re.search(r"\b(MIATWO(?:AT|EP)|HFOTWOCP)\b", t[:400])
+    if m:
+        out["product"] = m.group(1)
+        out["basin"] = _TWO_BASIN[m.group(1)]
+    title_at = next((i for i, ln in enumerate(lines)
+                     if re.match(r"^\s*(?:Special )?Tropical Weather Outlook\s*$",
+                                 ln, re.I)), None)
+    time_re = re.compile(r"^\s*(\d{3,4})\s+(AM|PM)\s+([A-Z]{2,4})\s+[A-Za-z]{3}"
+                         r"\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})\s*$")
+    start = 0
+    if title_at is not None:
+        for i in range(title_at + 1, min(len(lines), title_at + 8)):
+            tm = time_re.match(lines[i])
+            if tm:
+                out["office"] = [ln.strip() for ln in lines[title_at + 1:i]
+                                 if ln.strip()]
+                out["issued_local"] = lines[i].strip()
+                out["issued"] = _local_to_iso(*tm.groups())
+                start = i + 1
+                break
+    heading = re.compile(r"^\s*(\d{1,2})\.\s+(.{1,90}?):\s*(.*)$")
+    i = start
+    while i < len(lines):
+        ln = lines[i]
+        if not out["scope"] and re.match(r"^\s*For the .+:\s*$", ln):
+            out["scope"] = ln.strip().rstrip(":")
+        fm = re.match(r"^\s*Forecasters?\s+(.+?)\s*$", ln)
+        if fm:
+            out["forecaster"] = fm.group(1)
+        hm = heading.match(ln)
+        if not hm:
+            i += 1
+            continue
+        body = [hm.group(3).strip()] if hm.group(3).strip() else []
+        i += 1
+        while i < len(lines):
+            nxt = lines[i]
+            if heading.match(nxt) or re.match(r"^\s*(\$\$|&&|Forecasters?\b)", nxt):
+                break
+            if not nxt.strip():
+                if body:
+                    break
+                i += 1
+                continue
+            body.append(nxt.strip())
+            i += 1
+        out["areas"][hm.group(1)] = {"title": hm.group(2).strip(),
+                                     "body": "\n".join(body)}
+    return out
+
+
+def _local_to_iso(hhmm, ampm, zone, mon, day, year):
+    """'1100', 'AM', 'PDT', 'Sep', '16', '2026' -> '2026-09-16T18:00Z', or
+    '' when the zone or month is not one this knows."""
+    off = _TZ_H.get(zone.upper())
+    month = _MON.get(mon[:1].upper() + mon[1:3].lower())
+    if off is None or month is None:
+        return ""
+    h, mi = int(hhmm[:-2]), int(hhmm[-2:])
+    if ampm.upper() == "PM" and h != 12:
+        h += 12
+    if ampm.upper() == "AM" and h == 12:
+        h = 0
+    try:
+        loc = datetime(int(year), month, int(day), h, mi)
+    except ValueError:
+        return ""
+    return (loc - timedelta(hours=off)).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _risk_word(v):
+    """The DBF's RISK2DAY/RISK7DAY in the outlook's own words."""
+    w = str(v or "").strip()
+    return "near zero" if w.lower() == "nearzero" else w.lower()
+
+
 def genesis_areas(timeout=25):
     """NHC's graphical outlook: the genesis areas and the 0% points.
 
@@ -1813,8 +1947,8 @@ def genesis_areas(timeout=25):
         import shapefile                                   # pyshp
     except Exception:                                          # noqa: BLE001
         logger.info("storm globe: pyshp missing; genesis areas skipped")
-        return {"areas": [], "points": [], "lines": []}
-    out = {"areas": [], "points": [], "lines": []}
+        return {"areas": [], "points": [], "lines": [], "text": {}}
+    out = {"areas": [], "points": [], "lines": [], "text": {}}
     try:
         r = requests.get("https://www.nhc.noaa.gov/xgtwo/gtwo_shapefiles.zip",
                          headers=_HDRS, timeout=timeout)
@@ -1869,6 +2003,10 @@ def genesis_areas(timeout=25):
                                     for x, y in ring],
                             "d2": _pct(rec, "PROB2DAY"),
                             "d7": _pct(rec, "PROB7DAY"),
+                            "r2": _risk_word(rec[fields.index("RISK2DAY")]
+                                             if "RISK2DAY" in fields else ""),
+                            "r7": _risk_word(rec[fields.index("RISK7DAY")]
+                                             if "RISK7DAY" in fields else ""),
                             "basin": bsn,
                             "area": _area_id(rec),
                         })
@@ -1890,6 +2028,10 @@ def genesis_areas(timeout=25):
                     out["points"].append({
                         "lon": round(float(x), 2), "lat": round(float(y), 2),
                         "d2": _p("PROB2DAY"), "d7": _p("PROB7DAY"),
+                        "r2": _risk_word(rec[fields.index("RISK2DAY")]
+                                         if "RISK2DAY" in fields else ""),
+                        "r7": _risk_word(rec[fields.index("RISK7DAY")]
+                                         if "RISK7DAY" in fields else ""),
                         "basin": (str(rec[fields.index("BASIN")]).strip()
                                   if "BASIN" in fields else ""),
                         "area": (str(rec[fields.index("AREA")]).strip()
@@ -1936,9 +2078,315 @@ def genesis_areas(timeout=25):
                         "pts": [[round(x, 2), round(y, 2)] for x, y in pts],
                         "area": aid, "basin": bsn,
                     })
+            # WHAT THE OUTLOOK SAYS about each area, from the same zip.
+            # One text per basin; the file name carries the issuance stamp
+            # the shapes carry, and the product id says which basin it is.
+            for n in names:
+                if not re.match(r"two_\w+_text_", os.path.basename(n)):
+                    continue
+                try:
+                    txt = zf.read(n).decode("utf-8", "replace")
+                except Exception:                              # noqa: BLE001
+                    continue
+                par = outlook_paragraphs(txt)
+                key = par["basin"] or (
+                    "Atlantic" if "_atl_" in n else
+                    "Central Pacific" if "_cp" in n else
+                    "Pacific" if "_pac_" in n else "")
+                if not key:
+                    continue
+                if not par["issued"]:
+                    st = re.search(r"_(\d{12})\.", n)
+                    if st:
+                        v = st.group(1)
+                        par["issued"] = (f"{v[:4]}-{v[4:6]}-{v[6:8]}T"
+                                         f"{v[8:10]}:{v[10:12]}Z")
+                par["basin"] = key
+                out["text"][key] = par
     except Exception as e:                                     # noqa: BLE001
         logger.warning("storm globe: genesis outlook unavailable (%s: %s)",
                        type(e).__name__, e)
+    _tie_words_to_shapes(out)
+    return out
+
+
+def _tie_words_to_shapes(gt):
+    """Stamp every area and X with where its words are and which office's
+    outlook covers it, so the page needs no rule of its own for either.
+
+    `tkey` names the entry in gt["text"] whose numbered paragraph IS this
+    area -- matched on basin AND number, because NHC numbers per basin and
+    "1" is a Gulf low and a Mexican one on the same day. No paragraph under
+    that number means no tkey: the page says the words did not come with
+    the shapes rather than borrowing another basin's paragraph 1.
+
+    `atcf` is the basin code a right-click asks the outlook of: AL for the
+    Atlantic, and for the Pacific CP west of 140W (CPHC's water) and EP
+    east of it.
+    """
+    lut = {k.lower(): k for k in gt.get("text", {})}
+    for shape in list(gt.get("areas", [])) + list(gt.get("points", [])):
+        key = lut.get(str(shape.get("basin") or "").lower())
+        shape["tkey"] = (key if key and str(shape.get("area") or "")
+                         in gt["text"][key]["areas"] else "")
+        if "lon" in shape:
+            lon = shape["lon"]
+        else:
+            xs = [p[0] for p in shape.get("pts") or []]
+            lon = sum(xs) / len(xs) if xs else 0.0
+        b = str(shape.get("basin") or "").lower()
+        shape["atcf"] = ("AL" if "atlantic" in b else
+                         "CP" if ("central" in b or lon < -140.0) else "EP")
+
+
+# JTWC's ring. The bulletin gives a POINT and a 24 h rating and never a
+# size, so the ring is a symbol, not a claim about extent -- and it is the
+# West Pacific outlook chart's own symbol, 2.3 degrees about the position
+# (tropical_outlook_wpac draws Circle(radius=2.3)), so the chart and the
+# globe draw the same circle around the same invest.
+JTWC_RING_NM = 2.3 * 60.0
+
+
+def _nm_ring(lon, lat, nm, n=48):
+    """A true circle `nm` nautical miles about a point, as a closed ring.
+
+    Longitudes run CONTINUOUSLY about the center rather than folding at
+    +/-180: a ring round an invest at 178E crosses the date line, and a
+    ring folded there is two slivers the viewer would fill as one polygon
+    spanning the planet."""
+    d = nm / 3440.065
+    la1, lo1 = math.radians(lat), math.radians(lon)
+    ring = []
+    for k in range(n + 1):
+        b = 2.0 * math.pi * k / n
+        la2 = math.asin(math.sin(la1) * math.cos(d)
+                        + math.cos(la1) * math.sin(d) * math.cos(b))
+        lo2 = lo1 + math.atan2(math.sin(b) * math.sin(d) * math.cos(la1),
+                               math.cos(d) - math.sin(la1) * math.sin(la2))
+        ring.append([round(math.degrees(lo2), 3),
+                     round(math.degrees(la2), 3)])
+    return ring
+
+
+def _iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%MZ") if dt else ""
+
+
+# ---- the Formation Alert's box ----------------------------------------------
+def _bearing(lat1, lon1, lat2, lon2):
+    """Initial great-circle bearing, degrees clockwise from north."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = (math.cos(p1) * math.sin(p2)
+         - math.sin(p1) * math.cos(p2) * math.cos(dl))
+    return math.degrees(math.atan2(y, x))
+
+
+def _destination(lat, lon, bearing, nm):
+    """The point `nm` nautical miles from (lat, lon) along `bearing`."""
+    d = nm / 3440.065
+    p1, l1, b = math.radians(lat), math.radians(lon), math.radians(bearing)
+    p2 = math.asin(math.sin(p1) * math.cos(d)
+                   + math.cos(p1) * math.sin(d) * math.cos(b))
+    l2 = l1 + math.atan2(math.sin(b) * math.sin(d) * math.cos(p1),
+                         math.cos(d) - math.sin(p1) * math.sin(p2))
+    return math.degrees(p2), math.degrees(l2)
+
+
+def _along(a, b, f):
+    """The point a fraction `f` of the way from a to b on the great circle."""
+    p1, l1 = math.radians(a[0]), math.radians(a[1])
+    p2, l2 = math.radians(b[0]), math.radians(b[1])
+    v1 = (math.cos(p1) * math.cos(l1), math.cos(p1) * math.sin(l1),
+          math.sin(p1))
+    v2 = (math.cos(p2) * math.cos(l2), math.cos(p2) * math.sin(l2),
+          math.sin(p2))
+    om = math.acos(max(-1.0, min(1.0, sum(x * y for x, y in zip(v1, v2)))))
+    if om < 1e-9:
+        return a
+    k1, k2 = math.sin((1 - f) * om) / math.sin(om), math.sin(f * om) / math.sin(om)
+    x, y, z = (k1 * u + k2 * w for u, w in zip(v1, v2))
+    return (math.degrees(math.atan2(z, math.hypot(x, y))),
+            math.degrees(math.atan2(y, x)))
+
+
+def _continuous(pts):
+    """[lon, lat] points with no jump across the date line: each longitude
+    taken within 180 degrees of the one before it."""
+    out = []
+    for lon, lat in pts:
+        if out:
+            while lon - out[-1][0] > 180.0:
+                lon -= 360.0
+            while lon - out[-1][0] < -180.0:
+                lon += 360.0
+        out.append([round(lon, 3), round(lat, 3)])
+    return out
+
+
+def _tcfa_box(line, half_nm, n=12):
+    """JTWC's Formation Alert box as JTWC draws it: every point within
+    `half_nm` either side of the great-circle line from its first point to
+    its second, a rotated rectangle whose SHORT sides sit on the two points
+    (checked against JTWC's own TCFA graphic for 99W on 2020-10-27).
+
+    Returns (ring, axis) as [lon, lat] lists: the closed box, and the
+    centerline JTWC draws inside it. Each side is walked along the line
+    rather than joined corner to corner, so a long box bends with the
+    sphere instead of cutting a chord."""
+    a, b = line
+    axis, left, right = [], [], []
+    for k in range(n + 1):
+        p = _along(a, b, k / n)
+        if k < n:
+            brg = _bearing(p[0], p[1], b[0], b[1])
+        else:
+            brg = (_bearing(b[0], b[1], a[0], a[1]) + 180.0) % 360.0
+        axis.append((p[1], p[0]))
+        la, lo = _destination(p[0], p[1], brg - 90.0, half_nm)
+        left.append((lo, la))
+        la, lo = _destination(p[0], p[1], brg + 90.0, half_nm)
+        right.append((lo, la))
+    ring = left + right[::-1] + left[:1]
+    return _continuous(ring), _continuous(axis)
+
+
+# An alert is only believed where the bulletin points at it. JTWC reuses
+# invest numbers all season, so the product file for 99W can still hold an
+# earlier 99W's alert -- and its stamps carry no month to catch that with.
+# So the alert must be the one the bulletin references (issued no earlier
+# than the reference, and not more than this long after it, for a reissue
+# the bulletin has not caught up with), still inside its own "reissued,
+# upgraded or cancelled by" time, and about THIS disturbance.
+TCFA_REISSUE_H = 36.0
+TCFA_LAPSE_GRACE_H = 3.0
+TCFA_MATCH_NM = 450.0
+
+
+def _fetch_jtwc_tcfa(url, timeout=20):
+    """An invest's Formation Alert text off JTWC's server, or ""."""
+    return fb_jtwc_stwa.fetch_url(url, "FORMATION ALERT", timeout=timeout)
+
+
+def _tcfa_for(area, item, bulletin, text, url, now):
+    """The alert payload for one suspect area, or None if `text` is not an
+    alert this map should draw for it (see the rules above)."""
+    ref = bulletin["issued"] or now
+    a = fb_jtwc_stwa.parse_tcfa(text, ref=ref) if text else None
+    if a is None or a["cancelled"] or a["shape"] not in ("line", "radius"):
+        return None
+    if a["invest"] and item["invest"] and a["invest"] != item["invest"]:
+        return None
+    issued = a["issued"]
+    if issued is None:
+        return None
+    m = re.search(r"(\d{6})\s*$", (item["tcfa"] or {}).get("wmo", ""))
+    floor = fb_jtwc_stwa._dtg_near(m.group(1), ref) if m else None
+    if floor is None:
+        floor = ref - timedelta(hours=TCFA_REISSUE_H)
+    if not (floor - timedelta(hours=1) <= issued
+            <= max(floor, ref) + timedelta(hours=TCFA_REISSUE_H)):
+        return None
+    if a["expires"] and a["expires"] < now - timedelta(hours=TCFA_LAPSE_GRACE_H):
+        return None
+    at = a["center"] or (a["point"] if a["shape"] == "radius"
+                         else a["line"][0])
+    if _haversine_nm(at[0], at[1], item["lat"], item["lon"]) > TCFA_MATCH_NM:
+        return None
+    if a["shape"] == "line":
+        ring, axis = _tcfa_box(a["line"], a["width_nm"])
+    else:
+        ring, axis = _nm_ring(a["point"][1], a["point"][0], a["width_nm"]), []
+    return {
+        "key": area["key"] + " TCFA", "area": area["key"],
+        "invest": item["invest"] or "", "region": item["region"],
+        "basin": item["basin"], "bulletin": area["bulletin"],
+        "header": a["header"], "issued": _iso(issued),
+        "expires": _iso(a["expires"]),
+        "reissued": a["reissued"], "corrected": a["corrected"],
+        "shape": a["shape"], "width_nm": a["width_nm"],
+        "line": ([[p[1], p[0]] for p in a["line"]] if a["line"] else []),
+        "point": [a["point"][1], a["point"][0]] if a["point"] else [],
+        "center": [a["center"][1], a["center"][0]] if a["center"] else [],
+        "motion": a["motion"] or "", "winds": a["winds"] or "",
+        "window": a["window"] or "",
+        "pts": ring, "axis": axis,
+        "summary": a["summary"], "expiry": a["expiry"], "url": url,
+    }
+
+
+def jtwc_areas(timeout=20, now=None):
+    """JTWC's suspect areas, both bulletins, as rings with their words.
+
+    The JTWC basins' answer to genesis_areas: every disturbance ABPW10 and
+    ABIO10 are still watching, where the bulletin puts it, its 24 h rating
+    and whether a Formation Alert is out, and the paragraph JTWC wrote
+    about it verbatim -- the page shows that on a click. Read by
+    fb_jtwc_stwa, the same reader the West Pacific outlook chart uses.
+
+    A HIGH area gets its Formation Alert too, fetched from the invest's own
+    product and drawn as JTWC draws it -- the box (or, now and then, the
+    circle) the alert says formation is possible within -- with its
+    verbatim statement and the time it runs to. Only an alert the bulletin
+    vouches for is kept: see _tcfa_for.
+
+    Returns {"areas": [...], "alerts": [...], "bulletins": {"ABPW10":
+    {header, issued, valid, reissued, corrected}}}. A bulletin that did not
+    come back is simply absent: an empty list and a failed fetch are told
+    apart by "bulletins", which the page reads to say which it is.
+    """
+    now = now or datetime.now(timezone.utc)
+    out = {"areas": [], "alerts": [], "bulletins": {}}
+    wanted = []
+    names = list(fb_jtwc_stwa.URLS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        texts = list(pool.map(
+            lambda k: _fetch_jtwc_outlook(fb_jtwc_stwa.URLS[k], timeout),
+            names))
+    for which, text in zip(names, texts):
+        b = fb_jtwc_stwa.parse(text) if text else None
+        if b is None:
+            continue
+        out["bulletins"][which] = {
+            "header": b["header"], "issued": _iso(b["issued"]),
+            "valid": [_iso(b["valid"][0]), _iso(b["valid"][1])],
+            "reissued": b["reissued"], "corrected": b["corrected"],
+        }
+        for it in fb_jtwc_stwa.suspect_areas(b):
+            area = {
+                "key": f"{which} {it['para']}",
+                "bulletin": which, "para": it["para"],
+                "region": it["region"], "basin": it["basin"],
+                "invest": it["invest"] or "", "kind": it["kind"],
+                "lon": it["lon"], "lat": it["lat"],
+                "placed": it["placed"] or "",
+                "potential": it["potential"] or "",
+                "trend": it["trend"] or "",
+                "tcfa": it["tcfa"]["wmo"] if it["tcfa"] else "",
+                "pts": _nm_ring(it["lon"], it["lat"], JTWC_RING_NM),
+                "text": it["text"],
+                "alert": "",
+            }
+            out["areas"].append(area)
+            if it["invest"] and (it["tcfa"] or it["potential"] == "HIGH"):
+                url = fb_jtwc_stwa.tcfa_url(it["invest"], b["issued"] or now)
+                if url:
+                    wanted.append((area, it, b, url))
+    if wanted:
+        urls = sorted({w[3] for w in wanted})
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(4, len(urls))) as pool:
+            texts = dict(zip(urls, pool.map(
+                lambda u: _fetch_jtwc_tcfa(u, timeout), urls)))
+        for area, it, b, url in wanted:
+            al = _tcfa_for(area, it, b, texts.get(url, ""), url, now)
+            if al is None:
+                logger.info("storm globe: no current Formation Alert drawn "
+                            "for %s (%s)", it["invest"], url)
+                continue
+            area["alert"] = al["key"]
+            out["alerts"].append(al)
     return out
 
 
@@ -2639,8 +3087,13 @@ def build_payload(env=True, decks=True, progress=None):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(storm_layers, systems))
 
-    say("fetching the genesis outlook")
-    gtwo = genesis_areas()
+    say("fetching the genesis outlooks")
+    # NHC's and JTWC's are two hosts and two small fetches; neither waits
+    # for the other.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_gtwo = pool.submit(genesis_areas)
+        f_jtwc = pool.submit(jtwc_areas)
+        gtwo, jtwc = f_gtwo.result(), f_jtwc.result()
 
     tiles = env_tiles(progress=progress, fixes=_fix_hours(systems)) \
         if env else []
@@ -2649,7 +3102,7 @@ def build_payload(env=True, decks=True, progress=None):
     meta = {
         "title": "Tropical Systems — Worldwide",
         "source": ("NHC advisories · NRL/JTWC worldwide feed · "
-                   "ATCF best track + guidance"),
+                   "ATCF best track + guidance · NHC & JTWC outlooks"),
         "valid": datetime.now(timezone.utc).strftime("%d %b %Y %H%MZ"),
         # A storm map is mostly bare ocean, and bare ocean is the ANSWER
         # here, not a gap in an analysis. The mesoanalysis globe's rule --
@@ -2661,7 +3114,9 @@ def build_payload(env=True, decks=True, progress=None):
         "pick": True,
         "counts": {"storms": len(named),
                    "invests": len(systems) - len(named),
-                   "areas": len(gtwo["areas"])},
+                   "areas": len(gtwo["areas"]),
+                   "jtwc": len(jtwc["areas"]),
+                   "tcfa": len(jtwc.get("alerts") or [])},
     }
     try:
         import fb_meso_global
@@ -2675,6 +3130,7 @@ def build_payload(env=True, decks=True, progress=None):
         "tiles": sorted(tiles, key=lambda t: -t["area"]),
         "storms": systems,
         "gtwo": gtwo,
+        "jtwc": jtwc,
     })
 
 
