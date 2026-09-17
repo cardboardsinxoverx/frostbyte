@@ -691,6 +691,28 @@ def test_proxies_are_light_and_a_stale_one_does_not_count(tmp_path):
     assert fb_model_web.png_size(str(png)) == (3600, 2304)
 
 
+def test_a_frame_url_survives_a_hash_a_question_mark_and_a_space(tmp_path):
+    """The page draws file:// URLs, and a URL is not a path: glued together
+    as "file://" + path, a cache under ~/Documents/C#/ turned everything
+    after the '#' into a fragment and every frame of every fan failed to
+    load. The URL is percent-encoded and still names the same file."""
+    from urllib.parse import unquote, urlsplit
+    from PIL import Image
+    d = tmp_path / "My #1 Charts?" / "100% sure"
+    d.mkdir(parents=True)
+    png = d / "frame_000.png"
+    Image.new("RGB", (40, 30), (1, 2, 3)).save(png)
+    def check(want):
+        url = fb_model_web.frame_url(str(png))
+        parts = urlsplit(url)
+        assert parts.scheme == "file" and not parts.fragment and not parts.query, url
+        assert unquote(parts.path) == os.path.abspath(want) or \
+            unquote(parts.path).lstrip("/") == os.path.abspath(want).replace("\\", "/"), url
+        assert " " not in url and "#" not in url and "?" not in url
+    check(str(png))                                 # the PNG, before its proxy
+    check(fb_model_web.make_proxies([str(png)])[0])  # ...and the proxy after
+
+
 def test_the_proxy_lane_is_a_command(tmp_path, capsys):
     from PIL import Image
     pngs = []

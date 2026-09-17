@@ -56,6 +56,7 @@ import hashlib
 import json
 import logging
 import os
+import pathlib
 import re
 import struct
 import sys
@@ -280,9 +281,16 @@ def has_proxy(png_path):
 def frame_url(png_path):
     """The file:// URL the page should draw for this frame — the proxy when
     it is ready, the full PNG until then (heavy, but a chart; the page's
-    decode window keeps that affordable)."""
+    decode window keeps that affordable).
+
+    A REAL URL, percent-encoded. Glued together as "file://" + path, a '#'
+    anywhere in the cache path (~/Documents/C#/...) started a fragment and a
+    '?' a query, so every frame of every fan failed to load while the page
+    itself — loaded through QUrl.fromLocalFile — came up fine and hid why.
+    On Windows the glued form was file://C:\\..., which only Chromium's
+    Windows-specific parsing forgave; as_uri() writes file:///C:/..."""
     p = proxy_path(png_path) if has_proxy(png_path) else str(png_path)
-    return "file://" + os.path.abspath(p)
+    return pathlib.Path(os.path.abspath(p)).as_uri()
 
 
 def make_proxy(png_path, width=PROXY_WIDTH, quality=PROXY_QUALITY):
