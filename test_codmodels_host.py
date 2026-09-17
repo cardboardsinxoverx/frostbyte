@@ -809,3 +809,39 @@ def test_every_polar_label_is_a_product_the_disc_engines_draw():
     for mod in (arctic_polar, antarctica_polar):
         for label, prod in G.WeatherLauncherApp._FCST_POLAR_CMD.items():
             assert prod in mod.PRODUCTS, (mod.__name__, label, prod)
+
+
+def test_a_page_that_recovered_starts_its_count_afresh(host, app, monkeypatch):
+    """The give-up is for a renderer that CANNOT come up. A page that loaded,
+    answered and stayed up for a while before crashing again (an OOM kill on a
+    busy machine, three times in five minutes) is a page that works, and the
+    fourth crash must not stop it for the rest of the session."""
+    owner, mb = host
+    view = FakeView()
+    mb.web = view
+    clock = [1000.0]
+    monkeypatch.setattr(fb_codmodels.time, "time", lambda: clock[0])
+    mb._sync_web(mb.payload())
+    for n in range(5):
+        mb._web_loaded(True)
+        assert mb._web_ready
+        clock[0] += mb.PAGE_STABLE_S + 5            # up, and in use, for a while
+        mb._page_crashed("Killed", 9)
+        assert not mb._gave_up, f"gave up on crash {n + 1} of a page that kept recovering"
+        assert mb._reload_timer.interval() == 2000, "a recovered page waits the first step"
+        clock[0] += 3
+        mb._reload_page()
+    # ...while crashes that come faster than the page can settle still count
+    # (the last recovered crash is the first of them) and still give up.
+    waits = []
+    for _ in range(3):
+        mb._web_loaded(True)
+        clock[0] += 1                                # up for a second, no more
+        mb._page_crashed("Killed", 9)
+        if mb._gave_up:
+            break
+        waits.append(mb._reload_timer.interval() // 1000)
+        clock[0] += 1
+        mb._reload_page()
+    assert waits == [10, 60], waits
+    assert mb._gave_up, "crashes faster than the page can settle never gave up"

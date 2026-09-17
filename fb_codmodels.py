@@ -154,6 +154,7 @@ class ModelBrowser(QWidget):
         self._page_down = False      # waiting on the retry clock
         self._downs = []             # when it failed, inside RELOAD_WINDOW_S
         self._gave_up = False        # stopped until the page is shown again
+        self._up_since = 0.0         # when the page last answered FB_SET
         self._overdue = False        # the load watchdog ran out
         self._reload_wanted = False  # load the page on disk again
         self._retry_at = 0.0
@@ -762,6 +763,7 @@ class ModelBrowser(QWidget):
                                  "the loaded page has no FB_SET", rebake=True)
             return
         self._web_ready = True
+        self._up_since = time.time()
         self._last_push = None
         self._overdue = False
         self._gave_up = False
@@ -803,6 +805,11 @@ class ModelBrowser(QWidget):
     # stops, and says so, until the page is shown again.
     RELOAD_BACKOFF_S = (2, 10, 60)
     RELOAD_WINDOW_S = 300
+    # ...but a page that came up, answered, and stayed up this long before it
+    # went down again is a page that WORKS (an OOM kill on a busy machine),
+    # and its count starts afresh -- otherwise three recoveries inside the
+    # window would stop the fourth for the rest of the session.
+    PAGE_STABLE_S = 60
 
     def _page_went_down(self, sentence, why, rebake=False):
         """Book one failure of the page to come up, take it off screen, and
@@ -810,6 +817,8 @@ class ModelBrowser(QWidget):
         the log says. More bad news about a page already waiting on its
         reload (a crash, and then the same load failing) is said, not
         counted."""
+        if self._web_ready and time.time() - self._up_since >= self.PAGE_STABLE_S:
+            self._downs = []
         self._web_ready = False
         self._last_push = None
         self._hide_web()
