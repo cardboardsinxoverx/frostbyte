@@ -50,6 +50,51 @@ def test_generations_shuffle_down_and_the_oldest_falls_off(tmp_path):
     assert (tmp_path / "a.log.1").stat().st_size == 2 * 1024 * 1024
 
 
+def _gens(tmp_path, n=3):
+    for gen in range(1, n + 1):
+        (tmp_path / f"a.log.{gen}").write_text(f"gen{gen}")
+
+
+def test_a_full_disk_keeps_the_generations_and_still_truncates(tmp_path, monkeypatch):
+    """The state this module exists to prevent is the one it has to run in.
+    The generations used to be shuffled before the copy, so a copy that died
+    with ENOSPC deleted the oldest one on every run, left a partial .1, and
+    never truncated: the disk stayed full and the history drained away."""
+    import errno
+    log = tmp_path / "a.log"
+    _gens(tmp_path)
+    _write(log, 2)
+
+    def full_disk(src, dst, *a, **k):
+        with open(dst, "wb") as fh:
+            fh.write(b"y" * 1000)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(lr.shutil, "copy2", full_disk)
+    assert lr.rotate(str(log), max_mb=1, keep=3) is True
+    assert log.stat().st_size == 0, "the live log never shrank"
+    assert [(tmp_path / f"a.log.{g}").read_text() for g in (1, 2, 3)] == \
+        ["gen1", "gen2", "gen3"], "a generation was lost to a failed copy"
+    assert not (tmp_path / "a.log.4").exists()
+    assert not (tmp_path / "a.log.1.tmp").exists(), "the partial copy was left behind"
+
+
+def test_a_copy_that_fails_for_another_reason_changes_nothing(tmp_path, monkeypatch):
+    log = tmp_path / "a.log"
+    _gens(tmp_path)
+    _write(log, 2)
+
+    def denied(src, dst, *a, **k):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(lr.shutil, "copy2", denied)
+    assert lr.rotate(str(log), max_mb=1, keep=3) is False
+    assert log.stat().st_size == 2 * 1024 * 1024
+    assert [(tmp_path / f"a.log.{g}").read_text() for g in (1, 2, 3)] == \
+        ["gen1", "gen2", "gen3"]
+    assert not (tmp_path / "a.log.1.tmp").exists()
+
+
 def test_the_inode_survives_so_an_open_fd_keeps_working(tmp_path):
     """Rename-based rotation would break this. The fd must still point at the
     live log after rotation, not at the rotated copy."""
