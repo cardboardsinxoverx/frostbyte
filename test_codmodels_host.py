@@ -562,3 +562,93 @@ def test_the_host_reaches_the_running_launcher_never_a_second_copy(host, monkeyp
     body = src.split("def _gui(", 1)[0]          # statements, not the prose about them
     assert not re.search(r"(?m)^\s*(import frostbyte_gui\b|from frostbyte_gui\s+import)", body), \
         "the host imports the launcher outside _gui's last-resort fallback"
+
+
+# ---------------------------------------------------------------------------
+# The polar regions are the round charts
+# ---------------------------------------------------------------------------
+def test_a_polar_region_picked_lands_on_the_round_chart(host):
+    """Evan, 2026-09-16: Antarctica off the region map drew the Peninsula
+    sector — "next to useless". A whole-region pick is the POLAR disc, even
+    when the domain combo was last left on a sector."""
+    owner, mb = host
+    owner._FCST_POLAR = G.WeatherLauncherApp._FCST_POLAR
+    owner.fcst_region.addItems(["ARCTIC", "ANTARCTICA"])
+    owner.fcst_ant_domain = QComboBox(owner)
+    owner.fcst_ant_domain.addItems(["POLAR", "AP", "WD"])
+    owner.fcst_ant_domain.setCurrentText("AP")
+    owner.fcst_arc_domain = QComboBox(owner)
+    owner.fcst_arc_domain.addItems(["POLAR", "GR", "GS"])
+    owner.fcst_arc_domain.setCurrentText("GR")
+    mb.apply_event({"kind": "region", "value": "Antarctica"})
+    assert owner.fcst_region.currentText() == "ANTARCTICA"
+    assert owner.fcst_ant_domain.currentText() == "POLAR"
+    assert mb.payload()["sector"] == "POLAR"
+    mb.apply_event({"kind": "region", "value": "Arctic"})
+    assert owner.fcst_arc_domain.currentText() == "POLAR"
+    # the sectors stay one pick away
+    mb.apply_event({"kind": "sector", "value": "GS"})
+    assert owner.fcst_arc_domain.currentText() == "GS"
+
+
+class PolarCard(QWidget):
+    """The forecast card's recipe methods, borrowed off the real window, on
+    only the widgets they read — the launcher itself is five gigabytes."""
+    W = G.WeatherLauncherApp
+    for _n in ("_FCST_POLAR", "_FCST_POLAR_SCRIPT", "_FCST_POLAR_CMD",
+               "_FCST_REGION_SCRIPT", "_FCST_CMD", "_fcst_is_polar",
+               "_fcst_script_cmd", "_fcst_region_args", "_fcst_anim_spec",
+               "_read_fps", "_maybe_boxology", "_maybe_roads"):
+        locals()[_n] = W.__dict__[_n]
+    del _n
+
+    def __init__(self):
+        super().__init__()
+
+        def combo(items, cur):
+            c = QComboBox(self)
+            c.addItems(items)
+            c.setCurrentText(cur)
+            return c
+        self.fcst_region = combo(["ANTARCTICA", "ARCTIC"], "ANTARCTICA")
+        self.fcst_ant_domain = combo(["POLAR", "AP"], "POLAR")
+        self.fcst_arc_domain = combo(["POLAR", "GR"], "POLAR")
+        self.fcst_model = combo(["GFS"], "GFS")
+        self.fcst_map_type = combo(["500 mb Relative Vorticity",
+                                    "300 mb Wind Speed"],
+                                   "500 mb Relative Vorticity")
+        self.fcst_step = combo(["6"], "6")
+        self.fcst_rng = G.RangeSlider(0, 384, 6)
+        self.fcst_rng.set_handles(0, 48)
+        self.fcst_fps = QLineEdit("8", self)
+        self.fcst_fronts = QCheckBox(self)
+        self.regional_roads = QCheckBox(self)     # off -> --no-roads
+
+
+def test_polar_runs_the_circumpolar_engine_and_a_sector_does_not(app):
+    card = PolarCard()
+    spec, why = card._fcst_anim_spec()
+    assert why is None, why
+    argv = spec["command"][1:]
+    assert os.path.basename(argv[0]) == "antarctica_polar.py"
+    assert argv[1] == "z500" and argv[2:4] == ["--fhr", "0-48/6"]
+    assert "--domain" not in argv and "--no-roads" not in argv, \
+        "the disc engine's argparse takes neither"
+    card.fcst_region.setCurrentText("ARCTIC")
+    card.fcst_map_type.setCurrentText("300 mb Wind Speed")
+    spec, _ = card._fcst_anim_spec()
+    assert os.path.basename(spec["command"][1]) == "arctic_polar.py"
+    assert spec["command"][2] == "jet300"
+    card.fcst_arc_domain.setCurrentText("GR")
+    spec, _ = card._fcst_anim_spec()
+    argv = spec["command"][1:]
+    assert os.path.basename(argv[0]) == "arctic_weather_maps.py"
+    assert argv[argv.index("--domain") + 1] == "GR" and "--no-roads" in argv
+
+
+def test_every_polar_label_is_a_product_the_disc_engines_draw():
+    import arctic_polar
+    import antarctica_polar
+    for mod in (arctic_polar, antarctica_polar):
+        for label, prod in G.WeatherLauncherApp._FCST_POLAR_CMD.items():
+            assert prod in mod.PRODUCTS, (mod.__name__, label, prod)

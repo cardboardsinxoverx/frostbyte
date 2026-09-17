@@ -896,6 +896,33 @@ def test_the_region_pick_moves_the_card_and_the_catalogue(page):
     win.fcst_region.setCurrentText("CONUS")
 
 
+def test_a_polar_box_on_the_region_map_is_the_round_chart(page):
+    """Evan, 2026-09-16: ANTARCTICA on the region map drew the Peninsula
+    sector. The box is the disc now — domain, catalogue and engine."""
+    win, mb = page
+    win.fcst_ant_domain.setCurrentText("AP")          # left on a sector
+    win._show_model_browser(False)                    # the map in front
+    win._mb_map_btn.setChecked(True)
+    win._on_region_picked("antarctica")
+    assert win.fcst_region.currentText() == "ANTARCTICA"
+    assert win.fcst_ant_domain.currentText() == "POLAR"
+    items = [win.fcst_map_type.itemText(i)
+             for i in range(win.fcst_map_type.count())]
+    assert set(items) <= set(win._FCST_POLAR_CMD), items
+    spec, why = win._fcst_anim_spec()
+    assert spec is not None, why
+    assert os.path.basename(spec["command"][1]) == "antarctica_polar.py"
+    assert "--domain" not in spec["command"]
+    assert mb.payload()["sector"] == "POLAR"
+    # a sector is still one pick away, with the sector engine's menu back
+    mb.apply_event({"kind": "sector", "value": "AP"})
+    spec, _ = win._fcst_anim_spec()
+    assert os.path.basename(spec["command"][1]) == "antarctica_weather_maps.py"
+    assert win.fcst_map_type.count() > len(win._FCST_POLAR_CMD)
+    mb.apply_event({"kind": "region", "value": "United States"})
+    win._show_model_browser(True)
+
+
 def test_a_sector_step_and_window_land_on_the_card(page):
     win, mb = page
     mb.apply_event({"kind": "sector", "value": "MW"})

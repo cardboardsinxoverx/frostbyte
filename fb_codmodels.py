@@ -897,6 +897,13 @@ class ModelBrowser(QWidget):
         cb = getattr(self._owner, "fcst_region", None)
         if cb is not None and cb.currentText() != fcst:
             cb.setCurrentText(fcst)
+        # A polar region picked whole is the round chart, never whichever
+        # sector the domain combo was last left on (see the window's
+        # _FCST_POLAR note). The sectors stay on the page's Domain picker.
+        polar = getattr(self._owner, "_FCST_POLAR", None)
+        dom = getattr(self._owner, _DOMAIN_COMBOS.get(fcst, ""), None)
+        if polar and dom is not None and dom.findText(polar) >= 0:
+            dom.setCurrentText(polar)
         self._runs_for = None        # the card resets its cycle list per region
         self._aim()
         self.refresh()

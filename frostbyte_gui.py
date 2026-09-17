@@ -18749,6 +18749,9 @@ class WeatherLauncherApp(QMainWindow):
                 page._pick_region(label)
             self._show_model_browser(True)
             return
+        # The polar boxes jump to their ROUND rows, same as the discs: the
+        # sector rows are one line above, but the disc is what a pole is.
+        key = {"arctic": "npolar", "antarctica": "spolar"}.get(key, key)
         w, focus = getattr(self, "_region_rows", {}).get(key, (None, None))
         if w is None:
             return
@@ -18946,6 +18949,13 @@ class WeatherLauncherApp(QMainWindow):
             """Grouped forecast catalog. CONUS (forecast_maps.py) adds the
             925 mb / 850 mb frontogenesis / bulk-shear products the
             GFS-only OCONUS scripts don't carry."""
+            if self._fcst_is_polar(region):
+                # The round chart's own menu — see _FCST_POLAR_CMD.
+                polar = list(self._FCST_POLAR_CMD)
+                return {"Surface": [p for p in polar
+                                    if not p.split()[0].isdigit()],
+                        "Upper Air": [p for p in polar
+                                      if p.split()[0].isdigit()]}
             surface = ["Surface Forecast (MSLP)"] + SFC_ITEMS[1:]
             upper = list(UPPER_ITEMS)
             # MU LI + composites: CONUS gfs/nam/hrrr/nam3k via
@@ -19526,11 +19536,11 @@ class WeatherLauncherApp(QMainWindow):
         top.addWidget(self.fcst_au_domain)
         # Antarctica sub-domain — only shown when ANTARCTICA is the forecast region.
         self.fcst_ant_domain = _combo(
-            ["AP", "WD", "DML", "EA", "WL", "RS", "MB"], "AP", width=60)
+            ["POLAR", "AP", "WD", "DML", "EA", "WL", "RS", "MB"], "POLAR",
+            width=72)
         self.fcst_ant_domain.setToolTip(
-            "Antarctic sectors. For the whole-continent ROUND South-Polar map "
-            "use the POLAR section above (S-POLAR row; analysis + F-hr "
-            "forecasts).")
+            "POLAR = the round South-Polar whole-continent chart "
+            "(antarctica_polar.py); the rest are Antarctic sectors.")
         self.fcst_ant_domain.setVisible(False)
         top.addWidget(self.fcst_ant_domain)
         self.fcst_ant_map_b = _btn("🗺", lambda: self.on_ant_domain_map(fcst=True),
@@ -19541,11 +19551,11 @@ class WeatherLauncherApp(QMainWindow):
         top.addWidget(self.fcst_ant_map_b)
         # Arctic sub-domain — only shown when ARCTIC is the forecast region.
         self.fcst_arc_domain = _combo(
-            ["GR", "GS", "BK", "LP", "CH", "BF", "CA"], "GR", width=60)
+            ["POLAR", "GR", "GS", "BK", "LP", "CH", "BF", "CA"], "POLAR",
+            width=72)
         self.fcst_arc_domain.setToolTip(
-            "Arctic sectors. For the whole-Arctic ROUND North-Polar map "
-            "use the POLAR section above (N-POLAR row; analysis + F-hr "
-            "forecasts).")
+            "POLAR = the round North-Polar whole-Arctic chart "
+            "(arctic_polar.py); the rest are Arctic sectors.")
         self.fcst_arc_domain.setVisible(False)
         top.addWidget(self.fcst_arc_domain)
         self.fcst_arc_map_b = _btn("🗺", lambda: self.on_arc_domain_map(fcst=True),
@@ -19554,6 +19564,11 @@ class WeatherLauncherApp(QMainWindow):
             "Pick the Arctic domain on a map — POLAR jumps to the round charts")
         self.fcst_arc_map_b.setVisible(False)
         top.addWidget(self.fcst_arc_map_b)
+        # POLAR and a sector are different engines with different menus.
+        for _dom in (self.fcst_ant_domain, self.fcst_arc_domain):
+            _dom.currentTextChanged.connect(
+                lambda _t: self._fcst_swap_catalog()
+                if hasattr(self, "fcst_map_type") else None)
         fcst_map_b = _btn("🗺", self.on_fcst_domain_map, width=32, kind="outline")
         fcst_map_b.setToolTip("Pick the forecast domain on a world map — "
                               "SPC sectors nested in CONUS, city domains in AU")
@@ -23573,6 +23588,51 @@ class WeatherLauncherApp(QMainWindow):
         "ARCTIC": "arctic_maps",
     }
 
+    # THE ROUND CHARTS ARE THE POLAR REGIONS. Evan, 2026-09-16, on Antarctica
+    # picked off the region map landing on a plate-carree Peninsula sector:
+    # "next to useless". A pole is a disc — so each polar region's domain
+    # combo leads with POLAR, a region pick lands on it, and POLAR runs the
+    # circumpolar engine (arctic_polar.py / antarctica_polar.py), which takes
+    # the same --fhr range + --animate the fan rota already speaks. The
+    # sectors stay one pick away for anyone who wants a cut of the rim.
+    _FCST_POLAR = "POLAR"
+    _FCST_POLAR_SCRIPT = {"ARCTIC": "arctic_polar",
+                          "ANTARCTICA": "antarctica_polar"}
+    # Card label -> the circumpolar engine's product. Only what the engine
+    # draws: a label missing here is a chart the disc does not have, so the
+    # POLAR catalog is exactly these keys (see _fcst_groups).
+    _FCST_POLAR_CMD = {
+        "Surface Forecast (MSLP)": "mslp",
+        "Surface 2 m Temperature": "t2m",
+        "Precipitable Water (PWAT)": "pwat",
+        "850 mb Wind Speed": "wind850",
+        "700 mb Relative Humidity": "rh700",
+        "500 mb Temperature": "t500",
+        "500 mb Wind Speed": "wind500",
+        "500 mb Relative Vorticity": "z500",
+        "300 mb Wind Speed": "jet300",
+        "300 mb Divergence/Convergence": "divcon300",
+    }
+
+    def _fcst_is_polar(self, region):
+        """True when `region`'s forecast row is standing on the round chart."""
+        if region not in self._FCST_POLAR_SCRIPT:
+            return False
+        cb = getattr(self, "fcst_arc_domain" if region == "ARCTIC"
+                     else "fcst_ant_domain", None)
+        return cb is None or cb.currentText() == self._FCST_POLAR
+
+    def _fcst_script_cmd(self, region):
+        """(script path, subcommand) the forecast row runs for `region` —
+        the circumpolar engine on POLAR, the region's adapter otherwise."""
+        label = self.fcst_map_type.currentText()
+        if self._fcst_is_polar(region):
+            return (SCRIPT_FILES.get(self._FCST_POLAR_SCRIPT[region]),
+                    self._FCST_POLAR_CMD.get(label, "z500"))
+        return (SCRIPT_FILES.get(
+                    self._FCST_REGION_SCRIPT.get(region, "fcst_maps")),
+                self._FCST_CMD.get(label, "vort500"))
+
     def _reset_fcst_runs(self):
         """Empty the run picker back to 'Latest' (stale cycles from another
         model would silently pin the wrong run)."""
@@ -23764,7 +23824,16 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_fronts.setEnabled(is_conus)
         if not is_conus and self.fcst_fronts.isChecked():
             self.fcst_fronts.setChecked(False)
-        # Swap the grouped product catalog, keeping the pick when still valid.
+        self._fcst_swap_catalog(region)
+        # Re-cap the animation window for the (possibly forced) model.
+        self._on_fcst_model_change(self.fcst_model.currentText())
+
+    def _fcst_swap_catalog(self, region=None):
+        """Swap the grouped product catalog, keeping the pick when still
+        valid. Called on a region change and on a polar domain change — POLAR
+        and a sector are different engines with different menus."""
+        if region is None:
+            region = self.fcst_region.currentText()
         current = self.fcst_map_type.currentText()
         groups = self._fcst_groups(region)
         self._fcst_set_groups(groups)
@@ -23775,8 +23844,6 @@ class WeatherLauncherApp(QMainWindow):
         else:
             self.fcst_map_group.setCurrentText("Upper Air")
             self.fcst_map_type.setCurrentText("500 mb Relative Vorticity")
-        # Re-cap the animation window for the (possibly forced) model.
-        self._on_fcst_model_change(self.fcst_model.currentText())
 
     def _fcst_region_args(self, region, lead=None):
         """The per-region tail of a forecast argv — model, pinned run, sector
@@ -23807,6 +23874,8 @@ class WeatherLauncherApp(QMainWindow):
                 extra += ["--sector", sector]
         elif region == "AU":
             extra += ["--domain", self.fcst_au_domain.currentText()]
+        elif self._fcst_is_polar(region):
+            pass            # the circumpolar engine has no domains
         elif region == "ANTARCTICA":
             extra += ["--domain", self.fcst_ant_domain.currentText()]
         elif region == "ARCTIC":
@@ -23826,10 +23895,8 @@ class WeatherLauncherApp(QMainWindow):
         is what makes "is this fan already built" a question with an honest
         answer."""
         region = self.fcst_region.currentText()
-        subcommand = self._FCST_CMD.get(self.fcst_map_type.currentText(),
-                                        "vort500")
-        script = SCRIPT_FILES.get(
-            self._FCST_REGION_SCRIPT.get(region, "fcst_maps"))
+        script, subcommand = self._fcst_script_cmd(region)
+        polar = self._fcst_is_polar(region)
         if not (script and os.path.exists(script)):
             return None, f"Script not found: {script}"
         lo, hi = self.fcst_rng.get()
@@ -23847,8 +23914,9 @@ class WeatherLauncherApp(QMainWindow):
         if (region == "CONUS" and subcommand == "mslp"
                 and self.fcst_fronts.isChecked()):
             args.append("--fronts")
-        self._maybe_boxology(args, subcommand)
-        self._maybe_roads(args)
+        if not polar:       # the disc engines take neither flag
+            self._maybe_boxology(args, subcommand)
+            self._maybe_roads(args)
         fps = self._read_fps(self.fcst_fps, 8)
         return {"command": [sys.executable, script] + args
                            + ["--animate", "--fps", fps],
@@ -23863,9 +23931,8 @@ class WeatherLauncherApp(QMainWindow):
     def on_run_fcst(self):
         region = self.fcst_region.currentText()
         is_conus = (region == "CONUS")
-        cmd_map = self._FCST_CMD
-        subcommand = cmd_map.get(self.fcst_map_type.currentText(), "vort500")
-        script_name = SCRIPT_FILES.get(self._FCST_REGION_SCRIPT.get(region, "fcst_maps"))
+        script_name, subcommand = self._fcst_script_cmd(region)
+        polar = self._fcst_is_polar(region)
         if not (script_name and os.path.exists(script_name)):
             self._error(f"Script not found: {script_name}")
             return
@@ -23904,8 +23971,9 @@ class WeatherLauncherApp(QMainWindow):
                    + ["--fhr", fhr])
         if is_conus and subcommand == "mslp" and self.fcst_fronts.isChecked():
             command.append("--fronts")
-        self._maybe_boxology(command, subcommand)
-        self._maybe_roads(command)
+        if not polar:
+            self._maybe_boxology(command, subcommand)
+            self._maybe_roads(command)
         self._spawn_job(command, output_image_name="DYNAMIC_CONUS")
 
     # Horizon reminders shown next to the Output row (HRRR's is built
@@ -30171,7 +30239,7 @@ class WeatherLauncherApp(QMainWindow):
                                  note="Sectors → antarctica charts · POLAR box "
                                       "→ round South-Polar suite")
         if dlg.exec() and dlg.picked_key:
-            if dlg.picked_key == "POLAR":
+            if dlg.picked_key == "POLAR" and not fcst:
                 self._goto_polar_tab(arctic=False)
                 return
             (self.fcst_ant_domain if fcst else self.ant_domain).setCurrentText(dlg.picked_key)
@@ -30194,7 +30262,7 @@ class WeatherLauncherApp(QMainWindow):
                                  note="Sectors → arctic charts · POLAR box "
                                       "→ round North-Polar suite")
         if dlg.exec() and dlg.picked_key:
-            if dlg.picked_key == "POLAR":
+            if dlg.picked_key == "POLAR" and not fcst:
                 self._goto_polar_tab(arctic=True)
                 return
             (self.fcst_arc_domain if fcst else self.arc_domain).setCurrentText(dlg.picked_key)

@@ -1417,7 +1417,11 @@ def main():
     # mtime-scan frame collector — flows through wm.OUTPUT_DIR, so one redirect
     # covers them all; the dedicated folder also means the collector can never
     # sweep a concurrently-rendering sector product into an animation.
-    wm.OUTPUT_DIR = os.path.join(os.getcwd(), 'output', 'antarctica', 'polar')
+    # Through fb_paths, not the cwd: the GUI's lanes divert a run into the
+    # scratch with FROSTBYTE_OUTPUT, and a cwd path ignored it -- the fan
+    # rota filed every background polar frame into the real output tree.
+    import fb_paths
+    wm.OUTPUT_DIR = fb_paths.output_dir('antarctica_polar')
     os.makedirs(wm.OUTPUT_DIR, exist_ok=True)
     hours = ant._parse_fhr_spec(args.fhr)
     # Always resolve the cycle: forecast hours need it for valid times, and
