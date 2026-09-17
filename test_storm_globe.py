@@ -1731,9 +1731,15 @@ def test_a_dateline_storms_track_survives_the_deep_zoom(page):
       cv.dispatch('mousemove', {clientX: 733, clientY: 400});
       r.fire('mouseup', {});
       const facing = frame();
-      for (var i = 0; i < 20; i++)
+      // Every notch repaints on the spot, and the recorder keeps every op of
+      // every frame: twenty notches deep is some twelve million ops, about
+      // 2.8 GB, more than the heap node sizes for itself under a 9 GB memory
+      // cap. Only the last frame is measured, so forget each one as it lands.
+      for (var i = 0; i < 20; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+        r.reset();
+      }
       const deep = frame();
       cv.dispatch('mousemove', {clientX: 640, clientY: 400});
       console.log(JSON.stringify({sphere: sphere, facing: facing,
@@ -2007,10 +2013,14 @@ def test_the_terrain_carries_the_map_when_the_fill_is_off(page):
       r.window.FB_LAYER('env', 'none');
       reset(); r.window.FB_DRAW();
       const ortho = blits();
-      // scroll DEEP — the page must still be the sphere down there
-      for (var i = 0; i < 16; i++)
+      // scroll DEEP — the page must still be the sphere down there. Each
+      // notch repaints, so the recorder is cleared as they land (see the
+      // dateline test): sixteen deep frames kept is near two gigabytes.
+      for (var i = 0; i < 16; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 470, clientY: 540,
                               preventDefault: function () {}});
+        r.reset();
+      }
       reset(); r.window.FB_DRAW();                  // force one clean frame
       const deep = blits();
       r.window.FB_LAYER('env', 'sst');
@@ -2842,10 +2852,13 @@ def test_the_sst_page_carries_isotherms_and_they_switch(page):
       }
       function reset() { r.el('cv')._ctx.ops.length = 0; }
       const cv = r.el('cv');
-      // zoom in a little so the rung thinning relaxes
-      for (var i = 0; i < 6; i++)
+      // zoom in a little so the rung thinning relaxes; every notch repaints,
+      // and only the settled frame is read
+      for (var i = 0; i < 6; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+        r.reset();
+      }
       reset(); r.settle(); const on = iso();
       reset(); r.window.FB_LAYER('iso', false); const off = iso();
       reset(); r.window.FB_LAYER('iso', true);  const back = iso();
@@ -3027,9 +3040,13 @@ def test_the_marks_thin_out_rather_than_pile_up(page):
       }
       function reset() { r.el('cv')._ctx.ops.length = 0; }
       const world = marks();
-      for (var i = 0; i < 20; i++)
+      // Each notch repaints; kept, twenty deep frames overrun a 2 GB node
+      // heap (see the dateline test). Only the settled frame is read.
+      for (var i = 0; i < 20; i++) {
         cv.dispatch('wheel', {deltaY: -120, clientX: 640, clientY: 400,
                               preventDefault: function () {}});
+        r.reset();
+      }
       reset(); r.settle();
       const zoomed = marks();
       console.log(JSON.stringify({world: world.length, zoomed: zoomed.length,
