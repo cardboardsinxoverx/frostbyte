@@ -543,6 +543,82 @@ def test_a_whole_fan_is_not_built_again_and_is_served_without_a_render(
     assert served[0][1] == spec["frames"]
 
 
+def test_saving_a_fan_built_in_pieces_keeps_every_frame(fan, tmp_path,
+                                                        monkeypatch):
+    """A pre-built fan reaches the product window with the FIRST piece's
+    folder as its path and every hour listed beside it — its frames live in
+    one anim_* folder per piece. 💾 Save copied that one folder, said "Saved",
+    and left the other pieces' frames for the three-day sweep."""
+    import fb_paths
+    import frostbyte_gui as GG
+    win, _built = fan
+    # The serve tests above stub these on the window itself; this one needs
+    # the real road into the product window, and no real render.
+    win.__dict__.pop("_on_anim_result", None)
+    spawned = []
+    monkeypatch.setattr(win, "_spawn_job",
+                        lambda *a, **k: spawned.append(a), raising=False)
+    out = tmp_path / "output"
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(out))
+    flashes = []
+    monkeypatch.setattr(win, "_flash_status",
+                        lambda msg, *a, **k: flashes.append(msg),
+                        raising=False)
+    spec, _why = win._fcst_anim_spec()
+    hours = spec["hours"]                                  # F000-F024
+    first = _piece(tmp_path, "anim_fcst_gfs_mslp_20260917010000", 2)
+    second = _piece(tmp_path, "anim_fcst_gfs_mslp_20260917011500", 3)
+    for d, hrs in ((first, hours[:2]), (second, hours[2:])):
+        win._fan_register(spec["key"], str(d), 8, command=spec["command"],
+                          hours=hrs, asked=hrs, run="2026091700")
+    src = [(first / "frame_000.png").read_bytes(),
+           (first / "frame_001.png").read_bytes()] + \
+          [(second / f"frame_{i:03d}.png").read_bytes() for i in range(3)]
+
+    win.on_run_fcst()                                  # served, not rendered
+    assert not spawned
+    pw = win._product_window()
+    i = next(n for n, s in enumerate(pw._slides)
+             if s.is_anim and len(s.anim.get("paths") or ()) == len(hours)
+             and s.anim["paths"][0].startswith(str(first)))
+    pw._goto(i)
+    s = pw._slides[i]
+    assert s.path == str(first), "the fixture no longer reproduces the fan's shape"
+    assert s.path in pw._unkept()
+
+    pw._save_one()
+    kept = s.path
+    assert os.path.commonpath([kept, str(out)]) == str(out)
+    assert sorted(os.listdir(kept)) == [f"frame_{n:03d}.png"
+                                        for n in range(len(hours))], \
+        "Save kept only the first piece of the fan"
+    assert [open(p, "rb").read() for p in s.anim["paths"]] == src, \
+        "the kept frames are not the fan's hours, in order"
+    assert flashes and "Saved" in flashes[-1]
+    assert s.path not in pw._unkept()
+
+    # Now it is in the output tree, Save means a copy wherever you ask —
+    # every frame again, not a folder of the first twelve.
+    dest = tmp_path / "elsewhere"
+    dest.mkdir()
+    monkeypatch.setattr(GG.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(dest)))
+    pw._save_one()
+    assert sorted(os.listdir(dest / os.path.basename(kept))) == \
+        sorted(os.listdir(kept))
+
+    # Save all keeps a second serving of the same fan whole too, beside the
+    # first keep rather than over it.
+    win.on_run_fcst()
+    j = max(n for n, t in enumerate(pw._slides)
+            if t.is_anim and (t.anim.get("paths") or ("",))[0]
+            .startswith(str(first)))
+    pw._save_all()
+    again = pw._slides[j].path
+    assert again != kept and os.path.dirname(again) == os.path.dirname(kept)
+    assert len(os.listdir(again)) == len(hours)
+
+
 def test_a_part_built_fan_keeps_being_filled_in(fan, tmp_path):
     """The reason the index is hour-by-hour: a 129-chart fan lands in pieces,
     and the rota has to know which hours are still missing rather than seeing

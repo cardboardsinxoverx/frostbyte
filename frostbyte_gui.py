@@ -9315,10 +9315,44 @@ class ProductWindow(QWidget):
         self.setWindowTitle(f"FrostByte — {self._run_title}  ·  {shown} "
                             f"({self._idx + 1}/{n})")
 
+    @staticmethod
+    def _loop_frames(s):
+        """The frames a loop slide LISTS, or () when the slide is whole in its
+        own path.
+
+        A fan the rota pre-built is the reason this exists: it was rendered
+        twelve hours at a time, so its hours live in as many anim_* folders as
+        it took pieces, and `s.path` is only the folder of the first. Saving
+        that folder kept the first twelve frames, said "Saved", and left the
+        rest for the preview sweep."""
+        if not s.is_anim:
+            return ()
+        return tuple((s.anim or {}).get("paths") or ())
+
+    def _slide_unkept(self, s):
+        """Is any of this slide still sitting in the preview scratch?"""
+        frames = self._loop_frames(s)
+        if frames:
+            return bool(self.owner._preview_paths(frames))
+        return bool(s.path) and self.owner._is_preview_path(s.path)
+
+    def _keep_slide(self, s):
+        """Keep one unkept slide in the output tree; returns the kept path. A
+        listed loop comes across as ONE folder of its frames, in order."""
+        frames = self._loop_frames(s)
+        if frames:
+            dest, kept = self.owner._keep_loop_frames(
+                frames, (s.anim or {}).get("labels", ()))
+            s.anim = {**s.anim, "dir": dest, "paths": tuple(kept)}
+            s.path = dest
+            return dest
+        s.path = self.owner._keep_preview(s.path)
+        return s.path
+
     def _unkept(self):
         """Which of the stack are still unkept previews."""
-        return self.owner._preview_paths([s.path for s in self._slides
-                                          if s.path])
+        return [s.path for s in self._slides
+                if s.path and self._slide_unkept(s)]
 
     def _sync_save_buttons(self):
         """Say what the buttons will actually DO with this stack.
@@ -9509,9 +9543,9 @@ class ProductWindow(QWidget):
         path = s.path
         if not path or not os.path.exists(path):
             return
-        if self.owner._is_preview_path(path):
+        if self._slide_unkept(s):
             try:
-                s.path = self.owner._keep_preview(path)
+                self._keep_slide(s)
             except OSError as e:
                 self.owner._error(f"Could not save to your output folder:\n{e}")
                 return
@@ -9529,7 +9563,11 @@ class ProductWindow(QWidget):
             dest = os.path.join(folder,
                                 os.path.basename(str(path).rstrip(os.sep)))
             try:
-                shutil.copytree(path, dest, dirs_exist_ok=True)
+                frames = self._loop_frames(s)
+                if frames:
+                    self.owner._copy_loop_frames(frames, dest)
+                else:
+                    shutil.copytree(path, dest, dirs_exist_ok=True)
             except OSError as e:
                 self.owner._error(f"Could not write that folder:\n{e}")
                 return
@@ -9563,7 +9601,11 @@ class ProductWindow(QWidget):
             try:
                 # A loop is a FOLDER of frames (plus its MP4), so it comes
                 # across as a tree; copy2 would just raise IsADirectoryError.
-                if os.path.isdir(s.path):
+                # A loop that LISTS its frames (a fan built in pieces) is
+                # copied frame by frame, or only its first folder would go.
+                if self._loop_frames(s):
+                    self.owner._copy_loop_frames(self._loop_frames(s), dest)
+                elif os.path.isdir(s.path):
                     shutil.copytree(s.path, dest, dirs_exist_ok=True)
                 else:
                     shutil.copy2(s.path, dest)
@@ -9593,9 +9635,8 @@ class ProductWindow(QWidget):
                 if s.live:
                     where = os.path.dirname(self._keep_live(i, stamp))
                     kept += 1
-                elif s.path and self.owner._is_preview_path(s.path):
-                    s.path = self.owner._keep_preview(s.path)
-                    where = os.path.dirname(s.path)
+                elif s.path and self._slide_unkept(s):
+                    where = os.path.dirname(self._keep_slide(s))
                     kept += 1
             except Exception as e:               # noqa: BLE001
                 failed = e
@@ -14404,6 +14445,52 @@ class WeatherLauncherApp(QMainWindow):
         dest = os.path.join(dest_dir, name)
         shutil.copy2(src, dest)
         return dest
+
+    @staticmethod
+    def _copy_loop_frames(paths, dest_dir):
+        """Copy a loop's listed frames into ONE folder, in the order listed,
+        named frame_000.png upward the way an --animate run names them.
+        Returns the copied paths. A frame that is gone raises (OSError), so a
+        loop is never reported saved with hours missing from it."""
+        os.makedirs(dest_dir, exist_ok=True)
+        out = []
+        for i, src in enumerate(paths):
+            dst = os.path.join(dest_dir, f"frame_{i:03d}.png")
+            shutil.copy2(src, dst)
+            out.append(dst)
+        return out
+
+    def _keep_loop_frames(self, paths, labels=()):
+        """Keep a loop that LISTS its frames — a fan the rota built in pieces,
+        spread over one anim_* folder per piece — as one folder in the output
+        tree. Returns (folder, [frames]).
+
+        _keep_preview copies a loop's folder, which for a fan is the first
+        piece's twelve frames and nothing else. So the listed frames are
+        gathered instead, into a folder named for the first piece and the
+        hours it spans (anim_fcst_gfs_mslp_<stamp>_F000-F384), at the output
+        scheme's own product/date place — never over an earlier keep."""
+        first = os.path.abspath(str(paths[0]))
+        folder = os.path.dirname(first)
+        stem = os.path.basename(folder.rstrip(os.sep))
+
+        def tag(label):
+            return re.sub(r"[^A-Za-z0-9]+", "", str(label or "")
+                          .replace("−", "m").replace("-", "m"))
+        labels = tuple(labels or ())
+        span = (f"{tag(labels[0])}-{tag(labels[-1])}"
+                if len(labels) == len(paths) and tag(labels[0]) else "loop")
+        if self._is_preview_path(first):
+            parent = os.path.join(fb_paths.OUTPUT_DIR, os.path.relpath(
+                os.path.dirname(folder), PREVIEW_ROOT))
+        else:
+            parent = os.path.dirname(folder)
+        dest = os.path.join(parent, f"{stem}_{span}")
+        n = 2
+        while os.path.exists(dest):
+            dest = os.path.join(parent, f"{stem}_{span}-{n}")
+            n += 1
+        return dest, self._copy_loop_frames(paths, dest)
 
     def _preview_paths(self, paths):
         """Which of `paths` are still unkept previews."""
