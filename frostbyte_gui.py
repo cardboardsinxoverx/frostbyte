@@ -17335,10 +17335,14 @@ class WeatherLauncherApp(QMainWindow):
             # after the named systems and leaves off the rows that need an
             # official forecast. Dropping them here left an invest the tab was
             # aimed at with nothing ever made for it -- 98L sat under "No
-            # products yet" while its guidance was up on the globe.
+            # products yet" while its guidance was up on the globe. But only
+            # the invests an agency still names: NRL kept IO942026 listed
+            # after JTWC's bulletin said NONE, and every build for it fetched
+            # for minutes and made nothing (drop_unnamed_invests).
             try:
                 if fb_storm_globe is not None:
-                    return list(fb_storm_globe.active_systems() or [])
+                    return fb_storm_globe.drop_unnamed_invests(
+                        fb_storm_globe.active_systems() or [])
                 import tc_discussion
                 # No globe module: the advised test is unavailable, so this
                 # falls back to the raw worldwide list and may briefly carry

@@ -844,6 +844,28 @@ def test_a_storm_that_forms_mid_session_joins_the_schedule(fetching):
     assert [s[0] for s in w._trop_auto_storms] == ["AL062026", "AL052026"]
 
 
+def test_an_invest_jtwc_has_dropped_gets_no_builds(fetching, monkeypatch):
+    """NRL kept IO942026 listed after JTWC's ABIO10 said NONE, and the
+    schedule kept building it: a tracker that fetched for minutes and made
+    nothing, a shear trend that failed every 45 minutes."""
+    import fb_storm_globe as SG
+    import test_jtwc_stwa as J
+    w = fetching
+    monkeypatch.setattr(SG, "active_systems", lambda **k: [
+        {"id": "WP242026", "name": "DUJUAN", "basin": "WP", "invest": False,
+         "vmax": 50},
+        {"id": "IO942026", "name": "INVEST", "basin": "IO", "invest": True,
+         "lon": 65.0, "vmax": 25, "born": "2026-09-15T00:00Z"}])
+    monkeypatch.setattr(SG, "_fetch_jtwc_outlook",
+                        lambda url, timeout=20: (J.QUIET_2026 if "abio" in url
+                                                 else J.REISSUE_2024))
+    monkeypatch.setattr(SG, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    w._trop_auto_fetch_storms()
+    work, done = w.asked[-1]
+    done(work())
+    assert [s[0] for s in w._trop_auto_storms] == ["WP242026"]
+
+
 def test_a_fresh_storm_list_is_not_refetched_every_tick(fetching):
     """The heartbeat runs every minute; the feeds do not need asking that
     often."""

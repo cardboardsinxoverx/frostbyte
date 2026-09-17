@@ -273,7 +273,8 @@ def is_advised(system):
     drawing it as the former is the map claiming something nobody said.
 
     An invest is never "advised" in this sense and is not judged here: it is
-    a genesis candidate with its own layer and its own toggle.
+    a genesis candidate with its own layer and its own toggle. Whether an
+    agency is still WATCHING it is drop_unnamed_invests's question.
 
     For AL/EP/CP the test is authoritative — NHC's CurrentStorms IS the list
     of systems being advised, so a system that reached us only through the
@@ -349,6 +350,12 @@ def active_systems(timeout=25, advised_only=True):
                 continue
             seen.add(sid)
             num = int(m.group(2))
+            # An invest's NRL id carries the hour it was opened
+            # ("al9820262026091612"): what drop_unnamed_invests needs to
+            # tell an invest too new for the last outlook from a dead one.
+            bm = re.match(r"^[a-z]{2}\d{6}(\d{4})(\d{2})(\d{2})(\d{2})$",
+                          str(s.get("id") or "").lower())
+            born = ("%s-%s-%sT%s:00Z" % bm.groups()) if bm else ""
             out.append({
                 "id": sid, "name": (s.get("name") or "").upper(),
                 "agency": warning_agency(sid[:2]) or "JTWC",
@@ -358,7 +365,7 @@ def active_systems(timeout=25, advised_only=True):
                 "vmax": _f(s.get("vmax"), 0), "mslp": None,
                 "mdir": None, "mkt": None, "adv": "", "fix_t": "",
                 "adv_url": "", "disc_url": "",
-                "invest": num >= 90,
+                "invest": num >= 90, "born": born,
             })
     except Exception as e:                                     # noqa: BLE001
         logger.warning("storm globe: NRL tcweb feed failed (%s: %s)",
@@ -375,6 +382,93 @@ def active_systems(timeout=25, advised_only=True):
                         s.get("id"), s.get("name"), s.get("feed"),
                         s.get("cls"))
     return kept
+
+
+# The letter JTWC writes an invest with, per ATCF basin, and NHC's.
+_INVEST_LETTERS = {"WP": "W", "IO": "AB", "SH": "SP", "AL": "L", "EP": "E",
+                   "CP": "C"}
+# An invest opened within this long before an outlook may simply not be in
+# it yet, however the outlook reads.
+INVEST_OUTLOOK_SLACK_H = 1.0
+
+
+def _iso_utc(v):
+    try:
+        return datetime.strptime(str(v)[:16], "%Y-%m-%dT%H:%M").replace(
+            tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def drop_unnamed_invests(systems, gtwo=None, jtwc=None, timeout=20):
+    """`systems` without the invests no agency is watching any more.
+
+    NRL's catalog lists an invest until someone takes it down, and that can
+    be days after the agency stopped writing about it: IO942026 (94A) was
+    still there after JTWC's ABIO10 said "TROPICAL DISTURBANCE SUMMARY:
+    NONE", so the auto-build kept giving it a tracker that spent minutes
+    fetching and plotted nothing and a shear trend that failed every 45
+    minutes, and the storm globe kept drawing it. is_advised passes every
+    invest -- an invest is nobody's warning -- so this asks the outlooks
+    instead: NHC's text outlook names its invests ("Central Subtropical
+    Atlantic (AL98)"), and JTWC's bulletins list theirs.
+
+    An invest is dropped only when the outlook that covers it came back,
+    does not name it, and was issued after the invest was opened (NRL's id
+    carries that hour). An outlook that did not come back, or one older than
+    the invest, cannot say, and the invest stays.
+
+    `gtwo` and `jtwc` are genesis_areas() and jtwc_areas() results; either
+    is fetched here only when an invest needs it and it was not passed.
+    """
+    systems = list(systems or [])
+    invests = [st for st in systems if st.get("invest")]
+    if not invests:
+        return systems
+    nhc = [st for st in invests if st.get("basin") in ("AL", "EP", "CP")]
+    if nhc and gtwo is None:
+        gtwo = genesis_areas(timeout=timeout)
+    if len(nhc) < len(invests) and jtwc is None:
+        jtwc = jtwc_areas(timeout=timeout, alerts=False)
+    texts = (gtwo or {}).get("text") or {}
+    bulletins = (jtwc or {}).get("bulletins") or {}
+    jtwc_named = {str(a.get("invest") or "").upper()
+                  for a in (jtwc or {}).get("areas") or []}
+    keep = []
+    for st in systems:
+        sid = str(st.get("id") or "").upper()
+        basin, num = sid[:2], sid[2:4]
+        if not st.get("invest") or basin not in _INVEST_LETTERS:
+            keep.append(st)
+            continue
+        letters = _INVEST_LETTERS[basin]
+        if basin in ("AL", "EP", "CP"):
+            office = "NHC"
+            tx = (texts.get("Atlantic") if basin == "AL" else
+                  texts.get("Pacific") or texts.get("Central Pacific"))
+            issued = _iso_utc((tx or {}).get("issued"))
+            words = " ".join(a.get("title", "") + " " + a.get("body", "")
+                             for a in ((tx or {}).get("areas") or {}).values())
+            named = bool(re.search(r"\b(?:%s%s|%s%s)\b"
+                                   % (basin, num, num, letters), words))
+            heard = tx is not None
+        else:
+            office = "JTWC"
+            which = ("ABIO10" if jtwc_outlook_url(basin, st.get("lon"))
+                     == _ABIO_URL else "ABPW10")
+            bl = bulletins.get(which)
+            issued = _iso_utc((bl or {}).get("issued"))
+            named = any(num + ch in jtwc_named for ch in letters)
+            heard = bl is not None
+        born = _iso_utc(st.get("born"))
+        too_new = (born is not None and issued is not None
+                   and born > issued - timedelta(hours=INVEST_OUTLOOK_SLACK_H))
+        if heard and not named and not too_new:
+            logger.info("storm globe: %s is no longer in %s's outlook -- "
+                        "not drawn or built as a live invest", sid, office)
+            continue
+        keep.append(st)
+    return keep
 
 
 # ---------------------------------------------------------------------------
@@ -2430,7 +2524,7 @@ def _tcfa_for(area, item, bulletin, text, url, now, modified=None):
     }
 
 
-def jtwc_areas(timeout=20, now=None):
+def jtwc_areas(timeout=20, now=None, alerts=True):
     """JTWC's suspect areas, both bulletins, as rings with their words.
 
     The JTWC basins' answer to genesis_areas: every disturbance ABPW10 and
@@ -2444,6 +2538,9 @@ def jtwc_areas(timeout=20, now=None):
     circle) the alert says formation is possible within -- with its
     verbatim statement and the time it runs to. Only an alert the bulletin
     vouches for is kept: see _tcfa_for.
+
+    `alerts` False reads the bulletins only, for a caller that wants to
+    know which invests JTWC is watching and not what their alerts say.
 
     Returns {"areas": [...], "alerts": [...], "bulletins": {"ABPW10":
     {header, issued, valid, reissued, corrected}}}. A bulletin that did not
@@ -2484,7 +2581,8 @@ def jtwc_areas(timeout=20, now=None):
                 "alert": "",
             }
             out["areas"].append(area)
-            if it["invest"] and (it["tcfa"] or it["potential"] == "HIGH"):
+            if alerts and it["invest"] and (it["tcfa"]
+                                            or it["potential"] == "HIGH"):
                 url = fb_jtwc_stwa.tcfa_url(it["invest"], b["issued"] or now)
                 if url:
                     wanted.append((area, it, b, url))
@@ -3193,6 +3291,16 @@ def build_payload(env=True, decks=True, progress=None):
 
     say("asking who is alive")
     systems = active_systems()
+
+    say("fetching the genesis outlooks")
+    # NHC's and JTWC's are two hosts and two small fetches; neither waits
+    # for the other. Read before the tracks, because they are also what says
+    # which invests anyone is still watching.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_gtwo = pool.submit(genesis_areas)
+        f_jtwc = pool.submit(jtwc_areas)
+        gtwo, jtwc = f_gtwo.result(), f_jtwc.result()
+    systems = drop_unnamed_invests(systems, gtwo=gtwo, jtwc=jtwc)
     say(f"{len(systems)} live system(s)")
 
     if decks and systems:
@@ -3202,14 +3310,6 @@ def build_payload(env=True, decks=True, progress=None):
         # latency-bound and the wall clock is one storm's worth, not ten.
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(storm_layers, systems))
-
-    say("fetching the genesis outlooks")
-    # NHC's and JTWC's are two hosts and two small fetches; neither waits
-    # for the other.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_gtwo = pool.submit(genesis_areas)
-        f_jtwc = pool.submit(jtwc_areas)
-        gtwo, jtwc = f_gtwo.result(), f_jtwc.result()
 
     tiles = env_tiles(progress=progress, fixes=_fix_hours(systems)) \
         if env else []

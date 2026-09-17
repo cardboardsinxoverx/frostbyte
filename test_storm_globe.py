@@ -1532,6 +1532,80 @@ def test_the_box_right_click_brings_the_alert_ahead_of_the_bulletin(
         "Formation Alert", "Significant Tropical Weather Advisory"]
 
 
+def _invest(sid, lon=None, born="2026-09-15T00:00Z"):
+    st = _sys(sid, sid[:2], invest=True)
+    st.update(lon=lon, born=born, name="INVEST")
+    return st
+
+
+def test_an_invest_no_agency_still_names_is_not_live():
+    """IO942026: NRL still listed 94A after JTWC's ABIO10 said NONE, so the
+    auto-build gave it a tracker that fetched for minutes and made nothing
+    and a shear trend that failed every 45 minutes, and the globe drew it."""
+    jtwc = {"areas": [{"invest": "97W"}],
+            "bulletins": {"ABIO10": {"issued": "2026-09-16T18:00Z"},
+                          "ABPW10": {"issued": "2026-09-16T06:00Z"}}}
+    gtwo = {"text": {"Atlantic": {
+        "issued": "2026-09-17T06:00Z",
+        "areas": {"1": {"title": "Central Subtropical Atlantic (AL98)",
+                        "body": "..."}}}}}
+    systems = [_sys("AL052026"),
+               _invest("IO942026", lon=65.0),             # JTWC: NONE
+               _invest("WP972026", lon=140.0),            # JTWC names 97W
+               _invest("AL982026"),                       # NHC names AL98
+               _invest("AL972026"),                       # NHC does not
+               # opened after the outlook was written: it cannot be in it
+               _invest("AL992026", born="2026-09-17T06:30Z"),
+               # no Pacific text came back: nothing can be said about it
+               _invest("EP902026"),
+               # the South Indian Ocean answers to ABIO10 west of 135E
+               _invest("SH912026", lon=80.0)]
+    got = [st["id"] for st in G.drop_unnamed_invests(systems, gtwo=gtwo,
+                                                     jtwc=jtwc)]
+    assert got == ["AL052026", "WP972026", "AL982026", "AL992026",
+                   "EP902026"]
+
+
+def test_an_outlook_that_did_not_come_back_drops_nothing():
+    systems = [_invest("IO942026", lon=65.0), _invest("AL972026")]
+    got = G.drop_unnamed_invests(systems, gtwo={"text": {}},
+                                 jtwc={"areas": [], "bulletins": {}})
+    assert [st["id"] for st in got] == ["IO942026", "AL972026"]
+
+
+def test_nrl_invest_ids_carry_the_hour_they_were_opened(monkeypatch):
+    import tc_discussion as td
+    import sat_tcweb
+    monkeypatch.setattr(td, "list_active_storms", lambda timeout=20: [])
+    monkeypatch.setattr(sat_tcweb, "active_storms", lambda: [
+        {"id": "al9820262026091612", "name": "INVEST", "lat": 32.8,
+         "lon": -58.2, "vmax": 25, "type": "DB"},
+        {"id": "wp242026", "name": "DUJUAN", "lat": 21.9, "lon": 150.4,
+         "vmax": 50, "type": "TS"}])
+    got = {st["id"]: st for st in G.active_systems()}
+    assert got["AL982026"]["born"] == "2026-09-16T12:00Z"
+    assert got["WP242026"]["born"] == ""
+
+
+def test_the_globe_does_not_draw_an_invest_jtwc_has_dropped(stubbed,
+                                                            monkeypatch):
+    import test_jtwc_stwa as T
+    monkeypatch.setattr(G, "active_systems", lambda timeout=25: [
+        _sys("AL052026", "AL"), _invest("IO942026", lon=65.0)])
+    monkeypatch.setattr(G, "genesis_areas",
+                        lambda timeout=25: {"areas": [], "points": [],
+                                            "lines": [], "text": {}})
+    monkeypatch.setattr(
+        G, "_fetch_jtwc_outlook",
+        lambda url, timeout=20: (T.QUIET_2026 if "abio" in url
+                                 else T.ALERT_AND_CANCEL_2024))
+    monkeypatch.setattr(G, "_fetch_jtwc_tcfa", lambda url, timeout=20: "")
+    monkeypatch.setattr(G, "env_tiles", lambda **k: [])
+    pay = G.build_payload(env=False, decks=True)
+    assert [st["id"] for st in pay["storms"]] == ["AL052026"]
+    assert pay["meta"]["counts"]["invests"] == 0
+
+
 # ---------------------------------------------------------------------------
 # The payload
 # ---------------------------------------------------------------------------
