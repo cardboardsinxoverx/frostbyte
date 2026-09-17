@@ -58,6 +58,12 @@ import datetime as dt
 # How many previous runs' logs to keep beside the current one.
 KEEP_LOGS = 5
 
+# The live log's size cap. Rotation is per launch, so a session that runs for
+# days (or a memory watch dumping stacks) grew one file without limit. Past
+# this, the log is copy-truncated into the generations, like any rota log.
+LOG_CAP_MB = 50
+LOG_CAP_CHECK_S = 60
+
 _LOG_FP = None
 _LOG_PATH = ""
 _STDIO_CAPTURED = False
@@ -155,6 +161,47 @@ def open_log():
     except Exception:
         pass
     return _LOG_PATH
+
+
+def cap_log(max_mb=LOG_CAP_MB):
+    """Copy-truncate this run's log into the generations once it is larger
+    than `max_mb`. Returns True if it did.
+
+    Copy-truncate, not a rename, because fds 1 and 2 are dup2'd onto the file
+    (capture_stdio): they follow the inode, and every write after a rename
+    would land in the rotated copy. The file is open for append, so writes
+    after the truncate start again at the top. The part of the run that moved
+    is frostbyte.log.1, and a header line says so."""
+    if _LOG_FP is None or not _LOG_PATH:
+        return False
+    try:
+        if os.fstat(_LOG_FP.fileno()).st_size <= max_mb * 2 ** 20:
+            return False
+        _LOG_FP.flush()
+        import fb_logrotate
+        if not fb_logrotate.rotate(_LOG_PATH, max_mb=max_mb, keep=KEEP_LOGS):
+            return False
+    except Exception:
+        return False
+    try:
+        _LOG_FP.write("\n=== FrostByte %s  pid=%d  continued (the earlier part of "
+                      "this run is %s.1)\n"
+                      % (_stamp(), os.getpid(), os.path.basename(_LOG_PATH)))
+    except Exception:
+        pass
+    return True
+
+
+def _start_log_cap():
+    """A daemon thread that keeps the captured log under LOG_CAP_MB."""
+    def _run():
+        while True:
+            time.sleep(LOG_CAP_CHECK_S)
+            cap_log()
+    try:
+        threading.Thread(target=_run, name="fb-logcap", daemon=True).start()
+    except Exception:
+        pass
 
 
 def _has_terminal():
@@ -375,6 +422,9 @@ def install_signals(app, grace=8.0):
 def install_early():
     """stdio + faulthandler, before anything else has printed a word."""
     open_log()
-    capture_stdio()
+    if capture_stdio():
+        # Only a captured log is where the output goes; a terminal run's log
+        # holds a header and the odd note.
+        _start_log_cap()
     install_faulthandler()
     return _LOG_PATH

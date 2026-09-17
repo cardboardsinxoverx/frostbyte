@@ -309,6 +309,14 @@ class Boot:
     def finish(self, text="Ready."):
         """Last frame, then the box goes away. Called after the launcher's own
         window is up, so the desktop never flashes empty between the two."""
+        # The boot's own allocation is over: arm the memory watch's jump rule
+        # (looked up, not imported -- this module stays import-light).
+        watch = sys.modules.get("fb_memwatch")
+        if watch is not None:
+            try:
+                watch.arm()
+            except Exception:
+                pass
         try:
             self.win.set_stage(text, "")
             self.win.set_frac(1.0)
