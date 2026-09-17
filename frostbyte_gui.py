@@ -14109,11 +14109,13 @@ class WeatherLauncherApp(QMainWindow):
             except Exception:                             # noqa: BLE001
                 pass
         # The tropical auto-build's subprocess, torn down the same way and for
-        # the same three reasons. Its ledger entry is already banked as a
-        # failed attempt (see _trop_auto_tick), so a build killed here is
-        # retried on the short leash rather than immediately at next launch.
+        # the same three reasons. It is booked a failed attempt again at the
+        # kill (see _trop_auto_book_killed), so a build killed here is retried
+        # on the short leash -- not immediately at next launch, and not three
+        # hours later because of the half a suite it had already saved.
         tproc = getattr(self, "_trop_auto_proc", None)
         if tproc is not None:
+            tjob = getattr(self, "_trop_auto_job", None)
             self._trop_auto_proc = None
             self._trop_auto_job = None
             try:
@@ -14125,6 +14127,7 @@ class WeatherLauncherApp(QMainWindow):
                 tproc.waitForFinished(3000)
             except Exception:                             # noqa: BLE001
                 pass
+            self._trop_auto_book_killed(tjob)
         # In-flight AiWorker THREADS, same lesson from the other direction.
         # A QThread destroyed while it is still running aborts the process,
         # and these are parented to this window, so closing takes them with
@@ -17162,6 +17165,7 @@ class WeatherLauncherApp(QMainWindow):
         self._trop_auto_say("")
         proc = getattr(self, "_trop_auto_proc", None)
         if proc is not None:
+            job = getattr(self, "_trop_auto_job", None)
             self._trop_auto_proc = None
             self._trop_auto_job = None
             try:
@@ -17172,6 +17176,23 @@ class WeatherLauncherApp(QMainWindow):
                 proc.kill()
             except Exception:                        # noqa: BLE001
                 pass
+            self._trop_auto_book_killed(job)
+
+    def _trop_auto_book_killed(self, job):
+        """Re-book a build that was killed half-way as a failure, NOW.
+
+        It was booked failed at launch, but what it saved before the kill is
+        newer than that booking -- a tracker suite writes its model-track PNG
+        first and its cone last -- and a fresh file newer than the last
+        failure holds the job for its whole refresh window. Booked at the
+        kill, the leftovers are older than the failure, and fb_trop_auto.due
+        lets the fail leash decide instead."""
+        if job is None:
+            return
+        try:
+            self._trop_auto_ledger().record(job.key, ok=False)
+        except Exception:                            # noqa: BLE001
+            pass
 
     def _trop_auto_say(self, text):
         lbl = getattr(self, "trop_auto_status", None)

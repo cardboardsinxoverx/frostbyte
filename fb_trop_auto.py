@@ -265,6 +265,19 @@ class Ledger:
             hold = min(hold, RETRY_FAIL_S)
         return when + hold
 
+    def failed_since(self, key, when):
+        """Is the newest attempt at `key` a failure booked at or after
+        `when` (an mtime)? A run is booked failed at launch and again when
+        it fails or is killed, so a file with an mtime at or before that
+        booking came from the attempt that failed."""
+        ent = self.entries.get(key)
+        if not isinstance(ent, dict) or ent.get("ok"):
+            return False
+        try:
+            return float(ent.get("t") or 0.0) >= float(when)
+        except (TypeError, ValueError):
+            return False
+
     def forget(self, keys=None):
         """Drop entries — all of them, or one collection. This is what the
         'build everything now' path uses instead of reaching into the file."""
@@ -493,9 +506,22 @@ def due(job, now, ledger=None, root=None, advisories=None):
     brake is not released, only shortened to the fail leash — so a product that
     genuinely cannot reach the new advisory retries on the 45-minute cadence a
     failure gets, instead of spinning.
+
+    Nor does a file the last attempt left behind when that attempt FAILED. A
+    tracker suite saves its model-track PNG ten minutes into a fourteen-minute
+    run and its cone, intensity and landfall charts last; killed in between
+    (the app closed, the switch turned off) or dying there, it leaves a fresh
+    track_guidance PNG that matched the globs and held the job for the full
+    three hours with no cone on the tab. So when the ledger's newest entry
+    for the key is a failure booked at or after the newest matching file, the
+    file proves nothing and the fail leash decides. A file newer than the
+    failure -- the watch script's, a hand run's -- still holds it.
     """
     stale_adv = superseded(job, advisories, root)
-    if not stale_adv and newest_match(job.globs, root) > now - job.refresh_s:
+    newest = newest_match(job.globs, root)
+    if (not stale_adv and newest > now - job.refresh_s
+            and not (ledger is not None
+                     and ledger.failed_since(job.key, newest))):
         return False
     if ledger is not None and ledger.held_until(job, now, superseded=stale_adv) > now:
         return False

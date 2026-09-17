@@ -393,6 +393,38 @@ def test_a_fresh_file_beats_an_absent_ledger_entry(empty_tree, led):
     assert "track:AL052026" not in keys(plan(storms, empty_tree, led))
 
 
+def test_half_a_suite_left_by_a_failed_build_does_not_hold_it(empty_tree, led):
+    """The tracker saves its model-track PNG ten minutes in and its cone
+    last. Killed or dead in between, that first PNG matched the globs and
+    held the job for three hours, so the tab showed a suite with no cone.
+    A file the failed attempt left is no proof; the fail leash decides."""
+    storms = [{"id": "WP242026", "name": "TWENTYFOUR"}]
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_model_track_guidance.png",
+          age_s=600)
+    led.record("track:WP242026", ok=False, now=NOW - 300)   # killed after it
+    assert "track:WP242026" not in keys(plan(storms, empty_tree, led)), (
+        "still inside the fail leash")
+    late = plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S)
+    assert "track:WP242026" in keys(late), (
+        "the leftover PNG held the job past the fail leash")
+
+
+def test_a_file_newer_than_the_failure_still_holds_the_job(empty_tree, led):
+    """A suite the watch script (or a hand run) finished after the auto-build
+    failed is a real product."""
+    storms = [{"id": "WP242026", "name": "TWENTYFOUR"}]
+    led.record("track:WP242026", ok=False, now=NOW - 900)
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_jtwc_cone.png",
+          age_s=600)
+    touch(empty_tree, "tropical_wpac/20260916/WP242026_model_track_guidance.png",
+          age_s=600)
+    late = plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S)
+    assert "track:WP242026" not in keys(late)
+    led.record("track:WP242026", ok=True, now=NOW - 300)
+    assert "track:WP242026" not in keys(
+        plan(storms, empty_tree, led, now=NOW + T.RETRY_FAIL_S))
+
+
 # --------------------------------------------------------------------------
 # odds and ends
 # --------------------------------------------------------------------------
@@ -543,7 +575,8 @@ def win(tmp_path, monkeypatch):
 
     for name in ("_trop_auto_tick", "_trop_auto_done", "_trop_auto_toggled",
                  "_trop_auto_say", "_trop_auto_ledger", "_trop_auto_output",
-                 "_trop_auto_credit", "_trop_auto_credit_command"):
+                 "_trop_auto_credit", "_trop_auto_credit_command",
+                 "_trop_auto_book_killed"):
         setattr(_Win, name, getattr(G.WeatherLauncherApp, name))
     # Rebound as a staticmethod, which is what it is on the real class —
     # plain setattr would hand it `self` as the storm id.
@@ -711,6 +744,19 @@ def test_turning_it_off_kills_the_build_in_flight(win):
     assert proc.killed
     assert proc.disconnected, "disconnect first, or the kill re-enters done()"
     assert win._trop_auto_proc is None
+
+
+def test_a_build_killed_half_way_is_booked_failed_at_the_kill(win):
+    """Booked only at launch, whatever it saved before the kill is newer
+    than the failure -- and a file newer than the last failure holds the
+    job for its whole refresh window."""
+    win._trop_auto_plan = lambda **k: [_job()]
+    win._trop_auto_tick()
+    win._trop_auto_led.record("track:AL052026", ok=False, now=NOW)  # launch
+    before = time.time()
+    win._trop_auto_toggled(False)
+    ent = T.Ledger(win._trop_auto_led.path).entries["track:AL052026"]
+    assert ent["ok"] is False and ent["t"] >= before
 
 
 def test_an_empty_plan_says_so_and_starts_nothing(win):
