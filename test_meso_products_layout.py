@@ -548,6 +548,9 @@ def fan(win, monkeypatch, tmp_path):
     monkeypatch.setattr(win, "_may_start_lane", lambda *a, **k: True,
                         raising=False)
     monkeypatch.setattr(GG, "_may_start_lane", lambda *a, **k: True)
+    # The rota's look. A pre-built fan answers only a Generate that would draw
+    # the same frames (see on_run_fcst); a Broadcast one renders instead.
+    monkeypatch.setattr(win, "_saved_look_pref", "minimal", raising=False)
     win.fan_prebuild_enabled = True
     win._fan_proc = None
     win._fan_seen = (None, 0.0)

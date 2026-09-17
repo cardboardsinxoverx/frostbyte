@@ -8587,12 +8587,18 @@ class AnimPlayer(QWidget):
             return
         note = self._mp4_note or "No MP4 was created for this animation."
         frames_dir = self._dir or "the animation folder"
+        # The install advice only where a missing ffmpeg is the reason. A
+        # loop that was never meant to carry one (a pre-built fan) says why
+        # in its own note, and "install ffmpeg" there is a wild goose chase.
+        fix = ("To enable MP4 export, do ONE of:\n"
+               "  - Install ffmpeg and make sure it's on your PATH, or\n"
+               "  - pip install imageio-ffmpeg\nthen run the animation again."
+               if (not self._mp4_note or "ffmpeg" in self._mp4_note.lower())
+               else "")
         self.owner._info(
             "MP4 not available",
-            f"{note}\n\nThe PNG frames are still here:\n{frames_dir}\n\n"
-            f"To enable MP4 export, do ONE of:\n"
-            f"  - Install ffmpeg and make sure it's on your PATH, or\n"
-            f"  - pip install imageio-ffmpeg\nthen run the animation again.")
+            f"{note}\n\nThe PNG frames are still here:\n{frames_dir}"
+            + (f"\n\n{fix}" if fix else ""))
 
 
 class _Slide:
@@ -15424,9 +15430,16 @@ class WeatherLauncherApp(QMainWindow):
 
     def _attach_runner(self, card, command, output_image_name, want_anim, tag=None):
         """Wire a static-render ScriptRunner (subprocess) to an existing card."""
+        look_env = self._saved_look_env(command)
         runner = ScriptRunner(command, output_image_name, want_anim=want_anim,
                               out_root=self._job_out_root(),
-                              extra_env=self._saved_look_env(command))
+                              extra_env=look_env)
+        # A loop is filed in the fan index only when it drew the look the
+        # index holds: the rota's frames are always minimal (FB_LITE=1, see
+        # _fan_build), and the recipe key is argv, which says nothing about
+        # the look. A Broadcast loop filed under that key would be served to
+        # the model page, and to the next Minimal Generate, as if it were one.
+        fan_look = bool((look_env or {}).get("FB_LITE"))
         card.runner = runner           # lets the card's ✕ cancel the live job
         self._runners.add(runner)
         runner.sig_log.connect(card.append_log)
@@ -15442,9 +15455,11 @@ class WeatherLauncherApp(QMainWindow):
         # The frame labels are read off the argv HERE, where the command that
         # made them is still in hand — see anim_frame_labels.
         runner.sig_anim.connect(
-            lambda d, c, f, m, n, r, t=title, g=tag, cmd=list(command):
+            lambda d, c, f, m, n, r, t=title, g=tag, cmd=list(command),
+            fl=fan_look:
             self._on_anim_result(d, c, f, m, n, t, g,
-                                 anim_frame_labels(cmd, c), fan_key(cmd),
+                                 anim_frame_labels(cmd, c),
+                                 fan_key(cmd) if fl else "",
                                  cmd, run=r))
         runner.sig_error_box.connect(self._job_error)
         runner.sig_interactive.connect(
@@ -16341,6 +16356,12 @@ class WeatherLauncherApp(QMainWindow):
                 # the engine did not say) — see _fan_on_run
                 "run": str(rec.get("run") or "")}
 
+    _FAN_SERVED_MP4_NOTE = (
+        "This loop was pre-built in the background, which makes the frames "
+        "and not an MP4. \U0001f310 Save loop keeps it as one shareable page. "
+        "An MP4 comes with a loop that Generate renders, which it always "
+        "does with Saved look on Broadcast.")
+
     def _fan_serve(self, warm, spec):
         """Put a pre-built fan on the Preview tab as if it had just run.
 
@@ -16357,14 +16378,17 @@ class WeatherLauncherApp(QMainWindow):
         # again would stamp it built-now every time it was looked at, and a fan
         # you keep opening would never age out of its model's cycle — it would
         # just quietly become last night's run wearing today's timestamp.
+        # NO MP4 either, and the loop says so in its own words: the rota
+        # never encodes one, and "Open MP4" on a served fan otherwise told
+        # the reader to go and install ffmpeg.
         self._on_anim_result(
             os.path.dirname(paths[0]) if paths else "", len(paths),
-            warm["fps"], "", "", spec["label"], None,
+            warm["fps"], "", self._FAN_SERVED_MP4_NOTE, spec["label"], None,
             tuple(f"F{h:03d}" for h in want), "", (), tuple(paths))
         self._flash_status(
             f"\U0001f39e {spec['label']} — pre-built "
             + ("just now" if mins < 2 else f"{mins} min ago")
-            + ", no render. Scrub it and keep the hour you want.")
+            + ", no render and no MP4. Scrub it and keep the hour you want.")
 
     def _fan_aim(self):
         """Point the rota at what is ON SCREEN, now.
@@ -20095,6 +20119,9 @@ class WeatherLauncherApp(QMainWindow):
             "suite's own charts. The slider is labelled by forecast hour, and "
             "💾 This frame keeps just the hour you stopped on; 💾 Save keeps "
             "the whole loop, and an MP4 is encoded alongside it.\n\n"
+            "With Saved look on Minimal, a loop the background pre-build "
+            "already made opens at once instead, as frames with no MP4. "
+            "Broadcast always renders, plate, watermark and MP4 included.\n\n"
             "Every frame is a real render, so a wide range at a fine step is "
             "a long job — the Jobs dock counts them down.")
         self._fcst_mode_grp = QButtonGroup(self)
@@ -24441,7 +24468,14 @@ class WeatherLauncherApp(QMainWindow):
             # exact recipe and it is still inside the model's cadence, browse
             # it now instead of rendering it again — which is the whole point
             # of pre-building, and the only place the user ever sees it.
-            warm = self._fan_lookup(spec["key"])
+            #
+            # ONLY IN THE LOOK THIS GENERATE WOULD DRAW. Every frame in the
+            # index is the minimal look, and the recipe key is argv, which
+            # carries no look: with Saved look on Broadcast, a Generate was
+            # answered with plate-less, watermark-less frames and no MP4. So
+            # a Broadcast Generate renders, as the dropdown says it does.
+            warm = (self._fan_lookup(spec["key"])
+                    if self._saved_look_env(spec["command"]) else None)
             # WHOLE, or not at all. A part-built fan is exactly right to
             # browse on the model page, where the missing squares are visible
             # and say so — and exactly wrong to hand to a player as "your

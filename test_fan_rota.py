@@ -53,7 +53,7 @@ class Card(QWidget):
                "_fan_register_live", "_fan_refresh_s", "_fan_lookup",
                "_fan_next_piece", "_fan_build", "_fan_read", "_fan_watchdog",
                "_fan_done", "_fan_serve", "_job_out_root", "_saved_look_env",
-               "saved_look"):
+               "saved_look", "_FAN_SERVED_MP4_NOTE"):
         if _n in W.__dict__:
             locals()[_n] = W.__dict__[_n]
     del _n
@@ -416,3 +416,86 @@ def test_a_still_at_hour_zero_is_hour_zero(card):
     argv = card.spawned[-1][0]
     assert argv[argv.index("--fhr") + 1] == "0,24"
     assert not card.errors
+
+
+# ---------------------------------------------------------------------------
+# 4f27cc51 — the warm fan answers only a Generate in the look it was drawn in
+# ---------------------------------------------------------------------------
+def _whole_fan(card, tmp_path):
+    spec, _why = card._fcst_anim_spec()
+    d = _frames(tmp_path, "anim_fcst_gfs_vort500_whole", len(spec["hours"]))
+    assert card._fan_register(spec["key"], str(d), 8, command=spec["command"],
+                              hours=spec["hours"], asked=spec["hours"],
+                              run="2026091700") == "filed"
+    return spec
+
+
+def test_a_broadcast_generate_renders_instead_of_serving_minimal_frames(
+        card, tmp_path):
+    """The rota's frames are always the minimal look with no MP4, and the
+    recipe key is argv, which carries no look. With Saved look on Broadcast
+    (the default), Browse hours was answered with plate-less, watermark-less
+    frames and no MP4 under a radio that reads "+ MP4"."""
+    _whole_fan(card, tmp_path)
+    card.fcst_anim.setChecked(True)
+    card._saved_look_pref = "tv"
+    card.on_run_fcst()
+    assert not card.served, "a Broadcast Generate got the rota's minimal frames"
+    assert card.spawned and card.spawned[-1][1], "it did not render the loop"
+
+    card.spawned.clear()
+    card._saved_look_pref = "minimal"
+    card.on_run_fcst()
+    assert card.served and not card.spawned, \
+        "a Minimal Generate paid for a render the rota had already made"
+    args, _kw = card.served[-1]
+    assert args[3] == "" and "pre-built" in args[4], \
+        "the served loop does not say why it has no MP4"
+    assert "no MP4" in card.flashes[-1]
+
+
+def test_only_a_minimal_hand_run_loop_is_filed_for_the_rota(card, tmp_path,
+                                                           monkeypatch):
+    """A person's own Browse hours run is filed under the same recipe key the
+    rota uses, so the next ask finds it warm. A Broadcast one filed there is
+    served to the model page and to the next Minimal Generate as if it were
+    the minimal look."""
+    import sys
+    for n in ("_attach_runner",):
+        monkeypatch.setattr(Card, n, W.__dict__[n], raising=False)
+    card._job_title = lambda cmd: "loop"
+    card._route_preview_batch = card._preview_reset = lambda *a, **k: None
+    card._on_text_result = card._job_error = lambda *a, **k: None
+    card._open_interactive = lambda *a, **k: None
+    monkeypatch.setattr(G.ScriptRunner, "start", lambda self: self._execute())
+    frames = tmp_path / "anim_hand"
+    frames.mkdir()
+    for i in range(2):
+        (frames / f"frame_{i:03d}.png").write_bytes(b"\x89PNG")
+    eng = tmp_path / "forecast_maps.py"          # a governed engine's name
+    eng.write_text(
+        "print('ANIM_RUN 2026091700', flush=True)\n"
+        f"print('ANIM_FRAMES_DIR {frames}')\n"
+        "print('ANIM_FRAME_COUNT 2')\n"
+        "print('ANIM_FPS 8')\n"
+        "print('ANIM_MP4 NONE', flush=True)\n", encoding="utf-8")
+
+    class _JobCard:
+        runner = None
+
+        def append_log(self, *_a):
+            pass
+        clear_log = set_status = set_progress = mark_done = append_log
+
+        def add_interactive(self, *_a):
+            pass
+
+    cmd = [sys.executable, str(eng), "vort500", "--fhr", "0-6/6", "--animate"]
+    for look, filed in (("tv", False), ("minimal", True)):
+        card._saved_look_pref = look
+        card.served.clear()
+        card._attach_runner(_JobCard(), cmd, None, True)
+        assert card.served, "the loop never came back"
+        args, _kw = card.served[-1]
+        assert bool(args[8]) is filed, \
+            f"a {look} loop was {'not ' if filed else ''}filed under the recipe"
