@@ -3640,9 +3640,18 @@ MEASURE = """(function () {
     var r = document.getElementById(id).getBoundingClientRect();
     return {top: r.top, bottom: r.bottom, height: r.height};
   }
+  /* what a click at the middle of an element actually lands on: a box can
+     be in the right place and still be painted over */
+  function hit(id) {
+    var r = document.getElementById(id).getBoundingClientRect();
+    var e = document.elementFromPoint((r.left + r.right) / 2,
+                                      (r.top + r.bottom) / 2);
+    return e ? (e.id || e.tagName) : null;
+  }
   var pane = document.getElementById("earthpane");
   var cv = document.getElementById("earthcv"), cr = cv.getBoundingClientRect();
   return JSON.stringify({
+    hitNow: hit("r-now"), hitPlay: hit("r-play"),
     pane: box("earthpane"), rail: box("rail"), where: box("where"),
     earth: box("earthwrap"), wind: box("wind"), card: box("card"),
     scroll: pane.scrollHeight - pane.clientHeight,
@@ -3715,6 +3724,23 @@ def test_the_upstream_panel_stays_in_its_column(tmp_path, sky_at):
         assert got["canvas"] == got["canvasBox"], got
     assert pin["where"]["height"] == home["where"]["height"], (home, pin)
     assert pin["earth"] == home["earth"], (home, pin)
+
+
+@pytest.mark.parametrize("size", [(1000, 600), (1060, 700), (1546, 520)])
+def test_a_small_window_keeps_the_rail_clickable(tmp_path, sky_at, size):
+    """Under 1080 px the page stacks the column under the sky, and the stack
+    asked `main` for more height than a laptop-sized window has: the pane
+    ran over the rail and a click on now or play landed on the globe and
+    moved the observer. A short docked window is the other way in. Either
+    way the column scrolls inside itself and the rail stays on top."""
+    page = _emit_sky(tmp_path, _upstream(
+        sky_at(SKY_SEP12),
+        {"lat": 34.12, "lon": -84.85, "label": "KVPC (Cartersville Airport)"}))
+    got, = _column(page, [""], size=size)
+    assert got["pane"]["bottom"] <= got["rail"]["top"] + 0.5, got
+    assert (got["hitNow"], got["hitPlay"]) == ("r-now", "r-play"), got
+    assert got["card"]["height"] >= 90, got
+    assert got["overflow"] in ("auto", "scroll"), got
 
 
 def test_the_globe_gives_way_to_an_eclipse_note_and_stays_round(tmp_path,

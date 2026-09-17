@@ -155,12 +155,22 @@ main{position:relative}
    to `#side`. This page's second pane is #earthpane, not #side, so it took
    its natural height and left the sky a 110-pixel letterbox. The sky is the
    product; the earth is how you aim it, so the sky keeps the majority and
-   the globe shrinks to something you can still drop a pin on. */
+   the globe shrinks to something you can still drop a pin on.
+
+   AND THE STACK HAS TO FIT IN `main`, the same lesson the docked column
+   learned. A 320-pixel floor under the sky plus a pane that would not
+   shrink asked a laptop-sized window for more height than `main` had, and
+   `main` (positioned, and not clipping) painted the pane over the rail: the
+   now and play buttons were under the globe and a click on them moved the
+   observer. So the pane shrinks and scrolls inside itself, the sky keeps a
+   smaller floor, and `main` clips whatever is left over rather than
+   drawing it on the rail. */
 @media (max-width:1080px){
-  #earthpane{flex:0 0 auto; max-height:50%; border-left:none;
+  main{overflow:hidden}
+  #earthpane{flex:0 1 auto; min-height:0; max-height:50%; border-left:none;
              border-top:1px solid var(--rule)}
   #earthwrap{flex-basis:210px}
-  #sky{min-height:320px}
+  #sky{min-height:200px}
 }
 </style>
 </head>
