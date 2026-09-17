@@ -11,14 +11,12 @@ and must not pay for the render stack to do it.
     radar_status(icao)       the site's latest FTM (radar status / outage notice)
     product_note(code)       what the product is and how to read it
     cod_link(icao, code, n)  the same view on weather.cod.edu
-    newest_scan(icao, code)  the newest scan THREDDS lists (the catch-up's check)
     save_loop(paths, ...)    the loaded scans as a GIF or a ZIP
 """
 import math
 import os
-import re
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from nexrad_sites import SITES, site3
 
@@ -309,11 +307,11 @@ def radar_status(icao, timeout=15):
             "text": (body.get("productText") or "").strip()}
 
 
-# --- is there a newer scan? -------------------------------------------------------
+# --- is there a newer scan? (newest_scan, the pane's catch-up check) -------------
 THREDDS_L3 = "https://thredds.ucar.edu/thredds/catalog/nexrad/level3"
 # The names radar_nexrad's catalog reader (_CAT_RE, _parse_valid) lists and
 # dates: Level3_<SITE3>_<PROD>_<YYYYMMDD>_<HHMM>.nids.
-_SCAN_RE = re.compile(r'name="Level3_[A-Z0-9]+_[A-Z0-9]+_(\d{8})_(\d{4})\.nids"')
+_SCAN_PATTERN = r'name="Level3_[A-Z0-9]+_[A-Z0-9]+_(\d{8})_(\d{4})\.nids"'
 
 
 def newest_scan(icao, code, now=None, timeout=15):
@@ -330,6 +328,8 @@ def newest_scan(icao, code, now=None, timeout=15):
     Today's catalog first, then yesterday's when today's lists nothing (just
     past 00Z, or a product gone quiet). None -- "don't know, go and look" --
     on any network or HTTP trouble, and when neither day lists a scan."""
+    import re
+    from datetime import timedelta
     import requests
     now = now or datetime.now(timezone.utc)
     s3 = site3(icao)
@@ -345,7 +345,7 @@ def newest_scan(icao, code, now=None, timeout=15):
             continue                  # no directory for that day (yet)
         if r.status_code != 200:
             return None
-        stamps = _SCAN_RE.findall(r.text)
+        stamps = re.findall(_SCAN_PATTERN, r.text)
         if stamps:
             d, hm = max(stamps)
             return datetime.strptime(d + hm, "%Y%m%d%H%M").replace(
