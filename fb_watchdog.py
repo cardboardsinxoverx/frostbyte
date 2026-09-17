@@ -134,6 +134,27 @@ def _rotate(path, keep=KEEP_LOGS):
         pass            # a log we cannot rotate is not worth failing over
 
 
+_HEADER = "=== FrostByte "
+
+
+def _header_only(path, limit=16 * 1024):
+    """True when `path` holds nothing but launch headers.
+
+    That is what a run with a terminal leaves behind: its output went to the
+    terminal, so the file got the header and nothing else. Rotating one of
+    those spent a generation on 64 bytes, and five quick relaunches (a proof
+    run, a capped launch, a dev launch) pushed the log of the run that wedged
+    off the end -- the one log this module exists to keep."""
+    try:
+        if os.path.getsize(path) > limit:
+            return False
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+    except OSError:
+        return False
+    return all(ln.startswith(_HEADER) for ln in lines)
+
+
 def log_path():
     """Where this run is writing, or "" if the log could not be opened."""
     return _LOG_PATH
@@ -148,7 +169,12 @@ def open_log():
         d = os.path.join(_config_dir(), "logs")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, "frostbyte.log")
-        _rotate(path)
+        if _header_only(path):
+            # Nothing but a previous launch's header: reuse the file rather
+            # than spend a generation on it.
+            open(path, "w").close()
+        else:
+            _rotate(path)
         # Line buffered on purpose: a block-buffered log loses its last and
         # most interesting 8KB exactly when the process is killed.
         fp = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
@@ -156,8 +182,8 @@ def open_log():
         return ""
     _LOG_FP, _LOG_PATH = fp, path
     try:
-        fp.write("\n=== FrostByte %s  pid=%d  %s\n"
-                 % (_stamp(), os.getpid(), " ".join(sys.argv[:3])))
+        fp.write("\n%s%s  pid=%d  %s\n"
+                 % (_HEADER, _stamp(), os.getpid(), " ".join(sys.argv[:3])))
     except Exception:
         pass
     return _LOG_PATH
