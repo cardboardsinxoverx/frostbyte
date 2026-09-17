@@ -75,6 +75,31 @@ def test_a_storm_zoomed_map_draws_interstates(monkeypatch):
         plt.close(fig)
 
 
+# --- what a chart says it is -----------------------------------------------------------
+#
+# The three basins' create_plot, rendered offline with a stand-in track: the title plate's
+# words and the advisory panel's are captured as drawn.
+
+@pytest.mark.parametrize("sid, name, want", [
+    ("AL982026", "INVEST", "INVEST 98L"), ("EP902026", "INVEST", "INVEST 90E"),
+    ("CP912026", "", "INVEST 91C"), ("WP972026", "INVEST", "INVEST 97W"),
+    ("IO942026", "INVEST", "INVEST"), ("SH932026", "INVEST", "INVEST"),
+    # a new depression whose deck still says INVEST is warned on, not an invest
+    ("AL052026", "INVEST", None), ("EP152026", "FIFTEEN", None)])
+def test_an_invest_is_labeled_an_invest(sid, name, want):
+    import tropical_core as tc
+    assert tc.invest_label(sid, name) == want
+
+
+@pytest.mark.parametrize("fname", ["tropical_atl.py", "tropical_epac.py", "tropical_wpac.py"])
+def test_no_chart_titles_a_storm_off_its_winds_alone(fname):
+    """"Tropical Depression INVEST" came from f"{storm_type} {storm_name} ..." on every
+    guidance, ensemble, ocean and intensity chart; the label goes through invest_label."""
+    src = open(os.path.join(HERE, fname), encoding="utf-8").read()
+    assert 'f"{storm_type} {storm_name}' not in src.replace(
+        'storm_label = _invest or f"{storm_type} {storm_name}"', "")
+
+
 @pytest.fixture
 def offline_chart(monkeypatch, tmp_path):
     """Render one create_plot offline; returns (title plate lines, every text drawn,
@@ -138,3 +163,92 @@ def test_a_chart_that_draws_no_sst_loses_no_sst_layer(offline_chart, modname, si
     _plates, _texts, lost, _out = offline_chart(modname, sid, "Tropical Storm TEST Model "
                                                 "Track Guidance", name="TEST", vmax=45)
     assert lost == [], lost
+
+
+BASINS = [("tropical_atl", "AL982026", "NHC"), ("tropical_epac", "EP902026", "NHC"),
+          ("tropical_wpac", "WP972026", "JTWC")]
+
+
+@pytest.mark.parametrize("modname, sid, office", BASINS)
+def test_a_guidance_chart_leads_with_its_cycle_and_says_when_it_was_made(
+        offline_chart, modname, sid, office):
+    """'VALID: 0417 UTC' on a 120-h spaghetti plot read as the valid time of its fields.
+    It is when the chart was drawn, so it says so, after the model cycle. And a chart
+    that draws no SST books no lost SST layer."""
+    plates, _texts, lost, _out = offline_chart(
+        modname, sid, "INVEST Model Track Guidance")
+    main, accent = plates[-1]
+    assert main.startswith("INVEST Model Track Guidance (")
+    assert accent.startswith("Initialized: 12z Sep 16 2026 | Generated: "), accent
+    assert "Valid" not in accent
+    assert lost == [], lost
+
+
+@pytest.mark.parametrize("modname, sid, office", BASINS)
+def test_an_invest_cone_waits_for_no_office(offline_chart, modname, sid, office):
+    """No office advises on an invest, so its consensus cone does not say one's forecast
+    is coming, and its panel does not call a 25-kt disturbance a depression or print an
+    advisory time that is really the render's."""
+    plates, texts, lost, _out = offline_chart(
+        modname, sid, "Multi-Model Consensus Cone", cone=True)
+    main, accent = plates[-1]
+    assert "Awaiting" not in main
+    assert (f"Invest (no {office} advisories)" in main
+            or f"Invest (no {office} warnings)" in main), main
+    assert accent.startswith("Generated: "), accent
+    panel = next(t for t in texts if "INVEST  (" + sid + ")" in t)
+    assert panel.startswith("DISTURBANCE") and "GENERATED" in panel, panel
+    assert "TROPICAL DEPRESSION" not in panel and "ADVISORY VALID" not in panel
+    assert any("an invest: " + office + " issues no forecast" in t for t in texts)
+    assert lost == [], lost
+
+
+@pytest.mark.parametrize("modname, sid", [("tropical_atl", "AL052026"),
+                                          ("tropical_epac", "EP122026")])
+def test_a_consensus_stand_in_stamps_itself_as_one(offline_chart, modname, sid):
+    """Stamped with the advisory number alone, a stand-in cone held off the official cone
+    for that same advisory for the tracker's whole refresh window."""
+    import json
+    import glob as _glob
+    # the advisory is out (its bulletin parsed) but its forecast track is not to be had
+    official = {"lat": [], "lon": [], "fhr": [], "vmax": [],
+                "pub_adv": {"adv_nr": "12", "office": "NHC", "tz": "EDT"}}
+    _p, _t, _l, out = offline_chart(modname, sid, "Multi-Model Consensus Cone",
+                                    cone=True, official=official, name="TEST", vmax=45)
+    stamp = json.load(open(_glob.glob(os.path.join(str(out), "*_built_advisory.json"))[0]))
+    assert stamp["advisory"] == "12" and stamp["consensus"] is True
+
+
+def _lowell_track():
+    import numpy as np
+    return {"lat": np.array([15.0, 15.5, 16.0]), "lon": np.array([-145.0, -146.0, -147.0]),
+            "fhr": np.array([0.0, 12.0, 24.0]), "vmax": np.array([90.0, 85.0, 80.0]),
+            "mslp": np.array([975.0, 980.0, 985.0])}
+
+
+def test_a_cphc_cone_is_titled_cphcs():
+    """"NHC Cone Forecast" over a Central Pacific Hurricane Center byline: the title read
+    no bulletin at all."""
+    import tropical_epac as E
+    import test_tc_advisory_slots as S
+    official = _lowell_track()
+    assert E.cone_product_title("EP122026", official,
+                                E.parse_nhc_tcp(S.LOWELL_NOW)) == "CPHC Cone Forecast"
+    assert E.cone_product_title("CP012026", official) == "CPHC Cone Forecast"
+    assert E.cone_product_title("EP122026", official) == "NHC Cone Forecast"
+    assert E.cone_product_title("EP122026", None) == "Multi-Model Consensus Cone"
+
+
+def test_a_cphc_cone_bylines_cphc_in_hawaii_time(offline_chart, monkeypatch):
+    """Lowell (EP122026) under CPHC, its track off the TCM, which carries no 'pub_adv'.
+    The bulletin fetched for the header was thrown away before the byline read it, so the
+    official cone said National Hurricane Center Miami, in PDT."""
+    import tropical_epac as E
+    import test_tc_advisory_slots as S
+    monkeypatch.setattr(E, "fetch_nhc_tcp", lambda sid, *a, **k: S.LOWELL_NOW)
+    plates, _t, _l, _o = offline_chart("tropical_epac", "EP122026", "CPHC Cone Forecast",
+                                       cone=True, official=_lowell_track(), name="LOWELL",
+                                       vmax=90)
+    main, accent = plates[-1]
+    assert "Central Pacific Hurricane Center" in main, main
+    assert "HST" in accent and accent.startswith("Valid: "), accent

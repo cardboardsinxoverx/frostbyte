@@ -365,8 +365,12 @@ def stamp_globs(subdir, sid):
     return under(subdir, f"{sid}{ADVISORY_STAMP_SUFFIX}")
 
 
-def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None):
+def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None,
+                         consensus=False):
     """Record the advisory a product was built from, beside the product.
+
+    `consensus` says the cone is FrostByte's consensus stand-in: the advisory was out but
+    its official forecast track was not to be had. superseded() treats that as stale.
 
     Returns the path written, or None. NEVER raises: the picture is saved and announced
     before this runs, and a rota that finds no stamp simply falls back to the mtime rule
@@ -384,6 +388,7 @@ def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=Non
                        "office": office or "",
                        "advisory_time": (adv_time.isoformat()
                                          if adv_time is not None else ""),
+                       "consensus": bool(consensus),
                        "built": datetime.now(timezone.utc).isoformat()},
                       fh, indent=1, sort_keys=True)
         return path
@@ -433,10 +438,16 @@ def built_advisory(job, root=None):
     row, or a JTWC storm -- and every caller treats that as "cannot tell", falling back to
     the mtime rule rather than guessing the product is stale.
     """
+    stamp = built_stamp(job, root)
+    return stamp[0] if stamp else None
+
+
+def built_stamp(job, root=None):
+    """(advisory number, consensus) off this job's newest stamp, or None."""
     if not job.stamp_globs:
         return None
     root = root or output_root()
-    best_t, best_nr = 0.0, None
+    best_t, best = 0.0, None
     for pat in job.stamp_globs:
         for path in glob.iglob(os.path.join(root, pat)):
             try:
@@ -444,12 +455,14 @@ def built_advisory(job, root=None):
                 if mt <= best_t:
                     continue
                 with open(path, "r", encoding="utf-8") as fh:
-                    nr = adv_major((json.load(fh) or {}).get("advisory"))
+                    data = json.load(fh) or {}
+                nr = adv_major(data.get("advisory"))
+                consensus = bool(data.get("consensus"))
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
             if nr is not None:
-                best_t, best_nr = mt, nr
-    return best_nr
+                best_t, best = mt, (nr, consensus)
+    return best
 
 
 def superseded(job, advisories, root=None):
@@ -465,14 +478,23 @@ def superseded(job, advisories, root=None):
     Conservative in both directions. No stamp, no storm, or no advisory in the feed and the
     answer is False -- the old rule stands rather than a guess sending everything round
     again on first launch.
+
+    A stamp marked `consensus` is stale whatever its number: that cone is FrostByte's
+    stand-in, drawn because the advisory's official forecast was not to be had yet, and
+    stamped with the same advisory number the official cone will carry -- so the number
+    alone held the stand-in up for the full refresh window after the official cone posted.
+    It rides the fail leash instead until an official cone is drawn.
     """
     if not (job.sid and job.stamp_globs and advisories):
         return False
     current = advisories.get(job.sid)
     if current is None:
         return False
-    built = built_advisory(job, root)
-    return built is not None and built < current
+    stamp = built_stamp(job, root)
+    if stamp is None:
+        return False
+    built, consensus = stamp
+    return consensus or built < current
 
 
 def newest_match(globs, root=None):

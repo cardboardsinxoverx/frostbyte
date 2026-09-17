@@ -1320,6 +1320,28 @@ def stamp(root, relpath, advisory, age_s=0.0):
 
 
 LOWELL = [{"id": "EP122026", "name": "LOWELL", "vmax": 120, "adv": "029"}]
+
+
+def test_a_consensus_stand_in_does_not_hold_off_the_official_cone(empty_tree, led):
+    """The TCP for advisory 29 parsed but NHC's cone was not up, so the tracker drew
+    FrostByte's consensus stand-in and stamped it 29. The official cone for 29 posted
+    minutes later -- and 29 == 29 kept the file brake on for three hours. A stand-in
+    stamp is stale whatever its number, on the fail leash like any other."""
+    rel = "tropical_epac/20260903/EP122026_multi-model_consensus_cone_0903_1500.png"
+    touch(empty_tree, rel, age_s=600)
+    path = T.write_advisory_stamp(os.path.join(empty_tree, "tropical_epac", "20260903"),
+                                  "EP122026", "29", office="CPHC", consensus=True)
+    os.utime(path, (NOW - 600, NOW - 600))
+    job = next(j for j in plan(LOWELL, empty_tree, include_fresh=True)
+               if j.key == "track:EP122026")
+    assert T.superseded(job, {"EP122026": 29}, root=empty_tree)
+    assert "track:EP122026" in keys(plan(LOWELL, empty_tree, led))
+    # an official cone stamped with the same number holds, as before
+    T.write_advisory_stamp(os.path.join(empty_tree, "tropical_epac", "20260903"),
+                           "EP122026", "29", office="CPHC")
+    assert not T.superseded(job, {"EP122026": 29}, root=empty_tree)
+    assert "track:EP122026" not in keys(plan(LOWELL, empty_tree, led))
+
 CONE = "tropical_epac/20260903/EP122026_multi-model_consensus_cone_0903_1725.png"
 STAMP = "tropical_epac/20260903/EP122026_built_advisory.json"
 

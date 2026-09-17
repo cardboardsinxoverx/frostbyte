@@ -31291,6 +31291,7 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         ("sst_and_ocean_currents", "SST & currents"),
         ("model_track_guidance", "Track guidance"),
         ("jtwc_cone_forecast", "JTWC cone"),
+        ("cphc_cone_forecast", "CPHC cone"),
         ("nhc_cone_forecast", "NHC cone"),
         ("landfall_impacts", "Landfall impacts"),
         ("shear_closeup", "Shear closeup"),

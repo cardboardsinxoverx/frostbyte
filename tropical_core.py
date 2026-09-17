@@ -958,8 +958,13 @@ def _advisory_valid_str(disp_utc, storm_id, tz_abbr=None):
 # question is only ever "what does the newest one say". Never fatal -- the picture is saved
 # and reported before this runs, and a rota that cannot read a stamp simply falls back to
 # the mtime rule it used before.
-def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None):
+def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=None,
+                         consensus=False):
     """Record the advisory this product was built from. Returns the path, or None.
+
+    `consensus` marks a cone drawn as FrostByte's consensus stand-in while that advisory's
+    official forecast was not to be had; the planner treats such a stamp as stale, so the
+    official cone is built when it posts rather than a refresh window later.
 
     The format belongs to fb_trop_auto, which is what reads it back -- one definition,
     so a stamp this writes and a stamp the planner expects cannot drift apart. A tree
@@ -970,11 +975,44 @@ def write_advisory_stamp(output_dir, storm_id, adv_nr, office=None, adv_time=Non
     except ImportError:
         return None
     path = fb_trop_auto.write_advisory_stamp(output_dir, storm_id, adv_nr,
-                                             office=office, adv_time=adv_time)
+                                             office=office, adv_time=adv_time,
+                                             consensus=consensus)
     print(f"[DEBUG] Advisory stamp: {storm_id} built from advisory {adv_nr}"
-          f"{' (' + office + ')' if office else ''}." if path
+          f"{' (' + office + ')' if office else ''}"
+          f"{' as a consensus stand-in' if consensus else ''}." if path
           else f"[DEBUG] Advisory stamp not written for {storm_id}.")
     return path
+
+
+# An invest is nobody's depression, storm or hurricane: it is an area being watched, and
+# no office is advising on it. The titles used to classify one off its winds like any
+# warned system -- "Tropical Depression INVEST", "Tropical Storm INVEST" at 34 kt -- on
+# every guidance, ensemble, ocean and intensity chart, which the auto-build now makes
+# without a click. The letter each basin's invests are designated with, where the id says
+# it: an Indian Ocean invest is A or B and a Southern Hemisphere one S or P by where it
+# formed, which the id does not carry.
+_INVEST_LETTER = {'AL': 'L', 'EP': 'E', 'CP': 'C', 'WP': 'W'}
+
+
+def invest_label(storm_id, storm_name=None):
+    """'INVEST 98L' for an invest ('INVEST' where the id carries no letter), None for a
+    warned system. The number decides: 90-99 is an invest, and 01-89 is a system an office
+    is warning on even while its deck still carries the name INVEST, as a new depression's
+    often does. Only an id that does not parse falls back on the name."""
+    m = re.match(r'^([A-Za-z]{2})(\d{2})\d{4}$', str(storm_id or '').strip())
+    if m is None:
+        return "INVEST" if str(storm_name or '').strip().upper() == 'INVEST' else None
+    if not 90 <= int(m.group(2)) <= 99:
+        return None
+    letter = _INVEST_LETTER.get(m.group(1).upper())
+    return f"INVEST {m.group(2)}{letter}" if letter else "INVEST"
+
+
+def invest_parts(label):
+    """(storm_type, storm_name) for the products that print '<type> <name> (<id>)' --
+    ('INVEST', '98L') -- from invest_label's answer."""
+    head, _, tag = str(label).partition(' ')
+    return head, tag
 
 def _dtg_to_dt(ddhhmm, ref=None):
     """Parse a JTWC 'DDHHMM' day-hour-minute group into the UTC datetime closest to ref

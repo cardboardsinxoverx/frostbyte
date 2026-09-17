@@ -68,6 +68,7 @@ import ssl
 import zipfile
 import xml.etree.ElementTree as ET
 import fb_softfail            # records a layer this file draws but loses
+from tropical_core import invest_label, invest_parts
 
 # --- SSL Patch for DoD Servers & Tropycal ---
 def create_unverified_context():
@@ -5106,6 +5107,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         if cone_is_consensus:
             _note = ('Cone = JTWC official (advisory KMZ)\nCenterline = multi-model consensus'
                      if drew_cone_from_kmz else
+                     'Cone centerline = multi-model consensus\n(an invest: JTWC issues no forecast)'
+                     if invest_label(storm_id, storm_name) else
                      'Cone centerline = multi-model consensus\n(JTWC official forecast unavailable)')
             ax.text(0.02, 0.02, _note,
                     transform=ax.transAxes, color='#00E5FF', fontsize=8.5, fontweight='bold',
@@ -5370,15 +5373,24 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                  if (show_cone_and_forecast and isinstance(official_forecast, dict)) else None)
     time_str = (_advisory_valid_str(_adv_disp, storm_id) if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
+    _invest = invest_label(storm_id, storm_name)
+    # "Valid:" only for a warning's own time. Without one the time on hand is when this
+    # chart was drawn, and a forecaster reads "VALID 0417Z" on a 120-h spaghetti plot as
+    # the time its fields are valid -- so it says Generated, after Initialized.
+    _time_field = (f'Valid: {time_str}' if _adv_disp is not None
+                   else f'Generated: {time_str}')
     # Only the official cone is JTWC's product and wears JTWC's name. A consensus cone is
-    # FrostByte's stand-in until JTWC's warning is out, and the model/ensemble charts are
-    # model guidance -- neither gets the office line.
+    # FrostByte's stand-in until JTWC's warning is out -- or, for an invest, the only cone
+    # there will be, since JTWC warns on none -- and the model/ensemble charts are model
+    # guidance: neither gets the office line.
     if show_cone_and_forecast:
-        _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast'
+        _office_line = (('FrostByte Consensus Guidance  \u00b7  Invest (no JTWC warnings)'
+                         if _invest else
+                         'FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast')
                         if cone_is_consensus else 'Joint Typhoon Warning Center Pearl Harbor, HI')
-        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\n{_time_field}'
     else:
-        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nValid: {time_str}'
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's JTWC's official forecast. JTWC disseminates on the 03/09/15/21Z cycle (3 h
@@ -5390,17 +5402,21 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
         _disp = official_forecast.get('disseminated') if official_forecast else None
         if _disp is not None:
             title_str += f' | Warning {_disp.strftime("%d%H%MZ")}'
-    elif _init_cyc_dts:
-        _mn, _mx = _init_cyc_dts[0], _init_cyc_dts[-1]
-        if _mn == _mx:
-            title_str += f' | Initialized: {_mx.strftime("%Hz %b %d %Y")}'
-        elif _mn.date() == _mx.date():
-            title_str += f' | Initialized: {_mn:%Hz}\u2013{_mx:%Hz %b %d %Y}'
-        else:
-            title_str += f' | Initialized: {_mn:%d/%Hz}\u2013{_mx:%d/%Hz} {_mx:%b %Y}'
-    elif official_forecast and 'init' in official_forecast:
-        _it = synoptic_floor(official_forecast['init'])
-        title_str += f' | Initialized: {_it.strftime("%Hz %b %d %Y")}'
+    else:
+        # Model guidance: the model cycle leads, then when the chart was made.
+        _init_s = None
+        if _init_cyc_dts:
+            _mn, _mx = _init_cyc_dts[0], _init_cyc_dts[-1]
+            if _mn == _mx:
+                _init_s = f'Initialized: {_mx.strftime("%Hz %b %d %Y")}'
+            elif _mn.date() == _mx.date():
+                _init_s = f'Initialized: {_mn:%Hz}\u2013{_mx:%Hz %b %d %Y}'
+            else:
+                _init_s = f'Initialized: {_mn:%d/%Hz}\u2013{_mx:%d/%Hz} {_mx:%b %Y}'
+        elif official_forecast and 'init' in official_forecast:
+            _it = synoptic_floor(official_forecast['init'])
+            _init_s = f'Initialized: {_it.strftime("%Hz %b %d %Y")}'
+        title_str += ' | '.join(p for p in (_init_s, _time_field) if p)
 
     # Geographic reference layer (countries / cities / small islands), drawn LAST so it
     # filters against the FINAL extent (the cone refits its window to the 34-kt swath), at a
@@ -5677,7 +5693,8 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     #     wrapped in the FrostByte blue accent. Unlike the old inside-map box this also
     #     renders on the consensus cone (no official JTWC forecast required). ---
     if show_cone_and_forecast and (not np.isnan(lat)) and (not np.isnan(lon)):
-        if initial_vmax >= 64:   _cls = "TYPHOON"
+        if _invest:              _cls = "DISTURBANCE"
+        elif initial_vmax >= 64: _cls = "TYPHOON"
         elif initial_vmax >= 34: _cls = "TROPICAL STORM"
         else:                    _cls = "TROPICAL DEPRESSION"
         _lat_s = f"{abs(lat):.1f}\u00b0{'N' if lat >= 0 else 'S'}"
@@ -5703,7 +5720,9 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
 
         _disp = official_forecast.get('disseminated') if official_forecast else None
         _disp_s = f"     DISSEMINATED BY JTWC/NWS GUAM {_disp.strftime('%d%H%MZ')}" if _disp else ""
-        _hdr = f"{_cls}   {storm_name}  ({storm_id})          ADVISORY VALID {time_str}{_disp_s}"
+        # ADVISORY VALID only over a warning's own time; otherwise the time is the render's
+        _hdr = (f"{_cls}   {storm_name}  ({storm_id})          "
+                f"{'ADVISORY VALID' if _adv_disp is not None else 'GENERATED'} {time_str}{_disp_s}")
 
         # --- Max significant wave height (from the JTWC text warning, when harvested).
         #     JTWC drops the line entirely on plenty of warnings (and on every prognostic
@@ -6414,6 +6433,13 @@ async def spaghetti_WPAC(storm_id: str):
             motion_dir_deg, storm_speed_kt, storm_dir_str, storm_speed_mph = _derive_motion(obs_lats, obs_lons, official_forecast)
 
             storm_type = "Typhoon" if (vmax != 'N/A' and float(vmax) >= 64) else "Tropical Storm" if (vmax != 'N/A' and float(vmax) >= 34) else "Tropical Depression"
+            # An invest is nobody's depression or storm (see tropical_core.invest_label): its
+            # charts say INVEST 97W, not "Tropical Depression INVEST" off a 25-kt disturbance.
+            _invest = invest_label(storm_id, storm_name)
+            storm_label = _invest or f"{storm_type} {storm_name}"
+            # ...and the bundled products that print "<type> <name> (<id>)" get the same words
+            _sub_type, _sub_name = (invest_parts(_invest) if _invest
+                                    else (storm_type, storm_name))
             
             deterministic_tracks, gefs_tracks, geps_tracks, eps_tracks, neps_tracks, fgn_tracks, gencast_tracks, fbyt_ens_tracks, intensity_tracks = {}, {}, {}, {}, {}, {}, {}, {}, {}
             
@@ -6765,35 +6791,35 @@ async def spaghetti_WPAC(storm_id: str):
 
             if deterministic_tracks: 
                 print("[DEBUG] Dispatching Deterministic Plot creation...")
-                await create_plot(deterministic_tracks, f"{storm_type} {storm_name} Model Track Guidance", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, output_dir=OUTPUT_DIR, kmz_file=kmz_file, obs_vmax=obs_vmax)
+                await create_plot(deterministic_tracks, f"{storm_label} Model Track Guidance", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, output_dir=OUTPUT_DIR, kmz_file=kmz_file, obs_vmax=obs_vmax)
             
             if gefs_tracks: 
                 print("[DEBUG] Dispatching GEFS Plot creation...")
-                await create_plot(gefs_tracks, f"{storm_type} {storm_name} GEFS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEFS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GFS ens mean'), obs_vmax=obs_vmax)
+                await create_plot(gefs_tracks, f"{storm_label} GEFS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEFS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GFS ens mean'), obs_vmax=obs_vmax)
             
             if geps_tracks: 
                 print("[DEBUG] Dispatching GEPS Plot creation...")
-                await create_plot(geps_tracks, f"{storm_type} {storm_name} GEPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('CMC ens mean'), obs_vmax=obs_vmax)
+                await create_plot(geps_tracks, f"{storm_label} GEPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GEPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('CMC ens mean'), obs_vmax=obs_vmax)
             
             if eps_tracks: 
                 print("[DEBUG] Dispatching EPS Plot creation...")
-                await create_plot(eps_tracks, f"{storm_type} {storm_name} EPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='EPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('ECMWF ens mean'), obs_vmax=obs_vmax)
+                await create_plot(eps_tracks, f"{storm_label} EPS Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='EPS', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('ECMWF ens mean'), obs_vmax=obs_vmax)
 
             if neps_tracks:
                 print("[DEBUG] Dispatching NAVGEM Ensemble Plot creation...")
-                await create_plot(neps_tracks, f"{storm_type} {storm_name} NAVGEM Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='NAVGEM', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('NAVGEM ens mean'), obs_vmax=obs_vmax)
+                await create_plot(neps_tracks, f"{storm_label} NAVGEM Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='NAVGEM', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('NAVGEM ens mean'), obs_vmax=obs_vmax)
 
             if fgn_tracks:
                 print("[DEBUG] Dispatching DeepMind FGN Ensemble Plot creation...")
-                await create_plot(fgn_tracks, f"{storm_type} {storm_name} DeepMind FGN Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='DeepMind FGN', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('DeepMind'), obs_vmax=obs_vmax)
+                await create_plot(fgn_tracks, f"{storm_label} DeepMind FGN Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='DeepMind FGN', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('DeepMind'), obs_vmax=obs_vmax)
 
             if gencast_tracks:
                 print("[DEBUG] Dispatching GenCast Ensemble Plot creation...")
-                await create_plot(gencast_tracks, f"{storm_type} {storm_name} GenCast Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GenCast', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GenCast'), obs_vmax=obs_vmax)
+                await create_plot(gencast_tracks, f"{storm_label} GenCast Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='GenCast', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('GenCast'), obs_vmax=obs_vmax)
 
             if fbyt_ens_tracks:
                 print("[DEBUG] Dispatching FBYT Ensemble Plot creation...")
-                await create_plot(fbyt_ens_tracks, f"{storm_type} {storm_name} FBYT Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='FBYT', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('FBYT ens mean'), obs_vmax=obs_vmax)
+                await create_plot(fbyt_ens_tracks, f"{storm_label} FBYT Ensemble Tracks", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=True, ensemble_name='FBYT', output_dir=OUTPUT_DIR, kmz_file=kmz_file, ensemble_mean=intensity_tracks.get('FBYT ens mean'), obs_vmax=obs_vmax)
             
             # Build a multi-model consensus forecast track from the guidance we already
             # fetched. It's used as the cone centerline when JTWC's official forecast can't
@@ -6867,18 +6893,18 @@ async def spaghetti_WPAC(storm_id: str):
 
                 print("[DEBUG] Dispatching Ocean Analysis (SST & Currents) Plot creation...")
                 try:
-                    await create_plot({}, f"{storm_type} {storm_name} SST and Ocean Currents", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, dict(radii_34), dict(radii_64), storm_dir_str, storm_speed_mph, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax, product_kind='ocean')
+                    await create_plot({}, f"{storm_label} SST and Ocean Currents", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, official_forecast, dict(radii_34), dict(radii_64), storm_dir_str, storm_speed_mph, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax, product_kind='ocean')
                 except Exception as _e:
                     print(f"[DEBUG] Ocean analysis plot failed (continuing): {_e}")
             
             if intensity_tracks: 
                 print("[DEBUG] Dispatching Intensity Plot creation...")
-                await create_intensity_plot(intensity_tracks, f"{storm_type} {storm_name} Model Intensity Guidance", storm_name, storm_id, vmax, mslp, official_forecast=official_forecast, output_dir=OUTPUT_DIR)
+                await create_intensity_plot(intensity_tracks, f"{storm_label} Model Intensity Guidance", storm_name, storm_id, vmax, mslp, official_forecast=official_forecast, output_dir=OUTPUT_DIR)
             
             if not any([deterministic_tracks, gefs_tracks, geps_tracks, eps_tracks, neps_tracks, fgn_tracks, gencast_tracks, fbyt_ens_tracks, official_forecast, intensity_tracks, kmz_file]): 
                 if len(obs_lats) > 0:
                     print(f"[DEBUG] No models found, but historical track exists. Dispatching Observed Track plot...")
-                    await create_plot({}, f"{storm_type} {storm_name} Observed Track", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, None, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax)
+                    await create_plot({}, f"{storm_label} Observed Track", session, storm_name, storm_id, vmax, mslp, obs_lats, obs_lons, lat, lon, None, radii_34, radii_64, storm_dir_str, storm_speed_mph, is_ensemble=False, show_cone_and_forecast=False, output_dir=OUTPUT_DIR, obs_vmax=obs_vmax)
                 else:
                     print(f"[ERROR] No data available to plot for {storm_name} ({storm_id}). The lists were empty after parsing.")
 
@@ -6893,8 +6919,8 @@ async def spaghetti_WPAC(storm_id: str):
                 print("[DEBUG] Dispatching Landfall Wind Impacts board...")
                 from tc_impacts import render_tc_impacts
                 await render_tc_impacts(
-                    basin='wpac', storm_id=storm_id, storm_name=storm_name,
-                    storm_type=storm_type, lat=lat, lon=lon, vmax=vmax,
+                    basin='wpac', storm_id=storm_id, storm_name=_sub_name,
+                    storm_type=_sub_type, lat=lat, lon=lon, vmax=vmax,
                     official_forecast=official_forecast,
                     obs_lons=obs_lons, obs_lats=obs_lats, output_dir=OUTPUT_DIR,
                     session=session)
@@ -6910,8 +6936,8 @@ async def spaghetti_WPAC(storm_id: str):
                 print("[DEBUG] Dispatching Deep-Layer Shear Close-up...")
                 from tc_shear_closeup import render_storm_shear_closeup
                 await render_storm_shear_closeup(
-                    basin='wpac', storm_id=storm_id, storm_name=storm_name,
-                    storm_type=storm_type, lat=lat, lon=lon, vmax=vmax,
+                    basin='wpac', storm_id=storm_id, storm_name=_sub_name,
+                    storm_type=_sub_type, lat=lat, lon=lon, vmax=vmax,
                     official_forecast=official_forecast, consensus_forecast=consensus_forecast,
                     obs_lons=obs_lons, obs_lats=obs_lats, output_dir=OUTPUT_DIR,
                     draw_base_features=_draw_base_features, session=session)
