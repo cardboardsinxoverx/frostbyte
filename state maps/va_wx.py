@@ -5021,7 +5021,12 @@ if __name__ == "__main__":
         generate_virginia_weather_map()
     except KeyboardInterrupt:
         logging.info("Map generation canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"An unexpected error occurred: {e}", exc_info=True)
         print(f"--- A CRITICAL UNEXPECTED ERROR OCCURRED ---")
         print(f"{e}")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)

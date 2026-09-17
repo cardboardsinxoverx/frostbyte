@@ -114,6 +114,11 @@ if __name__ == "__main__":
         generate_mn_spc_map(_day_from_argv(sys.argv[1:]))
     except KeyboardInterrupt:
         logging.info("SPC map canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"SPC map failed: {e}", exc_info=True)
         print(f"--- SPC MAP ERROR: {e} ---")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)

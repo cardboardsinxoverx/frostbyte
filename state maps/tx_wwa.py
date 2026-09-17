@@ -643,6 +643,11 @@ if __name__ == "__main__":
         generate_tx_wwa_map(_kind)
     except KeyboardInterrupt:
         logging.info("WWA map canceled by user.")
+        raise SystemExit(130)
     except Exception as e:
         logging.error(f"WWA map failed: {e}", exc_info=True)
         print(f"--- WWA MAP ERROR: {e} ---")
+        # Exit nonzero: the launcher reads 0 as "Completed successfully", and
+        # the batch and rota lanes would log a map that was never drawn as a
+        # clean run.
+        raise SystemExit(1)
