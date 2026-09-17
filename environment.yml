@@ -23,7 +23,7 @@ dependencies:
   # Qt6 stack conda-managed and consistent. (pip PyQt6 hit a DLL-load conflict with
   # the conda env on Windows; matplotlib drives its qtagg backend through pyqt6.)
   - matplotlib-base=3.11.*
-  - pyqt6
+  - pyqt6=6.11.*          # must match packaging/webengine-requirements.txt
   # QWebEngineView: in-app HTML/JS panes (Weather School, interactive
   # regional/specialty products). conda-forge has NO PyQt6 webengine BINDINGS
   # (pyqt6-webengine does not exist there; pyqtwebengine is Qt5-only), so the
@@ -33,7 +33,7 @@ dependencies:
   # it would drag in the pip PyQt6-Qt6 stack and recreate the Windows DLL
   # conflict). frostbyte_gui.py points QTWEBENGINE*_PATH at the conda layout
   # at startup; without any of this the GUI just falls back to the browser.
-  - qt6-webengine
+  - qt6-webengine=6.11.*
   - qt6-positioning       # pip QtWebEngineCore bindings link libQt6Positioning;
                           # a fresh solve pulls it transitively but an
                           # incremental env sync does NOT (shipped broken in

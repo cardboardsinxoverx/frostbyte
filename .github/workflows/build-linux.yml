@@ -36,6 +36,10 @@ jobs:
         run: |
           micromamba install -n fb -y conda-pack
           python -m pip install --no-deps packaging/wheels/*.whl
+          # QtWebEngine bindings (pin + why: packaging/webengine-requirements.txt).
+          # Without this step the installer builds and passes every check
+          # and the app opens with no globe -- how the 0.4.0 .exe shipped.
+          python -s -m pip install --no-deps -r packaging/webengine-requirements.txt
 
       - name: System libs for a headless Qt import
         run: |
@@ -49,6 +53,8 @@ jobs:
           QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" \
             python -c "import PyQt6.QtWidgets, frostbyte_gui; print('GUI imports OK')" \
             || echo "::warning::GUI import smoke test failed on headless Linux (env still packed)"
+          python -s -c "import PyQt6.QtWebEngineWidgets; print('QtWebEngine bindings load')" \
+            || echo "::warning::QtWebEngine bindings are present but did not load on the runner (system libs?)"
           # Every product script's third-party imports must resolve (user-site
           # disabled, matching the installed launcher's PYTHONNOUSERSITE=1).
           python -s packaging/check_env_imports.py

@@ -10,9 +10,9 @@ name: build-windows
 # Manual rather than on-push by design: private-repo Actions time is metered and
 # Windows bills at a 2x multiplier, so this runs when a release is cut, not on
 # every commit. Actions tab -> build-windows -> Run workflow -> pick the branch.
-# Bump the version FIRST -- the app is staged with `git archive HEAD`, so the
-# .iss AppVer has to be committed and pushed before the run, or the installer
-# comes out carrying the previous version.
+# Bump VERSION at the repo root FIRST -- the app is staged with `git archive
+# HEAD` and the .iss reads VERSION at compile time, so the bump has to be
+# committed and pushed before the run, or the installer carries the old number.
 on:
   workflow_dispatch:
 
@@ -37,10 +37,15 @@ jobs:
         run: |
           micromamba install -n fb -y conda-pack
           python -m pip install --no-deps packaging/wheels/*.whl
+          # QtWebEngine bindings (pin + why: packaging/webengine-requirements.txt).
+          # Without this step the installer builds and passes every check
+          # and the app opens with no globe -- how the 0.4.0 .exe shipped.
+          python -s -m pip install --no-deps -r packaging/webengine-requirements.txt
 
       - name: Smoke-test the environment
         run: |
           python -c "import cartopy, metpy, netCDF4, cfgrib, PyQt6.QtWidgets, sharppy, mplcursors, eumdac, tropycal; print('libs import OK')"
+          python -s -c "import PyQt6.QtWebEngineWidgets; print('QtWebEngine bindings load')"
           QT_QPA_PLATFORM=offscreen FROSTBYTE_HOME="$PWD" python -c "import frostbyte_gui; print('GUI module imports OK')"
           # Every product script's third-party imports must resolve (user-site
           # disabled, matching the installed launcher's PYTHONNOUSERSITE=1).
