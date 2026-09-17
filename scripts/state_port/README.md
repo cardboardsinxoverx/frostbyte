@@ -58,10 +58,6 @@ checks them for collisions for that reason. Note that if you do re-enable it,
 ~35 anchors across the ported states currently sit closer to a *neighbouring*
 city's dot than their own, so it would need retuning first.
 
-Two older modules — `ga_wx.py` and `se_conus_wx.py` — do honour `pos`, feeding it
-straight to the `AnnotationBbox` anchor. They are not part of the ported suite;
-do not assume the suite's behaviour applies to them.
-
 Tuning `pos` will not move a label. Card collisions are the bounded placer's
 problem, not this table's.
 

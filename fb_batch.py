@@ -72,7 +72,7 @@ def _enter_app_dir():
     """Run from the app directory, the way the GUI does.
 
     The GUI launches product scripts by RELATIVE name ("sat.py", "state
-    maps/ga_wx.py") and its launcher cd's to the app dir before starting it.
+    maps/ga_wx_old.py") and its launcher cd's to the app dir before starting it.
     Recorded commands inherit those relative paths, so a batch fired from cron
     -- whose working directory is the user's home -- would fail every step with
     "can't open file". Matching the GUI's cwd is what makes a recorded command

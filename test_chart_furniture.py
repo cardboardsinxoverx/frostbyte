@@ -199,7 +199,7 @@ def test_the_dataarray_wrapper_survives_junk(axes):
 # ---------------------------------------------------------------------------
 # "Did the WPC fetch put a centre ON this map?"
 # ---------------------------------------------------------------------------
-GA = [-86.8, -80.7, 30.2, 35.8]           # a state-scale frame, from ga_wx.py
+GA = [-86.8, -80.7, 30.2, 35.8]           # a state-scale frame, from ga_wx_old.py
 
 
 def edge_stamp(ax, lon, lat, extent=GA):

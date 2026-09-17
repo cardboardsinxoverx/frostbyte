@@ -43,6 +43,7 @@ select = [
     "F823",   # local used before assignment
     "F632",   # `is` against a literal -- compares identity, works by luck
     "E711",   # `== None` instead of `is None`
+    "F601",   # repeated dict key literal: the second value silently wins
     "PLE",    # pylint's error class: genuinely broken code, not style
 ]
 
@@ -66,11 +67,5 @@ ignore = []
 #   E722  1032  bare `except:`. Not noise -- see fb_softfail.py -- but the fix
 #               is to decide what each one loses, not to mechanically retype it.
 #   F541   231  f-string with no placeholders. Cosmetic.
-#   F601     6  repeated dict key literal. REAL, and unresolved: in
-#               `state maps/ga_wx.py` and `se_conus_wx.py` the key 'Wintry Mix'
-#               is assigned create_wintry_mix_icon() and then create_mix_icon(),
-#               so the second silently wins and the first is dead. Which icon is
-#               intended is a call for whoever drew them, so the code is left
-#               exactly as it is rather than guessed at.
 #   F402     3  import `nc` shadowed by a loop variable, in the three tropical
 #               basin files.

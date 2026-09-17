@@ -26,8 +26,8 @@ from ga_wx_old import (build_ga_base_map, load_nws_zone_lookup, get_nws_alerts,
 import ga_wx_old as base        # _label_alert_polygon reads base.MAP_EXTENT; without this the
                                 # NameError was caught by its own handler and every hazard
                                 # chip was quietly dropped from the map. Bound to ga_wx_old
-                                # because that is what this file imports -- its MAP_EXTENT is
-                                # identical to ga_wx.py's, so the value is not in question.
+                                # because that is the Georgia surface module the launcher
+                                # runs and the one this file imports.
 
 import requests
 import matplotlib.patches as mpatches
