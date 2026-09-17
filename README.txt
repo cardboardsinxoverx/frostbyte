@@ -143,7 +143,7 @@ User Guide, which the app opens from the Jobs bar on any tab (button
   Africa, and the Middle East) can use a free EUMETSAT account. This is OPTIONAL
   — without credentials those specific products are simply skipped; GOES,
   Himawari, and the rest of the app are unaffected. For a step-by-step guide to
-  creating the account and finding your key (including the easy-to-miss licence
+  creating the account and finding your key (including the easy-to-miss license
   step), see "Getting a free EUMETSAT key" in the Settings chapter of the
   User Guide (Jobs bar -> "User Guide"), then enter the key on the app's
   Settings tab.

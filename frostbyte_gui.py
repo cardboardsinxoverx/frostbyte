@@ -20121,7 +20121,7 @@ class WeatherLauncherApp(QMainWindow):
         self.fcst_anim.setToolTip(
             "Render the whole range at once and land it on the Preview tab as "
             "a stack you SCRUB — College of DuPage's sliding bar, over this "
-            "suite's own charts. The slider is labelled by forecast hour, and "
+            "suite's own charts. The slider is labeled by forecast hour, and "
             "💾 Save this frame keeps just the hour you stopped on; 💾 Save "
             "keeps the whole loop, and an MP4 is encoded alongside it.\n\n"
             "Every frame is a real render, so a wide range at a fine step is "
