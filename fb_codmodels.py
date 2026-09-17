@@ -1304,12 +1304,28 @@ class ModelBrowser(QWidget):
         self._proxy_proc = proc
         self._proxy_batch = list(want)
         self._proxy_asked.update(want)
-        proc.finished.connect(lambda code, _st: self._proxies_done(code))
+        proc.finished.connect(lambda code, _st, p=proc: self._proxies_done(code, p))
+        # A lane that cannot START (a missing interpreter, a refused fork)
+        # emits errorOccurred and never `finished`, and _proxy_proc stayed set
+        # on it — so no proxy lane ever ran again that session.
+        proc.errorOccurred.connect(lambda err, p=proc: self._proxy_error(err, p))
         fb_limits.start_lane(proc, sys.executable,
                              [os.path.abspath(fb_model_web.__file__), "--proxy"]
                              + want)
 
-    def _proxies_done(self, code):
+    def _proxy_error(self, err, proc=None):
+        """Only FailedToStart is this handler's: every other error (a crash,
+        a kill) is followed by `finished`, which books it."""
+        from PyQt6.QtCore import QProcess
+        if err == QProcess.ProcessError.FailedToStart:
+            self._proxies_done(-1, proc)
+
+    def _proxies_done(self, code, finished=None):
+        """A proxy lane ended. `finished` is the process that did; a finish
+        from a lane that is no longer this host's (booked already) is
+        ignored rather than clearing the one after it."""
+        if finished is not None and finished is not self._proxy_proc:
+            return
         proc, self._proxy_proc = self._proxy_proc, None
         batch, self._proxy_batch = list(self._proxy_batch), []
         if proc is not None:
@@ -1320,6 +1336,9 @@ class ModelBrowser(QWidget):
         if code != 0:
             import fb_model_web
             # Once more, after a pause; a path that fails twice stays a PNG.
+            # The lane exits nonzero when ANY frame is still without a proxy
+            # (fb_model_web.main), and the ones that did get one are skipped
+            # here, so a partly failed batch retries exactly its failures.
             for p in batch:
                 if fb_model_web.has_proxy(p):
                     continue

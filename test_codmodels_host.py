@@ -525,6 +525,45 @@ def test_the_proxy_lane_waits_for_the_page_and_the_budget_and_retries_once(
     assert len(lanes) == 2
 
 
+def test_a_proxy_lane_that_cannot_start_does_not_block_every_later_one(
+        host, tmp_path, monkeypatch, app):
+    """A lane that fails to START emits errorOccurred and never `finished`.
+    Only `finished` was heard, so _proxy_proc stayed set on the dead process
+    and no proxy lane ran again that session. And a finish from a lane that
+    has already been booked leaves the lane after it alone."""
+    import fb_limits
+    owner, mb = host
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(fb_limits, "may_start_lane", lambda: True)
+    started = []
+
+    def start(proc, prog, args, **k):
+        started.append(proc)
+        proc.start(str(tmp_path / "no-such-interpreter"), list(args))
+    monkeypatch.setattr(fb_limits, "start_lane", start)
+    hours = owner._fcst_anim_spec()[0]["hours"]
+    owner.warm = {"hours": _frames(tmp_path, hours[:2]), "skip": set(), "fps": 8, "age": 1}
+    mb.payload()
+    mb.web = FakeView()
+    mb._ensure_proxies()
+    assert len(started) == 1 and mb._proxy_proc is started[0]
+    deadline = time.time() + 5
+    while mb._proxy_proc is not None and time.time() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert mb._proxy_proc is None, "a lane that never started still holds the slot"
+    assert not mb._proxy_asked, "its frames were never handed back for a retry"
+    mb._proxy_hold_until = 0
+    monkeypatch.setattr(fb_limits, "start_lane",
+                        lambda proc, prog, args, **k: started.append(proc))
+    mb._ensure_proxies()
+    assert len(started) == 2 and mb._proxy_proc is started[1], \
+        "no proxy lane ran again after one failed to start"
+    live = mb._proxy_proc
+    mb._proxies_done(0, started[0])                 # a stale finish
+    assert mb._proxy_proc is live, "a stale finish cleared the running lane"
+
+
 def test_generate_says_what_it_makes(host, tmp_path):
     owner, mb = host
     hours = owner._fcst_anim_spec()[0]["hours"]

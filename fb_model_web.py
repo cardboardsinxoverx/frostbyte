@@ -357,14 +357,26 @@ def state_json(state):
 def main(argv=None):
     """`python fb_model_web.py --proxy <png> [...]` — the proxy lane. Prints
     one `PROXY <path>` line per proxy written and `PROXY_DONE n` at the end,
-    which is what the host scrapes."""
+    for a person reading the log; the host reads nothing but the EXIT CODE.
+
+    So the exit code says whether the job was done: 0 when every frame that
+    lacked a proxy has one now, 1 when any is still without. It used to be 0
+    whenever the arguments parsed, and the host retries a batch only on a
+    nonzero exit, so a frame that could not be read that moment (a disk full
+    while writing the .part) was never asked for again and stayed a full PNG
+    for the session."""
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] != "--proxy":
         print("usage: fb_model_web.py --proxy <frame.png> [...]", file=sys.stderr)
         return 2
-    made = make_proxies(argv[1:], say=lambda p: print(f"PROXY {p}", flush=True))
+    frames = argv[1:]
+    wanted = [p for p in frames if not has_proxy(p)]
+    made = make_proxies(frames, say=lambda p: print(f"PROXY {p}", flush=True))
     print(f"PROXY_DONE {len(made)}", flush=True)
-    return 0
+    # Judged by what is on disk rather than by len(made): a proxy another
+    # process wrote meanwhile (the engine's live move makes them too) is a
+    # frame that has one.
+    return 1 if any(not has_proxy(p) for p in wanted) else 0
 
 
 if __name__ == "__main__":

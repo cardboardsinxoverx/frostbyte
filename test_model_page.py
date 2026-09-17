@@ -727,6 +727,24 @@ def test_the_proxy_lane_is_a_command(tmp_path, capsys):
     assert fb_model_web.main([]) == 2
 
 
+def test_a_proxy_lane_that_could_not_make_every_proxy_says_so(tmp_path, capsys):
+    """The host retries a batch only when the lane exits nonzero, and the lane
+    exited 0 whenever its arguments parsed — so a frame it could not read
+    that moment was never asked for again and stayed a full PNG. The good
+    frames beside it still get theirs."""
+    from PIL import Image
+    good = tmp_path / "frame_000.png"
+    Image.new("RGB", (200, 120), (10, 0, 0)).save(good)
+    bad = tmp_path / "frame_001.png"
+    bad.write_bytes(good.read_bytes()[:60])                 # truncated
+    assert fb_model_web.main(["--proxy", str(bad), str(good)]) == 1
+    assert fb_model_web.has_proxy(str(good)) and not fb_model_web.has_proxy(str(bad))
+    assert capsys.readouterr().out.splitlines()[-1] == "PROXY_DONE 1"
+    # ...and a batch whose frames all have proxies already is a done job
+    bad.write_bytes(good.read_bytes())
+    assert fb_model_web.main(["--proxy", str(bad), str(good)]) == 0
+
+
 def test_geo_reads_the_native_size_beside_the_box(tmp_path):
     from PIL import Image
     d = tmp_path / "forecast_maps" / "20260916"
