@@ -428,9 +428,101 @@ def test_an_unstated_end_runs_to_the_analyzed_domain_and_says_it_is_open():
     atl = {w["lon"]: w for w in SA.parse_waves(TWD_ATL, "atlantic")}
     assert atl[-20.0]["open"] == "n" and atl[-20.0]["lat1"] == 31.0
     assert atl[-64.0]["open"] == "s" and atl[-64.0]["lat0"] == 0.0
-    epac = {w["lon"]: w for w in SA.parse_waves(TWD_EPAC, "epac")}
+    # ...and both say they ran to the edge, which is what the viewer fades
+    assert atl[-20.0]["edge"] == "n" and atl[-64.0]["edge"] == "s"
+    assert "edge" not in {w["lon"]: w for w in
+                          SA.parse_waves(TWD_ATL, "atlantic")}[-53.0]
     # ...and the East Pacific desk's own domain is 03.4S to 30N, not 31N
+    bare = TWD_EPAC.replace(" through Costa Rica,\nNicaragua and E Honduras", "")
+    assert bare != TWD_EPAC
+    epac = {w["lon"]: w for w in SA.parse_waves(bare, "epac")}
     assert epac[-84.0]["open"] == "n" and epac[-84.0]["lat1"] == 30.0
+
+
+def _twd_wave(sentence, wmo="AXPZ20"):
+    """One TAFB discussion carrying one wave paragraph, the shape of the
+    fixtures above, so a wording can be pinned without a whole product."""
+    head = TWD_EPAC if wmo == "AXPZ20" else TWD_ATL
+    pre = head.split("...TROPICAL WAVES...")[0]
+    return pre + "...TROPICAL WAVES...\n\n" + sentence + "\n"
+
+
+def test_an_open_end_the_desk_hands_to_a_place_stops_at_the_place():
+    """"north of 03N through Costa Rica, Nicaragua and E Honduras" is a wave
+    that ends in Honduras, not one that crosses Cuba and the Gulf to 30N.
+    The end stays OPEN -- the place is written, its latitude is not -- but
+    it no longer runs to the edge, so the viewer fades only its last
+    stretch rather than the whole of it."""
+    epac = {w["lon"]: w for w in SA.parse_waves(TWD_EPAC, "epac")}
+    w = epac[-84.0]
+    assert (w["lat0"], w["lat1"]) == (3.0, SA.WAVE_PLACES["e honduras"])
+    assert w["open"] == "n" and "edge" not in w
+
+    # the live 17 Sep AXPZ20 wording the audit caught drawn solid to 28N
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave has its axis near 99W/100W, from 06N northward to\n"
+        "southern Mexico, moving westward at 10 to 15 kt."), "epac")
+    assert [(g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(6.0, SA.WAVE_PLACES["southern mexico"], "n")]
+
+    # ...and the Caribbean's south-open shape, going the other way
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is along 75W, south of 21N and extends southward\n"
+        "into central Colombia, moving westward at 15-20 kt.", "AXNT20"),
+        "atlantic")
+    assert [(g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(SA.WAVE_PLACES["central colombia"], 21.0, "s")]
+
+
+def test_where_a_wave_is_heading_is_not_how_far_its_axis_reaches():
+    """"moving westward toward Central America" is the motion clause. The
+    axis still runs to the domain edge, and says so."""
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is along 80W, south of 20N, moving westward at\n"
+        "15 kt toward Central America.", "AXNT20"), "atlantic")
+    assert [(g["lat0"], g["lat1"], g.get("edge")) for g in got] == \
+        [(0.0, 20.0, "s")]
+
+
+def test_the_abbreviated_S_of_is_read_as_south_of():
+    """TAFB writes "S of 20N" on a busy day. Read as nothing, the wave was
+    drawn across the whole domain with both ends open."""
+    got = SA.parse_waves(_twd_wave(
+        "A tropical wave is along 54W, S of 20N, moving west at 10 to 15\n"
+        "kt.", "AXNT20"), "atlantic")
+    assert [(g["lat0"], g["lat1"], g["open"]) for g in got] == \
+        [(0.0, 20.0, "s")]
+
+
+def test_a_wave_both_discussions_list_is_drawn_once(monkeypatch):
+    """A wave crossing Central America is in AXNT20 over the Caribbean side
+    and in AXPZ20 over the Pacific side. Concatenated, it was two axes on
+    one meridian; it is one wave over both bands, and an end one desk
+    stated stays stated."""
+    atl = _twd_wave("A tropical wave is along 84W from 18N southward into\n"
+                    "Panama, moving westward at 10 to 15 kt.", "AXNT20")
+
+    def fake(wmo, timeout=20):
+        return {"AXNT20": (atl, _issued(TWD_ATL)),
+                "AXPZ20": (TWD_EPAC, _issued(TWD_EPAC))}[wmo]
+
+    monkeypatch.setattr(SA, "latest_product", fake)
+    waves, _belts, _at, got = SA.tafb()
+    assert got == ["AXNT20", "AXPZ20"]
+    at84 = [w for w in waves if abs(w["lon"] + 84.0) <= 2.0]
+    assert len(at84) == 1, at84
+    w = at84[0]
+    assert (w["lat0"], w["lat1"]) == (3.0, 18.0)
+    assert "open" not in w and "edge" not in w, w
+    # waves a basin apart are not twins
+    assert SA._merge_twin_waves([
+        {"lon": -84.0, "lat0": 3.0, "lat1": 15.0, "basin": "epac", "text": ""},
+        {"lon": -80.0, "lat0": 8.0, "lat1": 18.0, "basin": "atlantic",
+         "text": ""}]) != []
+    assert len(SA._merge_twin_waves([
+        {"lon": -84.0, "lat0": 3.0, "lat1": 15.0, "basin": "epac", "text": ""},
+        {"lon": -80.0, "lat0": 8.0, "lat1": 18.0, "basin": "atlantic",
+         "text": ""}])) == 2
 
 
 def test_the_belt_splits_where_the_desk_splits_it():
@@ -463,6 +555,60 @@ def test_convection_prose_contributes_no_positions():
     for b in belts:
         for p in b["pts"]:
             assert not (p[0] in (-33.0, -40.0) and p[1] in (5.0, 10.0))
+
+
+def _twd_belt(body, wmo="AXPZ20"):
+    """One TAFB discussion whose belt section is `body`."""
+    head = TWD_EPAC if wmo == "AXPZ20" else TWD_ATL
+    pre = head.split("...TROPICAL WAVES...")[0]
+    return (pre + "...INTERTROPICAL CONVERGENCE ZONE/MONSOON TROUGH...\n\n"
+            + body + "\n")
+
+
+def test_a_convection_sentence_that_names_the_itcz_is_not_a_second_belt():
+    """"...within 90 nm of a line from 08N40W to 06N50W along the ITCZ" is
+    two full positions in a sentence that names the ITCZ -- and it is the
+    weather, not the axis. Only the clause before the weather words is a
+    position report; a sentence that states the axis and THEN its weather
+    keeps the axis."""
+    belts = SA.parse_itcz(_twd_belt(
+        "The ITCZ extends from 09N30W to 08N38W. Scattered moderate\n"
+        "convection is within 90 nm of a line from 08N40W to 06N50W along\n"
+        "the ITCZ. The ITCZ continues from 08N38W to 07N55W, with isolated\n"
+        "showers within 60 nm of 05N52W and 06N54W.", "AXNT20"), "atlantic")
+    assert [b["pts"] for b in belts] == [
+        [[-30.0, 9.0], [-38.0, 8.0]],
+        [[-38.0, 8.0], [-55.0, 7.0]]], belts
+
+
+def test_a_trough_the_desk_breaks_is_drawn_broken():
+    """"...to 16N118W, and from 12N125W to 15N140W" is two lines with a gap
+    the desk left, and "then continues SW of T.S. Norbert from 12N120W"
+    goes round a storm. Chained through, the parser drew a trough across
+    both gaps -- and the storm title's periods cut the sentence, so the
+    half past Norbert named no trough and was dropped. "It resumes from"
+    carries on the trough the sentence before named."""
+    runs = lambda t: [b["pts"] for b in SA.parse_itcz(_twd_belt(t), "epac")]
+    assert runs("The monsoon trough extends from 08N78W to 09N85W to "
+                "10N110W to 16N118W, and from 12N125W to 15N140W.") == [
+        [[-78.0, 8.0], [-85.0, 9.0], [-110.0, 10.0], [-118.0, 16.0]],
+        [[-125.0, 12.0], [-140.0, 15.0]]]
+    assert runs("The monsoon trough extends from 09N84W to 07N100W to\n"
+                "10N111W, then continues SW of T.S. Norbert from 12N120W to\n"
+                "10N140W.") == [
+        [[-84.0, 9.0], [-100.0, 7.0], [-111.0, 10.0]],
+        [[-120.0, 12.0], [-140.0, 10.0]]]
+    got = SA.parse_itcz(_twd_belt(
+        "The monsoon trough extends from 10N85W to 09N116W. It resumes\n"
+        "from 13N128W to 13N139W. Scattered moderate convection is noted\n"
+        "from 05N to 10N between 90W and 100W."), "epac")
+    assert [(b["kind"], b["pts"]) for b in got] == [
+        ("monsoon", [[-85.0, 10.0], [-116.0, 9.0]]),
+        ("monsoon", [[-128.0, 13.0], [-139.0, 13.0]])]
+    # ...and a "from" that restarts on the vertex it stopped at is no gap
+    assert runs("The monsoon trough extends from 10N85W to 09N100W, then "
+                "from 09N100W to 08N120W.") == [
+        [[-85.0, 10.0], [-100.0, 9.0], [-120.0, 8.0]]]
 
 
 def test_the_valid_time_is_the_chart_the_discussion_read_not_its_own_clock():
@@ -557,6 +703,34 @@ def test_an_axis_across_the_dateline_is_cut_there_for_the_wire():
     assert max(p[0] for p in runs[0]) <= 180.0
     assert min(p[0] for p in runs[1]) >= -180.0
     assert all(-180.0 <= p[0] <= 180.0 for r in runs for p in r)
+
+
+def test_the_two_pieces_of_a_dateline_cut_meet_on_the_line():
+    """Cut between two vertices and no more, the segment that spanned the
+    antimeridian was lost: the west Pacific belt broke 27 km short of 180 on
+    every analysis. Each piece now ends ON the line, at the latitude the cut
+    segment crosses it -- going east and going west, since a front's vertex
+    order is its orientation and runs either way."""
+    import numpy as np
+    xs = np.array([178.9, 179.78, 180.49, 181.3])       # 180.49 is -179.51
+    ys = np.array([-37.3, -37.11, -37.09, -37.0])
+    east = SA._wrap_runs(xs, ys)
+    assert len(east) == 2
+    lat = -37.11 + (180.0 - 179.78) / (180.49 - 179.78) * (-37.09 + 37.11)
+    assert east[0][-1] == [180.0, round(lat, 2)], east[0]
+    assert east[1][0] == [-180.0, round(lat, 2)], east[1]
+
+    west = SA._wrap_runs(xs[::-1], ys[::-1])
+    assert west[0][-1] == [-180.0, round(lat, 2)], west[0]
+    assert west[1][0] == [180.0, round(lat, 2)], west[1]
+    # the order of travel survives the cut
+    assert west[0][0][0] < 0 and west[1][-1][0] > 0
+
+    # a vertex the thinning would have dropped next to the line still
+    # leaves the run ending on it
+    tight = SA._wrap_runs(np.array([179.0, 179.995, 180.6]),
+                          np.array([10.0, 10.0, 10.0]))
+    assert tight[0][-1] == [180.0, 10.0], tight
 
 
 def test_a_belt_that_does_not_cross_the_seam_stays_one_run():
@@ -951,171 +1125,114 @@ def test_a_mesh_without_surface_pressure_detects_what_it_always_did():
 # over the neighbor it abuts (_widen), gives each run back to the box its
 # middle lies in (_owns), and drops a run that lies on top of another one
 # (_drop_seam_twins).
-def _front_seams(boxes):
-    """Every meridian two front boxes share, as ((name, box) west,
-    (name, box) east): the west box's east edge and the east box's west edge
-    a whole number of turns apart, over latitudes both boxes cover."""
-    seams = []
-    for wname, wbox in boxes:
-        for ename, ebox in boxes:
-            turns = (wbox[1] - ebox[0]) / 360.0
-            if wname != ename and abs(turns - round(turns)) < 1e-9 \
-                    and min(wbox[3], ebox[3]) > max(wbox[2], ebox[2]):
-                seams.append(((wname, wbox), (ename, ebox)))
-    return seams
 
 
-def _zonal_run(basin, lon0, lon1, lat, step=0.25):
+
+def test_a_front_across_a_seam_is_drawn_once_and_meets_itself_there():
+    """Two boxes each own their own copy of a front long on both sides of
+    their seam, and each copy used to keep its reach past the seam: ~6.6
+    degrees of the same front stroked twice, with two pip walks. Each copy
+    now stops on the seam, where the other one starts."""
     import numpy as np
-    xs = np.arange(lon0, lon1 + step / 2.0, step)
-    return {"kind": "cold", "basin": basin, "src": "gfs",
-            "pts": [[round(float(x), 2), lat] for x in xs]}
-
-
-def _median_separation(a, b):
-    """How far run `a` lies from run `b`, in degrees of arc: the median over
-    a's vertices of the distance to b's nearest vertex."""
-    import numpy as np
-    pa = np.asarray(a["pts"], dtype="float64")
-    pb = np.asarray(b["pts"], dtype="float64")
-    dx = ((pa[:, None, 0] - pb[None, :, 0] + 180.0) % 360.0) - 180.0
-    dx = dx * np.cos(np.radians(pa[:, None, 1]))
-    dy = pa[:, None, 1] - pb[None, :, 1]
-    return float(np.median(np.min(np.hypot(dx, dy), axis=1)))
-
-
-def test_a_front_box_reaches_over_its_neighbors_and_never_past_the_bulletin():
-    """A box is widened by FRONT_SEAM_OVERLAP_DEG on each side another box
-    abuts, and only there. In the north, Greenwich and 180 are the coded
-    bulletin's own boundary, and a box reaching across either would put a
-    detected front beside an analyst's -- even at 180, where the south
-    pacific box starts on the same meridian in the other hemisphere. The
-    southern boxes ring the world, so every one of them reaches both ways,
-    the south atlantic box in its own frame past 360."""
-    pad = SA.FRONT_SEAM_OVERLAP_DEG
-    seams = _front_seams(SA.FRONT_BOXES)
-    assert sum(1 for west, _ in seams if west[1][3] < 0.0) == 4, \
-        "the southern boxes no longer close round the world"
-    has_west = {east[0] for _, east in seams}
-    has_east = {west[0] for west, _ in seams}
-    for name, box in SA.FRONT_BOXES:
-        w, e, s, n = box
-        got = SA._widen(box, SA.FRONT_BOXES)
-        assert got == (w - pad if name in has_west else w,
-                       e + pad if name in has_east else e, s, n), (name, got)
-        if n > 0.0:
-            assert 0.0 <= got[0] and got[1] <= 180.0, (name, got)
-        else:
-            assert (got[0], got[1]) == (w - pad, e + pad), (name, got)
-    south_atlantic = dict(SA.FRONT_BOXES)["south atlantic"]
-    assert SA._widen(south_atlantic, SA.FRONT_BOXES) \
-        == (280.0 - pad, 380.0 + pad, -70.0, -10.0)
-
-
-def test_a_run_at_a_seam_has_exactly_one_owner_in_any_frame():
-    """Ownership goes by where a run's arc-length middle falls in each box's
-    DECLARED span, half-open, so the two boxes at a seam can never both
-    claim a run from the strip they share, nor both refuse it. A run can
-    also be written a whole turn away from a box's frame -- the south
-    atlantic box is declared 280..380, and 20E is 20 on the wire -- so the
-    middle is folded into the widened frame before it is compared."""
-    import numpy as np
-    boxes = SA.FRONT_BOXES
-    wide = {name: SA._widen(box, boxes) for name, box in boxes}
-    seams = _front_seams(boxes)
-    assert seams
-    for (wname, wbox), (ename, ebox) in seams:
-        seam = wbox[1]                          # in the west box's frame
-        lat = (max(wbox[2], ebox[2]) + min(wbox[3], ebox[3])) / 2.0
-        # every one of these runs lies wholly inside the shared strip
-        for off in (-1.5, -0.05, 0.05, 1.5):
-            xs = np.linspace(seam + off - 2.0, seam + off + 2.0, 9)
-            ys = np.full(xs.shape, lat)
-            for turn in (-360.0, 0.0, 360.0):
-                owners = [name for name, box in ((wname, wbox), (ename, ebox))
-                          if SA._owns(box, wide[name], xs + turn, ys)]
-                assert owners == [wname if off < 0.0 else ename], \
-                    (f"{wname}|{ename}", off, turn, owners)
-    # The middle is measured ALONG the line. This one runs 3.5 deg east
-    # across the 100E seam and then 10 deg south on the far side: most of it,
-    # though not most of its vertices or its longitude span, is east.
-    xs = np.r_[np.linspace(97.0, 100.5, 8), np.full(4, 100.5)]
-    ys = np.r_[np.full(8, -40.0), np.linspace(-42.5, -50.0, 4)]
-    owners = [name for name, box in boxes
-              if name in ("south indian", "australia")
-              and SA._owns(box, wide[name], xs, ys)]
-    assert owners == ["australia"], owners
-
-
-def test_a_front_seen_whole_from_both_sides_of_a_seam_is_drawn_once():
-    """Two copies of one front a fraction of FRONT_TWIN_SEP_DEG apart are
-    one front, and the copy with more vertices saw more of it. The copy that
-    goes is dropped whole; the one that stays, and a front nowhere near
-    either, come through untouched and in their order."""
-    tol = SA.FRONT_TWIN_SEP_DEG
-    whole = _zonal_run("south atlantic", 10.0, 24.0, -45.0)
-    twin = _zonal_run("south indian", 16.0, 24.0, -45.0 + tol / 2.0)
-    elsewhere = _zonal_run("australia", 120.0, 140.0, -50.0)
-    assert SA._drop_seam_twins([twin, elsewhere, whole]) == [elsewhere, whole]
-
-
-def test_two_fronts_further_apart_than_a_twin_are_both_drawn():
-    """Two real fronts close together do happen in an occluding cyclone, and
-    the wrong call there is to delete one, which is why FRONT_TWIN_SEP_DEG
-    is tight. Twice that apart, over the same stretch, is two fronts."""
-    tol = SA.FRONT_TWIN_SEP_DEG
-    one = _zonal_run("south atlantic", 10.0, 24.0, -45.0)
-    two = _zonal_run("south indian", 16.0, 24.0, -45.0 + 2.0 * tol)
-    assert SA._drop_seam_twins([one, two]) == [one, two]
-
-
-def test_a_front_two_boxes_both_claim_is_drawn_once():
-    """The twin net inside detect_fronts itself. Ownership is the first
-    guard, so the net only shows where ownership cannot tell the copies
-    apart: here, the same ground listed under two names."""
-    plain, _ = SA.detect_fronts(mesh=_front_mesh(),
-                                boxes=SOUTH_PACIFIC_FRONTS)
-    box = SOUTH_PACIFIC_FRONTS[0][1]
-    runs, _ = SA.detect_fronts(
-        mesh=_front_mesh(),
-        boxes=SOUTH_PACIFIC_FRONTS + (("south pacific, again", box),))
-    assert len(plain) == 1 and len(runs) == 1, (len(plain), len(runs))
-    assert runs[0]["pts"] == plain[0]["pts"]
-
-
-def test_a_front_across_the_20e_seam_is_drawn_up_to_it_from_both_sides():
-    """The textbook front lying straight across the seam between the south
-    atlantic box (declared 280..380) and the south indian one. What a reader
-    relies on, whatever detect_fronts does with the strip the two widened
-    boxes share: the line is not severed at the seam -- unwidened, the two
-    FRONT_EDGE_DEG masks that meet there cut it -- every run belongs to
-    exactly one box, and no run is another one drawn a second time. How far
-    into the shared strip each run reaches is not pinned here."""
-    import numpy as np
-    import forecast_maps as FM
-    boxes = tuple((name, box) for name, box in SA.FRONT_BOXES
-                  if name in ("south atlantic", "south indian"))
-    seam = dict(boxes)["south indian"][0]                       # 20E
+    boxes = (("south indian", (20.0, 100.0, -70.0, -10.0)),
+             ("australia", (100.0, 180.0, -70.0, -10.0)))
     runs, _ = SA.detect_fronts(mesh=_front_mesh(), boxes=boxes)
-    assert {r["basin"] for r in runs} == {"south atlantic", "south indian"}, \
-        [(r["basin"], r["pts"][0], r["pts"][-1]) for r in runs]
-    assert {r["kind"] for r in runs} == {"cold"}
-    for r in runs:
-        xs = [p[0] for p in r["pts"]]
-        ys = [p[1] for p in r["pts"]]
-        owners = [name for name, box in boxes
-                  if SA._owns(box, SA._widen(box, boxes), xs, ys)]
-        assert owners == [r["basin"]], (r["basin"], owners)
-    near = sorted(p[0] for r in runs for p in r["pts"]
-                  if abs(p[0] - seam) <= 5.0)
-    assert near and near[0] < seam - 2.0 and near[-1] > seam + 2.0, near
-    gap = float(np.max(np.diff(near)))
-    assert gap < 2.0 * FM.FRONT_EDGE_DEG, \
-        f"the front breaks for {gap:.2f} deg at the {seam:g}E seam"
-    for i, a in enumerate(runs):
-        for b in runs[i + 1:]:
-            assert min(_median_separation(a, b), _median_separation(b, a)) \
-                >= SA.FRONT_TWIN_SEP_DEG, (a["basin"], b["basin"])
+    west = [r for r in runs if r["basin"] == "south indian"]
+    east = [r for r in runs if r["basin"] == "australia"]
+    assert west and east, runs
+    # nothing drawn twice: no run reaches past the seam into the other box
+    assert max(p[0] for r in west for p in r["pts"]) <= 100.0
+    assert min(p[0] for r in east for p in r["pts"]) >= 100.0
+    # ...and nothing lost at it: the two meet on the seam, end to start
+    # (the front travels east, warm air on its left)
+    w_end = max((r["pts"][-1] for r in west), key=lambda p: p[0])
+    e_start = min((r["pts"][0] for r in east), key=lambda p: p[0])
+    assert w_end[0] == 100.0 and e_start[0] == 100.0, (w_end, e_start)
+    assert abs(w_end[1] - e_start[1]) < 0.3, (w_end, e_start)
+    # ...while the reach into ground nobody else draws is still what the
+    # widening buys: the same front stopped at 103E is owned by the west
+    # box alone, and keeps its three degrees past the seam
+    m = _front_mesh()
+    gx, gy = np.meshgrid(m["lon"], m["lat"])
+    win = 0.5 * (np.tanh(gx - 60.0) - np.tanh(gx - 103.0))
+    step = np.tanh((gy + 40.0 - 1.5 * np.sin(2.0 * np.pi * gx / 20.0)) / 1.5)
+    m["t"] = 283.0 + 8.0 * step * win
+    m["u"] = 6.0 * step * win
+    short, _ = SA.detect_fronts(mesh=m, boxes=boxes)
+    assert [r["basin"] for r in short] == ["south indian"], short
+    assert max(p[0] for p in short[0]["pts"]) > 102.0, short
+
+
+def _front_mesh_with_low(axis_lat, low):
+    """_front_mesh with its front moved to `axis_lat` and one closed MSLP
+    low dug at `low` (lon 0-360, lat), 14 hPa deep."""
+    import numpy as np
+    m = _front_mesh()
+    gx, gy = np.meshgrid(m["lon"], m["lat"])
+    axis = axis_lat + 1.5 * np.sin(2.0 * np.pi * gx / 20.0)
+    step = np.tanh((gy - axis) / 1.5)
+    m["t"] = 283.0 + 8.0 * step
+    m["u"] = 6.0 * step
+    lx, ly = low
+    d2 = ((((gx - lx + 180.0) % 360.0) - 180.0) * np.cos(np.radians(ly))) ** 2 \
+        + (gy - ly) ** 2
+    m["prmsl"] = 1016.0 - 14.0 * np.exp(-d2 / 8.0)
+    return m
+
+
+def test_a_front_anchored_only_by_a_subtropical_heat_low_is_not_drawn():
+    """forecast_maps keeps a front with a closed low near one end, and the
+    Sahel, Sudan and Angola heat lows pass that all summer: a warm front
+    along the Sahel, a cold one down the Angolan coast. A low equatorward of
+    FRONT_ANCHOR_LAT_MIN no longer anchors one; a cyclone poleward of it
+    still does, in the same place."""
+    box = (("south pacific", (180.0, 280.0, -70.0, -10.0)),)
+    heat, _ = SA.detect_fronts(mesh=_front_mesh_with_low(-22.0, (185.0, -15.0)),
+                               boxes=box)
+    assert heat == [], heat
+    cyclone, _ = SA.detect_fronts(
+        mesh=_front_mesh_with_low(-22.0, (185.0, -30.0)), boxes=box)
+    assert cyclone and {r["kind"] for r in cyclone} == {"cold"}, cyclone
+
+
+_BELT_NI = {"kind": "itcz", "src": "gfs", "basin": "north indian",
+            "pts": [[float(x), 20.0 + 3.0 * ((x - 40.0) / 65.0)]
+                    for x in range(40, 106, 5)]}
+
+
+def test_a_detected_front_on_the_belt_is_the_belt_read_twice():
+    """The 16 Sep 18Z Arabian Sea: a GFS 'stationary front' along the GFS
+    north indian belt at a median 0.58 deg -- and a cold front down
+    peninsular India on the monsoon side of it. Both are the trough. A
+    front poleward of the belt, and anything an analyst drew, stay."""
+    on_belt = {"kind": "stnry", "src": "gfs", "basin": "europe & africa",
+               "pts": [[x, 20.0 + 3.0 * ((x - 40.0) / 65.0) - 0.5]
+                       for x in (46.0, 50.0, 55.0, 60.0, 64.0)]}
+    monsoon_side = {"kind": "cold", "src": "gfs", "basin": "europe & africa",
+                    "pts": [[77.0, 18.7], [76.0, 16.0], [75.0, 13.5],
+                            [74.0, 11.2]]}
+    poleward = {"kind": "cold", "src": "gfs", "basin": "europe & africa",
+                "pts": [[60.0, 38.0], [64.0, 34.0], [68.0, 31.0]]}
+    analyzed = {"kind": "stnry", "pts": on_belt["pts"]}
+    got = SA._drop_fronts_on_belts(
+        [on_belt, monsoon_side, poleward, analyzed], [_BELT_NI])
+    assert got == [poleward, analyzed], got
+    # no belt on the map, nothing to weigh against
+    assert SA._drop_fronts_on_belts([on_belt], []) == [on_belt]
+
+
+def test_the_build_weighs_the_detected_fronts_against_every_belt(monkeypatch):
+    on_belt = {"kind": "stnry", "src": "gfs", "basin": "europe & africa",
+               "pts": [[50.0, 20.5], [55.0, 20.7], [60.0, 21.0]]}
+    far = {"kind": "cold", "src": "gfs", "basin": "south pacific",
+           "pts": [[-150.0, -45.0], [-140.0, -40.0]]}
+    monkeypatch.setattr(SA, "products", lambda wmo, timeout=20, back=1: [])
+    monkeypatch.setattr(SA, "_gfs_fields", lambda **k: _front_mesh())
+    monkeypatch.setattr(SA, "detect_itcz", lambda **k: ([_BELT_NI], None))
+    monkeypatch.setattr(SA, "detect_fronts", lambda **k: ([on_belt, far], None))
+    got = SA.analysis(want_storms=False, fresh_s=0)
+    assert got["fronts"] == [far], got["fronts"]
+    assert got["itcz"] == [_BELT_NI]
 
 
 def test_the_build_fetches_the_gfs_once_for_both_detectors(monkeypatch):
@@ -1317,6 +1434,87 @@ def test_a_corrupt_cache_costs_one_fetch_and_not_a_traceback(monkeypatch,
         lambda wmo, timeout=20: (CODSUS_02, _issued(CODSUS_02))
         if wmo == "ASUS02" else (None, None)))
     assert SA.analysis(want_storms=False)["fronts"]
+
+
+def test_the_cache_lives_in_the_per_user_cache_dir_not_beside_the_code(
+        tmp_path):
+    """An installed app's code dir is read-only (/opt/frostbyte/app in the
+    .deb). A cache rooted there is never written, so every overlay
+    subprocess paid the whole 25-60 s build again. The fixture above
+    replaces CACHE_FILE for every other test, which is exactly why this one
+    asks a fresh interpreter where the module puts it."""
+    import sys
+    env = dict(os.environ, FROSTBYTE_CACHE=str(tmp_path / "usercache"))
+    got = subprocess.run(
+        [sys.executable, "-c",
+         "import fb_sfc_analysis as SA, fb_paths as P; "
+         "print(SA.CACHE_FILE); print(P.CACHE_DIR)"],
+        cwd=HERE, env=env, capture_output=True, text=True, timeout=120)
+    assert got.returncode == 0, got.stderr
+    cache_file, cache_dir = got.stdout.split("\n")[:2]
+    assert cache_dir == str(tmp_path / "usercache")
+    assert cache_file == os.path.join(cache_dir, "sfc_analysis.json")
+    assert not cache_file.startswith(os.path.join(HERE, "cache")), cache_file
+
+
+def test_a_write_that_dies_midway_leaves_the_last_build_readable(
+        monkeypatch, tmp_path):
+    """The cache is replaced whole, never rewritten in place. Two overlay
+    subprocesses can build in the same minute, and a reader landing on a
+    file the writer had truncated got torn JSON, missed, and paid for a
+    third build. A dump that fails halfway is the same moment frozen: the
+    reader must still find the previous build, and no temporary is left."""
+    monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc.json"))
+    good = {"fronts": [{"kind": "cold", "pts": [[0, 40], [5, 42]]}],
+            "built_with": {"storms": True, "model": True}}
+    SA._keep(good)
+    assert SA._cached(600) == good
+
+    class _Unserializable:
+        pass
+
+    # json.dump streams: the opening of the object is written before it
+    # reaches the value it cannot encode
+    SA._keep({"fronts": [{"kind": "cold"}, _Unserializable()]})
+    assert SA._cached(600) == good, \
+        "a failed write destroyed the build a reader was about to use"
+    assert os.listdir(tmp_path) == ["sfc.json"], os.listdir(tmp_path)
+
+
+def test_a_build_is_reused_only_by_a_caller_that_asked_for_the_same_layers(
+        monkeypatch, tmp_path):
+    """One cache file serves every caller. A `--no-detector` run must not
+    strip the app's GFS fronts and belts for twenty minutes, and a caller
+    that said no to the detector must not be handed its output."""
+    calls = []
+
+    def fake(wmo, timeout=20):
+        calls.append(wmo)
+        return ({"ASUS02": (CODSUS_02, _issued(CODSUS_02))}
+                .get(wmo, (None, None)))
+
+    fields = []
+    monkeypatch.setattr(SA, "products", _as_products(fake))
+    monkeypatch.setattr(SA, "_gfs_fields",
+                        lambda **k: fields.append(1) or _front_mesh())
+    monkeypatch.setattr(SA, "CACHE_FILE", str(tmp_path / "sfc.json"))
+
+    bare = SA.analysis(want_storms=False, want_model=False)
+    assert fields == [] and not any(f.get("src") == "gfs"
+                                    for f in bare["fronts"])
+    # the app's own call, inside the twenty minutes: a different ask
+    full = SA.analysis(want_storms=False)
+    assert fields == [1], "the hand-analysis-only build was served to the app"
+    assert any(f.get("src") == "gfs" for f in full["fronts"])
+    # ...and the reverse
+    calls.clear()
+    again = SA.analysis(want_storms=False, want_model=False)
+    assert calls, "a caller that said no to the detector got its output"
+    assert not any(f.get("src") == "gfs" for f in again["fronts"])
+    # the same ask twice is still one build
+    calls.clear()
+    SA.analysis(want_storms=False, want_model=False)
+    assert calls == []
 
 
 def test_the_bundle_carries_the_layer_and_a_failure_is_a_dead_switch(
@@ -1537,6 +1735,43 @@ def test_a_wave_with_an_unstated_end_is_drawn_faded_over_that_run(page):
     assert got["faded"], "an open-ended wave drew solid to a latitude nobody set"
     assert got["solid"], "the stated run of an open wave never drew"
     assert got["labels"] >= 3
+
+
+def test_an_end_that_runs_to_the_domain_edge_fades_over_all_of_it(page):
+    """"north of 03N" names no top, so the desk's domain edge is only where
+    the drawing has to stop. Solid to two degrees short of it claimed 26
+    degrees of axis nobody wrote. The whole stretch fades now, from full
+    strength at the stated end; an end the desk handed to a place keeps the
+    short fade, and nothing about a closed wave changes."""
+    got = _run(page, """
+      function wave(w) {
+        var S = JSON.parse(JSON.stringify(SFC));
+        S.waves = [w];
+        r.window.FB_OVERLAY({sfc: S});
+        on(['waves']);
+        reset(); r.window.FB_BENCH(1);
+        var yel = ops().filter(o => o.op === 'stroke' &&
+          (o.stroke === '#FFE300' || /255,\\s*227,\\s*0/.test(String(o.stroke))));
+        var alphas = {};
+        yel.forEach(o => {
+          var m = /,\\s*([0-9.]+)\\)$/.exec(String(o.stroke));
+          alphas[m ? (+m[1]).toFixed(3) : 'solid'] = 1;
+        });
+        return Object.keys(alphas).sort();
+      }
+      console.log(JSON.stringify({
+        edge: wave({lon: -30, lat0: 3, lat1: 31, open: 'n', edge: 'n',
+                    basin: 'atlantic', text: ''}),
+        place: wave({lon: -30, lat0: 3, lat1: 15, open: 'n',
+                     basin: 'atlantic', text: ''}),
+        closed: wave({lon: -30, lat0: 3, lat1: 15, basin: 'atlantic',
+                      text: ''})}));
+    """)
+    assert "solid" not in got["edge"], \
+        "an axis whose top nobody wrote still drew a solid run: %r" % got
+    assert len([a for a in got["edge"] if a != "0.450"]) >= 6, got
+    assert got["place"] == ["0.450", "solid"], got
+    assert got["closed"] == ["solid"], got
 
 
 def test_the_belt_wears_the_wmo_dash_and_says_which_half_it_is(page):

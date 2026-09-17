@@ -869,23 +869,47 @@
   var RELIEF_BUSY = false;   /* the gray array is being built; see reliefGray */
   var BARE_RELIEF = false;   /* set per payload; see fieldRGBA's tail */
   var RELIEF_IMG = null;     /* the decoded picture, for the world sheet */
+  var RELIEF_SRC = null;     /* the meta.relief that picture is (or is being)
+                                decoded from */
   /* THE PICTURE, decoded as soon as the page opens -- the world sheet blits
-     it in one call and that is all most frames ever need of it. */
+     it in one call and that is all most frames ever need of it.
+
+     One decode PER PICTURE, not one per page. A payload swapped in through
+     FB_LOAD can carry different ground: the shipped seed globes are baked
+     with a 2048x1024 relief (make_seed_globes.py) and the live rebuild that
+     replaces them carries the full-resolution one, 8.5 times the bytes.
+     Decoding only once per page kept the seed's ~20 km/px terrain under the
+     live weather for the whole first session -- on the storm globe, every
+     first session. The old picture stays on screen until the new one has
+     decoded, so the swap never flashes bare. */
   function reliefReady() {
-    if (RELIEF_IMG !== null || RELIEF_WAIT || !D.meta || !D.meta.relief) return;
-    RELIEF_WAIT = true;              /* one decode, however often we are asked */
+    if (!D.meta || !D.meta.relief) return;
+    var src = D.meta.relief;
+    if (src === RELIEF_SRC) return;  /* decoded, or on its way */
+    RELIEF_SRC = src;
+    RELIEF_WAIT = true;
+    var ex = D.meta.relief_extent || [-180, 180, -90, 90];
     var img = new Image();
     img.onload = function () {
+      if (RELIEF_SRC !== src) return;   /* a newer payload's ground won */
       RELIEF_IMG = img;
-      RELIEF_EX = D.meta.relief_extent || [-180, 180, -90, 90];
+      RELIEF_EX = ex;
       RELIEF_WAIT = false;
+      /* the gray array was read off the old picture; the next reliefAt
+         rebuilds it from this one */
+      RELIEF = null;
       /* the sheet was built before the ground existed; on a bare-relief
          page that sheet IS the ground */
       COMP = null; COMPn = -1;
       draw();
     };
-    img.onerror = function () { RELIEF_WAIT = false; };
-    img.src = D.meta.relief;
+    img.onerror = function () {
+      if (RELIEF_SRC !== src) return;
+      RELIEF_WAIT = false;
+      /* forget it, so the next payload that carries it may try again */
+      RELIEF_SRC = null;
+    };
+    img.src = src;
   }
 
   /* ...and the GRAY ARRAY, built only when something actually samples the
@@ -4483,6 +4507,9 @@
     out.push([w.lon, w.lat1]);
     return out;
   }
+  /* How many pieces the fade of an open wave end is drawn in. Eight is
+     smooth at every zoom the page has and still only eight strokes. */
+  var WAVE_RAMP_STEPS = 8;
 
   /* The TC symbol PNGs, decoded once each. Same contract as OVIMG: a
      redraw never waits on a decode, and the map repaints when the picture
@@ -4684,12 +4711,23 @@
     if (LY.waves) {
       var wc = C.wave || "#FFE300";
       for (i = 0; i < (S.waves || []).length; i++) {
-        var Wv = S.waves[i], open = Wv.open || "";
+        var Wv = S.waves[i], open = Wv.open || "", edge = Wv.edge || "";
         var full = inFrame(waveLine(Wv));
-        /* the stated run: the whole axis, minus whichever ends are open */
+        /* An open end that stops at a place the desk named ("northward to
+           southern Mexico") fades over its last two degrees: the place is
+           written, only its exact latitude is not. An open end that runs
+           to the EDGE of the desk's domain (`edge`) names nothing at all,
+           so the WHOLE of that stretch fades, from full strength where
+           the stated part stops to the faint base line at the domain
+           edge -- solid to 28N over land was a claim nobody wrote. A
+           bundle from before `edge` existed draws the way it always did. */
+        var rampS = edge.indexOf("s") >= 0, rampN = edge.indexOf("n") >= 0;
+        var mid = (Wv.lat0 + Wv.lat1) / 2;
         var solid = {lon: Wv.lon,
-                     lat0: open.indexOf("s") >= 0 ? Wv.lat0 + 2.0 : Wv.lat0,
-                     lat1: open.indexOf("n") >= 0 ? Wv.lat1 - 2.0 : Wv.lat1};
+                     lat0: rampS ? (rampN ? mid : Wv.lat1)
+                           : open.indexOf("s") >= 0 ? Wv.lat0 + 2.0 : Wv.lat0,
+                     lat1: rampN ? (rampS ? mid : Wv.lat0)
+                           : open.indexOf("n") >= 0 ? Wv.lat1 - 2.0 : Wv.lat1};
         ctx.beginPath(); strokePts(full);
         ctx.lineWidth = lw + 3.0;
         ctx.strokeStyle = "rgba(0,0,0,.8)";
@@ -4703,14 +4741,38 @@
           ctx.strokeStyle = wc;
           ctx.stroke();
         }
+        /* the ramp: WAVE_RAMP_STEPS pieces, each a little fainter, laid
+           over the 45% base so the far end meets it rather than vanishing */
+        var ramps = [];
+        if (rampN) ramps.push([rampS ? mid : Wv.lat0, Wv.lat1]);
+        if (rampS) ramps.push([rampN ? mid : Wv.lat1, Wv.lat0]);
+        for (var rp = 0; rp < ramps.length; rp++) {
+          var ra = ramps[rp][0], rb = ramps[rp][1];
+          for (var rs = 0; rs < WAVE_RAMP_STEPS; rs++) {
+            var ya = ra + (rb - ra) * rs / WAVE_RAMP_STEPS;
+            var yb = ra + (rb - ra) * (rs + 1) / WAVE_RAMP_STEPS;
+            ctx.beginPath();
+            strokePts(inFrame(waveLine({lon: Wv.lon, lat0: Math.min(ya, yb),
+                                        lat1: Math.max(ya, yb)})));
+            ctx.lineWidth = lw + 1.2;
+            ctx.strokeStyle = hexA(wc, 1.0 - (rs + 0.5) / WAVE_RAMP_STEPS);
+            ctx.stroke();
+          }
+        }
         /* At the TOP of the STATED run, where TAFB sets "TROPCL WAVE" on
            the printed chart -- and not at the axis midpoint, which is a
            horizontal label laid across the busiest part of a vertical
            line. On an open-north wave that is the top of the solid run,
            so the name still lands on the piece the desk actually
-           analyzed rather than out in the faded extension. */
-        var wq = PT(frameLon(Wv.lon), solid.lat1 > solid.lat0
-                                      ? solid.lat1 : Wv.lat1);
+           analyzed rather than out in the faded extension. A wave whose
+           top is a fade to the domain edge has no stated top, so its
+           name goes a quarter of the way up that fade, where the line is
+           still plainly drawn. */
+        var wy = solid.lat1 > solid.lat0 ? solid.lat1
+               : rampN ? (rampS ? mid : Wv.lat0)
+                         + (Wv.lat1 - (rampS ? mid : Wv.lat0)) * 0.25
+               : Wv.lat1;
+        var wq = PT(frameLon(Wv.lon), wy);
         if (wq[2]) sfcLabel(wq[0], wq[1] - 9, "TROPICAL WAVE", wc, 9, true);
       }
     }
@@ -5463,8 +5525,13 @@
       return '<div class="vr"><span class="vk">' + k + '</span>  ' + v +
              '</div>';
     }
-    var nm = (st.name && st.name !== "INVEST") ? st.name : st.id;
-    var h = '<div class="vh">' + (st.cls ? st.cls + " " : "") + nm + '</div>';
+    /* Every string here is a network feed's (NHC, NRL, ATCF through
+       fb_storm_globe), and this plate is markup: escaped, as the outlook
+       cards beside it already are, so a name carrying '<' or '&' reads as
+       text in a file:// page rather than as HTML. */
+    var nm = hEsc((st.name && st.name !== "INVEST") ? st.name : st.id);
+    var h = '<div class="vh">' + (st.cls ? hEsc(st.cls) + " " : "") + nm +
+            '</div>';
     if (st.vmax)
       h += row("WINDS   ", st.vmax.toFixed(0) + " kt \u00b7 " +
                            Math.round(st.vmax * 1.15078) + " mph");
@@ -5473,14 +5540,14 @@
        quoting -- the advisories call that stationary, and so do we */
     if (st.mkt || st.mkt === 0)
       h += row("MOTION  ", st.mdir
-               ? st.mdir + " at " + st.mkt.toFixed(0) + " kt"
+               ? hEsc(st.mdir) + " at " + (+st.mkt).toFixed(0) + " kt"
                : "stationary");
     if (st.lat !== null && st.lon !== null)
       h += row("POSITION", fmtLat(st.lat) + " " + fmtLon(st.lon) +
                            (fixWhen(st) ? "  \u00b7  " + fixWhen(st) : ""));
-    var tail = [st.id];
-    if (st.cycle) tail.push(st.cycle);
-    if (st.agency) tail.push(st.agency);
+    var tail = [hEsc(st.id)];
+    if (st.cycle) tail.push(hEsc(st.cycle));
+    if (st.agency) tail.push(hEsc(st.agency));
     h += '<div class="vx">' + tail.join("  \u00b7  ") + '</div>';
     el.innerHTML = h;
     el.style.display = "block";
@@ -6382,7 +6449,20 @@
     rows.push(["check", "cons", null, "Consensus", nCons]);
     rows.push(["check", "det", null, "Models", nDet]);
     rows.push(["check", "ens", null, "Ensemble", nEns]);
-    var nGt = GT ? GT.areas.length + GT.points.length : 0;
+    /* AREAS, the way NHC counts them: an area's X and its polygon are one
+       area, and so is every ring of a multipart polygon. Adding the two
+       lists read "NHC outlook 5" on a night NHC had three out. Counted by
+       gKeyNHC, the same identity the hover and the outlook card use. */
+    var nGt = 0;
+    if (GT) {
+      var gSeen = {};
+      [GT.areas || [], GT.points || []].forEach(function (list) {
+        for (var gi = 0; gi < list.length; gi++) {
+          var gk = gKeyNHC(list[gi]);
+          if (!gSeen[gk]) { gSeen[gk] = 1; nGt++; }
+        }
+      });
+    }
     var nJt = (JT && JT.areas) ? JT.areas.length : 0;
     var nAl = (JT && JT.alerts) ? JT.alerts.length : 0;
     if (nGt || nJt || nAl) {
@@ -6430,8 +6510,11 @@
     var html = [];
     for (i = 0; i < rows.length; i++) {
       var r = rows[i];
-      if (r[0] === "grp") { html.push('<div class="grp">' + r[1] + "</div>"); continue; }
-      var key = r[1], val = r[2], label = r[3], n = r[4];
+      if (r[0] === "grp") { html.push('<div class="grp">' + hEsc(r[1]) + "</div>"); continue; }
+      /* ESCAPED, labels and values both: the environment rows carry the
+         payload's own layer_label / iso_label and layer keys, and this
+         rack is built as markup */
+      var key = r[1], val = r[2], label = hEsc(r[3]), n = r[4];
       if (r[0] === "range") {
         /* A SLIDER, not a switch: `data-r` rather than `data-k`, so nothing
            that enumerates the rack's switches counts it as one. The wheel
@@ -6454,10 +6537,10 @@
         : !!LY[key];
       var dead = !n;
       var one = '<label class="' + (dead ? "dead" : on ? "" : "off") +
-                '" data-k="' + key + '" data-v="' + (val === null ? "" : val) +
+                '" data-k="' + hEsc(key) + '" data-v="' + hEsc(val) +
                 '" data-t="' + r[0] + '">' +
                 '<input type="' + (r[0] === "radio" ? "radio" : "checkbox") +
-                '"' + (r[0] === "radio" ? ' name="' + key + '"' : "") +
+                '"' + (r[0] === "radio" ? ' name="' + hEsc(key) + '"' : "") +
                 (on ? " checked" : "") + (dead ? " disabled" : "") + ">" +
                 label + (n > 1 ? ' <span class="cnt">' + n + "</span>" : "") +
                 "</label>";
@@ -6476,11 +6559,11 @@
         var oon = (o[0] === "radio") ? String(LY[okey]) === String(oval)
                                      : !!LY[okey];
         html.push('<label class="' + (oon ? "" : "off") +
-                  '" data-k="' + okey + '" data-v="' +
-                  (oval === null ? "" : oval) + '" data-t="' + o[0] + '">' +
+                  '" data-k="' + hEsc(okey) + '" data-v="' +
+                  hEsc(oval) + '" data-t="' + o[0] + '">' +
                   '<input type="' + (o[0] === "radio" ? "radio" : "checkbox") +
-                  '"' + (o[0] === "radio" ? ' name="' + okey + '"' : "") +
-                  (oon ? " checked" : "") + ">" + o[3] + "</label>");
+                  '"' + (o[0] === "radio" ? ' name="' + hEsc(okey) + '"' : "") +
+                  (oon ? " checked" : "") + ">" + hEsc(o[3]) + "</label>");
       }
       html.push("</div>");
     }
@@ -6927,16 +7010,32 @@
     f = Math.max(0, Math.min(1, f));
     var tr = trEl("trtrack"), w = tr.clientWidth || 1;
     trEl("trthumb").style.left = (f * w) + "px";
-    var nowf = span > 0 ? ((SUN.now || SUN.t0) - SUN.t0) / span : 0.5;
+    var built = SUN.now || SUN.t0;
+    var nowf = span > 0 ? (built - SUN.t0) / span : 0.5;
     trEl("trnow").style.left = (Math.max(0, Math.min(1, nowf)) * w) + "px";
-    var dt = Math.round((SUN_T - (SUN.now || SUN.t0)) / 60);
-    var off = dt === 0 ? "now"
+    /* The rail's home is the instant the page was BUILT for, and that is
+       only "now" while the page is fresh. A docked globe waits up to half
+       an hour for its rebuild and a saved copy can be opened a week later,
+       and both went on labelling the build instant "(now)". So the label
+       measures from the build and, once the build is more than
+       TR_FRESH_S off the reader's clock, says so and gives the wall
+       clock beside it -- both times, as the note above promises. */
+    var wall = Date.now() / 1000;
+    var fresh = Math.abs(wall - built) < TR_FRESH_S;
+    var dt = Math.round((SUN_T - built) / 60);
+    var off = dt === 0 ? (fresh ? "now" : "as built")
               : (dt > 0 ? "+" : "−") +
                 Math.floor(Math.abs(dt) / 60) + "h" +
-                (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "");
-    trEl("trlab").textContent = "☀ " + tsUTC(SUN_T) + "  (" + off + ")";
+                (Math.abs(dt) % 60 ? String(Math.abs(dt) % 60) + "m" : "") +
+                (fresh ? "" : " from build");
+    trEl("trlab").textContent = "☀ " + tsUTC(SUN_T) + "  (" + off +
+      (fresh ? "" : " · now " + tsUTC(wall)) + ")";
+    trEl("trnowb").textContent = fresh ? "now" : "built";
     trDayStrip();
   }
+  /* how far the build may sit from the wall clock and still be "now":
+     ten minutes of terminator is two and a half degrees */
+  var TR_FRESH_S = 600;
   /* The rail's own daylight strip: the Sun's altitude across the window
      AT THE POINT THE MAP IS CENTRED ON, as a gradient behind the thumb.
      It answers "where in this window is it dark HERE" without dragging
@@ -7007,6 +7106,10 @@
        redraws it -- keyed, so a spin that stays over the same degree
        costs one string compare */
     window.addEventListener("resize", function () { timeRailSync(); });
+    /* ...and the label ages with the page: a globe left open past its
+       rebuild stops calling its build instant "now" without being
+       touched */
+    setInterval(function () { if (SUN) timeRailSync(); }, 60000);
   })();
 
   function draw() {
@@ -8461,6 +8564,15 @@
     if (code > tm.steps)
       return tm.why[String(code)] ? who + " · " + tm.why[String(code)]
                                   : who;
+    /* THE ENDS OF THE SCALE ARE BOUNDS, NOT READINGS. box_time_bytes clips
+       every time to lo_h..hi_h before it quantizes, so the top code is
+       "this long or longer" -- a loose box whose rate works out to 200
+       hours carries it -- and the bottom one "this short or shorter".
+       Printed bare they read as measurements: "48 h per box". */
+    if (code === tm.steps)
+      return who + " · ≥ " + fmtBoxHours(tm.hi_h) + " per box";
+    if (code === 1)
+      return who + " · ≤ " + fmtBoxHours(tm.lo_h) + " per box";
     var lo = Math.log(tm.lo_h), hi = Math.log(tm.hi_h);
     var h = Math.exp(lo + (code - 1) / (tm.steps - 1) * (hi - lo));
     return who + " · " + fmtBoxHours(h) + " per box";
@@ -8929,6 +9041,13 @@
      cartopy's own o'clock, drag to rotate lon0 exactly like the products'
      --lon0 flag. Same payload, same layers; only the projection is theirs. */
   window.addEventListener("keydown", function (e) {
+    /* A key typed INTO a field is the field's. This handler sits on the
+       window beside the sketch's, and the sketch's own tag guard cannot
+       stop it: typing "Snow" or "SST warm" into the pencil's note box
+       flipped the whole globe to a polar disc on the first S. */
+    var tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+        (e.target && e.target.isContentEditable)) return;
     /* Esc puts an open outlook card away first: it is the thing on top. */
     if (e.key === "Escape" && gcardClose()) return;
     /* Esc backs out of the sector chooser without picking anything —
@@ -8944,6 +9063,8 @@
       return;
     }
     if (e.key !== "n" && e.key !== "N" && e.key !== "s" && e.key !== "S") return;
+    /* ...and Ctrl+S is a save, not a south pole */
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (!GLOBAL_DATA) return;
     mode = (e.key === "n" || e.key === "N") ? "npolar" : "spolar";
     P.lon0 = 0;
@@ -9061,7 +9182,26 @@
   function _skStore() {
     try { return window.localStorage || null; } catch (e) { return null; }
   }
-  function _skKey() { return "fb_sketch_" + (SG ? "storm" : "field"); }
+  /* WHICH SHELF. Every globe is a file:// page on the app's one persistent
+     web profile, and Chromium gives every file:// page ONE localStorage --
+     so a shelf per page KIND (storm or field) put the Mesoanalysis globe,
+     the Satellite & Radar globe and the Space & Astro globe on the same
+     shelf, and a reload of one restored whichever of them was drawn on
+     last: fronts on the meso globe came back as the satellite globe's dry
+     slot. The builder of each surface stamps meta.sketch_key; a page that
+     carries none keeps the shelf it always had, which is the meso globe's
+     (and its shipped seed's), so nothing already drawn there is lost.
+     Settled by the FIRST payload, like SG: a payload swapped in later
+     never moves the ink to another shelf. */
+  var _skShelf = null;
+  function _skKey() {
+    if (_skShelf !== null) return _skShelf;
+    var k = String((D && D.meta && D.meta.sketch_key) || "")
+      .replace(/[^A-Za-z0-9_-]/g, "");
+    var key = "fb_sketch_" + (k || (SG ? "storm" : "field"));
+    if (D) _skShelf = key;
+    return key;
+  }
   function sketchSave() {
     if (_skSaveT) clearTimeout(_skSaveT);
     _skSaveT = setTimeout(function () {
@@ -9699,7 +9839,9 @@
           (LY.itcz && LY.itczgfs && (OV.sfc.itcz || []).some(isGfs)) ||
           (LY.fronts && LY.frontsgfs && (OV.sfc.fronts || []).some(isGfs))))
       bits.push("GFS 850 hPa " + OV.sfc.model);
-    return bits.length ? "<br>" + bits.join(" · ") : "";
+    /* plain words, but the valid strings in them are the overlay wire's,
+       and setKeys sets this line as markup */
+    return bits.length ? "<br>" + bits.map(hEsc).join(" · ") : "";
   }
 
   /* ---- export ---------------------------------------------------------

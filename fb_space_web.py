@@ -505,6 +505,11 @@ def build_payload(want=LAYERS, progress=None):
         # and imagery globes already ask for. The oval at 0.85 and the
         # night wash go over it the same at every zoom.
         "bare_relief": True,
+        # This globe's own sketch shelf: every globe page shares one
+        # file:// localStorage, and without a key of its own it opened
+        # wearing the Mesoanalysis globe's pencil marks (see _skKey in
+        # meso_globe.html).
+        "sketch_key": "space",
     }
     try:
         import fb_meso_global

@@ -728,6 +728,10 @@ def _hours_text(code):
     """The viewer's decode and rounding, restated -- so the page is held to
     exactly what the byte carries."""
     meta = bx.box_time_meta()
+    if code == meta["steps"]:
+        return "≥ 48 h"
+    if code == 1:
+        return "≤ 1 min"
     lo, hi = np.log(meta["lo_h"]), np.log(meta["hi_h"])
     h = float(np.exp(lo + (code - 1) / (meta["steps"] - 1) * (hi - lo)))
     m = round(h * 60)
@@ -775,3 +779,45 @@ def test_the_hover_times_the_box_only_while_boxology_is_drawn(tmp_path):
     for state in ("off", "again"):
         assert set(got[state]["at"].values()) == {None}
         assert not [h for h in got[state]["hud"] if " box" in h]
+
+
+def test_the_ends_of_the_hours_scale_read_as_bounds(tmp_path):
+    """box_time_bytes clips every time to 1 min..48 h before it quantizes,
+    so the top code means "48 h or longer" -- a loose box whose rate gives
+    200 hours carries it -- and the bottom one "a minute or less". Printed
+    bare they read as measurements ("warm box · 48 h per box")."""
+    import fb_meso_web
+    lon = np.arange(-100.0, -59.0, 1.0)
+    lat = np.arange(30.0, 51.0, 1.0)
+    gx, gy = np.meshgrid(lon, lat)
+    band = np.where(gx < -87, 3, np.where(gx < -73, 4, 2)).astype(np.int16)
+    hours = np.where(band == 3, 200.0,
+                     np.where(band == 4, 20.0 / 3600.0, 47.0))
+    code = bx.box_time_bytes(hours, np.full(gx.shape, bx.WHY_TIMED))
+    meta = bx.box_time_meta()
+    assert int(code[0, 0]) == meta["steps"] and int(code[0, 20]) == 1
+    t = fb_meso_web.tile(
+        gx, gy, None, None, name="CONUS", source="fixture", step_deg=1.0,
+        field=np.full(gx.shape, 546.0),
+        fmeta={"label": "1000-500 mb Thickness (dam)", "lo": 474.0,
+               "hi": 600.0, "ramp": [[0, 0, 255], [255, 0, 0]]},
+        box=band, box_time=code,
+        box_meta={"warm": bx.WARM_COLOR, "cold": bx.COLD_COLOR,
+                  "alpha": [float(a) for a in bx.FILL_ALPHA],
+                  "time": meta})
+    page = fb_meso_web.emit(str(tmp_path), "boxology_ends", [t],
+                            meta={"title": "Thickness", "source": "fixture",
+                                  "valid": "16 Sep 2026 23Z"})
+    got = _node_run(page, """
+      r.window.FB_BOX(true);
+      console.log(JSON.stringify({slow: r.window.FB_BOX_AT(-95, 40),
+                                  fast: r.window.FB_BOX_AT(-80, 40),
+                                  inside: r.window.FB_BOX_AT(-65, 40)}));
+    """)
+    assert got["slow"] == "warm box · ≥ 48 h per box", got
+    assert got["fast"] == "warm box · ≤ 1 min per box", got
+    # a reading inside the scale is still a reading
+    assert int(code[0, 40]) < meta["steps"]
+    assert got["inside"] == ("warm box · " + _hours_text(int(code[0, 40]))
+                             + " per box"), got
+    assert "≥" not in got["inside"], got

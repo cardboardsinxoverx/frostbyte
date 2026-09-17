@@ -2125,6 +2125,35 @@ def test_the_jtwc_rings_draw_and_switch(page):
     assert "JTWC outlook" in got["rack"] and "NHC outlook" in got["rack"]
 
 
+def test_the_rack_counts_nhc_areas_not_their_pieces(page):
+    """The rack counted every polygon ring plus every X, so an area drawn
+    with its X read 2 and a night with three areas out read 5 against
+    NHC's own graphic. One area, however many pieces it is drawn in."""
+    got = _run(page, """
+      const html = fs.readFileSync(%s, 'utf8');
+      const p = JSON.parse(html.match(
+        /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+      function count() {
+        const m = r.el('lay').innerHTML.match(
+          /data-k="gtwo"[^>]*>(?:(?!<\\/label>)[\\s\\S])*?<span class="cnt">(\\d+)<\\/span>/);
+        return m ? +m[1] : 1;
+      }
+      const fixture = count();
+      // area 1 again as a second ring, and a second area drawn with its X
+      const a1 = p.gtwo.areas[0];
+      p.gtwo.areas.push(Object.assign({}, a1, {pts: a1.pts.map(
+        q => [q[0] + 12, q[1]])}));
+      p.gtwo.areas.push(Object.assign({}, a1, {area: '2', pts: a1.pts.map(
+        q => [q[0] + 30, q[1] + 3])}));
+      p.gtwo.points.push(Object.assign({}, p.gtwo.points[0], {area: '2'}));
+      r.window.FB_LOAD(p);
+      console.log(JSON.stringify({fixture: fixture, busy: count(),
+        pieces: p.gtwo.areas.length + p.gtwo.points.length}));
+    """ % json.dumps(str(page)))
+    assert got["fixture"] == 1, got      # one area and its X
+    assert got["pieces"] == 5 and got["busy"] == 2, got
+
+
 def test_hovering_an_nhc_area_names_it_without_losing_the_readout(page):
     """The areas are large, so the SST under the pointer is still the
     reading: the area rides on the END of the line, with its odds and the
@@ -2562,6 +2591,55 @@ def test_clicking_a_system_pins_its_vitals(page):
     assert "WNW at 12 kt" in got["pinned"], got["pinned"]
     assert got["after"] == got["pinned"], (
         "the pinned vitals followed the pointer away")
+
+
+def test_feed_strings_reach_the_plates_as_text_not_markup(page):
+    """The storm's name, class, motion, id, cycle and agency come off
+    NHC/NRL/ATCF feeds, the rack's field names off the payload, the key
+    line's valid times off the overlay wire -- and all three plates are
+    built as markup in a file:// page. The outlook cards already escape
+    what they show; these did not."""
+    got = _run(page, """
+      const html = fs.readFileSync(%s, 'utf8');
+      const p = JSON.parse(html.match(
+        /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+      p.storms.forEach(function (s) {
+        s.name = '<img src=x onerror=alert(1)>'; s.cls = 'HU<b>';
+        s.mdir = 'W&<i>'; s.cycle = '28/18Z<u>'; s.agency = 'NHC<s>';
+        s.id = s.id + '<em>';
+      });
+      p.tiles[0].layer_label = '<script>SST';
+      r.window.FB_LOAD(p);
+      r.window.FB_OVERLAY({sfc: {fronts: [], centers: [], waves: [],
+                                 itcz: [], storms: [], sym: {},
+                                 valid: '06Z <b>9 Sep</b>', valid_fill: '',
+                                 tafb: '', model: '', source: 'fixture',
+                                 colors: {}}});
+      r.window.FB_LAYER('fronts', true);
+      const cv = r.el('cv');
+      let spot = null;
+      outer:
+      for (var y = 20; y < 780; y += 7) {
+        for (var x = 20; x < 1260; x += 7) {
+          cv.dispatch('mousemove', {clientX: x, clientY: y});
+          if (r.el('hud').textContent.indexOf('right-click') >= 0) {
+            spot = [x, y]; break outer;
+          }
+        }
+      }
+      cv.dispatch('click', {clientX: spot[0], clientY: spot[1]});
+      console.log(JSON.stringify({vitals: r.el('vitals').innerHTML,
+                                  rack: r.el('lay').innerHTML,
+                                  keys: r.el('keys').innerHTML}));
+    """ % json.dumps(str(page)))
+    v = got["vitals"]
+    for raw in ("<img", "<b>", "<i>", "<u>", "<s>", "<em>"):
+        assert raw not in v, (raw, v)
+    assert "&lt;img src=x onerror=alert(1)&gt;" in v, v
+    assert "HU&lt;b&gt;" in v and "W&amp;&lt;i&gt; at 12 kt" in v, v
+    assert "&lt;u&gt;" in v and "NHC&lt;s&gt;" in v, v
+    assert "<script>" not in got["rack"] and "&lt;script&gt;SST" in got["rack"]
+    assert "<b>9 Sep</b>" not in got["keys"], got["keys"]
 
 
 def test_the_forecast_wind_field_draws_dashed_along_the_track(page):

@@ -113,7 +113,19 @@ API = "https://api.weather.gov"
 # only moves every three hours, and that is not a difference a reader can
 # see. The builder runs in a fresh SUBPROCESS every time, so the cache has to
 # outlive the process; a module-level memo would never be hit.
-CACHE_FILE = os.path.join(HERE, "cache", "sfc_analysis.json")
+#
+# It lives under fb_paths.CACHE_DIR, not next to this file. An installed
+# app's code dir is read-only (/opt/frostbyte/app in the .deb), so a cache
+# rooted there was never written: every five-minute overlay subprocess and
+# every view move refetched CODSUS, both TAFB discussions and a global GFS
+# GRIB, 25-60 s each, and the satellite and radar sheets behind it arrived
+# that much late. A dev checkout resolves CACHE_DIR back to <repo>/cache,
+# the same file as before.
+try:
+    import fb_paths
+    CACHE_FILE = os.path.join(fb_paths.CACHE_DIR, "sfc_analysis.json")
+except ImportError:
+    CACHE_FILE = os.path.join(HERE, "cache", "sfc_analysis.json")
 CACHE_FRESH_S = 20 * 60
 # The coded surface bulletin, best precision first. ASUS02 codes every vertex
 # in tenths of a degree (7 digits: LLLGGGG); ASUS01 is the same analysis
@@ -550,6 +562,111 @@ def _domain(text, fallback=(0.0, 31.0)):
     return (min(lo, hi), max(lo, hi))
 
 
+# WHERE A WAVE'S OPEN END IS WRITTEN AS A PLACE. TAFB often ends an axis
+# sentence with land rather than a latitude -- "from 06N northward to
+# southern Mexico", "north of 03N through Guatemala", "south of 21N and
+# extends southward into central Colombia". Without this the open end ran
+# to the domain edge: an East Pacific wave drawn solid over Mexico to 28N,
+# an 84W wave through Honduras, Cuba and the Gulf. The latitude is the
+# rough middle of the named place, which is what "to" or "into" it means
+# at the scale of a wave axis. It is only ever used to SHORTEN an end the
+# desk left open, never to draw through a place, so it cannot put a wave
+# anywhere the desk did not. Longest names are tried first, so "southern
+# Mexico" wins over "Mexico" and "Gulf of Honduras" over "Honduras".
+WAVE_PLACES = {
+    # Mexico and Central America: the East Pacific's north-open waves
+    "gulf of tehuantepec": 15.5, "isthmus of tehuantepec": 17.0,
+    "tehuantepec": 16.0, "oaxaca": 17.0, "chiapas": 16.5,
+    "guerrero": 17.5, "michoacan": 19.0, "colima": 19.2, "jalisco": 20.5,
+    "southern mexico": 17.0, "s mexico": 17.0, "se mexico": 17.0,
+    "southeastern mexico": 17.0, "southeast mexico": 17.0,
+    "southwestern mexico": 18.5, "sw mexico": 18.5,
+    "central mexico": 20.5, "mexico": 19.0,
+    "yucatan peninsula": 19.5, "yucatan": 19.5, "bay of campeche": 20.0,
+    "guatemala": 15.5, "belize": 17.0, "el salvador": 13.8,
+    "gulf of honduras": 16.2, "gulf of fonseca": 13.2,
+    "eastern honduras": 15.0, "e honduras": 15.0, "honduras": 14.8,
+    "nicaragua": 12.9, "costa rica": 9.9, "gulf of panama": 8.0,
+    "panama": 8.5, "central america": 13.0,
+    # northern South America: the Caribbean's south-open waves
+    "venezuela-colombia border": 7.0, "colombia-venezuela border": 7.0,
+    "northern colombia": 9.0, "n colombia": 9.0,
+    "central colombia": 5.0, "colombia": 4.5,
+    "western venezuela": 8.0, "eastern venezuela": 8.0, "venezuela": 7.0,
+    "guyana": 5.0, "suriname": 4.0, "french guiana": 4.0,
+    "the guianas": 4.5, "northern brazil": 2.0, "ecuador": -1.5,
+    # the islands
+    "trinidad": 10.5, "hispaniola": 19.0, "haiti": 19.0,
+    "dominican republic": 19.0, "puerto rico": 18.2, "jamaica": 18.1,
+    "cuba": 21.5, "windward islands": 13.0, "leeward islands": 17.0,
+    "lesser antilles": 15.0, "bahamas": 24.5,
+}
+_WAVE_PLACE_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in
+                      sorted(WAVE_PLACES, key=len, reverse=True)) + r")\b",
+    re.I)
+# The words that hand an open end to a place. Read only up to the motion
+# clause: "moving westward toward Central America" is where the wave is
+# GOING, not how far its axis reaches.
+_WAVE_DEST = re.compile(r"\b(?:through|into|to|across|over|along)\b", re.I)
+_WAVE_MOTION = re.compile(r"\b(?:moving|moves|move)\b", re.I)
+
+
+def _wave_cap(tail, northward):
+    """The latitude an open end runs to when the axis sentence names a
+    place for it, or None. `northward` picks the far end of several named
+    places: "through Costa Rica, Nicaragua and E Honduras" ends at
+    Honduras going north, and "into Venezuela and Colombia" at the southern
+    of the two going south."""
+    reach = _WAVE_MOTION.split(tail)[0]
+    dest = _WAVE_DEST.search(reach)
+    if not dest:
+        return None
+    lats = [WAVE_PLACES[m.group(1).lower()]
+            for m in _WAVE_PLACE_RE.finditer(reach[dest.start():])]
+    if not lats:
+        return None
+    return max(lats) if northward else min(lats)
+
+
+def _merge_twin_waves(waves, sep_deg=2.0):
+    """One wave per axis across the two discussions.
+
+    AXNT20 and AXPZ20 both describe a wave that crosses Central America,
+    each over its own side of the isthmus, and concatenated they drew the
+    same axis twice. Two waves from DIFFERENT basins within `sep_deg` of
+    longitude whose bands overlap are one wave: it is drawn once, over the
+    union of the two bands, and each end keeps whatever the discussion that
+    supplied it said about that end (open, or run to the domain edge)."""
+    out = []
+    for w in waves:
+        twin = None
+        for k in out:
+            if (k["basin"] != w["basin"]
+                    and abs(k["lon"] - w["lon"]) <= sep_deg
+                    and min(k["lat1"], w["lat1"]) > max(k["lat0"], w["lat0"])):
+                twin = k
+                break
+        if twin is None:
+            out.append(dict(w))
+            continue
+        lo = twin if twin["lat0"] <= w["lat0"] else w
+        hi = twin if twin["lat1"] >= w["lat1"] else w
+        opened = (("s" if "s" in lo.get("open", "") else "")
+                  + ("n" if "n" in hi.get("open", "") else ""))
+        edge = (("s" if "s" in lo.get("edge", "") else "")
+                + ("n" if "n" in hi.get("edge", "") else ""))
+        merged = {"lon": twin["lon"], "lat0": lo["lat0"], "lat1": hi["lat1"],
+                  "basin": twin["basin"], "text": twin["text"]}
+        if opened:
+            merged["open"] = opened
+        if edge:
+            merged["edge"] = edge
+        twin.clear()
+        twin.update(merged)
+    return out
+
+
 def parse_waves(text, basin=""):
     """The tropical-wave axes in one TWD.
 
@@ -576,9 +693,13 @@ def parse_waves(text, basin=""):
     stub sitting inside its own thunderstorms, which is what the first cut
     drew for three of the four Atlantic waves.
 
-    An end the desk did not state is drawn to the edge of the domain it
-    analyzed and marked OPEN, so the viewer can fade that run rather than
-    claim a terminus TAFB never wrote. `open` is "n", "s" or "ns".
+    An end the desk did not state is marked OPEN, so the viewer can fade
+    that run rather than claim a terminus TAFB never wrote. `open` is "n",
+    "s" or "ns". Where the sentence hands that end to a place ("northward
+    to southern Mexico", "through Guatemala") it stops at the place (see
+    WAVE_PLACES); where it names nothing it runs to the edge of the domain
+    the desk analyzed, and `edge` says which ends did, because the viewer
+    fades the whole of such a stretch and not just its last two degrees.
     """
     sec = ""
     for key, body in _sections(text).items():
@@ -610,10 +731,15 @@ def parse_waves(text, basin=""):
                 lo, hi = min(a, b), max(a, b)
                 open_end = ""
         else:
-            nof = re.search(r"\bnorth(?:ward)?\s+of\s+(\d{1,2}(?:\.\d)?\s*[NS])",
-                            tail, re.I)
-            sof = re.search(r"\bsouth(?:ward)?\s+of\s+(\d{1,2}(?:\.\d)?\s*[NS])",
-                            tail, re.I)
+            # "S of 20N" is how the desk abbreviates it on a busy day, and
+            # read as nothing it drew the wave across the whole domain.
+            # The one-letter forms are matched in capitals only, so the
+            # "s of" at the end of a word like "axis of" never counts.
+            _lt = r"(\d{1,2}(?:\.\d)?\s*[NS])"
+            nof = re.search(r"(?:\b(?i:north(?:ward)?)|\bN)\s+(?i:of)\s+" + _lt,
+                            tail)
+            sof = re.search(r"(?:\b(?i:south(?:ward)?)|\bS)\s+(?i:of)\s+" + _lt,
+                            tail)
             frm = re.search(r"\bfrom\s+(\d{1,2}(?:\.\d)?\s*[NS])\s+"
                             r"(north|south)ward", tail, re.I)
             if frm and _lat(frm.group(1)) is not None:
@@ -625,13 +751,35 @@ def parse_waves(text, basin=""):
                 lo, open_end = _lat(nof.group(1)), "n"
             elif sof and (_lat(sof.group(1)) is not None):
                 hi, open_end = _lat(sof.group(1)), "s"
+        edge = open_end
+        if open_end in ("n", "s"):
+            cap = _wave_cap(tail, northward=open_end == "n")
+            if cap is not None and open_end == "n" and lo + 0.5 <= cap < hi:
+                hi, edge = cap, ""
+            elif cap is not None and open_end == "s" and lo < cap <= hi - 0.5:
+                lo, edge = cap, ""
         if hi - lo < 0.5:
             continue                      # a band that thin is a misparse
         out.append({"lon": round(lon, 2), "lat0": round(min(lo, hi), 2),
                     "lat1": round(max(lo, hi), 2), "basin": basin,
                     **({"open": open_end} if open_end else {}),
+                    **({"edge": edge} if edge else {}),
                     "text": flat[:400]})
     return out
+
+
+# The belt section's sentences. A period ends one, except the periods of a
+# storm's title: "continues SW of T.S. Norbert from 12N120W to 10N140W" was
+# cut after "T.S.", and the half carrying the positions named no trough, so
+# the western half of the East Pacific trough was dropped.
+_BELT_SENTENCE = re.compile(r"(?<=[.])(?<!\b[A-Z]\.[A-Z]\.)\s+")
+# Where the weather around the belt starts being described.
+_BELT_WX = re.compile(r"\b(?:convection|convecton|showers?|thunderstorms?|"
+                      r"tstms?|rain)\b|\bwithin\s+\d+\s*(?:nm|nautical)\b",
+                      re.I)
+# A sentence that carries on the trough the one before it named.
+_BELT_GOES_ON = re.compile(r"^\s*It\b|\bresumes\b", re.I)
+_BELT_RESTART = re.compile(r"\bfrom\b", re.I)
 
 
 def parse_itcz(text, basin=""):
@@ -657,31 +805,62 @@ def parse_itcz(text, basin=""):
     if not sec.strip():
         return []
     runs = []
-    for sentence in re.split(r"(?<=[.])\s+", " ".join(sec.split())):
-        up = sentence.upper()
+    last_kind = None
+    for sentence in _BELT_SENTENCE.split(" ".join(sec.split())):
+        # THE AXIS CLAUSE ONLY. Everything from the first weather word on
+        # is about the weather around the belt, and it is written with the
+        # same words: "Scattered moderate convection is within 90 nm of a
+        # line from 08N40W to 06N50W along the ITCZ" names the ITCZ and
+        # carries two full positions, and read whole it became a second
+        # 'ITCZ (TAFB)' run that fit_belts then bent to the field as if the
+        # desk had analyzed it. The feature has to be named BEFORE the
+        # weather too, so a line of showers "along the ITCZ" never counts.
+        wx = _BELT_WX.search(sentence)
+        axis = sentence[:wx.start()] if wx else sentence
+        up = axis.upper()
         if "MONSOON TROUGH" in up:
             kind = "monsoon"
         elif "ITCZ" in up or "INTERTROPICAL" in up:
             kind = "itcz"
+        elif last_kind and _BELT_GOES_ON.search(axis):
+            # "It resumes from 13N128W to 13N139W." -- the trough the last
+            # sentence named, picked up again past a break
+            kind = last_kind
         else:
+            last_kind = None
             continue
-        pts = []
-        for m in _POS.finditer(sentence):
+        last_kind = kind
+        chains, pts, prev_end = [], [], 0
+        for m in _POS.finditer(axis):
             lat = _signed(m.group(1), m.group(2))
             lon = _signed(m.group(3), m.group(4))
             if abs(lat) > 40.0:
                 continue     # not a belt position; the section names lows too
             p = [round(lon, 2), round(lat, 2)]
+            # A "from" AFTER the chain has started is the desk starting the
+            # line again somewhere else: "...to 16N118W, and from 12N125W
+            # to 15N140W", "then continues SW of T.S. Norbert from 12N120W".
+            # Chained through, that drew a trough across the gap the desk
+            # left (round a storm, as often as not). A restart at the very
+            # vertex the chain stopped on is no gap and stays one line.
+            if pts and _BELT_RESTART.search(axis, prev_end, m.start()) \
+                    and pts[-1] != p:
+                chains.append(pts)
+                pts = []
+            prev_end = m.end()
             if not pts or pts[-1] != p:
                 pts.append(p)
-        if len(pts) >= 2:
-            # `src` is what the viewer draws the difference with. TAFB's
-            # line is where a forecaster PUT the belt; the detector's is
-            # where the model's wind field says it is, and a map that let
-            # the two wear the same label would be flattening the
-            # difference between an analysis and a diagnosis.
-            runs.append({"kind": kind, "pts": pts, "basin": basin,
-                         "src": "tafb", "text": sentence[:400]})
+        chains.append(pts)
+        for pts in chains:
+            if len(pts) >= 2:
+                # `src` is what the viewer draws the difference with.
+                # TAFB's line is where a forecaster PUT the belt; the
+                # detector's is where the model's wind field says it is,
+                # and a map that let the two wear the same label would be
+                # flattening the difference between an analysis and a
+                # diagnosis.
+                runs.append({"kind": kind, "pts": pts, "basin": basin,
+                             "src": "tafb", "text": sentence[:400]})
     return runs
 
 
@@ -728,7 +907,7 @@ def tafb(timeout=20):
         at = twd_valid(text, issued)
         if at and (newest is None or at > newest):
             newest = at
-    return waves, belts, newest, got
+    return _merge_twin_waves(waves), belts, newest, got
 
 
 # ---------------------------------------------------------------------------
@@ -987,15 +1166,32 @@ def _wrap_runs(xs, ys, tol=0.02):
     xw = ((np.asarray(xs, dtype="float64") + 180.0) % 360.0) - 180.0
     yw = np.asarray(ys, dtype="float64")
     runs, start = [], 0
+    # Each cut ENDS the western piece and STARTS the eastern one on the
+    # antimeridian itself, at the latitude the segment it cut crosses it.
+    # Cut between two vertices and no more, the segment that spanned the
+    # line was simply lost: the west Pacific belt broke 27 km short of
+    # 180 on every analysis, and a warm front off New Zealand stopped 63 km
+    # short and restarted on the far side.
+    head, tail = {}, {}
     for i in range(1, xw.size):
-        if abs(xw[i] - xw[i - 1]) > 180.0:
+        step = xw[i] - xw[i - 1]
+        if abs(step) > 180.0:
+            east = step < 0.0             # 179.8 -> -179.5 travels east
+            edge = 180.0 if east else -180.0
+            reach = step + 360.0 if east else step - 360.0
+            t = (edge - xw[i - 1]) / reach if reach else 0.0
+            lat = float(yw[i - 1] + t * (yw[i] - yw[i - 1]))
+            tail[len(runs)] = [edge, round(lat, 2)]
+            head[len(runs) + 1] = [-edge, round(lat, 2)]
             runs.append((start, i))
             start = i
     runs.append((start, xw.size))
     out = []
-    for a, b in runs:
+    for k, (a, b) in enumerate(runs):
         pts = [[round(float(x), 2), round(float(y), 2)]
                for x, y in zip(xw[a:b], yw[a:b])]
+        pts = ([head[k]] if k in head else []) + pts \
+            + ([tail[k]] if k in tail else [])
         # Straight decimation by distance, kept simple: the detector already
         # hands back at most ~300 vertices per axis (its own `step`), and
         # the line it draws is smooth by construction (gaussian_filter1d at
@@ -1006,6 +1202,13 @@ def _wrap_runs(xs, ys, tol=0.02):
             if not keep or abs(p[0] - keep[-1][0]) > tol \
                     or abs(p[1] - keep[-1][1]) > tol:
                 keep.append(p)
+        # ...but a run cut at the dateline has to END on it, so a vertex
+        # the thinning would drop there moves onto the line instead
+        if k in tail and keep and keep[-1] != tail[k]:
+            if len(keep) >= 2:
+                keep[-1] = tail[k]
+            else:
+                keep.append(tail[k])
         if len(keep) >= 2:
             out.append(keep)
     return out
@@ -1251,6 +1454,27 @@ FRONT_SEAM_OVERLAP_DEG = 4.0
 # a degree apart do happen in an occluding cyclone and the wrong call there is
 # to delete one of them.
 FRONT_TWIN_SEP_DEG = 0.6
+# How close to a convergence belt a detected front may lie before it is the
+# belt read a second time. The 850 hPa monsoon trough is a temperature and
+# wind-shift boundary like any other, and forecast_maps' gates pass it: on
+# the 16 Sep 2026 18Z analysis a 1972 km "stationary front" lay along the
+# GFS north indian belt over the Arabian Sea at a median 0.58 deg, and on
+# 14 Sep 12Z the same trough at 1.47 deg. A JUDGMENT CALL sized off those
+# two: a real front runs poleward of the belt, not along it.
+FRONT_BELT_SEP_DEG = 1.5
+# The latitude a closed low has to be poleward of before it can anchor a
+# detected front. forecast_maps keeps a front only if one end lies within
+# FRONT_LOW_ANCHOR_KM of a closed low below 1008 hPa, and the subtropical
+# HEAT lows pass that test all summer: on the three analyses measured for
+# this (14 Sep 12Z, 16 Sep 18Z, 17 Sep 00Z 2026) the fronts anchored ONLY by
+# lows equatorward of 25 deg were a warm front along the Sahel at 14N, a
+# stationary one across Libya at 26N and a cold one down the Angolan coast
+# at 16S -- heat troughs every one, anchored by Sahel, Sudan and Angola
+# lows of 1006-1008 hPa -- and no front anchored by a poleward low was
+# lost. Depth does not tell them apart (the Sahel low stood 4.2 hPa below
+# its 500 km ring, a deeper mark than several Southern Ocean cyclones), so
+# the test is where the low is. A tropical cyclone has no fronts either.
+FRONT_ANCHOR_LAT_MIN = 25.0
 
 
 def _abuts(a, b):
@@ -1332,6 +1556,132 @@ def _drop_seam_twins(runs, tol=FRONT_TWIN_SEP_DEG):
     return [runs[i] for i in sorted(keep)]
 
 
+def _trim_seam_reach(runs, tol=FRONT_TWIN_SEP_DEG):
+    """Each owned run, minus the reach past its own box that a neighbour's
+    run already draws.
+
+    `runs` carry `xs`/`ys` in the widened frame their box was detected in
+    and `span`, the box's declared (w, e) in that frame. The widening lets a
+    box see a front whole across the seam, and _owns gives each run to one
+    box -- but a front long on BOTH sides of a seam is owned twice, once by
+    each box, and each copy kept its reach of up to FRONT_SEAM_OVERLAP_DEG -
+    FRONT_EDGE_DEG past the seam. So ~6.6 deg of the same front was stroked
+    twice with two out-of-phase pip walks, and where the boxes classified it
+    differently a cold and a warm front rode the same line. _drop_seam_twins
+    only drops a run that is a twin along most of its length.
+
+    A vertex is trimmed only if it lies OUTSIDE the run's own box AND within
+    `tol` of a run from another box, and only from the ends of the run
+    inward: the reach into ground nobody else drew is exactly what the
+    widening is for, and it stays. Where a run is trimmed it is ended on
+    the box edge itself, interpolated, so the two halves meet at the seam
+    instead of leaving a gap one vertex step wide."""
+    import numpy as np
+
+    def near_any(i):
+        r = runs[i]
+        hit = np.zeros(r["xs"].size, dtype=bool)
+        for j, o in enumerate(runs):
+            if j == i or o["basin"] == r["basin"]:
+                continue
+            dx = ((r["xs"][:, None] - o["xs"][None, :] + 180.0) % 360.0) - 180.0
+            dx = dx * np.cos(np.radians(r["ys"][:, None]))
+            dy = r["ys"][:, None] - o["ys"][None, :]
+            hit |= np.min(np.hypot(dx, dy), axis=1) < tol
+        return hit
+
+    out = []
+    for i, r in enumerate(runs):
+        x, y = r["xs"], r["ys"]
+        w, e = r["span"]
+        inside = (x >= w) & (x <= e)
+        drop = ~inside & near_any(i)
+        a, b = 0, x.size
+        while a < b and drop[a]:
+            a += 1
+        while b > a and drop[b - 1]:
+            b -= 1
+        if a == 0 and b == x.size:
+            out.append(r)
+            continue
+        nx, ny = list(x[a:b]), list(y[a:b])
+
+        def on_edge(k_out, k_in):
+            """where the segment from an outside vertex to an inside one
+            crosses the box edge"""
+            edge = w if x[k_out] < w else e
+            span = x[k_in] - x[k_out]
+            t = (edge - x[k_out]) / span if span else 1.0
+            return edge, y[k_out] + min(max(t, 0.0), 1.0) * (y[k_in] - y[k_out])
+
+        if a > 0 and b > a and inside[a]:
+            ex, ey = on_edge(a - 1, a)
+            nx.insert(0, ex)
+            ny.insert(0, ey)
+        if b < x.size and b > a and inside[b - 1]:
+            ex, ey = on_edge(b, b - 1)
+            nx.append(ex)
+            ny.append(ey)
+        if len(nx) >= 2:
+            out.append({**r, "xs": np.asarray(nx, dtype="float64"),
+                        "ys": np.asarray(ny, dtype="float64")})
+    return out
+
+
+def _drop_fronts_on_belts(fronts, belts, sep=FRONT_BELT_SEP_DEG):
+    """The detected fronts, minus the ones that are a convergence belt read
+    a second time.
+
+    The GFS front boxes start at 10N and 10S, and the detector belt boxes
+    run to 25 degrees either side of the equator, so they share ground --
+    and the monsoon trough is a thermal and wind-shift boundary the front
+    gates pass. Over the Arabian Sea the globe drew the same trough twice,
+    a magenta 'ITCZ (GFS)' line with a 'Stationary front' on top of it, and
+    a cold front down peninsular India on the monsoon side of the trough.
+
+    A GFS front goes when EITHER its median vertex lies within `sep` of a
+    belt run (the doubled line), OR most of its vertices lie on the
+    equatorward side of a belt run over the same longitudes, `sep` of
+    margin included (the monsoon side of the trough, where there is no
+    frontal air mass to bound). Belts of either source count; an analyst's
+    front is never touched."""
+    import numpy as np
+    runs = [np.asarray(b["pts"], dtype="float64") for b in belts
+            if len(b.get("pts") or []) >= 2]
+    if not runs:
+        return list(fronts)
+    lines = []
+    for p in runs:
+        o = np.argsort(p[:, 0])
+        lines.append((p[o, 0], p[o, 1], np.sign(np.mean(p[:, 1]))))
+    out = []
+    for f in fronts:
+        if f.get("src") != "gfs" or len(f.get("pts") or []) < 2:
+            out.append(f)
+            continue
+        q = np.asarray(f["pts"], dtype="float64")
+        close, side = False, np.zeros(len(q), dtype=bool)
+        for bx, by, hemi in lines:
+            dx = ((q[:, None, 0] - bx[None, :] + 180.0) % 360.0) - 180.0
+            dx = dx * np.cos(np.radians(q[:, None, 1]))
+            d = np.min(np.hypot(dx, q[:, None, 1] - by[None, :]), axis=1)
+            if float(np.median(d)) < sep:
+                close = True
+                break
+            over = (q[:, 0] >= bx[0]) & (q[:, 0] <= bx[-1]) \
+                & (np.sign(q[:, 1]) == hemi)
+            if over.any():
+                at = np.interp(q[:, 0], bx, by)
+                side |= over & (np.abs(q[:, 1]) < np.abs(at) + sep)
+        if close or side.mean() > 0.5:
+            log.info("surface analysis: the GFS %s front over %s is a "
+                     "convergence belt read twice -- dropped", f["kind"],
+                     f.get("basin", "?"))
+            continue
+        out.append(f)
+    return out
+
+
 def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
     """Fronts where no desk publishes any, as wire polylines tagged gfs.
 
@@ -1374,7 +1724,7 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
     sfcp = got.get("sfcp")
     aloft = None if sfcp is None else (
         np.asarray(sfcp, dtype="float64") > float(ITCZ_LEVEL_HPA))
-    out = []
+    owned = []
     for basin, box in boxes:
         # THE SEAM. The boxes tile the globe, and _locate_fronts masks
         # FRONT_EDGE_DEG off whatever extent it is given -- so a front lying
@@ -1404,6 +1754,19 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
             log.warning("surface analysis: front detector failed over %s "
                         "(%s)", basin, e)
             continue
+        # The lows that may ANCHOR a front here: forecast_maps' own closed
+        # lows, off the same cut, minus the subtropical heat lows (see
+        # FRONT_ANCHOR_LAT_MIN). Only asked where forecast_maps asked --
+        # a box with no closed low at all never applied the anchor rule.
+        try:
+            dlat = float(np.median(np.abs(np.diff(lat2d[:, 0])))) or 0.25
+            lows = FM._find_mslp_lows(lon2d, lat2d, p, cell_deg=dlat)
+        except Exception as e:                                 # noqa: BLE001
+            log.warning("surface analysis: closed lows unreadable over %s "
+                        "(%s)", basin, e)
+            lows = []
+        cyclones = [(lx, ly) for lx, ly in lows
+                    if abs(ly) >= FRONT_ANCHOR_LAT_MIN]
         for kind, xs, ys in fronts:
             wire_kind = FRONT_KIND_WIRE.get(kind)
             if not wire_kind:
@@ -1412,15 +1775,42 @@ def detect_fronts(timeout=60, boxes=FRONT_BOXES, mesh=None):
             # box's OWN declared span -- so a front across a seam is drawn
             # once, whole, by the box it mostly belongs to, and its truncated
             # twin in the neighbour is dropped rather than deduped after the
-            # fact.
+            # fact. A front long on BOTH sides is owned by both boxes; the
+            # two copies are trimmed to meet at the seam below
+            # (_trim_seam_reach).
             if not _owns(box, wide, xs, ys):
                 continue
-            # Cut at the dateline like the belt is, and thinned the same
-            # way. The vertex ORDER is the front's orientation (the pips go
-            # on the left of travel), and a run keeps its order.
-            for pts in _wrap_runs(xs, ys):
-                out.append({"kind": wire_kind, "pts": pts, "basin": basin,
-                            "src": "gfs"})
+            # Dropped only when a low DOES anchor it and none of those lows
+            # is a cyclone. The ends forecast_maps tested are the raw
+            # piece's, a little outside the smoothed ones it hands back, so
+            # a front it anchored at the edge of the radius can read as
+            # anchored by nothing here -- and that is its call, not a heat
+            # low's.
+            piece = list(zip(xs, ys))
+            if lows and FM._anchored(piece, lows) \
+                    and not FM._anchored(piece, cyclones):
+                log.info("surface analysis: the GFS %s front over %s is "
+                         "anchored only by a subtropical heat low -- "
+                         "dropped", wire_kind, basin)
+                continue
+            owned.append({"kind": wire_kind, "basin": basin,
+                          "xs": np.asarray(xs, dtype="float64"),
+                          "ys": np.asarray(ys, dtype="float64"),
+                          "span": (box[0], box[1])})
+    # A run that is its neighbour's twin along most of its length goes
+    # FIRST, whole, so the survivor still draws the front across the seam
+    # in one piece; only what is left overlapping in PART is trimmed back
+    # to its own box.
+    for r in owned:
+        r["pts"] = np.column_stack([r["xs"], r["ys"]])
+    out = []
+    for r in _trim_seam_reach(_drop_seam_twins(owned)):
+        # Cut at the dateline like the belt is, and thinned the same way.
+        # The vertex ORDER is the front's orientation (the pips go on the
+        # left of travel), and a run keeps its order.
+        for pts in _wrap_runs(r["xs"], r["ys"]):
+            out.append({"kind": r["kind"], "pts": pts, "basin": r["basin"],
+                        "src": "gfs"})
     out = _drop_seam_twins(out)
     log.info("surface analysis: detector drew %d front run(s) over %d "
              "basins", len(out), len(boxes))
@@ -1538,20 +1928,31 @@ def analysis(timeout=25, want_storms=True, want_model=True,
     caller wants when it is checking whether a new issuance has landed.
     `want_model=False` leaves the detected belt out, so a caller can have
     the hand analysis alone without paying for a GRIB.
+
+    The build on disk is reused only by a caller that asked for the same
+    families it was built with (`built_with`). There is one cache file for
+    every caller, and a `--no-detector` CLI run used to leave a build with
+    no GFS fronts or belts in it that the app then served for twenty
+    minutes; the other way round, a caller that said no to the detector got
+    the app's detector output back.
     """
-    got = _cached(fresh_s)
+    built_with = {"storms": bool(want_storms), "model": bool(want_model)}
+    got = _cached(fresh_s, built_with)
     if got is not None:
         return got
     got = _build(timeout=timeout, want_storms=want_storms,
                  want_model=want_model)
+    got["built_with"] = built_with
     _keep(got)
     return got
 
 
-def _cached(fresh_s):
-    """The last build, if it is younger than `fresh_s`. Any failure to read
-    it is simply a miss: a corrupt cache costs one fetch, never a traceback
-    on the overlay path."""
+def _cached(fresh_s, built_with=None):
+    """The last build, if it is younger than `fresh_s` and was built with
+    the families `built_with` names. Any failure to read it is simply a
+    miss: a corrupt cache costs one fetch, never a traceback on the overlay
+    path. A build from before `built_with` was recorded is a miss too, which
+    costs one fetch once."""
     if fresh_s <= 0:
         return None
     try:
@@ -1559,18 +1960,38 @@ def _cached(fresh_s):
             return None
         with open(CACHE_FILE, encoding="utf-8") as fh:
             got = json.load(fh)
-        return got if isinstance(got, dict) and "fronts" in got else None
+        if not (isinstance(got, dict) and "fronts" in got):
+            return None
+        if built_with is not None and got.get("built_with") != built_with:
+            return None
+        return got
     except (OSError, ValueError):
         return None
 
 
 def _keep(got):
+    """Write the build where the next subprocess will look for it.
+
+    Through a temporary file in the same directory and os.replace, never by
+    rewriting CACHE_FILE in place. The meso pane, the storm globe and the
+    satellite and space panels each run their own overlay subprocess, and
+    two of them can find the cache stale in the same minute. An in-place
+    rewrite truncates the file first, so a reader that lands mid-dump got a
+    torn JSON, counted it a miss and started a third build -- a third GRIB
+    off a NOMADS host that already rate-limits. os.replace is atomic on one
+    filesystem: a reader sees the old build or the new one, whole."""
+    tmp = f"{CACHE_FILE}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-        with open(CACHE_FILE, "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(got, fh)
+        os.replace(tmp, CACHE_FILE)
     except (OSError, TypeError, ValueError) as e:               # noqa: BLE001
         log.warning("surface analysis: cache not written (%s)", e)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _build(timeout=25, want_storms=True, want_model=True):
@@ -1649,6 +2070,9 @@ def _build(timeout=25, want_storms=True, want_model=True):
             out["itcz"] = fit_belts(out["itcz"], mesh)
         fitted = sum(1 for z in out["itcz"] if z.get("fit"))
         out["itcz"] = out["itcz"] + belts
+        # ...and a detected front that is only the belt read twice goes,
+        # weighed against every belt on the map, the desks' and the model's
+        fronts = _drop_fronts_on_belts(fronts, out["itcz"])
         out["fronts"] = out["fronts"] + fronts
         did = ([]
                + (["detectors (ITCZ, fronts) where no desk analyzes"]

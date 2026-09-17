@@ -692,6 +692,66 @@ def test_the_globe_page_tags_its_layers_for_the_rack(tmp_path, monkeypatch):
     assert "sun" in out["meta"], "the terminator table must ride along"
 
 
+def test_the_globe_rail_calls_its_build_instant_now_only_while_it_is(
+        tmp_path):
+    """The terminator rail opens on the instant the globe was BUILT for,
+    and labelled that instant "(now)" forever: a globe docked through its
+    half-hour rebuild window, or a saved copy opened a week later, still
+    swore the terminator was now. A fresh page says "now"; an old one says
+    "as built" and gives the wall clock beside it, and its button stops
+    being labelled "now" too."""
+    import time
+    import numpy as np
+    import fb_meso_web
+
+    def page(name, built):
+        gx, gy = np.meshgrid(np.arange(-180.0, 180.1, 6.0),
+                             np.arange(-84.0, 84.1, 6.0))
+        t = fb_meso_web.tile(gx, gy, None, None, name="G", source="fixture",
+                             field=np.zeros(gx.shape),
+                             fmeta={"label": "x", "lo": 0.0, "hi": 1.0,
+                                    "ramp": [[0, 0, 0], [255, 255, 255]]},
+                             step_deg=6.0)
+        n = 2 * 24 * 6 + 1                          # ±24 h at 10 min
+        sun = {"t0": built - 24 * 3600, "step": 600, "now": built,
+               "sub": [[5.0, 180.0 - 2.5 * i] for i in range(n)]}
+        return fb_meso_web.emit(str(tmp_path), name, [t],
+                                meta={"title": "Space", "source": "fixture",
+                                      "valid": "now", "sun": sun})
+
+    now = int(time.time())
+    fresh = page("fresh", now)
+    stale = page("stale", now - 7 * 86400)
+    node = shutil.which("node") or shutil.which("nodejs")
+    if node is None:
+        pytest.skip("node not installed")
+    script = """
+    const H = require(%s);
+    const fs = require('fs');
+    global.Image = function () {
+      Object.defineProperty(this, 'src', {set: function () {}});
+    };
+    function rail(path) {
+      const r = H.run(fs.readFileSync(path, 'utf8'), {width: 1280, height: 800});
+      return {lab: r.el('trlab').textContent,
+              btn: r.el('trnowb').textContent};
+    }
+    console.log(JSON.stringify({fresh: rail(%s), stale: rail(%s)}));
+    """ % (json.dumps(_HEADLESS), json.dumps(str(fresh)),
+           json.dumps(str(stale)))
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr
+    got = json.loads(res.stdout)
+    lab = got["stale"]["lab"]
+    assert "(now)" not in lab and "as built" in lab, got
+    wall = datetime.fromtimestamp(now, tz=timezone.utc)
+    assert "now %d %s" % (wall.day, wall.strftime("%b")) in lab, got
+    assert got["stale"]["btn"] == "built", got
+    assert got["fresh"]["lab"].endswith("(now)"), got
+    assert got["fresh"]["btn"] == "now", got
+
+
 def test_the_viewer_still_has_the_hooks_these_pages_need():
     """The three pages are baked into templates this repo also owns, and the
     globe one is SHARED with Mesoanalysis, Tropical and Satellite & Radar.

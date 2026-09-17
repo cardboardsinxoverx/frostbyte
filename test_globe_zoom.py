@@ -165,3 +165,84 @@ def test_the_view_box_tightens_with_the_zoom(tmp_path):
     assert all(b <= a for a, b in zip(spans, spans[1:])), spans
     assert spans[-1] < 20, ("the overlay fetcher would still be handed a "
                             "hemisphere: %r" % (spans,))
+
+
+def test_a_swapped_payload_brings_its_own_ground(tmp_path):
+    """The shipped seed globes are baked with a 2048x1024 relief and the
+    live rebuild swapped in over them (FB_LOAD) carries the full-resolution
+    picture. The page decoded ONE relief per page, so the seed's ~20 km/px
+    terrain stayed under the live weather for the whole first session. A
+    payload with different ground is decoded and drawn; the same ground
+    swapped in again is not decoded twice."""
+    gx, gy = np.meshgrid(np.arange(-180.0, 180.1, 3.0),
+                         np.arange(-84.0, 84.1, 3.0))
+    t = fb_meso_web.tile(gx, gy, np.full(gx.shape, 15.0), np.zeros(gx.shape),
+                         name="GLOBAL", source="GFS")
+    page = fb_meso_web.emit(str(tmp_path), "relief", [t],
+                            meta={"title": "Wind", "source": "GFS",
+                                  "valid": "06 Sep 2026 12Z",
+                                  "bare_relief": True,
+                                  "relief": "data:image/png;base64,SEED"})
+    node = _node()
+    if node is None:
+        pytest.skip("node not installed")
+    harness = """
+    const H = require(%s);
+    const fs = require('fs');
+    const decodes = [];
+    global.Image = function () {
+      var self = this;
+      this.onload = null; this.onerror = null;
+      this.width = 64; this.height = 32;
+      Object.defineProperty(this, 'src', {set: function (v) {
+        self.tag = v; decodes.push(v);
+        if (self.onload) self.onload();
+      }});
+    };
+    const html = fs.readFileSync(%s, 'utf8');
+    const r = H.run(html, {width: 1280, height: 800});
+    const payload = JSON.parse(html.match(
+      /<script type="application\\/json" id="fb-data">([\\s\\S]*?)<\\/script>/)[1]);
+    // every canvas the page makes from here on, so the world sheet's blit
+    // of the ground can be read back by which picture it drew
+    const made = [];
+    const mk = r.doc.createElement.bind(r.doc);
+    r.doc.createElement = function (tag) {
+      var el = mk(tag); made.push(el); return el;
+    };
+    function groundDrawn() {
+      r.window.FB_BENCH(1);
+      var tags = {};
+      made.forEach(function (el) {
+        ((el._ctx || {}).ops || []).forEach(function (o) {
+          if (o.op === 'drawImage' && o.args[0] && o.args[0].tag)
+            tags[o.args[0].tag] = 1;
+        });
+      });
+      return Object.keys(tags).sort();
+    }
+    const before = decodes.slice();
+    const live = JSON.parse(JSON.stringify(payload));
+    live.meta.relief = 'data:image/png;base64,LIVE';
+    r.reset();
+    r.window.FB_LOAD(live);
+    r.settle();
+    const afterLive = decodes.slice();
+    const drawn = groundDrawn();
+    r.window.FB_LOAD(JSON.parse(JSON.stringify(live)));
+    r.settle();
+    console.log(JSON.stringify({before: before, afterLive: afterLive,
+                                afterSame: decodes.slice(), drawn: drawn}));
+    """ % (json.dumps(HEADLESS), json.dumps(str(page)))
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True,
+                         timeout=180)
+    assert res.returncode == 0, res.stderr
+    got = json.loads(res.stdout)
+    seed, live = "data:image/png;base64,SEED", "data:image/png;base64,LIVE"
+    assert got["before"] == [seed], got
+    assert got["afterLive"] == [seed, live], \
+        "the live payload's ground was never decoded: %r" % got
+    assert got["drawn"] == [live], \
+        "the globe is still drawing the seed's ground: %r" % got
+    assert got["afterSame"] == got["afterLive"], \
+        "the same ground was decoded twice: %r" % got
