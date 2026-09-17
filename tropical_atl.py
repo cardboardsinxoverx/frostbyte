@@ -3498,12 +3498,15 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     time_str = (_advisory_valid_str(_adv_disp, storm_id, tz_abbr=_pa.get('tz'))
                 if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
-    # A consensus cone is FrostByte's stand-in until NHC's cone is out -- it is not an NHC
-    # product, so it must not wear NHC's name in the title plate.
-    _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting NHC Official Forecast'
-                    if (show_cone_and_forecast and cone_is_consensus)
-                    else 'National Hurricane Center Miami, FL')
-    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+    # Only the official cone is NHC's product and wears NHC's name. A consensus cone is
+    # FrostByte's stand-in until NHC's cone is out, and the model/ensemble charts are
+    # model guidance -- neither gets the office line.
+    if show_cone_and_forecast:
+        _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting NHC Official Forecast'
+                        if cone_is_consensus else 'National Hurricane Center Miami, FL')
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+    else:
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nValid: {time_str}'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's NHC's official forecast. NHC issues the full advisory on the

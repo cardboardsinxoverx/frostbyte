@@ -3633,11 +3633,15 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
     time_str = (_advisory_valid_str(_adv_disp, storm_id, tz_abbr=_pa.get('tz'))
                 if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
-    _office_line = _OFFICE_NAME[_office]
-    if show_cone_and_forecast and cone_is_consensus:
-        # FrostByte's stand-in until the official cone is out -- not the office's product.
-        _office_line = f'FrostByte Consensus Guidance  \u00b7  Awaiting {_office} Official Forecast'
-    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+    # Only the official cone is the office's product and wears its name. A consensus cone
+    # is FrostByte's stand-in until the official cone is out, and the model/ensemble charts
+    # are model guidance -- neither gets the office line.
+    if show_cone_and_forecast:
+        _office_line = (f'FrostByte Consensus Guidance  \u00b7  Awaiting {_office} Official Forecast'
+                        if cone_is_consensus else _OFFICE_NAME[_office])
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+    else:
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nValid: {time_str}'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's NHC's (or CPHC's) official forecast. NHC/CPHC issue the full advisory on

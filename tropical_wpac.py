@@ -5366,12 +5366,15 @@ async def create_plot(tracks, title_suffix, session, storm_name, storm_id, vmax,
                  if (show_cone_and_forecast and isinstance(official_forecast, dict)) else None)
     time_str = (_advisory_valid_str(_adv_disp, storm_id) if _adv_disp is not None
                 else datetime.now(timezone.utc).strftime("%H%M UTC %a %b %d %Y"))
-    # A consensus cone is FrostByte's stand-in until JTWC's warning is out -- it is not a
-    # JTWC product, so it must not wear JTWC's name in the title plate.
-    _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast'
-                    if (show_cone_and_forecast and cone_is_consensus)
-                    else 'Joint Typhoon Warning Center Pearl Harbor, HI')
-    title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+    # Only the official cone is JTWC's product and wears JTWC's name. A consensus cone is
+    # FrostByte's stand-in until JTWC's warning is out, and the model/ensemble charts are
+    # model guidance -- neither gets the office line.
+    if show_cone_and_forecast:
+        _office_line = ('FrostByte Consensus Guidance  \u00b7  Awaiting JTWC Official Forecast'
+                        if cone_is_consensus else 'Joint Typhoon Warning Center Pearl Harbor, HI')
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\n{_office_line}\nValid: {time_str}'
+    else:
+        title_str = f'{_plot_title(title_suffix, storm_name, storm_id)}\nValid: {time_str}'
 
     # "Initialized" cycle handling differs by product:
     #  - CONE: it's JTWC's official forecast. JTWC disseminates on the 03/09/15/21Z cycle (3 h
