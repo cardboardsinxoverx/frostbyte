@@ -2063,7 +2063,7 @@ function drawAurora(t, o) {
   }
   if (!used) { _aurKey = ""; return; }
 
-  /* DRAWN OFFSCREEN AND BLURRED ON THE WAY BACK.
+  /* DRAWN OFFSCREEN AND BLURRED THERE (auroraBlur).
 
      Every piece is still a polygon with edges, and every piece is still
      drawn at one brightness across the whole of itself when the real sight
@@ -2100,8 +2100,42 @@ function drawAurora(t, o) {
       g.fill(path);
     }
   }
+  auroraBlur(aw, ah);
   _aurKey = key;
   auroraPaint(aw, ah, amp);
+}
+
+/* THE BLUR, ONCE PER STILL FRAME and not once per animation frame.
+
+   It used to be a canvas filter on the full-resolution draw back onto the
+   sky, which made every tick of the animation a full-frame Gaussian: about
+   half a core, fourteen times a second, for as long as a curtain was up
+   (offscreen QtWebEngine, software raster, the docked 1546x640 pane). The
+   still frame only changes when the view, the observer or the clock does,
+   so it is blurred here, at the half resolution it is drawn at -- half the
+   pixels, so half the radius for the same degree and a half of sky -- and
+   the tick only masks it and scales it up. The mask is a smooth field
+   thirty cells tall, so masking after the blur instead of before it is not
+   a difference anyone can see; the tick's cost came down by about a third
+   of a core, measured the same way. */
+var _aurBl = null;
+function auroraBlur(aw, ah) {
+  var pxDeg = MODE === "dome" ? domeR() / 90
+                              : (W / 2) / Math.tan(LOOK.fov / 2 * DEG) * DEG;
+  var blur = Math.min(80, Math.max(5, 1.4 * pxDeg)) / 2;
+  if (!_aurBl) _aurBl = document.createElement("canvas");
+  if (_aurBl.width !== aw || _aurBl.height !== ah) {
+    _aurBl.width = aw; _aurBl.height = ah;
+  }
+  var b = _aurBl.getContext("2d");
+  b.setTransform(1, 0, 0, 1, 0, 0);
+  b.globalCompositeOperation = "source-over";
+  b.clearRect(0, 0, aw, ah);
+  try {
+    b.filter = "blur(" + blur.toFixed(1) + "px)";
+  } catch (e) { /* no filter support: the seams, but still the right shape */ }
+  b.drawImage(_aurCv, 0, 0);
+  try { b.filter = "none"; } catch (e) { /* as above */ }
 }
 
 /* THE STILL FRAME ONTO THE SKY, through whatever the wind is doing to it.
@@ -2111,7 +2145,7 @@ function drawAurora(t, o) {
    multiply would turn every transparent pixel into an opaque grey one and
    lay a flat wash over the whole frame. */
 function auroraPaint(aw, ah, amp) {
-  var src = _aurCv, live = amp > 0.01;
+  var src = _aurBl, live = amp > 0.01;
   if (live) {
     if (!_aurT0) _aurT0 = performance.now();
     if (!_aurMix) _aurMix = document.createElement("canvas");
@@ -2122,7 +2156,7 @@ function auroraPaint(aw, ah, amp) {
     m.setTransform(1, 0, 0, 1, 0, 0);
     m.globalCompositeOperation = "source-over";
     m.clearRect(0, 0, aw, ah);
-    m.drawImage(_aurCv, 0, 0);
+    m.drawImage(_aurBl, 0, 0);
     m.globalCompositeOperation = "destination-in";
     m.imageSmoothingEnabled = true;
     /* HOW FAST. The dominant term is three cycles round the horizon and
@@ -2136,18 +2170,13 @@ function auroraPaint(aw, ah, amp) {
     m.globalCompositeOperation = "source-over";
     src = _aurMix;
   }
-  var pxDeg = MODE === "dome" ? domeR() / 90
-                              : (W / 2) / Math.tan(LOOK.fov / 2 * DEG) * DEG;
-  var blur = Math.min(80, Math.max(5, 1.4 * pxDeg));
   ctx.save();
   /* ADDITIVE, because that is what light does and because it is what makes
-     the stacking above read as brightness rather than as opacity. */
+     the stacking above read as brightness rather than as opacity. Already
+     blurred (auroraBlur), so no filter on the way back. */
   ctx.globalCompositeOperation = "lighter";
-  try {
-    ctx.filter = "blur(" + blur.toFixed(1) + "px)";
-  } catch (e) { /* no filter support: the seams, but still the right shape */ }
+  ctx.imageSmoothingEnabled = true;
   ctx.drawImage(src, 0, 0, W, H2);
-  ctx.filter = "none";
   ctx.restore();
   /* and ask for the next frame -- but only if there is going to be
      anything different in it */
@@ -4848,6 +4877,7 @@ function ringSelection(t, o) {
    ===================================================================== */
 var ecv = document.getElementById("earthcv");
 var _nightKey = "", _nightCanvas = null;   /* see drawEarth */
+var _coastKey = "", _coastCanvas = null;   /* and again */
 function subsolar(t) {
   var S = D.solar;
   if (!S) return null;
@@ -4879,25 +4909,45 @@ function drawEarth() {
   g.fillStyle = "#0d1b2a";
   g.beginPath(); g.arc(cx, cy, R, 0, 6.2832); g.fill();
 
-  function strokeGeo(set, style, lw) {
+  function strokeGeo(c, set, style, lw) {
     if (!set) return;
-    g.strokeStyle = style; g.lineWidth = lw;
+    c.strokeStyle = style; c.lineWidth = lw;
     for (var i = 0; i < set.length; i++) {
       var lons = set[i][0], lats = set[i][1], started = false;
-      g.beginPath();
+      c.beginPath();
       for (var j = 0; j < lons.length; j++) {
         var p = P(lons[j], lats[j]);
         if (!p[2]) { started = false; continue; }
-        if (!started) { g.moveTo(p[0], p[1]); started = true; }
-        else g.lineTo(p[0], p[1]);
+        if (!started) { c.moveTo(p[0], p[1]); started = true; }
+        else c.lineTo(p[0], p[1]);
       }
-      g.stroke();
+      c.stroke();
     }
   }
-  strokeGeo(typeof COAST !== "undefined" ? COAST : null,
-            "rgba(90,190,225,.75)", 0.9);
-  strokeGeo(typeof BORDERS0 !== "undefined" ? BORDERS0 : null,
-            "rgba(120,150,175,.40)", 0.6);
+  /* THE COASTS AND BORDERS, MEMOISED LIKE THE NIGHT SIDE BELOW. They are
+     four hundred thousand vertices at 10 m, and the picture they make
+     depends on where the globe is turned (the observer) and on the box --
+     not on the clock, and not on where the reader is looking in the sky.
+     Re-projected on every redraw they were most of what a pan cost: about
+     35 ms of every pointermove, and a quarter of a core at the play rate,
+     for a picture that did not change. Stroked once per observer and box
+     at the pane's own pixel density, then blitted. */
+  var dpr = f.dpr || 1;
+  var ckey = OBS.lat + "|" + OBS.lon + "|" + w + "x" + h + "|" + dpr;
+  if (_coastKey !== ckey || !_coastCanvas) {
+    _coastKey = ckey;
+    if (!_coastCanvas) _coastCanvas = document.createElement("canvas");
+    _coastCanvas.width = Math.max(1, Math.round(w * dpr));
+    _coastCanvas.height = Math.max(1, Math.round(h * dpr));
+    var cg = _coastCanvas.getContext("2d");
+    cg.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cg.clearRect(0, 0, w, h);
+    strokeGeo(cg, typeof COAST !== "undefined" ? COAST : null,
+              "rgba(90,190,225,.75)", 0.9);
+    strokeGeo(cg, typeof BORDERS0 !== "undefined" ? BORDERS0 : null,
+              "rgba(120,150,175,.40)", 0.6);
+  }
+  g.drawImage(_coastCanvas, 0, 0, w, h);
 
   /* THE NIGHT SIDE, MEMOISED. It is a per-pixel inverse projection with two
      trig calls a pixel, and it depends on the clock and the observer and on

@@ -3929,3 +3929,110 @@ def test_the_globe_gives_way_to_an_eclipse_note_and_stays_round(tmp_path,
         assert got["canvas"] == got["canvasBox"], got
         assert got["pane"]["bottom"] <= got["rail"]["top"] + 0.5, got
         assert got["overflow"] in ("auto", "scroll", "hidden"), got
+
+
+# ---------------------------------------------------------------------------
+# WHAT A REDRAW COSTS. The sky redraws on every pointermove of a pan, up to
+# ten times a second at the play rate, and fourteen times a second while an
+# aurora is animating. Three things were paid for on those frames that could
+# not have changed.
+# ---------------------------------------------------------------------------
+def test_the_sky_page_does_not_bake_the_state_lines(tmp_path, sky_at,
+                                                    monkeypatch):
+    """The small earth draws country lines only. BORDERS1 (4.7 MB of
+    admin-1 polygons) was baked into every hourly build and read by
+    nothing on the page."""
+    import fb_space_sky
+    import fb_web_assets
+    src = open(os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"),
+               encoding="utf-8").read()
+    assert "BORDERS1" not in src, "the page reads the state lines now"
+    pay = sky_at(SKY_SEP12)                 # before sky_payload is patched
+    monkeypatch.setattr(fb_space_sky, "sky_payload", lambda *a, **k: pay)
+    monkeypatch.setattr(fb_web_assets, "coastline_js", lambda: "var COAST=[];")
+    monkeypatch.setattr(fb_web_assets, "sky_textures_js", lambda: "")
+    monkeypatch.setattr(
+        fb_web_assets, "borders_js",
+        lambda: ("var BORDERS0 = [[[1,2],[3,4]]];"
+                 "var BORDERS1 = [[[5,6,7],[8,9,10]]];"))
+    html = open(fb_space_sky.emit(str(tmp_path)), encoding="utf-8").read()
+    assert "var BORDERS0 = [[[1,2],[3,4]]];" in html
+    assert "var BORDERS1 = [];" in html
+    assert "[[5,6,7],[8,9,10]]" not in html
+
+
+def _sky_with_coast(tmp_path, sky):
+    """A sky whose earth has one coastline to stroke, near the observer."""
+    import fb_web_assets
+    coast = [[[float(x) for x in range(-95, -74)], [34.0] * 21]]
+    out = os.path.join(str(tmp_path), "live_sky_coast.html")
+    return fb_web_assets.bake(
+        os.path.join(fb_web_assets.WEB_DIR, "live_sky.html"), out, sky,
+        "__FB_SKY_DATA__",
+        assets={"__FB_COAST_JS__": "var COAST=%s;" % json.dumps(coast),
+                "__FB_BORDERS_JS__": "var BORDERS0=[];var BORDERS1=[];",
+                fb_web_assets.SKY_TEX_TOKEN: ""})
+
+
+def test_turning_to_look_does_not_restroke_the_coast(tmp_path, sky_at):
+    """drawEarth re-projected every coastline vertex (387k at 10 m) on every
+    redraw -- about 35 ms of each pointermove of a pan -- for a globe that is
+    turned to the observer and cannot change while only the camera moves.
+    The lines are stroked once per observer and box and blitted; moving the
+    pin strokes them again."""
+    page = _sky_with_coast(tmp_path, dict(sky_at(SKY_SEP12), observer={
+        "lat": 34.1, "lon": -84.8, "label": "home"}))
+    got = _drive(page, """
+    function lines(ops) { return ops.filter(o => o.op === 'lineTo').length; }
+    function cache() {
+      const b = r.ops('earthcv').filter(o => o.op === 'drawImage' &&
+                                          o.args[0] && o.args[0]._ctx &&
+                                          lines(o.args[0]._ctx.ops) > 0);
+      return b.length ? b[b.length - 1].args[0] : null;
+    }
+    const c = cache();
+    r.reset();
+    r.window.FB_SKY({az: 40});
+    const pan = {earth: lines(r.ops('earthcv')),
+                 cache: c ? lines(c._ctx.ops) : -1,
+                 blits: r.ops('earthcv').filter(o => o.op === 'drawImage')
+                          .length};
+    r.reset();
+    r.window.FB_SKY({lat: 40.0, lon: -100.0});
+    const moved = {earth: lines(r.ops('earthcv')),
+                   cache: c ? lines(c._ctx.ops) : -1};
+    console.log(JSON.stringify({found: !!c, pan: pan, moved: moved}));
+    """)
+    assert got["found"], "the earth never blitted a stroked coast layer: %r" % got
+    assert got["pan"]["earth"] == 0 and got["pan"]["cache"] == 0, got
+    assert got["pan"]["blits"] >= 1, got
+    assert got["moved"]["cache"] > 0, "moving the pin did not restroke: %r" % got
+
+
+def test_an_aurora_frame_is_not_a_full_frame_blur(tmp_path, sky_at):
+    """Every animation tick drew the aurora onto the sky through a canvas
+    blur filter: a full-frame Gaussian fourteen times a second, about half
+    a core in offscreen QtWebEngine at the docked size. The still frame is
+    blurred once, at half resolution, when the view changes, and a tick only
+    masks it and scales it up."""
+    base = sky_at(SKY_SEP12)
+    pay = dict(base, aurora=_synthetic_oval(base["clock"]["now"]))
+    page = _emit_sky(tmp_path, pay)
+    got = _drive(page, """
+    r.window.FB_SKY({t: %d, lat: 64.18, lon: -51.72, az: 0, alt: 25,
+                     fov: 90, mode: 'horizon'});
+    const ctx = r.el('skycv')._ctx, seen = [];
+    let cur = ctx.filter;
+    Object.defineProperty(ctx, 'filter', {
+      get: function () { return cur; },
+      set: function (v) { seen.push(String(v)); cur = v; }});
+    r.reset();
+    r.settle();                            /* the animation's next tick */
+    const blits = r.ops('skycv').filter(o => o.op === 'drawImage' &&
+      o.args[1] === 0 && o.args[2] === 0 && o.args[3] === 1280 &&
+      o.args[4] === 760).length;
+    console.log(JSON.stringify({blits: blits,
+      blurs: seen.filter(v => v.indexOf('blur') >= 0)}));
+    """ % base["clock"]["now"])
+    assert got["blits"] >= 1, "the tick never drew the aurora: %r" % got
+    assert got["blurs"] == [], got

@@ -876,6 +876,19 @@ def sky_payload(t0=None, progress=None, location=None):
     })
 
 
+def _countries_js():
+    """fb_web_assets.borders_js with the state/province tier left empty.
+
+    The sky's small earth draws the country lines (BORDERS0) and nothing
+    else; BORDERS1 is 4.7 MB of admin-1 polygons that every hourly build
+    wrote and every load parsed for nobody. The variable is still declared,
+    empty, so the page shape the other viewers share does not change.
+    """
+    js = fb_web_assets.borders_js()
+    head, sep, _states = js.partition("var BORDERS1 = ")
+    return (head if sep else js) + "var BORDERS1 = [];"
+
+
 def emit(out_dir, basename=BASENAME, t0=None, progress=None, location=None):
     """Write `<out_dir>/<basename>.html` and return the path."""
     os.makedirs(out_dir, exist_ok=True)
@@ -884,7 +897,7 @@ def emit(out_dir, basename=BASENAME, t0=None, progress=None, location=None):
         os.path.join(out_dir, basename + ".html"),
         sky_payload(t0, progress, location), "__FB_SKY_DATA__",
         assets={"__FB_COAST_JS__": fb_web_assets.coastline_js(),
-                "__FB_BORDERS_JS__": fb_web_assets.borders_js(),
+                "__FB_BORDERS_JS__": _countries_js(),
                 # The Sun's and the Moon's real surfaces, and the corona a
                 # totality shows -- the same images astro.py draws the poster's
                 # glyphs from. See fb_web_assets.sky_textures_js.
