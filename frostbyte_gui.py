@@ -382,6 +382,43 @@ def _fb_web_profile():
             pass  # a read-only cache dir is not worth failing the GUI over
         _FB_WEB_PROFILE = prof
     return _FB_WEB_PROFILE
+
+
+def _release_web_profile():
+    """Delete every web view, and then the shared profile, in that order.
+
+    Called by __main__ once app.exec() has returned. Without it the order
+    was left to interpreter shutdown, which clears a __main__ module's
+    single-underscore globals FIRST -- so _FB_WEB_PROFILE went while the
+    launcher still owned every page built on it (the globes, the model page,
+    the sky, the served pages). Chromium logged "Release of profile requested
+    but WebEnginePage still not deleted. Expect troubles !" once per page,
+    and a quit could end in a crash rather than an exit. Settings are saved
+    and jobs killed by closeEvent long before this runs.
+
+    Views go by deleteLater plus a flush of DeferredDelete by hand: no event
+    loop is running any more to deliver it. Each _FBWebPage is a child of its
+    view (make_web_view), so it goes with the view. Returns True when a
+    profile was released."""
+    global _FB_WEB_PROFILE
+    prof = _FB_WEB_PROFILE
+    app = QApplication.instance()
+    if prof is None or app is None or QWebEngineView is None:
+        return False
+    for w in app.allWidgets():
+        if isinstance(w, QWebEngineView):
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    _FB_WEB_PROFILE = None
+    try:
+        prof.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    except RuntimeError:
+        pass
+    return True
 # JS->Python bridge for embedded control panels (region picker). Ships in the
 # base PyQt6 package, but guard anyway so a stripped env degrades cleanly.
 try:
@@ -34290,6 +34327,12 @@ if __name__ == "__main__":
         except Exception as _e:                          # noqa: BLE001
             print(f"update check skipped: {_e}")
     _rc = app.exec()
+    # The pages before the profile they are built on, while this module's
+    # globals still hold both -- see _release_web_profile.
+    try:
+        _release_web_profile()
+    except Exception as _rel_err:                             # noqa: BLE001
+        print(f"web profile release skipped: {_rel_err}", file=sys.stderr)
     # Qt is down, the web profile's lock is released and every job has been
     # killed by closeEvent — the one safe moment to hand the machine to the
     # next FrostByte. No-op unless the Restart button queued one.
