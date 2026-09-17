@@ -157,6 +157,21 @@ def test_rolling_installer_release_is_flagged_prerelease(path, rolling):
 
 
 @pytest.mark.parametrize("path,_rolling", WORKFLOWS)
+def test_every_publish_step_tags_the_commit_that_was_built(path, _rolling):
+    """With no target_commitish, a tag the release creates lands on the
+    default branch's head -- not on the commit the run checked out and
+    packaged. v0.4.0 was dispatched from installer-build before the merge, and
+    its tag sits on a master commit whose VERSION says 0.3.6."""
+    published = _publish_steps(path)
+    assert published, f"{path} has no release-publishing step"
+    for tag, step in published.items():
+        assert step.get("target_commitish") == "${{ github.sha }}", (
+            f"{path}: the step publishing {tag!r} does not pin "
+            "target_commitish to ${{ github.sha }}, so a new tag is created "
+            "on the default branch instead of the built commit")
+
+
+@pytest.mark.parametrize("path,_rolling", WORKFLOWS)
 def test_workflow_derives_the_tag_from_the_version_file(path, _rolling):
     assert "< VERSION" in _read(*path.split("/")), (
         f"{path} should read the number out of VERSION; a literal here is the "
