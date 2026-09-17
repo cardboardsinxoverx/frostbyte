@@ -146,3 +146,71 @@ def test_the_strip_is_cods_six_buttons_in_cods_order():
     assert [n for n, _b in fired] == ["map", "warnings", "info", "status",
                                       "share", "save"]
     assert all(b is strip.buttons[n] for n, b in fired)
+
+
+def test_the_pane_names_the_product_not_its_menu_band():
+    """The pane's caption, the splash and the Saved box read 'KVWX · Other
+    Products (EET)': the label was the menu band's heading, which names a
+    product only for the tilt bands."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import frostbyte_gui
+    W = frostbyte_gui.WeatherLauncherApp
+
+    class _Pane:
+        NEXRAD_PRODUCT_MENU = W.NEXRAD_PRODUCT_MENU
+    for _band, entries in W.NEXRAD_PRODUCT_MENU:
+        for code, _btn in entries:
+            assert W._nexrad_product_label(_Pane(), code) == rn.PRODUCTS[code][0], code
+    assert W._nexrad_product_label(_Pane(), "EET") == "Enhanced Echo Tops"
+    assert W._nexrad_product_label(_Pane(), "XYZ") == "XYZ"
+
+
+def test_a_saved_pane_loop_lands_beside_the_sites_other_radar_output(
+        tmp_path, monkeypatch):
+    """A KLOT loop saved from the pane went to nexrad/<date>, while a KLOT
+    still or loop Generated from the Radar page goes to radar_nexrad/<date>:
+    one site's radar output split across two sibling folders."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import fb_paths
+    import frostbyte_gui
+    import fb_nexrad_tools_gui as ntg
+    monkeypatch.setattr(fb_paths, "OUTPUT_DIR", str(tmp_path))
+    scans = []
+    for i in range(3):
+        p = tmp_path / f"scan_{i}.png"
+        p.write_bytes(b"\x89PNG")
+        scans.append(str(p))
+
+    class _Viewer:
+        _frames = [("2026-09-17T01:12:00+00:00", s) for s in scans]
+
+        def frame_paths(self):
+            return list(scans)
+
+        def set_status(self, _text):
+            pass
+
+    class _Dialog:
+        kind = "gif"
+
+        def __init__(self, *_a):
+            self.frames = type("F", (), {"value": lambda _s: 2})()
+
+        def exec(self):
+            return True
+    saved = []
+    monkeypatch.setattr(ntg, "SaveDialog", _Dialog)
+    monkeypatch.setattr(ntg, "run_off_thread",
+                        lambda owner, work, on_done: work())
+    monkeypatch.setattr(nt, "save_loop",
+                        lambda keep, out, kind, fps: saved.append(out) or out)
+
+    class _Pane:
+        nexrad_viewer = _Viewer()
+
+        def _nexrad_fps_value(self):
+            return 8
+    frostbyte_gui.WeatherLauncherApp._nexrad_save(_Pane(), "KLOT", "N0B",
+                                                  "KLOT · Base Reflectivity")
+    assert saved, "nothing was saved"
+    assert os.path.dirname(saved[0]) == fb_paths.output_dir("radar_nexrad")

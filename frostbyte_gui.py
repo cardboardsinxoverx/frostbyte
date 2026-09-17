@@ -33360,8 +33360,11 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             when = datetime.fromisoformat(newest)
         except (TypeError, ValueError):
             when = None
+        # radar_nexrad/<date>, the folder radar_nexrad.py files this site's
+        # stills and loops in: one product, one folder in the output tree,
+        # rather than a sibling "nexrad" folder for the loops saved here.
         out = os.path.join(
-            fb_paths.output_dir("nexrad"),
+            fb_paths.output_dir("radar_nexrad"),
             nexrad_tools.save_name(icao, code, len(keep), dlg.kind, when))
         fps = self._nexrad_fps_value()
         kind = dlg.kind
@@ -33380,12 +33383,29 @@ threshold that tau does not forecast, which is not the same as zero.</p>
             box.addButton(QMessageBox.StandardButton.Close)
             box.exec()
             if box.clickedButton() is open_btn:
-                subprocess.Popen(["xdg-open", os.path.dirname(got)])
+                # the app's own reveal, which knows Explorer and Finder too
+                self._reveal_in_file_browser(got)
 
         self._nexrad_save_relay = ntg.run_off_thread(
             self, lambda: nexrad_tools.save_loop(keep, out, kind, fps), _done)
 
     def _nexrad_product_label(self, code):
+        """The product's name ("Enhanced Echo Tops") for the pane's caption,
+        the boot splash and the Saved box.
+
+        It was the menu band's heading, which names a product only for the
+        tilt bands ("Base Reflectivity: Select Tilt"): the six side-button
+        products all read "Precipitation" or "Other Products". nexrad_tools
+        is Qt-free and already carries every menu code's title (its tests
+        pin that); the band heading stays as the fallback for a code it does
+        not know."""
+        try:
+            import nexrad_tools
+            note = nexrad_tools.product_note(code)
+        except Exception:                                     # noqa: BLE001
+            note = None
+        if note and note[0]:
+            return note[0]
         return dict((c, f"{sec.split(':')[0]}")
                     for sec, entries in self.NEXRAD_PRODUCT_MENU
                     for c, _b in entries).get(code, code)
