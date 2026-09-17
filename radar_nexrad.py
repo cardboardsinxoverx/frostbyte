@@ -256,20 +256,41 @@ def _cache_dir(icao, code):
     return d
 
 
+class FeedUnreachable(RuntimeError):
+    """THREDDS answered a listing with an error, or did not answer at all.
+
+    A different answer from an empty day. Both used to come back as [], so
+    a 503 or a hung server walked back four days (a 30 s timeout each) and
+    then told the reader the product might be idle."""
+
+    def __init__(self, why):
+        super().__init__(f"the Unidata THREDDS radar feed is not answering "
+                         f"({why})")
+        self.why = why
+
+
 def _day_files(code, icao, day, timeout=30):
-    """[(filename, url)] for one UTC day, oldest -> newest. Missing day (no
-    catalog, product idle) is just an empty list — OHA goes quiet with the
-    rain and DTA resets between events; neither is an error."""
+    """[(filename, url)] for one UTC day, oldest -> newest. A missing day
+    (THREDDS answers 404) is just an empty list — OHA goes quiet with the
+    rain and DTA resets between events; neither is an error. Any other
+    failure raises FeedUnreachable."""
     s3 = site3(icao)
     base = f"{THREDDS}/catalog/nexrad/level3/{code}/{s3}/{day}"
     try:
         r = requests.get(f"{base}/catalog.xml", timeout=timeout)
-        if r.status_code != 200:
-            return []
-        names = sorted(set(_CAT_RE.findall(r.text)))
+    except requests.Timeout as e:
+        log.warning("THREDDS catalog %s/%s/%s: %s", code, s3, day, e)
+        raise FeedUnreachable(f"no answer in {timeout} s") from e
     except requests.RequestException as e:
         log.warning("THREDDS catalog %s/%s/%s: %s", code, s3, day, e)
+        raise FeedUnreachable("could not connect") from e
+    if r.status_code == 404:
         return []
+    if r.status_code != 200:
+        log.warning("THREDDS catalog %s/%s/%s: HTTP %s", code, s3, day,
+                    r.status_code)
+        raise FeedUnreachable(f"HTTP {r.status_code}")
+    names = sorted(set(_CAT_RE.findall(r.text)))
     return [(n, f"{THREDDS}/fileServer/nexrad/level3/{code}/{s3}/{day}/{n}")
             for n in names]
 
@@ -277,15 +298,41 @@ def _day_files(code, icao, day, timeout=30):
 def recent_nexrad_files(icao, code, n, max_days=4):
     """The N most recent NIDS files for one site+product, oldest -> newest,
     walking back day by day until the count is met (a 200-image loop spans
-    two calendar days; a quiet product may not have produced for several)."""
+    two calendar days; a quiet product may not have produced for several).
+
+    The walk stops at the first listing THREDDS fails: a feed that is down
+    for today is down for yesterday too, and every step of the walk is
+    another timeout. With nothing listed yet that raises FeedUnreachable;
+    with some days already listed, the loop is what they hold."""
     now = datetime.now(timezone.utc)
     files = []
     for back in range(max_days):
         day = (now - timedelta(days=back)).strftime('%Y%m%d')
-        files = _day_files(code, icao, day) + files
+        try:
+            got = _day_files(code, icao, day)
+        except FeedUnreachable:
+            if not files:
+                raise
+            break
+        files = got + files
         if len(files) >= n:
             break
     return files[-n:]
+
+
+# Products that can simply stop producing while nothing is happening. Any
+# other product with no files in four days means the radar (or its feed) is
+# down, and the status message says which.
+_IDLE_PRODUCTS = ("OHA", "DTA")
+
+
+def _no_files_note(icao, code):
+    """What to tell the reader when THREDDS lists no recent files."""
+    if code in _IDLE_PRODUCTS:
+        return (f"no recent {code} files for {icao} — the product may be "
+                "idle at this site")
+    return (f"no {code} files for {icao} in four days — the radar may be "
+            "down; its status message (!) says why")
 
 
 def download_nids(url, fname, icao, code, timeout=60):
@@ -881,14 +928,21 @@ def panel(icao, code, n, wwa=True, counties=True):
     then the missing renders, newest scan first):
         PANEL_FRAME <valid-iso> <abs path>
         PANEL_DONE <count>
-    and PANEL_NOTE <text> for anything the pane should tell the reader."""
+    PANEL_NOTE <text> for progress the pane should tell the reader, and
+    PANEL_ERROR <text> for why a load brought nothing (or nothing new): the
+    feed not answering, or no files to show. The pane puts that one in the
+    picture when it has no picture."""
     icao = icao.upper()
     if code == "NVW":
         return _panel_vwp(icao, n)
-    files = recent_nexrad_files(icao, code, n)
+    try:
+        files = recent_nexrad_files(icao, code, n)
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
+        _say("PANEL_DONE", 0)
+        return 0
     if not files:
-        _say("PANEL_NOTE", f"no recent {code} files for {icao} — the "
-             "product may be idle at this site (OHA between storms)")
+        _say("PANEL_ERROR", _no_files_note(icao, code))
         _say("PANEL_DONE", 0)
         return 0
 
@@ -917,6 +971,7 @@ def panel(icao, code, n, wwa=True, counties=True):
     if todo:
         _say("PANEL_NOTE", f"fetching {len(todo)} scans…")
         paths = {}
+        failed = None
         with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
             futs = {ex.submit(download_nids, url, fname, icao, code): k
                     for k, (_v, fname, url, _o) in enumerate(todo)}
@@ -925,8 +980,13 @@ def panel(icao, code, n, wwa=True, counties=True):
                     paths[futs[fut]] = fut.result()
                 except Exception as e:                   # noqa: BLE001
                     log.warning("fetch failed: %s", e)
+                    failed = failed or e
         ready = [(valid, paths[k], out)
                  for k, (valid, _f, _u, out) in enumerate(todo) if k in paths]
+        if not ready:
+            _say("PANEL_ERROR", "the Unidata THREDDS radar feed listed "
+                 f"{len(todo)} new scans but would not serve them "
+                 f"({_fetch_why(failed)})")
 
     # Warnings only for frames that will actually be drawn, and only where
     # the NWS issues any: fetch_alerts resolves the national feed's zone
@@ -975,6 +1035,17 @@ def panel(icao, code, n, wwa=True, counties=True):
     return len(served)
 
 
+def _fetch_why(e):
+    """A download failure in a few words: the HTTP status when there was
+    one, else the kind of failure."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status:
+        return f"HTTP {status}"
+    if isinstance(e, requests.Timeout):
+        return "no answer"
+    return type(e).__name__ if e is not None else "unknown"
+
+
 def _panel_window_km(nids_path):
     """The display radius a loop should share, read off one scan, or None to
     let render_ppi decide per file. None on anything unreadable: a window is
@@ -992,12 +1063,24 @@ def _panel_vwp(icao, n):
     """The VWP is one time-height wall, not a loop — the pane gets a single
     frame whose cache slot is keyed by the newest volume AND the width asked
     for (a 48-column wall is not a 12-column wall rendered lazily)."""
-    files = recent_nexrad_files(icao, "NVW", max(2, n))
-    if not files:
-        _say("PANEL_NOTE", f"no NVW files for {icao}")
+    try:
+        files = recent_nexrad_files(icao, "NVW", max(2, n))
+    except FeedUnreachable as e:
+        _say("PANEL_ERROR", str(e))
         _say("PANEL_DONE", 0)
         return 0
-    paths = [download_nids(url, fn, icao, "NVW") for fn, url in files]
+    if not files:
+        _say("PANEL_ERROR", _no_files_note(icao, "NVW"))
+        _say("PANEL_DONE", 0)
+        return 0
+    try:
+        paths = [download_nids(url, fn, icao, "NVW") for fn, url in files]
+    except Exception as e:                               # noqa: BLE001
+        log.warning("NVW fetch failed: %s", e)
+        _say("PANEL_ERROR", "the Unidata THREDDS radar feed listed the VAD "
+             f"tables but would not serve them ({_fetch_why(e)})")
+        _say("PANEL_DONE", 0)
+        return 0
     newest = _parse_valid(files[-1][0])
     stamp = newest.strftime('%Y%m%d_%H%M') if newest else 'unknown'
     out = os.path.join(panel_dir(icao, "NVW"),
@@ -1022,10 +1105,7 @@ def render_frame(icao, code, out_path, wwa=True, counties=True,
                  style="simple"):
     files = recent_nexrad_files(icao, code, 1)
     if not files:
-        raise RuntimeError(
-            f"THREDDS lists no recent {code} files for {icao} — the product "
-            "may be idle at this site (OHA between storms), or the feed "
-            "is behind.")
+        raise RuntimeError(_no_files_note(icao, code))
     fname, url = files[-1]
     path = download_nids(url, fname, icao, code)
     return render_ppi(path, icao, code, out_path, wwa=wwa, counties=counties,

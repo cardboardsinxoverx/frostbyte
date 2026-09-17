@@ -10605,6 +10605,7 @@ class ZoomPanImage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = None
+        self._placeholder = ""           # said in the picture while it has none
         self._zoom = 1.0
         self._cx, self._cy = 0.5, 0.5
         self._press = None
@@ -10644,6 +10645,16 @@ class ZoomPanImage(QWidget):
     def clear_frame(self):
         self._pix = None
         self.update()
+
+    def set_placeholder(self, text):
+        """A sentence painted where the picture goes, for as long as there is
+        no picture -- why a load brought nothing, in type a reader will see
+        rather than the bar's 10 px status line."""
+        self._placeholder = str(text or "")
+        self.update()
+
+    def placeholder(self):
+        return self._placeholder
 
     def zoom(self):
         return self._zoom
@@ -10735,6 +10746,16 @@ class ZoomPanImage(QWidget):
         painter.fillRect(self.rect(), QColor("#000000"))
         p = self._placement()
         if p is None:
+            if self._pix is None and self._placeholder:
+                painter.setPen(QColor("#00BFFF"))
+                f = painter.font()
+                f.setPointSizeF(max(f.pointSizeF(), 11.0))
+                painter.setFont(f)
+                painter.drawText(
+                    self.rect().adjusted(60, 20, -20, -20),
+                    int(Qt.AlignmentFlag.AlignCenter
+                        | Qt.TextFlag.TextWordWrap),
+                    self._placeholder)
             painter.end()
             return
         scale, ox, oy, dw, dh = p
@@ -10872,6 +10893,7 @@ class NexradSiteViewer(QWidget):
         self._loaded_at = 0.0          # monotonic: when the feed was last asked
         self._refreshing = False       # a catch-up is adding to the loop that is up
         self._parked = False           # the reader stopped on a scan of their own
+        self._problem = ""             # why this load brought nothing (PANEL_ERROR)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._advance)
         self._auto_timer = QTimer(self)
@@ -11035,6 +11057,8 @@ class NexradSiteViewer(QWidget):
         self._done = False
         self._refreshing = False
         self._parked = False
+        self._problem = ""
+        self._img.set_placeholder("")
         self._depth = int(depth or 0)
         self._loaded_at = time.monotonic()
         self._title = title
@@ -11085,6 +11109,7 @@ class NexradSiteViewer(QWidget):
         having broken something, which is the sector maps' reason too."""
         self._refreshing = True
         self._done = False
+        self._problem = ""
         self._loaded_at = time.monotonic()
         self._status.setText("checking for new scans…")
 
@@ -11093,7 +11118,31 @@ class NexradSiteViewer(QWidget):
         if self._refreshing:
             self._refreshing = False
             self._trim()
-        self._status.setText(note or f"{len(self._frames)} scans · ▶ plays")
+        n = len(self._frames)
+        if not note and self._problem:
+            # The load's own account of what went wrong outlives its
+            # PANEL_DONE; a catch-up that failed keeps the loop it had.
+            note = (f"{n} scans · {self._problem}" if n else self._problem)
+        self._status.setText(note or f"{n} scans · ▶ plays")
+
+    def show_problem(self, text):
+        """Why this load brought nothing, or nothing new: the feed is not
+        answering, or there are no files to show. On the status line, and
+        -- while there is no scan to look at -- in the picture itself, with
+        when the pane will ask again. A dead feed used to be a black picture
+        over a 10 px grey line that read like the product being idle."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        mins = int(round(self._AUTO_REFRESH_S / 60.0))
+        self._problem = f"{text} — trying again in {mins} minutes"
+        self._status.setText(self._problem)
+        if not self._frames:
+            self._img.set_placeholder(self._problem)
+
+    def problem(self):
+        """What the last load said went wrong, or ""."""
+        return self._problem
 
     def _index_of(self, path, default):
         for i, (_v, p) in enumerate(self._frames):
@@ -33240,6 +33289,8 @@ threshold that tau does not forecast, which is not the same as zero.</p>
                     viewer.add_frame(parts[1], parts[2])
             elif line.startswith("PANEL_NOTE "):
                 viewer.set_status(line[len("PANEL_NOTE "):])
+            elif line.startswith("PANEL_ERROR "):
+                viewer.show_problem(line[len("PANEL_ERROR "):])
             elif line.startswith("PANEL_DONE"):
                 viewer.finish()
 
@@ -33249,8 +33300,10 @@ threshold that tau does not forecast, which is not the same as zero.</p>
         if viewer is None:
             return
         if viewer.frame_count() == 0:
-            viewer.set_status("nothing came back — feed down, or the "
-                              "product is idle at this site")
+            if not viewer.problem():
+                # The lane ended without saying why (killed, crashed).
+                viewer.show_problem("nothing came back from the radar "
+                                    "renderer")
         elif not viewer.done():
             # A render that died before its PANEL_DONE (killed, crashed)
             # still settles what landed -- a catch-up must trim either way.

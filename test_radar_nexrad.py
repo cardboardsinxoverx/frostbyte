@@ -140,6 +140,110 @@ def test_recent_files_walk_back_days_and_keep_chronology(monkeypatch):
     assert [f for f, _ in got] == ["t1", "t2"]
 
 
+class _Resp:
+    def __init__(self, status, text=""):
+        self.status_code = status
+        self.text = text
+
+
+def test_a_dead_feed_is_not_an_empty_day(monkeypatch):
+    """A 404 is a day with no directory, which is an empty list. A 503, or
+    no answer at all, is the feed being down -- and it used to come back as
+    the same empty list, so a dead THREDDS read as an idle product."""
+    import requests
+    answers = {}
+    monkeypatch.setattr(rn.requests, "get",
+                        lambda url, timeout=30: answers["next"](url))
+
+    answers["next"] = lambda url: _Resp(404)
+    assert rn._day_files("N0B", "KVWX", "20260917") == []
+    answers["next"] = lambda url: _Resp(200, 'name="Level3_VWX_N0B_20260917'
+                                              '_0017.nids"')
+    assert [f for f, _u in rn._day_files("N0B", "KVWX", "20260917")] == \
+        ["Level3_VWX_N0B_20260917_0017.nids"]
+
+    def boom(exc):
+        def _raise(url):
+            raise exc
+        return _raise
+    for answer, why in ((lambda url: _Resp(503), "HTTP 503"),
+                        (boom(requests.Timeout("slow")), "no answer"),
+                        (boom(requests.ConnectionError("refused")),
+                         "could not connect")):
+        answers["next"] = answer
+        try:
+            rn._day_files("N0B", "KVWX", "20260917")
+        except RuntimeError as e:
+            assert "not answering" in str(e) and why in str(e), str(e)
+        else:
+            pytest.fail(f"{why} was listed as an empty day")
+
+
+def test_the_walk_back_stops_at_the_first_failed_listing(monkeypatch):
+    """Every step back is another 30 s timeout on a hung server; a feed down
+    today is down for yesterday too. Nothing listed yet: say so. Some days
+    listed: the loop is what they hold."""
+    calls = []
+    today = _dt.datetime.now(_dt.timezone.utc).strftime('%Y%m%d')
+
+    def fake_get(url, timeout=30):
+        calls.append(url)
+        if today in url and plan["today_ok"]:
+            return _Resp(200, 'name="Level3_VWX_N0B_20260917_0017.nids"')
+        return _Resp(503)
+    monkeypatch.setattr(rn.requests, "get", fake_get)
+
+    plan = {"today_ok": False}
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        rn.recent_nexrad_files("KVWX", "N0B", 24)
+    assert len(calls) == 1, calls
+
+    calls.clear()
+    plan["today_ok"] = True
+    got = rn.recent_nexrad_files("KVWX", "N0B", 24)
+    assert [f for f, _u in got] == ["Level3_VWX_N0B_20260917_0017.nids"]
+    assert len(calls) == 2, calls
+
+
+def test_the_panel_says_the_feed_is_down_rather_than_idle(monkeypatch):
+    said = []
+    monkeypatch.setattr(rn, "_say", lambda tag, *parts: said.append(
+        (tag, " ".join(map(str, parts)))))
+
+    monkeypatch.setattr(rn.requests, "get", lambda url, timeout=30: _Resp(503))
+    for code in ("N0B", "NVW"):
+        said.clear()
+        assert rn.panel("KVWX", code, 24) == 0
+        errors = [t for tag, t in said if tag == "PANEL_ERROR"]
+        assert errors and "not answering (HTTP 503)" in errors[0], said
+        assert not any("idle" in t for _tag, t in said), said
+        assert said[-1] == ("PANEL_DONE", "0")
+
+    # A feed that answers with nothing: only OHA and DTA can be idle; any
+    # other product with no files means the radar, and the ! button says why.
+    monkeypatch.setattr(rn.requests, "get", lambda url, timeout=30: _Resp(404))
+    for code, want in (("N0B", "radar may be down"), ("OHA", "may be idle")):
+        said.clear()
+        assert rn.panel("KVWX", code, 24) == 0
+        errors = [t for tag, t in said if tag == "PANEL_ERROR"]
+        assert errors and want in errors[0], said
+        assert "between storms" not in errors[0]
+
+
+def test_scans_listed_but_not_served_are_said(monkeypatch, tmp_path):
+    import requests
+
+    def broken(fname):
+        err = requests.HTTPError("503 Server Error")
+        err.response = _Resp(503)
+        raise err
+    events = _panel_rig(monkeypatch, tmp_path, "KFFC",
+                        scans=["1100", "1105"], cached=[], download=broken)
+    assert rn.panel("KFFC", "N0B", 2) == 0
+    errors = [e for e in events if e[0] == "PANEL_ERROR"]
+    assert errors and "would not serve them (HTTP 503)" in " ".join(errors[0])
+
+
 def test_filename_valid_time():
     v = rn._parse_valid("Level3_LOT_N0B_20260907_1105.nids")
     assert v == _dt.datetime(2026, 9, 7, 11, 5, tzinfo=_dt.timezone.utc)

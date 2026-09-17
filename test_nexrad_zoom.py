@@ -305,3 +305,61 @@ def test_a_frame_that_will_not_decode_does_not_take_the_pane_down(scans):
         Qt.ScrollPhase.NoScrollPhase, False))
     _drag(v._img, 5, 5, 40, 40)
     assert v._img._placement() is None       # nothing to place, and no crash
+
+
+# --- when a load brings nothing ----------------------------------------------
+class _Proc:
+    """The --panel lane's stdout, as _on_nexrad_panel_output reads it."""
+
+    def __init__(self, text):
+        self._text = text.encode("utf-8")
+
+    def readAllStandardOutput(self):
+        out, self._text = self._text, b""
+        return out
+
+
+def _feed(pane, text, finished=True):
+    import types
+    host = types.SimpleNamespace(_nexrad_proc=_Proc(text), nexrad_viewer=pane,
+                                 _nexrad_buf="")
+    frostbyte_gui.WeatherLauncherApp._on_nexrad_panel_output(host)
+    if finished:
+        frostbyte_gui.WeatherLauncherApp._on_nexrad_panel_finished(host)
+    return host
+
+
+def test_a_dead_feed_is_said_in_the_picture(scans):
+    """THREDDS answering 503 used to leave a black picture over a 10 px grey
+    line that said the product might be idle. The lane now says what went
+    wrong, and the pane puts it where the scan would be, with when it will
+    ask again -- and the lane ending does not paper over it."""
+    v = NexradSiteViewer()
+    v.resize(800, 400)
+    v.show()
+    _kept.append(v)
+    v.begin("KVWX · Base Reflectivity (N0B) · last 24 scans", depth=24)
+    _feed(v, "PANEL_ERROR the Unidata THREDDS radar feed is not answering "
+             "(HTTP 503)\nPANEL_DONE 0\n")
+    said = v._img.placeholder()
+    assert "not answering (HTTP 503)" in said and "5 minutes" in said
+    assert v._status.text() == said
+    # a new load starts clean
+    v.begin("KVWX · Base Velocity (N0G) · last 24 scans", depth=24)
+    assert v._img.placeholder() == "" and v.problem() == ""
+    # and a lane that dies without a word still gets one
+    _feed(v, "")
+    assert "nothing came back" in v._img.placeholder()
+
+
+def test_a_failed_catch_up_keeps_the_loop_and_says_why(scans):
+    v = _pane(scans)
+    v.refresh()
+    _feed(v, "PANEL_ERROR the Unidata THREDDS radar feed is not answering "
+             "(no answer in 30 s)\nPANEL_DONE 0\n")
+    assert v.frame_count() == 4
+    assert v._status.text().startswith("4 scans · ")
+    assert "not answering" in v._status.text()
+    # the scan is still what the picture shows
+    assert v._img._pix is not None and not v._img._pix.isNull()
+
